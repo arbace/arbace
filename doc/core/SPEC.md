@@ -676,12 +676,22 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
   its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
   operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
   unspecified (6.5p3). The definitions mark C's sequenced operations with `:sequenced` (cstruct-seq-1222): `:regions` on
-  `scf.and`, `scf.or`, `scf.if` (`?:` among its forms), `scf.elvis` and `scf.comma` (the operand, a sequence point, then the
-  regions in order, each only as the form says); `:call` on `core.call`, `core.call-indirect` and `core.builtin` (callee and
-  arguments unsequenced among themselves, a sequence point, the call). No mark: the operands unsequenced, the form's order
-  recorded only. The lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does. Who reads
-  the marks: the table's check (`sequenced-problems`: every operation raised from a sequenced form carries its mark) and
-  the judge's sixth step (§11.5).
+  `scf.and`, `scf.or`, `scf.if`, `scf.elvis` and `scf.comma` (the operand, a sequence point, then the regions in order, each
+  only as the form says); `:call` on `core.call`, `core.call-indirect` and `core.builtin` (callee and arguments unsequenced
+  among themselves, a sequence point, the call). No mark: the operands unsequenced, the form's order recorded only. The lowering
+  takes ci's order (CS31 (a): a call's arguments right to left), as the builder does. Who reads the marks: the table's check
+  (`sequenced-problems`: every operation raised from a sequenced form carries its mark) and the judge's sixth step (§11.5).
+  - **The operators are marked, the statements are not** (the user, 2026-12-22, review F3). A statement's regions run in the
+    order its definition says, and a full expression ends where its region ends, so a statement needs no mark: `scf.switch`,
+    `scf.for`'s clauses and `place.local`'s VLA bound carry none. `scf.if` carries the mark only because it shares the
+    operation with `?:`; its statement form is held by its definition's order as the others are.
+  - **The one place where a call is not an operation** (review F1). An array type's size inside a type name is evaluated
+    (C17 6.5.3.4p2, 6.7.6.2p5: `sizeof(int[f(1)])`, `alignof` and `offsetof` over a VLA type, a cast to a VLA type), yet the
+    raise keeps the type name whole in a leaf's data (`core.query`'s `:c.form`, `num.conv`'s `:c.data`), so a call, an
+    assignment or an increment there makes no operation and carries no mark. `arbace.kernel.cstruct/evaluated-leaves` lists a
+    unit's leaves whose data hold one, with their paths; the judge counts them per unit (the census's `:evaluated-leaves`,
+    `cstruct-musl`'s and `cstruct`'s reports a line `evaluated leaves ID: N` each), and a reader of a unit's calls (cfacts)
+    asks it. `cstruct-sample`'s row `cstruct-seq.c` requires its two (lines 24 and 30) and none in `c-sample.c`.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -751,7 +761,7 @@ c2r. Any other callee is an operand of `core.call-indirect`.
     and `cf.label`, `cf.br`, `scf.case` and `scf.default` take label codes.
   - The implicit conversions become ci's conversion nodes or nothing, when the class does not change.
 - **§10.3's rules are kept.** Values are block-local and used once (except a declaration's place, §11.2). The order becomes
-  ci's in the lowering. A loop is never removed. Labels stand mid-region.
+  ci's in the lowering; what holds C's sequence points before it, step by step, is §11.5's table. A loop is never removed. Labels stand mid-region.
 - **The lowering (Q5, taken)** rebuilds, from the unit alone, the C forms ci's check would check (the reader's, with ci's two
   rewrites, `build/lower-asms` and `run/patch-fmt-fp`, which the unit holds) and the checker's results (identity included:
   the declarators' entries, the tags' records). It then runs the builder (`build/unit-fragment`, `build/link-text`). The
@@ -775,9 +785,27 @@ For a program, in order:
    chain.
 6. **C's sequence points** (Q2 (a)): an operation marked `:sequenced :regions` has its definition's operands alone, what C
    evaluates before the sequence point, and its regions; one marked `:call` has no region (`sequence-problems`, after 5).
-   Its control, `seq-hoisted`: a `&&` or `||` whose second operand is hoisted before it, its region's operations before the
-   operation and their value an operand, refused by `sequence:`. `cstruct-sample`'s row `sequence marks` checks the table,
-   and its control removes `scf.and`'s mark.
+   Step 6 is the one that holds a marked operation's regions as regions: a raise that makes a region's value an operand, its
+   operations before the operation, reads back, prints back and lowers to the same node program, its ids its own. Its
+   controls, both refused by `sequence:`: `seq-hoisted` (a `&&` or `||` whose second operand is hoisted before it in the
+   unit's text, on `c-sample.c`; with step 6 off the ids still refuse it, the text having lost a block) and `comma-hoist` (a
+   control of the raise, `raise-controls`: the comma's first operand raised before it as an operand, on `cstruct-seq.c`),
+   which passes every other step with step 6 off (`*seq-step*`), as `cstruct-sample`'s row `cstruct-seq.c` requires. Its row
+   `sequence marks` checks the table, and its control removes `scf.and`'s mark.
+
+What each step refuses of a sequenced operation changed (the review of cstruct-seq-1222, its ten mutants over `cstruct-seq.c`):
+
+| mutant | refused by |
+|---|---|
+| a region hoisted as an operand (`comma-hoist`, `?:`'s then-region, `seq-hoisted`) | step 6 (`sequence:`) alone; in the text, the ids too |
+| a region's operations hoisted, its `scf.yield` left (`&&`, `\|\|`, GNU's `?:`) | step 3 (print back) |
+| an operation moved across a call, a call's two arguments' operations swapped | the ids (creation order) |
+| a call given a region | step 2 (read back) |
+| an operation moved into a `&&`'s region; `({...})`'s operations hoisted | no mutant (the probe's; the latter's forms are the same) |
+
+The flat dialect carries no marks (the user, 2026-12-22, review F2): a flat unit's order is explicit, its operations a
+sequence in their blocks, so its passes are held elsewhere, by `passes-sample`'s mutants run on the evaluator (§34.6;
+`test/core/flat.edn`, read by `arbace.kernel.c/defs`). The mark is needed only where the order is a tree's.
 
 The ids follow creation order (`k/assign-ids` over the stripped forms gives the same forms), and the unit read back holds as
 a later version of the raised one (`k/succession-problems`). The census counts operations by family where they stand (§7),

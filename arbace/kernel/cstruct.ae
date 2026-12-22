@@ -241,6 +241,7 @@
 (def ^:dynamic ^ArrayList *ops* nil)        ; the current block's operations
 (def ^:dynamic ^HashMap *types* nil)        ; a value's representation type
 (def ^:dynamic *n* nil)                     ; the next value's number, a volatile
+(def ^:dynamic *raise-mutant* nil)          ; a control's raise (judge-built*'s raise-controls), nil the raise
 (def ^:dynamic ^HashMap *env* nil)          ; a declaration's entry's :id -> its place's value
 (def ^:dynamic *ret* nil)                   ; the function's return type
 (def ^:dynamic ^HashMap *census* nil)       ; :unraised (expression positions kept as data) and the like
@@ -546,7 +547,12 @@
                      [(emit! (if (= 'and h) 'scf.and 'scf.or) [(first x)] (form-attrs f (range 1 n)) t
                              #(for [y (drop 2 f)] (vregion y)))
                       :value t])
-          comma (let [v (emit! 'scf.comma [] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (rest f)] (vregion y)))]
+          comma (let [x (when (and (= :comma-hoist *raise-mutant*) (> n 2)) (value-of (nth f 1)))
+                      v (if x
+                          ;; the control comma-hoist (§11.5's step 6): the first operand raised before the comma, its value an
+                          ;; operand, a raise that loses the sequence point
+                          (emit! 'scf.comma [(first x)] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (drop 2 f)] (vregion y)))
+                          (emit! 'scf.comma [] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (rest f)] (vregion y))))]
                   (when v [v :value t]))
           set! (let [p (place-of (nth f 1))]
                  (if (= 3 n)
@@ -1214,6 +1220,65 @@
              :when p]
          p)))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the one place where C evaluates what the raise keeps as data (SPEC.md §11.2, review of cstruct-seq-1222 F1): an array type's
+;; size inside a type name (a VLA's: sizeof(int[f(1)]), alignof, offsetof, a cast to a VLA type) is evaluated (C17
+;; 6.5.3.4p2, 6.7.6.2p5), yet the raise keeps the type name whole in the operation's data, so a call there is no core.call
+
+(def ^:private effect-heads '#{set! inc! dec! pre-inc! pre-dec! c/call})
+
+(defn- unmeta
+  "A datum with its metadata (d/meta) dropped and every other datum left as enc gave it (no unit's records needed)."
+  [x]
+  (cond
+    (and (seq? x) (= 'd/meta (first x))) (unmeta (second x))
+    (and (seq? x) (contains? tags (first x))) x
+    (seq? x) (apply list (map unmeta x))
+    (vector? x) (mapv unmeta x)
+    (map? x) (into {} (for [[a b] x] [(unmeta a) (unmeta b)]))
+    :else x))
+
+(defn- data-forms
+  "An operation's forms kept as data: its whole form (:c.form), else its data positions (:c.data), each with its path in the
+  form; and the checker's results under them by path (:c.sub)."
+  [a]
+  [(if-let [f (:c.form a)] [[[] (unmeta f)]] (for [[i d] (sort-by (comp str key) (:c.data a))] [[i] (unmeta d)]))
+   (into {} (for [[pth r] (:c.sub a)] [(unmeta pth) (unmeta r)]))])
+
+(defn- effects-in
+  "The sub-forms of x (at path) that C evaluates with an effect: a call (its head's checker type a function, or a pointer to
+  one, or c/call), an assignment, an increment or decrement: [[PATH FORM] ...]."
+  [x path subs]
+  (let [out (ArrayList.)]
+    (letfn [(walk [x path]
+              (when (seq? x)
+                (let [h (first x) ht (chk/unq (or (:t (get subs (conj path 0))) {}))]
+                  (when (or (and (symbol? h) (effect-heads h))
+                            (= :fn (:k ht))
+                            (and (= :ptr (:k ht)) (= :fn (:k (chk/unq (or (:to ht) (:of ht) {}))))))
+                    (.add out [path x]))))
+              (when (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk y (conj path i)))))]
+      (walk x path))
+    (vec out)))
+
+(defn evaluated-leaves
+  "A unit's leaves (operations without regions) whose data hold an expression C evaluates with an effect: inside an array
+  type's size, (array N T), anywhere in the data, a call, an assignment or an increment. [[OP-PATH OP-NAME FORM-PATH FORM]
+  ...]. The raise makes no operation of these (cfacts and any reader of a unit's calls ask here)."
+  [{:keys [forms]}]
+  (vec (for [[path o] (k/all-ops forms)
+             :when (empty? (:regions (k/op-opts o)))
+             :let [a (:attrs (k/op-opts o)) [ds subs] (data-forms (or a {}))]
+             [dpath d] ds
+             [fpath f] (let [out (ArrayList.)]
+                         (letfn [(walk [x p]
+                                   (when (and (seq? x) (= 'array (first x)) (> (count x) 2))
+                                     (doseq [e (effects-in (nth x 1) (conj p 1) subs)] (.add out e)))
+                                   (when (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk y (conj p i)))))]
+                           (walk d dpath))
+                         (vec out))]
+         [path (k/op-name o) fpath f])))
+
 (defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
 
 (defn linked-text
@@ -1299,6 +1364,26 @@
       (str (subs s 0 (.start m)) (f m) (subs s (.end m)))
       (refuse "control: nothing to mutate for " re))))
 
+;; the controls that change the raise, not its text (mutate leaves the text): a bug of the raise, its ids its own
+(def ^:private raise-controls #{:comma-hoist})
+
+;; the judge's step 6 (sequence-problems) on; check-sample's row binds it off to show what step 6 alone refuses
+(def ^:dynamic *seq-step* true)
+
+(defn- hoist-first-region
+  "forms with the first operation named in heads that has a region changed: its first region's operations (its scf.yield
+  apart) before it, the yielded value its last operand, the region dropped (a sequenced operand evaluated before C's sequence
+  point)."
+  [forms heads]
+  (edit-first forms #(and (heads (k/op-name %)) (seq (:regions (k/op-opts %))))
+              (fn [ops i] (let [op (ops i) [r & more] (:regions (k/op-opts op))
+                                rops (vec (k/block-ops (second r)))
+                                y (peek rops)]
+                            (when-not (= 'scf.yield (k/op-name y)) (refuse "control: the region ends in no scf.yield"))
+                            (vec (concat (subvec ops 0 i) (pop rops)
+                                         [(op-with op (conj (vec (nth op 3)) (first (nth y 3))) (vec more))]
+                                         (subvec ops (inc i))))))))
+
 (defn mutate
   "A control's mutation of the unit's text (nil kind: the text)."
   [kind ^String text]
@@ -1316,15 +1401,12 @@
                                                               (vec (concat (subvec ops 0 i)
                                                                            (for [o (subvec ops (inc i))]
                                                                              (if (k/op? o) (op-with o (mapv #(if (= % from) to %) (nth o 3)) (:regions (k/op-opts o))) o)))))))))
-      :seq-hoisted (fu (fn [forms] (edit-first forms #(and ('#{scf.and scf.or} (k/op-name %)) (seq (:regions (k/op-opts %))))
-                                                (fn [ops i] (let [op (ops i) [r & more] (:regions (k/op-opts op))
-                                                                  rops (vec (k/block-ops (second r)))
-                                                                  y (peek rops)]
-                                                              (when-not (= 'scf.yield (k/op-name y)) (refuse "control: the region ends in no scf.yield"))
-                                                              (vec (concat (subvec ops 0 i) (pop rops)
-                                                                           [(op-with op (conj (vec (nth op 3)) (first (nth y 3))) (vec more))]
-                                                                           (subvec ops (inc i)))))))))
-            :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
+      :seq-hoisted (fu (fn [forms] (hoist-first-region forms '#{scf.and scf.or})))
+      ;; the comma's first operand raised before it, its value an operand (review F2): a control of the raise itself
+      ;; (raise-controls), so its ids are the raise's and only the judge's step 6 refuses it (check-sample's cstruct-seq.c row
+      ;; judges it with step 6 off too)
+      :comma-hoist text
+      :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
       :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
       :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
                                            #(str (.group ^java.util.regex.Matcher % 1) (+ 8 (Long/parseLong (.group ^java.util.regex.Matcher % 2)))))
@@ -1337,14 +1419,16 @@
 
 (defn- judge-built*
   [tus ^String pname ^HashMap census text-of ^String want]
-  (let [u (raise tus pname census)
+  (let [u (binding [*raise-mutant* (raise-controls (:control (meta tus)))] (raise tus pname census))
         _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
         text (mutate (:control (meta tus)) (k/print-unit u))
         back (k/read-unit text)
         [tps checks] (if (seq (:problems back)) [[] 0] (type-problems back))
-        ;; C's sequence points (Q2 (a)): the marks of the checkout's table (the judge's root, as units-judged's)
-        sps (if (seq (:problems back)) [] (sequence-problems (seq-defs (or (System/getenv "ARBACE_ROOT") ".")) back))]
-    (when census (.put census :type-checks checks))
+        ;; C's sequence points (Q2 (a)): the marks of the caller's checkout (its :root; else ARBACE_ROOT or ".", as units-judged's)
+        sps (if (or (not *seq-step*) (seq (:problems back))) [] (sequence-problems (seq-defs (or (:root (meta tus)) (System/getenv "ARBACE_ROOT") ".")) back))
+        ;; the leaves whose data C evaluates (SPEC.md §11.2): counted per unit
+        evl (if (seq (:problems back)) [] (evaluated-leaves back))]
+    (when census (.put census :type-checks checks) (.put census :evaluated-leaves (count evl)))
     (cond
       (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
       (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
@@ -1544,6 +1628,9 @@
   (spit tsv (apply str (for [[id r why cen ms] rows]
                          (str id "\t" (name r) "\t" (tsv-esc why) "\t" (reduce + 0 (for [[kk v] cen :when (re-find #"\." (str kk))] v)) "\t" ms "\n"))))
   (doseq [[id r why] rows :when (not= :pass r)] (println (str "   " (str/upper-case (name r)) " " id ": " why)))
+  ;; the leaves whose data C evaluates (evaluated-leaves, SPEC.md §11.2): a unit's number, where it has any
+  (doseq [[id _ _ cen] rows :let [n (long (get cen :evaluated-leaves 0))] :when (pos? n)]
+    (println (str "   evaluated leaves " id ": " n)))
   (let [m (summary rows)]
     (println (str "core.kernel " what ": " (:programs m) " units, " (str/join ", " (for [[r n] (:results m)] (str n " " (name r))))
                   "; " (:operations m) " operations; core.form and data " (k/pr-data (:data m)) "; " secs " s"))
@@ -1556,13 +1643,13 @@
   (let [h (host/load-host (str root "/test/c/host"))
         t (read-tu h [] root "test/core/kernel/c-sample.c")
         cen (HashMap.)
-        [v why text extra] (judge [t] "c-sample" cen)
+        [v why text extra] (judge (with-meta [t] {:root root}) "c-sample" cen)
         dir (str root "/test/core/kernel/")
         nodes-ok (= (:nodes extra) (slurp (str dir "c-sample.nodes")))
         flat-ok (and nodes-ok (= (flat-text (:nodes extra) "c-sample") (slurp (str dir "c-sample.core"))))
         tc (read-tu h [] root "test/core/kernel/cstruct-cases.c")
         ccen (HashMap.)
-        [cv cwhy] (if (= :ok (:status tc)) (judge (with-meta [tc] {:library true}) "cstruct-cases" ccen) [(:status tc) (:message tc)])
+        [cv cwhy] (if (= :ok (:status tc)) (judge (with-meta [tc] {:library true :root root}) "cstruct-cases" ccen) [(:status tc) (:message tc)])
         ;; every enumerator a core.enum-ref, no identifier a place.ref without an entry
         [cv cwhy] (if (and (= cv :pass) (or (zero? (long (get ccen "core.enum-ref" 0))) (pos? (long (get ccen :ref-no-entry 0)))))
                     [:fail (str (get ccen "core.enum-ref" 0) " core.enum-ref, " (get ccen :ref-no-entry 0) " place.ref without an entry")]
@@ -1591,6 +1678,25 @@
           (str/join "; " (take 5 sp))
           (str (count marked) " operations marked (" (str/join " " (map #(str (:name %) " " (k/pr-data (:sequenced %))) marked))
                "), each sequenced form's; the control, scf.and's mark removed: " (or (first cp) "not refused")))])
+     ;; the review's program (cstruct-seq-1222 F1, F2): every sequenced operator, its two calls kept as data counted, and the
+     ;; control only step 6 refuses (the comma's first region hoisted as an operand: with step 6 off it passes every other step)
+     (let [ts (read-tu h [] root "test/core/kernel/cstruct-seq.c")
+           scen (HashMap.)
+           [sv swhy stext] (if (= :ok (:status ts)) (judge (with-meta [ts] {:root root}) "cstruct-seq" scen) [(:status ts) (:message ts)])
+           evl (when (= sv :pass) (evaluated-leaves (k/read-unit stext)))
+           [hv hwhy] (if (= :ok (:status ts)) (try (judge (with-meta [ts] {:control :comma-hoist :root root}) "cstruct-seq")
+                                                   (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)])) [:none ""])
+           [ov owhy] (if (= :ok (:status ts)) (try (binding [*seq-step* false] (judge (with-meta [ts] {:control :comma-hoist :root root}) "cstruct-seq"))
+                                                   (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)])) [:none ""])
+           cevl (count (evaluated-leaves (k/read-unit text)))
+           ok (and (= sv :pass) (= 2 (count evl)) (= 2 (get scen :evaluated-leaves)) (zero? cevl)
+                   (= hv :fail) (str/starts-with? (str hwhy) "sequence: ") (= ov :pass))]
+       ["cstruct-seq.c" ok
+        (if (not= sv :pass)
+          (str (name sv) ": " swhy)
+          (str "judged; " (count evl) " leaves whose data C evaluates (" (str/join ", " (for [[_ nm fp f] evl] (str nm " " (k/pr-data fp) " " (k/pr-data f))))
+               "), c-sample.c's " cevl "; control comma-hoist: " (name hv) ": " (subs (str hwhy) 0 (min 140 (count (str hwhy))))
+               "; with step 6 off: " (name ov) (when (not= ov :pass) (str ": " (subs (str owhy) 0 (min 140 (count (str owhy))))))))])
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
     (when (units-on?)
       (let [reg ((requiring-resolve 'arbace.kernel.enc/registry) root)
@@ -1599,11 +1705,11 @@
           [(str "units control " nm) ok (str "CR6's judge per program on c-sample.c's unit: " d)])))
     (when (units-on?)
       ;; the wiring: c-sample judged whole with a unit dropped in its judge per unit is a failing row of its own
-      (let [[wv wwhy] (binding [*units-control* :drop] (judge [t] "c-sample"))]
+      (let [[wv wwhy] (binding [*units-control* :drop] (judge (with-meta [t] {:root root}) "c-sample"))]
         [["units control the row" (and (= wv :fail) (str/starts-with? (str wwhy) "units: "))
           (str "c-sample.c judged with a unit dropped from its units: " (name wv) ": " wwhy)]]))
     (for [[kind what expect] controls]
-      (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
+      (let [[cv cwhy] (try (judge (with-meta [t] {:control kind :root root}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
         [(str "control " (name kind)) (and (= cv :fail) (str/includes? cwhy expect))
          (str what ": " (name cv) ": " (subs (str cwhy) 0 (min 160 (count (str cwhy)))))])))))
@@ -1640,7 +1746,7 @@
               lib (when (and (seq todo) (not library?) (not (System/getenv "CI_NO_MUSL"))) ((requiring-resolve 'arbace.c.runtime/library) h root))
               jobs (vec (for [l todo :let [[id base std argstr rdn] (str/split l #"\t" -1)
                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
-                          [id #(read-tu h opts base rdn) (if library? {:library true} (cond-> {:musl lib} units (assoc :units units)))]))
+                          [id #(read-tu h opts base rdn) (if library? {:library true :root root} (cond-> {:musl lib :root root} units (assoc :units units)))]))
               _ (when (seq old) (println (str "   resumed: " (count (filter #(contains? old %) ids)) " rows kept, " (count todo) " to judge")))
               t0 (System/currentTimeMillis)
               lock (Object.)
@@ -1671,7 +1777,7 @@
                                             row (try
                                                   (let [t (read-tu h opts base rdn)]
                                                     (if (= :ok (:status t))
-                                                      (let [[v why _ extra] (judge (with-meta [t] {:musl lib}) id)]
+                                                      (let [[v why _ extra] (judge (with-meta [t] {:musl lib :root root}) id)]
                                                         (if (and (= v :pass) (:nodes extra))
                                                           (let [f (java.io.File. (str out "/nodes/" id ".core"))]
                                                             (.mkdirs (.getParentFile f))
@@ -1696,7 +1802,7 @@
                  only (when-let [o (System/getenv "CSTRUCT_ONLY")] (set (remove str/blank? (str/split o #"[, ]+"))))
                  srcs (cond->> (take-nth (Long/parseLong (or step "1")) ((requiring-resolve 'arbace.c.musl/sources) root))
                         only (filter only))
-                 jobs (vec (for [src srcs] [src #(read-musl h root src) true]))
+                 jobs (vec (for [src srcs] [src #(read-musl h root src) {:library true :root root}]))
                  t0 (System/currentTimeMillis)
                  rows (run-jobs jobs (Long/parseLong threads))
                  m (report! "cstruct-musl" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct-musl.tsv"))
