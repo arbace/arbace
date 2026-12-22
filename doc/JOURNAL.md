@@ -623,3 +623,12 @@ interp's: 163 classes, 0 different. The non-author review (item 490) had four fi
 site had run (its class is still made late), the judge blind to sealed lists, enum constants and that registration, a frame of the
 unit's own on a deserialization's stack, and a merge conflict. Owed: the control klass:permits and run 3 on the gate's executable (stage 0
 has no `permits`).
+
+## 2026-12-22 11:31 UTC: core-passes2-1222 lands
+
+core-passes2-1222 (283742f31, doc/core/SPEC.md §34.9 to §34.13): three more passes over the flat dialect, off by default: `promote` (a place of the
+frame that nothing else names becomes a slot), `cse`, and `inline` for leaves whose traps the call rules out. Judged by passes-sample: 43
+programs, 0 bad. The non-author review (item 492) found that a function's frame was dropped while a call still wrote its struct result
+there; one predicate now says what names a frame, for the escape count and for the size (§34.9's table, each entry with its row), and
+the review's programs and mutants are in the sample. PS7 to PS10 are built as recommended, not ruled. Owed: `flat --passes all` and `native
+--passes all` over the corpora, LIST8 and TORTURE62 with the corrected pass, arm64, a gate row.
