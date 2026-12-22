@@ -1166,6 +1166,115 @@ about 32,000-39,000 thread-s: **about 2 to 2.7 h on 4 threads (CORE_KERNEL_THREA
 program whose forms differ is a fault of the compiler or of a body, fixed or classified; an unexpected refusal
 (`flatc-unit`, `flatc-node`) the same.
 
+### 12.10 The C crop's AOT from the unit: the flat route (2026-12-22, branch c-flat-aot-1222)
+
+FL11 (a)'s second half: "then the C crop's AOT compiles from the unit". The route is built beside cf2g and switched; cf2g stays the
+default. The corpus record FL11 waits for was made once, on 2026-12-16, before atomics, `volatile` and the later `_Complex`: 2,279 of 2,280
+programs cf2g's byte for byte, one error of loading (a race on a namespace, worked around since: `flatc/compare-list`'s comment), whole programs with
+musl's code in them; it is in that night's notes, not in `test/`.
+
+**The switch**: `bin/ci aot --route flat NODES OUT`, `bin/ci check --aot --route flat ...`, `bin/ci aot-lib build --route flat`, or
+`CI_AOT_ROUTE=flat`; `--route cf2g` names the default. An unknown route is refused.
+
+**The way of a program**: read, checked, built and linked as before; each code and init command of its own raised into the flat dialect
+(`arbace.kernel.c`), no pass run, compiled (`arbace.kernel.flatc/compile-functions`); the package around them cf2g's. Nothing of the
+package is copied: cf2g's `translate` already takes functions that another package compiled (`pre`'s `:items`, a library's), so
+the route (`arbace.kernel.flataot`) gives it every function as one of those. What comes back is the layout alone: the data text, the
+loader's calls, the initializers' order, `Main`, the libraries' `Bind`. The compiled functions are put where cf2g's stand. crt's entry,
+the statics, functions called by address, signal handlers, threads and the libc's forms are the runtime's and the layout's, so the
+route has nothing of its own for them.
+
+**A library's units** (musl's 1,330) go the same way: a unit's fragment names its functions and statics by placeholders (`?fL`,
+`?sL`), which the raising carries as the attributes `:fn` and `:static` and the compiler reads through the unit's tables R and S; the
+package around them is cf2g's `translate-unit` over the fragment with its items taken out.
+
+**The keys.** cf2g's sources are in the key of a library's Go, and every file of `arbace/c/` in the key of the fragments, so none is
+changed and the new namespace is the kernel's; `bin/lib/ci/` is in the javac tool's key, so `check-aot` is unchanged too and runs on a host
+that sends cf2g's verbs to the route (`bin/lib/crops/ci-route.bash`). So with the switch off no key of a product moves: a library's, a
+runtime's, the javac tool's, an executable's. The gate's step keys do move, as with any change to `bin/ci`, `bin/core-kernel` and
+`arbace/kernel/` (the review of 2026-12-22 counted 69 of 79 essential steps). A library's directory under the route is `flat_musl_KEY`, its
+key holding the route and the digests of `route-sources`. `bin/gate` drops `CI_AOT_ROUTE` and the other switches of ci and of
+core-kernel that change what is compiled or judged, so that no pass of one is stored at a key that does not say it.
+
+**The count, and whose runs they are.** The Go is cf2g's by design, so its text cannot say which compiler wrote it. The compiler counts
+what it made (`flatc/*made*`), and the route holds that against the functions and initializers of the program's own commands: `bin/ci
+aot` prints `flat route: 580 of 580 functions and 54 of 54 initializers ...` (threads.c) and refuses another number; a library unit's manifest holds its count, checked when it
+is read; `check --aot` writes each program's into `CORPUS/flat.tsv` as it compiles it, beside `nodes.tsv` and before it, and the judge
+fails a program with no line there, or with unequal numbers, before it judges anything. The same file says that the runs are the
+flat route's: it is made with them and goes with them, so no mark can outlive or precede what it marks. `--resume` and `--judge` by the
+other route are refused by name; `--record` is cf2g's alone.
+
+**What the route refuses that cf2g compiles: nothing found.** `bin/core-kernel flat-aot` compiles a program by both and compares the
+forms with their tags, no Go built, musl prebuilt by the route (so a program costs its own code, not musl's):
+
+| run | same forms | differ, or by one route alone | time, peak |
+|---|---|---|---|
+| 159 programs: one in 16 of the recorded passes, and every one named for atomics, `volatile` or nested functions | 159 | 0 | 181 s, 4 threads, 2.4 GB |
+| `--musl`: each of musl's units, its manifest too | 1,330 of 1,330 | 0 | 341 s, 4 threads, 4.3 GB |
+| two whole node programs of `go/arbace/clib`, bzip2 and sqlite, musl in them (by hand, `compare-program`) | 2 (1.2 and 19.4 million characters of forms) | 0 | cf2g 3 and 42 s, the route 9 and 156 s; 5.5 GB |
+| 13 LLVM IR modules of llvmi's corpora (`--crop llvm`; one in 40 of the recorded passes, the one that needs the C++ runtime left out) | 13 | 0 | 159 s, 2 threads, 2.6 GB |
+
+Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
+A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
+
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
+`test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
+signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
+run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
+cf2g's. Since the text is one, so is the program: the runs are both routes'. Controls, each caught: the body of `adds` made a
+subtraction (other forms); cf2g's `translate` put in the route's place (a copy of the namespace with one line more), its text the same, which
+`check --aot --route flat` and `bin/ci aot --route flat` each fail by the count, `0 of N functions`; `kernel/flat.ae` changed with the
+route's sources left out of a library's key (the directory stays, where the key as it is moves); the route's runs judged, and resumed, as
+cf2g's (refused); and the marks over made work directories, a run stopped before its corpus's directory was there among them.
+
+**Size and speed**: compcert's aes and fft built by each route separately, the output and status of the
+two the same.
+
+| program | executable, cf2g's route and this one's | machine code, both | run, seconds |
+|---|---|---|---|
+| compcert/aes.c | 6,128,993 and 6,138,576 bytes | 2,145,045 bytes | 1.5 to 2.0 and 1.5 to 2.4 |
+| compcert/fft.c | 6,673,363 and 6,685,039 bytes | 2,346,561 bytes | 1.2 and 1.1 to 1.2 |
+
+The files differ by the names of the libraries' packages (`flat_musl_KEY`), the runs by the host's other work.
+
+**The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
+cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
+
+Decisions, not ruled:
+
+- **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no product's key moves while cf2g is the
+  default); (b) a switch inside cf2g and check-aot (plainer, and every fragment, library, javac tool and gate key moves for a route nobody
+  uses yet). Recommended: (a) until the retirement, which removes the route's code.
+- **FL13. A library's units.** (a) Compiled by the route as well (built: the whole of a program's code is then the unit's, and FL9's
+  comparison without prebuilt units is no longer needed for the AOT); (b) cf2g's units under the route's programs. Recommended: (a).
+- **FL14. The runs' mark.** (a) The route's own file among a corpus's runs, its counts (built); (b) a work directory a route (a run by one route then says
+  nothing of the other's, and both keep their disk). Recommended: (a).
+
+**The run that lands the retirement** (FL11 (a)'s corpus record, after the goal; not run). At the head that holds this section, each by
+both routes, no Go built. The retirement removes the only comparison there is, so every crop that lowers to C and compiles by cf2g is in it:
+
+| what | command, after `bin/heavy-lock` | memory (`HEAVY_MEM_GIB`), time |
+|---|---|---|
+| C's 15 run corpora, about 2,280 programs | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot` | 6; about 45 min (measured: 159 programs in 181 s, 2.4 GB) |
+| musl's 1,330 units | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --musl` | 6; 341 s, 4.3 GB measured |
+| LLVM IR's 562 modules | `env LLVMI_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --crop llvm` | 6; about 20 min (measured: 13 modules in 159 s, 2.6 GB, 1.6 s of compiling each), the C++ runtime below first |
+| C++'s 15 programs | `env CPPI_THREADS=1 bin/core-kernel flat-aot --crop cpp` | 8; about 30 min, estimated: 4 MB of Go each, sqlite's 19.4 million characters of forms taking 198 s and 5.5 GB; the runtime's read (`bin/cppi runtime-ci`) before it where not at its key: 19 min, 6.4 GB as CPP-SURVEY.md records it |
+| Rust's std, compiler_builtins and the ports, 95 units | `env CORE_KERNEL_THREADS=2 GOMEMLIMIT=9GiB bin/core-kernel flat-aot --crop rust-std` | 12; about 70 min, estimated: cf2g's 1,663 s for 74 of them (RUST-EVAL-SURVEY.md) and the route's three to four times that, two threads; memory estimated from sqlite's; musl's units again in it |
+| Rust's 6 programs | `env RSI_THREADS=2 bin/core-kernel flat-aot --crop rust --corpus samples` | 8; about 60 min, estimated, nearly all of it the route's own compiling of the std units they link |
+
+Rust's two need `bin/rsi runtime-ci` at its key (2.4 to 5.5 hours in the night where it is not, GATE-DIET-SURVEY.md), so they follow a night that
+made it. C++'s and Rust's rows are estimates: neither runtime was built when this was written, and no program of either was compared.
+
+C's programs and Rust's take their libraries' units prebuilt, so the units have runs of their own; C++'s programs, and LLVM IR's that
+unwind, hold the C++ runtime's linked part themselves (`arbace.cpp.run` gives cf2g no prebuilt units), so theirs are compared whole. The verb
+runs the crop's own check on a host that hands its `compile-list` to the comparison (`arbace.kernel.flataot compare-crop`); a program compared
+ends as the refusal `aot-compared`, so the check builds nothing, and the check's verdict is not read, only the comparison's.
+
+To land: exit 0 of each, every program and unit `the same forms by both routes`; `refused by both` only programs whose compiled row
+(`test/c/check-aot-linux-amd64.edn` and its kin) is a refusal today; `not built` only those whose row is one. A difference, or a refusal by
+one route alone, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so `check --aot`
+is not run for it (FL8 (a)).
+
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 
 CR5 of doc/core/PLAN.md §5: the three crops that end in `arbace.cpp.lower` (llvmi, cppi, rsi) move onto the core, the plan's
