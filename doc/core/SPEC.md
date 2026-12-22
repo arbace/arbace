@@ -4545,7 +4545,8 @@ test/core/c2r-divergences.edn).
    16 bytes aligned 16 as the psABI lays it out. (a) A `u128` holding its bits (the 64-bit significand with its integer bit in
    bits 0-63, the sign and exponent in 64-79, the rest 0: x87's bytes in memory), its arithmetic `c2r_rt`'s `f80_*`, a port of
    crt's exact paths (fpack, qun, qAddSub, qMul, qDiv, qCmp, qtrunc, fbits, WFromFloat64): each result the exact one rounded
-   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet), the integers' conversions exact up to 64 bits
+   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet; *retired by item 481's fix round, §15.22
+   (7): a NaN operand is kept as x87 keeps it, crt's qprop*), the integers' conversions exact up to 64 bits
    and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
    integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
    constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
@@ -4563,7 +4564,7 @@ test/core/c2r-divergences.edn).
    of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with x's bits
    copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
    test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
-   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below; back since item 481's fix round, §15.22 (7)).
 2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
    `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
@@ -5840,8 +5841,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    (`:ld` in `:c.res`, folded in x87's format and rounded once), which c2r takes as ci's builder does (`res-ld`: num.arith's
    fold and `f80-folded`; cgo's `wide-folded` the same). `static long double third = 1.0L / 3;` is aaaaaaaaaaaaaaab. Control
    `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` and `f80-fold-cmp` (818-D3's, the run time's)
-   are retired: with the exact fold, the fold and one rounding at run time agree on every line of c2r-ldouble.c (both
-   passed every judge at the item's proof, 2026-12-22), so neither mutant can be seen.
+   were retired: with the exact fold, the fold and one rounding at run time agree on every line of c2r-ldouble.c (both
+   passed every judge at the item's proof, 2026-12-22), so neither mutant can be seen there. They are back since the fix
+   round (7), on fixtures that see them.
 2. **Long double to an integer of 64 bits or less**: doc/c/SPEC.md's table (fixWidth's x87 column, ci's `X87Fix` over crt's
    `Fist` and `FistU64`): `c2r_rt::f80_fist(x, w)`, x87's fistp to 16, 32 or 64 bits under truncation (a NaN, an infinity, an
    unsupported encoding or a value past the width's range the integer indefinite -2^(w-1)), the type's value its low bits,
@@ -5864,12 +5866,45 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    now `inf -nan`; new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
    c2r-sample's list (52 rows of gcc's bits, status 0 when all hold). Controls `cx-real-complex` (a real operand complex with
    0i), `cx-recover` (no recovery), `cx-div-textbook` (no Smith, no scaling: complex-bits-run.c) and `cx-fold-run` (constants
-   at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r): the
-   operands' order exception (gcc's `tree_swap_operands_p`: a left operand naming a variable of the operation's type read
-   after the right one), `_Complex _Float16` (refused `c2r-wide` as before), and `__builtin_complex` (complex-mixed-run.c:
-   not yet, `builtin: __builtin_complex`).
+   at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r):
+   `_Complex _Float16` (refused `c2r-wide` as before), and `__builtin_complex` (complex-mixed-run.c: not yet, `builtin:
+   __builtin_complex`). The operands' order exception (gcc's `tree_swap_operands_p`), not ported at the item, is since its
+   fix round (7).
 6. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
    run), -O2's and ci's 1; C asks only for a nonzero value.
+7. **The fix round** (the non-author review of c2r-481-1222, 2026-12-22, its findings F1-F4 and Q3; gcc 15.2 on main at -O0
+   and -O2, the queue's data/rv481-order, confirms F1, F2 and F3: 5 lines of rv481-ldconv.c, 13 of rv481-ldnan.c, 4 of
+   rv481-cxorder.c, 1 of rv481-cx.c):
+   (a) *A NaN operand at run time* (F1; 818-D1's default NaN retired): f80_addsub, f80_mul and f80_div give `f80_prop`'s
+   result, crt's qprop (wide.ae, queue 854; Intel SDM vol. 1, Table 4-7): an operand whose integer bit is clear (a
+   pseudo-NaN, an unsupported encoding) the default NaN, else the NaN quieted with its sign and payload, of two the larger
+   significand (the whole 64-bit significand compared, so a quiet one beats a signaling one), equal ones the positive. An
+   invalid operation of numbers (inf - inf, 0 * inf, 0 / 0, inf / inf) stays the default NaN. ci's own line, kept: `-(0/0)+1`
+   is 7fff nan in ci and c2r, ffff -nan on gcc -O0 (ci's choice beside doc/c/SPEC.md §11.2's; not this item's). Fixture
+   c2r-ldouble-nan.c; control `f80-nan-default` (818-D1's rule).
+   (b) *An unsupported encoding is a NaN to the arithmetic and the comparisons* (F3; crt's qun, item 454): `f80_cl`, the
+   class of f80_addsub, f80_mul, f80_div and f80_cmp, calls an unnormal, a pseudo-zero, a pseudo-infinity and a pseudo-NaN
+   (`f80_unsup`) a NaN, so their `__int128` (f80_fixti, f80_fixunsti, through f80_rel, f80_div and f80_addsub as libgcc's)
+   is 8000... in both words, ci's. Fixture c2r-ldouble-conv.c (every boundary of x86-64's table, the specials and the
+   unsupported encodings to every integer type); controls `f80-unsup-num` (f80_cl as f80_cls), `f80-unsup-off` (no
+   encoding unsupported), `f80-fist-hi` and `f80-fist-lo` (fistp's bound doubled), `f80-width-u16` and `f80-width-u32`
+   (unsigned short fistp'd to 16 bits, unsigned to 32).
+   (c) *The operands' order exception, ported* (F2; the brief's preferred option, built as a decision, not ruled): ci's
+   builder's reads-late? (build.ae, c-complex-1222) as c2r's `reads-late?`: the left operand, a variable's own read
+   (place.ref's place: `:decl`, its read `:decl-e`) of the operation's own type under +, *, == or != of two complex operands
+   whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
+   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
+   (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
+   beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part 0 with a
+   divisor below 2^-63 (`small-0`, `small-0b`, scaled twice); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
+   The review's eps80 and bigeps80 mutants (x87's epsilon and max / 2 * epsilon) are not controls: no row is known that
+   tells them apart (not shown equivalent either).
+   (e) *f80-fold and f80-fold-cmp are controls again* (Q3): c2r-ldouble-fold.c, statics whose initializers only the fold
+   gives (an invalid operation's NaN, saturating conversions); either mutant leaves them not constant, so the raiser does
+   not translate the file and its pins (`c2r-run: equal`) refuse the row. The controls harness's `pin` kind takes a
+   `not-yet` row as it takes a refused one (a decision of the round, not ruled: a fault that stops a fixture at a rung is
+   seen as a refusal is). c2r-ldouble-fold-local.c's `-nan + nan` lines see f80-fold at run time (the fold's ra-first
+   NaN against x87's positive of equal ones).
 
 ## 16. CR6: the binary encoding and keys per unit
 
