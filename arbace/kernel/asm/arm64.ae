@@ -1,0 +1,50 @@
+(ns arbace.kernel.asm.arm64
+  "arm64 for arbace.kernel.asm (CRS23 A3; doc/core/SPEC.md §42): the crop's table (asm/arm64/table.edn, read once), its decoder
+  and encoder (arbace.asm.arm64.decode: the table's encodings inverted and filled back). Every instruction is a word of 4
+  bytes; the bits it holds beyond its record and operands are its :enc (CRS23-A3-B5)."
+  (:require [arbace.asm.arm64.decode :as d]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private branch-pc
+  "The records that go to a place relative to their own by an operand, and that operand: the branches' (am_b_target,
+  am_bl_target, am_brcond, am_tbrcond, am_brcmpcond), in words. adr, adrp, ldr's literal and the PAuth returns' offset are no
+  branch: their operand stays a plain number (doc/core/SPEC.md §40.2; CRS23-A3-B6)."
+  (memoize (fn [insn] (first (keep-indexed (fn [i s] (when (#{"am_b_target" "am_bl_target" "am_brcond" "am_tbrcond" "am_brcmpcond"} (:type s)) i))
+                                           (or (d/slots-of insn) (throw (ex-info (str "record: " insn " is no instruction of asm/arm64/table.edn")
+                                                                                 {:asm/class :record}))))))))
+
+(defn- decode [_ bs off]
+  (let [r (d/decode bs off)]
+    (if (:fail r)
+      {:data (:size r)}
+      (cond-> {:insn (:insn r) :size 4 :ops (:ops r)} (:enc r) (assoc :enc (:enc r))))))
+
+(defn- encode [_ insn ops enc]
+  (let [w (d/encode-word insn ops enc)]
+    (mapv #(bit-and 0xff (bit-shift-right w (* 8 (long %)))) (range 4))))
+
+(defn- flow [insn ops]
+  (if-let [pc (branch-pc insn)]
+    {:pc pc :kind (case insn "B" :jump "BL" :call :branch)}
+    {:kind (case insn
+             ("BR" "BRAA" "BRAAZ" "BRAB" "BRABZ") :indirect
+             ("BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ") :call
+             ("RET" "RETAA" "RETAB" "RETAASPPCi" "RETABSPPCi" "RETAASPPCr" "RETABSPPCr" "ERET" "ERETAA" "ERETAB" "DRPS") :return
+             "UDF" :stop
+             :next)}))
+
+(def ^:private pc-relocs "R_AARCH64_TSTBR14, _CONDBR19, _JUMP26, _CALL26" #{279 280 282 283})
+
+(def isa
+  {:name :asm-arm64
+   :arch nil
+   :decode decode
+   :encode encode
+   :flow flow
+   :target (fn [off _ imm] (+ (long off) (* 4 (long imm))))
+   :imm (fn [off _ target] (let [dv (- (long target) (long off))]
+                             (when-not (zero? (bit-and dv 3))
+                               (throw (ex-info (str "operand: a branch's target " target " is not a whole number of words from " off) {:asm/class :operand})))
+                             (quot dv 4)))
+   :reloc-target (fn [r place] (when (pc-relocs (:type r)) (+ (long place) (long (:add r 0)))))})

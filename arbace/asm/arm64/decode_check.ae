@@ -69,6 +69,16 @@
         (cond (string? w2) (str "encode: " w2)
               (not= w2 w) (str "encode: " insn " " (pr-str ops) " gives " (hex8 w2) ", not " wh))))))
 
+(def pinned
+  "Rows beside the classes', each a case the classes' words need not meet: a negative offset of simm7s8 and of simm9 (signed, in
+  the field's units), a logical immediate with a bit of immr its element ignores (that bit the :enc), and its element of 2, an
+  extension of X registers (UXTX: the bits its record fixes in the operand)."
+  '[["a9bf7bfd" "STPXpre" [SP FP LR SP -2] nil]
+    ["f81f0fe0" "STRXpre" [SP X0 SP -16] nil]
+    ["b200f020" "ORRXri" [X0 X1 60] nil]
+    ["b220f020" "ORRXri" [X0 X1 60] 2097152]
+    ["8b2263e0" "ADDXrx64" [X0 SP X2 24] nil]])
+
 (defn judge
   "A fixture's rows: [[NAME OK DETAIL] ...], the rows' then the classes'."
   [{:keys [rows none] n :classes}]
@@ -76,7 +86,7 @@
         seen (frequencies (keep (fn [[_ i]] (some-> (ins i) d/encoding-class)) rows))
         nones (set none)]
     (concat
-      (for [r rows :let [why (judge-row r)]] [(first r) (nil? why) (or why (str (second r) " back"))])
+      (for [r (concat pinned rows) :let [why (judge-row r)]] [(first r) (nil? why) (or why (str (second r) " back"))])
       [["classes" (= n (count cs)) (str (count cs) " classes in the table, " n " in the fixture")]]
       (for [[c rs] cs :let [k (seen c 0)] :when (not (and (= 1 k) (not (nones (first rs)))))
             :when (not (and (zero? k) (nones (first rs))))]
@@ -93,7 +103,10 @@
        ["immediate" (judge-row ["b2401c20" "ORRXri" '[X0 X1 7] nil]) "decode: b2401c20 is ORRXri [X0 X1 4103], not ORRXri [X0 X1 7]"]
        ["fixed-bit" (judge-row ["90001420" "ADDXri" '[X0 X1 5] nil]) "decode: 90001420 is ADRP"]
        ["unallocated" (judge-row ["02000000" "UDF" '[0] nil]) "is no instruction (unallocated)"]
-       ["tie" (enc "STPXpre" '[X1 FP LR SP 126]) "STPXpre's wback X1 is tied to Rn, SP"]
+       ["tie" (enc "STPXpre" '[X1 FP LR SP -2]) "STPXpre's wback X1 is tied to Rn, SP"]
+       ["signed" (judge-row ["a9bf7bfd" "STPXpre" '[SP FP LR SP 126] nil]) "decode: a9bf7bfd is STPXpre [SP FP LR SP -2], not STPXpre [SP FP LR SP 126]"]
+       ["no-logical" (judge-row ["32007c20" "ORRWri" '[W0 W1 31] nil]) "decode: 32007c20 is no instruction (operand)"]
+       ["ignored-bit" (enc "ORRXri" '[X0 X1 2108]) "ORRXri's imm 2108 sets bits of immr its element ignores"]
        ["beyond" (enc "LDRXui" '[X0 X1 4096]) "LDRXui's offset 4096 is beyond its field of 12 bits"]
        ["width-register" (enc "ADDXri" '[W0 X1 5]) "ADDXri's W0 is no register of GPR64sp"]])))
 
@@ -104,7 +117,7 @@
                               (str (or why "not refused") (when-not (and why (str/includes? why want)) (str " (expected " want ")")))])]
     (concat
       (for [[n why want] @control-rows] (one n why want))
-      [(one "left-out" (first (keep (fn [[_ ok d]] (when-not ok d)) (judge (update fx :rows #(vec (rest %)))))) "has 0 words")])))
+      [(one "left-out" (first (keep (fn [[nm ok d]] (when (and (not ok) (str/starts-with? nm "class ")) d)) (judge (update fx :rows #(vec (rest %)))))) "has 0 words")])))
 
 (defn check [f]
   (let [fx (read-string (slurp f))
@@ -112,7 +125,7 @@
         bad (remove second rs) badc (remove second cs)]
     (doseq [[n _ d] (take 20 bad)] (println (str "   FAIL " n ": " d)))
     (doseq [[n ok d] cs] (println (str "   " (if ok "ok  " "FAIL") " control " n ": " d)))
-    (println (str "decode-check: " (count (:rows fx)) " words of " (:classes fx) " classes (" (count (:none fx)) " with none), "
+    (println (str "decode-check: " (count (:rows fx)) " words and " (count pinned) " pinned of " (:classes fx) " classes (" (count (:none fx)) " with none), "
                   (count bad) " failed; " (count cs) " controls, " (count badc) " not refused"))
     (when (or (seq bad) (seq badc)) (System/exit 1))))
 
