@@ -147,14 +147,26 @@
 ;; signatures between managed worlds (§36.2)
 
 (defn managed-kind
-  "The kind of interface type t between managed worlds: itype-kind's, an aggregate its own (:list, :tuple), a function :fn, a
-  char :char (§36.16)."
+  "The kind of interface type t between managed worlds: itype-kind's, an aggregate its own (:list, :tuple, :option, :result,
+  :enum), a function :fn, a char :char (§36.16); an aggregate of no such form stays :aggregate."
   [t]
   (cond (and (seq? t) (= 3 (count t)) (= 'fn (first t)) (vector? (second t)) (vector? (nth t 2))) :fn
         (= t 'char) :char
         (and (seq? t) (= 2 (count t)) (= 'list (first t))) :list
         (and (seq? t) (= 2 (count t)) (= 'tuple (first t)) (vector? (second t))) :tuple
+        (and (seq? t) (= 2 (count t)) (= 'option (first t))) :option
+        (and (seq? t) (= 3 (count t)) (= 'result (first t))) :result
+        (and (seq? t) (= 2 (count t)) (= 'enum (first t)) (vector? (second t))) :enum
         :else (itype-kind t)))
+
+(defn- name-problems
+  "The problems of the names of an enum's cases or a record's fields (what): each a symbol of letters, digits and _ that starts
+  with a letter, none twice, at least one (§36.16)."
+  [t what ns]
+  (concat (when (empty? ns) [(str (k/pr-data t) ": no " what)])
+          (for [n ns :when (not (and (symbol? n) (re-matches #"[A-Za-z][A-Za-z0-9_]*" (str n))))]
+            (str (k/pr-data t) ": its " what " " (k/pr-data n) " is not a name of letters, digits and _"))
+          (for [[n c] (frequencies ns) :when (> c 1)] (str (k/pr-data t) ": its " what " " (k/pr-data n) " twice"))))
 
 (def ^:private managed-ints '#{s8 s16 s32 s64 u8 u16 u32 u64})
 
@@ -164,6 +176,10 @@
     (:bool :float :char :string :bytes) nil
     :list (type-problems (second t) true)
     :tuple (mapcat #(type-problems % true) (second t))
+    :option (type-problems (second t) true)
+    :result (mapcat #(type-problems % true) (rest t))
+    :enum (name-problems t "case" (second t))
+    :aggregate [(str (k/pr-data t) " is no interface type's form")]
     :fn (concat (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
                 (when (> (count (nth t 2)) 1) [(str "more than one result: " (k/pr-data t))]))
     :handle (when inner? [(str (k/pr-data t) ": a handle inside another type, not built between managed worlds")])
@@ -193,6 +209,10 @@
   (case (managed-kind t)
     :list (str "L_" (mangle (second t)))
     :tuple (str "T" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))))
+    :option (str "O_" (mangle (second t)))
+    :result (str "R_" (mangle (second t)) "_" (mangle (nth t 2)))
+    ;; a name written with its length, so that no two types' names read alike
+    :enum (str "E" (count (second t)) (apply str (map #(str "_" (count (str %)) %) (second t))))
     :fn (str "F" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))) "_" (if-let [r (first (nth t 2))] (mangle r) "v"))
     (mangle1 t)))
 
@@ -292,6 +312,17 @@
   (let [n (max 1 (count ps)) r (first rs)]
     (into #{n} (when (= :fn (managed-kind r)) (map #(+ n %) (curried-counts r))))))
 
+(declare subtypes)
+
+(def world-forms
+  "What a managed world has no form of its own for, by crop (§36.16): [[PRED TEXT] ...], PRED of an interface type; the check's
+  problem wherever a world of that crop is a side of a call whose signature names such a type."
+  {:js [[#(and (= :option (managed-kind %)) (= :option (managed-kind (second %))))
+         "an option of an option, which JavaScript has no form for: its none and its some none would both be undefined (CR8-T4)"]]})
+
+(defn- world-form-problems "The types of sig that a world of crop has no form for (world-forms)." [sig crop]
+  (distinct (for [t (subtypes sig) [p why] (get world-forms crop) :when (p t)] (str (k/pr-data t) ": " why))))
+
 (defn- managed-import-problems
   "The problems of the import im of a managed world: its worlds, its signature, its adapter, the function it names against what its
   world's side defines (defs: {WORLD {NAME ARITY}}, an arity nil when the side does not say, {:min :max :required} when it is a range
@@ -304,6 +335,8 @@
       (when (= world from) [(str "its world and its :from are both " world)])
       (when (or (nil? (get worlds from)) (flat-world? (get worlds from))) [(str "its :from " from " is no managed world")])
       sp
+      (when (empty? sp)
+        (mapcat #(world-form-problems sig (:crop (get worlds %))) (distinct [from world])))
       (when (and (empty? sp) (not= adapter (managed-adapter-name sig from world)))
         [(str "its :adapter is " adapter ", its signature's " (managed-adapter-name sig from world))])
       (when ds
@@ -508,7 +541,7 @@
               :attrs {:dir :managed :sig sig :sym_name (managed-adapter-name sig from to)})))
 
 (defn- subtypes "Interface type t's parts, then t (a function type's parts before it)." [t]
-  (concat (mapcat subtypes (case (managed-kind t) :list [(second t)] :tuple (second t) :fn (concat (second t) (nth t 2)) nil)) [t]))
+  (concat (mapcat subtypes (case (managed-kind t) (:list :option) [(second t)] :tuple (second t) :result (rest t) :fn (concat (second t) (nth t 2)) nil)) [t]))
 
 (defn- managed-signatures
   "The [SIG FROM TO] of boundary b's calls between managed worlds, each adapter's once in the unit's order: its managed imports',
@@ -657,8 +690,10 @@
          (gq (cond (= kd :handle) (name (first t)) (contains? '#{u64 f32} t) (name t) :else (name kd))) " :Text " (gq (k/pr-data t))
          (case kd
            :int (if (= t 'u64) "" (let [[bits signed] (int-bits t)] (str " :Bits " bits " :Signed " signed)))
-           :list (str " :A " (vars [(second t)]))
+           (:list :option) (str " :A " (vars [(second t)]))
            :tuple (str " :A " (vars (second t)))
+           :result (str " :A " (vars (rest t)))
+           :enum (str " :Names (lit (slice string)" (apply str (map #(str " " (gq %)) (second t))) ")")
            :fn (str " :A " (vars (second t)) " :R " (vars (nth t 2)) " :Ad " (managed-adapter-name t nil nil))
            :handle (str " :Res " (gq (second t)))
            "")
@@ -1148,7 +1183,8 @@
                 "its signature has 1 parameters, scheme's scm_tally_add takes 2"]
                ["duo-arity-curried" "ml_div" #(assoc % :sig '(fn [s64] [s64]) :adapter "man_s64__s64")
                 "its signature has 1 parameters, ocaml's ml_div takes 2"]
-               ["duo-not-built" "ml_raw" #(assoc % :sig '(fn [s64] [(option string)])) "(option string): not built between managed worlds"]
+               ["duo-enum-names" "ml_raw" #(assoc % :sig '(fn [s64] [(enum [red red b-2])])) "(enum [red red b-2]): its case b-2 is not a name of letters, digits and _"]
+               ["duo-no-form" "ml_raw" #(assoc % :sig '(fn [s64] [(option)])) "(option) is no interface type's form"]
                ["duo-cstring" "ml_kept" #(assoc % :sig '(fn [cstring] [s64])) "cstring: not built between managed worlds"]
                ["duo-pinned" "ml_kept" #(assoc % :sig '(fn [(pinned bytes)] [s64])) "(pinned bytes): not built between managed worlds"]
                ["duo-inner-handle" "ml_counter" #(assoc % :sig '(fn [s64] [(list (own "counter"))])) "(own \"counter\"): a handle inside another type"]
@@ -1160,6 +1196,8 @@
       ;; trio (§36.13): a function JavaScript's script does not declare, one of another length
       (doseq [[nm im f expect]
               [["trio-no-callee" "js_square" #(assoc % :sym_name "js_lost") "bound.import js_lost: the world js defines no js_lost"]
+               ["trio-js-option-option" "js_opt_succ" #(assoc % :sig '(fn [(option (option s64))] [(option s64)]))
+                "(option (option s64)): an option of an option, which JavaScript has no form for"]
                ["trio-arity" "js_apply" #(assoc % :sig '(fn [(fn [s64] [s64])] [s64]) :adapter "man_F1_s64_s64__s64")
                 "its signature has 1 parameters, js's js_apply takes 2"]]]
         (control nm (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im f))) tr-wus tr-defs) expect))

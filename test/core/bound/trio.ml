@@ -58,3 +58,14 @@ let () = register "ml_u64_succ" (fun (n : int) -> n + 1)
 let () = register "ml_f32_half" (fun (x : float) -> x /. 2.)
 let () = register "ml_f32_third" (fun (x : float) -> x /. 3.)
 let () = register "ml_char_succ" (fun (c : int) -> c + 1)
+
+(* option, result and enum: OCaml's own option and result (Stdlib's result, which duo-stdlib does not hold, written as it is
+   there), and a variant of constant constructors *)
+type ('a, 'b) result = Ok of 'a | Error of 'b
+type color = Red | Green | Blue
+let () = register "ml_opt_succ" (fun (o : int option) -> match o with None -> None | Some n -> Some (n + 1))
+let () = register "ml_opt_opt" (fun (o : int option option) ->
+  match o with None -> "none" | Some None -> "some none" | Some (Some _) -> "some some")
+let () = register "ml_safe_div" (fun (a : int) (b : int) -> if b = 0 then Error "division by zero" else Ok (a / b))
+let () = register "ml_res_flip" (fun (r : (int, string) result) -> match r with Ok n -> Error n | Error s -> Ok s)
+let () = register "ml_color_next" (fun c -> match c with Red -> Green | Green -> Blue | Blue -> Red)

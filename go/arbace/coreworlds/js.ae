@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.coreworlds)
 
 (go/file "js.go"
-  :imports [[fmt "fmt"] [math "math"] [strings "strings"] [utf16 "unicode/utf16"] [utf8 "unicode/utf8"]
+  :imports [[fmt "fmt"] [math "math"] [slices "slices"] [strings "strings"] [utf16 "unicode/utf16"] [utf8 "unicode/utf8"]
             [corebound "arbace/corebound"] [rt "arbace/js/rt"]])
 
 (go/type JS "JS is a JavaScript world: one agent of jsi's, its one thread (§36.8), and its main realm, whose global object holds the
@@ -291,6 +291,26 @@ in int64's range; the type's own range is the caller's check.\n"
     (case ["tuple"]
       (when [(values a ok) (assert (* rt/Array) v)] (and ok (== (conv int (.Length a)) (len (.-A t))))
         (return (.elems w op t a))))
+    ;; an option undefined or null, else its value; an option of an option no type of JavaScript's (the check's refusal, CR8-T4)
+    (case ["option"]
+      (let [(values _ u) (assert rt/Undefined v)
+            (values _ n) (assert rt/Null v)]
+        (when (or u n)
+          (return (lit corebound/Option))))
+      (return (lit corebound/Option :Some true :V (.Lift w op (aget (.-A t) 0) v))))
+    ;; a result an object of the own keys tag and val, tag "ok" or "err" (CR8-T5, CR8-T8)
+    (case ["result"]
+      (when [ps (.props w op t v resultKeys nil)] (!= ps nil)
+        (when [(values tag ok) (assert (* rt/String) (aget ps 0))] ok
+          (switch (.GoString tag)
+            (case ["ok"] (return (lit corebound/Result :V (.Lift w op (aget (.-A t) 0) (aget ps 1)))))
+            (case ["err"] (return (lit corebound/Result :Err true :V (.Lift w op (aget (.-A t) 1) (aget ps 1)))))))
+        (corebound/Wrong op "%s's object's tag %s is neither \"ok\" nor \"err\": no %s" (.-name w) (.textOf w (aget ps 0)) (.-Text t))))
+    ;; an enum a string, its case's name (CR8-T6)
+    (case ["enum"]
+      (when [(values s ok) (assert (* rt/String) v)] ok
+        (when [(values c ok2) (corebound/CaseOf t (wtf8Of (.Units s)))] ok2
+          (return c))))
     (case ["fn"]
       (when [r (jsProxyOf v)] (!= r nil)
         (return (.At r op t)))
@@ -362,6 +382,21 @@ allocated by the array's length first: a sparse array of length 2^32 - 1 is the 
                 (set! et (aget (.-A t) i)))
               (aset out i (.Lower w op et y))))
           (return (rt/CreateArrayFromList ag out))))
+      (case ["option"]
+        (let [o (assert corebound/Option x)]
+          (when (not (.-Some o))
+            (return (lit rt/Undefined)))
+          (return (.Lower w op (aget (.-A t) 0) (.-V o)))))
+      (case ["result"]
+        (let [r (assert corebound/Result x)
+              tag "ok"
+              et (aget (.-A t) 0)]
+          (when (.-Err r)
+            (set! tag "err")
+            (set! et (aget (.-A t) 1)))
+          (return (.object w resultKeys (lit (slice rt/Value) (rt/NewString tag) (.Lower w op et (.-V r)))))))
+      (case ["enum"]
+        (return (rt/NewString (aget (.-Names t) (assert corebound/Case x)))))
       (case ["fn"]
         (let [r (assert (* corebound/Ref) x)]
           (when (== (.-Home r) (conv corebound/Managed w))
@@ -374,6 +409,50 @@ allocated by the array's length first: a sparse array of length 2^32 - 1 is the 
           (return o)))))
   (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name w))
   (return nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; objects of known keys: a result's (CR8-T5), a record's (CR8-T7), by CR8-T8's rules
+
+(go/var ^{:tag (slice string) :doc "resultKeys is a result's keys in JavaScript (CR8-T5).\n"} resultKeys (lit (slice string) "tag" "val"))
+
+(go/method props "props is the ordinary object v's own data properties of the names keys (CR8-T8), read without running code: an
+ordinary object only (no array, function, Proxy, handle or object with an internal slot); an own property of another name the trap
+(a symbol's not read); an accessor the trap; a name it lacks the trap, unless missing[i] lets it be missing (undefined then). nil
+when v is no ordinary object, whose trap is the caller's.\n"
+  ^{:tag (slice rt/Value)} [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^any v ^{:tag (slice string)} keys ^{:tag (slice bool)} missing]
+  (let [(values o ok) (assert (* rt/Ordinary) v)]
+    (when (or (not ok) (!= (.-Data o) nil))
+      (return nil))
+    (let [ag (.-Ag w)
+          out (make (slice rt/Value) (len keys))
+          have (make (slice bool) (len keys))]
+      (range [_ k (.OwnPropertyKeys o ag)]
+        (when (.IsSymbol k)
+          (continue))
+        (let [name (wtf8Of (.Units (.String k)))
+              i (slices/Index keys name)]
+          (when (< i 0)
+            (corebound/Wrong op "%s's object has an own key %s that is none of %s's" (.-name w) (quoteUnits (.Units (.String k)) true) (.-Text t)))
+          (let [(values d _) (.GetOwnProperty o ag k)]
+            (when (== (bit-and (.-Fields d) rt/HasValue) 0)
+              (corebound/Wrong op "%s's object has an accessor at %s: no %s" (.-name w) (quoteUnits (.Units (.String k)) true) (.-Text t)))
+            (aset out i (.-Value d))
+            (aset have i true))))
+      (range [i k keys]
+        (when (not (aget have i))
+          (when (or (== missing nil) (not (aget missing i)))
+            (corebound/Wrong op "%s's object has no own key %s: no %s" (.-name w) (quoteUnits (unitsOf k) true) (.-Text t)))
+          (aset out i (lit rt/Undefined))))
+      out)))
+
+(go/method object "object is a new ordinary object of the data properties keys, values vs, in that order (Object.prototype its
+prototype).\n"
+  ^rt/Object [^{:tag (* JS)} w ^{:tag (slice string)} keys ^{:tag (slice rt/Value)} vs]
+  (let [ag (.-Ag w)
+        o (rt/OrdinaryObjectCreate ag (.Intrinsic (.-Realm w) rt/IntrinsicObjectPrototype))]
+    (range [i k keys]
+      (rt/CreateDataPropertyOrThrow ag o (rt/KeyOf k) (aget vs i)))
+    o))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; text (CR8-J2) and a value's text for a trap's message

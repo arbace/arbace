@@ -9,6 +9,7 @@ function show(x) { scm_show(typeof x === "string" ? x : text(x)); }
 function text(x) {
   if (typeof x === "string") return JSON.stringify(x);
   if (Array.isArray(x)) return "[" + x.map(text).join(", ") + "]";
+  if (typeof x === "object" && x !== null) return "{" + Object.keys(x).map(k => k + ": " + text(x[k])).join(", ") + "}";
   return String(x);
 }
 // f's value, or what it threw: another world's error by its world and text, an Error of JavaScript's by its name and text
@@ -163,6 +164,37 @@ function js_rows_scalars() {
   show(text(ml_char_succ("a")));
   show(caught(() => ml_char_succ("\uD7FF")));
   show(caught(() => ml_char_succ("\u{10FFFF}")));
+}
+
+// option, result, enum: an option undefined (or null) or the value, a result {tag, val}, an enum its case's name (CR8-T4 to
+// CR8-T6, CR8-T8)
+function js_opt_succ(o) { return o === undefined ? null : o + 1; }
+function js_res_flip(r) { return { tag: r.tag === "ok" ? "err" : "ok", val: r.val }; }
+function js_color_next(c) { return { red: "green", green: "blue", blue: "red" }[c]; }
+function js_rows_variants() {
+  show(text(scm_opt_succ(1)));
+  show(text(scm_opt_succ(undefined)));
+  show(text(scm_opt_succ(null)));
+  show(caught(() => scm_opt_bad(1)));
+  show(text(ml_opt_succ(41)));
+  show(text(ml_opt_succ(undefined)));
+  show(caught(() => ml_opt_succ("x")));
+  show(text(ml_safe_div(7, 2)));
+  show(text(ml_safe_div(1, 0)));
+  show(text(ml_res_flip({ tag: "ok", val: 5 })));
+  show(text(scm_res_flip({ tag: "err", val: "no" })));
+  show(caught(() => scm_res_flip({ tag: "ok" })));
+  show(caught(() => scm_res_flip({ tag: "ok", val: 1, extra: 2 })));
+  show(caught(() => scm_res_flip({ tag: "maybe", val: 1 })));
+  show(caught(() => scm_res_flip({ tag: "ok", get val() { return 1; } })));
+  show(caught(() => scm_res_flip(Object.create({ tag: "ok", val: 1 }))));
+  show(caught(() => scm_res_flip(["ok", 1])));
+  show(text(scm_res_flip({ [Symbol("s")]: 1, tag: "ok", val: 2 })));
+  show(caught(() => scm_res_flip({ tag: "ok", val: "x" })));
+  show(ml_color_next("red"));
+  show(scm_color_next("blue"));
+  show(caught(() => ml_color_next("purple")));
+  show(caught(() => ml_color_next(0)));
 }
 
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)

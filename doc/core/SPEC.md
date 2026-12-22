@@ -17241,6 +17241,9 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
 | `bytes` | copied | a byte slice | a bytevector | a string or bytes | a `Uint8Array` |
 | `(list T)` | copied, each element by T | a slice | a proper list | a list | an `Array` (CR8-J3) |
 | `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple | an `Array` of that length |
+| `(option T)` | copied, its value by T | `Option` (some or none, its value) | a list of none or one, `()` or `(v)` (CR8-T4) | `None` or `Some v` | `undefined` (or `null` at the lift), or the value; an option of an option refused (CR8-T4) |
+| `(result T E)` | copied, its value by T or E | `Result` (ok or err, its value) | a pair `(ok . v)` or `(err . e)` (CR8-T5) | `Ok v` or `Error e` | an object of the own keys `tag` (`"ok"`, `"err"`) and `val` (CR8-T5, CR8-T8) |
+| `(enum [NAME ...])` | copied | `Case`, the case's index | a symbol, the case's name (CR8-T6) | a variant of constant constructors in the enum's order | a string, the case's name |
 | `(fn [P ...] [R])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
 | `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block | a frozen handle object |
 
@@ -17261,8 +17264,8 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
   very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
   world trusts that type (another type: the trap). A reference sent on to a third world keeps its first home.
 - **Refused by name at this stage** (the check's problem, not a run's surprise): `cstring` and `(pinned bytes)`, C's (a
-  string's address, an array's memory), which no managed world has; `record`, `option`, `result`, `enum`, more than one result, a
-  handle inside another type.
+  string's address, an array's memory), which no managed world has; `record`, more than one result, a handle inside another type.
+  A type a world has no form for is refused where that world is a side of the call (`world-forms`, CR8-T4).
 
 ### 36.3 Handles when both sides are collected
 
@@ -17754,7 +17757,26 @@ is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world s
   point (one unit that is no surrogate, or a pair). A surrogate, a value past 0x10FFFF, a string of two code points or none: the
   trap.
 
-### 36.17 Decisions (CR8-T1 to CR8-T3), not ruled: what is built carries the recommended option
+**Option, result, enum** (CR8-T4 to CR8-T6, CR8-T8). Their interface values are `corebound.Option` (some or none, its value),
+`corebound.Result` (ok or err, its value) and `corebound.Case` (the case's index); a value inside each is lifted and lowered at
+its own type, so its traps are its type's.
+
+- OCaml: its own `option` and `result`, and a variant of constant constructors in the enum's order (an int, its index).
+- JavaScript: an option `undefined` (or `null`, at the lift) or the value itself; a result an object of known keys, `{tag: "ok",
+  val: v}` or `{tag: "err", val: e}`; an enum a string, its case's name. An option of an option has no JavaScript form, since
+  none and some none would both be `undefined`: the check refuses it wherever a JavaScript world is a side of a call that names it
+  (`arbace.kernel.bound/world-forms`, a world's types it has no form for).
+- Scheme has no form of its own for any of them: an option is a list of none or one (`()` or `(v)`, so some none is `(())`), a
+  result a pair `(ok . v)` or `(err . e)`, an enum a symbol, its case's name.
+- An object of known keys (CR8-T8) is an ordinary object (no array, function, Proxy, handle, or object with an internal slot) whose
+  own string-keyed properties are read without running code: an own key of another name the trap; a key it lacks the trap; an
+  accessor the trap; a key on its prototype is not its own, so it lacks it; a symbol-keyed property is not read. A new object is
+  made at the lower, `Object.prototype` its prototype, its keys in the type's order.
+- The check: an enum's cases are names (letters, digits and _, starting with a letter), none twice, at least one; an adapter's
+  name writes each name with its length (`E3_3red_5green_4blue`), so that no two types' names read alike; an aggregate of no
+  form (`(option)`) is no interface type's form.
+
+### 36.17 Decisions (CR8-T1 to CR8-T6, CR8-T8), not ruled: what is built carries the recommended option
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -17771,4 +17793,32 @@ is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world s
 - JavaScript: (a) a string of one code point, jco's and wasm-bindgen's form; (b) a Number, the code point: a program would need
   `String.fromCodePoint` at every use.
 - *Recommended: (a) and (a).*
+
+**DECISION CR8-T4: `option` in JavaScript and Scheme.**
+- JavaScript: (a) none `undefined` (`null` too at the lift), some the value itself; an option of an option refused for a
+  JavaScript side by the check. (b) Always an object `{tag: "some", val: v}` or `{tag: "none"}`: nested options cross, but every
+  optional value in a JavaScript program would be wrapped. (c) A nested option's inner one as an object, the outer `undefined`.
+- Scheme: (a) a list of none or one. (b) `#f` for none, the value for some: `#f` is a `bool`'s value too, so `(option bool)`
+  could not cross. (c) A tagged pair `(some . v)` and the symbol `none`.
+- *Recommended: (a) and (a).* (a) is TypeScript's `T | undefined` and jco's form for a top-level option; Scheme's list of none or
+  one tells every nesting apart and is the shape `assq`-style code already reads.
+
+**DECISION CR8-T5: `result` in JavaScript and Scheme.**
+- JavaScript: (a) `{tag: "ok", val: v}` or `{tag: "err", val: e}`, jco's form of a variant; (b) `{ok: v}` or `{err: e}`; (c) a
+  function's result of a result type its value or a throw (jco's for an export's result): a function's error and its value of
+  type E would be one thing.
+- Scheme: (a) a pair `(ok . v)` or `(err . e)`; (b) a list of two `(ok v)`; (c) err raised as a condition: as JavaScript's (c).
+- *Recommended: (a) and (a).*
+
+**DECISION CR8-T6: `enum`.**
+- (a) OCaml's constant constructors by index; Scheme's symbol and JavaScript's string, the case's name. (b) The index in Scheme
+  and JavaScript too: a number that names nothing.
+- *Recommended: (a).*
+
+**DECISION CR8-T8: an object of known keys at the lift (JavaScript's result and record; Scheme's record's association list).**
+- Extra keys: (a) the trap; (b) not read (TypeScript's structural reading). Missing keys: (a) the trap, but an option's field
+  (CR8-T7) none; (b) always the trap. Getters: (a) the trap, the lift running no code (CR8-J3's rule for an array's elements);
+  (b) called. Prototype keys: (a) not read, (b) read through the chain.
+- *Recommended: (a) each.* (a) keeps a misspelt key from vanishing silently and the lift from running the program's code between
+  a lend and its call.
 
