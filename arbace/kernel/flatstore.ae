@@ -6,8 +6,8 @@
 
   So a command is compiled with a mark for each index (a number of its own, 731055KIIIIIII), and its text is kept with the marks: a
   program that numbers its statics otherwise (a string more in one function) takes the same entries. The key: the command with
-  its references numbered by first appearance, and the two facts of each. A text the marks may have moved (gofmt's padding, a mark
-  missing, a command holding the marks' digits) is kept by the exact indices instead."
+  its references numbered by first appearance, and the two facts of each. A text that filled is not the one the real indices give (a
+  function's address, computed), one gofmt pads, and a command holding the marks' digits are kept by the exact indices instead."
   (:require [arbace.kernel :as k]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.flatc :as flatc]
@@ -69,7 +69,7 @@
           (b [x] (let [os (k/block-ops x)] (apply list (concat (take (- (count x) (count os)) x) (map o os)))))]
     (o op)))
 
-(def ^:dynamic *mutant* "A control's: a fact left out of the key (:facts), the marks' guards left out (:guards)." nil)
+(def ^:dynamic *mutant* "A control's: a fact left out of the key (:facts), the marked text kept whatever it is (:guards)." nil)
 
 (defn- compiled
   "A command compiled in a package's state of its own, tls and coded the indices (or marks) thread-local and with code: {:go TEXT :w wtypes :wc
@@ -86,8 +86,13 @@
 (defn- padded? "Whether a text has two spaces together outside a line's head: gofmt's padding, as wide as what it stands beside." [t]
   (boolean (re-find #"[^ \n] {2,}" t)))
 
+(defn- filled "A text's marks but the wide constants' the indices of refs, and n the initializer's." [go refs n]
+  (str/replace go mark-re (fn [[m kd i]] (case kd ("0" "1") (str (second (nth refs (Long/parseLong i)))) "3" (str n) m))))
+
 (defn- of-command
-  "Command op (code command n, or initializer n) as {:go TEXT :w :wc}, its text with holes filled for this program but the wide constants'."
+  "Command op (code command n, or initializer n) as {:go TEXT :w :wc}, its text with holes filled for this program but the wide constants'. A
+  command made is compiled by its own indices too: its marked text is kept only when, filled, it is that text, so that what flatc makes of
+  an index (a function's address is computed from it) is never taken for the index."
   [st prog tls coded op n]
   (let [code? (= 'core.code (k/op-name op))
         [t refs] (numbered op)
@@ -95,27 +100,25 @@
         nm [prog (if code? :code :init) n]
         facts (mapv (fn [[kind v]] [kind (contains? (if (= kind :f) coded tls) v)]) refs)
         parts [["unit" t] ["facts" (if (= *mutant* :facts) "" (store/text facts))]]
+        real (delay (let [r (compiled op n tls coded)]
+                      (when (nil? (:go r)) (throw (ex-info (str "flatc's store: " (pr-str nm) ": a declaration printed with its file") {})))
+                      r))
         v (if (str/includes? t digits)
             {:exact "the command holds the marks' digits"}
             (store/through st nm parts
               (fn []
                 (let [on (fn [kind s] (into #{} (keep-indexed (fn [i [kd v]] (when (and (= kd kind) (contains? s v)) (mark (kinds kd) i)))) refs))
                       x (compiled (marked op at) (mark 3 0) (on :s tls) (on :f coded))
-                      have (into #{} (map first) (re-seq mark-re (or (:go x) "")))
-                      want (map-indexed (fn [i [kd]] (str (mark (kinds kd) i))) refs)
                       why (when-not (= *mutant* :guards)
                             (cond (nil? (:go x)) "a declaration printed with its file"
                                   (padded? (:go x)) "a text gofmt pads"
-                                  (not-every? have want) "an index not in the text"))]
+                                  (not= (update x :go filled refs n) @real) "an index looked into"))]
                   (if why {:exact why} x)))))
-        exact? (contains? v :exact)
-        v (if exact?
-            (store/through st (conj nm :exact) (conj parts ["indices" (store/text [n refs])]) #(compiled op n tls coded))
+        v (if (contains? v :exact)
+            (store/through st (conj nm :exact) (conj parts ["indices" (store/text [n refs])]) (fn [] @real))
             v)]
-    (when (nil? (:go v)) (throw (ex-info (str "flatc's store: " (pr-str nm) ": a declaration printed with its file") {})))
     (assoc v :fill (fn [^long base]
-                     (str/replace (:go v) mark-re
-                                  (fn [[_ kd i]] (let [i (Long/parseLong i)] (str (case kd ("0" "1") (second (nth refs i)) "2" (+ base i) "3" n)))))))))
+                     (str/replace (filled (:go v) refs n) mark-re (fn [[_ _ i]] (str (+ base (Long/parseLong i)))))))))
 
 (defn compile-text
   "The Go text of (flatc/compile-unit u pkg path), its commands through the store st, the other declarations through ps (goprint's): [TEXT INFO]."

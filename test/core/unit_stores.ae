@@ -87,7 +87,7 @@
     (when (or (neg? i) (not= i (.lastIndexOf text ^String from))) (throw (ex-info (str "an edit's text is not in the program once: " from) {})))
     (str (subs text 0 i) to (subs text (+ i (count from))))))
 
-;; c2r's `kept`, `entered` and `passed` hold a block-scope static, whose program-wide table is by its value's number: they are translated as they stand
+;; c2r's `kept` and `entered` hold a block-scope static, whose program-wide table is by its value's number: they are translated as they stand
 ;; and a local more before them moves their numbers; `first` is the first translated, which reads every object to name the module's statics. A record's change makes every function of c2r again: nbit-check! reads every record.
 (def c-programs
   [["unit-stores" "unit-stores.c"
@@ -98,13 +98,15 @@
    ["c-sample" "c-sample.c"
     [["a local more" "static int twice(int v) { return v * 2; }" "static int twice(int v) { int w = v; return w * 2; }" {"cgo" #{"twice"} "c2r" #{"twice"}}]]]
    ["pass-sample" "pass-sample.c"
-    [["a constant" "static void nothing(int x) { x += 1; }" "static void nothing(int x) { int y = 2; x += y; }" {"cgo" #{"nothing"} "c2r" #{"nothing" "entered" "passed"}}]]]])
+    [["a constant" "static void nothing(int x) { x += 1; }" "static void nothing(int x) { int y = 2; x += y; }" {"cgo" #{"nothing"} "c2r" #{"nothing" "entered"}}]]]])
 
 (def flat-programs
   "The flat programs' edits, of the unit's text: one constant of one function; a fact of a static or a function others read."
   [["c-sample" "c-sample.core" [["a constant" "%1] core.const [] :attrs {:value 2} :type (fn [] [i64]) :id 12)" "%1] core.const [] :attrs {:value 5} :type (fn [] [i64]) :id 12)" {"flatc" #{[:code 0]} "native" #{"twice"}}]]]
    ["native-entry" "native-entry.core" [["a callee's frame" "] :attrs {:fn 1 :frame 0 " "] :attrs {:fn 1 :frame 64 " {}]]]
-   ["native-sample" "native-sample.core" []]])
+   ["native-sample" "native-sample.core" []]
+   ;; a function's address computed from its index, a function that the same command calls
+   ["frame-sample" "frame-sample.core" []]])
 
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -165,6 +167,12 @@
       (say! (and (= t t2 t3) (= 3 broken) (zero? (:broken @(:n st3)))) (str "control " sn " torn")
             (str "an entry cut short, an empty one and one of a last byte changed: " (store/report st) ", then " (store/report st3) "; "
                  (if (= t t2 t3) "the storeless text" "NOT the storeless text")))))
+  ;; the mutants of the rule that what is kept in marks or in own numbers is what the program's give
+  (doseq [[sn file v m] [["flatc" "frame-sample.core" #'flatstore/*mutant* :guards] ["c2r" "cgo-inits.c" #'cgostore/*mutant* :trust]] :when (or (empty? only) (some #{sn} only))]
+    (let [{:keys [input off on]} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) t (off u)
+          [t1] (on u (str work "/mutant/" sn) {}) [t2] (with-bindings {v m} (on u (str work "/mutant/" sn "-" (name m)) {}))]
+      (say! (and (= t t1) (not= t t2)) (str "mutant " sn " " (name m))
+            (str (if (= t t2) "NOT seen" "its text is not the storeless one") "; without it " (if (= t t1) "the storeless text" "NOT the storeless text")))))
   (when (or (empty? only) (some #{"c2r"} only))
     (let [{:keys [input on]} (ss "c2r") u (input (slurp "test/core/kernel/unit-stores.c")) dir (str work "/wrap")
           go #(on u dir {}) _ (go) [t st] (binding [c2r/*wrap* :widen] (go)) t0 (binding [c2r/*wrap* :widen] ((:off (ss "c2r")) u))]
@@ -174,7 +182,8 @@
   (when-not (= cmd "check") (println "core.unit-stores: check ROOT WORK [STAGE ...]") (System/exit 2))
   (let [ss (stages work)]
     (doseq [sn (or (seq only) ["flatc" "native" "cgo" "c2r"])
-            p (if (#{"cgo" "c2r"} sn) c-programs flat-programs)]
+            p (if (#{"cgo" "c2r"} sn) c-programs flat-programs)
+            :when (not (and (= sn "native") (= "frame-sample" (first p))))]
       (judge-program work sn (ss sn) p))
     (controls work ss only))
   (println (str "core.kernel unit stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))

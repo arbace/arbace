@@ -4,10 +4,11 @@
   record's layout, a name taken, a static's index) through one map, *ctx* and *p*, given here behind arbace.kernel.asked: an entry holds what
   was asked and is taken only when the present program answers the same.
 
-  cgo's function is raised in its own numbers: its values, its operations, its objects and its lines numbered from 1 in the
+  cgo's function is raised in its own numbers: its values, its operations, its objects and its lines numbered from a base above a program's in the
   order it names them, since those of the unit are the program's (a local more in the first function moves every later one's)
-  and nothing the raiser gives holds one. So the function kept is the function raised, whatever stands before it. A function with
-  nested ones, whose frames go by other names, and one whose result holds a number after all, are raised as they stand.
+  and nothing the raiser gives should hold one. So the function kept is the function raised, whatever stands before it. A function with
+  nested ones, whose frames go by other names, is raised as it stands. A function made is raised both ways, and kept in its own numbers only
+  when the two are the same: what cgo or c2r makes of a number is found by comparing, not by a list of what they read.
 
   c2r's is translated so too, where no fact of the program names one of its operations or values by its number (a nested function's captures, a
   block-scope static, an outlined asm statement, an asm immediate) and it is not refused (the refusal's text names an operation); the
@@ -25,7 +26,8 @@
 
 (set! *warn-on-reflection* true)
 
-(defn- own-number [^HashMap m x] (or (.get m x) (let [n (inc (.size m))] (.put m x n) n)))
+(def ^:private own-base "Above any number of a program's, so that a function's own are never its program's by chance." 900000000)
+(defn- own-number [^HashMap m x] (or (.get m x) (let [n (+ (long own-base) (.size m))] (.put m x n) n)))
 
 (defn- value-name? [x] (and (symbol? x) (nil? (namespace x)) (let [^String s (name x)] (and (> (.length s) 1) (= \% (.charAt s 0)) (Character/isDigit (.charAt s 1))))))
 
@@ -37,7 +39,7 @@
         _ ((fn scan [x] (cond (map? x) (reduce-kv (fn [_ a b] (if (and (identical? a :line) (integer? b)) (.add lines (long b)) (scan b)) nil) nil x)
                               (or (sequential? x) (set? x)) (run! scan x)))
            op)
-        rank (into {} (map-indexed (fn [i l] [l (inc (long i))])) lines)]
+        rank (into {} (map-indexed (fn [i l] [l (+ (long own-base) (long i))])) lines)]
     (letfn [(id [n] (own-number ids n))
             (keep-meta [x y] (if-let [m (meta x)] (with-meta y m) y))
             (w [x]
@@ -77,6 +79,17 @@
 (defn- leaked? "Whether a value holds a value's name of the unit's." [v]
   (boolean (some value-name? (tree-seq coll? #(if (map? %) (mapcat identity %) (concat % (when-let [m (meta %)] [m]))) v))))
 
+(def ^:dynamic *mutant* "A control's: what a function gives in its own numbers kept whatever it is (:trust)." nil)
+
+(defn- own-or-truth
+  "What a function gives in its own numbers, OWN ([VALUE QUESTIONS]), when that is the TRUTH (a delay: what it gives as it stands) and names none
+  of them; else {:as-it-stands true}, so that a stage that makes something of a number is never kept by another's."
+  [own truth]
+  (let [[v qs] own
+        same? (try (and (not (leaked? v)) (= (store/text (store/bare v)) (store/text (store/bare (first @truth)))))
+                   (catch arbace.lang.ExceptionInfo e (if (store/never? e) false (throw e))))]
+    (if (or same? (= *mutant* :trust)) [v qs] [{:as-it-stands true} qs])))
+
 (defn- wide-merge!
   "The wide constants a function made in its own table (CS, {[WTY TEXT] SYM}), in the order it made them, put in the program's (W, *ctx*'s :wide): {SYM ITS-SYM}."
   [w cs]
@@ -86,8 +99,6 @@
                         (let [y (symbol (str (subs (str sym) 0 (.lastIndexOf (str sym) "_")) "_" (count (filter #(= wty (first %)) (keys (:consts @w))))))]
                           (swap! w assoc-in [:consts [wty text]] y)
                           y))]))))
-
-(def ^:dynamic *mutant* "A control's: a function kept in its own numbers whatever it gives (:leaks)." nil)
 
 (defn cgo-through
   "raise-fn's hook (cgo/*through*) for one program, prog its name. What it makes of a function or of a fact is made once for the program, by the
@@ -110,25 +121,24 @@
                                              :asms (if own? (filterv #(= 'mach.asm (op-nm %)) (within op2)) asms)})))]
                         {:nested? (boolean (some #(= 'unit.defn (op-nm %)) (rest ops))) :asms asms :own (side true) :as-it-stands (side false)
                          :leaks (atom false)})))
+            facts-of (fn [side]
+                       (if (= side :own)
+                         (let [[fr ents] (frame-of (get (:fn-frames ctx) nm) (:centries ctx) (:line @(:own of-op)))]
+                           (assoc ctx :fn-frames (if fr {nm fr} {}) :centries ents))
+                         ctx))
+            vol (mapv #(contains? (:asm-volatile ctx) %) (:asms of-op))
+            make (fn [side]
+                   (let [{op2 :op asms :asms} @(get of-op side) aggs (atom aggs0) wide (atom {:consts {}})
+                         [actx r] (asked/asking (facts-of side) {:asm-volatile (into #{} (keep-indexed (fn [i o] (when (vol i) o))) asms) :aggs aggs :wide wide} memo)
+                         x (dissoc (binding [cgo/*ctx* actx] (raise (assoc d :op op2) nt)) :state)]
+                     [{:r x :aggs (into {} (remove (fn [[a v]] (and (contains? aggs0 a) (= v (get aggs0 a))))) @aggs) :wide (:consts @wide)}
+                      #(asked/questions r)]))
+            truth (delay (make :as-it-stands))
             run (fn [side]
-                  (let [own? (= side :own) {op2 :op :keys [line sha asms]} @(get of-op side)
-                        vol (mapv #(contains? (:asm-volatile ctx) %) (:asms of-op))
-                        facts (if own?
-                                (let [[fr ents] (frame-of (get (:fn-frames ctx) nm) (:centries ctx) line)]
-                                  (assoc ctx :fn-frames (if fr {nm fr} {}) :centries ents))
-                                ctx)
-                        given {:asm-volatile (into #{} (keep-indexed (fn [i o] (when (vol i) o))) asms)}
-                        make (fn []
-                               (let [aggs (atom aggs0) wide (atom {:consts {}})
-                                     [actx r] (asked/asking facts (assoc given :aggs aggs :wide wide) memo)
-                                     x (dissoc (binding [cgo/*ctx* actx] (raise (assoc d :op op2) nt)) :state)]
-                                 (if (and own? (not= *mutant* :leaks) (or (leaked? x) (leaked? @aggs)))
-                                   [{:as-it-stands true} #(asked/questions r)]
-                                   [{:r x :aggs (into {} (remove (fn [[a v]] (and (contains? aggs0 a) (= v (get aggs0 a))))) @aggs) :wide (:consts @wide)}
-                                    #(asked/questions r)])))]
-                    (store/through st [prog nm side]
-                                   [["function" sha] ["needs t" (str nt)] ["asm operands" (str vol)] ["structs before" aggs0-sha]]
-                                   make {:answers (asked/answers facts memo)})))
+                  (store/through st [prog nm side]
+                                 [["function" (:sha @(get of-op side))] ["needs t" (str nt)] ["asm operands" (str vol)] ["structs before" aggs0-sha]]
+                                 (fn [] (if (= side :own) (own-or-truth (make :own) truth) @truth))
+                                 {:answers (asked/answers (facts-of side) memo)}))
             v (if (or (:nested? of-op) @(:leaks of-op))
                 (run :as-it-stands)
                 (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
@@ -166,21 +176,18 @@
                                                  (some #(or (contains? (:ftop p) %) (contains? (:fenames p) %) (contains? (:imm-refs p) %)) ids)
                                                  (some #(contains? (:bsnames p) %) (mapcat second ops))))
                          :leaks (atom false) :own (side true) :as-it-stands (side false)})))
+            facts-of (fn [side] (if (= side :own) (assoc p :ftop {} :fenames {} :imm-refs {} :bsnames names) p))
+            make (fn [side]
+                   (let [[ap r] (asked/asking (facts-of side) (if (= side :own) {:bstatics (Refused. "the block-scope statics")} {}) memo)
+                         x (try (binding [c2r/*p* ap] (translate (assoc f :op (:op @(get of-op side))) dispatch))
+                                (catch arbace.lang.ExceptionInfo e (if (::as-it-stands (ex-data e)) ::as-it-stands (throw e))))]
+                     [{:r x :changes (asked/changes r)} #(asked/questions r)]))
+            truth (delay (make :as-it-stands))
             run (fn [side]
-                  (let [own? (= side :own) {op2 :op :keys [sha]} @(get of-op side)
-                        facts (if own? (assoc p :ftop {} :fenames {} :imm-refs {} :bsnames names) p)
-                        given (if own? {:bstatics (Refused. "the block-scope statics")} {})
-                        make (fn []
-                               (let [[ap r] (asked/asking facts given memo)
-                                     x (try (binding [c2r/*p* ap] (translate (assoc f :op op2) dispatch))
-                                            (catch arbace.lang.ExceptionInfo e (if (::as-it-stands (ex-data e)) ::as-it-stands (throw e))))
-                                     cs (asked/changes r)]
-                                 (if (and own? (or (= x ::as-it-stands) (:machine x) (and (not= *mutant* :leaks) (or (leaked? x) (leaked? cs)))))
-                                   [{:as-it-stands true} (fn [] (asked/questions r))]
-                                   [{:r x :changes cs} #(asked/questions r)])))]
-                    (store/through st [prog nm side (boolean dispatch)]
-                                   [["function" sha] ["dispatch" (str (boolean dispatch))] ["wrap" (str c2r/*wrap*)]]
-                                   make {:answers (asked/answers facts memo)})))
+                  (store/through st [prog nm side (boolean dispatch)]
+                                 [["function" (:sha @(get of-op side))] ["dispatch" (str (boolean dispatch))] ["wrap" (str c2r/*wrap*)]]
+                                 (fn [] (if (= side :own) (own-or-truth (make :own) truth) @truth))
+                                 {:answers (asked/answers (facts-of side) memo)}))
             v (if (or (:numbered? of-op) @(:leaks of-op))
                 (run :as-it-stands)
                 (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
