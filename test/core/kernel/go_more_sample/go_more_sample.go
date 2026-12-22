@@ -1,5 +1,6 @@
 // The sample of CR11's Go slice 2's smaller classes (doc/core/SPEC.md §28.11, A4 of the open list): method expressions,
-// unsafe's builtins, composite literals (an elided pointer's, a promoted field's key), an index of a type parameter.
+// unsafe's builtins, composite literals (an elided pointer's, a promoted field's key), an index of a type parameter, a
+// range over a function.
 package main
 
 import (
@@ -26,6 +27,16 @@ type outer struct {
 	inner
 }
 
+func pairs(n int) func(yield func(int, string) bool) {
+	return func(yield func(int, string) bool) {
+		for i := 0; i < n; i++ {
+			if !yield(i*i, fmt.Sprint("p", i)) {
+				return
+			}
+		}
+	}
+}
+
 func second[T interface{ []int64 | [3]int64 }](x T) int64 {
 	p := &x[1]
 	return *p
@@ -45,4 +56,11 @@ func main() {
 	ps := []*pt{{1, 2}, {3, 4}}
 	o := outer{a: 1, b: "pro"}
 	fmt.Println(ps[1].sum(), o.a, o.b, second([]int64{4, 5, 6}), second([3]int64{7, 8, 9}))
+	for k, v := range pairs(5) {
+		if k > 4 {
+			break
+		}
+		fmt.Print(k, v, " ")
+	}
+	fmt.Println()
 }

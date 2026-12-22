@@ -15849,6 +15849,13 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   lowering makes a call of goi's runtime `index`). Controls: the promoted key `:b` made `:c` (o.b empty). The mutants (the
   elided literal's `:type` not written, the promoted key not looked up, the shared element not taken) each fail the sample.
 
+- **range: a range over a function** (go1.23's iterators). The evaluator's range of `:range :func` has its iteration
+  values' types from the function's yield's parameters, the checker's (range-types); goi's builder takes it as it takes the
+  checker's (range4). Control: the loop's break past k 0, not 4 (`0p0`). The mutant (`:func` refused) fails the sample.
+- **shape** (rename, interface/convert): left. Both are the lowering's (slice 1): `(go/id "true")`, an identifier spelled as
+  a predeclared name it shadows, which the lowering refuses as a value; its binding positions and the lift's take of it are
+  a slice-1 change of their own.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
