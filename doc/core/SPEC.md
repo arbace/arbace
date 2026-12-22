@@ -5895,8 +5895,8 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
    the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
    (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
-   beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part 0 with a
-   divisor below 2^-63 (`small-0`, `small-0b`, scaled twice); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
+   beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part below the
+   least normal beside a divisor not below 2^-63 (`small-0`, `small-ab`, `small-ba`: the second scaling); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
    The review's eps80 and bigeps80 mutants (x87's epsilon and max / 2 * epsilon) are not controls: no row is known that
    tells them apart (not shown equivalent either).
    (e) *f80-fold and f80-fold-cmp are controls again* (Q3): c2r-ldouble-fold.c, statics whose initializers only the fold

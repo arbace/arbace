@@ -1,11 +1,11 @@
 /* Item 481's fix round (the non-author review's F4, its probes rv481-cx.c and rv481-cx2.c): _Complex of floating parts as
    gcc 15.2 and ci compute them (doc/c/SPEC.md §11.2; ci's cx-mul and cx-div, c2r's cx-annexg): a real operand by compound
    assignment, explicit casts, r - z, G.5.2.2's boxed zero's sign beside a NaN divisor part (la/lb pn: F1's NaN rule too),
-   long double quotients near x87's ends (Smith's ratio past the least normal, a small dividend part scaled twice), and
-   constant folds of long double complex values. Controls cx-neg (the boxed zero's sign lost), cx-rmin80 (the ratio's bound
-   2^-63: rmin80), cx-small (no second scaling: small-0, small-0b), cx-fold-ld (a folded part through its double: lfold,
-   lquo, lthird). gcc 15.2 at -O0 prints the probe's lines as ci (the queue's data/rv481-order; at -O2 three differ in their
-   last digit); rmin80, small-0 and small-0b are ci's, not yet run on gcc.
+   long double quotients near x87's ends (Smith's ratio past the least normal, a small dividend part scaled), and
+   constant folds of long double complex values. Controls cx-neg (the boxed zero's sign lost), cx-rmin80 (the ratio's
+   bound 2^-63: rmin80), cx-small (no second scaling: small-0, small-ab, small-ba), cx-fold-ld (a folded part through its
+   double: lfold, lquo, lthird). gcc 15.2 at -O0 prints the probe's lines as ci (the queue's data/rv481-order; at -O2
+   three differ in their last digit); rmin80, small-0, small-ab and small-ba are ci's, not yet run on gcc.
    c2r-run: equal */
 #include <stdio.h>
 
@@ -101,11 +101,14 @@ int main(void) {
   /* Smith's ratio d / c in (2^-16382, 2^-63): its first formula, b * (d / c), not d * (b / c) */
   __real__ la = 0.0L; __imag__ la = 1.1L; __real__ lb = 3.0L; __imag__ lb = 1e-30L;
   showl("rmin80", la / lb);
-  /* a dividend part 0 (below the least normal) and a divisor below 2^-63: scaled twice by 2^63 */
-  __real__ la = 0.0L; __imag__ la = 1e-4947L; __real__ lb = 1e-25L; __imag__ lb = 1e-30L;
+  /* a dividend part below the least normal (0 or subnormal), the divisor not below 2^-63: every part scaled by 2^63
+     (Baudin and Smith's second test), no intermediate rounded to the subnormal grid */
+  __real__ la = 0.0L; __imag__ la = 3e-4944L; __real__ lb = 1.0L; __imag__ lb = 0.3L;
   showl("small-0", la / lb);
-  __real__ la = 0.0L; __imag__ la = 3e-4948L; __real__ lb = 3e-22L; __imag__ lb = 1e-28L;
-  showl("small-0b", la / lb);
+  __real__ la = 1e-4945L; __imag__ la = 2e-4936L; __real__ lb = 0.7L; __imag__ lb = 0.3L;
+  showl("small-ab", la / lb);
+  __real__ la = 3e-4941L; __imag__ la = 1e-4940L; __real__ lb = 1.0L; __imag__ lb = 0.01L;
+  showl("small-ba", la / lb);
   /* float: in double */
   float _Complex fa, fb;
   __real__ fa = 1e30f; __imag__ fa = 3e30f; __real__ fb = 1e-30f; __imag__ fb = 2e-30f;
