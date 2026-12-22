@@ -26509,8 +26509,8 @@ One dialect for the three instruction sets. `arbace.kernel.asm` knows none of th
 | operation | is |
 |---|---|
 | `mach.insn` | one instruction: `:insn` its record's name in the crop's table, `:ops` the operands as the record lists them |
-| `unit.asm` | what a code section holds beside instructions: `:section` begins one; `:symbol` a symbol at its place; `:data` bytes that are no instruction |
-| `core.func` | a function: `:sym_name` and its symbol's `:index :size :bind :type :other`; `:anonymous true` for what precedes the first function's symbol. One region, its blocks in the text's order |
+| `unit.asm` | what a code section holds beside instructions: `:section` begins one; `:symbol` a symbol at its place; `:data` bytes that are no instruction; `:from` a place in it that another section's relocation names (`:code true`: a code section's) |
+| `core.func` | a function: `:sym_name` and its symbol's `:index :end :size :bind :type :other`; `:anonymous true` for what precedes the first function's symbol. One region, its blocks in the text's order |
 | `cf.br {:fall true}` | a block that runs on into the next one, no instruction (Python's use, §26); with no successor, past its function's end |
 
 The unit's `:source` is `{:crop :asm-riscv64 :arch "rv64_m_a_f_d_c"}`: the crop as test/crops/crops.edn names it, and the features the
@@ -26519,17 +26519,23 @@ decoder runs under.
 - **Operands**: a register is its record's name as a symbol (`X12`), no register `nil`, an immediate an integer, and `:target` the
   operand that is relative to the instruction's place.
 - **Where it goes**: `:succ` holds blocks of the same function, the target first, then the next block when the instruction may fall
-  through; `:fall :end` says that it falls through past the function's end. A target outside the function, and any call's, is `:to`:
-  `[NAME INDEX ADD]`, a function of the section by its symbol and the bytes past its start, or an integer address.
+  through; `:fall :end` says that it falls through past the function's end. A target outside the function, any call's, and what an
+  instruction names without going there (amd64's operand relative to RIP) are `:to`, a place's name.
+- **A place's name** is a block, never a count of bytes, so that an edit before it cannot move it silently: `b2`, a block of the same
+  function; `["second" 3]`, a function of the section by its name and its symbol's `:index` (two static functions may have one name; the
+  index is the symbol's own, not a position in the unit); `["first" 10 b1]`, a block of that function; `:end`, the section's end; an
+  integer, an address outside the section. A symbol's `:end` is one too: left out for a function that ends where the next one begins; `:size`,
+  a number, stands when it is 0 or ends inside an instruction.
 - **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
-  left out when 0. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
+  left out when 0; one that counts bytes from its symbol to another place of this section has that place as `:to`, and no `:add`. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
   successors then come from the relocation's symbol.
 - **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
   (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
-  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4).
-- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back does not read it.
-- **A block starts** at a function, at a place some instruction of the section goes to, and after an instruction that ends a block. A
-  call does not end one.
+  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4; places by name, version 5).
+- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back reads it for one thing, below.
+- **A block starts** at a function, at a place that anything names (an instruction, a relocation, a symbol's end, another section's table, a
+  global symbol of no type), and after an instruction that ends a block. A call does not end one. `asm/entered` answers which blocks of a
+  function something outside it may enter, computed from the names: there a reader may assume no more than at a function's start.
 
 ```
 (op [] mach.insn [] :succ [b2 b1] :attrs {:insn "C_BEQZ" :ops [X11 :target]} :loc [".text" 4] :id 6)
@@ -26537,20 +26543,39 @@ decoder runs under.
 ```
 
 **The way back** encodes each instruction from its record and operands. A record's size does not depend on where it goes, so one pass gives
-the places and a second the displacements. Each encoding is decoded again and must give the same record and operands: an immediate its
-field does not hold, or a displacement out of range, is refused by name, never cut to the field. A record is never made shorter or longer.
+the places and a second the displacements and addends. Each encoding is decoded again and must give the same record and operands: an
+immediate its field does not hold, or a displacement out of range, is refused by name, never cut to the field. A record is never made
+shorter or longer.
 
-**Refused by name**, the section never lowered in part: a function, or a target, inside an instruction (`function`, `mid-instruction`); a
-relocation past the section's end (`reloc`); a crop with no instruction set here (`crop`).
+**What stays a number is refused once the text has moved** (`moved`): when an instruction is not where its `:loc` says, and the section
+holds a count of bytes that no name replaces. That is a half of a pair without its relocation (RISC-V's `auipc`, arm64's `adrp`), a relocation
+or a `:size` that names a place inside an instruction, a relocation of a type that does not say which place it means (amd64's PC32 in a table:
+a difference from the table's start), another code section's relocation into this one's middle; and any linked section, since other sections hold its addresses and are not here. **Not seen**: the
+tables that describe the code (`.eh_frame`, `.gcc_except_table`, the debug sections), which are made again after an edit; a difference of two of
+its places that another section holds as a plain number; padding, which is instructions like any others, so that an insertion moves
+what `.p2align` had placed.
+
+**Data among instructions.** Where the object format marks it (the mapping symbols `$x` and `$d` of RISC-V's and arm64's ELF; the instruction
+set's `:marks true`), the bytes marked as data are `unit.asm {:data ...}` items, cut at symbols, at relocations and at named places. Bytes that
+no mark says are data and that decode to nothing are data with `:undecoded true`: never refused, never silent, counted by the judge.
+
+**The check of every unit** (`asm/problems`, in `arbace.kernel.control/unit-problems`), whoever wrote it: each block ends as its last
+instruction goes (`edges!`): a branch falls into the block that follows it, a jump and a branch have one place, as a successor when it is in
+their function, everything else a `cf.br`; data has a mark, or is `:undecoded` and does not decode; no instruction stands where a mark says
+data (`marks!`).
+
+**Refused by name**, the section never lowered in part: a function, or the place an instruction goes to, inside an instruction (`function`,
+`mid-instruction`); a relocation past the section's end, over the edge of its instruction, or out of the order of places, which nothing would
+bring back (`reloc`); a crop with no instruction set here (`crop`).
 
 ### 40.2 What is fixed, and what may still move
 
-| fixed (A2, A3 and A5 build on it) | may move |
+| fixed (every slice builds on it) | may move |
 |---|---|
-| the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
-| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
-| the instruction set's map: `:decode :encode :flow :target :imm :reloc-target` | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
-| the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
+| the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until the meaning table gives each record its own |
+| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to` and a place's name, `:relocs`, `:end`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
+| the instruction set's map: `:name :arch :decode :encode :flow :target :imm :reloc :records`, `:relative` and `:marks` where it has them; each function takes ONE map, and every place in it is an address | what the map given holds: a key added, none changed; a further kind of `:flow` |
+| the text's order as the layout | |
 
 **To add an instruction set**: `arbace/kernel/asm/ISA.ae` with `isa`, a line in `isas`, and a fixture
 `test/core/kernel/asm-ISA-NAME.edn` with its `.core`; `asm-sample` takes every such fixture.
@@ -26559,7 +26584,40 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 
 `bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
 operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
-judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
+judges ELF files the same way, a row a section with its instructions and its undecoded bytes. `asm lower CROP FILE` prints a file's unit, `asm fixture CROP FILE` its code sections as a
+fixture.
+
+| fixture | holds |
+|---|---|
+| `asm-riscv64-sum128` | the design's example: one function, a loop, a branch out of it |
+| `asm-riscv64-mixed` | `asm-riscv64-mixed.s` assembled by Arbace's assembler: calls and jumps between functions, compressed and full records, data among instructions |
+| `asm-riscv64-relax` | the same source with `+relax`: the branches and calls carry relocations |
+| `asm-riscv64-places` | `asm-riscv64-places.s`: places inside a function named by a table in `.rodata`, a global label, compressed branches' relocations; an IFUNC, padding, both link registers |
+| `asm-riscv64-undecoded` | bytes that decode to nothing |
+| `asm-amd64-places` | operands relative to RIP, relocations against the section, an address whole |
+
+A control changes one thing in the unit's text or in the section and must fail for the reason it names. An edit (`:edits`) is a change that
+is right, an insertion, and must come back as itself: lifted and lowered again, each name still says its place. `:entered` pins a fixture's
+entered blocks, and test/core/kernel/mach-flow.edn where every record of each instruction set goes.
+
+**Measured** (2026-12-22, stage 0, one process; the edits: a nop put before the first instruction of each section, 101 of 101 sections of
+libc.a's first 60 members came back as themselves; 153 of 157 of 30 amd64 objects, the other 4 refused for a table of differences): newlib's rv64gc libc.a (651 members; the pinned riscv-none-elf-gcc 16.2.0's lp64d archive), 1,739 sections and
+89,589 instructions, every one equal, none refused: 4 min 31 s, 1.2 GiB; test/asm/rv64i's 44 linked programs, 45 sections and 9,003
+instructions, every one equal.
+
+### 40.4 Decisions, built as recommended, not ruled (B6 to B9: the main session's agreement, 2026-12-22)
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A1-B1 | an operand is a bare symbol, integer or `:target` | `{:reg X12}` maps | the record's operand classes already say which it is; units half the size |
+| CRS23-A1-B2 | an operand under a relocation keeps the number its bytes hold | a symbolic operand in its place | the bytes come back without knowing each relocation's field; the symbol is on `:relocs` |
+| CRS23-A1-B3 | every encoding is decoded again | trust the encoder | an immediate cut to its field would otherwise be another instruction, silently |
+| CRS23-A1-B4 | data is what the mapping symbols say | guess from what decodes | a `.word 0` decodes as an instruction (`C_UNIMP`) |
+| CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
+| CRS23-A1-B6 | a place's name is its block's, and every named place starts one | a mark, an operation of its own before the instruction | a jumped-to place starts a block already; one kind of name |
+| CRS23-A1-B7 | an operand relative to RIP is `:target` with `:to`; a half of a pair stays a number | refuse every edit of a section that has one | amd64 has them everywhere: no unit could be edited |
+| CRS23-A1-B8 | a number that counts bytes is refused once the text has moved, by `:loc` | a key of its own beside each such number | `:loc` says it already |
+| CRS23-A1-B9 | RISC-V's `jal` and `jalr` that write another register than x1 and x5 are jumps | calls, since they leave an address | the manual's hints; a PLT entry's `jalr t1, t3` does not come back |
 
 ## 41. amd64 in the machine dialect (CRS23 A2)
 
@@ -26569,7 +26627,7 @@ What follows is amd64's own: how its operands read, and the values of `:mods` an
 ### 41.1 The operands, as the table lists them
 
 - **A memory operand is five**: base, scale, index, displacement, segment, `[RDI 1 nil 0 nil]`; a displacement relative to the next
-  instruction has the base `RIP` and stays the plain number (§40.2). An index `RIZ` is a SIB byte with no index.
+  instruction has the base `RIP` and is `:target`, its place `:to` (§40.1), unless a relocation stands for it. An index `RIZ` is a SIB byte with no index.
 - **A tied operand stands twice**: `ADD64ri8 [RDI RDI 8]`, the result and the source. Two that differ are refused (`encode`).
 - **A condition is a number**, x86's own (`JCC_1 [:target 4]` is `je`); the target is always operand 0.
 - **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
@@ -26590,10 +26648,10 @@ They are the decoder's own flags and, beside them, every prefix of these that th
 side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
 REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
 
-**A leading `lock` belongs to the instruction after it**, though LLVM's decoder reads it as one of its own. `LOCK_PREFIX` stands alone only
-where it cannot be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded
-bytes, the section's end). Level 2 refuses it, or reads it with the instruction it falls into. `xacquire` and `xrelease`, hints, are
-always records alone.
+**A leading `lock`, `rep` or `repne` belongs to the instruction after it**, though LLVM's decoder reads some of them as instructions of their
+own (`f0` always, `f2` and `f3` before a `lock` or an exchange). `LOCK_PREFIX`, `REP_PREFIX` and `REPNE_PREFIX` stand alone only where they cannot
+be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded bytes, the
+section's end). Level 2 refuses such a one, or reads it with the instruction it falls into.
 
 ### 41.3 `:enc`: the encoder's choice
 
@@ -26604,16 +26662,28 @@ A map, left out when the encoder's own answer is the bytes; the least that gives
 | `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
 | `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
 | `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+| `:reg` | 1 to 7: the ModRM byte's reg field where the record reads none (`setcc`, `nop`) and it is not 0 |
 
 Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
 says another register, or a `:prefix` that says a modifier, is refused too.
 
+Of 60,000 strings of random bytes that begin with prefixes or escapes, 11 are refused so and the rest come back (18,522 of them as bytes that
+are no instruction). The 11: the ignored low bits of `lfence`, `mfence` and `sfence`; `mov` between AL and an absolute address under `67`,
+where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. No compiler or
+assembler writes these.
+
 ### 41.4 The judge
 
 `bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
-...]`, CHANGE a replacement in the unit's text or a byte of the section); `asm-amd64-sum128` is the function A7 begins with,
-`asm-amd64-enc` holds the kinds of `:mods` and `:enc`.
+...]`, CHANGE a replacement in the unit's text or a byte of the section).
 
+| fixture | holds |
+|---|---|
+| `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
+| `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
+| `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+
+@@CORPORA@@
 ### 41.5 Decisions (built as recommended, not ruled)
 
 | | decision | instead of |
@@ -26652,15 +26722,25 @@ form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
 
 ### 42.2 On the core
 
-Every instruction is a word of 4 bytes; a section's last bytes short of a word are data. `:ops` are the decoder's; a branch's
-operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`, its place
-`OFF + 4 IMM`; the relocations that stand for it are R_AARCH64_TSTBR14, _CONDBR19, _JUMP26 and _CALL26. `:flow`: B a jump, BL
-and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and DRPS a return, UDF a stop, the branches
-above a branch, the rest next. The fixture test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that
-calls it with a frame: 14 instructions, 2 functions, 5 blocks) with its `.core`, and ten controls in `asm-sample`: a register
-changed, a flag dropped (ADDS made ADD), a wrong width (the add of W registers), a W register in an X record, a branch's
-successors swapped, a call's place moved, an immediate beyond its field, a broken tie, a register and a record the table does not
-have.
+Every instruction is a word of 4 bytes; a section's last bytes short of a word are data, and so are the bytes after a `$d` mapping symbol
+until a `$x` (`:marks`). The instruction set's map is §40's, each function taking one map (`isas` `:asm-arm64`; `machines` 183). `:ops`
+are the decoder's. A branch's operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`,
+`:flow`'s `:pc`; **adr's (bytes) and the literal loads' (ldr, ldrsw and prfm, in words) are `:target` too, `:flow`'s `:ref`**: they name a
+place and go on, and the unit holds the place by name (`:to b3`, a block of the function or `[FUNCTION ...]`). **adrp is a number of pages
+from its own page**, the first half of a pair: with no relocation it is `:relative`, and an edit that moves the text is refused by its
+name, as are the PAuth returns' and AUTI*SPPCi's offsets. `:reloc`: R_AARCH64_LD_PREL_LO19, _ADR_PREL_LO21, _TSTBR14, _CONDBR19,
+_JUMP26 and _CALL26 stand for the relative operand (`:pc`); those and ABS64/32/16, PREL64/32/16, MOVW_UABS_G0 to G3,
+ADR_PREL_PG_HI21 (and _NC), ADD_ABS_LO12_NC, LDST8 to LDST128_ABS_LO12_NC and PLT32 name their symbol's place plus the addend; the
+GOT's and TLS's name an entry. `:flow`: B a jump, BL and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and
+DRPS a return, UDF a stop, the branches above a branch, the rest next (test/core/kernel/mach-flow.edn: 7,484 records, 7,411 next).
+
+The fixtures: test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that calls it with a frame: 14
+instructions, 2 functions, 5 blocks) with ten controls in `asm-sample`: a register changed, a flag dropped (ADDS made ADD), a wrong width
+(the add of W registers), a W register in an X record, a branch's successors swapped, a call's place moved to a block inside its
+function, an immediate beyond its field, a broken tie, a register and a record the table does not have; and asm-arm64-places.edn
+(adr of its function's end, a literal of its own among its instructions behind `$d`, adrp and add by relocations, an adrp by a number,
+a jump back), whose edits are: a nop before the end that adr, the literal load and cbz name comes back as itself once the bare adrp is
+gone; the same with it kept, and a nop at the front, are refused by adrp's name.
 
 ### 42.3 Decisions, built as recommended, not ruled
 
@@ -26695,9 +26775,9 @@ have.
   immediate's immr its element's size ignores (main's rule, 2026-12-22: the operand holds the immediate without them), only when
   not zero. They change nothing the instruction does: the encoder's choice, never `:mods`. arm64 has no modifiers: its `:encode`
   refuses any.
-- **CRS23-A3-B6, which operand is `:target`.** The branches' alone (am_b_target, am_bl_target, am_brcond, am_tbrcond,
-  am_brcmpcond). adr, adrp, ldr's literal and the PAuth returns' offset stay plain numbers (§40.2), in the field's units (bytes,
-  pages, words).
+- **CRS23-A3-B6, which operand is `:target`.** The branches' (am_b_target, am_bl_target, am_brcond, am_tbrcond, am_brcmpcond), and
+  since A1's cure adr's and the literal loads' (adrlabel, am_ldrlit), which answer `:ref`. adrp and the PAuth offsets stay plain
+  numbers in their field's units (pages, words), `:relative`: their place is a page, or a key's, not a place of the unit.
 - **CRS23-A3-B7, a64i as the second judge.** a64i decodes the base instructions alone (no SIMD beyond its own, no SVE, SME or
   system registers' names): a word a64i calls undefined that Arbace decodes is counted as "a64i has not", never a pass; the
   system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
