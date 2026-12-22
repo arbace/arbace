@@ -230,6 +230,27 @@
         (seq? x) (apply list (map #(map-indexes f %) x))
         :else x))
 
+;; Whether evaluating a place or a value does something: its :fx says so, and so does its text, for a place may come without its :fx
+;; (c2r's flat.decay lost it, the review of 2026-12-22). A head not known here has an effect.
+
+(def ^:private plain-heads
+  '#{. :index * & &mut &raw :paren :lit :turbofish .. as + - / % << >> | ^ ! && || == != < > <= >= if else do let mut unsafe})
+(def ^:private plain-methods
+  '#{.get .unwrap .as_deref .as_deref_mut .as_slice_of_cells .is_some .is_none .len .read .cast .clone .to_bits .as_ptr .wrapping_add
+     .wrapping_sub .wrapping_mul .wrapping_neg .wrapping_shl .wrapping_shr .wrapping_offset})
+
+(defn- effects? "Whether form x may do more than give a value." [x]
+  (cond (fault? "ref-effect") false
+        (vector? x) (boolean (some effects? x))
+        (seq? x) (or (not (or (plain-heads (first x)) (plain-methods (first x)))) (boolean (some effects? (rest x))))
+        :else false))
+
+(defn- fx?
+  "Whether what a call's part or a place evaluates has an effect: :fx, or the text of the value, of its place or of its index."
+  [v & forms]
+  (and (not (fault? "ref-effect"))
+       (boolean (or (:fx v) (some effects? (concat forms [(:form v) (:f (:ix v)) (when (coll? (:p v)) (:p v))]))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; values
 
@@ -398,7 +419,7 @@
 (defn bind-place
   "A place under a reference evaluated once: [binding place], its index bound; nil: the printer's own way (an address)."
   [env p]
-  (when (and (:fx p) (ref-rooted? env p))
+  (when (and (fx? p) (ref-rooted? env p))
     (let [n (atom 0) q ((:fresh! env) "i") pre (atom nil)
           f (map-indexes (fn [i] (when (> (long (swap! n inc)) 1) (refuse (:plan env) (own-ids env) "two computed indexes in one updated place"))
                            (reset! pre (list 'let q i)) q)
@@ -464,6 +485,8 @@
         form (fn [{:keys [object ix slice] :as p}]
                (let [g (filterv #(same p %) objs)]
                  (doseq [q parts :when (and (:ref q) (not (:object q)) (= (:root q) (:root p)))] (no p "an object lent by a reference too"))
+                 (when (and (next g) (some #(effects? [(:object %) (:f (:ix %))]) g) (not (fault? "ref-effect")))
+                   (no p "an object given twice at an index with an effect"))
                  (when-not (every? #(and (= object (:object %)) (= (nil? ix) (nil? (:ix %)))) g) (no p "two places of one object, one within the other"))
                  (if (= 1 (count g))
                    (cond (and slice ix) (list '.as_slice_of_cells (lend p (list :index object (if (= {:c 0} ix) '.. (from-form ix)))))
@@ -471,7 +494,7 @@
                          ix (lend p (list :index object (ix-form ix)))
                          :else (lend p object))
                    (let [n (atom 0) _ (map-indexes (fn [i] (swap! n inc) i) object)
-                         _ (when (and (pos? (long @n)) (some #(:fx (:val %)) parts)) (no p "an object at a computed index beside an effect"))
+                         _ (when (and (pos? (long @n)) (some #(fx? (:val %)) parts)) (no p "an object at a computed index beside an effect"))
                          c (or (some (fn [[o _ nm]] (when (= o [(:root p) object]) nm)) @binders)
                                (let [nm ((:fresh! env) "c")] (swap! binders conj [[(:root p) object] (if ix (of-all p) (lend p object)) nm]) nm))]
                      (cond (and slice ix) (if (= {:c 0} ix) c (list '& (list :index c (from-form ix))))
@@ -535,16 +558,20 @@
           null? (fn [p] (boolean (some #(and (= (op-id op) (:op %)) (:null (:from %))) (:calls p))))
           parts (vec (for [[i v] (map-indexed vector args) :let [p (get ps i)]]
                        (cond (nil? p) {:val v :form (scalar i v)}
-                             (= :unused (:shape p)) {:drop true :val v :form (when (:fx v) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) (:e v)))}
+                             (= :unused (:shape p)) (if (= :bad (:rv v))
+                               ;; a place without a form: what it evaluates is not known
+                               (assoc (kept #(argument env (assoc p :shape :ref :null false) v false)) :ref true :val v)
+                               (let [e (when-not (:rv v) (or (:e v) (scalar i v)))]
+                                 {:drop true :val v :form (when (fx? v e) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) e))}))
                              (:cell p) (assoc (kept #(cell-argument env p v (null? p))) :ref true :val v)
                              :else (assoc (kept #(argument env p v (null? p))) :ref true :val v))))
           [parts lent] (cells env parts)
           flat (vec (mapcat (fn [i {:keys [val form ref drop]}]
                               (cond drop (when form [{:i i :form form :sens true :writes true :drop true}])
                                     ref (let [xs (atom [])] (map-indexes (fn [x] (swap! xs conj x) x) form)
-                                             (for [x @xs] {:i i :form x :sens true :writes (boolean (:fx val))}))
+                                             (for [x @xs] {:i i :form x :sens true :writes (fx? val x)}))
                                     :else [{:i i :form form :sens (not (or (some? (:c val)) (:str val) (:fnval val)))
-                                            :writes (boolean (or (:fx val) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq form))))}]))
+                                            :writes (fx? val form)}]))
                             (range) parts))
           muts (set (keep #(when (and (:ref %) (:mut %)) (:root %)) parts))
           roots (set (keep #(when (:ref %) (:root %)) parts))

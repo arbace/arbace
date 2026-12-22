@@ -4752,7 +4752,9 @@ is a static of its own, its bytes made C's signed char by `c2r_rt::chars` at com
 
 **Rust's borrow, met by the text.** An argument that names an object lent `&mut` in the call, that writes one lent at all, or that has
 an effect beside a static lent, is computed into a temporary before, in ci's order (right to left); so are a borrowed place's
-computed indexes. rustc is never asked.
+computed indexes. rustc is never asked. What has an effect is read off the text beside the place's own note of it, and what is not known
+to be plain has one: a dropped argument's effect stays (`let _ = e`), and one object named twice at an index with an effect (`f(&m[g()][0],
+&m[g()][1])`) is no Cell, for the index is computed twice.
 
 **A null-able parameter that is written** is an `Option<&mut T>` (`core::option::Option`, `Some` and `None` by their paths: a C program
 may have its own), and each use borrows it, `p.as_deref_mut().unwrap()`, for as long as what it gave is used. `p->a[p->n] = x` and
@@ -4831,14 +4833,25 @@ is held by `:stored` or `:copied`. What holds the 64 back, each followed to the 
 pointer read from memory 10, `void *` 9, main's `argv` 6, a libc function 5, stored 4, misaligned at a call 3, retyped 2, unprototyped 1;
 7 are references. One program, ci-run/atomic-gcc.c, has 25 of the 64.
 
+The larger count, over the 53 programs of compcert and benchmarksgame with the facts at 2b9d52da5, does find cursors: of 213 pointer
+parameters that are not main's, 25 are references, and 23 are held by `:reassigned` first. Six of the 23 are cursors with nothing
+behind (aes.c's four `rk`, the `buf` of fasta-2.c and fasta-7.c), two are walks of a list (chomp.c), and 15 have a second cause. What
+one cure alone would win, an upper bound: a pointer read from memory 32; an array declared without its length (`T a[] = {...}`), whose
+alignment the facts do not know (`:misaligned`), 13; retyped 13; from a parameter that is held 12; Rust's borrow at a call 11; copied 8;
+a cursor 6; a libc function 5 (printf 4, fprintf 1; strlen holds 9 more, each with a second cause). Not built stays the choice: the
+array without a length wins twice as much and is the facts' to cure.
+
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
-pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option; c2r-refs-threads.c, two threads on one structure;
-c2r-refs-order.c, a read beside a
-call that writes the same object, and arrays decayed from a member and a row; c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals; c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given
+twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option; c2r-refs-threads.c, two threads on
+one structure; c2r-refs-effects.c, effects in the places arguments name; c2r-refs-order.c, a read beside a call that writes the same
+object, and arrays decayed from a member and a row; c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals;
+c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the
+rungs; each
 built by rustc at its pin, debug and -O, and run against ci, and judged by rust-front's route with no rustc (§15.5; a text that calls a
 body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
-dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-long` (a slice of one element too many: the program runs on where it must stop).
 
 ### 15.8 The proof and the sample
 
