@@ -25,6 +25,8 @@
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
+// --native-unlinked, first: the checks taken out, as in a program that does not link arbace/corecheck (a control: every native
+// function refused, the evaluator running it).
 package main
 
 import (
@@ -40,7 +42,8 @@ import (
 	"time"
 
 	"arbace/ci"
-	_ "arbace/cix86" // functions of machine code run on x86i (queue 522c), as tools/cirun
+	_ "arbace/cix86"     // functions of machine code run on x86i (queue 522c), as tools/cirun
+	_ "arbace/corecheck" // the native images' checks: without them coreflat refuses every native function
 	"arbace/coreflat"
 	"arbace/crt"
 )
@@ -54,10 +57,19 @@ func internal(out *bufio.Writer, format string, a ...any) {
 }
 
 func main() {
+	// Go's stack limit raised to Go's own ceiling (the review of cr12-depth-1222, finding 1; doc/core/BACKEND-PILOT.md §33): the
+	// default, 1,000,000,000 bytes, lets a goroutine's stack reach only 512 MiB, since a stack doubles and 1 GiB is over it, and the
+	// calls that run on Go's stack (the evaluator's, a native program's once a thread started, a setjmp's frame) need up to about
+	// 1.8 KB a frame to coreflat.MaxDepth (1<<18). The runtime's ceiling is twice the default (maxstackceiling), so 1 GiB is usable.
+	debug.SetMaxStack(2000000000)
 	args := os.Args[1:]
 	nodes, env := false, false
 	native, report, census, checks := "", "", "", ""
 	gcProbe := false
+	if len(args) > 0 && args[0] == "--native-unlinked" {
+		coreflat.CheckA64, coreflat.CheckX86 = nil, nil
+		args = args[1:]
+	}
 	if len(args) == 2 && args[0] == "--native-check" {
 		itext, err := os.ReadFile(args[1])
 		if err != nil {
