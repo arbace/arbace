@@ -26,6 +26,7 @@ function thrownName(f) { try { f(); return "nothing"; } catch (e) { return e.nam
 
 // the others' imports from JavaScript
 function js_square(x) { return x * x; }
+function js_times(x, k = 10) { return x * k; }
 function js_inc(x) { if (x < 0) throw new RangeError("negative " + x); return x + 1; }
 function js_apply(f, x) { return f(x); }
 function js_map(f, l) { return l.map(x => f(x)); }

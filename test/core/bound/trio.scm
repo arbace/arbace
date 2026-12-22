@@ -64,6 +64,9 @@
 ;; the rows: JavaScript's
 ((primitive js_main))
 
+;; a function of JavaScript's with a default parameter (its :length 1, its :params 2), imported at two parameters
+(show ((primitive js_times) 4 3))
+
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)
 (define again #f)
