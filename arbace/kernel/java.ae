@@ -33,7 +33,8 @@
   - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
     calling the closure;
   - Arbace's Clojure in a Java form's body (A10, §24.21): a Clojure var's value unit.global-get :dynamic, its call
-    core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)).
+    core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)), a Clojure fn passed for a
+    functional interface interp's FiAdapter: obj.is, then the host's adaptFn for an IFn, else obj.cast (CR9b-49 (a)).
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
   lambda or method reference is interp's (its class's fields the captured values, its body a region of the unit taking
   them: CR9b-24 (b), queue 738), so that it serializes."
@@ -126,7 +127,8 @@
 ;; queue 802 (CR9b-42's frames, SPEC §24.16):
 ;;   lines     no call's :loc (CR9b-46): the Java frames' lines unknown (-1) at core, as before (p802's Frames probe; t06142
 ;;             t06143 once jrt drops the core's frames, CR9b-45)
-;; A10 (the last refusals, SPEC §24.21; each found by its probe, test/core/kernel/java_probes/a10var):
+;; A10 (the last refusals, SPEC §24.21; each found by its probe, test/core/kernel/java_probes/a10var and a10fi):
+;;   fi-adapter  an IFn never adapted to the functional interface, cast (FiFn: the run stops at a ClassCastException)
 ;;   var-deref-root  a Clojure var's value its root, not its thread binding (VarCall's "bound" line)
 ;;   var-invoke-root  a call of a Clojure var's function its root's, not its thread binding's (VarCall's "op" line)
 ;;   clj-const-string  a Clojure constant (a keyword, a quoted datum) its printed text, a String (VarCall's "const" line)
@@ -1155,7 +1157,22 @@
             r (fn-region env iret args (fn [_] (body recv args)))]
         (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :ref (str (cname owner) "/" name)} :regions [r])))))
 
-(defmethod lower* :fi-adapter [env an] (refuse :fi-adapter "a Clojure fn as a functional interface"))
+(defmethod lower* :fi-adapter [env an]
+  ;; A10 (SPEC §24.21, CR9b-49 (a)): a Clojure fn passed for a functional interface (Compiler's FISupport adapter, the
+  ;; analyzer's :fi-adapter, made in a Clojure fn's body only), as interp's CF$FiAdapter runs it: an object of the
+  ;; interface as it is; an IFn adapted by the host's adaptFn (Rt/HOST's, Reflector.boxArg: the interface's adapter);
+  ;; anything else cast (nil passes, another object ClassCastException through the host's checkCast)
+  (let [c (desc-cname (:type an))
+        v (lower env (:expr an))]
+    (if! (emit! 'obj.is [v] :attrs {:class c})
+         (fn [] v)
+         (fn [] (if! (if (ctl? "fi-adapter") (false!) (emit! 'obj.is [v] :attrs {:class "arbace.lang.IFn"}))
+                     (fn [] (let [h (emit! 'obj.get [] :attrs {:member "arbace.lang.Compiler$CF$Rt/HOST"
+                                                               :desc "Larbace/lang/Compiler$CF$Host;" :static true})
+                                  k (emit! 'core.const [] :attrs {:class c})]
+                              (call! [h k v] "arbace.lang.Compiler$CF$Host/adaptFn"
+                                     "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" :virtual)))
+                     (fn [] (cast! v (:type an))))))))
 (defmethod lower* :assert [env an]
   ;; queue 718 (CR9b-25 (a)): javac's shape, the class's $assertionsDisabled read (obj.get :static), the test, an
   ;; AssertionError thrown; the world answers the flag as interp's AssertOn does (assertions off, as the JVM's default,
