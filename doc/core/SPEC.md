@@ -4428,9 +4428,10 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 
 #### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
 
-`arbace.kernel.cfacts/pointer-params` answers, for each pointer parameter of each function of a raised unit, what the function does
-with it, what every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a
-reference by it anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+`arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
+functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
+every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
+anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
 
 **The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
 - UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
@@ -4444,62 +4445,90 @@ reference by it anywhere else: a pointer in a local, a structure or a static sta
   parameter (its type tier, a rung it has not built), or nil. A declined parameter has the cause `:declined`, and every parameter
   passed to it or given from it loses its shape in the same fixpoint: so a printer that leaves a function on another rung declines
   that function's parameters and asks again, never mixes the answers by hand.
-- The result is a vector, a map a pointer parameter, in the text's order: `:fn` (the name), `:key` (`static-key`'s: the name, or
-  `[TU NAME]` for a static function, TU the `:c.tu` of its unit.tu), `:i` (among all the parameters, from 0), `:name`, `:t` (the C
-  type); `:shape`, or `:cause [KIND DETAIL ...]`, never both; `:borrow [KIND DETAIL ...]` beside a shape or absent; `:null`,
-  `:write`, `:elems` (booleans); `:length {:param I :name N}`, with `:inclusive true` for `<=`, or absent; `:least` with `:elems`;
-  `:uses` and `:gives` for the counts; and `:calls`, a map a call: `:caller` (a key), `:op` (the core.call's `:id`; the argument is
-  its operand `:i`), `:from` where the argument points.
+- The result is a vector, a map a named pointer parameter, in the text's order: `:fn` (the name), `:key` (`static-key`'s: the name,
+  or `[TU NAME]` for a static function, TU the `:c.tu` of its unit.tu), `:i` (its place among all the parameters, from 0, those
+  without a name counted: a call's operand), `:name`, `:t` (the C type); `:shape`, or `:cause [KIND DETAIL ...]`, never both;
+  `:borrow [KIND DETAIL ...]` beside a shape or absent; `:null`, `:write`, `:elems` (booleans); `:length {:param I :name N}`, with
+  `:inclusive true` for `<=`, or absent; `:least` with `:elems`; `:uses` and `:gives` for the counts; and `:calls`, a map a call:
+  `:caller` (a key), `:op` (the core.call's `:id`; the argument is its operand `:i`), `:from` where the argument points.
 - `:from` is `{:null true}`, `{:unknown WHY}` (only under a cause), or `{:root :path :pos :n}`: element `:pos` (`{:c N}`, or `{:var
-  true ..}`) of the `:n` elements (a number; `:param`, as many as the caller's own; `:text`, a literal's with its zero; `:vla`; nil,
-  unknown) at `:path` in `:root`, one of `[:auto K]` (a local or a parameter's own variable), `[:object K]` (static storage),
-  `[:param KEY I]` (the caller's own pointer parameter), `[:string V]`, `[:temp V]` (a compound literal). `:n` 1 with `:pos` 0 is
-  one object.
+  true ..}`, which says only that it varies: a printer prints the index from the argument's own operations) of the `:n` elements (a
+  number; `:param`, as many as the caller's own; `:text`, a literal's with its zero; `:vla`; nil, unknown) at `:path` in `:root`,
+  one of `[:auto K]` (a local or a parameter's own variable), `[:object K]` (static storage), `[:param KEY I]` (the caller's own
+  pointer parameter), `[:string V]`, `[:temp V]` (a compound literal). `:n` 1 with `:pos` 0 is one object. `:path` is pairs,
+  outermost first: `[POS N]`, the element of N the step starts at, then `[:m NAME UNION ALIGN]`, a member (UNION whether of a union,
+  ALIGN its structure's alignment; NAME a number, its place among the members, for a member without a name, which C's text passes
+  over in silence), or `[:arr]`, an array's elements. In `:root`, a local's K is `[TU ID]`, a parameter's `[KEY :param NAME]`; an
+  object with linkage has one K whatever scope declares it and whatever other name it has (an asm label, an alias): its name, or
+  `[TU NAME]` for a static one.
 
-**The shapes** (`ptr-shapes`, closed). Each promises, for every call the unit makes: the function is called from the unit's calls
-alone, so its signature may change with them; the pointer is not kept, compared, returned, turned into another type or handed to
-code the unit does not hold; and what it is given is an object whose place the call shows.
+**What an answer promises.** Each statement below reads: *for every call of this function, in any execution of the program with
+defined behaviour* (C23's, or GNU C's where gcc defines it), and says nothing of any other execution, nothing of a call that is not
+made, and nothing beyond its words. A shape is claimed only from the forms the analysis knows; every other form is a cause. So a
+cause says that a shape is not known, not that none would do.
+
+**The shapes** (`ptr-shapes`, closed). Each promises that the unit's calls are all the calls, so that the signature may change with
+them; that the pointer is not kept, compared, returned, turned into another type or handed to code the unit does not hold; and that
+every call shows the object it gives.
 
 | shape | Rust | Go | promises beside that | broken by |
 |---|---|---|---|---|
-| `:unused` | dropped, or `*const T` | dropped | the function does not read the parameter | a use |
+| `:unused` | dropped, or `*const T` | dropped | neither the body nor the types of the parameters read it | a use, one in a parameter's type (`int a[*p]`) |
 | `:ref` | `&T` | `*T` | only the element pointed at is read, and it is there: the call names it, or the function reads it on entry whatever happens | a write, an index, one past the end |
 | `:ref-mut` | `&mut T` | `*T` | the same, read or written | an index |
-| `:out` | a result, or `&mut T` | a result | its first use stores the whole object, on every way to a return, so it reads only what it wrote; not indexed, passed on or null; `:borrow` absent | a read or a branch before the store, null |
+| `:out` | a result, or `&mut T` | a result | its first use stores the whole object, on every way to a return, so it reads only what it wrote; once it has stored, the function leaves by a return alone (nothing after the store may exit, jump out or run code the unit does not show); not indexed, passed on or null; `:borrow` absent | a read or a branch before the store, null, a call after it that may not come back |
 | `:slice` | `&[T]` | `[]T` | elements at indices not negative are read; the call's object has a known length | a pointer into the middle with an index that may be negative, a row of a two-dimensional array, an array of unknown length |
 | `:slice-mut` | `&mut [T]` | `[]T` | the same, read or written | the same |
 
-With a shape: **`:null`** when a call may give null (Rust's `Option`, Go's nil; a function that tests a pointer no call gives as
-null has no `:null`: the test is constant); **`:length`**, the integer parameter every moving index of the function's loops (and of
-those it passes the pointer to, with it) stays below, `:inclusive` for `<=`; `:least`, the elements its constant indices need. **The
-slice's length is the call's**, the object's own (`a[k..]`), never the length parameter: C lets a function read past the count it
-was given, and an index past the object is undefined in C, where Rust and Go stop. `:length` lets a printer drop a parameter or a
-bounds check; it is no licence to make a slice of a raw pointer.
+With a shape: **`:null`** when a call may give null (Rust's `Option`, Go's nil). A function that tests a parameter without `:null`
+tests what is never null: the test is constant. A weak object's address, which may be null, is no source a shape is given for.
+**`:length`** is an upper bound of the indices used, no more: every index of the parameter that is no constant, the function's own
+or of a function it passes the pointer to, is below the integer parameter named (`:inclusive`, at most it), as C compares the two.
+It is a hint. It gives no right to drop a parameter or a check: the object may have more elements than that or fewer, and no index
+may be used at all. **`:least`** is one more than the greatest constant index the function's text has, on any way through it: a call
+that does not go there may give fewer elements, so it is nothing to assert. **The slice's length is the call's**, the object's own
+(`a[k..]`), never `:length` or `:least`.
 
 **`:borrow`** stands beside a shape when Rust's borrow is forbidden though Go's pointer or slice is right: `:two-names` (two
-arguments of one call may name one object and one of them is written; two members of one structure do not), `:address-kept` (the
-object's address is kept elsewhere: stored, returned, handed out, an external object of a part of a program), `:named-by-callee`
-(the function or one it may reach, an unknown call reaching every function whose address is taken, names the static object itself:
-any use against a `&mut`, a write against a `&`).
+arguments of one call may name bytes of one object and one of them is written; not two that part at two members of one structure
+with no union above, and two elements of one array are taken to), `:address-kept` (the object's address is kept elsewhere: stored,
+returned, handed out, named by an asm text; or the object is of a named section, which the linker's names of its ends reach, or is
+not defined in the unit, libc's `environ`, or external in a part of a program), `:named-by-callee` (the function or one it may reach
+names the static object itself: any use against a `&mut`, a write against a `&`; a call of code the unit does not show, a builtin
+not known to be quiet among it, reaches every function whose address is taken, whose attributes let others call it, a destructor's,
+or that holds nested ones).
 
-**The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; the target's type
-(`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the function
-(`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias, constructor, used
-..., an asm label, on any declaration of the function the unit holds: before the definition, after it, in a block), `:external`,
-`:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the function does
-(`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's value),
-`:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible` (a
-trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call gives
-(`:source` with why it is unknown, `:from-parameter`, `:misaligned`, `:constant-object`, `:length-unknown`, `:row-of-array`,
-`:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in this order is given; of its passes
-(`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another parameter's (`:passed-to`,
-`:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
+**The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; `:analysis-failed` with
+the message, a fault of the analysis inside this function, the others answered all the same (the check requires none); the target's
+type (`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the
+function (`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias,
+constructor, used ..., an asm label, on any declaration of the function the unit holds: before the definition, after it, in a
+block), `:external`, `:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the
+function does (`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's
+value), `:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible`
+(a trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call
+gives (`:source` with why it is unknown, `:weak-object` among them, `:from-parameter`, `:misaligned`, `:constant-object`,
+`:length-unknown`, `:row-of-array`, `:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in
+this order is given; of its passes (`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another
+parameter's (`:passed-to`, `:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
 
 **A call the unit shows no operation for.** `sizeof(int[f(p)])` is one `core.query` whose data hold the call; so do an `alignof`, a
 cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is
 `:call-unseen` and a parameter named there `:use-unseen`, by the names the checker resolved there (`:c.sub`), and again by cstruct's
 `evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, another declaration's asm label,
 `#pragma weak`) is read out of the text. Both lose shapes, neither is wrong.
+
+**An index known not negative** (a call gives the middle of an array: `:may-go-back` else) is one of a closed set. A constant, each
+conversion C makes applied to it. A value of an unsigned type. An automatic object whose every definition is such a constant or a
+step up (`i++`, `i += c`, c positive, the object of int's rank or more and the addition in a signed type no wider than it, so that C
+has no wrap), whose address is not taken and which no asm operand or type's size may set; a parameter is none, its first value being
+the caller's. Or an object its loop's condition keeps so. **A condition holds in a loop's body** when the loop is a `for` or a
+`while` whose condition sets nothing and calls nothing, the comparison is it or a conjunct of its `&&`, no label or case lets a jump
+into the loop, both sides are compared at their own values (no conversion that changes one), and the object is set neither in the
+condition nor in the body.
+
+**A value no operation takes** is thrown away in a statement; elsewhere it is a use (`:joined`): a statement expression that begins
+with a declaration gives its last value with no operation to show it.
 
 **How it is found.** The needs (written, indexed) rise from the uses through the calls, a least fixpoint; null and the middle of an
 array descend from the calls, another; the causes are the greatest fixpoint, every parameter shaped until a cause, a callee's
@@ -4508,8 +4537,9 @@ parameter without a shape, or a caller's. The borrow is a second run over the fi
 
 *Limits.* Undefined behaviour is not guarded: an index past an array, a race, an object read by a signal handler that is neither
 volatile nor atomic. A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose
-libc calls it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a
-union, a bit-field's structure or a wide type is the raiser's tier to refuse.
+libc calls it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. Signals, threads and `longjmp`
+are C's: what another of them may see is `:borrow`'s matter only as far as the calls show it. The type is not judged: a union, a
+bit-field's structure or a wide type is the raiser's tier to refuse.
 
 *Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
 with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
@@ -4520,11 +4550,14 @@ heap's exclusivity, which nothing here proves. **PP4, a reference to an element 
 forbidden unless the function reads or writes it on entry; (b) allowed, the target's own bounds check stopping where C passes.
 *Recommended and built: (a).*
 
-**The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts): test/core/kernel/cfacts-ptr-params.c,
-88 parameters each with its answer beside it; cfacts-ptr-rungs.c, 21 more in the shapes of rungs-by-hand-1222 (eight C programs
-whose Rust and Go were written by hand and run), each with the shape the hand-written form uses, or the cause that keeps it from
-that shape today; a parameter declined; then a mutant a cause and a rule, each changing the rows that name it and no other but one
-resting on it. cfacts-ptr-twice.c is raised as two units of one program, for `:defined-twice`.
+**The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts). cfacts-ptr-params.c, each parameter
+with its answer beside it; cfacts-ptr-rungs.c, the shapes of rungs-by-hand-1222 (eight C programs whose Rust and Go were written by
+hand and run), each with the shape the hand-written form uses, or the cause that keeps it from that shape today; cfacts-ptr-twice.c,
+raised as two units; and test/core/kernel/cfacts-review, the programs of the non-author's review of 2026-12-22 with those added in
+answer, each true to its own `main`, their answers in test/core/cfacts-review.edn. The analysis may fail on no function of them.
+Then a mutant a cause and a rule: turned off, it changes the rows that name it and no other but one resting on it. `bin/core-kernel
+cfacts --mutants` (seven minutes, by hand, not the gate's): each change of the analysis's text in test/core/cfacts-mutants.edn
+changes an answer of these programs.
 
 **The printing, planned** (the reference rungs; c2r after step 3, cgo beside it).
 
@@ -4539,20 +4572,22 @@ is undefined, ci's a fault.
 |---|---|---|---|---|
 | one object (`:n` 1, `:pos` 0) | `&x`, `&q.a` / `&mut x`, `&mut q.a` | `std::slice::from_ref(&x)` / `from_mut(&mut x)` | `&x`, `&q.a` | the object declared as an array of one, `x[:]` |
 | element k of an array | `&a[k]` / `&mut a[k]` | `&a[k..]` / `&mut a[k..]` | `&a[k]` | `a[k:]` |
-| the caller's `:ref` | `p` / `&mut *p` | never (what indexes it makes the caller's a slice) | `p` | never |
+| the caller's `:ref` | `p` / `&mut *p` | never at `:path` [] (what indexes it makes the caller's a slice) | `p` | never at `:path` [] |
+| the array the caller's `:ref` points at (`int (*q)[3]`, `*q`) | `&q[k]` / `&mut q[k]` | `&q[k..]` / `&mut q[k..]` | `&q[k]` | `q[k:]` |
+| the caller's with `:null` | `p` / `p.as_deref_mut()`, both sides `Option` | the same | `p` | `p` |
 | the caller's `:slice` | `&p[k]` / `&mut p[k]` | `&p[k..]` / `&mut p[k..]` | `&p[k]` | `p[k:]` |
 | a member of what the caller's points at | `&p.m` / `&mut p.m` | `&p.m[k..]` / `&mut p.m[k..]` | `&p.m` | `p.m[k:]` |
 | a string literal | `&S[k]` / none (`:constant-object`) | `&S[k..]`, S its bytes with the zero | `&s[k]`, s a variable of its bytes | `s[k:]` |
 | null | `None`, every other argument in `Some(..)` | the same | `nil` | `nil` |
 
-`:out`: `x = f(..)`, the place evaluated where C evaluates the argument. `:unused`: the argument dropped, evaluated still if it has
-an effect.
+`:out`: the place evaluated where C evaluates the argument, and the value stored before the function's own result is: `x = f(&x)`
+leaves the result in x, so it is `(o, r) = f(); x = o; x = r`. `:unused`: the argument dropped, evaluated still if it has an effect.
 
 *What Rust's borrow asks beside that.* `:borrow` absent. An argument that reads or writes the borrowed object is computed into a
 temporary first (`f(&mut x, x + 1)` is E0503; C leaves the order open, c2r's is ci's). Two members of one structure are two borrows
-of two places; two elements of one array have `:two-names` when one is written. The caller's own `&mut` is passed on as a reborrow,
-so that it lives after the call. An object of static storage is `unsafe { &mut *addr_of_mut!(X) }` or `&*addr_of!(X)`,
-`:named-by-callee` having shown that the callee reaches it by no other way. An object C declares without a value is given a zero
+of two places. The caller's own `&mut` is passed on as a reborrow, so that it lives after the call. An object of static storage is
+`unsafe { &mut *addr_of_mut!(X) }` or `&*addr_of!(X)`, the absence of `:named-by-callee`, `:address-kept` and `:two-names` together
+being the promise that the callee reaches it by no other way while it runs. An object C declares without a value is given a zero
 first (E0381), or is `:out`'s result. A parameter whose `:borrow` is `:two-names` alone may be `&Cell<T>`, as the hand-written swap
 is: a rung of its own, not of this slice.
 
