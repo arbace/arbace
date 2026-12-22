@@ -1628,8 +1628,8 @@ an address space for its unit (`unsupported-key`) and the attribute in the name'
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
 row of §14 (found by the same probes, not ruled): an undefined weak function's address isn't null, though an object's is; the
 `scalar_storage_order` and `hardbool` attributes; `__start_SEC` and `__stop_SEC`; an object put in `.init_array` by `section`;
-a `register` variable bound to `rsp`; a declaration's asm name; and `_Pragma`, which §9.2 gives a form and the reader drops, so
-`_Pragma ("pack (1)")` packs nothing.
+a `register` variable bound to `rsp`; and a declaration's asm name. `_Pragma` was another (`_Pragma ("pack (1)")` packed
+nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused by name.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
@@ -1824,6 +1824,12 @@ of a call) is a form there:
 - `(c/pragma ...)` is read by the checker for the pragmas that change the program: `pack` (layout),
   `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `STDC CX_LIMITED_RANGE`, GCC's `weak`, `redefine_extname`,
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
+- The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
+  of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
+  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
+  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
   read (`*include-inside*`), the pragmas of a re-entered main file (`MAIN#again`, whose offsets do not tell its copies apart) are
