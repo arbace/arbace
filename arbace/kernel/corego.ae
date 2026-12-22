@@ -12,8 +12,8 @@
   declarations, a table by Go's spelling, CR11-G13). A generic function's or method's instance (goi's build-instance, also
   held) is the evaluator's too (SPEC §28.9, CR11-G26 (b)): its generic body compiled once (its type parameters among the
   types), instantiated per type-argument list by goi's inst-tree, a call of one naming its instance by the unit's :targs. A
-  function the evaluator does not take (an operation it refuses, a package variable's initializer) is goi's, logged with its
-  class (CR11-G21).
+  function the evaluator does not take (an operation it refuses, a package variable's initializer, a value an interface
+  target takes that the unit does not box: CR11-G25 (b), SPEC §28.10) is goi's, logged with its class (CR11-G21).
 
   -main ROOT NS UNIT [ARG...]: bin/goi run's program mode (arbace.go.run's -main ROOT NS ARG...) with the unit's functions on
   the evaluator; CORE_GO_LOG, when set, gets a line a function: \"core NAME LINE\" or \"goi NAME LINE CLASS WHY\"."
@@ -476,16 +476,27 @@
 
 (def ^:dynamic *rtypes* "The result types of the function (or literal) whose body is compiled." nil)
 
-(defn- to-iface
-  "Node n converted to interface type T when T is one and n's type is not (the conversion an assignment implies, which the
-  unit leaves implicit where a call's several results are assigned or passed: the checker's convert-iface)."
+(defn- iface-wanted?
+  "Whether node n meets interface type T as a value of a non-interface type (a type parameter's value is no interface's: its
+  constraint's type set is, SPEC §28.9): the checker's convert-iface."
   [n T]
   (let [nt (:type n)]
-    (if (and T nt (not= :nil (:op n)) (not= :untyped-nil nt) (t/interface? T) (not (t/tparam? T))
-             ;; a type parameter's value is no interface's (its constraint's type set is): converted (SPEC §28.9)
-             (or (t/tparam? nt) (not (t/interface? nt))))
-      {:op :convert-iface :x n :to T :type T :mode :value}
-      n)))
+    (boolean (and T nt (not= :nil (:op n)) (not= :untyped-nil nt) (t/interface? T) (not (t/tparam? T))
+                  (or (t/tparam? nt) (not (t/interface? nt)))))))
+
+(defn- to-iface
+  "Node n converted to interface type T when it is wanted (a select's receive assigned to an interface, where the unit has
+  no operation of the value to box: the evaluator's own rule, CR11-G25 (a))."
+  [n T]
+  (if (iface-wanted? n T) {:op :convert-iface :x n :to T :type T :mode :value} n))
+
+(defn- boxed
+  "Node n as the value of a target of type T: the unit boxes a value an interface target takes (obj.box, CR11-G25 (b): the
+  lowering's since 2026-12-22); one it left unboxed is refused (class implicit), never converted here."
+  [n T]
+  (if (iface-wanted? n T)
+    (refuse :implicit "a value of " (tstr (:type n)) " for a target of " (tstr T) " the unit does not box")
+    n))
 
 (defn- conv-args
   "Argument nodes xs converted to the parameters of signature type F (the variadic ones to its element, unless spread)."
@@ -493,8 +504,8 @@
   (if-let [[_ ps _ variadic] (some-> F sig-of)]
     (let [nfix (if variadic (dec (count ps)) (count ps))
           et (when (and variadic (not spread?)) (elem-of (last ps)))]
-      (vec (map-indexed (fn [i x] (cond (< i nfix) (to-iface x (nth ps i))
-                                        et (to-iface x et)
+      (vec (map-indexed (fn [i x] (cond (< i nfix) (boxed x (nth ps i))
+                                        et (boxed x et)
                                         :else x))
                         xs)))
     xs))
@@ -592,10 +603,17 @@
         (let [y (region-yield ((regions o) 0))]
           (bind1 {:op :binary :go/op (if (= nm "scf.and") "and" "or") :x (x 0) :y y :type (or (ty? (:type at)) (:type y) :bool) :mode :value}))
         ("num.conv" "str.transcode") (bind1 {:op :conv :to (T) :x (x 0) :type (T) :mode :value})
-        "obj.box" (let [I (ty (:iface at))]
-                    (if-let [rs* (and (:implicit at) (tuple-results (x 0)))]
-                      ;; a call of several results passed to interface parameters (fmt.Sprint(f())): each value boxed
-                      (bind! (first rs) {:tree {:op ::tuple :nodes (mapv (fn [r] {:op :convert-iface :x r :to I :type I :mode :value}) rs*)}})
+        "obj.box" (if-let [is (:ifaces at)]
+                    ;; several values each converted to its interface, or left (nil): the unit's (CR11-G25 (b))
+                    (let [conv (fn [n T] (if T (let [I (ty T)] {:op :convert-iface :x n :to I :type I :mode :value}) n))]
+                      (if (= 1 (count vs))
+                        ;; a call of several results as one value (f(g())): its results' nodes, each converted
+                        (let [rs* (or (tuple-results (x 0)) (refuse :shape "a box of several values of no call of several results"))]
+                          (when-not (= (count rs*) (count is)) (refuse :shape "a box of " (count is) " values for " (count rs*) " results"))
+                          (bind! (first rs) {:tree {:op ::tuple :nodes (mapv conv rs* is)}}))
+                        (do (when-not (= (count vs) (count is) (count rs)) (refuse :shape "a box of " (count is) " values for " (count vs) " operands"))
+                            (doseq [[r v T] (map vector rs vs is)] (bind! r {:tree (conv (node-of v) T)})))))
+                  (let [I (ty (:iface at))]
                     (bind1 (if (:implicit at)
                              {:op :convert-iface :x (x 0) :to I :type I :mode :value}
                              {:op :conv :to I :x (x 0) :type I :mode :value}))))
@@ -895,7 +913,7 @@
         one (fn [s] [(cond-> s (and line (nil? (:line s))) (assoc :line line))])]
     (case nm
       "core.return" (let [xs (spread-tuples (mapv node-of vs))
-                          xs (if (= (count xs) (count *rtypes*)) (mapv to-iface xs *rtypes*) xs)]
+                          xs (if (= (count xs) (count *rtypes*)) (mapv boxed xs *rtypes*) xs)]
                       (one {:op :return :values xs :implicit (boolean (:implicit at))}))
       "place.cell-set"
       (cond
@@ -903,7 +921,7 @@
                       places (mapv place-of (take nps vs)) values (mapv node-of (drop nps vs))
                       lhs (loop [i 0 ps places acc []] (if (= i n) acc (if (bl i) (recur (inc i) ps (conj acc :blank)) (recur (inc i) (rest ps) (conj acc (first ps))))))
                       values (spread-tuples values)
-                      values (if (= (count values) (count lhs)) (mapv (fn [v l] (if (map? l) (to-iface v (:type l)) v)) values lhs) values)]
+                      values (if (= (count values) (count lhs)) (mapv (fn [v l] (if (map? l) (boxed v (:type l)) v)) values lhs) values)]
                   (one {:op :assign :lhs lhs :rhs values}))
         (and (:with at) (:imm at)) (let [p (place-of (vs 0)) op* (assign-op at)]
                                      (if (#{"+" "-"} op*)

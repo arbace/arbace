@@ -15743,8 +15743,8 @@ From 685f11276. CR11-G21 (a) left a generic function's body and its instances go
   type parameters substituted, a method selected on a type parameter resolved for the type argument, a constant at a type
   parameter's type represented at the argument's, unsafe's sizes made constant), then built by goi's builder. A spelling
   naming another declaration's type parameter (a generic callee's `T` beside the body's own) is left out of the body's tables.
-  A value of a type parameter's type assigned to an interface (`v, ok = <-ch` into `any`, the case CR11-G25 (a) covers)
-  is converted as a non-interface's.
+  A value of a type parameter's type assigned to an interface (`v, ok = <-ch` into `any`) is converted as a
+  non-interface's (by CR11-G25 (a) in this commit; by the unit's `obj.box {:ifaces}` since §28.10).
 - **The log**: `core NAME LINE` once for a generic function whose instances are the evaluator's; `goi NAME LINE CLASS WHY`
   once when its body is refused (the class of the operation, or `build`); a call of no `:targs` is class `targs`; a generic
   function no instance was built of has its body compiled all the same (`core NAME LINE uninstantiated`, or the class); an
@@ -15767,7 +15767,7 @@ From 685f11276. CR11-G21 (a) left a generic function's body and its instances go
   (go-generic-controls.txt's generic-instance-targs: the evaluator's run then panics where goi's passes); a call with its
   `:targs` dropped is refused by name, class `targs`.
 
-**CR11-G25 (b)** (the lowering writing `obj.box` per value of a call of several results): see §28.10.
+**CR11-G25 (b)** (the lowering writing `obj.box` per value of several values): §28.10.
 
 **The fixture** (failing first): test/core/kernel/go_generic_sample (a constraint's arithmetic, two type parameters and a
 function argument, an instantiation as a value, a generic type's pointer methods, a type parameter's method through its
@@ -15787,6 +15787,36 @@ type inside a generic body (issue72063, its spelling unresolved: `build`), an in
 (`[]int | [5]int`: `type`), a method expression (`fn-ref`, A4's class), unsafe's Sizeof and Offsetof of a type parameter's
 value (`prim`, A4's class), and the three programs the lowering refuses (`make` or a composite literal of a type parameter's
 type).
+
+### 28.10 As built: CR11-G25 (b), the conversions written by the lowering (2026-12-22, branch core-go-generics-1222)
+
+CR11-G25 recommended (b) "when slice 1's lowering is next changed"; §28.9 changes it, so (b) is carried here.
+
+- **The lowering** (`arbace.kernel.go`'s `value-ifaces`): an operation of several values (a call's results, a comma-ok
+  receive, map index or assertion) whose values the checker converts to interfaces (its convert-iface of each `:result`, of
+  the comma-ok value and of its ok) is followed by one `obj.box` of them all, `{:ifaces [T-or-nil ...] :implicit true}`, each
+  value converted to its T (nil: left as it is), its results the values the assignment, the return or the binding takes; a
+  call of several results passed as the arguments of another (`fmt.Println(two())`, one value in the unit) is boxed the same
+  way, `obj.box [TUPLE] {:ifaces [...]}`, which replaces the single `:iface` such a box had (every result converted to one
+  interface, the format string of `fmt.Sprintf(fmter())` among them). The lift reads it as the operand's form (`(core.go/arg
+  0)`, its later values seconds of the first), so the round trip holds (the box sample: pass).
+- **The evaluator** (`arbace.kernel.corego`) converts what an `obj.box {:ifaces}` says and nothing else: where a return, an
+  assignment of several values or a call's argument meets an interface target with a value of a non-interface type (a type
+  parameter's included) the unit did not box, the function is refused, class `implicit` (CR11-G25 (a)'s conversion is no
+  longer made there). One case keeps (a): a select's receive assigned to interface targets (`case i, ok = <-ch`), whose
+  values come from the select's runtime call, no operation of the unit's to box.
+- **The fixture** (failing first): test/core/kernel/go_box_sample (a call's two results printed, passed to `fmt.Sprint`,
+  assigned to two `any`, returned as `(fmt.Stringer, any)`; a comma-ok receive, map index and assertion into interfaces),
+  on the evaluator and on goi in `bin/core-kernel go-run-sample`, and its controls (test/core/kernel/go-box-controls.txt):
+  pair's box emptied (refused by name, `implicit`, logged once), main's box of two()'s results passed to Println emptied
+  (the same), pair's box's operands swapped (its output differs). At e60fa93bd (§28.9) the lowering writes no `:ifaces`
+  (the controls' texts are not in the unit) and the evaluator converts the values itself. The mutants, each caught: the
+  lowering's `value-ifaces` giving nil (the three controls' texts gone); the evaluator converting an unboxed value again (both
+  refused-* controls then on the evaluator); `:ifaces` read but not converted (the sample refused, `implicit`).
+- No new operation, no new dialect version: `obj.box` and its `:implicit` are core 9's; `:ifaces` is an attribute of the
+  Go crop's, as `:targs` (§28.9). The tables' docs (test/core/managed.edn) are left as they are (a doc change moves core's
+  SHA, the boundary units' keys with it): main adds the two attributes to `obj.box`'s, `core.call`'s and `core.fn-ref`'s docs
+  at its second pass, with core's next version, if it wants them there.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 

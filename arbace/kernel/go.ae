@@ -733,9 +733,26 @@
                  (conj ps [:attrs {:val v}]))]
         (assoc (vec ops) i (apply list (concat (take 4 o) (apply concat ps))))))))
 
+(defn- value-ifaces
+  "The interfaces the checker converts each of form f's k values to (its convert-iface of each of a call's results, of a
+  comma-ok pair's value and its ok): [T-or-nil ...] by the value's index, or nil when it converts none (CR11-G25 (b))."
+  [f k]
+  (let [m (reduce (fn [m c]
+                    (let [x (:x c)
+                          i (cond (= :result (:op x)) (:index x)
+                                  (= :ok (:op x)) 1
+                                  :else 0)]
+                      (if (and (integer? i) (< i k) (not (contains? m i))) (assoc m i (tstr (:to c))) m)))
+                  {} (filter #(= :convert-iface (:op %)) (.get ^IdentityHashMap *nodes* f)))]
+    (when (seq m) (mapv #(get m %) (range k)))))
+
+(defn- tuple-count [n] (let [ty (:type n)] (when (and (vector? ty) (= :tuple (first ty))) (dec (count ty)))))
+
 (defn lower-expr
   "An expression form: [OPS RESULTS], want 1, N (a binding of N targets) or :stmt (as many as it gives). An implicit conversion
-  to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value."
+  to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value; of several values (a
+  call's results, a comma-ok pair, assigned, returned or passed) one obj.box {:ifaces [T-or-nil ...] :implicit true} of them
+  all, each value converted to its T (CR11-G25 (b)): of the values, or of a call of several results as one value (f(g()))."
   [env f want]
   (binding [*line* (line-of f)]
     (let [v (view f)
@@ -745,9 +762,20 @@
           ;; (a boolean's value false; a literal true or false, which no node of the checker's keys)
           cv (if (boolean? f) f (const-val (:node v)))
           ops (if (some? cv) (with-val ops (first rs) cv) ops)]
-      (if (and (:iface v) (= 1 (count rs)))
+      (cond
+        ;; several values: each converted where its target is an interface (CR11-G25 (b))
+        (> (count rs) 1)
+        (if-let [is (value-ifaces f (count rs))]
+          (let [bs (freshes (count rs))] [(conj ops (mk-op bs 'obj.box rs {:ifaces is :implicit true :form (enc (ph :arg 0))})) bs])
+          [ops rs])
+        ;; a call of several results as one value (passed as arguments: f(g())), each result converted
+        (and (= 1 (count rs)) (some-> (:node v) tuple-count (> 1)))
+        (if-let [is (value-ifaces f (tuple-count (:node v)))]
+          (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:ifaces is :implicit true :form (enc (ph :arg 0))})) [b]])
+          [ops rs])
+        (and (:iface v) (= 1 (count rs)))
         (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:iface (tstr (:iface v)) :implicit true :form (enc (ph :arg 0))})) [b]])
-        [ops rs]))))
+        :else [ops rs]))))
 
 (defn lower-place
   "A place form (doc/go/SPEC.md §7.4): [OPS REFERENCE], a managed place.ref (CR11-9): a variable's cell, a package variable, a
