@@ -23,7 +23,13 @@
     :klass (fn [INTERNAL-NAME]) the Klass of a crop class made before, or nil;
     :class (fn [DESC]) the Class of a descriptor that is no class of this compilation, throwing when there is none;
     :sig   (fn [DESC]) the same for a member's type, or [:pending INTERNAL-NAME] of a class a later form defines;
-    :apply (fn [CLOSURE & ARGS]) what a lambda's class calls with its object's closure."
+    :apply (fn [CLOSURE & ARGS]) what a lambda's class calls with its object's closure;
+  and, the functions the host calls, which stand in a Java stack trace, so made by the resolver's own namespace, whose frames
+  jrt drops between two Java frames (CR9b-45):
+    :serial-new (fn [KLASS PLAN]) a function of no argument: an object of KLASS for deserialization;
+    :factory (fn [MAKE]) one of an array of captured values: MAKE of it (a serializable lambda's object);
+    :replace (fn [REPLACED]) one of this: REPLACED of it (writeReplace);
+    :stub (fn [MESSAGE]) one of any arguments, throwing an UnsupportedOperationException of MESSAGE."
   (:require [arbace.string :as str])
   (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Local Compiler$CF$VarInvoke
                         Compiler$CF$Rt Compiler$CF$Host)
@@ -53,7 +59,9 @@
 ;; method listed as declared, klass:bridge no SAM bridge, klass:member no enclosing class, klass:suid no default
 ;; serialVersionUID, klass:serial no serialization constructor, klass:enum no enum constants, klass:defaults an
 ;; interface's default methods not noted, klass:annotations no reflected attribute, klass:synthetic no lambda$m$N,
-;; klass:republish a member's type a later form defines left Object
+;; klass:republish a member's type a later form defines left Object, klass:permits no permitted subclasses, klass:enum-values
+;; the enum's constants from another method, klass:serial-site a serializable lambda registered with its class, late, klass:serial-kind
+;; registered with another kind of implementation
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [what] (= control (str "klass:" what)))
 
@@ -251,11 +259,11 @@
 (defn- serial!
   "The host's allocation of k's objects for deserialization (JCS167) and its default serialVersionUID (JCS168: the
   declaration's, made of the analysis)."
-  [^Compiler$CF$Klass k d]
+  [cx ^Compiler$CF$Klass k d]
   (when-not (or (.-iface k) (.-fnClass k) (.-record k) (enum-class? d) (has? (.-flags k) ABSTRACT) (ctl? "serial"))
     (when (.implementsClass k java.io.Serializable)
       (when-let [plan (Compiler$CF$Rt/serialPlan k)]
-        (.setSerialNew (host) k (fn [] (Compiler$CF$Rt/serialNew k plan))))))
+        (.setSerialNew (host) k ((:serial-new (:resolve cx)) k plan)))))
   (when-let [u (when-not (ctl? "suid") (:suid d))] (.setSerialUID (host) k (long u))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -325,8 +333,7 @@
       (let [[ps r] (desc-types desc)]
         (set-method!
           (.-cls k) name (into-array Class (map sig ps)) (sig r) flags
-          (fn [& _] (throw (UnsupportedOperationException.
-                             (str name ": javac's synthetic lambda method, run by the lambda's own class here")))))))
+          ((:stub (:resolve cx)) (str name ": javac's synthetic lambda method, run by the lambda's own class here")))))
     (doseq [n @pending] (swap! waiting update n (fnil conj []) [cx k d]))))
 
 (defn republish!
@@ -357,7 +364,7 @@
         h (host)]
     (doseq [d sorted] (layout! cx (of d) d))
     (doseq [d sorted :let [k (of d)]] (set! (.-cls k) (.define h k)))
-    (doseq [d sorted] (serial! (of d) d))
+    (doseq [d sorted] (serial! cx (of d) d))
     (doseq [d sorted] (vtable! cx (of d)))
     (doseq [d decls :let [k (of d)]]
       (doseq [m (:methods d) :when (not (has? (:flags m) ABSTRACT))]
@@ -373,37 +380,50 @@
     (doseq [d sorted :let [k (of d)]]
       (when-let [[o simple] (when-not (ctl? "member") (:member d))]
         (when-let [ok (get ks (iname o))] (.outer h k (.-cls ^Compiler$CF$Klass ok) simple)))
-      (when-let [ps (:permits d)] (when @permits? (.permits h k (into-array String ps))))
+      (when-let [ps (when-not (ctl? "permits") (:permits d))] (when @permits? (.permits h k (into-array String ps))))
       (when-let [t (when-not (ctl? "annotations") (:annotations d))] (.annotations h k t))
       (when (and (= :enum (:kind d)) (not (ctl? "enum")))
-        (.setEnum h k (.declared k (str "values()[L" (iname (:name d)) ";")))))
+        (.setEnum h k (.declared k (if (ctl? "enum-values")
+                                     (str "valueOf(Ljava/lang/String;)L" (iname (:name d)) ";")
+                                     (str "values()[L" (iname (:name d)) ";"))))))
     ks))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; lambdas' classes, each made at its site's first run (as the JVM links an invokedynamic)
+;; lambdas' classes, each made at its site's first run (as the JVM links an invokedynamic), a serializable one's at the
+;; first reading back when that is before
 
 (def ^:private serial-lambdas
   "jdk.internal.jrt.SerialLambdas when the world has it (JCS169), else nil."
   (delay (try (Class/forName "jdk.internal.jrt.SerialLambdas") (catch ClassNotFoundException _ nil))))
 
-(defn- serial-lambda!
-  "A serializable lambda's class k registered as javac's $deserializeLambda$ finds it (its factory an object of the captured
-  values), its writeReplace the SerializedLambda of an object's fields (JCS169 (a))."
-  [cx ^Compiler$CF$Klass k {:keys [iface sam fields serial]}]
-  (when-let [^Class sl @serial-lambdas]
-    (let [h (host) n (count fields)
-          call (fn [nm & args] (arbace.lang.Reflector/invokeStaticMethod sl ^String nm (object-array args)))
-          site (call "register" (named-class cx (iname (:capturing serial))) (iname iface) (first sam) (second sam)
-                     (int (:kind serial)) (:class serial) (:name serial) (:desc serial) (:inst-desc serial)
-                     (fn [^objects caps]
-                       (let [o (.alloc h k)] (dotimes [i n] (.setField h o (int i) (aget caps i))) o)))]
-      (set-method!
-        (.-cls k) "writeReplace" (make-array Class 0) Object 0x12
-        (fn [this] (call "replace" (call "instance" site (object-array (map #(.field h this (int %)) (range n))))))))))
+(defn- serial-call [nm & args]
+  (arbace.lang.Reflector/invokeStaticMethod ^Class @serial-lambdas ^String nm (object-array args)))
+
+(defn register-lambda!
+  "The site of serializable lambda l registered as javac's $deserializeLambda$ finds it (JCS169 (a)): when the units load, for its
+  capturing class can read one back before the site has run (JLS 15.27.4). Its class is klass's value (a delay or the like),
+  made at the first of the two. The site, or nil when the world has no SerialLambdas."
+  [cx {:keys [iface sam fields serial]} klass & [late]]
+  (when (and @serial-lambdas (= (boolean late) (ctl? "serial-site")))
+    (let [n (count fields)]
+      (serial-call "register" (named-class cx (iname (:capturing serial))) (iname iface) (first sam) (second sam)
+                   (int (if (ctl? "serial-kind") 6 (:kind serial))) (:class serial) (:name serial) (:desc serial) (:inst-desc serial)
+                   ((:factory (:resolve cx))
+                    (fn [^objects caps]
+                      (let [h (host) o (.alloc h ^Compiler$CF$Klass @klass)] (dotimes [i n] (.setField h o (int i) (aget caps i))) o)))))))
+
+(defn- write-replace!
+  "The writeReplace of a serializable lambda's class k: the SerializedLambda of site and an object's n fields."
+  [cx ^Compiler$CF$Klass k site n]
+  (set-method!
+    (.-cls k) "writeReplace" (make-array Class 0) Object 0x12
+    ((:replace (:resolve cx))
+     (fn [this] (serial-call "replace" (serial-call "instance" site (object-array (map #(.field (host) this (int %)) (range n)))))))))
 
 (defn lambda-klass
-  "The class of lambda declaration l, resolved in cx ({:ks :resolve}); a serializable one's region from regions."
-  ^Compiler$CF$Klass [cx l regions]
+  "The class of lambda declaration l, resolved in cx ({:ks :resolve}); a serializable one's region from regions, its
+  site register-lambda!'s."
+  ^Compiler$CF$Klass [cx l regions site]
   (let [k (Compiler$CF$Klass. (:name l))
         is (map iname (cons (:iface l) (:markers l)))
         serial (:serial l)
@@ -450,5 +470,6 @@
       (.put (.-vtable k) (.key m) m))
     (set! (.-cls k) (.define (host) k))
     (publish! cx k nil)
-    (when serial (serial-lambda! cx k l))
+    (when-let [site (or site (when (and serial (ctl? "serial-site")) (register-lambda! cx l (delay k) true)))]
+      (write-replace! cx k site nf))
     k))

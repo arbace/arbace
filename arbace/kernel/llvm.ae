@@ -36,7 +36,16 @@
   "An object candidate's keys, in the order the builder writes them (pr-str prints an array map in its order)."
   [:size :align :ro :k :init :def :item])
 
-(def ^:private fcand-keys [:k :weak :item])
+(def ^:private fcand-keys
+  "A function candidate's keys; :inline is there only when the builder sets it (queue 869), :unreached only when its code
+  references a function from code gcc -O0 drops alone (queue 880: the fragment's numbers C's link does not count), or an object
+  (queue 885: its [:o L], after the functions' numbers). A function
+  with nested functions, :unreached's other source, has an item of several commands, which cmd-op refuses."
+  [:k :weak :inline :unreached :item])
+
+(def ^:private optional-keys
+  "The marks a function candidate may lack (an object of no initializer lacks its :item, candidate-op)."
+  #{:inline :unreached})
 
 (def ^:private alias-keys
   "An alias's function candidate's keys (a declaration with the alias attribute: its entity and its target's, no item)."
@@ -46,20 +55,23 @@
   "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then)."
   [nm order m]
   (let [ks (vec (keys m))]
-    (when-not (or (= ks order) (= ks (vec (remove #{:item} order))))
+    (when-not (let [o (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
+                (or (= ks o) (= ks (vec (remove #{:item} o)))))
       (bad nm ": a candidate's keys " (pr-str ks) ", not " (pr-str order)))
     (when (and (contains? m :item) (not (and (map? (:item m)) (= [:ev :text] (vec (keys (:item m)))))))
       (bad nm ": an item " (pr-str (:item m))))
     (holder nm (cond-> (dissoc m :item) (:item m) (assoc :ev (:ev (:item m)))) (when-let [it (:item m)] (cmd-op (:text it))))))
 
 (defn fragment-raise
-  "A fragment (unit-fragment's data) as a unit: unit.fn-key a function key ([KEY NAME]), unit.static-key a static's spec, then
+  "A fragment (unit-fragment's data) as a unit: unit.fn-key a function key ([KEY NAME]), unit.static-key a static's spec, unit.cdtor
+  an entry of :cdtors (the unit's constructors and destructors, a key the builder adds only when there are any: queue 870), then
   unit.object and unit.function each candidate with its item's command raised by CR2; ids in creation order. source: the
   header's :source."
   [fr source]
-  (when-not (= [:fns :sts :objs :fcands] (vec (keys fr))) (bad "a fragment's keys " (pr-str (keys fr))))
+  (when-not (and (= [:fns :sts :objs :fcands] (vec (remove #{:cdtors} (keys fr)))) (or (not (contains? fr :cdtors)) (= :cdtors (last (keys fr))))) (bad "a fragment's keys " (pr-str (keys fr))))
   (let [forms (concat (for [[kk n] (:fns fr)] (kc/mk-op [] 'unit.fn-key [] :attrs {:key kk :name n}))
                       (for [s (:sts fr)] (kc/mk-op [] 'unit.static-key [] :attrs {:spec s}))
+                      (for [c (:cdtors fr)] (kc/mk-op [] 'unit.cdtor [] :attrs {:spec c}))
                       (for [o (:objs fr)] (candidate-op 'unit.object obj-keys o))
                       (for [f (:fcands fr)] (candidate-op 'unit.function (if (contains? f :alias) alias-keys fcand-keys) f)))
         [fs n] (k/assign-ids (k/strip-ids (vec forms)) 1)]
@@ -78,7 +90,8 @@
 (defn- candidate-of [op order]
   (let [as (:attrs (k/op-opts op))
         it (item-of op)
-        m (dissoc as :ev)]
+        m (dissoc as :ev)
+        order (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
     (when-not (= (set (remove #{:item} order)) (set (keys m)))
       (bad (k/op-name op) " (id " (:id (k/op-opts op)) "): attributes " (pr-str (sort (keys as)))))
     (apply array-map (mapcat (fn [kk] [kk (if (= kk :item) it (get m kk))]) (if it order (remove #{:item} order))))))
@@ -87,14 +100,16 @@
   "A fragment unit lowered to the builder's fragment: the same data, its maps in the builder's order."
   [{:keys [forms]}]
   (let [by (group-by #(str (k/op-name %)) forms)
-        known #{"unit.fn-key" "unit.static-key" "unit.object" "unit.function"}]
+        known #{"unit.fn-key" "unit.static-key" "unit.cdtor" "unit.object" "unit.function"}]
     (when-let [o (first (remove #(known (str (k/op-name %))) forms))] (bad "a fragment unit's operation " (k/op-name o)))
-    (array-map
+    (cond->
+     (array-map
       :fns (vec (for [o (by "unit.fn-key") :let [as (:attrs (k/op-opts o))]] [(:key as) (:name as)]))
       :sts (vec (for [o (by "unit.static-key")] (:spec (:attrs (k/op-opts o)))))
       :objs (vec (for [o (by "unit.object")] (candidate-of o obj-keys)))
       :fcands (vec (for [o (by "unit.function")]
-                     (candidate-of o (if (contains? (:attrs (k/op-opts o)) :alias) alias-keys fcand-keys)))))))
+                     (candidate-of o (if (contains? (:attrs (k/op-opts o)) :alias) alias-keys fcand-keys)))))
+      (by "unit.cdtor") (assoc :cdtors (vec (for [o (by "unit.cdtor")] (:spec (:attrs (k/op-opts o)))))))))
 
 (defn- unit-judge
   "fragment-judge's stages after the raising, on a unit's `text`: read back, printed again the same, its ids in the kernel's
@@ -317,6 +332,151 @@
             (if (and (= dv :refused) (= dwhy want))
               (str "refused by name as recorded, its calls of __atomic_is_lock_free (ci's native) and puts (musl's) resolved: " dwhy)
               (str (name dv) ", not refused by exactly its two names: " (cut dwhy)))))
+    ;; (f) queue 837 (after-tag 82; SPEC.md §13.11, §13.12): C's link on the composed path, its rule and table the direct
+    ;; emission's (arbace.c.build/unresolved-fns, test/c/link-unresolved.edn), applied under a program's id alone (837's review,
+    ;; H1). llvm-undef.ll lowered by llvmi and linked with musl under its id: refused :link-unresolved by the same two names, by
+    ;; link-text and by link-traced (C's AOT link; 837's review, M1); llvm-addronly.ll's two functions whose addresses alone it
+    ;; takes refused by name (L4); llvm-uncalled.ll's uncalled __muldc3 taken by both links under its id (its row, class
+    ;; :compiler-rt-uncalled), refused by C's under an id with no row, and linked by C's with no id (no rule: H1);
+    ;; test/core/kernel/c-unresolved.c (M2, L1, L4); the table's reader and a stale row (L2); the
+    ;; builder's ci-natives equal to the names go/arbace/ci's natives table holds (less __builtin_), every mention of the
+    ;; table in ci's sources of a form the row reads (L3), and their controls
+    (let [lid (requiring-resolve 'arbace.c.runtime/*link-id*)
+          linked-text (requiring-resolve 'arbace.kernel.cstruct/linked-text)
+          link-traced (requiring-resolve 'arbace.c.runtime/link-traced)
+          unit-of (fn [fid]
+                    (let [fll (str root "/test/core/kernel/" fid ".ll")
+                          lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+                          _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+                          tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))]
+                      (if (= :ok (:status tu)) (:unit tu) {:status :no-unit :message (str (:message lc) (:message tu))})))
+          composed (fn [fid id]
+                     (let [u (unit-of fid)]
+                       (if (:status u) u (with-bindings {lid id} (linked-text (:lib ctx) [u])))))
+          traced (fn [fid id]
+                   (let [u (unit-of fid)]
+                     (if (:status u)
+                       u
+                       (try (:text (with-bindings {lid id} (link-traced (:lib ctx) [u])))
+                            (catch arbace.lang.ExceptionInfo e
+                              {:status :refused :class (:ci/refused (ex-data e)) :message (.getMessage e)})))))
+          said (fn [r] (if (string? r) (str "linked, " (count r) " bytes") (str (name (:status r)) " " (some-> (:class r) name) ": " (cut (:message r)))))
+          refused-as? (fn [r want] (and (map? r) (= :link-unresolved (:class r)) (= want (:message r))))
+          want "the link: 2 functions that neither the program, musl nor ci's natives define (not_defined_anywhere weak_absent)"
+          cu (composed "llvm-undef" "llvm-undef")
+          _ (row! "llvm-undef.ll C's link" (refused-as? cu want)
+                  (if (refused-as? cu want)
+                    (str "refused by the direct emission's two names, its calls of ci's native and musl's resolved: " (:message cu))
+                    (str "not refused by exactly its two names: " (said cu))))
+          ct (traced "llvm-undef" "llvm-undef")
+          _ (row! "llvm-undef.ll C's AOT link" (refused-as? ct want)
+                  (if (refused-as? ct want)
+                    (str "link-traced (arbace.c.cf2g's compile-list) refuses it as link-text does: " (:message ct))
+                    (str "link-traced does not refuse it by exactly its two names: " (said ct))))
+          wa "the link: 2 functions that neither the program, musl nor ci's natives define (addr_only_code addr_only_init)"
+          ca (composed "llvm-addronly" "llvm-addronly")
+          _ (row! "llvm-addronly.ll C's link" (refused-as? ca wa)
+                  (if (refused-as? ca wa)
+                    (str "refused by the two functions whose addresses alone it takes, in code and in an initializer: " (:message ca))
+                    (str "not refused by exactly its two address-only names: " (said ca))))
+          ;; test/core/kernel/c-unresolved.c: what C's link counts as a reference (M2, L1, L4), its comment the expectation
+          cr (let [t (read-tu h [] root "test/core/kernel/c-unresolved.c")]
+               (if (= :ok (:status t))
+                 (with-bindings {lid "c-unresolved"} (linked-text (:lib ctx) [(:unit t)]))
+                 {:status (:status t) :message (:message t)}))
+          wc (str "the link: 5 functions that neither the program, musl nor ci's natives define (addr_code addr_init alias_name"
+                  " alias_target plain_static_only)")
+          _ (row! "c-unresolved.c C's link" (refused-as? cr wc)
+                  (if (refused-as? cr wc)
+                    (str "refused by its address-only functions, its alias of an undefined function and its uncalled plain static's, not by"
+                         " the uncalled static inline's: " (:message cr))
+                    (str "not refused by exactly addr_code addr_init alias_name alias_target plain_static_only: " (said cr))))
+          ;; test/c/static-kept/: an uncalled static function and the same one inline, gcc -O0's answers in its README (queue 869)
+          sk (fn [nm] (let [t (read-tu h [] root (str "test/c/static-kept/" nm ".c"))]
+                        (if (= :ok (:status t))
+                          (with-bindings {lid nm} (linked-text (:lib ctx) [(:unit t)]))
+                          {:status (:status t) :message (:message t)})))
+          s1 (sk "s01-static-dead")
+          s2 (sk "s02-static-inline-dead")
+          w1 "the link: 1 function that neither the program, musl nor ci's natives define (roundeven)"
+          _ (row! "static-kept's s01 and s02 C's link" (and (refused-as? s1 w1) (string? s2))
+                  (if (and (refused-as? s1 w1) (string? s2))
+                    (str "as gcc -O0's link answers: s01 refused, " (:message s1) "; s02 linked")
+                    (str "s01: " (said s1) "; s02: " (said s2))))
+          ;; the table's reader and a stale row (837's review, L2): a row of a class not link-classes' refused by the reader;
+          ;; a row whose function the program does not leave unresolved refuses the program under its id, naming the row
+          tbl (str work "/link-unresolved-control.edn")
+          real (slurp (str root "/test/c/link-unresolved.edn"))
+          bad-class (do (spit tbl (str/replace real #"\]\s*$" " [\"x\" \"y\" :refuse \"a class misspelt\"]]"))
+                        (try ((requiring-resolve 'arbace.c.runtime/unresolved-table) tbl) "read"
+                             (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+          _ (row! "link-unresolved.edn's classes" (str/includes? (str bad-class) "a row's class not one of")
+                  (str "a row of class :refuse: " (cut bad-class)))
+          stale (do (spit tbl (str/replace real #"\]\s*$" " [\"llvm-uncalled\" \"never_named\" :compiler-rt-uncalled \"a stale row\"]]"))
+                    (let [u (unit-of "llvm-uncalled")]
+                      (if (:status u)
+                        u
+                        (with-bindings {lid "llvm-uncalled" (requiring-resolve 'arbace.c.runtime/*link-table*) tbl}
+                          (linked-text (:lib ctx) [u])))))
+          _ (row! "link-unresolved.edn's stale row" (and (map? stale) (= :link-unresolved (:class stale))
+                                                         (str/includes? (str (:message stale)) "stale") (str/includes? (str (:message stale)) "(never_named)"))
+                  (str "llvm-uncalled.ll under its id with a row never_named added: " (said stale)))
+          fll (str root "/test/core/kernel/llvm-uncalled.ll")
+          dfr (try ((em 'emit-module) ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll)))
+                   (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy] (if (:refused dfr) [:emit (:refused dfr)] (direct-side ctx "llvm-uncalled" dfr false))
+          cy (composed "llvm-uncalled" "llvm-uncalled")
+          cn (composed "llvm-uncalled" "llvm-uncalled.norow")
+          c0 (composed "llvm-uncalled" nil)
+          ok (and (= dv :pass) (string? cy) (map? cn) (= :link-unresolved (:class cn)) (str/includes? (str (:message cn)) "(__muldc3)")
+                  (string? c0))
+          _ (row! "llvm-uncalled.ll both links" ok
+                  (if ok
+                    (str "__muldc3 taken by the direct emission's link and by C's under the module's id (its row), refused by C's under"
+                         " an id with no row, linked by C's with no id (no rule)")
+                    (str "direct " (name dv) " " (cut dwhy) "; C's under its id " (said cy) "; C's under an id with no row " (said cn)
+                         "; C's with no id " (said c0))))
+          ;; ci's natives table, from its sources: (aset Natives "X" ...), (aset S "X" ...) where the file binds S to Natives (a
+          ;; let's [S Natives]), and the names of a (range [_ n (lit (slice string) ...)]) whose body puts n in it; every other
+          ;; mention of Natives in the sources is a read ((aget Natives ...)), the table's definition or its doc, else the row
+          ;; fails naming it (837's review, L3: a registration of a form the row does not read)
+          srcs (vec (for [^java.io.File f (sort-by #(.getName ^java.io.File %) (.listFiles (java.io.File. (str root "/go/arbace/ci"))))
+                          :when (str/ends-with? (.getName f) ".ae")]
+                      [(.getName f) (slurp f)]))
+          read-table (fn [srcs]
+                       (let [per (for [[fname src] srcs]
+                                   (let [syms (set (map second (re-seq #"\[(\S+) Natives[\s\]]" src)))
+                                         alt (str/join "|" (map #(java.util.regex.Pattern/quote %) (conj syms "Natives")))
+                                         named (map second (re-seq (re-pattern (str "\\((?:aset) (?:" alt ") \"([^\"]+)\"")) src))
+                                         ranged (mapcat #(map second (re-seq #"\"([^\"]+)\"" (second %)))
+                                                        (re-seq #"\(range \[_ n \(lit \(slice string\)([^\]]*)\]" src))
+                                         known (+ (count (re-seq #"\(aset Natives \"" src))
+                                                  (if (seq ranged) (count (re-seq #"\(aset Natives n " src)) 0)
+                                                  (count (re-seq #"\(aget Natives " src))
+                                                  (count (re-seq #"\[\S+ Natives[\s\]]" src))
+                                                  (count (re-seq #"\} Natives \(lit \(map string" src))
+                                                  (count (re-seq #"\"Natives are " src)))
+                                         all (count (re-seq #"(?<![\w/.-])Natives(?![\w-])" src))]
+                                     {:names (concat named ranged) :unknown (when (not= all known) (str fname " (" (- all known) ")"))}))]
+                         {:names (set (remove #(str/starts-with? % "__builtin_") (mapcat :names per)))
+                          :unknown (vec (keep :unknown per))}))
+          ours @(requiring-resolve 'arbace.c.build/ci-natives)
+          natives-diff (fn [ours srcs]
+                         (let [{:keys [names unknown]} (read-table srcs)
+                               a (sort (remove ours names)) b (sort (remove names ours))]
+                           (cond
+                             (seq unknown) [:fail (str "go/arbace/ci mentions its natives table in a form the row does not read: " (str/join " " unknown))]
+                             (or (seq a) (seq b)) [:fail (str "ci-natives lacks " (if (seq a) (str/join " " a) "none") "; holds beyond ci's table "
+                                                              (if (seq b) (str/join " " b) "none"))]
+                             :else [:pass (str (count names))])))
+          [nv nwhy] (natives-diff ours srcs)]
+      (row! "ci-natives" (and (= nv :pass) (< 40 (count (:names (read-table srcs)))))
+            (if (= nv :pass) (str (count ours) " names, go/arbace/ci's natives table less __builtin_, each") nwhy))
+      (control! "ci-natives-dropped" "the builder's ci-natives less setjmp" #(natives-diff (disj ours "setjmp") srcs) "lacks setjmp")
+      (control! "ci-natives-other-local" "a native registered through a local bound to the table, (let [tbl Natives] (aset tbl \"x_c\" nil))"
+                #(natives-diff ours (conj srcs ["x.ae" "(let [tbl Natives] (aset tbl \"x_c\" nil))"])) "lacks x_c")
+      (control! "ci-natives-unknown-form" "the table passed to a function, (register Natives \"y_c\")"
+                #(natives-diff ours (conj srcs ["y.ae" "(register Natives \"y_c\")"])) "a form the row does not read: y.ae (1)"))
     (vec rows)))
 
 (defn -main [& args]
