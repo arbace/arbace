@@ -3166,7 +3166,8 @@
                             (let [x (first xs)]
                               (if (decl-head? x)
                                 (recur (next xs) (into out (local-decl x)))
-                                (recur (nnext xs) (into out (local-decl (with-meta (list 'c/var x (second xs)) (meta x)))))))))]
+                                (let [d (with-meta (list 'c/var x (second xs)) (meta x))]
+                                  (recur (nnext xs) (into out (local-decl d))))))))]
               (if-let [[m l] @*vla-block*]
                 (let [ss (into decls (binding [*vla-stack* (conj *vla-stack* m)] (stmts body)))]
                   (list 'do (-> [(list 'x (list 'ei (list 'vlamark m l)))]
@@ -3180,7 +3181,20 @@
                          (if (= c :else) (do-node [st]) (list 'when (truth (ex c)) (do-node [st]) else)))
                        nil (reverse pairs)))
         while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 0)
-        do-while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 1)
+        do-while (let [c (truth (ex (first args)))
+                       b (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args)))]
+                   (if (and (not *in-sx*) (has-setjmp? (cons 'do-while args))) ; not inside a statement expression (814)
+                     ;; review 780's M2: setjmp in a do-while's controlling expression. ci's loop entered again runs its body
+                     ;; first when it is a do loop, so a longjmp ran the body before the rest of the condition. Lowered as
+                     ;; first = 1; while (first || c) { first = 0; body }, the while loop the setjmp statement: entered again
+                     ;; it evaluates the condition first, first (a slot of the frame) 0 after the first turn, so c, whose
+                     ;; setjmp then returns longjmp's value; continue still goes to the condition (build-stmt leaves it).
+                     (let [k (new-slot! :i)]
+                       (list 'do [(list 'x (list 'ei (list 'is k '(i 1))))
+                                  (list 'sj (fresh-code!)
+                                        (list 'loop (list 'or (list 'il k) c) 'nil
+                                              (list 'do [(list 'x (list 'ei (list 'is k '(i 0)))) b]) 0))]))
+                     (list 'loop c 'nil b 1)))
         for (let [[init c step & body] args
                   pre (cond
                         (empty? init) []
@@ -3272,7 +3286,15 @@
 
 (defn build-stmt [s]
   (let [n (stmt* s)]
-    (if (and (not *in-sx*) (has-setjmp? s)) (list 'sj (fresh-code!) n) n)))
+    (cond
+      ;; inside a statement expression the enclosing statement is the setjmp statement (queue 814's setjmp-sx: *in-sx*)
+      (or *in-sx* (not (has-setjmp? s))) n
+      ;; a do-while's setjmp in its controlling expression: guarded by stmt*'s lowering (review 780's M2)
+      (and (seq? s) (= 'do-while (first s))) n
+      ;; a for's setjmp in its controlling expression or step: the loop guarded, its first clause run once (queue 778)
+      (and (seq? s) (= 'for (first s)) (not (calls-setjmp? (second s))) (= 'do (first n)))
+      (let [ss (second n)] (list 'do (conj (pop ss) (list 'sj (fresh-code!) (peek ss)))))
+      :else (list 'sj (fresh-code!) n))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions
