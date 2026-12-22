@@ -529,10 +529,43 @@
       (= :null ty) (arbace.lang.Compiler$CF$Jump. (int (:brk tg)) \L (when v (node ctx v)))
       :else (arbace.lang.Compiler$CF$Jump. (int (:brk tg)) (char (kind ty)) (when v (coerce ctx v ty))))))
 
+(defn- jump-out
+  "The jump with code out of a construct of type ty, v its value (a node) or nil."
+  ^arbace.lang.Compiler$CF$Node [code ty v]
+  (arbace.lang.Compiler$CF$Jump. (int code) (cond (#{:none "V"} ty) \V (= :null ty) \L :else (char (kind ty))) v))
+
+;; A recur or continue out of a try with a finally: its values are computed before the finally, and the loop's variables take them
+;; after it (what the finally reads of them is the turn's own value, as javac's code and Java's `for` have it, JLS 14.14.1.3). The
+;; recur puts them into slots of the try's own and jumps to a code of its own; past the outermost such try of the loop they go on:
+;;   (label D (label L (break D try)) (recur them))
+;; and only a try that a recur leaves so is wrapped.
+(defn- held-targets
+  "The loops with variables around a try with a finally that no try with a finally of theirs is around yet: {target-id its entry
+  with :held, {:code :slots :used (an atom)}}."
+  [ctx]
+  (into {} (for [[id tg] (:targets ctx) :when (and (:rec tg) (seq (:slots tg)) (not (:held tg)))]
+             [id (assoc tg :held {:code (target-code (a/next-id) false) :slots (mapv #(slot! ctx %) (:types tg)) :used (atom false)})])))
+
+(defn- hold-recurs
+  "The node n of a try of type ty, the recurs that left it for the loops held (held-targets) going on after it."
+  [n ty held]
+  (reduce (fn [n [_ tg]]
+            (let [{:keys [code slots used]} (:held tg)]
+              (if-not @used
+                n
+                (let [out (target-code (a/next-id) false)
+                      on (arbace.lang.Compiler$CF$Recur. (int (:rec tg)) (int-array (:slots tg)) (char-array (:kinds tg))
+                                             (nodes (map (fn [k i] (arbace.lang.Compiler$CF$Local. (char k) (int i))) (:kinds tg) slots)))
+                      try-node (arbace.lang.Compiler$CF$Labeled. \V (jump-out out ty n) (int code))]
+                  (arbace.lang.Compiler$CF$Labeled. (char (tc ty)) (arbace.lang.Compiler$CF$Do. (char (tc ty)) (nodes [try-node]) on) (int out))))))
+          n (sort-by key held)))
+
 (defmethod build-op :recur [ctx an]
   (let [tg (or (get (:targets ctx) (:id (:target an))) (fail "recur target not in scope"))
-        args (:args an)]
-    (arbace.lang.Compiler$CF$Recur. (int (:rec tg)) (int-array (:slots tg)) (char-array (:kinds tg))
+        args (:args an)
+        {:keys [code slots used]} (:held tg)]
+    (when used (reset! used true))
+    (arbace.lang.Compiler$CF$Recur. (int (or code (:rec tg))) (int-array (or slots (:slots tg))) (char-array (:kinds tg))
                         (nodes (map (fn [a ty] (coerce ctx a ty)) args (:types tg))))))
 
 (defmethod build-op :return [ctx an]
@@ -548,20 +581,26 @@
   (let [ty (vt an)
         rt (if (= ty :null) "Ljava/lang/Object;" ty)
         expr? (not (#{:none "V"} ty))
+        held (when (or (:finally an) (:normal-finally an)) (held-targets ctx))
+        outer ctx
+        ctx (update ctx :targets merge held)
         conv (fn [b] (if expr? (coerce ctx b rt) (node ctx b)))
         body (conv (:body an))
         catches (:catches an)
         slots (mapv (fn [c] (bind! ctx (:b c))) catches)
         handlers (mapv (fn [c] (conv (:body c))) catches)
         flat (for [[ci c] (map-indexed vector catches) cn (:classes c)] [ci cn])]
-    (arbace.lang.Compiler$CF$Try. (char (tc ty)) body
-                      (into-array Class (map (fn [[_ cn]] (if (klass cn) nil (internal->class cn))) flat))
-                      (into-array arbace.lang.Compiler$CF$Klass (map (fn [[_ cn]] (klass cn)) flat))
-                      (int-array (map first flat))
-                      (int-array slots)
-                      (nodes handlers)
-                      (when (:finally an) (node ctx (:finally an)))
-                      (when (:normal-finally an) (node ctx (:normal-finally an))))))
+    (hold-recurs
+     (arbace.lang.Compiler$CF$Try. (char (tc ty)) body
+                       (into-array Class (map (fn [[_ cn]] (if (klass cn) nil (internal->class cn))) flat))
+                       (into-array arbace.lang.Compiler$CF$Klass (map (fn [[_ cn]] (klass cn)) flat))
+                       (int-array (map first flat))
+                       (int-array slots)
+                       (nodes handlers)
+                       ;; (a recur of the finally itself has nothing after it: straight to the loop)
+                       (when (:finally an) (node outer (:finally an)))
+                       (when (:normal-finally an) (node outer (:normal-finally an))))
+     ty held)))
 
 (defmethod build-op :monitor [ctx an]
   (let [ty (vt an)]
