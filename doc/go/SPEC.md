@@ -1063,12 +1063,13 @@ outside it".
 
 ### 8.1 Literals
 
-Go's literals are written as Clojure literals with the same exact value. The forms text may keep
-the source's radix; after reading, only the value remains (N4).
+Go's literals are written as Clojure literals with the same exact value. The forms text keeps
+the source's radix; after reading, only the value remains (N4). The spelling is kept for the
+printer (WF-6-H1 (c), 2026-12-17; "Spellings" below).
 
 | Go | form | kind |
 |---|---|---|
-| `42`, `0x2A`, `0o52`, `052`, `0b101010`, `1_000` | `42`, `0x2A`, `052`, `052`, `2r101010`, `1000` | untyped int (long, or BigInt beyond 64 bits) |
+| `42`, `0x2A`, `0o52`, `052`, `0b101010`, `1_000` | `42`, `0x2A`, `8r52`, `052`, `2r101010`, `1000` | untyped int (long, or BigInt beyond 64 bits) |
 | `1.5`, `1e10`, `.5`, `1e400`, `0x1p-2` | `1.5`, `1.0E10`, `0.5`, `1E+400M`, `1/4` | untyped float |
 | `2i`, `1.5e3i` | `(imaginary 2)`, `(imaginary 1500.0)` | untyped complex |
 | `'a'`, `'\n'`, `'é'`, `'\x00'`, `'😀'` | `\a`, `\newline`, `\é`, `\u0000`, `(rune 0x1F600)` | untyped rune |
@@ -1102,6 +1103,24 @@ the source's radix; after reading, only the value remains (N4).
   (one byte), concatenated. The converter splits a literal into maximal valid UTF-8 runs and
   single invalid bytes.
 - `(imaginary x)` takes a numeric literal and is Go's imaginary literal `xi`, not a call.
+- **Spellings** (WF-6-H1 (c), DECISION H1C-1, proposed 2026-12-17, pending the user's ruling).
+  An integer's radix is spelled by its text in the forms, which Clojure reads: `0x`/`0X` with
+  the digits' case as written, `0NNN` for Go's legacy octal, `8r` (`8R` for `0O`) for `0o`, `2r`
+  (`2R` for `0B`) for `0b`. Arbace's reader keeps
+  only the value, so the printer reads the forms' text for them (`bin/repr-go print`, the round
+  trip's candidates: `arbace.repr.go.print/read-forms-spelled`) and prints each such integer in
+  its Go spelling (`8r17` as `0o17`, `2r101` as `0b101`, a `16r` as `0x`; another radix in
+  decimal). A spelling Clojure cannot write is metadata, the converter's in every mode (in
+  mode `:full` also a string's, §10.2): `:go/atext {index text}` on the literal's parent (an
+  underscore, `1_000` or `0xFF_FF`; a float spelled otherwise than the printer spells its value,
+  `1e10`, `.5`, `0x1p-2`, `2.50`; a rune escape the printer would not write, `'\x41'`,
+  `'\u00e9'`), `:go/text` on `(imaginary x)` (`1.5e3i`, `0123i`) and `(rune n)`
+  (`'\U0001F600'`). Only where the spelling differs from the printer's: a decimal integer,
+  `'a'` or `1.5` gets nothing. The printer checks each recorded spelling against the value it
+  spells (a negative literal's against its operand) and refuses one that does not denote it,
+  or one whose index names a child that is not a literal. The build's printing
+  (`arbace.build.go`) reads the forms plainly: the radix spellings of the text are not in its
+  Go, which gc compiles alike (N4).
 
 ### 8.2 Constant values
 
@@ -1320,22 +1339,27 @@ carry no list; WF-6-F1), an old file header the re-read rewrote from
 `go/file`'s doc kept below the new one (`HEADER-KEPT`, for review), a hand-written file header
 (a block before the file's first form, not the doc) with no room above it in the re-read moved to
 the nearest blank lines, below the imports (`HEADER-MOVED`, WF-6-E2 (b), for the same review), and
-what has no aligned form or no room reported `UNPLACED`. The re-read also writes every integer
-literal in decimal, so the carrier then restores the old files' hex spellings (WF-6-H1 (b), the
-user 2026-12-17): the two texts' code as atoms (tokens, brackets and strings, comments and metadata
-aside; an integer keyed by its value, `0x10` and `16` alike) aligned by their shortest edit script
-(Myers' diff), and an old `0x` literal matched with a new decimal one whose atom before or after
-it is matched with the new one's neighbour as well (the same place in the code, never the value
-alone) written back in the old spelling, its digits and case kept (`0x0040000`, `0XAbC`); the file
-reports `HEX N restored`, and each old `0x` literal left decimal (its value changed, its form
-deleted, its neighbours rewritten) `HEX-LEFT` with its old line. A decimal that was decimal stays
-decimal; the forms' data, lines and print are unchanged. `--hex-only OLD NEW` restores the hex
-spellings alone, in a re-read whose comments were carried already. `--check OLD NEW REREAD` holds
-the result to the old comments (none missing, none invented) and to the re-read's forms as data,
-metadata and positions included; `--selftest` runs `test/repr/go/carry/`'s cases (from wai's
-re-read, 2026-12-17, crt's, emu's, rv64i's and x86i's, and `hex-spellings`, written by hand; each
-case's report kinds counted as its `kinds.edn`) and its negative controls (a literal whose value
-changed stays decimal among them).
+what has no aligned form or no room reported `UNPLACED`. A re-read made before WF-6-H1 (c) wrote
+every integer literal in decimal; since then the printer prints the forms' radix spellings and
+the reader writes them (§8.1), so the carrier checks them (DECISION H1C-2 (b), proposed
+2026-12-17): the two texts' code as atoms (tokens, brackets and strings, comments and metadata
+aside; an integer keyed by its value, `0x10`, `020`, `2r10000` and `16` alike) aligned by their
+shortest edit script (Myers' diff), and an old radix literal (`0x`, legacy octal `0NNN`, `2r`,
+`8r`, `16r`) matched with a new decimal one whose atom before or after it is matched with the new
+one's neighbour as well (the same place in the code, never the value alone) is a lost spelling,
+`SPELLING-LOST` with its line, counted with `UNPLACED` as a failure; the text is left. `--hex-only
+OLD NEW` restores them instead (WF-6-H1 (b), the user 2026-12-17), for a re-read made before WF-6-H1
+(c) whose comments were carried already: each written back in the old spelling, its digits and
+case kept (`0x0040000`, `0XAbC`, `0111`); the file reports `HEX N restored`, and each old radix
+literal left decimal (its value changed, its form deleted, its neighbours rewritten) `HEX-LEFT`
+with its old line. A decimal that was decimal stays decimal; the forms' data, lines and print are
+unchanged. `--check OLD NEW REREAD` holds the result to the old comments (none missing, none
+invented) and to the re-read's forms as data, metadata and positions included; `--selftest` runs
+`test/repr/go/carry/`'s cases (from wai's re-read, 2026-12-17, crt's, emu's, rv64i's and x86i's,
+and `hex-spellings`, written by hand; their re-reads made before WF-6-H1 (c), carried with the
+restoration; each case's report kinds counted as its `kinds.edn`) and its negative controls (a
+literal whose value changed stays decimal; a re-read that lost radix spellings has each
+`SPELLING-LOST`, one that kept them none).
 
 What `:lines` does not keep: columns, and the lines of operators and brackets that gc uses as
 node positions when they are not on the line where the node begins (gc's syntax tree positions
@@ -1392,7 +1416,8 @@ literal spellings (N4), no white space, and some positions the forms splice away
   the rest is missing.
 - Literals: the spelling when the printer would spell the value otherwise, `:go/atext {index
   text}` on the parent of a literal, `:go/text` on `(rune n)`, `(imaginary x)` and
-  `(byte-string ...)`; a struct tag's `:go/tag-pos` and `:go/tag-text` on its field's names.
+  `(byte-string ...)` (since WF-6-H1 (c) mode `:lines` writes them too, for the numeric and rune
+  literals, §8.1); a struct tag's `:go/tag-pos` and `:go/tag-text` on its field's names.
 - Parentheses: `:go/parens [[lparen rparen] ...]` (outermost first) on a form, `:go/aparens
   {index ...}` on the parent of a literal. A chain (§7.5) does not continue through
   parentheses in this mode, and `-(1)` is `(- 1)`, not a negative literal: the forms differ
@@ -1990,9 +2015,9 @@ Notes:
 ```clojure
 (go/const
   "Numbers fundamental to the encoding.\n"
-  [^{:val \uFFFD} RuneError \uFFFD]   ; the "error" Rune or "Unicode replacement character"
+  ^{:go/atext {1 "'\\uFFFD'"}} [^{:val \uFFFD} RuneError \uFFFD]   ; the "error" Rune or "Unicode replacement character"
   [^{:val 128} RuneSelf 0x80]                ; characters below RuneSelf are represented as ...
-  [^{:val (rune 0x10FFFF)} MaxRune (rune 0x10FFFF)]   ; Maximum valid Unicode code point.
+  [^{:val (rune 0x10FFFF)} MaxRune ^{:go/text "'\\U0010FFFF'"} (rune 0x10FFFF)]   ; Maximum valid Unicode code point.
   [^{:val 4} UTFMax 4])                      ; maximum number of bytes of a UTF-8 encoded ...
 
 (go/const
