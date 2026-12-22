@@ -800,7 +800,65 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   them (GCC 15.2's libcpp/macro.cc and c-family/c-lex.cc; only `__has_include` and `__has_embed` are refused there, "used outside
   of preprocessing directive"): the form is the answer, a number, and the print writes the number, not the operator (after-tag
   222, test/cpp/selftest/forms-head/has-outside-if.cpp; built on the recommendation, not ruled: the spelling could be kept as a
-  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it).
+  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it). `__has_feature` and
+  `__has_extension` too since review 495's question 3: libcpp makes all six builtin macros of every line (init.cc:462-470,
+  macro.cc:738-769; clang's alike), so `static_assert(__has_feature(cxx_rtti), "")` reads `(c/static-assert 1 "")`, and a
+  `__has_*` an operand's expansion gives is answered there, its number no name (gcc's "requires an identifier"); the reader
+  left them as text before. No recorded list's file writes either outside a directive (clang's SemaCXX has two
+  `static_assert(__has_extension(...))`).
+  `__has_warning`, `__is_identifier` and `__has_declspec_attribute` are clang's alone: the reader, which reads GCC's dialect
+  of the preprocessor, takes them for plain identifiers, as g++ does (`defined(__is_identifier)` false, so libstdc++'s
+  c++config takes the branch g++ takes), though the predefined macros and the `__has_*` answers are clang's.
+  **A name with no recorded answer is refused by name** (after-tag 401, the user's ruling of 2026-12-22: "first record the
+  corpora's missing `__has_*` answers from the pinned g++, then refuse an unrecorded name by name, after a census"): the read is
+  `{:refused :has-unrecorded :message "FILE:L:C: __has_builtin(__builtin_abs) has no recorded answer (bin/repr-cpp has-add
+  __has_builtin:__builtin_abs)"}`, in an `#if` and outside it, at the operator's place (a macro's invocation where the operator
+  came from one), in a header as in the main file. Before, it was answered 0 with no word, so the print could say what g++ does
+  not (`static_assert(__has_builtin(__builtin_abs), "")` printed `static_assert(0, "")` before after-tag 401 recorded the name). The names the corpora ask were
+  recorded first (the census: every row of the recorded lists and of the corpora's files that can ask one, read as the round
+  trip reads them, the preprocessor's own lookup instrumented; test/cpp/host/has-extra.tsv and cpp/target/probes.tsv). The rule
+  is C++'s configuration's (`:has-refuse`, arbace.repr.cpp.host/config); C's reader keeps its 0. pp-check's collector
+  (`--add-missing`, its `:missing` set) still gathers such names instead of refusing. `__has_extension(n)` asks its own row,
+  has-add's key `__has_extension:n` (after-tag 446, review 495's F3: it asked `__has_feature`'s row before, so that
+  `gnu_asm_goto_with_outputs`, an extension and no feature in both compilers, answered 0 where both answer 1); under
+  `-pedantic-errors` it asks `__has_feature`'s, as both compilers answer it there (c-lex.cc's c_common_has_feature). C's
+  configuration asks c/target's own `__has_extension` rows alike. The 61 names the corpora ask (the census of 401's lists, the
+  reader's lookup instrumented, .tmp/for-main/444f) are recorded from g++ 15.2.0 and clang 23.1.5 (q/data/444f;
+  test/cpp/host/has-extra.tsv), the target's from cpp/target/dialect.edn's and clang.edn's `:extensions-on` beside
+  `:features-on`. The table still holds one answer a name, at c++23 with no option (item 446's other halves: `omp::` attributes
+  under -fopenmp, `__has_feature` at other standards). **The operand is judged by its tokens** (review 495's F1, as
+  c-lex.cc's c_common_has_attribute and c_common_lex_availability_macro read it): a name; for the three attribute operators also
+  a name, the scope and a name, the scope `::` one token, or in C's configuration two `:` with nothing between them (libcpp's
+  COLON_SCOPE below C23; never in C++, where `gnu: :noreturn` is no scope). Anything else is gcc's error, answered 0 with no
+  lookup: no name first (`operator "OP" requires an identifier`: a string, an empty expansion, `__has_attribute()`,
+  `__has_builtin(1+2)`), no name after the scope ("attribute identifier required after scope"), another token before the
+  closing parenthesis or none (`missing ')' after "OP"`: `nodis card`, `cxx_rtti && 1`, `__has_builtin(gnu::x)`). The
+  reader once judged the joined text, so `__has_cpp_attribute(nodis card)` read 201907 with no word. The reader reads the
+  operand to the first closing parenthesis in every case (gcc's attribute operators stop at the token in error, leaving the rest
+  in the line; the program is in error either way). **Open for the user (the author's recommendation, as built):** a malformed
+  operand has the error and 0 and is not refused under `:has-refuse`: the refusal says the reader lacks a recorded answer, and
+  there no answer is asked; the error is the compiler's own, which the checks see as any preprocessing error (the alternative:
+  refuse it too, so that no read gives a form for an operand gcc rejects). **Open for the user (the author's
+  recommendations, as built):** (a) the operand is answered as its line is expanded, before `||` and `&&` are evaluated
+  (libcpp answers it as it expands the line too), so `#if 1 || __has_builtin(n)` refuses too; (b) the refusal covers every C++ preprocessing made with
+  arbace.repr.cpp.host/config (the native reader's, so the round trip's and the dg checks' and the own front end's; the dg
+  preprocess check's; `bin/repr-cpp pp` and `lex`), not only the round trip's; pp-check's check gathers instead.
+  **The operand as libcpp reads it** (gcc-15.2.0's gcc/c-family/c-lex.cc, c_common_has_attribute and
+  c_common_lex_availability_macro, each token through get_token_no_padding, so cpp_get_token): outside a directive the operator,
+  its parenthesis and its operand may stand on several lines, and the new-lines are blanks there as the spaces are (after-tag 444:
+  `__has_attribute (` NL `unused` NL `)` asked "\n  unused\n", no name, answered 0 with no word; test/cpp/selftest/has-operand).
+  The operand is macro-expanded, one token at a time from the stream, for all six operators (after-tag 443; PR63831, PR65238): a
+  macro to a name or to a scoped name, a function-like macro's invocation, an empty expansion; the expanded name is the one
+  asked, and the one refused when unrecorded (`#define d deprecated` / `__has_attribute(d)` asks `deprecated`). **Open for the
+  user (the author's recommendation, as built):** libcpp's rule for all six, though clang 23, whose column of has.tsv the native
+  reader answers from, expands the operand of `__has_attribute`, `__has_cpp_attribute` and `__has_c_attribute` only, not of
+  `__has_builtin`, `__has_feature` and `__has_extension` (llvm-project-23.1.5's clang/lib/Lex/PPMacroExpansion.cpp,
+  EvaluateFeatureLikeBuiltinMacro's ExpandArgs): for a macro operand of those three the reader asks the expanded name in clang's
+  column, which clang would not; the alternative is the rule of the column's compiler (a configuration key). No recorded list's
+  file has such an operand. Main's probes (q/data/444, g++ 15.2 and clang 23.1.5 by hand) bear both rules out: with `BI`, `FE`
+  macros, g++ answers `__has_builtin(BI)`, `__has_feature(FE)`, `__has_extension(FE)` 1, clang 0. **Clang's behaviour, not
+  modelled:** clang's `__has_attribute` takes no scope: `__has_attribute(gnu::noreturn)` (also from a macro) is clang's error
+  "missing ')' after 'gnu'" and 0, where g++ answers 1; the reader answers clang's recorded 0 with no error.
 
 ## 11. Positions, comments and mode `:full`
 
@@ -816,7 +874,15 @@ whole: a name in it is read from the parser's tokens of the expansion, its quali
 an expression in it that has no form is the text of those tokens (`(cpp/text "b.A::v")` in `E(b.A::v())`), never the invocation's; the
 check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read. A value that cannot carry metadata (a number, `nullptr`
 as `nil`, a boolean: `INT_MAX`, `NULL`, `SIGSEGV`) is wrapped, `(cpp/macro "INT_MAX" 2147483647)`: the printer writes the text (an operand of
-precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. `:cpp/line` is on every
+precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. A value the macro's body parenthesises
+(`#define P (2)`) keeps its parentheses in the wrapper's `:c/aparen`, as any form's parent keeps its operands' (review 495's F2:
+the wrapper held the converter's paren mark itself, an object the .ae text wrote as `#object[...]` and could not read back;
+test/cpp/selftest/macro-paren). The census of that leak, before the cure (49cef7da2's reader, the base's arbace/ first on
+ARBACE_PATH with stage 0 called directly, checked by a control first: the fixture's two programs showed their 4 and 1 marks):
+the recorded round-trip lists only (3,890 rows: 401's census rows and libstdcxx-testsuite-every-40), 3,881 read, 9 refused by
+the preprocessor, **none** with a mark; the other corpora were not read (the coordinator's cut). An earlier run that reported 0
+over 7,706 rows is void: arbace_tool puts the checkout before the caller's ARBACE_PATH, so it read the cured converter.
+`:cpp/line` is on every
 macro form of a statement or a declaration and on an expression whose expansion depends on the place (a token spelled in the oracle's scratch
 space: `__LINE__`, `__FILE__`, `##`, `#`); the wrapper then has the line as a fourth element, `(cpp/macro "__LINE__" 12 12)`.
 The printer writes `#line N` before the text (on a line of its own, inside an expression too: CP79 (b), CP91 (b)), the text's own

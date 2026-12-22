@@ -1,0 +1,734 @@
+(ns arbace.j2g.store
+  "The store of translated classes (DH3b of doc/DEFINITION-HASH-SURVEY.md §14; doc/go/J2G-SPEC.md §4.1, \"The classes
+  kept\"): what j2g made of a class (its Go forms, its literals, what it added to its package) kept by a local key with the
+  questions its translation asked of the world and their answers (arbace.j2g.door), so that a class whose own text did not
+  move and whose questions the present world answers the same is not translated again. arbace.j2g.main's translate-classes
+  uses it when ARBACE_J2G_CLASSES names a directory (bin/lib/j2g-classes.bash).
+
+  The local key: the SHA-256 of the code key (this format, the host's runtime, the sources of j2g's namespaces and those
+  they require as this run loaded them, arbace.build.running, the facts of the run no question tells) and of the class's text (class-text): its declaration and its
+  analyzed code in one walk, every field but those of left-out, of a member called only what a translation reads
+  (member-facts), with
+  - the analyzer's numbers of the run (:id) and the numbers in names (arr_100417, fn__1869000009: id-from) as their order
+    of first appearance, a string that is data of the program keeping its digits beside it;
+  - the lines (:line) less the first one met, but in a class read with its Java lines, which are compared with them.
+  The entry holds the result with holes: I a name's number, P the prefix of the class's literals, both in its atoms; a
+  line :j2g/line less the base. Nothing else may differ (the check: a kept class translated again and compared).
+
+  Anything different, missing, damaged or cut is a miss, never an error. A class whose translation failed, or that asked
+  what no question answers again, or that holds a value of a kind not known here, is never kept, counted by its reason."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.door :as door])
+  (:import [java.io File]
+           [java.util ArrayList HashMap IdentityHashMap]
+           [java.util.concurrent ConcurrentHashMap]))
+
+(def format-version "arbace-j2g-class 1")
+
+(def max-lists
+  "How many entries one local key may have, each with its own answers (the shipped and the tests' world may answer
+  differently): the files KEY, KEY.1, KEY.2, ..."
+  4)
+
+(defn- never
+  "The class cannot be kept: why, a reason counted by name."
+  [why]
+  (throw (ex-info why {::never why})))
+
+(defn sha256-hex ^String [^String s]
+  (let [^bytes d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))
+        sb (StringBuilder.)]
+    (dotimes [i (alength d)]
+      (let [b (bit-and (long (aget d i)) 0xff)]
+        (.append sb (Character/forDigit (int (bit-shift-right b 4)) 16))
+        (.append sb (Character/forDigit (int (bit-and b 15)) 16))))
+    (str sb)))
+
+;; ---------------------------------------------------------------------------------------------
+;; numbers in names: a run of id-from digits or more after a letter, _ or $ (RT/nextID's: j2g's own from
+;; arbace.j2g.main/id-floor, c2j's by source above them). As a hole: \u0001I<its place in the class's ids>\u0001
+
+(def ^:private ^:const id-from 6)
+
+(defn- digit? [^long c] (<= 48 c 57))
+
+(defn- holed
+  "s with each number of a name as (hole sb number) appends it; s itself when it holds none."
+  ^String [^String s hole]
+  (let [n (.length s)]
+    (loop [i 0 from 0 ^StringBuilder sb nil]
+      (if (< i n)
+        (if (digit? (long (int (.charAt s i))))
+          (let [end (loop [j (inc i)] (if (and (< j n) (digit? (long (int (.charAt s j))))) (recur (inc j)) j))]
+            (if (and (>= (- end i) id-from) (pos? i)
+                     (let [c (.charAt s (dec i))] (or (= c \_) (= c \$) (<= 65 (int c) 90) (<= 97 (int c) 122))))
+              (let [sb (or sb (StringBuilder.))]
+                (.append sb s (int from) (int i))
+                (hole sb (.substring s i end))
+                (recur (long end) (long end) sb))
+              (recur (long end) (long from) sb)))
+          (recur (inc i) (long from) sb))
+        (if sb (do (.append sb s (int from) (int n)) (.toString sb)) s)))))
+
+(defn- fill
+  "text with its holes \\u0001K..\\u0001 filled: (hole kind rest) for each."
+  ^String [^String text hole]
+  (if (neg? (.indexOf text "\u0001"))
+    text
+    (let [^objects parts (.split text "\u0001" -1)
+          sb (StringBuilder.)]
+      (dotimes [i (alength parts)]
+        (let [^String p (aget parts i)]
+          (.append sb (if (even? i) p (str (hole (.charAt p 0) (.substring p 1)))))))
+      (.toString sb))))
+
+(defn- place!
+  "The place of x among the class's numbers (index: HashMap number -> place, all: their list), a new one's the next."
+  ^long [^HashMap index ^ArrayList all x]
+  (or (.get index x) (let [i (.size all)] (.add all x) (.put index x i) i)))
+
+(defn- quoted
+  "s on one line, without the holes' and the sections' marks nor a quotation mark, so that what is written between two is one
+  string's; a surrogate, which alone UTF-8 does not write, by its number."
+  ^String [^String s]
+  (let [n (.length s)
+        plain? (loop [i 0]
+                 (or (= i n)
+                     (let [c (int (.charAt s i))]
+                       (and (>= c 32) (not= c 34) (not= c 92) (not (<= 0xd800 c 0xdfff)) (recur (inc i))))))]
+    (if plain?
+      s
+      (let [sb (StringBuilder.)]
+        (dotimes [i n]
+          (let [ch (.charAt s i) c (int ch)]
+            (if (or (< c 32) (= c 34) (= c 92) (<= 0xd800 c 0xdfff))
+              (.append sb (format "\\%04x" c))
+              (.append sb ch))))
+        (.toString sb)))))
+
+(defn- unquoted ^String [^String s]
+  (if (neg? (.indexOf s "\\"))
+    s
+    (let [n (.length s) sb (StringBuilder.)]
+      (loop [i 0]
+        (when (< i n)
+          (if (= \\ (.charAt s i))
+            (do (.append sb (char (Integer/parseInt (.substring s (inc i) (+ i 5)) 16))) (recur (+ i 5)))
+            (do (.append sb (.charAt s i)) (recur (inc i))))))
+      (.toString sb))))
+
+(defn- named-text
+  "Symbol, keyword or var x for a text two values must not share: its mark, its namespace and its name each between quotation
+  marks (a name made by code may hold any character)."
+  ^String [mark x]
+  (let [ns (namespace x)]
+    (str mark (when ns (str "\"" (quoted ns) "\"/")) "\"" (quoted (name x)) "\"")))
+
+(def ^:private ^ConcurrentHashMap keyword-texts "Each keyword's text (named-text), kept: a class's text is mostly the fields' names." (ConcurrentHashMap.))
+
+(defn- keyword-text ^String [k]
+  (or (.get keyword-texts k) (let [t (named-text ":" k)] (.put keyword-texts k t) t)))
+
+;; ---------------------------------------------------------------------------------------------
+;; the class's text
+
+(def left-out
+  "The fields of a declaration and its nodes that are not in the text: the source forms the analysis read, the types as
+  written, annotations and scopes, which no translation reads (test/j2g/store.ae translates every class with them taken
+  away: the same), and an accessor's code, which accessor-of answers for."
+  #{:form :tn :ret-tn :sig :signature :super-t :interfaces-t :tparams :column :vmeta :mid :throws :bounds :own-bounds
+    :creation-bounds :scope :frame :parent :lambda-nodes :creation-actx :creation-frame :local-classes :member-classes
+    :annotations :type-annotations :param-annotations :type-anns :ns :opts :enclosing-method :locals :accessors
+    :lambda-counters :breaks :headers-done :bridges-done :members-done :completed-interfaces :const-classes
+    :anon-ctx :permits})
+
+(def ^:private name-fields
+  "The fields whose strings are names: a number in one is a hole alone. Any other string's digits are in the text beside
+  the hole, so that a wrong guess costs a hit, never a wrong one."
+  #{:owner :declarer :name :desc :class :type :outer :super :interfaces :nest-host :simple :msg-desc :inst-desc :ret
+    :fi :from :to :array :ctor-desc :impl-owner :classes :super-outer :sel-type :cast-to})
+
+(defn- member-facts
+  "What a translation reads of member m of a node (a method, constructor or field, mostly another class's)."
+  [m]
+  [(:name m) (:desc m) (:flags m) (:owner m) (:declarer m) (boolean (or (:c2j/nn (:meta m)) (:c2j/nn (:meta (:member m)))))])
+
+(defn- declared-member-facts
+  "What a translation reads of an own member's form beside its analyzed code."
+  [m]
+  [(:kind m) (:name m) (count (:params m)) (:has-body m) (:meta m)])
+
+(def ^:private positions #{:line :column :file :end-line :end-column})
+
+(defn- java-lines?
+  "Does analyzed code x hold a node with a Java line (:java-line)?"
+  [x]
+  (let [seen (IdentityHashMap.)]
+    (letfn [(w [x]
+              (cond (map? x) (when-not (.put seen x true)
+                               (or (some? (:java-line x))
+                                   (reduce-kv (fn [_ k v] (if (and (not (contains? left-out k)) (w v)) (reduced true) false)) false x)))
+                    (coll? x) (when-not (.put seen x true) (reduce (fn [_ y] (if (w y) (reduced true) false)) false x))
+                    (instance? arbace.lang.IAtom x) (when-not (.put seen x true) (w @x))
+                    :else false))]
+      (boolean (w x)))))
+
+(defn class-text
+  "The text of class n from its declaration d (nil: a class declared from reflection, which its questions tell alone):
+  {:text :base (the first line met; 0: the lines as they are) :names [the numbers in names] :name-index :bindings
+  {id place}}."
+  [n d]
+  (let [sb (StringBuilder. 4096)
+        names (ArrayList.) name-index (HashMap.)
+        bindings (ArrayList.) binding-index (HashMap.)
+        seen (IdentityHashMap.)
+        base (volatile! (when (and d (java-lines? @(:state d))) 0))]
+    (letfn [(out [x] (.append sb ^Object x) nil)
+            (name-text [^String s]
+              (holed s (fn [^StringBuilder b id]
+                         (.append b "\u0001") (.append b (place! name-index names id)) (.append b "\u0001"))))
+            (string! [^String s name?]
+              (.append sb "\"") (.append sb (quoted s)) (.append sb "\"")
+              ;; a name's digits are its holes' (below); data's are here, their places with them
+              (when-not name?
+                (let [h (name-text s)] (when-not (identical? h s) (.append sb h))))
+              nil)
+            (name! [^String s] (.append sb "\"") (.append sb (name-text (quoted s))) (.append sb "\"") nil)
+            (again? [x]
+              (if-let [i (.get seen x)]
+                (do (out "@") (out i) true)
+                (do (.put seen x (.size seen)) false)))
+            (meta! [x]
+              (when-let [m (meta x)]
+                (when (reduce-kv (fn [_ k _] (if (contains? positions k) false (reduced true))) false m)
+                  (out "^") (pairs! m false positions))))
+            (pairs! [m names? but]
+              (out "{")
+              (reduce-kv (fn [_ k v]
+                           (when-not (contains? but k)
+                             (if (keyword? k)
+                               (do (out (keyword-text k)) (out " ")
+                                   (cond
+                                     (identical? k :id) (do (out "#") (out (place! binding-index bindings v)))
+                                     (and (identical? k :line) (integer? v))
+                                     (do (when (nil? @base) (vreset! base (long v)))
+                                         (out (- (long v) (long @base))))
+                                     (identical? k :member) (do (w! (declared-member-facts v) false)
+                                                                (w! {:line (:line v)} false))
+                                     (identical? k :members) (doseq [y v] (w! (declared-member-facts y) false))
+                                     (or (identical? k :bodies) (identical? k :refused-methods)) (w! v true)
+                                     (and (map? v) (or (identical? k :sam)
+                                                       (and names? (or (identical? k :method) (identical? k :ctor) (identical? k :field)))))
+                                     (doseq [f (member-facts v)] (w! f true))
+                                     :else (w! v (contains? name-fields k))))
+                               (do (w! k names?) (out "=") (w! v names?)))
+                             (out " "))
+                           nil)
+                         nil m)
+              (out "}"))
+            ;; name?: is a string here a name (name-fields)?
+            (w! [x name?]
+              (cond
+                (nil? x) (out "nil")
+                (string? x) (if name? (name! x) (string! x false))
+                (keyword? x) (out (keyword-text x))
+                (instance? Boolean x) (out (if x "T" "F"))
+                (symbol? x) (do (meta! x) (out "'") (when-let [s (namespace x)] (name! s) (out "/")) (name! (name x)))
+                (map? x) (when-not (and (pos? (count x)) (again? x))
+                           (meta! x)
+                           (when (instance? arbace.lang.IRecord x) (never (str "a " (.getName (class x)) " in its code")))
+                           (pairs! x (or name? (contains? x :op)) left-out))
+                (coll? x) (when-not (and (pos? (count x)) (again? x))
+                            (meta! x)
+                            (out (cond (vector? x) "[" (set? x) "#{" :else "("))
+                            (reduce (fn [_ y] (w! y name?) (out " ")) nil x)
+                            (out ")"))
+                (instance? Long x) (do (out "l") (out x))
+                (instance? Integer x) (do (out "i") (out x))
+                (instance? Double x) (do (out "d") (out (Double/doubleToRawLongBits (double x))))
+                (instance? Float x) (do (out "f") (out (Float/floatToRawIntBits (float x))))
+                (instance? Character x) (do (out "c") (out (int (.charValue ^Character x))))
+                (number? x) (do (out (.getSimpleName (class x))) (out " ") (out (str x)))
+                (instance? arbace.lang.IAtom x) (do (out "atom") (when-not (again? x) (w! @x name?)))
+                (instance? arbace.lang.Delay x) (do (out "delay") (when-not (again? x) (w! @x name?)))
+                (var? x) (out (named-text "#'" (.toSymbol ^arbace.lang.Var x)))
+                (instance? arbace.lang.Namespace x) (out (named-text "ns:" (.-name ^arbace.lang.Namespace x)))
+                :else (never (str "a " (.getName (class x)) " in its code"))))]
+      (name! n)
+      (when d
+        (pairs! (dissoc d :state) false left-out)
+        (w! @(:state d) false))
+      {:text (.toString sb) :base (long (or @base 0)) :names names :name-index name-index :bindings binding-index})))
+
+;; ---------------------------------------------------------------------------------------------
+;; an answer as text: exact, its positions left out; short ones whole, others by their digest (DH3-D9)
+
+(def ^:private ^:const digest-from 72)
+
+(defn- value-text
+  "x (a question's arguments or its recorded answer) as text on one line, equal texts equal values: types told apart,
+  metadata but positions with it."
+  ^String [x]
+  (let [sb (StringBuilder.)]
+    (letfn [(w [x]
+              (when (instance? arbace.lang.IObj x)
+                (when-let [m (not-empty (reduce dissoc (meta x) positions))] (.append sb "^") (w m) (.append sb " ")))
+              (cond
+                (nil? x) (.append sb "nil")
+                (string? x) (do (.append sb "\"") (.append sb (quoted x)) (.append sb "\""))
+                (instance? Boolean x) (.append sb (str x))
+                (keyword? x) (.append sb (keyword-text x))
+                (symbol? x) (.append sb (named-text "'" x))
+                (instance? Long x) (.append sb (str x))
+                (number? x) (do (.append sb (.getSimpleName (class x))) (.append sb " ") (.append sb (str x)))
+                (instance? Character x) (do (.append sb "\\") (.append sb (int (.charValue ^Character x))))
+                (and (vector? x) (identical? ::door/binding (nth x 0 nil)))
+                (do (.append sb "\u0001B") (.append sb (str (nth x 1))) (.append sb "\u0001"))
+                (map? x) (do (.append sb "{")
+                             ;; (in the order of the keys' texts: = on maps ignores it, and no translation may read it: DH3-D7)
+                             (doseq [[k v] (sort-by first (map (fn [[k v]] [(value-text k) v]) x))]
+                               (.append sb ^String k) (.append sb " ") (w v) (.append sb " "))
+                             (.append sb "}"))
+                (set? x) (do (.append sb "#{") (doseq [t (sort (map value-text x))] (.append sb ^String t) (.append sb " ")) (.append sb "}"))
+                (or (sequential? x)) (do (.append sb (if (vector? x) "[" "(")) (doseq [y x] (w y) (.append sb " ")) (.append sb ")"))
+                :else (never (str "a " (.getName (class x)) " in an answer"))))]
+      (w x))
+    (.toString sb)))
+
+(defn- answer-text
+  "Recorded answer a (its value-text) for class text t, digested when long: the bindings' ids by their places in t; one t
+  does not hold by its order of first appearance over the entry's answers (absent, a HashMap of the walk over them): no
+  node of the class names it, but which captured local a constructor's argument is hangs on it (code/ctor-args)."
+  ^String [t ^HashMap absent ^String text]
+  (let [s (fill text (fn [_ ^String id]
+                       (or (.get ^HashMap (:bindings t) (Long/parseLong id))
+                           (.get absent id)
+                           (let [k (str "?" (.size absent))] (.put absent id k) k))))]
+    (if (< (.length s) digest-from) s (str "#" (sha256-hex s)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; a result as atoms (a line each) and tokens (a character each, but the large): read back without the reader
+
+(def ^:private ^:const wide 45000)   ; a number of this or more is two characters
+(def ^:private ^:const first-atom 16)
+
+(defn- put! [^StringBuilder sb ^long v]
+  (cond (< v 0) (throw (IllegalArgumentException. "put!"))
+        (< v wide) (.append sb (char v))
+        ;; 45000 to 55000: none is a surrogate
+        (< v (* 10000 32768)) (do (.append sb (char (+ wide (quot v 32768)))) (.append sb (char (rem v 32768))))
+        :else (never "a number too large in its result")))
+
+(defn- zigzag ^long [^long v] (if (neg? v) (dec (* -2 v)) (* 2 v)))
+(defn- unzigzag ^long [^long v] (if (odd? v) (- (quot (inc v) 2)) (quot v 2)))
+
+(defn- atom-line
+  "Atom x of a result as a line: its kind's letter, its text."
+  ^String [x name-text]
+  (cond
+    (string? x) (str "s" (name-text (quoted x)))
+    (symbol? x) (if-let [ns (namespace x)]
+                  (str "q" (name-text (quoted ns)) "\t" (name-text (quoted (name x))))
+                  (str "y" (name-text (quoted (name x)))))
+    (keyword? x) (if-let [ns (namespace x)]
+                   (str "K" (quoted ns) "\t" (quoted (name x)))
+                   (str "k" (quoted (name x))))
+    (instance? Long x) (str "l" x)
+    (instance? Integer x) (str "i" x)
+    (instance? Double x) (str "d" (Double/doubleToRawLongBits (double x)))
+    (instance? Float x) (str "f" (Float/floatToRawIntBits (float x)))
+    (instance? Character x) (str "c" (int (.charValue ^Character x)))
+    (or (instance? java.math.BigInteger x) (instance? arbace.lang.BigInt x) (instance? Short x) (instance? Byte x)
+        (instance? java.math.BigDecimal x) (instance? arbace.lang.Ratio x))
+    (never (str "a " (.getName (class x)) " in its result"))
+    :else (never (str "a " (.getName (class x)) " in its result"))))
+
+(defn- line-atom [^String l]
+  (let [s (.substring l 1)]
+    (case (.charAt l 0)
+      \s (unquoted s)
+      \y (symbol nil (unquoted s))
+      \q (let [i (.indexOf s "\t")] (symbol (unquoted (.substring s 0 i)) (unquoted (.substring s (inc i)))))
+      \k (keyword nil (unquoted s))
+      \K (let [i (.indexOf s "\t")] (keyword (unquoted (.substring s 0 i)) (unquoted (.substring s (inc i)))))
+      \l (Long/parseLong s)
+      \i (Integer/valueOf s)
+      \d (Double/longBitsToDouble (Long/parseLong s))
+      \f (Float/intBitsToFloat (Integer/parseInt s))
+      \c (char (Integer/parseInt s)))))
+
+(defn- encode
+  "Result x of class text t: [atoms tokens]; prefix, the class's literals' (Lit?12_), a hole."
+  [t ^String prefix x]
+  (let [atoms (ArrayList.) index (HashMap.) sb (StringBuilder.)
+        base (long (:base t))
+        ^HashMap name-index (:name-index t)
+        name-text (fn [^String s]
+                    (let [s (holed s (fn [^StringBuilder b id]
+                                       (if-let [i (.get name-index id)]
+                                         (do (.append b "\u0001I") (.append b (str i)) (.append b "\u0001"))
+                                         ;; (a number no name of the class's own text holds: an answer's, the same there)
+                                         (.append b ^String id))))]
+                      (if (.startsWith s prefix) (str "\u0001P\u0001" (.substring s (.length prefix))) s)))]
+    (letfn [(size! [^long k xs] (put! sb k) (put! sb (count xs)))
+            (atom! [x]
+              ;; (1 and 1.0, a symbol and a string of one text are different atoms: by class)
+              (let [k [(class x) (if (instance? Double x) (Double/doubleToRawLongBits (double x)) x)]
+                    i (or (.get index k)
+                          (let [i (.size atoms)] (.add atoms (atom-line x name-text)) (.put index k i) i))]
+                (put! sb (+ first-atom (long i)))))
+            (pairs! [m]
+              (reduce-kv (fn [_ k v]
+                           (if (and (identical? k :j2g/line) (or (instance? Integer v) (instance? Long v)))
+                             (do (put! sb (if (instance? Integer v) 9 10)) (put! sb (zigzag (- (long v) base))))
+                             (do (w k) (w v)))
+                           nil)
+                         nil m))
+            (w [x]
+              (when-let [m (and (instance? arbace.lang.IObj x) (meta x))]
+                (let [m (reduce dissoc m positions)]
+                  (when (pos? (count m)) (put! sb 8) (map! m))))
+              (cond
+                (nil? x) (put! sb 0)
+                (instance? Boolean x) (put! sb (if x 1 2))
+                (seq? x) (do (size! 3 x) (run! w x))
+                (vector? x) (do (size! 4 x) (run! w x))
+                (instance? arbace.lang.PersistentHashSet x) (do (size! 5 x) (run! w x))
+                (map? x) (map! x)
+                (coll? x) (never (str "a " (.getName (class x)) " in its result"))
+                :else (atom! x)))
+            (map! [m]
+              (size! (cond (instance? arbace.lang.PersistentArrayMap m) 6
+                           (instance? arbace.lang.PersistentHashMap m) 7
+                           :else (never (str "a " (.getName (class m)) " in its result")))
+                     m)
+              (pairs! m))]
+      (w x))
+    [atoms (.toString sb)]))
+
+(defn- decode
+  "encode's result again, from its atoms' lines and its tokens, for class text t with the literals' prefix."
+  [t ^String prefix ^objects lines ^String tokens]
+  (let [^ArrayList names (:names t)
+        base (long (:base t))
+        atoms (object-array (alength lines))
+        _ (dotimes [i (alength lines)]
+            (aset atoms i (line-atom (fill (aget lines i)
+                                           (fn [k ^String r] (if (= k \I) (.get names (Integer/parseInt r)) prefix))))))
+        at (int-array 1)]
+    (letfn [(next! []
+              (let [i (aget at 0) v (long (int (.charAt tokens i)))]
+                (if (< v wide)
+                  (do (aset at 0 (unchecked-inc-int i)) v)
+                  (do (aset at 0 (unchecked-add-int i 2))
+                      (+ (* (- v wide) 32768) (long (int (.charAt tokens (unchecked-inc-int i)))))))))
+            (items ^objects [^long n]
+              (let [xs (object-array n)] (dotimes [i n] (aset xs i (r))) xs))
+            (pairs [^long n]
+              (let [xs (object-array (* 2 n))]
+                (dotimes [i n]
+                  (let [k (long (next!))]
+                    (if (or (= k 9) (= k 10))
+                      (let [l (+ base (unzigzag (long (next!))))]
+                        (aset xs (* 2 i) :j2g/line)
+                        (aset xs (inc (* 2 i)) (if (= k 9) (Integer/valueOf (int l)) l)))
+                      (do (aset xs (* 2 i) (value k)) (aset xs (inc (* 2 i)) (r))))))
+                xs))
+            (r [] (value (next!)))
+            (value [k]
+              (let [k (long k)]
+                (if (>= k first-atom)
+                  (aget atoms (- k first-atom))
+                  (case (int k)
+                    0 nil
+                    1 true
+                    2 false
+                    3 (let [n (long (next!))] (if (zero? n) () (arbace.lang.PersistentList/create (java.util.Arrays/asList ^objects (items n)))))
+                    4 (vec (items (long (next!))))
+                    5 (set (items (long (next!))))
+                    6 (arbace.lang.PersistentArrayMap. ^objects (pairs (long (next!))))
+                    7 (arbace.lang.PersistentHashMap/create ^objects (pairs (long (next!))))
+                    8 (let [m (r)] (with-meta (r) m))))))]
+      (let [x (r)]
+        (when-not (= (aget at 0) (.length tokens)) (throw (ex-info "tokens left" {})))
+        x))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the files: DIR/KK/KEY (KK its first two digits), a line of the format and the key, one of the SHA-256 of what follows,
+;; the questions, the atoms, the tokens. Written under another name and renamed: a reader sees a whole entry or none.
+;; (As arbace.c2j.units' files; the two may share a namespace once neither moves: DH3-D11.)
+
+(defn- entry-file ^File [st ^String key ^long i]
+  (io/file (:dir st) (subs key 0 2) (if (zero? i) key (str key "." i))))
+
+(defn- read-entry
+  "The i-th entry of key: [questions atoms tokens], nil when there is none, ::damaged when its bytes are not those written.
+  An entry's time is its last use, to the hour (what bin/lib/j2g-classes.bash removes by)."
+  [st key i]
+  (let [f (entry-file st key i)]
+    (when-let [b (try (java.nio.file.Files/readAllBytes (.toPath f)) (catch java.io.IOException _ nil))]
+      (let [^objects ls (.split (String. ^bytes b "UTF-8") "\n" 3)]
+        (if (and (= 3 (alength ls)) (= (aget ls 0) (str format-version " " key)) (= (aget ls 1) (sha256-hex (aget ls 2))))
+          (let [^objects ps (.split ^String (aget ls 2) "\u0002" 3)]
+            (if (= 3 (alength ps)) [(aget ps 0) (aget ps 1) (aget ps 2)] ::damaged))
+          ::damaged)))))
+
+(defn- used!
+  "Marks the i-th entry of key used now."
+  [st key i]
+  (let [f (entry-file st key i) now (System/currentTimeMillis)]
+    (when (< (.lastModified f) (- now 3600000)) (.setLastModified f now))))
+
+(defn- write-entry! [st key i [questions atoms tokens]]
+  (let [f (entry-file st key i)
+        payload (str questions "\u0002" atoms "\u0002" tokens)
+        _ (.mkdirs (.getParentFile f))
+        t (File/createTempFile "new-" ".tmp" (.getParentFile f))]
+    (try (spit t (str format-version " " key "\n" (sha256-hex payload) "\n" payload))
+         (when-not (.renameTo t f) (throw (java.io.IOException. "not renamed")))
+         (finally (.delete t)))))
+
+(defn- kept!
+  "Writes entry e as the i-th of key: true, or false where it is not to be, counted: the store cannot be written (a miss, never an
+  error), or j2g's sources moved since the run started (:moved of arbace.build.running/code; asked again after a second: every
+  namespace is loaded before the store is opened, so what is made meanwhile is still the stamped code's)."
+  [st key i e]
+  (let [count! (fn [k] (get (swap! (:counts st) update k (fnil inc 0)) k))
+        ^longs at (:asked-at st)
+        now (System/nanoTime)
+        why (or @(:stopped st)
+                (when (or (zero? (aget at 0)) (> (- now (aget at 0)) 1000000000))
+                  (aset at 0 now)
+                  (when-let [why (when-let [f (:moved st)] (f))]
+                    (when (compare-and-set! (:stopped st) nil why) (println "j2g: classes: nothing more is written to the store:" why))
+                    why)))]
+    (if why
+      (do (count! :unwritten) false)
+      (try (write-entry! st key i e) true
+           (catch java.io.IOException x
+             (when (= 1 (count! :unwritten)) (println (str "j2g: classes: not written, the run going on: " (entry-file st key i) ": " x)))
+             false)))))
+
+(defn- wrong!
+  "Ends the run for the kept i-th entry of key, which is not what its class is translated to: removed first, so that the next run
+  translates the class."
+  [st key i why]
+  (let [f (entry-file st key i)]
+    (.delete f)
+    (throw (ex-info (str "j2g: classes: " why ": " f (if (.exists f) ", which could not be removed" ", removed")
+                         "; what else " (:dir st) " holds may be wrong too: remove it") {}))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the questions of an entry: a line of a question's name after a tab, then a line for each of its arguments and answer
+
+(defn- live-answer
+  "value-text of the present world's answer to question q (a symbol) of the arguments args-text prints; kept for the run,
+  as one question is many classes'."
+  ^String [st q ^String args-text]
+  (let [^ConcurrentHashMap m (:answers st) k (str q " " args-text)]
+    (or (.get m k)
+        (let [a (value-text (door/answer q (read-string args-text)))]
+          (.put m k a)
+          a))))
+
+(defn- questions-text
+  "The questions a translation asked (with-class's map) with their answers, for an entry of class text t."
+  ^String [st t ^java.util.LinkedHashMap asked]
+  (let [sb (StringBuilder.)
+        hole (fn [^StringBuilder b id]
+               (if-let [i (.get ^HashMap (:name-index t) id)]
+                 (do (.append b "\u0001I") (.append b (str i)) (.append b "\u0001"))
+                 (.append b ^String id)))
+        absent (HashMap.)
+        by-q (java.util.LinkedHashMap.)]
+    (doseq [^java.util.Map$Entry e (.entrySet asked)]
+      (let [[q args] (.getKey e)]
+        (when-not (contains? @door/questions q) (never (str "it asked " q ", which only its own code answers")))
+        (.add ^ArrayList (or (.get by-q q) (let [l (ArrayList.)] (.put by-q q l) l)) [args (aget ^objects (.getValue e) 3)])))
+    (doseq [^java.util.Map$Entry e (.entrySet by-q)]
+      (.append sb "\t") (.append sb (str (.getKey e))) (.append sb "\n")
+      (doseq [[args a] (.getValue e)]
+        (let [args-text (pr-str args)]
+          (when (re-find #"[\u0001\u0002]" args-text) (never "a question's argument holding the holes' mark"))
+          (.put ^ConcurrentHashMap (:answers st) (str (.getKey e) " " args-text) (value-text a))
+          (.append sb (holed args-text hole))
+          (.append sb "\t")
+          (.append sb (holed (answer-text t absent (value-text a)) hole))
+          (.append sb "\n"))))
+    (.toString sb)))
+
+(defn- answered?
+  "Does the present world answer every question of an entry (its text) as the entry holds, for class text t?"
+  [st t ^String text]
+  (let [text (fill text (fn [_ ^String i] (.get ^ArrayList (:names t) (Integer/parseInt i))))
+        n (.length text)
+        absent (HashMap.)]
+    (loop [at 0 q nil]
+      (if (< at n)
+        (let [end (.indexOf text "\n" at)]
+          (if (= \tab (.charAt text at))
+            (let [q (symbol (.substring text (inc at) end))]
+              (and (contains? @door/questions q) (recur (inc end) q)))
+            (let [tab (.indexOf text "\t" at)]
+              (and (= (.substring text (inc tab) end)
+                      (answer-text t absent (live-answer st q (.substring text at tab))))
+                   (recur (inc end) q)))))
+        true))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the store
+
+(defn- required
+  "The namespaces the ns form f requires."
+  [f]
+  (for [c (rest f) :when (and (seq? c) (#{:require :use} (first c)))
+        s (rest c)
+        l (cond (symbol? s) [s]
+                (vector? s) [(first s)]
+                (seq? s) (map #(symbol (str (first s) "." (if (coll? %) (first %) %))) (rest s)))]
+    l))
+
+(defn code-sources
+  "The code of namespace root on the class path's directories path (ARBACE_PATH's text): the paths of its source, of
+  those of the namespaces it requires, transitively, and of arbace.core's files; nil when one is not there."
+  [root ^String path]
+  (let [dirs (remove str/blank? (str/split (or path "") #":"))
+        find-file (fn [p] (some #(let [f (io/file % p)] (when (.isFile f) f)) dirs))
+        path-of #(str (-> (str %) (str/replace "." "/") (str/replace "-" "_")) ".ae")
+        core (some (fn [d] (seq (filter #(re-matches #"core.*\.ae" (.getName ^File %)) (.listFiles (io/file d "arbace"))))) dirs)]
+    (when core
+      (loop [todo [root] seen (into (sorted-map) (map (fn [^File f] [(str "arbace/" (.getName f)) true])) core)]
+        (if-let [n (first todo)]
+          (let [p (path-of n)]
+            (if (contains? seen p)
+              (recur (rest todo) seen)
+              (when-let [f (find-file p)]
+                (recur (concat (rest todo) (required (binding [*read-eval* false] (read-string (slurp f))))) (assoc seen p true)))))
+          (vec (keys seen)))))))
+
+(def kept-fields "What an entry holds of arbace.j2g.main/apart's result." [:forms :lits :ups :lambdas :cuts :races :out :frames])
+
+(defn open
+  "A store in directory dir for one run, or a string: why it cannot be used. sources: the text of the code that makes the
+  results ([path bytes] ...), facts: what the run knows that no question tells, each as data. check: of 16 kept classes how
+  many are translated again and compared, a difference an error (0 none, 16 every one), turn: which first. moved: a fn, nil
+  while sources are the code that runs, else why they are not (arbace.build.running/code's), then nothing is written."
+  [dir sources facts {:keys [check turn report moved]}]
+  (let [runtime (:runtime *arbace-version*)]
+    (cond
+      (not (.isAbsolute (io/file dir))) (str dir " is not an absolute path (bin/lib/j2g-classes.bash gives one)")
+      (nil? runtime) "the host's version names no runtime key"
+      (empty? sources) "j2g's sources are not on ARBACE_PATH"
+      :else
+      {:dir dir :check (long (or check 1)) :turn (long (or turn 0)) :report report
+       :code-key (sha256-hex (str format-version "\n" runtime "\n" (value-text facts) "\n"
+                                  (str/join "\n" (for [[p b] sources] (str p " " (sha256-hex (String. ^bytes b "UTF-8")))))))
+       :answers (ConcurrentHashMap.)
+       :rows (when report (ArrayList.)) :moved moved :stopped (atom nil) :asked-at (long-array 1)
+       :counts (atom {}) :never (atom {}) :ns (long-array 4)})))
+
+(defn- count! [st k] (swap! (:counts st) update k (fnil inc 0)))
+
+(defn- lap!
+  "Adds the time since t to st's time i (of every thread); the time now."
+  ^long [st i ^long t]
+  (let [^longs ns (:ns st) now (System/nanoTime)] (locking ns (aset ns (int i) (+ (aget ns (int i)) (- now t)))) now))
+
+(defn- checked?
+  "Is the kept class of key among those translated again: check of the sixteen its key's third digit names, from turn."
+  [st ^String key]
+  (< (mod (- (Character/digit (.charAt key 2) 16) (long (:turn st))) 16) (long (:check st))))
+
+(defn- found
+  "The result kept for class text t under key whose questions the world answers as then: [i entry], else [i nil], i the
+  place for a new entry: the first free, else the one longest unused."
+  [st t key]
+  (loop [i 0 free nil]
+    (if (< i (long max-lists))
+      (let [e (read-entry st key i)]
+        (cond
+          (nil? e) [(or free i) nil]
+          (= ::damaged e) (do (count! st :damaged)
+                              (when (<= (long (:damaged @(:counts st))) 3)
+                                (println "j2g: classes: a damaged entry refused, its class translated again:" (str (entry-file st key i))))
+                              (recur (inc i) (or free i)))
+          (try (answered? st t (nth e 0))
+               ;; (a question its text no longer reads as, a hole it has no number for)
+               (catch Exception _ (count! st :unreadable) false))
+          [i e]
+          :else (recur (inc i) free)))
+      [(or free (apply min-key #(.lastModified (entry-file st key %)) (range max-lists))) nil])))
+
+(defn- entry-of
+  "The entry of result r of class text t, that asked asked."
+  [st t asked r]
+  (let [[^ArrayList atoms tokens] (encode t (:lit-prefix r) (mapv #(get r %) kept-fields))]
+    [(questions-text st t asked) (str/join "\n" atoms) tokens]))
+
+(defn- result-of [t prefix [_ ^String atoms tokens]]
+  (assoc (zipmap kept-fields (decode t prefix (.split atoms "\n" -1) tokens)) :lit-prefix prefix))
+
+(defn- like?
+  "Is what a restore made (a) the translation's (b), value for value, kind for kind, metadata with it but positions?"
+  [a b]
+  (let [mt (fn [x] (when (instance? arbace.lang.IObj x) (not-empty (reduce dissoc (meta x) positions))))
+        kind (fn [x] (cond (seq? x) :list (vector? x) :vector (map? x) :map (set? x) :set :else (class x)))]
+    (and (= (kind a) (kind b))
+         (let [ma (mt a) mb (mt b)] (or (and (nil? ma) (nil? mb)) (like? ma mb)))
+         (case (kind a)
+           (:list :vector) (and (= (count a) (count b)) (every? true? (map like? a b)))
+           ;; (in the order of their entries too, in which the merge and the writer walk them)
+           :map (and (= (count a) (count b)) (every? true? (map (fn [x y] (and (like? (key x) (key y)) (like? (val x) (val y)))) a b)))
+           :set (= a b)
+           (or (= a b) (and (float? a) (= (Double/doubleToRawLongBits (double a)) (Double/doubleToRawLongBits (double b)))))))))
+
+(defn class-result
+  "The result of class n (arbace.j2g.main/apart's), its literals' prefix prefix: kept, or (translate asked) with its
+  questions counted in asked (door/with-class's map) and kept."
+  [st n prefix translate]
+  (let [t0 (System/nanoTime)
+        row! (fn [what key] (when-let [^ArrayList r (:rows st)] (locking r (.add r (str n "\t" what "\t" key)))))
+        never! (fn [why] (count! st :never) (swap! (:never st) update why (fnil inc 0)) (row! (str "never: " why) nil))
+        refused (fn [f] (try (f) (catch arbace.lang.ExceptionInfo e (if-let [why (::never (ex-data e))] {::never why} (throw e)))))
+        t (refused #(class-text n (a/decl n)))]
+    (if-let [why (::never t)]
+      (do (never! why) (translate nil))
+      (let [key (sha256-hex (str (:code-key st) "\n" (:text t)))
+            t1 (lap! st 0 t0)
+            [i e] (found st t key)
+            r (when e
+                (try (result-of t prefix e)
+                     (catch Exception _ (count! st :unreadable) nil)))
+            t2 (lap! st 1 t1)]
+        (if (and r (not (checked? st key)))
+          (do (used! st key i) (count! st :kept) (row! "kept" key)
+              (assoc r :secs (/ (Math/round (/ (- t2 t0) 1e7)) 100.0)))
+          (let [asked (java.util.LinkedHashMap.)
+                new (translate asked)
+                t3 (System/nanoTime)
+                entry (if (:error new) {::never "its translation failed"} (refused #(entry-of st t asked new)))]
+            (cond
+              (::never entry) (if r
+                                (wrong! st key i (str n " is kept and may not be (" (::never entry) ")"))
+                                (never! (::never entry)))
+              r (if (and (= entry e) (every? #(like? (get r %) (get new %)) kept-fields))
+                  (do (used! st key i) (count! st :kept) (count! st :checked) (row! "kept, checked" key))
+                  (wrong! st key i (str "what is kept of " n " is not its translation")))
+              :else (do (count! st :translated) (row! (if (kept! st key i entry) "translated" "translated, not written") key)))
+            (lap! st 2 t3)
+            new))))))
+
+(defn finish
+  "Says what became of the classes; writes the report."
+  [st]
+  (let [{:keys [kept checked translated never damaged unreadable unwritten]} @(:counts st)
+        ^longs ns (:ns st)
+        s (fn [i] (format "%.1f" (/ (aget ns (int i)) 1e9)))]
+    (println (str "j2g: classes: " (or kept 0) " kept (" (or checked 0) " of them translated again and the same), "
+                  (or translated 0) " translated and kept, " (or never 0) " never kept, "
+                  (or damaged 0) " damaged, " (or unreadable 0) " unreadable, " (or unwritten 0) " not written; in all threads " (s 0) " s of keys, " (s 1)
+                  " s of lookups, " (s 2) " s of writes: " (:dir st)))
+    (doseq [[why n] (sort-by (comp - val) @(:never st))] (println (str "j2g: classes: never kept: " n ": " why)))
+    (when-let [f (:report st)] (spit f (str (str/join "\n" (sort (:rows st))) "\n")))))

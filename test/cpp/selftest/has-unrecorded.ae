@@ -1,0 +1,46 @@
+;; after-tag 401 (the user, 2026-12-22: "refuse an unrecorded name by name, after a census"): the native C++ reader's refusal of a
+;; __has_* question whose name has no recorded answer (arbace.repr.c.pp/has-answer under arbace.repr.cpp.host/config's :has-refuse),
+;; in both modes: the reader once answered it 0 with no word (`static_assert(__has_builtin(__builtin_abs), "")` read as
+;; `static_assert(0, "")`, where g++ answers 1). Each program of DIR (the first argument) is read; `want` is the refusal's message, or
+;; the number of top-level forms where the file is read to its end. Then the collector: pp-check's :missing set gathers the name
+;; instead of refusing (its --add-missing). Read with the Clojure reader.
+(ns cpp-selftest-has-unrecorded
+  (:require [arbace.repr.cpp :as rc] [arbace.repr.c.pp :as pp] [arbace.repr.cpp.host :as host] [arbace.string :as str]))
+
+(defn- refusal [where op nm k]
+  (str where ": " op "(" nm ") has no recorded answer (bin/repr-cpp has-add " k ":" nm ")"))
+
+(def want
+  {"in-if.cpp" (refusal "in-if.cpp:1:5" "__has_builtin" "__builtin_arbace_unrecorded_401" "__has_builtin")
+   ;; outside a directive (after-tag 400's answer, g++'s): refused alike, written or from a macro
+   "outside.cpp" (refusal "outside.cpp:2:15" "__has_builtin" "__builtin_arbace_unrecorded_401" "__has_builtin")
+   "outside-macro.cpp" (refusal "outside-macro.cpp:3:16" "__has_builtin" "__builtin_arbace_unrecorded_401" "__has_builtin")
+   ;; __has_extension asks its own row since after-tag 446 (review 495's F3), so has-add's key is __has_extension (it asked
+   ;; __has_feature's before)
+   "extension.cpp" (refusal "extension.cpp:1:5" "__has_extension" "cxx_arbace_unrecorded_401" "__has_extension")
+   "cpp-attribute.cpp" (refusal "cpp-attribute.cpp:1:5" "__has_cpp_attribute" "gnu::arbace_unrecorded_401" "__has_cpp_attribute")
+   "attribute.cpp" (refusal "attribute.cpp:1:33" "__has_attribute" "arbace_unrecorded_401" "__has_attribute")
+   "in-header.cpp" (refusal "header.h:2:5" "__has_feature" "arbace_unrecorded_401" "__has_feature")
+   ;; the operand is answered as the #if line is expanded, before `||` is evaluated (libcpp's too): the lookup refuses
+   "short-circuit.cpp" (refusal "short-circuit.cpp:1:10" "__has_builtin" "__builtin_arbace_unrecorded_401" "__has_builtin")
+   ;; read to their ends: a group not taken asks nothing; recorded names are answered
+   "not-taken.cpp" 1 "recorded.cpp" 2})
+
+(let [dir (first *command-line-args*) bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm msg))
+      files (sort (filter #(str/ends-with? % ".cpp") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))))]
+  (check (= files (sort (keys want))) "programs" (str (count files)))
+  (doseq [nm files full [false true]]
+    (let [w (want nm)
+          r (try (rc/read-cpp-native (str dir "/" nm) nm "gnu++20" [] full) (catch Throwable x {:crash (str x)}))
+          got (cond (:crash r) (str "crash: " (:crash r)) (= :has-unrecorded (:refused r)) (:message r) (:refused r) (str r) :else (count (:forms r)))]
+      (check (= w got) (str nm (when full " :full")) (if (number? got) (str got " forms") (str "refused: " got)))))
+  ;; pp-check's collector (its :missing set, --add-missing): the names gathered, the file preprocessed to its end, no refusal
+  (let [s (java.util.HashSet.)
+        cfg (assoc (host/config (host/load-host (host/gxx-dir) "gxx") (host/file-config [] "gnu++20") dir) :missing s)
+        r (try (pp/preprocess cfg "in-header.cpp") (catch Throwable x {:crash (str x)}))]
+    (check (and (not (:crash r)) (= #{["__has_feature" "arbace_unrecorded_401"]} (set s))) "collector"
+           (str (or (:crash r) (str (count (:tokens r)) " tokens")) ", gathered " (pr-str (set s)))))
+  (println "has-unrecorded:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))
