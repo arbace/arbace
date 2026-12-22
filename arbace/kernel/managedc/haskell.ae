@@ -1,0 +1,656 @@
+(ns arbace.kernel.managedc.haskell
+  "The managed dialect's compiler for Haskell (doc/core/SPEC.md §32.30, §32.32): a :frames target over hsi's machine (go/arbace/hs, and
+  go/arbace/hscompiled, the file of that package this target needs). A function is a Go function of its free values and parameters, each of
+  the Go type its representation gives; where it waits, a case frame of hsi's holds its live values and a continuation's Go function; a
+  thunk's entry, its blackhole and its update are hsi's Enter, an unknown call AotApp, a primop or a foreign call the node hsi's compiler
+  makes of the STG form (MC-34) unless it is one Go operator (operators below).
+
+    emit ROOT SRC PREFIX KINDS LIST      each module of LIST (UNIT:MODULE TAB DUMP TAB SELECTION a line) as the package PREFIX/NAME (arbace/X/NAME)
+                                         under SRC/go/: of the dump (hsi's STG forms) the closures SELECTION names (a line \"fn TAB KEY TAB
+                                         SHAPE\" each, hsi's AOT registry's key and shape), lowered by arbace.kernel.haskell; KINDS the primops'
+                                         kinds as the driver prints them (MC_PRIMKINDS=1). A line a package: NAME TAB PATH TAB CLOSURES
+    census ROOT KINDS LIST               each closure of LIST: ok, or why it is refused; nothing written
+    refused ROOT FILE                    FILE's :haskell units, each refused with its message"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.haskell :as hk]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [decl! memo! mutant? refuse tagged]]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private value 'hs/Value)
+(def ^:private m-param (tagged 'm '(* hs/Machine)))
+(def ^:private env-param (tagged 'env '(slice hs/Value)))
+(def ^:private results '[hs/Expr (slice hs/Value)])
+(def ^:private no-value "What a value left in the machine is given by." ['(return nil nil)])
+(def ^:dynamic *kinds* "A primop's name -> \"ctl\" (a machine transition), \"many\" or \"val\"." {})
+(def ^:dynamic *top* "The top-level closure being compiled, by name." "")
+
+(defn- note! [k x] (swap! em/*u* update k (fnil conj []) x) nil)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a value's Go type
+
+(defn- rep-type "The Go type of hsi's value of representation REP (go/arbace/hs/value.ae)." [rep]
+  (case rep
+    (:int :int8 :int16 :int32 :int64 :char) 'int64
+    (:word :word8 :word16 :word32 :word64 :addr) 'uint64
+    :double 'float64 :float 'float32
+    value))
+
+(def ^:private lit-type
+  '{int int64 int8 int64 int16 int64 int32 int64 int64 int64 char int64 word uint64 word8 uint64 word16 uint64 word32 uint64 word64 uint64
+    nulladdr uint64 str uint64 label uint64 double float64 float float32})
+
+(defn- datum-type [d] (if (= 'rubbish (first d)) (rep-type (last d)) (lit-type (first d) value)))
+
+(def ^:private operators
+  "The primops that are one Go operator on Go values: NAME -> [OPERANDS' TYPES RESULT FORM-OF], a comparison's result :test. A Char#
+  compares as a word (chr# of a negative Int# is above every character), as hsi's and GHC's do."
+  (let [i 'int64 w 'uint64 d 'float64
+        bin (fn [s] (fn [a b] (list s a b)))
+        fl (fn [s] (fn [a b] (list 'conv 'float64 (list s a b))))
+        cmp {"==" '== "/=" '!= "<" '< "<=" '<= ">" '> ">=" '>=}
+        cmp2 {"eq" '== "ne" '!= "lt" '< "le" '<= "gt" '> "ge" '>=}
+        to (fn [t t2] (fn [a] (if (= t t2) a (list 'conv t2 (list 'conv t a)))))]
+    (into {"+#" [[i i] i (bin '+)] "-#" [[i i] i (bin '-)] "*#" [[i i] i (bin '*)]
+           "andI#" [[i i] i (bin 'bit-and)] "orI#" [[i i] i (bin 'bit-or)] "xorI#" [[i i] i (bin 'bit-xor)]
+           "plusWord#" [[w w] w (bin '+)] "minusWord#" [[w w] w (bin '-)] "timesWord#" [[w w] w (bin '*)]
+           "and#" [[w w] w (bin 'bit-and)] "or#" [[w w] w (bin 'bit-or)] "xor#" [[w w] w (bin 'bit-xor)]
+           "negateInt#" [[i] i (fn [a] (list '- a))]
+           "int2Word#" [[i] w (fn [a] (list 'conv w a))] "word2Int#" [[w] i (fn [a] (list 'conv i a))]
+           "chr#" [[i] i identity] "ord#" [[i] i identity] "int2Double#" [[i] d (fn [a] (list 'conv d a))]
+           "+##" [[d d] d (fl '+)] "-##" [[d d] d (fl '-)] "*##" [[d d] d (fl '*)] "/##" [[d d] d (fl '/)]
+           "narrow8Word#" [[w] w (to 'uint8 w)] "narrow16Word#" [[w] w (to 'uint16 w)] "narrow32Word#" [[w] w (to 'uint32 w)]
+           "narrow8Int#" [[i] i (to 'int8 i)] "narrow16Int#" [[i] i (to 'int16 i)] "narrow32Int#" [[i] i (to 'int32 i)]}
+          (concat (for [[n s] cmp [h t] {"#" i "##" d}] [(str n h) [[t t] :test (bin s)]])
+                  (for [[n s] cmp2 h ["Word" "Char" "Addr"] :let [t w]] [(str n h "#") [[t t] :test (bin s)]])))))
+
+(defn- operator "The row of operation O when it is one Go operator, or nil." [o] (operators (:primop (:attrs o))))
+
+(defn- vars-of-label "The binders of the join point of label L." [l]
+  (let [[b i] (.get (mc/hm :ctl) [:label l])]
+    (when-not b (refuse "no scf.block of the label " l))
+    (if (:labels (:attrs b)) (nth (:vars (:attrs b)) i) (:vars (:attrs b)))))
+
+(defn- binder-rep [at i] (if (= :multi (:on at)) (or (second (get-in at [:binders 0 i])) (second (:binder at))) (second (:binder at))))
+
+(declare type-of)
+
+(defn- param-type [{:keys [of region j]}]
+  (let [at (:attrs of)]
+    (case (:op of)
+      obj.closure (rep-type (second (nth (:params at) j)))
+      scf.switch (rep-type (second (get-in at [:binders region j])))
+      scf.block (let [ls (or (:labels at) [(:label at)])] (rep-type (second (nth (vars-of-label (nth ls (dec (long region)))) j))))
+      scf.loop (rep-type (second (nth (vars-of-label (:label at)) j)))
+      value)))
+
+(defn- used-type "V's type by the use that binds it." [v]
+  (or (some (fn [{:keys [op i raw in]}]
+              (let [at (:attrs (k/op-opts raw))]
+                (case op
+                  scf.switch (rep-type (binder-rep at i))
+                  scf.yield (when-let [r (nth (:ress in) i nil)] (type-of r))
+                  (scf.break scf.continue) (rep-type (second (nth (vars-of-label (:label at)) i)))
+                  nil)))
+            (mc/uses-of v))
+      value))
+
+(defn- type-of* [v]
+  (let [d (mc/def-of v) at (:attrs d) i (.indexOf ^java.util.List (or (:res d) []) v)]
+    (if (:param d)
+      (param-type d)
+      (if-let [[_ r] (operator d)]
+        (if (= :test r) 'int64 r)
+        (case (:op d)
+          core.const (datum-type (:datum at))
+          core.undef (datum-type (:datum at))
+          flat.global 'uint64
+          obj.box (if (:unbox at) (rep-type (second (get-in at [:binders 0 0]))) value)
+          (obj.new obj.closure lazy.thunk unit.global-get) value
+          (place.cell place.cell-get) (if (:primop at) (used-type v) value)
+          scf.switch (if (:flat at) (rep-type (second (get-in at [:binders 0 i]))) (used-type v))
+          (used-type v))))))
+
+(defn- type-of [v]
+  (let [m (mc/hm :ctl)] (or (.get m [:type v]) (let [t (type-of* v)] (.put m [:type v] t) t))))
+
+(defn- as-type "Expression E of Go type FROM as TO." [e from to]
+  (cond (= from to) e
+        (= to value) (list 'conv value e)
+        ;; a literal of the other sign: Go's constants do not wrap
+        (and (seq? e) (= 'conv (first e)) (contains? '#{int64 uint64} to) (integer? (last e)) (neg? (last e))) (as-type (list 'conv value e) value to)
+        (= from value) (case to int64 (list 'hs/AotI e) uint64 (list 'hs/AotW e) float64 (list 'hs/AotD e) float32 (list 'hs/MCF e))
+        (and (contains? '#{int64 uint64} from) (contains? '#{int64 uint64} to)) (list 'conv to e)
+        :else (refuse "a value of the Go type " from " where " to " is due")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; names, literals, constructors: variables of the package, set by its setup
+
+(defn- text "STG form X as hsi's helper writes it." [x] (str/trim-newline (hk/print-stg [x])))
+(defn- global [nm] (memo! [:global nm] "G" '(* hs/Global) (list '.Global 'C nm) true))
+(defn- dcon [nm] (memo! [:dc nm] "D" '(* hs/DataCon) (list '.DC 'C nm) true))
+
+(defn- literal "Literal D as an expression of its type." [d]
+  (let [[h n] d t (datum-type d)
+        late (fn [how] (memo! [:lit d] "s" t how true))
+        form (text d)]
+    (case t
+      int64 (if (= 'rubbish h) '(conv int64 0)
+              (if (contains? '#{int int64 char} h) (if (<= Long/MIN_VALUE n Long/MAX_VALUE) (list 'conv 'int64 (long n)) (late (list 'hs/AotI (list '.Lit 'C form))))
+                (late (list 'hs/AotI (list '.Lit 'C form)))))
+      uint64 (cond (contains? '#{rubbish nulladdr} h) '(conv uint64 0)
+                   (and (contains? '#{word word64} h) (<= 0 n Long/MAX_VALUE)) (list 'conv 'uint64 (long n))
+                   :else (late (list '.Addr 'C form)))
+      float64 (late (list 'hs/AotD (list '.Lit 'C form)))
+      float32 (late (list 'hs/MCF (list '.Lit 'C form)))
+      (late (list '.Lit 'C form)))))
+
+(defn- literal-as
+  "Literal D as a constant of the Go type T, a case's label: a Char# is a word in STG's representations and its literal an int64."
+  [d t]
+  (let [f (datum-type d) e (literal d)]
+    (cond (= f t) e
+          (and (seq? e) (= 'conv (first e)) (contains? '#{int64 uint64} t) (<= 0 (long (last e)))) (list 'conv t (last e))
+          :else (as-type e f t))))
+
+(defn- con "Constructor TAG over the expressions ES: [EXPRESSION CONSTANT?]." [tag es const?]
+  (let [d (dcon tag) n (count es)]
+    (cond (zero? n) [(memo! [:con0 tag] "N" value (list '.NewCon0 'm d) true) true]
+          const? [(memo! [:con tag es] "K" value (list 'hs/MCCon1 d (first es)) true) true]
+          (<= n 2) [(list* (symbol (str "hs/MCCon" n)) d es) false]
+          :else [(list* 'hs/MCConN d es) false])))
+
+(defn- constant? [o]
+  (let [at (:attrs o)]
+    (and (not (:primop at))
+         (case (:op o)
+           (unit.global-get core.const flat.global core.undef core.fn-ref) true
+           obj.box (boolean (and (:box at) (= 'core.const (:op (mc/def-of (first (:args o)))))))
+           obj.new (empty? (:args o))
+           obj.closure (empty? (:free (mc/function-of (first (:res o)))))
+           false))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; frames and functions
+
+(defn- sym+ [s x] (symbol (str s x)))
+(defn- typed [s] (tagged s (or (em/var-type s) value)))
+(defn- in-slots "The statements that put ES in slots E, which FORM makes, then AFTER." [e form es after]
+  (list* 'let [e form] (concat (map-indexed (fn [i x] (list 'aset e i x)) es) after)))
+(defn- from-slots "The bindings of variables SS from E's slots on from I." [ss e i]
+  (vec (mapcat (fn [s j] [s (as-type (list 'aget e j) value (or (em/var-type s) value))]) ss (range i 1000000))))
+(defn- slots [n] (if (zero? (long n)) nil (list '.MCSlots 'm n)))
+
+(defn- function-body [body] (concat body (when-not (and (seq? (last body)) (= 'return (first (last body)))) ['(panic "managedc: past a function's end")])))
+(defn- func! [nm params body]
+  (decl! (list* 'go/func nm (into [m-param] (map typed params)) :results results (function-body body))))
+
+(defn- entry! "The code that takes function NM's values SS from its slots, and the package's variable NMn of it." [nm ss]
+  (decl! (list 'go/func (sym+ nm "e") [m-param env-param] :results results
+               (list 'let (from-slots ss 'env 0) '(.MCFree m env) (list 'return (list* nm 'm ss)))))
+  (decl! (list 'go/var (tagged (sym+ nm "n") 'hs/Expr)))
+  (note! :entries [nm (sym+ nm "n") (list 'hs/MCEntry (sym+ nm "e") (count ss))]))
+
+(defn- atom? [e] (or (symbol? e) (and (seq? e) (= 'conv (first e)) (not (coll? (last e)))) (and (seq? e) (= '.GV (first e)))))
+(defn- in-vars "Expressions ES as variables or constants: [STATEMENTS ES]." [es]
+  (let [xs (mapv (fn [e] (if (atom? e) [nil e] (let [s (em/fresh "t")] [[:bind s e] s]))) es)]
+    [(vec (keep first xs)) (mapv second xs)]))
+
+(defn- go-to "The statements that run function NM on ES: on Go's stack while the machine allows, else by its trampoline." [nm es]
+  (let [[ss es] (in-vars es)]
+    (conj ss (list 'when '(.MCGo m) (list 'return (list* nm 'm es)))
+          (if (empty? es) (list 'return (sym+ nm "n") nil) (in-slots 'env2 (slots (count es)) es [(list 'return (sym+ nm "n") 'env2)])))))
+
+(defn- update-flag [{:keys [op attrs]}]
+  (cond (:single attrs) (list 'conv 'byte (int \s)) (and (= 'lazy.thunk op) (:update attrs) (not (mutant? "no-update"))) (list 'conv 'byte (int \u)) :else (list 'conv 'byte (int \r))))
+
+(defn- function! [{:keys [name op free]} fs ps body]
+  (func! name (concat fs ps) (if (and (mutant? "no-blackhole") (= 'lazy.thunk (:op op))) (cons '(.MCNoBlackhole m) body) body))
+  (entry! name (concat fs ps))
+  (when-not (:top op)
+    (decl! (list 'go/var (tagged (sym+ name "l") '(* hs/Lambda))))
+    (note! :lambdas (list 'set! (sym+ name "l")
+                          (list '.Lambda 'C (or (first (:bind (:attrs op))) *top*) (update-flag op) (count fs) (count ps) (sym+ name "n"))))))
+
+(defn- close [{:keys [name op]} es]
+  (let [l (sym+ name "l") n (count es)]
+    (cond (and (zero? n) (= 'obj.closure (:op op)))
+          (or (get-in @em/*u* [:memo [:closed name]])
+              (let [s (em/fresh "F")] (swap! em/*u* assoc-in [:memo [:closed name]] s) (decl! (list 'go/var (tagged s value)))
+                   (note! :statics (list 'set! s (list 'hs/MCCloN l))) s))
+          (<= 1 n 3) (list* (symbol (str "hs/MCClo" n)) l es)
+          :else (list* 'hs/MCCloN l es))))
+
+(defn- enter [{:keys [name free params n]} given args]
+  (let [args (if (= (count args) n) args (vec (take n (concat args (map #(as-type '(conv hs/Value nil) value (type-of %)) (drop (count args) params))))))]
+    (cond (empty? free) (go-to name args)
+          (vector? given) (go-to name (concat given args))
+          :else (let [e (em/fresh "t") [ss args] (in-vars args)]
+                  (into ss [(list* 'let [e (list '.-Free (list 'assert '(* hs/Fun) given))]
+                                   (em/block (go-to name (concat (map-indexed (fn [i v] (as-type (list 'aget e i) value (type-of v))) free) args))))])))))
+
+(defn- push [{:keys [name live]}]
+  (if (empty? live) (list '.PushCase 'm (sym+ name "c") nil)
+    (in-slots 'env2 (slots (count live)) live [(list '.PushCase 'm (sym+ name "c") 'env2)])))
+
+(defn- cont! [{:keys [name params live body]} uses]
+  (func! name (concat params live) body)
+  (when (contains? uses :again) (entry! name (concat params live)))
+  (when (contains? uses :push)
+    (let [n (count params)
+          ps (case n 0 [] 1 [(first params) (as-type '(.R m) value (or (em/var-type (first params)) value))]
+               (into '[rs (.Rs m)] (from-slots params 'rs 0)))]
+      (decl! (list 'go/func (sym+ name "f") [m-param env-param] :results results
+                   (list 'let (into (from-slots live 'env 0) ps) '(.MCFree m env) (list 'return (list* name 'm (concat params live))))))
+      (decl! (list 'go/var (tagged (sym+ name "c") '(* hs/CaseE))))
+      (note! :entries [name (sym+ name "c") (list 'hs/MCCont (sym+ name "f") (count live))]))))
+
+(defn- call "An unknown call: AotApp's, a global's through its call site." [f as]
+  (let [n (count as) [ss as] (in-vars as)
+        go (if (and (seq? f) (= '.GV (first f)))
+             (let [cs (em/fresh "S")] (decl! (list 'go/var (tagged cs 'hs/CallSite)))
+               (list '.AotCallG 'm 'hs/MCApp (list 'addr cs) nil (last f) 'args (boolean (and (seq? (first as)) (= '.GV (ffirst as))))))
+             (list '.AotApp 'm 'hs/MCApp nil f 'args))]
+    (conj ss (in-slots 'args (list '.MCArgs 'm n) as [(list 'return go)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; primops and foreign calls
+
+(defn- slot-names [n] (mapv str (range n)))
+
+(defn- node "The package's variable of hsi's node of the STG form X over N operands." [x n]
+  (memo! [:node x (when (= 'ffi (first x)) *top*)] "P" 'hs/Expr (list '.Node 'C *top* n (text x)) true))
+
+(defn- transfers? "Whether primop NM may be a machine transition; the memory primops of hsi's :ctl kind give their value (MCEval checks)." [nm]
+  (and (= "ctl" (or (*kinds* nm) (refuse "no primop " nm " in hsi's tables")))
+       (not (re-find #"^(write.*OffAddr|atomic.*Addr#|fetch.*Addr#|copy.*Addr|setAddrRange#|writeTVar#)" nm))))
+
+(defn- prim-of "The callee primop of a core.call-indirect {:via :prim}, or nil." [o]
+  (when (= :prim (:via (:attrs o))) (second (:prim (:attrs (mc/def-of (first (:args o))))))))
+
+(defn- foreign-form [{:keys [attrs args]}]
+  (let [{:keys [ffi symbol target-opts conv safety reps primcall unit]} attrs as (slot-names (count args))]
+    (if primcall (list 'primcall primcall unit as reps)
+      (list 'ffi (if (= :static ffi) (if target-opts (list 'static symbol target-opts) (list 'static symbol)) '(dynamic)) conv safety as reps))))
+
+(defn- operation
+  "What operation O asks of hsi: [STG-FORM OPERANDS TRANSFERS? KIND], or nil."
+  [{:keys [op attrs args] :as o}]
+  (let [prim (fn [nm as]
+               ;; the primops whose literal operand hsi's compiler looks at (its place decides a NaN's result): given to it as one
+               (let [lit (when (re-find #"^(min|max)(Double|Float)#$" nm) (fn [v] (let [d (mc/def-of v)] (when (= 'core.const (:op d)) (:datum (:attrs d))))))
+                     asked (if lit (vec (remove lit as)) as) names (atom (slot-names (count asked)))
+                     form (mapv (fn [a] (or (when lit (lit a)) (let [n (first @names)] (swap! names #(vec (rest %))) n))) as)]
+                 [(if (:tycon attrs) (list 'primop nm form {:tycon (:tycon attrs)}) (list 'primop nm form)) asked (transfers? nm) (*kinds* nm)]))]
+    (cond (= 'bound.foreign-call op)
+          [(foreign-form o) args (if-let [l (:primcall attrs)] (not (contains? #{"val" "many"} (*kinds* (str "primcall " l)))) (not= :unsafe (:safety attrs))) "ffi"]
+          (= 'dc.prompt op) nil
+          (:primop attrs) (prim (:primop attrs) args)
+          (prim-of o) (prim (prim-of o) (vec (rest args))))))
+
+(defn- given-values "The statements that take N results the machine holds, given to K." [n env k]
+  (case (if (= :tail k) -1 (long n))
+    -1 no-value
+    0 (mc/give k {:many []} env)
+    1 (let [s (em/fresh "t")] (into [[:bind s '(.R m)]] (mc/give k {:e s :cls :pure :ty value} env)))
+    (let [ss (vec (repeatedly n #(em/fresh "t"))) rs (em/fresh "t")]
+      [(list* 'let [rs '(.Rs m)]
+              (em/block (into (vec (map-indexed (fn [i s] [:bind s (list 'aget rs i)]) ss)) (mc/give k {:many (mapv (fn [s] {:e s :cls :pure :ty value}) ss)} env))))])))
+
+(defn- machine-op "O by hsi's node: a transition behind a frame of what waits, else its value taken at once." [[form operands transfers kind] o env rst k]
+  (let [k2 (if (= 'dc.abort (:op o)) :tail (mc/next-k o rst k))
+        [ss es _ env] (mc/take-args env operands :now) [s2 es] (in-vars es) ss (into ss s2)
+        n (count es) nd (node form n) fill (fn [after] (in-slots 'args (list '.MCBuf 'm n) es after))]
+    (cond transfers (-> ss (into (mc/push-k k2 env)) (conj (fill [(list 'return (list 'hs/Eval nd 'm 'args))])))
+          (and (= "val" kind) (<= 1 n 2) (= 1 (count (:res o))) (= (last (filter vector? form)) (slot-names n)) (not (re-find #"^(min|max)" (second form))))
+          (let [s (em/fresh "t") p (memo! [:prim form] "P" '(* hs/PrimE) (list 'assert '(* hs/PrimE) nd) true)]
+            (-> ss (conj [:bind s (list* (symbol (str ".MCP" n)) 'm p es)]) (into (mc/give k2 {:e s :cls :pure :ty value} env))))
+          :else (-> ss (conj (fill [(list '.MCEval 'm nd 'args)])) (into (given-values (count (:res o)) env k2))))))
+
+(defn- operator-op [[ts r f] o env rst k]
+  (let [[ss es _ env] (mc/take-args env (:args o) :value)
+        ;; literals alone would be a constant expression, whose overflow Go refuses: the first of them a variable
+        lit? (fn [e] (and (seq? e) (= 'conv (first e)) (number? (last e))))
+        [ss es] (if (every? lit? es) (let [s (em/fresh "t")] [(conj ss [:bind s (first es)]) (into [s] (rest es))]) [ss es])
+        e (apply f (map (fn [e v t] (as-type e (type-of v) t)) es (:args o) ts))]
+    (into ss (mc/give (mc/next-k o rst k) (if (= :test r) {:e (list 'hs/B2I64 e) :cls :pure :ty 'int64 :test e} {:e e :cls :pure :ty r}) env))))
+
+(defn- catch-op "catch#: the prompt's regions are its action and its handler applied (arbace.kernel.haskell's lowering), refused in another shape." [o env rst k]
+  (let [[b h] (:regs o)
+        applied (fn [r n] (let [ops (:ops r) [c y] (take-last 2 ops)]
+                            (when-not (and (= 'core.call-indirect (:op c)) (= 'scf.yield (:op y)) (= (:res c) (:args y)) (= n (count (:args c)))
+                                           (every? #(or (constant? %) (= 'place.cell-get (:op %))) (drop-last 2 ops)))
+                              (refuse "no rule for " (:nm o) " of regions that do more than apply an action and a handler"))
+                            (:args c)))
+        [io s] (applied b 2) [hd e _] (applied h 3)
+        _ (when-not (= [e] (:params h)) (refuse "no rule for " (:nm o) " of a handler not applied to its exception"))
+        expr (fn [v] (let [d (mc/def-of v)]
+                       (if (some #{d} (concat (:ops b) (:ops h)))
+                         (case (:op d) unit.global-get (list '.GV 'm (global (:name (:attrs d)))) place.cell-get (mc/expr-of env (first (:args d))) core.undef 'nil (literal (:datum (:attrs d))))
+                         (mc/expr-of env v))))
+        [ss _ _ env] (mc/take-args env (filterv #(some #{%} (:pend env)) (distinct [io hd s])) :now)
+        k2 (mc/next-k o rst k)
+        k2 (if (mutant? "catch-twice") (let [k3 (if (= :tail k2) {:gen (fn [d env] (mc/give :tail d env)) :rs (:res o)} k2)]
+                                         {:gen (fn [d env] (into ['(.MCPopTwice m)] ((:gen k3) d env))) :rs (:rs k3)}) k2)]
+    (-> ss (into (mc/push-k k2 env))
+        (conj (in-slots 'args '(.MCBuf m 3) [(expr io) (expr hd) (expr s)] [(list 'return (list 'hs/Eval (node '(primop "catch#" ["0" "1" "2"]) 3) 'm 'args))])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations of the crop's own
+
+(defn- force-op [o env rst k]
+  (let [k2 (mc/next-k o rst k) x (first (:args o)) [ss [e] _ env] (mc/take-args env [x] :cross o true)]
+    (if (or (not= value (type-of x)) (and (mutant? "strict-lazy") (not= :tail k2)))
+      (into ss (mc/give k2 {:e e :cls :pure :ty (type-of x)} env))
+      (let [k2 (mc/reify-k k2 env) v (em/fresh "t") t (em/fresh "t")]
+        (conj ss (list* 'let [(list 'values v t) (list 'hs/MCVal e)]
+                        (list* 'when (list '== t nil) (em/block (mc/give k2 {:e v :cls :pure :ty value} env)))
+                        (concat (mc/push-k k2 env) [(list 'return (list '.Enter 'm t))])))))))
+
+(defn- bind-fields "Region or alternative values VS bound to the fields of constructor variable C: [STATEMENTS ENV]." [c vs env]
+  (reduce (fn [[ss env] [i v]]
+            (if (empty? (mc/uses-of v)) [ss env]
+              (let [s (mc/var! "t" v)] [(conj ss [:bind s (as-type (list 'aget (list '.-F c) i) value (type-of v))]) (assoc-in env [:vals v] {:e s :cls :pure :ty (type-of v)})])))
+          [[] env] (map-indexed vector vs)))
+
+(defn- no-alternative [] ['(.Fatal m "managedc: no alternative of a case") '(return nil nil)])
+
+(defn- switch-op [{:keys [attrs regs args res] :as o} env rst k]
+  (let [{:keys [on cases flat default]} attrs
+        test (when (= :prim on) (:test (mc/val-of env (first args))))
+        [ss es _ env] (mc/take-args env args :now)
+        e (first es) v0 (first args)
+        c (em/fresh "c") con? (and (= :con on) (seq cases))
+        [ss e] (if (and e (not (atom? e)) (not= :multi on) (not test)) (let [s (mc/var! "t" v0)] [(conj ss [:bind s e]) s]) [ss e])
+        ;; a constant stays one: what is made in a side writes it again (mc/constant?)
+        env (if (and e (not= :multi on) (or (mutant? "lose-const") (not (:const (mc/val-of env v0))))) (assoc-in env [:vals v0] {:e e :cls :pure :ty (type-of v0)}) env)
+        with-con (fn [stmts] [(list* 'let [c (list '.MCFields 'm e)] (em/block stmts))])]
+    (when (seq es) (when-not (or e (= :multi on)) (refuse "no rule for " (:nm o) " of no operand")))
+    (cond
+      flat
+      (cond (= :multi on) (let [vals (mapv (fn [e v] {:e e :cls :pure :ty (type-of v)}) es args)] (into ss (mc/give (mc/next-k o rst k) (if (= 1 (count vals)) (first vals) {:many (if (empty? res) [] vals)}) env)))
+            (or default (empty? res)) (into ss (mc/walk rst env k))
+            :else (let [[bs env2] (bind-fields c res env)] (let [b (mc/walk rst env2 k)] (into ss (if (empty? bs) b (with-con (into bs b)))))))
+      (= :multi on)
+      (let [r (first regs) env (reduce (fn [env [p e v]] (assoc-in env [:vals p] {:e (as-type e (type-of v) (type-of p)) :cls :pure :ty (type-of p) :const true})) env (map vector (:params r) es args))]
+        (into ss (mc/walk (:ops r) env (mc/next-k o rst k))))
+      :else
+      (let [k2 (mc/next-k o rst k) n (count cases)
+            sides (mapv (fn [r] (fn [k] (let [[bs env] (if (and con? (seq (:params r))) (bind-fields c (:params r) env) [[] env])] (into bs (mc/walk (:ops r) env k))))) regs)
+            split (fn [xs]
+                    (let [other (if default (em/block (nth xs n)) (no-alternative)) alts (map em/block (take n xs))]
+                      (cond (zero? n) (vec other)
+                            con? [(list* 'let [c (list '.MCFields 'm e)]
+                                         [(list* 'switch (list '.-DC c) (concat (map (fn [[t] b] (list* 'case [(dcon t)] b)) cases alts) [(list* 'default other)]))])]
+                            (and test (= 1 n) default) (let [one? (= '(int 1) (ffirst cases)) [a b] (if one? [(first alts) other] [other (first alts)])] [(list 'if test (em/do-form a) (em/do-form b))])
+                            (and test (= 2 n)) (let [[a b] (if (= '(int 1) (ffirst cases)) alts (reverse alts))] [(list 'if test (em/do-form a) (em/do-form b))])
+                            (contains? '#{int64 uint64} (type-of v0))
+                            [(list* 'switch e (concat (map (fn [[l] b] (list* 'case [(literal-as l (type-of v0))] b)) cases alts) [(list* 'default other)]))]
+                            :else [(reduce (fn [els [[l] b]] (list 'if (list '== (list 'hs/LitKey e) (list 'hs/LitKey (literal l))) (em/do-form b) els)) (em/do-form other) (reverse (map vector cases alts)))])))]
+        (into ss (mc/branches (mc/control-point? o) k2 env split sides))))))
+
+(defn- box-op [o env rst k]
+  (let [at (:attrs o) [ss es _ env] (mc/take-args env (:args o) :value) k2 (mc/next-k o rst k)]
+    (if (:unbox at)
+      (into ss (mc/give k2 {:e (list 'aget (list '.-F (list 'assert '(* hs/Con) (first es))) 0) :cls :pure :ty value} env))
+      (let [[e c?] (con (:tag at) es (and (:box at) (constant? o)))] (into ss (mc/give k2 {:e e :cls (if c? :pure :alloc) :const c? :ty value} env))))))
+
+(defn- letrec-op
+  "A recursive let (N cells, each set once to a closure or a constructor): the objects made first, each cell the variable of its object, their
+  fields put in where the unit sets the cell."
+  [o env rst k]
+  (let [n (:letrec (:attrs o)) cs (cons o (take (dec (long n)) rst)) rst (drop (dec (long n)) rst)
+        init (fn [c] (or (some (fn [x] (when (and (= 'place.cell-set (:op x)) (= c (first (:args x)))) (mc/def-of (second (:args x))))) rst) (refuse "no rule for " (:nm o) " of a cell never set")))
+        made (mapv (fn [x] (let [c (first (:res x)) d (init c) t (mc/var! "t" c) f (em/fresh "t")]
+                             (case (:op d)
+                               (obj.closure lazy.thunk) (let [fn1 (mc/function-of (first (:res d)))]
+                                                          {:c c :d d :t t :f f :bind [(list 'values t f) (list 'hs/AllocClosure (sym+ (:name fn1) "l") (count (:free fn1)))]})
+                               (obj.new obj.box) {:c c :d d :t t :f f :bind [f (list '.-F (list 'hs/MCRaw (dcon (:tag (:attrs d))) (count (:args d)))) ]}
+                               (refuse "no rule for " (:nm o) " of a cell set to " (:nm d))))) cs)
+        ;; a constructor's object is kept in its own variable, its fields read from it
+        binds (vec (mapcat (fn [{:keys [d t f bind]}]
+                             (if (contains? '#{obj.new obj.box} (:op d))
+                               (let [c (em/fresh "c")] [c (list 'hs/MCRaw (dcon (:tag (:attrs d))) (count (:args d))) t (list 'conv value c) f (list '.-F c)])
+                               bind)) made))
+        env (-> env (update :vals into (map (fn [{:keys [c t]}] [c {:e t :cls :pure :ty value}]) made))
+                (update :inits (fnil into {}) (map (fn [{:keys [d f]}] [(first (:res d)) f]) made)))]
+    [(list* 'let binds (concat (map (fn [{:keys [f]}] (list 'set! '_ f)) made) (map (fn [{:keys [t]}] (list 'set! '_ t)) made) (em/block (mc/walk rst env k))))]))
+
+(defn- cell-set-op [o env rst k]
+  (let [[_ v] (:args o) d (mc/def-of v) f (get (:inits env) v)
+        fs (if (contains? '#{obj.closure lazy.thunk} (:op d)) (let [fn1 (mc/function-of v)] (mc/write-function! env fn1) (:free fn1)) (:args d))
+        [ss es _ env] (mc/take-args env fs :now)]
+    (-> ss (into (map-indexed (fn [i e] (list 'aset f i e)) es)) (into (mc/walk rst env k)))))
+
+(defn- own "The statements of operation O when it is one of the crop's own, or nil." [{:keys [op attrs res] :as o} env rst k]
+  (let [value1 (fn [d] (mc/give (mc/next-k o rst k) d env))]
+    (cond
+      (contains? (:inits env) (first res)) (mc/walk rst env k)
+      (operator o) (operator-op (operator o) o env rst k)
+      (operation o) (machine-op (operation o) o env rst k)
+      :else
+      (case op
+        unit.global-get (value1 {:e (list '.GV 'm (global (:name attrs))) :cls :pure :const true :ty value})
+        core.const (value1 {:e (literal (:datum attrs)) :cls :pure :const true :ty (datum-type (:datum attrs))})
+        core.undef (value1 {:e (literal (:datum attrs)) :cls :pure :const true :ty (datum-type (:datum attrs))})
+        flat.global (value1 {:e (literal (if (:label attrs) (list 'label (:label attrs) (:kind attrs)) (list 'str (:bytes attrs)))) :cls :pure :const true :ty 'uint64})
+        core.fn-ref (mc/walk rst (assoc-in env [:vals (first res)] {:const true}) k)
+        (obj.new obj.box) (box-op o env rst k)
+        lazy.thunk (let [[ss d env] (mc/lifted-closure env o)] (into ss (mc/give (mc/next-k o rst k) (assoc d :ty value) env)))
+        lazy.force (force-op o env rst k)
+        scf.switch (switch-op o env rst k)
+        dc.prompt (catch-op o env rst k)
+        place.cell (if (:letrec attrs) (letrec-op o env rst k) (refuse "no rule for " (:nm o) " outside a recursive let"))
+        place.cell-set (if (:init attrs) (cell-set-op o env rst k) (refuse "no rule for " (:nm o) " of no :init"))
+        place.cell-get (value1 {:e (mc/expr-of env (first (:args o))) :cls :pure :ty value})
+        nil))))
+
+(defn- point? [{:keys [op args] :as o}]
+  (cond (operator o) false
+        (operation o) (boolean (nth (operation o) 2))
+        :else (case op
+                (scf.block scf.loop dc.prompt dc.abort) true
+                lazy.force (= value (type-of (first args)))
+                (lazy.thunk obj.closure unit.global-get core.const core.undef flat.global obj.new obj.box place.cell place.cell-get place.cell-set core.fn-ref) false
+                nil)))
+
+(def ^:private attrs
+  "The attributes an operation of Haskell's lowering takes here (§32.8)."
+    {'core.call-indirect {:apply #{:eval-apply} :tail :any :via #{:prim} :tycon :any} 'core.const #{:datum} 'core.undef #{:datum} 'core.fn-ref #{:prim}
+     'core.return #{:unboxed :reps :number} 'scf.yield #{:unboxed :reps :number}
+     'obj.closure {:apply #{:eval-apply} :clauses :any :params :any :free :any :single :any :bind :any}
+     'lazy.thunk #{:update :single :free :bind}
+     'lazy.force {:non-thunk #{:identity} :reentry #{:blackhole} :on-raise #{:rethrow} :on-interrupt #{:freeze} :tail :any}
+     'obj.new #{:tag :bind :reps :number} 'obj.box #{:tag :bind :box :unbox :binder :binders :tycon :reps :number}
+     'scf.switch {:on #{:con :prim :multi :poly} :binder :any :binders :any :cases :any :flat :any :default :any :tail :any :tycon :any :rep :any :n :any}
+     'scf.block #{:label :labels :reps :free :vars :rec :tail} 'scf.loop #{:label :tail} 'scf.break #{:label} 'scf.continue #{:label}
+     'scf.scope #{:tick :tail} 'flat.global #{:bytes :label :kind}
+     'place.cell {:letrec :any :unassigned :any :rec :any :name :any :reps :any :primop :any} 'place.cell-get #{:knot :primop} 'place.cell-set #{:init :primop}
+     'unit.global-get #{:name} 'unit.global-set #{:name :reps :rec :string} 'unit.haskell #{:header :data}
+     'dc.prompt {:tag #{"haskell"} :primop #{"catch#"} :mask #{true}} 'dc.abort {:tag #{"haskell"} :primop :any}
+     'bound.foreign-call #{:ffi :symbol :target-opts :conv :safety :reps :primcall :unit}
+     })
+
+(defn- takes
+  "An operation of a primop's (its :primop) is the one arbace.kernel.haskell makes of that name, attribute for attribute: the name chooses the
+  rule, so a unit that says one thing by the name and another by the operation is refused."
+  [{:keys [op nm] at :attrs}]
+  (when-let [p (when-not (contains? '#{dc.prompt dc.abort} op) (:primop at))]
+    (let [c (hk/classify p)]
+      (when-not (and (= op (:op c)) (= (or (:attrs c) {}) (dissoc at :primop :tycon))) (refuse nm " is not the operation of its primop " p))
+      true)))
+
+(def target
+  {:name "haskell" :strategy :frames :attrs attrs :takes takes :value value :env '(slice hs/Value) :state 'm
+   :type-of type-of :cast as-type :op own :point? point? :constant? constant?
+   :ret (fn [e] [(list '.Ret1 'm e) '(return nil nil)])
+   :ret-many (fn [es] [(list '.RetN 'm (when (seq es) (list* 'lit '(slice hs/Value) es))) '(return nil nil)])
+   :prim (constantly nil) :single (constantly nil)
+   :function function! :close close :enter enter :enter-join (fn [nm es live] (go-to nm (concat es live))) :turn '(.MCTurn m)
+   :call (fn [f as] (em/do-form (call f as))) :push push :cont cont!})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a module's package
+
+(defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+
+(defn- top-name [f] (when (contains? '#{bind string} (first f)) (first (second f))))
+
+(defn- selected
+  "Of a dump's text (a form a line: the header, its data, its bindings) the forms that bind the names NMS: a group whole."
+  [file nms]
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. ^String file))]
+    ;; a line is read only when it binds a name wanted: the names as the text spells them
+    (let [spelled (set (map #(str/replace (str/replace % "\\" "\\\\") "\"" "\\\"") nms))
+          bound (fn [^String l ^long i] (subs l (+ i 8) (.indexOf l "\" :" (int (+ i 8)))))
+          mine? (fn [^String l]
+                  (cond (.startsWith l "(stg/module ") true
+                        (.startsWith l "(bind [") (contains? spelled (bound l 0))
+                        (.startsWith l "(rec ") (loop [i (.indexOf l "(bind [")] (cond (neg? i) false (contains? spelled (bound l i)) true :else (recur (.indexOf l "(bind [" (inc i)))))
+                        :else false))]
+      (vec (for [l (line-seq r) :when (mine? l) :let [[f] (k/read-forms l)]
+                 :when (or (not= 'rec (first f)) (some #(contains? nms (top-name %)) (rest f)))]
+             f)))))
+
+(defn- definitions
+  "NAME -> its definition, of every function and package variable the declarations FORMS define: the graph the collector's references are read
+  from (§32.32). A kind of package variable added to the compiler is in it without a word here."
+  [forms]
+  (into {} (keep (fn [x] (when (seq? x) (case (first x) go/func [(second x) (nnext x)] set! (when (symbol? (second x)) [(second x) (nnext x)]) nil)))) forms))
+
+(defn- names-in "The symbols of form X that KEEP? takes." [x keep?]
+  (let [out (java.util.HashSet.)]
+    ((fn w [x] (cond (symbol? x) (when (keep? x) (.add out x)) (coll? x) (run! w x) :else nil)) x)
+    (set out)))
+
+(defn- all-refs
+  "NAME -> the globals (of GS) the code of each definition of DEFS reaches, through whatever definition it names: a function, its entry, a
+  closure or a constant made once. A top-level function (TOPS, NAME -> its global) counts by its own global. Each definition is read once;
+  the sets are joined callees first, again until none grows (a loop's functions reach each other)."
+  [defs gs tops]
+  (let [direct (into {} (for [[n d] defs]
+                          (let [syms (names-in d #(or (contains? gs %) (contains? defs %)))]
+                            [n [(into (set (filter gs syms)) (keep tops syms)) (vec (remove #(or (contains? gs %) (contains? tops %)) syms))]])))
+        ;; a depth-first walk's order of leaving, its stack [NAME CALLEES-LEFT]
+        order (loop [todo (seq (keys direct)) stack () seen #{} out []]
+                (cond (seq stack) (let [[n cs] (first stack)]
+                                    (cond (empty? cs) (recur todo (rest stack) seen (conj out n))
+                                          (seen (first cs)) (recur todo (conj (rest stack) [n (rest cs)]) seen out)
+                                          :else (let [c (first cs)] (recur todo (conj (rest stack) [n (rest cs)] [c (second (direct c))]) (conj seen c) out))))
+                      (empty? todo) out
+                      (seen (first todo)) (recur (rest todo) stack seen out)
+                      :else (let [n (first todo)] (recur (rest todo) (conj stack [n (second (direct n))]) (conj seen n) out))))]
+    (loop [sets (into {} (map (fn [[n [gs]]] [n gs]) direct))]
+      (let [more (reduce (fn [m n] (assoc m n (reduce into (m n) (map m (second (direct n)))))) sets order)]
+        (if (every? (fn [n] (= (count (sets n)) (count (more n)))) order) more (recur more))))))
+
+(defn- check-refs
+  "The finished declarations FORMS, or a refusal: every global (GS) the code of an entry reaches is one the entry gives the collector. Read
+  from the forms alone, not from all-refs' sets: each entry's code is walked through what it names, as far as the next function of an entry,
+  whose own references must be among this one's (a path of calls is covered a call at a time). A package variable with no definition is
+  refused: what it holds is not known."
+  [forms gs tops]
+  (let [defs (definitions forms) vars (into {} (keep (fn [x] (when (and (seq? x) (= 'go/var (first x))) [(second x) (:tag (meta (second x)))]))) forms)
+        entry? (fn [[v]] (and (seq? v) (contains? '#{hs/MCEntry hs/MCCont} (first v))))
+        ;; of an entry, its code: what it gives is what is checked
+        named (memoize (fn [n] (names-in (let [d (defs n)] (if (entry? d) (second (first d)) d)) #(or (contains? defs %) (contains? vars %)))))
+        entries (vec (for [[_ [v :as d]] defs :when (entry? d)
+                           :let [[_ code _ & given] v fs (filterv #(contains? defs %) (named code))]]
+                       (do (when (not= 1 (count fs)) (refuse "internal: the entry " code " runs " (count fs) " functions"))
+                           [code (first fs) (set given)])))
+        told (into (into {} (mapcat (fn [[code f given]] (let [g (if-let [t (tops f)] #{t} given)] [[code g] [f g]]))) entries) (map (fn [[f g]] [f #{g}]) tops))]
+    (doseq [[code f given] entries]
+      (loop [todo (seq (named f)) seen #{code f}]
+        (when-let [[n & more] todo]
+          (cond (seen n) (recur more seen)
+                (contains? gs n) (if (given n) (recur more (conj seen n)) (refuse "the collector is not told of " (last (first (defs n))) ", which the code of " f " reaches"))
+                (contains? told n) (if-let [g (first (remove given (told n)))]
+                                     (refuse "the collector is not told of " (last (first (defs g))) ", which the code of " f " reaches through " n)
+                                     (recur more (conj seen n)))
+                (contains? defs n) (recur (into more (named n)) (conj seen n))
+                ;; the scope and its flag; a call site, what it calls named beside it
+                (or (contains? '#{C ready} n) (= 'hs/CallSite (vars n))) (recur more (conj seen n))
+                :else (refuse "internal: the package variable " n ", which the code of " f " reaches, has no definition")))))
+    forms))
+
+(defn unit-decls
+  "Unit operation RAW (a unit.haskell) of module MK as its package's declarations: the closures SHAPES names ({NAME SHAPE}), each
+  registered with hsi's AOT registry; ONLY-CENSUS a function of (NAME WHY) for one refused, instead of the end."
+  [defs raw mk shapes census]
+  (binding [mc/*t* target em/*u* (em/new-unit)]
+    (mc/analysed defs
+      (fn []
+        (let [o (mc/parse-op raw nil)
+              sets (filter #(= 'unit.global-set (:op %)) (:ops (first (:regs o))))
+              tops (vec (for [s sets :let [nm (:name (:attrs s)) v (first (:args s)) d (mc/def-of v)]
+                              :when (and (contains? shapes nm) (contains? '#{obj.closure lazy.thunk} (:op d)))]
+                          [nm v d]))
+              ;; a known call of a top-level closure is one of a function this package holds
+              _ (doseq [[n _] (vec (mc/hm :globals))] (when-not (contains? shapes n) (.remove (mc/hm :globals) n)))
+              done (vec (for [[nm v d] tops
+                              :let [f (assoc-in (mc/function-of v) [:op :top] true)
+                                    why (try (binding [*top* nm]
+                                               (when (seq (:free f)) (refuse "a top-level closure of free values"))
+                                               (mc/write-function! mc/empty-env f) nil)
+                                          (catch arbace.lang.ExceptionInfo e (if (and census (:core/managedc (ex-data e))) (.getMessage e) (throw e))))]]
+                          (do (when census (census nm why)) [nm (:name f)])))
+              _ (doseq [c (:conts @em/*u*)] ((:cont target) c (get-in @em/*u* [:cont-uses (:name c)])))
+              tg (into {} (map (fn [[nm f]] [f (global nm)]) done))
+              {:keys [decls inits setups entries lambdas statics memo]} @em/*u*
+              gs (set (keep (fn [[key s]] (when (and (vector? key) (= :global (first key))) s)) memo))
+              made (concat inits setups lambdas statics)
+              ;; the controls' old rule: only the functions' own names followed (checked: refused; not checked: a wrong answer)
+              old? (or (mutant? "name-refs") (mutant? "lose-refs"))
+              defs (definitions (concat decls (if old? (remove #(re-find #"^F" (name (second %))) made) made) (map (fn [[_ s form]] (list 'set! s form)) entries)))
+              globals (all-refs defs gs tg)
+              entry (fn [[nm s form]] (list 'set! s (concat form (sort-by str (globals nm)))))]
+          (when-not (mutant? "lose-refs") (check-refs (concat decls made (map entry entries)) gs tg))
+          (concat ['(go/var ^{:tag (* hs/MCScope)} C) '(go/var ^bool ready)] decls
+                  [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] inits setups (map entry entries) lambdas statics))
+                   (list* 'go/func 'init []
+                          (for [[nm f] done]
+                            (list 'hs/AOTRegister (str mk " " nm) (shapes nm) (list 'hs/MCTop '(addr ready) 'setup (sym+ f "e")))))]))))))
+
+(defn- mangle [mk] (let [s (str/replace mk #"[^A-Za-z0-9]" "_")] (str "m_" s)))
+
+(defn- shapes-of [sel mk]
+  (into {} (for [[t key shape] (lines sel) :when (= "fn" t) :let [i (.indexOf ^String key " ")] :when (= mk (subs key 0 i))]
+             [(str/replace (subs key (inc i)) #"\\(.)" "$1") (symbol shape)])))
+
+(defn- module-unit [mk dump shapes]
+  (first (filter #(= 'unit.haskell (k/op-name %)) (:forms (hk/lower-module (selected dump (set (keys shapes))) mk)))))
+
+(defn- emit-module [defs dig src prefix [mk dump sel]]
+  (let [shapes (shapes-of sel mk) nm (mangle mk) raw (module-unit mk dump shapes)
+        ds (unit-decls defs raw mk shapes nil)]
+    (em/write-package! src (str prefix "/" nm) (str/lower-case nm) '[[hs "arbace/hs"]]
+                       (str "generated by arbace.kernel.managedc from unit " (mc/unit-key target dig raw) "; do not edit") ds)
+    (println (str nm "\t" prefix "/" nm "\t" (count shapes)))))
+
+(defn- read-kinds [f] (into {} (map (fn [[k n]] [n k]) (lines f))))
+
+(defn -main [& [cmd root & args]]
+  (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
+             (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "emit" (let [[src prefix kinds lst] args defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/haskell.ae" "arbace/kernel/haskell.ae"])]
+                          (binding [*kinds* (read-kinds kinds)] (doseq [row (lines lst)] (emit-module defs dig src prefix row)))
+                          0)
+                 "census" (let [[kinds lst] args defs (ctl/defs root) bad (atom 0)]
+                            (binding [*kinds* (read-kinds kinds)]
+                              (doseq [[mk dump sel] (lines lst) :let [shapes (shapes-of sel mk)]]
+                                (unit-decls defs (module-unit mk dump shapes) mk shapes (fn [nm why] (when why (swap! bad inc)) (println (str mk " " nm "\t" (or why "ok")))))))
+                            (if (zero? (long @bad)) 0 1))
+                 "refused" (let [defs (ctl/defs root)]
+                             (binding [*kinds* {"catch#" "ctl"}]
+                               (mc/refusals (first args) :haskell (fn [u] (doall (unit-decls defs (first (filter k/op? (:forms u))) "main:Main" {"f" 0} nil))))))
+                 (do (println "usage: arbace.kernel.managedc.haskell emit ROOT SRC PREFIX KINDS LIST | census ROOT KINDS LIST | refused ROOT FILE") 2))
+               (catch arbace.lang.ExceptionInfo e
+                 (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
+    (shutdown-agents)
+    (System/exit rc)))

@@ -1,0 +1,281 @@
+(in-ns 'go.arbace.hs) (go/file "zcompiled.go" :imports [
+
+
+    ^{:line 4} [fmt "fmt"]
+    ^{:line 5} [math "math"]
+    ^{:line 6} [os "os"]
+    ^{:line 7} [sort "sort"]])
+
+
+;; What the core's compiled Haskell (doc/core/SPEC.md §32.32, arbace.kernel.managedc.haskell) asks of hsi's machine beyond
+;; aotapi.go: a file of package hs of the compiled driver's own copy (MC-32), hsi's files unchanged. A compiled function's code
+;; is a GoCode; its frames are case frames whose every slot is live (MC-30).
+
+
+(go/type ^:alias MCCode "MCCode is a compiled function taken from its activation's slots.\n" (func [^{:tag (* Machine)} m ^{:tag (slice Value)} env] [Expr (slice Value)]))
+
+
+(go/type MCScope "MCScope resolves the names of one module's compiled closures.\n" (struct
+    ^{:line 19 :tag (* Machine)} m
+    ^{:line 20 :tag (* Module)} md))
+
+
+
+^{:go/end 27} (go/func MCModule "MCModule is module key's scope: its closures are being entered, so it is loaded.\n" ^{:tag (* MCScope)} [^{:tag (* Machine)} m ^string key]
+  (.load (.-ld m) key)
+  (addr (lit MCScope m (aget (.-mods (.-ld m)) key))))
+
+
+^{:go/end 29} (go/method Global ^{:tag (* Global)} [^{:tag (* MCScope)} c ^string name] (.global (.-md c) name))
+^{:go/end 30} (go/method DC ^{:tag (* DataCon)} [^{:tag (* MCScope)} c ^string name] (.dataCon (.-ld (.-m c)) name))
+
+
+^{:go/end 33} (go/method Lit "Lit is the literal the STG form spells.\n" ^Value [^{:tag (* MCScope)} c ^string form] (.literal (.-md c) (assert List (mcForm form))))
+^{:go/end 34} (go/method Addr ^uint64 [^{:tag (* MCScope)} c ^string form] (toW (.Lit c form)))
+
+^{:go/end 42} (go/func mcForm ^any [^string text]
+  (let [(values fs err) (readAll (conv (slice byte) text))]
+    (when (or (!= err nil) (!= (len fs) 1))
+      (panic (addr (lit hsFatal (+ "compiled code's form " text " does not read")))))
+
+    (aget fs 0)))
+
+
+
+^{:go/end 51} (go/method Node "Node is hsi's node of the STG expression FORM in closure NAME, its operands the names \"0\" \"1\" ... , slots 0 to n-1 (MC-34).\n" ^Expr [^{:tag (* MCScope)} c ^string name ^int n ^string form]
+  (let [s (addr (lit scope :mod (.-md c) :name name :vars (lit (map string vinfo)) :n n))]
+    (for [i 0] (< i n) (inc! i)
+      (aset (.-vars s) (fmt/Sprint i) (lit vinfo :slot i)))
+
+    (.expr s (mcForm form))))
+
+
+^{:go/end 53} (go/method Prim ^{:tag (* PrimE)} [^{:tag (* MCScope)} c ^string name ^int n ^string form] (assert (* PrimE) (.Node c name n form)))
+
+
+^{:go/end 65} (go/func mcRefs "mcRefs is what the collector reads for compiled code: n slots, all live, and the globals its code names.\n" ^Expr [^int n ^{:tag (slice (* Global))} gs]
+  (let [as (make (slice Atom) 0 (+ n (len gs)))]
+    (for [i 0] (< i n) (inc! i)
+      (set! as (append as (lit Atom :kind aSlot :slot i))))
+
+    (range [_ g gs]
+      (set! as (append as (lit Atom :kind aGlobal :g g))))
+
+    (addr (lit Tuple :args as))))
+
+
+
+^{:go/end 68} (go/func MCEntry "MCEntry is the code that takes a compiled function's n values from its slots.\n" ^Expr [^MCCode k ^int n & ^{:tag (slice (* Global))} gs] (addr (lit goCode :fn k :orig (mcRefs n gs))))
+
+
+^{:go/end 73} (go/func MCCont "MCCont is a continuation whose frame holds n live values.\n" ^{:tag (* CaseE)} [^MCCode k ^int n & ^{:tag (slice (* Global))} gs]
+  (addr (lit CaseE :bslot -1 :kind kPoly :k k :def (addr (lit alt :body (mcRefs n gs))))))
+
+
+
+^{:go/end 78} (go/method Lambda "Lambda is a closure's code word: upd hsi's update flag ('r', 'u', 's').\n" ^{:tag (* Lambda)} [^{:tag (* MCScope)} c ^string name ^byte upd ^int nfree ^int nargs ^Expr code]
+  (addr (lit Lambda :Name name :Upd upd :NFree nfree :NArgs nargs :NSlots (+ nfree nargs) :Body code :mod (.-md c))))
+
+
+
+(go/var ^{:doc "mcInstalled is MC_INSTALLED's file, a line for each closure whose compiled code was put in place: as many as HSI_AOT_MODULES's list has\nwhen nothing ran on hsi's interpreter.\n" :tag (* os/File)} mcInstalled)
+
+(go/func init []
+  (let [f (os/Getenv "MC_INSTALLED")]
+    (when (!= f "")
+      (set! (values mcInstalled _) (os/Create f)))))
+
+^{:go/end 94} (go/func MCTop "MCTop is a top-level closure's installer: its scope's setup the first time any of the package's is entered.\n" ^{:tag (func [^{:tag (slice Expr)} nd ^{:tag (slice (* Atom))} at] [Expr])} [^{:tag (* bool)} ready ^{:tag (func [^{:tag (* Machine)} m])} setup ^MCCode code]
+  ^{:go/end 93} (fn ^Expr [^{:tag (slice Expr)} nd ^{:tag (slice (* Atom))} at]
+    (when (!= mcInstalled nil)
+      (.WriteString mcInstalled "installed\n"))
+
+    (when @ready
+      (return (addr (lit goCode :fn code :orig (aget nd 0)))))
+
+    (addr (lit goCode :orig (aget nd 0) :fn ^{:go/end 92} (fn [^{:tag (* Machine)} m ^{:tag (slice Value)} env] :results [Expr (slice Value)]
+          (when (not @ready)
+            (set! @ready true)
+            (setup m))
+
+          (code m env))))))
+
+
+
+
+
+^{:go/breaks [[5 103]] :go/end 104} (go/method MCGo "MCGo is whether a compiled function may call another on Go's stack: the chain of such calls and the slice bound it.\n" ^bool [^{:tag (* Machine)} m]
+  (when (and (< (.-dd m) mcDepth) (> (.-budget m) 1) (<= (len (.-stack (.-cur m))) (.-stackMax m)))
+    (inc! (.-dd m))
+    (dec! (.-budget m))
+    (return true))
+
+  false)
+
+
+(go/const ^{:val 100} mcDepth 100)
+
+
+^{:go/end 112} (go/method MCTurn "MCTurn is whether a loop may take another turn in place.\n" ^bool [^{:tag (* Machine)} m]
+  (dec! (.-budget m))
+  (> (.-budget m) 1))
+
+
+
+^{:go/end 115} (go/method MCSlots "MCSlots is a frame of n slots; MCFree gives back one read into variables (a captured frame's copy is no frame of the arena: kept).\n" ^{:tag (slice Value)} [^{:tag (* Machine)} m ^int n] (.alloc (.-ar (.-cur m)) n))
+^{:go/end 120} (go/method MCFree [^{:tag (* Machine)} m ^{:tag (slice Value)} env]
+  (when (> (len env) 0)
+    (.release (.-ar (.-cur m)) env)))
+
+
+
+
+^{:go/end 128} (go/method MCBuf "MCBuf is a node's operands, n of them.\n" ^{:tag (slice Value)} [^{:tag (* Machine)} m ^int n]
+  (when (<= n (len (.-gbuf m)))
+    (return (subslice (.-gbuf m) _ n)))
+
+  (make (slice Value) n))
+
+
+
+^{:go/end 136} (go/method MCArgs "MCArgs is an unknown call's arguments.\n" ^{:tag (slice Value)} [^{:tag (* Machine)} m ^int n]
+  (when (<= n (len (.-abuf m)))
+    (return (subslice (.-abuf m) _ n)))
+
+  (make (slice Value) n))
+
+
+
+(go/var ^{:doc "MCApp is the call site AotApp reads: no slots of the caller's to clear.\n"} MCApp (addr (lit App)))
+
+
+^{:go/end 153} (go/func MCVal "MCVal is x evaluated: its value and nil, or the thunk that has to be entered.\n" [^Value x] :results [Value (* Thunk)]
+  (while true
+    (let [(values t ok) (assert (* Thunk) x)]
+      (when (not ok)
+        (return x nil))
+
+      (when (!= (.-L t) nil)
+        (return nil t))
+
+      (set! x (.-Ind t)))))
+
+
+
+^{:go/end 160} (go/func MCF ^float32 [^Value v]
+  (when [(values x ok) (assert float32 v)] ok
+    (return x))
+
+  (math/Float32frombits (conv uint32 (toW v))))
+
+
+
+^{:go/end 167} (go/method MCP1 "MCP1, MCP2 and MCPN are a primop without a machine transition, on operands taken in the order the form gives them.\n" ^Value [^{:tag (* Machine)} m ^{:tag (* PrimE)} e ^Value a]
+  (let [as (subslice (.-pbuf m) _ 1)]
+    (aset as 0 a)
+    (.Pure e m as)))
+
+^{:go/end 175} (go/method MCP2 ^Value [^{:tag (* Machine)} m ^{:tag (* PrimE)} e ^Value a ^Value b]
+  (when (!= (.-f2 (.-p e)) nil)
+    (return ((.-f2 (.-p e)) a b)))
+
+  (let [as (subslice (.-pbuf m) _ 2)]
+    (set! (values (aget as 0) (aget as 1)) (values a b))
+    (.Pure e m as)))
+
+
+
+^{:go/end 182} (go/func MCCon1 "MCCon is a constructor's value.\n" ^Value [^{:tag (* DataCon)} dc ^Value a]
+  (let [c (newConN dc 1)]
+    (aset (.-F c) 0 a)
+    ^{:line 181} c))
+
+^{:go/end 187} (go/func MCCon2 ^Value [^{:tag (* DataCon)} dc ^Value a ^Value b]
+  (let [c (newConN dc 2)]
+    (set! (values (aget (.-F c) 0) (aget (.-F c) 1)) (values a b))
+    ^{:line 186} c))
+
+^{:go/end 192} (go/func MCConN ^Value [^{:tag (* DataCon)} dc & ^{:tag (slice Value)} fs]
+  (let [c (newConN dc (len fs))]
+    (copy (.-F c) fs)
+    ^{:line 191} c))
+
+^{:go/end 193} (go/func MCRaw ^{:tag (* Con)} [^{:tag (* DataCon)} dc ^int n] (newConN dc n))
+
+
+^{:go/end 202} (go/method MCFields "MCFields is v's fields when its constructor is dc's only one.\n" ^{:tag (* Con)} [^{:tag (* Machine)} m ^Value v]
+  (let [(values c ok) (assert (* Con) v)]
+    (when (not ok)
+      (.fatal m (+ "case of an algebraic type on " (showShallow v))))
+
+    ^{:line 201} c))
+
+
+
+^{:go/end 209} (go/func MCClo1 "MCClo is a closure of l over its free values.\n" ^Value [^{:tag (* Lambda)} l ^Value a]
+  (let [(values v fs) (allocClosure l 1)]
+    (aset fs 0 a)
+    ^{:line 208} v))
+
+^{:go/end 214} (go/func MCClo2 ^Value [^{:tag (* Lambda)} l ^Value a ^Value b]
+  (let [(values v fs) (allocClosure l 2)]
+    (set! (values (aget fs 0) (aget fs 1)) (values a b))
+    ^{:line 213} v))
+
+^{:go/end 219} (go/func MCClo3 ^Value [^{:tag (* Lambda)} l ^Value a ^Value b ^Value c]
+  (let [(values v fs) (allocClosure l 3)]
+    (set! (values (aget fs 0) (aget fs 1) (aget fs 2)) (values a b c))
+    ^{:line 218} v))
+
+^{:go/end 224} (go/func MCCloN ^Value [^{:tag (* Lambda)} l & ^{:tag (slice Value)} xs]
+  (let [(values v fs) (allocClosure l (len xs))]
+    (copy fs xs)
+    ^{:line 223} v))
+
+
+
+^{:go/end 227} (go/method MCTagOf "MCTagOf is dataToTag#'s value on an evaluated constructor.\n" ^int64 [^{:tag (* Machine)} m ^Value v] (.tagOf m v))
+
+
+^{:go/end 234} (go/method MCPopTwice "MCPopTwice is the control's fault: the frame below a returning handler's popped with it.\n" [^{:tag (* Machine)} m]
+  (when (> (len (.-stack (.-cur m))) 1)
+    (.pop m)))
+
+
+
+
+^{:go/end 261} (go/func init "MC_PRIMKINDS=1: each primop's kind (ctl a machine transition, else val), what the compiler decides its control points by.\n" []
+  (when (!= (os/Getenv "MC_PRIMKINDS") "1")
+    (return))
+
+  (let [^{:tag (slice string)} out (zero (slice string))]
+    (range [_ t (lit (slice (struct
+              ^{:line 243 :tag string} pre
+              ^{:line 244 :tag (map string (* Primop))} m))
+          (lit _ "" primops) (lit _ "primcall " primcalls))]
+      (range [n p (.-m t)]
+        (let [k "val"]
+          (cond (!= (.-ctl p) nil)
+            (set! k "ctl")
+            (!= (.-fm p) nil)
+            (set! k "many"))
+
+          (set! out (append out (+ k "\t" (.-pre t) n))))))
+
+
+    (sort/Strings out)
+    (range [_ l out]
+      (fmt/Println l))
+
+    (os/Exit 0)))
+
+(go/method MCEval "MCEval runs a node that gives its value at once: a primop of memory, a foreign call that holds the machine.\n" [^{:tag (* Machine)} m ^Expr e ^{:tag (slice Value)} env]
+  (let [n (len (.-stack (.-cur m)))]
+    (let [(values x _) (.eval e m env)]
+      (when (or (!= x nil) (!= (len (.-stack (.-cur m))) n))
+        (.fatal m "compiled code: a primop taken for a value transfers control")))))
+
+(go/method MCNoBlackhole "MCNoBlackhole is the control's fault: the thunk being entered not marked.\n" [^{:tag (* Machine)} m]
+  (let [st (.-stack (.-cur m))]
+    (when (and (> (len st) 0) (== (.-k (aget st (- (len st) 1))) fUpd))
+      (set! (.-BH (assert (* Thunk) (.-x (aget st (- (len st) 1))))) nil))))
