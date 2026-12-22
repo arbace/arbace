@@ -28,8 +28,9 @@
 ;; two procedures of one letrec, each calling the other in tail position (known-any, slot-shift); a named let that keeps its turns' values
 (letrec ([e? (lambda (n) (if (= n 0) #t (o? (- n 1))))] [o? (lambda (n) (if (= n 0) #f (e? (- n 1))))]) (show (e? 3) (o? 3)))
 (show (map (lambda (t) (t)) (let loop ([i 0] [acc '()]) (if (= i 3) (reverse acc) (loop (+ i 1) (cons (lambda () (* i i)) acc))))))
-;; two values where one is due (no-single)
-(show (guard (c (#t 'err)) (list 1 (if (= runs 3) (values 1 2) 0))))
+;; two values where one is due, from a call that waits (no-single)
+(define (two n) (if (= n 0) (values 1 2) (two (- n 1))))
+(show (guard (c (#t 'err)) (list 1 (two 1))))
 ;; a wind entered again by its continuation: the before a second time
 (let ([k2 #f] [n 0])
   (dynamic-wind (lambda () (show "in " n)) (lambda () (call/cc (lambda (k) (set! k2 k))) (set! n (+ n 1))) (lambda () (show "out " n)))

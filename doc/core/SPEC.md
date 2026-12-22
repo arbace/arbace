@@ -19509,7 +19509,7 @@ in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
 | `self-untested` | a global's name taken for the procedure that runs, without the test | a global set to another procedure by a turn (`managed-global.core`: an R6RS program's own names are cells) |
 | `known-any` | any letrec cell's closure taken for the one that runs | two procedures of one letrec in turn |
 | `slot-shift` | a letrec's cells in one slot | the same |
-| `no-single` | several values taken where one is due | `(list 1 (values 1 2))` through an `if` |
+| `no-single` | several values taken where one is due | a procedure of two values as an argument |
 | `idiom-loose` | call/cc's idiom matched without its `:spread` | a unit whose continuation is resumed with the list of its arguments gives them singly |
 
 The rule that no read stands before a call in one Go expression (`take-args`) has no mutant: neither crop's lowering gives a unit that needs it
