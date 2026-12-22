@@ -30,4 +30,5 @@ function js_rows_py() {
 function js_pair_py(k) { const r = py_pair_bad(k); return r[0] + r[1]; }
 function js_cups_sum(cs) { let s = 0; for (const c of cs) s += py_cup_get(c); return s; }
 function js_cups_take(n) { const cs = py_cups(n); const s = js_cups_sum(cs); for (const c of cs) drop_cup(c); return s; }
+function js_cups_back(n) { const cs = py_cups(n); const s = py_cups_sum(cs); for (const c of cs) drop_cup(c); return s; }
 function js_cups_bad() { try { py_cups_bad(); return "made"; } catch (e) { return e.message; } }

@@ -24132,7 +24132,7 @@ addition: a handle is the `bound.Handle` object, immutable and made by the bound
     `python-import-problems` lets a Python side import the drop of a resource inside an import's result (`drop_box` of
     `ml_boxes`' list), as the generator makes one.
   - `quartet`: the resource `cup` (Python's); OCaml's, Scheme's and JavaScript's probes of trio's, Python's (`py_u64_succ` ...
-    `py_divmod`, `py_pair_bad`, `py_cups`, `py_cup_get`, `py_cups_bad`), 34 imports from Python and 28 into it; 48 rows after
+    `py_divmod`, `py_pair_bad`, `py_cups`, `py_cup_get`, `py_cups_sum`, `py_cups_bad`), 35 imports from Python and 29 into it; 49 rows after
     `py_main`'s; the runtime's control `py-inner-unmade` (Python's cups made for a result whose third is a box's handle: freed;
     OCaml's boxes lent back whose third was dropped: the first two not lent after it), so quartet has 14 controls.
 

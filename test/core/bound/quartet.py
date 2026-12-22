@@ -18,7 +18,7 @@ from bound import (scm_show, scm_upcase, scm_scale, scm_same_list, scm_apply, sc
                    scm_u64_succ, scm_f32_neg, scm_char_up, scm_opt_succ, scm_res_flip, scm_color_next, scm_point_move, scm_divmod,
                    scm_rows_py,
                    js_u64_succ, js_f32_neg, js_char_up, js_opt_succ, js_res_flip, js_color_next, js_point_move, js_divmod,
-                   js_rows_py, js_pair_py, js_cups_sum, js_cups_take, js_cups_bad,
+                   js_rows_py, js_pair_py, js_cups_sum, js_cups_take, js_cups_back, js_cups_bad,
                    c_twice, ForeignError, ForeignExit, Handle)
 
 
@@ -375,6 +375,10 @@ def py_cup_get(c):
     return c.n
 
 
+def py_cups_sum(cs):
+    return sum(c.n for c in cs)
+
+
 held = []
 
 
@@ -450,6 +454,7 @@ def py_rows_types():
         drop_box(b)
     show(py_boxes_row())
     show((js_cups_take(3), js_cups_sum([Cup(1), Cup(2), Cup(3)])))
+    show(js_cups_back(4))
     show(py_cups_bad_row())
 
 
