@@ -228,6 +228,41 @@ except StopIteration as e:
     expect("a StopIteration thrown into a yield-from", e.value, 99)
 
 
+def closing(log):
+    """a generator a for loop leaves at its first item (py-own-f-1222, the mc-python review's first item)"""
+    try:
+        yield 1
+        yield 2
+    except GeneratorExit:
+        log.append("GeneratorExit")
+        raise
+    finally:
+        log.append("finally")
+
+
+def take_first(log):
+    for x in closing(log):
+        log.append(("got", x))
+        break
+    log.append("after break")
+    return log
+
+
+def return_first(log):
+    for x in closing(log):
+        return x, list(log)
+
+
+# CPython closes the loop's generator when break pops it (POP_TOP, its last reference) and when return pops it (POP_ITER after
+# the value is made), before the next statement: its GeneratorExit and finally run there
+print(take_first([]))
+expect("break out of a loop over a generator", take_first([]), [("got", 1), "GeneratorExit", "finally", "after break"])
+log = []
+got = return_first(log)
+print(got, log)
+expect("return out of a loop over a generator", (got, log), ((1, []), ["GeneratorExit", "finally"]))
+
+
 def wrong():
     yield from twice()
 
