@@ -26220,7 +26220,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-js-sample | `js-sample` (jsi built at its key) | :essential | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
 | core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
 | core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
-| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | :essential (§37.6) | MEASURED: 8 s (679-cr6-encoding-unit-keys); 21 s on arm64 under load (§37.6) | 1.24 GiB (§37.6) | 2 |
 | core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured | 4 |
 | core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured | 3 |
 | core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured | 3 |
@@ -26345,6 +26345,34 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+### 37.6 The seven light core checks in the essential gate (the user, 2026-12-22 21:31 UTC)
+
+Ruled: core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample, core-flat-compile-sample,
+core-kernel-llvm-sample and core-units-managed are :essential (gate-left-1222). CLAUDE.md's list of the essential gate's core and
+doc/LAYOUT.md's copy name them; claude-md holds both to test/gate/steps.edn.
+
+**DECISION CS6 (built as recommended, not ruled): one chain, core-light.** The seven run one after another in a chain of their
+own, beside core-samples', not as seven chains at once: together about 7 minutes on the VM, one stage 0 process at a time
+beside the other chains (the memory lane admits each by its :mem-gib). core-cstruct-units-sample needs core-kernel-cstruct-sample, and the planner requires an
+essential step's essential need in its own chain, so the two share it in any case. The full steps that need one of them
+(core-kernel-cstruct, -musl, core-kernel-cgo-sample, core-kernel-c2r-sample, core-kernel-llvm and its chain, core-kernel-flat)
+keep their chains; core-kernel-cgo-sample's and core-kernel-c2r-sample's `:start-after core-kernel-cstruct-sample` are dropped, as
+core-js's and core-wasm's were with CS1: the essential phase ends before the full one starts.
+
+| step | command | time on arm64 | peak | :mem-gib |
+|---|---|---|---|---|
+| core-kernel | `bin/repr-mlir corpus src && bin/core-kernel` | MEASURED: 272 s (98 s recorded before) | 2.96 GiB | 3 (2.5 before) |
+| core-kernel-cstruct-sample | `cstruct-sample` | MEASURED: 24 s | 1.15 GiB | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | MEASURED: 21 s | 1.24 GiB | 2 |
+| core-flat-sample | `flat-sample` (tools/flatrun's build kept) | MEASURED: 47 s | 1.02 GiB | 1.5 |
+| core-flat-compile-sample | `flat-compile-sample` | MEASURED: 4.3 s | 0.76 GiB | 1.5 |
+| core-kernel-llvm-sample | `llvm-sample` | MEASURED (the VM, 2026-12-16): 26 s | 1.8 GB | 2 |
+| core-units-managed | `units managed` | MEASURED (the VM, 2026-12-18): 14 s | about 3.5 GiB | 4 |
+
+The five measured on the VM (arm64, stage 0) on 2026-12-22, 21:37:27-21:43:35 UTC, one after another under heavy-lock and
+`taskset -c 0-3`, at a load of about 15 on 4 cores; peaks are GNU time's largest process. llvm-sample was not run here: it holds
+musl's forms (ci_musl_hold), whose preparation may fetch. A cold tools/flatrun build adds to flat-sample's time (not measured).
 
 ## 38. Provenance across the stages (core-prov-1222)
 
