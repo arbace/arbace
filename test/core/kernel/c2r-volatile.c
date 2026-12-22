@@ -16,6 +16,9 @@ static struct S s;
 static union U u;
 static volatile _Bool flag;
 static int *volatile vp = arr;
+struct L { struct L *volatile n; int x; };
+struct P { int a; long b; };
+static volatile struct P vq = { 1, 2 };
 /* c2r-volatile: once 2 1 */
 __attribute__((noinline)) static int once(int *p) { int a = READ_ONCE(*p); WRITE_ONCE(p[1], a + 1); return a + READ_ONCE(p[1]); }
 /* c2r-volatile: whole 2 1 */
@@ -42,6 +45,12 @@ __attribute__((noinline)) static int chained(void) { int a = g = 6; return a; }
 __attribute__((noinline)) static int local(int n) { volatile int i = n; i = i + 1; return i; }
 /* c2r-volatile: bitvalue 3 2 */
 __attribute__((noinline)) static int bitvalue(void) { int a = vs.lo = 13; int b = ++vs.hi; return a * 100 + b; }
+/* c2r-volatile: chain 2 0 */
+__attribute__((noinline)) static int chain(struct L *p) { return p->n->n->x; }
+/* c2r-volatile: overflow 1 1 */
+__attribute__((noinline)) static int overflow(int a) { int o = __builtin_add_overflow(a, 1, &g); return o + g; }
+/* c2r-volatile: pair 1 1 */
+__attribute__((noinline)) static long pair(int a) { struct P t = vq; t.b += a; vq = t; return t.a * 10 + t.b; }
 /* c2r-volatile: operands 0 0 */
 __attribute__((noinline)) static int operands(void) { __asm__ volatile("" : "+m"(g) : "m"(va[2])); return 1; }
 /* c2r-volatile: plain 0 0 */
@@ -51,6 +60,7 @@ int main(void) {
   t += once(x) == 3; t += whole() == 7 && g == 2; t += updates() == 1 && g == 5; dropped(&va[3]);
   t += members(&s) == 13; t += bits() == 12; t += bytes() == 2; t += copy() == 7 && vs.a == 11;
   t += pointer() == 1 && arr[0] == 5; t += truth(4) == 1; t += chained() == 6; t += local(3) == 4; t += plain(x) == 2;
+  struct L l1 = { 0, 8 }, l2 = { &l1, 2 }, l3 = { &l2, 3 }; t += chain(&l3) == 8; t += overflow(9) == 10; t += pair(3) == 15 && vq.b == 5;
   t += bitvalue() == 510; t += operands();
-  return t == 14 ? 42 : t;
+  return t == 17 ? 42 : t;
 }
