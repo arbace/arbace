@@ -43,6 +43,14 @@
   "CS214 (R5): whether the unit being checked is a system header (its file under a directory of the host's search list):
   gcc gives no pedwarn there." false)
 (def ^:dynamic *switch* nil) ; the innermost switch's {:t promoted type :seen atom of [lo hi]}
+(def ^:dynamic *sx-scope*
+  "The GNU statement expressions (an object each) that enclose the statement being checked: a goto's label or a switch's
+  case in one its goto or switch is not in is a jump into it, an error (gcc's c-decl.cc: \"jump into statement
+  expression\", \"switch jumps into statement expression\"; queue 680). A jump out of one is allowed." #{})
+
+(def ^:dynamic *switch-sx*
+  "The innermost switch's *sx-scope* (nil outside a switch): a case or default label in a statement expression the switch
+  is not in is an error (c-decl.cc's c_check_switch_jump_warnings)." nil)
 
 (defn- cx [k] (get *cx* k))
 
@@ -2468,7 +2476,7 @@
                            (when (:constexpr (meta f)) (constexpr-check! t (first els) r1))
                            (emit! (res t :lv true :av (when (and (scalar-type? (unq t)) (= 1 (count els)))
                                                         (let [e (first els)] (cond (integer? e) e (instance? Character e) (long (int (char e))) :else nil))))))
-            stmt-expr (let [r (with-scope (check-block-items args))]
+            stmt-expr (let [r (binding [*sx-scope* (conj *sx-scope* (Object.))] (with-scope (check-block-items args)))]
                         (emit! (res (if r (decay (unq (:t r))) t-void))))
             lit (emit! (lit-form f))
             byte-string (emit! (res (arr t-char (inc (byte-string-len args))) :str true))
@@ -2883,10 +2891,12 @@
   "A function body's gotos into the scope of a variably modified identifier (gcc's c_check_switch_jump_warnings' goto twin,
   check_earlier_gotos / c_release_switch_bindings: an error)."
   [^HashMap labels ^ArrayList gotos]
-  (doseq [[ln l gs] gotos]
-    (when-let [ls (.get labels l)]
+  (doseq [[ln l gs gx] gotos]
+    (when-let [[ls lx] (.get labels l)]
       (when (some #(not (contains? gs %)) ls)
-        (binding [*line* ln] (err! "jump into scope of identifier with variably modified type"))))))
+        (binding [*line* ln] (err! "jump into scope of identifier with variably modified type")))
+      (when (some #(not (contains? gx %)) lx)
+        (binding [*line* ln] (err! "jump into statement expression"))))))
 
 (defn- check-var
   "(c/var name init?)."
@@ -3153,6 +3163,12 @@
 
 (def ^:dynamic *in-switch* false)
 
+(defn- switch-into-sx!
+  "A case or default label: in a statement expression its switch is not in, an error (queue 680)."
+  []
+  (when (and *switch-sx* (some #(not (contains? *switch-sx* %)) *sx-scope*))
+    (err! "switch jumps into statement expression")))
+
 (defn- attr-decl-check!
   "An attribute declaration `[[...]];` (C23 6.7.13.1): the standard attributes in it are ignored (a pedwarn), except
   fallthrough, which is an error at top level, outside a switch and where no case or default label follows."
@@ -3228,7 +3244,8 @@
                        ct (promote (unq (:t rc)))
                        _ (when (or (= :nullptr (:k ct)) (float-type? ct) (ptr-type? ct) (record-type? ct)) (err! "switch quantity not an integer"))]
                    (binding [*switch* (when (and (int-type? ct) (not= :bool (:k ct))) {:t ct :seen (atom [])})
-                             *in-switch* true]
+                             *in-switch* true
+                             *switch-sx* *sx-scope*]
                      (with-scope (check-block-items (rest args))))
                    nil)
           (while do-while) (do (ex (first args)) (with-scope (check-block-items (rest args))) nil)
@@ -3243,6 +3260,7 @@
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
                      ra (exi a) rb (when has-b (exi b))]
+                 (switch-into-sx!)
                  ;; a duplicate case value, ranges overlapping (gcc converts the labels to the controlling type)
                  (when-let [{:keys [t seen]} *switch*]
                    (let [iv (fn [r] (let [v (:v r)] (when (integer? v) (wrap v t))))
@@ -3265,9 +3283,10 @@
           (continue break) (do (when (seq args)
                                  (pedwarn-c2y! (str "ISO C does not support '" (name h) "' statement with an identifier operand before C2Y")))
                                nil)
-          label (do (when-let [^HashMap ls (cx :labels)] (.put ls (first args) *vm-scope*)) nil)
-          goto (do (when-let [^ArrayList gs (cx :gotos)] (.add gs [*line* (first args) *vm-scope*])) nil)
-          (default c/local-labels c/attr-decl) nil
+          label (do (when-let [^HashMap ls (cx :labels)] (.put ls (first args) [*vm-scope* *sx-scope*])) nil)
+          goto (do (when-let [^ArrayList gs (cx :gotos)] (.add gs [*line* (first args) *vm-scope* *sx-scope*])) nil)
+          default (do (switch-into-sx!) nil)
+          (c/local-labels c/attr-decl) nil
           goto* (do (ex (first args)) nil)
           return (when (seq args)
                    (let [r (ex (first args))]
