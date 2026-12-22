@@ -16,7 +16,8 @@
   Its :e is the mark c2r$ref, which stands in no printed text: check refuses a function holding one, and a refusal declines the
   parameters concerned (plan's :failed) and prints the program again without them (c2r/translate-program), so what this
   namespace cannot print stays on today's rung with its cause."
-  (:require [arbace.kernel :as k]
+  (:require [arbace.c.build :as build]
+            [arbace.kernel :as k]
             [arbace.kernel.cfacts :as facts]
             [arbace.string :as str])
   (:import (java.util HashMap)))
@@ -34,7 +35,7 @@
 (def ^:private mut-shape? #{:ref-mut :out :slice-mut})
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
-;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-null a null-able parameter printed as one that is not, ref-order an argument
+;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-null a null-able parameter printed as one that is not, ref-order an argument
 ;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -45,6 +46,17 @@
 (defn- va-list-target? [recs t]
   (let [to (un (:to (un t))) e (if (= :array (:k to)) (un (:of to)) to)]
     (or (= :va-list (:k e)) (= "__va_list_tag" (str (:tag (facts/rec-of recs e)))))))
+
+(defn- holds-volatile?
+  "Whether an object of type t is or holds (an element, a member, not a pointer's target) a volatile or _Atomic one: a reference to it
+  lets the compiler read it whole at any time, and a Cell's get does, an access C does not make."
+  ([recs t] (holds-volatile? recs t #{}))
+  ([recs t seen]
+   (let [u (un t) rec (facts/rec-of recs u)]
+     (boolean (or (some #{:volatile :atomic} (:q t)) (some #{:volatile :atomic} (:q u))
+                  (and (= :array (:k u)) (holds-volatile? recs (:of u) seen))
+                  (and rec (not (contains? seen (:rec u)))
+                       (some #(holds-volatile? recs (:t %) (conj seen (:rec u))) (:members rec))))))))
 
 (defn- address-op
   "The flat.addr or flat.decay from which argument value v is made, through conversions and offsets; nil for another source."
@@ -64,15 +76,19 @@
 (defn plan
   "What the printer does with each pointer parameter of the unit: {:params {[FN I] P}, :args {CALL-ID {I P}}, :shared #{ID} the
   address operations whose object is only lent `&` (no write of a static), :rows [[FN NAME WORD]] in the text's order, :failed an
-  atom of the [FN I] a printing refused}. P the facts' map with :id [FN I]. opts: :whole? the unit is the whole program;
+  atom of the [FN I] a printing refused}. P the facts' map with :id [FN I]. opts: :whole? the unit is the whole program; :libc the names its libc defines, a set, asked for then;
   :declined a map [FN I] -> why, the refusals so far; :skip a function of a function's name: why none of its parameters may be a
   reference, or nil."
-  [unit {:keys [whole? declined skip]}]
+  [unit {:keys [whole? libc declined skip]}]
+  (when (fault? "ref-facts") (throw (ex-info "C2R_FAULT ref-facts" {})))
+  (when (and whole? (empty? libc)) (throw (ex-info "the names of the program's libc were not given" {})))
   (let [recs (facts/recs-of unit)
         ask #(facts/pointer-params unit {:whole? whole?
+                                         :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm))))
                                          :decline (fn [{:keys [fn i t]}]
                                                     (or (get declined [fn i]) (skip fn)
-                                                        (when (va-list-target? recs t) "a va_list")))})
+                                                        (when (va-list-target? recs t) "a va_list")
+                                                        (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))})
         ps (ask)
         ;; two names of one object, a `&Cell<T>`: a parameter Rust's borrow is forbidden to, and is not once that rule alone is off.
         ;; (:borrow names the first obstacle a call shows, so a second name may stand behind another: every parameter with any
@@ -110,7 +126,8 @@
 (defn fn-state
   "Function nm's entries of the printer's function state: :refs {PLACE-VALUE INFO} its parameters printed as references (or dropped,
   :unused), INFO {:p P :pv V :sym S :slice :mut :nul :cell}; :refvals the addresses its calls take as references; :reflits the compound
-  literals among them, a temporary each. names: the function's {PLACE-VALUE SYM}; params its place.param operations; prod its
+  literals among them, a temporary each; :lends the ids of the parameters its calls lend to; :refused whether an argument was refused
+  in passing. names: the function's {PLACE-VALUE SYM}; params its place.param operations; prod its
   {VALUE OP}; ops its operations."
   [plan nm names params prod ops]
   (when plan
@@ -119,14 +136,18 @@
                           [pv {:p p :pv pv :sym (get names pv) :cell (boolean (:cell p)) :slice (boolean (slice-shape? s))
                                :mut (boolean (and (mut-shape? s) (not (fault? "ref-shared")))) :nul (boolean (and (:null p) (not (fault? "ref-null"))))}]))
           as (for [o ops [i p] (get (:args plan) (op-id o)) :let [a (address-op prod (nth (operands o) i nil))] :when a] a)]
-      {:refs refs :refvals (set (map (comp first results) as))
+      {:refs refs :lends (distinct (for [o ops [_ p] (get (:args plan) (op-id o))] (:id p))) :refused false :refvals (set (map (comp first results) as))
        :reflits (set (for [a as :let [v (first (operands a)) o (get prod v)] :when (and o (= "place.compound-lit" (oname o)))] v))})))
 
-(defn- refuse [plan ids why]
-  (swap! (:failed plan) into (for [id ids] [id why]))
+(defn- refuse
+  "What has no form as a reference: the parameters ids declined with their why, and the function's printing left. No ids: nothing
+  left to decline, :stuck, and the program is printed without references (c2r/translate-program)."
+  [plan ids why]
+  (swap! (:failed plan) into (or (seq (for [id ids] [id why])) [[:stuck why]]))
   (throw (ex-info (str "a reference: " why) {:c2r/machine :refs})))
 
-(defn- own-ids "The parameters of the function being printed that are references." [env] (map (comp :id :p) (vals (:refs @(:f env)))))
+(defn- own-ids "The parameters of the function being printed that are references; it has none: those its calls lend to." [env]
+  (or (seq (map (comp :id :p) (vals (:refs @(:f env))))) (:lends @(:f env))))
 
 (defn param
   "Declaration d of parameter place value (:pv d) as a reference: [] when it is dropped, [SYM TYPE]; nil for another parameter.
@@ -489,12 +510,16 @@
   an object lent `&mut` in the call, or writes one lent at all, or has an effect beside a static lent, is computed before."
   [env op args scalar]
   (when-let [ps (get (:args (:plan env)) (op-id op))]
-    (let [null? (fn [p] (boolean (some #(and (= (op-id op) (:op %)) (:null (:from %))) (:calls p))))
+    (let [;; a refused argument: noted, and the printing goes on for the next one's (this text is thrown away: a chain of refusals
+          ;; takes a round, not one each)
+          kept (fn [f] (try (f) (catch arbace.lang.ExceptionInfo e
+                                  (if (= :refs (:c2r/machine (ex-data e))) (do (swap! (:f env) assoc :refused true) {:form 'c2r$ref}) (throw e)))))
+          null? (fn [p] (boolean (some #(and (= (op-id op) (:op %)) (:null (:from %))) (:calls p))))
           parts (vec (for [[i v] (map-indexed vector args) :let [p (get ps i)]]
                        (cond (nil? p) {:val v :form (scalar i v)}
                              (= :unused (:shape p)) {:drop true :val v :form (when (:fx v) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) (:e v)))}
-                             (:cell p) (assoc (cell-argument env p v (null? p)) :ref true :val v)
-                             :else (assoc (argument env p v (null? p)) :ref true :val v))))
+                             (:cell p) (assoc (kept #(cell-argument env p v (null? p))) :ref true :val v)
+                             :else (assoc (kept #(argument env p v (null? p))) :ref true :val v))))
           [parts lent] (cells env parts)
           flat (vec (mapcat (fn [i {:keys [val form ref drop]}]
                               (cond drop (when form [{:i i :form form :sens true :writes true :drop true}])
@@ -532,8 +557,8 @@
 (defn check
   "Function nm's statements, once translated, hold no reference without a form, no raw address into what a reference points at and no
   use of a dropped parameter: else refused, its parameters (and for the first those of the functions it calls) declined."
-  [plan refs nm stmts ops]
-  (when plan
+  [plan {:keys [refs refused]} nm stmts ops]
+  (when (and plan (not refused))
     (let [ids (map (comp :id :p) (vals refs))
           s (delay (syms stmts)) raw (delay (set (keep root (raw-refs stmts))))]
       (when (and (or (seq refs) (some #(get (:args plan) (op-id %)) ops)) (contains? @s 'c2r$ref))

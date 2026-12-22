@@ -192,6 +192,9 @@
 
 ;; the reference rungs (K2-Q8 (a), SPEC §15.7.2; arbace.kernel.c2r.refs): C2R_REFS=1 prints them; off, today's text byte for byte
 (def ^:dynamic *refs* (= "1" (System/getenv "C2R_REFS")))
+(def ^:private refs-rounds 40)
+;; the names the linked libc defines (sample): a function of the program under one of them is the libc's to call, with C's signature
+(def ^:private libc-names (atom nil))
 (def ^:dynamic *declined* {})   ; the parameters a printing of the program refused, [FN I] -> why (translate-program)
 
 (def ^:dynamic *wrap* :method)   ; SPEC §15.3 (K2-Q3): wrapping_*; :widen (C2R_WRAP=widen) the casts through a wider type, the run judge's interim (G1)
@@ -4636,7 +4639,7 @@
                         pds params)
               pset (vec (for [d pds :when (:frame d)] (set-form {:sbase (:frame d) :unsafe true} (:sym d))))
               stmts (if (seq pset) (into pset stmts) stmts)
-              _ (refs/check (:refs *p*) (:refs @*f*) name stmts (map second (k/all-ops [op])))
+              _ (refs/check (:refs *p*) @*f* name stmts (map second (k/all-ops [op])))
               ps (vec (mapcat (fn [{:keys [pv sym type] :as d}] (or (refs/param (:refs @*f*) d ty-form (contains? (:mut @*f*) pv)) [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)])) pds))
               fname (get (:rname *p*) name)
               ;; C's main as musl's crt starts it (§15.1): argc and argv, unnamed in C
@@ -5915,7 +5918,12 @@
                             :when (and (contains? vars n) (not (reg-vars n)))]
                         n))
         ;; (SPEC §15.7.2) the parameters printed as references
-        rplan (when *refs* (refs/plan unit {:whole? (nil? shape) :declined *declined* :skip #(when (contains? shims %) "a C shim's function")}))
+        ;; (the analysis failing costs the program its references, never its text: named in its row)
+        rplan (when *refs* (try (refs/plan unit {:whole? (nil? shape) :libc @libc-names :declined *declined* :skip #(when (contains? shims %) "a C shim's function")})
+                                (catch OutOfMemoryError e (throw e))
+                                (catch Throwable e {:off (str "the facts failed: " (.getName (class e)) " " (.getMessage e))})))
+        refs-off (:off rplan)
+        rplan (when-not refs-off rplan)
         shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
         shim-why (apply dissoc shim-why (keys outline))
         ;; (865's fix round, the review's F9 and F3) the type names a function declares (block-scope typedefs, struct, union
@@ -6276,7 +6284,7 @@
                           fn-forms
                           asm-forms
                           fasm-forms)))))]
-        {:forms forms :ok (boolean ok) :refs (:rows rplan) :refs-failed (some-> rplan :failed deref)
+        {:forms forms :ok (boolean ok) :refs (:rows rplan) :refs-off refs-off :refs-failed (some-> rplan :failed deref)
          ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
          :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
          :exports (into ext-vars (filter printed ext-fns))
@@ -6345,12 +6353,18 @@
 
 (defn translate-program
   "translate-program*'s, printed again while a parameter it took as a reference has no form there (its declined parameters grow,
-  *declined*): with the reference rungs off, once."
+  *declined*): with the reference rungs off, once. A refusal that leaves nothing to decline, or refusals without end (refs-rounds):
+  the program without references, :refs-off its reason, never a text in which some round's answers are mixed."
   [unit id uchar & more]
-  (loop [declined {}]
+  (loop [declined {} n 1]
     (let [r (binding [*declined* declined] (apply translate-program* unit id uchar more))
-          failed (remove #(contains? declined (key %)) (:refs-failed r))]
-      (if (seq failed) (recur (into declined failed)) r))))
+          failed (remove #(contains? declined (key %)) (:refs-failed r))
+          off (fn [why] (assoc (binding [*refs* false] (apply translate-program* unit id uchar more)) :refs-off why))]
+      (when (and *refs* (System/getenv "C2R_DEBUG")) (binding [*out* *err*] (println "refs: round" n (count failed) "refused" (pr-str (take 4 failed)))))
+      (cond (empty? (:refs-failed r)) r
+            (or (empty? failed) (some #(= :stuck (key %)) failed)) (off (str "a refusal with nothing to decline: " (val (first (:refs-failed r)))))
+            (>= n (long refs-rounds)) (off (str "refusals after " n " rounds: " (val (first failed))))
+            :else (recur (into declined failed) (inc n))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; printing, the round trip
@@ -6794,6 +6808,7 @@
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
           _ (.mkdirs (java.io.File. (str out "/rs")))
+          _ (when *refs* (reset! libc-names (set (keys (:by-name lib)))))
           workers (doall
                    (for [_ (range (Long/parseLong (or threads "1")))]
                      (future
@@ -6887,7 +6902,7 @@
                                                   (if (= :same rt) "same" (str (name (first rt)) " " (second rt)))
                                                   census rr (if (seq g) (str/join "," g) "-")
                                                   (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x)))))
-                                                       (when *refs* (str "; pointer parameters: " (str/join ", " (for [[f p w] (:refs r) :when (some #{f} reached)] (str f "." p " " w))))))])))))
+                                                       (when *refs* (str (when (:refs-off r) (str "; printed without references (" (:refs-off r) ")")) "; pointer parameters: " (str/join ", " (for [[f p w] (:refs r) :when (some #{f} reached)] (str f "." p " " w))))))])))))
                                        (catch Throwable e
                                          (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]

@@ -8,11 +8,12 @@
 #   `// c2r-refs: panics` holds a use C gives no meaning: the program must stop there (134, SIGABRT), its output before that ci's;
 # - a parameter that is a reference stands in no `*mut`: checked by rustc's types, and here a function whose every pointer is one
 #   and which reads no other holds no `unsafe` (rung S in c2r's row) where the fixture says so: `// c2r-ref-safe: F ...`.
-# Then the mutants (C2R_FAULT, arbace.kernel.c2r.refs), each raised into the fixture named beside it and refused by the reason
+# Then the volatile accesses, as many with the references as without; the facts' analysis failing, today's text and its row's word;
+# and the mutants (C2R_FAULT, arbace.kernel.c2r.refs), each raised into the fixture named beside it and refused by the reason
 # named: rustc's code, an output that differs, or a program that does not stop. Exit 1 on a miss, 2 without rustc or gcc.
 
 . "$root/bin/lib/core/c2r-rustc"
-c2r_refs_fixtures="c2r-refs c2r-refs-str c2r-refs-union c2r-refs-cell c2r-refs-oob c2r-refs-null cfacts-ptr-rungs rungs/c/r1_scan rungs/c/r3_out rungs/c/r4_struct rungs/c/r5_swap"
+c2r_refs_fixtures="c2r-refs c2r-refs-str c2r-refs-union c2r-refs-cell c2r-refs-libc c2r-refs-chain c2r-refs-vol c2r-refs-oob c2r-refs-null cfacts-ptr-rungs rungs/c/r1_scan rungs/c/r3_out rungs/c/r4_struct rungs/c/r5_swap"
 # FAULT FIXTURE REASON
 c2r_refs_faults='ref-shared c2r-refs E0594
 ref-null c2r-refs E0308
@@ -26,7 +27,7 @@ ref-long c2r-refs-oob runs-on'
 c2r_refs_raise() {
   local o=$1 f; shift; rm -rf "${o:?}"; mkdir -p "$o"
   for f in "$@"; do printf '%s\t%s\tgnu23\t\t%s\n' "$f" "$root" "test/core/kernel/$f.c"; done > "$o/list.tsv"
-  C2R_REFS=1 arbace_tool -m arbace.kernel.c2r sample "$root" "$o" "$o/list.tsv" 1 > "$o/raise.log" 2>&1 || { tail -5 "$o/raise.log" >&2; return 1; }
+  C2R_REFS=${C2R_REFS:-1} arbace_tool -m arbace.kernel.c2r sample "$root" "$o" "$o/list.tsv" 1 > "$o/raise.log" 2>&1 || { tail -5 "$o/raise.log" >&2; return 1; }
 }
 
 # c2r_refs_verdict OUT N FIXTURE LAB: program pN built and run: `equal`, `panics`, or what is wrong
@@ -81,5 +82,13 @@ run_c2r_refs() {
     v=$(c2r_refs_verdict "$w/$fault" p0 "$f" debug); [ "$v" != equal ] || v=$(c2r_refs_verdict "$w/$fault" p0 "$f" opt)
     case $v in *"$reason"*) echo "c2r-refs: mutant $fault refused: $v" ;; *) echo "c2r-refs: mutant $fault FAIL: wants $reason, $v"; bad=1 ;; esac
   done <<< "$c2r_refs_faults"
+  # what the volatile fixture reads and writes as volatile (C2R_VOLATILE=1), with the references as without
+  for v in 0 1; do (export C2R_VOLATILE=1 C2R_REFS=$v; c2r_refs_raise "$w/vol$v" c2r-refs-vol) || bad=1; done
+  f=$(grep -oh 'read_volatile\|write_volatile' "$w/vol0/rs/p0.rs" | sort | uniq -c | tr -s ' \n' ' '); v=$(grep -oh 'read_volatile\|write_volatile' "$w/vol1/rs/p0.rs" | sort | uniq -c | tr -s ' \n' ' ')
+  if [ -n "$f" ] && [ "$f" = "$v" ]; then echo "c2r-refs: volatile accesses the same:$f"; else echo "c2r-refs: FAIL volatile accesses:$v, without references:$f"; bad=1; fi
+  # the facts' analysis failing (C2R_FAULT ref-facts): today's text, the failure in the row
+  (export C2R_FAULT=ref-facts; c2r_refs_raise "$w/facts" c2r-refs) && (export C2R_REFS=0; c2r_refs_raise "$w/off" c2r-refs) || bad=1
+  if cmp -s "$w/facts/rs/p0.rs" "$w/off/rs/p0.rs" && grep -q 'printed without references (the facts failed: ' "$w/facts/c2r.tsv"; then echo "c2r-refs: the facts failing: today's text, named"
+  else echo "c2r-refs: FAIL the facts failing: not today's text, or not named"; bad=1; fi
   [ "$bad" = 0 ] && echo "c2r-refs: passed" || { echo "c2r-refs: FAILED"; return 1; }
 }

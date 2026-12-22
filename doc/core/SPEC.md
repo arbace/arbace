@@ -4650,7 +4650,9 @@ builtins and libc's functions that keep nothing (`:passed-out`, `:pass-builtin`)
 With `C2R_REFS=1` c2r prints a pointer parameter that §15.7.1 gives a shape and no `:borrow` as a Rust reference, and every call of
 it with it; without, its text is byte for byte what it was. **It lands off.** The code is `arbace.kernel.c2r.refs`, which c2r asks at
 a few named places; a parameter it cannot print is declined (`:decline`) and the unit is printed again, so a function stands wholly
-on the rung or keeps today's raw pointer with its cause. c2r's row says each parameter's shape or cause (`pointer parameters: ...`).
+on the rung or keeps today's raw pointer with its cause. The refusals of one printing are declined together; when one leaves nothing
+to decline, or they go on for forty printings, or the facts' analysis itself fails, the program prints today's text and its row says
+`printed without references (WHY)`. c2r's row says each parameter's shape or cause (`pointer parameters: ...`).
 
 | shape | the parameter | with `:null` | in the function | at the call |
 |---|---|---|---|---|
@@ -4681,6 +4683,10 @@ index keeps its check; `:least` is not read. `:out` is a reference stored throug
 stored too. An argument's place is read again from its operations; one that goes through a pointer read from memory (`&s->next->at`,
 which the facts call a member of `*s`), through a union's member or a bit-field gets no reference, whatever the facts say.
 
+**What the printer declines by itself.** An object that is or holds a volatile or `_Atomic` one: a reference lets the compiler read it
+whole when it likes, and a Cell's `get` does. A function under a name the linked libc defines (`:reserved?`, musl's names from its
+index; a unit asked as the whole program without them has no reference). A C shim's function, a `va_list`.
+
 **Where C has no answer.** An index past the object, or below it, stops the program (Rust's panic, here SIGABRT) where the raw
 pointer read or wrote a neighbour; a null read through stops at `unwrap`. A program whose C is defined must not stop: that rests on
 §15.7.1's facts, and a false one shows as a stop, a refusal by rustc or, for a missed second name, a wrong answer at -O.
@@ -4707,7 +4713,8 @@ kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the 
 Cell.** (a) The raw pointer; (b) the structure read, changed and set whole. *Built: (a)*: (b) writes bytes C does not.
 
 **The check**: `bin/core-kernel c2r-refs` (eight minutes; `--faults none` three): test/core/kernel/c2r-refs.c, each parameter's word
-pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice;
+c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals; c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
 built by rustc at its pin, debug and -O, and run against ci. The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-union` (two members of a static union lent apart: a wrong answer at -O), `ref-cell` (two `&mut` of one object), `ref-long` (a slice of one element too many: the program runs on where it must stop).
