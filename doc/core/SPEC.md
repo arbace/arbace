@@ -16376,11 +16376,13 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
   counted; `J2G_CORE_STRICT=1` makes it an error. `java-emit world` compares two runs over one small world without a JDK:
   the same files and forms, functions' bodies alone different, no function asking for what the world lacks where j2g's does not.
 
-**The census.** On the probes' packages and the 8 jls programs: 333 bodies, 299 equal, 11 equal but for a named order, 21 derived
-(a record's `equals`, `hashCode`, `toString`, which j2g writes in a form of its own), 2 different; none refused. The 428
+**The census.** On the probes' packages and the 8 jls programs: 333 bodies, 297 equal, 13 equal but for a named order, 21 derived
+(a record's `equals`, `hashCode`, `toString`, which j2g writes in a form of its own), 2 different; none refused. With the fixtures
+p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 403 equal, 18 ordered, 21 derived, 6
+different. The 428
 converted tests of jdk26u and some classes of `java.util` and `arbace.lang` copied into packages of their own were judged in
 pieces while the emitter was written, not in one run at one commit: what stayed different is in the table
-`test/core/kernel/java-emit.edn` (7 bodies), one more of `PersistentTreeMap$RedBranch` (an order of final fields) is not. Whole
+`test/core/kernel/java-emit.edn` (7 bodies of theirs), one more of `PersistentTreeMap$RedBranch` (an order of final fields) is not. Whole
 `arbace.lang` as one package was **not established**: stage 0 cannot define it beside its own.
 
 | difference, recorded | the unit's order or form | j2g's |
@@ -16388,10 +16390,14 @@ pieces while the emitter was written, not in one run at one commit: what stayed 
 | callee-order (a10fi, a10var) | a call's var read before its arguments run | read after one it moved to a statement |
 | static-order (t06320) | a static field read after the call to its left (JLS 15.7) | before it |
 | box-late (t06413) | a switch expression's value boxed after its lock is released | inside |
+| element-early (p750) | a store's index evaluated before an element its value reads (JLS 15.7.1) | after it |
+| finally-variable (rv9e) | a `finally` after a `continue` reads the iteration's loop variable (JLS 14.20.2) | the next one, assigned before it |
+| loop-copy (rv9b, two) | the iteration's copy of a loop variable | the variable, assigned only before a jump: the same value, not proved |
 | local-type (t05962, three) | no declared type of a local only null is stored in; the read casts it | the declared type |
 
 **The orders forgiven by name** (the judge asks the emitter, or its normal form, for j2g's and compares the rest; a body that
-needs one is `ordered`, never `equal`): `:check-order` (the receiver's null check after the arguments, JLS 15.12.4.4; j2g
+needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g leaves it to
+`C_New_`, which has them already; emitted where an argument could tell), `:check-order` (the receiver's null check after the arguments, JLS 15.12.4.4; j2g
 before), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
 `:label-equals`, `:direct-cast`, `:ref-check`, `:receiver-type`, `:empty-guard`, `:final-read`; `arbace.kernel.javaemit` says each.
 
@@ -16410,7 +16416,7 @@ initializer is emitted in independent runs of operations, so that `split-clinit`
 and `java.util.function`, 2538 bodies the core's, none refused; `java.util.concurrent` and its `atomic`, 385 bodies: 0 differences outside the bodies in
 both. The bodies themselves are not judged there: a difference would show at the build.
 
-**Controls**: six of the judge (`null-check devirtualise widen clinit late-read lines`), three of the world (`frames varhandle dropped`).
+**Controls**: nine of the judge (`null-check devirtualise widen clinit late-read new-init as-nn typed-null lines`), three of the world (`frames varhandle dropped`).
 **Mutants** (`java-emit mutants`, a call lost, a constant one more, a branch or a comparison turned, two statements exchanged, in
 each equal body): 77 found, none missed, on p5k, t03209, t03218 and p738.
 
@@ -16423,6 +16429,12 @@ Java line where j2g has the line of an earlier statement: it folds a temporary i
 then has (`folded`, established by judging j2g's forms again with each temporary's line kept). The `Catch` a try's literal defers
 and the note a serializable lambda's factory makes of its site are the runtime's own and not counted. A call with none, or
 another, now fails the judge; control `emit:lines`.
+
+**A pointer's null.** j2g converts a pointer to an interface by `Up_` or `.Ref`, which keep null null, unless it knows the pointer is
+not; bare, Go makes an interface that is not nil. The normal form at first dropped both, so that a wrong `:nn` of the emitter's
+passed (the review's F2); now the conversion is a step unless the pointer is known not null there (control `emit:as-nn`). No body of
+the default set needed a class for it. A box's class and the locals' Go types are compared too. A member taken of the constant null
+was written on Go's untyped `nil`, which does not compile: it has its type now (control `emit:typed-null`).
 
 **Decisions CR9b-61 to CR9b-65, not ruled: what is built carries the recommended option.**
 
@@ -16439,7 +16451,7 @@ another, now fails the judge; control `emit:lines`.
   units made for the emitter alone; (b) in the evaluator's too; (c) none. Evidence: 335 calls had none; (b) would give the eval
   level's stack traces a line where interp gives none. Recommended and built: (a).
 - **CR9b-65, the bodies' order against j2g's.** (a) The unit's, Java's, where j2g differs; (b) j2g's until it retires. Recommended (a):
-  each is named; static-order, check-order and string-order are, by the texts cited above, faults of j2g's (no JVM was asked here).
+  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's (no JVM was asked here).
 
 **What comes next**: (1) the 428 tests below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
 bodies become a build's default only when the evaluator's records hold is the brief's recommendation, not a ruling; the command
@@ -16450,8 +16462,9 @@ dh3b-1222's code at c6a7e2626 merged in a scratch tree): a class's translation t
 result may be kept by a key of j2g's own code. The core's body is written with the door open (its reads are no question of the
 class's) and computed whole before the door closes; the store is set aside for the run, so that no entry made without the core is
 read by it and none of its own is written (CR9b-66). Without the first the run stops by name (control `emit:door`), without the
-second it takes every body from the store and writes none (control `emit:store`: the census empty). `java-emit world` has the check and
-both controls, and skips them by name in a checkout without `arbace/j2g/store.ae`. One name had moved (`enum-ordinal`, now
+second it takes every body from the store and writes none (control `emit:store`: the census empty). Should
+the store be loaded and `open-store`, by which it is set aside, not be there, the run stops (control `emit:store-name`). `java-emit world`
+has the check and the three controls, and skips them by name in a checkout without `arbace/j2g/store.ae`. One name had moved (`enum-ordinal`, now
 `arbace.j2g.model`'s): the emitter finds it in either.
 
 - **CR9b-66, the store under `J2G_CORE`.** (a) Set aside; (b) the emitter's sources, the prefixes and the controls in its key, and the

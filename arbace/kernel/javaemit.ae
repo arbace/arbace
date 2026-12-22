@@ -527,9 +527,14 @@
 (defn- as-type [v to] (let [x (if (map? v) v (val-of v))] (if (or (= (:t x) to) (nil? to)) x {:x (as x to) :t to :nn (:nn x)})))
 
 (defn- typed
-  "Value v as an operand a member of a class of descriptor to is taken of: the constant null with that type, which Go needs."
+  "Value v as an operand a member of a class of descriptor to is taken of: the constant null with that type, which Go needs; a value
+  the unit knows to be one of the class, past its test, but whose own type is wider, converted."
   [v to]
-  (if (and (= :null (:t (val-of v))) (not (ctl? "typed-null"))) {:x (list 'conv (c/gotype to) nil) :t to} v))
+  (let [{:keys [t node]} (val-of v)]
+    (cond (= :null t) (if (ctl? "typed-null") v {:x (list 'conv (c/gotype to) nil) :t to})
+          (and (not node) (string? t) (not= t to) (t/class-desc? t) (m/in-world? (t/desc->internal to)) (not (env/assignable? t to)) (not (ctl? "wide-member")))
+          (as-type v to)
+          :else v)))
 
 (defn- lined
   "Go form x with the Java line of the operation being emitted (its :loc's; c/*line*), where forms can carry one."
@@ -1285,6 +1290,29 @@
   (and (not (m/trivial-init? n))
        (or (:derived mm) (not (m/benign-init? n)) (and (:empty-guard *as-j2g*) (every? #(= 'core.return (:op %)) (:ops r))) (own-static? r (set (m/superclass-chain n))))))
 
+(defn- settled
+  "Statements forms with (set! _ S) after the declaration of each local S that nothing reads: Go refuses one."
+  [forms]
+  (let [again (fn [x y] (if (instance? arbace.lang.IObj y) (with-meta y (meta x)) y))
+        names (fn [b] (if (symbol? b) [b] (filter symbol? (rest b))))
+        read (volatile! #{})
+        look (fn look [x]
+               (cond (symbol? x) (vswap! read conj x)
+                     (vector? x) (run! look x)
+                     (seq? x) (let [[h a & more] x]
+                                (cond (and ('#{set! inc!} h) (symbol? a)) (run! look more)
+                                      (and (= 'let h) (vector? a)) (do (run! look (take-nth 2 (rest a))) (run! look more))
+                                      :else (run! look x)))))
+        fix (fn fix [x]
+              (cond (vector? x) (again x (mapv fix x))
+                    (and (seq? x) (= 'let (first x)) (vector? (second x)))
+                    (let [[h bs & body] x unread (remove #(or (= '_ %) (@read %)) (mapcat names (take-nth 2 bs)))]
+                      (again x (apply list h (fix bs) (concat (map #(list 'set! '_ %) unread) (map fix body)))))
+                    (seq? x) (again x (apply list (map fix x)))
+                    :else x))]
+    (run! look forms)
+    (if (ctl? "unread") forms (mapv fix forms))))
+
 (defn method
   "Method mm of class n, its region r: [PARAMS STATEMENTS], the parameters after the receiver's t and this."
   [n mm r lambdas]
@@ -1311,7 +1339,7 @@
                                (run!* (:ops (first (:rg mon))) (if (= "V" ret) {:k :stmt} {:k :return})))
                              (run!* (:ops r) {:k :stmt :end true}))))
                   guard (when (and *guard* static (entry-guard? n mm r) (not (ctl? "clinit"))) [(list (c/csym n "_Init"))])]
-              [params (concat guard (d/ensure-terminated body (not= "V" ret)))])))))))
+              [params (concat guard (d/ensure-terminated (settled body) (not= "V" ret)))])))))))
 
 (defn ctor
   "Constructor mm of class n, its region r: [PARAMS STATEMENTS] of its Ctor_, the parameters after t (and this)."
@@ -1341,7 +1369,7 @@
             (set-val! this (this-value n))
             (doseq [[v s p] (map vector (rest (:args r)) (concat es params) (concat eps ps))] (set-val! v {:x s :t p}))
             [all
-             (c/with-block
+             (settled (c/with-block
                (fn []
                  (run! c/use-sym! all)
                  (when-not this-call?
@@ -1354,7 +1382,7 @@
                  ;; a superclass whose constructor the core does not call (Record's)
                  (when (and (empty? calls) (:super dd) (not= "java/lang/Object" (:super dd)))
                    (ctor-call! [] {:member (str (:super dd) "/<init>") :desc "()V"}))
-                 (run!* (:ops r) {:k :stmt :end true})))]))))))
+                 (run!* (:ops r) {:k :stmt :end true}))))]))))))
 
 (defn- parts
   "Operations ops cut after each one whose results, and those before it, no later one uses."
@@ -1374,10 +1402,10 @@
     (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
       (let [r (kept (reshape r) nil)]
         (binding [*e* (emitter r [] lambdas nil)]
-          (c/with-block
+          (settled (c/with-block
             ;; each run of operations no later one needs a value of is a block of its own, so that the declarations may split a
             ;; long initializer (d/split-clinit) as they split j2g's
             #(loop [[p & more] (parts (:ops r)) line nil]
                (when p
                  (run! c/emit! (binding [c/*line* line] (c/with-block (fn [] (run!* p (cond-> {:k :stmt} (nil? more) (assoc :end true)))))))
-                 (recur more (or (last (keep :line p)) line))))))))))
+                 (recur more (or (last (keep :line p)) line)))))))))))
