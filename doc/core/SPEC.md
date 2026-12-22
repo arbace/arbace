@@ -1133,7 +1133,7 @@ programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's 
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
 
-### 12.8 Questions (FL1-FL11 ruled as recommended, the user, 2026-12-16)
+### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16; FL7-FL11 confirmed as built, the user, 2026-12-22)
 
 - **FL1. Where the bodies live.** (a) the evaluation column calls ci's constructors (built: equal to ci per kind by
   construction; the table holds the binding of operands and attributes, not the semantics); (b) the table holds each kind's
@@ -1153,7 +1153,7 @@ evaluator times out where ci did not (4 times the budget, the evaluator 2.3 time
   (b) the sample only in the gate, the corpus by hand. Recommended and taken: (a) for the sample at once, the corpus step
   after its first record.
 
-Slice 3's questions (FL7-FL11; each recommendation taken in the build and marked, the user's ruling open):
+Slice 3's questions (FL7-FL11; each recommendation taken in the build and marked, confirmed as built by the user, 2026-12-22):
 
 - **FL7. The statics' two readings.** The static functions (`sWidth` ...) are written twice, Clojure for the compiler
   (`static-fns`) and Go for the evaluator (`load.ae`), checked only by the runs. (a) Keep the two, as F7's `static` forms were
@@ -1279,7 +1279,7 @@ The files differ by the names of the libraries' packages (`flat_musl_KEY`), the 
 **The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
 cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
 
-Decisions, not ruled:
+Decisions (each recommendation taken in the build, confirmed as built by the user, 2026-12-22):
 
 - **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no product's key moves while cf2g is the
   default); (b) a switch inside cf2g and check-aot (plainer, and every fragment, library, javac tool and gate key moves for a route nobody
@@ -2977,7 +2977,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
-  core-k2-1216).
+  core-k2-1216; steps 1 and 2 built since, 6f2d96c79 on, cfacts-1222, §15.7; step 3, c2r's, remains).
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -4466,7 +4466,7 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
 3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (today it also calls cgo's `nbit-uses!` and `machine`; cfacts is not built).
+   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (until step 3 it also calls cgo's `nbit-uses!` and reads cgo's `:cgo/machine` refusals (steps 1 and 2 built, below)).
 
 **Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
 Rust; what it holds, by its sections:
@@ -16438,7 +16438,7 @@ namespaces):
    (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 (ruled (b) since, §24.20); test/java/core-read-test.bash and
    test/core/java-whole/classes-test.bash, neither a gate step yet (bin/gate-tests' list and steps.edn are the main host's).
 
-### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
+### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44): CR9b-36 to CR9b-43 confirmed as built (CR9b-36 for exploration only, never recorded), CR9b-44 ruled (b), the user, 2026-12-18
 
 **DECISION CR9b-36: how the whole set is read on a host with no javac tool.**
 - (a) **The native read on stage 0** (`JAVA_CHECK_CORE_READ=native`), java.base from the pack and the other modules from a
@@ -16499,7 +16499,7 @@ namespaces):
   platform).
 - *Recommended: (a).*
 
-**DECISION CR9b-44: the core's recursion depth (review 776's H1, §24.15), the user's to rule.**
+**DECISION CR9b-44: the core's recursion depth (review 776's H1, §24.15), ruled (b) by the user, 2026-12-18.**
 - (a) **Interp's depth on corejrt.ae:** a Java-call counter in corejrt.ae's call path that throws StackOverflowError at interp's
   `Rt/MAX_DEPTH` (10000), and the Clojure evaluator's `Evaluator/MAX_DEPTH` raised above what those calls take (7 to 10
   evaluated calls a Java call in the shapes measured, 3 more for each region a call sits in: 150,000 or more), so the Java
@@ -22454,7 +22454,7 @@ built; the others' columns name what the crops' machines export today, read at t
 | `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
 
 The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
-that is a control point are Python's and **not built**: a target that needs them has no walk for them yet (since: §32.20 gives Python `:unwind :result` in its own walk, and no test there is a control point).
+that is a control point were Python's needs and are **not built in this walk**, so a structured target that needs them has none; Python's unit, a graph, takes a second walk instead (§32.20, `arbace.kernel.managedc.graph`), which builds `:unwind :result` and where no test is a control point.
 
 **The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
 fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
@@ -24595,7 +24595,7 @@ not the signature's, a stale lowering).
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
-`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13 to §36.15).
+`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13-§36.15; Python's, §36.16-§36.18).
 
 | | JavaScript (`go/arbace/js/rt`) | Python (`go/arbace/py`) |
 |---|---|---|
@@ -24815,7 +24815,8 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
 **DECISION CR8-J5: `undefined` and `null`.**
 - (a) No value of any built type: the trap at a lift; `undefined` is what an import or a proxy of no result returns in
   JavaScript, and a JS function's value is ignored at a no-result signature. (b) `undefined` and `null` as `option`'s none:
-  `option` is not built (§36.2).
+  `option` is not built (§36.2). [Built since, §36.19 (`corebound.Option`): an option's none at a JavaScript side is `undefined`,
+  `null` too at the lift, CR8-T4 (a).]
 - *Recommended: (a).*
 
 **DECISION CR8-J6: BigInt.**
@@ -25166,7 +25167,8 @@ Each names the decision of JavaScript's (§36.14) that asks the same question, a
 
 **DECISION CR8-P6: `None`** (CR8-J5).
 - (a) No value of any built type: the trap at a lift; `None` is what an import or a proxy of no result returns in Python, and a
-  Python function's value is ignored at a no-result signature. (b) `None` as `option`'s none: `option` is not built (§36.2).
+  Python function's value is ignored at a no-result signature. (b) `None` as `option`'s none: `option` is not built (§36.2). [Built since,
+  §36.19 (`corebound.Option`): an option's none at a Python side is `None`, CR8-T13 (a).]
 - *Recommended: (a).* Python has one such value where JavaScript has two.
 
 **DECISION CR8-P7: functions, `self` and arity** (CR8-J7).
