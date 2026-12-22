@@ -4708,6 +4708,15 @@ is a static of its own, its bytes made C's signed char by `c2r_rt::chars` at com
 an effect beside a static lent, is computed into a temporary before, in ci's order (right to left); so are a borrowed place's
 computed indexes. rustc is never asked.
 
+**A null-able parameter that is written** is an `Option<&mut T>` (`core::option::Option`, `Some` and `None` by their paths: a C program
+may have its own), and each use borrows it, `p.as_deref_mut().unwrap()`, for as long as what it gave is used. `p->a[p->n] = x` and
+`f(p, p->n)` are then two borrows at once, which rustc refuses (E0499, E0502). Where the text shows p not null, one name takes the
+reference and the rest reads as a non-null parameter's: after `if p.is_none() { return }` (a condition that is one operand of an
+`||` too) `let p = p.unwrap();`, in the branch of an `if p.is_some()` (one operand of an `&&`) `let p = p.as_deref_mut().unwrap();`, the
+Option borrowed for the block. The test must leave: a labelled block a `break` leaves does not count. A use no test covers stays as it
+is; a second one inside it, after a reference among a call's arguments, or in a statement after a reference was given a name makes the
+parameter raw again (`declined a null-able reference used while it is lent`).
+
 **Two names.** A parameter whose `:borrow` rests on two names alone (`:obstacles` is `#{:two-names}`: its own calls', a callee's or a
 caller's) is a `&Cell<T>`, a slice a `&[Cell<T>]`:
 C's own meaning, each access whole and in its place. T is a scalar or a structure read and written whole; a member is read as
@@ -4728,6 +4737,20 @@ index; a unit asked as the whole program without them has no reference). A C shi
 **Where C has no answer.** An index past the object, or below it, stops the program (Rust's panic, here SIGABRT) where the raw
 pointer read or wrote a neighbour; a null read through stops at `unwrap`. A program whose C is defined must not stop: that rests on
 §15.7.1's facts, and a false one shows as a stop, a refusal by rustc or, for a missed second name, a wrong answer at -O.
+
+**Every shape printed**, each built by rustc in the fixture named (the rule: a program that builds with the switch off builds with it on; a shape
+not in this table is not printed):
+
+| Shape | Fixture (test/core/kernel/) |
+|---|---|
+| `&T`, `&mut T` of a local, a member, an element, a written and an unwritten static, a compound literal; passed on, reborrowed | c2r-refs.c, c2r-refs-order.c |
+| `&[T]`, `&mut [T]` of an array, from an index on, one object (`from_ref`, `from_mut`), a row, an array member; `&v[1] - 1`, the slice itself | c2r-refs.c, c2r-refs-order.c |
+| a string literal as `&[i8]`, `&[i32]` | c2r-refs-str.c |
+| `Option<&T>`, `Option<&[T]>`: copied, passed on, `Some`, `None`, tested | c2r-refs.c, c2r-refs-null.c |
+| `Option<&mut T>`, `Option<&mut [T]>`: named once after a test, in a branch, in a loop, in a labelled block; passed on after it; kept raw | c2r-refs-nullable.c |
+| the same beside the program's own `Option`, `Some`, `None` | c2r-refs-names.c |
+| `&Cell<T>`, `&[Cell<T>]`: one object twice, two elements, a range, a member read, a static's, passed on | c2r-refs-cell.c |
+| an argument, an index or a dropped argument computed before the borrow | c2r-refs-order.c, c2r-refs.c |
 
 **The printed form beside the hand-written one** (rungs-by-hand-1222):
 
@@ -4751,12 +4774,13 @@ kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the 
 Cell.** (a) The raw pointer; (b) the structure read, changed and set whole. *Built: (a)*: (b) writes bytes C does not.
 
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
-pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice;
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option;
 c2r-refs-order.c, a read beside a
 call that writes the same object, and arrays decayed from a member and a row; c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals; c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
-built by rustc at its pin, debug and -O, and run against ci. The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
+built by rustc at its pin, debug and -O, and run against ci, and judged by rust-front's route with no rustc (§15.5; a text that calls a
+body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
-dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (two members of a static union lent apart: a wrong answer at -O), `ref-cell` (two `&mut` of one object), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-long` (a slice of one element too many: the program runs on where it must stop).
 
 ### 15.8 The proof and the sample
 

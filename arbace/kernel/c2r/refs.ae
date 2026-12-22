@@ -114,6 +114,9 @@
                    (cond (twice (:fn p)) "- defined-twice"
                          (:cause p) (str "- " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:cause p))))
                          (:borrow p) (str "- borrow " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:borrow p)))
+                                          (let [more (disj (:obstacles p) (first (:borrow p)))]
+                                            (when (and (seq more) (not (#{:from-parameter :passed-to} (first (:borrow p)))))
+                                              (str " also " (str/join " " (sort (map name more))))))
                                           (when (:no-cell p) (str " " (:no-cell p))))
                          (and (:cell p) (not= :unused (:shape p))) (if (slice-shape? (:shape p)) "slice-cell" "cell")
                          :else (str (name (:shape p)) (when (:null p) " null")))]))}))
@@ -144,6 +147,11 @@
 (defn- own-ids "The parameters of the function being printed that are references; it has none: those its calls lend to." [env]
   (or (seq (map (comp :id :p) (vals (:refs @(:f env))))) (:lends @(:f env))))
 
+;; Option and its variants by their paths: a C program may name its own Option, Some or None
+(def ^:private option 'core.option/Option)
+(def ^:private some-of 'core.option.Option/Some)
+(def ^:private none 'core.option.Option/None)
+
 (defn param
   "Declaration d of parameter place value (:pv d) as a reference: [] when it is dropped, [SYM TYPE]; nil for another parameter.
   mut? whether the function assigns the name (a null-able &mut's as_deref_mut)."
@@ -153,7 +161,7 @@
       []
       (let [t (cond->> (ty-form (:ptr (:type d))) cell (list 'core.cell/Cell))
             r (list (if (and mut (not cell)) '&mut '&) (if slice [t] t))]
-        [(if mut? (list 'mut sym) sym) (if nul (list 'Option r) r)]))))
+        [(if mut? (list 'mut sym) sym) (if nul (list option r) r)]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; forms
@@ -230,13 +238,19 @@
         mut (do (swap! (:f env) update :mut conj pv) (list '.unwrap (list '.as_deref_mut sym)))
         :else (list '.unwrap sym)))
 
+(defn- reference-form? "Whether form x is a slice parameter itself, a reference and no place." [env x]
+  (boolean (or (and (seq? x) (= '.unwrap (first x)))
+               (and (symbol? x) (some #(and (:slice %) (= x (:sym %))) (vals (:refs @(:f env))))))))
+
 (defn- elems
   "Reference value v as an element of an array or a slice, {:form :ix :reft}, or nil."
   [env v]
   (case (:rv v)
     :param (when (:slice (:info v)) {:form (base env (:info v)) :ix {:c 0} :reft true :cell (:cell (:info v))})
     (:elems :str) v
-    :one (let [f (:form v)] (when (and (seq? f) (= :index (first f))) {:form (second f) :ix (let [i (nth f 2)] (if (integer? i) {:c (long i)} {:f i})) :cell (:cell v)}))
+    :one (let [f (:form v)] (when (and (seq? f) (= :index (first f))) {:form (second f) :ix (let [i (nth f 2)] (if (integer? i) {:c (long i)} {:f i})) :cell (:cell v)
+                                                                    ;; an element of a slice parameter: what it is an element of is a reference already
+                                                                    :reft (reference-form? env (second f))}))
     nil))
 
 (defn- target
@@ -468,10 +482,10 @@
         no (fn [why] (refuse (:plan env) [id] why))
         mut (boolean (mut-shape? shape)) slice (boolean (slice-shape? shape))
         amp (fn [f] (list (if mut '&mut '&) f))
-        out (fn [f whole?] {:form (if (and nul (not whole?)) (list 'Some f) f) :mut mut
+        out (fn [f whole?] {:form (if (and nul (not whole?)) (list some-of f) f) :mut mut
                             :static (:static v) :root (if (:info v) (:sym (:info v)) (root (:form v)))})]
     (cond
-      null? (if nul {:form 'None} (no "a null where the facts give none"))
+      null? (if nul {:form none} (no "a null where the facts give none"))
       (not (:rv v)) (no "an argument that is no reference")
       (= :bad (:rv v)) (no (:why v))
       ;; the parameter of the caller passed on whole
@@ -552,6 +566,102 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a printed function
+
+;; A null-able `&mut T` is an `Option<&mut T>`: each use borrows the Option, `p.as_deref_mut().unwrap()`, until what it gives is no
+;; longer used. Two uses of which one stands inside the other (`p->a[p->n] = x`, `f(p, p->n)`) are two borrows at once, which rustc
+;; refuses. Where a test of p stands before, one name takes what the Option holds and the rest is a non-null parameter's text.
+
+(defn- uses "The uses of the null-able `&mut` s in form x: how many borrow it." [s x]
+  (count (filter #(and (seq? %) ('#{.as_deref_mut .as_deref} (first %)) (= s (second %))) (tree-seq coll? seq x))))
+
+(defn- known "Form x where s is a reference, no longer an Option." [s x]
+  (cond (vector? x) (mapv #(known s %) x)
+        (not (seq? x)) x
+        (= x (list '.unwrap (list '.as_deref_mut s))) s
+        (= x (list '.as_deref_mut s)) (list some-of (list '&mut (list '* s)))
+        (= x (list '.as_deref s)) (list some-of (list '& (list '* s)))
+        (= x (list '.is_none s)) false
+        (= x (list '.is_some s)) true
+        :else (apply list (map #(known s %) x))))
+
+(defn- junction "The operands of a condition joined by op (&& or ||)." [op c]
+  (cond (and (seq? c) (= :paren (first c))) (junction op (second c))
+        (and (seq? c) (= op (first c))) (mapcat #(junction op %) (rest c))
+        :else [c]))
+
+(defn- split-if "The parts of `(if COND THEN... (else ELSE...))`: [COND THEN ELSE-FORM]." [x]
+  (let [[_ c & xs] x els (last xs)]
+    (if (and (seq? els) (= 'else (first els))) [c (vec (butlast xs)) els] [c (vec xs) nil])))
+
+(defn- narrowed
+  "Statements xs with s bound once to what it holds wherever a test before says it holds something; top? the function's own
+  statements, which nothing runs twice nor after (the Option is moved: elsewhere it is borrowed for the block)."
+  [s ends? top? xs]
+  (let [bind (fn [top? ys] (if (some #(pos? (long (uses s %))) ys)
+                             (into [(list 'let s (list '.unwrap (if top? s (list '.as_deref_mut s))))] (map #(known s %) ys))
+                             ys))
+        inner (fn [ys] (narrowed s ends? false ys))
+        ;; (a labelled block's last statement says nothing: a break of the label goes past it)
+        leaves? (fn [ys] (let [l (last ys)] (and (ends? l) (not-any? #(and (seq? %) (= 'do (first %)) (seq? (second %)) (= 'quote (first (second %)))) (tree-seq coll? seq l)))))
+        in (fn in [x]
+             (cond (vector? x) (mapv in x)
+                   (not (seq? x)) x
+                   (= 'if (first x))
+                   (let [[c t els] (split-if x)
+                         yes (some #{(list '.is_some s)} (junction '&& c)) no (some #{(list '.is_none s)} (junction '|| c))]
+                     (apply list 'if (in c)
+                            (concat (if yes (bind false t) (inner t))
+                                    (when els [(apply list 'else (if no (bind false (vec (rest els))) (inner (vec (rest els)))))]))))
+                   ('#{do loop while else unsafe} (first x)) (apply list (first x) (inner (vec (rest x))))
+                   :else (apply list (map in x))))]
+    (loop [xs (seq xs) out []]
+      (if (nil? xs)
+        out
+        (let [x (first xs) [c t] (when (and (seq? x) (= 'if (first x))) (split-if x))]
+          (if (and c (seq t) (leaves? t) (some #{(list '.is_none s)} (junction '|| c)))
+            (into (conj out (in x)) (bind top? (vec (rest xs))))
+            (recur (next xs) (conj out (in x)))))))))
+
+(defn- holds? "Whether form x's value is, or holds, a borrow of the null-able s." [s x]
+  (boolean (and (seq? x) (pos? (long (uses s x)))
+                (cond ('#{& &mut .unwrap .as_deref .as_deref_mut .as_slice_of_cells} (first x)) true
+                      (#{some-of 'core.cell.Cell/from_mut 'core.slice/from_mut 'core.slice/from_ref} (first x)) true
+                      ('#{:paren do unsafe else} (first x)) (holds? s (last x))
+                      (= 'if (first x)) (let [[_ t els] (split-if x)] (or (holds? s (last t)) (holds? s els)))
+                      :else false))))
+
+(defn- conflict?
+  "Whether a use of the null-able s in form x stands where an earlier one's borrow is still used: an index within the place it
+  indexes, an argument after a reference, a statement after a reference given a name. An assignment computes its value first."
+  [s x]
+  (boolean
+    (and (coll? x) (> (long (uses s x)) 1)
+         (or (some #(conflict? s %) x)
+             (cond (vector? x) (conflict? s (apply list 'tuple x))
+                   (= :index (first x)) (and (pos? (long (uses s (second x)))) (pos? (long (uses s (nth x 2)))))
+                   ('#{if else while loop match =>} (first x)) false
+                   ('#{do unsafe} (first x))
+                   (loop [ys (rest x)]
+                     (when-let [[y & more] (seq ys)]
+                       (or (and (seq? y) (= 'let (first y)) (holds? s (last y)) (some #(pos? (long (uses s %))) more)) (recur more))))
+                   :else (loop [ys (rest x)]
+                           (when-let [[y & more] (seq ys)]
+                             (or (and (holds? s y) (some #(pos? (long (uses s %))) more)) (recur more)))))))))
+
+(defn settle
+  "A function's statements, once translated, with each null-able `&mut` parameter named once where a test shows it is not null; one
+  still borrowed twice at once is refused. Gives [STMTS PVS], PVS the parameters whose name the function no longer borrows mutably.
+  ends?: whether a statement never goes on to the next."
+  [plan {:keys [refs refused]} stmts ends?]
+  (if (or (nil? plan) refused)
+    [stmts #{}]
+    (reduce (fn [[xs done] [pv {:keys [p sym nul mut cell]}]]
+              (if (not (and nul mut (not cell)))
+                [xs done]
+                (let [ys (if (fault? "ref-twice") (vec xs) (narrowed sym ends? true (vec xs)))]
+                  (when (and (not (fault? "ref-twice")) (conflict? sym (apply list 'do ys))) (refuse plan [(:id p)] "a null-able reference used while it is lent"))
+                  [ys (if (some #(= % (list '.as_deref_mut sym)) (tree-seq coll? seq ys)) done (conj done pv))])))
+            [(vec stmts) #{}] refs)))
 
 (defn check
   "Function nm's statements, once translated, hold no reference without a form, no raw address into what a reference points at and no

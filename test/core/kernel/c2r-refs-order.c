@@ -8,6 +8,8 @@
 // c2r-ref: head.v ref
 // c2r-ref: add.v ref-mut
 // c2r-ref: line.v - row-of-array
+// c2r-ref: set.v slice-mut
+// c2r-ref: back.v slice-mut
 // c2r-ref-safe: bump both other push head add rows
 // (no `b.tag += bump(&b)`: c2r reads b.tag before the call and stores after it, references or not; C17 6.5.16.2p3 forbids that)
 #include <stdio.h>
@@ -20,6 +22,9 @@ static int head(const int *v) { return *v; }
 static void add(int *v, int n) { *v += n; }
 static int line(const int *v) { return v[0] + v[2]; }
 static int rows(struct s *y) { return y->a[2] + push(y->a, 4) * 100 + push(y->a + 1, 2) + head(&y->a[3]) + y->a[2]; }
+// an element's address moved back to the first: the slice itself, no borrow of it
+static void set(int *v, int x) { v[0] = x; v[1] += x; }
+static void back(int *v) { set(&v[1] - 1, 8); set((v + 2) - 2, v[2]); set(&v[2], 7); }
 int main(void) {
   struct s b = {1, {5, 6, 7, 8}, 1.5}, y = {2, {1, 2, 3, 4}, 0}, z[2] = {{0, {1, 2, 3, 4}, 0}, {3, {50, 60, 70, 80}, 4}};
   int m3[2][3] = {{1, 2, 3}, {4, 5, 6}}, m2[3][3] = {{1, 2, 3}, {40, 50, 60}, {700, 800, 900}}, i = 2;
@@ -37,5 +42,8 @@ int main(void) {
   r = rows(&y); printf("%d\n", r);
   for (int k = 0; k < 4; k++) printf("%d ", y.a[k] + z[1].a[k]);
   printf("\n");
+  int w[4] = {1, 2, 3, 4};
+  back(w); set(&w[1] - 1, 2);
+  printf("%d %d %d %d\n", w[0], w[1], w[2], w[3]);
   return 0;
 }

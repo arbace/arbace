@@ -112,8 +112,9 @@ done:
   return t;
 }
 
-// one object by two names, a Cell (c2r-refs-cell.c); left as raw pointers: a pointer read from memory, one kept, an address taken
-// c2r-ref: two.a cell
+// left as raw pointers: one object by two names that a call through a pointer takes too (without that, a Cell: c2r-refs-cell.c),
+// a pointer read from memory, one kept, an address taken
+// c2r-ref: two.a - borrow two-names main also address-kept
 // c2r-ref: read.p - source
 // c2r-ref: row.v - row-of-array
 // c2r-ref: keep.p - stored
