@@ -24397,7 +24397,9 @@ whose class `Edge a` gives a type's interface type as text and the two conversio
 declared `foreign import prim "bound.NAME" name# :: Prim` and used as `name = imported name# :: Int -> Int -> IO Int`; what Haskell
 gives out is `hs_name = exported (...)`. GHC's checker holds each function to its Haskell type; the world compares that type's
 text with the signature's, once for each function: what is given out at the world's start, an import at its first use (the trap,
-the call not made), so no word is ever read at another type. `Maybe`, `Either` and a lone `Char` are refused by name as the side is
+the call not made), so no word is ever read at another type. The text of a resource names no home: a side that declares another
+world's resource its own (`Give`, `Lend`) is found at the value, by the trap, a handle where an object is due or an object where a handle
+is (the handle received is then the caller's leak, counted). `Maybe`, `Either` and a lone `Char` are refused by name as the side is
 compiled (an instance whose context is GHC's `TypeError`); `Word` and `Word64` (`u64`), `Float`, a record and an enum have no
 instance (GHC's own message). Options, results, records and enums are cr8-types-1222's, for Haskell a later slice's.
 
@@ -24407,7 +24409,7 @@ instance (GHC's own message). Options, results, records and enums are cr8-types-
 | `bool`, `f64` | `Bool`, `Double` | forced | itself |
 | `string` | `String`, `Text` | forced whole; a surrogate pair of two `Char`s the trap (CR8-P2) | a lone surrogate a `Char` of a `String`; the trap at `Text`, which holds scalar values only |
 | `bytes` | `ByteArray` | copied | copied |
-| `(list T)`, `(tuple [...])` | `[a]`, tuples of 2 to 4 | forced whole, element by element; a cyclic list the trap, one longer than 2^20 elements the trap | a new list, a tuple |
+| `(list T)`, `(tuple [...])` | `[a]`, tuples of 2 to 4 | forced whole, element by element; a cyclic list the trap, one longer than 2^20 elements the trap (a `String` too, a list of its characters; a `Text` has no limit) | a new list, a tuple |
 | `(fn [...] [...])` | `a -> ... -> IO r` | a reference; another world's function its reference again | itself at home; else an `IO` function that calls out |
 | `(own R)`, `(borrow R)` | `Own R`, `Borrow R` (opaque); a resource of Haskell's own `Give R`, `Lend R` over the type `Obj R` | the handle, the object | the same |
 
@@ -24420,13 +24422,20 @@ does not end does not end in its own world. A value coming in is a value already
 **Purity and IO** (CR8-H4). An import is an `IO` function: another world may do anything. A function declared pure is Haskell's
 own `unsafePerformIO` around the call, written by the program: run at most once a thunk, by the thread that forces it. What is
 given out runs in `IO`, on a new Haskell thread of the call. A call out inside `atomically` is refused by name (a transaction may
-run again, a call cannot be taken back); one inside `unsafePerformIO` or under `mask` is a call like another.
+run again, a call cannot be taken back); one inside `unsafePerformIO` or under `mask` is a call like another. This refusal, and that of a
+call while an exception's text is read, is raised as an **asynchronous** exception, since neither is the call's own fault but its place's: a
+lazy value whose evaluation asked for the call is put off and goes on with it when it is next asked for (GHC's rule for an evaluation
+interrupted), where an ordinary exception would be that value for good. So `catchSTM` does not take it; a handler outside
+`atomically` does.
 
 **Threads** (CR8-H5). hsi's threads are all on one goroutine, so any of them may call out, and the call stops them all until it
 returns (as GHC's non-threaded runtime under a `safe` call). Each call in runs hsi's scheduler until its own thread ends: other
 Haskell threads run then, and only then, and may call out too, always nested on the one Go stack. An asynchronous exception
 sent to a thread that is out waits for its return (GHC's rule for a foreign call); a call in starts unmasked. A deadlock found
-inside a call in raises first in what the collector finds unreachable, else `NonTermination` in the call's own thread, its error.
+inside a call in raises first in what the collector finds unreachable, else `NonTermination` in the call's own thread, its error. So a
+call that waits for what its caller's caller would do after that call returns gets `NonTermination` (`<<loop>>`): its frames are on top
+of the stack, nothing below them can run; the call fails, the rest of the program goes on (the review's row; GHC's own
+non-threaded runtime reads the same, not run).
 
 **The collector** (CR8-H6). What another world holds of Haskell's (a function, an exception, a resource) is a root of hsi's
 collector for as long as Go's collector finds that world holding it: a Go object `Held`, registered in the machine by a weak
@@ -24443,7 +24452,10 @@ itself throw (the text says so in its place). Another world's error is a `Foreig
 `Exception`; raised out again it is that error itself, and a Haskell exception home again is itself. `ExitCode` leaving a call
 ends the program, as `SystemExit` does (CR8-P9): `finally` and `bracket` have run in Haskell's frames, the status is Haskell's, its
 `stdout` is flushed at the end. Another world's end passing through Haskell is a `ForeignExit` exception, kept by the world and
-raised again as itself when the call returns, however it returns (CR8-P10).
+raised again as itself when the call returns, however it returns (CR8-P10). An end met by a thread that the call only forked is the
+program's all the same: the innermost call's own thread is thrown the `ForeignExit`, when it takes an exception, and the forked one
+is killed as by `killThread` (its handlers run, nothing is printed). A thread that masks exceptions for ever, or catches this one
+and goes on for ever, keeps the program, as it keeps it from GHC's `throwTo`. After the end a call into Haskell is the trap, as one out is.
 
 **Control**: Haskell's control operators (`prompt#`, `control0#`) reach no further than their thread, and a call in is a thread
 of its own: no continuation of Haskell's holds another world's frames. Scheme's escapes and re-entries through Haskell's
@@ -24480,7 +24492,7 @@ and Python, at each class of type, then the hard cases above, each a row.
 - (a) By the sending Haskell thread, before the crossing, as far as its type says. (b) By the adapter's lift: Haskell code in the
   middle of an adapter, after a lend (CR8-J3 (b)'s objection), and an argument's exception raised as the boundary's. (c) Not at
   all, a thunk crossing as an opaque value: other worlds have no operation on one.
-- *Recommended: (a).* **An endless list** (`[1 ..]`): (i) a limit of 2^20 elements, the trap past it; (ii) none, the memory ends the
+- *Recommended: (a).* **An endless list** (`[1 ..]`): (i) a limit of 2^20 elements (characters of a `String`), the trap past it; (ii) none, the memory ends the
   program. Built: (i); the number is a constant of the world's.
 
 **DECISION CR8-H4: purity.**
@@ -24499,8 +24511,13 @@ and Python, at each class of type, then the hard cases above, each a row.
 - (a) Weak registration: a root while Go's collector finds the holder alive. (b) A table of `StablePtr`s, freed by a finalizer or by
   hand: a cycle across worlds is never freed. (c) Nothing: a blocked thread another world could wake gets
   `BlockedIndefinitelyOnMVar`.
-- *Recommended: (a).* Its cost: one Go collection before each of hsi's own that decides a deadlock or runs finalizers. Its limit: a
-  cycle across worlds through a *blocked Haskell thread* is kept.
+- *Recommended: (a).* Its cost: one Go collection before each of hsi's own that decides a deadlock or runs finalizers. Its
+  limits: a cycle across worlds is kept when it goes through a *blocked Haskell thread*, or through an object with a *weak pointer or a
+  finalizer* (`mkWeakIORef`, a `ForeignPtr`'s): hsi's table of weak pointers holds each key by a Go pointer, so Go's collector finds the
+  cycle alive, and the finalizer never runs. The review's 50 such cycles through Scheme and OCaml left 150 held values for good, 0 of 50
+  finalized; without the weak pointer the same cycle is collected (the control `cycle`: 0 left of 20, against 60), and a weak pointer
+  on an object in no such cycle is finalized as before (50 of 50). A cure needs the two collectors to agree on what only a weak table
+  holds (the value and the finalizer kept only while the key is, an ephemeron Go does not have): not built.
 
 **DECISION CR8-H7: exceptions.**
 - (a) Any exception the call's error, itself; another world's a `ForeignError`; the text by `displayException`, a throw inside it
@@ -24529,22 +24546,23 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
   `InCall` and `InForce` (a call into the machine on a thread of its own, the machine's state as before afterwards), `Held`, `Hold` and
   `HeldLive` (what another world holds: a weak registration both collectors mark), `Returned` (a call's return, where an exception that
   waited for the thread is delivered), `Quiet` (a thread barred from calling out, and those it forks), `Finish` and `ExitOf` (the
-  program's end), `CollectCAFs`; and `AOTRegisterTree`, an installer that checks the closure's tree itself.
+  program's end), `CollectCAFs`, `NewAction` (an `IO` action made in Go) and `CallThread` (the innermost call's
+  thread); and `AOTRegisterTree`, an installer that checks the closure's tree itself.
 - **corehs**: `Register` (a module's lowered unit given as text by a program that links it) and `Taken` (the closures the evaluator
   took, and those it refused, by name).
 - **corebound**: `Join.Install` tells a world that knows its functions' types the signatures they are called at (`Expects`); a
   resource's drop is told none, its end's type being compared when it is called. `Entry.Op`. The other worlds are unchanged.
-- **The world**: `go/arbace/coreworlds/haskell.ae`. **The edge**: `test/core/bound/quintet-hs/Bound.hs`, Haskell, about 370 lines.
+- **The world**: `go/arbace/coreworlds/haskell.ae`. **The edge**: `test/core/bound/quintet-hs/Bound.hs`, Haskell, about 400 lines.
 - **The kernel** (`arbace.kernel.bound`): a side of several modules, a unit each (`{:crop :haskell :unit "quintet/Quintet"}`), judged by
   CR11's Haskell; `bin/core-kernel bound-hs` dumps the side again (the oracle tier). Its `bound.world` has `:modules`, the side's
   modules in load order, the one that gives its names out last, and a directory as `:side` and `:dump`; the dialect's table
   (`test/core/bound.edn`) does not say so yet, as cr8-types-1222 raises its version at the same time.
-- **The program**: `quintet.core`, 8 units, 1.7 MB of text, most of it Haskell's two modules at `-O0`. 98 rows. Its texts were first
+- **The program**: `quintet.core`, 8 units, 1.9 MB of text, most of it Haskell's two modules at `-O0`. 102 rows. Its texts were first
   seen in a run and then derived by hand from the sources, each with its cause: not written before it, as quartet's were.
 - `bin/core-kernel bound-sample quintet`: both runs `quintet.expect`'s, nothing on the standard error, status 3, refused `error escape
   depth reentry`, 0 fallbacks (all of the side's closures on corehs's evaluator; the library's run on hsi in both runs, and are not
-  counted), no handle live, no call in flight. Controls: trio's four, `hs-wrong-width`, `hs-lost-root`, six fallbacks counted, fifteen of
-  the runtime, `hs-lost-export`. With `duo`, `trio` and `quartet`, whose files and output are unchanged, 106 rows in 220 s at load 21.
+  counted), no handle live, no call in flight. Controls: trio's four, `hs-wrong-width`, `hs-lost-root`, six fallbacks counted, nineteen of
+  the runtime (nothing on the standard error), `hs-lost-export`. With `duo`, `trio` and `quartet`, whose files and output are unchanged, 106 rows in 220 s at load 21.
 - **Found while building**: a collection of hsi's constants made a side's top-level `IORef` anew when only an export reached it, so a
   Haskell side would have lost its state once the heap passed hsi's floor (1 GiB): the exports are roots now (`export-state`, and its
   mutant `hs-lost-export`).
@@ -24558,13 +24576,20 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
   a surrogate pair passed; an `Integer` wrapped; an exception's text read with no handler; another world's end an error; a function
   taken at another type (hsi's interpreter only). Five of the 31 were missed at first: four of them got a row or a control
   (`resource-held`, `end-type`, `end-asynchronous`, the counter lent through a collection), the fifth is the width's.
+- **The review's round** (2026-12-22): an end met by a forked thread while the call's own loops never ended the program, and forkIO's
+  handler printed it (`end-forked-loop`); the two refusals of a call for its place left a shared lazy value the refusal for good (four
+  rows); a call in after the end was answered (`after-end-in`); another world's resource declared Haskell's own ended in a failure of
+  the evaluator's (`own-of-another`). Eleven more mutants, all caught: the end not thrown to the call's thread (in the world, in the
+  edge), or printed by the forked one; the refusals an ordinary exception, or the put-off call not made again; each of the two checks
+  of a resource's home, and of the end (called, named), left out.
+- **The gate step** `core-bound-worlds` (`:full`): `bound-sample quartet quintet`, beside core-bound, whose build it uses. TIMES
 - **Not established**: a thread forked while an exception's text is read, which is barred too, has no control; a `displayException` that
-  does not end (CR8-H7); two Haskell threads whose calls out interleave with a wait of one on the other's caller; hsi's threaded
+  does not end (CR8-H7); hsi's threaded
   runtime (`-threaded`) under a call in; arm64; a side compiled by mc-haskell (the closure Scheme alone holds, which a thread waits
   on, is a row on corehs's evaluator and on hsi's interpreter, not on compiled code).
 - **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
   refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
-  integers and booleans); `quintet` in a gate step.
+  integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
@@ -24644,7 +24669,7 @@ copy of the list follows.
 them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
 ruling) replaced the first build's glob over test/core/bound/*.expect, under which a deleted expectation silently dropped
 its world. bound-sample refuses a world without its .expect and an .expect without its part (`bound_worlds_whole`), so a
-new world (cr8-py-1222's quartet) joins by name, with its file and its part. The alternative was a step of its own for the
+new world joins by name, with its file and its part: quartet and quintet do in a step of their own, core-bound-worlds (§36.27). The alternative was a step of its own for the
 worlds.
 
 **DECISION CS4: an :amd64 host.** native-exe-sample's subject is a linux/amd64 executable run on this CPU, and the verb
