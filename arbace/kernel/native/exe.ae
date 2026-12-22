@@ -20,7 +20,7 @@
             [arbace.asm.link :as link]
             [arbace.kernel :as k]
             [arbace.kernel.native :as n :refer [refuse lng ins! label! deflabel! br! slot-st! slot-ld! return! env-cur-base env-sp
-                                                env-lo env-arena-lim env-fslots env-wslots env-fflags env-round env-words
+                                                env-lo env-arena-lim env-fslots env-wslots env-fflags env-round env-tls
                                                 record-words *items* *isa-state*]]
             [arbace.kernel.native.amd64 :as x86]
             [arbace.string :as str])
@@ -29,6 +29,7 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *without* #{}) ; natives taken out of the table (emit's --without)
+(def ^:dynamic *no-atomics* false) ; -main's --no-atomics: the caller states that the program's C has no atomic access of its own
 (def ^:dynamic *mutants* #{}) ; -main's --mutant, a keyword
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -40,36 +41,56 @@
 (def data0 0x8000000)
 (def page 4096)
 (def arena-size 0x40000000)
-(def stack-gap "The bytes below the kernel's stack pointer left to the runtime's calls and a signal's frame." 65536)
-(def stack-size "ci's C stack (go/arbace/crt/mem.ae)." 0x800000)
+(def fn0 "The address of the function f is fn0 + 16 f (ci's FuncAddr): a signal's handler has its entry there (§29.1)." 0x400000)
+(def fn-max 0x200000)
+(def red-zone
+  "The bytes above the arena's top that the code interrupted by a signal may be using: a call's record and arguments before the
+  top moves, a returned frame still read. No frame is larger (n/callee-frame)."
+  0x100000)
+(def thread-arena "A thread's own arena, its context and its thread-locals before it (§29.2)." 0x4000000)
+
+;; the context's words past the emitter's (native.ae): a thread's two words of crt's (FFlags, RoundMode), its C stack's own
+;; bounds (env-lo is the running stack's: an alternate one in a handler), its mapping's address (0: the main thread)
+(def env-ff-word 30)
+(def env-rm-word 31)
+(def env-main-lo 32)
+(def env-main-hi 33)
+(def env-map 34)
+(def ctx-words 35)
+(def stack-size "ci's C stack (go/arbace/crt/mem.ae): the kernel's own stack, RSP its pointer (§29.1)." 0x800000)
 
 (defn- align-up ^long [^long a ^long n] (* n (quot (+ a (dec n)) n)))
 
 (defn- layout
   "The statics' addresses by ci's allocation: {:statics {STATIC ADDRESS} :data-end A :rodata-end A}. Data in slabs of at least
   1 MiB, a further slab a page past the last one's end; read-only data in one run of at most 64 MiB; an object of no bytes
-  advances by one."
+  advances by one. The thread-locals (:ro 2) are together on the page after them (:tls-at :tls-size): the main thread's own, of
+  which each further thread has a copy (§29.2); ci's own addresses for them are not kept (P88)."
   [forms]
-  (loop [[x & more] forms m {} dn (long data0) dend (Long/valueOf 0) rn (long rodata0)]
+  (loop [[x & more] forms m {} dn (long data0) dend (Long/valueOf 0) rn (long rodata0) tls []]
     (if-not x
-      {:statics m :data-end (max dn dend) :rodata-end rn}
+      (let [e (max dn dend) t0 (align-up e page)
+            [m t] (reduce (fn [[m t] [id size al]] (let [p (align-up (long t) (long al))] [(assoc m id p) (+ p (max 1 (long size)))])) [m t0] tls)
+            t1 (if (seq tls) (align-up (long t) 16) e)]
+        {:statics m :data-end (if (seq tls) (+ (long t1) (- (long t1) t0)) t1) :rodata-end rn :tls-at t0 :tls-size (if (seq tls) (- (long t1) t0) 0) :tls (set (map first tls))})
       (let [a (:attrs (k/op-opts x))]
         (case (str (k/op-name x))
           "flat.static"
           (let [id (lng (:static a)) size (lng (:size a)) al (max 1 (lng (:align a)))]
-            (if (= 1 (lng (:ro a)))
-              (let [p (align-up rn al) e (+ p (max 1 size))]
-                (when (> (- e (long rodata0)) 0x4000000) (refuse "flat.static" nil "read-only data beyond 64 MiB"))
-                (recur more (assoc m id p) dn dend e))
+            (case (lng (:ro a))
+              1 (let [p (align-up rn al) e (+ p (max 1 size))]
+                  (when (> (- e (long rodata0)) 0x4000000) (refuse "flat.static" nil "read-only data beyond 64 MiB"))
+                  (recur more (assoc m id p) dn dend e tls))
+              2 (recur more m dn dend rn (conj tls [id size al]))
               (let [p (align-up dn al)
                     [p dend] (if (or (zero? (long dend)) (> (+ p size) (long dend)))
                                (let [base (if (zero? (long dend)) (align-up dn page) (+ (align-up dend page) (long page)))]
                                  [(align-up base al) (+ base (align-up (max (+ size al) 0x100000) page))])
                                [p dend])]
-                (recur more (assoc m id p) (+ (long p) (max 1 size)) dend rn))))
-          "flat.static-alias" (recur more (assoc m (lng (:static a)) (+ (long (or (m (lng (:of a))) 0)) (lng (:offset a)))) dn dend rn)
-          "flat.static-at" (recur more (assoc m (lng (:static a)) (lng (:address a))) dn dend rn)
-          (recur more m dn dend rn))))))
+                (recur more (assoc m id p) (+ (long p) (max 1 size)) dend rn tls))))
+          "flat.static-alias" (recur more (assoc m (lng (:static a)) (+ (long (or (m (lng (:of a))) 0)) (lng (:offset a)))) dn dend rn tls)
+          "flat.static-at" (recur more (assoc m (lng (:static a)) (lng (:address a))) dn dend rn tls)
+          (recur more m dn dend rn tls))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the ISA's table with what only an executable emits
@@ -171,6 +192,43 @@
                  (i! '(addq (reg rsp) (imm 384)))
                  (doseq [r (reverse saved)] (i! (list 'popq (R r))))
                  (i! '(retq))))
+   ;; a handler's entry (§29.1), called first by sig.F, which the kernel entered at F's own address: the context's address and
+   ;; the arena's top from the interrupted registers (the ucontext in RDX: R12 at 72, RBX at 128), the context kept on the
+   ;; stack, a frame for the kernel's three arguments past the red zone, crt's words fresh as the kernel leaves MXCSR, the stack's
+   ;; bound the alternate stack's when it runs on it (uc_stack at 16)
+   "rt.sigin" (fn []
+                (let [l (label!) big (label!) own (label!) n (inc (long ctx-words))]
+                  (i! '(popq (reg r11)) '(movq (reg rbx) (mem {:base rdx :disp 128})) '(movq (reg r12) (mem {:base rdx :disp 72}))
+                      (list 'subq (R 'rsp) (imm (* 8 (+ n (if (odd? n) 0 1))))) (list 'movq (M 'rsp (* 8 (long ctx-words))) (R 'rbx))
+                      '(xorl (reg ecx) (reg ecx)))
+                  (deflabel! l)
+                  (i! '(movq (reg rax) (mem {:base rbx :index rcx :scale 8 :disp 0})) '(movq (mem {:base rsp :index rcx :scale 8 :disp 0}) (reg rax))
+                      '(addq (reg rcx) (imm 1)) (list 'cmpq (R 'rcx) (imm ctx-words)))
+                  (jcc! "b" l)
+                  (when-not (:no-red-zone *mutants*) (i! (list 'addq (R 'r12) (imm red-zone))))
+                  (i! '(leaq (reg rcx) (mem {:base r12 :disp 32})) (list 'cmpq (R 'rcx) (ctx env-arena-lim)))
+                  (jcc! "a" big)
+                  (i! '(movq (mem {:base r12}) (reg rdi)) '(movq (mem {:base r12 :disp 8}) (reg rsi)) '(movq (mem {:base r12 :disp 16}) (reg rdx))
+                      '(movq (reg rsi) (reg r12)) '(movq (reg r12) (reg rcx)))
+                  (doseq [w [env-fslots env-wslots]] (i! (list 'movq (ctx w) (R 'rsi))))
+                  (i! (list 'movq (ctx env-cur-base) (R 'rsp)) (list 'movq (ctx env-ff-word) (imm 0)) (list 'movq (ctx env-rm-word) (imm 0))
+                      '(movq (reg rcx) (mem {:base rdx :disp 16})) '(movq (reg rax) (reg rsp)) '(subq (reg rax) (reg rcx))
+                      '(cmpq (reg rax) (mem {:base rdx :disp 32})))
+                  (jcc! "ae" own)
+                  (i! '(addq (reg rcx) (imm 512)) (list 'movq (ctx env-lo) (R 'rcx)))
+                  (deflabel! own)
+                  (i! '(xorps (reg xmm15) (reg xmm15)) '(cld) '(jmpq (ind (reg r11))))
+                  (deflabel! big) (trap! :segv)))
+   ;; and its end, jumped to by sig.F: the context back, then the restorer's address the kernel left
+   "rt.sigout" (fn []
+                 (let [l (label!) n (inc (long ctx-words))]
+                   (i! (list 'movq (R 'rbx) (M 'rsp (* 8 (long ctx-words)))) '(xorl (reg ecx) (reg ecx)))
+                   (deflabel! l)
+                   (i! '(movq (reg rax) (mem {:base rsp :index rcx :scale 8 :disp 0})))
+                   (when-not (:sig-keep *mutants*) (i! '(movq (mem {:base rbx :index rcx :scale 8 :disp 0}) (reg rax))))
+                   (i! '(addq (reg rcx) (imm 1)) (list 'cmpq (R 'rcx) (imm ctx-words)))
+                   (jcc! "b" l)
+                   (i! (list 'addq (R 'rsp) (imm (* 8 (+ n (if (odd? n) 0 1))))) '(retq))))
    "rt.memset" (fn []
                  (i! '(pushq (reg rdi)) '(movq (reg rdi) (reg rax)) '(movq (reg rax) (reg rdx)) '(stosb {:prefix ["rep"]})
                      '(popq (reg rdi)) '(retq)))})
@@ -194,6 +252,81 @@
   (i! (lk (list mn (M 'rdx) (R (if (= 8 w) 'rcx 'ecx)))))
   (ret!))
 
+(def ^:dynamic *threads* nil) ; when the program reaches __clone: {:starts [[FID FRAME] ...] :tls-at A :tls-size N}
+
+(defn- thread-exit!
+  "exit(RDI) of the running thread, its own mapping (none: the main thread's, or a child's) unmapped before: no memory is read
+  after that."
+  []
+  (let [l (label!)]
+    (i! '(movq (reg r15) (reg rdi)) (list 'movq (R 'rdi) (ctx env-map)) '(testq (reg rdi) (reg rdi)))
+    (jcc! "e" l)
+    (i! (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg eax) (imm 11)) '(syscall))
+    (deflabel! l)
+    (i! '(movq (reg rdi) (reg r15)) '(movl (reg eax) (imm 60)) '(syscall))))
+
+(defn- unmapself!
+  "musl's __unmapself(base, size): a detached thread's stack, then its exit."
+  []
+  (arg! 'rdi 0) (arg! 'rsi 1)
+  (i! '(movl (reg eax) (imm 11)) '(syscall) '(xorl (reg edi) (reg edi)))
+  (thread-exit!))
+
+(defn- clone!
+  "musl's __clone(fn, stack, flags, arg, ptid, tls, ctid) (§29.2): the thread's mapping (its context, its thread-locals'
+  copy, its arena; the last three arguments in its variadic area), the system call, and in the child the call of fn, found by its address among the functions the program takes
+  the address of (P62), then exit. A failure's mapping, and a vfork child's when it is gone, are unmapped."
+  []
+  (let [{:keys [starts tls-at tls-size]} *threads* child (label!) done (label!) keep (label!) fail (label!)
+        tls0 (align-up (* 8 (long ctx-words)) 64) arena0 (align-up (+ tls0 (long tls-size)) 64)]
+    (i! '(movq (reg r15) (reg rsi)) '(xorl (reg edi) (reg edi)) (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg edx) (imm 3))
+        '(movl (reg r10d) (imm 0x4022)) '(movq (reg r8) (imm -1)) '(xorl (reg r9d) (reg r9d)) '(movl (reg eax) (imm 9)) '(syscall)
+        '(movq (reg rsi) (reg r15)) '(cmpq (reg rax) (imm -4096)))
+    (jcc! "a" done)
+    (i! '(movq (reg r14) (reg rax)))
+    (when (pos? (long tls-size))
+      (i! (list 'leaq (R 'rax) (M 'r14 tls0))) (n/mov-imm! 'rdx (+ (long tls-at) (long tls-size))) (n/mov-imm! 'rcx tls-size)
+      ;; the bytes as the initializers left them, kept after the thread-locals by _start
+      ((n/*isa* :rt-call!) "rt.memmove"))
+    ;; the child's context
+    (let [w (fn [k r] (i! (list 'movq (M 'r14 (* 8 (long k))) (R r))))]
+      (i! (list 'leaq (R 'rax) (M 'r14 thread-arena))) (w env-arena-lim 'rax)
+      (i! (list 'leaq (R 'rax) (M 'r14 arena0))) (w env-fslots 'rax) (w env-wslots 'rax)
+      (i! (list 'leaq (R 'rax) (M 'r14 (* 8 (long env-ff-word))))) (w env-fflags 'rax)
+      (i! (list 'leaq (R 'rax) (M 'r14 (* 8 (long env-rm-word))))) (w env-round 'rax)
+      (doseq [k [env-ff-word env-rm-word]] (i! (list 'movq (R 'rax) (ctx k))) (w k 'rax))
+      (i! (list 'leaq (R 'rax) (M 'r14 tls0))) (n/mov-imm! 'rcx tls-at) (i! '(subq (reg rax) (reg rcx)))
+      (when (:tls-shared *mutants*) (i! (list 'movq (R 'rax) (ctx env-tls))))
+      (w env-tls 'rax) (w env-map 'r14)
+      ;; its stack: from the address given down to its guard, which is musl's
+      (arg! 'rax 1) (i! '(andq (reg rax) (imm -16))) (w env-main-hi 'rax) (i! '(movl (reg eax) (imm 4096))) (w env-lo 'rax) (w env-main-lo 'rax)
+      ;; fn and arg in the child's first slots
+      (arg! 'rax 0) (i! (list 'movq (M 'r14 arena0) (R 'rax))) (arg! 'rax 3) (i! (list 'movq (M 'r14 (+ arena0 8)) (R 'rax))))
+    (arg! 'rdi 2) (i! (list 'movq (R 'rax) (ctx env-cur-base)) '(movq (reg rdx) (mem {:base rax})) '(movq (reg r8) (mem {:base rax :disp 8})) '(movq (reg r10) (mem {:base rax :disp 16})))
+    (i! (list 'movq (R 'rsi) (M 'r14 (* 8 (long env-main-hi)))) '(movl (reg eax) (imm 56)) '(syscall) '(testq (reg rax) (reg rax)))
+    (jcc! "e" child)
+    (i! '(movq (reg rsi) (reg r15)))
+    (jcc! "s" fail)
+    (arg! 'rcx 2) (i! '(testl (reg ecx) (imm 0x4000))) (jcc! "e" done)
+    (deflabel! fail)
+    (i! '(movq (reg r13) (reg rax)) '(movq (reg rdi) (reg r14)) (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg eax) (imm 11)) '(syscall)
+        '(movq (reg rax) (reg r13)) '(movq (reg rsi) (reg r15)))
+    (deflabel! done)
+    (ret! :rax)
+    (deflabel! child)
+    (i! '(movq (reg rbx) (reg r14)) (list 'leaq (R 'rsi) (M 'r14 arena0)) '(leaq (reg r12) (mem {:base rsi :disp 64}))
+        (list 'movq (ctx env-cur-base) (R 'rsp)) '(xorps (reg xmm15) (reg xmm15)))
+    (binding [n/*regs* {'fn 0 'arg 1 'r 2}]
+      (doseq [[f c] starts :let [next (label!)]]
+        (n/mov-imm! 'rax (+ (long fn0) (* 16 (long f)))) (i! '(cmpq (reg rax) (mem {:base rsi})))
+        (jcc! "ne" next)
+        (let [pl (n/call-plan c {} '[arg] [:i])] ((n/*isa* :direct-call!) (merge c pl) f [:i 'r] '[arg] keep))
+        (i! '(movl (reg edi) (mem {:base rsi :disp 16})))
+        (thread-exit!)
+        (deflabel! next)))
+    (deflabel! keep)
+    (trap! :segv)))
+
 (def ^:private sys-write 1)
 (defn- syscall!
   "The system call of the number in the slot k and the n arguments after it: RCX and R11 are the instruction's, RSI kept in R15."
@@ -204,15 +337,18 @@
     (let [l (label!)] (i! (list 'cmpq (R 'rax) (imm sys-write))) (jcc! "ne" l) (i! (list 'movl (R 'eax) (imm (inc (long sys-write))))) (deflabel! l)))
   (doseq [[r i] (map vector '[rdi rsi rdx r10 r8 r9] (range n)) :when (not= r 'rsi)] (arg! r (+ (long k) 1 (long i))))
   (i! '(movq (reg r15) (reg rsi)))
+  (when (and *threads* (= [0 1] [k n]))
+    ;; a thread's last call, exit: its mapping goes first, registers alone from there (musl has every signal blocked)
+    (let [l (label!)] (i! '(cmpq (reg rax) (imm 60))) (jcc! "ne" l) (thread-exit!) (deflabel! l)))
   (when (> (long n) 1) (arg! 'rsi (+ (long k) 2)))
   (i! '(syscall) '(movq (reg rsi) (reg r15)))
   (ret! :rax))
 
 (defn- setjmp!
-  "The caller's frame, from this call's record, into the five words of the buffer (CR12-P66): the return address, the slots, the
+  "(masked: sigsetjmp's, the signal mask kept.) The caller's frame, from this call's record, into the five words of the buffer (CR12-P66): the return address, the slots, the
   base, the C stack's pointer, and the float slots', wide area's and arena top's offsets from the slots in words, 20 bits
   each; 0."
-  []
+  [masked]
   (arg! 'rdx 0)
   (let [rec #(M 'rsi (- (* 8 (long %)) (* 8 (long record-words))))]
     (doseq [[at w] [[0 0] [8 1] [16 2] [24 4]]] (i! (list 'movq (R 'rax) (rec w)) (list 'movq (M 'rdx at) (R 'rax))))
@@ -221,25 +357,55 @@
       (i! (if w (list 'movq (R 'rax) (rec w)) (list 'leaq (R 'rax) (rec 0)))
           '(subq (reg rax) (reg r8)) '(shrq (reg rax) (imm 3)) '(andl (reg eax) (imm 0xfffff))
           '(shlq (reg r9) (imm 20)) '(orq (reg r9) (reg rax))))
+    (when masked (i! '(btsq (reg r9) (imm 60))))
     (i! (list 'movq (M 'rdx 32) (R 'r9)))
     (i! '(movl (reg eax) (imm 0)))
     (ret! :rax)))
 
-(defn- longjmp!
-  "setjmp!'s frame back, and its call returning the value (0 as 1)."
+(def ^:private sigjmp-mask "sigjmp_buf's __ss: after its eight words and __fl." 72)
+(defn- sigsetjmp!
+  "setjmp, and with a second argument not 0 the signal mask kept in the buffer (rt_sigprocmask(SIG_BLOCK, 0, &__ss, 8)), which the
+  packed word's bit 60 says: musl's siglongjmp is longjmp."
   []
-  (let [l (label!)
+  (let [l (label!)]
+    (arg! 'rcx 1) (i! '(testl (reg ecx) (reg ecx)))
+    (jcc! "e" l)
+    (arg! 'rdx 0)
+    (i! '(movq (reg r15) (reg rsi)) (list 'addq (R 'rdx) (imm sigjmp-mask)) '(xorl (reg edi) (reg edi)) '(xorl (reg esi) (reg esi))
+        '(movl (reg r10d) (imm 8)) '(movl (reg eax) (imm 14)) '(syscall) '(movq (reg rsi) (reg r15)))
+    (setjmp! true)
+    (deflabel! l)
+    (setjmp! false)))
+
+(defn- longjmp!
+  "setjmp!'s frame back, the signal mask first when sigsetjmp kept it, and its call returning the value (0 as 1)."
+  []
+  (let [m (label!)
+        l (label!)
         ;; the offset's 20 bits at bit s of R9, as an address, in RCX
         part! (fn [s] (i! '(movq (reg rcx) (reg r9)))
                 (when (pos? (long s)) (i! (list 'shrq (R 'rcx) (imm s))))
                 (i! '(andl (reg ecx) (imm 0xfffff)) '(leaq (reg rcx) (mem {:base rsi :index rcx :scale 8 :disp 0}))))]
+    (arg! 'rdx 0) (i! '(movq (reg rcx) (mem {:base rdx :disp 32})) '(btq (reg rcx) (imm 60)))
+    (jcc! "ae" m)
+    (when-not (:sj-mask *mutants*)
+      (i! '(movq (reg r15) (reg rsi)) (list 'leaq (R 'rsi) (M 'rdx sigjmp-mask)) '(xorl (reg edx) (reg edx)) '(movl (reg edi) (imm 2))
+          '(movl (reg r10d) (imm 8)) '(movl (reg eax) (imm 14)) '(syscall) '(movq (reg rsi) (reg r15))))
+    (deflabel! m)
     (arg! 'rdx 0) (arg! 'rax 1)
     (i! '(movslq (reg rax) (reg eax)) '(testq (reg rax) (reg rax)))
     (jcc! "ne" l)
     (i! '(movl (reg eax) (imm 1)))
     (deflabel! l)
     (i! '(movq (reg rsi) (mem {:base rdx :disp 8})) '(movq (reg r9) (mem {:base rdx :disp 32})))
-    (doseq [[at w] [[16 env-cur-base] [24 env-sp]]] (i! (list 'movq (R 'rcx) (M 'rdx at)) (list 'movq (ctx w) (R 'rcx))))
+    (i! (list 'movq (R 'rcx) (M 'rdx 16)) (list 'movq (ctx env-cur-base) (R 'rcx)))
+    ;; its stack: the thread's own bound again when it leaves a handler on another
+    (let [l (label!)]
+      (i! (list 'movq (R 'rcx) (M 'rdx 24)) (list 'cmpq (R 'rcx) (ctx env-main-lo))) (jcc! "b" l)
+      (i! (list 'cmpq (R 'rcx) (ctx env-main-hi))) (jcc! "a" l)
+      (when-not (:sj-lo *mutants*) (i! (list 'movq (R 'r8) (ctx env-main-lo)) (list 'movq (ctx env-lo) (R 'r8))))
+      (deflabel! l)
+      (i! '(movq (reg rsp) (reg rcx))))
     (when-not (:sj-floats *mutants*) (part! 40) (i! (list 'movq (ctx env-fslots) (R 'rcx))))
     (part! 20) (i! (list 'movq (ctx env-wslots) (R 'rcx)))
     (part! 0) (i! '(movq (reg r12) (reg rcx)))
@@ -284,8 +450,8 @@
   "ci's natives by name: [PARAMETERS-OF-CLASS-i OR [:f] RESULT-CLASS-OR-nil BODY]."
   (merge
    (into {} (for [n (range 7)] [(str "__syscall" n) [(inc (long n)) :i #(syscall! 0 n)]]))
-   (into {} (for [s ["setjmp" "_setjmp" "__builtin_setjmp"]] [s [1 :i setjmp!]]))
-   (into {} (for [s ["sigsetjmp" "__sigsetjmp"]] [s [2 :i setjmp!]]))
+   (into {} (for [s ["setjmp" "_setjmp" "__builtin_setjmp"]] [s [1 :i #(setjmp! false)]]))
+   (into {} (for [s ["sigsetjmp" "__sigsetjmp"]] [s [2 :i sigsetjmp!]]))
    (into {} (for [s ["longjmp" "_longjmp" "siglongjmp" "__builtin_longjmp"]] [s [2 nil longjmp!]]))
    (into {} (for [[s wide] [["" false] ["l" true] ["ll" true]] :let [N (if wide 64 32)]
                   [b f] {"clz" #(clz! N) "ctz" #(do (when-not wide (n/mov-imm! 'rcx 0x100000000) (i! '(orq (reg rax) (reg rcx)))) (ctz!))
@@ -295,7 +461,12 @@
                                       (i! '(movq (reg rdx) (reg rax)) '(sarq (reg rdx) (imm 63)) '(xorq (reg rax) (reg rdx)))
                                       (clz! 64) (i! (list 'subq (R 'rax) (imm (- 65 N)))))}]
               [(str "__builtin_" b s) [1 :i #(bits! wide f)]]))
-   {"a_cas" [3 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (arg! 'rcx 2) (i! (lk '(cmpxchgl (mem {:base rdx}) (reg ecx)))) (sext!) (ret! :rax))]
+   {"__clone" [:clone :i clone!] "__unmapself" [2 nil unmapself!]
+    ;; fork's own call: the parent's frames stay the parent's (POSIX lets vfork be fork)
+    "vfork" [0 :i #(do (i! '(movq (reg r15) (reg rsi)) '(movl (reg eax) (imm 57)) '(syscall) '(movq (reg rsi) (reg r15))) (ret! :rax))]
+    ;; called by a signal's frame alone, at its own address (sig-stubs)
+    "__restore_rt" [0 nil #(trap! :segv)] "__restore" [0 nil #(trap! :segv)]
+    "a_cas" [3 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (arg! 'rcx 2) (i! (lk '(cmpxchgl (mem {:base rdx}) (reg ecx)))) (sext!) (ret! :rax))]
     "a_cas_p" [3 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (arg! 'rcx 2) (i! (lk '(cmpxchgq (mem {:base rdx}) (reg rcx)))) (ret! :rax))]
     "a_swap" [2 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (i! '(xchgl (mem {:base rdx}) (reg eax))) (sext!) (ret! :rax))]
     "a_fetch_add" [2 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (i! (lk '(xaddl (mem {:base rdx}) (reg eax)))) (sext!) (ret! :rax))]
@@ -353,11 +524,12 @@
     (let [f (= :f ps)
           ;; __ci_fmt_fp(buf, cap, y, w, p, fl, t): y a long double in memory
           params (cond f [[:f 0 false]]
+                       (= :clone ps) (vec (for [i (range 4)] [:i i false]))
                        (= :fmt ps) (into [[:i 0 false] [:i 1 false] [:w 0 (n/wtype "q80")]] (for [i (range 2 6)] [:i i false]))
                        :else (vec (for [i (range ps)] [:i i false])))
           ni (max 1 (count (filter #(= :i (first %)) params)))]
       {:NI ni :ni ni :NF (if f 1 0) :nf (if f 1 0) :NW 0 :wstride 3 :frame (if (= :fmt ps) 16 0) :rets (if ret #{ret} #{}) :wret nil
-       :ret-agg false :ret-f32 false :variadic false :params params :native nm})))
+       :ret-agg false :ret-f32 false :variadic (= :clone ps) :params params :native nm})))
 
 (defmacro ^:private with-emission
   "BODY's items emitted with a fresh state (n/emit-code's): {:code :offs :relocs :traps}."
@@ -437,11 +609,36 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the start (§27.3)
 
+(def ^:private no-sse3 "arbace: this executable needs a processor with SSE3 (fisttp), and this one has none\n")
+(defn- check-cpu!
+  "CR12-P48: SSE3 (CPUID leaf 1, ECX bit 0; the templates truncate by fisttp) asked once, before anything else; without it the
+  message on standard error and the status 127."
+  []
+  (let [ok (label!) n (count no-sse3) words (partition 8 8 (repeat 0) (map int no-sse3))]
+    (i! '(movl (reg eax) (imm 1)) '(cpuid) (list 'testl (R 'ecx) (imm (if (:no-sse3 *mutants*) 0 1))))
+    (jcc! "ne" ok)
+    (doseq [w (reverse words)] (n/mov-imm! 'rax (reduce (fn [a [k b]] (bit-or (long a) (bit-shift-left (long b) (* 8 (long k))))) 0 (map-indexed vector w))) (i! '(pushq (reg rax))))
+    (i! '(movl (reg edi) (imm 2)) '(movq (reg rsi) (reg rsp)) (list 'movl (R 'edx) (imm n)) '(movl (reg eax) (imm 1)) '(syscall)
+        '(movl (reg edi) (imm 127)) '(movl (reg eax) (imm 231)) '(syscall))
+    (deflabel! ok)))
+
+(defn- emit-handler
+  "sig.F: the function f, of the frame c, as the kernel calls a signal's handler (System V: RDI, RSI, RDX), §29.1."
+  [f c]
+  (with-emission {'a 0 'b 1 'c 2} -1
+    (let [fail (label!) as (vec (take (count (:params c)) '[a b c]))
+          pl (n/call-plan c {} as (vec (repeat (count as) :i)))]
+      ((n/*isa* :rt-call!) "rt.sigin")
+      ((n/*isa* :direct-call!) (merge c pl) f nil as fail)
+      (n/rel! "rt.sigout" (fn [t] (list 'jmp (list 'mem {:disp t}))))
+      (deflabel! fail)
+      (trap! :segv))))
+
 (def ^:private sys {:mmap 9 :mprotect 10 :exit-group 231}) ; linux's syscall_64.tbl
 
 (defn- emit-start
   "_start: the context, the arena, the two stacks, the initializers, the seal, the entry's call, its result the exit status."
-  [p callees {:keys [ctx-at fflags-at round-at rodata-end]}]
+  [p callees {:keys [ctx-at rodata-end]}]
   (with-emission {'main 0 'argc 1 'argv 2 'z3 3 'z4 4 'z5 5} -1
     (let [abs! (fn [r a] (n/mov-imm! r a))
           fail (label!)
@@ -452,8 +649,9 @@
                     ((n/*isa* :direct-call!) (merge c pl) fid nil args fail)))]
       (deflabel! :nentry)
       (i! '(xorps (reg xmm15) (reg xmm15)) '(cld))
-      (abs! 'rbx ctx-at)
       (i! '(movq (reg r14) (reg rsp)))
+      (check-cpu!)
+      (abs! 'rbx ctx-at)
       ;; mmap(0, arena, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
       (abs! 'rax (:mmap sys)) (abs! 'rdi 0) (abs! 'rsi arena-size) (abs! 'rdx 3) (abs! 'r10 0x4022) (abs! 'r8 -1) (abs! 'r9 0)
       (i! '(syscall) '(cmpq (reg rax) (imm -4096)))
@@ -461,19 +659,21 @@
       (i! '(movq (reg rsi) (reg rax)) (list 'leaq (R 'r12) (M 'rax 64))
           (list 'leaq (R 'rcx) (M 'rax arena-size)) (list 'movq (ctx env-arena-lim) (R 'rcx))
           (list 'movq (ctx env-fslots) (R 'rsi)) (list 'movq (ctx env-wslots) (R 'rsi)))
-      ;; the C stack below the kernel's
-      (i! (list 'leaq (R 'rax) (M 'r14 (- (long stack-gap)))) '(andq (reg rax) (imm -4096))
-          (list 'movq (ctx env-sp) (R 'rax)) (list 'movq (ctx env-cur-base) (R 'rax))
-          (list 'subq (R 'rax) (imm stack-size)) (list 'movq (ctx env-lo) (R 'rax)))
-      (i! '(andq (reg rsp) (imm -16)))
-      (abs! 'rax fflags-at) (i! (list 'movq (ctx env-fflags) (R 'rax)))
-      (abs! 'rax round-at) (i! (list 'movq (ctx env-round) (R 'rax)))
+      ;; the C stack is the kernel's
+      (i! '(andq (reg rsp) (imm -16)) (list 'movq (ctx env-cur-base) (R 'rsp)) (list 'movq (ctx env-main-hi) (R 'rsp))
+          (list 'leaq (R 'rax) (M 'rsp (- (long stack-size)))) (list 'movq (ctx env-lo) (R 'rax)) (list 'movq (ctx env-main-lo) (R 'rax)))
+      (i! (list 'leaq (R 'rax) (ctx env-ff-word)) (list 'movq (ctx env-fflags) (R 'rax))
+          (list 'leaq (R 'rax) (ctx env-rm-word)) (list 'movq (ctx env-round) (R 'rax)))
       ;; the entry's arguments, kept in this frame's slots: main's address, argc, argv, 0, 0, 0; without a start main's own
       (abs! 'rax (+ 0x400000 (* 16 (long (:main p))))) (slot-st! 'rax 0)
       (i! '(movq (reg rax) (mem {:base r14}))) (slot-st! 'rax 1)
       (i! '(leaq (reg rax) (mem {:base r14 :disp 8}))) (slot-st! 'rax 2)
       (abs! 'rax 0) (doseq [s [3 4 5]] (slot-st! 'rax s))
       (doseq [f (:inits p)] (call! f []))
+      ;; the thread-locals as they are now, a further thread's first bytes
+      (when (pos? (long (:tls-size *threads* 0)))
+        (abs! 'rdx (:tls-at *threads*)) (abs! 'rcx (:tls-size *threads*)) (abs! 'rax (+ (long (:tls-at *threads*)) (long (:tls-size *threads*))))
+        ((n/*isa* :rt-call!) "rt.memmove"))
       ;; the read-only data sealed: mprotect(rodata0, its pages, PROT_READ)
       (when (> (long rodata-end) (long rodata0))
         (i! '(movq (reg r15) (reg rsi)))
@@ -496,6 +696,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program emitted
 
+(def ^:private unmarked "the unit does not mark C's atomic accesses, which are plain loads and stores here (--no-atomics: the program has none of its own)")
+
 (defn- emit-program
   "The program's functions: {:fns [{:fid :sym :code :relocs :traps}] :refused [[FUNCTION WHY] ...] :reached N :layout L}."
   [u]
@@ -507,20 +709,33 @@
         native-of (fn [f] (or ((:natives p) f) ((:names p) f)))
         counts (frequencies (map (:names p) reached))
         sym (fn [f] (let [nm (str ((:names p) f))] (if (or (> (long (counts nm 0)) 1) (contains? runtime nm) (= "_start" nm)) (str nm "." f) nm)))
-        ;; the context and crt's two words on the page after the statics
-        at (align-up (:data-end lay) page)
-        ctx-at at fflags-at (+ at (* 8 (long env-words))) round-at (+ fflags-at 8)
+        ;; the context on the page after the statics
+        ctx-at (align-up (:data-end lay) page)
+        natives-in (set (keep #(when-not (code %) (native-of %)) reached))
         fnrefs (set (for [f reached :let [x (code f)] :when x o (n/walk-ops (:regions (k/op-opts x))) :when (= 'core.fn-ref (k/op-name o))]
                       (lng (:fn (:attrs (k/op-opts o))))))]
     (binding [n/*isa* @isa n/*poll* false n/*entry-poll* false n/*fnrefs* (conj fnrefs (:main p))
-              n/*exe* {:statics (:statics lay) :names (:names p)}]
+              n/*exe* {:statics (:statics lay) :names (:names p) :tls (:tls lay)}]
       (binding [n/*wrets* (n/unit-wrets (:forms p))]
       (let [frames (into {} (for [f reached :let [c (if-let [x (code f)] (n/callee-frame x) (native-frame (native-of f)))] :when c] [f c]))
             ;; an alias's index is its target's function
-            frames (into frames (for [[f] (:alias p) :let [t (resolve-fn p f)] :when (and (not= t f) (frames t))] [f (frames t)]))]
-        (binding [n/*callees* frames]
+            frames (into frames (for [[f] (:alias p) :let [t (resolve-fn p f)] :when (and (not= t f) (frames t))] [f (frames t)]))
+            ;; the functions the kernel may call as handlers, and __clone's child: by their parameters, of those whose address is taken
+            ints (fn [ok] (vec (for [f (sort fnrefs) :let [c (frames f)] :when (and c (not (:variadic c)) (not (:ret-agg c)) (nil? (:wret c))
+                                                                                  (every? #(= :i (first %)) (:params c)) (ok (count (:params c))))] [f c])))
+            handlers (when (some natives-in ["__restore_rt" "__restore"]) (ints #(<= (long %) 3)))]
+        (binding [n/*callees* frames
+                  *threads* (when (natives-in "__clone") {:starts (ints #(= 1 %)) :tls-at (:tls-at lay) :tls-size (:tls-size lay)})]
           (let [refused (atom [])
                 refuse! (fn [f why] (swap! refused conj [((:names p) f) why]) nil)
+                ;; C's atomic accesses are plain ones in the unit, unmarked (arbace.c.build, for ci's one thread at a time): what
+                ;; can interleave with them is refused unless the caller answers for the source (P87)
+                _ (when-not *no-atomics*
+                    (doseq [f reached :let [nm (str ((:names p) f)) x (code f)] :when x]
+                      (cond
+                        (= "__sigaction" nm) (refuse! f (str "a signal's handler: " unmarked))
+                        (and (not (#{"posix_spawn" "faccessat"} nm)) (some #(= "__clone" (native-of (resolve-fn p %))) (fn-edges x)))
+                        (refuse! f (str "a thread: " unmarked)))))
                 fns (vec (keep (fn [f]
                                  (cond
                                    (nil? (frames f))
@@ -540,10 +755,16 @@
                                          (throw e))))))
                                reached))
                 st (when (or (empty? @refused) (:leave-refused *mutants*))
-                     (emit-start p frames {:ctx-at ctx-at :fflags-at fflags-at :round-at round-at :rodata-end (:rodata-end lay)}))
-                rts (when st (vec (for [[nm f] runtime] (assoc (with-emission {} -1 (f)) :sym nm))))]
-            {:fns (into (if st (into [(assoc st :sym "_start")] rts) []) fns) :refused @refused :reached (count reached) :layout lay :program p
-             :end (+ round-at 8)
+                     (emit-start p frames {:ctx-at ctx-at :rodata-end (:rodata-end lay)}))
+                sigs (when st (vec (for [[f c] handlers] (assoc (emit-handler f c) :sym (str "sig." f)))))
+                used (set (for [f (concat [st] fns sigs) [_ s] (:relocs f) :when (string? s)] s))
+                rts (when st (vec (for [[nm f] runtime :when (used nm)] (assoc (with-emission {} -1 (f)) :sym nm))))]
+            {:fns (into (if st (into [(assoc st :sym "_start")] (concat rts sigs)) []) fns) :refused @refused :reached (count reached) :layout lay :program p
+             :end (+ (long ctx-at) (* 8 (long ctx-words)))
+             ;; the code at a function's own address (§29.1): a handler's jump, the restorer's rt_sigreturn
+             :stubs (when handlers
+                      (into (into {} (for [[f] handlers] [f (str "sig." f)]))
+                            (for [f (concat reached (map first (:alias p))) :when (and (nil? (code (resolve-fn p f))) (#{"__restore_rt" "__restore"} (native-of (resolve-fn p f))))] [f :restorer])))
              :sym-of (fn [s] (if (vector? s) (sym (resolve-fn p (second s))) s))})))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -563,7 +784,7 @@
 
 (defn- write-exe
   "The executable's bytes and its functions' places: [BYTES [{:sym :at :size ...} ...]]."
-  [{:keys [fns layout program end sym-of]}]
+  [{:keys [fns layout program end sym-of stubs]}]
   (let [text (java.io.ByteArrayOutputStream.)
         placed (vec (for [f fns]
                       (do (while (pos? (rem (.size text) 16)) (.write text 0xcc))
@@ -583,21 +804,33 @@
         data (if (zero? (alength data)) (byte-array 1) data)
         bss0 (align-up (+ (long data0) (alength data)) 16)
         w (bit-or elf/SHF_ALLOC elf/SHF_WRITE)
+        ;; the page run of the functions' own addresses that hold code; elsewhere in it hlt, a fault as an address without a page
+        s0 (when (seq stubs) (+ (long fn0) (* page (quot (* 16 (long (reduce min (keys stubs)))) page))))
+        sb (when s0 (let [b (byte-array (align-up (- (+ (long fn0) (* 16 (inc (long (reduce max (keys stubs)))))) (long s0)) page))]
+                      (java.util.Arrays/fill b (unchecked-byte 0xf4))
+                      (doseq [[f s] stubs] (doseq [[i x] (map-indexed vector (if (= :restorer s) [0x48 0xc7 0xc0 15 0 0 0 0x0f 5] [0xe9 0 0 0 0]))]
+                                             (aset-byte b (+ (- (+ (long fn0) (* 16 (long f))) (long s0)) (long i)) (unchecked-byte x))))
+                      b))
+        _ (when (and s0 (> (* 16 (inc (long (reduce max (keys stubs))))) (long fn-max))) (refuse "native" nil "more functions than addresses"))
+        stub-relocs (vec (for [[f s] stubs :when (string? s)]
+                           {:offset (+ (- (+ (long fn0) (* 16 (long f))) (long s0)) 1) :sym s :type 2 :addend (if (:stub-skew *mutants*) -3 -4)}))
         obj (elf/write-object
-             {:sections [{:name ".rodata" :type elf/SHT_PROGBITS :flags w :align page :data ro}
+             {:sections (cond-> [{:name ".rodata" :type elf/SHT_PROGBITS :flags w :align page :data ro}
                          {:name ".text" :type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) :align 16 :data (.toByteArray text) :relocs relocs}
                          {:name ".data" :type elf/SHT_PROGBITS :flags w :align page :data data}
                          {:name ".bss" :type elf/SHT_NOBITS :flags w :align 16 :size (- (long end) bss0)}]
+                          s0 (conj {:name ".handlers" :type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) :align page :data sb :relocs stub-relocs}))
               :symbols syms})
-        r (link/link [["program.o" obj]] {:section-start {".rodata" rodata0 ".text" text0 ".data" data0 ".bss" bss0}})]
+        r (link/link [["program.o" obj]] {:section-start (cond-> {".rodata" rodata0 ".text" text0 ".data" data0 ".bss" bss0} s0 (assoc ".handlers" s0))})]
     (when-not (:bytes r) (refuse "native" nil "the linker: " (or (:error r) (:what r))))
     [(:bytes r) placed]))
 
 (defn check-image
   "The finished file against what was emitted (§27.5): nil, or why no executable is written. The bytes are read back by the ELF
   reader: each jump or call between functions lands on the entry of the function it names, by the symbol table; no ud2 stands
-  in a function that did not declare it; every section is at its address."
-  [^bytes bytes placed sym-of]
+  in a function that did not declare it; every section is at its address;
+  each handler's address holds the jump to its entry."
+  [^bytes bytes placed sym-of stubs]
   (let [o (elf/read-object bytes)
         le (fn [^long i ^long n] (reduce (fn [a k] (bit-or (long a) (bit-shift-left (bit-and 0xff (long (aget bytes (+ i (long k))))) (* 8 (long k))))) 0 (range n)))
         ;; the load segments (the kernel's view): address -> [flags, file offset, bytes in the file]
@@ -607,7 +840,14 @@
         ^bytes text (java.util.Arrays/copyOfRange bytes (int toff) (int (+ (long toff) (long tlen))))
         at (into {} (for [s (:symbols o) :when (= elf/STT_FUNC (long (:type s)))] [(:name s) (long (:value s))]))
         i32 (fn [^long i] (unchecked-int (reduce (fn [a k] (bit-or (long a) (bit-shift-left (bit-and 0xff (long (aget text (+ i (long k))))) (* 8 (long k))))) 0 (range 4))))]
-    (or (some (fn [[nm a fl]] (when-not (= fl (first (loads a))) (str "no segment of " nm " at " a " with the flags " fl)))
+    (or (some (fn [[f s]]
+                (let [a (+ (long fn0) (* 16 (long f)))
+                      [_ off] (some (fn [[la [fl o n]]] (when (and (= 5 fl) (<= (long la) a) (< a (+ (long la) (long n)))) [fl (+ (long o) (- a (long la)))])) loads)]
+                  (cond (nil? off) (str "no code at the address of the function " f)
+                        (string? s) (let [to (+ a 5 (long (unchecked-int (le (inc (long off)) 4))))]
+                                      (when-not (= to (at s)) (str s ": the jump at its function's address lands at " (- to (long (or (at s) 0))) " bytes past its entry"))))))
+              stubs)
+        (some (fn [[nm a fl]] (when-not (= fl (first (loads a))) (str "no segment of " nm " at " a " with the flags " fl)))
               [["read-only data" rodata0 6] ["code" text0 5] ["data" data0 6]])
         (some (fn [f]
                 (let [base (+ (long text0) (long (:at f)))]
@@ -629,7 +869,7 @@
     (if (and (seq (:refused g)) (not (:leave-refused *mutants*)))
       (select-keys g [:refused :reached])
       (let [[b placed] (write-exe g)]
-        (if-let [why (check-image b placed (:sym-of g))]
+        (if-let [why (check-image b placed (:sym-of g) (:stubs g))]
           {:bad why :reached (:reached g)}
           {:bytes b :fns placed :reached (:reached g)})))))
 
@@ -644,14 +884,16 @@
         t0 (System/nanoTime)
         ms #(quot (- (System/nanoTime) t0) 1000000)
         clean #(str/replace (str %) #"[\t\n]" " ")]
-    (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv}
+    (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
+                                   :no-sse3 :no-red-zone :sig-keep :stub-skew :sj-lo :sj-mask :tls-shared}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
     (when-not (#{"build" "census"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--mutant NAME] | census UNIT ID")
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--no-atomics] [--mutant NAME] | census UNIT ID")
       (System/exit 2))
     (binding [*without* (or without #{})
+              *no-atomics* (boolean (some #{"--no-atomics"} more))
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))]
         (if (= "census" verb)
           (let [g (emit-program (read-unit unit))]
