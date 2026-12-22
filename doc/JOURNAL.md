@@ -75,3 +75,18 @@ on the host Mac when they choose.
 e048f6fd7 pushed to GitHub's origin on the user's word, which added: "then you are allowed to push without asking each time". Since
 the milestone each push of main had been asked; from now on main's fast-forward pushes of finished, checked work go without asking
 (doc/AGENDA.md, "Standing rules"). Tags, releases (the seed's assets), deletions on GitHub and force pushes are still asked first.
+
+## 2026-12-22 05:59 UTC: item 425, rust-front's mutability check, ruled as built; rustc's second round of answers
+
+The Mac's rf-312-1222 (9776a3a2b, from k2c-merge-1221's 3c020f741) ports rustc 1.99.1's check_access_permissions, is_mutable and
+report_mutability_error into `arbace.rust.front.mutability` (doc/core/SPEC.md §15.5): E0596 for a mutable borrow (`&mut`, `&raw mut`,
+`addr_of_mut!`, an autoref) of an immutable static's place or of a non-mut binding bound with its value, E0594 for an assignment
+to such a place. rustc 1.99.1 and gcc 15.2 at their pins here answered the Mac's probes (data/rf312 in the queue, 04:36 and 05:55
+UTC): b01-b14 word for word and line:column as rust-front; a static's and a constant's initializers and an extern block's immutable
+static checked alike (E0596); `&raw mut` of a `let x: i32;` before its assignment E0381, not E0596; and main's two probes for the
+check's third mutant: an immutable static of `*mut i32` initialized by `&raw mut` of an immutable static gives E0277 (not Sync) then
+E0596, the same wrapped in a Sync type E0596 alone (its control, item 426). Asked at once (item 425), the user ruled each as
+recommended: (a) the check stays on THIR, covering what needs no dataflow, the dataflow cases (E0381, item 424) later; not a port of
+MIR's borrow checker now; (b) c2r's judge keeps no verdict of its own for E0596/E0594: rust-front's refusal is the program's, as
+rustc's. Found on the way (item 423, Medium): core-kernel-c2r-sample is red on k2c-merge-1221's head itself (874's 4c2b4b063 keeps
+`__builtin_va_copy` a call, which c2r refuses before its va-ptr-store rules), so that step is red on the merged line until 423's cure.
