@@ -1,125 +1,10 @@
 ;; corepy's own steps (queue 795, doc/core/SPEC.md §31.2, §31.8): instructions it ran through pyi's loop's own code (AotExec) until
-;; the count of its fallbacks named them, now run by the evaluator itself from the unit's operation. First the seven whose work is
-;; a few calls of pyi's exported runtime (format and build-string (str.concat), get-len, load-build-class, unpack-ex, get-awaitable;
-;; yield-value is run.ae's), then the rest, over the work pyi exports for them.
+;; the count of its fallbacks named them, now run by the evaluator itself from the unit's operation. Each step takes its operands
+;; from the slots the unit's operation names, puts its results where the unit has them and decides where the frame goes on; the
+;; work on the operands' values is pyi's, the one function pyi's own instruction calls too (py's Aot* over values; py-own-f-1222:
+;; get-yield-from-iter the last spelled here). yield-value is run.ae's.
 (in-ns 'go.arbace.corepy) (go/file "own.go" :imports [
-    [strings "strings"]
     [py "arbace/py"]])
-
-(go/func convValue "convValue is a format's conversion of o (conv its letter: r, s or a; 0 none), pyi's format.go convert.\n" [^py/Object o ^int conv] :results [py/Object error]
-  (switch conv
-    (case [114]
-      (let [(values s err) (py/Repr o)]
-        (when (!= err nil)
-          (return nil err))
-        (return s nil)))
-    (case [115]
-      (let [(values s err) (py/StrOf o)]
-        (when (!= err nil)
-          (return nil err))
-        (return s nil)))
-    (case [97]
-      (let [(values s err) (py/Ascii o)]
-        (when (!= err nil)
-          (return nil err))
-        (return s nil))))
-  (return o nil))
-
-(go/func ownFormat "ownFormat is format CONV SPEC ([value spec?] -> its text), pyi's OpFormat (format.go).\n" ^error [^{:tag (* py/Frame)} f ^int conv ^int spec]
-  (let [sp (py/NewStr "")]
-    (when (!= spec 0)
-      (let [(values s ok) (assert (* py/Str) (py/AotPop f))]
-        (when (not ok)
-          (return (py/Raise py/SystemErrorType "pyi: a format spec not a str")))
-        (set! sp s)))
-    (let [(values v err) (convValue (py/AotPop f) conv)]
-      (when (!= err nil)
-        (return err))
-      (let [(values r err2) (py/Format v sp)]
-        (when (!= err2 nil)
-          (return err2))
-        (py/AotPush f r)
-        (return nil)))))
-
-(go/func ownBuildString "ownBuildString is build-string N ([str...] -> their concatenation), pyi's OpBuildString (format.go).\n" ^error [^{:tag (* py/Frame)} f ^int n]
-  (let [k (- (.-SP f) n)
-        parts (make (slice string) 0 n)
-        bad false]
-    (for [i k] (< i (.-SP f)) (inc! i)
-      (if [(values s ok) (assert (* py/Str) (aget (.-Stack f) i))] ok
-        (set! parts (append parts (.String s)))
-        (set! bad true))
-      (aset (.-Stack f) i nil))
-    (set! (.-SP f) k)
-    (when bad
-      (return (py/Raise py/SystemErrorType "pyi: build-string of a non-str")))
-    (py/AotPush f (py/NewStr (strings/Join parts "")))
-    (return nil)))
-
-(go/func ownGetLen "ownGetLen is get-len ([subject] -> subject len(subject)), pyi's opGetLen (match.go).\n" ^error [^{:tag (* py/Frame)} f]
-  (let [o (aget (.-Stack f) (- (.-SP f) 1))
-        l (.-Len (.-Slots (.Type o)))]
-    (when (== l nil)
-      (return (py/Raisef py/TypeErrorType "object of type '%s' has no len()" (.-Name (.Type o)))))
-    (let [(values n err) (l o)]
-      (when (!= err nil)
-        (return err))
-      (py/AotPush f (py/NewInt (conv int64 n)))
-      (return nil))))
-
-(go/func ownLoadBuildClass "ownLoadBuildClass is load-build-class ([] -> builtins' __build_class__), pyi's OpLoadBuildClass (class.go)
-with the frame's builtin lookup (eval.go's (*Frame).builtin).\n" ^error [^{:tag (* py/Frame)} f]
-  (let [name (py/NewStr "__build_class__")
-        ^py/Object v nil
-        ^error err nil]
-    (if (!= (.-BuiltinsMap f) nil)
-      (set! (values v err) (py/GetItemOrNil (.-BuiltinsMap f) name))
-      (set! (values v err) (.Get (.-Builtins f) name)))
-    (when (!= err nil)
-      (return err))
-    (when (== v nil)
-      (return (py/Raise py/NameErrorType "__build_class__ not found")))
-    (py/AotPush f v)
-    (return nil)))
-
-(go/func ownUnpackEx "ownUnpackEx is unpack-ex BEFORE AFTER ([iterable] -> its items, the middle a list), pyi's AotExec's OpUnpackEx
-(aot.go).\n" ^error [^{:tag (* py/Frame)} f ^int before ^int after]
-  (let [o (py/AotPop f)
-        (values items err) (py/ToSlice o)]
-    (when (!= err nil)
-      (when [(values r ok) (assert (* py/Raised) err)] (and ok (== (.-T (.-Exc r)) py/TypeErrorType) (== (.-Iter (.-Slots (.Type o))) nil)
-                                                           (== (.-GetItem (.-Slots (.Type o))) nil))
-        (return (py/Raisef py/TypeErrorType "cannot unpack non-iterable %s object" (.-Name (.Type o)))))
-      (return err))
-    (when (< (len items) (+ before after))
-      (return (py/Raisef py/ValueErrorType "not enough values to unpack (expected at least %d, got %d)" (+ before after) (len items))))
-    (let [n (len items)]
-      (for [i (- n 1)] (>= i (- n after)) (dec! i)
-        (py/AotPush f (aget items i)))
-      (py/AotPush f (py/NewList (spread (append (conv (slice py/Object) nil) (spread (subslice items before (- n after)))))))
-      (for [i (- before 1)] (>= i 0) (dec! i)
-        (py/AotPush f (aget items i)))
-      (return nil))))
-
-(go/func ownGetAwaitable "ownGetAwaitable is get-awaitable WHERE ([o] -> its awaitable), pyi's opGetAwaitable (coro.go): WHERE 1 an
-async with's __aenter__, 2 its __aexit__ (their error's words).\n" ^error [^{:tag (* py/Frame)} f ^int where]
-  (let [what ""]
-    (switch where
-      (case [1]
-        (set! what "'async with' received an object from __aenter__"))
-      (case [2]
-        (set! what "'async with' received an object from __aexit__")))
-    (let [(values it err) (py/GetAwaitable (py/AotPop f) what)]
-      (when (!= err nil)
-        (return err))
-      (py/AotPush f it)
-      (return nil))))
-
-;; ---------------------------------------------------------------------------------------------------------------------------
-;; The rest of the instructions (doc/core/SPEC.md §31.8, CR11-P-D2 (b)): each step takes its operands from the slots the unit's
-;; operation names, puts its results where the unit has them and decides where the frame goes on; the work on the operands'
-;; values is pyi's, the function its own instruction calls (py's Aot* over values), or, where that is a few calls of the
-;; runtime pyi exports, spelled here (its source named).
 
 (go/func result "result pushes an operation's one result v, or returns its error.\n" ^error [^{:tag (* py/Frame)} f ^py/Object v ^error err]
   (when (!= err nil)
@@ -136,6 +21,38 @@ async with's __aenter__, 2 its __aexit__ (their error's words).\n" ^error [^{:ta
     (clear (subslice (.-Stack f) k (.-SP f)))
     (set! (.-SP f) k)
     (return out)))
+
+(go/func ownFormat "ownFormat is format CONV SPEC ([value spec?] -> its text): py.AotFormat.\n" ^error [^{:tag (* py/Frame)} f ^int conv ^int spec]
+  (let [^py/Object sp nil]
+    (when (!= spec 0)
+      (set! sp (py/AotPop f)))
+    (let [(values r err) (py/AotFormat (py/AotPop f) conv sp)]
+      (return (result f r err)))))
+
+(go/func ownBuildString "ownBuildString is build-string N ([str...] -> their concatenation): py.AotBuildString.\n" ^error [^{:tag (* py/Frame)} f ^int n]
+  (let [(values r err) (py/AotBuildString (popN f n))]
+    (return (result f r err))))
+
+(go/func ownGetLen "ownGetLen is get-len ([subject] -> subject len(subject)): py.AotGetLen.\n" ^error [^{:tag (* py/Frame)} f]
+  (let [(values v err) (py/AotGetLen (top f 1))]
+    (return (result f v err))))
+
+(go/func ownLoadBuildClass "ownLoadBuildClass is load-build-class ([] -> builtins' __build_class__): py.AotLoadBuildClass.\n" ^error [^{:tag (* py/Frame)} f]
+  (let [(values v err) (py/AotLoadBuildClass f)]
+    (return (result f v err))))
+
+(go/func ownUnpackEx "ownUnpackEx is unpack-ex BEFORE AFTER ([iterable] -> its items, the middle a list): py.AotUnpackEx's values pushed in
+its order.\n" ^error [^{:tag (* py/Frame)} f ^int before ^int after]
+  (let [(values vs err) (py/AotUnpackEx (py/AotPop f) before after)]
+    (when (!= err nil)
+      (return err))
+    (range [_ v vs]
+      (py/AotPush f v))
+    (return nil)))
+
+(go/func ownGetAwaitable "ownGetAwaitable is get-awaitable WHERE ([o] -> its awaitable): py.AotGetAwaitable.\n" ^error [^{:tag (* py/Frame)} f ^int where]
+  (let [(values it err) (py/AotGetAwaitable (py/AotPop f) where)]
+    (return (result f it err))))
 
 (go/func ownYieldFrom "ownYieldFrom is yield-from ([receiver value] -> its return value): one step of the delegation. The value goes to
 the receiver (py.AotSendTo); one the receiver yields is handed out (yielded), the frame suspended at this same instruction
@@ -206,19 +123,13 @@ coroutine only in a coroutine's code), else iter(o); pyi's opGetYieldFromIter (g
     (py/AotPush f r)
     (return nil)))
 
-(go/func ownWithExcept "ownWithExcept is with-except ([exit lasti prev exc] -> the same and exit(type, exc, traceback)); pyi's opWithExcept
-(with.go).\n" ^error [^{:tag (* py/Frame)} f]
-  (let [exc (top f 1)
-        ^py/Object tb py/None]
-    (when [(values v err) (py/GetAttr exc (py/NewStr "__traceback__"))] (and (== err nil) (!= v nil))
-      (set! tb v))
-    (let [(values r err) (py/Call (top f 4) (lit (slice py/Object) (.Type exc) exc tb) nil)]
-      (return (result f r err)))))
+(go/func ownWithExcept "ownWithExcept is with-except ([exit lasti prev exc] -> the same and exit(type, exc, traceback)):
+py.AotWithExcept.\n" ^error [^{:tag (* py/Frame)} f]
+  (let [(values r err) (py/AotWithExcept (top f 4) (top f 1))]
+    (return (result f r err))))
 
-(go/func ownExitInitCheck "ownExitInitCheck is exit-init-check ([value] -> []): an __init__'s value must be None; pyi's (attr.go).\n" ^error [^{:tag (* py/Frame)} f]
-  (when [v (py/AotPop f)] (!= v py/None)
-    (return (py/Raisef py/TypeErrorType "__init__() should return None, not '%s'" (.-Name (.Type v)))))
-  (return nil))
+(go/func ownExitInitCheck "ownExitInitCheck is exit-init-check ([value] -> []): py.AotExitInitCheck.\n" ^error [^{:tag (* py/Frame)} f]
+  (return (py/AotExitInitCheck (py/AotPop f))))
 
 (go/func ownGetAiter "ownGetAiter is get-aiter ([o] -> its async iterator).\n" ^error [^{:tag (* py/Frame)} f]
   (let [(values v err) (py/AotAiter (py/AotPop f))]
@@ -264,35 +175,20 @@ coroutine only in a coroutine's code), else iter(o); pyi's opGetYieldFromIter (g
   (let [(values v err) (py/AotLoadDictDeref t f (py/AotPop f) i)]
     (return (result f v err))))
 
-(go/func ownSetupAnnotations "ownSetupAnnotations is setup-annotations: the namespace's __annotations__ made when absent; pyi's (annotate.go).\n" ^error [^{:tag (* py/Frame)} f]
-  (when (== (.-Locals f) nil)
-    (return (py/Raise py/SystemErrorType "no locals found when setting up annotations")))
-  (let [name (py/NewStr "__annotations__")
-        (values v err) (.Get (.-Locals f) name)]
-    (when (or (!= err nil) (!= v nil))
-      (return err))
-    (return (.Set (.-Locals f) name (py/NewDict)))))
+(go/func ownSetupAnnotations "ownSetupAnnotations is setup-annotations: py.AotSetupAnnotations.\n" ^error [^{:tag (* py/Frame)} f]
+  (return (py/AotSetupAnnotations f)))
 
 (go/func ownIntrinsic "ownIntrinsic is call-intrinsic WHICH N ([arg...] -> its value).\n" ^error [^{:tag (* py/Frame)} f ^int which ^int n]
   (let [(values v err) (py/AotIntrinsic (conv py/Intrinsic which) (popN f n))]
     (return (result f v err))))
 
-(go/func ownListExtend "ownListExtend is list-extend DEPTH ([... list ... iterable] -> the iterable's items appended); pyi's AotExec's OpListExtend
-(aot.go).\n" ^error [^{:tag (* py/Frame)} f ^int depth]
-  (let [it (py/AotPop f)
-        l (assert (* py/List) (top f depth))
-        (values items err) (py/ToSlice it)]
-    (when (!= err nil)
-      (when [(values r ok) (assert (* py/Raised) err)] (and ok (== (.-T (.-Exc r)) py/TypeErrorType) (== (.-Iter (.-Slots (.Type it))) nil)
-                                                           (== (.-GetItem (.-Slots (.Type it))) nil))
-        (return (py/Raisef py/TypeErrorType "Value after * must be an iterable, not %s" (.-Name (.Type it)))))
-      (return err))
-    (set! (.-Items l) (append (.-Items l) (spread items)))
-    (return nil)))
-
-(go/func ownSetUpdate "ownSetUpdate is set-update DEPTH ([... set ... iterable] -> the iterable's items added).\n" ^error [^{:tag (* py/Frame)} f ^int depth]
+(go/func ownListExtend "ownListExtend is list-extend DEPTH ([... list ... iterable] -> the iterable's items appended): py.AotListExtend.\n" ^error [^{:tag (* py/Frame)} f ^int depth]
   (let [it (py/AotPop f)]
-    (return (.Update (assert (* py/Set) (top f depth)) it))))
+    (return (py/AotListExtend (assert (* py/List) (top f depth)) it))))
+
+(go/func ownSetUpdate "ownSetUpdate is set-update DEPTH ([... set ... iterable] -> the iterable's items added): py.AotSetUpdate.\n" ^error [^{:tag (* py/Frame)} f ^int depth]
+  (let [it (py/AotPop f)]
+    (return (py/AotSetUpdate (assert (* py/Set) (top f depth)) it))))
 
 (go/func ownDictUpdate "ownDictUpdate is dict-update DEPTH ([... dict ... mapping] -> the mapping's items put in).\n" ^error [^{:tag (* py/Frame)} f ^int depth]
   (let [m (py/AotPop f)]
@@ -303,15 +199,12 @@ error.\n" ^error [^{:tag (* py/Frame)} f ^int depth]
   (let [m (py/AotPop f)]
     (return (py/AotDictMerge (assert (* py/Dict) (top f depth)) m (top f (+ depth 2))))))
 
-(go/func ownInterpolation "ownInterpolation is build-interpolation CONV SPEC ([value text spec?] -> the interpolation); pyi's (format.go).\n" [^{:tag (* py/Frame)} f ^int letter ^int spec]
-  (let [^py/Object sp (py/NewStr "")
-        ^py/Object cv py/None]
+(go/func ownInterpolation "ownInterpolation is build-interpolation CONV SPEC ([value text spec?] -> the interpolation): py.AotInterpolation.\n" [^{:tag (* py/Frame)} f ^int letter ^int spec]
+  (let [^py/Object sp nil]
     (when (!= spec 0)
       (set! sp (py/AotPop f)))
-    (when (!= letter 0)
-      (set! cv (py/NewStr (conv string (conv rune letter)))))
     (let [text (py/AotPop f)]
-      (py/AotPush f (addr (lit py/Interpolation :Value (py/AotPop f) :Expression text :Conversion cv :FormatSpec sp))))))
+      (py/AotPush f (py/AotInterpolation (py/AotPop f) text letter sp)))))
 
 (go/func ownTemplate "ownTemplate is build-template N ([part...] -> the t-string).\n" [^{:tag (* py/Frame)} f ^int n]
   (py/AotPush f (py/AotTemplate (popN f n))))
