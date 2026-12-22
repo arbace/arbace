@@ -26708,7 +26708,7 @@ arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.ker
 record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
 fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
 logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
-each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and eight pinned words decoded to their record and
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and nine pinned words decoded to their record and
 operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
@@ -26751,7 +26751,11 @@ byte undecoded: 2 min 7 s, 1.0 GiB. Its 10,052 relocations: CALL26 5,028, ADR_PR
 JUMP26 486, LDST32 110, ADR_GOT_PAGE and LD64_GOT_LO12_NC 64 each, LDST128 40, LDST8 15, CONDBR19 2; and 570 of other sections on the
 code. The edits: a nop before the first instruction of each section came back as itself in 1,853 of 1,853 (the other 1,337 have none):
 1 min 35 s. The round trip found the decoder's one fault there: a 32-bit integer's fixed point scale (scvtf d0, w0, #2, fcvtzs w0, d31, #2;
-bit 15 fixed in the W records) was refused; it is two of the pinned words now.
+bit 15 fixed in the W records) was refused; it is two of the pinned words now. A grep of LLVM 23.1.5's AArch64 .td files for the
+bits a record fixes in an operand (`let OPERAND{BITS} = ...`) finds four: `scale{5} = 1` (the 12 W fixed point records, that cure),
+`CRm{1-0} = 0b11` (DSBnXS: its operand is the barrier's encoding, 3, 7, 11 or 15, and was 0, 4, 8, 12; cured the same way, a pinned
+word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. The classes' word of the W fixed
+point records was an LDAXPW one while they decoded to nothing; it is FCVTZSSWDri's now.
 
 ### 42.3 Decisions, built as recommended, not ruled
 
