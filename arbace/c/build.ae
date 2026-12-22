@@ -484,6 +484,75 @@
 
 (declare cparts cmake complex? seq-node temp-i frame-temp new-slot!)
 
+(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
+
+(defn- x87-value
+  "The value of a q80 constant's hex text (wty q80's: the sign and exponent above a 64-bit significand with its integer
+  bit): an exact BigDecimal, or a Double for an infinity or a NaN."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        m (.and b (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE))
+        se (.intValue (.shiftRight b 64))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (= m (.shiftLeft BigInteger/ONE 63)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [k (- (max e 1) (+ 16383 63))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- q128-value
+  "The value of a q128 constant's hex text (binary128's bits: the sign, 15 exponent bits, a 112-bit fraction): an exact
+  BigDecimal, or a Double for an infinity or a NaN (814's second review, M2)."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        f (.and b (.subtract (.shiftLeft BigInteger/ONE 112) BigInteger/ONE))
+        se (.intValue (.shiftRight b 112))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (zero? (.signum f)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [m (if (zero? e) f (.setBit f 112))
+            k (- (max e 1) (+ 16383 112))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- const-float
+  "A floating constant node's value: a double's (f), a q80's or q128's (w), through a conversion that keeps it exactly (a
+  double or a q80 widened, f2w and w2w to q128; a double rounded to float, r32); else nil."
+  [n]
+  (when (seq? n)
+    (let [[h a b c] n]
+      (cond (and (= 'f h) (integer? a)) (Double/longBitsToDouble (long a))
+            (and (= 'w h) (= "q80" a) (string? b)) (x87-value b)
+            (and (= 'w h) (= "q128" a) (string? b)) (q128-value b)
+            (and (= 'f2w h) (#{"q80" "q128"} a)) (let [v (const-float b)] (when (instance? Double v) v))
+            (and (= 'w2w h) (= "q128" a) (= "q80" b)) (const-float c)
+            (= 'r32 h) (let [v (const-float a)] (when (instance? Double v) (double (float (double v)))))
+            :else nil))))
+
+(def ^:dynamic *fix-bits*
+  "The width of the bit-field whose initializer is being converted (814's second review, L2): gcc converts it to the
+  field's narrow type (gcc/c/c-decl.cc:9727-9736; c-typeck.cc:12056, 12167), so static-fix saturates to that width."
+  nil)
+
+(defn- static-fix
+  "A floating constant node x converted to the integer type t (not _Bool) as gcc folds a static initializer (queue 814,
+  review 814's H1; chk/fix-val saturating: an implicit conversion, `static int s = 1e10;`, as a cast's), when the node is
+  built for static storage (at file scope, or a static object's initializer); else nil, the conversion's node. The constant's
+  value: a double's, a q80's or a q128's (814's second review, M2: q80's alone until then, `static int a = 1e10F128;`
+  wrapped), the decimal types' not decoded; a bit-field's to its width (*fix-bits*, L2)."
+  [x t]
+  (when (and (or (nil? *f*) *static-init*) (not= :bool (:k (under t))) (seq? (:n x)))
+    (let [v (const-float (:n x))
+          ut (under t)]
+      (when (some? v)
+        (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -507,12 +576,12 @@
                   {:k :i :t t :n (if (or (= a b) (#{"i64" "u64" "p"} b) (and (#{"i64" "u64" "p"} a) (#{"i64" "u64" "p"} b))) n (list 'cv b n))})
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
-        [:f :i] {:k :i :t t :n (list 'f2i (ity t) n)}
+        [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
         [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
-        [:w :i] {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)}
+        [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
@@ -850,7 +919,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff fill-designated anon-members compound-lit-place)
+(declare ex ex-as build-stmt calls-setjmp? build-init-stores call-node member-place arrow-place ex-neg seq-node-eff fill-designated anon-members compound-lit-place)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -1493,7 +1562,10 @@
         (seq-node (conj pre save (effect (place-store pl2 nv2)))
                   {:k k :t pt :n saved})))))
 
-(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
+;; building a statement expression's statements (queue 814, review 814's M2): a setjmp in one is no setjmp statement of its own
+;; (ci's SjStmt and the evaluator find a longjmp's code among statements, never inside an expression), the enclosing statement's
+;; (its expressions call setjmp: has-setjmp?, calls-setjmp?) taking the code, the whole statement run again on a longjmp
+(def ^:dynamic *in-sx* false)
 
 (defn- init-cmd
   "A static initializer's command: (init NI NF STMT), run before the program starts in a frame of its slots."
@@ -1558,7 +1630,7 @@
         r (res-of f)
         t (:t r)]
     (if (= :v (kind t))
-      {:k :v :t t :n (list 'ei (list 'sx (build-stmt (apply list 'do items)) '(i 0)))}
+      {:k :v :t t :n (list 'ei (list 'sx (binding [*in-sx* true] (build-stmt (apply list 'do items))) '(i 0)))}
       (let [;; the value is computed by the last item into a slot
             k (kind t)
             ;; a wide value in a temporary of the frame (queue 164)
@@ -1570,7 +1642,7 @@
                            (if (and (seq? lst) (= 'let (first lst)))
                              (conj (pop items) (apply list 'let (second lst) (wv (vec (drop 2 lst)))))
                              (conj (pop items) setv))))
-            body (build-stmt (apply list 'do (with-value items)))]
+            body (binding [*in-sx* true] (build-stmt (apply list 'do (with-value items))))]
         {:k k :t t :n (case k
                         :f (list 'fsx body (list 'fl s))
                         :w (list 'wseq [(list 'ei (list 'sx body '(i 0)))] (list 'wld (wty t) s))
@@ -2465,7 +2537,9 @@
   (let [pl (if (:bits mm)
              (member-place {:mode :mem :a a} mm t)
              {:mode :mem :a a :t t})]
-    [(effect (place-store pl (conv (let [v (ex x)] (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)) (:t pl))))]))
+    [(effect (place-store pl (let [v (ex x) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
+                               ;; 814's second review, L2: a bit-field's static initializer saturated to its width
+                               (binding [*fix-bits* (:bits mm)] (conv v (:t pl))))))]))
 
 (defn- addr+ [a off] (if (zero? (long off)) a (list 'adds a '(i 1) (long off))))
 
@@ -2725,8 +2799,14 @@
                                (let [st (list 'x (effect (place-store (if (= :slot-f (:loc loc)) {:mode :slot-f :k (:k loc) :t t} {:mode :slot-i :k (:k loc) :t t})
                                                                       (conv (ex x) t))))]
                                  (when (and vmt auto?) (set-rtt! e (rtt-of x)))
-                                 [st])))]
-                    (into es ss))))))
+                                 [st])))
+                        r (into es ss)]
+                    ;; an initializer that calls setjmp (`int r = setjmp(b);`, signal-sync.c's sigsetjmp; queue 814, review 805's
+                    ;; P1): the declaration is its own setjmp statement, so a longjmp resumes here, the block's earlier
+                    ;; declarations not run again (C11 7.13.2.1: their objects keep their values); without it the function's
+                    ;; body ran again from its start, every initializer before it with it
+                    ;; (inside a statement expression the enclosing statement is the setjmp statement: *in-sx*)
+                    (if (and (seq more) (not *in-sx*) (calls-setjmp? init)) [(list 'sj (fresh-code!) (list 'do r))] r))))))
     c/typedef (let [[_ nm tf] d
                     e (ex-res nm)
                     t (:t e)
@@ -3134,7 +3214,7 @@
 
 (defn build-stmt [s]
   (let [n (stmt* s)]
-    (if (has-setjmp? s) (list 'sj (fresh-code!) n) n)))
+    (if (and (not *in-sx*) (has-setjmp? s)) (list 'sj (fresh-code!) n) n)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions
@@ -3262,6 +3342,7 @@
 (defn- build-code
   "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :g}, else nil)."
   [f nf]
+  (binding [*in-sx* false] ; a nested function's body is statements of its own, wherever it is defined
   (let [[_ nm ps & body] f
         body* body
         e (or (ex-res nm) (refuse :checker "no entry for the function " nm))
@@ -3346,7 +3427,7 @@
               (let [body (list 'do (-> (vec chain-pro) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
-        (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x))))))))
+        (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Programs: units checked, linked by name, built
