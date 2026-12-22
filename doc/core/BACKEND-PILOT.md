@@ -572,7 +572,7 @@ evaluator's call step.
 - **Recursion depth.** A natively called frame counts against ci's MaxDepth, as the evaluator's frame does (cr12-depth-1222, §33:
   the context's depth budget, word 35, which each native call tests and counts down and each native return counts up; a step
   in a natively called frame has the native frames above Go's in `t.Depth`). Past it, the evaluator's fault, "stack overflow"
-  (139), at the same depth. *Before §33 this line read: a natively called frame does not count in `t.Depth`, and deep recursion
+  (139), at the same depth (Go's stack limit raised to its ceiling; §33 names the shape that still meets Go's first). *Before §33 this line read: a natively called frame does not count in `t.Depth`, and deep recursion
   runs out of the arena or of the C stack first. It did not: past about 296,000 frames Go's stack of a gigabyte ran out first.*
 - **Flags.** `flatrun --native-calls off` turns native calls off (the calls-off rows). `emit --no-ncall` emits the calls as
   before. `emit --no-entry-poll` leaves out the entry's poll, a control.
@@ -4321,8 +4321,10 @@ and the enumeration took them for templates of the loader's images. It refused t
 pointer, natively in each register mode. A native call did not count against ci's `MaxDepth` (1<<20): the deepest run that
 completed was 440,687 frames on the evaluator and about 296,000 natively (direct 296,265, mutual 299,042, through a pointer
 291,636; off, block and loop alike). Past it, Go's fatal error, `goroutine stack exceeds 1000000000-byte limit` (status 2), with
-no handler and no name, natively and on the evaluator alike: Go's stack of a gigabyte runs out before ci's own bound, at about 2.3
-KB a frame on the evaluator and about 3.4 KB a frame for a native call's evaluator step. A frame of 64 bytes of locals faulted on
+no handler and no name, natively and on the evaluator alike: Go's stack runs out before ci's own bound, at about 1.2 KB a frame
+on the evaluator and about 1.8 KB a frame for a native call's evaluator step. (Corrected by the review of cr12-depth-1222: the
+stack that ran out is 512 MiB, not the limit's gigabyte, since a goroutine's stack doubles and 1 GiB is over 1,000,000,000
+bytes; the fatal error prints the stack's bounds, 0x20000000 bytes.) A frame of 64 bytes of locals faulted on
 ci's C stack first (8 MiB: "stack overflow", 139, at 104,628 frames, in every mode). The arena alone (8 MiB) holds about
 149,000 native frames, after which the calls take the evaluator's step, as nested frames.
 
@@ -4351,15 +4353,31 @@ name at the same depth. ci's default stays 1<<20, so no crop's record moves. The
   `SP`/`Lo` test, which native calls make too (`env-lo`), and `sigaltstack` is accepted and ignored (crt's system call 131
   returns 0). A thread has its own `t.Depth`.
 
+- **Go's stack limit raised** (the review of cr12-depth-1222, finding 1). With Go's default limit, 512 MiB usable, 1<<18 left
+  2,048 bytes a frame, and an activation entered from Go takes about 2,170: Go's fatal error still came first for ordinary
+  shapes, natively after a thread had started (native calls off, CR12-P12 (a): every call the step's; the review's amd64 run
+  completed 247,223 and was fatal by 247,637) and with setjmp in each frame (completed 219,051, fatal by 219,465). tools/flatrun
+  and tools/boundrun now call `debug.SetMaxStack(2000000000)` first: Go's own ceiling (the runtime's `maxstackceiling`, twice
+  the default), so a stack of 1 GiB is usable, 4 KiB a frame at the bound. The cost: up to about 2.2 GB resident at the bound.
+- **A limit, named** (the review's finding 1, `shape n`): the evaluator's calls inside nested loops and a switch take more of
+  Go's stack a frame (the step's nested statements), and Go's fatal error (status 2) still comes before the bound: on arm64
+  with the raised limit, completed 245,625 frames and fatal by 246,718 (about 4.3 KB a frame; with Go's default, the review's
+  amd64 run: completed 126,238, fatal by 126,652). The same program natively completes 262,130 (its calls native, their frames on
+  the C stack). A lower bound (1<<17, 8 KiB a frame) would cover it; not taken here, a decision for the user. The program is the
+  review's `shape.c` (`data/rv-cr12-depth/` on the queue branch).
+
 **The row** (`bin/core-kernel native-sample --only depth`, in the whole sample too): native-depth.c, the depth of calls 262,143
-(it runs) and 262,145 (139, "stack overflow") for d, m and p, on the evaluator and natively in each mode as the evaluator, and w,
+(it runs) and 262,145 (139, "stack overflow") for d, m, p, t (after a thread started and ended, so every call is the step's on
+Go's stack) and s (setjmp in each frame), on the evaluator and natively in each mode as the evaluator, and w,
 262,145 shallow calls from main (no fault); each mode's image for amd64 and arm64 passes the loader's check and reads word 35.
 **The control**: `emit --depth-uncounted` (a native call neither tested nor counted) runs past the bound (statuses 45, 53, 29)
-and must. **Two mutants the row catches**: the native return's count left out (`add ... (imm 0)`: w faults natively, `rd <
+and must (d, m and p: t's calls and s's frames are entered from Go, where the image's count plays no part). **Two mutants the row catches**: the native return's count left out (`add ... (imm 0)`: w faults natively, `rd <
 main`) and the nested step's raise left out (d, m and p run natively past the bound).
 
 **The runs** (arm64 natively; amd64's images decoded only): the probe before at 98cb9e09f (`probe.tsv`, `bisect.tsv`), the row
-after (33 rows before w, 37 with it, 0 failed).
+after (33 rows before w, 37 with it, 0 failed). The review's round: t and s added, failing first with Go's default limit (13
+failed of 54: t and s natively at both depths, Go's fatal error, and the control on s, since dropped), then 53 judged, 0 failed
+with the limit raised.
 
 **Open, ruled and not built here**: ci's own fault (the C crop's): on ci, Go's fatal error comes at about 1,048,000 frames,
 before ci's own bound of 1<<20, and has no name. The user's ruling (12-22, via main): (a), ci's `MaxDepth` goes to 1<<18 for
