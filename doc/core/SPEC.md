@@ -4567,6 +4567,62 @@ printed, compiled and run equal to ci's, and the same with one row's cause turne
 length parameter stays in the first printing. (4) Then the widenings, in the order of the counts: a local copy (`:copied`), a
 parameter stepped along (`:reassigned`, `:returned`, `:compared`: a slice and an index, as rungs-by-hand's 2, 7 and 8), the memory
 builtins and libc's functions that keep nothing (`:passed-out`, `:pass-builtin`), PP3 (b) for the heap (3 and 4).
+#### 15.7.2 The reference rungs, printed by c2r (K2-Q8 (a); refs-rust-1222, 2026-12-22)
+
+With `C2R_REFS=1` c2r prints a pointer parameter that §15.7.1 gives a shape and no `:borrow` as a Rust reference, and every call of
+it with it; without, its text is byte for byte what it was. **It lands off.** The code is `arbace.kernel.c2r.refs`, which c2r asks at
+a few named places; a parameter it cannot print is declined (`:decline`) and the unit is printed again, so a function stands wholly
+on the rung or keeps today's raw pointer with its cause. c2r's row says each parameter's shape or cause (`pointer parameters: ...`).
+
+| shape | the parameter | with `:null` | in the function | at the call |
+|---|---|---|---|---|
+| `:ref` | `p: &T` | `Option<&T>` | `*p`, `p.m`; `p.unwrap().m`, `p.is_none()` | `&x`, `&s.m`, `&a[k]`, `p`; `Some(&x)`, `None` |
+| `:ref-mut`, `:out` | `p: &mut T` | `mut p: Option<&mut T>` | the same; `*p.as_deref_mut().unwrap()` | `&mut x`, `&mut s.m`, `p`; `p.as_deref_mut()` |
+| `:slice`, `:slice-mut` | `v: &[T]`, `&mut [T]` | `Option<&[T]>` | `v[i as usize]`, `v[0]` for `*v` | `&a`, `&a[k as usize ..]`, `&v[1 ..]`, `&[1, 2]`, `core::slice::from_ref(&x)` |
+| `:unused` | none | | | the argument dropped, `let _ = e` where it has an effect |
+
+A test of a parameter no call gives null is the constant it is. A static lent `&` alone and written nowhere is a plain `static`; one
+written is `unsafe { &mut *&raw mut X }` at the call, the one `unsafe` a call on this rung may keep. A string literal lent as `&[i8]`
+is a static of its own, its bytes made C's signed char by `c2r_rt::chars` at compile time.
+
+**Rust's borrow, met by the text.** An argument that names an object lent `&mut` in the call, that writes one lent at all, or that has
+an effect beside a static lent, is computed into a temporary before, in ci's order (right to left); so are a borrowed place's
+computed indexes. rustc is never asked.
+
+**What is not taken from the facts.** The slice is the object the call names, never `:length`: the count stays a parameter and every
+index keeps its check; `:least` is not read. `:out` is a reference stored through where C stores, so a way that never returns has
+stored too. An argument's place is read again from its operations; one that goes through a pointer read from memory (`&s->next->at`,
+which the facts call a member of `*s`), through a union's member or a bit-field gets no reference, whatever the facts say.
+
+**Where C has no answer.** An index past the object, or below it, stops the program (Rust's panic, here SIGABRT) where the raw
+pointer read or wrote a neighbour; a null read through stops at `unwrap`. A program whose C is defined must not stop: that rests on
+§15.7.1's facts, and a false one shows as a stop, a refusal by rustc or, for a missed second name, a wrong answer at -O.
+
+**The printed form beside the hand-written one** (rungs-by-hand-1222):
+
+| | by hand | printed | why |
+|---|---|---|---|
+| r1 `below` | `(c: &[f64], b, w, x)`, `c.iter().enumerate()` | `(n: i32, c: &[f64], b, w, x)`, `while i < n`, `c[i as usize]` | the count may differ from the object's length; loops are c2r's own rung |
+| r1 the prefix | `below(&c[..5], ..)` | `below(5, &c, ..)` | the same |
+| r1 arithmetic | `k += 1` | `k = k.wrapping_add(1)` | integer ranges are not known (a question of the user's) |
+| r3 `halvings` | `e: &mut i32` | the same | |
+| r3 `scan` | `-> (f64, i32)` | `bound: &mut f64, count: &mut i32` | RR3 below |
+| r3 `c`, `x`; r4 the tree | `Vec`, `Box`, slices of them | raw | a pointer read from memory (`:source`, PP3) |
+| r6 `two_rows` | `&[[i32; 2]]` | the same | |
+| r6 `rows` | `&mut [u8]`, `chunks_exact_mut` | raw | a cursor copied (F4), which the facts do not give |
+
+*Choices (refs-rust-1222's, not ruled).* **RR1, the length parameter.** (a) Folded into the slice; (b) kept. *Built: (b)*, a call may
+give fewer than the object has, and the function may use the count otherwise. **RR2, a null-able parameter.** (a) `Option`; (b) the
+raw pointer. *Built: (a).* **RR3, `:out`.** (a) `&mut T`; (b) a result, a tuple with the function's own. *Built: (a)*: it holds on a
+way that never returns and needs no order between the out value and the result. **RR4, a parameter without a use.** (a) Dropped; (b)
+kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).*
+
+**The check**: `bin/core-kernel c2r-refs` (eight minutes; `--faults none` three): test/core/kernel/c2r-refs.c, each parameter's word
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and four programs of the rungs; each
+built by rustc at its pin, debug and -O, and run against ci. The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
+null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
+dropped), `ref-union` (two members of a static union lent apart: a wrong answer at -O), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+
 ### 15.8 The proof and the sample
 
 - **The sample of slice 2** is CR4b's `test/core/kernel/cgo-sample.txt` (c-sample.c, cstruct-cases.c by path, and the 23
