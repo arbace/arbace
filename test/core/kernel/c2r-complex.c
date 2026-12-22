@@ -14,7 +14,10 @@ struct pt { char tag; double _Complex z; float _Complex w[2]; };
 static double _Complex unit = 1.0 + 0.0i;
 static _Complex int gauss = 3 + 4i;
 
-static void show(const char *what, double _Complex z) { printf("%-8s %.17g %.17g\n", what, creal(z), cimag(z)); }
+/* a NaN part printed without its sign (item 481's second fix round, the re-check's finding 4): Rust promises no sign for a
+   NaN f64 arithmetic makes, and LLVM folds 1/0's inf * 0 positive at rustc -O, x86's negative */
+static double nosign(double x) { return x != x ? __builtin_fabs(x) : x; }
+static void show(const char *what, double _Complex z) { printf("%-8s %.17g %.17g\n", what, nosign(creal(z)), nosign(cimag(z))); }
 static void showl(const char *what, long double _Complex z) { printf("%-8s %.17g %.17g\n", what, (double)__real__ z, (double)__imag__ z); }
 static void showi(const char *what, long long _Complex z) { printf("%-8s %lld %lld\n", what, __real__ z, __imag__ z); }
 
@@ -40,7 +43,7 @@ int main(void) {
   show("~z", ~z);
   show("conj", conj(w));
   show("unit", unit);
-  show("1/0", 1.0 / (0.0 + 0.0i));          /* Annex G's (gcc's __divdc3): a divisor 0 gives inf, inf * 0 x86's NaN */
+  show("1/0", 1.0 / (0.0 + 0.0i));          /* Annex G's (gcc's __divdc3): a divisor 0 gives inf, inf * 0 a NaN */
 
   float _Complex f = (float _Complex)w / 3;
   show("f", f);

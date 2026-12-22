@@ -5,13 +5,18 @@
    constant folds of long double complex values. Controls cx-neg (the boxed zero's sign lost), cx-rmin80 (the ratio's
    bound 2^-63: rmin80), cx-small (no second scaling: small-0, small-ab, small-ba), cx-fold-ld (a folded part through its
    double: lfold, lquo, lthird). gcc 15.2 at -O0 prints the probe's lines as ci (the queue's data/rv481-order; at -O2
-   three differ in their last digit); rmin80, small-0, small-ab and small-ba are ci's, not yet run on gcc.
+   three differ in their last digit: gcc folds those quotients at compile time); rmin80, small-0, small-ab and small-ba are
+   ci's, not yet run on gcc. A double's or a float's NaN prints without its sign (show, showf; the second fix round, the
+   re-check's finding 4): Rust promises no sign for a NaN f64 or f32 arithmetic makes, and LLVM folds `inf * 0` positive at
+   rustc -O where x86's is negative (z*(cx)2's fff8...); a long double's NaN, c2r_rt's software, keeps its sign.
    c2r-run: equal */
 #include <stdio.h>
 
 static void show(const char *what, double _Complex z) {
   unsigned long long r, i; double re = __real__ z, im = __imag__ z;
   __builtin_memcpy(&r, &re, 8); __builtin_memcpy(&i, &im, 8);
+  if (re != re) r &= ~(1ULL << 63);          /* a double's NaN unsigned: its sign LLVM's at rustc -O (the head) */
+  if (im != im) i &= ~(1ULL << 63);
   printf("%-10s %016llx %016llx\n", what, r, i);
 }
 static void showl(const char *what, long double _Complex z) {
@@ -23,6 +28,8 @@ static void showl(const char *what, long double _Complex z) {
 static void showf(const char *what, float _Complex z) {
   unsigned r, i; float re = __real__ z, im = __imag__ z;
   __builtin_memcpy(&r, &re, 4); __builtin_memcpy(&i, &im, 4);
+  if (re != re) r &= ~(1U << 31);
+  if (im != im) i &= ~(1U << 31);
   printf("%-10s %08x %08x\n", what, r, i);
 }
 

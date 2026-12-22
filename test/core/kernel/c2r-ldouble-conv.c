@@ -3,10 +3,13 @@
    value its low bits, past the width's range the integer indefinite; unsigned long long by gcc's sequence; __int128 by
    libgcc's __fixxfti and __fixunsxfti), the specials, and the 387's unsupported encodings (an unnormal, a pseudo-infinity,
    a pseudo-NaN, a pseudo-zero: an invalid operand, a NaN to the arithmetic and the comparisons, crt's qun and xunsup, item
-   454; their __int128 8000... in both words). gcc 15.2 at -O0 and -O2 prints these lines (the queue's data/rv481-order).
+   454; their __int128 8000... in both words, their double and float the default NaN: the second fix round's finding 2), and
+   each value to double and float (f80_narrow). gcc 15.2 at -O0 and -O2 prints the integer lines (the queue's
+   data/rv481-order); the double and float lines are ci's, gcc's by the re-check's r2-conv.c for the unsupported encodings.
    Controls f80-fist-hi and f80-fist-lo (fistp's bound doubled), f80-width-u16 and f80-width-u32 (unsigned short to 16 bits,
    unsigned to 32), f80-unsup-off (no encoding unsupported), f80-unsup-num (an unsupported encoding a number to the
-   arithmetic and the comparisons: its __int128 rows).
+   arithmetic and the comparisons: its __int128 rows), f80-narrow-num (an unsupported encoding narrowed as a number: unnorm,
+   pinf, pnan, -pnanp, pzero's d and f).
    c2r-run: equal */
 #include <stdio.h>
 
@@ -23,6 +26,9 @@ static void row(const char *what, long double x) {
          (signed char)x, (unsigned char)x, (long long)x, (unsigned long long)x);
   printf("%-8s s %016llx%016llx u %016llx%016llx\n", what, (unsigned long long)(s >> 64), (unsigned long long)s,
          (unsigned long long)(u >> 64), (unsigned long long)u);
+  double d = (double)x; float f = (float)x; unsigned long long db; unsigned fb;
+  __builtin_memcpy(&db, &d, 8); __builtin_memcpy(&fb, &f, 4);
+  printf("%-8s d %016llx f %08x\n", what, db, fb);
 }
 
 int main(void) {
@@ -81,6 +87,7 @@ int main(void) {
   row("unnormbig", mk(0x4000000000000000ULL, 0x403f));
   row("pinf", mk(0, 0x7fff));
   row("pnan", mk(0x4000000000000000ULL, 0x7fff));
+  row("-pnanp", mk(0x4000000000000123ULL, 0xffff));
   row("pzero", mk(0, 0x3fff));
   return 0;
 }

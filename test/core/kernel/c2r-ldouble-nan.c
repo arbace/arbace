@@ -2,7 +2,8 @@
    (Intel SDM vol. 1, Table 4-7; crt's qprop, queue 854): the NaN quieted, its sign and payload kept; of two NaNs the larger
    significand, equal ones the positive; c2r_rt's f80_prop in f80_addsub, f80_mul and f80_div (818-D1's default NaN retired).
    gcc 15.2 (the main host, 2026-12-22, the queue's data/rv481-order) prints these lines but `-(0/0)+1`, ffff -nan at -O0
-   where ci prints 7fff nan (ci's own, doc/c/SPEC.md §11.2's kind; c2r follows ci). Control f80-nan-default
+   where ci prints 7fff nan (ci's own, doc/c/SPEC.md §11.2's kind; c2r follows ci); at -O2 `nn+1` differs too, 7fff nan:
+   gcc folds it at compile time. Control f80-nan-default
    (818-D1's default NaN: every NaN line ffff -nan).
    c2r-run: equal */
 #include <stdio.h>
