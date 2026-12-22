@@ -4,6 +4,9 @@
 # imports, or the module compiles nowhere ("package arbace/X is not in std") and only its own build says so, a day later
 # (2026-12-22: corebound imported scm and coreflat a64i and x86i, and bin/pyi's AOT module did not compile). Read from the
 # forms' :imports, without Go; a package's _test files out, as every module leaves them. ROOT: another tree (a control by hand).
+# And goi's table (goi-table-1222): each arbace package that go/arbace/gotable.edn lists, and each it imports, is one that
+# arbace.go.table/program-path? reads from go/, a listed one with forms in every configuration; else only a whole build's
+# table step says "no forms of arbace/cix86", 22 minutes in.
 # Usage: bash test/gate/go-packages-test.bash [ROOT]
 set -uo pipefail -f
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -24,6 +27,7 @@ the program (arbace.j2g.main)|arbace/j2g/main.ae|^ +_ \(doseq \[pk \["crt"|^ +"c
 python-build|bin/lib/core/python-build|^  for p in py libm|corepy pytls/**
 bound-build|bin/lib/core/bound-build|^pkgs=|^for p in py expat|js/** -js/bun/** -js/page/wasm/** -js/whatwg/** pytls/**
 flat-build|bin/lib/core/flat-build|^pkgs=|
+shared-place|bin/lib/core/shared|^  for p in crt ci emu|
 managed-build|bin/lib/core/managed-build|^pkgs=|
 managed-ocaml|bin/lib/core/managed-ocaml|^  for p in libm|
 managed-haskell|bin/lib/core/managed-haskell|^  for p in hs |
@@ -106,4 +110,48 @@ done
 # the control: corebound importing si's machine again
 out=$(imports corebound; imp[corebound]+=" scm"; closed control corebound coreflat ci crt)
 [ "$out" = "FAIL: control: not in its list: scm (of corebound)" ] && echo "ok:   control: an import outside the list is named" || bad "the control: $out"
+
+# goi_table TABLE.ae GOTABLE.edn: the faults of goi's list, a line each, and last the count of the packages read
+goi_table() {
+  local names listed outs p q f l w plain; local -A seen=()
+  # program-path?'s strings, after its argument vector (the doc string before it): one that ends in / is a prefix
+  names=$(sed -n '/^(defn-* program-path?/,/^$/p' "$1" | sed '1,/^  \[^String p\]/d; s/;.*//' | grep -oE '"arbace[A-Za-z0-9_/]*"' | tr -d '"')
+  listed=$(sed 's/;.*//' "$2" | tr '\n' ' ' | grep -oE '^[^:]*:packages +\[[^]]*\]' | grep -oE '"arbace[A-Za-z0-9_/]*"' | tr -d '"')
+  outs=$(sed 's/;.*//' "$2" | tr '\n' ' ' | grep -oE ':packages-out-in +\{("[a-z0-9/]+" +\{("[^"]*" +"[^"]*" *)*\} *)*\}' | grep -oE '"arbace/[A-Za-z0-9_/]*" +"[^"]*"')
+  [ -n "$names" ] && [ -n "$listed" ] || { echo "program-path? of $1 or :packages of $2 not found: they moved, this check with them"; return; }
+  named() { local x; for x in $names; do case $x in */) [[ $1 == "$x"* ]] && return ;; *) [ "$1" = "$x" ] && return ;; esac; done; return 1; }
+  while read -r p w; do
+    [ -n "$p" ] || continue
+    p=${p//\"/}; grep -qxF "$p" <<< "$listed" || echo "$p is in :packages-out-in and not in :packages"
+    [ "$w" != '""' ] || echo "$p is in :packages-out-in with no reason"
+  done <<< "$outs"
+  # a file without a _GOOS or _GOARCH in its name or a build line is in every configuration
+  for p in $listed; do
+    f=$root/go/$p.ae; plain=
+    [ -f "$f" ] && for l in $(sed -n 's/^(load "\([^"]*\)").*/\1/p' "$f"); do
+      [[ $l =~ _(test|linux|tamago|darwin|windows|other|unix|amd64|arm64)$ ]] && continue
+      l=$(dirname "$f")/$l.ae; [ -f "$l" ] && ! head -c 4000 "$l" | grep -q '"//go:build ' && { plain=1; break; }
+    done
+    [ -n "$plain" ] || echo "$p is listed and has no file that every configuration has"
+  done
+  set -- $listed
+  while [ $# -gt 0 ]; do
+    p=$1; shift; [ -z "${seen[$p]:-}" ] || continue; seen[$p]=1
+    named "$p" || echo "program-path? does not name $p"
+    [ "$p" = arbace ] || { imports "${p#arbace/}"; for q in ${imp[${p#arbace/}]}; do set -- "$@" "arbace/$q"; done; }
+  done
+  echo "${#seen[@]} packages"
+}
+T=$root/arbace/go/table.ae G=$root/go/arbace/gotable.edn
+out=$(goi_table "$T" "$G")
+if [[ $out =~ ^[0-9]+\ packages$ ]]; then echo "ok:   goi's table: $out listed or imported, each read from go/, the listed in every configuration"
+else while IFS= read -r l; do [[ $l =~ ^[0-9]+\ packages$ ]] || bad "goi's table: ${l:-it said nothing}"; done <<< "$out"; fi
+# the controls: program-path? without arbace/cix86 (as it was), a listed package without forms, one left out with no reason
+sed '/^      (contains?/,/} p)$/s| "arbace/cix86"||' "$T" > "$d/table.ae"
+sed 's|:packages \["arbace" |&"arbace/nosuch" |; s|\({"arbace/cix86" "\)[^"]*"|\1"|' "$G" > "$d/gotable.edn"
+out=$(goi_table "$d/table.ae" "$d/gotable.edn" )
+[ "$(sed '$d' <<< "$out")" = "arbace/cix86 is in :packages-out-in with no reason
+arbace/nosuch is listed and has no file that every configuration has
+program-path? does not name arbace/nosuch
+program-path? does not name arbace/cix86" ] && echo "ok:   controls: goi's table: an unnamed package, one without forms and one out for no reason are named" || bad "goi's table's controls: $out"
 if [ $fails = 0 ]; then echo "go-packages-test: $n lists closed under imports"; else echo "FAIL: go-packages-test, $fails failures"; exit 1; fi

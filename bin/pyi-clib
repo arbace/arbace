@@ -33,12 +33,55 @@
 #                                forms with aot's setup), committed as repr/go's generated packages are: goi's table links
 #                                it into the executable through arbace/clib/worlds (eval's world compiled, no node program
 #                                loaded); build writes them for a lib.conf with compiled=1 and verify compares them too
+#   bin/pyi-clib forms-check     every committed compiled world (go/arbace/clib/*/aot.ae, go/arbace/js/bun/*/aot.ae) against
+#                                its translator: the second line of aot.ae names the files that made it and their digest; a
+#                                world without the line, or whose files changed or are gone, is STALE by name (status 1).
+#                                Run by bin/pyi runtime check (the full tier's pyi-runtime). forms-stale AOT_AE: the same of
+#                                one, the answer alone; forms-stamp AOT_AE LOG SCRIPT...: writes the line, from the
+#                                generator's "loaded:" line in LOG and the generator's own SCRIPTs (also bin/lib/jsi/ccomp.bash)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 die() { echo "pyi-clib: $*" >&2; exit 1; }
+# the translator of a committed compiled world: of the namespaces the generating run loaded, cf2g's (arbace.c*), the core
+# kernel's, repr/c's, repr/go's and goi's table's form-text (the others are the host's), and the generator's scripts
+translator_digest() { (cd "$root" && sha256sum "$@") | sha256sum | cut -c1-64; }
+forms_stale() { # AOT_AE: prints why it is stale (status 0), or nothing (status 1)
+  local line h files f
+  line=$(sed -n '2s/^;; translator SHA-256 \([0-9a-f]\{64\}\) of: /\1 /p' "$1")
+  [ -n "$line" ] || { echo "no translator digest (written before it was kept)"; return 0; }
+  h=${line%% *}; read -ra files <<< "${line#* }"
+  for f in "${files[@]}"; do [ -f "$root/$f" ] || { echo "its translator's $f is gone"; return 0; }; done
+  [ "$(translator_digest "${files[@]}")" = "$h" ] || { echo "the translator changed since it was written (${files[*]})"; return 0; }
+  return 1
+}
+forms_stamp() { # AOT_AE LOG SCRIPT...
+  local aot=$1 log=$2 n f files=(); shift 2
+  for n in $(sed -n 's/^loaded: //p' "$log"); do
+    case $n in arbace.c|arbace.c.*|arbace.kernel|arbace.kernel.*|arbace.repr.c|arbace.repr.c.*|arbace.repr.go|arbace.repr.go.*|arbace.go.table) ;; *) continue ;; esac
+    f=${n//./\/}; f=${f//-/_}.ae
+    [ ! -f "$root/$f" ] || files+=("$f")
+  done
+  [[ " ${files[*]} " == *" arbace/c/cf2g.ae "* ]] || die "forms-stamp: $log's loaded: line names no arbace.c.cf2g"
+  mapfile -t files < <(printf '%s\n' "${files[@]}" "$@" | LC_ALL=C sort -u)
+  sed -i "1a ;; translator SHA-256 $(translator_digest "${files[@]}") of: ${files[*]}" "$aot"
+}
 cmd=${1:-}; lib=${2:-}
+case $cmd in
+  forms-check)
+    n=0 bad=0
+    for f in "$root"/go/arbace/clib/*/aot.ae "$root"/go/arbace/js/bun/*/aot.ae; do
+      [ -f "$f" ] || continue
+      n=$((n + 1)); rel=${f#"$root"/}
+      if why=$(forms_stale "$f"); then echo "forms-check: STALE ${rel%.ae}: $why"; bad=$((bad + 1)); fi
+    done
+    [ $n -gt 0 ] || die "forms-check: no committed compiled world"
+    echo "forms-check: $n committed compiled worlds, $bad stale$([ $bad = 0 ] || echo " (bin/pyi-clib aot-forms LIB, bin/lib/jsi/ccomp.bash aot NAME)")"
+    [ $bad = 0 ]; exit ;;
+  forms-stale) forms_stale "${2:?}"; exit ;;
+  forms-stamp) shift; forms_stamp "$@"; exit ;;
+esac
 [ -n "$cmd" ] && [ -n "$lib" ] || { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 dir=$root/tools/pyi/clib/$lib
 [ -f "$dir/lib.conf" ] || die "no library $lib (tools/pyi/clib/$lib/lib.conf)"
@@ -183,13 +226,14 @@ PY
 aot_forms_into() {
   local d=$1 sha t=$work/aot-forms
   sha=$(sha256sum < "$d/nodes.ae" | cut -c1-64)
-  if [ -f "$d/aot.ae" ] && grep -q "SHA-256 $sha)" "$d/aot.ae"; then return 0; fi
+  if [ -f "$d/aot.ae" ] && grep -q "SHA-256 $sha)" "$d/aot.ae" && ! forms_stale "$d/aot.ae" > /dev/null; then return 0; fi
   rm -rf "$t" "$d/aot" "$d/aot.ae"; mkdir -p "$t"
   ARBACE_PATH="$root" "$root/bin/repr-go" print "$(dirname "$d")/$lib.ae" "$t/go" > "$t/print.log" 2>&1 \
     || { cat "$t/print.log" >&2; die "the node program of $lib does not print"; }
   arbace_tool "$root/tools/pyi/clib/aot_text.ae" nodes "$t/go/nodes.go" "$t/aot.nodes" || die "the node program's text of $lib"
   (cd "$root" && arbace_tool "$root/tools/pyi/clib/aot_forms.ae" "$t/aot.nodes" "$d" "$lib" "$sha") > "$t/forms.log" 2>&1 \
     || { cat "$t/forms.log" >&2; die "cf2g refused $lib"; }
+  forms_stamp "$d/aot.ae" "$t/forms.log" tools/pyi/clib/aot_forms.ae tools/pyi/clib/aot_text.ae
   rm -rf "$t"
 }
 

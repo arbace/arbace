@@ -14,7 +14,7 @@
 
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--andor-hold] [--x87-trunc] [--wide-nocarry]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--andor-hold] [--fslot-near] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy]
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
@@ -51,7 +51,9 @@
                           control: the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e
                           to the function's first label (a control: the judge must reject); --andor-hold keeps an scf.and's or
                           scf.or's left temporary held across its right side, the allocator off (mlir-native-1222, a control: a
-                          function whose right side is a call of a long double is refused on amd64); --x87-trunc rounds the long double
+                          function whose right side is a call of a long double is refused on amd64); --fslot-near refuses
+                          arm64's float slot past an ldr's reach, as before (mlir-native-1222, a control: a frame of more
+                          than 4095 float slots refused where one is reached); --x87-trunc rounds the long double
                           routines' results toward zero (queue 737: crt rounds to nearest even; a control: the judge must
                           reject); --wide-nocarry adds and subtracts the limbs of a value of more than 128 bits without their
                           carries (queue 737, a control: the judge must reject); --x87-any-mode leaves out the long double
@@ -167,7 +169,7 @@
 
 (defn kind-of [opname ocls rcls as]
   (let [cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
-                      (by-sig [opname ocls rcls (set (keys as))]))]
+                      (by-sig [opname ocls rcls (c/sig-keys opname as)]))]
     (when (= 1 (count cands)) (first cands))))
 
 (def accepted
@@ -1051,8 +1053,7 @@
            (when-not (or (:d a) (fmapped a)) ((isa :fslot-ld!) d a))
            ((isa :fslot-st!) d b)
            (when-not (or (:var a) (fmapped a)) (frelease! d)))
-         (do (when-not (<= 0 (* 8 (max a b)) 32760) (refuse "native" nil "a float slot too far"))
-             ((isa :copy-f!) a b)))
+         ((isa :copy-f!) a b))   ; (each ISA's reach its own: amd64's a disp32, arm64's by fmem, review F4)
     :w (let [ty (get @*wtys* v)
              t (when ty (wtype ty))
              ck (get *isa* :copy-w-checked!)
@@ -2099,7 +2100,7 @@
    "--x87-cw-left" :x87-cw-left "--x87-stack-left" :x87-stack-left
    "--x87-tiny-before" :x87-tiny-before "--x87-nan-first" :x87-nan-first
    "--wdiv-nofix" :wdiv-nofix "--tls-step" :tls-step
-   "--bits-smear" :bits-smear "--bits-step" :bits-step
+   "--bits-smear" :bits-smear "--bits-step" :bits-step "--fslot-near" :fslot-near
    ;; cr12-depth-1222's control: a native call neither tested against nor counted in the depth's budget (env-depth)
    "--depth-uncounted" :depth-uncounted})
 (def ^:private regs-flags

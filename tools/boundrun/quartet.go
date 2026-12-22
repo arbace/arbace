@@ -77,7 +77,7 @@ func (q *quartet) initPy(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	if core {
+	if core && !pyCompiled() {
 		if err := corepy.Register(string(ir), []byte(unitOf(q.text, ":python")), "quartet"); err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
 			return 3
@@ -89,6 +89,9 @@ func (q *quartet) initPy(core bool) int {
 		return 70
 	}
 	q.corePy = core && code.Native != nil
+	// elsewhere unless the compiled module's natives are what pyi attached (G2: natives not attached, the module on pyi's loop)
+	leftElsewhere("py", q.corePy && pyCompiled())
+	pyCodes = codesOf(code)
 	if t := q.py.Load(code, "quartet"); t != nil {
 		fmt.Fprintln(os.Stderr, "boundrun: py raised at its module:", t)
 		return 2
@@ -223,6 +226,9 @@ func (q *quartet) call(name string, args ...any) (v any, err string) {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (q *quartet) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return q.speed(n)
+	}
 	d := q.duo
 	d.s.M = d.s.Main
 	ok := true
@@ -331,6 +337,23 @@ func (q *quartet) controls() bool {
 	_, msg = q.call("py_inc", py.NewInt(-1))
 	after = q.state()
 	row("error-out-of-py", msg == "py: ValueError: negative -1" && before == after, fmt.Sprintf("%s; the thread's state before it (%s) after it (%s)", msg, before, after))
+	// a handle inside another type (CR8-T18), the third element's trap: no handle left live, none left lent. Python's own cups made
+	// for JavaScript's result, the third a box's handle (py_cups_bad_row): freed; OCaml's boxes lent back by Python in a list, the
+	// third dropped first (py_boxes_row): the first two not lent after it, so they drop
+	text := func(v any) string {
+		if s, isStr := v.(*py.Str); isStr {
+			return s.String()
+		}
+		return fmt.Sprint(v)
+	}
+	cup0, box0 := d.b.Live("cup"), d.b.Live("box")
+	bad, _ := q.call("py_cups_bad_row")
+	cup1 := d.b.Live("cup")
+	lent, _ := q.call("py_boxes_row")
+	box1 := d.b.Live("box")
+	row("py-inner-unmade", strings.Contains(text(bad), "its own object of cup") && cup1 == cup0 && strings.Contains(text(lent), "used after it was freed") && box1 == box0,
+		fmt.Sprintf("Python's cups made for a result, the trap at the third (%s): cups live %d, then %d; OCaml's boxes lent back, the third dropped (%s): boxes live %d, then %d",
+			text(bad), cup0, cup1, text(lent), box0, box1))
 	// after the program's end (CR8-P9): a function of atexit's calls out
 	q.call("py_at_end")
 	late, _ := q.py.Named("boundrun", "late").(*py.List)
