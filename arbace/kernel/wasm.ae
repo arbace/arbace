@@ -727,6 +727,26 @@
   (let [i (.indexOf id "/") j (.lastIndexOf id "#")]
     (when (and (pos? i) (> j i)) (subs id (inc i) j))))
 
+(defn- nan-bits?
+  "HEX (a result's bits as wai's driver prints them, 8 or 16 digits) is a NaN of its width."
+  [^String hex]
+  (let [d (Character/digit (.charAt hex 0) 16)
+        v (Long/parseLong (str (Character/forDigit (bit-and d 7) 16) (subs hex 1)) 16)]
+    (case (count hex)
+      8 (> v 0x7f800000)
+      16 (> v 0x7ff0000000000000)
+      false)))
+
+(defn- det-nan?
+  "CR11-W32 (doc/core/SPEC.md §22.9): wai's failure WHY is a row whose own value is the positive canonical NaN (a generated
+  NaN's bits reaching the result, as a float or as an integer: CR11-W19 (c), Wasm 3.0's deterministic profile) where wai, the
+  host's machine, gave another NaN: the evaluator's departure from wai by design, a class of its own, never equal."
+  [why]
+  (when (string? why)
+    (when-let [[_ t1 got t2 want] (re-find #"^result \d+: ([if](?:32|64)):([0-9a-f]+), expected ([if](?:32|64)):([0-9a-f]+)$" why)]
+      (and (= (subs t1 1) (subs t2 1)) (= (count got) (count want)) (nan-bits? got)
+           (= want (if (= 8 (count want)) "7fc00000" "7ff8000000000000"))))))
+
 (defn- tsv [path] (for [l (str/split-lines (slurp path)) :when (not (str/blank? l))] (str/split l #"\t" -1)))
 
 (defn judge-run
@@ -751,6 +771,7 @@
                  (let [v [res why] want (rec id)]
                    (cond
                      (= v want) [id :equal "-" ""]
+                     (and (= v [:pass ""]) (= :fail (first want)) (det-nan? (second want))) [id :det-nan "wai's NaN" (second want)]
                      (and (string? why) (re-find #"^w2g: \d+ calls on the interpreter" why))
                      [id :refused (or (first (refusals (script-of id))) "interpreted") why]
                      (nil? want) [id :different "unrecorded" (str (name res) " " why)]
@@ -771,7 +792,9 @@
                   (count (filter #(str/starts-with? (first %) "testsuite/") judged)) ", msg "
                   (count (filter #(str/starts-with? (first %) "msg/") judged)) "): "
                   (:equal cnt 0) " equal to wai's record, " (:different cnt 0) " different, " (:refused cnt 0) " refused; "
-                  (count missing) " recorded not run; " same-wai " the same as wai's run here"))
+                  (count missing) " recorded not run; " same-wai " the same as wai's run here"
+                  (when (:det-nan cnt) (str "; " (:det-nan cnt) " det-nan (the evaluator's canonical NaN, wai's another, CR11-W32)"))))
+    (doseq [[id _ _ d] (take 5 (filter #(= :det-nan (second %)) judged))] (println (str "   det-nan " id ": wai " d)))
     (doseq [[c n] (sort-by key (by :refused))] (println (str "   refused " c ": " n)))
     (doseq [[c n] (sort-by key (by :different))] (println (str "   different " c ": " n)))
     (doseq [[id _ _ d] (take 12 (filter #(= :different (second %)) judged))] (println (str "   DIFFERENT " id ": " (subs d 0 (min 220 (count d))))))
@@ -785,17 +808,25 @@
            (if (.exists (java.io.File. rf))
              (let [out (str/trim (slurp rf))]
                (if (str/starts-with? out "record ")
-                 (let [f (subs out 7)]
+                 (let [f (subs out 7) own (get (by :refused) "own")]
+                   (if own
+                     ;; §22.8: an own refusal (an operation the evaluator owns and does not take) is to be fixed, never recorded
+                     (do (println (str "   FAIL (record) " own " rows refused own: nothing recorded; e.g. "
+                                       (first (for [[id v c] judged :when (and (= v :refused) (= c "own"))] id))))
+                         false)
+                   (do
                    (spit f (str ";; CR11's Wasm slice 2 (doc/core/SPEC.md §22.6; bin/core-kernel wasm --run --record): the spec testsuite's\n"
                                 ";; scripts run on the core's evaluator over wai's machine, each row judged against wai's record\n"
                                 ";; test/wasm/eval-results.edn. Generated: the counts, the refused rows by class, the times (s) of both runs.\n"
                                 (k/pr-data {:scripts (count scripts) :assertions (count judged) :equal (:equal cnt 0)
                                             :different (:different cnt 0) :refused (into (sorted-map) (by :refused))
                                             :refused-ids (vec (sort (for [[id v] judged :when (= v :refused)] id)))
+                                            :det-nan (:det-nan cnt 0)
+                                            :det-nan-ids (vec (sort (for [[id v] judged :when (= v :det-nan)] id)))
                                             :time-core (/ (Math/round (* 100 tc)) 100.0) :time-wai (/ (Math/round (* 100 tw)) 100.0)})
                                 "\n"))
                    (println (str "core.wasm run: recorded " f))
-                   true)
+                   true)))
                  (let [ok (set (:refused-ids (read-string (slurp out))))
                        bad (for [[id v] judged :when (and (= v :refused) (not (ok id)))] id)]
                    (doseq [id (take 5 bad)] (println (str "   FAIL (refused, not among the record's) " id)))

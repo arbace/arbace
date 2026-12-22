@@ -1,0 +1,273 @@
+;; coreworlds: Scheme's world at the boundary between managed worlds (doc/core/SPEC.md §36), over si's machine.
+(in-ns 'go.arbace.coreworlds)
+
+(go/file "scheme.go"
+  :doc "Package coreworlds is the managed worlds at the core's boundary (doc/core/SPEC.md §36): each world's half of every
+signature (corebound.Managed), over its machine: Scheme's over si's (arbace/scm), OCaml's over oi's (arbace/oi).\n"
+  :imports [[strings "strings"] [utf8 "unicode/utf8"] [corebound "arbace/corebound"] [scm "arbace/scm"]])
+
+(go/type Scheme "Scheme is a Scheme world: its machine M is the one that called out last (its one thread, §36.8), nil outside such a call;
+Main the first that did, the program's.\n"
+  (struct ^string name ^{:tag (* scm/M)} M ^{:tag (* scm/M)} Main ^{:tag (* corebound/Join)} j))
+
+(go/func NewScheme "NewScheme is the Scheme world name.\n" ^{:tag (* Scheme)} [^string name] (addr (lit Scheme :name name)))
+
+(go/method Name ^string [^{:tag (* Scheme)} s] (.-name s))
+
+(go/method Ends "Ends is whether r ends the program: an exit, or a raise no handler takes.\n" ^bool [^{:tag (* Scheme)} s ^any r] (scm/EndsProgram r))
+
+(go/var ^{:tag (* scm/RTD) :doc "condForeign is &foreign, a subtype of &error: another world's error as a Scheme condition; its fields
+the world's name and the error itself (a *foreign, opaque).\n"}
+  condForeign (scm/NewRTD (scm/Intern "&foreign") scm/CondError false false false
+                          (lit (slice scm/Field) (lit scm/Field :Name (scm/Intern "world")) (lit scm/Field :Name (scm/Intern "error")))))
+
+(go/type foreign "foreign is another world's error inside the object a world made of it (of): that very object raised out of the world is the
+error itself again; one a program made around its parts is the program's own.\n"
+  (struct ^{:tag (* corebound/Thrown)} t ^any of))
+
+(go/method raise "raise raises t in Scheme: the object itself when Scheme raised it, else a condition &foreign with t's text.\n"
+  [^{:tag (* Scheme)} s ^{:tag (* corebound/Thrown)} t]
+  (when (== (.-World t) (.-name s))
+    (scm/RaiseObj (.-V t)))
+  (let [f (addr (lit foreign :t t))
+        c (addr (lit scm/Compound :Parts (lit (slice (* scm/Record)) (scm/MakeSimple condForeign (scm/Str (.-World t)) f)
+                                              (scm/MakeSimple scm/CondMessage (scm/Str (.-Msg t))))))]
+    (set! (.-of f) c)
+    (scm/RaiseObj c)))
+
+(go/method thrown "thrown is the object obj raised out of Scheme as an error of the boundary's.\n"
+  ^{:tag (* corebound/Thrown)} [^{:tag (* Scheme)} s ^any obj]
+  (when [r (scm/CondPart obj condForeign)] (!= r nil)
+    (when [(values f ok) (assert (* foreign) (aget (.-F r) 1))] (and ok (== (.-of f) obj))
+      (return (.-t f))))
+  (addr (lit corebound/Thrown :World (.-name s) :V obj :Msg (scm/ConditionMessage obj))))
+
+(go/method run "run runs f, a primitive's Go side on machine m: an error of the boundary's or of another world's is raised in Scheme, on
+the machine's run as it was; any other panic goes on.\n"
+  [^{:tag (* Scheme)} s ^{:tag (* scm/M)} m ^{:tag (func [] [any])} f] :results [^any res]
+  (let [prev (.-M s)
+        saved (.SwapRun m (lit scm/RunState))]
+    (.SwapRun m saved)
+    (set! (.-M s) m)
+    (when (== (.-Main s) nil)
+      (set! (.-Main s) m))
+    (defer ((fn []
+              (set! (.-M s) prev)
+              (when [r (recover)] (!= r nil)
+                (let [t (corebound/TrapOf r)]
+                  (when (== t nil)
+                    (panic r))
+                  (.SwapRun m saved)
+                  (.raise s t))))))
+    (f)))
+
+(go/method Install [^{:tag (* Scheme)} s ^{:tag (* corebound/Join)} j ^{:tag (* corebound/Import)} im]
+  (set! (.-j s) j)
+  (let [p (scm/Def (.-Name im) (len (.-P im)) (len (.-P im)) nil)]
+    (set! (.-Ctl p) (fn [^{:tag (* scm/M)} m ^{:tag (slice any)} a] :results [any bool]
+                      (let [r (.run s m (fn [] :results [any] (return (.Do j im a))))]
+                        (when (== (len (.-R im)) 0)
+                          (return scm/Unspec true))
+                        (return r true))))))
+
+(go/method Named "Named is the procedure the program defined as name.\n" ^any [^{:tag (* Scheme)} s ^string op ^string name]
+  (when (== (.-M s) nil)
+    (corebound/Wrong op "the world %s has not started" (.-name s)))
+  (let [l (.LocOf (.-M s) (scm/Intern name))]
+    (when (== (.-V l) (conv any scm/Unbound))
+      (corebound/Wrong op "the world %s defines no %s" (.-name s) name))
+    (.-V l)))
+
+(go/func init []
+  (scm/Def "foreign-condition?" 1 1 (fn [^{:tag (slice any)} a] :results [any] (return (!= (scm/CondPart (aget a 0) condForeign) nil))))
+  (scm/Def "foreign-condition-world" 1 1
+    (fn [^{:tag (slice any)} a] :results [any]
+      (let [r (scm/CondPart (aget a 0) condForeign)]
+        (when (== r nil)
+          (scm/Violation scm/CondAssertion "foreign-condition-world" "not a &foreign condition" (aget a 0)))
+        (return (aget (.-F r) 0))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a call into Scheme
+
+(go/type raised "raised is a raise reaching the boundary's handler: it leaves the call.\n" (struct ^any obj))
+
+(go/method Call "Call calls the procedure f for the call e, on a handler stack that ends at the call: a raise its own handlers do not
+take is the call's error (§36.5), an escape past the call its refusal (§36.6); either way the extents between are left first,
+their after thunks run, none beyond the call. Control coming back into the call after it returned is refused where it would
+enter (e's Reenter, in the environment it would re-enter).\n"
+  [^{:tag (* Scheme)} s ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
+  (let [m (.-M s)]
+    (when (== m nil)
+      (corebound/Wrong "bound.world" "the world %s has not started" (.-name s)))
+    (let [saved (.SwapRun m (lit scm/RunState))]
+      (.SwapRun m saved)
+      (let [h (.-H m)
+            target (.-W m)
+            cut (addr (lit scm/Hs :Up h :H (addr (lit scm/Prim :Name "bound-raise" :Min 1 :Max 1
+                        :Ctl (fn [^{:tag (* scm/M)} m2 ^{:tag (slice any)} a] :results [any bool]
+                               ;; re-entered after the call returned: the handlers outside it (R6RS 11.15's environment)
+                               (when (not (.Live e))
+                                 (return (.Raise m2 (aget a 0) false)))
+                               (panic (addr (lit raised :obj (aget a 0)))))))))
+            before (addr (lit scm/Prim :Name "bound-enter" :Fn (fn [^{:tag (slice any)} _] :results [any] (.reenter s e) (return scm/Unspec))))
+            after (addr (lit scm/Prim :Name "bound-leave" :Fn (fn [^{:tag (slice any)} _] :results [any] (return scm/Unspec))))
+            thunk (addr (lit scm/Prim :Name "bound-call" :Ctl (fn [^{:tag (* scm/M)} m2 ^{:tag (slice any)} _] :results [any bool] (return (.Apply m2 f args)))))]
+        (set! (.-H m) cut)
+        (let [(values r out) (.leaving s (fn [] :results [any] (return (.Call m (scm/LookupPrim "dynamic-wind") before thunk after))))
+              ^any last nil]
+          (while (!= out nil)
+            (set! last out)
+            (let [at (.-W m)]
+              (.SwapRun m saved)
+              (when (== at target)
+                (break))
+              (set! (.-W m) at)
+              (set! (.-H m) cut)
+              (set! (values _ out) (.leaving s (fn [] :results [any]
+                                                 (return (.Call m (addr (lit scm/Prim :Name "bound-leave-extents"
+                                                                          :Ctl (fn [^{:tag (* scm/M)} m2 ^{:tag (slice any)} _] :results [any bool]
+                                                                                 (return (.WindTo m2 target))))))))))))
+          (set! (.-H m) h)
+          (set! (.-W m) target)
+          (when (== last nil)
+            (return r nil))
+          (when [(values x ok) (assert (* raised) last)] ok
+            (return nil (.thrown s (.-obj x))))
+          (when PassEscape
+            (panic last))
+          (.Escape e (.-name s))
+          (return nil nil))))))
+
+(go/method leaving "leaving runs f and gives its value, or the raise or the escape that left it.\n"
+  [^{:tag (* Scheme)} s ^{:tag (func [] [any])} f] :results [^any res ^any out]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when (not (scm/IsEscape r))
+                (when [(values _ ok) (assert (* raised) r)] (not ok)
+                  (panic r)))
+              (set! (values res out) (values nil r))))))
+  (return (f) nil))
+
+(go/var ^{:tag bool :doc "PassEscape lets an escape through the calling world's frames, for its negative control (tools/boundrun).\n"} PassEscape)
+
+(go/var ^{:tag bool :doc "PassReentry leaves a re-entry unrefused, for its negative control (tools/boundrun).\n"} PassReentry)
+
+(go/method reenter "reenter asks e whether control may come into its call; its refusal a condition.\n" [^{:tag (* Scheme)} s ^{:tag (* corebound/Entry)} e]
+  (when PassReentry
+    (return))
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (let [t (corebound/TrapOf r)]
+                (when (== t nil)
+                  (panic r))
+                (.raise s t))))))
+  (.Reenter e))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; functions of another world
+
+(go/type proxy "proxy is the body of a Scheme procedure that is another world's function: the closure's code holds the reference, so
+the collector sees it from the closure alone (§36.4).\n"
+  (struct ^{:tag (* Scheme)} s ^{:tag (* corebound/Ref)} r))
+
+(go/method Run [^{:tag (* proxy)} p ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} env] :results [any bool]
+  (let [t (.-T (.-r p))
+        r (.run (.-s p) m (fn [] :results [any] (return (.CallRef (.-j (.-s p)) (.-r p) (.-s p) (subslice (.-V env) 0 (len (.-A t)))))))]
+    (when (== (len (.-R t)) 0)
+      (return scm/Unspec true))
+    (return r true)))
+
+(go/func proxyOf "proxyOf is the reference the procedure v holds, nil for Scheme's own.\n" ^{:tag (* corebound/Ref)} [^any v]
+  (when [(values c ok) (assert (* scm/Closure) v)] (and ok (== (len (.-Clauses (.-L c))) 1))
+    (when [(values p ok2) (assert (* proxy) (.-Body (aget (.-Clauses (.-L c)) 0)))] ok2
+      (return (.-r p))))
+  nil)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(go/method Lift ^any [^{:tag (* Scheme)} s ^string op ^{:tag (* corebound/Itype)} t ^any v]
+  (switch (.-K t)
+    (case ["int"]
+      (when [(values n ok) (assert int64 v)] ok
+        (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))
+    (case ["bool"]
+      (when [(values b ok) (assert bool v)] ok
+        (return b)))
+    (case ["float"]
+      (when [(values f ok) (assert float64 v)] ok
+        (return f)))
+    (case ["string"]
+      (when [(values x ok) (assert (* scm/String) v)] ok
+        (return (conv string (.-R x)))))
+    (case ["bytes"]
+      (when [(values x ok) (assert (* scm/Bytevector) v)] ok
+        (return (append (lit (slice byte)) (spread (.-B x))))))
+    (case ["list"]
+      (when [(values xs ok) (scm/ListSlice v)] ok
+        (let [out (make (slice any) (len xs))]
+          (range [i x xs]
+            (aset out i (.Lift s op (aget (.-A t) 0) x)))
+          (return out))))
+    (case ["tuple"]
+      (when [(values x ok) (assert (* scm/Vector) v)] (and ok (== (len (.-V x)) (len (.-A t))))
+        (let [out (make (slice any) (len (.-V x)))]
+          (range [i y (.-V x)]
+            (aset out i (.Lift s op (aget (.-A t) i) y)))
+          (return out))))
+    (case ["fn"]
+      (when [r (proxyOf v)] (!= r nil)
+        (return (.At r op t)))
+      (when (scm/IsProcedure v)
+        (return (addr (lit corebound/Ref :Home s :F v :T t)))))
+    (case ["own" "borrow"]
+      (when [(values h ok) (assert corebound/Handle v)] ok
+        (return h))))
+  (corebound/NoValue op t (.-name s) (textOf v))
+  (return nil))
+
+(go/const [^int TextBound 160])
+
+(go/func textOf "textOf is v's text for a trap's message (review F1): R7RS's write, a cycle written with datum labels (#0=, #0#) so that it
+ends, the text cut at TextBound bytes (at a character's start, \" ...\" after it) so that no value makes a long message.\n"
+  ^string [^any v]
+  (let [b (addr (lit strings/Builder))]
+    (scm/WriteR7RS b v false false false)
+    (let [x (.String b)
+          cut TextBound]
+      (when (<= (len x) cut)
+        (return x))
+      (while (and (> cut 0) (not (utf8/RuneStart (aget x cut))))
+        (set! cut (- cut 1)))
+      (+ (subslice x 0 cut) " ..."))))
+
+(go/method Lower ^any [^{:tag (* Scheme)} s ^string op ^{:tag (* corebound/Itype)} t ^any x]
+  (switch (.-K t)
+    (case ["string"]
+      (return (scm/Str (corebound/LiftString op (.-name s) "scalar" (conv (slice byte) (assert string x))))))
+    (case ["bytes"]
+      (return (addr (lit scm/Bytevector :B (append (lit (slice byte)) (spread (assert (slice byte) x)))))))
+    (case ["list"]
+      (let [xs (assert (slice any) x)
+            out (make (slice any) (len xs))]
+        (range [i y xs]
+          (aset out i (.Lower s op (aget (.-A t) 0) y)))
+        (return (scm/ListTail out scm/Null))))
+    (case ["tuple"]
+      (let [xs (assert (slice any) x)
+            out (make (slice any) (len xs))]
+        (range [i y xs]
+          (aset out i (.Lower s op (aget (.-A t) i) y)))
+        (return (addr (lit scm/Vector :V out)))))
+    (case ["fn"]
+      (let [r (assert (* corebound/Ref) x)]
+        (when (== (.-Home r) (conv corebound/Managed s))
+          (return (.-F r)))
+        (return (addr (lit scm/Closure :L (addr (lit scm/Lambda :Name (+ (.Name (.-Home r)) "-function")
+                                                     :Clauses (lit (slice (* scm/Clause)) (addr (lit scm/Clause :Req (len (.-A t)) :Body (addr (lit proxy :s s :r r))))))))))))
+    ;; an int64, a bool, a float64 and a Handle are Scheme's own values
+    (case ["int" "bool" "float" "own" "borrow"]
+      (return x)))
+  (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name s))
+  (return nil))
