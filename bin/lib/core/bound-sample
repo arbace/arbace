@@ -21,8 +21,14 @@
 #           an internal failure, status 70, never the refusal), a side left to its reference machine (fallback-c,
 #           fallback-scheme: counted), and the runtime's controls (a handle crossing the wrong way, the locks misused, a
 #           longjmp to a returned frame, adoptions refused, a drop outside its locks, the leak check)
+#   duo     test/core/bound/duo.core (§36), Scheme and OCaml calling each other, C the third world, as one core program: its
+#           sources (duo.scm's dump, duo.c's nodes, duo.ml's Lambda by the native typer against duo-stdlib) byte for byte; the
+#           core run (CR7's, CR11's and CR3's evaluators) and the composed one (si, oi's compiler, ci), each the hand-written
+#           test/core/bound/duo.expect's (stdout, stderr, status, refused kinds), 0 fallbacks, no handle live; the negative
+#           controls, each found: an escape and a re-entry let through, another depth limit, an adapter's arguments swapped, a
+#           side left to its reference machine (counted); the runtime's (cycles collected and held, the lock, the threads)
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
-# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross]...   (default bzip2, mixed and sources: cross's run is a
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo]...   (default bzip2, mixed and sources: cross's and duo's run is a
 # step designed, not added, doc/core/SPEC.md §20.12)
 # Exit status: 0 when every case holds and every control is refused with its message.
 set -uo pipefail
@@ -127,7 +133,46 @@ for p in "${parts[@]}"; do
       env "${clean[@]}" "$run" cross "$b/cross.core" core --controls < /dev/null 2> /dev/null | grep '^   ' > "$cw/controls.out"
       cat "$cw/controls.out"
       [ "$(grep -c '^   ok' "$cw/controls.out")" = 9 ] && ! grep -q '^   FAIL' "$cw/controls.out" || rc=1 ;;
-    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross)" >&2; exit 2 ;;
+    duo)
+      echo "bound-sample duo: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound dw=$out/duo; rm -rf "$dw"; mkdir -p "$dw"
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      # NAME CMD: a source's committed text made again
+      same() { cmp -s "$dw/$1" "$b/$1" && ok "$1 made again from its source: byte for byte" || bad "$1 is not its source's ($dw/$1, $dw/$1.log)"; }
+      env "${clean[@]}" "$run" duo-dump "$b/duo.core" "$dw/duo.dump" > "$dw/duo.dump.log" 2>&1; same duo.dump
+      (cd "$b" && CI_NO_MUSL=1 "$root/bin/ci" nodes duo.c -o "$dw/duo.nodes") > "$dw/duo.nodes.log" 2>&1; same duo.nodes
+      (. "$root/bin/lib/tools.bash"; cd "$b" && arbace_tool -m arbace.repr.ocaml.typer lambda --simplify --stdlib duo-stdlib --file duo.ml duo.ml) \
+        > "$dw/duo.ae" 2> "$dw/duo.ae.log"; same duo.ae
+      env "${clean[@]}" "$run" expect "$b/duo.expect" "$dw" || bad "duo.expect unread"
+      # one run: NAME MODE [VAR=VALUE]
+      drun() { local nm=$1 mode=$2; shift 2
+        env "${clean[@]}" "$@" "$run" duo "$b/duo.core" "$mode" --facts "$dw/$nm.facts" > "$dw/$nm.out" 2> "$dw/$nm.err" < /dev/null
+        echo $? > "$dw/$nm.status"; }
+      dfact() { sed -n "s/^$2 //p" "$dw/$1.facts" 2> /dev/null; }
+      dexpected() { cmp -s "$dw/$1.out" "$dw/expect.out" && cmp -s "$dw/$1.err" "$dw/expect.err" \
+                    && [ "$(cat "$dw/$1.status")" = "$(cat "$dw/expect.status")" ] && [ "$(dfact "$1" refused)" = "$(cat "$dw/expect.refused")" ]; }
+      for m in core composed; do
+        drun $m $m
+        if dexpected $m && [ "$(dfact $m fallbacks)" = 0 ] && [ "$(dfact $m handles-live)" = 0 ]; then
+          ok "duo $m ($(dfact $m scheme); $(dfact $m ocaml); $(dfact $m c)): duo.expect's stdout ($(wc -l < "$dw/$m.out") lines), stderr, status $(cat "$dw/$m.status") and refused kinds ($(dfact $m refused)); 0 fallbacks, no handle live"
+        else bad "duo $m: status $(cat "$dw/$m.status"), fallbacks $(dfact $m fallbacks), handles live $(dfact $m handles-live), refused $(dfact $m refused): $(diff "$dw/expect.out" "$dw/$m.out" | grep '^[<>]' | head -1) ($dw)"; fi
+      done
+      for c in pass-escape pass-reentry depth-20 swap-args; do
+        drun "$c" core CORE_BOUND_CONTROL=$c
+        if ! dexpected "$c"; then ok "control $c: found, the run is not duo.expect's (status $(cat "$dw/$c.status"), refused $(dfact "$c" refused)): $(diff "$dw/expect.out" "$dw/$c.out" | grep '^>' | head -1 | cut -c1-160)"
+        else bad "control $c: not found, the run as duo.expect's"; fi
+      done
+      for c in fallback-c fallback-scheme fallback-ocaml; do
+        drun "$c" core CORE_BOUND_CONTROL=$c
+        f=$(dfact "$c" fallbacks)
+        if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$dw/$c.out" "$dw/expect.out" && echo "the same" || echo "other"))"
+        else bad "control $c: not counted"; fi
+      done
+      env "${clean[@]}" "$run" duo "$b/duo.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$dw/controls.out"
+      cat "$dw/controls.out"
+      [ "$(grep -c '^   ok' "$dw/controls.out")" = 8 ] && ! grep -q '^   FAIL' "$dw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$dw/controls.out") of 8 hold"; } ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo)" >&2; exit 2 ;;
   esac
 done
 [ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"
