@@ -13918,22 +13918,33 @@ before, and an import of another page is of another type. **Limits** (CR11-W41):
 implementation's (1 GiB, 10,000,000 elements) lowers, and its instantiation traps. **Wide arithmetic**: add128 and sub128 with the
 carry a comparison, mul_wide by the layer's high half. **`module instance`** of a definition instantiates it.
 
-**What is left** (@CENSUS@):
+**The census** (`--census`): 2,650 modules (an instance of a definition is one now), 2,417 lowered (8,642 functions; before, 1,932
+and 6,808), 233 refused, 0 thrown.
+
+**What is left** (nothing built; sizes estimated):
 
 | Class | Modules | Why, and what it would take |
 |---|---|---|
-| gc | @GC@ | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
-| atomics | @AT@ | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
-| import | @IM@ | `module definition`s importing what no module gives: read and validated, never linked. Nothing |
+| gc | 200 | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
+| atomics | 12 | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
+| import | 21 | `module definition`s importing what no module gives: read and validated, never linked. Nothing |
 
 **Judged.** @JUDGED@
 
 **Controls**: wasm-flat-simd.wast's 20 verdicts and wasm-flat-exn.wast's 26, on both sides, every function native, and nine
-mutants more:
+mutants more (nan-raw fails simd#15 and 18 besides its own):
 
 | Mutant | Rule | Fails |
 |---|---|---|
-@MUT@
+| lane-order | an extracted or replaced lane counted from the top | simd#11 |
+| no-sat | saturation left out | simd#12, 13 |
+| swizzle-wrap | an index past the lanes taken modulo 16 | simd#14 |
+| unfused | relaxed_madd rounded twice | simd#18, 19 |
+| no-unwind | a call's exception not tested | exn#3 to 6, 8, 10, 12 to 14 |
+| any-tag | a clause taking every exception | exn#4, 13 |
+| stale-handler | the window not read again before a handler | exn#3 |
+| no-carry | add128 without its carry | exn#16 |
+| any-page | an imported memory's page not compared | exn#24 |
 
 ### 22.16 Decisions the third step adds (CR11-W38 to CR11-W41), not ruled: what is built carries the recommended option
 
