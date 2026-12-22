@@ -4486,11 +4486,12 @@ any use against a `&mut`, a write against a `&`).
 **The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; the target's type
 (`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the function
 (`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias, constructor, used
-...), `:external`, `:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the
-function does (`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's
-value), `:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible`
-(a trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call
-gives (`:source` with why it is unknown, `:from-parameter`, `:misaligned`, `:constant-object`, `:length-unknown`, `:row-of-array`,
+..., an asm label, on any declaration of the function the unit holds: before the definition, after it, in a block), `:external`,
+`:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the function does
+(`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's value),
+`:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible` (a
+trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call gives
+(`:source` with why it is unknown, `:from-parameter`, `:misaligned`, `:constant-object`, `:length-unknown`, `:row-of-array`,
 `:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in this order is given; of its passes
 (`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another parameter's (`:passed-to`,
 `:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
@@ -4498,8 +4499,8 @@ gives (`:source` with why it is unknown, `:from-parameter`, `:misaligned`, `:con
 **A call the unit shows no operation for.** `sizeof(int[f(p)])` is one `core.query` whose data hold the call; so do an `alignof`, a
 cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is
 `:call-unseen` and a parameter named there `:use-unseen`, by the names the checker resolved there (`:c.sub`), and again by cstruct's
-`evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, `#pragma weak`) is read out of
-the text. Both lose shapes, neither is wrong.
+`evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, another declaration's asm label,
+`#pragma weak`) is read out of the text. Both lose shapes, neither is wrong.
 
 **How it is found.** The needs (written, indexed) rise from the uses through the calls, a least fixpoint; null and the middle of an
 array descend from the calls, another; the causes are the greatest fixpoint, every parameter shaped until a cause, a callee's
@@ -4521,10 +4522,10 @@ forbidden unless the function reads or writes it on entry; (b) allowed, the targ
 *Recommended and built: (a).*
 
 **The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts): test/core/kernel/cfacts-ptr-params.c,
-80 parameters each with its answer beside it; cfacts-ptr-rungs.c, 21 more in the shapes of rungs-by-hand-1222 (eight C programs
+88 parameters each with its answer beside it; cfacts-ptr-rungs.c, 21 more in the shapes of rungs-by-hand-1222 (eight C programs
 whose Rust and Go were written by hand and run), each with the shape the hand-written form uses, or the cause that keeps it from
 that shape today; a parameter declined; then a mutant a cause and a rule, each changing the rows that name it and no other but one
-resting on it. `:defined-twice` and `:other` have no row (two units' weak definitions; a consumer the flow does not know).
+resting on it. cfacts-ptr-twice.c is raised as two units of one program, for `:defined-twice`.
 
 **The printing, planned** (the reference rungs; c2r after step 3, cgo beside it).
 

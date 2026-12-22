@@ -1030,7 +1030,7 @@
    :two-names :address-kept :named-by-callee])
 
 (def ^:dynamic *ptr-rule-off*
-  "A cause never found, or a rule by its name (:out, :leaf, :words): the check's mutants (test/core/cfacts.ae). nil in use."
+  "A cause never found, or a rule by its name (:out, :leaf, :words, :declared): the check's mutants (test/core/cfacts.ae). nil in use."
   nil)
 (defn- rule? [r] (not= r *ptr-rule-off*))
 (defn- found "Cause kind with its details, unless a mutant turns it off." [kind & more] (when (rule? kind) (into [kind] more)))
@@ -1206,8 +1206,9 @@
                          (mapcat words (filter string? (tree-seq coll? seq attr-forms)))))}))
 
 (def ^:private callable-attributes
-  "The attributes of a definition by which something outside the unit's calls may call or replace it."
-  #{"weak" "alias" "ifunc" "weakref" "constructor" "destructor" "used" "interrupt" "section" "naked" "target_clones" "copy"})
+  "The attributes of a function's declarations by which something outside the unit's calls may call or replace it; asm-label, a symbol
+  of another name."
+  #{"asm-label" "weak" "alias" "ifunc" "weakref" "constructor" "destructor" "used" "interrupt" "section" "naked" "target_clones" "copy"})
 
 ;; where an argument points: {:root ROOT :path [STEP ...] :pos INDEX :n LENGTH}: element pos of the n at path in the object root;
 ;; {:null true}; {:unknown WHY}. ROOT: [:object KEY] of static storage, [:auto KEY], [:param FUNCTION I], [:string ID], [:temp ID]
@@ -1426,8 +1427,10 @@
                                                         s (tree-seq coll? seq x) :when (symbol? s)] (name s)))]
                              :when (seq ns)] [f ns]))
            unseen-in (into {} (for [[f ns] unseen] [(:key f) ns]))
-           ;; the functions a leaf or a place names: called from there by nobody knows whom
            fkey (fn [f e] (static-key (:tu f) e))
+           ;; every declaration of a function, and what a call resolved to: [F ENTRY]
+           fn-entries (vec (for [[f o] all-ops [_ x] (:c.sub (attrs o)) :let [e (or (:entry x) x)] :when (= :fn (:kind e))] [f e]))
+           ;; the functions a leaf or a place names: called from there by nobody knows whom
            named (concat (for [[f o] all-ops :let [e (get-in (attrs o) [:c.res :entry])]
                                :when (and (= "place.ref" (oname o)) (= :fn (:kind e)))] [f (fkey f e) :address-taken])
                          (when (rule? :leaf) (for [[f l] leaves e (:entries l) :when (= :fn (:kind e))] [f (fkey f e) :call-unseen]))
@@ -1437,13 +1440,22 @@
                              (for [[f names] unseen w names g (get by-name w)] [f (:key g) :call-unseen])))
                          (when (rule? :words)
                            (let [by-name (group-by :name fns)]
-                             (for [[f l] leaves w (:words l) g (get by-name w)] [f (:key g) :call-unseen]))))
+                             (concat (for [[f l] leaves w (:words l) g (get by-name w)] [f (:key g) :call-unseen])
+                                     ;; a function declared by another's symbol: int g(int *) __asm__("f")
+                                     (for [[f e] fn-entries :let [l (:c/asm-label (:m e))] :when l w (words (str l)) g (get by-name w)]
+                                       [f (:key g) :call-unseen])))))
            named-why (reduce (fn [m [_ kk why]] (if (get m kk) m (assoc m kk why))) {} named)
+           ;; the attributes of a function, those of each of its declarations: `weak` stands in a header as often as at the definition
+           attribute-words (fn [x] (set (for [m (tree-seq coll? seq x) :when (map? m) [k v] m :when (str/includes? (str k) "attr")
+                                              s (tree-seq coll? seq v) :when (symbol? s)]
+                                          (str/replace (str s) #"^.*/|^_+|_+$" ""))))
+           declared (reduce (fn [m [kk ws]] (update m kk (fnil into #{}) ws)) {}
+                            (when (rule? :declared)
+                              (for [[f e] fn-entries]
+                                [(fkey f e) (cond-> (attribute-words (:m e)) (:sym-attr e) (conj "weak") (:c/asm-label (:m e)) (conj "asm-label"))])))
            callers-cause
            (fn [{:keys [key name entry nested op]}]
-             (let [a (attrs op) words (set (for [m (tree-seq coll? seq [(:c.data a) (:m entry)]) :when (map? m) [k v] m :when (str/includes? (str k) "attr")
-                              x (tree-seq coll? seq v) :when (symbol? x)]
-                          (str/replace (str x) #"^.*/|^_+|_+$" "")))]
+             (let [words (into (attribute-words [(:c.data (attrs op)) (:m entry)]) (declared key))]
                (cond nested (found :nested-functions)
                      (= name "main") (found :main)
                      (next (by-key key)) (found :defined-twice)

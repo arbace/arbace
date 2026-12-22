@@ -3,8 +3,8 @@
 
   -main ROOT    test/core/kernel/cfacts-ptr-params.c raised and read as a whole program: each //: answer beside a function against
                 pointer-params', every pointer parameter answered once, and cfacts-ptr-rungs.c (rungs-by-hand's shapes) the
-                same; the first read as one unit of several, every external function's
-                parameter - external; then a mutant a cause of ptr-causes and a rule of rule-rows, turned off: each must change
+                same, and cfacts-ptr-twice.c, raised as two units; the first read as one unit of several, every external
+                function's parameter - external; then a mutant a cause of ptr-causes and a rule of rule-rows, turned off: each must change
                 every row that names it, and no other but one resting on it."
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
@@ -14,6 +14,7 @@
 
 (def ^:private fixture "test/core/kernel/cfacts-ptr-params.c")
 (def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
+(def ^:private twice "test/core/kernel/cfacts-ptr-twice.c")
 
 (defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow] nul :null}]
   (if cause
@@ -27,27 +28,29 @@
   (into (sorted-map) (for [l (str/split-lines text) :let [[_ a] (re-find #"//: (.*)$" l)] :when a x (str/split a #", ")
                            :let [[_ k v] (re-find #"^(\S+) (.*\S)\s*$" x)]] [k v])))
 
-(defn- raised [root ^String path]
+(defn- raised [root ^String path n]
   (let [h (host/load-host (str root "/test/c/host")) t (cs/read-tu h ["-std=gnu23"] root path)]
     (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
-    (cs/raise [t] path)))
+    (cs/raise (vec (repeat n t)) path)))
 
 (defn- differences [want got] (vec (for [k (sort (set (concat (keys want) (keys got)))) :when (not= (want k) (got k))] [k (want k) (got k)])))
 
 (def ^:private rule-rows
   "The rules that are no cause, and the rows each holds: turned off, these and no other change."
-  {:out ["give_late.p" "give_maybe.p"], :leaf ["asks.p" "asks_cast.p" "sized.p" "undo.p"], :words ["in_asm.p"]})
+  {:out ["give_late.p" "give_maybe.p"], :leaf ["asks.p" "asks_cast.p" "sized.p" "undo.p"], :words ["by_symbol.p" "in_asm.p"]
+   :declared ["renamed.p" "soft_after.p" "soft_before.p" "soft_block.p" "soft_type.p"]})
 
 (def ^:private no-row
-  "The causes no row of one whole program can show: :declined and :external (their own readings, below), :defined-twice (two units' definitions
-  of a name, a link error but for weak ones), :other (a consumer the flow does not know)."
-  #{:declined :external :defined-twice :other})
+  "The causes no row of one unit read as a whole program can show, each judged by its own reading: :declined, :external,
+  :defined-twice (two units' weak definitions of a name)."
+  #{:declined :external :defined-twice})
 
 (defn- cause-of [a] (when a (some-> (or (re-find #"^- (\S+)" a) (re-find #" borrow (\S+)" a)) second keyword)))
 
 (defn- check! [root]
-  (let [u (raised root fixture) want (expected (slurp (str root "/" fixture)))
-        ru (raised root rungs) rwant (expected (slurp (str root "/" rungs)))
+  (let [u (raised root fixture 1) want (expected (slurp (str root "/" fixture)))
+        ru (raised root rungs 1) rwant (expected (slurp (str root "/" rungs)))
+        tu (raised root twice 2) twant (expected (slurp (str root "/" twice)))
         fail (atom 0)
         say (fn [ok? msg] (when-not ok? (swap! fail inc)) (println (str "   " (if ok? "ok   " "FAIL ") msg)))
         judge (fn [f u want] (let [d (differences want (answers u {:whole? true}))]
@@ -55,6 +58,7 @@
                                (say (empty? d) (str f ": " (count want) " parameters"))))]
     (judge fixture u want)
     (judge rungs ru rwant)
+    (judge twice tu twant)
     (let [g (answers u {})]
       (say (and (= "- external" (g "called.p")) (= "slice" (g "third.p"))) "one unit of several: an external function's parameter - external"))
     ;; :calls names each call by its operation, and where its argument points
@@ -78,6 +82,10 @@
                  (let [more (remove (set rows) c) rests #{:passed-to :from-parameter :address-kept}
                        ok (and (seq rows) (empty? (remove (set c) rows)) (every? #(rests (cause-of (want %))) more))]
                    (say ok (str "without " (name r) ": " (if ok (str/join " " (sort c)) (str "want " (pr-str (sort rows)) ", changed " (pr-str (sort c))))))))]
+      ;; the mutant's branch still stands, its cause gone
+      (say (= [["both.p" "- defined-twice" "ref"]]
+              (differences (answers tu {:whole? true}) (binding [facts/*ptr-rule-off* :defined-twice] (answers tu {:whole? true}))))
+           "without defined-twice: both.p")
       (doseq [[r rows] (sort rule-rows)] (line r rows (off r)))
       (doseq [r facts/ptr-causes :when (not (no-row r))]
         (line r (vec (for [[k a] want :when (= r (cause-of a))] k)) (off r))))
