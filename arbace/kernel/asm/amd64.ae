@@ -85,7 +85,7 @@
   (doseq [o ops :when (not (or (nil? o) (integer? o) (and (symbol? o) (contains? (:regs (x/table)) (name o)))))]
     (refuse :operand insn "'s " o " is no register of asm/amd64/table.edn")))
 
-(defn- encode [_ insn ops mods enc]
+(defn- encode [{:keys [insn ops mods enc]}]
   (let [i (record insn)
         {:keys [prefix ext disp reg]} enc]
     (check-operands insn i ops)
@@ -161,7 +161,7 @@
                    (catch arbace.lang.ExceptionInfo e (when-not (#{:enc :encode} (:asm/class (ex-data e))) (throw e)))))
             a)))))
 
-(defn- decode [arch bs off]
+(defn- decode [{:keys [arch off] bs :bytes}]
   (when arch (refuse :arch arch " (x86-64 has one name, none)"))
   (or (raw bs off) {:data (max 1 (long (:size (d/decode bs off 64))))}))
 
@@ -179,13 +179,41 @@
                         (or (= insn "TRAP") (re-matches #"UD1[LQW][mr]" insn)) :stop
                         :else :next)}))))
 
-(def ^:private pc-relocs "R_X86_64_PC32, _PLT32, _PC16, _PC8: the bytes from the field's place to the next instruction, its own size." {2 4, 4 4, 13 2, 15 1})
+(defn- flow
+  "`flow-of`, or the displacement of a memory operand from RIP: a place the instruction names, wherever it goes."
+  [{:keys [insn ops]}]
+  (let [f (flow-of insn) i (when-not (:pc f) (first (keep-indexed (fn [i o] (when (= 'RIP o) i)) ops)))]
+    (if i (assoc f :ref (+ 3 (long i))) f)))
+
+(def ^:private pc-relocs
+  "The relocations relative to their field's place, with its size: R_X86_64_PC32, _PLT32, _GOTPCREL, _PC16, _PC8, _TLSGD, _TLSLD, _GOTTPOFF, _GOTPC32,
+  _GOTPC32_TLSDESC, _GOTPCRELX and _REX_GOTPCRELX, _CODE_4 to _CODE_6."
+  (merge {2 4, 4 4, 9 4, 13 2, 15 1, 19 4, 20 4, 22 4, 26 4, 34 4, 41 4, 42 4} (zipmap (range 43 52) (repeat 4))))
+
+(def ^:private absolute "R_X86_64_64, _32, _32S, _16, _8, with their field's size." {1 8, 10 4, 11 4, 12 2, 14 1})
+
+(defn- reloc
+  "PC32, PLT32, PC16 and PC8 name the place their field gives once it is filled, counted from the instruction's end. In data they are a
+  difference from a place nothing here says (a table's start). On an instruction of another section that is not known: PLT32 is a call's or a
+  jump's, its field the last; PC32 with -4 its symbol's own place, with another number unknown (an immediate may follow the field). One that
+  goes by the GOT means its symbol."
+  [{:keys [type add at place insn size code]}]
+  {:pc (boolean (and insn (pc-relocs type)))
+   :to (when place
+         (cond (absolute type) (+ (long place) (long add))
+               (and insn (#{2 4 13 15} type)) (+ (long place) (long add) (- (long size) (long at)))
+               (and code (or (= 4 type) (and (= 2 type) (= -4 add)))) (+ (long place) (long add) 4)
+               (and code (not (#{2 4 13 15} type)) (pc-relocs type)) place))
+   :size (or (pc-relocs type) (absolute type))})
 
 (def isa
   {:name :asm-amd64
+   :records (fn [] (for [[r i] (:insns (x/table)) :when (and (:dis i) (not= 32 (:dis i)))] r))
    :decode decode
    :encode encode
-   :flow (fn [insn _] (flow-of insn))
-   :target (fn [off size imm] (+ (long off) (long size) (long imm)))
-   :imm (fn [off size target] (- (long target) (long off) (long size)))
-   :reloc-target (fn [r place] (when-let [n (pc-relocs (:type r))] (+ (long place) (long (:add r 0)) (long n))))})
+   :flow flow
+   :target (fn [{:keys [addr size imm]}] (+ (long addr) (long size) (long imm)))
+   :imm (fn [{:keys [addr size to]}] (- (long to) (long addr) (long size)))
+   :reloc reloc
+   ;; an address of 32 bits from EIP is cut to them: no place's name
+   :relative (fn [{:keys [ops relocs]}] (boolean (and (some #{'EIP} ops) (empty? relocs))))})
