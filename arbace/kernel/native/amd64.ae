@@ -1222,6 +1222,11 @@
 (def ^:private ^ConcurrentHashMap enc-cache (ConcurrentHashMap.))
 (def ^:private relax-enc (var-get #'arbace.asm.amd64.obj/relax-enc))
 
+(declare mi-text)
+(def ^:private hex (mapv (fn [b] (format "%02x" b)) (range 256)))
+(defn- line-tail "An instruction's line after its offset: HEX FORM | TEXT." ^String [bytes form text]
+  (str (apply str (map hex bytes)) " " (pr-str form) " | " text "\n"))
+
 (defn- encode
   "The form's encoding {:inst :bytes :fixups :mi}: a branch relaxed to its long form."
   [form]
@@ -1230,7 +1235,9 @@
             _ (when (or (:error r) (:unsupported r) (:wait r))
                 (refuse "native" nil "the encoder refused " (pr-str form) ": " (or (:error r) (:what r) "fwait")))
             r (if (#{"JCC_1" "JMP_1"} (:inst r)) (relax-enc r 64) r)
-            e {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}]
+            e {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}
+            ;; one with nothing the layout patches: its text, and its line's after the offset (code-lines), made once
+            e (if (seq (:fixups e)) e (let [t (mi-text (:inst e) (:mi e))] (assoc e :text t :line (line-tail (:bytes e) form t))))]
         (.put enc-cache form e)
         e)))
 
@@ -1269,12 +1276,12 @@
                               (:bytes e))
                          mi (if target (mapv (fn [o] (if (= 'T (:expr o)) {:imm rel} o)) (:mi e)) (:mi e))
                          form (if target ((nth it 2) (symbol (str "L" target))) (second it))]
-                     (recur more es (+ pc len) (conj out {:off pc :bytes bs :form form :text (mi-text (:inst e) mi)}))))))]
+                     (recur more es (+ pc len) (conj out {:off pc :bytes bs :form form :text (or (:text e) (mi-text (:inst e) mi)) :line (:line e)}))))))]
     [code offs]))
 
 (defn- code-lines [^StringBuilder sb code]
-  (doseq [{:keys [off bytes form text]} code]
-    (.append sb (str "i " off " " (apply str (map #(format "%02x" %) bytes)) " " (pr-str form) " | " text "\n"))))
+  (doseq [{:keys [off bytes form text line]} code]
+    (.append sb "i ") (.append sb (str off)) (.append sb " ") (.append sb ^String (or line (line-tail bytes form text)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls' mutations of an image's instruction lines (`i OFF HEX FORM | TEXT`)
@@ -1418,7 +1425,7 @@
 
 (def isa
   "amd64's table for arbace.kernel.native."
-  {:name "amd64" :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
+  {:name "amd64" :warm (fn [] (a/table) nil) :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
    :return! return! :cmp-rr! (fn [x y] (ins! (list 'cmpq (R x) (R y))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w!

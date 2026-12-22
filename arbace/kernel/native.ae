@@ -119,11 +119,17 @@
 
 (defn- type-class [t] (cond (= t c/I) :i (= t c/F) :f (= t c/W) :w :else nil))
 
-(defn op-sig [opts]
-  (let [t (:type opts)]
-    (if (and (seq? t) (= 'fn (first t)))
-      [(mapv type-class (nth t 1)) (type-class (first (nth t 2)))]
-      [[] nil])))
+(defn op-sig
+  "The classes of an operation's operands and result, [[CLASS ...] CLASS], by its options (k/op-opts); kept with them in a pass."
+  [opts]
+  (let [^IdentityHashMap m k/*op-opts*]
+    (or (when m (.get m opts))
+        (let [t (:type opts)
+              s (if (and (seq? t) (= 'fn (first t)))
+                  [(mapv type-class (nth t 1)) (type-class (first (nth t 2)))]
+                  [[] nil])]
+          (when m (.put m opts s))
+          s))))
 
 (def ^:private by-sig
   (group-by (fn [[_ cls op fields fixed]]
@@ -500,6 +506,15 @@
       (exit! (new-exit! :step op end))
       (deflabel! end))))
 
+;; CR12-P75: a kind's body with its macros expanded, once a body and a macro table (a control's mutation rebinds either)
+(def ^:private expansions (atom {}))
+
+(defn- expanded [kd]
+  (let [body (get flat/*bodies* kd) macros flat/*body-macros* [b m x] (get @expansions kd)]
+    (if (and m (identical? b body) (identical? m macros))
+      x
+      (let [x (flat/expand body)] (swap! expansions assoc kd [body macros x]) x))))
+
 (defn- table-op! [op opts]
   (let [opname (k/op-name op)
         as (or (:attrs opts) {})
@@ -508,7 +523,7 @@
         kd (first row)]
     (when-not row (refuse opname nil "no kind of the table"))
     (when-not (*accepted* kd) (refuse opname kd "outside the template set"))
-    (let [body (try (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) (fn [h] (hole-attr as h)))
+    (let [body (try (flat/resolve-statics (expanded kd) (fn [h] (hole-attr as h)))
                     (catch Exception x (refuse opname kd (.getMessage x))))
           held (if *pending* @*pending* {})
           e {:as as :in (mapv (fn [a] (or (get held a) (when-let [f (get *fregs* a)] [:f f]) (when-let [w (get *wregs* a)] [:w w])
@@ -993,7 +1008,7 @@
       (walk rs))
     @out))
 
-(declare walk-ops)
+(declare walk-ops each-fn on-fn)
 
 (defn- wjoin
   "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ."
@@ -1024,6 +1039,8 @@
   (let [m (into {} (for [x forms :when (= 'unit.fn-alias (k/op-name x)) :let [as (:attrs (k/op-opts x))]] [(lng (:fn as)) (lng (:to as))]))]
     (into {} (for [[a b] m] [a (loop [b b n 0] (if-let [c (when (< n 64) (get m b))] (recur c (inc n)) b))]))))
 
+(defn- codes "The unit's functions: its core.code forms." [forms] (filterv (fn [x] (= 'core.code (k/op-name x))) forms))
+
 (defn- with-aliases
   "The map m by fid with each alias's its function's."
   [m forms]
@@ -1034,19 +1051,21 @@
   a returned call's its callee's; the least fixpoint over the unit's calls (a function's own calls of itself add nothing),
   none for a function returning a value of no known type or values of two types. emit --no-wrets knows none (a control)."
   [forms]
-  (let [known (into {} (for [x forms :when (= 'core.code (k/op-name x))
-                             :let [ops (walk-ops (:regions (k/op-opts x)))
-                                   rs (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (= [:w] (vec oc))]
-                                        (first (nth o 3)))]
-                             :when (seq rs)]
-                         [(lng (:fn (:attrs (k/op-opts x)))) [(into {} (for [o ops :let [[r] (nth o 1)] :when r] [r o])) (vec rs)]]))]
+  (let [known (into {} (remove nil?)
+                    (each-fn (fn [x]
+                               (let [ops (walk-ops (:regions (k/op-opts x)))
+                                     rs (vec (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (= [:w] (vec oc))]
+                                               (first (nth o 3))))]
+                                 (when (seq rs)
+                                   [(lng (:fn (:attrs (k/op-opts x)))) [(into {} (for [o ops :let [[r] (nth o 1)] :when r] [r o])) rs x]])))
+                             (constantly 0) (codes forms)))]
     (if (:no-wrets *abi-mutants*)
       {}
       ;; a type, :any (no return's type known yet) or nil (of no known type)
       (loop [m (zipmap (keys known) (repeat :any))]
         (let [named (with-aliases m forms)
               of-call (fn [o] (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get named (lng f)))))
-              m2 (into {} (for [[fid [prod rs]] known :let [ts (mapv #(wide-value-type prod % 16 of-call) rs)]]
+              m2 (into {} (for [[fid [prod rs x]] known :let [ts (on-fn x (fn [] (mapv #(wide-value-type prod % 16 of-call) rs)))]]
                             [fid (when (and (get m fid) (every? some? ts)) (wjoin ts))]))]
           (if (= m m2) (with-aliases (into {} (filter (comp map? val) m)) forms) (recur m2)))))))
 
@@ -1149,6 +1168,22 @@
   (mapcat (fn [r] (mapcat (fn [o] (cons o (walk-ops (:regions (k/op-opts o))))) (region-ops r))) rs))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; a unit's functions side by side (CR12-P75, BACKEND-PILOT.md §28): each pass over them reads the unit and what earlier
+;; passes decided, and gives a value; so they run on several threads (k/side-by-side), their values in the unit's order
+
+(def ^:dynamic *fn-opts* nil) ; nil, or IdentityHashMap core.code form -> its operations' op-opts (k/*op-opts*), kept between passes
+
+(defn- on-fn
+  "(f), with the options of the function x's operations made once (k/*op-opts*). One thread at a time has a function."
+  [x f]
+  (binding [k/*op-opts* (or (when-let [^IdentityHashMap m *fn-opts*] (.get m x)) (IdentityHashMap.))] (f)))
+
+(defn- each-fn
+  "(f x) for each of the functions xs, side by side (k/side-by-side), those of the greatest size (size x) first."
+  [f size xs]
+  (k/side-by-side (fn [x] (on-fn x #(f x))) size xs))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; a code command: its registers (coreflat's assign: pre-order, a counter per class), its operations' pre-order indices,
 ;; the prologue, the body, the layout and the encoding (the ISA's)
 
@@ -1217,61 +1252,75 @@
   of one is one too, under its own index (CR12-P52): the call's frame carries the alias's, as ci's Call by the alias does (a
   fault's trace names it), and the loader fills its entry with its function's."
   [forms]
-  (with-aliases (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
-                           [(lng (:fn (:attrs (k/op-opts x)))) c]))
+  (with-aliases (into {} (remove nil?)
+                      (each-fn (fn [x] (when-let [c (callee-frame x)] [(lng (:fn (:attrs (k/op-opts x)))) c])) (constantly 0) (codes forms)))
     forms))
 
+(defn- emit-fn
+  "The function x (a core.code, fname its name) emitted: {:text ITS-LINES :rows [[FN NAME VERDICT WHY] ...] :words N}, or refused: {:text
+  :rows :refused-by OP}."
+  [x fid fname]
+  (let [sb (StringBuilder.) unit (isa :unit)]
+    (try
+      (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
+      (let [f (binding [*steps* (atom []) *cuts* (atom [])]
+                (let [f (emit-code x)] (assoc f :steps @*steps* :cuts @*cuts*)))]
+        (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
+                         " " (:NF f)
+                         ;; the wide stride (queue 737), then a natively called frame's wide registers (queue 819)
+                         (cond (pos? (:NW f)) (str " " (:wstride f) " " (:NW f))
+                               (not= 3 (:wstride f)) (str " " (:wstride f)))
+                         "\n"))
+        ((isa :code-lines) sb (:code f))
+        (doseq [[i {:keys [kind op resume win wout cut] xname :name}] (map-indexed vector (:exits f))]
+          (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
+                           (when win (str " w" (str/join "," win) "/" (or wout -1)))
+                           (when cut (str " cut" cut)) "\n")))
+        (.append sb "end\n")
+        {:text (.toString sb) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f)
+         :rows (-> [[fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
+                                             (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))]]
+                   (into (map (fn [why] [fid fname "step" why])) (:steps f))
+                   (into (map (fn [why] [fid fname "cut" why])) (:cuts f)))})
+      (catch arbace.lang.ExceptionInfo e
+        (if-let [o (:native/op (ex-data e))]
+          (let [why (str o (when-let [kd (:native/kind (ex-data e))] (str " (" kd ")")) ": " (.getMessage e))]
+            {:text (str "refused " fid " " fname " " (str/replace why #"\n" " ") "\n") :refused-by o :rows [[fid fname "refused" why]]})
+          (throw e))))))
+
 (defn emit-unit
-  "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]."
+  "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]. Its
+  functions are emitted side by side (each-fn), the text theirs in the unit's order whatever the number of threads."
   [u]
   (let [forms (:forms u)
+        cs (codes forms)
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
         tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
-        sb (StringBuilder. (str (isa :header) "\n"))
-        unit (isa :unit)
-        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {} :cuts 0})
-        wrets (unit-wrets forms)
-        callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})]
-    ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
-    ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
-    (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
-    (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
-              *fnrefs* (set (for [x forms o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
-                              (lng (:fn (:attrs (k/op-opts o))))))]
-      (doseq [x forms :when (= 'core.code (k/op-name x))]
-        (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
-          (try
-            (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
-            (let [f (binding [*steps* (atom []) *cuts* (atom [])]
-                      (let [f (emit-code x)] (assoc f :steps @*steps* :cuts @*cuts*)))]
-              (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
-                               " " (:NF f)
-                               ;; the wide stride (queue 737), then a natively called frame's wide registers (queue 819)
-                               (cond (pos? (:NW f)) (str " " (:wstride f) " " (:NW f))
-                                     (not= 3 (:wstride f)) (str " " (:wstride f)))
-                               "\n"))
-              ((isa :code-lines) sb (:code f))
-              (doseq [[i {:keys [kind op resume win wout cut] xname :name}] (map-indexed vector (:exits f))]
-                (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
-                                 (when win (str " w" (str/join "," win) "/" (or wout -1)))
-                                 (when cut (str " cut" cut)) "\n")))
-              (.append sb "end\n")
-              (swap! stats #(-> % (update :accepted inc) (update :words + (count (:code f)))
-                                (update :rows conj [fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
-                                                                            (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))])))
-              (doseq [why (:steps f)]
-                (swap! stats #(-> % (update :steps inc) (update-in [:steps-by-op (first (str/split why #"[ :]" 2))] (fnil inc 0))
-                                  (update :rows conj [fid fname "step" why]))))
-              (doseq [why (:cuts f)]
-                (swap! stats #(-> % (update :cuts inc) (update :rows conj [fid fname "cut" why])))))
-            (catch arbace.lang.ExceptionInfo e
-              (if-let [o (:native/op (ex-data e))]
-                (let [why (str o (when-let [kd (:native/kind (ex-data e))] (str " (" kd ")")) ": " (.getMessage e))]
-                  (.append sb (str "refused " fid " " fname " " (str/replace why #"\n" " ") "\n"))
-                  (swap! stats #(-> % (update :refused inc) (update-in [:by-op o] (fnil inc 0))
-                                    (update :rows conj [fid fname "refused" why]))))
-                (throw e)))))))
-    [(.toString sb) @stats]))
+        by-fn (IdentityHashMap.)]
+    (doseq [x cs] (.put by-fn x (IdentityHashMap.)))
+    (binding [*fn-opts* by-fn]
+      (let [wrets (unit-wrets forms)
+            callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})
+            refs-of (fn [x] (vec (for [o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))] (lng (:fn (:attrs (k/op-opts o)))))))
+            fnrefs (-> #{} (into (mapcat refs-of) (remove (fn [x] (= 'core.code (k/op-name x))) forms))
+                       (into cat (each-fn refs-of (constantly 0) cs)))
+            fs (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
+                         *fnrefs* fnrefs]
+                 (each-fn (fn [x] (let [fid (lng (:fn (:attrs (k/op-opts x))))] (emit-fn x fid (str (get names fid fid)))))
+                          ;; its operations, which the passes before have asked for
+                          (fn [x] (.size ^IdentityHashMap (.get by-fn x)))
+                          cs))
+            native (remove :refused-by fs) steps (mapcat :steps native)
+            sb (StringBuilder. (str (isa :header) "\n"))]
+        ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
+        ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
+        (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
+        (doseq [f fs] (.append sb ^String (:text f)))
+        [(.toString sb)
+         {:accepted (count native) :refused (- (count fs) (count native)) :by-op (frequencies (keep :refused-by fs))
+          :rows (into [] (mapcat :rows) fs) :words (reduce + 0 (map :words native))
+          :steps (count steps) :steps-by-op (frequencies (map (fn [why] (first (str/split why #"[ :]" 2))) steps))
+          :cuts (reduce + 0 (map (comp count :cuts) native))}]))))
 
 (defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts]}]
   (str accepted " units native (" words " " (isa :unit) "), " refused " refused"
@@ -1279,10 +1328,15 @@
        (when (pos? steps) (str "; " steps " operations their steps: " (str/join ", " (for [[o n] (sort-by (comp - val) steps-by-op)] (str o " " n)))))
        (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))))
 
+(defn- reading "The unit's file read by a thread of its own: a delay." [unit] (k/in-thread #(k/read-unit (slurp unit))))
+
 (defn- write-image!
-  "The unit's file emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its stats."
+  "The unit's file, its reading begun (reading), emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its
+  stats."
   [unit image without]
-  (let [u (k/read-unit (slurp unit))]
+  ;; the ISA's encoder's table, read beside the unit
+  (when-let [w (get *isa* :warm)] (k/in-thread w))
+  (let [u @unit]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
     (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
       (spit image text)
@@ -1296,6 +1350,7 @@
     "emit" (let [[_ unit image & more] args
                  without (when-let [w (opt more "--without")] (set (map symbol (str/split w #","))))
                  t0 (System/nanoTime)
+                 unit (reading unit) ; while the ISA's namespaces load
                  st (binding [*isa* (isa-table (or (opt more "--isa") "arm64"))
                               *poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
@@ -1330,13 +1385,19 @@
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list & more] args
                       ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
+                      ;; the next program's unit is read while one is emitted, no further ahead
+                      read-of (fn [id] (when id (reading (str dir "/" id ".core"))))
+                      u1 (read-of (first ids))
                       rows (binding [*isa* (isa-table (or (opt more "--isa") "arm64"))]
-                             (vec (for [id ids]
+                             (loop [[id & more] ids u u1 rows []]
+                               (if-not id
+                                 rows
                                     (let [t0 (System/nanoTime)
-                                          r (try (let [st (write-image! (str dir "/" id ".core") (str dir "/" id ".img") nil)]
+                                          nxt (read-of (first more))
+                                          r (try (let [st (write-image! u (str dir "/" id ".img") nil)]
                                                    [id "ok" (:accepted st) (:refused st) (:words st)])
                                                  (catch Exception e [id (str "error: " (.getMessage e)) 0 0 0]))]
-                                      (conj r (quot (- (System/nanoTime) t0) 1000000))))))]
+                                      (recur more nxt (conj rows (conj r (quot (- (System/nanoTime) t0) 1000000))))))))]
                   (spit (str dir "/emit.tsv") (apply str (for [r rows] (str (str/join "\t" (map #(str/replace (str %) #"[\t\n]" " ") r)) "\n"))))
                   (println (str "core.kernel native: " (count rows) " programs emitted, " (count (filter #(= "ok" (second %)) rows)) " ok"))
                   (flush)
