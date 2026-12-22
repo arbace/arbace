@@ -287,7 +287,7 @@
     (when (and @*st* (contains? @*st* v))
       (swap! *st* update v (fn [s] {:u false :m false :i (conj (:i s) sp)})))))
 
-(declare ev ev-block ev-cond)
+(declare ev ev-block ev-cond ev-closure)
 
 (defn- ev-place-operands
   "The operands a place's projections evaluate (an index, a deref's base that is no place), in as_place's order: an index's
@@ -308,14 +308,38 @@
     (do (ev-place-operands s) (off! (place-root s)))
     (ev s)))
 
+(defn- field-chain?
+  "Whether place P is fields over its binding alone (no deref, no index), the outermost field's base not a type that needs
+  drop (a Drop impl's field assignment is check_if_path_or_subpath_is_moved's Assignment, not judged)"
+  [p]
+  (let [p (peel p)]
+    (and (= :field (:k p))
+         (not (drops? (:ty (peel (:lhs p)))))
+         (loop [q (peel (:lhs p))]
+           (case (:k q) :var-ref true :field (recur (peel (:lhs q))) false)))))
+
+(defn- partial!
+  "check_if_assigned_path_is_moved's check_parent_of_field over X, the assignment of a field of binding V that may be
+  uninitialized: PartialAssignment's E0381, `partially assigned binding `s` isn't fully initialized`, at the assignment"
+  [v x]
+  (when-not (contains? @*errs* v)
+    (swap! *errs* assoc v {:var v :span (when (placed? (:span x)) (:span x)) :mark (:expn-mark x) :near *near* :at (at-span x)
+                           :ord (ord!) :words (str "partially assigned binding `" (get @*tracked* v) "` isn't fully initialized")})))
+
 (defn- ev-assign-lhs
   "An assignment's left side, after its right: the whole binding initialized (a type that needs drop: build_drop_and_replace's
-  Drop ends the block first, the init's span the left side's); a projection's or a deref's of a binding that
-  may be uninitialized (E0381's partial assignment, or a use of the pointer) left"
+  Drop ends the block first, the init's span the left side's); a field of a binding that may be uninitialized,
+  E0381's partial assignment; a deref's or an index's of one left"
   [lhs x]
   (let [p (peel lhs) v (place-root lhs)]
     (cond (and (= :var-ref (:k p)) (judged? v)) (if (drops? (:ty p)) (do (bump!) (init! v x (at-span lhs))) (init! v x))
-          (judged? v) (do (ev-place-operands lhs) (when (some-> @*st* (get v) :u) (off! v)))
+          (judged? v) (do (ev-place-operands lhs)
+                          (let [s (some-> @*st* (get v))]
+                            (cond (nil? s) nil
+                                  (:m s) (off! v)
+                                  (not (:u s)) nil
+                                  (field-chain? lhs) (partial! v x)
+                                  :else (off! v))))
           (place-kind? lhs) (ev-place-operands lhs)
           :else (ev lhs))))
 
@@ -336,10 +360,16 @@
         :assign-op (let [v (place-root (:lhs x))]
                      (ev (:rhs x))
                      (if (judged? v)
-                       (do (ev-place-operands (:lhs x))
-                           (if (some-> @*st* (get v) :u) (off! v) (when (= :var-ref (:k (peel (:lhs x)))) (init! v x))))
-                       (if (place-kind? (:lhs x)) (ev-place-operands (:lhs x)) (ev (:lhs x))))
-                     (when (asserts? (:op x) (:ty (peel (:lhs x)))) (bump!)))
+                       (let [whole? (= :var-ref (:k (peel (:lhs x))))]
+                         (ev-place-operands (:lhs x))
+                         (if (and (some-> @*st* (get v) :u) (not whole?))
+                           (off! v)
+                           ;; (the binary op reads the left side: a use at the whole `x += 1`, its Assert, then the assignment)
+                           (do (use! (:lhs x) x false)
+                               (when (asserts? (:op x) (:ty (peel (:lhs x)))) (bump!))
+                               (when (and whole? (judged? v)) (init! v x)))))
+                       (do (if (place-kind? (:lhs x)) (ev-place-operands (:lhs x)) (ev (:lhs x)))
+                           (when (asserts? (:op x) (:ty (peel (:lhs x)))) (bump!)))))
         :binary (do (ev (:lhs x)) (ev (:rhs x)) (when (asserts? (:op x) (:ty x)) (bump!)))
         :unary (do (ev (:arg x)) (when (and *overflow* (= "Neg" (:op x)) (signed-ty? (:ty x))) (bump!)))
         :logical (do (ev (:lhs x)) (bump!)
@@ -378,7 +408,7 @@
                    (bump!)))
         :adt (do (doseq [[_ f] (:fields x)] (ev f))
                  (when-let [b (:base x)] (if (place-kind? b) (do (ev-place-operands b) (off! (place-root b))) (ev b))))
-        :closure nil
+        :closure (ev-closure x)
         (:call :inline-asm :yield) (do (doseq [y (children x)] (ev y)) (bump!))
         (doseq [y (children x)] (ev y)))
       ;; (an expression of type `!` ends the path; a call into an uninhabited type too: LintAndRemoveUninhabited, run in
@@ -403,6 +433,18 @@
                (let [[t e] (ev-cond (:arg c))] [e t])
                (do (ev c) [@*st* @*st*]))
       (do (ev c) [@*st* @*st*]))))
+
+(defn- ev-closure
+  "A closure's captures, each a use of its captured place at the closure's fn_decl_span (from `move` to its bars), once a
+  binding, in capture order (n5, n8, n9); a capture by value of a place not Copy moves it"
+  [x]
+  (let [sp (or (some->> (try (#'tc/closure-decl-span {:span (:span x)}) (catch Throwable _ nil)) (take 4) (mapv long))
+               (:span x))
+        at {:span sp :expn-mark (:expn-mark x)}]
+    (doseq [u (:upvars x)]
+      (if (#{:borrow :raw-borrow} (:k u))
+        (when (place-kind? (:arg u)) (use! (:arg u) at false))
+        (when (place-kind? u) (use! u at true))))))
 
 (defn- declare!
   "A `let` without an initializer: a binding pattern's binding uninitialized (judged), any other pattern's left"
@@ -440,7 +482,7 @@
 
 (defn- left-bindings
   "The bindings the check leaves from the start (SPEC §15.5, decisions): assigned inside a loop (the loop's back edge),
-  captured by a closure, assigned in a match guard"
+  assigned in a match guard"
   [thir]
   (let [acc (atom #{})
         assigned (fn [x] (for [y (tree-seq coll? seq x) :when (and (map? y) (#{:assign :assign-op} (:k y)))
@@ -448,7 +490,6 @@
     (doseq [y (tree-seq coll? seq thir) :when (map? y)]
       (case (:k y)
         :loop (swap! acc into (assigned (:body y)))
-        :closure (swap! acc into (keep place-root (concat (:upvars y) (map first (:fake-reads y)))))
         :match (doseq [a (:arms y) :when (:guard a)] (swap! acc into (assigned (:guard a))))
         nil))
     @acc))

@@ -3296,19 +3296,23 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   their arms' states, a labeled block its breaks' and its end's, a `loop` its breaks'; `return`, `break`, `continue` and an
   expression of type `!` end the path, and code no path reaches is not judged (the dataflow's bottom). Basic blocks are
   counted where MIR building ends one: a call, a branch, a loop, an index's bounds check, a division's and (with overflow
-  checks) an arithmetic's or a negation's Assert, inline assembly (a drop's is not counted: the words alone could differ).
+  checks) an arithmetic's or a negation's Assert, inline assembly, and (the fix round's W1, W2) an assignment to a place
+  whose type needs drop (build_drop_and_replace's Drop first; its init's span the left side's) and a block's end dropping
+  its bindings that need drop; a labeled block ends one only when a break targets it (W3).
   The errors of the mutability check and this one are ordered by their places (rustc's borrowck emits its buffered errors
   sorted by span), the first refusing the body, `E0381: WORDS --> FILE:L:C`, raised by build-run to the program's refusal
   (the record-less regex) as E0596's. **Decisions (not ruled; the recommended options, built):** (a) a flow over THIR's
   structured control, not MIR's dataflow (rust-front's MIR keeps no spans, so MIR's errors would have no place); the basic
-  block count for the words is an approximation (a drop terminator not counted). (b) **Left** (no judgment, a miss rather
-  than a false refusal), each named: a binding assigned anywhere inside a loop (the back edge; rustc's StorageDead counts as
-  a move there), captured by a closure (the closure's capture is the use), assigned in a match guard (the guards' fake
-  edges), a match's or an `if let`'s scrutinee place, a destructuring `let`'s or `let _`'s initializer place (rustc reads it
-  only by the bindings' places: PlaceMention), a struct base `..b`, a partial assignment or a deref's assignment while it may
-  be uninitialized (`partially assigned binding .. isn't fully initialized`, E0381's PartialAssignment), a compound
-  assignment while it may be uninitialized, a binding moved on a path (E0382's), and a `let` without an initializer whose
-  pattern is not a by-value binding. Probes for these with rustc's answers asked: .tmp/for-main/rf426 (n1-n7). **Controls**
+  block count for the words is an approximation (a statement temporary's drop not counted). (b) **Left** (no judgment, a
+  miss rather than a false refusal), each named: a binding assigned anywhere inside a loop (the back edge; rustc's
+  StorageDead counts as a move there: data/rf426's n6, rustc's `is possibly-uninitialized` at 12:28), assigned in a match
+  guard (the guards' fake edges), a match's or an `if let`'s scrutinee place (n2: rustc's E0381 at the match, 11:5), a
+  destructuring `let`'s or `let _`'s initializer place (rustc reads it only by the bindings' places: PlaceMention; n1 is
+  built), a struct base `..b`, a deref's or an index's assignment, or a field's of a type that needs drop (Assignment),
+  while the binding may be uninitialized, a compound assignment of a projection while it may be uninitialized, a binding
+  moved on a path (E0382's), a `let` without an initializer whose pattern is not a by-value binding, and (the fix round's
+  FP3) every body holding inline assembly (its operands are not kept, so an `out(reg) x` assignment is unseen; such a body
+  stays the pipeline's `inline assembly` failure, as at the base). **Controls**
   (c2r_mutability_controls, beside the mutability check's): b18 (m3's shape), b19 (a read, no assignment: `isn't
   initialized`), b20 (an assignment on one branch: `is possibly-uninitialized`), b21 (a shared borrow), b22 (a field's read:
   the binding named), b23 (an assignment later in the use's basic block: `is possibly-uninitialized`), each held to its words
@@ -3319,7 +3323,24 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   2026-12-22): a borrow taken for no use (b18 and b21 fail), no assignment later in the use's block reaching (b23's words), an
   assignment initializing nothing (b24 refused), only a binding uninitialized on every path judged (b20 ready), an
   expression of type `!` not ending the path (b24 refused at `n`): each caught; a `return` not ending the path is
-  equivalent (a `return` is of type `!`, so the rule above ends it).
+  equivalent (a `return` is of type `!`, so the rule above ends it). **The fix round** (rf-426-1222's review,
+  q/reports/review-rf-426-1222.md; rustc 1.99.1's answers q/data/rv-rf426 and q/data/rf426): (FP4) a destructuring
+  assignment of an array, a struct or a tuple struct is lowered as destructure_assign_mut does (lower.ae: `{ let PAT = rhs;
+  a = lhs; .. }`, a slice, struct or tuple struct pattern, `..` a rest pattern), not only a tuple's, so its places are plain
+  assignments (b31-b33, ready and run; at the base they were refused with E0381); (FP1) an `if` condition's `&&`, `||`, `!`,
+  scopes and uses follow then_else_break_inner (ev-cond: the then and else states apart; b25-b28: `&&`, `||`, `!(..&&..)`, a
+  let chain, ready); (FP2) a call whose type is uninhabited ends the path (LintAndRemoveUninhabited runs in mir_built,
+  before borrowck: b29, ready; b44, an empty match on a Void, ready); (FP3) above; (W1-W4) the words: b34 (an assignment of a
+  Drop type after the use: `isn't initialized on any path leading to this point`, 15:13), b35 (an inner block's Drop value
+  between: the same, 14:13), b36 (a labeled block no break targets: `is possibly-uninitialized`, 12:21), b37
+  (ConditionVisitor's ReferencedStatementsVisitor finds only an `x = ..;` statement, not a match arm's `1 => x = 2`: `is
+  possibly-uninitialized`, 14:13); and three shapes judged now: a compound assignment `x += 1` of a binding that may be
+  uninitialized, a use at the whole (b38, `isn't initialized`, 12:5; data/rf426's n3 at 11:5), a field assignment of one
+  (check_if_assigned_path_is_moved's check_parent_of_field: `partially assigned binding `s` isn't fully initialized`, at the
+  assignment, b39; n7), and a closure's captures, each binding once in capture order at the closure's fn_decl_span (from
+  `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
+  a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
+  shapes in a no_std frame, their places by the same rule).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
