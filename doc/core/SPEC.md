@@ -24635,6 +24635,12 @@ no new program, nothing the expectations judge changes. (b) A program of its own
     rc 0): `bin/core-kernel bound` 93 judged, 0 failed; duo (59 lines now), trio and quartet core and composed as their
     expectations; compiled: duo Scheme 41 of 44, OCaml 44 of 47; trio 21 of 25, 15 of 19; quartet 25 of 27, 25 of 28, Python 43 of 75;
     0 elsewhere; every control above found.
+- **The re-check of F2** (at b1c84b660): G1, a side the record names `:refused` failed its own skip control (its skip run is its run):
+  such a side has no skip control, and the control `refused-recorded` (the refusing build judged against a record with every Scheme
+  side `:refused`) passes the whole judge for each program. G2, a Python module whose natives pyi does not attach (on pyi's loop)
+  counted 0 elsewhere: ELSEWHERE now follows what pyi attached, the control `aot-loop` (PYI_AOT_LOOP=1: `py 0 of 75 compiled, 1
+  elsewhere`). The nit: a refused side must be elsewhere at least once, the control `refused-nowhere`. Run: `bound-sample duo trio
+  quartet compiled` 17:03:47 to 17:08:21 UTC rc 0, then `compiled` again with the last control 17:08:32 to 17:09:05, rc 0.
 - **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; amd64, not run.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)

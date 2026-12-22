@@ -77,7 +77,6 @@ func (q *quartet) initPy(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	leftElsewhere("py", core && pyCompiled())
 	if core && !pyCompiled() {
 		if err := corepy.Register(string(ir), []byte(unitOf(q.text, ":python")), "quartet"); err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
@@ -90,6 +89,8 @@ func (q *quartet) initPy(core bool) int {
 		return 70
 	}
 	q.corePy = core && code.Native != nil
+	// elsewhere unless the compiled module's natives are what pyi attached (G2: natives not attached, the module on pyi's loop)
+	leftElsewhere("py", q.corePy && pyCompiled())
 	pyCodes = codesOf(code)
 	if t := q.py.Load(code, "quartet"); t != nil {
 		fmt.Fprintln(os.Stderr, "boundrun: py raised at its module:", t)

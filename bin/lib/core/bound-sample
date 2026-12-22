@@ -294,8 +294,8 @@ for p in "${parts[@]}"; do
           want=$(sed -n "s/.*:$pg .*:$side \[\([0-9]*\) \([0-9]*\)\].*/\1 \2 0/p" "$rec")
           [ -n "$want" ] || ! grep -q ":$pg .*:$side :refused" "$rec" || want=refused
           got=$line
-          if [[ $got == *" refused" ]]; then out+="$side refused by the compiler, on its evaluator, $(echo "$got" | cut -d' ' -f3) elsewhere$([ "$want" = refused ] || echo " (the record: ${want:-none})"); "
-            [ "$want" = refused ] || st=1
+          if [[ $got == *" refused" ]]; then out+="$side refused by the compiler, on its evaluator, $(echo "$got" | cut -d' ' -f3) elsewhere$([ "$want" = refused ] && [ "$(echo "$got" | cut -d' ' -f3)" -ge 1 ] || echo " (the record: ${want:-none}; a refused side runs elsewhere)"); "
+            [ "$want" = refused ] && [ "$(echo "$got" | cut -d' ' -f3)" -ge 1 ] || st=1
           elif [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
           else out+="$side $(echo "$got" | cut -d' ' -f1) of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere (the record: ${want:-none}); "; st=1; fi
         done
@@ -303,10 +303,11 @@ for p in "${parts[@]}"; do
         echo "${out%; }"; return $st; }
       # OUT: the sides ccount found not the record's, a word each (the review's F6: a control names its own side)
       cdiffer() { echo "$1" | tr ';' '\n' | grep '(the record: ' | sed 's/^ //' | cut -d' ' -f1 | tr '\n' ' ' | sed 's/ $//'; }
-      x=$out/compiled/boundrun
-      for pg in duo trio quartet; do
-        cw=$out/compiled-runs/$pg; rm -rf "$cw"; mkdir -p "$cw"
-        nctl=8; [ $pg = trio ] && nctl=6; [ $pg = quartet ] && nctl=13
+      # X PG REC [own]: program PG run compiled by executable X in $cw, judged against the record REC: its rows, its counts, its
+      # runtime controls, the count's own controls (a side REC marks :refused has none: its skip run is its run); with own, the
+      # sample's own executable, the controls of the controls (F6's wrong record, main-twice, G2's pyi loop)
+      cjudge() { local x=$1 pg=$2 rec=$3 nctl=8 sides sd c
+        [ $pg = trio ] && nctl=6; [ $pg = quartet ] && nctl=13
         env "${clean[@]}" "$run" expect "$b/$pg.expect" "$cw" || bad "$pg.expect unread"
         crun "$x" compiled $pg
         if counts=$(ccount compiled $pg) && cexpected compiled && [ "$(cfact compiled fallbacks)" = 0 ] && [ "$(cfact compiled handles-live)" = 0 ] \
@@ -320,11 +321,13 @@ for p in "${parts[@]}"; do
         # the count's own control: a compiled side silently not entered, its unit on its evaluator; every row equal, only the count finds it
         sides="scheme ocaml"; [ $pg = quartet ] && sides="scheme ocaml py"
         for sd in $sides; do
+          if grep -q ":$pg .*:$sd :refused" "$rec"; then ok "control skip-$sd: none, the record marks $pg's $sd side refused (its run is on its evaluator already)"; continue; fi
           crun "$x" "skip-$sd" $pg CORE_BOUND_CONTROL=skip-$sd
           c=$(ccount "skip-$sd" $pg)
           if [ "$(cdiffer "$c")" != "$sd" ]; then bad "control skip-$sd: not found by its own side's count (the sides that differ: $(cdiffer "$c"); $c)"
           else ok "control skip-$sd: found by $sd's count alone (rows $(cexpected "skip-$sd" && echo "as $pg.expect's" || echo OTHER)): $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"; fi
         done
+        [ "${4:-}" = own ] || return 0
         # the skip controls' own control (F6): under a record wrong for OCaml alone, the run compiled differs on OCaml's side, never
         # on Scheme's, so a skip-scheme judged so would not pass
         if [ $pg = duo ]; then
@@ -338,6 +341,18 @@ for p in "${parts[@]}"; do
             ok "control main-twice: the Scheme side's Main called again is refused by name ($(grep -m1 main-twice: "$cw/main-twice.err" | sed 's/^boundrun: main-twice: //' | cut -c1-90))"
           else bad "control main-twice: a second Main not refused: $(grep -m1 main-twice "$cw/main-twice.err")"; fi
         fi
+        # a Python side whose natives pyi does not attach (PYI_AOT_LOOP=1: the module on pyi's loop) is elsewhere, 1 (G2)
+        if [ $pg = quartet ]; then
+          crun "$x" aot-loop $pg PYI_AOT_LOOP=1
+          c=$(ccount aot-loop $pg)
+          if [ "$(cdiffer "$c")" = py ] && [ "$(cfact aot-loop "count py" | cut -d' ' -f3)" -ge 1 ]; then
+            ok "control aot-loop: Python's module left to pyi's loop (PYI_AOT_LOOP=1) is found on py's count, elsewhere: $(echo "$c" | tr ';' '\n' | grep '^ *py ' | sed 's/^ //')"
+          else bad "control aot-loop: Python's module on pyi's loop not counted elsewhere (the sides that differ: $(cdiffer "$c"); $(cfact aot-loop "count py"))"; fi
+        fi; }
+      x=$out/compiled/boundrun
+      for pg in duo trio quartet; do
+        cw=$out/compiled-runs/$pg; rm -rf "$cw"; mkdir -p "$cw"
+        cjudge "$x" $pg "$rec" own
       done
       # the compiler's own faults put into every compiled side (MANAGEDC_MUTANT): a trap or an error that passes a compiled extent
       # (wind-plain: Scheme's dynamic-wind; try-tail: OCaml's try; no-exit: a static exit out of a try, duo's guard), a compiled closure a package's root (keep-closures: the cycles)
@@ -368,6 +383,21 @@ for p in "${parts[@]}"; do
                && echo "$c" | grep -q "ocaml [0-9]* of [0-9]* compiled, 0 elsewhere"; then
             ok "control $mt: $pg as $pg.expect's, its Scheme side on CR7's evaluator by name ($(cfact "$mt" scheme | sed 's/ (the compiler.*//')), found by the record: $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"
           else bad "control $mt: $pg: status $(cat "$cw/$mt.status"), scheme $(cfact "$mt" scheme), count $(cfact "$mt" "count scheme"); $c"; fi
+        done
+        # a refusal the record names passes the whole judge (G1): the record with every Scheme side :refused, the refusing build
+        sed 's/{:scheme \[[0-9]* [0-9]*\]/{:scheme :refused/' "$rec" > "$out/compiled-runs/refused.edn"
+        # and a refused side counted as run nowhere (ELSEWHERE 0) fails though the record names it (the re-check's nit)
+        cw=$out/compiled-runs/refused-nowhere; rm -rf "$cw"; mkdir -p "$cw"
+        sed 's/^count scheme 0 0 [0-9]* refused$/count scheme 0 0 0 refused/' "$out/compiled-runs/duo/$mt.facts" > "$cw/nowhere.facts"
+        if ! grep -q '^count scheme 0 0 0 refused$' "$cw/nowhere.facts"; then bad "control refused-nowhere: no refused line to change"
+        elif c=$(ccount nowhere duo "$out/compiled-runs/refused.edn"); then bad "control refused-nowhere: a refused side at 0 elsewhere passed ($c)"
+        else ok "control refused-nowhere: a refused side counted 0 elsewhere fails though the record names it refused ($(cdiffer "$c"))"; fi
+        for pg in duo trio quartet; do
+          cw=$out/compiled-runs/refused-$pg; rm -rf "$cw"; mkdir -p "$cw"
+          o=$(rc=0; cjudge "$out/compiled-$mt/boundrun" $pg "$out/compiled-runs/refused.edn"; exit $rc); st=$?
+          if [ $st = 0 ] && ! grep -q 'FAIL' <<< "$o" && grep -q "scheme refused by the compiler, on its evaluator, [1-9][0-9]* elsewhere;" <<< "$o"; then
+            ok "control refused-recorded: $pg with its Scheme side refused and recorded :refused passes the judge ($(grep -c '^   ok' <<< "$o") checks, its skip-scheme none)"
+          else bad "control refused-recorded: $pg: $(grep -m1 FAIL <<< "$o")"; fi
         done
       else bad "control $mt: not built: $(tail -1 "$out/compiled-runs/$mt.build.log")"; fi ;;
     *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet, compiled)" >&2; exit 2 ;;
