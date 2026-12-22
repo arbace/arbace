@@ -221,6 +221,11 @@
   (cond-> {:p (target env v sel?) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v)}
     (:local v) (assoc :local (:local v))))
 
+(defn- whole
+  "Place p, the first or only thing reference v points at, with v beside it: C's `&*q` and `&q[0]` are q, null or not (address-of)."
+  [p v]
+  (assoc p :self [(:p p) v]))
+
 (defn- c-target "The C type operation op's first operand points at." [env op]
   (:to (un (:c.type (attrs (get (:prod env) (first (operands op))))))))
 
@@ -276,7 +281,7 @@
       (case (oname op)
         "flat.load" (when-let [i (and (:local x) (get refs (:local x)))]
                       (rv ((:rtype env) (:t (:p i))) {:rv :param :info i}))
-        "flat.deref" (when (:rv x) (place env op x false))
+        "flat.deref" (when (:rv x) (whole (place env op x false) x))
         "place.arrow" (when (:rv x) (arrow env op x))
         "place.member" (let [f (:p x)]
                          (when (and (seq? f) (= '* (first f)) (ref-rooted? env x) (not (:unsafe x)) (= (second f) (root (second f))))
@@ -284,22 +289,24 @@
         "place.index" (when-let [[v i] (cond (:rv x) [x y] (:rv y) [y x])]
                         (let [i (ix-of env i) e (elems env v)
                               fx (boolean (or (:fx v) (:fx (if (:rv x) y x))))]
-                          (assoc (if e (place env op (assoc e :rv :elems :t (:t v) :ix (ix+ (:ix e) i false)) false)
-                                   (if (= {:c 0} i) (place env op v false)
-                                     (refuse (:plan env) (own-ids env) "an index of a reference to one object")))
+                          (assoc (cond (= {:c 0} i) (whole (place env op v false) v)
+                                       e (place env op (assoc e :rv :elems :t (:t v) :ix (ix+ (:ix e) i false)) false)
+                                       :else (refuse (:plan env) (own-ids env) "an index of a reference to one object"))
                                  :fx fx)))
-        "flat.addr" (when (or (refvals r) (ref-rooted? env x)) (address env :one op x))
+        "flat.addr" (let [[f v] (:self x)]
+                      ;; (the place unchanged since: a member of it has another form)
+                      (cond (and v (identical? f (:p x))) v
+                            (or (refvals r) (ref-rooted? env x)) (address env :one op x)))
         "flat.decay" (cond
                        (and (:str x) (refvals r)) (rv ((:rtype env) (:c.type a)) {:rv :str :form ((:chars env) x) :ix {:c 0}})
                        (and (:p x) (or (refvals r) (and (ref-rooted? env x) (not-every? #(= ["place.index" 0] %) (get (:cons env) r)))))
                        (address env :elems op x))
         "flat.offset" (when-let [[v i] (cond (:rv x) [x y] (:rv y) [y x])]
-                        (if (= :bad (:rv v)) v
+                        (if (or (= :bad (:rv v)) (= 0 (:c i))) v
                           (let [i (ix-of env i) e (elems env v)]
                             (cond e (merge (select-keys v [:static :smut :local :unsafe :temp]) e
                                            {:rv (if (= :str (:rv v)) :str :elems) :t (:t v) :e 'c2r$ref :ix (ix+ (:ix e) i (= '- (un (:c.head a))))
                                             :fx (boolean (or (:fx v) (:fx (if (:rv x) y x))))})
-                                  (= {:c 0} i) v
                                   :else (rv (:t v) {:rv :bad :why "a reference to one object moved"})))))
         "num.conv" (when (:rv x)
                      (case (:k (un (:c.type a)))

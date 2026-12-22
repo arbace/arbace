@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-// c2r-ref-safe: norm move total bump weight outer tally fill ignore length wide weigh add both put inner step rows copy
+// c2r-ref-safe: norm move total bump weight outer same sames tally fill ignore length wide weigh add both put inner step rows copy
 struct point { int x, y; };
 struct shape { struct point at; int side[4]; struct shape *next; unsigned kind : 3, level : 5; union { int i; float f; } u; };
 
@@ -39,10 +39,13 @@ static int far(const struct shape *s) { return reach(&s->next->at) - reach(&s->a
 // null given, tested, passed on
 // c2r-ref: weight.p ref null
 // c2r-ref: outer.p ref null
+// c2r-ref: same.p ref null
 // c2r-ref: fill.v slice-mut null
+// c2r-ref: sames.v slice-mut null
 // c2r-ref: tally.count ref-mut null
 static int weight(const struct point *p) { if (!p) return -1; return p->x + p->y; }
 static int outer(const struct point *p) { return p != NULL ? weight(p) + p->x : 100 + weight(p); }
+static int same(const struct point *p) { return weight(&*p) + weight(&p[0]) + weight(p + 0); }
 static int tally(int *count, int by) { if (count) { *count += by; return *count; } return 0; }
 static int fill(int *v, int n, int with) { if (v == 0) return n; for (int i = 0; i < n; i++) v[i] = with + i; return v[n - 1]; }
 
@@ -50,6 +53,7 @@ static int fill(int *v, int n, int with) { if (v == 0) return n; for (int i = 0;
 // c2r-ref: ignore.p unused
 static int calls;
 static int next(void) { return ++calls; }
+static int sames(int *v) { return fill(&v[0], 2, 5) + fill(v + 0, 1, 6) + fill(&*v, 3, 1); }
 static int ignore(int a, int *p, int b) { (void) p; return a - b; }
 
 // strings, compound literals, one object as a slice of one, a wide string
@@ -123,13 +127,15 @@ static int called(int *p) { return *p + 1; }
 
 int main(void) {
   struct point p = {3, 4}, q = {10, 20};
-  struct shape c = {{1, 2}, {1, 2, 3, 4}, 0, 0, 0, {0}}, b = {{5, 6}, {5, 6, 7, 8}, &c, 1, 2, {0}}, a = {{7, 8}, {9, 10, 11, 12}, &b, 0, 0, {0}}, d;
+  struct shape c = {{1, 2}, {1, 2, 3, 4}, 0, 0, 0, {0}}, b = {{5, 6}, {5, 6, 7, 8}, &c, 1, 2, {0}}, a = {{7, 8}, {9, 10, 11, 12}, &b, 0, 0, {0}}, d,
+    e = {{2, 3}, {0}, &c, 0, 0, {0}};
   int n = 5, m = 6, i = 1, z, v[6] = {1, 2, 3, 4, 5, 6}, w[3][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}};
   move(&p, &q);
   printf("%d %d %d\n", p.x, p.y, norm(&p));
   printf("%d\n", grow(&a, 2));
-  printf("%d %d %d %d %d %d\n", a.at.x, a.at.y, a.side[2], a.kind, a.level, chain(&a) + 1000 * far(&b));
-  printf("%d %d %d %d\n", outer(&p), outer(0), weight(&q), tally(0, 3));
+  printf("%d %d %d %d %d %d\n", a.at.x, a.at.y, a.side[2], a.kind, a.level, chain(&a) + 1000 * far(&e));
+  printf("%d %d %d %d\n", outer(&p), outer(0), weight(&q) + same(&q) + same(0), tally(0, 3));
+  printf("%d %d\n", sames(0), sames(v));
   z = tally(&n, 3);
   printf("%d %d %d %d\n", z, n, fill(0, 4, 1), fill(v, 6, 2));
   z = ignore(9, malloc(next()), 2) + ignore(1, &v[next()], 1) + ignore(4, &m, 1);
