@@ -230,6 +230,8 @@
 
 (def ^:private branching '#{scf.if scf.loop dc.prompt dc.wind})
 
+(defn- own-class? "Is a value with metadata m, primitive, a literal of a class of its own, or a branch's with one?" [m] (or (::literal m) (::as-ref m)))
+
 (defn- box
   "l, [OPS VALUE PRIM], as a reference (c2j's box: valueOf; void as nil). A literal the analysis types long and is an Integer
   (Short, Byte) keeps its own box where it is given as a reference (CR9-69 as narrowed by SPEC §33.4: c2j's const node boxed)."
@@ -237,6 +239,8 @@
   (cond
     (::literal (meta l)) (let [[o r] (const (::literal (meta l)))]
                            [(into (pop (vec ops)) (if (:clojure.line (:attrs (k/op-opts (peek (vec ops))))) (update o 0 with-attr :clojure.line true) o)) r nil])
+    ;; a branch's value, a literal of another class than the primitive's box among its leaves: each leaf its own box
+    (::as-ref (meta l)) (let [[k f] (::as-ref (meta l)) ops (vec ops) [o r p] (f)] [(into (subvec ops 0 (- (count ops) (long k))) o) r p])
     (terminated? v) l
     (nil? p) l
     (= p Void/TYPE) [ops v nil]
@@ -572,9 +576,13 @@
             keep? (and p (every? (fn [[_ v pc]] (or (terminated? v) (= pc p))) [a b]))
             [a b] (if keep? [a b] [(box a) (box b)])
             both-end (and (terminated? (second a)) (terminated? (second b)))
-            r (fresh)]
-        [(conj (vec to) (mk-op [r] 'scf.if [tv] :regions [(region-of [] a yield-op) (region-of [] b yield-op)] :attrs {:truth :clojure}))
-         (if both-end none r) (when keep? p)]))))
+            of (fn [a b p] (let [r (fresh)]
+                             [[(mk-op [r] 'scf.if [tv] :regions [(region-of [] a yield-op) (region-of [] b yield-op)] :attrs {:truth :clojure})]
+                              (if both-end none r) p]))
+            [o r p] (of a b (when keep? p))]
+        ;; given as a reference, a literal of its own class (box) keeps it: (if x Opcodes/ACC_PUBLIC 0) an Integer or a Long
+        (cond-> [(into (vec to) o) r p]
+          (and keep? (some (comp own-class? meta) [a b])) (with-meta {::as-ref [1 #(of (box a) (box b) nil)]}))))))
 
 (defn- lower-try [env n]
   (let [body (box (lower env (:tryExpr n)))
@@ -644,8 +652,11 @@
                                                         (= :virtual (dispatch-of m)) (assoc :non-null true)))]
                         [(into to o) r]))]
         (if (terminated? vs) [(into to ao) none nil]
-          (let [[o r p] (op1 'obj.call (into [tv] vs) {:member (member (.getDeclaringClass m) (.getName m)) :desc (method-desc m)
-                                                       :dispatch (dispatch-of m)} (ret-prim (.getReturnType m)))]
+          (let [[o r p] (op1 'obj.call (into [tv] vs) (cond-> {:member (member (.getDeclaringClass m) (.getName m)) :desc (method-desc m)
+                                                               :dispatch (dispatch-of m)}
+                                                        ;; an interface a build compiles: its calls look at the target first
+                                                        (and *facts* (= :interface (dispatch-of m))) (assoc :clojure.args (count ao)))
+                                    (ret-prim (.getReturnType m)))]
             [(-> to (into ao) (into o)) r p])))
       ;; a resolved member c2j calls by reflection: of its declaring class (Reflector.invokeInstanceMethodOfClass, CR9-36)
       m

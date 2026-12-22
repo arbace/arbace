@@ -227,6 +227,12 @@
             (and o (= 'place.cell (:op o))) (recur (inc j) (conj pre o) fns)
             :else (refuse :letfn "a letfn's cells are not set by its fns in order")))))))
 
+(def ^:private ^:dynamic *made-at-run-time?* "c2j's runtime-class? of a class, for the region being shaped." (constantly false))
+
+(def ^:private ^:dynamic *build-interface?*
+  "Is the class of this name an interface the build compiles (c2j's compiled-interface?), for the region being shaped?"
+  (constantly false))
+
 (defn- proto-var
   "The var name of a protocol's fn whose call compiled code makes on the target's own method (InvokeExpr): [VAR INTERFACE METHOD],
   or nil."
@@ -234,12 +240,15 @@
   (let [i (.indexOf nm "/") v (find-var (symbol (subs nm 0 i) (subs nm (inc i)))) pvar (when v (:protocol (meta v)))]
     (when (and pvar (pos? nargs))
       (let [p @pvar on (:on p) c (when on (try (class-named (str on)) (catch Throwable _ nil)))]
-        (when c
+        (when (and c (not (*made-at-run-time?* c)))
           (let [mk (get (:method-map p) (keyword (str (.-sym ^arbace.lang.Var v))))
                 ms (when mk (filterv #(and (= (munge (name mk)) (.getName ^java.lang.reflect.Method %))
                                            (= (dec nargs) (.getParameterCount ^java.lang.reflect.Method %)))
                                      (.getMethods c)))]
-            (when (= 1 (count ms)) [v c (first ms)])))))))
+            (when (= 1 (count ms))
+              (when (some #(.isPrimitive ^Class %) (cons (.getReturnType ^java.lang.reflect.Method (first ms)) (.getParameterTypes ^java.lang.reflect.Method (first ms))))
+                (refuse :proto-primitive "a protocol's method of primitive types: " (str (first ms))))
+              [v c (first ms)])))))))
 
 (declare shape-ops)
 
@@ -251,26 +260,33 @@
     (cond-> (assoc o :rs (mapv #(shape-region in? %) (:rs o)))
       (:fns o) (as-> o (let [fns (mapv #(shape-op infn %) (:fns o))] (assoc o :fns fns :rs (vec (mapcat :rs fns))))))))
 
-(defn- shape-protos
-  "ops with a protocol fn's calls as clj.proto (in a fn's code: a top-level form is analyzed with no call sites): its operand the
-  target, its region the code of the other arguments (:clojure.args), which each of its two calls runs after the target is looked at."
-  [ops]
+(defn- shape-calls
+  "ops with the calls that look at their target first as operations of their own, their operand the target, their region the code of
+  the other arguments (:clojure.args), which each of a call's two branches runs after the look: clj.proto, a protocol fn's (in a
+  fn's code: a top-level form is analyzed with no call sites); clj.guard, a method's of an interface the build compiles (SA142)."
+  [infn ops]
   (let [defs (into {} (for [o ops :when (:r o)] [(:r o) o]))
-        call (fn [o]
-               (when (= 'core.call-indirect (:op o))
-                 (let [f (defs (first (:in o))) g (if (= 'obj.cast (:op f)) (defs (first (:in f))) f)]
-                   (when (= 'unit.global-get (:op g))
-                     (when-let [pv (proto-var (:name (:a g)) (dec (count (:in o))))] [pv g (when-not (identical? f g) f)])))))]
+        args-of (fn [o] (long (:clojure.args (:a o) 0)))
+        proto (fn [o]
+                (when (and infn (= 'core.call-indirect (:op o)))
+                  (let [f (defs (first (:in o))) g (if (= 'obj.cast (:op f)) (defs (first (:in f))) f)]
+                    (when (= 'unit.global-get (:op g))
+                      (when-let [pv (proto-var (:name (:a g)) (dec (count (:in o))))]
+                        {:gone #{(:r g) (when-not (identical? f g) (:r f))} :in (rest (:in o))
+                         :o (assoc o :op 'clj.proto :a {:proto pv :dynamic (:dynamic (:a g))})})))))
+        guard (fn [o i ops]
+                (when (and (= 'obj.call (:op o)) (= :interface (:dispatch (:a o))) (*build-interface?* (first (split-member (:member (:a o))))))
+                  ;; the receiver's own check before the arguments (CR9-5): the direct call's cast says it
+                  (let [x (first (:in o)) c (get ops (- i (args-of o) 1)) c? (and c (pos? (args-of o)) (= 'obj.cast (:op c)) (= x (:r c)))]
+                    {:gone (if c? #{x} #{}) :in (cons (if c? (first (:in c)) x) (rest (:in o))) :o (assoc o :op 'clj.guard)})))]
     (loop [i (dec (count ops)) ops (vec ops)]
       (if (neg? i)
         ops
         (let [o (ops i)]
-          (if-let [[pv g f] (call o)]
-            (let [gone #{(:r g) (:r f)} j (- i (long (:clojure.args (:a o) 0)))
-                  [_ x & args] (:in o)
+          (if-let [{:keys [gone in] o' :o} (or (proto o) (guard o i ops))]
+            (let [j (- i (args-of o)) [x & args] in
                   live (fn [os] (vec (remove #(and (:r %) (gone (:r %))) os)))
-                  o' (assoc o :op 'clj.proto :in [x] :a {:proto pv :dynamic (:dynamic (:a g))}
-                              :rs [{:args [] :names {} :ops (conj (live (subvec ops j i)) {:op 'scf.yield :in (vec args) :a {} :rs []})}])
+                  o' (assoc o' :in [x] :rs [{:args [] :names {} :ops (conj (live (subvec ops j i)) {:op 'scf.yield :in (vec args) :a {} :rs []})}])
                   before (live (subvec ops 0 j))]
               (recur (dec (count before)) (into (conj before o') (subvec ops (inc i)))))
             (recur (dec i) ops)))))))
@@ -302,7 +318,7 @@
                  ops)))))
 
 (defn- shape-ops [infn ops]
-  (let [ops (fold-constants (cond-> (vec ops) infn shape-protos)) n (count ops)]
+  (let [ops (fold-constants (shape-calls infn (vec ops))) n (count ops)]
     (loop [i 0 out []]
       (if (< i n)
         (let [o (ops i) a (get ops (+ i 1)) b (get ops (+ i 2))
@@ -375,6 +391,9 @@
                                                 (let [d (.get defs (first in))] (when (case-key-op? d) (use blk (first (:in d)))))
                                                 (doseq [x rs] (blk-ops x r loop)))
                                    clj.proto (do (all "L") (put r "L") (blk-ops (first rs) nil nil))
+                                   clj.guard (let [[ps ret] (desc-parts (:desc a))]
+                                               (all "L") (doseq [[v p] (map vector (:in (peek (:ops (first rs)))) ps)] (put v (rep p))) (put r (rep ret))
+                                               (blk-ops (first rs) nil nil))
                                    obj.closure (do (put r "L") (doseq [x rs] (doseq [v (:args x)] (put v "L")) (blk-ops x nil nil)))
                                    (obj.object unit.class)
                                    (do (when r (put r "L"))
@@ -414,6 +433,8 @@
   (let [go (fn go [f]
              (let [h (when (seq? f) (first f)) keep (fn [x] (with-meta x (meta f))) lst (fn [x] (concat (butlast x) [(go (last x))]))]
                (cond
+                 ;; a call by reflection: its value is a box already
+                 (::boxed (meta f)) (::boxed (meta f))
                  (= h 'if) (let [[_ c a b] f] (keep (list 'if c (go a) (go b))))
                  (and (= h 'let) (::let (meta f))) (keep (lst f))
                  (= h 'loop) (keep (lst f))
@@ -527,7 +548,7 @@
           (recur (dec i)
                  (if bound
                    (if (and (seq? body) (= 'let (first body)) (::let (meta body)))
-                     (with-meta (list 'let (into [sym form] (second body)) (nth body 2)) {::let true})
+                     (with-meta (list 'let (into [sym form] (second body)) (nth body 2)) (assoc (select-keys (meta body) [::guard]) ::let true))
                      (with-meta (list 'let [sym form] body) {::let true}))
                    (if (and (seq? body) (= 'do (first body)) (::do (meta body)))
                      (with-meta (apply list 'do form (rest body)) {::do true})
@@ -575,6 +596,35 @@
   #{"java.lang.Boolean/booleanValue" "java.lang.Character/charValue" "java.lang.Number/longValue" "java.lang.Number/doubleValue"
     "java.lang.Number/intValue" "arbace.lang.IObj/withMeta"})
 
+(defn- unconverted
+  "Region r, a guarded call's arguments, with none converted to its parameter's primitive type: a call by reflection makes that
+  conversion itself, of the argument the source gives."
+  [r]
+  (let [ops (:ops r) defs (into {} (for [o ops :when (:r o)] [(:r o) o])) y (peek ops)
+        conv? (fn [d] (and d (or (= 'num.conv (:op d))
+                                 (and (= 'obj.call (:op d)) (re-matches #"arbace\.lang\.RT/(unchecked)?(int|long|double|float|short|byte|char|Int|Long|Double|Float|Short|Byte|Char)Cast"
+                                                                        (str (:member (:a d))))))))
+        gone (set (filter #(conv? (defs %)) (:in y)))]
+    (assoc r :ops (conj (vec (remove #(contains? gone (:r %)) (pop ops))) (assoc y :in (mapv #(if (gone %) (first (:in (defs %))) %) (:in y)))))))
+
+(declare emit-op)
+
+(defn- guard-let [bs f] (with-meta (list 'let bs f) {::let true ::guard true}))
+
+(defn- branches
+  "How a call that looks at its target first makes its branches: (fn [REGION CALLEE CLS F]), the form (F CALLEE ARGS) of the
+  arguments' entries, after their code. The code is made for each: what one binds or flags is not there in the other. What is
+  called, cls's (nil: none), goes before that code, by a name where the code is not in the call."
+  [ctx]
+  (let [env ^HashMap (:env ctx) flagged ^HashSet (:flagged ctx) flagged0 (HashSet. flagged)]
+    (fn [region callee cls f]
+      (let [st (volatile! []) ops (:ops region) mine (HashSet. ^HashSet flagged0) ctx (assoc ctx :env (HashMap. env) :flagged mine)]
+        (doseq [p (pop ops)] (emit-op ctx st p))
+        (.addAll flagged mine)
+        (let [args (:xs (take-ops ctx st (:in (peek ops)))) callee (when cls (list 'cast cls callee))
+              s (when (and cls (seq @st)) (with-meta (gs ctx "callee-") {:tag cls})) form (f (or s callee) args)]
+          (block-form (if s (into [{:form callee :bound true :sym s}] @st) @st) form))))))
+
 (defn- emit-call [ctx st {:keys [in a] :as o}]
   (let [{:keys [^String member ^String desc dispatch]} a
         [ps ret] (desc-parts desc) t (rep ret) pcs (mapv desc-class ps)
@@ -589,9 +639,10 @@
       (env-put ctx (:r o) {:const (:const (xs 0))})
 
       (contains? box-members [member desc])
-      (push ctx st o (if (:clojure.leaves a) (box-leaves ctx (:form (xs 0)) (first ps)) (box (:form (xs 0)) (first ps))) "L" eff
-            ;; what it boxes, for a call taking it unboxed (link-site)
-            (when-not (:clojure.leaves a) {:raw (:form (xs 0)) :raw-ty (first ps)}))
+      (let [leaves? (or (:clojure.leaves a) (::guard (meta (:form (xs 0)))))]
+        (push ctx st o (if leaves? (box-leaves ctx (:form (xs 0)) (first ps)) (box (:form (xs 0)) (first ps))) "L" eff
+              ;; what it boxes, for a call taking it unboxed (link-site)
+              (when-not leaves? {:raw (:form (xs 0)) :raw-ty (first ps)})))
 
       (= dispatch :static)
       (let [m (find-method member desc)
@@ -1117,19 +1168,31 @@
       clj.proto
       (let [{[x] :xs} (take-ops ctx st in) [v ^Class on ^java.lang.reflect.Method m] (:proto a)
             g (gs ctx "target-") c (@#'e/const-field ctx v 'arbace.lang.Var)
-            ;; what is called, cls's, before the arguments' code: by a name where that code is not in the call
-            call (fn [callee cls f]
-                   (let [st (volatile! []) ops (:ops (first rs))]
-                     (doseq [p (pop ops)] (emit-op ctx st p))
-                     (let [args (:xs (take-ops ctx st (:in (peek ops)))) callee (list 'cast cls callee)
-                           s (when (seq @st) (with-meta (gs ctx "callee-") {:tag cls})) form (f (or s callee) args)]
-                       (block-form (if s (into [{:form callee :bound true :sym s}] @st) @st) form))))]
+            call (branches ctx) args (first rs)]
         (push ctx st o
               (list 'let [(tag g "L") (:form x)]
                     (list 'if (list 'and (list 'instance? (e/type-sym on) g) (list 'not (list 'arbace.lang.Compiler$AOT/isDyn g)))
-                          (call g (e/type-sym on) (fn [x args] (e/instance-call-form m x (arg-forms ctx args (.getParameterTypes m) false))))
-                          (call (list (if (:dynamic a) '.get '.getRawRoot) c) 'arbace.lang.IFn (fn [x args] (list* '.invoke x g (map :form args))))))
+                          (call args g (e/type-sym on) (fn [x args] (e/instance-call-form m x (arg-forms ctx args (.getParameterTypes m) false))))
+                          (call args (list (if (:dynamic a) '.get '.getRawRoot) c) 'arbace.lang.IFn (fn [x args] (list* '.invoke x g (map :form args))))))
               "L" true))
+      ;; an object of a class made at run time implements the interface by name alone (its Go type is the runtime's Dyn): called by
+      ;; reflection
+      clj.guard
+      (let [{[x] :xs} (take-ops ctx st in) g (gs ctx "target-") [ps ret] (desc-parts (:desc a)) t (rep ret)
+            m ^java.lang.reflect.Method (find-method (:member a) (:desc a)) call (branches ctx) args (first rs)]
+        (push ctx st o
+              (guard-let [(tag g "L") (:form x)]
+                    (list 'if (list 'and (list 'some? g) (list 'arbace.lang.Compiler$AOT/isDyn g))
+                          (call (unconverted args) nil nil
+                                (fn [_ xs]
+                                  (let [r (list (with-meta 'arbace.lang.Reflector/invokeInstanceMethod {:param-tags '[java.lang.Object java.lang.String java.lang.Object/1]})
+                                                g (.getName m) (list 'new 'java.lang.Object/1 (mapv #((if (::guard (meta (:form %))) (partial box-leaves ctx) box) (:form %) (:ty %)) xs)))]
+                                    (if (or (= "L" t) (= "V" ret)) r (vary-meta (@#'e/unbox-arg ctx r (.getReturnType m)) assoc ::boxed r)))))
+                          (call args g (e/type-sym (.getDeclaringClass m))
+                                (fn [x xs] (let [f (e/instance-call-form m x (arg-forms ctx xs (mapv desc-class ps) false))]
+                                             ;; no value: nil in both
+                                             (if (= "V" ret) (list 'do f nil) f))))))
+              t true))
       obj.call (emit-call ctx st o)
       obj.new (let [ps (mapv desc-class (first (desc-parts (:desc a)))) {:keys [xs]} (take-ops ctx st in ps) c (class-named (:class a))]
                 (push ctx st o (list* (with-meta (symbol (str (e/type-sym c) ".")) (tagm (mapv e/type-sym ps))) (arg-forms ctx xs ps false)) "L" true))
@@ -1213,9 +1276,12 @@
   "One top-level form's region (its op form) compiled: {:code FORM :classes {NAME RECORD} :pools {TOP POOL}}, the code the body
   of its unit method in loader class lname. c2j-ctx, when given, is arbace.c2j.emit's context of the unit being compiled (its
   :classes, :pools, :cls, :fn-names, :base ...): the form's classes are named beside, and put in, those of the source, their lines
-  and the constants' relative to :base as c2j's (DHS5); :live, the analyzer's objects by the unit's names (live-of)."
+  and the constants' relative to :base as c2j's (DHS5); :live, the analyzer's objects by the unit's names (live-of); :in-fn, the form
+  is the body of a fn (c2j's unit of kind 1), its calls analyzed as a fn's are."
   [lname source region & [c2j-ctx]]
-  (let [region (shape-region false (parse-region region))
+  (let [region (binding [*made-at-run-time?* (if-let [rt (:runtime-classes c2j-ctx)] #(@#'e/runtime-class? % c2j-ctx) (constantly false))
+                 *build-interface?* #(= :interface (:kind (get (some-> (:classes c2j-ctx) deref) %)))]
+                 (shape-region (boolean (:in-fn c2j-ctx)) (parse-region region)))
         f (facts region)
         {:keys [classes pools] :as c} (merge {:classes (atom {}) :pools (atom {}) :source source :runtime-classes (atom #{})} c2j-ctx)
         ctx (merge c f {:env (HashMap.) :named (HashMap.) :flagged (HashSet.) :member-of (receiver-classes region) :yields (yields region)
@@ -1257,7 +1323,7 @@
   [takes? refused!]
   {:takes? takes?
    :code (fn [ctx x k line]
-           (let [src (:src ctx) classes @(:classes ctx) sites (when e/*link* @e/*link*)
+           (let [src (:src ctx) classes @(:classes ctx) pools (into {} (map (fn [[t p]] [t @p])) @(:pools ctx)) sites (when e/*link* @e/*link*)
                  ^java.util.ArrayList log (:class-log ctx) logged (when log (.size log))]
              (try [(form-code ctx src x (boolean (:unchecked-math ctx)))]
                   (catch arbace.lang.ExceptionInfo x
@@ -1266,6 +1332,7 @@
                                     (:core/cljemit d) (str "emit " (name (:core/cljemit d)))
                                     :else (throw x))]
                       (reset! (:classes ctx) classes)
+                      (doseq [[t p] @(:pools ctx)] (if-let [v (pools t)] (reset! p v) (swap! (:pools ctx) dissoc t)))
                       (when sites (reset! e/*link* sites))
                       (when log (while (> (.size log) (long logged)) (.remove log (int (dec (.size log))))))
                       (reset! (:temps ctx) 0)

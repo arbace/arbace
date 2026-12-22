@@ -9,7 +9,10 @@
 ;; - the fixtures track's, test/jvm/fixtures/b2j/NAME.ae (when present): b2j's run against expected.edn's plain expectation, the
 ;;   JVMS's (never :loader-differs; :unspecified either way); a fixture the JVMS rejects (:rejects) passes when b2j refuses it
 ;;   (kind verify); one whose bootstrap the loader does not resolve either (its expectation the loader's LinkageError) is
-;;   REFUSED, b2j's classed refusal, not a failure;
+;;   REFUSED, b2j's classed refusal, not a failure; where b2j's lifted forms keep less than the class file and the spec allows
+;;   their run, :b2j-differs {:stdout ... :why ...} states it (its :status and :stderr-first-line when they differ too), which
+;;   b2j's run is judged against when it misses the plain expectation (jv-loader-1220: line-numbers, a frame's line unavailable
+;;   to the lifted forms; a run that meets the plain one passes, asking to drop the key);
 ;; - the negative controls: each case's lifted run judged against the next case's loader run (where the two differ) must fail.
 ;;
 ;;   EXE test/jvm/b2j/units.ae make DIR                 the cases and fixtures assembled into DIR/cases/NAME, DIR/fixtures/NAME
@@ -102,8 +105,9 @@
     (not= (:stdout l) (:stdout b)) (str "stdout differs: " (pr-str (subs (:stdout b) 0 (min 300 (count (:stdout b))))))
     (not= (frames-out (:stderr l)) (frames-out (:stderr b))) (str "stderr differs: " (pr-str (first-line (:stderr b))) " against " (pr-str (first-line (:stderr l))))))
 
-(defn judge-fixture
-  "[verdict why] of b2j's run b of a fixture expected e: :pass, :refused (a classed refusal where the loader fails too), :fail."
+(defn- judge-plain
+  "[verdict why] of b2j's run b of a fixture expected e (its :b2j-differs aside): :pass, :refused (a classed refusal where the
+  loader fails too), :pending, :fail."
   [e b]
   (let [line (first-line (:stderr b))]
     (cond
@@ -123,6 +127,22 @@
       (not= (:stdout e) (:stdout b)) [:fail (str "stdout " (pr-str (:stdout b)) ", expected " (pr-str (:stdout e)))]
       (not= (:stderr-first-line e) line) [:fail (str "stderr " (pr-str line) ", expected " (pr-str (:stderr-first-line e)))]
       :else [:pass (when (:unspecified e) "unspecified: either way")])))
+
+(defn judge-fixture
+  "[verdict why] of b2j's run b of a fixture expected e: :pass, :refused (a classed refusal where the loader fails too), :fail;
+  a fixture's :b2j-differs (b2j's run where the lifted forms keep less and the spec allows it) judged after the plain
+  expectation: b2j's run that meets the plain one passes, its why asking to drop :b2j-differs (as fixtures_b2j.ae's verdict
+  asks to drop :loader-differs; main's review of java-loader-1220, L7: carrying the line table, item 308, then passes)."
+  [e b]
+  (let [d (:b2j-differs e)
+        [k :as v] (judge-plain e b)]
+    (cond
+      (nil? d) v
+      (= :pass k) [:pass "b2j now keeps the class file's run: drop :b2j-differs"]
+      :else (let [[k2 w2 :as v2] (judge-plain (merge e (select-keys d [:status :stdout :stderr-first-line])) b)]
+              (if (= :pass k2)
+                [:pass (str "b2j differs: " (:why d))]
+                (if (= :fail k2) [:fail (str w2 " (against :b2j-differs)")] v2))))))
 
 (defn check [dir & only]
   (let [only (set only)

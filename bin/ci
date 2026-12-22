@@ -112,9 +112,24 @@ case $cmd in
   c2j-check) exec "$root/bin/lib/ci/c2j-check" "$@" ;;
   cinterp-check) exec "$root/bin/lib/ci/cinterp-check" "$@" ;;
   judge-test)
-    cd "$root" && arbace_tool -p "$root/test" -e "(require 'c.judge-test) (let [r (arbace.test/run-tests 'c.judge-test)] (shutdown-agents) (System/exit (if (zero? (+ (:fail r) (:error r))) 0 1)))" 2>&1 \
-      | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; } | head -c 200000
-    exit "${PIPESTATUS[0]}" ;;
+    # the whole output to a file first, then at most 200000 bytes of it shown and the summary always after (queue 450: an
+    # assertion that printed whole records cut the summary, and the run ended on SIGPIPE); a cut output's file is kept. A
+    # failure's or an error's report printed with *print-level* 10 and *print-length* 50 (the code under test prints whole):
+    # a deep value's dump overflowed the stack and ended the run with no summary (task 892's merge)
+    log=$(mktemp "$TMPDIR/ci-judge-test.XXXXXX")
+    st=0
+    (cd "$root" && arbace_tool -p "$root/test" -e "(require 'c.judge-test) (let [r (binding [arbace.test/report (let [rep arbace.test/report] (fn [m] (if (#{:fail :error} (:type m)) (binding [*print-level* 10 *print-length* 50] (rep m)) (rep m))))] (arbace.test/run-tests 'c.judge-test))] (shutdown-agents) (System/exit (if (zero? (+ (:fail r) (:error r))) 0 1)))") \
+      > "$log" 2>&1 || st=$?
+    { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$log" || true; } > "$log.shown"
+    if [ "$(wc -c < "$log.shown")" -le 200000 ]; then
+      cat "$log.shown"; rm -f "$log" "$log.shown"
+    else
+      head -c 200000 "$log.shown"
+      printf '\nbin/ci judge-test: the output cut at 200000 bytes, the whole in %s\n' "$log.shown"
+      grep -E '^(Ran [0-9]+ tests|[0-9]+ failures, [0-9]+ errors)' "$log.shown" || true
+      rm -f "$log"
+    fi
+    exit "$st" ;;
   selfcheck-controls) . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1; exec "$root/bin/lib/ci/selfcheck-controls" "$@" ;;
   divergences) arbace_tool -m arbace.c.run "$root/test/c/host" divergences test/c/check-linux-amd64.edn test/c/divergences.edn ;;
   aot) arbace_tool -m arbace.c.cf2g translate "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$2" ;;
