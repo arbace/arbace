@@ -2,6 +2,17 @@
 ;; grown storage, what the testsuite does not reach. A script of bin/core-kernel wasm-flat --controls: wasm-flat-controls.txt names
 ;; its rows more#K. Its native run is also held to a number of the evaluator's steps (more-steps there).
 
+;; a memory and a table of no size, the first storage the program asks the layer for
+(module $E
+  (memory 0 2)
+  (table 0 4 externref)
+  (func (export "size") (result i32 i32) (memory.size) (table.size))
+  (func (export "grow") (result i32 i32 i32)
+    (memory.grow (i32.const 1)) (table.grow (ref.null extern) (i32.const 2)) (i32.store (i32.const 65532) (i32.const 7)) (i32.load (i32.const 65532))))
+(assert_return (invoke $E "size") (i32.const 0) (i32.const 0))
+(assert_return (invoke $E "grow") (i32.const 0) (i32.const 0) (i32.const 7))
+(assert_return (invoke $E "size") (i32.const 1) (i32.const 2))
+
 ;; a chain of a million tail calls through two modules: ping through a table, pong a direct call of an import; every class of
 ;; value a parameter, two results
 (module $X
@@ -137,3 +148,22 @@
     (i32.add (i32.load $b (i32.const 2000000)) (global.get $n))))
 (assert_return (invoke $G "pages") (i32.const 22100))
 (assert_return (invoke $G "mix" (i32.const 20000)) (i32.const 200030000))
+
+;; a call through a reference may reach any function: a growth in one is seen by its caller's caller, and a recursion through one
+;; is counted
+(module $R
+  (type $v (func))
+  (type $d (func (param i32) (result i32)))
+  (memory 1 60)
+  (elem declare func $grow $down)
+  (func $grow (type $v) (drop (memory.grow (i32.const 1))))
+  (func $byref (call_ref $v (ref.func $grow)))
+  (func (export "grown") (result i32) (call $byref) (i32.store (i32.const 70000) (i32.const 42)) (i32.load (i32.const 70000)))
+  (func $down (type $d)
+    (if (result i32) (local.get 0)
+      (then (i32.add (i32.const 1) (call_ref $d (i32.sub (local.get 0) (i32.const 1)) (ref.func $down))))
+      (else (i32.const 0))))
+  (func (export "down") (param i32) (result i32) (call $down (local.get 0))))
+(assert_return (invoke $R "grown") (i32.const 42))
+(assert_return (invoke $R "down" (i32.const 15000)) (i32.const 15000))
+(assert_exhaustion (invoke $R "down" (i32.const 25000)) "call stack exhausted")
