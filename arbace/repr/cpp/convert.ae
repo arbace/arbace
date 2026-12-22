@@ -2613,12 +2613,15 @@
          (mapv (fn [b] [(sorted (filter acc b)) (head-decl (vec (remove acc b)) {:param? true})]) (split-items (vec (rest bs))))]))))
 
 (defn- head-enum [items]
-  (let [items (vec items) ki (first (filter #(vector? (get items (inc (long %)))) (keep-indexed (fn [i x] (when (contains? class-keys x) i)) items)))
-        ;; the attributes after the key first: an enumeration's, as a class's
-        items (if ki (into [(items (inc (long ki)))] (into (subvec items 0 (inc (long ki))) (subvec items (+ (long ki) 2)))) items)]
+  (let [items (vec items)]
+    ;; (enum-header-1222: the template header of a member enumeration defined outside its class first, its attributes then: moved before
+    ;; the header, they hid it, and `class` against the print's `typename` was a difference, :key's (2f88a4eee with 855's headers))
     (if (and (= "template" (first items)) (vector? (second items)))
       [:template (second (head-decl (subvec items 0 2) {})) (head-enum (subvec items 2))]
-      (let [[l r] (split-with #(not= ":" %) items)
+      (let [ki (first (filter #(vector? (get items (inc (long %)))) (keep-indexed (fn [i x] (when (contains? class-keys x) i)) items)))
+            ;; the attributes after the key first: an enumeration's, as a class's
+            items (if ki (into [(items (inc (long ki)))] (into (subvec items 0 (inc (long ki))) (subvec items (+ (long ki) 2)))) items)
+            [l r] (split-with #(not= ":" %) items)
             [as l] (pull-attrs (vec l) nil false) l (vec l)
             t (when (seq r) (head-decl (vec (rest r)) {:param? true}))]
         [:enum as l (if (and (norm? :enum-int) (nil? t) (some #{"class" "struct"} l)) (head-decl ["int"] {:param? true}) t)]))))
@@ -2926,7 +2929,11 @@
   with, of any kind (`[[gnu::packed]] alignas(8) int a;`), so that its text has them; and, but for a declaration whose headers another form has (`covered`), the
   template headers its node begins after (header-begin)."
   [n covered]
-  (let [b (when (plain (:begin (:range n))) (decl-begin n))
+  ;; (enum-header-1222: a member enumeration defined outside its class whose node begins in a macro, `template <...> EN : int { e };`
+  ;; with `#define EN enum TT<X>::E`, from its header's begin, :_tbegin, as with-header gives it: its item's extent began at the
+  ;; macro, the header's tokens were a second, unplaced text (e7663de48's fill-gaps), and the print wrote the header twice)
+  (let [n (if-let [tb (when-not covered (:_tbegin n))] (assoc-in n [:range :begin] tb) n)
+        b (when (plain (:begin (:range n))) (decl-begin n))
         h (when b (lead-begin (or (anonymous-head n) (if covered b (header-begin b)))))]
     (if (and h (< (long h) (long b))) (assoc-in n [:range :begin :offset] (tok-off h)) n)))
 
