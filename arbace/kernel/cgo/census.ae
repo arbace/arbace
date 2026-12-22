@@ -191,6 +191,21 @@
   [ps bs]
   (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))] b)))
 
+(defn- openable?
+  "Whether the raiser's flatten-into-blocks opens block operation p for a label in it: an if, a scope, a loop (CR4b-Q21 (a))
+  unless its init declares (a Go for's own variable)."
+  [p]
+  (or (#{"scf.if" "scf.scope"} (oname p))
+      (and (= "scf.for" (oname p))
+           (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
+                      (rest (first (regions p))))))))
+
+(defn- nested-cases
+  "The case labels of a function's walk not directly in their switch, each the blocks' operations between."
+  [ops]
+  (for [[o ps] ops :when (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))]
+    (take-while #(not= "scf.switch" (oname %)) (rseq ps))))
+
 (defn- goto-into-block?
   "A cf.br whose label stands in a C block not enclosing the jump that the raiser cannot open (Go's goto cannot enter a block;
   the raiser hoists every declaration and splices let scopes, so only a real C block counts: §14.4). Since queue 822
@@ -198,12 +213,7 @@
   loop whose init declares nothing (CR4b-Q21 (a)): only a switch's block, a statement expression's, such a loop's or another
   region on the way is the cause."
   [ops]
-  (let [;; a loop opens too (CR4b-Q21 (a)) unless its init declares (a Go for's own variable)
-        openable? (fn [p] (or (#{"scf.if" "scf.scope"} (oname p))
-                              (and (= "scf.for" (oname p))
-                                   (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
-                                              (rest (first (regions p))))))))
-        labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
+  (let [labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
                           [(second (un (:c.form (attrs o))))
                            (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
                                   [p b]))]))]
@@ -283,7 +293,9 @@
                   (conj :computed-goto)
                   (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
                   (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)
-                  (some (fn [[o ps]] (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))) ops)
+                  ;; a case label inside a block: jumps, its blocks opened as a goto's are (CR4b-Q31), but in a block that
+                  ;; does not open
+                  (some #(not-every? openable? %) (nested-cases ops))
                   (conj :case-in-nested-block)
                   (goto-into-block? ops) (conj :goto-into-block)
                   (jump-out-of-stmt-expr? ops) (conj :jump-out-of-stmt-expr))
@@ -352,6 +364,8 @@
                                  calls))
      ;; labels as values cgo takes (no cause since queue 822, CR4b-Q22): c2r's dispatch tier (§15.2's D) is its own still
      :labels-taken (boolean (or (has "cf.indirect-br") (has "core.label-addr")))
+     ;; a case label inside a block that cgo lowers to jumps (no cause since CR4b-Q31): c2r's dispatch tier is its own still
+     :cases-nested (boolean (seq (nested-cases ops)))
      ;; a __label__ declaration (no cause by itself since queue 863, CR4b-Q28): c2r refuses cstruct's core.form still
      :local-labels (boolean (some local-labels? ops))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
