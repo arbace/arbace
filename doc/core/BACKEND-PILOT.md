@@ -3902,8 +3902,8 @@ passed. The call now branches to its slow path; regs-sample's letter `h` calls s
 
 ### 32.6 The judge
 
-`native-sample --only regs`: **37 judged, 0 failed**. New letters: `h` (calls through pointers, constant quotients and remainders, every window), `f` (joined
-compares, NaNs on either side), `m` and `u` (mappings; a load after munmap). New rows:
+`native-sample --only regs`: **46 judged, 0 failed**. New letters: `h` (calls through pointers, constant quotients and remainders, every window), `f` (joined
+compares, NaNs on either side), `m` and `u` (mappings; a load after munmap), `d` (§32.8's M1). New rows, beside §32.8's and §32.9's:
 
 - the mutant `cc`, a joined branch on the wrong condition;
 - `--cold-near` and `--regs-no-fuse`: another image, the same results;
@@ -3937,7 +3937,35 @@ modes or stages:
 - **n-body's rest**: a call of `root` in the inner loop (about 45 instructions, and every held value stored before it and loaded after: P103), and a NaN
   test after each float operation, which the evaluator's results need. Neither is small.
 
-### 32.8 Decisions (CR12-P107 to CR12-P109; none ruled)
+### 32.8 After part one's review (review-cr12-regs-1222: 445 random programs, 0 wrong)
+
+- **M1: a struct or an `__int128` passed by value in a loop.** The call found too few temporaries and the whole function was refused, since `with-mem!` stored the
+  loop's registers but did not lend them (G8). It lends them now, on both ISAs. The control `--regs-no-lend`: refused as before.
+- **M2: planning grew with the square of a function's jumps.** Whether a loop is entered from outside, and whether a jump is in a loop, were found by going over
+  every jump for every loop. Both now come from one walk that notes the loops around each operation. A switch of 512 cases with gotos is
+  emitted in 26.1 s, with `block` in 20.1 (the review: 128.4 and 21.9); one of 256 in 12.7 and 12.4.
+- **L1: no row ran an operation that is always its step** in a loop with registers. One does now (`--without fbin,cv,cmp`), with its control `--regs-no-step`.
+- **L2: a float register not loaded again after a step** was seen by nothing. The check below refuses it (`--regs-no-freload`).
+- **L3**: a flag given twice, a kind that is none (`--without`) and a function that is none (`--refuse`) are refused by name.
+
+- **The reviewer's kept programs, on this code**: 257 of them, 1,022 native runs with `loop`, `loop` after the passes, and `loop` with random kinds left to the evaluator,
+  each also under a random poll budget: 0 differ. 120 arm64 images of 60 of them pass the check.
+
+### 32.9 The check of registers across Go and across calls
+
+The reviewer's 17 mutants all passed the image checks, which prove shape. One property needs no knowledge of the mapping: where Go enters the code (the body,
+a step's or a yield's resume) and where a native call comes back, **no register but the context's holds anything**. So a register that some way on
+from there reads before it is written is a fault. `lostReg` (check_regs.ae) is that liveness, over the ways on `unpolled` already has, and
+each instruction's registers as the decoder reads them (amd64) or as the checked form gives them (arm64). A call's results may be read where it comes back.
+
+- It refuses `no-reload`, `no-freload`, `no-load` and `edge` on both ISAs, so these controls are now the check's and no longer run.
+- It refuses nothing else: 593 images of both ISAs, 23,772 functions, `off` and allocated, but for the enumeration's own controls; and none of
+  native-sample.core under each of the 75 older control flags, whose rows need their broken code to run.
+- **What it does not see**: a register never stored, or stored too late, two slots in one register, a jump past a transition's moves, a copy read after its
+  variable changed. Those are still the runs' (`no-store`, `no-step`, `share`, `jump`, `alias`, `cc`). To see them the image would have to say which slot
+  each register holds.
+
+### 32.10 Decisions (CR12-P107 to CR12-P110; none ruled)
 
 > **CR12-P107. The loops' check.** (a) A backward branch without a poll taken when no cycle is left without one. (b) Cold paths ending in a poll each. (c) Slow
 > paths in line, as before. Recommended and built: (a). It asks what the poll is for, and refuses everything the old rule refused that loops.
@@ -3947,5 +3975,9 @@ modes or stages:
 
 > **CR12-P109. What next.** (a) Registers across calls (P103 (b) or (c)): n-body's and binary-trees' rest. (b) A window's test once a loop (P106 (b)). Recommended:
 > (a).
+
+> **CR12-P110. The registers' check.** (a) Liveness at the places Go or a call comes back, from the code alone. (b) The mapping written into the image and every store
+> and load checked against it. (c) A run that overwrites the registers at each return to Go. Recommended and built: (a). (b) would see the stores too, and makes the
+> image's format larger; (c) sees only what a test reaches.
 
 **Owed, after the goal**: §30's list, unchanged (`CORE_KERNEL_REGS=loop`), and arm64's runs, which are its host's: here its images are decoded only.

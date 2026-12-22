@@ -94,6 +94,8 @@
         (return (== (subslice t k) "(mem (reg x19)))")))
       (return (and (>= at 0) (<= (+ at size) (* 8 ctxWords)))))))
 
+(go/const ^{:doc "a64Results are the registers a native call's results come in beside x0: x1, x2 (a wide one's) and d0.\n"} a64Results 0x100000006)
+
 (go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): no loop without a poll, subs x26, x26, #1, then b.ne to its target, then\nmovz x0, #CODE and ret, CODE a yield exit resuming at the target, or an exit to Go; any other backward branch only where no way\nthrough the code comes round again (unpolled: a cold path laid out after the code it goes back to, §32). Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
   (let [fs (.-Forms f)]
     (when (>= (.-NEntry f) 0)
@@ -109,12 +111,18 @@
             (return (fmt/Sprintf "poll: the native entry's exit %d is not a yield resuming after it" code))))))
     (let [next (make (slice int) (len fs)) ; each word's ways on, for unpolled
           other (make (slice int) (len fs))
+          ;; for lostReg, as check_x86's
+          to (make (slice int) (len fs))
+          regs (make (slice regSets) (len fs))
+          at (make (map int uint64))
           loose false]
     (range [i form fs]
       (when (not (ctxInA64 form))
         (return (fmt/Sprintf "context: word %d (%s) reaches past the context's %d words" i form ctxWords)))
       (aset next i (+ i 1))
       (aset other i -1)
+      (aset to i -1)
+      (aset regs i (regsA64 form))
       (when (or (== form "(ret)") (strings/HasPrefix form "(br ") (strings/HasPrefix form "(b ") (== i (- (len fs) 1)))
         (aset next i -1))
       ;; a native call comes back at its adr's address: a way on
@@ -123,7 +131,8 @@
           (when (>= j 0)
             (let [(values n err) (strconv/ParseInt (strings/TrimRight (subslice form (+ j 5)) ")") 10 64)]
               (when (and (== err nil) (> n 0) (< (+ i (/ (conv int n) 4)) (len fs)))
-                (aset other i (+ i (/ (conv int n) 4))))))))
+                (aset other i (+ i (/ (conv int n) 4)))
+                (aset at (+ i (/ (conv int n) 4)) a64Results))))))
       (let [(values off ok) (branchOff form)]
         (when (not ok)
           (continue))
@@ -132,6 +141,7 @@
           (when (or (!= (% off 4) 0) (< target 0) (>= target (conv int64 (* 4 (len fs)))))
             (return (fmt/Sprintf "poll: word %d %s branches to %d, not a word of the function" i form target)))
           (aset other i (conv int (/ target 4)))
+          (aset to i (conv int (/ target 4)))
           (when (> off 0)
             (continue))
           (when (or (== i 0) (!= (aget fs (- i 1)) "(subs (reg x26) (reg x26) (imm 1))"))
@@ -156,6 +166,13 @@
                 (for [q (/ to 4)] (< q (/ target 4)) (inc! q)
                   (when (not (slotMoveA64 (aget fs q) false))
                     (return (fmt/Sprintf "poll: word %d %s, between a yield's resume at %d and its back edge's target %d, is no load of a slot" q (aget fs q) to target))))))))))
+    (range [_ x (.-Exits f)]
+      (when (and (not (.-Ret x)) (< (.-Resume x) (conv uint64 (* 4 (len fs)))))
+        (aset at (conv int (/ (.-Resume x) 4)) 0)))
+    (when (and (>= (.-Body f) 0) (< (.-Body f) (* 4 (len fs))))
+      (aset at (/ (.-Body f) 4) 0))
+    (when [(values i b) (lostReg regs next to at)] (and (>= i 0) (> (len (.-Exits f)) 0)) ; (the enumeration's forms have none)
+      (return (fmt/Sprintf "register: %s is read after word %d, where Go or a native call comes back, and nothing has loaded it" (regName b "x" "d") i)))
     (when loose
       (when [i (unpolled next other)] (>= i 0)
         (return (fmt/Sprintf "poll: word %d %s, a back edge to %d, without its poll" i (aget fs i) (* 4 (aget other i))))))))

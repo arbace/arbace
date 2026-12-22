@@ -254,6 +254,22 @@ static int maps(int n, int gone) {
   return fold(s);
 }
 
+/* d: a struct and an __int128 passed by value in a loop that keeps its variables in registers: the call needs more temporaries than
+   the loop leaves free, and has the loop's own while it runs */
+typedef struct { int a, b; double d; } Dv;
+static int dg(Dv s, int k) { return s.a * k + s.b + (int)s.d; }
+static int dh(unsigned __int128 x, int k) { return (int)(x >> 60) ^ k; }
+static int byvalue(int n) {
+  int i, a = 1, b = 2, c = 3; Dv s = { 1, 2, 0.5 };
+  for (i = 0; i < n; i++) { a = a * 5 + b; b ^= a >> 3; a += b & 7; b += a; c += dg(s, a) + b; a ^= c; b -= a; s.b = c; }
+  return fold(a ^ b ^ c);
+}
+static int bywide(int n) {
+  int i, a = 1, b = 2, c = 3; unsigned __int128 w = (unsigned __int128)5 << 70;
+  for (i = 0; i < n; i++) { a = a * 5 + b; b ^= a >> 3; a += b & 7; b += a; c += dh(w, a) + b; a ^= c; b -= a; }
+  return fold(a ^ b ^ c);
+}
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -277,6 +293,7 @@ int main(int argc, char **argv) {
   if (!c || c == 'h') s += pointers(c ? 3000 : 60);
   if (!c || c == 'f') s += joined(c ? 4000 : 80);
   if (!c || c == 'm' || c == 'u') s += maps(c ? 6000 : 200, c == 'u');
+  if (!c || c == 'd') s += byvalue(1000) + bywide(1000);
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }
