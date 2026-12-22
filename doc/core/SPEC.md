@@ -1198,7 +1198,7 @@ core-kernel that change what is compiled or judged, so that no pass of one is st
 
 **The count, and whose runs they are.** The Go is cf2g's by design, so its text cannot say which compiler wrote it. The compiler counts
 what it made (`flatc/*made*`), and the route holds that against the functions and initializers of the program's own commands: `bin/ci
-aot` prints `flat route: 204 of 204 functions ...` and refuses another number; a library unit's manifest holds its count, checked when it
+aot` prints `flat route: 580 of 580 functions and 54 of 54 initializers ...` (threads.c) and refuses another number; a library unit's manifest holds its count, checked when it
 is read; `check --aot` writes each program's into `CORPUS/flat.tsv` as it compiles it, beside `nodes.tsv` and before it, and the judge
 fails a program with no line there, or with unequal numbers, before it judges anything. The same file says that the runs are the
 flat route's: it is made with them and goes with them, so no mark can outlive or precede what it marks. `--resume` and `--judge` by the
@@ -1212,11 +1212,12 @@ forms with their tags, no Go built, musl prebuilt by the route (so a program cos
 | 159 programs: one in 16 of the recorded passes, and every one named for atomics, `volatile` or nested functions | 159 | 0 | 181 s, 4 threads, 2.4 GB |
 | `--musl`: each of musl's units, its manifest too | 1,330 of 1,330 | 0 | 341 s, 4 threads, 4.3 GB |
 | two whole node programs of `go/arbace/clib`, bzip2 and sqlite, musl in them (by hand, `compare-program`) | 2 (1.2 and 19.4 million characters of forms) | 0 | cf2g 3 and 42 s, the route 9 and 156 s; 5.5 GB |
+| 13 LLVM IR modules of llvmi's corpora (`--crop llvm`; one in 40 of the recorded passes, the one that needs the C++ runtime left out) | 13 | 0 | 159 s, 2 threads, 2.6 GB |
 
 Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
 A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
 
-**The sample** (`bin/core-kernel flat-aot-sample`, 341 s from empty caches, 2.2 GB): twelve programs of
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
 `test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
 signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
 run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
