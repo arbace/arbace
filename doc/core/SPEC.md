@@ -11488,14 +11488,14 @@ the core is added and no table of test/core/ changes, so no dialect's version mo
 
 | operation | instructions | the rule (go/arbace/corewasm) |
 |---|---|---|
-| `num.float` `:ty f32`/`f64` | `add sub mul div` | IEEE 754 binary32/binary64, round to nearest even on each operation; a NaN result by Wasm's NaN propagation, made deterministic: the first NaN operand quieted (a canonical NaN stays canonical, an arithmetic one arithmetic), else the canonical NaN, positive (float.ae `arith32`, `arith64`) |
-| `num.math` | `min max` | a NaN operand's NaN quieted; of two zeros `min` -0, `max` +0 |
+| `num.float` `:ty f32`/`f64` | `add sub mul div` | IEEE 754 binary32/binary64, round to nearest even on each operation; a NaN result the generated NaN, the positive canonical NaN whatever the operands (CR11-W19 (c); float.ae `canon32`, `canon64`, its one definition) |
+| `num.math` | `min max` | a NaN operand: the generated NaN; of two zeros `min` -0, `max` +0 |
 | | `abs neg copysign` | the sign bit alone, a NaN's payload kept (non-arithmetic) |
-| | `ceil floor trunc nearest` | a NaN quieted; else the integral value (`nearest` to even, -0 kept) |
-| | `sqrt` | as `num.float` (sqrt of a negative: the canonical NaN; of -0: -0) |
+| | `ceil floor trunc nearest` | a NaN: the generated NaN; else the integral value (`nearest` to even, -0 kept) |
+| | `sqrt` | as `num.float` (sqrt of a negative or a NaN: the generated NaN; of -0: -0) |
 | `num.cmp` `:ty f32`/`f64` | `eq ne lt gt le ge` | IEEE's: a NaN unordered (only `ne` true), -0 equal to +0 |
 | `num.conv` | `convert` (`:from i32`/`i64`, `:signed`) | rounded once to nearest even (an unsigned i64 past int64's range halved with its low bit sticky) |
-| | `demote`, `promote` | rounded to nearest even; a NaN keeps its sign and its payload's leading bits, quieted (canonical stays canonical) |
+| | `demote`, `promote` | rounded to nearest even; a NaN: the generated NaN |
 | | `reinterpret` | the bits |
 | | `trunc-sat` | NaN 0, out of range the bound, else truncated |
 | | `sext` (`:width 8 16 32`) | sign extension (integers, but `num.conv`'s) |
@@ -11515,6 +11515,23 @@ needs no rule of its own.
 **The census.** Each module's log line (CORE_WASM_LOG) carries its leaves by wai's instruction name, `ok N
 INSTR:K,...` (`-` for none). `bin/core-kernel wasm-run-sample` fails when a loaded module's line has no census or when a
 float, bulk-memory or table instruction is among the leaves.
+
+**The generated NaN** (CR11-W19 (c), the user 2026-12-22). Every NaN a float instruction generates is the positive
+canonical NaN, 0x7fc00000 and 0x7ff8000000000000: Wasm 3.0's deterministic profile, defined once in float.ae (`canon32`,
+`canon64`). abs, neg and copysign are bit operations and generate none; reinterpret, loads, stores, select and calls carry
+a NaN's bits unchanged.
+
+**The judge of a NaN (CR11-W32).** The evaluator departs from wai's bits by design: wai stays the host's machine (its
+NaNs the host's arithmetic's).
+- The evaluator's driver (bin/lib/core/wasm-build's copy of wai's light driver) holds a scalar result the testsuite writes
+  `nan:canonical` or `nan:arithmetic` to exactly the positive canonical NaN (corewasm's `DetNaN` in place of the
+  pattern's test; v128's lanes, SIMD on wai's leaves, keep the patterns); wai's driver keeps the specification's patterns.
+- A NaN not generated (a constant's, a load's, reinterpret's, abs's, neg's, copysign's) is compared bit for bit on both
+  sides, as every other value.
+- A generated NaN's bits reaching an integer or a float the row writes exactly: the row's own value decides. The evaluator
+  must meet it; where the row's value is the positive canonical NaN and wai, the host's machine, gives another NaN, judge-run
+  (arbace/kernel/wasm.ae) counts the row in the class `det-nan` (printed with its rows, written to the run's record as
+  `:det-nan` and `:det-nan-ids`), never equal and never a failure; any other disagreement is `different`.
 
 **Products.** Every float product is converted explicitly (`float32(x*y)`, `float64(x*y)`), so that none is fused into a
 multiply-add (queue 675's rule, wai's fma-check).
@@ -11538,11 +11555,37 @@ off, found by the census); the arity refusal off (the decoy's unit then crashes 
 printed package: every product converted, its control (one unconverted) found; no fused instruction in arbace/corewasm.
 The whole testsuite is the main host's.
 
-**The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn:
-an `own` refusal there is a float, bulk-memory or table instruction the evaluator does not take, to be fixed, not recorded);
-`bin/core-kernel wasm-run-sample`.
+**The record refuses an `own` refusal.** `bin/core-kernel wasm --run --record` fails and writes nothing when a row is
+refused in the class `own` (a float, bulk-memory or table instruction the evaluator does not take is to be fixed, not
+recorded); wasm-run-sample's controls `record-own` (a judged run of one row refused `own`: rc 1, nothing written) and
+`record-load` (the same row refused `load`: recorded) hold it.
 
-### 22.9 Decisions A6 adds (CR11-W18 to CR11-W21), not taken: what is built carries the recommended option
+**A6's follow-up (2026-12-22, the review's findings and CR11-W19 (c)).** The sample gains, after the review's two rows (a
+quiet NaN and a signalling one added: `nan:arithmetic`, the evaluator exactly canonical, wai its host's), a module of 42
+rows: a NaN in the second operand alone (f32.add, f64.sub); generated NaNs' bits through reinterpret (two NaN operands, 0/0,
+promote of a NaN), each the positive canonical NaN; f32.convert_i64_u's exact tie 0x8000008000000000 (to even, 0x1p63); and
+the bounds nothing proved yet: memory.copy with d < s, a source out of bounds (memory.copy, table.copy), a length 0 one past
+the end (memory.copy and init, table.fill, copy and init, on both sides of copy and init), two memories (copy, fill and init
+into the second, the first unchanged), and memory64's and table64's address guards (fill, copy, init at 2^64-1).
+
+**Measured (2026-12-22, this host, arm64, 10:06 UTC):** `bin/core-kernel wasm-run-sample`: 8 modules lowered and loaded,
+none with an owned instruction among its leaves; 318 assertions (testsuite 273, msg 45): 315 equal to wai's run, 3 `det-nan`
+(#234: wai i32:7fe00000; #235 and #237: wai i64:7ffc000000000000; the row 0x7fc00000 or 0x7ff8000000000000), 0 different;
+326 rows; the controls 19 and `record-own`, `record-load`, 0 failed (the judge before this change records the `own` row:
+rc 0, the record written); the speed script 0.78 s against 0.67 s (1.17x). Code mutants, each caught: a NaN second operand
+returned (MB: #229, #232, #234); the first operand's payload let through (MA: #36, #229, #234); the old rule (a) whole (#36,
+#229, #232, #234); MA with the driver's patch withheld (only #234 caught: the strict `DetNaN` is what holds #36 and #229);
+memOp's mi and si swapped (#252); memory.copy as a backward loop (#241); fill on memory 0 whatever `:memory` (#255);
+memory.init's 64-bit wrap guard dropped (#263, a crash); u64tof32's sticky bit always set (#238). tools/fmacheck over the
+printed package: every product converted, its control found; no fused instruction in arbace/corewasm.
+
+**The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn;
+it fails on an `own` refusal); `bin/core-kernel wasm-run-sample`. On x86_64 wai's default NaN is negative (x86's "real
+indefinite"), so that run confirms the classes, not the bits: rows #234 to #237 (the two-NaN sums', 0/0's and promote's bits) may come
+out `det-nan` there (on arm64 #234, #235 and #237 do: wai keeps the signalling operand's payload); every evaluator row must
+pass.
+
+### 22.9 Decisions A6 adds (CR11-W18 to CR11-W21, CR11-W32): CR11-W19 ruled (c); the others not taken, what is built carries the recommended option
 
 **DECISION CR11-W18: which operations leave wai's leaves.**
 - (a) **The floats (`num.float`, `num.math`, `num.cmp` at f32 and f64, every `num.conv`), bulk memory (`flat.copy`) and the
@@ -11554,15 +11597,28 @@ an `own` refusal there is a float, bulk-memory or table instruction the evaluato
 - *Recommended: (a).* What the core says about numbers and memory ranges is the evaluator's, as the integers already are;
   SIMD's lanes and GC's subtyping stay the crop's library (CR11-W11's reason, unchanged for them).
 
-**DECISION CR11-W19: a NaN result.**
-- (a) **Wasm's propagation made deterministic: the first NaN operand quieted, else the canonical NaN, positive** (the
-  same bits on every host).
-- (b) The host's arithmetic (Go's float operations, as wai's machine): within the specification, but a default NaN's sign
-  is the host's (positive on arm64, negative on amd64).
-- (c) Always the canonical NaN: also within the specification (a canonical NaN is arithmetic), but an operand's payload
-  is lost.
-- *Recommended: (a).* The evaluator's values do not depend on the host; the testsuite's `nan:canonical` and
-  `nan:arithmetic` hold either way.
+**DECISION CR11-W19: a NaN result. Ruled (c), the user, 2026-12-22.**
+- The freedom: Wasm 3.0 §4.3.3 "NaN Propagation" (document/core/exec/numerics.rst:1044-1063) lets an arithmetic
+  instruction's NaN result be any canonical NaN when every NaN operand is canonical, else any arithmetic NaN; those rules
+  are marked `\exprofiles{DET}`. The deterministic profile (document/core/appendix/profiles.rst:116-124) excludes them:
+  "All NaN values generated by floating-point instructions are canonical and positive."
+- (a) The first NaN operand quieted, else the positive canonical NaN: as first built, deterministic but neither the
+  default profile's host answer nor the deterministic profile's (the review, F1).
+- (b) The host's arithmetic (Go's float operations, as wai's machine): within the default profile, the bits the host's
+  (a default NaN positive on arm64, negative on amd64; a signalling operand first on arm64).
+- (c) **Every generated NaN the positive canonical NaN: Wasm 3.0's deterministic profile.**
+- *Ruled: (c)* (relayed 2026-12-22). Built: float.ae `canon32` and `canon64`, the rule's one definition; abs, neg and
+  copysign unchanged (bit operations).
+
+**DECISION CR11-W32 (A6's judge of a NaN; numbered by main).**
+- (i) Every row against wai's verdict alone: the evaluator's canonical NaN would pass any `nan:` pattern, and a NaN's bits
+  through an integer would differ from wai's on the host's whim.
+- (ii) Wai made deterministic too: its machine and its records move.
+- (iii) **The deterministic profile in the evaluator alone, wai the host's machine:** the evaluator's generated NaNs must
+  be exactly the positive canonical NaN (its driver's `DetNaN`); wai's any NaN the row allows; NaNs not generated bit for
+  bit on both sides; a generated NaN's bits the row writes exactly decided by the row's own value, wai's other NaN there
+  counted `det-nan` (a recorded class with its count and ids), never equal.
+- *Recommended: (iii).* Not ruled: built as recommended.
 
 **DECISION CR11-W20: an owned operation whose operands are not its instruction's.**
 - (a) **Refused (`own`), the unit not registered** (CR11-W15 (a)).
