@@ -799,8 +799,15 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   recorded first (the census: every row of the recorded lists and of the corpora's files that can ask one, read as the round
   trip reads them, the preprocessor's own lookup instrumented; test/cpp/host/has-extra.tsv and cpp/target/probes.tsv). The rule
   is C++'s configuration's (`:has-refuse`, arbace.repr.cpp.host/config); C's reader keeps its 0. pp-check's collector
-  (`--add-missing`, its `:missing` set) still gathers such names instead of refusing. `__has_extension(n)` asks the table's
-  `__has_feature` row, so has-add's key is `__has_feature:n`. **The operand is judged by its tokens** (review 495's F1, as
+  (`--add-missing`, its `:missing` set) still gathers such names instead of refusing. `__has_extension(n)` asks its own row,
+  has-add's key `__has_extension:n` (after-tag 446, review 495's F3: it asked `__has_feature`'s row before, so that
+  `gnu_asm_goto_with_outputs`, an extension and no feature in both compilers, answered 0 where both answer 1); under
+  `-pedantic-errors` it asks `__has_feature`'s, as both compilers answer it there (c-lex.cc's c_common_has_feature). C's
+  configuration asks c/target's own `__has_extension` rows alike. The 61 names the corpora ask (the census of 401's lists, the
+  reader's lookup instrumented, .tmp/for-main/444f) are recorded from g++ 15.2.0 and clang 23.1.5 (q/data/444f;
+  test/cpp/host/has-extra.tsv), the target's from cpp/target/dialect.edn's and clang.edn's `:extensions-on` beside
+  `:features-on`. The table still holds one answer a name, at c++23 with no option (item 446's other halves: `omp::` attributes
+  under -fopenmp, `__has_feature` at other standards). **The operand is judged by its tokens** (review 495's F1, as
   c-lex.cc's c_common_has_attribute and c_common_lex_availability_macro read it): a name; for the three attribute operators also
   a name, the scope and a name, the scope `::` one token, or in C's configuration two `:` with nothing between them (libcpp's
   COLON_SCOPE below C23; never in C++, where `gnu: :noreturn` is no scope). Anything else is gcc's error, answered 0 with no
