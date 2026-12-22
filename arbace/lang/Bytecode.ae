@@ -613,6 +613,7 @@
             (Bytecode/line sb (java-str "R " (aget (.-recordNames cf) i) " " (Bytecode/bin (aget (.-recordDescs cf) i))
                                     (if (some? (aget (.-recordSigs cf) i)) (java-str " " (aget (.-recordSigs cf) i)) "")))
             (recur (unchecked-inc-int i)))))
+      (Bytecode/typeAnnotationLines cf sb)
       (when (> (.length sb) 0)
         (.annotations (Bytecode/host) (.-k bc) (.toString sb)))
       ;; the RuntimeVisible annotations, parsed by jdk26u's AnnotationParser when reflection first asks
@@ -620,6 +621,56 @@
       (Compiler$CFGo/setAnnotationSource (.-cls bc) (BytecodeAnnotations. bc))
       ;; @dev-strip-end
       ))
+
+  ;; JCS271 (b)'s Y and N records (jrt's classdata.ae: TypeAnnotationData's natives, what HotSpot's
+  ;; JVM_GetClassTypeAnnotations, JVM_GetMethodTypeAnnotations, JVM_GetFieldTypeAnnotations and JVM_GetClassConstantPool give
+  ;; jdk26u's TypeAnnotationParser), as the forms' interpreter writes them (arbace.classes.annot's type-annotation-lines): the
+  ;; RuntimeVisibleTypeAnnotations of the class ("Y T"), of its methods ("Y M NAME DESC"), constructors ("Y C DESC") and
+  ;; fields ("Y F NAME") as the class file holds them, in hex, and the constant pool they index: every entry from 1 in index
+  ;; order, a Utf8, Integer, Float, Long or Double as itself (a Long or Double taking two indices) and any other entry an empty
+  ;; Utf8 in its place, which no type annotation names (JVMS 4.7.16, 4.7.20: their indices are Utf8 and the four constants).
+  ;; Before jv-loader-1220 the loader wrote none, and reflection saw no type annotation of a class file's (eval's
+  ;; :type-annotations)
+  (method ^:static typeAnnotationLines ^void [^BytecodeFile cf ^StringBuilder sb]
+    (let [ys (StringBuilder.)]
+      (when (some? (.-typeAnnotations cf)) (Bytecode/line ys (java-str "Y T " (Bytecode/hex (.-typeAnnotations cf)))))
+      (loop [^int i 0]
+        (when (< i (alength (.-methods cf)))
+          (let [m (aget (.-methods cf) i)]
+            (when (and (some? (.-typeAnnotations m)) (not (.equals (.-name m) "<clinit>")))
+              (Bytecode/line ys (java-str "Y " (if (.equals (.-name m) "<init>")
+                                                   (java-str "C " (Bytecode/bin (.-desc m)))
+                                                   (java-str "M " (.-name m) " " (Bytecode/bin (.-desc m))))
+                                          " " (Bytecode/hex (.-typeAnnotations m))))))
+          (recur (unchecked-inc-int i))))
+      (loop [^int i 0]
+        (when (< i (alength (.-fields cf)))
+          (let [f (aget (.-fields cf) i)]
+            (when (some? (.-typeAnnotations f))
+              (Bytecode/line ys (java-str "Y F " (.-name f) " " (Bytecode/hex (.-typeAnnotations f))))))
+          (recur (unchecked-inc-int i))))
+      (when (> (.length ys) 0)
+        (let [tags (.-tags cf)
+              vals (.-vals cf)]
+          (loop [^int i 1]
+            (when (< i (alength tags))
+              (switch (aget tags i)
+                1 (Bytecode/line sb (java-str "N u " (Bytecode/enc (cast String (aget vals i)))))
+                3 (Bytecode/line sb (java-str "N i " (.intValue (cast Integer (aget vals i)))))
+                4 (Bytecode/line sb (java-str "N f " (Float/floatToRawIntBits (.floatValue (cast Float (aget vals i))))))
+                5 (Bytecode/line sb (java-str "N j " (.longValue (cast Long (aget vals i)))))
+                6 (Bytecode/line sb (java-str "N d " (Double/doubleToRawLongBits (.doubleValue (cast Double (aget vals i))))))
+                (Bytecode/line sb "N u \"\""))
+              (recur (if (or (== (aget tags i) 5) (== (aget tags i) 6)) (unchecked-add-int i 2) (unchecked-inc-int i)))))
+          (.append sb (.toString ys))))))
+
+  (method ^:static hex ^String [^byte/1 b]
+    (let [sb (StringBuilder.)]
+      (loop [^int i 0]
+        (when (< i (alength b))
+          (.append sb (.substring (Integer/toHexString (unchecked-add-int 0x100 (bit-and-int (unchecked-int (aget b i)) 0xFF))) 1))
+          (recur (unchecked-inc-int i))))
+      (.toString sb)))
 
   ;; a method's name in messages: "int Foo.bar(int)" (desc its descriptor, n its name, c its class's name)
   (method ^:public ^:static bin2 ^String [^String desc ^String n ^String c]

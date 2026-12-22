@@ -424,6 +424,38 @@
 (deftest complex-postfix-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-postfix-run.c"))))
 
+;; c-complex-1222: a real operand of a complex operation stays real, as gcc 15.2's (z + r keeps an imaginary -0, an infinity times
+;; 2 has no NaN beside it), ++ and -- stepping the real part alone
+(deftest complex-mixed-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-mixed-run.c"))))
+
+;; c-complex-1222: C23 Annex G's products and quotients at gcc 15.2's bits (infinities, NaNs, signed zeros, the formats' ends),
+;; float, double, long double and _Float128
+(deftest complex-annexg-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-annexg-run.c"))))
+
+;; c-complex-1222: the same operations a row each with gcc 15.2's bits, for the other back ends to copy (doc/c/SPEC.md §11.2)
+
+(deftest complex-bits-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-bits-run.c"))))
+
+;; c-complex-1222's review: the operands of a complex operation and of its compound assignment in gcc 15.2's order
+
+(deftest complex-order-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-order-run.c"))))
+
+;; c-complex-1222: GNU's two-operand ?: of a complex, floating or wide operand (refused before)
+(deftest complex-elvis-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-elvis-run.c"))))
+
+;; c-complex-1222: a product or a quotient of complex constants, each part correctly rounded as gcc folds it
+(deftest complex-const-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-const-run.c"))))
+
+;; c-complex-1222: a library function named only in an array size of a declared name is linked
+(deftest vla-size-link-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/vla-size-link-run.c"))))
+
 (declare sh-out-env)
 
 (defn- sh-out
@@ -3128,7 +3160,9 @@
              ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
       (is (= (s14 what) (link text)) text))
     (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
-                  "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"]]
+                  "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"
+                  ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): little-endian, x86-64's own order, built as the attribute's (429)
+                  "#pragma scalar_storage_order little-endian\nstruct s { int i; };\n#pragma scalar_storage_order default\nint main (void) { return 0; }"]]
       (is (string? ((b 'link-text) [((b 'unit-fragment) (do (put-files w {"t.c" text}) (run/read-unit h ["-std=gnu23"] w "t.c")))] :libc-start true)) text))))
 
 (deftest static-functions-kept
@@ -3224,9 +3258,10 @@
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
-  ;; it and only there, gcc's 137 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
+  ;; it and only there, gcc's 145 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
   ;; too (kept-obj-refs: g07 and g08's ug, y01 to y03's), and 884's y01 to y19 with gcc's answers at -std=c23 besides; since item
-  ;; 433 c134's q01 to q14 (data/c134)
+  ;; 433 c134's q01 to q14 (data/c134) and c433's q15 to q19 (data/c433), and
+  ;; item 442's q20 to q22 (data/c442's q01 to q03)
   (let [h (host/load-host "test/c/host")
         dir "test/c/judge/dead-code"
         rows (for [l (rest (str/split-lines (slurp (str dir "/gcc-15.2-amd64.tsv"))))] (str/split l #"\t"))
@@ -3240,12 +3275,15 @@
                               ((resolve 'arbace.c.build/kept-obj-refs) fr))))
         kept? (fn [fr] (boolean (some names (refs fr))))]
     ;; dead/'s 92, queue 884's x01 to x12 (data/880/for-gcc/880-dead) and y01 to y19 (data/884/dead), item 433's q01 to q14
-    ;; (data/c134: q06 and q12 kept)
-    (is (= 137 (count rows)))
-    (is (= [125 12] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
-    (is (= ["q06" "q12"] (map first (filter #(and (str/starts-with? (first %) "q") (= "kept" (second %))) rows))))
+    ;; (data/c134: q06 and q12 kept) and q15 to q19 (data/c433: q17 dropped; the others kept, the controls of 434 and of the goto
+    ;; rule)
+    ;; q20 to q22 (data/c442's q01 to q03, item 442): each dropped
+    (is (= 145 (count rows)))
+    (is (= [129 16] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
+    (is (= ["q06" "q12" "q15" "q16" "q18" "q19"] (map first (filter #(and (str/starts-with? (first %) "q") (= "kept" (second %))) rows))))
     ;; clang 23's -O0 column, recorded beside gcc's and never followed (doc/c/SPEC.md §7.8): 25 kept of the 92, 23 of them differ;
-    ;; of the y's 8 kept (y08 to y13, y17, y19), 7 of them differ; of the q's 8 kept (q01 to q03, q05, q10, q12 to q14), 9 differ
+    ;; of the y's 8 kept (y08 to y13, y17, y19), 7 of them differ; of the q's 15 kept (q01 to q03, q05, q10, q12 to
+    ;; q16, q18 to q22), 12 differ
     ;; (q06 dropped, q08 an error)
     (let [cl (into {} (for [l (rest (str/split-lines (slurp (str dir "/clang-23-amd64.tsv"))))] (vec (take 2 (str/split l #"\t")))))
           g92 (remove #(re-find #"^[xyq]" (first %)) rows)
@@ -3255,7 +3293,7 @@
       (is (= 25 (count (filter #(= "kept" (cl (first %))) g92))))
       (is (= 23 (count (filter #(not= (second %) (cl (first %))) g92))))
       (is (= [8 7] [(count (filter #(= "kept" (cl (first %))) ys)) (count (filter #(not= (second %) (cl (first %))) ys))]))
-      (is (= [8 9] [(count (filter #(= "kept" (cl (first %))) qs)) (count (filter #(not= (second %) (cl (first %))) qs))])))
+      (is (= [15 12] [(count (filter #(= "kept" (cl (first %))) qs)) (count (filter #(not= (second %) (cl (first %))) qs))])))
     (doseq [[p o0] rows]
       (is (= (= "kept" o0) (kept? (frag (str p ".c") "-std=gnu23"))) (str p ": gcc -O0 " o0)))
     ;; -std=c23: y14's _exit is no builtin there, its und kept (gcc's c23 column); clang's recorded
@@ -3319,6 +3357,21 @@
              [kept (str "int f (int x) { if (x == 1) { void *r = __builtin_apply_args (); nowhere (); __builtin_return (r); } return x; }" main)]
              [kept (str "int f (int x) { goto *&&b; a: return x; b: nowhere (); goto a; }" main)]
              [kept (str "int f (int x) { static void *t[] = { &&b }; if (x) goto *t[0]; goto *&&a; b: nowhere (); a: return x; }" main)]
+             ;; item 433's q17 (gcc 15.2's answer data/c433): no computed goto at all, the label its address alone does not reach
+             ;; (dead-code's q17) is reached by a plain goto, kept
+             [kept (str "int f (int x) { static void *t[] = { &&b }; (void) t; if (x) goto b; return x; b: nowhere (); return 0; }" main)]
+             ;; item 442 (gcc 15.2's answers data/c442, dead-code's q20 to q22): a case label outside the index's own type is no
+             ;; case (gimple.cc's preprocess_case_label_vec_for_gimple), dropped; its live controls kept: the other case of the same
+             ;; switch (data/c442's q07), a range the type clips (250 ... 300 of an unsigned char is 250 ... 255), the label's code
+             ;; reached by fall-through or by a goto, and an index of type int (the case's value converted to it)
+             [[] (str "int f (int x) { unsigned char c = x; switch (c) { case 300: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { unsigned char c = x; switch (c) { case 1: nowhere (); break; case 300: x++; } return x; }" main)]
+             [kept (str "int f (int x) { unsigned char c = x; switch (c) { case 250 ... 300: nowhere (); } return x; }" main)]
+             [[] (str "int f (int x) { unsigned char c = x; switch (c) { case 256 ... 300: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { unsigned char c = x; switch (c) { case 1: x++; case 300: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { unsigned char c = x; if (x == 7) goto l; switch (c) { case 300: l: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { switch (x) { case 300: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { unsigned u = x; switch (u) { case -1: nowhere (); } return x; }" main)]
              ;; item 434: a case label reviving a dead body, kept (the label's block keeps the switch's edge): the one a constant
              ;; switch selects and the one item 433's folded index selects (gcc's table has none: the VM's .tmp/for-main/c433/'s
              ;; q15 and q16 ask gcc)
@@ -3488,15 +3541,19 @@
                      ["u227-initarr.c" "the attribute section (\".init_array\") on an object"]
                      ["u227-rsp.c" "a register variable bound to the stack pointer (rsp)"]
                      ;; after-tag 419 (the user's ruling of 2026-12-22): GNU's scalar_storage_order on a structure's definition,
-                     ;; and after a typedef's declarator (gcc gives the typedef's structure type the order)
+                     ;; and after a typedef's declarator (gcc gives the typedef's structure type the order); "big-endian" only since
+                     ;; after-tag 429
                      ["s227-sso.c" "the attribute scalar_storage_order"]
                      ["sso-typedef.c" "the attribute scalar_storage_order"]]]
       (let [u (run/read-unit h ["-std=gnu23"] dir f)
             r (if (= :ok (:status u)) (run/nodes [u]) u)]
         (is (not= :ok (:status r)) f)
         (is (str/includes? (str (:message r)) msg) [f (:message r)])))
-    ;; the controls, built: an object in a section of another name, a block's register variable bound to rbx
-    (doseq [f ["section-plain.c" "register-rbx.c"]]
+    ;; the controls, built: an object in a section of another name, a block's register variable bound to rbx; after-tag 429 (the
+    ;; user's ruling of 2026-12-22 07:26 UTC): scalar_storage_order ("little-endian"), x86-64's own order and no effect in gcc,
+    ;; on a definition (after the keyword, [[gnu::...]]) and after a typedef's declarator
+    ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): #pragma scalar_storage_order little-endian likewise (pragma-little.c)
+    (doseq [f ["section-plain.c" "register-rbx.c" "sso-little.c" "sso-little-typedef.c" "pragma-little.c"]]
       (let [u (run/read-unit h ["-std=gnu23"] dir f)
             r (if (= :ok (:status u)) (run/nodes [u]) u)]
         (is (= :ok (:status r)) [f (:message r)])))))
@@ -3541,8 +3598,8 @@
     (is (= a b) "built twice in one process")
     (is (= a ((resolve 'arbace.c.build/program-text) ((resolve 'arbace.c.build/build-program-direct) [u]))) "the two links")
     (is (not (str/includes? (str a) "Object@")))
-    (is (= ["f.a.1" "f.b.3" "f.clit.2" "f.clit.4" "f.cnt.5" "pa.clit.1" "pb.clit.1"
-            "z.temp.1" "z.temp.2" "z.temp.3" "z.temp.4" "z.temp.5" "z.temp.6" "z.temp.7"]
+    ;; z's product is folded as gcc folds it (c-complex-1222): one temporary, where its operands and partial products had seven
+    (is (= ["f.a.1" "f.b.3" "f.clit.2" "f.clit.4" "f.cnt.5" "pa.clit.1" "pb.clit.1" "z.temp.1"]
            (names a)))
     (put-files w {"a.nodes" (str a)})
     (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/a.nodes"))) "each static its own object")

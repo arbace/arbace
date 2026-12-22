@@ -1129,7 +1129,7 @@ decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds de
 what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
 `dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
 inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
-unit carries). gcc's table is test/c/judge/dead-code/ (137 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+unit carries). gcc's table is test/c/judge/dead-code/ (145 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1405,7 +1405,7 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
   885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
   real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
-  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before). An
+  int one (f2h) fold. GNU's `?:` of a complex operand is built since c-complex-1222 (§11.2; f2g). An
   integer complex quotient folds by const_binop's wide algorithm (C's flag_complex_method is 2, c-opts.cc), each step a
   TRUNC_DIV_EXPR, MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio = c / d, div = d + c ratio, and
   ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
@@ -1494,14 +1494,35 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
     whose destination is the address of one of the function's own labels into a plain edge (tree-cfgcleanup.cc:276-318, "a
     computed goto which has a compile-time determinable destination"). ci reached every label whose address is taken; dead-forms
     now, when the function has computed gotos and each names one of its own labels (none in a nested function), takes each as a
-    goto of its label and the addresses as reaching nothing. A function with no computed goto at all (gcc's make_edges then makes
-    no dispatcher, by the same reading) and one with a computed goto whose destination is not known stay as before: the first is
-    a probe (no answer), the second reaches every such label (`link-134`'s control).
-  `c.judge-test/dead-code-link` holds the fourteen with gcc's and clang's answers (clang 23 keeps eight of them at -O0, nine
-  differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
+    goto of its label and the addresses as reaching nothing. A function with a computed goto whose destination is not known stays as
+    before: it reaches every such label (data/c433's q18, kept; `link-134`'s control). **And with no computed goto at all**
+    (gcc 15.2's answer data/c433 q17, dropped at -O0 and -O2, clang 23 alike: `b`'s address taken in a static initializer, `b:
+    und (1);` reached by no jump): make_edges collects no block for the dispatcher (tree-cfg.cc:986-989, ab_edge_goto empty),
+    handle_abnormal_edges returns before it creates one (tree-cfg.cc:756-764, "If there are none, return early"), so no edge
+    reaches the forced label and tree-cfgcleanup.cc:988-999 deletes its block. dead-forms reads it so: a label's address taken
+    reaches nothing unless a computed goto whose destination is not known is there (one in a nested function counts as not
+    known); a plain goto reaches it as any label (`link-134`'s control).
+  `c.judge-test/dead-code-link` holds the nineteen (data/c134's fourteen, data/c433's five) with gcc's and clang's answers
+  (clang 23 keeps twelve of them at -O0, nine differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
   fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
-  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's table has no such row, and the VM's
-  .tmp/for-main/c433/ asks gcc (q15, q16, with q17 to q19 beside them).
+  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's answers (data/c433) put it in the table
+  too: q15, and q16 under a folded index, kept.
+  **Item 442** (decision 86, gcc 15.2's answers data/c442, main's run of 2026-12-22: q01 to q03 dropped at -O0 and -O2, q04 to
+  q07 kept at -O0; clang 23 keeps all seven at -O0, never followed). **A case label outside the range of the controlling
+  expression's own type is no case.** The C front end keeps the switch's type before promotion (SWITCH_STMT_TYPE, the
+  SWITCH_EXPR's type), and c_add_case_label converts each case's value to the promoted type. gimplify_switch_expr reads that
+  type as the index type (gimplify.cc:2970-2972) and preprocess_case_label_vec_for_gimple (gimple.cc:3314-3400; gimplify.cc:3022)
+  removes a value below its minimum or above its maximum, and a range wholly outside it, and clips a range that overlaps it
+  (`case 250 ... 300` of an `unsigned char` is 250 ... 255). The label stays in the body, so its code is still reached by
+  fall-through or a goto; only the switch's edge to it is gone. dead-forms reads it so (`switch-range`, `case-outside?`): for
+  an index of type `_Bool`, `char`, `signed char`, `unsigned char`, `short` or `unsigned short` (narrower than its promoted
+  type; neither a bit-field, whose own type gcc gives its width, nor an enumeration: no answer), a case whose values, converted to
+  the promoted type, lie wholly outside the type's range does not take the switch's edge. Dead-code's q20 to q22 (data/c442's q01
+  to q03: `case 2` of a `_Bool`, `case 300` of an `unsigned char`, `case -1` of `(unsigned char) n`); `link-134` holds the live
+  controls: the other case of the same switch (data/c442's q07), the clipped range, fall-through and a goto to the label's
+  code, and an `int` or `unsigned` index (the case's value converted to it, in range). data/c442's q04 confirms ci's
+  `*cfv-off*` reading at -O0 (gcc -O2 drops it); convert_single_case_switch (tree-cfgcleanup.cc:84-123) adds no drop at -O0
+  (q05, q06 kept). `*dead-trace*`'s `:case-outside` records each label where it decides.
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
@@ -1805,11 +1826,17 @@ the keyword, after the `}`, `[[gnu::scalar_storage_order (...)]]`) and after a t
 structure or union (gcc's handler gives a TYPE_DECL's type the order). Not refused where gcc ignores it with a warning, as read
 from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; confirmed by
 the oracle tier: gcc 15.2 on data/c419's nine programs, 2026-12-22, each 0, the ignored ones with "'scalar_storage_order' attribute
-ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Either order
-is refused, `"little-endian"` too, though on x86-64 it is the target's own (gcc's `reverse` false, no effect): the ruling names
-the attribute and pr86659-2.c, which writes it. The three torture tests that use it (pr86659-1.c, pr86659-2.c, pr87623.c)
-passed only because their checks don't observe the byte order; their six rows (eval and AOT) are the class
-`scalar-storage-order` (test/c/divergences.edn, deferred). Building the order is after the tag. `_Pragma` was another
+ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Only
+`"big-endian"` is refused since the user's ruling of 2026-12-22 07:26 UTC (after-tag 429, narrowing 419's, which refused both
+orders): `"little-endian"` is x86-64's own order (gcc's `reverse` false, no effect), built as before, and ci's result equals
+gcc's (test/c/judge/refused-227/sso-little.c and sso-little-typedef.c, the controls). An argument that is neither order, gcc's
+error, stays refused (not ruled: the recommendation of after-tag 429's author, since the ruling names only the two orders). The
+torture tests that write the big-endian order (pr86659-1.c, pr87623.c) passed only because their checks don't observe the byte
+order; their four rows (eval and AOT) are the class `scalar-storage-order` (test/c/divergences.edn, deferred). pr86659-2.c,
+which writes `"little-endian"`, is `:pass` at eval and AOT again. The pragma likewise since the user's ruling of 2026-12-22
+09:08 UTC (after-tag 461): `#pragma scalar_storage_order little-endian` is built, as `default` (queue 870), and `big-endian`
+refused by name (test/c/judge/refused-227/pragma-little.c, gcc 15.2 0, the queue's data/c429). gcc 15.2 answered the attribute's
+controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. `_Pragma` was another
 (`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
 by name.
 
@@ -2282,6 +2309,83 @@ item 310: it saved the place's address, so every complex postfix's value was the
 1i, a = i++;` giving `__real__ a` 1 where gcc gives 0). The judge test complex-postfix-run (`bin/ci
 judge-test`) checks 46 values against gcc's.
 
+**Complex arithmetic as gcc's** (c-complex-1222, 2026-12-22; the reference gcc 15.2 on x86-64, -O0 and -O2 alike; each rule a
+judge test of `bin/ci judge-test`, test/c/judge/):
+
+- **A real operand stays real** (complex-mixed-run; c-typeck.cc's build_binary_op, as `complex-arith-cv` folds constants): it is
+  converted to the part type and given no imaginary 0. `z + r`, `r + z` and `z - r` change the real part alone, `r - z` negates
+  the imaginary one, `z * r`, `r * z` and `z / r` take each part by itself; only `r / z` is the quotient of `r + 0i`. So an
+  imaginary -0 is kept, and `(inf + 1i) * 2` is `inf + 2i`, where ci gave `inf + nan i` (`carith`). `++` and `--` are a sum with
+  a real 1: they step the real part alone (an imaginary -0 became +0). Integer parts are `icarith`'s: the 0 changes no value there.
+- **Products and quotients of two complex operands are Annex G's** (complex-annexg-run: C23 G.5.2; gcc calls libgcc's `__mulsc3`,
+  `__muldc3`, `__mulxc3`, `__multc3` and the `__div?c3`): a result of two NaNs beside an operand with an infinite part, an
+  overflowed product or a divisor 0 is recovered as G.5.2.1 and G.5.2.2 say (`cx-mul`, `cx-div`, in the node program: every back
+  end takes them). A quotient's bits are gcc's: a float's (and a `_Float16`'s) parts in double by the textbook formula, rounded
+  once; a double's, a long double's and a `_Float128`'s by Smith's method (R. L. Smith, Algorithm 116, CACM 5(8), 1962) with M.
+  Baudin and R. L. Smith's scaling (A Robust Complex Division in Scilab, arXiv:1210.4539). The code is written from the
+  standard and the papers, no text of libgcc's; its thresholds (max / 2, least normal, epsilon, max / 2 * epsilon) are checked by
+  gcc's bits: a C model of the nodes equals gcc 15.2 on the test's table (7,840 pairs a type, every bit but a NaN's) and on 50
+  million random pairs over the exponents of float, double and long double. ci computed `(ac - bd) + (ad + bc)i` and
+  `((ac + bd) + (bc - ad)i) / (cc + dd)` alone, an infinity squared a NaN and `1e200 (1 + i)` over itself one too.
+- **The rule, for another back end to copy** (cgo's and c2r's own functions; test/c/judge/complex-bits-run.c is its table, 52 rows with
+  gcc's bits, one or more a branch). Every operation rounds to the part type but where said; `inf`, `nan` and `fin` ask one part.
+
+  ```
+  (a + bi) * (c + di):                       ; never fused: arm64's compiler may (Go's x*y + z), so round each product
+    ac = a*c, bd = b*d, ad = a*d, bc = b*c;  x = ac - bd, y = ad + bc
+    if nan(x) and nan(y):
+      r = inf(a) or inf(b) or inf(c) or inf(d) or inf(ac) or inf(bd) or inf(ad) or inf(bc)
+      if inf(a) or inf(b): a = box(a), b = box(b)          ; box(v) = 1 for +inf, -1 for -inf, else 0
+      if inf(c) or inf(d): c = box(c), d = box(d)
+      if r: each of a, b, c, d that is nan = 0;  x = inf * (a*c - b*d), y = inf * (a*d + b*c)
+
+  (a + bi) / (c + di), float and _Float16 parts: all in double, then rounded to float once
+    x = (a*c + b*d) / (c*c + d*d), y = (b*c - a*d) / (c*c + d*d)
+  double, long double and _Float128 parts:   ; s = |c| < |d|; h = s ? d : c the larger part, l = s ? c : d the smaller
+    if |h| >= BIG: a, b, c, d each * 0.5
+    if |h| < EPS, or |a| < MIN and |b| < BIGEPS and |h| < BIGEPS, or |b| < MIN and |a| < BIGEPS and |h| < BIGEPS:
+      a, b, c, d each * (1 / EPS)
+    q = l / h, t = l*q + h
+    |q| > MIN:  s: x = (a*q + b) / t, y = (b*q - a) / t        else: x = (b*q + a) / t, y = (b - a*q) / t
+    otherwise:  s: x = (c*(a/d) + b) / t, y = (c*(b/d) - a) / t  else: x = (d*(b/c) + a) / t, y = (b - d*(a/c)) / t
+  then, for every type, if nan(x) and nan(y) (a, b, c, d as scaled):
+    c = 0 and d = 0 and (a or b not nan):    x = copysign(inf, c) * a, y = copysign(inf, c) * b
+    (inf(a) or inf(b)) and fin(c) and fin(d): a = box(a), b = box(b); x = inf * (a*c + b*d), y = inf * (b*c - a*d)
+    (inf(c) or inf(d)) and fin(a) and fin(b): c = copysign(inf(c) ? 1 : 0, c), d alike; x = 0 * (a*c + b*d), y = 0 * (b*c - a*d)
+
+  BIG = max / 2, MIN = the least normal, EPS = the format's epsilon, BIGEPS = BIG * EPS:
+    double       BIG 7fdfffffffffffff  MIN 0010000000000000  EPS 3cb0000000000000 (2^-52)  BIGEPS 7c9fffffffffffff  1/EPS 2^52
+    long double  BIG 7ffd:ff..ff       MIN 0001:80..00       EPS 2^-63                     BIGEPS 7fbe:ff..ff       1/EPS 2^63
+  ```
+
+  A real operand first, before either: `r / z` alone takes the quotient with a = r, b = +0; the other mixed operations are the first
+  rule's. The branches and the constants are those of the pinned gcc 15.2's libgcc.a itself (_divsc3.o, _divdc3.o, _divxc3.o
+  disassembled, their read-only data read), beside the bits; `_Float128`'s constants are checked by the bits alone.
+- **A product or a quotient of constants** is folded, each part correctly rounded (complex-const-run: MPC's in const_binop, the
+  checker's `complex-arith-cv`; the builder takes it when the operands read no object and have no effect), in a static
+  initializer too: `(1.1 + 2.2i) * (3.3 + 4.7i)` differs from the run time's in both parts' last bits. One that overflows or
+  divides by 0 is computed at run time. A part that is 0 has the sign MPC gives it, IEEE's sum of its two products: `-1.0i * 1.0i`
+  is 1 - 0i, `-1.0i / (1.0 + 0.0i)` is -0 - 1i. `__builtin_complex(..)` is its parts, no call. An imaginary constant of a wider format is its decimal rounded once, as a real one is:
+  `0.1Li` was 0.1's double (`imaginary-cv`).
+- **GNU's `a ?: b`** of a complex, floating or wide operand (complex-elvis-run): evaluated once, tested as its own type (a complex
+  by either part), converted to the result's type. It was refused by name.
+- **The operands' order** (complex-order-run; C leaves it open, ci keeps gcc's -O0 order, §13.3): the left operand is read before the
+  right one is evaluated, `G * setg (z)` with G's old value. One exception is gcc's own (fold-const.cc's tree_swap_operands_p, a
+  variable last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and
+  `!=` of two complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are
+  read first. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
+- **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
+  2050 as gcc's, not 2048).
+- **A function named only in an array size of a declared name** (vla-size-link-run), `char text[strlen (s) + 1]`, is linked:
+  `arbace.c.musl/refs` reads the array sizes in a declared name's type and in a definition's parameters'.
+
+Not gcc's yet: a chain of `_Complex _Float16` operations, which gcc evaluates in `_Complex float` until a conversion or an
+assignment (`h * g + h`), rounds each operation's parts to _Float16 here (complex-1); a constant product gcc
+folds within a longer chain, `1.1i * 2.2i * z`, or behind a comma's effect, `(i++, 1.1i) * 2.2i`, is computed at run time
+(complex-2). cgo's (branch cr4b-complex-1222) and c2r's own complex arithmetic (doc/core/SPEC.md §15.16's
+818-D2) prints the formulas ci had (complex-3).
+
 ## 12. The memory model
 
 CS9 (a): one flat 64-bit virtual address space per program, the same in eval and AOT. This section
@@ -2585,8 +2689,8 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
-| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
-| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag) |
+| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default` and, since after-tag 461, `little-endian`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag); `"little-endian"`, x86-64's own order, built since after-tag 429 (the user, 2026-12-22 07:26 UTC) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);

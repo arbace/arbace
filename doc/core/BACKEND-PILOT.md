@@ -2337,7 +2337,7 @@ again), and so does 1023 (kilo's 1024-byte callees then without a native entry).
 
 | fixture | its steps at the base | at the tip | controls |
 |---|---|---|---|
-| native-ro (a) | flat.load 60, core.call 11 | flat.load 3 (a float's NaN), core.call 9 | ro-any (argument 13): the last seven bytes for any width |
+| native-ro (a) | flat.load 60, core.call 11 | flat.load 3 (a float's NaN), core.call 9 | ro-any (argument 13; 4093 since item 475, the slab ending on a page): the last seven bytes for any width |
 | native-wret (b) | core.call 1680, wcopy 180, flat.load 17 | core.call 17, wcopy 0, flat.load 0 | wret-short, vwide-short: a result's, a variadic argument's last limb left out |
 | native-big (d) | flat.copy 294, flat.zero 252, core.call 250 (its sizes when the limit was 4096) | flat.copy 63, flat.zero 55 (1031 and 4104 bytes), core.call 101 (first entries, and the calls of those sizes) | range-first (argument 1): a range's last bytes not tested; agg-short |
 | native-many (e) | core.call-indirect 314 | core.call-indirect 114: 102 of two functions with no native entry (goto \*e), 12 first entries | icall-near: the leaf's equality test left out |
@@ -2809,7 +2809,8 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
 - arm64's templates (arbace/kernel/native/arm64.ae): `gen-qcmp` sends an unsupported x87 operand to FE_INVALID and unordered
   for every op (eq and ne too); the x87 conversion to a double or a float gives the indefinite with FE_INVALID inline (a
   pseudo-zero was a zero inline, an unnormal its step). amd64's file is untouched: its wide class is its steps (CR12-A13),
-  so it follows crt; main's cr12-x87-1222 owns it.
+  so it followed crt at this base; merged with cr12-x87-1222, the x87 itself gives these answers (§24.2) and native-x87u,
+  native-x87fix and native-x87a run on it with bounds of 0.
 - The fixture test/core/kernel/native-x87u.{c,nodes,core,out}: x87u.c, its .out gcc 15.2's bytes. Its probe row: status 0,
   the evaluator's output its .out, native as the evaluator, arm64's bounds num.cmp 0 and num.conv 2 (the pseudo-denormal's
   two conversions, its step). Failing first: at 685f11276 the evaluator and the native code (both the base's) printed
@@ -2819,13 +2820,23 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
 - native-ldconv.out moves: its pseudo-infinity, pseudo-NaNs, unnormal and pseudo-zero; its four hashes are chained, so all
   four lines, and the status, 50 to 22. Its num.conv steps 114 to 106 (the unnormal's 8, inline now); its eleven controls
   still differ from it.
-- **CR12-P72, not ruled** (crt's one rule applied where gcc's bytes do not yet answer): since `qun` reads an unsupported
-  encoding as the indefinite, its conversion to __int128 gives the negative saturation with FE_INVALID, and to _Float128 and
-  _Float16 the default NaN with FE_INVALID (the conversions to the other integers gcc answered since: item 465 below).
-  These are libgcc's software conversions (__fixxfti, __extendxftf2, __truncxfhf2), whose answer for these
-  encodings is owed: the probe .tmp/for-main/x87u/x87u2.c in this worktree, with crt's answers before and after.
-  *Recommended: the one rule, as built*, until gcc's bytes say otherwise; a difference would be fixed in crt's Conv, which
-  no native template copies.
+- **CR12-P72 (was x87u-1; main's ruling, 2026-12-22: follow gcc's bytes).** Built first as crt's one rule (the indefinite
+  for every conversion); gcc 15.2's run of x87u2.c (the queue's data/x87u, answers-amd64.txt: 49 of its 176 lines differed)
+  shows libgcc's conversions do not follow it, so crt follows gcc:
+  - `(__int128)x`, `(unsigned __int128)x`: libgcc2.c's __fixxfti and __fixunsxfti, x87 arithmetic of their own
+    (crt's fixxfti, fixunsxfti, fistu64f): a < 0 ? -fixuns(-a) : fixuns(a); fixuns: the high word (UDItype)(a / 2^64), the
+    rest's low word added. An unsupported encoding (an unordered compare) gives 8000000000000000 in both words, +infinity 0,
+    0, each with FE_INVALID; 1.0 raises FE_INEXACT (its high word's conversion of 2^-64).
+  - `(_Float128)x` and `(_Float16)x`: __extendxftf2 and __truncxfhf2 read x87's bits as they stand, the integer bit unread
+    (crt's qunraw): a pseudo-infinity an infinity, a pseudo-NaN a NaN of its fraction (FE_INVALID when its quiet bit is
+    clear), an unnormal or a pseudo-zero the normal value of its exponent, a pseudo-denormal zero. x87 to double and float
+    stays the hardware's (fstp: the indefinite, item 454).
+  - `!x` and `(_Bool)x`: an unsupported encoding is not zero, with FE_INVALID (crt's IsZero; arm64's gen-wtest and, since
+    cr12-merge-1222, amd64's wtest!, whose run lacked it on native-x87u2's 5 nflag lines; control `--ldtest-unsup-quiet`). A signaling NaN's truth test (fucomi raises FE_INVALID for one too) is left as it was: gcc's
+    bytes do not cover it.
+  - The fixture test/core/kernel/native-x87u2.{c,nodes,core,out}: x87u2.c, its .out gcc's lines less lflag and ulflag (the
+    flags of the conversions to long and unsigned long, item 476's, printed for gcc alone). At 32b898e53 crt differed on 35
+    of its 160 lines.
 
 **Item 453: the stress at yields and wide copies.** `--native-stack-move` (§23.8) moved Go's stack after each step only. A
 yield returned to the code after its Gosched, and a wide copy after its copy back, with no move, so an area on the stack
@@ -2849,7 +2860,7 @@ first, so these sit on the reconciled NaN model (qprop, qnanconv).
   tiny, FE_INEXACT alone (Intel's SDM vol. 1, §4.9.1.5's x87 behaviour, gcc's bytes). crt's x87 fast path (xround) already did
   this at nearest; the slow path (directed modes, denormal operands) and the narrowings raised FE_UNDERFLOW too. binary128's
   `fpack` is unchanged (soft-fp's tininess as before).
-- **CR12-P73, not ruled**: x87's narrowing to _Float16 takes the same tininess after rounding (fbits serves the
+- **CR12-P73 (was x87u-2; main: stays as built)**: x87's narrowing to _Float16 takes the same tininess after rounding (fbits serves the
   three formats; gcc's bytes answer double and float only). Recommended: as built, the x87 source's rule; the alternative,
   _Float16 before rounding, would need fbits told the target apart.
 - The native code takes these cases as crt's steps (the arithmetic off its fast paths, a narrowing to a subnormal-range value),
@@ -2874,6 +2885,13 @@ its inv lines (FE_INVALID after each conversion) are printed for gcc alone. amd6
 - *Not built, for main*: gcc raises FE_INVALID on every conversion to an integer that is out of range, a NaN or unsupported;
   ci raises none for any of the three types (float and double: ci's cvtt64 and cvtt32 in go/arbace/ci/expr.ae, f2i; long
   double: crt's Fist and FistU64), so long double follows the others here, and the flag is one item for all three.
+
+**Item 475 (main's ruling: a15ff8646 is right, a machine maps its read-only segment in pages).** Queue 781's slab ends on a
+page, so native-ro's argument 13 and native-big's 1 read the page's zeros instead of faulting: the rows `native-ro 139` and
+`native-big 139` and the controls ro-any and range-first failed at 685f11276. The fixtures move, not crt: native-ro's
+argument is 4093 (its 4 bytes cross the page's end; 4092 still reads zeros) and native-big's 3797 (300 bytes; 3796 still
+fits), each the first that faults, in the rows and both controls; the two .c files' comments say so (comments only, their
+.nodes and .core unchanged).
 
 **Item 452**: §23.5, the rulings of 2026-12-22 05:28 UTC.
 
@@ -2980,6 +2998,7 @@ Each control breaks a rule at emission and must change its own line of native-ld
 | `--ldext-nan-quiet`, `--f32-fcvt` | widen |
 | `--wide-nocarry` | int200 |
 | `--wdiv-nosign`, `--wdiv-nofix` (new: the quotient's correction left out) | div128 |
+| `--ldtest-unsup-quiet` (CR12-P72's, shared with arm64) | native-x87u2's nflag lines |
 | `--x87-cw-left`, `--x87-cw-store`, `--x87-stack-left` | none: refused by the loader's check |
 
 Two more: `--ldfix-unsup-value` (the second look without its test) must move native-x87fix's lines, and `flatrun --native-sse3 off`
@@ -3017,7 +3036,7 @@ P48 with one check at load. The texts below are the ones ruled on.
 >
 > **CR12-P48. Truncation by `fisttp`** (SSE3). (a) As built: one instruction, whatever the rounding mode; (b) `fistp` with the
 > control word set toward zero. Recommended: (a). Every amd64 processor since 2005 has it, but Go's GOAMD64=v1 does not
-> promise it, and nothing checks for it at load.
+> promise it, and nothing checked for it at load. **Ruled: checked once at load** (§24.3).
 >
 > **CR12-P49. 128-bit division and products of any width natively.** (a) As built: only a divisor of 0, and a division over 128
 > bits, step; (b) arm64's limits (P29, P35: a large divisor and a product over 128 bits step). Recommended: (a). `divq` gives
@@ -3403,7 +3422,7 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 - each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
 - the load segments the kernel will map are at the addresses the code holds as constants.
 
-### 27.6 Decisions (CR12-P60 to CR12-P69; none ruled)
+### 27.6 Decisions (CR12-P60 to CR12-P71; none ruled)
 
 > **CR12-P60. The addresses.** (a) ci's own, kept in the ELF (as built); (b) the linker's, every address a relocation.
 > Recommended: (a). The bodies hold function and label addresses as constants, a program's output that prints an address stays
