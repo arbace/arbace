@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10): volatile objects another writes, in a static executable. A SIGALRM handler writes
+/* c-volatile-1222 (doc/core/SPEC.md §12.11): volatile objects another writes, in a static executable. A SIGALRM handler writes
    what a loop with no call in it waits for: a member, an element, through a pointer; a volatile local counted in a loop the
    handler leaves by siglongjmp keeps its last value; a read whose value is unused still faults, under a SIGSEGV handler. The status
    is 42, as gcc 15.2.0's at -O0 and -O2. native-exe-sample builds it as raised, with the registers' loops, and after the core's

@@ -26,7 +26,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
+(declare place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -196,6 +196,52 @@
   (and *dead* (not= *owner* ::dead) (or (seq? f) (vector? f) (symbol? f)) (.containsKey ^IdentityHashMap *dead* f)))
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
+
+;; Where a node came from (core-prov-1222, doc/core/SPEC.md §38.2). Nothing is kept unless the unit has :origin, a function of a form
+;; giving its origin (any data) or nil, a form of no position. Then the nodes a form gives carry it as metadata (::from), which no
+;; text prints: a node is the innermost form's whose build made it, and one a parent takes over keeps its own. origins-of flattens a
+;; command's into a table by the nodes' order in the text, since the link and its cache pass text; attach-origins puts it back.
+
+(defn- located
+  "The node x (or a vector of statements), made for the form f, with f's origin; a node a form within f gave keeps its own."
+  [x f]
+  (if-let [o (:origin *u*)]
+    (cond (vector? x) (mapv #(located % f) x)
+          (and (seq? x) (not (contains? (meta x) ::from))) (vary-meta x assoc ::from (o f))
+          :else x)
+    x))
+
+(defn- placed "A place made for the lvalue f: its address node located." [pl f] (if (and (:origin *u*) (:a pl)) (assoc pl :a (located (:a pl) f)) pl))
+
+(defn origins-of
+  "A command's origins: [[COUNT KIND ORIGIN] ...] over its lists in pre-order. KIND: :form, made for a form with the position
+  ORIGIN; :within, for a form with none (a literal), ORIGIN the nearest form's around it; :function, for the command itself."
+  [cmd]
+  (let [out (ArrayList.) run (object-array [0 nil])
+        put! (fn [e] (if (= e (aget run 1))
+                       (aset run 0 (inc (long (aget run 0))))
+                       (do (when (aget run 1) (.add out (into [(aget run 0)] (aget run 1)))) (aset run 0 1) (aset run 1 e))))]
+    (letfn [(walk [x e]
+              (cond (seq? x) (let [e (if (contains? (meta x) ::from) (if-let [o (::from (meta x))] [:form o] [:within (second e)]) e)]
+                               (put! e) (doseq [y x] (walk y e)))
+                    (vector? x) (doseq [y x] (walk y e))))]
+      (walk (vary-meta cmd dissoc ::from) [:function (::from (meta cmd))]))
+    (when (aget run 1) (.add out (into [(aget run 0)] (aget run 1))))
+    (vec out)))
+
+(defn attach-origins
+  "The command cmd, read back from its text, with origins-of's table on its lists: [KIND ORIGIN] as ::from in each one's metadata."
+  [cmd table]
+  (let [todo (volatile! (seq table)) left (volatile! (long (ffirst table)))
+        next! (fn [] (when (zero? (long @left)) (vswap! todo next) (vreset! left (long (or (ffirst @todo) 0))))
+                (when (nil? @todo) (throw (ex-info "the origins' table is shorter than its command" {})))
+                (vswap! left dec) (subvec (first @todo) 1))]
+    (letfn [(walk [x] (cond (seq? x) (let [e (next!)] (with-meta (apply list (doall (map walk x))) {::from e}))
+                            (vector? x) (mapv walk x)
+                            :else x))]
+      (let [r (walk cmd)]
+        (when (or (pos? (long @left)) (next @todo)) (throw (ex-info "the origins' table is longer than its command" {})))
+        r))))
 
 ;; queue 854's fix round (F0, F2): build-program-direct's candidate being built, its references (an ArrayList of [:f KEY] and
 ;; [:b NAME]) as a fragment's item records them ([:f L], [:b NAME]), so that both links find the same unimplemented builtins
@@ -1058,7 +1104,7 @@
 
 (defn- addressed?
   "Whether the local `n` is in memory: its address is taken (by name, anywhere in the function), or its
-  type is an aggregate, a wide integer or volatile (each access an access, doc/core/SPEC.md §12.10: a slot has none)."
+  type is an aggregate, a wide integer or volatile (each access an access, doc/core/SPEC.md §12.11: a slot has none)."
   [^String n t]
   (or (contains? (chk/quals t) :volatile) (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
 
@@ -1258,7 +1304,7 @@
 
 (declare new-slot! frame-temp seq-node atomic-load atomic-store)
 
-;; C's volatile accesses (c-volatile-1222, doc/core/SPEC.md §12.10): the node of the access under the mark vol, (vol (ld "i32" A)).
+;; C's volatile accesses (c-volatile-1222, doc/core/SPEC.md §12.11): the node of the access under the mark vol, (vol (ld "i32" A)).
 ;; What an access is (5.1.2.4) is what the place's type says, whatever object it names. An atomic access has its own node, no mark.
 
 (defn- volatile-place? [{:keys [mode t]}]
@@ -1595,6 +1641,9 @@
 (defn- place
   "A form's place (an lvalue)."
   [f]
+  (placed (place* f) f))
+
+(defn- place* [f]
   (let [r (res-of f)
         t (:t r)]
     (cond
@@ -1675,7 +1724,7 @@
   [f]
   (let [[_ p & ms] f
         r (res-of f)]
-    (loop [pt (chk/decay (unq (:t (res-of p)))) addr (:n (ex-as p :i)) ms (seq ms) prt (delay (rtt-of p))]
+    (placed (loop [pt (chk/decay (unq (:t (res-of p)))) addr (:n (ex-as p :i)) ms (seq ms) prt (delay (rtt-of p))]
       (let [rt (unq (:to pt))
             m (name (first ms))
             mm (when (:rec rt) (with-types (#'chk/member rt m)))
@@ -1689,7 +1738,7 @@
         (if (next ms)
           (let [x (place-load np)]
             (recur (chk/decay (unq mt)) (:n x) (next ms) (delay (:rt (vmem-of @srt m)))))
-          (assoc np :t (if (:bits np) (:t np) (:t r))))))))
+          (assoc np :t (if (:bits np) (:t np) (:t r)))))) f)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Expressions
@@ -2050,7 +2099,7 @@
   [cmd]
   (if (:frag *p*)
     (let [{:keys [^ArrayList ev-list]} *item*]
-      (.add ev-list [:i (binding [*print-length* nil *print-level* nil] (pr-str cmd))]))
+      (.add ev-list (cond-> [:i (binding [*print-length* nil *print-level* nil] (pr-str cmd))] (:origin *u*) (conj (origins-of cmd)))))
     (.add ^ArrayList (:inits *p*) cmd)))
 
 (defn- frame-temp
@@ -2077,7 +2126,7 @@
             (mem-loc-addr (frame-loc! (size-of t) (align-of t))))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
-      (do (add-init! (init-cmd *f* stores))
+      (do (add-init! (located (init-cmd *f* stores) f))
           {:t t :a a :stores []})
       {:t t :a a :stores stores})))
 
@@ -2369,14 +2418,15 @@
   condition's constant is 1 or 0 converted to its type (a complex one's real part, its imaginary 0: item 327, cfold's complex
   constants, `if ((ug, 0.0i))`, doc/c/SPEC.md §7.8)."
   [f]
-  (if (dead-root? f)
-    (let [v (when (foreign-object? f) (cfold f))
-          t (when (boolean? v) (:t (res-of f)))]
-      (cond
-        (nil? t) (binding [*owner* ::dead] (ex* f))
-        (= :i (kind t)) {:k :i :t t :n (list 'i (if v 1 0))}
-        :else (conv {:k :i :t chk/t-int :n (list 'i (if v 1 0))} t)))
-    (ex* f)))
+  (let [r (if (dead-root? f)
+            (let [v (when (foreign-object? f) (cfold f))
+                  t (when (boolean? v) (:t (res-of f)))]
+              (cond
+                (nil? t) (binding [*owner* ::dead] (ex* f))
+                (= :i (kind t)) {:k :i :t t :n (list 'i (if v 1 0))}
+                :else (conv {:k :i :t chk/t-int :n (list 'i (if v 1 0))} t)))
+            (ex* f))]
+    (if (:origin *u*) (assoc r :n (located (:n r) f)) r)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Calls (§7.6, CS31 (a))
@@ -3563,7 +3613,7 @@
 (defn- local-decl
   "A block's declaration: the statements it runs (one gcc -O0 drops, *dead*'s, owning its references as ::dead, queue 880)."
   [d]
-  (if (dead-root? d) (binding [*owner* ::dead] (local-decl* d)) (local-decl* d)))
+  (located (if (dead-root? d) (binding [*owner* ::dead] (local-decl* d)) (local-decl* d)) d))
 
 (defn- local-decl*
   [d]
@@ -3585,7 +3635,7 @@
                                         :fn-name (:fn-name @*f*)})
                               stores (binding [*static-init* true *f* fs] (build-init-stores t (list 'g (:idx loc)) (first more) false))]
                           (swap! *f* assoc :labels (:labels @fs))
-                          (add-init! (init-cmd fs stores))))
+                          (add-init! (located (init-cmd fs stores) d))))
                       [])
                   (= :vla (:loc loc))
                   (let [[es rt] (elab (:tag (meta nm)) t false)
@@ -3639,7 +3689,7 @@
                   pre (if-let [[kind r] (struct-def base)] (first (elab base {:k kind :rec r} false)) [])]
               (into pre (mapcat local-decl (drop 2 d))))
     ;; GNU nested functions (CS321 (a)): its code built where it stands, a command of its own (*nested-out*)
-    c/defn (do (when-let [cmd (build-nested d)] (.add ^ArrayList *nested-out* cmd)) [])
+    c/defn (do (when-let [cmd (build-nested d)] (.add ^ArrayList *nested-out* (located cmd d))) [])
     []))
 
 (defn- asm-text
@@ -4336,7 +4386,7 @@
     (if (and (free-statement? s) (foreign-object? s))
       '(do [])
       (binding [*owner* ::dead] (build-stmt s)))
-    (let [n (stmt* s)]
+    (let [n (located (stmt* s) s)]
       ;; queues 778, 780 and 814 (ported at the merge, task 892)
       (cond
         ;; inside a statement expression the enclosing statement is the setjmp statement (queue 814's setjmp-sx: *in-sx*)
@@ -5470,7 +5520,8 @@
               ;; a function's nested functions' commands (CS321 (a)) on the lines after its own
               text (binding [*print-length* nil *print-level* nil]
                      (str/join "\n" (map pr-str (cons cmd (:ci/extra (meta cmd))))))]
-          (with-meta {:ev (vec ev) :text text} {:unreached (:ci/unreached (meta cmd))}))
+          (with-meta (cond-> {:ev (vec ev) :text text} (:origin *u*) (assoc :from (mapv origins-of (cons cmd (:ci/extra (meta cmd))))))
+                     {:unreached (:ci/unreached (meta cmd))}))
         (catch Exception x {:ex (ex-of x)})))))
 
 ;; File-scope asm (queue 522c; the user's decision of 2026-11-22, journal ead97197e: assembled by repr/asm and run on x86i, as
@@ -5716,7 +5767,7 @@
                                                             _ (item-ref! [:s l] [:o l nil nil "no definition"])
                                                             stores (binding [*static-init* true *f* fs *anon* (anon-item [:obj k] (:name e))]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
-                                                        (init-cmd fs stores)))))))))
+                                                        (located (init-cmd fs stores) f)))))))))
             inl (binding [*u* u] (inline-only (decls) (:std u)))
             lazy (binding [*u* u] (static-lazy (decls)))
             cdtors (binding [*u* u *cfg* ucfg] (unit-cdtors u inl (decls)))
@@ -5731,7 +5782,7 @@
                                     ent (fn [x] (cond-> {:k (global-key x) :name (:name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
-                              (let [k (global-key e) item (frag-item #(build-fn d)) un (:unreached (meta item))]
+                              (let [k (global-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
                                 (cond-> {:k k :weak (boolean weak)}
                                   (or (contains? inl k) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
@@ -5814,6 +5865,9 @@
 ;; (:fmaps, :smaps: per fragment a vector, nil for a placeholder the link did not resolve), so that cf2g's prebuilt libraries
 ;; (arbace.c.aotlib) link a unit's code translated once instead of the code commands. The text is the same, bound or not.
 (def ^:dynamic *link-trace* nil)
+;; core-prov-1222: an atom the caller binds: link-text puts in it {LINE TABLE}, origins-of's table of each of the program's commands
+;; whose fragment's unit kept origins (a line from 0). The text is the same, bound or not
+(def ^:dynamic *link-from* nil)
 
 (defn link-text
   "The node program's text (program-text's) of fragments (unit-fragment's, in link order), linked as build-program links
@@ -5843,12 +5897,14 @@
                                   (let [ix (static-idx [:obj k] size align false)]
                                     (.add undefined (list 'at ix 0))
                                     ix))))
+          lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
+          init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
           replay (fn [i item]
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
                      (doseq [ev (:ev item) :when (not= :b (first ev))]
                        (if (= :i (first ev))
-                         (.add inits (subst i (second ev)))
+                         (do (init-from! (nth ev 2 nil)) (.add inits (subst i (second ev))))
                          (let [l (int (second ev))]
                            (case (first ev)
                              :f (when (nil? (aget fm l))
@@ -5902,6 +5958,7 @@
         (when (:init c)
           (let [text (replay (:u c) (:item c))]
             (when *link-trace* (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
+            (init-from! (first (:from (:item c))))
             (.add inits text))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
@@ -5922,12 +5979,15 @@
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
               (when *link-trace* (.put tr-items (.size out) [i :f (:j c)]))
+              (when *link-from* (doseq [[j t] (map-indexed vector (:from (:item c)))] (.put lines-from (+ (.size out) (long j)) t)))
               (.add out text)
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
       (let [base (.size out)]
-        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long k)) [i kind j])))
+        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long k)) [i kind j]))
+        (doseq [[k t] inits-from] (.put lines-from (+ base (long k)) t)))
+      (when *link-from* (reset! *link-from* (into {} lines-from)))
       (doseq [x inits] (emit! x))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))

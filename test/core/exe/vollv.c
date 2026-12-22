@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10): each way C reads and writes a volatile object, a function each, its name the accesses it
+/* c-volatile-1222 (doc/core/SPEC.md §12.11): each way C reads and writes a volatile object, a function each, its name the accesses it
    makes, counted by hand from the source: L loads, S stores, C copies of a whole object, Z zeroings, then a digit; a part (a bit-field, an
    element, a member) of a volatile object its own access, sizeof, typeof and an address none. native-exe-sample builds it and
    counts the marked nodes. It is not run. */

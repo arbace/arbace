@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10): __builtin_add_overflow into a volatile object a SIGALRM handler writes too. The object is
+/* c-volatile-1222 (doc/core/SPEC.md §12.11): __builtin_add_overflow into a volatile object a SIGALRM handler writes too. The object is
    written once and never read back: 1 + 2 never overflows, whatever the handler left there. The status is 42, as gcc 15.2.0's at -O0
    and -O2; the answer read back from the object is 1 or 2 (native-exe-sample's control volov-read-back). */
 #include <signal.h>

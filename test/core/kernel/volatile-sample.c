@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10, §34): the passes beside C's volatile accesses. A kept_ function's volatile loads,
+/* c-volatile-1222 (doc/core/SPEC.md §12.11, §34): the passes beside C's volatile accesses. A kept_ function's volatile loads,
    stores and copies are the same after the passes, in the same order, as before (arbace.kernel.passes check); each object has a
    type of its own, so the order shows. main's status is 42. The controls: volatile-drop (kept_unused), volatile-merge (kept_member,
    kept_element, kept_wait), volatile-move (kept_order), volatile-slot (kept_local, kept_loop, kept_wide, kept_inlined). */

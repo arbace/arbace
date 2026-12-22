@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10): each access of an _Atomic object is one sequentially consistent operation (C23
+/* c-volatile-1222 (doc/core/SPEC.md §12.11): each access of an _Atomic object is one sequentially consistent operation (C23
    6.2.6.1, 6.5.17.3), which c2r does not print yet: it refuses the unit by name, where it printed a plain access before; the
    object's address and the atomic builtins on it are no such access (next, the unit's own). */
 /* c2r-refused: an access of an _Atomic object */

@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10, §15.3): a volatile lvalue's accesses printed core::ptr::read_volatile and
+/* c-volatile-1222 (doc/core/SPEC.md §12.11, §15.3): a volatile lvalue's accesses printed core::ptr::read_volatile and
    write_volatile, as many as C makes and no plain one beside them; the kernel's READ_ONCE and WRITE_ONCE are such lvalues by a
    cast. A module's (the kernel profile's) are printed so; a program's plain until rust-front's pack can run them, so the sample
    raises this one twice, C2R_VOLATILE=1 the second time. No run shows the difference (one thread): each function's counts are

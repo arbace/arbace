@@ -147,17 +147,20 @@
 (defn- file-name [^String cname]
   (str "aot_" (str/replace cname "." "_") ".ae"))
 
-(declare back-end-sources)
+(declare back-end-sources path-source forms libs source-deps)
 
 ;; the units from the core (doc/core/SPEC.md §33.9, CLJE-10): a switch, off by default
 
 (defn- core-switch
   "Which sources ARBACE_C2J_CORE says to compile from the core: nil when it is unset, empty or 0; for 1, every one of arbace/; else
-  the paths, or the beginnings of paths, it lists (separated by commas): a fn of a source's path."
+  the paths, or the beginnings of paths, it lists (separated by commas): a fn of a source's path. Anything else is refused."
   []
   (let [s (System/getenv "ARBACE_C2J_CORE")]
     (when-not (contains? #{nil "" "0"} s)
       (let [ps (if (= s "1") ["arbace/"] (vec (remove str/blank? (str/split s #","))))]
+        ;; (a path of no source of this run is no fault: a build's other runs have the switch too)
+        (when-not (and (seq ps) (every? #(re-matches #"[^/\s]+/\S*|\S+\.ae" %) ps))
+          (throw (ex-info (str "aot: ARBACE_C2J_CORE: neither 0, 1 nor sources' paths: " s) {})))
         (fn [^String src] (boolean (some #(str/starts-with? src %) ps)))))))
 
 (defn- core-known
@@ -167,22 +170,32 @@
   (let [f (io/file (or (System/getenv "ARBACE_C2J_CORE_KNOWN") (str (or (System/getenv "ARBACE_AOT_ROOT") ".") "/test/core/c2j-core.edn")))]
     (if (.isFile f) (:refused (read-string (slurp f))) {})))
 
-(defn- unit-name
-  "Unit u's name for a report: the var it defines, else its line."
-  [[_ line _ _ _ expr]]
-  (let [n (e/node expr)]
-    (if (= "def" (:op n)) (subs (str (:var n)) 2) (str "line " line))))
+(defn- path-closure
+  "The sources on ARBACE_PATH of namespace n and of every one it requires, uses or loads: [[path bytes] ...], by path; or why they are
+  not known, a string: one is not there, or does not read, so that what it requires is not seen."
+  [n]
+  (let [path (fn [x] (str (-> (str x) (str/replace "-" "_") (str/replace "." "/")) ".ae"))]
+    (loop [todo [[n (path n)]] seen (sorted-map)]
+      (if-let [[n p] (first todo)]
+        (if (seen p)
+          (recur (rest todo) seen)
+          (let [b (path-source p) fs (when b (forms b))]
+            (cond
+              (nil? b) (str p " is not on ARBACE_PATH")
+              (nil? fs) (str p " does not read without its namespace: what it requires is not known")
+              :else (recur (concat (rest todo) (for [[k d] (source-deps n fs)] (if (= k :ns) [d (path d)] [n d]))) (assoc seen p b)))))
+        (vec seen)))))
 
 (defn- core-run
   "What a run compiling the sources (srcs) that takes? holds of from the core needs: {:code (arbace.c2j.emit's *unit-code*) :refused
-  (an atom of the units left to c2j, [SOURCE INDEX LINE REFUSAL MESSAGE] ...)}. The emitter is no part of the program: loaded from
-  ARBACE_PATH here, once the program's units are read."
+  (an atom of the units left to c2j, [SOURCE NAME LINE REFUSAL MESSAGE] ...) :sources (path-closure's of the emitter, a delay)}. The emitter is no part of the
+  program: loaded from ARBACE_PATH here, once the program's units are read."
   [takes?]
   (let [unit-code (try (requiring-resolve 'arbace.kernel.cljemit/unit-code)
                        (catch java.io.FileNotFoundException e
                          (throw (ex-info (str "aot: ARBACE_C2J_CORE: the core's emitter is not on ARBACE_PATH: " (.getMessage e)) {} e))))
         refused (atom [])]
-    {:refused refused
+    {:refused refused :sources (delay (path-closure 'arbace.kernel.cljemit))
      :code (unit-code takes? (fn [& row] (swap! refused conj (vec row))))}))
 
 (defn- core-count
@@ -190,7 +203,7 @@
   one is not known to be (core-known), so that no unit falls back unseen."
   [{:keys [code refused]} compiled]
   (let [takes? (:takes? code) us (into {} (filter (comp takes? first) compiled)) known (core-known)
-        rows (for [[src k line why msg] @refused] [[src (unit-name (first (nth (vec (us src)) k)))] line why msg])
+        rows (for [[src k line why msg] @refused] [[src (units/unit-name (first (nth (vec (us src)) k)))] line why msg])
         new (remove (fn [[id _ why]] (= why (get known id))) rows)
         gone (sort (filter (fn [[src :as id]] (and (us src) (not-any? #(= id (first %)) rows))) (keys known)))]
     (println "aot: the core:" (- (reduce + 0 (map count (vals us))) (count rows)) "units of" (count us) "sources from it," (count rows)
@@ -206,18 +219,25 @@
   not usable (said): its key names the code this run loaded and jrt's files as they were, by the stamp
   taken before it started (arbace.build.running, bin/lib/code-stamp.bash). ARBACE_C2J_UNITS_CHECK
   emits each kept unit too and compares, ARBACE_C2J_UNITS_REPORT names a file saying what became of
-  each unit. Not used when units come from the core (core?): no key names the emitter that makes them."
-  [us core?]
+  each unit. core: the core's emitter's sources (core-run's), when units come from it: read by the same
+  stamp, their digest in the text of each unit they make (arbace.c2j.units)."
+  [us core]
   (when-let [dir (not-empty (System/getenv "ARBACE_C2J_UNITS"))]
     (let [ps (seq (map first (back-end-sources (map first us))))
-          code (cond core? "units come from the core (ARBACE_C2J_CORE), whose emitter no key names"
-                     ps (running/code ps [e/jrt-dir])
-                     :else "the back end's sources are not on ARBACE_PATH")
-          st (if (string? code)
-               code
+          code (if ps (running/code ps [e/jrt-dir]) "the back end's sources are not on ARBACE_PATH")
+          core (some-> core deref)
+          core (cond (nil? core) nil
+                     (string? core) core
+                     :else (running/code (map first core) []))
+          st (cond
+               (string? code) code
+               ;; (the emitter's sources moved, or are not there)
+               (string? core) (str "the core's emitter: " core)
+               :else
                (units/open dir (:sources code)
                            {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")
-                            :moved (:moved code)}))]
+                            :core (:sources core)
+                            :moved #(or ((:moved code)) (when core ((:moved core))))}))]
       (if (string? st) (println "aot: units: the store is not used:" st) st))))
 
 (defn- compile-all
@@ -239,9 +259,9 @@
             fn-names (java.util.IdentityHashMap.)
             pools (atom {})
             sites (atom [])
-            st (open-units us (some? core))
+            st (open-units us (:sources core))
             _ (when st
-                (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt]
+                (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt e/*unit-code* (:code core)]
                   (units/prepare st compiled {:classes classes :runtime-classes rt :fn-names fn-names :pools pools})))
             results (doall
                       (for [[src ss] compiled]

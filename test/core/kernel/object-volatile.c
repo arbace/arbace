@@ -1,4 +1,4 @@
-/* c-volatile-1222 (doc/core/SPEC.md §12.10): the kernel's READ_ONCE and WRITE_ONCE, and a volatile member, in an object: rustc
+/* c-volatile-1222 (doc/core/SPEC.md §12.11): the kernel's READ_ONCE and WRITE_ONCE, and a volatile member, in an object: rustc
    optimizes it, so a plain access in a loop that waits is read once and the wait never ends (the harness's handler ends it). */
 /* c2r-mutant: volatile-plain */
 /* c2r-mutant: volatile-bytes */

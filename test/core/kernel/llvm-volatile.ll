@@ -1,4 +1,4 @@
-; c-volatile-1222 (doc/core/SPEC.md §12.10): LLVM IR's volatile loads and stores, each an access of the flat dialect with its mark
+; c-volatile-1222 (doc/core/SPEC.md §12.11): LLVM IR's volatile loads and stores, each an access of the flat dialect with its mark
 ; (vol) on both paths; the plain ones beside them with none. bin/core-kernel llvm-sample holds each function's marked
 ; nodes on both paths to those counted here by hand, 11; main returns 42.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"

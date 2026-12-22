@@ -2515,7 +2515,7 @@ of BLKmode, and `whole-mode` gives that mode on x86-64: a record or an array of 
 any other size is not. 90 of 91 shapes agree with gcc. The other is `*b;` of a volatile `_BitInt(200)`: ci reads it as it reads any scalar,
 gcc drops it by the same accident of its modes. DECISION CS-volatile-1 (not ruled): (a) **gcc's rule, as built**, by decision 86's "drop what gcc
 15.2 drops at -O0, and only that"; (b) every volatile aggregate read, as the standard's text reads. *Recommended: (a).*
-Every volatile access is marked in the node text, `(vol NODE)`, and a volatile local is memory, never a slot (doc/core/SPEC.md §12.10).
+Every volatile access is marked in the node text, `(vol NODE)`, and a volatile local is memory, never a slot (doc/core/SPEC.md §12.11).
 
 **An object aligned above 16** (c-byval-1222, 2026-12-22; test/c/judge/byval-align-run.c, gcc 15.2's answers at eight offsets of the
 stack). A frame of ci is 16-aligned, so such an object takes its alignment less 16 bytes more and its address is rounded up at each
