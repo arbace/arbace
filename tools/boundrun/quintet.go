@@ -32,6 +32,48 @@ type quintet struct {
 	m  *hs.Machine
 }
 
+// changed is the types ts, copies, with f done to each of kind k at any depth but in a function's.
+func changed(ts []*corebound.Itype, k string, f func(*corebound.Itype)) []*corebound.Itype {
+	var out []*corebound.Itype
+	for _, t := range ts {
+		c := *t
+		c.A = changed(t.A, k, f)
+		if t.K == k {
+			f(&c)
+		}
+		out = append(out, &c)
+	}
+	return out
+}
+
+// wrongHs is the Haskell world told another signature of a function whose type has names in it (doc/core/SPEC.md §36.28), which it
+// holds to the side's as it starts: hs-wrong-field, its import ml_mix's inner record with its fields in the other order;
+// hs-wrong-case, its own hs_mix's enum with a case more.
+type wrongHs struct {
+	*coreworlds.Haskell
+	what string
+}
+
+func (s wrongHs) Install(j *corebound.Join, im *corebound.Import) {
+	if s.what == "hs-wrong-field" && im.Name == "ml_mix" {
+		c := *im
+		c.P = changed(im.P, "record", func(t *corebound.Itype) {
+			if t.Names[0] == "x" {
+				t.Names = []string{"y", "x"}
+			}
+		})
+		im = &c
+	}
+	s.Haskell.Install(j, im)
+}
+
+func (s wrongHs) Expect(name string, p, r []*corebound.Itype) {
+	if s.what == "hs-wrong-case" && name == "hs_mix" {
+		p = changed(p, "enum", func(t *corebound.Itype) { t.Text = strings.Replace(t.Text, "blue", "blue pink", 1) })
+	}
+	s.Haskell.Expect(name, p, r)
+}
+
 // swappedHs is the Haskell world with the two arguments of its import ml_div in the other order: duo's swap-args, here.
 type swappedHs struct{ *coreworlds.Haskell }
 
@@ -83,9 +125,11 @@ func openQuintet(path string, coreC bool, o quintetRun) (*quintet, error) {
 	}
 	q.hs = coreworlds.NewHaskell("hs", q.m, "main:Quintet", "main:Bound")
 	var h corebound.Managed = q.hs
-	switch os.Getenv("CORE_BOUND_CONTROL") {
+	switch ctl := os.Getenv("CORE_BOUND_CONTROL"); ctl {
 	case "swap-args":
 		h = swappedHs{q.hs}
+	case "hs-wrong-field", "hs-wrong-case":
+		h = wrongHs{q.hs, ctl}
 	case "hs-lost-root":
 		q.hs.Lost = "held"
 	case "hs-lost-export":
@@ -119,6 +163,9 @@ func (q *quintet) initHs(core bool) (st int) {
 	if os.Getenv("CORE_BOUND_CONTROL") == "hs-wrong-width" {
 		s16 := []*corebound.Itype{{K: "int", Text: "s16", Bits: 16, Signed: true}}
 		q.hs.Expect("hs_narrow", s16, s16)
+	}
+	if os.Getenv("CORE_BOUND_CONTROL") == "hs-recursive" {
+		q.hs.Expect("hs_nest", []*corebound.Itype{s64}, []*corebound.Itype{s64})
 	}
 	defer func() {
 		if r := recover(); r != nil {

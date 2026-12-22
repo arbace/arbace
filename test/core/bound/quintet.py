@@ -1,7 +1,7 @@
 # CR8 between managed worlds (doc/core/SPEC.md §36.25): the Python side of the program quintet, a module of defs run by pyi's loop
 # (composed) or by corepy's evaluator from its lowered unit in quintet.core (core). Its IR is quintet.pyir. The names it imports
 # from bound are its imports; the py_ functions are the others' imports from it.
-from bound import hs_square, hs_turn, hs_new, hs_plus, drop_counter, js_relay, scm_show
+from bound import hs_square, hs_turn, hs_new, hs_plus, drop_counter, hs_mix, hs_divmod, js_relay, scm_show
 
 
 def py_call_hs(x):
@@ -59,3 +59,15 @@ def py_count():
 
 def py_lent(c):
     return hs_plus(c, 5)
+
+
+# the types of doc/core/SPEC.md §36.28, each through a function of Haskell's
+def py_mix(v):
+    w = hs_mix(v)
+    w["n"] += 1
+    return w
+
+
+def py_div2(a, b):
+    q, r = hs_divmod(a, b)
+    return 10 * q + r, "p"

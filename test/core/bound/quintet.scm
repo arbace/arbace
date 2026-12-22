@@ -86,6 +86,18 @@
 (define scm_keep (lambda (f) (set! kept f)))
 (define scm_call_kept (lambda (x) (kept x)))
 
+;; the types of doc/core/SPEC.md §36.28, each through a function of Haskell's: a record an association list
+(define scm_mix
+  (lambda (v)
+    ((lambda (w) ((primitive cons) ((primitive cons) 'n ((primitive +) ((primitive cdr) ((primitive assq) 'n w)) 1)) ((primitive cdr) w)))
+     ((primitive hs_mix) v))))
+(define scm_div2
+  (lambda (a b)
+    ((primitive call-with-values) (lambda () ((primitive hs_divmod) a b))
+                                  (lambda (q r) ((primitive values) ((primitive +) ((primitive *) 10 q) r) "s")))))
+(define scm_u64 (lambda (n) ((primitive +) ((primitive hs_u64) n) 1)))
+(define scm_f32 (lambda (x) x))
+
 ;; what thunk raised, by its text; its value written when it raised nothing
 (define said
   (lambda (thunk)

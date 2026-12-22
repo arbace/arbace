@@ -47,9 +47,10 @@ makes the import im a function of the world; Ends is whether a panic ends the pr
 
 (go/type Import "Import is an import a managed world calls (the generated unit's table): its name, the calling and the called world, its
 parameters' and results' types, whether the called world is flat, and its call: over a flat world with interface values, over a
-managed one with the caller's own values (its adapter converts them).\n"
+managed one with the caller's own values (its adapter converts them). As is the values of a typed side (Haskell's) that declare it,
+each held to the signature as that world starts (§36.28).\n"
   (struct ^string Name ^string From ^string World ^{:tag (slice (* Itype))} P ^{:tag (slice (* Itype))} R ^bool Flat
-          ^{:tag (func [(slice any)] [any])} Call))
+          ^{:tag (func [(slice any)] [any])} Call ^{:tag (slice string)} As))
 
 (go/type Export "Export is an export of a managed world to the flat one (the generated unit's table) and its installer.\n"
   (struct ^string Name ^string World ^{:tag (slice (* Itype))} P ^{:tag (slice (* Itype))} R
@@ -86,10 +87,19 @@ between them holds, and how many calls into managed worlds may nest (each holds 
 in one call's result are the trap (T19).\n" [^{:tag (* Join)} j ^string res]
   (aset (.-drops j) res true))
 
+(go/type Identity "Identity is a managed world that hands its objects over in a holder made anew each time (Haskell's hs.Held): Same is whether
+two holders are one object of that world's (T19).\n"
+  (interface (Same ^bool [^any a ^any b])))
+
 (go/func sameObj "sameObj is whether a and b are one object: equal and of a comparable type (a value of another, a slice's, never).\n"
   ^bool [^any a ^any b]
   (let [ta (reflect/TypeOf a)]
     (and (!= ta nil) (.Comparable ta) (== ta (reflect/TypeOf b)) (== a b))))
+
+(go/method same "same is whether a and b are one object of world world's.\n" ^bool [^{:tag (* Join)} j ^string world ^any a ^any b]
+  (when [(values w ok) (assert Identity (.World j world))] ok
+    (return (.Same w a b)))
+  (sameObj a b))
 
 (go/method Install "Install gives each world its imports, and the flat world the managed worlds' exports.\n"
   [^{:tag (* Join)} j ^{:tag (slice (* Import))} ims ^{:tag (slice (* Export))} exs]
@@ -156,7 +166,7 @@ locks held, as an import's.\n"
 
 (go/method Do "Do is a world's call of its import im with its own values, its own value the result (nil: no result): a managed world's
 import by its adapter, a flat world's lifted and lowered here (an object lent by a borrow of the caller's own resource goes as it
-is: the flat adapter lends it).\n"
+is: the flat adapter lends it; a u64 is the flat side's int64 of the same bits).\n"
   ^any [^{:tag (* Join)} j ^{:tag (* Import)} im ^{:tag (slice any)} a]
   (let [op (+ "bound.import " (.-Name im))]
     (when (!= (len a) (len (.-P im)))
@@ -168,11 +178,21 @@ is: the flat adapter lends it).\n"
       (range [i v a]
         (if (.home j (aget (.-P im) i) (.-From im))
           (aset xs i v)
-          (aset xs i (.Lift from op (aget (.-P im) i) v))))
+          (aset xs i (toFlat (.Lift from op (aget (.-P im) i) v)))))
       (let [r ((.-Call im) xs)]
         (when (== (len (.-R im)) 0)
           (return nil))
-        (return (.Lower from op (aget (.-R im) 0) r))))))
+        (return (.Lower from op (aget (.-R im) 0) (fromFlat (aget (.-R im) 0) r)))))))
+
+(go/func toFlat "toFlat is the interface value v as the flat world's adapters take it: a u64 the int64 of its bits.\n" ^any [^any v]
+  (when [(values n ok) (assert uint64 v)] ok
+    (return (conv int64 n)))
+  v)
+
+(go/func fromFlat "fromFlat is the flat adapters' value v of type t as an interface value: a u64 of its bits.\n" ^any [^{:tag (* Itype)} t ^any v]
+  (when (== (.-K t) "u64")
+    (return (conv uint64 (assert int64 v))))
+  v)
 
 (go/method HomeOf "HomeOf is the world the managed resource res lives in (\"\": none).\n" ^string [^{:tag (* Join)} j ^string res]
   (aget (.-res j) res))
@@ -205,7 +225,7 @@ returns (Leave): a borrow and a lent own handle by the call's frame, a new own h
                 ;; one object twice as own handles in one result: two drops of it to come, where its resource has a drop (T19)
                 (when (aget (.-drops j) (.-Res t))
                   (range [_ h0 (.-news e)]
-                    (when (sameObj (.-obj (aget (.-cells b) (.Index h0))) (.-V x))
+                    (when (.same j to (.-obj (aget (.-cells b) (.Index h0))) (.-V x))
                       (trap op "%s gave one object of %s twice as own handles: its drop would run twice" to (.-Res t)))))
                 (let [h (.New b (.-Res t) (.-V x) 0 0)]
                   (set! (.-news e) (append (.-news e) h))
@@ -256,13 +276,13 @@ it refused, since the flat world's frames would be abandoned (CR8-M2).\n"
           (range [i v a]
             (if (.home j (aget (.-P ex) i) (.-World ex))
               (aset xs i v)
-              (aset xs i (.Lower w op (aget (.-P ex) i) v))))
+              (aset xs i (.Lower w op (aget (.-P ex) i) (fromFlat (aget (.-P ex) i) v)))))
           (let [(values r t) (.Call w e (.Named w op (.-Name ex)) xs)]
             (when (!= t nil)
               (.refuse (.-B j) op "error" "an error of %s's procedure would cross %s: refused (%s)" (.Name w) (.frames e) (.-Msg t)))
             (when (== (len (.-R ex)) 0)
               (return nil))
-            (return (.Lift w op (aget (.-R ex) 0) r))))))))
+            (return (toFlat (.Lift w op (aget (.-R ex) 0) r)))))))))
 
 (go/method Escape "Escape refuses a non-local exit of world world's out of the call e (CR8-M2, §36.6).\n" [^{:tag (* Entry)} e ^string world]
   (.refuse (.-b e) (.-op e) "escape" "a non-local exit out of %s's procedure would cross %s: refused" world (.frames e)))

@@ -25345,10 +25345,7 @@ world's own form (§36.2's table, a column a world), and keeps two refused: `cst
 value crosses exactly or not at all: what the receiver cannot hold is the trap, at the lift or at the lower, never a rounding.
 Its rows are `trio`'s (§36.13), a family of types a function of JavaScript's (`js_rows_NAME`) and Scheme's calls after it.
 
-**Haskell** (§36.25, cr8-hs-1222, merged after) is the managed world whose new types are not crossed yet: its edge takes none of
-them (`Maybe`, `Either` and a lone `Char` refused by name as the side is compiled, the others without an instance), and the check
-refuses each wherever a Haskell world is a side of a call (`world-forms`' `:haskell`: `u64`, `f32`, `char`, an option, a result,
-an enum, a record, several results, a handle inside a list or a tuple), so §36.2's table has no Haskell column.
+**Haskell** (§36.25) takes them since cr8-hstypes-1222: §36.28.
 
 **Scalars** (CR8-T1 to CR8-T3). Each has an interface value of its own: a `u64` a uint64, an `f32` a float32, a `char` a rune that
 is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world shares).
@@ -25922,11 +25919,9 @@ whose class `Edge a` gives a type's interface type as text and the two conversio
 declared `foreign import prim "bound.NAME" name# :: Prim` and used as `name = imported name# :: Int -> Int -> IO Int`; what Haskell
 gives out is `hs_name = exported (...)`. GHC's checker holds each function to its Haskell type; the world compares that type's
 text with the signature's, once for each function: what is given out at the world's start, an import at its first use (the trap,
-the call not made), so no word is ever read at another type. The text of a resource names no home: a side that declares another
+the call not made; since §36.28 at the start too), so no word is ever read at another type. The text of a resource names no home: a side that declares another
 world's resource its own (`Give`, `Lend`) is found at the value, by the trap, a handle where an object is due or an object where a handle
-is (the handle received is then the caller's leak, counted). `Maybe`, `Either` and a lone `Char` are refused by name as the side is
-compiled (an instance whose context is GHC's `TypeError`); `Word` and `Word64` (`u64`), `Float`, a record and an enum have no
-instance (GHC's own message). Options, results, records and enums are cr8-types-1222's, for Haskell a later slice's.
+is (the handle received is freed, §36.28). Options, results, records, enums, `u64`, `f32` and `char` are §36.28's.
 
 | interface type | Haskell types | lift | lower |
 |---|---|---|---|
@@ -26114,9 +26109,106 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
   does not end (CR8-H7); hsi's threaded
   runtime (`-threaded`) under a call in; arm64; a side compiled by mc-haskell (the closure Scheme alone holds, which a thread waits
   on, is a row on corehs's evaluator and on hsi's interpreter, not on compiled code).
-- **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
-  refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
+- **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (built since:
+  §36.28); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
   integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
+
+### 36.28 The rest of the interface types at Haskell's edge (cr8-hstypes-1222): the design
+
+cr8-types-1222 (§36.19) and Haskell's world (§36.25) were written side by side; this joins them. The rules are theirs: a value crosses
+exactly or not at all, forced by the Haskell thread that sends it before the crossing (CR8-H3), each type's text held to the signature.
+
+| interface type | Haskell types | lift | lower |
+|---|---|---|---|
+| `u64` | `Word64`, `Word` | itself, all of it | itself |
+| `f32` | `Float` | itself, Haskell's own float32; a signalling NaN the trap (CR8-T20: a receiver's float64 quiets it) | itself |
+| `char` | `Char` | a surrogate the trap | itself (no other world's lift gives a surrogate) |
+| `(option T)` | `Maybe a` | a list of none or one | the same, so `Just Nothing` is some none |
+| `(result T E)` | `Either e a` | `Right` ok, `Left` err | the same |
+| `(enum [...])` | a data type of the side's whose constructors hold nothing | the constructor's index | the constructor |
+| `(record [...])` | a data type of the side's of one constructor, its fields named | every field, in order | the same |
+| `(tuple [])` | `()` | nothing | `()` |
+| several results | a tuple, `IO (a, b)` | by position | a tuple |
+| a handle inside another type | `Own R`, `Borrow R`; Haskell's own `Give R`, `Lend R` | the handle; the object, held (CR8-H6) | the same |
+
+**Enums and records** (CR8-H13). The side declares its own data type and says `instance Edge Color`, no more. What crosses is read
+from the declaration by GHC's `Generic`: `data Color = Red | Green | Blue` is `(enum [red green blue])`, `data Point = Point { x :: Int, y ::
+Int }` is `(record [[x s64] [y s64]])`. The names, their order and their count are the declaration's, so there is no second list to
+disagree with it. A name in the interface is Haskell's with its first letter small, or what the instance's `named` gives (`named = drop
+1` for the fields `px`, `py`; `named = id` for a case `Red`). A constructor that holds a value beside another (a variant), a
+constructor of fields without names, a data type of no constructors are refused by name as the side is compiled (GHC's `TypeError`).
+A data type that holds itself has no interface type and an endless text: the text is cut, and the start refuses it.
+
+**Held at the start** (CR8-H14). §36.25 compared an import's type at its first use. A name in the wrong place would then be found when
+the call comes, or never. Now every import is held to its signature as the world starts: an import is a top-level value of the side
+(`ml_mix = imported ml_mix#`), the static check finds each in the STG and the generated unit names them (`Import.As`), the world
+evaluates each as it starts, and evaluating one asks for its operation, at its type. An import declared inside another value is
+refused by the static check. A mismatch ends the program before any of its rows.
+
+**Several results** (CR8-H15). Haskell has one form for them, the tuple, and that is also `(tuple [...])`'s. So a tuple as a function's
+result stands for either, and the comparison writes several results as a tuple, at any depth (`hsSigText`). The values are read
+at the same types either way. A function of another world keeps the type it crossed at: `(fn [s64] [s64 s64])` leaving Haskell
+at `(fn [s64] [(tuple [s64 s64])])` is the trap, as before (`Ref.At`).
+
+**Handles inside another type** (CR8-H17). §36.19's rules hold, by the same one pass (`bound.handle :each`): Haskell's lift gives a
+handle where it stands, or the object of a resource of its own (`Native`), held for hsi's collector as one at the top is. Two things are
+Haskell's own.
+- *The conversion after the boundary's.* The boundary hands a result's new handles out once the receiving world has lowered the value
+  (`:keep`). Haskell's lower makes a carrier, and the side's own code reads that into the Haskell type; there a value can still fail (a
+  lone surrogate at `Text`, a handle at `Give`), or an asynchronous exception that waited for the call's return may come. The handles would
+  belong to nobody. So the call and the reading run masked, the waiting exceptions are let in while the result is still held, and
+  on any exception the own handles in the carrier are freed as the boundary frees a failed call's: the cell freed, the home's drop not
+  run (CR8-T10 (a)). This holds for a handle at a result's top as well.
+- *One object twice* (CR8-T19). The table holds a Haskell object in a holder made anew at each crossing (`hs.Held`), so equality of what the
+  table holds would never find one object given twice. The world says what is one object (`corebound.Identity`): the same constructor of
+  the heap that holds anything but scalars, or a box made again of the same mutable object (an `IORef`'s).
+
+**C** takes and gives a `u64` too, as an import's and as an export's type, for every managed world: the flat adapters carry it as the
+int64 of its bits, which `Join.Do` and the exports convert (before, a managed world's `u64` ended in a Go type error there). An
+`f32` and a `char` at C, and every aggregate, stay refused by §20's check.
+
+**Still refused by name** for a Haskell side: `(list char)`, since Haskell's `[Char]` is a `string` (CR8-H18); a tuple of one or of more
+than four, and more than four results (CR8-H15); a handle inside a function's type (CR8-T11), `cstring`, `(pinned bytes)`, as
+everywhere.
+
+### 36.29 Decisions (CR8-H13 to CR8-H18), not ruled: what is built carries the recommended option
+
+**DECISION CR8-H13: how a side says what an enum or a record is.**
+- (a) GHC's `Generic` over the side's own declaration, an instance without a body. (b) A class whose instance lists the names and
+  converts by hand: the list can disagree with the declaration (two fields of one type swapped are never seen, and that is the
+  mistake to find). (c) The data types generated from the interface into a module the side imports: nothing to disagree, but a
+  generator, its staleness check, and types a program cannot give instances or comments where they stand. (d) Template Haskell: (a)'s
+  result, run at the dump, with a second language to read.
+- *Recommended: (a).* Its cost is what `Generic` allocates for each value (two or three constructors a field). Haskell's first
+  letter's case is the language's: `named` says the rest.
+
+**DECISION CR8-H14: when an import's type is held to its signature.**
+- (a) As the world starts, for every import the side declares; one declared elsewhere than at the top level refused by the
+  static check. (b) At its first use (§36.25): the mistake waits for the row that meets it. (c) By the static check alone, from the
+  STG: the types are gone there, the dictionaries' text would have to be evaluated.
+- *Recommended: (a).* The names come from the STG by the generator, so a side cannot forget one.
+
+**DECISION CR8-H15: several results.**
+- (a) A tuple stands for `(tuple [...])` or for several results, as the signature says. (b) A type of its own (`Results (a, b)`): one text a
+  type, but every caller unwraps it, and OCaml, JavaScript and Python have the same double use of their tuple or Array. (c)
+  Unboxed tuples: no `IO` result.
+- *Recommended: (a).* The sizes are two to four, as for `(tuple [...])` (an instance a size); GHC has no tuple syntax for one.
+
+**DECISION CR8-H16: `()`.**
+- (a) `(tuple [])`, at any place inside another type; a function that gives `()` still has no result. For it OCaml's world reads and
+  makes its unit at `(tuple [])` (a tuple of nothing is no OCaml value; before, OCaml's unit was the trap there, and an empty block came
+  in). (b) Refused. *Recommended: (a)*: `Either () a` and `Maybe ()` are ordinary Haskell.
+
+**DECISION CR8-H17: handles whose result never becomes Haskell's value.**
+- (a) Freed by the edge, the home's drop not run, as CR8-T10 (a) for a failure inside the boundary. (b) The home's drop run for each: a call
+  out while an exception unwinds, for an object Haskell never saw. (c) Left to the program: it has no name for them.
+- *Recommended: (a).* What stays GHC's rule: an exception that comes after the call has given its value, before the program has bound it, loses the
+  value, as with any resource taken outside `mask`.
+
+**DECISION CR8-H18: `(list char)`.**
+- (a) Refused by the check where Haskell is a side. (b) A newtype (`Chars [Char]`) at the edge: a form no other Haskell code has. (c) `[Char]` for both
+  `string` and `(list char)`: a `String` keeps a lone surrogate, a `char` never does, so one type would have two rules.
+- *Recommended: (a)*, until a program needs it.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
