@@ -1,5 +1,5 @@
 #!/bin/bash
-# The lowering's key (queue 795c; doc/core/SPEC.md §30.7): python-run's units store (py_units, py_units_key) keyed by the
+# The lowering's key (queue 795c; doc/core/SPEC.md §31.7): python-run's units store (py_units, py_units_key) keyed by the
 # lowering's loaded closure and the host's bytes. On a scratch root holding a copy of the closure's files (.tmp/, never a tracked
 # file): an edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae (loaded by the lowering, outside the hand list
 # the key had before), each move the key and make py_units remove the store (its units made again); an edit to a namespace the

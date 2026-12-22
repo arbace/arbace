@@ -1,4 +1,4 @@
-# Queue 795c (doc/core/SPEC.md §30, H2): a tracing tool set while the evaluator runs the module: the module's frame is handed to
+# Queue 795c (doc/core/SPEC.md §31, H2): a tracing tool set while the evaluator runs the module: the module's frame is handed to
 # pyi's loop, and the frames started while it is set (f's, g's) run on pyi's loop without the evaluator; the row is refused
 # fallback:trace. (The review's probe .tmp/r795/progs/trace1.py.)
 import sys

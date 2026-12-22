@@ -1,4 +1,4 @@
-# CR11's Python slice 2, queue 795 (doc/core/SPEC.md §30): the operations corepy runs itself (test/core/kernel/python-run-own.txt),
+# CR11's Python slice 2, queue 795 (doc/core/SPEC.md §31): the operations corepy runs itself (test/core/kernel/python-run-own.txt),
 # each with its errors, run by the core's evaluator over pyi's machine and by pyi's loop (bin/core-kernel python-run-sample), whose
 # outputs must be equal, and none of whose code objects may leave one of them to pyi's loop.
 

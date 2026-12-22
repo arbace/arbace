@@ -1,4 +1,4 @@
-# Queue 795c (doc/core/SPEC.md §30, L1): a generator resumed onto a second yield (x = yield (yield 1)) enters its frame at a
+# Queue 795c (doc/core/SPEC.md §31, L1): a generator resumed onto a second yield (x = yield (yield 1)) enters its frame at a
 # yield's own instruction with nothing thrown: the evaluator's own yield, no yield-value:throw. (The review's probe
 # .tmp/r795/progs/dbl.py.)
 def dbl():
