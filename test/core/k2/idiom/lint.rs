@@ -26,6 +26,15 @@ fn uu_union(u: U) -> i32 {
 fn uu_asm() {
     unsafe { core::arch::asm!("nop") }
 }
+fn uu_method(o: Option<i32>) -> i32 {
+    unsafe { o.unwrap_unchecked() }
+}
+fn prim_unchecked(a: i32) -> i32 {
+    unsafe { a.unchecked_add(1) }
+}
+fn prim_safe(a: i32) -> i32 {
+    unsafe { a.max(3) }
+}
 fn raw_static() -> *const i32 {
     unsafe { &raw const S }
 }

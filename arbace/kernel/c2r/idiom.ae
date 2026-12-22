@@ -164,9 +164,13 @@
 (def ^:private same-type-methods '#{wrapping_add wrapping_sub wrapping_mul wrapping_neg wrapping_shl wrapping_shr wrapping_div
                                     wrapping_rem wrapping_abs rotate_left rotate_right swap_bytes reverse_bits clone abs
                                     wrapping_offset wrapping_byte_add wrapping_byte_sub})
-(def ^:private safe-methods (into same-type-methods '#{is_null addr count_ones count_zeros leading_zeros trailing_zeros load store
+(def ^:private safe-methods (into same-type-methods '#{is_null addr cast cast_mut cast_const count_ones count_zeros leading_zeros trailing_zeros load store
                                                        fetch_add fetch_sub fetch_and fetch_or fetch_xor fetch_nand swap
                                                        compare_exchange fetch_byte_add to_bits from_bits}))
+;; a primitive's (an integer's, a float's, bool's, char's): every inherent method safe but the unchecked ones
+(def ^:private prim-types '#{i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char})
+(defn- prim-t? [t] (contains? prim-types t))
+(defn- unchecked-method? [m] (let [n (name m)] (or (str/starts-with? n "unchecked_") (str/ends-with? n "_unchecked"))))
 (def ^:private raw-unsafe-methods '#{read write read_unaligned write_unaligned read_volatile write_volatile add sub offset
                                      byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to
                                      copy_from_nonoverlapping copy_to_nonoverlapping write_bytes replace drop_in_place})
@@ -197,6 +201,11 @@
         :else nil))
 
 (defn- tick! [ctx k & [n]] (swap! (:acc ctx) update k (fnil + 0) (or n 1)))
+(defn- clip
+  "A finding's form printed, at most 200 characters (a row a function of fns.tsv)."
+  [w]
+  (let [t (if (string? w) w (pr-str w))] (if (> (count t) 200) (str (subs t 0 200) " ...") t)))
+
 (defn- lint! [ctx rule what] (swap! (:acc ctx) update :lint (fnil conj []) [rule what]))
 
 (defn- unsafe-op!
@@ -319,7 +328,7 @@
                         (let [b (atom {:unsafe 0 :unknown 0})
                               _ (tick! ctx :unsafe-blocks)
                               t (block-type (update ctx :blocks conj b) args)]
-                          (when (and (zero? (:unsafe @b)) (zero? (:unknown @b))) (lint! ctx :unused-unsafe "unsafe { }"))
+                          (when (and (zero? (:unsafe @b)) (zero? (:unknown @b))) (lint! ctx :unused-unsafe x))
                           t))
         (= 'if h) (let [[c & r] args
                         elses (filter #(and (seq? %) (= 'else (first %))) r)
@@ -405,7 +414,10 @@
         (let [m (method-head h) rt (ex ctx (first args))]
           (doseq [a (rest args)] (ex ctx a))
           (cond (and (raw-t? rt) (contains? raw-unsafe-methods m)) (unsafe-op! ctx :method)
-                (and (nil? rt) (not (contains? safe-methods m))) (unsafe-op! ctx :unknown))
+                (and (prim-t? rt) (unchecked-method? m)) (unsafe-op! ctx :method)
+                (or (contains? safe-methods m) (and (prim-t? rt) (not (fault? :method-unknown)))) nil
+                ;; any other: of a type the forms do not say (VaList's next_arg, a struct's), its safety unknown
+                (or (nil? rt) (not (fault? :method-unknown))) (unsafe-op! ctx :unknown))
           (op! ctx (cond (and (contains? same-type-methods m) (not (fault? :raw-method))) rt
                          (contains? '#{read read_unaligned read_volatile} m) (pointee rt)
                          (contains? '#{write write_unaligned write_volatile} m) '()
@@ -553,7 +565,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the fixtures: counts written by hand, and the mutants
 
-(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :unused-unsafe :union-read :asm :raw-deref :raw-static-field
+(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :method-unknown :unused-unsafe :union-read :asm :raw-deref :raw-static-field
                         :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
 
 (defn- fixture-rows
@@ -689,7 +701,7 @@
                          (map #(get r % 0) [:ops :ops-unsafe :unsafe-ops :bare :ops-raw :ops-untyped :params :params-raw :locals :locals-raw
                                             :casts :labels :goto-blocks :goto-loops :dispatch])
                          [(str/join "," (for [[k v] (:lint r) :when (pos? (long v))] (str (name k) "=" v)))
-                          (str/join "; " (map (fn [[k w]] (str (name k) " " w)) (:findings r)))])))
+                          (str/join "; " (map (fn [[k w]] (str (name k) " " (clip w))) (:findings r)))])))
 
 (defn run-sample
   "Each program of list translated and counted (THREADS at once): writes OUT/fns.tsv, OUT/programs.tsv, OUT/idiom.edn; the

@@ -3355,6 +3355,9 @@ breaks to the case's block (c2rust's shape), C's `break` a `break` to the switch
 so the comma operator, a statement expression and an assignment used as a value print as block expressions (`{ x = v; x }`):
 no hoisting into statements as Go needs.
 
+**Decided and shown** (k2-idiom-1222): the rung above is the one c2r decides by; the rung the printed Rust shows, which §15.6's
+counts use, is read off the forms by §15.6.1's rule, and the two may differ (§15.6.1).
+
 ### 15.3 C's semantics in Rust
 
 - **Integer arithmetic (K2-Q3, taken).** Every `+ - *`, unary `-` and shift of the unit's arithmetic types prints as the
@@ -4260,8 +4263,11 @@ dereference of raw pointer); a union member's read is E0133, its write and `&raw
 foreign function and none of core's paths named above or `ptr::null_mut null`, `mem::size_of align_of swap`,
 `sync::atomic::fence compiler_fence`, `hint::black_box` (a function pointer's call: c2r's `Some(g) => unsafe { g(..) }`); a
 deref of an untyped operand; a method outside the safe set (the `wrapping_*`, `rotate_*`, `swap_bytes`, `reverse_bits`,
-`clone`, `abs`, `wrapping_offset`, `wrapping_byte_add/sub`, `is_null`, `addr`, the bit counts, the atomics' `load store
-fetch_* swap compare_exchange`, `to_bits from_bits`) on an untyped receiver. An unsafe operation in no unsafe block is
+`clone`, `abs`, `wrapping_offset`, `wrapping_byte_add/sub`, `is_null`, `addr`, `cast cast_mut cast_const`, the bit counts,
+the atomics' `load store fetch_* swap compare_exchange`, `to_bits from_bits`) on a receiver that is no primitive (untyped, or
+of a type the file does not say, as c2r's `VaList` and its `next_arg`; fixture `uu_method`, Option's `unwrap_unchecked`). A
+primitive's method (an integer's, a float's, `bool`'s, `char`'s) is safe, but for the unchecked ones (`unchecked_*`,
+`*_unchecked`), unsafe operations (fixtures `prim_unchecked`, `prim_safe`). An unsafe operation in no unsafe block is
 **bare** (in an unsafe fn: rustc's `unsafe_op_in_unsafe_fn`; in a safe one: E0133).
 
 **Types** (no checker runs on the forms; an operation no rule types is **untyped**, counted apart, so the raw share is a lower
@@ -4282,11 +4288,17 @@ a block's its tail's. Unsuffixed literals are untyped (Rust infers them). **Raw*
 are `'lN`, `'cN`, `'sN`, `'gN` and the dispatch's `'d`) counted apart; a **dispatch loop** is `(loop 'L (match NAME arms...))`,
 the match on a name its loop's only form, a `(continue 'L)` inside it (§15.2's D, c2r's `'d: loop { match st { ... } }`).
 
-**Rungs read off the forms** (§15.2's, where the forms show them): D when the function holds a dispatch loop; else S when it
-is safe; else U when it takes `&raw` (or `&`) of an own object (a place standing on a parameter or a `let` local, never
-through a deref); else V. For c2r's programs the raiser's own rungs of its reached functions are counted beside (S, V, U, D,
-C the C share, refused, not yet: a function with a cause that is no refusal class); a printed C function whose forms' rung is
-not c2r's is printed by the verb as a finding (not failing).
+**A function's two rungs** (main's word, 2026-12-22, on IDM-D5; §15.2 refers here). **The decided rung** is census's, through
+c2r's ladder (§15.2): what c2r decides by, a function's place before anything is printed (S, V, U, D, C the C share,
+refused, not yet: a function with a cause that is no refusal class), counted for the functions main reaches. **The shown
+rung** is read off the printed forms: D when the function holds a dispatch loop; else S when it is safe; else U when it takes
+`&raw` (or `&`) of an own object (a place standing on a parameter or a `let` local, never through a deref); else V. The
+shown rung is what the Rust shows, and every count of §15.6 uses it; both are recorded. A printed C function whose shown rung
+is not its decided one is printed by the verb with their number, never failing. Measured at the slice's run: 49 of 562
+printed C functions. Decided U, shown V or S: the escape is census's (a `va_list`'s, alloca's, an address the C takes that
+c2r prints otherwise), no `&raw` of an own object in the Rust (c2r-alloca's six, c2r-variadic's four, c2r-va-narrow's two,
+some mains). Decided V, shown U: c2r takes `&raw mut` of its own temporaries or of an outlined asm operand's object
+(c2r-asm-outline, c2r-asm-goto, the held types, c2r-complex, the VLA functions' slots, fannkuchredux).
 
 #### 15.6.2 The lint, as built (k2-idiom-1222)
 
@@ -4307,9 +4319,11 @@ with its form:
 hand with each operation's reason (`hand.edn`), and the program's sums; `lint.rs` a positive and a negative case a rule, and rustc's rows of unused-unsafe: a block holding only a union's member
 read, only `asm!`, only `&raw const Q.f`, `&raw const (*p).f` or `&raw const (*p).a[1]` (each an unsafe operation, no
 finding), and one holding only `&raw const S`, `&raw mut S`, `&raw const *p`, a union member's write or `&raw mut u.a`
-(each empty: a finding). The
-verb counts them first; every count must agree, and each of thirteen mutants (`*fault*`: a chain counted once, an unsafe fn's
-body counted inside unsafe, the receiver's type not carried through `wrapping_add`, and one a rule: a static mut's use not
+(each empty: a finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
+one (no finding), and one holding only a primitive's safe one (a finding). The
+verb counts them first; every count must agree, and each of fourteen mutants (`*fault*`: a chain counted once, an unsafe fn's
+body counted inside unsafe, the receiver's type not carried through `wrapping_add`, a typed receiver's method taken as
+safe, and one a rule: a static mut's use not
 an unsafe operation, a union's member read none, `asm!` none, a deref directly under `&raw` unsafe, a static's field under
 `&raw` safe, a cast's type compared by its head alone, `continue` no use of a label, any literal a zero pointer, any
 return needless, `&raw mut S` a reference) must fail a row.
@@ -4353,8 +4367,8 @@ record of them would need cgo-sample's gc builds, the main host's.)
   program printed larger with the same share passing). *Recommended and taken: (a)*: the lint's rules are unsafety's or
   idiom's regressions too, and a count is reproducible where a share hides which function rose.
 - **IDM-D5, the forms' rungs and c2r's.** (a) Both recorded, a difference printed, not failing; (b) a difference failing.
-  *Recommended and taken: (a)* until the user rules which is the measure: c2r's rungs are the raiser's decision, the forms'
-  what the printed Rust shows (§15.2 defines U by an escape, c2r prints it as `&raw mut`).
+  *Recommended and taken: (a)*; main's word (2026-12-22): both kept, the decided rung c2r's, the shown rung the counts'
+  (§15.6.1), the differences printed with their number, never failing.
 - **IDM-D6, helpers.** (a) Counted among functions, operations and every share (they are the crate's Rust), the rungs of the
   forms over C's functions alone; (b) left out of every count (the shares C's functions' alone). *Recommended and taken: (a)*,
   the helpers' count printed beside.
