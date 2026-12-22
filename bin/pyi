@@ -844,19 +844,21 @@ cmd_compile_check() {
 }
 
 # stdlib_lib: the pinned tarball's Lib, sys.path's standard library until python/Lib is vendored (PY6; survey §6.6)
-stdlib_lib() { echo "$(pytop)/Lib"; }
+stdlib_lib() { local t; t=$(pytop) || return 1; echo "$t/Lib"; }
 
 # pytop: the pinned CPython tree whose Lib pyi runs and whose Lib/test lib-test reads: 3.14.10's, or 3.15.2's under
 # REPR_PYTHON_VERSION=3.15 (queue 252, PY315-SURVEY P7: the standard library moves with the language, 1.1; 3.14's
-# unchanged), extracted when missing or not whole (no .extracted: queue 481)
+# unchanged), extracted when missing or not whole (no .extracted: queue 481). A program's run (run, repl, python:
+# pyi_tree=--tree) reads no network: the tree from what the host holds, else bin/repr-python's refusal (small-cures-1222);
+# the checks' verbs fetch it by its pin
 pytop() {
-  local top
+  local top how=${pyi_tree:---fetch}
   if [ "${REPR_PYTHON_VERSION:-}" = 3.15 ]; then
     top="$root/.tmp/repr-python/Python-3.15.2"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins --fetch >/dev/null
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins "$how" >/dev/null || return 1
   else
     top="$root/.tmp/repr-python/Python-3.14.10"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins "$how" >/dev/null || return 1
   fi
   echo "$top"
 }
@@ -874,7 +876,8 @@ pyi_env() { export PYI_ROOT="$root" PYI_WORK="$WORK" PYI_RUN_ID="$$" PYI_EXECUTA
 cmd_repl() {
   if [ "${1:-}" = --check ]; then repl_check; return; fi
   pyi_env
-  pa_arbace repl --lib "$(stdlib_lib)" ${site_args[@]+"${site_args[@]}"}
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
+  pa_arbace repl --lib "$lib" ${site_args[@]+"${site_args[@]}"}
 }
 
 # repl_check: test/python/pyi/*.in fed to bin/pyi repl and to the oracle's basic REPL (python3 -q -i): stdout, the
@@ -911,6 +914,7 @@ cmd_run() {
   case $1 in /*) f=$1 ;; *) f=$caller_pwd/$1 ;; esac
   f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
   [ -f "$f" ] || die "no file $1"
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
   name=$(basename "$f")
   d=$(mktemp -d "$WORK/run.XXXXXX")
   local -a dump=()
@@ -924,7 +928,7 @@ cmd_run() {
   pyi_env
   # in the caller's directory, as python3 runs a program (PY6e's REQUEST 5: lib-test's TESTFN files were made in the
   # checkout's root)
-  (cd "$caller_pwd" && pa_arbace run ${dump[@]+"${dump[@]}"} --file "$f" --lib "$(stdlib_lib)" ${site_args[@]+"${site_args[@]}"} --argv0 "$argv0" -- "$@") || rc=$?
+  (cd "$caller_pwd" && pa_arbace run ${dump[@]+"${dump[@]}"} --file "$f" --lib "$lib" ${site_args[@]+"${site_args[@]}"} --argv0 "$argv0" -- "$@") || rc=$?
   rm -rf "$d"
   return $rc
 }
@@ -1122,7 +1126,7 @@ PYI_SCRIPT
   # (subprocess's timeout, Popen.kill) ends the run. Run as a child, the interpreter outlived the kill with parent 1
   # (test_subprocess's test_call_timeout, test_signal's SiginterruptTest; queue 200, round 7). $d goes with the next
   # bin/pyi python once this pid has ended.
-  local lib; lib=$(stdlib_lib)
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
   echo $$ > "$d/pid"
   cd "$caller_pwd"
   # sys.argv's bytes (py-os-1124): the runtime decodes them with surrogateescape, as Py_DecodeLocale does

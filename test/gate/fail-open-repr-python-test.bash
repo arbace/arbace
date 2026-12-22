@@ -24,5 +24,31 @@ WORK=$t; mode=verify
 ( rc=0; eval "$R"; run false > "$t/r" 2>&1; echo "rc=$rc" >> "$t/r"; cat "$t/r" ) > "$t/rr"
 grep -qx 'rc=1' "$t/rr" && grep -q '^FAIL records verify: false exited non-zero' "$t/rr" && ok "records' run: a verb's bare non-zero exit fails, said" || no "records run: $(cat "$t/rr")"
 ( rc=0; eval "$R"; run true > /dev/null 2>&1; echo "rc=$rc" ) | grep -qx 'rc=0' && ok "records' run: a verb that passes leaves rc 0" || no "records run: a pass failed"
+# ---- a program's run fetches nothing (small-cures-1222): bin/pyi run of a checkout without the tree ran pins --fetch (the
+# tarball, pyperformance, the apks: curl). fetch and pytop as written, a curl that records its call
+eval "$(sed -n '/^fetch() {/,/^}/p' "$f")"
+mkdir -p "$t/bin" "$t/src"; printf '#!/bin/sh\necho "$*" >> "%s"\nexit 22\n' "$t/curl.log" > "$t/bin/curl"; chmod +x "$t/bin/curl"
+ft() { (PATH=$t/bin:$PATH; root=$t; REPR_PYTHON_SRC=$2; main_root() { echo "$t"; }; die() { echo "$*"; exit 1; }
+  export REPR_PYTHON_OFFLINE=$1; fetch https://pins.example/x.tar.xz "$t/out/x.tar.xz" x.tar.xz) > "$t/o" 2>&1; echo $?; }
+[ "$(ft 1 '')" = 1 ] && [ ! -e "$t/curl.log" ] && [ ! -e "$t/out/x.tar.xz" ] && grep -q 'x.tar.xz (pinned) is not on this host.*pins --fetch downloads it from https://pins.example/x.tar.xz' "$t/o" \
+  && ok "fetch, offline: an absent pin is refused, naming it and where it is fetched, curl not run" || no "offline: $(cat "$t/o" "$t/curl.log" 2>/dev/null)"
+echo pinned > "$t/src/x.tar.xz"
+[ "$(ft 1 "$t/src")" = 0 ] && [ ! -e "$t/curl.log" ] && [ -f "$t/out/x.tar.xz" ] && ok "fetch, offline: the host's copy is taken" || no "offline copy: $(cat "$t/o")"
+rm -f "$t/out/x.tar.xz"; ft '' '' > /dev/null; [ -s "$t/curl.log" ] && ok "fetch: without it, curl (pins --fetch is the fetch tool)" || no "online: $(cat "$t/o")"
+grep -q -- '--tree) REPR_PYTHON_OFFLINE=1 fetch_tarball ;;' "$f" && ok "pins --tree is fetch_tarball offline" || no "no pins --tree"
+p=$here/bin/pyi
+eval "$(sed -n '/^pytop() {/,/^}/p' "$p")"; eval "$(grep '^stdlib_lib() ' "$p")"
+printf '#!/bin/sh\necho "$*" >> "%s"\nexit 1\n' "$t/repr.log" > "$t/bin/repr-python"; chmod +x "$t/bin/repr-python"
+st=0; (set -e; root=$t; pyi_tree=--tree; lib=$(stdlib_lib) || exit 1; echo "went on with $lib") > "$t/o" 2>&1 || st=$?
+[ $st != 0 ] && [ "$(cat "$t/repr.log")" = 'pins --tree' ] && ! grep -q 'went on' "$t/o" \
+  && ok "pyi's run: the tree by pins --tree, a refusal ends the run" || no "pytop run: status $st, $(cat "$t/repr.log" "$t/o")"
+: > "$t/repr.log"; (root=$t; stdlib_lib) > /dev/null 2>&1
+[ "$(cat "$t/repr.log")" = 'pins --fetch' ] && ok "pyi's checks: by pins --fetch" || no "pytop check: $(cat "$t/repr.log")"
+for c in cmd_run cmd_repl cmd_python; do
+  # the function's text: from its line to the next function's
+  body=$(awk -v f="$c() {" 'index($0, f) == 1 { on = 1; print; next } on && /^[a-z_0-9]+\(\) / { exit } on' "$p")
+  grep -qF 'local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1' <<< "$body" && ! grep -qF -e '--lib "$(stdlib_lib)"' <<< "$body" \
+    && ok "$c takes the tree offline" || no "$c: not offline"
+done
 echo "fail-open-repr-python-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
