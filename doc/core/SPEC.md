@@ -3358,6 +3358,21 @@ no hoisting into statements as Go needs.
   - A va_list read as a value, an argument to a va_list parameter above all, is its clone (`vprintf(fmt, ap.clone())`): ci
     passes the pointer by value, so the callee's `va_arg` never moves the caller's list, and the clone keeps that in Rust with
     no liveness analysis.
+  - **Item 423: x86-64's `va_list` and `va_copy` a call** (the C line since after-tag 276 and queue 874; C's §7.9). ci's
+    `va_list` is now gcc's `struct __va_list_tag[1]`: a va_list object decays to the tag's address wherever C uses it as a value
+    (va_start, va_arg, va_end, va_copy's operands, an argument), a va_list parameter is `struct __va_list_tag *`, a `va_list *`
+    a pointer to the array; the checker's `:proto` is a flag, no longer the parameter forms. c2r keeps the shapes above: a
+    decayed va_list object is the va_list read as a value (its place kept for the builtins); a parameter is a VaList or a *mut
+    VaList by its adjusted type (`va-proto`, the tag's name `__va_list_tag`), so a parameter written `struct __va_list_tag *`
+    is one too, being the same type; a cast written `(va_list *)` is a *mut VaList; `__builtin_va_copy (d, s)` takes the rules
+    of a VaList stored (`aq = ap.clone()` into an own va_list, va-ptr-store's `p.write(v)` through a `va_list *` in a variadic
+    definition, refused `c2r-va` into an array's element, a member or a static, and through a pointer outside a variadic
+    definition), as when parse.ae made it `d = s`. **Decisions, not ruled (for the user):** (a) the parameter told by its
+    type, not its spelling; (b) a va_list passed by value stays its clone although gcc and ci now give the callee the caller's
+    list: C17 7.16p3 leaves the caller's list indeterminate after such a call, so only an undefined program tells them apart,
+    and c2r-variadic.c's `sums`, which passed one list twice unrestarted (defined under the old pointer, undefined now), restarts
+    it between the calls; (c) the checker's `struct __va_list_tag` is printed as any record the program's types name (repr(C),
+    its layout line judged; a va_list parameter's or a `va_list *`'s C type names it) though no printed code uses it.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
@@ -5302,6 +5317,150 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    covered (findings): a tag or an enumerator a file-scope object's definition declares (`static struct G { int x; }
    gs;`, unit.var's :c.data: the shim prints no object's definition it does not own), and a file-scope declaration whose
    type names such a tag (`struct S { struct R r; };`, printed by the shim with R incomplete, item 354's family).
+### 15.19 K3-S7: a kernel object's unit, the first ten (k3-first10-1222)
+
+K3-S7 (K3-BRIEF §5) takes the ten files of K3-D8 through c2r, the pinned rustc, objtool and the kernel's own link to the boot.
+Its driver is the demo's (`bin/run-k3`, its `plan/K3.md`); Arbace's side is the *object*: a C unit alone as its own Rust
+crate, `bin/core-kernel c2r-objects LIST OUT` (c2r's `objects`, object-unit), the TU shape of §15.12 with no harness, no panic
+handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtins]`. No kernel text is in this repository.
+
+**What the ten needed.** Each rule below was a refusal or a fault met on them; each has a shape in the fixtures
+`test/core/kernel/object-{decls,asm,data}.c` (Arbace's own) and a planted fault (`C2R_FAULT`) that the judge refuses.
+
+1. *Attributes after a pointer's `*`* (`static void * __used p = &x;`): the declaration's, as gcc's grokdeclarator gives them
+   (`ptr-attrs`).
+2. *An array named before the declaration that gives its size*: its definition's type (`array-late`).
+3. *A constant address through an integer of its size* (`(void *)(unsigned long)&x` in a static's initializer): the address's
+   own cast, since rustc's constant evaluation makes no integer of a pointer (`static-iptr`); of a variadic function, or of one
+   of a va_list parameter, the bare address (`static-variadic`).
+4. *A compound literal and a constant conditional in a static's initializer* (`static-literal`, `static-cond`).
+5. *A member GNU's `aligned` places past its type's alignment*: a pad before it (`member-aligned`). *A member of no size where a
+   bit-field's run begins* (a uniprocessor kernel's lock): before the run (`bit-empty-member`). *A pointer to an array of no
+   size* (`ptr-unsized`). *A structure only a member's function pointer names*: defined too (`fnp-struct`). A static `aligned`
+   over its type is refused by name (no Rust static carries it): none of the ten has one.
+6. *`__builtin_isdigit`* folded as gcc folds it always (`isdigit-call`): a kernel defines no isdigit.
+7. *A va_list* handed to a function by its written type (`va-proto`), decayed from the checker's array (`va-decay`), and held by
+   a structure (`va-member`: the VaList read at the tag's address, a copy). The first repairs a regression: since the C line's
+   51e8f35b9 a function type's `:proto` is a flag, and c2r read the parameters' names of types there, so after the merge
+   dbc67951f no prototype's va_list was recognized, hosted programs' included. K3-S7 cured it by reading the declarations as
+   written (va-protos); the merge c2r-line-1222 keeps item 423's cure instead, the parameter told by its adjusted type
+   (`struct __va_list_tag *`, §15.3), which needs no declaration's forms (a function declared through a typedef of its type
+   included); the mutant `va-proto` now plants no va_list parameter in va-proto itself.
+8. *A statement expression whose value is another's* (`({ ..; ({ ..; v; }); })`): the inner value was dropped (rustc's E0605;
+   `nested-stmt-expr`).
+9. *A unit of data alone* (`data-unit`); *an enumerator the reader takes for no symbol* (`false` before C23, cstruct's).
+10. *Inline assembly.* A file-scope `asm` (EXPORT_SYMBOL's, an initcall's entry): K3-D9. A global register variable
+    (`current_stack_pointer`): K3-D10 (`shim-no-regvar`). An operand that is an expression of names (`"+m" (p->count)`,
+    `"0" ((void *)(v))`): the shim evaluates it as written, each name `*c2r_pI`; a call, an assignment or a sizeof in it is
+    refused by name (`asm-expr-names`, `asm-expr-args`). An operand declared by typeof, and one of two locals of a name:
+    K3-D11 (`asm-typeof`, `asm-scope`). A function calling one declared with attribute `error` (the kernel's compile-time
+    assertions) is not held whole by the shim, whose wrapper folds no argument: its statement is outlined
+    (`shim-error-callee`). A switch on a constant (`switch (sizeof(*(p)))`, xchg's and cmpxchg's by size) is, in an object
+    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: gas
+    refuses the shim). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
+    (`assert-fn`). The shim is printed in the unit's C standard (`shim-std`).
+
+**The counts** (the ten, 413 functions reached; the units' types, macros and inline functions included):
+
+| unit | functions | S | V | U | C (the shim's) | statements outlined | file-scope asm | .text, Rust's / gcc's |
+|---|---|---|---|---|---|---|---|---|
+| lib/ctype.c | 0 | | | | | | 1 | data alone |
+| lib/hexdump.c | 7 | 1 | 4 | 2 | 0 | 0 | 7 | 1709 / 1213 |
+| lib/cmdline.c | 7 | 1 | 3 | 3 | 0 | 0 | 4 | 1036 / 863 |
+| lib/sort.c | 15 | 4 | 8 | 2 | 1 | 0 | 4 | 910 / 837 |
+| lib/string.c | 35 | 2 | 29 | 2 | 2 | 1 | 27 | 1859 / 1645 |
+| lib/kstrtox.c | 37 | 4 | 8 | 24 | 1 | 0 | 24 | 2620 / 2365 |
+| lib/bitmap.c | 70 | 8 | 53 | 2 | 7 | 2 | 32 | 2999 / 2836 |
+| kernel/printk/printk_ringbuffer.c | 91 | 10 | 56 | 21 | 4 | 3 | 0 | 5527 / 4116 |
+| init/do_mounts.c | 40 | 15 | 20 | 3 | 2 | 1 | 0 | 1842 / 1870 (.init.text) |
+| kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
+
+Each object defines the reference object's global symbols, none missing; `kernel/panic.c`'s has three more, c2r's
+`__c2r_weak_NAME` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
+(K3-BRIEF's R8): `kmalloc` of a constant size calls `__kmalloc_noprof`, not the cache's; `udelay` calls `__udelay`.
+
+Refused by name: none, of 413. So of the reasons §15.18 waits a count for: an operand of a type a function's definition declares
+(item 361): 0; a file-scope declaration of a type naming such a tag (item 364): 0; an operand declared by typeof of an object:
+xchg's (`kernel/panic.c`), cmpxchg's and the percpu reads', of integer or pointer types every one (K3-D11).
+
+**The judge.** `bin/core-kernel c2r-objects-judge` (the oracle tier: gcc and rustc at their pins): each fixture's unit compiled by
+gcc, and its Rust by rustc with its shim by gcc, each linked with the same hosted harness: equal status and output, equal
+global symbols; then its mutants, each refused.
+
+**Decisions** (each built on its recommended option; not ruled):
+
+- **K3-D9, a file-scope asm statement.** Options: (a) `global_asm!` with C's AT&T text whole, a name of the unit's internal
+  function or object a `sym` operand (its Rust symbol is mangled), one the shim owns its alias, an external one as written;
+  printed in an object alone, a hosted program's refused by name (`c2r-symbol`: ci's lowering of module asm takes an alias
+  alone, so no judge of Arbace's would hold it); (b) the shim's, where gcc assembles it: an internal name is then not visible;
+  (c) refused everywhere: no unit with EXPORT_SYMBOL is whole. *Recommended and taken: (a).* Before, c2r dropped such a
+  statement without a word; a corpus row holding one that is not blank may move to refused (Owed: the census).
+- **K3-D10, GNU's global register variable.** (a) No object of the Rust's (it was printed `static mut`, a symbol gcc's object
+  lacks); the shim declares it as the unit does, so a function the shim holds whole may name it, and an outlined statement
+  whose *output* it is (ASM_CALL_CONSTRAINT's `"+r"`, which asks for a frame) keeps the name, the shim function's own frame
+  answering; a Rust function reading it, or an input naming it, refused by name; (b) every use refused. *Recommended and
+  taken: (a)*: the value of the stack pointer inside a function the compiler may inline is no caller's to rely on.
+- **K3-D11, an outlined operand's declaration as the checker resolved it, in an object alone.** 865-D11 (ruled) refuses an
+  operand whose type names an object and leaves (c), the checker's type printed, "when the kernel scan counts such
+  operands"; 865-D2 refuses a name declared twice in the function. (a) In an object, a typeof'd operand of an integer type, or
+  of a pointer to one or to void, is declared by that type (`int *c2r_p0`), and a name declared twice is the declaration the
+  checker resolved (the entry's :id, which cstruct keeps for an asm's operands); every other type refused as ruled; a hosted
+  program's rows unmoved; (b) the same everywhere, 865's fixtures' pins changed; (c) as ruled, the kernel's xchg refused.
+  *Recommended: (b) once ruled; taken: (a)*, which moves nothing ruled.
+- **K3-D12, a const external object's section.** (a) `static mut` in .data, §15.12's L8, whatever C's const: `_ctype` and
+  `hex_asc` leave .rodata, writable after the boot marks it read-only; (b) a const object of no pointer a plain `static`, in
+  .rodata as C's. *Recommended: (b)*, a next slice's; *taken: (a)*, as it stands: no reader's result changes.
+- **K3-D13, core in the kernel.** (a) One runtime object a rung, joined to its first unit's: the panic handler calling the
+  kernel's `panic()`, and of core the functions the units name (`core::panicking::panic`, `Location::file`), core built from the
+  pinned rust-src with the kernel's flags; (b) a member of its own in vmlinux.a, by a change to the kernel's Makefile; (c) no
+  panicking path in c2r's text (`null_call`'s abort by `ud2`). *Recommended and taken: (a)*; (c) lessens it later.
+
+**The line's sample (item 480, branch c2r-line-1222: k3-first10-1222, main and item 423 merged).** c2r-sample at the merge
+was red on 29 fixtures; each cured by intent:
+
+1. *An asm ci lowers is no candidate's barrier.* Since the C line (`lower-asm`, `asm-goto-lowered`) an x87 `fsqrt`/`fpatan`
+   and an asm goto of a `jmp` alone are `:ci/lowered`, which `build/empty-asm?` counts as the census's `:asm-barrier`, so
+   `c2r-facts` moves them to c2r's `:asm` and the census no longer names `:asm`. The shim's and the outlining's candidates
+   (`cands`) read the census's raw facts, found no `:asm`, and the functions were refused "an empty asm template". Now the
+   candidates read the facts as c2r reads them (`c2r-facts`, as the results already did); a true barrier (`barrier-asms?`) is
+   still no candidate. 16 fixtures translate again (`c2r-asm-shim.c`, `c2r-tu-shim*.c`, `c2r-asm-outline.c`, the asm gotos,
+   the immediates, the held and decl-names fixtures); 13 refusal fixtures name their own reasons again. Two pins K3-S7's
+   rule 10 (an operand an expression of names, the shim's) made stale: `c2r-asm-tls.c` translates (`c2r-run: equal`),
+   `c2r-asm-refusals.c`'s `by_value` is outlined.
+2. *A GNU nested function's definition is no external declaration.* C's checker took item 384's rule (a block's function
+   declaration with no storage class has external linkage, so it may not redeclare a file-scope object) for a nested
+   definition too: `int tick = 5; ... { int tick(void) { .. } }` was "redeclared as different kind of symbol". gcc 15.2's
+   c-decl.cc gives a definition no DECL_EXTERNAL (grokdeclarator) and a nested one no TREE_PUBLIC (start_function), so
+   pushdecl binds it in its block alone: arbace.c.check's `declare-object!` skips the file scope for `:c/nested`.
+   `c2r-nested-var-name.c` is c2r's not-yet again, as pinned. gcc's own answer: owed to the main host.
+3. *A fixture wrong for gcc too.* `c2r-vla-refusals.c`'s `static int a[n]` is gcc's "storage size of 'a' isn't constant"
+   (c-decl.cc, finish_decl; C17 6.7.6.2p2), now the checker's too: the function and its pin removed.
+4. *K3-S7's aligned-bar.* A static `aligned` over its type is not yet (item 5 above): `c2r-hosted-malloc.c`'s pool is an
+   array of `unsigned long long` (8 is all its bump allocator needs); `c2r-tu-shim-aligned.c` (tu_al `aligned(64)`) pins
+   its not-yet.
+
+*Item 482, a refusal recorded.* c2r-sample's `c2r_refusal_pin`: a fixture (a checkout path) that does not translate fails
+unless its refusal is recorded, by its functions' `c2r-expect:` reasons, a `c2r-refused: CLASS` line (the refused class, or
+`not-yet`, `check-error`), or `c2r_refused_list` for a fixture another crop owns (`cgo-ops-builtins.c`, cgo-sample's); a
+fixture pinned refused that translates fails too. Its negative control plants a refusal on the first translated fixture
+with no pin. At the merge it would have named the 17 fixtures refused with no pin (item 1's and `c2r-hosted-malloc.c`), 3
+of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing else and so passed silently.
+
+*The line's review and fix round.*
+- *census-rung's barrier phrase* is appended only while `:asm` is among the causes it names. A function whose `:asm` the
+  shim, the outlining or `barrier-asms?` took is named by its other causes alone, such as `c2r-asm-goto-escape.c`'s `outer`,
+  "census M: unraised" (pinned).
+- *The guard's controls.* Two more plants on the first fixture whose state alone pins its refusal (`c2r_refusal_held`):
+  another class than its pin's, and `ok`. Each must fail, each on its own line.
+- *Fixtures.*
+  - `c2r-tu-shim-attr.c` (the reviewer's) reaches queue 831's M6 again, an attributed external object the shim may not
+    declare, which `c2r-tu-shim-aligned.c` no longer reaches.
+  - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
+    operand.
+  - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
+    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
@@ -21927,3 +22086,257 @@ to refuse on their side and stay for a Scheme peer.
   Scheme's message by `scm.WriteValue` (out of memory, status 2), no cut (the long row's text).
 - **Not built**: the kinds §36.2 refuses; `duo` in a gate step (CR8-M20: the step's inputs would gain `go/arbace/{oi,coreocaml,coreworlds}`,
   `libm`, `gomath`, `a64i` and `arbace/repr/ocaml`); a second OCaml unit or Scheme library in such a program; arm64 (not run).
+
+### 36.13 JavaScript, the third managed world (cr8-js-1222): the design
+
+JavaScript joins Scheme, OCaml and C through the same boundary and by the same rules (§36.2-§36.8): strings, bytes, lists and
+tuples copied both ways; functions by reference, a proxy a crossing (CR8-M14); resources by handle; one thread; escapes and
+re-entries refused by name; the depth limit of 10,000 calls in flight; borrows released when the call ends, an error's way
+included. It is one more implementation of `corebound.Managed`, `go/arbace/coreworlds/js.ae`, over jsi's machine
+(`go/arbace/js/rt`): no change to `corebound` and none to the other two worlds. What follows is what JavaScript's values and
+control need on top of §36; each open choice is a decision of §36.14, built as recommended.
+
+**Values** (CR8-J1 to CR8-J7):
+
+| interface type | JavaScript, lift (JS's value to the boundary's) | JavaScript, lower (the boundary's to JS's) |
+|---|---|---|
+| `s8` ... `u32` | a Number that is an integer in the type's range, or a BigInt in range; else the trap | a Number (exact) |
+| `s64` | a Number that is a safe integer (\|n\| ≤ 2^53 − 1), or a BigInt in range; 2^53 and past as a Number the trap (it may be a rounding) | a Number when \|v\| ≤ 2^53 − 1; past it the trap (no Number holds it exactly) |
+| `f64` | a Number | a Number |
+| `bool` | `true` or `false` (no truthiness) | a boolean |
+| `string` | UTF-16 to WTF-8: a pair one code point, a lone surrogate WTF-8's three bytes; never a trap | WTF-8 to UTF-16, the same; malformed WTF-8 the trap |
+| `bytes` | a `Uint8Array` (its elements copied; a detached or out-of-bounds one the trap) | a new `Uint8Array` |
+| `(list T)` | an `Array` (the exotic object; a Proxy, an array-like or an iterable refused), its own data elements read without running code: a hole, an accessor, or an array already being lifted (a cycle) the trap | a new `Array` |
+| `(tuple [T ...])` | an `Array` of exactly the tuple's length, the same rules | a new `Array` |
+| `(fn [...] [...])` | a function: a proxy of another world's function its reference again (checked at its type); any other callable a new reference | the function itself at home; abroad a built-in function, the proxy |
+| `(own R)`, `(borrow R)` | the handle object the world made | a handle object: frozen, of a prototype the world keeps, the handle in its internal slot |
+
+- **Nothing else crosses**: `undefined`, `null`, a Symbol, an ordinary object, a Map, a generator object, a Promise (but as a
+  function's result, below) are no value of a built type: the trap, its text bounded (§36.2's rule, at most 160 bytes, a cycle
+  written `<cycle>`, a hole `<hole>`, an accessor `<accessor>`: the text is read without running code too).
+- **A call into JavaScript** passes exactly the signature's arguments and `this` undefined: a method keeps no receiver (CR8-J7).
+  A no-result signature ignores the function's value. **A call out of JavaScript** (an import, a proxy) takes exactly the
+  signature's count, its `this` ignored; another count is the trap (`bound.import X: called with N arguments, it takes M`): JS's
+  padding with `undefined` would only move the trap to the first lift. A proxy is no constructor: `new` on it is JS's own
+  TypeError.
+
+- **Identity across lowers** (the review's Q2, recorded 2026-12-22, not ruled): only a function at home is itself. Another
+  world's function lowered into JavaScript is a new proxy at each lower, so `ml_same(add5) === add5` is false while
+  `ml_same(js_square) === js_square` is true; a handle is a new frozen object at each lower too, so two lowers of one handle are
+  not `===`. The reference and the handle they carry are the same: calling either proxy calls the one function, and either
+  handle object lifts to the one handle.
+- **-0 at an integer type** (the review's Q3, recorded, not ruled): `-0` is an integer Number and lifts as 0 at `s64` (and at
+  any integer type), so `ml_succ(-0)` is 1; the sign of a zero crosses only at `f64`.
+
+**Errors** (CR8-J8). Any value JavaScript throws out of a call is the call's error: its world `js`, the value itself, its text
+`NAME: message` for an object whose `message` is an own data property (`NAME` the first data property `name` up its prototype
+chain), else the value's bounded text. In JavaScript another world's error is a `ForeignError`: a global built-in function
+whose instances are made by the boundary only (calling it is a TypeError), their prototype inheriting `Error.prototype`, so
+`e instanceof ForeignError` and `e instanceof Error` both hold; `e.world` and `e.message` its world and text. As in Scheme and
+OCaml (§36.5), the very object thrown out of JavaScript again is that error itself, and a JavaScript value that comes home is
+itself: `catch (e) { throw e }` in JavaScript keeps another world's error, and a thrown JS object goes through Scheme and OCaml
+and comes back `===`. A trap of the boundary's is a `ForeignError` of world `bound`.
+
+**Control** (CR8-J9, CR8-J10). JavaScript has no non-local exit of its own: `yield` and `await` suspend their own function's
+frame, lexically, never a caller's, so no JS continuation ever holds another world's frames and the world refuses nothing
+itself; the escapes its frames meet are Scheme's continuations, refused by Scheme's adapter where they would cross (kinds
+`escape` and `reentry`, §36.6), and the program shows both through JavaScript's frames. A Promise as a JavaScript function's
+result (an async function's) is read once, at the call's return: fulfilled, its value; rejected, its reason is the call's
+error (the promise marked handled); pending, the trap, since the rest of the function would run from the job queue after the
+call returned. The job queue runs after the main script, as jsi's host runs it, never inside a call (`RunJobs` wants an empty
+stack): a promise made in a callback settles after the outermost call returns. Anything else that leaves a call into
+JavaScript by a Go panic (the program's end, an OCaml `exit`, an internal failure) crosses JavaScript's frames as jsi's abort
+(no `finally` runs, the agent's frames and depth restored at the crossing) and is raised again as itself beyond it.
+
+**Threads** (CR8-J11). The world's agent is its one thread. An import or a proxy called by another agent (a worker, on its own
+goroutine) is refused before anything is armed, by an `Error` thrown in that agent's own realm: `called from another thread of
+js (agent): the boundary has one thread`. **Depth** (CR8-J12): the boundary's 10,000 calls in flight hold through
+JavaScript; the agent's own call depth (jsi's default 4,000, two of which a crossing takes) is raised by the program's host to
+40,000, so that the boundary's refusal is the one a chain meets, and JS's RangeError stays past it.
+
+**On the core** (CR8-J13). The JS side is lowered ahead as the other two are: its `:dump` is jsi's IR print of its `:side`
+(`ir.Print`, `boundrun trio-dump`), lowered by CR11's JavaScript (`arbace.kernel.js/lower-unit`, the unit's `:key` the side's)
+into the program's last unit, `{:crop :js :unit NAME ...}`; the core run registers it through corejs (`corejs.Register`) and
+jsi's machine attaches it, its functions on corejs's evaluator. A function entered on jsi's machine instead is a fallback,
+counted (`ag.AOTCountsOf`).
+
+**The program** (CR8-J14): `trio`, a new program, `duo` unchanged. Its worlds: C (`trio.c`), Scheme (`trio.scm`, its
+definitions), OCaml (`trio.ml`, its registrations) and JavaScript (`trio.js`, the main program); OCaml's unit runs first, then
+Scheme's, then JavaScript's script and its jobs. Every row prints through Scheme's `scm_show`, one output stream. It shows:
+JavaScript calling Scheme, OCaml and C, and each of them calling JavaScript (C through an export JavaScript answers); an error
+from JavaScript through Scheme into OCaml and back home, itself; a JavaScript callback holding a borrowed handle of Scheme's
+when an error passes, the handle dead after; a continuation of Scheme's escaping through JavaScript's frames, and one
+re-entering them after they returned, each refused by name; a cyclic array at the lift (the trap, not a crash); the depth
+limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes, `this`, async results settled and pending.
+
+### 36.14 Decisions (CR8-J1 to CR8-J15), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J1: `s64` and a Number.**
+- (a) Lift: a safe integer Number or a BigInt in range, 2^53 and past as a Number the trap; lower: a Number up to 2^53 − 1, the
+  trap past it. (b) `s64` always a BigInt in JavaScript: exact, but `n + 1` on it is JS's TypeError, so every callee's
+  arithmetic changes. (c) A Number, rounded past 2^53: a silent change, against §20's rule that a value crosses exactly or not
+  at all. (d) Lower past 2^53 to a BigInt: exact, but a value's JS type would then depend on its size.
+- *Recommended: (a).* The narrower types are exact as Numbers both ways and take a BigInt in range too.
+
+**DECISION CR8-J2: text.**
+- (a) UTF-16 to WTF-8 and back, a lone surrogate kept (WTF-8's three bytes), the trap only where a world of scalar values
+  receives it (Scheme's, §20.6). (b) A lone surrogate replaced by U+FFFD at the lift (`String.GoString`'s way): no trap
+  anywhere, a silent change. (c) The trap at JavaScript's lift: JS's own strings refused for what Scheme cannot hold, though OCaml
+  can.
+- *Recommended: (a)*, §36.10's reading.
+
+**DECISION CR8-J3: an Array at the lift.**
+- (a) The Array exotic object only, its own data elements read without running code; a hole, an accessor element or a cycle
+  (an array already on the lift's path) the trap. (b) JS's iteration (`Array.from`'s way): any iterable, but the lift would run
+  the program's code (getters, iterators, a Proxy's traps) in the middle of an adapter, which could cross the boundary again
+  between a lend and its call. (c) Array-likes (`length` and indices) as well: the same objection for their getters.
+- *Recommended: (a).* The cycle check is the world's own from the start (the review of cr8-managed-1222, F1): a list of lists is
+  where a JS array can hold itself; a list of `s64` that holds itself fails at the element, and its text writes `<cycle>`.
+
+**DECISION CR8-J4: objects.**
+- (a) Refused at the lift: no record type is built between managed worlds (§36.2); an object crosses as a resource, by handle,
+  when a program declares one. (b) A plain object to a `record` by its own enumerable data properties: needs `record` in every
+  world first. (c) An object to a tuple by its values' order: an order the program does not see.
+- *Recommended: (a).*
+
+**DECISION CR8-J5: `undefined` and `null`.**
+- (a) No value of any built type: the trap at a lift; `undefined` is what an import or a proxy of no result returns in
+  JavaScript, and a JS function's value is ignored at a no-result signature. (b) `undefined` and `null` as `option`'s none:
+  `option` is not built (§36.2).
+- *Recommended: (a).*
+
+**DECISION CR8-J6: BigInt.**
+- (a) Lifted at the integer types when in range (exact), never at `f64`; nothing lowers to a BigInt (CR8-J1 (a)). (b) Refused
+  everywhere: JS's one exact 64-bit integer could not cross. (c) A type of its own (`bigint`): no other world has one.
+- *Recommended: (a).*
+
+**DECISION CR8-J7: functions and `this`.**
+- (a) A JS function called by another world with `this` undefined and exactly its signature's arguments; a proxy in JS a
+  built-in function, not a constructor, its `length` the signature's count, `this` ignored, another count the trap. (b) `this`
+  the global object (sloppy JS's default for a plain call): a method would see an unrelated object. (c) Pad and drop arguments
+  as JS does: the trap moves to the first lift of `undefined`, with a worse message.
+- *Recommended: (a).*
+
+**DECISION CR8-J8: an error into and out of JavaScript.**
+- (a) Any thrown value the call's error, itself; another world's error a `ForeignError` (instances made by the boundary only,
+  an `Error` by prototype, `world` and `message`), that very object thrown out again the error itself. (b) A plain `Error` with
+  the other world's text: `instanceof` cannot tell another world's error, and identity is lost through JavaScript. (c) The other
+  world's value itself thrown into JavaScript (a Scheme condition as an opaque JS value): JS's `catch` could not read it.
+- *Recommended: (a)*, as Scheme's `&foreign` and OCaml's registered `Foreign`.
+
+**DECISION CR8-J9: promises and async functions.**
+- (a) A Promise as a function's result read once at the return: fulfilled its value, rejected its reason the call's error,
+  pending the trap; elsewhere a Promise is an object (CR8-J4). (b) Every Promise refused: an async function that never waits
+  could not cross either. (c) The job queue run inside the call until the promise settles: other jobs would run on top of
+  another world's frames, in the middle of its call, and `RunJobs` wants an empty stack.
+- *Recommended: (a).* "Trivially settled" is (a)'s fulfilled and rejected: the async function's body ran to its end within the
+  call.
+
+**DECISION CR8-J10: a Go panic through JavaScript's frames.**
+- (a) Caught where JavaScript called out (an import, a proxy), kept, and carried through JavaScript's frames as jsi's abort (no
+  `finally`, as a program's end should), the agent's state restored by `rt.Protect` at the crossing into JavaScript, then
+  raised again as itself. (b) Let it cross jsi's machine as it is: the agent's frame stack and depth are left wrong for any JS
+  that runs after.
+- *Recommended: (a).* Errors never take this way: the boundary's traps and other worlds' errors are thrown in JavaScript as
+  values (CR8-J8).
+
+**DECISION CR8-J11: another agent calling out.**
+- (a) Refused before anything is armed, an `Error` thrown in the calling agent's realm (the main realm's `ForeignError` is not
+  its to see). (b) No check: jsi's workers have realms of their own and cannot see the main realm's imports. A host can post
+  one to them, though, and `$262.agent` is such a host.
+- *Recommended: (a)*, §36.8's rule.
+
+**DECISION CR8-J12: JavaScript's own depth.**
+- (a) The program's host raises the agent's call depth to 40,000: the boundary's limit is met first, JS's RangeError still
+  past it. (b) jsi's 4,000: a chain through JavaScript ends at JS's RangeError after about 2,000 crossings, an error and not the
+  boundary's refusal.
+- *Recommended: (a).*
+
+**DECISION CR8-J13: the JS side on the core.**
+- (a) Lowered ahead into the program's last unit (jsi's IR print the `:dump`, arbace.kernel.js's lowering), registered through
+  corejs: the same path as Scheme's and OCaml's sides. (b) Lowered at run time by corejs's Go lowering (`rt.AOTRunTime`): no
+  unit in the program's text, nothing for `bound-gen` to keep byte for byte.
+- *Recommended: (a).*
+
+**DECISION CR8-J14: the program.**
+- (a) A new program, `trio`: `duo` and its records unchanged, a baseline. (b) `duo` extended to four worlds: one program less,
+  but its expect file, its controls and its 58 rows all change.
+- *Recommended: (a).*
+
+**DECISION CR8-J15: a handle in JavaScript.**
+- (a) A frozen object of a prototype the world keeps, the handle in its internal slot: JavaScript can keep it and give it back,
+  not forge or change it. (b) The handle's word as a Number or a BigInt: forgeable, and a word past 2^53 would not fit (J1).
+- *Recommended: (a).*
+
+### 36.15 As built (2026-12-22, arm64, stage 0)
+
+- `go/arbace/coreworlds/js.ae`: the world, `corebound.Managed` over one agent and its realm (`NewJS`), with `ForeignError`
+  defined on the realm's global object. `go/arbace/corejs/twin.ae` gained `Register` (a unit registered by a program that is not
+  jsi's command, its line of what it registered to a file of the caller's). `bin/lib/core/bound-build` builds jsi's print first
+  (`jsi_build`, its key in the build's) and links its module into the build (`go/js`). corebound and the other two worlds
+  unchanged.
+- `arbace.kernel.bound`: `trio` in the programs; a JavaScript side lowered from its `:dump` by `arbace.kernel.js/lower-unit`
+  (its `:key` the side's bytes'); `side-defs` of a script (its top level's `js.global-declare`, each function's `:length`); the
+  unit through CR11's JavaScript judge (`judge-ir`, run as a script); two static controls, `trio-no-callee` and `trio-arity`. A
+  program's text is written with each lone surrogate as its escape `\uXXXX` (`arbace.kernel.js/escape-lone`): before it, the
+  lowered unit's `"a\uD800"` was written as `"a?"` by UTF-8 and the core run's row differed from the composed run's (found by the
+  first run of both). The dialect `bound` is unchanged (version 6): no operation and no attribute was added.
+- **The program**: `trio.core`, 40 imports (13 of Scheme's and 16 of OCaml's functions by JavaScript, 7 of JavaScript's by Scheme,
+  1 of OCaml's by Scheme, 1 of Scheme's and 1 of JavaScript's by OCaml, 1 of C's by JavaScript) and one export to C (`js_inc`,
+  JavaScript's). As built, Scheme's side is the main program and JavaScript's script defines functions only: OCaml's unit runs
+  first, then JavaScript's script, then Scheme's side, which calls `js_main` (the rows) and then re-enters a continuation captured
+  under `js_map`'s frames (the program's end, status 255). The design's order (JavaScript's script last, the main program) would
+  have put the re-entry, which needs a continuation, in JavaScript, which has none.
+- `bin/core-kernel bound-sample trio`: both runs `trio.expect`'s (52 lines on the standard output, the refusal that ends it on the
+  standard error, status 255, refused `escape depth error reentry`), 0 fallbacks (corejs's evaluator for every function of the
+  script: `AOTCountsOf` 0), no handle live; four negative controls (`pass-escape`, `pass-reentry`, `depth-20`, `swap-args` on
+  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), six of the runtime:
+  `cycle-collected` (a JavaScript closure and an OCaml one that hold each other), `no-baton-js`, `no-baton-ref`, `other-agent`
+  (CR8-J11), `cycle-lift`, `exit-through-js` (Scheme's `exit` inside a callback under JavaScript's frames: carried as jsi's
+  abort and raised again as itself beyond them, CR8-J10; the agent usable after it).
+- **Different from the design** (§36.13): the job queue runs when the outermost call into JavaScript returns (JavaScript's stack
+  empty then, Go's and Scheme's frames below it), not after the main script, since the script is not the main program; a job's
+  throw is that call's error when it had none. A rejected Promise read at a call's return is not marked handled: jsi's machine
+  tracks no unhandled rejections, so there is nothing to mark. The other agent's error reads `... of js (another agent): the
+  boundary has one thread`. The arity trap of a proxy reads `bound.fn TYPE of WORLD: called with N arguments`, the proxy's own.
+- **A cyclic array needs no check to end**: a lift is directed by the interface type, whose depth is finite, so a cycle through
+  arrays meets an element of the wrong kind within the type's depth. The world's own check (CR8-J3) names the cause (`holds
+  itself (a cycle)`) where the type would name only the element; its mutant is caught by that row's text, not by a crash.
+- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's six controls: no cycle check (the
+  row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
+  turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
+  TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
+- **Fixed after the review** (cr8-js-1222's non-author review, 2026-12-22), each with a row of `trio` or a control that failed
+  first and a mutant:
+  - F1, the job queue drained inside a running job: the drain is itself an entry into JavaScript (`calls` held at 1 around
+    `RunJobs`), and so is a host's script (`JS.Script`, boundrun's evaluation): a call into JavaScript a job makes drains
+    nothing, so each job runs to its end before the next (§9.5). Row: jobs A (which calls Scheme, which calls JavaScript) and B,
+    `job A1`, `job A: ...`, `job A2`, `job B`; before the fix `job B` and the later job ran inside A. Mutant: the guard dropped.
+  - F2, a sparse array at a list's lift was a fatal out-of-memory: `elems` grows its elements as it reads them (capacity at most
+    64 first), so an array of length 2^32 - 1 holding nothing is the hole trap at 0. Row: that array at `ml_sum`; before the fix
+    the run died (`cannot allocate 68719476736-byte block`, status 2). Mutant: a length-sized allocation again.
+  - F3, `bound`'s arity check refused a JavaScript function with default or rest parameters: fixed on cr8-arity-1222 (main's,
+    merged here); `trio`'s row `js_times (x, k = 10)`, `:length` 1 and `:params` 2, imported at `(fn [s64 s64] [s64])` (12),
+    which d5630855a's check refused.
+  - F4, four mutants passed `trio`: rows at the edges, `ml_succ(2**53 - 1)` (the lower's trap of 2^53), `ml_succ(-(2**53 - 1))`,
+    `ml_succ(-(2**53))` (the lift's trap) and OCaml's -2^53 lowered into JavaScript (the trap); `exit-through-js` compares the
+    agent's depth and realm before and after the exit and the depth a recursion reaches before jsi's RangeError (`js_depth`,
+    39999 both times); `other-agent` calls `scm_bump`, an import with an effect, and requires that Scheme's count and the
+    boundary's refusals did not change. The review's four mutants (`no-restore`, `thread-late`, `lift-edge`, `lower-negative`)
+    are caught, with the eight before and three new (`drain-nested`, `length-sized`, `handle-by-proto`): fifteen.
+  - The program now: 42 imports and one export, 65 lines on the standard output.
+  - F5, an object of the handle prototype without a handle was named "a handle" in a trap's text: `isHandle` asks for the
+    handle in its internal slot. Row: such an object at `scm_tally_add`, `js's an object is no (borrow "tally")`.
+- **The review's questions** (cr8-js-1222's non-author review, recorded 2026-12-22, not ruled):
+  - Q1, two halves of a pair: `"\uD83D"` and `"\uDE00"` each cross as WTF-8's three bytes, and joined by OCaml's `^` they are
+    two surrogates in a row, which §36.2's rule makes the trap at OCaml's lift (`malformed WTF-8`), while JavaScript's own
+    concatenation of the two is `"😀"`. Built as the trap: joining the halves at the lift would make a string's value depend on
+    which world concatenated it.
+  - Q2 and Q3 are stated in §36.13 (identity across lowers, -0 at an integer type).
+  - Q4, an async callback at a signature of no result: CR8-J9 holds for it too, so one that awaits is the pending trap, as
+    intended: the rest of its body would run after the call returned.
+  - Q5, calls out of a generator's body or an async body after its await: they run on jsi's `iter.Pull` goroutine (an abort
+    crossing there by iter.Pull's panic propagation). Two rows of `trio`: a generator that calls OCaml and Scheme between its
+    yields (`[2, 10]`), and an async body after its await that calls OCaml, a job.
+- **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
+  is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
