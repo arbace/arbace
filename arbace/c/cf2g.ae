@@ -282,6 +282,10 @@
                  [s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])
                  [s x] (bind :i [s (if (needs-norm? t) (norm t v) v)])]
              [(conj s (store-stmt t ad x)) x])
+      "ald" (let [[s e] (ix (a 1))] (bind :i [s (list 'ci/AtomicLoad 'M (nm (a 0)) (ua e))]))
+      "ast" (let [[s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])] (bind :i [s (list 'ci/AtomicStore 'M (nm (a 0)) (ua ad) v)]))
+      "armw" (let [[s [ad v]] (seqx [[:i (ix (a 2))] [:i (ix (a 3))]])] (bind :i [s (list 'ci/AtomicRMW 'M (nm (a 0)) (nm (a 1)) (ua ad) v)]))
+      "acas" (let [[s [ad e v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))] [:i (ix (a 3))]])] (bind :i [s (list 'ci/AtomicCAS 'M (nm (a 0)) (ua ad) e v)]))
       "cv" (let [[s e] (ix (a 1))] [s (norm (nm (a 0)) e)])
       "bin" (let [[s [x y]] (seqx [[:i (ix (a 2))] [:i (ix (a 3))]])]
               [s (bin-int (nm (a 0)) (nm (a 1)) x y)])
@@ -501,6 +505,7 @@
       "ecall" (let [[s ce] (call-expr c)] (conj s ce))
       "vastart" (let [[s e] (ix (a 0))] (conj (vec s) (list '.Store64 'M (ua e) (list 'conv 'uint64 'vaa))))
       "nop" []
+      "fence" ['(ci/AtomicFence)]
       ;; an integer node as an effect
       (effect (list 'ei c)))))
 
@@ -985,7 +990,7 @@
                                      (if (not= :ok (:status u))
                                        [(name (:status u)) "" (:message u)]
                                        (let [ld (if (uses-ld (:forms (:rd u))) "long-double" "")
-                                             lt (try (link-traced lib [u])
+                                             lt (try (with-bindings {(resolve 'arbace.c.runtime/*link-id*) id} (link-traced lib [u]))
                                                        (catch arbace.lang.ExceptionInfo e
                                                          (if-let [c (:ci/refused (ex-data e))]
                                                            {:refused c :message (.getMessage e)}
@@ -1026,17 +1031,20 @@
   (let [result (resolve 'arbace.c.run/result)
         record (some #{"--record"} more)
         corpora (remove #{"--record" ""} more)
-        _ (when-let [m (and record ((resolve 'arbace.c.run/subset-record-refusal) work corpora))]
+        _ (when-let [m (and record (or ((resolve 'arbace.c.run/subset-record-refusal) work corpora)
+                                       ((resolve 'arbace.c.run/no-run-record-refusal) work corpora)))]
             (binding [*out* *err*] (println "ci aot judge:" m)) (System/exit 2))
         refs (into {} (map (juxt :id identity) (read-all reff)))
-        ;; speed (an interpreted run's timeout) is not a class of the compiled level: a compiled program that hangs fails
-        classes (into (vec (read-string (slurp diva))) (remove #(= :speed (:id %)) (read-string (slurp divf))))
+        ;; speed (an interpreted run's timeout) is not a class of the compiled level: a compiled program that hangs fails; nor
+        ;; are the five benchmarks' timeouts (:speed-benchmarks, n/a at eval only: the user's CR2; 852's review R1)
+        ;; after-tag 131 (queue 852): each file's classes refused by name when a key is not read or a class can take no row
+        classes-of (fn [f] ((resolve 'arbace.c.run/classes-or-exit) "ci aot judge" f))
+        classes (into (vec (classes-of diva)) (remove #(#{:speed :speed-benchmarks} (:id %)) (classes-of divf)))
         known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
         known-aot (let [f (java.io.File. "test/c/check-aot-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
-        klass (fn [[_ r reason]]
-                (let [s (str (name r) " " reason)]
-                  (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
-        interp-rows (let [f (java.io.File. "test/c/check-linux-amd64.edn")] (if (.exists f) (into {} (map (juxt first identity) (read-string (slurp f)))) {}))
+        ;; a class by :tests (its ids) or :match, and its :programs when it lists them, as reap's (arbace.c.run/classify)
+        klass (fn [row] ((resolve 'arbace.c.run/classify) classes row))
+        interp-rows (let [f (java.io.File. ^String ((resolve 'arbace.c.run/record-file) "check-linux-amd64.edn"))] (if (.exists f) (into {} (map (juxt first identity) (read-string (slurp f)))) {}))
         diff (atom {:same 0 :differ [] :no-interp 0})
         rows (vec (for [c corpora
                         :let [nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
@@ -1059,7 +1067,8 @@
                       (let [irow (get interp-rows id)
                             row (if (= :pass (second row)) row (conj row (klass row)))]
                         (conj (if (= 3 (count row)) (conj row nil) row) (when irow (second irow)))))))
-        cmp ((resolve 'arbace.c.run/compare-record) rows "test/c/check-aot-linux-amd64.edn" corpora)
+        ;; after-tag 132 (queue 852): a recorded refusal that now passes is stale (arbace.c.run/refusal?)
+        cmp ((resolve 'arbace.c.run/compare-record) rows ((resolve 'arbace.c.run/record-file) "check-aot-linux-amd64.edn") corpora (resolve 'arbace.c.run/refusal?))
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)
         d @diff
         ;; diffcheck's kind reaches the status (review 006, finding 3): a program the interpreted level passes (its
@@ -1082,7 +1091,7 @@
         (println "compiled against interpreted (runs): not compared (CI_AOT_NODES=1 runs the interpreter beside, CI_INTERP names its directory)"))
       (doseq [[id why] (take 40 (:differ d))] (println "  DIFFER" id why)))
     (when record
-      (let [f "test/c/check-aot-linux-amd64.edn"
+      (let [f ((resolve 'arbace.c.run/record-file) "check-aot-linux-amd64.edn")
             old (if (.exists (java.io.File. f)) (read-string (slurp f)) [])
             keep (remove (fn [[id]] (some #(str/starts-with? id (str % "/")) corpora)) old)
             all (sort-by first (concat keep (map (fn [[id r reason]] [id r reason]) rows)))]
@@ -1096,7 +1105,7 @@
                           (remove #(fids (first %))
                                   (concat (map (fn [r] [(first r) :fail (str "interpreted only: " (nth r 2))]) interp-only)
                                           (map (fn [[id why]] [id :fail (str "differs from a passing interpreted run: " why)]) differ-bad)
-                                          ((resolve 'arbace.c.run/report-record) cmp)
+                                          ((resolve 'arbace.c.run/report-record) cmp (boolean record))
                                           ;; GTS81 (a): the negative controls (test/c/controls.edn, :run), result's rule on the compiled runs
                                           ((resolve 'arbace.c.run/controls-failing) "ci aot judge" work refs corpora))))]
       ((resolve 'arbace.c.run/report-failing) failing)

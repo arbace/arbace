@@ -1,0 +1,91 @@
+#!/bin/bash
+# MLIR's standard dialects on the core (doc/core/SPEC.md §35): arbace.kernel.mlirflat's lowering, run by tools/flatrun, judged as
+# mliri's runs are and held to its recorded verdicts.
+#   mlir-flat census [OUT.tsv [--record]] every run of the three corpora (test/mlir/mliri-files.txt, runner-files.txt, synth/files.txt)
+#                                lowered, not run: counted by class; held to test/core/kernel/mlir-flat-census.edn (--record writes it)
+#   mlir-flat attrs              the attribute table (arbace/kernel/mlirflat/attrs.ae) held to the pinned .td files (mlir/ods.edn) and
+#                                to the operations lowered, with its controls
+#   mlir-flat run LIST [ci|native]      the runs of LIST (lines CORPUS<tab>FILE, or CORPUS<tab>FILE<tab>CLASS for one refused by that
+#                                class; the corpus `own` passes) lowered, linked, judged by CR2 and run on the core's
+#                                evaluator, then judged. ci: the node program on ci alone, without the unit; native: after the
+#                                evaluator, each program's functions as machine code of the host's ISA (arbace.kernel.native),
+#                                its verdict, output and status those of the evaluator
+#   mlir-flat sample             the fixture and the controls: test/core/kernel/mlir-flat-sample.list on the evaluator, its
+#                                controls' mutants (each must be rejected)
+# Environment: REPR_MLIR_SRC mlir/test at the pin (default: the main checkout's), MLIR_FLAT_WORK (default .tmp/core-mlirflat),
+# MLIR_FLAT_BUDGET a run's seconds (120).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"
+main=${root%%/.tmp/worktrees/*}; main=${main%%/.tmp/gate-clean/*}
+src=${REPR_MLIR_SRC:-$main/.tmp/mlir/src/llvm-project-23.1.5.src/mlir/test}
+export MLIRFLAT_MLIR_DIR=${src%/test}
+work=${MLIR_FLAT_WORK:-$root/.tmp/core-mlirflat}; mkdir -p "$work"
+exe=$root/.tmp/core-flat/flatrun
+paths() { # CORPUS FILE lines on stdin, with their PATH (lit's sources, the synthetic corpus, @ the checkout's own)
+  awk -F'\t' -v s="$src" -v r="$root" 'NF && !/^#/ {p = s "/" $2; if ($1 == "synth") p = r "/test/mlir/synth/" $2; if ($2 ~ /^@/) p = r "/" substr($2, 2); print $1 "\t" $2 "\t" p "\t" $3}'
+}
+corpora() {
+  grep -v '^#\|^$' "$root/test/mlir/mliri-files.txt" | sed 's/^/eval\t/'
+  grep -v '^#\|^$' "$root/test/mlir/runner-files.txt" | sed 's/^/runner\t/'
+  grep -v '^#\|^$' "$root/test/mlir/synth/files.txt" | sed 's/^/synth\t/'
+}
+flat() { (cd "$root" && arbace_tool -m arbace.kernel.mlirflat "$@"); }
+run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or ci), its output beside it
+  local d=$1 sfx=$2 mode=${3:-} f b st
+  for f in "$d"/runs/*.nodes; do
+    [ -f "$f" ] || continue
+    b=${f%.nodes}
+    if [ "$mode" = native ]; then
+      (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$b.img" --native-report "$b.report" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
+    elif [ "$mode" = ci ]; then (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --nodes "$f" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
+    else (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?; fi
+    echo "$st" > "$b$sfx.code"
+  done
+}
+case ${1:-} in
+  census)
+    corpora | paths > "$work/all.list"
+    flat census "$root" "${2:-$work/census.tsv}" "$work/all.list" ${3:+"$3"} ;;
+  attrs) flat attrs "$root" ;;
+  run)
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
+    "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+    d=$work/run; rm -rf "$d"; mkdir -p "$d"; paths < "$2" > "$d/list"
+    if [ "${3:-}" = ci ]; then export MLIRFLAT_NODES_ONLY=1; fi
+    flat build "$root" "$d" "$d/list"; st=$?
+    run_all "$d" "" "$([ "${3:-}" = ci ] && echo ci)"
+    flat judge "$root" "$d" "$d/list" || st=1
+    if [ "${3:-}" = native ]; then
+      isa=amd64; [ "$(uname -m)" = aarch64 ] && isa=arm64
+      (cd "$d/runs" && ls | sed -n 's/\.nodes$//p') > "$d/ids"
+      (cd "$root" && arbace_tool -m arbace.kernel.native emit-list "$d/runs" "$d/ids" --isa $isa) || st=1
+      run_all "$d" .native native
+      while read -r b; do
+        cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && cmp -s "$d/runs/$b.code" "$d/runs/$b.native.code" || { echo "   BAD native $b: not the evaluator's output and status"; st=1; }
+        echo "   native $b: $(awk -F'\t' '{n[$3]++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", NR, m}' "$d/runs/$b.report")"
+      done < "$d/ids"
+    fi
+    exit $st ;;
+  sample)
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
+    "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+    rc=0; flat attrs "$root" || rc=1; d=$work/sample; rm -rf "$d"; mkdir -p "$d"; paths < "${2:-$root/test/core/kernel/mlir-flat-sample.list}" > "$d/list"
+    flat build "$root" "$d" "$d/list" || rc=1
+    run_all "$d" ""
+    flat judge "$root" "$d" "$d/list" || rc=1
+    # the controls: the lowering made wrong (arbace.kernel.mlirflat's *mutant*) on one run each, which its CHECK lines must reject
+    while IFS=$'\t' read -r m c f x; do
+      dm=$work/control-$m; rm -rf "$dm"; mkdir -p "$dm"; printf '%s\t%s\t%s\n' "$c" "$f" "$x" | paths > "$dm/list"
+      MLIRFLAT_MUTANT=$m flat build "$root" "$dm" "$dm/list" > "$dm/build.log" 2>&1 || [ "$m" = attr ] || { echo "   FAIL control $m: not built"; cat "$dm/build.log"; rc=1; continue; }
+      run_all "$dm" ""
+      if flat judge "$root" "$dm" "$dm/list" > "$dm/judge.log" 2>&1; then echo "   FAIL control $m: $f passes under it"; rc=1
+      elif grep -q '^   BAD .* :fail recorded :pass: FileCheck' "$dm/judge.log"; then echo "   ok   control $m: rejected by $f's CHECK lines"
+      # a program that must stop, and did not
+      elif grep -q '^   BAD .* :fail recorded :pass: exit 0 (expected a failure)' "$dm/judge.log"; then echo "   ok   control $m: $f runs on where it must stop"
+      elif [ "$m" = attr ] && grep -q '^   BAD .* built.*(expected attr)' "$dm/judge.log"; then echo "   ok   control $m: $f lowered, the judge says so"
+      else echo "   FAIL control $m: rejected, not by the CHECK lines"; cat "$dm/judge.log"; rc=1; fi
+    done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-controls.list")
+    exit $rc ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

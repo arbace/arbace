@@ -62,7 +62,12 @@
 (def c23-keywords
   {"alignas" :ALIGNAS "alignof" :ALIGNOF "bool" :BOOL "static_assert" :STATICASSERT
    "thread_local" :THREADLOCAL
-   "constexpr" :CONSTEXPR "typeof_unqual" :TYPEOF}) ; go-whim
+   "constexpr" :CONSTEXPR "typeof_unqual" :TYPEOF ; go-whim
+   ;; queue 874: C23's predefined constants (6.4.1, 6.4.4.6) as the keywords they are. go-whim's cc lacks them: its Builtin
+   ;; defines them as macros for 1, 0 and ((void*)0), so that its grammar and its type checker need no bool and no nullptr_t
+   ;; constant (a user's macro for `true` was then an int, `#ifdef true` held, `#undef true` took it away). The tree keeps cc's
+   ;; spelling for its dump only (cc-constant, the nodes' :CC)
+   "true" :TRUE "false" :FALSE "nullptr" :NULLPTR})
 
 (defn stdc-version
   "cc.go's stdcVersion: __STDC_VERSION__'s value in the predefined text, 0 for none."
@@ -81,7 +86,11 @@
   [^String predefined]
   (if (>= (stdc-version predefined) 202000) (merge default-keywords c23-keywords) default-keywords))
 
-;; cc.go's Builtin, the second source of every parse (go-whim's users and tools/ccdump pass it).
+;; cc.go's Builtin, the second source of every parse (go-whim's users and tools/ccdump pass it). Queue 874: without its macros
+;; that changed a program's types or spellings, each line kept as a directive that does nothing (cc's dumps hold the lines of the
+;; declarations below them): true, false and nullptr (c23-keywords); __builtin_va_copy(dst, src), `dst = src`, which gcc refuses
+;; for an array; __builtin_huge_vall(x), __builtin_huge_val(x), a double's: cc's #if reads both its sizeof as 0 == 0, so the macro
+;; stood where long double is wider too. Both are calls to the parser, cc's nodes their dump's (cc-builtin!)
 (def builtin
   "
 #define __extension__
@@ -89,13 +98,13 @@
 
 #if __STDC_VERSION__ >= 202000L
 /* C23 keywords, no longer defined as macros by <stdbool.h> and <stddef.h>. */
-#ifndef true
+#if 0
 #define true 1
 #endif
-#ifndef false
+#if 0
 #define false 0
 #endif
-#ifndef nullptr
+#if 0
 #define nullptr ((void*)0)
 #endif
 #endif
@@ -110,7 +119,7 @@ typedef void *__builtin_va_list;
 #define __builtin_va_arg(va, type) (*(type*)__builtin_va_arg_impl(va))
 #endif
 
-#define __builtin_va_copy(dst, src) dst = src
+#undef __builtin_va_copy
 
 #define __builtin_offsetof(type, member) ((__SIZE_TYPE__)&(((type*)0)->member))
 #define __builtin_types_compatible_p(t1, t2) __ccgo__types_compatible_p((t1){}, (t2){})
@@ -138,7 +147,7 @@ typedef __PTRDIFF_TYPE__ __predefined_ptrdiff_t;
 #endif
 
 #if sizeof(double) == sizeof(long double)
-#define __builtin_huge_vall(x) __builtin_huge_val(x)
+#undef __builtin_huge_vall
 #endif
 
 __SIZE_TYPE__ __builtin_object_size(void *p, int i);
@@ -506,12 +515,19 @@ void __atomic_store();
                 (.add ^ArrayList (.-toks p) (conv p t (if (and b (pos? (.length b))) (str b sp-sep) sp-sep) seq)))))))
 
 (defn- typename-tok?
-  "checkTypeName: whether t, an identifier, names a typedef in the current scope."
+  "checkTypeName: whether t, an identifier, names a typedef in the current scope. Arbace (item 372, decision 86, gcc 15.2's
+  answer data/885t k23): not when the scope that has the typedef declares the name after it as an ordinary identifier, an
+  object's, a function's or an enumerator's (`{ typedef int SK; int SK = 2; return SK; }`: the declarator's identifier hides
+  the typedef name from its end on, C11 6.2.1p4 and p7, as gcc's c-parser.cc reads it, and the checker gives gcc's
+  \"'SK' redeclared as different kind of symbol\"); cc's Scope.ident takes the first declaration."
   [^Parser p ^PTok t]
   (and (= (.-ch t) :IDENTIFIER)
        (let [x (ident (slot p SCOPE) t)]
          (when (= x ::nil-declarator) (panic! "runtime error: invalid memory address or nil pointer dereference"))
-         (and x (= (.get ^HashMap x :node) "Declarator") (.get ^HashMap x :isTypename)))))
+         (and x (= (.get ^HashMap x :node) "Declarator") (.get ^HashMap x :isTypename)
+              (not-any? (fn [^HashMap y] (and (#{"Declarator" "Enumerator"} (.get y :node)) (not (.get y :isTypename))
+                                              (> (long (or (.get y :visible) 0)) (long (or (.get ^HashMap x :visible) 0)))))
+                        (idents (slot p SCOPE) t))))))
 
 (defn- ctn ^PTok [^Parser p ^PTok t] (if (typename-tok? p t) (tree/with-ch t :TYPENAME) t))
 
@@ -646,7 +662,7 @@ void __atomic_store();
 
 (defn- expression? [c]
   (in? c \! \& \( \* \+ \- \~ :ALIGNOF :ANDAND :CHARCONST :DEC :FLOATCONST :GENERIC :IDENTIFIER :IMAG :INC
-       :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :REAL :SIZEOF :STRINGLITERAL))
+       :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :REAL :SIZEOF :STRINGLITERAL :TRUE :FALSE :NULLPTR))
 
 (defn- statement? [c]
   (in? c \( \* \; \{ :ASM :BREAK :CASE :CONTINUE :DEC :DEFAULT :DO :FOR :GOTO :IDENTIFIER :IF :INC
@@ -1129,6 +1145,9 @@ void __atomic_store();
         (if-not label?
           nil
           (let [colon (label-colon r)
+                ;; queue 873: GNU's attributes after an identifier's label are the label's, whatever follows (gcc's c_parser_label)
+                _ (when (and (= (.get ^HashMap r :Case) :LabeledStatementLabel) (= (rn p) :ATTRIBUTE))
+                    (s! r :LabelAttributes (gnu-attribute-specifier-list-opt p)))
                 ;; labeled-statement-body, its statement taken here when it is another label
                 inner (if decl-ok
                         (let [i (skip-attribute-specifiers p 0)
@@ -1204,7 +1223,7 @@ void __atomic_store();
     (:CHARCONST :LONGCHARCONST) "character constant"
     (:STRINGLITERAL :LONGSTRINGLITERAL) "string constant"
     :eof "end of input"
-    (:IDENTIFIER :TYPENAME) (str "'" (src t) "'")
+    (:IDENTIFIER :TYPENAME :TRUE :FALSE :NULLPTR) (str "'" (src t) "'") ; gcc's keywords as its identifiers (c_parser_error)
     (str "'" (src t) "' token")))
 
 (defn- must-semi
@@ -1230,8 +1249,14 @@ void __atomic_store();
                 :else (do (sh p) (recur depth))))))))
 
 (defn- expression-statement [^Parser p]
-  (when (= (rn p) :ATTRIBUTE) (gnu-attribute-specifier-list-opt p)) ; not supported yet, ignored (cc)
-  (node "ExpressionStatement" :ExpressionList (expression p true) :Token (must-semi p)))
+  ;; queue 873: GNU's attributes where a statement is expected (a label takes its own, labeled-statement; cc ignored them):
+  ;; before `;` an attribute declaration (`case 1: __attribute__((fallthrough));`), before an expression refused
+  (let [as (when (= (rn p) :ATTRIBUTE) (gnu-attribute-specifier-list-opt p))
+        _ (when (and as (not= (rn p) \;))
+            (eh p (str (tpos (tok0 p)) ": unexpected " (rname (rn p)) ", expected ';' after a statement's attribute")))
+        es (node "ExpressionStatement" :ExpressionList (expression p true) :Token (must-semi p))]
+    (when as (s! es :StatementAttributes as))
+    es))
 
 ;; asm
 
@@ -1342,7 +1367,7 @@ void __atomic_store();
                (recur s# nil))
              :else [r# u#]))))))
 
-(declare multiplicative-expression c23-va-start? c23-va-start-args)
+(declare multiplicative-expression c23-va-start? c23-va-start-args cc-builtin! va-arg-star?)
 
 (binary-level additive-expression multiplicative-expression "AdditiveExpression" :AdditiveExpression :MultiplicativeExpression
               {\+ :AdditiveExpressionAdd \- :AdditiveExpressionSub})
@@ -1433,7 +1458,9 @@ void __atomic_store();
               {\* :MultiplicativeExpressionMul \/ :MultiplicativeExpressionDiv \% :MultiplicativeExpressionMod})
 
 (defn- type-name [^Parser p]
-  (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true)))
+  (let [r (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true))]
+    (when (va-arg-star? p) (.put ^HashMap r :VaArgStar (sh p)))
+    r))
 
 (defn- unary-op [^Parser p c ctn?]
   (let [r (node "UnaryExpression" :Case c :Token (sh p))]
@@ -1468,7 +1495,7 @@ void __atomic_store();
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token sz :UnaryExpression (unary-expression p lp tn rp ctn?))
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofType :Token sz :Token2 lp :TypeName tn :Token3 rp)))
                 (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))))
-      (\( :CHARCONST :FLOATCONST :GENERIC :IDENTIFIER :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :STRINGLITERAL)
+      (\( :CHARCONST :FLOATCONST :GENERIC :IDENTIFIER :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :STRINGLITERAL :TRUE :FALSE :NULLPTR)
       (postfix-expression p nil nil nil ctn?)
       :INC (node "UnaryExpression" :Case :UnaryExpressionInc :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
       :DEC (node "UnaryExpression" :Case :UnaryExpressionDec :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
@@ -1484,8 +1511,9 @@ void __atomic_store();
                    :else (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))
                  (unexpected p "unary expression or (type name)"))
       :ANDAND (node "UnaryExpression" :Case :UnaryExpressionLabelAddr :Token (sh p) :Token2 (must p :IDENTIFIER))
-      :REAL (node "UnaryExpression" :Case :UnaryExpressionReal :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
-      :IMAG (node "UnaryExpression" :Case :UnaryExpressionImag :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
+      ;; their operand a cast-expression, `__imag__ (T) (e)` (gcc's c_parser_unary_expression, RID_REALPART and RID_IMAGPART)
+      :REAL (node "UnaryExpression" :Case :UnaryExpressionReal :Token (sh p) :UnaryExpression (first (cast-expression p ctn?)))
+      :IMAG (node "UnaryExpression" :Case :UnaryExpressionImag :Token (sh p) :UnaryExpression (first (cast-expression p ctn?)))
       (unexpected p "unary expression"))))
 
 (defn- complit-tail!
@@ -1527,9 +1555,10 @@ void __atomic_store();
             \[ (recur (node "PostfixExpression" :Case :PostfixExpressionIndex :PostfixExpression r :Token (sh p) :ExpressionList (expression p false) :Token2 (must p \])))
             \( (let [c (pkct p 1)]
                  (if (or (expression? c) (= c \)))
-                   (recur (node "PostfixExpression" :Case :PostfixExpressionCall :PostfixExpression r :Token (sh p)
-                                :ArgumentExpressionList (if (c23-va-start? r) (c23-va-start-args p) (argument-expression-list-opt p true))
-                                :Token2 (must p \))))
+                   (recur (cc-builtin!
+                           (node "PostfixExpression" :Case :PostfixExpressionCall :PostfixExpression r :Token (sh p)
+                                 :ArgumentExpressionList (if (c23-va-start? r) (c23-va-start-args p) (argument-expression-list-opt p true))
+                                 :Token2 (must p \)))))
                    (do (unexpected p "postfix expression") (recur r))))
             \. (recur (node "PostfixExpression" :Case :PostfixExpressionSelect :PostfixExpression r :Token (sh p) :Token2 (must p :IDENTIFIER)))
             :ARROW (recur (node "PostfixExpression" :Case :PostfixExpressionPSelect :PostfixExpression r :Token (sh p) :Token2 (must p :IDENTIFIER)))
@@ -1583,8 +1612,98 @@ void __atomic_store();
 
 (declare generic-selection compound-literal-storage)
 
+(defn- at-tok
+  "`t` as a token of kind `ch`, its text `s` and its separator `sep`: a token cc's Builtin's macro would have made there."
+  ^PTok [^PTok t ch ^String s ^String sep]
+  (PTok. ch s sep (.-pf t) (.-po t) (.-m t) (.-seq t)))
+
+(defn- macro-sep
+  "The separator of the first token of a macro's expansion at the token `t`: the lines before it, and the space the
+  replacement list starts with."
+  ^String [^PTok t]
+  (let [s (.-sep t)] (str (subs s 0 (inc (.lastIndexOf s "\n"))) " ")))
+
+(defn- cc-tokens
+  "A copy of the node `x`, its tokens placed at the token `t` (cc's, of a macro's expansion), the lines `sep` ends before
+  the first's separator."
+  [x ^PTok t ^String sep]
+  (let [first-seq (volatile! Long/MAX_VALUE)
+        walk (fn walk [f x]
+               (cond (instance? PTok x) (f x)
+                     (vector? x) (mapv #(walk f %) x)
+                     (instance? HashMap x) (if-let [cc (.get ^HashMap x :CC)] (walk f (cc))
+                                             (let [m (HashMap.)]
+                                               (doseq [^java.util.Map$Entry e (.entrySet ^HashMap x)]
+                                                 (let [v (.getValue e)]
+                                                   (.put m (.getKey e) (if (or (instance? PTok v) (vector? v) (and (instance? HashMap v) (.get ^HashMap v :node))) (walk f v) v))))
+                                               m))
+                     :else x))]
+    (walk (fn [^PTok k] (vswap! first-seq min (.-seq k)) k) x)
+    (walk (fn [^PTok k] (let [first? (= (.-seq k) (long @first-seq))]
+                          (when first? (vreset! first-seq -1))
+                          (PTok. (.-ch k) (.-src k) (if first? (str (subs sep 0 (inc (.lastIndexOf sep "\n"))) (.-sep k)) (.-sep k)) (.-pf t) (.-po t) (.-m k) (.-seq k))))
+          x)))
+
+(defn- cc-builtin!
+  "Queue 874: the call `r` of a builtin cc's Builtin has as a macro gets cc's nodes for its dump: `dst = src` for
+  __builtin_va_copy (dst, src), __builtin_huge_val () for __builtin_huge_vall ()."
+  [^HashMap r]
+  (let [^HashMap callee (.get r :PostfixExpression) ^HashMap args (.get r :ArgumentExpressionList)]
+    (when (and (instance? HashMap callee) (= (.get callee :Case) :PrimaryExpressionIdent))
+      (let [^PTok t (.get callee :Token)]
+        (case (src t)
+          "__builtin_va_copy"
+          (when-let [^HashMap b (and args (.get args :ArgumentExpressionList))]
+            (when-not (.get b :ArgumentExpressionList)
+              (.put r :CC (fn [] (node "AssignmentExpression" :Case :AssignmentExpressionAssign
+                                       :UnaryExpression (cc-tokens (.get args :AssignmentExpression) t (.-sep t)) :Token (at-tok t \= "=" " ")
+                                       :AssignmentExpression (cc-tokens (.get b :AssignmentExpression) t ""))))))
+          "__builtin_huge_vall"
+          (when-not args
+            (.put r :CC (fn [] (node "PostfixExpression" :Case :PostfixExpressionCall :Token (at-tok t \( "(" "") :Token2 (at-tok t \) ")" "")
+                                     :PostfixExpression (node "PrimaryExpression" :Case :PrimaryExpressionIdent
+                                                              :Token (at-tok t :IDENTIFIER "__builtin_huge_val" (macro-sep t)))))))
+          nil))))
+  r)
+
+(defn- cc-constant
+  "Queue 874: the expression cc reads for C23's true, false and nullptr, the token `t` (its Builtin's macros 1, 0 and
+  ((void*)0)): what the tree dump writes in their place."
+  [^PTok t]
+  (let [one (fn [s sep] (node "PrimaryExpression" :Case :PrimaryExpressionInt :Token (at-tok t :INTCONST s sep)))]
+    (case (ch t)
+      :TRUE (one "1" (macro-sep t))
+      :FALSE (one "0" (macro-sep t))
+      (node "PrimaryExpression" :Case :PrimaryExpressionExpr :Token (at-tok t \( "(" (macro-sep t)) :Token2 (at-tok t \) ")" "")
+            :ExpressionList
+            (node "CastExpression" :Case :CastExpressionCast :Token (at-tok t \( "(" "") :Token2 (at-tok t \) ")" "") :CastExpression (one "0" "")
+                  :TypeName (node "TypeName"
+                                  :SpecifierQualifierList (node "SpecifierQualifierList" :Case :SpecifierQualifierListTypeSpec
+                                                                :TypeSpecifier (node "TypeSpecifier" :Case :TypeSpecifierVoid :Token (at-tok t :VOID "void" "")))
+                                  :AbstractDeclarator (node "AbstractDeclarator" :Case :AbstractDeclaratorPtr
+                                                            :Pointer (node "Pointer" :Case :PointerTypeQual :Token (at-tok t \* "*" "")))))))))
+
+(defn- cc-balanced
+  "cc-constant's tokens as the BalancedTokenSequence of an attribute's arguments, in place of the node `l` whose token is the
+  constant's."
+  [^HashMap l]
+  (let [^PTok t (.get l :Token)
+        ks (case (ch t) :TRUE [[:INTCONST "1"]] :FALSE [[:INTCONST "0"]]
+             [[\( "("] [\( "("] [:VOID "void"] [\* "*"] [\) ")"] [:INTCONST "0"] [\) ")"]])
+        n (count ks)]
+    (loop [i (dec n) r (.get l :BalancedTokenSequence)]
+      (if (neg? i) r
+        (let [[k s] (nth ks i)]
+          (recur (dec i) (node "BalancedTokenSequence" :Token (at-tok t k s (if (zero? i) (macro-sep t) "")) :BalancedTokenSequence r)))))))
+
+(defn- c23-constant! [^Parser p]
+  (let [t (sh p)]
+    (node "PrimaryExpression" :Case (case (ch t) :TRUE :PrimaryExpressionTrue :FALSE :PrimaryExpressionFalse :PrimaryExpressionNullptr)
+          :Token t :CC (fn [] (cc-constant t)))))
+
 (defn- primary-expression [^Parser p ctn?]
   (case (rn p ctn?)
+    (:TRUE :FALSE :NULLPTR) (c23-constant! p)
     :eof (unexpected-eof p)
     :CHARCONST (node "PrimaryExpression" :Case :PrimaryExpressionChar :Token (sh p))
     :FLOATCONST (node "PrimaryExpression" :Case :PrimaryExpressionFloat :Token (sh p))
@@ -1679,8 +1798,10 @@ void __atomic_store();
     :STATICASSERT (node "Declaration" :Case :DeclarationAssert :StaticAssertDeclaration (static-assert-declaration p))
     ;; Arbace (kernel-demo K1): gcc's __auto_type is a type specifier among the declaration specifiers (c-parser.cc's
     ;; c_parser_declspecs, RID_AUTO_TYPE): `__auto_type const x = ...`, `__auto_type static x = ...` read as a declaration whose
-    ;; specifiers hold it (declaration-specifiers' TypeSpecifierAutoType); cc's DeclarationAuto stays the plain `__auto_type x = ...`
-    :AUTOTYPE (if (and (nil? ds) (not (std-attr-at? p 1)) (declaration-specifier? (pkc p 1) false))
+    ;; specifiers hold it (declaration-specifiers' TypeSpecifierAutoType); cc's DeclarationAuto stays the plain `__auto_type x = ...`;
+    ;; after-tag 270: so does `__auto_type x __attribute__((...)) = ...`
+    :AUTOTYPE (if (and (nil? ds) (not (std-attr-at? p 1))
+                       (or (declaration-specifier? (pkc p 1) false) (and (= (pkc p 1) :IDENTIFIER) (= (pkc p 2) :ATTRIBUTE))))
                 (general-declaration p nil nil true)
               (let [;; CS160 (*recover*): gcc takes empty C23 attributes after `__auto_type` and refuses the others
                     kw (when (and *recover* (std-attr-at? p 1)) (sh p))
@@ -1799,6 +1920,7 @@ void __atomic_store();
                          (in? c \) \] \}) (pop open)
                          :else open)
               l (node "BalancedTokenSequence" :Token (sh p))]
+          (when (in? c :TRUE :FALSE :NULLPTR) (.put ^HashMap l :CC (fn [] (cc-balanced l))))
           (link! prev l :BalancedTokenSequence)
           (recur (or r l) l open))))))
 
@@ -2054,7 +2176,7 @@ void __atomic_store();
                           (when (std-attr-at? p 0) (s! r :AttributeSpecifierList (attribute-specifier-list-opt p))) ; go-whim
                           r)
             \( (let [r (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token (sh p))]
-                 (gnu-attribute-specifier-list-opt p) ; not stored yet (cc)
+                 (s! r :ParenAttributes (gnu-attribute-specifier-list-opt p)) ; queue 873: kept (cc dropped them)
                  (s! r :Declarator (declarator p nil nil false))
                  (s! r :Token2 (must p \)))
                  r)
@@ -2076,7 +2198,10 @@ void __atomic_store();
 (defn- direct-declarator2 [^Parser p dd declare]
   (loop [r dd]
     (if (std-attrs-then-suffix? p)
-      (recur (suffix-attrs! p r))
+      (do ;; queue 873: C23 has no attributes after a parenthesized declarator (6.7.7.1), `int (*p) [[x]] [3]`; they were dropped
+          (when (= (.get ^HashMap r :Case) :DirectDeclaratorDecl)
+            (eh p (str (tpos (tok0 p)) ": unexpected '[', attributes after a parenthesized declarator")))
+          (recur (suffix-attrs! p r)))
     (case (rn p)
       \( (let [r (do (new-scope! p)
                      (let [r (if (= (pkct p 1) :IDENTIFIER)
@@ -2102,9 +2227,9 @@ void __atomic_store();
                (expression? c)
                (recur (node "DirectDeclarator" :Case :DirectDeclaratorArr :DirectDeclarator r :Token (sh p)
                             :AssignmentExpression (assignment-expression p true) :Token2 (must p \])))
-               (type-qualifier? c)
+               (or (type-qualifier? c) (= c :ATTRIBUTE)) ; queue 873: GNU's attributes among an array's qualifiers
                (let [lbracket (sh p)
-                     tql (type-qualifier-list p false false)]
+                     tql (type-qualifier-list p false true)]
                  (recur (case (rn p)
                           :STATIC (node "DirectDeclarator" :Case :DirectDeclaratorArrStatic :DirectDeclarator r :Token lbracket :TypeQualifiers tql
                                         :Token2 (sh p) :AssignmentExpression (assignment-expression p true) :Token3 (must p \]))
@@ -2115,7 +2240,7 @@ void __atomic_store();
                                 :AssignmentExpression (assignment-expression p true) :Token3 (must p \])))))
                (= c \]) (recur (node "DirectDeclarator" :Case :DirectDeclaratorArr :DirectDeclarator r :Token (sh p) :Token2 (sh p)))
                (= c :STATIC) (recur (node "DirectDeclarator" :Case :DirectDeclaratorStaticArr :DirectDeclarator r :Token (sh p) :Token2 (sh p)
-                                          :TypeQualifiers (type-qualifier-list p true false) :AssignmentExpression (assignment-expression p true)
+                                          :TypeQualifiers (type-qualifier-list p true true) :AssignmentExpression (assignment-expression p true)
                                           :Token3 (must p \])))
                :else (do (unexpected p "direct declarator") (recur r)))))
       r))))
@@ -2148,11 +2273,15 @@ void __atomic_store();
     \) nil
     ;; C23: `...` with no named parameter
     :DDD (node "ParameterTypeList" :Case :ParameterTypeListVar :Token2 (sh p))
+    (if (and (= (rn p) :ATTRIBUTE) (= (pkc p (skip-attribute-specifiers p 0)) \)))
+      ;; queue 873: GNU's attributes alone between the parentheses: no parameter (gcc's c_parser_parms_list_declarator ignores
+      ;; them there); they were read as an implicit int's
+      (node "ParameterTypeList" :Case :ParameterTypeListLone :LoneAttributes (gnu-attribute-specifier-list-opt p))
     (let [pl (parameter-list p)]
       (case (rn p)
         :eof (unexpected-eof p)
         \, (node "ParameterTypeList" :Case :ParameterTypeListVar :ParameterList pl :Token (sh p) :Token2 (must p :DDD))
-        (node "ParameterTypeList" :Case :ParameterTypeListList :ParameterList pl)))))
+        (node "ParameterTypeList" :Case :ParameterTypeListList :ParameterList pl))))))
 
 (declare parameter-declaration)
 
@@ -2185,16 +2314,32 @@ void __atomic_store();
 
 (defn- doad-unexpected [^Parser p] (unexpected p "declarator or abstract declarator"))
 
+(defn- paren-node
+  "queue 873: the node of a parenthesized declarator with the GNU attributes `as` that stood after its `(`."
+  [^HashMap n as]
+  (when as (s! n :ParenAttributes as))
+  n)
+
 (defn- declarator-or-abstract-declarator [^Parser p declare]
   (let [ptr0 (pointer p true)]
     (case (rn p)
       (\) \,) (if ptr0 (node "AbstractDeclarator" :Case :AbstractDeclaratorPtr :Pointer ptr0) (doad-unexpected p))
       \( (let [lparen (sh p)
               dots (= (rn p) :DDD) ; C23 `(...)`: no attribute before the dots (gcc rejects `(__attribute__(()) ...)`)
-              _ (gnu-attribute-specifier-list-opt p)] ; not stored yet (cc)
-           (if (or (specifier-qualifier? (rn p true) true) dots)
-             (let [dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :Token lparen
-                             :ParameterTypeList (parameter-type-list-opt p) :Token2 (must p \)))]
+              ;; queue 873: attributes before a parameter's specifiers, or alone before the `)`, are a parameter list's (read with
+              ;; it); before a declarator they are kept on its parentheses
+              i (skip-attribute-specifiers p 0)
+              c (pkct p i)
+              params (or dots (specifier-qualifier? c true) (and (pos? i) (= (rn p) :ATTRIBUTE) (= c \))))
+              ;; a nameless function's first parameter's stand beside its list's tree, not in it (no field of tree.ae's): the dumps
+              ;; are compared with cc's, which drops them (gcc.c-torture's 20010313-1.c)
+              first? (and params (pos? i) (= (rn p) :ATTRIBUTE) (not= c \)))
+              pas (when (or first? (not params)) (gnu-attribute-specifier-list-opt p))]
+           (if params
+             (let [ptl (parameter-type-list-opt p)
+                   _ (when (and first? ptl) (s! ptl :FirstAttributes pas))
+                   dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :Token lparen
+                             :ParameterTypeList ptl :Token2 (must p \)))]
                (if (or (in? (rn p) \, \)) (std-attr-at? p 0)) ; CS144: attributes after the function
                  (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0
                        :DirectAbstractDeclarator (if (std-attr-at? p 0) (direct-abstract-declarator2 p dad) dad))
@@ -2205,50 +2350,56 @@ void __atomic_store();
                \( (let [x (declarator-or-abstract-declarator p false)]
                     (case (when x (.get ^HashMap x :node))
                       "AbstractDeclarator"
-                      (let [dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen :AbstractDeclarator x :Token2 (must p \)))]
+                      (let [dad (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen :AbstractDeclarator x :Token2 (must p \))) pas)]
                         (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0 :DirectAbstractDeclarator (direct-abstract-declarator2 p dad)))
                       "Declarator"
-                      (let [dd (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator x :Token2 (must p \)))]
+                      (let [dd (paren-node (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator x :Token2 (must p \))) pas)]
                         (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator (direct-declarator2 p dd declare)) declare))
                       (doad-unexpected p)))
                :IDENTIFIER (let [dd (direct-declarator p declare)]
                              (if (= (rn p) \))
-                               (let [dd (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator (node "Declarator" :DirectDeclarator dd)
-                                              :Token2 (must p \)))]
+                               (let [dd (paren-node (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator (node "Declarator" :DirectDeclarator dd)
+                                              :Token2 (must p \))) pas)]
                                  (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator (direct-declarator2 p dd declare)) declare))
                                (doad-unexpected p)))
                \* (let [ptr (pointer p false)]
                     (case (rn p)
-                      (\) \[) (let [dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
-                                              :AbstractDeclarator (abstract-declarator p ptr false) :Token2 (must p \)))]
+                      (\) \[) (let [dad (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
+                                              :AbstractDeclarator (abstract-declarator p ptr false) :Token2 (must p \))) pas)]
                                 (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0 :DirectAbstractDeclarator (direct-abstract-declarator2 p dad)))
                       :IDENTIFIER (let [dd (direct-declarator p declare)]
                                     (if (= (rn p) \))
-                                      (let [dd (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen
-                                                     :Declarator (node "Declarator" :Pointer ptr :DirectDeclarator dd) :Token2 (must p \)))]
+                                      (let [dd (paren-node (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen
+                                                     :Declarator (node "Declarator" :Pointer ptr :DirectDeclarator dd) :Token2 (must p \))) pas)]
                                         (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator (direct-declarator2 p dd declare)) declare))
                                       (doad-unexpected p)))
                       \( (let [x (declarator-or-abstract-declarator p false)]
-                           (if (= (when x (.get ^HashMap x :node)) "Declarator")
+                           (case (when x (.get ^HashMap x :node))
+                             ;; queue 873: `int (*(*))(int)`, a nested abstract declarator (cc refuses it)
+                             "AbstractDeclarator"
                              (do (s! x :Pointer ptr)
-                                 (let [dd (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator x :Token2 (must p \)))]
-                                   (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator dd) declare)))
+                                 (let [dad (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen :AbstractDeclarator x :Token2 (must p \))) pas)]
+                                   (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0 :DirectAbstractDeclarator (direct-abstract-declarator2 p dad))))
+                             "Declarator"
+                             (do (s! x :Pointer ptr)
+                                 (let [dd (paren-node (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen :Declarator x :Token2 (must p \))) pas)]
+                                   (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator (direct-declarator2 p dd declare)) declare)))
                              (doad-unexpected p)))
                       (doad-unexpected p)))
                \^ (let [ptr (pointer p false)]
                     (case (rn p)
-                      \) (let [dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
-                                         :AbstractDeclarator (abstract-declarator p ptr false) :Token2 (must p \)))]
+                      \) (let [dad (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
+                                         :AbstractDeclarator (abstract-declarator p ptr false) :Token2 (must p \))) pas)]
                            (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0 :DirectAbstractDeclarator (direct-abstract-declarator2 p dad)))
                       :IDENTIFIER (let [dd (direct-declarator p declare)]
                                     (if (= (rn p) \))
-                                      (let [dd (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen
-                                                     :Declarator (node "Declarator" :Pointer ptr :DirectDeclarator dd) :Token2 (must p \)))]
+                                      (let [dd (paren-node (node "DirectDeclarator" :Case :DirectDeclaratorDecl :Token lparen
+                                                     :Declarator (node "Declarator" :Pointer ptr :DirectDeclarator dd) :Token2 (must p \))) pas)]
                                         (declare-declarator! p (node "Declarator" :Pointer ptr0 :DirectDeclarator (direct-declarator2 p dd declare)) declare))
                                       (doad-unexpected p)))
                       (doad-unexpected p)))
-               \[ (let [dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
-                                  :AbstractDeclarator (abstract-declarator p nil false) :Token2 (must p \)))]
+               \[ (let [dad (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen
+                                  :AbstractDeclarator (abstract-declarator p nil false) :Token2 (must p \))) pas)]
                     (node "AbstractDeclarator" :Case :AbstractDeclaratorDecl :Pointer ptr0 :DirectAbstractDeclarator (direct-abstract-declarator2 p dad)))
                (doad-unexpected p))))
       \[ (abstract-declarator p ptr0 false)
@@ -2273,7 +2424,8 @@ void __atomic_store();
         (let [c (rn p)]
           (cond
             (stop? c) r
-            (type-qualifier? c) (recur (node "TypeQualifiers" :Case :TypeQualifiersTypeQual :TypeQualifiers r :TypeQualifier (type-qualifier p accept-attributes)))
+            (or (type-qualifier? c) (and (= c :ATTRIBUTE) accept-attributes)) ; queue 873: `* const __attribute__((x)) p`
+            (recur (node "TypeQualifiers" :Case :TypeQualifiersTypeQual :TypeQualifiers r :TypeQualifier (type-qualifier p accept-attributes)))
             :else (do (unexpected p "type qualifier") (recur r))))))))
 
 (defn- pointer [^Parser p opt]
@@ -2495,12 +2647,12 @@ void __atomic_store();
 (declare enumerator)
 
 (defn- keyword-enumerator!
-  "CS170 (*recover*): `true` and `false` are keywords of C23 (here macros of the prelude, so the lookahead i is the integer
-  constant 1 or 0 made of them) and gcc refuses them as enumeration constants: reported, the token read as the identifier."
+  "CS170 (*recover*): `true` and `false` are keywords of C23 and gcc refuses them as enumeration constants: reported, the
+  token read as the identifier."
   [^Parser p ^long i]
   (when *recover*
-    (let [^PTok t (pk p i) m (.-m t) nm (when (and (= (.-ch t) :INTCONST) (map? m)) (some-> ^Tok (:name m) .-src))]
-      (when (#{"true" "false"} nm)
+    (let [^PTok t (pk p i) nm (.-src t)]
+      (when (#{:TRUE :FALSE} (.-ch t))
         (eh-soft! p (str (tpos t) ": cannot use keyword '" nm "' as enumeration constant"))
         (.set ^ArrayList (.-toks p) (int i) (PTok. :IDENTIFIER nm (.-sep t) (.-pf t) (.-po t) (.-m t) (.-seq t)))))))
 
@@ -2604,7 +2756,11 @@ void __atomic_store();
     (let [r (node "StructDeclaratorList" :StructDeclarator (struct-declarator p))]
       (loop [prev r]
         (when (= (rn p) \,)
-          (let [sdl (node "StructDeclaratorList" :Token (sh p) :StructDeclarator (struct-declarator p))]
+          (let [sdl (node "StructDeclaratorList" :Token (sh p))
+                ;; queue 873: `int a, __attribute__((x)) b;` gcc 15.2 refuses (main, 2026-12-20), where a declaration takes it
+                _ (when (= (rn p) :ATTRIBUTE)
+                    (eh p (str (tpos (tok0 p)) ": expected identifier or '(' before '__attribute__' (a member's attributes stand after its declarator)")))]
+            (s! sdl :StructDeclarator (struct-declarator p))
             (link! prev sdl :StructDeclaratorList)
             (recur sdl))))
       r)
@@ -2620,6 +2776,9 @@ void __atomic_store();
         (s! r :Case :StructDeclaratorBitField)
         (s! r :Token (sh p))
         (s! r :ConstantExpression (constant-expression p)))
+      ;; queue 873: `int a __attribute__((x)), b;`, a's (the last declarator's are the declaration's, struct-declaration)
+      (let [i (skip-attribute-specifiers p 0)]
+        (when (and (pos? i) (= (pkc p i) \,)) (s! r :MemberAttributes (attribute-specifier-list-opt p))))
       r)))
 
 (defn- struct-or-union [^Parser p]
@@ -2632,7 +2791,7 @@ void __atomic_store();
 ;; 6.7.6 Type names: abstract declarators
 
 (defn- abstract-declarator [^Parser p ptr opt]
-  (let [ptr (or ptr (do (gnu-attribute-specifier-list-opt p) (pointer p true)))]
+  (let [ptr (or ptr (pointer p true))]
     (if (nil? ptr)
       (case (rn p)
         (\) \: \,) (if opt nil (unexpected p "abstract declarator"))
@@ -2660,23 +2819,26 @@ void __atomic_store();
   (let [r (case (rn p)
             \[ (let [c (pkc p 1)]
                  (cond
-                   (type-qualifier? c)
+                   (or (type-qualifier? c) (= c :ATTRIBUTE)) ; queue 873: as an array declarator's
                    (let [lbracket (sh p)
-                         tql (type-qualifier-list p false false)]
+                         tql (type-qualifier-list p false true)]
                      (case (rn p)
                        :eof (do (unexpected-eof p) :return)
-                       :INTCONST (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql
+                       (:INTCONST :TRUE :FALSE) (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql
                                        :AssignmentExpression (assignment-expression p true) :Token2 (must p \]))
                        :STATIC (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql :Token2 (sh p)
                                      :AssignmentExpression (assignment-expression p true) :Token3 (must p \]))
+                       \] (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql :Token2 (sh p))
                        (do (dad-unexpected p) :again)))
                    (and (not= c \*) (expression? c))
                    (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token (sh p) :AssignmentExpression (assignment-expression p true) :Token2 (must p \]))
                    :else :again))
-            \( (let [c (pkct p 1)]
+            \( (let [i (skip-attribute-specifiers p 1) ; queue 873: past the attributes after the `(`
+                     c (pkct p i)]
                  (cond
-                   (in? c \* :ATTRIBUTE)
-                   (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token (sh p) :AbstractDeclarator (abstract-declarator p nil false) :Token2 (must p \)))
+                   (or (= c \*) (and (> i 1) (= (pkc p 1) :ATTRIBUTE) (in? c \( \[)))
+                   (let [lparen (sh p) as (gnu-attribute-specifier-list-opt p)]
+                     (paren-node (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorDecl :Token lparen :AbstractDeclarator (abstract-declarator p nil false) :Token2 (must p \))) as))
                    (or (= c \)) (= c :DDD) (declaration-specifier? c true))
                    (do (new-scope! p)
                        (let [r (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :Token (sh p) :ParameterTypeList (parameter-type-list-opt p) :Token2 (must p \)))]
@@ -2692,9 +2854,9 @@ void __atomic_store();
               \] (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token (sh p) :Token2 (sh p))
               :STATIC (let [lbracket (sh p)]
                         (cond
-                          (type-qualifier? (pkc p 1))
+                          (or (type-qualifier? (pkc p 1)) (= (pkc p 1) :ATTRIBUTE))
                           (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorStaticArr :Token lbracket :Token2 (sh p)
-                                :TypeQualifiers (type-qualifier-list p false false) :AssignmentExpression (assignment-expression p true) :Token3 (must p \]))
+                                :TypeQualifiers (type-qualifier-list p false true) :AssignmentExpression (assignment-expression p true) :Token3 (must p \]))
                           ;; queue 173: `[static assignment-expression]`, its type qualifiers optional (6.7.8's
                           ;; array-abstract-declarator; `int f(int[static 2])`), as direct-declarator2's :STATIC takes them
                           (expression? (pkc p 1))
@@ -2708,6 +2870,12 @@ void __atomic_store();
             r)]
     (if (= r :return) nil (direct-abstract-declarator2 p r)))
     (finally (unnest! p))))
+
+(defn- va-arg-star?
+  "Queue 874: whether the lookahead is the `*` cc's Builtin's __builtin_va_arg writes after its type, `(*(type*)...)`, which
+  the grammar has no place for after a function's or an array's suffix (`va_arg (ap, int (*)(int))`): type-name takes it."
+  [^Parser p]
+  (and (= (rn p) \*) (= (pkc p 1) \)) (= (pkc p 2) :IDENTIFIER) (= (src (pk p 2)) "__builtin_va_arg_impl")))
 
 (defn- direct-abstract-declarator2 [^Parser p dad]
   (loop [r dad]
@@ -2723,7 +2891,7 @@ void __atomic_store();
              (expression? c) (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :DirectAbstractDeclarator r :Token (sh p)
                                           :AssignmentExpression (assignment-expression p true) :Token2 (must p \])))
              :else (do (dad-unexpected p) (recur r))))
-      (do (dad-unexpected p) (recur r)))))
+      (if (va-arg-star? p) r (do (dad-unexpected p) (recur r))))))
 
 (defn- specifier-qualifier-list [^Parser p]
   (loop [r nil prev nil accept-type-name true]

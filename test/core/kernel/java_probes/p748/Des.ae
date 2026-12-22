@@ -1,0 +1,45 @@
+;; Serialization through the core's own classes (doc/core/SPEC.md §24.22; the review of cr9b-klass-1222: K1, K3): a serializable
+;; method reference read back from bytes before its site has run, as the capturing class's $deserializeLambda$ allows on the
+;; JVM, and after; and the frames under the constructor call of a deserialization. Des.out is interp's output on stage 0.
+
+(in-ns 'p748)
+
+(import '(java.io ByteArrayInputStream ByteArrayOutputStream ObjectInputStream ObjectOutputStream Serializable)
+        '(java.lang.invoke SerializedLambda)
+        '(java.util.function Function))
+
+(defclass ^:public Des
+  (defclass ^:interface SFL :extends [(Function String Integer) Serializable])
+
+  (defclass ^:static Plain
+    (constructor [this]
+      (let [^:mutable ^int own 0]
+        (for-each [^StackTraceElement e (.getStackTrace (Throwable.))]
+          (when (.startsWith (.getClassName e) "arbace.kernel.javaklass") (set! own (unchecked-inc-int own))))
+        (.println System/out (java-str "plain, of the class maker's frames " own)))))
+
+  (defclass ^:static FromPlain :extends Plain :implements [Serializable]
+    (field ^int y 4))
+
+  (method ^:static site ^SFL [] (method-ref SFL [String] String/.length))
+
+  (method ^:static roundTrip :throws [Exception] ^Object [^Object o]
+    (let [b (ByteArrayOutputStream.)
+          out (ObjectOutputStream. b)]
+      (.writeObject out o)
+      (.flush out)
+      (.readObject (ObjectInputStream. (ByteArrayInputStream. (.toByteArray b))))))
+
+  (method ^:static attempt ^void [^String what]
+    (try
+      (let [sl (SerializedLambda. Des "p748/Des$SFL" "apply" "(Ljava/lang/Object;)Ljava/lang/Object;" 5
+                                  "java/lang/String" "length" "()I" "(Ljava/lang/String;)Ljava/lang/Integer;" (new Object/1 0))
+            f (cast SFL (Des/roundTrip sl))]
+        (.println System/out (java-str what " " (.apply f "abcd"))))
+      (catch Exception e (.println System/out (java-str what " " e)))))
+
+  (method ^:public ^:static main :throws [Exception] ^void [^String/1 args]
+    (Des/attempt "before")
+    (.println System/out (java-str "site " (.apply (Des/site) "abc")))
+    (Des/attempt "after")
+    (.println System/out (java-str "y " (.-y (cast FromPlain (Des/roundTrip (FromPlain.))))))))

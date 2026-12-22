@@ -132,7 +132,7 @@ function js_main() {
   show(c_twice(5));
   show(caught(() => c_twice(-1)));
 }
-// the interface types of cr8-types (doc/core/SPEC.md §36.16), each in JavaScript's own form; a family's rows a function Scheme
+// the interface types of cr8-types (doc/core/SPEC.md §36.19), each in JavaScript's own form; a family's rows a function Scheme
 // calls (js_rows_NAME), its imports from JavaScript beside it.
 // Scalars: a u64 a Number that is a safe integer or a BigInt, a Number back (past 2^53 - 1 the trap); an f32 a Number that is
 // a float32's value; a char a string of one code point, a scalar value
@@ -226,7 +226,7 @@ function js_rows_results() {
   show(caught(() => scm_one_value(1)));
 }
 
-// a handle inside another type (§36.16): OCaml's cells handed out in a list, an option, a tuple and a record; Scheme's tallies
+// a handle inside another type (§36.19): OCaml's cells handed out in a list, an option, a tuple and a record; Scheme's tallies
 // lent in a list, one kept
 let keptTally = null;
 function js_tallies_sum(l) { keptTally = l[0]; let s = 0; for (const t of l) s += scm_tally_add(t, 0); return s; }

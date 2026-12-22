@@ -11,7 +11,8 @@
 ;; objects pyi loaded with the evaluator's functions attached, and those it loaded with none (an IR text outside the index or
 ;; without a unit, or whose count differs: every one of them on pyi's loop). Queue 795 (count.ae): a line a compiled code object
 ;; with steps left to pyi's loop, "exec QUALNAME HASH NAME*N,...", and at the end "execs TOTAL NAME*N,..." (the instructions run by
-;; py.AotExec, by name; yield-value:throw and yield-value:async the yields left to it) and "toloop N" (py.AotToLoop's frames).
+;; py.AotExec, by name), "toloop N" (py.AotToLoop's frames) and "tframes N" (py.AotTracedFrames: the entries into frames a tracing
+;; tool kept on pyi's loop).
 ;; CORE_PYTHON_OWN=off: the evaluator's own steps (own.ae) left out, their instructions pyi's. CORE_PYTHON_DEBUG=1: what the evaluator installs on a
 ;; code object, on stderr. Main is the driver: pycore IR FILE [ARGS...], FILE's program from its IR text, sys.path FILE's directory
 ;; then CORE_PYTHON_PATH's; pycore --count IR... (queue 743), each IR text's code objects counted as pyi's aotAttach counts them
@@ -23,11 +24,14 @@
     [strconv "strconv"]
     [debug "runtime/debug"]
     [strings "strings"]
+    [atomic "sync/atomic"]
     [py "arbace/py"]])
 
 (go/var
   [^{:tag (* os/File)} logf]
   [^bool verbose]
+  ;; the code objects refused at their first call, left to pyi's loop
+  [^int64 refusedN]
   ;; CORE_PYTHON_P4=run: CR11-P13's refusal left out (its probe: the evaluator runs the code object and finds the stack short)
   [^bool p4Run]
   ;; CORE_PYTHON_OWN=off (queue 795): the evaluator's own steps left out, their instructions pyi's (AotExec) as before them: the
@@ -65,12 +69,15 @@ logged (\"mod\").\n" (struct
     (when (!= err nil)
       (set! (.-err m) (+ "read " (.Error err)))
       (return))
-    (set! (.-text m) b)
-    (let [fs (topForms b)
-          head (conv (slice byte) "(op [] unit.python ")]
-      (for [i 0] (< i (len fs)) (set! i + 2)
-        (when (and (<= (+ (aget fs i) (len head)) (len b)) (== (conv string (subslice b (aget fs i) (+ (aget fs i) (len head)))) (conv string head)))
-          (set! (.-spans m) (append (.-spans m) (aget fs i) (aget fs (+ i 1)))))))))
+    (.span m b)))
+
+(go/method span "span takes the unit's text b: the spans of its unit.python operations, in preorder.\n" [^{:tag (* module)} m ^{:tag (slice byte)} b]
+  (set! (.-text m) b)
+  (let [fs (topForms b)
+        head (conv (slice byte) "(op [] unit.python ")]
+    (for [i 0] (< i (len fs)) (set! i + 2)
+      (when (and (<= (+ (aget fs i) (len head)) (len b)) (== (conv string (subslice b (aget fs i) (+ (aget fs i) (len head)))) (conv string head)))
+        (set! (.-spans m) (append (.-spans m) (aget fs i) (aget fs (+ i 1))))))))
 
 (go/func logName "logName is c's qualified name as the log spells it, one word: a space made _ (queue 743: \"<generic parameters of
 f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
@@ -121,6 +128,7 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
       (set! (.-code n) c)
       (set! (.-p n) (.compile n c))
       (when (== (.-p n) nil)
+        (atomic/AddInt64 (addr refusedN) 1)
         (set! (.-Native c) nil)))
     (when (== (.-p n) nil)
       (return nil py/AotToLoop))
@@ -142,12 +150,37 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
               (when (or (!= rerr nil) (!= nerr nil))
                 (fmt/Fprintf os/Stderr "corepy: index line %q: %v %v\n" l rerr nerr)
                 (os/Exit 125))
-              (let [m (addr (lit module :path (filepath/Join dir (+ (aget fs 0) ".core")) :hash (aget fs 0)))
-                    natives (make (slice py/NativeFunc) n)]
-                (for [i 0] (< i n) (inc! i)
-                  (let [nf (addr (lit native :m m :i i))]
-                    (aset natives i (.-call nf))))
-                (py/AotRegister "" (conv string ir) natives)))))))))
+              (.attach (addr (lit module :path (filepath/Join dir (+ (aget fs 0) ".core")) :hash (aget fs 0))) (conv string ir) n))))))))
+
+(go/method attach "attach registers the module's evaluator for the IR text ir of n code objects.\n" [^{:tag (* module)} m ^string ir ^int n]
+  (let [natives (make (slice py/NativeFunc) n)]
+    (for [i 0] (< i n) (inc! i)
+      (let [nf (addr (lit native :m m :i i))]
+        (aset natives i (.-call nf))))
+    (py/AotRegister "" ir natives)))
+
+(go/func Register "Register is CORE_PYTHON_UNITS's line for a host that runs pyi's machine itself (tools/boundrun's Python world, doc/core/SPEC.md
+§36.16, CR8-P17): the unit's text registered for the IR text ir, named name in the log; an error when the unit is not of ir's code
+objects. What it then leaves to pyi's loop is Left's.\n" ^error [^string ir ^{:tag (slice byte)} unit ^string name]
+  (let [(values c err) (py/ReadIR ir)]
+    (when (!= err nil)
+      (return err))
+    (let [m (addr (lit module :hash name :read true))
+          n (countCodes c)]
+      (.span m unit)
+      (when (!= (len (.-spans m)) (* 2 n))
+        (return (fmt/Errorf "the unit %s has %d code objects, its IR %d" name (/ (len (.-spans m)) 2) n)))
+      (.attach m ir n)
+      (return nil))))
+
+(go/func Left "Left is what the process's registered units left to pyi's loop: code objects refused, instructions run by py.AotExec, frames
+handed over by py.AotToLoop, entries into frames a tracing tool kept there.\n" ^int64 []
+  (let [n (+ (atomic/LoadInt64 (addr refusedN)) (atomic/LoadInt64 (addr toLoopN)) (conv int64 py/AotTracedFrames))]
+    (.Lock execMu)
+    (defer (.Unlock execMu))
+    (range [_ c execN]
+      (set! n (+ n (atomic/LoadInt64 c))))
+    (return n)))
 
 (go/func countCodes "countCodes is c's code objects as aotAttach counts them: c, then its code constants' code objects, in preorder.\n" ^int [^{:tag (* py/Code)} c]
   (let [n 1]

@@ -1,0 +1,225 @@
+(ns arbace.kernel.javaklass-check
+  "The judge of the core's own Java classes (doc/core/SPEC.md §24.23): each class of a package defined twice, by
+  arbace.classes.interp (the oracle; its bodies not lowered) and by arbace.kernel.javaklass from the unit's declarations, the
+  two compared member by member, as a Klass (what the evaluator reads) and as a Class (what reflection answers), the first
+  difference named; no program run. A class of a kind the core does not make is counted by name.
+
+  judge ROOT OUT PACKAGE...: each package (a namespace on ARBACE_PATH) loaded and its classes judged, a line each to OUT; the
+  status 1 when a class differs. units ROOT DIR MAIN [ARG...]: the units of DIR (ARBACE_CORE_UNITS's) loaded in their order
+  with the analyzer and interp's define! made to throw, then MAIN's main run: a program made of its units alone."
+  (:require [arbace.string :as str]
+            [arbace.kernel.java :as j]
+            [arbace.kernel.javaklass :as jk]
+            [arbace.classes.annot :as annot]
+            [arbace.classes.env :as env]
+            [arbace.classes.suid :as suid]
+            [arbace.classes.interp :as interp])
+  (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Rt Compiler$CF$VarInvoke)
+           (java.lang.invoke SerializedLambda)
+           (java.lang.reflect Method Constructor Field Executable)))
+
+(set! *warn-on-reflection* false)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a class as data
+
+(defn- cn [^Class c] (when c (.getName c)))
+(defn- kn [^Compiler$CF$Klass k] (when k (.-name k)))
+(defn- value [x] (if (nil? x) "nil" (str (.getName (class x)) " " (pr-str x))))
+
+(defn- meth-view [^Compiler$CF$Meth m frame?]
+  (cond-> {:name (.-name m) :desc (.-desc m) :flags (.-flags m) :static (.-isStatic m) :ret (str (.-ret m))
+           :params (mapv cn (.-params m)) :ret-class (cn (.-retClass m))
+           :implicit (vec (seq (.-implicit m)))}
+    ;; a lambda's method: its frame too (a class's methods' frames are the lowering's: arbace.kernel.java's lower-class!
+    ;; checks each region's arguments against the declaration's frame-types)
+    frame? (assoc :frame (do (.ensure m)
+                             [(apply str (.-ptypes m)) (.-self m) (vec (.-pslots m)) (vec (.-cslots m)) (apply str (.-ctypes m)) (.-nr m) (.-np m)]))))
+
+(defn- meths [m frame?] (into (sorted-map) (for [[k v] m] [k (meth-view v frame?)])))
+
+(defn- annotated [^java.lang.reflect.AnnotatedElement e]
+  (vec (sort (map #(cn (.annotationType ^java.lang.annotation.Annotation %)) (.getDeclaredAnnotations e)))))
+
+(defn- members [xs]
+  (into (sorted-map)
+        (for [x xs]
+          [(str x) (cond-> {:generic (if (instance? Field x) (.toGenericString ^Field x) (.toGenericString ^Executable x))
+                            :modifiers (.getModifiers ^java.lang.reflect.Member x) :annotations (annotated x)}
+                     (instance? Executable x)
+                     (assoc :parameters (mapv annotated (.getParameters ^Executable x))
+                            :names (mapv str (.getParameters ^Executable x))))])))
+
+(defn- default [^String d] (case d "Z" false "C" (char 0) "J" (long 0) "D" (double 0) "F" (float 0) "I" (int 0) "S" (short 0) "B" (byte 0) nil))
+
+(defn- lambda-view
+  "What a serializable lambda's object, given its class k, writes in its place: the fields of its writeReplace's SerializedLambda."
+  [^Compiler$CF$Klass k fields]
+  (let [o (.alloc Compiler$CF$Rt/HOST k)
+        _ (doseq [[i d] (map-indexed vector fields)] (.setField Compiler$CF$Rt/HOST o (int i) (default d)))
+        ^Method m (.getDeclaredMethod (.-cls k) "writeReplace" (make-array Class 0))
+        _ (.setAccessible m true)
+        ^SerializedLambda s (.invoke m o (object-array 0))]
+    {:capturing (.getCapturingClass s) :iface (.getFunctionalInterfaceClass s) :sam (.getFunctionalInterfaceMethodName s)
+     :sam-desc (.getFunctionalInterfaceMethodSignature s) :kind (.getImplMethodKind s) :impl (.getImplClass s)
+     :impl-name (.getImplMethodName s) :impl-desc (.getImplMethodSignature s) :inst-desc (.getInstantiatedMethodType s)
+     :captured (.getCapturedArgCount s)}))
+
+(defn- read-back
+  "The class of the object a SerializedLambda of view v (the oracle's lambda-view) is read back as, or the exception, by name:
+  SerialLambdas' last registration of the site."
+  [v ^Class capturing fields]
+  (try (class (arbace.lang.Reflector/invokeStaticMethod
+                (Class/forName "jdk.internal.jrt.SerialLambdas") "deserialize"
+                (object-array [(SerializedLambda. capturing (:iface v) (:sam v) (:sam-desc v) (int (:kind v)) (:impl v) (:impl-name v)
+                                                  (:impl-desc v) (:inst-desc v) (object-array (map default fields)))])))
+       (catch Throwable e (str (last (take-while some? (iterate #(.getCause ^Throwable %) e)))))))
+
+(defn- enum-view
+  "The class and length of getEnumConstants of enum class k, its values() made to answer an empty array and its initializer none:
+  whether the host was given that method, no program run."
+  [^Compiler$CF$Klass k]
+  (when-let [^Compiler$CF$Meth m (.declared k (str "values()[L" (.-iname k) ";"))]
+    ;; (the oracle's body is stubbed, its frame not set)
+    (set! (.-ret m) \L)
+    (set! (.-pslots m) (int-array 0))
+    (set! (.-clinit k) nil)
+    (set! (.-body m) (Compiler$CF$VarInvoke. (doto (arbace.lang.Var/create) (.bindRoot (fn [& _] (make-array (.-cls k) 0))))
+                                             (make-array Compiler$CF$Node 0)))
+    (try (let [a (.getEnumConstants (.-cls k))] [(cn (class a)) (count a)])
+         (catch Throwable e (str e)))))
+
+(defn- class-view [^Class c]
+  (let [generic (fn [f] (try (f) (catch TypeNotPresentException e (str e))))]
+    {:name (.getName c) :modifiers (.getModifiers c) :super (cn (.getSuperclass c)) :interfaces (mapv cn (.getInterfaces c))
+     :kind [(.isInterface c) (.isEnum c) (.isRecord c) (.isAnnotation c)]
+     ;; a host without permits (the seed's) has neither method: said by the judge's last line
+     :sealed (when @jk/permits? [(.isSealed c) (mapv cn (.getPermittedSubclasses c))])
+     :simple (.getSimpleName c) :declaring (cn (.getDeclaringClass c)) :enclosing (cn (.getEnclosingClass c))
+     :generic (generic #(.toGenericString c)) :generic-super (generic #(str (.getGenericSuperclass c)))
+     :generic-interfaces (generic #(mapv str (.getGenericInterfaces c)))
+     :annotations (annotated c)
+     :fields (members (.getDeclaredFields c)) :methods (members (.getDeclaredMethods c)) :ctors (members (.getDeclaredConstructors c))
+     :serial-new (jdk.internal.jrt.SerialAlloc/canAllocate c)
+     :suid (when (jdk.internal.jrt.SerialAlloc/hasDefaultSUID c) (jdk.internal.jrt.SerialAlloc/defaultSUID c))}))
+
+(defn view
+  "Klass k as data, every name for the class it names."
+  [^Compiler$CF$Klass k]
+  (let [info (.-info k) lambda (boolean (:lambda info))]
+    {:klass (array-map
+              :name (.-name k) :iname (.-iname k) :flags (.-flags k) :iface (.-iface k) :fn-class (.-fnClass k)
+              :record (.-record k) :has-defaults (.-hasDefaults k) :sup (kn (.-sup k)) :super-class (cn (.-superClass k))
+              :ifaces (mapv kn (.-ifaces k)) :interfaces (mapv cn (.-interfaces k))
+              :nfields (.-nfields k) :defaults (mapv value (.-defaults k)) :statics (mapv value (.-statics k))
+              :fields (mapv #(select-keys % [:name :desc]) (:fields info)) :field-index (into (sorted-map) (:field-index info))
+              :static-index (into (sorted-map) (:static-index info))
+              :methods (meths (.-methods k) lambda) :ctors (meths (.-ctors k) false)
+              :vtable (into (sorted-map) (for [[key ^Compiler$CF$Meth m] (.-vtable k)] [key [(kn (.-k m)) (.-flags m)]]))
+              :clinit (some? (.-clinit k)) :lambda-host (kn (.-lambdaHost k)) :lambda-name (.-lambdaName k))
+     :class (class-view (.-cls k))}))
+
+(defn difference
+  "The first difference of a (interp's) and b (the core's), as [PATH A B], or nil."
+  [a b]
+  (cond
+    (= a b) nil
+    (and (map? a) (map? b))
+    (some (fn [k] (if (and (contains? a k) (contains? b k))
+                    (when-let [[p x y] (difference (get a k) (get b k))] [(cons k p) x y])
+                    [[k] (get a k ::absent) (get b k ::absent)]))
+          (distinct (concat (keys a) (keys b))))
+    :else [nil a b]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(def ^:private lines (atom []))
+(def ^:private counts (atom (sorted-map)))
+(def ^:private pairs (atom []))
+(def ^:private oracle (atom {:lambdas {}}))
+
+(defn- line! [verdict kind nm & more]
+  (swap! counts update [verdict kind] (fnil inc 0))
+  (swap! lines conj (str verdict " " (name kind) " " nm (apply str more))))
+
+(defn- judge! [kind nm a b]
+  (if-let [[p x y] (difference a b)]
+    (line! "DIFFERENT" kind nm ": " (str/join " " (map pr-str p)) ": interp " (pr-str x) ", the core " (pr-str y))
+    (line! "equal" kind nm)))
+
+(def hooks
+  "arbace.kernel.java's judge."
+  {:oracle (fn [define]
+             (let [said (atom {})
+                   note (fn [what f] (fn [n & more] (let [r (apply f n more)] (when (some? r) (swap! said assoc-in [n what] r)) r)))]
+               (with-redefs [annot/class-data (note :annotations annot/class-data)
+                             suid/default-suid (note :suid suid/default-suid)]
+                 (define))
+               (swap! oracle assoc :registry @interp/registry :said @said)))
+   :lambda (fn [nm made]
+             (swap! oracle assoc-in [:lambdas nm]
+                    (try (made) (catch Throwable e (if (interp/pending? e) :pending (throw e))))))
+   :classes (fn [classes lambdas lambda]
+              (doseq [[kind d ^Compiler$CF$Klass k] classes
+                      :let [o (get-in @oracle [:registry (.-iname k)])]]
+                (judge! kind (:name d) (assoc (view o) :said (get-in @oracle [:said (.-iname k)] {}))
+                        (assoc (view k) :said (select-keys d [:annotations :suid])))
+                (swap! pairs conj [kind o k]))
+              (doseq [l lambdas :let [o (get-in @oracle [:lambdas (:name l)])
+                                      kind (cond (:serial l) :lambda-serializable (:body l) :lambda :else :method-ref)]]
+                (if (= o :pending)
+                  (line! "pending" kind (:name l))
+                  ;; a serializable one read back first, before the core has made its class, then as the other
+                  (let [v (when (:serial l) (lambda-view o (:fields l)))
+                        back (when v (read-back v (Class/forName (:capturing (:serial l))) (:fields l)))
+                        k (lambda (:name l))]
+                    (judge! kind (:name l) (cond-> (view o) v (assoc :writes v :read-back true))
+                            (cond-> (view k) v (assoc :writes (try (lambda-view k (:fields l)) (catch Throwable e (str e)))
+                                                      :read-back (or (identical? back (.-cls ^Compiler$CF$Klass k)) (str back))))))))
+              (swap! oracle dissoc :lambdas))})
+
+(defn- judge [root out pkgs]
+  (reset! j/judge hooks)
+  (j/install! root)
+  (doseq [p pkgs]
+    (try (require (symbol p))
+         (catch Throwable e
+           (line! "FAILED" :package p ": " (str (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))))))))
+  ;; the classes a later form's definition gave to the host again (SA90 (b))
+  (doseq [[kind o k] @pairs :let [d (difference (view o) (view k))] :when d]
+    (line! "DIFFERENT" kind (kn k) " at the end: " (pr-str d)))
+  (doseq [[kind o ^Compiler$CF$Klass k] @pairs :when (.isEnum (.-cls k)) :let [d (difference (enum-view o) (enum-view k))] :when d]
+    (line! "DIFFERENT" kind (kn k) " getEnumConstants: " (pr-str d)))
+  (doseq [[k v] @j/census :when (and (vector? k) (= :klass (first k))) [w _] v :when (vector? w)]
+    (line! "interp" (second k) (second w)))
+  (spit out (str/join "\n" (conj @lines "")))
+  (doseq [l @lines :when (not (str/starts-with? l "equal"))] (println l))
+  (println (str "javaklass-check: " (when-not @jk/permits? "(sealed classes' permits not compared: this host has none) ") (str/join ", " (for [[[v k] n] @counts] (str v " " (name k) " " n)))))
+  (and (seq @lines) (not-any? (fn [[v _]] (contains? #{"DIFFERENT" "FAILED"} v)) (keys @counts))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a program made of its units alone
+
+(def ^:private resolver
+  "Names resolved with no analysis: the registry, the world; a member's type that is neither yet, pending."
+  {:klass interp/klass
+   :class interp/desc->class
+   :sig (fn [d] (try (interp/desc->class d)
+                     (catch arbace.lang.ExceptionInfo _
+                       [:pending (-> ^String d (str/replace #"^\[*L" "") (str/replace ";" ""))])))})
+
+(defn- units! [root dir main args]
+  (doseq [v [#'interp/define! #'interp/analyze-forms]]
+    (alter-var-root v (constantly (fn [& _] (throw (ex-info (str "a run of units called " v) {}))))))
+  (alter-var-root #'j/*root* (constantly root))
+  (doseq [[_ fs] (sort-by key (group-by #(subs (.getName ^java.io.File %) 0 5) (.listFiles (java.io.File. ^String dir))))]
+    (jk/republish! (:ks (j/load-units! (mapv slurp (sort fs)) resolver))))
+  (.invoke (.getMethod (Class/forName main) "main" (into-array Class [(Class/forName "[Ljava.lang.String;")]))
+           nil (object-array [(into-array String args)])))
+
+(defn -main [& [cmd root & args]]
+  (case cmd
+    "judge" (let [ok (judge root (first args) (rest args))] (flush) (System/exit (if ok 0 1)))
+    "units" (do (units! root (first args) (second args) (drop 2 args)) (.flush System/out) (System/exit 0))
+    (do (println "usage: arbace.kernel.javaklass-check judge ROOT OUT PACKAGE... | units ROOT DIR MAIN [ARG...]") (System/exit 2))))

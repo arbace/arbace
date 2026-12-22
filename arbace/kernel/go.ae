@@ -200,6 +200,10 @@
 (defn- under-kind
   "The kind of a type's underlying type, a type parameter's :tparam."
   [ty] (cond (nil? ty) nil (t/tparam? ty) :tparam :else (kind ty)))
+(defn- core-kind
+  "The kind of a type's underlying type; a type parameter's its core type's (make(S, n), S{...} of a type parameter whose
+  type set shares one underlying type: SPEC §28.11), else :tparam."
+  [ty] (if (and ty (t/tparam? ty)) (if-let [c (t/core-type ty)] (kind c) :tparam) (under-kind ty)))
 (defn- scalar [ty] (let [kd (under-kind ty)] (when (keyword? kd) (scalars kd))))
 (defn- int-kind? [ty] (and ty (not (t/tparam? ty)) (t/integer-type? ty)))
 (defn- float-kind? [ty] (and ty (not (t/tparam? ty)) (t/float-type? ty)))
@@ -213,6 +217,12 @@
   "The value's type as attributes: :type its Go spelling (none for a call of no value)."
   [n]
   (if-let [s (when-not (= :novalue (:mode n)) (tstr (:type n)))] {:type s} {}))
+
+(defn- targs-attrs
+  "A generic function's or method's instance as attributes (SPEC §28.9, CR11-G26 (b)): :targs its type arguments' Go
+  spellings, the checker's (inferred or written), or none."
+  [n]
+  (if-let [ts (seq (:targs n))] {:targs (mapv tstr ts)} {}))
 
 (def ^:private dbz ["go" "runtime.Error" "integer divide by zero"])
 (def ^:private oob ["go" "runtime.boundsError" "index out of range"])
@@ -421,12 +431,14 @@
          :op (if iface 'obj.call 'core.call)
          :attrs (cond-> (if iface {:dispatch :interface :member m} {:method m :recv (tstr (:recv-type cn))})
                   (and (not iface) (:recv-adjust cn)) (assoc :recv-adjust (:recv-adjust cn))
+                  (not iface) (merge (targs-attrs cn))
                   spread (assoc :spread true))
          :node n})
       (and (symbol? callee) (not (local env callee)) (= :func (:op (vnode callee))))
       (let [[o vs] (lower-values env args)]
-        {:ops o :vs vs :xs args :op 'core.call :attrs (cond-> {:callee (str callee)} spread (assoc :spread true)) :node n
-         :callee-form callee})
+        {:ops o :vs vs :xs args :op 'core.call
+         :attrs (cond-> (merge {:callee (str callee)} (targs-attrs (or (when (seq (:targs cn)) cn) (vnode callee)))) spread (assoc :spread true))
+         :node n :callee-form callee})
       :else
       (let [[oc vc] (lower-value env callee) [o vs] (lower-values env args)]
         {:ops (into oc o) :vs (into [vc] vs) :xs (vec (cons callee args)) :op 'core.call-indirect
@@ -464,7 +476,7 @@
   (let [nm (hname f) [_ tf & as] f]
     (case nm
       "make" (let [[o vs] (lower-values env as)
-                   [nm2 at] (case (under-kind (:type n)) :slice ['obj.slice {:op :make}] :map ['obj.map {:op :make}] :chan ['conc.chan {:op :make}]
+                   [nm2 at] (case (core-kind (:type n)) :slice ['obj.slice {:op :make}] :map ['obj.map {:op :make}] :chan ['conc.chan {:op :make}]
                               (refuse (if (= :tparam (under-kind (:type n))) :generic :typed) "make of no slice, map or channel"))
                    [o2 rs] (emit nm2 vs 1 (merge at (tattrs n)) f as)]
                [(into o o2) rs])
@@ -558,7 +570,7 @@
       (let [[o rs] (prim-call f "conv" [x] [v] 1 (tattrs n))] [(into ops o) rs]))))
 
 (defn- index-op [env f n want]
-  (let [[_ x i] f xt (:type (vnode x)) kd (under-kind xt)
+  (let [[_ x i] f xt (:type (vnode x)) kd (core-kind xt)
         [ops vs] (lower-values env [x i])
         ok (= 2 want)
         [nm at] (cond
@@ -566,6 +578,9 @@
                   (string-kind? xt) ['str.index {:raise oob}]
                   (#{:slice :array} kd) ['obj.array-get {:raise oob :kind kd}]
                   (ptr-to-array? xt) ['obj.array-get {:raise oob :kind :ptr-array}]
+                  ;; a type parameter of no core type whose types all index (string | []byte, []int64 | [5]int64): the
+                  ;; checker's index, its element the one they share (typeparam/index2; SPEC §28.12)
+                  (and (= :tparam kd) (= :index (:op n))) ['obj.array-get {:raise oob :kind :tparam}]
                   :else nil)]
     (if nm
       (let [[o rs] (emit nm vs (if ok 2 1) (merge at (tattrs n)) f [x i])] [(into ops o) rs])
@@ -583,7 +598,7 @@
 
 (defn- lit-op [env f n]
   (let [[_ tf & items] f items (vec items)
-        kd (under-kind (:type n))
+        kd (core-kind (:type n))
         ;; the operands: every element's value, and a map's keys
         xs (loop [i 0 acc []]
              (if (>= i (count items))
@@ -612,7 +627,7 @@
                   (refuse (if (= :tparam k2) :generic :typed) "a composite literal of no struct, array, slice or map: " (pr-str k2)))
         at (cond-> at ks (assoc :keys ks))]
     (if (= :pointer kd)
-      (let [[o [r]] (emit nm vs 1 at f xs) c (fresh)]
+      (let [[o [r]] (emit nm vs 1 (merge at (when-let [s (tstr (second (t/under (:type n))))] {:type s})) f xs) c (fresh)]
         [(-> ops (into o) (conj (mk-op [c] 'place.cell [r] (merge {:addr :elided :form (enc (ph :arg 0))} (tattrs n))))) [c]])
       (let [[o rs] (emit nm vs 1 (merge at (tattrs n)) f xs)] [(into ops o) rs]))))
 
@@ -621,14 +636,19 @@
 (defn- non-null [v]
   (let [c (fresh)] [(mk-op [c] 'obj.cast [v] {:non-null true :raise nilp :form (enc (ph :arg 0))}) c]))
 
+(defn- go-name
+  "A name's Go spelling: a symbol's, or (go/id \"true\")'s, an identifier spelled as a predeclared name it shadows (doc/go/SPEC.md
+  §4.4; SPEC §28.11)."
+  [f] (if (and (seq? f) (= "go/id" (str (first f)))) (str (second f)) (str f)))
+
 (defn- symbol-op [env f]
-  (if-let [l (local env f)]
+  (if-let [l (when (symbol? f) (local env f))]
     (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:cell l)] (merge (tattrs (vnode f)) {:form (enc f)}))] [r]])
     (let [n (vnode f) r (fresh) at (merge (tattrs n) {:form (enc f)})]
       (case (:op n)
-        (:global :place-global) [[(mk-op [r] 'unit.global-get [] (assoc at :name (str f)))] [r]]
-        :func [[(mk-op [r] 'core.fn-ref [] (assoc at :fn (str f)))] [r]]
-        :const [[(mk-op [r] 'core.const [] (assoc at :const (str f)))] [r]]
+        (:global :place-global) [[(mk-op [r] 'unit.global-get [] (assoc at :name (go-name f)))] [r]]
+        :func [[(mk-op [r] 'core.fn-ref [] (merge (assoc at :fn (go-name f)) (targs-attrs n)))] [r]]
+        :const [[(mk-op [r] 'core.const [] (assoc at :const (go-name f)))] [r]]
         :nil [[(mk-op [r] 'core.const [] at)] [r]]
         (refuse :typed "a name the checker resolved to no value: " f " " (pr-str (:op n)))))))
 
@@ -670,9 +690,25 @@
       (= "<!" h) (let [[o v] (lower-value env (second f))
                        [o2 rs] (emit 'conc.chan [v] (if (= 2 want) 2 1) (merge {:op :recv} (when (= 2 want) {:ok true}) (tattrs n)) f [(second f)])]
                    [(into o o2) rs])
-      (#{"method-expr" "inst"} h) (let [r (fresh)] [[(mk-op [r] 'core.fn-ref [] (merge {:go (keyword h) :form (enc f)} (tattrs n)))] [r]])
+      ;; a generic method's instance as a value, (inst (.-m x) T ...) (go1.27): its receiver's value bound, its type
+      ;; arguments the checker's (genmeth2; SPEC §28.12)
+      (and (= "inst" h) (= :method (:op n)) (seq? (second f)) (some-> (hname (second f)) (str/starts-with? ".-")))
+      (let [sel (second f) x (second sel) fld (subs (hname sel) 2) [o v] (lower-value env x)
+            [o2 rs] (emit 'obj.closure [v] 1 (merge {:method fld :bound true} (targs-attrs n) (tattrs n)) f [x])]
+        [(into o o2) rs])
+      (#{"method-expr" "inst"} h) (let [r (fresh)]
+                                    [[(mk-op [r] 'core.fn-ref [] (merge {:go (keyword h) :form (enc f)} (tattrs n)
+                                                                        ;; an instance: its function by name and its type arguments
+                                                                        (when (and (= "inst" h) (= :func (:op n)) (symbol? (second f)))
+                                                                          (merge {:fn (str (second f))} (targs-attrs n)))
+                                                                        ;; a method expression T.M: its type and method (A4, SPEC §28.11)
+                                                                        (when (and (= "method-expr" h) (= :method-expr (:op n)))
+                                                                          (merge {:recv (tstr (:recv-type n)) :method (let [m (:method n)] (if (e/obj? m) (e/o m :name) (:name m)))}
+                                                                                 (targs-attrs n)))))] [r]])
       (= "zero" h) (let [rs (freshes (if (number? want) want 1))] [[(mk-op rs 'core.const [] (merge {:zero true :form (enc f)} (tattrs n)))] rs])
       (and (#{"make" "new"} h) (builtin-node? n)) (make-or-new env f n)
+      ;; (go/id "true"): a package-level name spelled as a predeclared one (a local's is refused where it is bound)
+      (and (= "go/id" (str (head f))) (string? (second f)) (#{:func :global :place-global :const} (:op n))) (symbol-op env f)
       (#{"values" "spread" "go/id"} (str (head f))) (refuse :shape "(" (head f) " ...) here")
       (stmt-heads h) (refuse :shape "the statement " h " as an expression")
       (= :call (:op n))
@@ -697,6 +733,12 @@
           dbl (fn [x] (enc (double (cc/to-double x))))]
       (cond
         (or (string? v) (boolean? v)) v
+        ;; an untyped constant at a type parameter's type (a generic body's: SPEC §28.9): by its value's kind, each
+        ;; instance's representation goi's (inst-tree)
+        (t/tparam? ty) (cond (integer? v) (int* v)
+                             (cc/complex? v) (let [z (cc/complex-val v)] [:c (dbl (nth z 1)) (dbl (nth z 2))])
+                             (number? v) (dbl v)
+                             :else nil)
         (nil? b) nil
         (t/integer-type? b) (int* v)
         (t/float-type? b) (if (cc/complex? v) (dbl (cc/re-part v)) (dbl v))
@@ -715,9 +757,26 @@
                  (conj ps [:attrs {:val v}]))]
         (assoc (vec ops) i (apply list (concat (take 4 o) (apply concat ps))))))))
 
+(defn- value-ifaces
+  "The interfaces the checker converts each of form f's k values to (its convert-iface of each of a call's results, of a
+  comma-ok pair's value and its ok): [T-or-nil ...] by the value's index, or nil when it converts none (CR11-G25 (b))."
+  [f k]
+  (let [m (reduce (fn [m c]
+                    (let [x (:x c)
+                          i (cond (= :result (:op x)) (:index x)
+                                  (= :ok (:op x)) 1
+                                  :else 0)]
+                      (if (and (integer? i) (< i k) (not (contains? m i))) (assoc m i (tstr (:to c))) m)))
+                  {} (filter #(= :convert-iface (:op %)) (.get ^IdentityHashMap *nodes* f)))]
+    (when (seq m) (mapv #(get m %) (range k)))))
+
+(defn- tuple-count [n] (let [ty (:type n)] (when (and (vector? ty) (= :tuple (first ty))) (dec (count ty)))))
+
 (defn lower-expr
   "An expression form: [OPS RESULTS], want 1, N (a binding of N targets) or :stmt (as many as it gives). An implicit conversion
-  to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value."
+  to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value; of several values (a
+  call's results, a comma-ok pair, assigned, returned or passed) one obj.box {:ifaces [T-or-nil ...] :implicit true} of them
+  all, each value converted to its T (CR11-G25 (b)): of the values, or of a call of several results as one value (f(g()))."
   [env f want]
   (binding [*line* (line-of f)]
     (let [v (view f)
@@ -727,9 +786,20 @@
           ;; (a boolean's value false; a literal true or false, which no node of the checker's keys)
           cv (if (boolean? f) f (const-val (:node v)))
           ops (if (some? cv) (with-val ops (first rs) cv) ops)]
-      (if (and (:iface v) (= 1 (count rs)))
+      (cond
+        ;; several values: each converted where its target is an interface (CR11-G25 (b))
+        (> (count rs) 1)
+        (if-let [is (value-ifaces f (count rs))]
+          (let [bs (freshes (count rs))] [(conj ops (mk-op bs 'obj.box rs {:ifaces is :implicit true :form (enc (ph :arg 0))})) bs])
+          [ops rs])
+        ;; a call of several results as one value (passed as arguments: f(g())), each result converted
+        (and (= 1 (count rs)) (some-> (:node v) tuple-count (> 1)))
+        (if-let [is (value-ifaces f (tuple-count (:node v)))]
+          (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:ifaces is :implicit true :form (enc (ph :arg 0))})) [b]])
+          [ops rs])
+        (and (:iface v) (= 1 (count rs)))
         (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:iface (tstr (:iface v)) :implicit true :form (enc (ph :arg 0))})) [b]])
-        [ops rs]))))
+        :else [ops rs]))))
 
 (defn lower-place
   "A place form (doc/go/SPEC.md §7.4): [OPS REFERENCE], a managed place.ref (CR11-9): a variable's cell, a package variable, a
@@ -754,7 +824,7 @@
                       (lower-place env x))]
           [(conj o (mk-op [r] 'place.ref [b] (merge at (when (= :pointer (under-kind xt)) {:deref true}) {:form (tmpl f (subst x (ph :arg 0)))}))) r])
         (= "aget" h)
-        (let [[_ x i] f xt (:type (vnode x)) kd (under-kind xt)
+        (let [[_ x i] f xt (:type (vnode x)) kd (core-kind xt)
               [o b] (if (= :array kd) (lower-place env x) (lower-value env x))
               [oi vi] (lower-value env i)]
           (if (= :map kd)
@@ -984,8 +1054,11 @@
     (-> ops (into call) (conj (apply mk-op [] 'scf.switch [i rv ok] (cond-> {:on :select :cases cases :form tpl} dflt (assoc :default dflt)) rgs)))))
 
 (defn- range-kind [ty]
+  (if-let [c (and ty (t/tparam? ty) (t/core-type ty))]
+    ;; a type parameter's: its core type's (SPEC §28.11)
+    (range-kind c)
   (let [kd (under-kind ty)]
-    (cond (int-kind? ty) :int (string-kind? ty) :string (ptr-to-array? ty) :ptr-array (keyword? kd) kd :else :other)))
+    (cond (int-kind? ty) :int (string-kind? ty) :string (ptr-to-array? ty) :ptr-array (keyword? kd) kd :else :other))))
 
 (defn- loop-stmt [env f]
   (case (hname f)
@@ -1064,7 +1137,7 @@
     (let [h (hname f)]
       (case h
         "set!" (assign-stmt env f)
-        "aset" (let [[_ a i v] f xt (:type (vnode a)) kd (under-kind xt)
+        "aset" (let [[_ a i v] f xt (:type (vnode a)) kd (core-kind xt)
                      [o b] (if (= :array kd) (lower-place env a) (lower-value env a))
                      [o2 vs] (lower-values env [i v])
                      [nm at] (cond (= :map kd) ['obj.map {:op :set}]
@@ -1210,9 +1283,9 @@
         ("go/func" "go/method")
         (let [nm (second f)]
           (if (:extern (meta nm))
-            [(mk-op [] 'core.func [] {:name (str nm) :go (keyword (subs h 3)) :extern true :form (enc f)})]
+            [(mk-op [] 'core.func [] {:name (go-name nm) :go (keyword (subs h 3)) :extern true :form (enc f)})]
             (let [[rg tpl] (fn-region {} f 2)]
-              [(mk-op [] 'core.func [] {:name (str nm) :go (keyword (subs h 3)) :form tpl} rg)])))
+              [(mk-op [] 'core.func [] {:name (go-name nm) :go (keyword (subs h 3)) :form tpl} rg)])))
         [(mk-op [] 'unit.go [] {:item (enc f)})]))))
 
 (defn- add-attrs [o m] (let [at (merge (or (:attrs (k/op-opts o)) {}) m)

@@ -39,6 +39,13 @@
 //	                                    duo's and fallback-js
 //	boundrun trio-dump CORE SCMOUT JSOUT
 //	                                    its Scheme side dumped, as dump-side, and its JavaScript side's IR (jsi lower's print)
+//	boundrun quartet CORE MODE [--facts FILE] [--controls]
+//	                                    the program test/core/bound/quartet.core (doc/core/SPEC.md §36.16): trio's worlds and
+//	                                    Python's, on one interpreter of pyi's machine (quartet.go); MODE core (its lowered unit
+//	                                    on corepy's evaluator) or composed (pyi's loop); the controls trio's, fallback-py and
+//	                                    py-recursion
+//	boundrun quartet-dump CORE SCMOUT JSOUT
+//	                                    trio-dump's of quartet
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -59,6 +66,7 @@ import (
 	"arbace/clib/bzip2"
 	"arbace/corebound"
 	"arbace/coremanaged"
+	"arbace/coreunits"
 	"arbace/scm"
 )
 
@@ -119,6 +127,28 @@ func main() {
 			os.Exit(2)
 		}
 		ok = dumpTrio(os.Args[2], os.Args[3], os.Args[4])
+	case "quartet":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet CORE MODE [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		facts, controls := "", false
+		for i := 4; i < len(os.Args); i++ {
+			switch {
+			case os.Args[i] == "--controls":
+				controls = true
+			case os.Args[i] == "--facts" && i+1 < len(os.Args):
+				i++
+				facts = os.Args[i]
+			}
+		}
+		os.Exit(runQuartet(os.Args[2], os.Args[3], facts, controls))
+	case "quartet-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpQuartet(os.Args[2], os.Args[3], os.Args[4])
 	case "duo-dump":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
@@ -636,7 +666,7 @@ func runMixed(path, via string, controls bool) bool {
 		fmt.Fprintln(os.Stderr, "boundrun: no world", via)
 		return false
 	}
-	mx := corebound.NewMixed(w)
+	mx := coreunits.NewMixed(w)
 	m := scm.NewM()
 	// the export: C's scm_apply1 answered by the Scheme procedure its borrow handle holds
 	mx.X_scm_apply1(func(args []any) any { return m.Call(args[0], args[1]) })
@@ -763,7 +793,7 @@ func rootOf(path string) string {
 // it runs on the machine that calls it), drop_acc, and each export answered by the Scheme procedure of its name. A boundary's
 // trap reaching Scheme is a condition raised where the import was called, the machine's run as it was there (CR8-M4).
 type glue struct {
-	x       *corebound.Cross
+	x       *coreunits.Cross
 	m       *scm.M
 	reentry bool // the re-entry refusal (CR8-M2) asked of the runtime (Entry.Reenter); off: CORE_BOUND_CONTROL=pass-reentry
 	crash   bool // CORE_BOUND_CONTROL=crash-escape: the managed world fails as an escape leaves an export's procedure
@@ -907,7 +937,7 @@ func dumpSide(path, out string) bool {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return false
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	g := &glue{x: x, reentry: true}
 	g.install(x.Imports(), x.Sig)
 	return writeDump(text, root, out)
@@ -955,7 +985,7 @@ func runCross(path, mode, facts string, controls bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	// a refusal turned off, for its negative control: the recognizers the generated constructor set, changed here
 	switch ctl {
 	case "pass-escape":
@@ -1059,7 +1089,7 @@ func runSide(text, root string, coreScheme bool, siForms *int) int {
 	})
 }
 
-func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
+func crossControls(x *coreunits.Cross, b *corebound.Boundary) bool {
 	ok := true
 	// a handle crossing the wrong way: a Scheme procedure's borrow, sent back by C as an acc's address
 	ok = control("wrong-way", "as a borrow of acc: no live own handle of acc holds it", func() {

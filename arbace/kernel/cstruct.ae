@@ -516,7 +516,8 @@
             [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
             [(emit! 'core.lit [] (cond-> (leaf-attrs f) (nil? (res-of f)) (assoc :c.lit-type (enc t))) t) :value t])))
 
-      (symbol? f)
+      ;; (c/id "false"): an identifier whose name the reader takes for no symbol (SPEC §15.19: an enumerator `false` of gnu11)
+      (or (symbol? f) (and (seq? f) (= 'c/id (first f))))
       (let [e (:entry r)]
         (cond
           ;; an enumerator: the checker's result carries its value (:v, the key always there) and type, and no :entry
@@ -534,7 +535,6 @@
       :else
       (let [h (first f) n (count f)]
         (case h
-          c/id [(emit! 'place.ref [] (leaf-attrs f) :place) :place t]
           init (let [[kids vals] (init-els! f 1)]
                  [(emit! 'core.init-list vals (form-attrs f kids) (or t {:k :struct})) :value t])
           (+ -) (if (= 2 n)
@@ -652,14 +652,29 @@
     (let [x (value-of init)]
       (if (and dt x (not (and (seq? init) (= 'init (first init))))) (conv-to x dt) x))))
 
+(defn- vla-sizes
+  "A variable length array's sizes as its declarator writes them (queue 799): the size form of its tag (array SIZE ELEM) at each
+  level its type is variable (:vla, no :n), outermost first; none when the declarator's tag does not spell the type (a typedef
+  of a VLA's: its size evaluated at the typedef)."
+  [sym t]
+  (loop [tag (:tag (meta sym)) t (some-> t chk/unq) out []]
+    (cond
+      (not (and (map? t) (= :array (:k t)))) out
+      (and (seq? tag) (= 'array (first tag)) (= 3 (count tag)))
+      (recur (nth tag 2) (some-> (:of t) chk/unq) (if (and (:vla t) (nil? (:n t))) (conj out (second tag)) out))
+      :else [])))
+
 (defn- local!
-  "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it."
+  "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it. A
+  variable length array's sizes are its regions (vla-sizes, queue 799), each its operations and its value yielded, evaluated
+  where the declaration stands, as C evaluates them; the declarator's form keeps them as written."
   [sym init has-init wrapper]
   (let [r (res-of sym) e r
         attrs (cond-> (leaf-attrs sym)
                 wrapper (assoc :c.var (form-attrs wrapper (if has-init [1 2] [1])))
                 (not wrapper) (assoc :c.pair true))
-        p (emit! 'place.local [] attrs :place)]
+        sizes (when (and r (:t r) (:vla (chk/unq (:t r)))) (vla-sizes sym (:t r)))
+        p (emit! 'place.local [] attrs :place (when (seq sizes) #(mapv vregion sizes)))]
     (when (and e (:id e)) (.put *env* (:id e) p))
     (when has-init
       (emit! 'place.init [p (first (init-value (:t r) init))] {} nil))

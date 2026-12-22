@@ -6,7 +6,7 @@
 
 (define show (lambda (x) ((primitive display) x) ((primitive newline))))
 
-;; a value's text as write makes it: a character #\x, a string quoted, a symbol bare (the type rows, §36.16)
+;; a value's text as write makes it: a character #\x, a string quoted, a symbol bare (the type rows, §36.19)
 (define showw (lambda (x) ((primitive write) x) ((primitive newline))))
 
 ;; thunk's value, or what it raised: another world's error by its world and its text, an object of Scheme's by itself (duo's)
@@ -82,7 +82,7 @@
 ;; a function of JavaScript's with a default parameter (its :length 1, its :params 2), imported at two parameters
 (show ((primitive js_times) 4 3))
 
-;; the interface types of cr8-types (doc/core/SPEC.md §36.16), each in Scheme's own form: JavaScript's rows (js_rows_NAME), then
+;; the interface types of cr8-types (doc/core/SPEC.md §36.19), each in Scheme's own form: JavaScript's rows (js_rows_NAME), then
 ;; Scheme's calls into JavaScript and OCaml. Scalars: a u64 an exact integer (a bignum past int64), an f32 a flonum that is a
 ;; float32's value, a char a character
 (define scm_u64_succ (lambda (n) ((primitive +) n 1)))
@@ -141,7 +141,7 @@
 (showw ((primitive call-with-values) (lambda () ((primitive ml_divmod) 7 2)) (primitive list)))
 (showw ((primitive call-with-values) (lambda () ((primitive js_divmod) 9 4)) (primitive list)))
 (show (caught (lambda () ((primitive js_pair_bad)))))
-;; a handle inside another type (§36.16): Scheme's tallies lent in a list, OCaml's cells handed out in one
+;; a handle inside another type (§36.19): Scheme's tallies lent in a list, OCaml's cells handed out in one
 (define scm_lend_tallies
   (lambda () ((primitive js_tallies_sum) ((primitive list) ((primitive list) 1) ((primitive list) 2) ((primitive list) 3)))))
 (define scm_check_tallies

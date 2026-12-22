@@ -1,0 +1,206 @@
+;; coreocaml: what OCaml units compiled through the core (doc/core/SPEC.md §32.12, arbace.kernel.managedc.ocaml) call beside oi's
+;; own names, their registration in place of their dumps, and the main of a program made of them. A unit's package registers its
+;; CompUnit (its names and what it needs: what oi's linker reads of a dump) with its initialisation; Main links the program over
+;; oi's machine, oi's Program.Compile taking each unit's code here (oi.TwinCompile). No unit falls back: one not registered ends the
+;; run before it starts.
+(in-ns 'go.arbace.coreocaml) (go/file "compiled.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+    [filepath "path/filepath"]
+    [debug "runtime/debug"]
+    [pprof "runtime/pprof"]
+    [syscall "syscall"]
+    [oi "arbace/oi"]])
+
+(go/type compiled (struct
+    ^{:tag (* oi/CompUnit)} u
+    ^{:tag (func [(* oi/Program) (* oi/Thread)] [Value])} run))
+
+(go/var [compiledUnits (lit (map string compiled))])
+
+(go/func Register "Register gives a compiled unit: what a dump says of it, and its initialisation.\n" [^{:tag (* oi/CompUnit)} u ^{:tag (func [(* oi/Program) (* oi/Thread)] [Value])} run]
+  (aset compiledUnits (.-Name u) (lit compiled u run)))
+
+(go/func compiledCode "compiledCode is oi.TwinCompile in a program of compiled units.\n" [^{:tag (* oi/Program)} p ^{:tag (* oi/CompUnit)} u] :results [(* oi/Code) bool error]
+  (let [(values c ok) (aget compiledUnits (.-Name u))]
+    (when (not ok)
+      (return nil true (fmt/Errorf "no compiled unit %s" (.-Name u))))
+    (return (addr (lit oi/Code :Name (+ (.-Name u) ".init")
+                       :Body (fn ^Value [^{:tag (* oi/Frame)} fr] ((.-run c) p (.-Th fr)))))
+            true nil)))
+
+(go/func highPoller "highPoller opens Go's poller above the descriptors a program uses (test/ocaml/oi/cmd/main.ae's, OC201 (a)).\n" []
+  (let [^{:tag (slice int)} held nil]
+    (while true
+      (let [(values fd err) (syscall/Open "." (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+        (when (!= err nil)
+          (break))
+        (set! held (append held fd))
+        (when (>= fd 63)
+          (break))))
+    (when [(values f err) (os/Open "/proc/self/exe")] (== err nil)
+      (.Close f))
+    (range [_ fd held]
+      (syscall/Close fd))))
+
+(go/func Main "Main runs the program of the compiled units prog over the library's lib, both in link order, as `oi run` does.\n" [^{:tag (slice string)} lib ^{:tag (slice string)} prog]
+  ;; its effects are oi's fibers' (MC-10 (a)): the core's (CORE_OCAML_FIBERS=core) are refused by name (CR11-O29, fx.ae)
+  (fibersAlone "a program of compiled units")
+  (highPoller)
+  (debug/SetMaxStack (<< 1 30))
+  (debug/SetGCPercent 400)
+  (let [units (fn ^{:tag (slice (* oi/CompUnit))} [^{:tag (slice string)} ns]
+                (let [out (make (slice (* oi/CompUnit)) (len ns))]
+                  (range [i n ns]
+                    (let [(values c ok) (aget compiledUnits n)]
+                      (when (not ok)
+                        (fmt/Fprintf os/Stderr "coreocaml: no compiled unit %s\n" n)
+                        (os/Exit oi/StatusInternal))
+                      (aset out i (.-u c))))
+                  out))
+        done (fn [])
+        argv (append (lit (slice string)) (spread os/Args))]
+    (when [p (os/Getenv "OI_CPUPROFILE")] (!= p "")
+      (when [(values f err) (os/Create p)] (== err nil)
+        (pprof/StartCPUProfile f)
+        (set! done (fn [] (pprof/StopCPUProfile) (.Close f)))))
+    (when [(values abs err) (filepath/Abs (aget argv 0))] (== err nil)
+      (aset argv 0 abs))
+    (set! oi/TwinCompile compiledCode)
+    (let [st (oi/RunProgram (units lib) (units prog) argv os/Stderr)]
+      (done)
+      (os/Exit st))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; calls with a debugging event (OC217 (a)): its slot entered once the callee and the arguments are evaluated
+
+(go/func CallAt ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^Value f ^{:tag (slice Value)} a]
+  (.BtPush th sl)
+  (let [v (.CallN th f a)]
+    (.BtPop th)
+    v))
+
+(go/func Call1At "Call1At is CallAt of a compiled function itself (Call2At to Call4At alike).\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^{:tag (func [(* oi/Thread) Value] [Value])} f ^Value a]
+  (.BtPush th sl)
+  (let [v (.Call1 th f a)]
+    (.BtPop th)
+    v))
+
+(go/func Call2At ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^{:tag (func [(* oi/Thread) Value Value] [Value])} f ^Value a ^Value b]
+  (.BtPush th sl)
+  (let [v (.Call2 th f a b)]
+    (.BtPop th)
+    v))
+
+(go/func Call3At ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^{:tag (func [(* oi/Thread) Value Value Value] [Value])} f ^Value a ^Value b ^Value c]
+  (.BtPush th sl)
+  (let [v (.Call3 th f a b c)]
+    (.BtPop th)
+    v))
+
+(go/func Call4At ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^{:tag (func [(* oi/Thread) Value Value Value Value] [Value])} f ^Value a ^Value b ^Value c ^Value e]
+  (.BtPush th sl)
+  (let [v (.Call4 th f a b c e)]
+    (.BtPop th)
+    v))
+
+(go/func PrimAt "PrimAt is oi's primitive p over a with its event's slot.\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^oi/Op p ^{:tag (slice Value)} a]
+  (.BtPush th sl)
+  (let [v (p th a)]
+    (.BtPop th)
+    v))
+
+(go/func Fn1 "Fn1 is the closure of a compiled function (Fn2 to Fn4 alike).\n" ^Value [^{:tag (func [(* oi/Thread) Value] [Value])} f]
+  (oi/NativeFn 1 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (f th (aget a 0)))))
+
+(go/func Fn2 ^Value [^{:tag (func [(* oi/Thread) Value Value] [Value])} f]
+  (oi/NativeFn 2 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (f th (aget a 0) (aget a 1)))))
+
+(go/func Fn3 ^Value [^{:tag (func [(* oi/Thread) Value Value Value] [Value])} f]
+  (oi/NativeFn 3 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (f th (aget a 0) (aget a 1) (aget a 2)))))
+
+(go/func Fn4 ^Value [^{:tag (func [(* oi/Thread) Value Value Value Value] [Value])} f]
+  (oi/NativeFn 4 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (f th (aget a 0) (aget a 1) (aget a 2) (aget a 3)))))
+
+(go/func RaiseAt "RaiseAt raises v, its slot the raise's (a pc without an event when nil).\n" [^Value v ^{:tag (* oi/BtSlot)} at ^bool re ^bool notrace]
+  (when (== at nil)
+    (set! at (oi/BtUnknown true)))
+  (panic (addr (lit oi/Exn :V v :At at :Re re :NoTrace notrace))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the operations of OCaml's representation that are more than one of oi's names; sl a slot, or nil
+
+(go/func Datum "Datum is a structured constant from its text.\n" ^Value [^string s]
+  (let [(values xs err) (oi/ReadForms (conv (slice byte) s))]
+    (when (!= err nil)
+      (panic err))
+    (oi/Constant (aget xs 0))))
+
+(go/func IsInt ^Value [^Value v]
+  (let [(values _ ok) (assert int v)]
+    (oi/Bool ok)))
+
+(go/func Lsl ^Value [^int x ^int y] (oi/BoxInt (oi/Int (conv int (<< (conv uint x) (bit-and (conv uint y) 63))))))
+
+(go/func Lsr ^Value [^int x ^int y]
+  (oi/BoxInt (oi/Int (conv int (>> (bit-and (conv uint64 x) (- (<< (conv uint64 1) 63) 1)) (bit-and (conv uint y) 63))))))
+
+(go/func Asr ^Value [^int x ^int y] (oi/BoxInt (>> x (min (conv uint y) 62))))
+
+(go/func Div "Div is x / y (rem: x mod y), Division_by_zero on 0.\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^int x ^int y ^bool rem]
+  (when (== y 0)
+    (when (!= sl nil)
+      (.BtPush th sl))
+    (oi/RaiseDivisionByZero))
+  (when rem
+    (return (oi/BoxInt (% x y))))
+  (oi/BoxInt (oi/Int (/ x y))))
+
+(go/func bounds [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl]
+  (when (!= sl nil)
+    (.BtPush th sl))
+  (oi/InvalidArg "index out of bounds"))
+
+(go/func ArrayGet "ArrayGet is a.(i), its index checked unless unsafe.\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^Value a ^int i ^bool unsafe]
+  (when [(values b ok) (assert (* oi/Block) a)] (and ok (< (conv uint i) (conv uint (len (.-F b)))))
+    (return (aget (.-F b) i)))
+  (when (and (not unsafe) (or (< i 0) (>= i (oi/ArrayLength a))))
+    (bounds th sl))
+  (oi/ArrayGet a i))
+
+(go/func ArraySet "ArraySet is a.(i) <- v, its index checked unless unsafe; its value ().\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^Value a ^int i ^Value v ^bool unsafe]
+  (when (and (not unsafe) (or (< i 0) (>= i (oi/ArrayLength a))))
+    (bounds th sl))
+  (oi/ArraySet a i v)
+  oi/Unit)
+
+(go/func method "method is o's method m: by its index in the class's table (self), or its label's hash.\n" ^Value [^bool self ^Value o ^Value m]
+  (when self
+    (return (aget (.-F (oi/AsBlock (aget (.-F (oi/AsBlock o)) 0))) (oi/AsInt m))))
+  (oi/GetPublicMethod o (oi/AsInt m)))
+
+(go/func Send "Send is a method of o applied to it and the arguments; a tail call when tail.\n" ^Value [^{:tag (* oi/Thread)} th ^bool self ^bool tail ^Value o ^Value m & ^{:tag (slice Value)} as]
+  (let [f (method self o m)
+        all (append (lit (slice Value) o) (spread as))]
+    (when tail
+      (return (.TailTo th f all)))
+    (.ApplyN th f all)))
+
+(go/func Force "Force is v's value: a forward's, a lazy block's by CamlinternalLazy (one being forced too, when strict), anything else
+itself; a tail call when tail.
+" ^Value [^{:tag (* oi/Program)} p ^{:tag (* oi/Thread)} th ^{:tag (* oi/BtSlot)} sl ^Value v ^bool strict ^bool tail]
+  (let [t (oi/Tag v)]
+    (when (== t oi/TagForward)
+      (return (aget (.-F (oi/AsBlock v)) 0)))
+    (when (or (== t oi/TagLazy) (and strict (== t oi/TagForcing)))
+      (let [f (oi/Field ((.GlobalGet p "CamlinternalLazy") nil) 1)]
+        (when tail
+          (return (.TailTo th f (lit (slice Value) v))))
+        (when (== sl nil)
+          (return (.CallN th f (lit (slice Value) v))))
+        (return (CallAt th sl f (lit (slice Value) v)))))
+    v))
+
+(go/func SetGlobal "SetGlobal sets a unit's module block.\n" ^Value [^{:tag (* oi/Program)} p ^string n ^Value v]
+  ((.GlobalSet p (oi/GlobalName n)) v)
+  oi/Unit)
