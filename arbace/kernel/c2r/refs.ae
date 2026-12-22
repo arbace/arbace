@@ -19,8 +19,7 @@
   (:require [arbace.c.build :as build]
             [arbace.kernel :as k]
             [arbace.kernel.cfacts :as facts]
-            [arbace.string :as str])
-  (:import (java.util HashMap)))
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -35,7 +34,7 @@
 (def ^:private mut-shape? #{:ref-mut :out :slice-mut})
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
-;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-null a null-able parameter printed as one that is not, ref-order an argument
+;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-row an array decayed out of a matrix or an array of them taken for the first one, ref-null a null-able parameter printed as one that is not, ref-order an argument
 ;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -316,7 +315,8 @@
     (rv t (merge {:fx (:fx p)}
                  (if (or (nil? (:p p)) (:bit p) (:cellm p) (:vol p) (:atomic p) (and (:union p) (not (fault? "ref-union"))) (and (:unsafe p) (not (and st (:smut p)))) (nil? (or (:rvalue p) (root (:p p)))))
                    {:rv :bad :why "an object reached by no name of its own"}
-                   (cond-> {:rv kind :form (:p p) :cell (:cell p) :static st :smut (:smut p) :local (:local p) :unsafe (boolean (:unsafe p)) :temp (boolean (:rvalue p))}
+                   (cond-> {:rv kind :form (if (and (fault? "ref-row") (= kind :elems) (seq? (:p p)) (= :index (first (:p p)))) (list :index (second (:p p)) 0) (:p p))
+                            :cell (:cell p) :static st :smut (:smut p) :local (:local p) :unsafe (boolean (:unsafe p)) :temp (boolean (:rvalue p))}
                      (= kind :elems) (assoc :ix {:c 0})))))))
 
 (defn truth "A reference value as a condition: whether a null-able one holds a reference; any other is not null." [v]
@@ -354,6 +354,9 @@
         "flat.decay" (cond
                        (:cellm x) (refuse (:plan env) (cell-ids env) "an array in a structure behind a Cell")
                        (and (:str x) (refvals r)) (rv ((:rtype env) (:c.type a)) {:rv :str :form ((:chars env) x) :ix {:c 0}})
+                       ;; `*a` of a local array: its first element, by name
+                       (and (:p x) (:local x) (not (:unsafe x)) (not (:rvalue x)) (seq (get (:cons env) r)) (every? #(= ["flat.deref" 0] %) (get (:cons env) r)))
+                       (address env :elems op x)
                        (and (:p x) (or (refvals r) (and (ref-rooted? env x) (not-every? #(= ["place.index" 0] %) (get (:cons env) r)))))
                        (address env :elems op x))
         "flat.offset" (when-let [[v i] (cond (:rv x) [x y] (:rv y) [y x])]
