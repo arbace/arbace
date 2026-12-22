@@ -448,16 +448,57 @@
       (let [a (if (arith? t) (conv-to a t) a) b (if (arith? t) (conv-to b t) b)]
         [(emit! 'num.arith [(first a) (first b)] attrs t) :value t]))))
 
+(defn- effects-form?
+  "Whether evaluating the form x may have a side effect, as far as its forms show: a call (of a function, through a pointer, of a
+  builtin but __builtin_constant_p's), an assignment, an increment or decrement, a statement expression; sizeof's, alignof's and
+  the like's operands are not evaluated. operator!'s operand order asks it (ci's builder its effects?)."
+  [x]
+  (cond
+    (vector? x) (boolean (some effects-form? x))
+    (not (seq? x)) false
+    :else
+    (let [h (first x) rh (when (or (symbol? h) (seq? h)) (res-of h)) ht (chk/unq (or (:t rh) {}))]
+      (cond
+        ('#{sizeof alignof sizeof-type alignof-type offsetof types-compatible? lit byte-string code-units imaginary} h) false
+        ('#{set! aset inc! dec! pre-inc! pre-dec! c/call stmt-expr va-arg} h) true
+        (and (symbol? h) (= "__builtin_constant_p" (name h))) false
+        (or (:builtin rh) (= :fn (:k ht)) (and (= :ptr (:k ht)) (= :fn (:k (chk/unq (or (:to ht) {})))))) true
+        :else (boolean (some effects-form? (rest x)))))))
+
+;; late-mark, the control of operator!'s :c.late (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; ci-run/operand-order.c): the right operand still raised first, the step unmarked, so that cgo's and c2r's printers, reading
+;; the left one where their own languages put it, read it early and differ from ci. Planted by either printer's fault variable.
+(def ^:private late-mark-fault? (boolean (some #(= "late-mark" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+
+(defn- name-form? [x] (or (symbol? x) (and (seq? x) (= 'c/id (first x)))))
+
+(defn- reads-late?
+  "Whether operator!'s first step reads its left operand, a variable, after evaluating its right one (the user's ruling of
+  2026-12-22: C's operands in gcc's order, ci's, cgo's and c2r's): arbace.c.build/reads-after?, the rule stated once for ci's
+  builder and this raising; its right operand raised first, the step marked :c.late, which cgo and c2r follow."
+  [h xs]
+  (boolean
+    (and (>= (count xs) 2) (name-form? (first xs)) (not (name-form? (second xs))) (effects-form? (second xs))
+         (let [a (first xs) b (second xs) ta (:t (res-of a)) tb (:t (res-of b))]
+           (and ta tb (build/reads-after? h ta tb #(chk/usual (promoted a ta) (promoted b tb))))))))
+
 (defn- operator!
-  "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own."
+  "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own; x1 raised before x0 where
+  gcc reads x0 last (reads-late?)."
   [f]
   (let [h (first f) xs (rest f) r (res-of f) t (or (:t r) chk/t-int)
-        vals (mapv value-of xs)
+        late? (reads-late? h xs)
+        vals (if late?
+               (let [b (value-of (second xs)) a (value-of (first xs))]
+                 (into [a b] (map value-of (drop 2 xs))))
+               (mapv value-of xs))
         n (count vals)]
     (loop [acc (first vals) i 1]
       (let [last? (= i (dec n))
             st (if last? t (step-type h acc (vals i)))
             attrs (if last? (form-attrs f (range 1 (count f))) {:c.fold true :c.type (enc st)})
+            ;; :c.late: the step's left operand read after its right one (reads-late?), which cgo and c2r follow
+            attrs (cond-> attrs (and late? (= i 1) (not late-mark-fault?)) (assoc :c.late true))
             x (binary! h acc (vals i) st attrs)]
         (if last? x (recur x (inc i)))))))
 

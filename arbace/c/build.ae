@@ -769,6 +769,8 @@
   [f x]
   (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
 
+(declare reads-after?)
+
 (defn- reads-late?
   "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
   of the operation's own type (its operands swapped, fold-const.cc's tree_swap_operands_p: a variable last): both complex, or a
@@ -776,11 +778,7 @@
   Only a's type is asked: b's part type need not be the operation's (`z + gf ()`, z a double complex, gf's float complex:
   review-c2r-481-1222's finding 6, gcc's 44 9; c-order, the user's ruling of 2026-12-22)."
   [op a b ot]
-  (let [ft (under (:of (under ot)))
-        own? (fn [t] (= (:k (under t)) (:k ft)))]
-    (boolean (and (:decl a) (#{'+ '* '==} op) (complex? (:t b))
-                  (if (complex? (:t a)) (own? (:of (under (:t a))))
-                      (and (= op '+) (not= :i (kind ft)) (own? (:t a))))))))
+  (boolean (and (:decl a) (complex? (:t b)) (reads-after? op (:t a) (:t b) ot))))
 
 (defn- icarith
   "A complex integer operator at the complex type ot (GNU's, CS105): gcc's tree-complex.cc lowering, the parts'
@@ -1900,13 +1898,38 @@
   int) or a float against a double is read first, as gcc reads it."
   [h x y rx ry]
   (boolean
-    (and (:decl x) (:fx y) (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
-         (let [tx (chk/decay (unq (:t x))) ty (chk/decay (unq (:t y)))]
-           (and (not (or (vec-type? tx) (vec-type? ty) (complex? tx) (complex? ty)))
-                (if (or (ptr? tx) (ptr? ty))
-                  (and (ptr? tx) (ptr? ty) (not= h '+))
-                  (let [ot (chk/usual (promoted rx) (promoted ry)) k (kind tx)]
-                    (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))
+    (and (:decl x) (:fx y) (not (or (complex? (:t x)) (complex? (:t y))))
+         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry))))))
+
+(defn reads-after?
+  "C's operand order (the user's ruling of 2026-12-22, 21:31 UTC: in ci, cgo and c2r, C's operands follow gcc's order),
+  stated once: ci's builder asks it (swap-late?, reads-late?) and so does the core's raising (arbace.kernel.cstruct's
+  operator!, the input of cgo, c2r and the flat and LLVM routes from it). Whether the left operand of the binary operation h, a
+  variable of type ta, is read after the right one, of type tb, is evaluated (when that may have a side effect), as gcc 15.2
+  reads it; ot is the operation's operand type (the usual conversions' of the promoted types), or a function of none giving it
+  (asked only where the rule needs it). gcc's fold_binary swaps a
+  commutative operation's operands and a comparison's when fold-const.cc's tree_swap_operands_p puts the variable last (after
+  STRIP_NOPS), so `g + f ()` reads g after the call. Scalars: h +, *, bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=, no
+  vector, no pointer + (pointers compared), ta the operation's type up to a conversion that keeps its machine mode (the same
+  kind and size, a wide one's format too): a char, short or _Bool variable (promoted), a float against a double, an int against
+  a long are read first. Complex (c-complex-1222): +, *, == and != of a complex right operand, ta a complex of the operation's part
+  type, or a floating one of it added (ta's type alone asked: review-c2r-481-1222's finding 6, `z + gf ()`)."
+  [h ta tb ot]
+  (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))
+        ot* (fn [] (if (fn? ot) (ot) ot))]
+    (boolean
+      (if (or (complex? tx) (complex? ty))
+        (let [ft (under (:of (under (ot*))))
+              own? (fn [t] (= (:k (under t)) (:k ft)))]
+          (and (#{'+ '* '== '!=} h) (complex? ty)
+               (if (complex? tx) (own? (:of (under tx)))
+                   (and (= h '+) (not= :i (kind ft)) (own? tx)))))
+        (and (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
+             (not (or (vec-type? tx) (vec-type? ty)))
+             (if (or (ptr? tx) (ptr? ty))
+               (and (ptr? tx) (ptr? ty) (not= h '+))
+               (let [k (kind tx) ot (ot*)]
+                 (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))
 
 (declare binary*)
 

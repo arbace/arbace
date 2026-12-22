@@ -101,6 +101,7 @@
 ;;   :fn-ids {name id} :statics {name idx} :strings {[esize hx] idx} :wide (an atom: {:consts {hex-text sym}}, the long double constants)
 ;;   :compiled #{id} :tls #{idx} :plain #{name} :needs-t #{name} :gname {cname go-name} :ftypes {name type}
 (def ^:dynamic *used* false) ; whether the operation's value is used
+(def ^:dynamic *late* false) ; the operation's left operand read after its right one (cstruct's :c.late, gcc's order)
 (def ^:dynamic *f* nil)    ; the function's (an atom): :n, :vars {place-value var}, :read #{place-value}, :calls #{name}, :names #{used}
 
 (declare wide-g cx-info cx-type)
@@ -885,11 +886,22 @@
     (if (and info (not= (:g w) (:g v))) (dissoc w ::place) w)))
 
 (defn- cx-late?
-  "Whether operator h's left operand a is read after the right one b is evaluated, as gcc 15.2 at -O0 (build.ae's reads-late?): a
-  variable of the operation's own type under +, * or == of two complex operands, or a floating one added to a complex."
+  "Whether operator h's left operand a is read after the right one b is evaluated, as gcc 15.2 reads it: the operation's
+  :c.late, which the core's raising gives it (arbace.kernel.cstruct's reads-late?, arbace.c.build/reads-after?: the rule
+  stated once for ci, cgo and c2r)."
   [h a b]
-  (and (:decl (::place a)) (cx-of (:g b)) (not (fault? "cx-late"))
-       (or (and (cx-of (:g a)) ('#{+ * ==  !=} h)) (and (= h '+) (or (float-g? (:g a)) (and (wide-g? (:g a)) (not (wint-g? (:g a)))))))))
+  (boolean (and *late* (not (fault? "cx-late")))))
+
+(defn- late-first
+  "An operation's operands [x y] (cstruct's :c.late: x a variable gcc reads after y's evaluation; the user's ruling of
+  2026-12-22): y evaluated first, bound to a temporary where it has an effect, its statements x's, so that `g + f ()` is
+  `t := f(); g + t`. Fault cx-late: x read first (cfacts' order, a temporary of it before y's call)."
+  [[x y]]
+  (if (or (not *late*) (fault? "cx-late") (cx-of (:g x)) (cx-of (:g y)))
+    [x y]
+    (let [y (if (effects? y) (bind y) y)
+          [s [ey ex]] (seqv [y x])]
+      [(assoc x :e ex :s s) (assoc y :e ey :s [])])))
 
 (defn- cx-seq "seqv of a and b in gcc's order (cx-late?): [statements [ea eb]]." [h a b]
   (if (cx-late? h a b)
@@ -1952,7 +1964,10 @@
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
   [op vs]
-  (let [v (try (or (nan-builtin op) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))
+  (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
+        v (try (binding [*late* late]
+                 (let [vs (if late (late-first vs) vs)]
+                   (or (nan-builtin op) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))

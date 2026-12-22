@@ -893,6 +893,18 @@ options stay below as they were put.
   has no operand and `:c.return-void-expr`: the lowering takes the statement before it back as the return's operand. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
   one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
   `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
+- **Operand order (`:c.late`).** C leaves the order of an operator's operands open; Arbace follows gcc 15.2's (the user's ruling
+  of 2026-12-22: C's order follows gcc in ci, cgo and c2r). gcc reads a variable last where its fold swaps a commutative
+  operation or a comparison: `g + f ()` reads g after the call (103 where f sets g to 100 and returns 3). The rule is stated
+  once, `arbace.c.build/reads-after?`, which ci's builder asks (`swap-late?`, `reads-late?`) and the core's raising asks too
+  (cstruct's `reads-late?`, for a fold's first step whose left operand is a name and whose right one has an effect in its
+  forms): the right operand is raised first, so the unit's operations are in gcc's order, and the step is marked `:c.late`.
+  Order in the unit is not enough for a printer of an expression language: a value with no effect of its own is printed at its
+  use, and Go's and Rust's own order would read `g` in `g + f()` before the call. The mark tells a printer not to fold the read
+  back into one expression with the call: cgo binds the right operand first (`t1 := f(); g + t1`, its `late-first`), c2r too
+  (`{ let a = f(); g + a }`). The flat route and the native back ends read the unit's operations in order and need no mark.
+  Control: `late-mark` (cgo_faults and c2r_faults, ci-run/operand-order.c) raises in gcc's order but drops the mark, and both
+  printers' runs differ from ci's.
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
   region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel
   checks a value's shape, not its dominance (§3), and §11.2's rule is widened to these two.
@@ -3379,7 +3391,7 @@ block's VLA beside a goto that neither leaves nor enters the block (pr43220) is 
 `z + 1.0`, `1.0 - z`, `++z` keep an imaginary -0; `NAME_mul` recovers Annex G's infinities; `NAME_div` has gcc's bits (a float's in
 float64, a wider one's by Smith's scaled method); a product or quotient of constants folded with each part rounded once (the
 checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gcc's order where it reads a variable last
-(`cx-late?`). An imaginary constant of a wider format is its decimal rounded once.
+(`cx-late?`: the step's `:c.late`, "Operand order" above; before c-order-core-1222 cgo's own copy of the rule). An imaginary constant of a wider format is its decimal rounded once.
 
 **Wrong Go found**, each before this slice too:
 
@@ -3453,6 +3465,7 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 | `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
 | `complex-const-run.c`, `complex-order-run.c` | 4 / 4, 17 / 17 | `cx-fold`, `cx-late` |
 | `complex-elvis-run.c`, `complex-postfix-run.c`, `complex-mixed-run.c` | 5 / 5, 9 / 9, 4 / 5 (`_Float16`) | |
+| `test/c/run/operand-order.c` (c-order-core-1222) | 14 / 14 | `late-mark` (cstruct's `:c.late` dropped; c2r's control too) |
 
 **Mutants**, each once: in ci, the chain's place of a nested function that returns a struct (`nested-addr`) and `goto-marks` left
 out, both refused by gcc's output; in cgo, the call's value not taken first (`s += 10 * middle (i)`), refused by the run, and
