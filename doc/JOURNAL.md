@@ -1061,3 +1061,12 @@ comparison runs over the C, C++, LLVM IR, Rust and Rust std corpora; the review 
 
 clj-build-1222 (2ec149415; §33.9 and §33.10, doc/go/BUILD.md): with ARBACE_C2J_CORE=1 a build takes the Java forms of the namespaces that the core judges equal from the core's emitter, and c2j's store may keep them; off by default. The review found one stale answer when both switches are on (a call to a variable declared before its protocol asked the live
 variable, which no key holds): the analysis writes its answer on the call now. No namespace of the core's has run as compiled Go in a build; clj-run-1222, which did that for two programs by hand, follows. Owed before the switch goes on: that run, the whole tree's compile from the core cold and warm, the suites, the fixpoint.
+
+## 2026-12-22 17:56 UTC: cstruct-seq-1222 lands: C's sequenced operations are marked
+
+cstruct-seq-1222 (ba03dc1ef; doc/core/SPEC.md §11.2, §11.4, §11.5), CR4a's second open question: the structured unit's definitions (test/core/cstruct.edn) say of each operation that C17 sequences whether its regions run in order (&&, ||, ?:, GNU's ?:, the comma) or its operands before its body (a call), and the judge has a step that refuses a unit whose marked
+operation lost its regions. Only operators carry the mark: a statement's regions run in the order its definition gives. The flat unit has none: there the order is the order of the text, and the passes are held to it by their own judge. core is version 10, scf 13. The non-author review found the marks right and the step's reach smaller than the text said (now a
+table of ten mutants and which step refuses each), and one place where a call is no operation: inside the size of an array type in a type name, sizeof(int[f(1)]); a public function lists such leaves, for whoever computes facts over calls.
+
+With it three committed node programs of today's builder: c-sample.nodes (x86-64's va_list, 92e060fd1: `cstruct-sample` had failed on main since), ops.nodes and pass-sample.nodes (the numbered names of a function's statics, 549434149, found by building at that commit and its parent). On the merged tree: cstruct-sample passes; native-exe-sample's amd64 part, the
+new ops.nodes included, has no failing row. Owed: native-sample on amd64, the cstruct corpora with the new step.
