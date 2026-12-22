@@ -475,7 +475,7 @@ level, test/core/inventory/c.edn) exactly:
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
-| place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
+| place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start`; one of the first six `:volatile 1` (vol, §12.11) is never dropped, shared or moved across another |
 | place, unknown: C's atomic accesses (BACKEND-PILOT.md §31) | `flat.atomic-load` (ald), `flat.atomic-store` (ast), `flat.atomic-rmw` (armw), `flat.atomic-cas` (acas), `flat.fence` (fence), each with its `:order`; nothing moves across one, whatever its order |
 | place, unknown | `core.call` and `core.call-indirect` (call fcall wcall ecall, the arguments ai af aw am apack), `dc.capture` (sj: setjmp's capture) and `dc.prompt` (sjbody) |
 
@@ -1313,6 +1313,84 @@ To land: exit 0 of each, every program and unit `the same forms by both routes`;
 (`test/c/check-aot-linux-amd64.edn` and its kin) is a refusal today; `not built` only those whose row is one. A difference, or a refusal by
 one route alone, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so `check --aot`
 is not run for it (FL8 (a)).
+
+### 12.11 Volatile (c-volatile-1222, 2026-12-22), as built
+
+**The mark.** An access through an lvalue of a volatile-qualified type is `(vol NODE)` in the node text, NODE one of `ld fld wld bld
+wbld st fst wst bst wbst copy zero`; in the core the same flat operation (`flat.load`, `flat.store`, `flat.load-bits`,
+`flat.store-bits`, `flat.copy`, `flat.zero`) with `:volatile 1`. The mark is no part of a table row's signature
+(`arbace.kernel.c/sig-keys`): the bodies, the evaluator's table, the compiler's and both machines' templates are the plain
+access's, and an evaluator with one thread runs it as one. Node text of a unit with no volatile object is unchanged, byte for byte.
+The structured dialect needs none: its C types keep the qualifier (`(volatile T)`, §11). An `_Atomic volatile` access is, in the
+node text, its atomic operation, already held more tightly (BACKEND-PILOT.md §31); c2r refuses it, as every `_Atomic` one (below).
+
+**What a pass may do**: not drop a volatile access, not share it with another, not repeat it, not take a value stored by one for a
+later read, not move it across another volatile access, nor across what §10.3 already forbids (a call, an atomic access, a fence).
+A plain access may move across one, as C allows. The fact is `:volatile` of `arbace.kernel.passes/own-facts`; a new pass that
+reorders, removes or merges places asks it.
+
+**A volatile object in a frame** is the frame's memory, never a slot: a handler, a longjmp and a pointer see it. The builder gives
+a volatile local or parameter an address (`addressed?`), and the promoting pass leaves a place a volatile access names.
+
+**What is one access** (the C builder): a load or store of a scalar; a member, an element, a lane, `__real__` or `__imag__` of a
+volatile object, of the part alone, and a member of a volatile anonymous struct or union, which has the qualifiers of both (C23
+6.5.3.4); `__builtin_{add,sub,mul}_overflow` into a volatile object one store of the wrapped result, the answer the arithmetic's and never
+read back from the object; a bit-field's store one `bst` (the read of its unit within it); a whole struct, union, vector or
+complex object one `copy`, read once; an initializer's zeroing and each of its stores. `sizeof`, `typeof` and `&` make none.
+
+**LLVM IR.** `load volatile` and `store volatile` are the same marks on the direct path (`arbace.kernel.llvm.emit/as-volatile`); the
+composed path's C has the qualifier, so both mark the same accesses. A volatile `llvm.memcpy` or `llvm.memset` is a call, which no pass drops.
+
+**Rust (c2r).** In a module (the kernel profile) `core::ptr::read_volatile` and `write_volatile` for every volatile lvalue, READ_ONCE's
+and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is known by name. A program's are still plain (CS-volatile-6). A bit-field is read and written by its
+unit, one integer (CS-volatile-7), through accessors of its own, `S_vget_f(w: U)` and `S_vset_f(v, w: U)`: the run's bytes, an array,
+rustc splits at opt-level 2 (643 of 3000 samples torn in object-volatile.c's `set_reg`; none by the unit). Each pointer read on the way of
+`p->a->b` is an access of its own; an old value `x++` yields is read once. An access of an `_Atomic` object is refused by name
+(CS-volatile-8), its address and the atomic builtins on it not. The store that initializes a volatile local is its `let`.
+
+**Go (cf2g, cgo).** A plain access: Go has no volatile. ci's programs run one goroutine at a time and take no asynchronous signal, so
+no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need
+sync/atomic here.
+
+**Committed node programs** built before the mark (the clib libraries' nodes.ae, the kernel fixtures' .nodes) stay valid input: their
+volatile accesses are plain in them until each is built again.
+
+**Decisions** (none ruled by the user):
+
+- **CS-volatile-1** (doc/c/SPEC.md): which whole aggregates an expression statement reads. As built, gcc's rule by mode.
+- **CS-volatile-2, the mark's form.** (a) `(vol NODE)` and an attribute, as built: 6 operations keep their templates, and a reader that
+  knows no mark refuses the text; (b) a trailing field on each access: every reader and template takes one more operand, and the text of
+  every unit moves; (c) kinds of their own as the atomics have: about 11 more kinds, each with a body and two machines' templates equal to
+  the plain ones. Recommended: (a).
+- **CS-volatile-3, volatile locals.** (a) Memory always, as built and as gcc has them; (b) a slot where no address, setjmp or handler can
+  see the object, which needs a proof the builder lacks. Recommended: (a).
+- **CS-volatile-4, a struct with a volatile member assigned whole through an lvalue that is not volatile.** (a) No mark, as built: the
+  lvalue is not volatile-qualified (6.7.4.1), and gcc copies it as any other; (b) mark it. Recommended: (a).
+- **CS-volatile-5, c2r's volatile local.** (a) Its initializer the `let`, as built: the object is not yet reachable; (b) a zero `let` and a
+  write_volatile, one store more than C's. Recommended: (a).
+- **CS-volatile-6, c2r's programs.** Until this slice c2r printed every volatile access plain, whatever §15.3 said. rust-front refuses a
+  program that calls read_volatile or write_volatile ("a local instance not collected"): their precondition check calls
+  `usize::is_power_of_two`, which the pack rust-c2r-core does not hold. (That was the first of two reasons: the back end took the
+  intrinsics of a scalar alone; since the review's round it takes a struct, an array and a pair as rustc 1.99.1 prints them.) (a) A program's accesses plain by default, as built, with
+  `C2R_VOLATILE=1` for the others: the front's runs have one thread, so no result depends on it; (b) the key
+  `num-{impl#11}-is_power_of_two` added to test/core/k2/c2r-core-keys.txt, the pack exported, judged and pinned again, then the default
+  turned. Recommended: (b), at the pack's next export; (a) until then.
+- **CS-volatile-7, the integer a volatile bit-field is accessed by in Rust.** (a) Its declared type's unit, as built; where that is not
+  aligned in the struct, or holds bytes of another member (C23 3.17: a store there is no access of this field), the widest smaller one that
+  is and does not; where none holds the field, the run's bytes, in pieces, as gcc's store is. (b) gcc 15.2.0's own choice, which differs by field and by
+  access (it reads 8 bytes for a one-bit field beside a 64-bit unit, and writes 1 for a field of a whole byte): a table of gcc's, no rule of C's.
+  Recommended: (a).
+- **CS-volatile-8, c2r's `_Atomic` objects.** (a) An access refused by name, as built (it was printed plain); (b) printed through
+  `core::sync::atomic`, a slice of its own. Recommended: (a) until (b).
+
+**The checks.** `core-kernel passes check` on volatile-sample (45 accesses in 15 functions, the same and in order after the passes; a plain
+load beside one still shared) and the mutants `volatile-drop`, `volatile-merge`, `volatile-move`, `volatile-slot`;
+`native-exe-sample`'s volsig (a loop waits for what a SIGALRM handler writes; `volatile-merge` never ends) and volov (an overflow builtin's object a handler writes; the control
+reads the answer back from it) and vollv (109 lvalue forms
+against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c2r-volatile.c, its counts pinned, its
+plain printing refused by them; the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
+opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
+A text with volatile accesses is judged there at both levels.
 
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 
@@ -3526,7 +3604,7 @@ no hoisting into statements as Go needs.
   divided by the size (`offset_from` requires one object). A pointer to integer is `p as usize` (Rust's exposed provenance),
   back `a as *mut T`; comparisons compare addresses; a cast between pointer types is `as`. Rust's raw pointers carry no
   type-based aliasing, which is ci's (and gcc's `-fno-strict-aliasing`) behaviour; no reference is ever made from a raw pointer
-  below the rungs to come. `volatile` accesses are `read_volatile` and `write_volatile`.
+  below the rungs to come. `volatile` accesses are `read_volatile` and `write_volatile` (§12.11).
 - **Unions** are `#[repr(C)] union`s with every member `Copy`; writing a member and reading another is Rust's defined
   reinterpretation of the bytes (probe q06: runs). Unlike CR4b, a union object is a Rust value, not crt memory.
 - **Structs and layout.** `#[repr(C)]` structs, `#[repr(C, packed(N))]` and `#[repr(align(N))]` from the checker's layout (packed(N)
