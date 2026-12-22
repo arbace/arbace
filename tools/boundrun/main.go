@@ -51,6 +51,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,11 @@ import (
 )
 
 func main() {
+	// Go's stack limit raised to Go's own ceiling (the review of cr12-depth-1222, finding 1; doc/core/BACKEND-PILOT.md §33): the
+	// default, 1,000,000,000 bytes, lets a goroutine's stack reach only 512 MiB, since a stack doubles and 1 GiB is over it, and the
+	// calls that run on Go's stack (corebound's evaluator of a C side, as flatrun's) need up to about
+	// 1.8 KB a frame to coreflat.MaxDepth (1<<18). The runtime's ceiling is twice the default (maxstackceiling), so 1 GiB is usable.
+	debug.SetMaxStack(2000000000)
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "boundrun bzip2 CORE SAMPLES [VIA] | mixed CORE VIA [--controls]")
 		os.Exit(2)
