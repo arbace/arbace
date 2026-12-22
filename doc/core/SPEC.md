@@ -14239,6 +14239,12 @@ The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), 
 - *Recommended: (a)*, and (b) when OCaml's units are compiled ahead of time (the compiled route takes the operations, not the
   names).
 
+*Against mc-ocaml-1222 (§32 on main since this branch's base, DECISION MC-10 (a)):* the compiled units call oi's effects'
+primitives, oi's fibers. A run that mixes compiled units and units on the evaluator under `CORE_OCAML_FIBERS=core` would put
+two fiber machines in one program, an effect of one unseen by the handlers of the other (as a unit left to oi, refused by
+CR11-O23 (a)); so until MC-10 and CR11-O29 meet at (b) (one lowering to `dc.*`, one route: 32.5's coroutines compiled, fx.ae
+evaluated), the switch is for runs on the evaluator alone, and a driver that links compiled units should refuse it by name.
+
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
