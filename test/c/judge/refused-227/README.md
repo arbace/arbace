@@ -6,3 +6,6 @@ each by name instead (read, checked, then the builder's refusal of the unit, `ar
 
 - u227-hardbool.c: `typedef char __attribute__ ((__hardbool__ (0x5a, 0xa5))) hbool;`, "the attribute hardbool" (gcc stores
   0xa5 for true; clang ignores the attribute with a warning and returns 1)
+- u227-initarr.c: `__attribute__ ((section (".init_array"), used)) static void (*p) (void) = init;`, "the attribute section
+  (\".init_array\") on an object" (gcc's start code calls `init` before main); `.fini_array` and `.preinit_array` likewise.
+  The control section-plain.c, an object in a section of another name, is built (not refused).
