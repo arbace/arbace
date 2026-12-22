@@ -309,8 +309,10 @@
   call landed on no code), RECORD the first of an Arbace call's record (arbace.kernel.native/record-words), below the slots rsi is at: its
   return address; nil for one not in the file."
   [file]
-  (with-open [f (java.io.RandomAccessFile. ^String file "r")] ; read by place: a core file is as large as the memory it is of
-  (let [rd (fn [i n] (.seek f (long i)) (reduce (fn [a k] (bit-or (long a) (bit-shift-left (long (.read f)) (* 8 (long k))))) 0 (range n)))
+  ;; read by place, not whole: a core file is as large as the memory it is of
+  (let [rd (fn [i n] (with-open [f (java.io.FileInputStream. ^String file)]
+                       (when-not (= (long i) (.skip f (long i))) (refuse file ": shorter than it says"))
+                       (reduce (fn [a k] (bit-or (long a) (bit-shift-left (long (.read f)) (* 8 (long k))))) 0 (range n))))
         at (fn [i] (rd i 8))
         phs (vec (for [i (range (rd 56 2)) :let [p (+ (long (at 32)) (* (long i) (long (rd 54 2))))]]
                    {:type (rd p 4) :off (at (+ p 8)) :va (at (+ p 16)) :size (at (+ p 32))}))
@@ -319,7 +321,7 @@
         o (long (:off note)) _ (when-not (= 1 (rd (+ o 8) 4)) (refuse file ": its first note is no NT_PRSTATUS"))
         regs (+ o 12 (* 4 (quot (+ 3 (long (rd o 4))) 4)) 112) rsp (long (at (+ regs (* 8 19))))]
     (let [word (fn [a] (some (fn [{:keys [type off va size]}] (when (and (= 1 type) (<= (long va) (long a)) (< (long a) (+ (long va) (long size)))) (at (+ (long off) (- (long a) (long va)))))) phs))]
-      [(at (+ regs (* 8 16))) (word rsp) (word (- (long (at (+ regs (* 8 13)))) (* 8 (long @(requiring-resolve 'arbace.kernel.native/record-words)))))]))))
+      [(at (+ regs (* 8 16))) (word rsp) (word (- (long (at (+ regs (* 8 13)))) (* 8 (long @(requiring-resolve 'arbace.kernel.native/record-words)))))])))
 
 (defn stopped-at
   "The address in the table's functions where the executable's core file stopped, or [nil WHY]: [PC], and [PC ROUTINE-PC] when it stopped in a
