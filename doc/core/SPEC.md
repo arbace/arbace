@@ -23942,3 +23942,46 @@ U+FFFD (`T.pack`): a silent change. *Recommended: (a).*
 
 **DECISION CR8-H12: the side's STG.** (a) Dumped ahead by the pinned GHC (the oracle tier), committed, its sources' digests
 beside it, compared by the check. (b) Dumped at check time: a host toolchain in a gate step. *Recommended: (a).*
+
+### 36.27 As built (2026-12-22, amd64, stage 0)
+
+- **hsi** (`go/arbace/hs/bound.ae`, new; nothing of hsi's own uses it, its key moves): `Primcall` (a primcall registered from outside),
+  `InCall` and `InForce` (a call into the machine on a thread of its own, the machine's state as before afterwards), `Held`, `Hold` and
+  `HeldLive` (what another world holds: a weak registration both collectors mark), `Returned` (a call's return, where an exception that
+  waited for the thread is delivered), `Quiet` (a thread barred from calling out, and those it forks), `Finish` and `ExitOf` (the
+  program's end), `CollectCAFs`; and `AOTRegisterTree`, an installer that checks the closure's tree itself.
+- **corehs**: `Register` (a module's lowered unit given as text by a program that links it) and `Taken` (the closures the evaluator
+  took, and those it refused, by name).
+- **corebound**: `Join.Install` tells a world that knows its functions' types the signatures they are called at (`Expects`); a
+  resource's drop is told none, its end's type being compared when it is called. `Entry.Op`. The other worlds are unchanged.
+- **The world**: `go/arbace/coreworlds/haskell.ae`. **The edge**: `test/core/bound/quintet-hs/Bound.hs`, Haskell, about 370 lines.
+- **The kernel** (`arbace.kernel.bound`): a side of several modules, a unit each (`{:crop :haskell :unit "quintet/Quintet"}`), judged by
+  CR11's Haskell; `bin/core-kernel bound-hs` dumps the side again (the oracle tier). Its `bound.world` has `:modules`, the side's
+  modules in load order, the one that gives its names out last, and a directory as `:side` and `:dump`; the dialect's table
+  (`test/core/bound.edn`) does not say so yet, as cr8-types-1222 raises its version at the same time.
+- **The program**: `quintet.core`, 8 units, 1.7 MB of text, most of it Haskell's two modules at `-O0`. 98 rows. Its texts were first
+  seen in a run and then derived by hand from the sources, each with its cause: not written before it, as quartet's were.
+- `bin/core-kernel bound-sample quintet`: both runs `quintet.expect`'s, nothing on the standard error, status 3, refused `error escape
+  depth reentry`, 0 fallbacks (all of the side's closures on corehs's evaluator; the library's run on hsi in both runs, and are not
+  counted), no handle live, no call in flight. Controls: trio's four, `hs-wrong-width`, `hs-lost-root`, six fallbacks counted, fifteen of
+  the runtime, `hs-lost-export`. With `duo`, `trio` and `quartet`, whose files and output are unchanged, 106 rows in 220 s at load 21.
+- **Found while building**: a collection of hsi's constants made a side's top-level `IORef` anew when only an export reached it, so a
+  Haskell side would have lost its state once the heap passed hsi's floor (1 GiB): the exports are roots now (`export-state`, and its
+  mutant `hs-lost-export`).
+- **Mutants**, each run against `quintet.expect` and the runtime's controls. Of the world and of hsi's part, 21 of 22 caught: an end not
+  kept, the last of two kept, the one before not restored; an exit an error; an exception, or another world's error, not itself again;
+  no check of the end, of a text being read, of a transaction, of the start, of an import's type, of an end's type; a trap swallowed; a
+  lone surrogate let into a `Text`; a function not itself at home; a text uncut; a resource given out, or lent, not held; an exception
+  not delivered at the return; what is held no root of the one collector or of the other. The one not caught changes nothing: the
+  integer's width in the lift, since a value of a type whose text is the signature's is in its range (a side at another width is refused
+  at its start, `hs-wrong-width`). Of the edge, 9 of 9: a call's arguments, or a list's elements, not forced; no cycle check; no limit;
+  a surrogate pair passed; an `Integer` wrapped; an exception's text read with no handler; another world's end an error; a function
+  taken at another type (hsi's interpreter only). Five of the 31 were missed at first: four of them got a row or a control
+  (`resource-held`, `end-type`, `end-asynchronous`, the counter lent through a collection), the fifth is the width's.
+- **Not established**: a thread forked while an exception's text is read, which is barred too, has no control; a `displayException` that
+  does not end (CR8-H7); two Haskell threads whose calls out interleave with a wait of one on the other's caller; hsi's threaded
+  runtime (`-threaded`) under a call in; arm64; a side compiled by mc-haskell (the closure Scheme alone holds, which a thread waits
+  on, is a row on corehs's evaluator and on hsi's interpreter, not on compiled code).
+- **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
+  refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
+  integers and booleans); `quintet` in a gate step.
