@@ -272,10 +272,12 @@ command with each row's `-std`):
 - b25 and b26, data/885b (main's answers 2026-12-21 23:29 UTC; clang's owed), item 383's fix-up (decision 86): an operand a
   decided `||`, `&&` or `?:` never evaluates is dead, and the comma's gimplified value (b10's `:gv`) under it is none of the
   builder's effects (`live-operands`): `!(1 || (undefined_fn (), 0))` is 0 and `0 && (undefined_fn (), 1) ? 1 : 25` 25, both
-  linked with nothing undefined. b29 and b30, the VM's probes (.tmp/for-main/885b, gcc's answers owed): `static int x = 1 ||
+  linked with nothing undefined. b29 and b30, the VM's probes (.tmp/for-main/885b; gcc 15.2's and clang 23's answers
+  data/885b, main 2026-12-22 00:07 UTC): `static int x = 1 ||
   (undefined_fn (), 0);` and a file-scope `int y = 0 && (undefined_fn (), 1);` fold and link (41, 25), where 2730d3eee refused
   the link (undefined_fn); gcc.dg-torture's stkalign.c's fragment is the base's again. b31, the VM's probe, item 382's fix-up:
-  `case s.a:` and `case s.in.y:` of a C23 constexpr struct take the members' values (30; the builder threw at aeca3484d).
+  `case s.a:` and `case s.in.y:` of a C23 constexpr struct take the members' values (30, gcc's and clang's too, data/885b;
+  the builder threw at aeca3484d).
 - frexpf-867.c, data/867's frexpf.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
   item 282: `__builtin_frexpf` and `__builtin_frexpl` are musl's frexpf and frexpl, "0.75 2 0.625 4"; ci's builder has them
   since queue 854's fix round (5f132e4ca's builtin-aliases), which 867's line lacked ("undefined function __builtin_frexpf"),
