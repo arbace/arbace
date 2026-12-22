@@ -1,0 +1,187 @@
+;; Ported from rustc 1.99.1 (https://github.com/rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67, the sources of
+;; Alpine's rust-src-1.99.1-r0, pinned by tools/rsdump/apks.sha256): compiler/rustc_borrowck/src/lib.rs (check_access_permissions'
+;; mutable borrows and mutations, is_mutable, the error only where the place's local was ever initialized), the words of
+;; compiler/rustc_borrowck/src/diagnostics/mutability_errors.rs (report_mutability_error's item and reason),
+;; diagnostics/mod.rs (describe_place_with_options) and borrowck_errors.rs (cannot_borrow_path_as_mutable_because, E0596;
+;; cannot_assign, E0594), over the THIR places compiler/rustc_mir_build's builder makes them from (a static's StaticRef,
+;; static_ptr_ty); item 312. rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
+
+(ns arbace.rust.front.mutability
+  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594): the mutability of a place borrowed mutably or assigned, rustc's borrow
+  checker's check_access_permissions and is_mutable, over a body's THIR as build's mirror leaves it (arbace.rust.front.build's
+  mirror-expr) for the places whose answer is MIR's whatever its dataflow says: a place of field and array-index projections
+  over
+
+    an immutable static of the crate (not `static mut`): its StaticRef a `&T` (an extern block's a `*const T`), whose deref
+      is never mutable (a `&raw mut S`, `&mut S`, `addr_of_mut!(S)`, a mutable autoref of S or of a field or element of it:
+      E0596 `cannot borrow immutable static item `S` as mutable`, `cannot borrow `S.f` as mutable, as `S` is an immutable static
+      item`; an assignment or compound assignment to it: E0594 `cannot assign to immutable static item `S``, `cannot assign
+      to `S.f`, as `S` is an immutable static item`);
+    a binding not declared `mut` that is initialized where it is bound (a parameter's, a `let` with an initializer, a match
+      arm's or an `if let`'s pattern): its local Mutability::Not (a mutable borrow: E0596 `cannot borrow `x` as mutable, as it
+      is not declared as mutable`, `cannot borrow `x.f` as mutable, as `x` is not declared as mutable`).
+
+  An array element is `[_]` (MIR's index a temporary, as_temp in lower_index_expression), a field its name (a tuple's its
+  index).
+
+  A miss is better than a false refusal, so these are not judged: a place through any other deref (a reference's, a raw
+  pointer's, a Box's), a closure's captured variable and a closure's capture borrows (limit_capture_mutability), a match
+  guard (its bindings by reference for the guard), a `let` without an initializer (E0381 where it is used uninitialized:
+  main's rustc, data/rf312's m3), an assignment to a binding (E0384, the dataflow's), another crate's static. The caller
+  checks functions', closures' and statics' bodies (a static's initializer is borrow-checked as a fn's: main's rustc,
+  data/rf312's m1), not constants' nor inline consts' (not answered yet).
+
+    (check THIR PARAMS)   the errors found, in visiting order: [{:code \"E0596\"|\"E0594\" :words W :span SPAN :mark M :near N}]
+                          (SPAN nil where the expression has no place of its own, a macro's expansion: M its expansion's
+                          mark, N the nearest placed expression's or statement's span); PARAMS the body's parameters
+                          [{:pat P}]"
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic ^:private *found* nil)   ; atom: the errors found
+(def ^:dynamic ^:private *binds* nil)   ; the body's bindings judged: {var {:name N :mutbl M}}
+(def ^:dynamic ^:private *near* nil)    ; the span of the nearest enclosing expression or statement with a place in the source
+
+(defn- placed?
+  "Whether span SP names a place in a source (a macro's expansion's `(span \"<expansion>\" ..)` or none does not)"
+  [sp]
+  (or (vector? sp) (and (seq? sp) (= 'span (first sp)) (string? (second sp)) (not (str/starts-with? (second sp) "<")))))
+
+(defn- bindings
+  "The bindings of pattern P ({var {:name :mutbl}}): its binding patterns, down its subpatterns"
+  [p]
+  (let [acc (atom {})]
+    (letfn [(w [x] (cond (map? x) (do (when (and (= :binding (:k x)) (some? (:var x)))
+                                        (swap! acc assoc (:var x) {:name (str (:name x)) :mutbl (boolean (:mutbl x))}))
+                                      (doseq [[k v] x :when (not (#{:ty :var-ty :user-ty :value} k))] (w v)))
+                         (sequential? x) (doseq [v x] (w v))
+                         :else nil))]
+      (w p))
+    @acc))
+
+(defn- static-name
+  "Of a StaticRef node X: the name of the static rustc's item_name gives when it is an immutable static of the crate (an extern
+  block's too), else nil (not judged)"
+  [x]
+  (let [d (:def x)
+        n (when (number? d) (:node (c/def-of d)))]
+    (when (and n (= :static (:kind n)) (not (:mut x)) (not (:mutbl n)))
+      (str (:ident n)))))
+
+(defn- field-name
+  "describe_field: the field's name of a struct or union, a tuple's (or a tuple struct's) index"
+  [x]
+  (let [i (:name x) t (:ty (:lhs x))]
+    (or (when (and (vector? t) (= :adt (first t)) (number? i))
+          (try (some-> (nth (tc/all-fields-of-variant (tc/single-variant (second t))) i nil) first str)
+               (catch Throwable _ nil)))
+        (str i))))
+
+(defn- place-error
+  "is_mutable(X, LocalMutationIsAllowed::No) over THIR's place X, for the roots judged: {:static NAME :proj P} or {:local NAME
+  :proj P} when X is not mutable (P the projections' text, innermost first), else nil (mutable, or not judged)"
+  [x]
+  (loop [x x proj ()]
+    (case (:k x)
+      :scope (recur (:value x) proj)
+      :field (recur (:lhs x) (conj proj (str "." (field-name x))))
+      :index (recur (:lhs x) (conj proj "[_]"))
+      :deref (let [a (:arg x)]
+               (when (= :static-ref (:k a))
+                 (when-let [nm (static-name a)] {:static nm :proj (apply str proj)})))
+      :var-ref (when-let [b (get *binds* (:id x))]
+                 (when-not (:mutbl b) {:local (:name b) :proj (apply str proj)}))
+      nil)))
+
+(defn words
+  "report_mutability_error's words for error E ({:static|:local NAME :proj P}) of ACCESS :borrow (E0596) or :assign (E0594)"
+  [e access]
+  (let [nm (or (:static e) (:local e))
+        whole? (= "" (:proj e))
+        item (cond (and (:static e) whole?) (str "immutable static item `" nm "`")
+                   :else (str "`" nm (:proj e) "`"))
+        reason (cond (and (:static e) whole?) ""
+                     (:static e) (str ", as `" nm "` is an immutable static item")
+                     whole? ", as it is not declared as mutable"
+                     :else (str ", as `" nm "` is not declared as mutable"))]
+    (case access
+      :borrow (str "cannot borrow " item " as mutable" reason)
+      :assign (str "cannot assign to " item reason))))
+
+(defn- found!
+  "Error E at X's place; an expression a macro made with none: its expansion's mark and the nearest placed span, the caller's
+  to choose (rustc's primary span the outermost macro call's site, as for `addr_of_mut!(K)`)"
+  [x code access e]
+  (swap! *found* conj {:code code :words (words e access) :span (when (placed? (:span x)) (:span x)) :mark (:expn-mark x) :near *near*}))
+
+(defn- children
+  "The THIR expressions X's walk visits (thir::visit::walk_expr): a closure's captures and fake reads not (its capture borrows
+  limit_capture_mutability's), a match's guards not; blocks and arms apart"
+  [x]
+  (case (:k x)
+    :scope [(:value x)]
+    (:deref :raw-borrow :borrow :unary) [(:arg x)]
+    :field [(:lhs x)]
+    :index [(:lhs x) (:index x)]
+    (:binary :logical :assign :assign-op) [(:lhs x) (:rhs x)]
+    (:cast :use :pointer-coercion :never-to-any :value-type-ascription) [(:source x)]
+    :call (into [(:fun x)] (:args x))
+    :adt (cond-> (mapv second (:fields x)) (:base x) (conj (:base x)))
+    (:tuple :array) (vec (:fields x))
+    :repeat [(:value x)]
+    :if [(:cond x) (:then x) (:else x)]
+    :loop [(:body x)]
+    (:break :return :yield) [(:value x)]
+    :let [(:expr x)]
+    :match (into [(:scrutinee x)] (map :body (:arms x)))
+    (:block :closure :inline-asm :literal :zst-literal :named-const :const-op :const-param :var-ref :upvar-ref :static-ref
+     :thread-local-ref :continue) []
+    ;; a kind not named here: every expression it holds
+    (vec (for [v (vals x) y (if (sequential? v) v [v]) :when (and (map? y) (:k y) (contains? y :ty))] y))))
+
+(declare walk-block)
+
+(defn- walk [x]
+  (when (map? x)
+    (binding [*near* (if (placed? (:span x)) (:span x) *near*)]
+    (case (:k x)
+      :borrow (when (= :mut (:bk x)) (when-let [e (place-error (:arg x))] (found! x "E0596" :borrow e)))
+      :raw-borrow (when (:mutbl x) (when-let [e (place-error (:arg x))] (found! x "E0596" :borrow e)))
+      (:assign :assign-op) (when-let [e (place-error (:lhs x))] (when (:static e) (found! x "E0594" :assign e)))
+      nil)
+    (doseq [y (children x)] (walk y))
+    (when (= :block (:k x)) (walk-block (:block x))))))
+
+(defn- walk-block [b]
+  (when (map? b)
+    (doseq [s (:stmts b)]
+      (case (:k s)
+        :expr (walk (:expr s))
+        :let (binding [*near* (if (placed? (:span s)) (:span s) *near*)] (walk (:init s)) (walk-block (:else s)))
+        nil))
+    (walk (:expr b))))
+
+(defn- body-bindings
+  "The bindings of THIR's patterns judged: PARAMS', and those of every `let` with an initializer, match arm and `if let` of
+  X (a `let` without one not: E0381's where used uninitialized)"
+  [x params]
+  (let [acc (atom (apply merge {} (map #(bindings (:pat %)) params)))]
+    (letfn [(w [x] (cond (map? x) (do (case (:k x)
+                                        :let (cond (contains? x :pattern) (when (:init x) (swap! acc merge (bindings (:pattern x))))
+                                                   (contains? x :pat) (swap! acc merge (bindings (:pat x))))
+                                        :match (doseq [a (:arms x)] (swap! acc merge (bindings (:pat a))))
+                                        nil)
+                                      (doseq [[k v] x :when (not (#{:ty :var-ty :user-ty :info :fake-reads :upvars} k))] (w v)))
+                         (sequential? x) (doseq [v x] (w v))
+                         :else nil))]
+      (w x))
+    @acc))
+
+(defn check
+  "check_access_permissions' mutability errors over THIR (a body's expression as build's mirror makes it) with its PARAMS'
+  patterns ([{:pat P}]): the errors found, in visiting order"
+  [thir params]
+  (binding [*found* (atom []) *binds* (body-bindings thir params)]
+    (walk thir)
+    @*found*))

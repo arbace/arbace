@@ -288,6 +288,27 @@
   relocation names that static, `{:static-ptr ID}`, which runtime-body's static laid out points at the static's own global"
   false)
 
+(def ^:dynamic *root-statics*
+  "queue 828 (after-tag 51; doc/core/SPEC.md §15.14 D2): within the runtime-body of a run's last body with no record, the def
+  paths of the crate's statics (an extern block's excepted), which rustc's collector roots every one of (collector.rs'
+  RootCollector::process_item: each DefKind::Static a root, whatever its visibility): each laid out into that body's
+  allocations, marked :root; one neither exported nor #[used] whose value Arbace cannot evaluate is left out (nothing names
+  it, and internal it is unobservable), an exported one so is refused by name (codegen's static-refusal)"
+  nil)
+
+(def ^:dynamic *fault*
+  "queue 828 (fix round): a fault planted in build-run for c2r-controls (bin/lib/core/c2r's rf-* faults; batch-main binds it
+  from RF_FAULTS for the one program named, as arbace.rust.back.check/emit-mono binds codegen's), else nil: rf-static-novalue,
+  every crate static's value lost (no bytes, no CTFE value: codegen refuses it by name, H2); rf-static-name, a static looked
+  up by its bare name, its def path ignored (D4)"
+  nil)
+
+(defn- rf-fault
+  "RF_FAULTS' (`pK=FAULT,...`) fault for program N, else nil"
+  [n]
+  (some (fn [kv] (let [[k v] (str/split kv #"=" 2)] (when (= k (str n)) v)))
+        (remove str/blank? (str/split (or (System/getenv "RF_FAULTS") "") #","))))
+
 (def ^:dynamic *statics-laying*
   "K2 (G2): the ids of the statics runtime-body is laying out, whose relocations to one another name their globals (a cycle of
   addresses, `static A: *const B = &raw const B`, B's pointing back)"
@@ -391,7 +412,7 @@
                                  :align al :relocs [] :ty tyf})
                               ;; K2 (G2): a static's address within a program's static's initializer
                               (and *static-ptr-value* (seq? v) (= 'static-ptr (first v)))
-                              {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 {:static-ptr (second v) :name (static-name pb (second v))}]] :ty tyf}
+                              {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 {:static-ptr (second v) :name (static-name pb (second v)) :path (get (:alloc-statics pb) (second v))}]] :ty tyf}
                               ;; queue 542: a zero-sized constant (a function item's, `&stat` promoted as a ZST): no bytes
                               (and (seq? v) (= 'zst (first v)))
                               {:bytes [] :align 1 :ty tyf}
@@ -1024,7 +1045,10 @@
                        :else
                      (if (and (seq? x) (= 'static-ptr (first x)))
                        (let [id (second x) nm (or (nth x 2 nil) (static-name ours id))
-                             st (let [o (get (:statics facts) nm)]
+                             ;; queue 828 (after-tag 52): the static by its def path first (the body's :alloc-statics, or a
+                             ;; relocation's or root's :path), its name alone naming any module's static of that name
+                             path (when-not (and nm (= *fault* "rf-static-name")) (or (nth x 3 nil) (get (:alloc-statics ours) id)))
+                             st (let [o (or (let [o (when path (get (:statics facts) path))] (when (map? o) o)) (get (:statics facts) nm))]
                                   (cond
                                     (map? o) o
                                     ;; queue 600c (std's char::is_whitespace): another crate's static a native library body points
@@ -1037,9 +1061,14 @@
                                     (if-let [d (lib-static facts (first (str/split (str (:name ours)) #"::")) nm)]
                                       (assoc d :foreign true)
                                       (throw (ex-info (str "no static " nm (if o (str ": " (pr-str o)) " in the record")) {})))))
-                             a (str "allocS" id)]
+                             a (str "allocS" id)
+                             sv-of (fn [sv] (or (when path (sv path)) (when nm (sv nm))))]
                          (cond
                            (:foreign st) (swap! static-data conj [a (dissoc st :foreign)])
+                           ;; queue 828 (after-tag 51): a static of the crate's extern block is declared, never defined from
+                           ;; another static's value: the crate's definition of its symbol (a root, below) is the one codegen
+                           ;; keeps, as rustc's predefined static is the global a foreign item's declaration finds
+                           (:extern-block st) (swap! static-data conj [a {:kind :static :symbol (:symbol st) :def (:def st)}])
                            (:extern-linkage st)
                            (let [w (str "allocW" id)]
                              (swap! static-data conj [w {:kind :static :symbol (:symbol st) :def (:def st) :linkage (:extern-linkage st)}])
@@ -1051,17 +1080,29 @@
                                                          :align nil}]))   ; (no alignment set: LLVM's default for the global)
                            :else
                          (swap! static-data conj [a (merge {:kind :static :symbol (:symbol st) :def (:def st)}
+                                                           ;; queue 828 (after-tag 52): an extern indicator's static (no_mangle)
+                                                           ;; external, as rustc links it
+                                                           (when (:export st) {:export true})
+                                                           ;; queue 831 (K3-S5): its #[link_section], the global's section
+                                                           (when (:section st) {:section (:section st)})
+                                                           ;; (queue 831's fix round, M3: #[used], the global in @llvm.used)
+                                                           (when (:used st) {:used true})
+                                                           ;; (828's fix round, H2: a static of the crate, by its path, which
+                                                           ;; codegen refuses by name when no body's allocation defines it, never
+                                                           ;; declares as another unit's)
+                                                           (when (str/starts-with? (str (:def st)) "DefId(0:") {:crate-static (or path nm)})
                                                            ;; its initializer from our own allocation (the static's evaluated bytes)
                                                            ;; (RF17: with its pointers, each to its own allocation's bytes: `&str`'s)
-                                                           (when-let [{bs :bytes rs :relocs} (or (alloc-bytes+relocs ours id)
-                                                                                                  ;; queue 542: a deferred static's value by CTFE
-                                                                                                  (when-let [sv (:static-value facts)] (sv nm)))]
+                                                           (when-let [{bs :bytes rs :relocs} (when-not (= *fault* "rf-static-novalue")
+                                                                                               (or (alloc-bytes+relocs ours id)
+                                                                                                   ;; queue 542: a deferred static's value by CTFE
+                                                                                                   (when-let [sv (:static-value facts)] (sv-of sv))))]
                                                              {:bytes (apply str (map #(format "%02x" %) bs))
                                                               ;; rust-l1 (C6): a CTFE value's uninitialized bytes (padding), undef in the global
                                                               :init (when-let [sv (:static-value facts)]
                                                                       (when-not (alloc-bytes+relocs ours id)
-                                                                        (when-let [ini (:init (sv nm))] (when (= (count ini) (count bs)) (apply str ini)))))
-                                                              :align (or (when-let [sv (:static-value facts)] (when-not (alloc-bytes+relocs ours id) (:align (sv nm))))
+                                                                        (when-let [ini (:init (sv-of sv))] (when (= (count ini) (count bs)) (apply str ini)))))
+                                                              :align (or (when-let [sv (:static-value facts)] (when-not (alloc-bytes+relocs ours id) (:align (sv-of sv))))
                                                                          (parse-long (or (second (re-find #"align: (\d+)\)" (get (:alloc-texts ours) id))) "1")))
                                                               :relocs (vec (for [[off tid] rs]
                                                                              (cond
@@ -1071,7 +1112,7 @@
                                                                                [off (if (contains? *statics-laying* (:static-ptr tid))
                                                                                       (str "allocS" (:static-ptr tid))
                                                                                       (binding [*statics-laying* (conj *statics-laying* id)]
-                                                                                        (str (second (fix-static (list 'static-ptr (:static-ptr tid) (:name tid)))))))]
+                                                                                        (str (second (fix-static (list 'static-ptr (:static-ptr tid) (:name tid) (:path tid)))))))]
                                                                                (and (map? tid) (:fn-symbol tid))
                                                                                (let [fa (str "allocF" (Math/abs (long (hash (:fn-symbol tid)))))]
                                                                                  (when-not (some #(= fa (first %)) @static-data)
@@ -1101,7 +1142,7 @@
                                                               ;; the record does not say `mut`; writable either way at -O0 (queue 600c: but
                                                               ;; a CTFE value static-value marks :constant, whose loads the inliner folds)
                                                               :mutable (not (and (nil? (alloc-bytes+relocs ours id)) (:static-value facts)
-                                                                                 (:constant ((:static-value facts) nm))))}))]))
+                                                                                 (:constant (sv-of (:static-value facts)))))}))]))
                          (list 'ptr (symbol a) 0 8))
                        (if (and (seq? x) (#{'raw-str 'raw-bytes} (first x)))
                          ;; a string's or byte string's bytes (allocate_bytes_dedup): rustc's (slice allocN LEN) for &str, a
@@ -1333,7 +1374,7 @@
                  t))
         keep-stmt? (fn [s] (not (or (#{'fake-read 'place-mention} (first s))
                                     (and (= 'raw (first s)) (str/starts-with? (str (second s)) "AscribeUserType")))))]
-    (-> (walk (comp fix-closure-ptr fix-cast fix-uneval fix-static fix-const fix-ty)
+    (let [b (walk (comp fix-closure-ptr fix-cast fix-uneval fix-static fix-const fix-ty)
           (merge (if (:header facts) ((:header facts) rec) (select-keys rec [:def :def-id :phase :instance :symbol :name :kind :track-caller :spread-arg]))
                  ;; K2 (G6): a C-variadic definition's mark (build's), for codegen's va_start and va_end
                  (when (:c-variadic ours) {:c-variadic true})
@@ -1343,8 +1384,18 @@
                   :debug (:debug ours)
                   :blocks (mapv (fn [b] {:cleanup (:cleanup b) :stmts (vec (filter keep-stmt? (:stmts b))) :after-dbg [] :term (term (:term b))})
                                 (lower-slice-len-calls (:blocks ours)))
-                  :allocs "" :alloc-data []}))
-        (assoc :alloc-data (vec (distinct @static-data))))))
+                  :allocs "" :alloc-data []}))]
+      ;; queue 828 (after-tag 51): the crate's statics rustc's collector roots (*root-statics*, the carrier body's), each laid
+      ;; out from its own value and marked :root, which codegen defines whether or not a body names it (828's fix round, M3:
+      ;; every static; one neither exported nor #[used] with no value left out, unobservable)
+      (doseq [p *root-statics*
+              :let [st (get (:statics facts) p)]
+              :when (or (:export st) (= *fault* "rf-static-novalue")
+                        (some-> (:static-value facts) (#(% p))))]
+        (let [a (str "allocSR:" p)]
+          (fix-static (list 'static-ptr (str "R:" p) nil p))
+          (swap! static-data (fn [v] (mapv (fn [[k d :as e]] (if (= a k) [k (assoc d :root true)] e)) v)))))
+      (assoc b :alloc-data (vec (distinct @static-data))))))
 
 ;; layouts the record lacks (rustc's optimized MIR drops the unit temporaries and the overflow checks' tuples our built
 ;; MIR keeps): rustc_abi's layout of scalars, unit and pairs of scalars (univariant's scalar pair), the rest refused
@@ -5181,8 +5232,12 @@
                     ;; the program, as rustc's resolver does before any body is built: a static's initializer's included,
                     ;; whose failed body the run's CTFE otherwise left zero (its address 0)
                     ;; (K2 (G15): and a call's argument rustc refuses to a C-variadic function, E0617, as its typeck does)
+                    ;; (queue 827: and an unsafe operation outside an unsafe block, E0133, as rustc's check_unsafety does)
+                    ;; (queue 875: and a type mismatch the types check found, RF_CHECK_TYPES)
+                    ;; (item 312: and a place borrowed mutably or assigned that is not mutable, E0596 and E0594, as rustc's
+                    ;; borrow checker refuses it)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(425|617): " err))) bodies))]
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(425|617|133|308|054|06[0139]|277|317|369|59[46]|60[0456]|618): " err))) bodies))]
                           (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const
@@ -5250,13 +5305,18 @@
                                     [txt (if (mono/error? s) (do (fact! :fn-symbols false #(str txt ": " (pr-str s))) (get (:fsym rfacts) txt)) (do (fact! :fn-symbols true) s))]))
                     ;; K2 (G2): with no record, the program's statics mono's, by name and by their path in the crate (a deferred
                     ;; static's allocation names it by its path)
-                    statics (into (if record-less?
-                                    (into {} (for [[nm m] (:statics facts) :when (map? m)
-                                                   k (distinct [nm (or (second (re-find #" ~ [^:]+::(.*)\)$" (str (:def m)))) nm)])]
-                                               [k m]))
-                                    {})
-                                  (for [[nm m] rec-statics]
-                                       [nm (let [o (get (:statics facts) nm)] (if (map? o) (do (fact! :statics true) o) (do (fact! :statics false #(str nm ": " (pr-str o))) m)))]))
+                    statics (-> (into (if record-less?
+                                        (into {} (for [[nm m] (:statics facts) :when (map? m)
+                                                       k (distinct [nm (or (second (re-find #" ~ [^:]+::(.*)\)$" (str (:def m)))) nm)])]
+                                                   [k m]))
+                                        {})
+                                      (for [[nm m] rec-statics]
+                                        [nm (let [o (get (:statics facts) nm)] (if (map? o) (do (fact! :statics true) o) (do (fact! :statics false #(str nm ": " (pr-str o))) m)))]))
+                                ;; queue 828 (after-tags 51, 52): and every static by its def path, marked :export (an extern
+                                ;; indicator, #[used]) or :extern-block (a foreign item), the path's the one a body's allocation
+                                ;; names (two modules' statics of one name each its own); (828's fix round, main's (b) and (d):
+                                ;; with a record too, one rule for both modes, the record's statics by name alone before)
+                                (into (:static-defs facts)))
                     header (fn [rec]
                              (let [o (or (:native-header rec) (get (:items facts) (:name rec)) (get (:items core-f) (:name rec)))]
                                (if (and (map? o) (not (mono/error? o)))
@@ -5511,7 +5571,14 @@
                     new-forms
                     (doall
                      (concat
-                      (for [nm (:order facts)] (body-form nm))
+                      ;; queue 828 (after-tag 51): with no record, the crate's statics an extern indicator names rooted in the
+                      ;; last of our bodies (*root-statics*), as rustc's collector roots them; codegen defines them after every
+                      ;; body of the crate has named what it names (a foreign item's declaration of a root's symbol first)
+                      ;; (828's fix round, M3: every static of the crate, as collector.rs' process_item roots each DefKind::Static;
+                      ;; with a record none, its statics' values the bodies' alone: D2)
+                      (let [roots (when record-less? (seq (sort (for [[p m] (:static-defs facts) :when (not (:extern-block m))] p))))
+                            last-i (dec (count (:order facts)))]
+                        (map-indexed (fn [i nm] (binding [*root-statics* (when (= i last-i) roots)] (body-form nm))) (:order facts)))
                       (for [rec rec-bodies :when (and (not (local? rec)) (not (native-taken (:symbol rec))))]
                         (do (swap! lines conj (str "record " (:name rec) " (" (if (ext-syms (:symbol rec)) "core's body, reached by the collector" "core's body, reached through core's bodies") ")"))
                             (fact! :core-bodies false)
@@ -5520,6 +5587,8 @@
                       (or native-forms [])
                       ctor-forms
                       (for [[nm m] (:statics facts) :when (map? m)] (list 'mir/static m))
+                      ;; queue 831 (K3-S5): the crate's global_asm! lines, codegen's `module asm`
+                      (when (seq (:global-asm facts)) [(list 'mir/module-asm (:global-asm facts))])
                       [(list 'mir/layouts [])]
                       [(list 'mir/langsyms (into {} (for [ln (distinct (concat (keys (:langsyms facts)) (keys rec-langs)))]
                                                       [ln (let [o (get (:langsyms facts) ln)] (if (and o (not (mono/error? o))) (do (fact! :langsyms true) o) (do (fact! :langsyms false #(str ln ": " (pr-str o))) (get rec-langs ln))))])))]
@@ -5700,7 +5769,8 @@
         mono-lines (atom []) total (atom {}) ctl-lines (atom []) ctl-total (atom {}) all-ok (atom true)
         verbose (System/getenv "MONO_VERBOSE")]
     (doseq [[n abort? rel] progs]
-      (binding [*loc-file* rel *std-linked* (boolean (:std opts)) bc/*file-name* rel mono/*unknown-refused* (boolean (:std opts))]
+      (binding [*loc-file* rel *std-linked* (boolean (:std opts)) bc/*file-name* rel mono/*unknown-refused* (boolean (:std opts))
+                *fault* (rf-fault n)]
       (let [dir (str work "/" n)
             own (read-forms (slurp (rec-file n)))
             _ (mem-mark (str n " batch: record read"))
