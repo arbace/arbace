@@ -1,0 +1,798 @@
+(ns arbace.kernel.c2r.idiom
+  "K2-Q10 (a)'s check-time part (doc/core/SPEC.md §15.6, as built §15.6.1-§15.6.5; k2-idiom-1222): the idiom of the Rust c2r prints,
+  counted on the Rust forms (doc/rust/SPEC.md) alone, and a lint of six rules over them. Any Rust unit's forms count: c2r's
+  forms (translate-program's, translate-pair's) or a file repr/rust's native reader read. Nothing is printed or changed.
+
+  Counted per function, per program and per corpus (§15.6.1 says what each is, so a number can be made again by hand):
+    - the functions, each on a rung read off its forms (S a safe fn; V an unsafe fn; U an unsafe fn taking `&raw` of an own
+      object, a local or a parameter; D a function holding a dispatch loop), and for c2r's programs the raiser's own rungs of
+      the functions main reaches (S, V, U, D, C the C share, refused, and not yet);
+    - the operations, those inside an `unsafe` block, the unsafe operations and those standing in no unsafe block (bare);
+      the unsafe fns over all fns;
+    - raw pointers: operations, parameters, locals and statics of a raw pointer type, beside their totals, and the operations
+      no rule types (untyped);
+    - statics and `static mut`s; `as` casts; labels, and the labelled blocks and loops made for goto (`'go_L`, c2r's goto
+      tiers 1 and 2); dispatch loops (`'L: loop { match st { ... } }`, the D tier);
+    - the lint (§15.6.2's six rules): unused-unsafe (an unsafe block with no unsafe operation), same-cast (a cast to the type
+      the operand has), unused-label, zero-ptr (`0 as *const T`, `0 as *mut T`), needless-return (a return in the body's tail
+      position) and static-mut-ref (`&S` or `&mut S` of a `static mut`), recorded beside clippy's counts, never claimed equal.
+
+  -main:
+    run ROOT OUT LIST THREADS RECORD FIXDIR [--record]   (RECORD - when none is compared: --only's)
+      The fixtures first (FIXDIR's NAME.rs with NAME.edn, its counts written by hand: every count the namespace makes must
+      agree, and every mutant of *fault* must fail a row), then each program of LIST (bin/core-kernel's c_list lines: ID BASE
+      STD ARGS FILE; X.c with X.main.c beside it a pair, as c2r-sample takes it) read, raised and translated by c2r, its forms
+      counted; OUT/fns.tsv a row a function, OUT/programs.tsv a row a program, OUT/idiom.edn the record's text. Against
+      RECORD: a program with more unsafe than recorded (operations inside unsafe, unsafe fns, raw-pointer items, static muts,
+      bare unsafe operations, lint findings) fails; less unsafe, another count changed, a program new or gone asks for a new
+      record (--record writes RECORD). The judge's controls: a record planted one operation inside unsafe below a program's
+      must fail, one above must ask. Exit 1 on a failing fixture, a mutant no row catches, a judge's control, more unsafe,
+      or no RECORD.
+    judge RECORD NEW
+      Two records' texts compared as run compares them.
+    fixtures ROOT DIR
+      The fixtures and their mutants alone.
+    files ROOT FILE.rs...
+      Each Rust file read by repr/rust's native reader and counted: its functions' rows and its totals."
+  (:require [arbace.string :as str]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.rust.native :as rnat]
+            [arbace.repr.rust.convert :as rcv]))
+
+(def ^:dynamic *fault*
+  "A mutant (the fixtures' negative controls, §15.6.3): a keyword naming the rule or the count made wrong, or nil."
+  nil)
+
+(defn- fault? [k] (= k *fault*))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms' shapes
+
+(defn- label-name "A label's name: 'L, read as (quote L)." [x] (when (and (seq? x) (= 'quote (first x))) (second x)))
+
+(defn- raw-t? "A raw pointer type: (*mut T) or (*const T)." [t] (boolean (and (seq? t) (contains? '#{*mut *const} (first t)))))
+(defn- pointee [t] (when (and (seq? t) (contains? '#{*mut *const & &mut} (first t))) (last t)))
+
+(defn- unrs "A top-level form's head unqualified (doc/rust/SPEC.md §4.1: rs/fn is fn)." [x]
+  (if (and (seq? x) (symbol? (first x)) (= "rs" (namespace (first x))))
+    (apply list (symbol (name (first x))) (rest x))
+    x))
+
+(def ^:private item-quals '#{pub unsafe safe extern const async default})
+
+(defn- head-at
+  "The index of symbol k in item x after its qualifiers (pub, (crate), unsafe, extern, \"C\", ...), or nil."
+  [x k]
+  (when (seq? x)
+    (loop [i 0 [y & ys] (seq x)]
+      (cond (nil? y) nil
+            (= k y) i
+            (or (contains? item-quals y) (string? y) (and (seq? y) (= i 1) (= 'pub (first x)))) (recur (inc i) ys)
+            :else nil))))
+
+(defn- fn-item
+  "A function item's parts, or nil: {:name SYM :unsafe bool :params [[PAT TYPE]...] :ret T :body [FORM...]}."
+  [x]
+  (when-let [i (head-at x 'fn)]
+    (let [v (vec x) nm (get v (inc i)) ps (get v (+ i 2))]
+      (when (and (or (symbol? nm) (seq? nm)) (vector? ps))
+        (let [r (drop (+ i 3) v)
+              [ret r] (if (= '-> (first r)) [(second r) (drop 2 r)] [nil r])
+              r (if (and (seq? (first r)) (= 'where (ffirst r))) (rest r) r)]
+          {:name (if (seq? nm) (first nm) nm)
+           :unsafe (boolean (some #{'unsafe} (take i v)))
+           :params (loop [xs (seq ps) out []]
+                     (cond (empty? xs) out
+                           (= '... (first xs)) (recur (rest xs) out)
+                           (= '... (second xs)) (recur (drop 2 xs) out)
+                           :else (recur (drop 2 xs) (conj out [(first xs) (second xs)]))))
+           :ret ret
+           :body (vec (remove #(= '(:braces) %) r))})))))
+
+(defn- pat-name "A binding pattern's name: x or (mut x); nil for _ and the rest." [p]
+  (cond (and (symbol? p) (not= '_ p) (nil? (namespace p))) p
+        (and (seq? p) (= 'mut (first p)) (= 2 (count p))) (pat-name (second p))
+        :else nil))
+
+(defn- fields "A brace group's fields {KEYWORD TYPE} (mods* :name T)." [b]
+  (loop [xs (rest b) out {}]
+    (cond (empty? xs) out
+          (keyword? (first xs)) (recur (drop 2 xs) (assoc out (first xs) (second xs)))
+          :else (recur (rest xs) out))))
+
+(defn- sym-key "A path symbol as a key: core.ptr/null_mut is \"core/ptr/null_mut\", f is \"f\"." [s]
+  (if (namespace s) (str (str/replace (namespace s) "." "/") "/" (name s)) (name s)))
+
+(defn- strip-raw "A name without its raw-identifier prefix (r#match is match)." [s] (str/replace (str s) #"^r#" ""))
+
+(defn- items
+  "The items of forms under module path mp (a vector of names): {:fns [{:key :fn}] :foreign {KEY {:ret :safe}} :statics
+  {KEY {:mut :type :foreign}} :records {NAME {:union bool :fields {}}} :tuples #{NAME}}."
+  [forms mp acc]
+  (let [pre (fn [n] (str/join "/" (conj mp (strip-raw n))))]
+    (reduce
+     (fn [acc x0]
+       (let [x (unrs x0)]
+         (cond
+           (not (seq? x)) acc
+           (contains? '#{ns rs/file file attr attr! doc doc! doc-block doc-block! :attr :attr! :doc :doc! use type const macro-call macro_rules! rust} (first x)) acc
+           :else
+           (let [mi (head-at x 'mod) si (head-at x 'static) ti (or (head-at x 'struct) (head-at x 'union))
+                 ei (head-at x 'extern)]
+             (cond
+               (some? mi) (items (drop (+ mi 2) x) (conj mp (strip-raw (nth x (inc mi)))) acc)
+               ;; an extern block: extern "ABI"? then items (not `extern crate`, not `extern "C" fn`)
+               (and (some? ei) (not (head-at x 'fn)) (not= 'crate (get (vec x) (inc ei))))
+               (reduce (fn [acc y]
+                         (let [y (unrs y)]
+                           (if-let [f (fn-item y)]
+                             (assoc-in acc [:foreign (pre (:name f))] {:ret (:ret f) :safe (boolean (some #{'safe} (take-while #(not= 'fn %) y)))})
+                             (if-let [j (head-at y 'static)]
+                               (let [v (vec y) m? (= 'mut (get v (inc j))) k (if m? (+ j 2) (inc j))]
+                                 (assoc-in acc [:statics (pre (get v k))] {:mut m? :type (get v (inc k)) :foreign true}))
+                               acc))))
+                       acc (drop-while #(not (seq? %)) (rest x)))
+               (fn-item x) (let [f (fn-item x)] (update acc :fns conj {:key (pre (:name f)) :mp mp :fn f}))
+               (some? si) (let [v (vec x) m? (= 'mut (get v (inc si))) k (if m? (+ si 2) (inc si))]
+                            (assoc-in acc [:statics (pre (get v k))] {:mut m? :type (get v (inc k))}))
+               (some? ti) (let [v (vec x) nm (get v (inc ti)) nm (if (seq? nm) (first nm) nm) b (get v (+ ti 2))]
+                            (cond (and (seq? b) (= :braces (first b)))
+                                  (assoc-in acc [:records (name nm)] {:union (= 'union (get v ti)) :fields (fields b)})
+                                  (vector? b) (update acc :tuples conj (name nm))
+                                  :else acc))
+               (head-at x 'impl) (reduce (fn [acc y] (if-let [f (fn-item y)] (update acc :fns conj {:key (pre (:name f)) :mp mp :fn f}) acc))
+                                         acc (rest x))
+               :else acc)))))
+     acc forms)))
+
+(defn file-table "A file's (or crate's) items: items' map from top-level forms." [forms]
+  (items forms [] {:fns [] :foreign {} :statics {} :records {} :tuples #{}}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the walk: operations, types, unsafety (SPEC §15.6.1)
+
+(def ^:private binops '#{+ - * / % & | << >> bit-xor == != < <= > >= && ||})
+(def ^:private cmp-ops '#{== != < <= > >= && ||})
+(def ^:private assign-ops '#{= += -= *= div= %= &= |= <<= >>= bit-xor=})
+(def ^:private structural '#{do unsafe if else match => loop while for let :semi break continue return :paren :tuple :repeat
+                              :lit :bytes :braces quote fn const async try gen :builtin :has :tt :rust :noparen})
+(def ^:private constructors '#{Some Ok Err})
+
+;; methods: those of the receiver's type (on an integer and on a raw pointer alike), those unsafe on a raw receiver
+(def ^:private same-type-methods '#{wrapping_add wrapping_sub wrapping_mul wrapping_neg wrapping_shl wrapping_shr wrapping_div
+                                    wrapping_rem wrapping_abs rotate_left rotate_right swap_bytes reverse_bits clone abs
+                                    wrapping_offset wrapping_byte_add wrapping_byte_sub})
+(def ^:private safe-methods (into same-type-methods '#{is_null addr count_ones count_zeros leading_zeros trailing_zeros load store
+                                                       fetch_add fetch_sub fetch_and fetch_or fetch_xor fetch_nand swap
+                                                       compare_exchange fetch_byte_add to_bits from_bits}))
+(def ^:private raw-unsafe-methods '#{read write read_unaligned write_unaligned read_volatile write_volatile add sub offset
+                                     byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to
+                                     copy_from_nonoverlapping copy_to_nonoverlapping write_bytes replace drop_in_place})
+;; core's paths: those known safe and their types, those known unsafe (any other core path's safety unknown)
+(def ^:private core-safe '#{"core/ptr/null_mut" "core/ptr/null" "core/mem/size_of" "core/mem/align_of" "core/mem/swap"
+                            "core/sync/atomic/fence" "core/sync/atomic/compiler_fence" "core/hint/black_box"})
+(def ^:private core-unsafe '#{"core/ptr/read" "core/ptr/write" "core/ptr/copy" "core/ptr/copy_nonoverlapping"
+                              "core/ptr/write_bytes" "core/ptr/read_volatile" "core/ptr/write_volatile" "core/ptr/read_unaligned"
+                              "core/ptr/write_unaligned" "core/ptr/swap" "core/ptr/replace" "core/ptr/drop_in_place"
+                              "core/mem/transmute" "core/mem/zeroed" "core/hint/unreachable_unchecked"})
+
+(defn- method-head "A method call's name (.m, or a turbofish's (:turbofish .m T)), or nil." [h]
+  (let [h (if (and (seq? h) (= :turbofish (first h))) (second h) h)]
+    (when (and (symbol? h) (nil? (namespace h)))
+      (let [n (name h)] (when (and (> (count n) 1) (str/starts-with? n ".") (not (str/starts-with? n ".."))) (symbol (subs n 1)))))))
+
+(defn- chain? "A field chain symbol on a name (a.x.0)." [s]
+  (and (symbol? s) (nil? (namespace s)) (let [n (name s)] (and (str/includes? n ".") (not (str/starts-with? n "."))))))
+
+(defn- place-root
+  "The name a place stands on (its fields and indexes taken off, never through a deref), or nil."
+  [x]
+  (cond (chain? x) (symbol (first (str/split (name x) #"\.")))
+        (symbol? x) (when-not (namespace x) x)
+        (and (seq? x) (= '. (first x))) (place-root (second x))
+        (and (seq? x) (= :index (first x))) (place-root (second x))
+        (and (seq? x) (= :paren (first x))) (place-root (second x))
+        :else nil))
+
+(defn- tick! [ctx k & [n]] (swap! (:acc ctx) update k (fnil + 0) (or n 1)))
+(defn- lint! [ctx rule what] (swap! (:acc ctx) update :lint (fnil conj []) [rule what]))
+
+(defn- unsafe-op!
+  "An unsafe operation (or one of unknown safety, kind :unknown): every enclosing unsafe block's count; bare when none holds it."
+  [ctx kind]
+  (cond
+    (or (and (fault? :union-read) (= kind :union)) (and (fault? :asm) (= kind :asm))) nil
+    (= kind :unknown)
+    (doseq [b (:blocks ctx)] (swap! b update :unknown inc))
+    :else
+    (do (tick! ctx :unsafe-ops)
+        (when (empty? (:blocks ctx)) (tick! ctx :bare))
+        (doseq [b (:blocks ctx)] (when-not (and (fault? :unused-unsafe) (= kind :static)) (swap! b update :unsafe inc))))))
+
+(defn- lookup
+  "A name's {:t TYPE :kind :local|:param|:static|:fn|:foreign :mut :unsafe}: the function's own first, then the module's items,
+  then the crate root's."
+  [ctx s]
+  (or (get (:env ctx) s)
+      (let [{:keys [statics foreign fnsig]} (:file ctx)
+            k (sym-key s)
+            ks (distinct (concat (when-not (namespace s) [(str/join "/" (conj (:mp ctx) (strip-raw k)))])
+                                 [(strip-raw k) (str/replace (strip-raw k) #"^(crate|super)/" "")]))]
+        (some (fn [k] (or (when-let [st (get statics k)] {:t (:type st) :kind :static :mut (:mut st)})
+                          (when-let [f (get fnsig k)] {:t :fn :kind :fn :unsafe (:unsafe f) :ret (:ret f)})
+                          (when-let [f (get foreign k)] {:t :fn :kind :foreign :unsafe (not (:safe f)) :ret (:ret f)})))
+              ks))))
+
+(defn- field-type "The type of member f (a keyword or symbol) of a value of type t, and whether t is a union." [ctx t f]
+  (when-let [r (when (symbol? t) (get (:records (:file ctx)) (name t)))]
+    [(get (:fields r) (keyword (name f))) (:union r)]))
+
+(declare ex body!)
+
+(defn- name-type
+  "A name's (or a field chain's) type, and its unsafe uses (rustc 1.99.1, 58cf8f9c3, edition 2024, asked 12-22): a static mut's
+  unless the name stands directly under &raw (static-safe?; a field of it under &raw is E0133), a union member's read unless
+  under &raw (union-safe?) or written (:lhs)."
+  [ctx s static-safe? union-safe?]
+  (let [[root & fs] (if (chain? s) (str/split (name s) #"\.") [(name s)])
+        rs (if (chain? s) (symbol root) s)
+        b (lookup ctx rs)]
+    (when (and (= :static (:kind b)) (:mut b)
+               (not (and static-safe? (or (empty? fs) (fault? :raw-static-field)))))
+      (unsafe-op! ctx :static))
+    (reduce (fn [t f] (let [[ft u] (field-type ctx t f)] (when (and u (not union-safe?) (not (:lhs ctx))) (unsafe-op! ctx :union)) ft))
+            (:t b) fs)))
+
+(defn- op! "One operation of type t (n of them for a chain): its counts." [ctx t & [n]]
+  (let [n (or n 1)]
+    (tick! ctx :ops n)
+    (when (seq (:blocks ctx)) (tick! ctx :ops-unsafe n))
+    (when (and (fault? :unsafe-fn-body) (empty? (:blocks ctx)) (:unsafe-fn ctx)) (tick! ctx :ops-unsafe n))
+    (cond (raw-t? t) (tick! ctx :ops-raw n)
+          (nil? t) (tick! ctx :ops-untyped n))
+    t))
+
+(defn- lit-val
+  "A literal's value: a number of c2r's forms, or the reader's literal record (arbace.repr.rust.syntax.Lit, {:value :line})."
+  [x]
+  (if (and (map? x) (contains? x :value)) (:value x) x))
+
+(defn- lit-zero? [x] (let [x (lit-val x)] (or (= 0 x) (and (seq? x) (= :lit (first x)) (= 0 (lit-val (second x)))))))
+
+(defn- ex-place
+  "A place under an address operator (raw?: &raw const or &raw mut; else & or &mut, or an assignment's left side): the rules
+  rustc 1.99.1 (58cf8f9c3, edition 2024) answered 12-22. Directly under &raw a static mut's name or one deref of a raw pointer
+  is no unsafe operation; with a field or an index between (proj?), each is (`&raw const S.f`, `&raw const (*p).f`); a union
+  member under &raw is no read. Indexes are walked as values."
+  [ctx x raw? & [proj?]]
+  (cond (symbol? x) (name-type ctx x (and raw? (not proj?)) raw?)
+        (and (seq? x) (= :paren (first x))) (ex-place ctx (second x) raw? proj?)
+        (and (seq? x) (= '. (first x)))
+        (let [t (ex-place ctx (second x) raw? true)]
+          (reduce (fn [t f] (let [[ft u] (field-type ctx t f)] (when (and u (not raw?) (not (:lhs ctx))) (unsafe-op! ctx :union)) ft)) t (drop 2 x)))
+        (and (seq? x) (= :index (first x)))
+        (let [t (ex-place ctx (second x) raw? true)]
+          (ex (dissoc ctx :lhs) (nth x 2))
+          (op! ctx (when (vector? t) (first t))))
+        ;; `&raw const *p`: the deref an operation, no unsafe one (rustc: an `unsafe` block around it is unnecessary)
+        (and raw? (not proj?) (not (fault? :raw-deref)) (seq? x) (= '* (first x)) (= 2 (count x)))
+        (op! ctx (pointee (ex (dissoc ctx :lhs) (second x))))
+        :else (ex (dissoc ctx :lhs) x)))
+
+(defn- labelled!
+  "A labelled block's or loop's counts: the label, goto's (go_*), its use (unused-label)."
+  [ctx kind L body]
+  (tick! ctx :labels)
+  (when (str/starts-with? (name L) "go_") (tick! ctx (if (= kind :block) :goto-blocks :goto-loops)))
+  (let [used? (some #(and (seq? %) (or (= 'break (first %)) (and (= 'continue (first %)) (not (fault? :unused-label))))
+                          (= L (label-name (second %))))
+                    (tree-seq coll? seq body))]
+    (when-not used? (lint! ctx :unused-label (str "'" L)))))
+
+(defn- block-type "The type of a block's tail." [ctx forms] (body! ctx forms))
+
+(defn ex
+  "Expression x walked: its operations counted, its type returned (nil when no rule types it)."
+  [ctx x]
+  (cond
+    (chain? x) (name-type ctx x false false)
+    (instance? Boolean x) 'bool
+    (symbol? x) (let [b (lookup ctx x)] (if (= :fn (:t b)) :fn (name-type ctx x false false)))
+    (vector? x) (let [ts (mapv #(ex ctx %) x)] (when-let [t (first (remove nil? ts))] [t (count x)]))
+    (not (seq? x)) nil
+    :else
+    (let [h (first x) args (rest x) n (count args)]
+      (cond
+        ;; atoms
+        (= :lit h) (when (= 3 (count x)) (nth x 2))
+        (contains? '#{:bytes :tt :builtin :rust} h) nil
+        (= 'quote h) nil
+        (= :paren h) (ex ctx (second x))
+        ;; blocks and control
+        (= 'do h) (if-let [L (label-name (first args))]
+                    (do (labelled! ctx :block L (rest args)) (block-type ctx (rest args)))
+                    (block-type ctx args))
+        (= 'unsafe h) (if (contains? '#{extern fn} (first args))
+                        nil
+                        (let [b (atom {:unsafe 0 :unknown 0})
+                              _ (tick! ctx :unsafe-blocks)
+                              t (block-type (update ctx :blocks conj b) args)]
+                          (when (and (zero? (:unsafe @b)) (zero? (:unknown @b))) (lint! ctx :unused-unsafe "unsafe { }"))
+                          t))
+        (= 'if h) (let [[c & r] args
+                        elses (filter #(and (seq? %) (= 'else (first %))) r)
+                        thens (remove #(and (seq? %) (= 'else (first %))) r)]
+                    (ex ctx c)
+                    (let [t (block-type ctx thens)]
+                      (doseq [e elses]
+                        (if (= 'if (second e))
+                          (do (ex ctx (nth e 2)) (block-type ctx (drop 3 e)))
+                          (block-type ctx (rest e))))
+                      (when (seq elses) t)))
+        (= 'match h) (do (ex ctx (first args))
+                         (doseq [arm (rest args) :when (and (seq? arm) (= '=> (first arm)))]
+                           (let [r (drop 2 arm)
+                                 [g r] (if (and (seq? (first r)) (= 'if (ffirst r)) (= 2 (count (first r))) (next r)) [(second (first r)) (rest r)] [nil r])]
+                             (when g (ex ctx g))
+                             (block-type ctx r)))
+                         nil)
+        (= 'loop h) (let [L (label-name (first args)) body (if L (rest args) args)]
+                      (when L (labelled! ctx :loop L body))
+                      (when (and L (= 1 (count body)) (seq? (first body)) (= 'match (ffirst body)) (symbol? (second (first body)))
+                                 (some #(and (seq? %) (= 'continue (first %)) (= L (label-name (second %)))) (tree-seq coll? seq body)))
+                        (tick! ctx :dispatch))
+                      (block-type ctx body)
+                      nil)
+        (= 'while h) (let [L (label-name (first args)) r (if L (rest args) args)]
+                       (when L (labelled! ctx :loop L (rest r)))
+                       (ex ctx (first r))
+                       (block-type ctx (rest r))
+                       nil)
+        (= 'for h) (let [L (label-name (first args)) r (if L (rest args) args)]
+                     (when L (labelled! ctx :loop L (drop 2 r)))
+                     (ex ctx (second r))
+                     (block-type ctx (drop 2 r))
+                     nil)
+        (contains? '#{break continue return} h) (do (doseq [a args :when (not (label-name a))] (ex ctx a)) '!)
+        (= :semi h) (do (doseq [a args] (ex ctx a)) nil)
+        (= 'let h) (do (doseq [a (rest args)] (if (and (seq? a) (= 'else (first a))) (block-type ctx (rest a)) (ex ctx a))) nil)
+        (= :tuple h) (do (doseq [a args] (ex ctx a)) nil)
+        (= :repeat h) (let [t (ex ctx (first args))] (when t [t (second args)]))
+        (= 'fn h) (let [r (rest (drop-while #(not (vector? %)) args))]      ; a closure: its body the function's
+                    (block-type ctx (if (= '-> (first r)) (drop 2 r) r))
+                    nil)
+        (contains? '#{const async try gen} h) nil
+        ;; operators
+        (= 'as h) (let [[e t] args et (ex ctx e)]
+                    (tick! ctx :casts)
+                    (when (and (some? et) (if (fault? :same-cast) (and (seq? et) (seq? t) (= (first et) (first t))) (= et t)))
+                      (lint! ctx :same-cast (pr-str (list 'as e t))))
+                    (when (and (raw-t? t) (if (fault? :zero-ptr) (or (integer? (lit-val e)) (and (seq? e) (= :lit (first e)))) (lit-zero? e)))
+                      (lint! ctx :zero-ptr (pr-str (list 'as e t))))
+                    (op! ctx t))
+        (= '&raw h) (let [[q p] args
+                          root (place-root p) b (when root (lookup ctx root))
+                          t (ex-place ctx p true)]
+                      (when (contains? #{:local :param} (:kind b)) (swap! (:acc ctx) assoc :own-addr true))
+                      (when (and (fault? :static-mut-ref) (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
+                      (op! ctx (list (if (= 'const q) '*const '*mut) t)))
+        (and (contains? '#{& &mut} h) (= 1 n))
+        (let [p (first args) root (place-root p) b (when root (lookup ctx root))
+              t (ex-place ctx p false)]
+          (when (and (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
+          (when (contains? #{:local :param} (:kind b)) (swap! (:acc ctx) assoc :own-addr true))
+          (op! ctx (list h t)))
+        (and (= '* h) (= 1 n)) (let [t (ex ctx (first args))]
+                                 (cond (raw-t? t) (unsafe-op! ctx :deref)
+                                       (nil? t) (unsafe-op! ctx :unknown))
+                                 (op! ctx (pointee t)))
+        (and (contains? '#{- !} h) (= 1 n)) (op! ctx (ex ctx (first args)))
+        (contains? binops h) (let [ts (mapv #(ex ctx %) args)]
+                               (op! ctx (cond (contains? cmp-ops h) 'bool
+                                              (contains? '#{<< >>} h) (first ts)
+                                              :else (first (remove nil? ts)))
+                                    (if (fault? :op-chain) 1 (max 1 (dec n)))))
+        (contains? assign-ops h) (do (ex-place (assoc ctx :lhs (= '= h)) (first args) false)
+                                     (doseq [a (rest args)] (ex ctx a))
+                                     (op! ctx '()))
+        (= :index h) (let [t (ex ctx (first args))] (ex ctx (second args)) (op! ctx (when (vector? t) (first t))))
+        (= '. h) (reduce (fn [t f] (let [[ft u] (field-type ctx t f)] (when (and u (not (:lhs ctx))) (unsafe-op! ctx :union)) ft))
+                         (ex (dissoc ctx :lhs) (first args)) (rest args))
+        ;; calls
+        (method-head h)
+        (let [m (method-head h) rt (ex ctx (first args))]
+          (doseq [a (rest args)] (ex ctx a))
+          (cond (and (raw-t? rt) (contains? raw-unsafe-methods m)) (unsafe-op! ctx :method)
+                (and (nil? rt) (not (contains? safe-methods m))) (unsafe-op! ctx :unknown))
+          (op! ctx (cond (and (contains? same-type-methods m) (not (fault? :raw-method))) rt
+                         (contains? '#{read read_unaligned read_volatile} m) (pointee rt)
+                         (contains? '#{write write_unaligned write_volatile} m) '()
+                         :else nil)))
+        (and (symbol? h) (str/ends-with? (name h) "!"))
+        (do (doseq [a args] (ex ctx a))
+            (when (= "asm!" (name h)) (unsafe-op! ctx :asm))
+            (op! ctx nil))
+        (and (seq? h) (= :turbofish (first h)))
+        (let [k (sym-key (second h))]
+          (doseq [a args] (ex ctx a))
+          (cond (contains? core-unsafe k) (unsafe-op! ctx :call)
+                (not (contains? core-safe k)) (let [b (lookup ctx (second h))]
+                                                (cond (:unsafe b) (unsafe-op! ctx :call)
+                                                      (nil? b) (unsafe-op! ctx :unknown))))
+          (op! ctx (case k
+                     "core/ptr/null_mut" (list '*mut (nth h 2))
+                     "core/ptr/null" (list '*const (nth h 2))
+                     ("core/mem/size_of" "core/mem/align_of") 'usize
+                     (:ret (lookup ctx (second h))))))
+        (and (symbol? h) (or (contains? constructors h) (contains? (:tuples (:file ctx)) (name h))
+                             (and (= 1 n) (seq? (first args)) (= :braces (ffirst args)))))
+        (do (doseq [a args] (if (and (seq? a) (= :braces (first a))) (doseq [y (rest a) :when (not (keyword? y))] (ex ctx y)) (ex ctx a)))
+            (when-not (contains? constructors h) h))
+        (and (symbol? h) (contains? structural h)) (do (doseq [a args] (ex ctx a)) nil)
+        :else
+        (let [b (when (symbol? h) (lookup ctx h))
+              k (when (symbol? h) (sym-key h))]
+          (when-not (symbol? h) (ex ctx h))
+          (doseq [a args] (ex ctx a))
+          (cond (and k (contains? core-unsafe k)) (unsafe-op! ctx :call)
+                (and k (contains? core-safe k)) nil
+                (:unsafe b) (unsafe-op! ctx :call)
+                (contains? #{:fn :foreign} (:kind b)) nil
+                :else (unsafe-op! ctx :unknown))
+          (op! ctx (:ret b)))))))
+
+(defn- body!
+  "A body's statements in order, each let's binding the rest's: the type of its tail."
+  [ctx forms]
+  (loop [ctx ctx [x & xs] (seq forms) t nil]
+    (if (nil? x)
+      t
+      (if (and (seq? x) (= 'let (first x)))
+        (let [[_ a b c] x
+              [pat init] (if (= 'mut a) [(list 'mut b) c] [a b])
+              [pat ty] (if (and (seq? pat) (= :has (first pat))) [(second pat) (nth pat 2)] [pat nil])
+              it (when (some? init) (ex ctx init))
+              _ (doseq [e (drop (if (= 'mut a) 4 3) x) :when (and (seq? e) (= 'else (first e)))] (block-type ctx (rest e)))
+              nm (pat-name pat)
+              t (or ty it)]
+          (if nm
+            (do (tick! ctx :locals) (when (raw-t? t) (tick! ctx :locals-raw))
+                (recur (assoc-in ctx [:env nm] {:t t :kind :local}) xs nil))
+            (recur ctx xs nil)))
+        (recur ctx xs (ex ctx x))))))
+
+(defn- tail-returns
+  "The returns standing in a body's tail position (needless-return): the last form, through unlabelled blocks, unsafe blocks,
+  if's branches and match's arms. *fault* :needless-return: any return of the body."
+  [forms]
+  (if (fault? :needless-return)
+    (filter #(and (seq? %) (= 'return (first %))) (tree-seq coll? seq forms))
+    (let [t (last forms)
+          t (if (and (seq? t) (= :semi (first t)) (= 2 (count t))) (second t) t)]
+      (cond (not (seq? t)) []
+            (= 'return (first t)) [t]
+            (and (contains? '#{do unsafe} (first t)) (not (label-name (second t)))) (tail-returns (rest t))
+            (= 'if (first t)) (let [r (drop 2 t)
+                                    elses (filter #(and (seq? %) (= 'else (first %))) r)]
+                                (concat (tail-returns (remove #(and (seq? %) (= 'else (first %))) r))
+                                        (mapcat #(tail-returns (if (= 'if (second %)) (drop 3 %) (rest %))) elses)))
+            (= 'match (first t)) (mapcat #(when (and (seq? %) (= '=> (first %))) (tail-returns [(last %)])) (drop 2 t))
+            :else []))))
+
+(def ^:private rules [:unused-unsafe :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
+
+(defn count-fn
+  "One function's counts (SPEC §15.6.1): {:name :rung :unsafe-fn :ops :ops-unsafe :ops-raw :ops-untyped :unsafe-ops :bare
+  :unsafe-blocks :casts :params :params-raw :locals :locals-raw :labels :goto-blocks :goto-loops :dispatch :lint {RULE N}
+  :findings [[RULE WHAT]]}."
+  [file {:keys [key mp] f :fn}]
+  (let [acc (atom {})
+        env (into {} (for [[p t] (:params f) :let [n (pat-name p)] :when n] [n {:t t :kind :param}]))
+        ctx {:file file :mp mp :env env :acc acc :blocks [] :unsafe-fn (:unsafe f)}]
+    (body! ctx (:body f))
+    (doseq [r (tail-returns (:body f))] (lint! ctx :needless-return (pr-str r)))
+    (let [a @acc
+          cnt #(long (get a % 0))
+          rung (cond (pos? (cnt :dispatch)) :D
+                     (not (:unsafe f)) :S
+                     (:own-addr a) :U
+                     :else :V)]
+      (merge {:name key :rung rung :unsafe-fn (boolean (:unsafe f))
+              :params (count (:params f)) :params-raw (count (filter (comp raw-t? second) (:params f)))}
+             (into {} (for [k [:ops :ops-unsafe :ops-raw :ops-untyped :unsafe-ops :bare :unsafe-blocks :casts :locals :locals-raw
+                               :labels :goto-blocks :goto-loops :dispatch]]
+                        [k (cnt k)]))
+             {:lint (into (sorted-map) (for [r rules] [r (count (filter #(= r (first %)) (:lint a)))]))
+              :findings (vec (:lint a))}))))
+
+(defn count-forms
+  "A Rust unit's forms counted: {:fns [ROW...] :statics N :statics-mut N :statics-raw N}."
+  [forms]
+  (let [t (file-table forms)
+        t (assoc t :fnsig (into {} (for [{:keys [key] f :fn} (:fns t)] [key {:unsafe (:unsafe f) :ret (:ret f)}])))]
+    {:fns (mapv #(count-fn t %) (:fns t))
+     :statics (count (:statics t))
+     :statics-mut (count (filter :mut (vals (:statics t))))
+     :statics-raw (count (filter (comp raw-t? :type) (vals (:statics t))))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a program's, a corpus's sums
+
+(def ^:private fn-sums [:ops :ops-unsafe :ops-raw :ops-untyped :unsafe-ops :bare :unsafe-blocks :casts :params :params-raw :locals
+                        :locals-raw :labels :goto-blocks :goto-loops :dispatch])
+
+(defn program-counts
+  "A program's sums over its functions' rows, its statics, and c2r's rungs ({C name rung}, the reached functions) when given."
+  [{:keys [fns statics statics-mut statics-raw]} & [reached rungs why]]
+  (let [own (when reached (set (map strip-raw reached)))
+        c? (fn [r] (or (nil? own) (contains? own (strip-raw (:name r)))))]
+    (merge (into (sorted-map) (for [k fn-sums] [k (reduce + 0 (map #(long (get % k 0)) fns))]))
+           {:fns (count fns) :helpers (count (remove c? fns)) :unsafe-fns (count (filter :unsafe-fn fns))
+            :statics (or statics 0) :statics-mut (or statics-mut 0) :statics-raw (or statics-raw 0)
+            :forms-rungs (into (sorted-map) (frequencies (map :rung (filter c? fns))))
+            :lint (into (sorted-map) (for [r rules] [r (reduce + 0 (map #(get-in % [:lint r] 0) fns))]))}
+           (when reached
+             {:rungs (into (sorted-map) (frequencies (for [x reached]
+                                                       (let [[c] (get why x)]
+                                                         (if (and c (not (str/starts-with? (str c) "c2r-"))) :not-yet (get rungs x :none))))))}))))
+
+(defn- add-counts [a b]
+  (merge-with (fn [x y] (if (map? x) (add-counts x y) (+ (long x) (long y)))) a b))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading a Rust file
+
+(defn read-rs "A Rust file's forms as repr/rust's native reader and converter give them." [root ^String f]
+  (let [pin (#'rnat/read-pin (str root "/tools/rsdump/RUSTC_VERSION"))
+        dump (rnat/dump-forms f 2024 false pin nil)
+        {:keys [forms]} (rcv/convert-file dump {:crate "main" :rel f :src-lines (vec (str/split (slurp f) #"\n" -1))})]
+    forms))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the fixtures: counts written by hand, and the mutants
+
+(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :unused-unsafe :union-read :asm :raw-deref :raw-static-field
+                        :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
+
+(defn- fixture-rows
+  "A fixture's rows: [ok? WHAT] for each count its NAME.edn writes, function by function (a missing lint rule 0) and the
+  program's."
+  [root ^String rs ^String edn]
+  (let [want (read-string (slurp edn))
+        got (count-forms (read-rs root rs))
+        byname (into {} (for [r (:fns got)] [(:name r) r]))
+        prog (program-counts got)]
+    (concat
+     (for [[fname w] (sort-by key (:functions want)) [k v] (sort-by key w)
+           :let [r (get byname fname)
+                 g (if (= k :lint) (into (sorted-map) (merge (zipmap rules (repeat 0)) (:lint r))) (get r k))
+                 v (if (= k :lint) (into (sorted-map) (merge (zipmap rules (repeat 0)) v)) v)]]
+       [(= v g) (str (.getName (java.io.File. rs)) " " fname " " k " want " (pr-str v) " got " (pr-str g))])
+     (for [[k v] (sort-by key (:program want)) :let [g (get prog k)]]
+       [(= v g) (str (.getName (java.io.File. rs)) " (program) " k " want " (pr-str v) " got " (pr-str g))]))))
+
+(defn check-fixtures
+  "Every fixture of dir (NAME.rs beside NAME.edn) counted as written by hand, then each mutant failing a row. Prints a line a
+  fixture and a mutant; true when all hold."
+  [root ^String dir]
+  (let [fs (sort (for [^java.io.File f (.listFiles (java.io.File. dir)) :when (str/ends-with? (.getName f) ".rs")] (.getPath f)))
+        pairs (for [f fs :let [e (str/replace f #"\.rs$" ".edn")] :when (.exists (java.io.File. ^String e))] [f e])
+        rows (fn [] (doall (mapcat (fn [[f e]] (fixture-rows root f e)) pairs)))
+        base (rows)
+        bad (remove first base)
+        ok1 (and (seq pairs) (empty? bad))]
+    (println (format "   %s fixtures: %d files, %d counts as written by hand%s" (if ok1 "ok  " "FAIL") (count pairs) (count base)
+                     (if (seq bad) (str ", " (count bad) " differing") "")))
+    (doseq [[_ w] bad] (println "   FAIL" w))
+    (let [ms (doall (for [m mutants]
+                      (let [caught (remove first (binding [*fault* m] (rows)))]
+                        (println (format "   %s mutant %s: %s" (if (seq caught) "ok  " "FAIL") (name m)
+                                         (if (seq caught) (str (count caught) " row(s) fail, first: " (second (first caught))) "no row fails")))
+                        (boolean (seq caught)))))]
+      (boolean (and ok1 (every? true? ms))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its record
+
+(defn- corpus-of [^String id] (if (str/starts-with? id "test/") "c2r-fixtures" (first (str/split id #"/"))))
+
+(defn- translate
+  "A program of the list through c2r as c2r-sample takes it: {:state :forms :reached :rungs :why}."
+  [h root ^String l]
+  (let [[id base std argstr rdn] (str/split l #"\t" -1)
+        opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+        uchar (boolean (some #(= % "-funsigned-char") opts))
+        nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
+        tu (cs/read-tu h opts base rdn)
+        hn (str/replace rdn #"\.c$" ".main.c")
+        tu2 (when (and (not= hn rdn) (.exists (java.io.File. (str base "/" hn)))) (cs/read-tu h opts base hn))
+        tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)]
+    (if (not= :ok (:status tu))
+      {:id id :state (name (:status tu))}
+      (let [r (if tu2
+                (c2r/translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") "p" uchar nob rdn hn)
+                (c2r/translate-program (cs/raise [tu] "prog") "p" uchar nob nil {:path rdn}))
+            refused (some (fn [[_ [c]]] (when (str/starts-with? (str c) "c2r-") c)) (sort (:why r)))]
+        {:id id :state (cond (:ok r) "ok" refused (str "refused") :else "not-yet")
+         :forms (when (:ok r) (:forms r)) :reached (:reached r) :rungs (:rungs r) :why (:why r)}))))
+
+(def ^:private worse-keys
+  "The counts whose rise is more unsafe (fails): operations inside unsafe, unsafe operations bare, unsafe fns, raw-pointer
+  items, static muts, lint findings."
+  [:ops-unsafe :bare :unsafe-fns :raw :statics-mut :lint-total])
+
+(defn- judged "A program's counts with the sums the judge compares." [c]
+  (assoc c :raw (+ (long (:ops-raw c 0)) (long (:params-raw c 0)) (long (:locals-raw c 0)) (long (:statics-raw c 0)))
+           :lint-total (reduce + 0 (vals (:lint c)))))
+
+(defn judge
+  "The new record against the recorded one: [failing? LINES]."
+  [rec new]
+  (let [rp (:programs rec) np (:programs new)
+        lines (atom []) fail (atom false) ask (atom 0)]
+    (doseq [id (sort (into (set (keys rp)) (keys np)))]
+      (let [a (get rp id) b (get np id)]
+        (cond
+          (nil? a) (do (swap! ask inc) (swap! lines conj (str "   new " id ": asks for a new record")))
+          (nil? b) (do (swap! ask inc) (swap! lines conj (str "   gone " id ": asks for a new record")))
+          (not= a b)
+          (let [ja (judged a) jb (judged b)
+                more (filter #(> (long (get jb % 0)) (long (get ja % 0))) worse-keys)
+                less (filter #(< (long (get jb % 0)) (long (get ja % 0))) worse-keys)]
+            (if (seq more)
+              (do (reset! fail true)
+                  (swap! lines conj (str "   FAIL " id ": more unsafe than recorded: "
+                                         (str/join ", " (for [k more] (str (name k) " " (get ja k 0) " -> " (get jb k 0)))))))
+              (do (swap! ask inc)
+                  (swap! lines conj (str "   " (if (seq less) "less unsafe" "differs") " " id ": asks for a new record"
+                                         (when (seq less) (str " (" (str/join ", " (for [k less] (str (name k) " " (get ja k 0) " -> " (get jb k 0)))) ")"))
+                                         (when-not (seq less)
+                                           (str " (" (str/join ", " (for [k (sort (into (set (keys a)) (keys b))) :when (not= (get a k) (get b k))]
+                                                                   (str (name k) " " (pr-str (get a k)) " -> " (pr-str (get b k))))) ")"))))))))))
+    [@fail (conj @lines (format "   %s record: %d programs recorded, %d now; %s" (if @fail "FAIL" "ok  ") (count rp) (count np)
+                                (cond @fail "more unsafe than recorded"
+                                      (pos? @ask) (str @ask " program(s) less unsafe or changed: write a new record (bin/core-kernel c2r-idiom --record)")
+                                      :else "the same")))]))
+
+(defn judge-controls
+  "The judge's negative controls on this run's programs: a record planted one operation inside unsafe below a program's (the
+  program now more unsafe) must fail; one planted above (now less unsafe) must ask, not fail. Prints a line each; true when
+  both hold."
+  [programs]
+  (if-let [id (first (for [[id c] (sort-by key programs) :when (pos? (long (:ops-unsafe c 0)))] id))]
+    (let [plant (fn [d] {:programs (update-in programs [id :ops-unsafe] + d)})
+          [more-fail _] (judge (plant -1) {:programs programs})
+          [less-fail ls] (judge (plant 1) {:programs programs})
+          ok1 (boolean more-fail)
+          ok2 (and (not less-fail) (boolean (some #(str/includes? % "less unsafe") ls)))]
+      (println (format "   %s control more-unsafe (%s's operations inside unsafe recorded one fewer): %s" (if ok1 "ok  " "FAIL") id (if ok1 "fails" "passes")))
+      (println (format "   %s control less-unsafe (recorded one more): %s" (if ok2 "ok  " "FAIL") (if ok2 "asks for a new record, passing" "not as designed")))
+      (and ok1 ok2))
+    (do (println "   FAIL controls: no program with an operation inside unsafe to plant on") false)))
+
+(defn- record-text "The record's text: a program a line, the corpora and the total." [{:keys [programs corpora total]}]
+  (str ";; K2-Q10 (a)'s idiom of c2r's Rust (doc/core/SPEC.md §15.6, §15.6.1-§15.6.5): c2r-sample's programs and c2r's own fixtures, each\n"
+       ";; translated by c2r and counted on its Rust forms by arbace.kernel.c2r.idiom. Written by bin/core-kernel c2r-idiom --record,\n"
+       ";; never by hand. A program's rise in unsafety (operations inside unsafe, bare unsafe operations, unsafe fns, raw-pointer\n"
+       ";; operations, parameters, locals and statics, static muts, lint findings) fails the check; any other change asks for this\n"
+       ";; record again.\n"
+       "{:programs\n {"
+       (str/join "\n  " (for [[id c] (sort-by key programs)] (str (pr-str id) " " (pr-str c))))
+       "}\n :corpora\n {"
+       (str/join "\n  " (for [[k c] (sort-by key corpora)] (str (pr-str k) " " (pr-str c))))
+       "}\n :total " (pr-str total) "}\n"))
+
+(defn- fn-row [id kind c2r-rung r]
+  (str/join "\t" (concat [id (:name r) kind (if c2r-rung (name c2r-rung) "-") (name (:rung r))]
+                         (map #(get r % 0) [:ops :ops-unsafe :unsafe-ops :bare :ops-raw :ops-untyped :params :params-raw :locals :locals-raw
+                                            :casts :labels :goto-blocks :goto-loops :dispatch])
+                         [(str/join "," (for [[k v] (:lint r) :when (pos? (long v))] (str (name k) "=" v)))
+                          (str/join "; " (map (fn [[k w]] (str (name k) " " w)) (:findings r)))])))
+
+(defn run-sample
+  "Each program of list translated and counted (THREADS at once): writes OUT/fns.tsv, OUT/programs.tsv, OUT/idiom.edn; the
+  record's map."
+  [root ^String out ^String list threads]
+  (let [h (host/load-host (str root "/test/c/host"))
+        lines (vec (remove str/blank? (str/split-lines (slurp list))))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
+        res (java.util.concurrent.ConcurrentHashMap.)
+        workers (doall (for [_ (range threads)]
+                         (future
+                           (loop []
+                             (when-let [[i l] (.poll q)]
+                               (let [t0 (System/currentTimeMillis)
+                                     r (try (translate h root l)
+                                            (catch Throwable e {:id (first (str/split l #"\t")) :state "error" :error (str (.getName (class e)) ": " (.getMessage e))}))
+                                     c (when (:forms r) (count-forms (:forms r)))]
+                                 (.put res i (assoc r :counts c :ms (- (System/currentTimeMillis) t0))))
+                               (recur))))))]
+    (doseq [w workers] @w)
+    (.mkdirs (java.io.File. out))
+    (let [rs (mapv #(.get res %) (range (count lines)))
+          programs (into (sorted-map)
+                         (for [{:keys [id state counts reached rungs why]} rs]
+                           [id (merge {:corpus (corpus-of id) :state state}
+                                      (if counts
+                                        (program-counts counts reached rungs why)
+                                        (when reached (select-keys (program-counts {:fns []} reached rungs why) [:rungs]))))]))
+          strip (fn [c] (dissoc c :corpus :state))
+          corpora (reduce (fn [m [_ c]] (update m (:corpus c) #(add-counts (or % {}) (assoc (strip c) :programs 1 :translated (if (= "ok" (:state c)) 1 0)))))
+                          (sorted-map) programs)
+          total (reduce add-counts {} (vals corpora))]
+      (spit (str out "/fns.tsv")
+            (str "ID\tFN\tKIND\tC2R\tFORMS\tOPS\tIN-UNSAFE\tUNSAFE-OPS\tBARE\tRAW-OPS\tUNTYPED\tPARAMS\tRAW-PARAMS\tLOCALS\tRAW-LOCALS\tCASTS\tLABELS\tGOTO-BLOCKS\tGOTO-LOOPS\tDISPATCH\tLINT\tFINDINGS\n"
+                 (apply str (for [{:keys [id counts reached rungs]} rs :when counts
+                                  :let [own (set (map strip-raw reached))]
+                                  r (:fns counts)
+                                  :let [c? (contains? own (strip-raw (:name r)))]]
+                              (str (fn-row id (if c? "c" "helper") (when c? (get rungs (some #(when (= (strip-raw %) (strip-raw (:name r))) %) reached))) r) "\n")))))
+      (spit (str out "/programs.tsv")
+            (apply str (for [{:keys [id state ms error]} rs]
+                         (str id "\t" state "\t" ms (when error (str "\t" error)) "\n"))))
+      {:programs programs :corpora corpora :total total :rs rs})))
+
+(defn- share [a b] (if (pos? (long b)) (format "%.1f%%" (/ (* 100.0 (long a)) (long b))) "-"))
+
+(defn summary-line [label c]
+  (format "%-22s %4d programs (%d translated): functions %d (%d helpers), forms S/V/U/D %s, c2r's S/V/U/D/C/refused/not-yet %s; operations %d, inside unsafe %d (%s), untyped %d; unsafe fns %d (%s); raw-pointer operations %d (%s), parameters %d of %d, locals %d of %d, statics %d of %d; static mut %d; casts %d; labels %d, goto's blocks %d and loops %d; dispatch loops %d; lint %s"
+          label (long (:programs c 0)) (long (:translated c 0)) (long (:fns c 0)) (long (:helpers c 0))
+          (str/join "/" (map #(get (:forms-rungs c) % 0) [:S :V :U :D]))
+          (str/join "/" (map #(get (:rungs c) % 0) [:S :V :U :D :C :refused :not-yet]))
+          (long (:ops c 0)) (long (:ops-unsafe c 0)) (share (:ops-unsafe c 0) (:ops c 0)) (long (:ops-untyped c 0))
+          (long (:unsafe-fns c 0)) (share (:unsafe-fns c 0) (:fns c 0))
+          (long (:ops-raw c 0)) (share (:ops-raw c 0) (:ops c 0)) (long (:params-raw c 0)) (long (:params c 0))
+          (long (:locals-raw c 0)) (long (:locals c 0)) (long (:statics-raw c 0)) (long (:statics c 0)) (long (:statics-mut c 0))
+          (long (:casts c 0)) (long (:labels c 0)) (long (:goto-blocks c 0)) (long (:goto-loops c 0)) (long (:dispatch c 0))
+          (str/join " " (for [r rules] (str (name r) "=" (get (:lint c) r 0))))))
+
+(defn -main [& args]
+  (case (first args)
+    "run"
+    (let [[_ root out list threads recf fixdir & flags] args
+          record? (some #{"--record"} flags)
+          fx (check-fixtures root fixdir)
+          {:keys [programs corpora total rs]} (run-sample root out list (Long/parseLong threads))
+          text (record-text {:programs programs :corpora corpora :total total})
+          _ (spit (str out "/idiom.edn") text)
+          ;; c2r's rung of a reached function against the forms' (a finding when they differ; refused and not yet printed none)
+          mism (for [{:keys [id counts reached rungs]} rs :when counts
+                     r (:fns counts)
+                     :let [c (some #(when (= (strip-raw %) (strip-raw (:name r))) %) reached) g (get rungs c)]
+                     :when (and c (contains? #{:S :V :U :D} g) (not= g (:rung r)))]
+                 (str id " " (:name r) ": c2r " (name g) ", the forms " (name (:rung r))))]
+      (doseq [[k c] corpora] (println "  " (summary-line k c)))
+      (println "  " (summary-line "total" total))
+      (doseq [{:keys [id state error]} rs :when (= "error" state)] (println "   error" id error))
+      (println (format "   rungs: %d function(s) whose forms' rung is not c2r's" (count mism)))
+      (doseq [m mism] (println "     " m))
+      (let [jc (judge-controls programs)
+            none? (= "-" recf)
+            rec (when (and (not none?) (.exists (java.io.File. ^String recf))) (read-string (slurp recf)))
+            [fail lines] (cond rec (judge rec {:programs programs})
+                               none? [false ["   no record compared (--only)"]]
+                               :else [(not record?) ["   FAIL no record: write one (bin/core-kernel c2r-idiom --record)"]])]
+        (doseq [l lines] (println l))
+        (when (and record? (not none?)) (spit recf text) (println "   wrote" recf))
+        (println (format "core.kernel c2r-idiom: %d programs, %d translated; fixtures %s; the judge's controls %s; record %s"
+                         (count programs) (long (:translated total 0)) (if fx "ok" "FAIL") (if jc "ok" "FAIL")
+                         (cond record? "written" none? "not compared" (nil? rec) "FAIL (absent)" fail "FAIL (more unsafe)" :else "ok")))
+        (shutdown-agents)
+        (System/exit (if (or (not fx) (not jc) (and fail (not record?))) 1 0))))
+    "judge"
+    ;; judge RECORD NEW: two records' texts compared as run compares them
+    (let [[_ a b] args [fail lines] (judge (read-string (slurp a)) (read-string (slurp b)))]
+      (doseq [l lines] (println l)) (shutdown-agents) (System/exit (if fail 1 0)))
+    "files"
+    (let [[_ root & fs] args]
+      (doseq [f fs]
+        (let [c (count-forms (read-rs root f))]
+          (doseq [r (:fns c)] (println (fn-row f "fn" nil r)))
+          (println "  " (summary-line f (assoc (program-counts c) :programs 1 :translated 1)))))
+      (shutdown-agents)
+      (System/exit 0))
+    "fixtures"
+    (let [[_ root dir] args ok (check-fixtures root dir)] (shutdown-agents) (System/exit (if ok 0 1)))
+    (do (println "c2r.idiom: run ROOT OUT LIST THREADS RECORD|- FIXDIR [--record] | judge RECORD NEW | files ROOT FILE.rs... | fixtures ROOT DIR") (System/exit 2))))
