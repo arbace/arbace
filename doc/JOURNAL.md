@@ -589,3 +589,12 @@ error comes home with its identity, borrowed handles are counted, a continuation
 test/core/bound/duo. The non-author review (item 489) had one finding, fixed: a cyclic list at the lift ended the process out of memory;
 it is the trap now, its text bounded at 160 bytes. `bin/core-kernel bound` at the merged head: 49 judged, 0 failed. CR8-M12 to M21 are built
 as recommended, not ruled. JavaScript's world is next (cr8-js-1222, the Mac).
+
+## 2026-12-22 11:13 UTC: wasm-flat-1222 lands
+
+wasm-flat-1222 (8dccfeb8f, doc/core/SPEC.md §22.10 to §22.12): a Wasm module lowered to the core's flat dialect, run by the core's evaluator and by
+the native templates: 17 of the testsuite's scripts, 8,721 verdicts equal to wai's record, evaluated and native, on amd64 and on arm64 (the
+Mac). The non-author review (item 488) found one fault, a memory window kept over a call that re-enters the module through a table and
+grows its memory (a wrong trap, or a write into freed memory); fixed by the conservative rule (any import may reach any function), with
+the review's two modules as rows and three new mutants. A cycle of calls across modules is counted at wai's depth (CR11-W30). Owed:
+`wasm-flat --controls` on arm64, the 10 other scripts on the fix.
