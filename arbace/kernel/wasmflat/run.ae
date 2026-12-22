@@ -47,18 +47,32 @@
       (if-let [v (valid/message (:items d))] {:invalid v} (kw/lower-module (:items d) (:layer d) id)))
     (catch Throwable e {:invalid (str (.getMessage e))})))
 
+(defn- items-of [^String path]
+  (try (:items (bin/decode (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get path (make-array String 0))))) (catch Throwable _ nil)))
+
+(defn- sign-exports
+  "The names of the exported functions whose last instruction is a sign's (neg, abs, copysign): it makes its result of an operand's
+  bits, the sign's bit alone (CR11-W19), so a NaN it returns is no generated one."
+  [items]
+  (let [signs (set (for [it items :when (and (seq? it) (= 'wasm/func (first it)))
+                         :let [op (last it)] :when (and (seq? op) (re-matches #"f\d+(x\d)?\.(neg|abs|copysign)" (str (first op))))] (second it)))]
+    (set (for [it items :when (and (seq? it) (= 'wasm/export (first it)))
+               :let [[_ n d] it] :when (and (= 'func (first d)) (signs (second d)))] n))))
+
 (defn- lower
-  "A module lowered: wf/lower-unit's map, or {:refused CLASS :why WHY} or {:invalid WHY}. A fault of the lowering's own is the
+  "A module lowered: wf/lower-unit's map with :signs, sign-exports' delayed, or {:refused CLASS :why WHY} or {:invalid WHY}. A fault of the lowering's own is the
   class :threw, the module's alone: the list goes on, its rows count as different (census: threw)."
-  [path id prefix imports wanted]
+  [path id prefix imports wanted opts]
   (let [u (module-unit path id)]
     (if (:invalid u) u
-        (try (wf/lower-unit u prefix imports wanted)
+        (try (assoc (wf/lower-unit u prefix imports wanted opts) :signs (delay (sign-exports (items-of path))))
              (catch arbace.lang.ExceptionInfo e
                (if-let [c (:wasmflat/class (ex-data e))] {:refused c :why (.getMessage e) :mismatch (:wasmflat/mismatch (ex-data e))} {:refused :threw :why (.getMessage e)}))
              (catch Throwable e {:refused :threw :why (str (.getName (class e)) ": " (.getMessage e))})))))
 
 (def ^:private module-kinds {"module" 3 "definition" 3 "assert_trap_module" 2 "assert_uninstantiable" 2 "assert_unlinkable" 2})
+
+(defn- halves "The bytes' hex (32 digits) as its two halves'." [^String h] [(subs h 0 16) (subs h 16)])
 
 (defn walk
   "A plan's lines in order, its modules lowered: {:rows [ROW ...] :frags [FRAGMENT ...] :mods [[ID LOWERED] ...]}, ROW {:id K :kind
@@ -66,10 +80,13 @@
   [{:keys [^String plan mods] nm :name}]
   (let [lines (tsv plan) short (subs nm (inc (.indexOf ^String nm "/")))
         called (reduce (fn [s [_ kind & fs]]
-                         (if (#{"action" "assert_return" "assert_trap" "assert_exhaustion"} kind) (conj s (unhex (nth fs 2))) s)) #{} lines)
+                         (if (#{"action" "assert_return" "assert_trap" "assert_exhaustion" "assert_exception"} kind) (conj s (unhex (nth fs 2))) s)) #{} lines)
+        ;; the program's own knowledge (CR11-W40): with no tag in any of its modules nothing throws
+        file (fn [kind fs] (case kind ("module" "definition") (second fs) ("assert_trap_module" "assert_uninstantiable") (first fs) nil))
+        opts {:throws (boolean (some (fn [[_ kind & fs]] (when-let [f (file kind fs)] (some #(and (seq? %) (= 'wasm/tag (first %))) (items-of (str mods "/" f))))) lines))}
         st (atom {:insts {} :reg {"spectest" wf/spectest} :last nil :frags [] :mods []})
         imports (fn [m n] (get (get (:reg @st) m) n))
-        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called)]
+        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)]
                            (swap! st update :mods conj [(str short "#" k) r])
                            (when (:fragment r) (swap! st update :frags conj (:fragment r)))
                            r))
@@ -77,29 +94,30 @@
                              (:refused m) (select-keys m [:refused :why])))
         inst (fn [i] (if (= i "-") (:last @st) (get-in @st [:insts i])))
         arg (fn [^String t] (let [[ty v] (str/split t #":" 2)]
-                              (case ty ("i32" "f32") (Long/parseLong v 16) ("i64" "f64") (Long/parseUnsignedLong v 16) "null" 0
-                                    "extern" (inc (Long/parseLong v)) nil)))
-        action (fn [[kind i nh args]]
-                 (let [m (inst i) n (unhex nh) as (mapv arg (remove str/blank? (str/split args #" ")))]
+                              (case ty ("i32" "f32") [(Long/parseLong v 16)] ("i64" "f64") [(Long/parseUnsignedLong v 16)] "null" [0]
+                                    "extern" [(inc (Long/parseLong v))] "v128" (mapv #(Long/reverseBytes (Long/parseUnsignedLong % 16)) (halves v)) [nil])))
+        action (fn [[kind i nh args expect]]
+                 (let [m (inst i) n (unhex nh) as (vec (mapcat arg (remove str/blank? (str/split args #" "))))]
                    (or (no-mod m)
                        (if-let [[s [ps rs]] (get (:thunks m) n)]
-                         (if (some nil? as) {:refused :argument :why args} {:thunk s :args as :types rs})
+                         (if (some nil? as) {:refused :argument :why args} (cond-> {:thunk s :args as :types rs}
+                                                                                          (and expect (re-find #"canonical|arithmetic" expect) (contains? @(:signs m) n)) (assoc :sign true)))
                          {:refused :no-export :why n}))))
         rows (vec (keep (fn [[k kind & fs]]
                           (let [row {:id (str short "#" k) :kind kind}]
                             (case kind
-                              ("module" "definition") (let [r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
-                                                        (if (= kind "definition") (assoc row :refused :instance :why "a module definition")
+                              ("module" "definition" "instance") (let [fs (if (= kind "instance") [(first fs) (get-in @st [:defs (second fs)])] fs) r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
+                                                        (if (= kind "definition") (do (swap! st update :defs assoc (first fs) (second fs) "-" (second fs))
+                                                                                          (assoc (dissoc row :thunk) :refused (or (:refused row) :definition) :why (or (:why row) "a module definition: nothing runs")))
                                                             (do (swap! st #(cond-> (assoc % :last r) (not= "-" (first fs)) (assoc-in [:insts (first fs)] r))) row)))
-                              "instance" (do (swap! st assoc :last {:refused :instance :why "a module instantiated again"}) (assoc row :refused :instance :why "a module instantiated again"))
                               "register" (do (swap! st assoc-in [:reg (unhex (first fs))] (let [m (inst (second fs))] (:exports m))) nil)
                               "action" (merge row (action fs))
                               "assert_return" (merge row (action fs) {:expect (vec (remove str/blank? (str/split (nth fs 4) #" ")))})
                               ("assert_trap" "assert_exhaustion") (merge row (action fs) {:msg (unhex (nth fs 4))})
                               ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) {:thunk (:init r) :args [] :types []}) {:msg (unhex (second fs))}))
                               ;; an import of another type is refused here too (the module joins no program); limits, mutability and absence are the link's own check
-                              "assert_unlinkable" (if (:mismatch (lower (str mods "/" (first fs)) (str nm "#" k) (str "w" k "$") imports called)) (assoc row :judged :pass) (assoc row :refused :link :why "the link's own check, no program"))
-                              "assert_exception" (assoc row :refused :exceptions :why "assert_exception")
+                              "assert_unlinkable" (if (:mismatch (lower (str mods "/" (first fs)) (str nm "#" k) (str "w" k "$") imports called opts)) (assoc row :judged :pass) (assoc row :refused :link :why "the link's own check, no program"))
+                              "assert_exception" (merge row (action fs) {:exn true})
                               "valid" nil
                               (assoc row :refused :plan :why (str kind " " (first fs))))))
                         lines))]
@@ -171,19 +189,35 @@
 (defn matches?
   "Whether a result word (unsigned hex, 16 digits) is what the token expects (doc/wasm/WAI.md §5.2). Where the script allows a
   class of NaNs (nan:canonical, nan:arithmetic: an instruction generated it) this side's rule gives one, and it must be that one:
-  the canonical NaN, positive (CR11-W19 (c)). wai's own row was judged by the class. Any other NaN is compared bit for bit."
-  [^String tok ^String hex]
-  (let [w (Long/parseUnsignedLong hex 16) [ty v] (str/split tok #":" 2)]
+  the canonical NaN, positive (CR11-W19 (c)). wai's own row was judged by the class; so is this side's where sign? says that a
+  sign's instruction made the result of an operand (sign-exports). Any other NaN is compared bit for bit."
+  [^String tok ^String hex sign?]
+  (let [w (Long/parseUnsignedLong hex 16) [ty v] (str/split tok #":" 2)
+        nan (fn [^long canon ^long most] ; most: the bits but the sign's
+              (cond (not sign?) (= w canon) (= v "canonical") (= (bit-and w most) canon) :else (= (bit-and w canon) canon)))]
     (case ty
-      "either" (boolean (some #(matches? % hex) (str/split v #"\|")))
+      "either" (boolean (some #(matches? % hex sign?) (str/split v #"\|")))
       "i32" (= w (Long/parseLong v 16))
       "i64" (= w (Long/parseUnsignedLong v 16))
-      "f32" (case v ("canonical" "arithmetic") (= w 0x7fc00000) (= w (Long/parseLong v 16)))
-      "f64" (case v ("canonical" "arithmetic") (= w 0x7ff8000000000000) (= w (Long/parseUnsignedLong v 16)))
+      "f32" (case v ("canonical" "arithmetic") (nan 0x7fc00000 0x7fffffff) (= w (Long/parseLong v 16)))
+      "f64" (case v ("canonical" "arithmetic") (nan 0x7ff8000000000000 0x7fffffffffffffff) (= w (Long/parseUnsignedLong v 16)))
       "null" (zero? w)
       "extern" (= w (inc (Long/parseLong v)))
       "ref" (if (= v "null") (zero? w) (not (zero? w)))
       false)))
+
+(defn- words-of "How many words a token's value is: a v128 is two." ^long [^String tok] (if (re-find #"^(either:)?v128:" tok) 2 1))
+(defn matches-all?
+  "matches? over a value's words: a v128's lanes each by itself, the lanes a token names no shape for by their bytes."
+  [^String tok hexes sign?]
+  (let [[ty v] (str/split tok #":" 2)]
+    (cond
+      (= 1 (count hexes)) (matches? tok (first hexes) sign?)
+      (= ty "either") (boolean (some #(matches-all? % hexes sign?) (str/split v #"\|")))
+      (str/includes? v ":") (let [[shape ls] (str/split v #":" 2) w (if (str/ends-with? shape "x4") 8 16) sty (subs shape 0 3)
+                                  got (for [^String h hexes i (range (quot 16 w) 0 -1)] (subs h (* w (dec (long i))) (* w (long i))))]
+                              (every? true? (map (fn [l g] (matches? (str sty ":" l) g sign?)) (str/split ls #",") got)))
+      :else (= (mapv #(Long/reverseBytes (Long/parseUnsignedLong % 16)) (halves v)) (mapv #(Long/parseUnsignedLong % 16) hexes)))))
 
 (defn judge-rows
   "The script's rows judged by the program's lines: [[ID RESULT WHY] ...], a trap's message a msg/ row of its own, as wai's."
@@ -191,7 +225,7 @@
   (loop [rs (seq rows) ls (seq lines) out []]
     (if-not rs
       out
-      (let [{:keys [id kind expect msg refused why thunk types judged]} (first rs) t (str "testsuite/" id)]
+      (let [{:keys [id kind expect msg exn refused why thunk types judged sign]} (first rs) t (str "testsuite/" id)]
         (if-not thunk
           (if judged (recur (next rs) ls (conj out [t judged ""]))
           (recur (next rs) ls (conj out [t :refused (str (name refused) ": " why)])))
@@ -199,6 +233,8 @@
                 got (when (= st "trap") (str/join " " (rest vs)))
                 r (cond
                     (nil? l) [[t :fail "no line: the program ended before it"]]
+                    exn (if (= st "exn") [[t :pass ""]] [[t :fail (str "no exception: " l)]])
+                    (= st "exn") [[t :fail "uncaught exception"]]
                     msg (if got
                           (cond-> [[t :pass ""]]
                             true (conj [(str "msg/" id) (if (str/starts-with? got msg) :pass :fail) (if (str/starts-with? got msg) "" (str "got " got))]))
@@ -206,9 +242,10 @@
                     got [[t :fail (str "trapped: " got)]]
                     ;; it ran, as wai's row records; its results, when it has some, no expected value judges: a class of their own
                     (nil? expect) (if (seq vs) [[t :unjudged (str "no expected value for " (str/join " " vs))]] [[t :pass ""]])
-                    (not= (count expect) (count vs)) [[t :fail (str (count vs) " results, not " (count expect))]]
-                    :else (if-let [[e g] (first (remove (fn [[e g]] (matches? e g)) (map vector expect vs)))]
-                            [[t :fail (str "got " g ", not " e)]] [[t :pass ""]]))]
+                    (not= (reduce + (map words-of expect)) (count vs)) [[t :fail (str (count vs) " result words, not " (reduce + (map words-of expect)))]]
+                    :else (let [got (loop [es (seq expect) vs vs out []] (if es (let [k (words-of (first es))] (recur (next es) (drop k vs) (conj out (vec (take k vs))))) out))]
+                            (if-let [[e g] (first (remove (fn [[e g]] (matches-all? e g sign)) (map vector expect got)))]
+                              [[t :fail (str "got " (str/join " " g) ", not " e)]] [[t :pass ""]])))]
             (recur (next rs) (next ls) (into out r))))))))
 
 (defn- record-rows

@@ -1,0 +1,130 @@
+/* K3-S7's road to the boot (doc/core/SPEC.md §15.20): what the files the boot runs through need of c2r, each a shape c2r refused
+   or changed before: GNU's cleanup attribute (the kernel's guards) on every way out of a scope, in a loop, before a return's
+   value is lost, in a statement expression and in a scope that ends before its block; a designated initializer whose values
+   have effects; an asm operand that is a constant under a register's constraint; an object aligned over its type; an inline function whose
+   asm takes a parameter as an immediate, which no wrapper of it can call. Judged by
+   core-kernel c2r-objects-judge against gcc's object of this file, linked with object-path.main.c.
+   Arbace's own, EPL-1.0. */
+/* c2r-mutant: cleanup */
+/* c2r-mutant: cleanup-scope */
+/* c2r-mutant: cleanup-exit */
+/* c2r-mutant: asm-const */
+/* c2r-mutant: over-align */
+/* c2r-mutant: imm-wrapper */
+/* c2r-mutant: desig-order */
+/* c2r-mutant: own-part */
+/* c2r-mutant: weak-own */
+extern void trace(int);
+static int told(int v) { trace(v); return v; }
+
+struct gate { int held, id; };
+static struct gate outer = { 0, 1 }, inner = { 0, 2 };
+typedef struct gate *held_t;
+static inline held_t gate_in(struct gate *g) { g->held++; trace(10 + g->id); return g; }
+static inline void gate_out(held_t *g) { if (*g) { (*g)->held--; trace(20 + (*g)->id); } }
+#define HOLD(name, g) held_t name __attribute__((__cleanup__(gate_out))) = gate_in(g)
+static int seen(void) { return outer.held * 10 + inner.held; }
+
+int walk(int n) {
+  HOLD(a, &outer);
+  int sum = 0, i;
+  for (i = 0; i < n; i++) {
+    HOLD(b, &inner);
+    if (i == 1) continue;
+    if (i == 4) return sum * 100 + seen();
+    sum += i + seen();
+    if (i == 3 && n == 4) break;
+  }
+  { HOLD(c, &inner); trace(seen()); }
+  trace(seen());
+  return sum;
+}
+int held_once(void) {
+  int v = ({ HOLD(a, &outer); seen(); });
+  ({ HOLD(b, &inner); trace(seen()); });
+  for (HOLD(d, &inner), *once = 0; !once; once = &d) trace(seen() + 100);
+  return v * 100 + seen();
+}
+
+/* the dispatch tier's: labels jumped to forward and backward, in a guard's scope and out of it */
+int turns(int n) {
+  int left = n, k = 0;
+  if (n == 2) goto again;
+  k--;
+again:
+  {
+    HOLD(a, &outer);
+    if (left > 2) { left--; goto again; }
+    HOLD(b, &inner);
+retry:
+    trace(seen() + 200);
+    if (k++ < n) goto retry;
+    if (left == 1) goto out;
+    if (n == 7) return seen();
+    left--;
+    { HOLD(c, &outer); if (k > 9) k = 0; }
+    if (left > 0) goto again;
+  }
+  trace(seen() + 300);
+out:
+  return left * 1000 + seen();
+}
+
+/* an inline function two calls away from any of external linkage */
+static inline int far2(int v) { return v * 3; }
+static inline int far1(int v) { return far2(v) + 1; }
+int far(int v) { return far1(v); }
+
+struct desc { unsigned short size; const void *at; int more[2]; };
+int desc_sum(int k) {
+  struct desc d = { .at = (told(3), &outer), .size = (unsigned short)told(k * 8 - 1), .more[1] = told(5) };
+  return d.size + (d.at == &outer) + d.more[0] + d.more[1];
+}
+
+enum { LEAF = 3 };
+int leaf_sum(int v) {
+  int r;
+  told(v);
+  asm("leal (%1,%2), %0" : "=r" (r) : "r" (LEAF * 8), "r" (v) : "cc");
+  asm("addl %1, %0" : "+r" (r) : "r" (LEAF) : "cc");
+  return r;
+}
+
+#define LINE (1UL << 6)
+static char page[LINE * 4] __attribute__((__aligned__(LINE * 2)));
+int counted __attribute__((__aligned__(64))) = 5;
+static int low(const void *p, unsigned long n) { return (int)((unsigned long)p & (n - 1)); }
+int aligned_low(int i) {
+  static short last __attribute__((__aligned__(32)));
+  int own[2] __attribute__((__aligned__(32))) = { i, 7 };
+  page[i] = 9;
+  last += own[1];
+  own[0] += page[i] + counted++;
+  return low(page, 128) + low(&counted, 64) + low(own, 32) + low(&last, 32) + own[0] * 10 + last;
+}
+
+static inline __attribute__((__always_inline__)) void *near_ptr(void *p) {
+  asm("leaq %c1(%%rip), %0" : "=r" (p) : "i" (p));
+  return p;
+}
+static inline __attribute__((__always_inline__)) int plus_imm(int v, unsigned short k) {
+  asm("addl %1, %0" : "+r" (v) : "i" (k) : "cc");
+  return v;
+}
+extern __attribute__((__visibility__("hidden"))) void trace_end(void);
+static int table[3] = { 4, 5, 6 }, lone = 8;
+int near_sum(int i) {
+  int *t = near_ptr(table), *c = (int *)near_ptr((void *)(unsigned long)&lone);
+  t[0]++;
+  return t[i] + (c == &lone) + *c + (near_ptr(trace_end) == (void *)trace_end) + plus_imm(i, LEAF << 4) + plus_imm(i, 7)
+    + plus_imm(1, 7) + table[0];
+}
+
+/* weak functions used in their own unit: one that the other unit replaces, by a call, an address and a table's; one it does not */
+int __attribute__((weak)) arch_setup(int v) { return v; }
+int __attribute__((weak)) arch_name(int v) { return v + 100; }
+static int (*const steps[])(int) = { arch_setup, arch_name };
+int started(int v) {
+  int (*volatile f)(int) = arch_setup;
+  return arch_setup(v) * 1000 + f(v) * 100 + steps[0](v) + arch_name(v) + steps[1](v);
+}
