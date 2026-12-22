@@ -185,7 +185,8 @@
 #                                         native-wlstack (a frame's wide area after a step moved Go's stack, its four
 #                                         cases, and again with flatrun --native-stack-move on) and its control (the
 #                                         area made as before, --native-wlheap off, arm64's);
-#                                         native-entry (first entries, §25: --only entry runs its rows alone); the
+#                                         native-entry and native-map (first entries and the
+#                                         memory windows, §25: --only entry runs their rows alone); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -1062,6 +1063,24 @@ nat_entry_rows() {
       nat_entry_say "control alias-name: rejected by the judge: $(cut -f4 <<< "$r")"
     fi
   done
+  # the memory windows (CR12-P53): native-map.core natively, its mappings and its thread's stack given a window by the step that
+  # first touched them: each case as the evaluator, its loads and stores that step bounded (four windows fixed: 23040 with no
+  # argument), a mapping's window gone with the mapping (u, s: the fault; fresh: zeros); its control, a window kept past its
+  # mapping's munmap (--native-windows stale)
+  arbace_tool -m arbace.kernel.native emit "$dir/native-map.core" "$nw/native-map.img" --isa $isa || return 1
+  for w in "" u s; do
+    ev=$(nat_one 60 "$dir/native-map.core" $w | cut -f1-4)
+    r=$(nat_one 60 --native "$nw/native-map.img" --native-report "$nw/map-$w.report" "$dir/native-map.core" $w | cut -f1-4); nat_entry_n=$((nat_entry_n + 1)); why=
+    x="flat.load $(nat_steps "$nw/map-$w.report" flat.load), flat.store $(nat_steps "$nw/map-$w.report" flat.store)"
+    [ "$r" = "$ev" ] || why="native $(tr '\t' ' ' <<< "$r"), the evaluator $(tr '\t' ' ' <<< "$ev")"
+    [ -n "$w" ] || [ "$(cut -f1,2 <<< "$ev")" = "43	$(sha256sum < "$dir/native-map.out" | cut -d' ' -f1)" ] || why="$why; not native-map.out"
+    case $w in "") t="flat.load 2, flat.store 2" ;; u) t="flat.load 1, flat.store 2" ;; s) t="flat.load 0, flat.store 3" ;; esac
+    [ "$x" = "$t" ] || why="$why; steps $x, to be $t"
+    nat_entry_say "windows native-map ${w:--}: as the evaluator, status $(cut -f1 <<< "$ev"); steps $x"
+    r=$(nat_one 60 --native-windows stale --native "$nw/native-map.img" "$dir/native-map.core" $w | cut -f1-4); nat_entry_n=$((nat_entry_n + 1)); why=
+    [ "$r" != "$ev" ] || why="its run is the evaluator's"
+    nat_entry_say "control windows-stale ${w:--}: rejected by the judge: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev")"
+  done
 }
 
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
@@ -1758,7 +1777,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-wlstack native-entry; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-wlstack native-entry native-map; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"

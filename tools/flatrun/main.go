@@ -18,7 +18,9 @@
 // native-wlstack's control). --native-stack-move on: the goroutine's stack moved after each step (coreflat.NativeStackMove,
 // item 390's stress). --native-ahead off: a function checked at its own first entry from Go alone, every first call of it a step
 // (CR12-P44 (a), the comparison), unchecked: its callees' native entries asked for without their checks (a control);
-// --native-checks FILE writes the checks made in order (§25). --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
+// --native-checks FILE writes the checks made in order (§25). --native-windows off: the four windows' slabs fixed (the stack, the
+// data, the heap, the read-only data), every access to another mapping a step (the comparison), stale: a window kept when its
+// slab was unmapped (a control). --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
 package main
@@ -70,7 +72,7 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" ||
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move") {
 		switch args[0] {
 		case "--gc-probe":
@@ -121,6 +123,12 @@ func main() {
 			}
 			coreflat.NativeAhead, coreflat.NativeAheadCheck = args[1] != "off", args[1] != "unchecked"
 			args = args[1:]
+		case "--native-windows":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off" && args[1] != "stale") {
+				internal(nil, "--native-windows: on, off or stale")
+			}
+			coreflat.NativeWindows, coreflat.NativeWindowsStale = args[1] != "off", args[1] == "stale"
+			args = args[1:]
 		case "--native-stack-move":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
 				internal(nil, "--native-stack-move: on or off")
@@ -156,7 +164,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {

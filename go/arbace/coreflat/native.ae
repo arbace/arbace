@@ -30,7 +30,8 @@
     ^{:tag bool :doc "Sj: setjmp's capture entry (queue 805, CR12-P32): never an exit the code takes; Resume is where Go enters the code\nagain when a longjmp returns to the capture (its operation Op, a dc.capture).\n"} Sj
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
     ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut
-    ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut))
+    ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut
+    ^{:tag (slice int) :doc "Addrs are, for a step that reads or writes memory by addresses in the frame's integer slots, those slots (attach; the\nwindows' choice, CR12-P53).\n"} Addrs))
 
 (go/method StepName "StepName is the exit's name in the report and the census: its operation's, a cut call's with what it leaves out.\n" ^string [^{:tag (* nativeExit)} x]
   (when (!= (.-Cut x) "")
@@ -98,6 +99,10 @@
 (go/var ^{:tag bool :doc "NativeAhead: a function's direct callees checked and their native entries filled at its own first entry (CR12-P44 (c),\nBACKEND-PILOT.md §25); tools/flatrun --native-ahead off clears it: a function checked at its first entry from Go alone, every\nfirst call of it a step (CR12-P44 (a), the comparison).\n"} NativeAhead true)
 
 (go/var ^{:tag bool :doc "NativeAheadCheck: the callees' checks themselves; tools/flatrun --native-ahead unchecked clears it (a control): their\nentries asked for with no check made, which fill refuses by name.\n"} NativeAheadCheck true)
+
+(go/var ^{:tag bool :doc "NativeWindows: a window for a slab no window covers, once a step has read or written it, and a second thread's stack its\nfirst window's (CR12-P53, cover); tools/flatrun --native-windows off clears it: the four fixed windows of §4, every access to\na mapping a step (the comparison).\n"} NativeWindows true)
+
+(go/var ^{:tag bool :doc "NativeWindowsStale: tools/flatrun --native-windows stale sets it (a control): a window kept when its slab was unmapped.\n"} NativeWindowsStale false)
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
@@ -489,7 +494,7 @@
             (return s)))
         (set! (.-sjAt b0) sjAt)
         (set! (.-sjOf b0) (sjLabels (.-Regions o) 0 nil))))
-    (range [_ x (.-Exits f)]
+    (range [xi x (.-Exits f)]
       (when (or (.-Yield x) (.-Sj x))
         (continue))
       ;; a wide yield's copy (queue 737): its two registers the frame's
@@ -508,7 +513,17 @@
                   (and (not (.-Ret x)) (== (.-E st) nil) (or (== (.-S st) nil) (!= (.-Name x) "core.return"))))
           (.refuse im f (fmt/Sprintf "exit %d: operation %d (%s) has no evaluator step of its kind" (.-Code x) (.-Op x) (.-Name x)))
           (return s))
-        (aset steps (.-Op x) st)))
+        (aset steps (.-Op x) st)
+        ;; the slots of its addresses (CR12-P53): a load's, a store's and a fill's first operand, both of a copy's
+        (let [mo (aget pre (.-Op x))
+              na 0]
+          (switch (.-Name mo)
+            (case ["flat.load" "flat.store" "flat.load-bits" "flat.store-bits" "flat.zero"] (set! na 1))
+            (case ["flat.copy"] (set! na 2)))
+          (range [i a (.-Args mo)]
+            (when (< i na)
+              (when [(values r ok) (aget (.-regs c) a)] (and ok (== (.-cls r) "i"))
+                (set! (.-Addrs (aget (.-Exits f) xi)) (append (.-Addrs (aget (.-Exits f) xi)) (+ (.-ni c) (.-k r))))))))))
     ;; the functions its direct calls name (CR12-P44 (c)): those of the image are checked at its first entry
     (let [seen (make (map int bool))]
       (range [_ o pre]
@@ -662,6 +677,8 @@
         p (.-P t)
         m (.-M p)
         im Native
+        ;; the slabs its windows cover (CR12-P53)
+        ^{:tag memWindows} win (zero memWindows)
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
         ^{:tag (array 29 uint64)} env (zero (array 29 uint64))]
     (when (> (len wl) 0)
@@ -675,7 +692,7 @@
     (when (> (len (.-Statics p)) 0)
       (aset env 2 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-Statics p) 0)))))))
     (aset env 15 off)
-    (windows (subslice env 0) m)
+    (.set win (subslice env 0) m t (.-Base fr))
     ;; the innermost frame, the activation's to begin with; the native calls' arena from its top at Go's level (§15)
     (aset env 17 (aget env 0))
     (aset env 18 (.-Base fr))
@@ -814,8 +831,12 @@
                 (set! (.-Top t) fr)
                 ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
                 ;; second thread ends native calls (the arena is the main thread's)
+                ;; the slabs a step's addresses lie in: a window each, when none covers them
+                (when (and NativeWindows (> (len (.-Addrs x)) 0))
+                  (range [_ k (.-Addrs x)]
+                    (.cover win (subslice env 0) m (conv uint64 (aget (.-I sfr) k)))))
                 (when (.-Call x)
-                  (windows (subslice env 0) m)
+                  (.set win (subslice env 0) m t (.-Base fr))
                   (when (!= (.-Sched (.-Sys p)) nil)
                     (aset env 21 0)))
                 (aset env 15 (.-Resume x))))))))
@@ -840,11 +861,42 @@
           (aset wl (+ i (len w) j) 0))
         (aset wl (+ i (- s 1)) (conv uint64 (len w)))))))
 
-(go/func windows "windows sets the context's four windows from the memory m: the stack's, the data's, the heap's, the read-only data's.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m]
-  (window env 0 (.-Stack m) true)
-  (window env 1 (.Slab m crt/Data) true)
-  (window env 2 (.Slab m crt/Heap) true)
-  (window env 3 (.-RO m) false))
+(go/type memWindows "memWindows are the slabs the context's four windows cover (CR12-P53): the first the stack's, the second and third any\nwritable slab's (the data's and the heap's to begin with), the fourth a read-only one's, for loads; turn counts the slabs\ncover put in the second and third.\n" (struct
+    ^{:tag (array 4 (* crt/Slab))} s
+    ^{:tag int} turn))
+
+(go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
+  (switch i
+    (case [0]
+      (when (and NativeWindows (!= t (.-Main (.-P t))))
+        (when [s (.Slab m base)] (!= s nil)
+          (return s)))
+      (return (.-Stack m)))
+    (case [1] (return (.Slab m crt/Data)))
+    (case [2] (return (.Slab m crt/Heap))))
+  (return (.-RO m)))
+
+(go/method set "set writes the context's windows, at an entry from Go (each its first slab) and after a call's step, which may have unmapped,\nremapped or grown any slab: one that the memory no longer has (its window would reach bytes the program gave back) gives its\nwindow to the first slab again.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base]
+  (range [i s (.-s w)]
+    (when (or (== s nil) (and (!= s (.Slab m (.-Base s))) (not NativeWindowsStale)))
+      (set! s (firstSlab m t base i))
+      (aset (.-s w) i s))
+    (window env i s (< i 3))))
+
+(go/method cover "cover gives a window to the slab that holds a, an address a load's, a store's, a copy's or a fill's step was given because no\nwindow held it (CR12-P53): a mapping of the program's (musl's malloc maps its groups), which every later access would step for.\nA writable slab takes the second and the third window in turn, a read-only one the fourth. Which slabs the windows cover\nchanges only which accesses step, never what one gives.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^uint64 a]
+  (let [s (.Slab m a)]
+    (when (or (== s nil) (< (len (.-B s)) 8))
+      (return))
+    (range [_ o (.-s w)]
+      ;; held: the step had another reason (the slab's last bytes, a NaN)
+      (when (== o s)
+        (return)))
+    (let [i 3]
+      (when (not (.-RO s))
+        (set! i (+ 1 (% (.-turn w) 2)))
+        (inc! (.-turn w)))
+      (aset (.-s w) i s)
+      (window env i s (< i 3)))))
 
 (go/method Enter ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr ^ci/Ctl l] (return (.Enter (.-eval b) fr l)))
 (go/method Has ^bool [^{:tag (* nativeBody)} b ^ci/Ctl l] (return (.Has (.-eval b) l)))
