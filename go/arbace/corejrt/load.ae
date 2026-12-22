@@ -2,7 +2,8 @@
 ;; its block, a region a block, a region that runs as a procedure (a closure's clause, a top-level form) a function whose frame
 ;; holds every value its operations and inline regions define, one slot each. A value is used through an expression (run.ae):
 ;; a slot of its own frame, of the frame one up, or d frames up; a constant (core.const) is no step and no slot, its value made
-;; once at load and given to every use (coremanaged's exLit, CR7-E6 (a)). A region inline in its function (scf.if, scf.loop,
+;; once at load and given to every use (coremanaged's exLit, CR7-E6 (a)), a name of its function's scope as a slot is
+;; (corejrt.ae's core.const writes a slot of its own function: queue 744). A region inline in its function (scf.if, scf.loop,
 ;; dc.prompt's two, dc.wind's three) yields into its operation's result; scf.continue writes its loop's block arguments. The
 ;; unit reaching the evaluator was judged by the kernel (arbace.kernel.clojure's judge-unit: printed, read back, the control
 ;; checker); an operation the evaluator has no step for is refused at load, naming it.
@@ -59,6 +60,12 @@
       (return (aget (.-V m) i))))
   nil)
 
+(go/func hasAttr "hasAttr is whether m has the attribute k, its value nil too (Clojure's contains?).\n" ^bool [^Map m ^string k]
+  (range [_ x (.-K m)]
+    (when (== x (conv any (conv Kw k)))
+      (return true)))
+  false)
+
 (go/func attrStr "attrStr is the attribute k of m as a string (a string, keyword or symbol), \"\" when absent.\n"
   ^string [^Map m ^string k]
   (let [v (attr m k)]
@@ -73,36 +80,48 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; scopes: a function's slots as it loads
 
-(go/type scope "scope is a function's frame as it loads: the scope around it, its values' slots, its size.\n"
-  (struct ^{:tag (* scope)} up ^{:tag (map string int)} slots ^int n))
+(go/type scope "scope is a function's frame as it loads: the scope around it, its values' slots, its size, its constants' values
+(queue 744: a constant is its function's, as corejrt.ae's core.const writes a slot of its function's frame; a name is in
+slots or in consts, never both).\n"
+  (struct ^{:tag (* scope)} up ^{:tag (map string int)} slots ^int n ^{:tag (map string any)} consts))
 
 (go/func newScope ^{:tag (* scope)} [^{:tag (* scope)} up]
-  (addr (lit scope :up up :slots (make (map string int)))))
+  (addr (lit scope :up up :slots (make (map string int)) :consts (make (map string any)))))
 
-(go/method def "def gives value nm the scope's next slot.\n" ^int [^{:tag (* scope)} s ^string nm]
+(go/method def "def gives value nm the scope's next slot (a constant of that name before it no longer seen, as corejrt.ae's
+def-slot! rebinds the name).\n" ^int [^{:tag (* scope)} s ^string nm]
   (let [i (.-n s)]
     (inc! (.-n s))
     (aset (.-slots s) nm i)
+    (delete (.-consts s) nm)
     i))
 
-(go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name (the dynamic ones' names), the mode;
+(go/method defConst "defConst makes value nm the constant v in the scope (a slot of that name before it no longer seen); a
+constant defined twice in one function is refused (CR9-26 (a)).\n" [^{:tag (* scope)} s ^string nm ^any v]
+  (when [(values _ dup) (aget (.-consts s) nm)] dup
+    (fail "core.const: %s defined twice" nm))
+  (delete (.-slots s) nm)
+  (aset (.-consts s) nm v))
+
+(go/type loader "loader is a unit's load: its own globals' vars by name (the dynamic ones' names), the mode;
 live: the control live-frame (CR9-39), a closure over the live frame inside a loop too. A Java unit's (java.ae, queue 722):
 java (corejrt.ae's cx :java), its world (cx :world, nil in a Clojure unit), keep (the control keep-values, CR9b-27), the
 last signal given to a label (nsig).\n"
-  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live
+  (struct ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live
           ^bool java ^any world ^bool keep ^int nsig))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
 arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels).\n"
   (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels))
 
-(go/method ref "ref is value nm's expression where scope s uses it: a constant's value, or its slot d frames up.\n"
+(go/method ref "ref is value nm's expression where scope s uses it: the innermost scope's that defines it (corejrt.ae's where), its
+constant's value or its slot d frames up.\n"
   ^expr [^{:tag (* loader)} l ^{:tag (* scope)} s ^string nm]
-  (when [(values v ok) (aget (.-consts l) nm)] ok
-    (return (addr (lit exLit :v v))))
   (let [d 0
         g s]
     (while (!= g nil)
+      (when [(values v ok) (aget (.-consts g) nm)] ok
+        (return (addr (lit exLit :v v))))
       (when [(values i ok) (aget (.-slots g) nm)] ok
         (switch d
           (case [0] (return (addr (lit exSlot :i i))))
@@ -334,7 +353,7 @@ or a :var.\n"
           (return (jrt/Float_ValueOf_F__Float (jrt/Float_ParseFloat_String__F (jrt/Str d))))))
       (fail "core.const :type %s" t))
     (when (!= (attr a "datum") nil)
-      (return (lang/RT_ReadString_String__O (jrt/Str d))))
+      (return (lang/RT_ReadString_String__O (wstr d))))
     (when [c (attrStr a "class")] (!= c "")
       (return (.Ref (classNamed c))))
     (when [v (attrStr a "var")] (!= v "")
@@ -356,10 +375,9 @@ or a :var.\n"
     (when (== (.-name o) "core.const")
       (when (!= (len (.-res o)) 1)
         (fail "core.const: one result"))
-      ;; inline: one value a name in the whole unit (the lowering's names are the unit's, each defined once)
-      (when [(values _ dup) (aget (.-consts l) (aget (.-res o) 0))] dup
-        (fail "core.const: %s defined twice" (aget (.-res o) 0)))
-      (aset (.-consts l) (aget (.-res o) 0) (constValue l a))
+      ;; inline, a name of its function's scope (queue 744): the Java lowering numbers each method's values from %1, and a
+      ;; nest's methods are one unit
+      (.defConst fs (aget (.-res o) 0) (constValue l a))
       (return nil))
     (range [i nm (.-res o)]
       (let [s (.def fs nm)]
@@ -549,7 +567,7 @@ var of its own, named but not interned (new Var(ns, sym), CR9-18's private globa
             (set! uo (addr f)))))
       (when (== uo nil)
         (fail "one unit.clojure expected, none found"))
-      (let [l (addr (lit loader :consts (make (map string any)) :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install :live live))]
+      (let [l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install :live live))]
         (range [_ rg (.-regions uo)]
           (collectNames l rg))
         (range [_ nm (.-order l)]

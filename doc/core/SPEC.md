@@ -7169,6 +7169,51 @@ then the same with `ARBACE_CORE_TWIN=off` (corejrt.ae on the twin's executable).
   is inside a synchronized method) and `monitor-method` (Handoff, Reentrant, StaticSync, ThisVsMethod).
 - *Recommended: (a);* (b) if a lowering of one ever diverges from the other's.
 
+### 24.13 The twin's review fixes (queue 744, branch twin-review-744-1218 from c1fd2f911, this host: arm64, light runs)
+
+An independent review of §24.11 (queue 744's task file) found two defects that only a run of the twin would show, and one latent;
+each is fixed by a commit of its own.
+
+**Constants are their function's** (HIGH). The twin kept every `core.const` in one map for the whole unit and refused a name
+defined twice in it, while the Java lowering numbers each method's values from `%1` and interp's `define!` puts a nest's methods
+in one unit: a class with two methods holding literals was refused (`core.const: %1 defined twice`), and worse, a constant of an
+earlier method was read for a later method's slot of the same name (its parameter, say) with no error. corejrt.ae's `core.const`
+writes a slot of its own function's frame. The twin now keeps a constant in its function's scope (`scope.consts`), and `ref` looks
+from the innermost scope out, a scope's constant or slot first: corejrt.ae's `where`, a constant being a slot there. A name is a
+constant or a slot of a scope, never both (the later definition wins, as `def-slot!` rebinds); a constant defined twice in one
+function is still refused (CR9-26 (a), now per function). A method's region starts a scope of its own, so each region's
+constants are its own, and a closure's clause sees its function's. This holds for Clojure units too, whose top-level forms
+corejrt.ae also compiles in scopes of their own.
+
+**The unit's text keeps every code unit** (HIGH). The text reached the twin as `(.String (jrt/ToString t))`, and jrt's String to Go
+turns a lone surrogate into U+FFFD; a Java string literal holding one (t04676, StringBuilder/Supplementary: 28 of its 92 string
+literals hold surrogates, 20 of them unpaired) reaches the unit as the raw code unit (`:datum (pr-str v)`, the unit printer's
+`pr-str`), so the twin's constant differed from the program's. The review offered the UTF-16 code units or WTF-8; the twin takes
+**WTF-8** (`unitText`, fn.ae): UTF-8 for every scalar value, a lone surrogate in the three bytes UTF-8 gives a unit of its size.
+The code units would need the reader, every name and every attribute of the twin rewritten over `[]uint16`, while WTF-8 equals
+UTF-8 wherever there is no lone surrogate, so the reader (which passes a string's bytes through) and every name stay as they
+were; only where a string becomes the runtime's again does the twin decode it (`wstr`: a constant's `:datum` before
+`RT.readString`, a string attribute handed to the world by `cljOf`). jrt's own `Str` and `String` are unchanged. The reader's
+`\uXXXX` escape of a surrogate writes its unit the same way, as Clojure's reader makes its char (the kernel's printer writes no
+such escape today). Both entries, `load-unit` and `load-java-unit`, take the text through `unitText`.
+
+**A label's signals are above the step's own** (LOW, latent). `javaStep` takes a labelled `scf.block`, `scf.loop` and
+`scf.continue` in any unit, and a label's signals came from the loader's counter, which `LoadJava` started at 15 but `Load` (a
+Clojure unit) at 0: a Clojure unit's first label would have broken with 1 (run.ae's yield) and its loops with 2 and 3 (return,
+continue), so a `core.return` inside a labelled loop was taken for its break. The Clojure lowering writes no `:label`, so no test
+moved. `sig` now gives a number above `sContinue` in every loader (`LoadJava`'s 15 dropped), corejrt.ae's fresh marker objects'
+property: no label's signal is a step's.
+
+**Malformed input, refused alike** (the review's note; no lowering writes any of it). Two of its three differences are aligned
+with corejrt.ae: `scf.block` takes a `:label` that is present whatever its value, nil too (`hasAttr`, corejrt.ae's `contains?`;
+before, the twin refused `:label nil`), and `scf.switch :default false` is refused (before, the twin took it for no default).
+The third stays, documented: a CR9 clause (`obj.closure` without `:iface`) inside a labelled region. corejrt.ae's `compile-fn`
+keeps the cx's `:labels`, so a `scf.break` or labelled `scf.continue` in the clause to a label outside it loads, and refuses when
+it runs ("a clause ended with no core.return": the label's marker leaves the clause); the twin's `clauseOf` starts with no
+labels and refuses it at load ("no such label around"). Both refuse such a unit, at load or at the break; aligning the twin
+would mean loading a unit it can only refuse later, so corejrt.ae's `:labels nil` in `compile-fn` (as `compile-java-fn` has it)
+is the alignment if one is wanted.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
