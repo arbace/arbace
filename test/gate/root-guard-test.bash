@@ -120,6 +120,16 @@ else
 fi
 [ ! -e "$S/run/control/x/.tmp/tmp" ] && no "control: no x/.tmp/tmp in the scratch directory" || ok "control: the write stayed in the scratch directory ($S/run/control/x/.tmp/tmp)"
 
+# 5. leftovers-1222 row 43 (/.tmp/tmp/rustc-pin.err written on 12-22 by a caller whose TMPDIR was "$X/.tmp/tmp" with X empty):
+#    rustc-pin.bash, whose functions write their errors under $TMPDIR, loads only with TMPDIR a work directory (arbace_work_dir):
+#    a TMPDIR under /.tmp (one that does not exist: nothing can be written), empty or unset refused, the checkout's taken
+rp() { (cd "$S" && root=$here; if [ "$1" = unset ]; then unset TMPDIR; else TMPDIR=$1; fi
+        . "$here/bin/lib/repr-rust/rustc-pin.bash" > /dev/null 2>&1 && declare -F rustc_pin_path > /dev/null); }
+for v in "/.tmp/root-guard-test-$$-none/tmp" "" unset; do
+  if rp "$v"; then no "rustc-pin.bash loaded with TMPDIR '${v}'"; else ok "rustc-pin.bash refused TMPDIR '${v}'"; fi
+done
+rp "$S" && ok "rustc-pin.bash loads with TMPDIR a work directory" || no "rustc-pin.bash refused TMPDIR $S"
+
 [ "$(ls -la /.tmp 2>&1)" = "$slash_before" ] && ok "/.tmp as it was: $slash_before" || no "/.tmp changed: $(ls -la /.tmp 2>&1)"
 echo "root-guard-test: $n checks, $bad failed"
 [ "$bad" = 0 ]
