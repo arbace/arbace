@@ -15939,6 +15939,21 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
   mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
 
+- **The review's F1: a type parameter's spelling shared** (the follow-up, 2026-12-22). `ty` named the declaration's own
+  type parameter first, with no look at the body's other types: a local type `T` in a nested block of `Shadow[T any]`
+  (goi `int64 main.T[int64] 6`, the evaluator `int64 int64 6`) and a type parameter named `int` beside len's int
+  (`Count[int any]`: goi `int 2`, the evaluator `int8 2`). The own type parameter is now taken only when the function's
+  table holds no other type of its spelling (`::ambiguous` there: add-type! puts the type parameter in it too, and
+  foreign-tparam? keeps another declaration's out); else the function is refused, class `type`, as CR11-G19 (a) refuses a
+  spelling two types share. A generic method's `:targs` resolve through the same `ty`. The 100 generic rows of §28.3 lose
+  none (the probe: all on the evaluator but genmeth2 and index2, as before). A type parameter named `any`, `string` or
+  `error` that a body uses beside the predeclared type is the same case; one the package's other functions name (main
+  converting to `any`) makes the package's spelling ambiguous, and that function is refused (CR11-G19 (a)). Fixture: the
+  refusals' sample test/core/kernel/go_refuse_sample (Shadow, Count, and `Fails[error any]` beside fmt.Errorf's error),
+  whose refused.txt names the functions the evaluator must refuse and their class: go-run-sample checks exactly those are
+  goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
+  and Count on the evaluator.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
