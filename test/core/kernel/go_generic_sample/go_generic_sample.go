@@ -80,6 +80,15 @@ type boxed[T any] interface{ ~struct{ V T } }
 
 func Wrap[W boxed[T], T any](v T) W { return W{V: v} }
 
+// a generic method (go1.27): its instance taken as a value
+func (s *Stack[T]) Each[U any](f func(T) U) []U {
+	var out []U
+	for _, v := range s.items {
+		out = append(out, f(v))
+	}
+	return out
+}
+
 // a local type of a generic body: one per instance (gc's mark[int], mark[string])
 func Local[A any]() any {
 	type mark int
@@ -102,4 +111,7 @@ func main() {
 	fmt.Println(First(c))
 	fmt.Println(Double([]celsius{1, 5}), len(Copy(map[string]int{"a": 1, "b": 2})), Wrap[struct{ V int }](8))
 	fmt.Printf("%T %T %v\n", Local[int](), Local[string](), Local[int]() == Local[string]())
+	st.Push("cd")
+	each := st.Each[int]
+	fmt.Println(each(func(s string) int { return len(s) * 10 }))
 }

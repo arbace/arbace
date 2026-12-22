@@ -26,7 +26,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare build-nested cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
+(declare build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -176,7 +176,7 @@
 (def ^:dynamic *u* nil)       ; the unit: {:idx :results :std}
 (def ^:dynamic *f* nil)       ; the function: its state (an atom)
 ;; GNU nested functions (CS321 (a)): the enclosing functions' states (atoms, outermost first), the nested functions of the
-;; top-level function being built (an atom: name -> {:key :name :depth :g}), and their code commands (an ArrayList)
+;; top-level function being built (an atom: name -> {:key :name :depth :sret}), and their code commands (an ArrayList)
 (def ^:dynamic *outer* [])
 (def ^:dynamic *nested* nil)
 ;; the nested functions registered, bound by nested-cdtors: an ArrayList of [:nfn KEY NAME]
@@ -1011,7 +1011,7 @@
   [^String n t]
   (or (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
 
-(declare flex-extra)
+(declare flex-extra int-of)
 
 (defn- obj-align
   "An object's alignment: its type's, raised by its alignment specifiers (the checker's :c/declared-align, 6.7.6;
@@ -1019,13 +1019,23 @@
   ^long [e t]
   (max (long (align-of t)) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1))))
 
+(defn- rounded-up
+  "The address node a rounded up to the alignment al (a itself when al is nil)."
+  [a al]
+  (if al (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al)))) a))
+
 (defn- mem-loc-addr
   "A frame object's address node: its offset's, rounded up to :align-up when the frame's 16 bytes are not enough."
   [loc]
-  (let [a (list 'fp (:off loc))]
-    (if-let [al (:align-up loc)]
-      (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al))))
-      a)))
+  (rounded-up (list 'fp (:off loc)) (:align-up loc)))
+
+(defn- frame-loc!
+  "A frame object's place of size bytes at the alignment al: the frame's base is 16-aligned (go/arbace/ci's Enter and Call), so an
+  object aligned more takes al - 16 bytes more and its address is rounded up at run time (queue 173)."
+  [^long size ^long al]
+  (if (> al 16)
+    {:loc :mem :off (frame-alloc! (+ size (- al 16)) 16) :align-up al}
+    {:loc :mem :off (frame-alloc! size al)}))
 
 (defn- bind-local!
   "A local object's place (6.2.4: automatic storage), or a static's, with the bytes its initializer gives a flexible array member."
@@ -1038,14 +1048,10 @@
                                                                 (second (anon-static :local (:name e))))}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
               (cond-> {:loc :vla :slot (new-slot! :i) :size (new-slot! :i)}
+                (> (obj-align e t) 16) (assoc :align-up (obj-align e t))
                 ;; a VLA a nested function uses (CS321 (a)): its address mirrored in the frame's memory
                 (contains? (:addressed @*f*) (:name e)) (assoc :mirror (frame-alloc! 8 8)))
-              (addressed? (:name e) t) (let [al (obj-align e t)]
-                                         ;; the frame's base is 16-aligned (go/arbace/ci's Enter and Call): an object aligned
-                                         ;; more takes al - 16 bytes more and its address is rounded up at run time (queue 173)
-                                         (if (> al 16)
-                                           {:loc :mem :off (frame-alloc! (+ (size-of t) (- al 16)) 16) :align-up al}
-                                           {:loc :mem :off (frame-alloc! (size-of t) al)}))
+              (addressed? (:name e) t) (frame-loc! (size-of t) (obj-align e t))
               :else (case (kind t)
                       :f {:loc :slot-f :k (new-slot! :f)}
                       {:loc :slot-i :k (new-slot! :i)}))]
@@ -1107,10 +1113,28 @@
         (let [off (:chain-off @(nth states lvl))]
           (recur (dec lvl) (list 'ld "u64" (if (= node '(fp 0)) (list 'fp off) (list 'adds node (list 'i off) 1)))))))))
 
-(defn- chain-store
-  "The effect giving the nested function nf its static chain (its parent's frame base) before a call or its address."
+(def nested-magic
+  "The first word of a nested function's trampoline (nested-addr): go/arbace/ci's nestedMagic."
+  0x656e696c6f6d6172)
+
+(defn- nested-addr
+  "The address of the nested function nf taken in the activation of its parent the current function reaches: gcc's
+  trampoline, 32 bytes of that activation's frame (one place a nested function a frame, so two takings in one activation are
+  equal), written here: nested-magic, the function's code address, the frame's base (its static chain) and the place of the
+  chain among its arguments (after a hidden result's address). go/arbace/ci's FuncAt reads them back. It dies with the
+  frame, however that ends (a return, a longjmp, a goto out)."
   [nf]
-  (list 'ei (list 'st "u64" (list 'g (:g nf)) (chain-to (dec (long (:depth nf)))))))
+  (let [d (dec (long (:depth nf)))
+        st (nth (conj (vec *outer*) *f*) d)
+        off (or (get-in @st [:trampolines (:name nf)])
+                (let [off (binding [*f* st] (frame-alloc! 32 16))]
+                  (swap! st assoc-in [:trampolines (:name nf)] off)
+                  off))
+        base (chain-to d)
+        at (fn [i] (if (= base '(fp 0)) (list 'fp (+ (long off) (long i))) (list 'adds base (list 'i (+ (long off) (long i))) 1)))]
+    (seq-node (vec (for [[i v] [[0 (list 'i nested-magic)] [8 (list 'fa (fn-id (:key nf) (:name nf)))] [16 base] [24 (list 'i (if (:sret nf) 1 0))]]]
+                     (list 'ei (list 'st "u64" (at i) v))))
+              {:k :i :n (at 0)})))
 
 (defn- outer-place
   "An enclosing function's local (CS321 (a)) as the current, nested function reaches it: in that frame's memory."
@@ -1123,9 +1147,7 @@
                   :static {:mode :mem :a (list 'g (:idx loc)) :t t}
                   :mem (let [base (chain-to d)
                              a (if (= base '(fp 0)) (list 'fp (:off loc)) (list 'adds base (list 'i (:off loc)) 1))
-                             a (if-let [al (:align-up loc)]
-                                 (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al))))
-                                 a)]
+                             a (rounded-up a (:align-up loc))]
                          {:mode :mem :a a :t t})
                   :vla (if-let [m (:mirror loc)]
                          (let [base (chain-to d)]
@@ -1241,7 +1263,7 @@
 (defn- rec-rtt "A variably modified record's rtt, once its definition ran in the function." [t]
   (when-let [^IdentityHashMap m (and *f* (:vmrecs @*f*))] (.get m (:rec (unq t)))))
 
-(defn- member-tfs
+(defn member-tfs
   "A definition's members' type forms, in the checker's member order (arbace.c.check's member-forms): a group's c/base
   replaced by the group's base form."
   [body]
@@ -1856,7 +1878,7 @@
         a (if static?
             (let [[k nm] (anon-static :clit "clit")]
               (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false) nm)))
-            (frame-temp t))
+            (mem-loc-addr (frame-loc! (size-of t) (align-of t))))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
       (do (add-init! (init-cmd *f* stores))
@@ -1924,7 +1946,7 @@
                          (place-load (place f))
                          {:k (kind (:t r)) :t (:t r) :n (const-node (:v r) (:t r) (or (:ld r) (:dec r)))})
         (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (do (sym-attr! e) (fn-ref e)))}]
-                                    (if-let [nf (nested-of e)] (seq-node [(chain-store nf)] x) x))
+                                    (if-let [nf (nested-of e)] (merge x (nested-addr nf)) x))
         (and (nil? e) (:builtin r)) (refuse :builtin "the builtin " (:builtin r) " as a value")
         :else (let [pl (place f)
                     x (place-load pl)]
@@ -1987,7 +2009,7 @@
                    (cond
                      (and (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (= :fn (:kind (:entry ra))))
                      (let [x {:k :i :t t :n (list 'fa (do (sym-attr! (:entry ra)) (fn-ref (:entry ra))))}]
-                       (if-let [nf (nested-of (:entry ra))] (seq-node [(chain-store nf)] x) x))
+                       (if-let [nf (nested-of (:entry ra))] (merge x (nested-addr nf)) x))
                      (and (seq? a) (= 'arbace.core/deref (first a))) (assoc (ex-as (second a) :i) :t t)
                      :else (let [pl (if (and (seq? a) (= '-> (first a))) (arrow-place a) (place a))]
                              (when-not (= :mem (:mode pl)) (refuse :builder "the address of a register place " (pr-str a)))
@@ -2536,6 +2558,29 @@
       {:k (kind t) :t t :n (if (#{"inf" "huge_val"} w)
                              (const-node Double/POSITIVE_INFINITY t)
                              (nan-node t (= w "nan") (first args)))}
+    (if-let [wt (when-let [x (case nm ("__builtin_isnormal" "__builtin_isinf_sign") (first args) "__builtin_fpclassify" (nth args 5 nil) nil)]
+                  (let [at (unq (:t (res-of x)))] (when (= :w (kind at)) at)))]
+      ;; c-byval-1222: isnormal, isinf_sign and fpclassify of a wide operand by its own format's comparisons, none with a NaN (gcc
+      ;; raises nothing): the natives read a double, which a wide argument does not have, so fpclassify (1.0L / 3) was FP_ZERO
+      (let [[es x] (held (ex (last args)))
+            w (wty wt) n (:n x)
+            ;; the least normal number: a decimal format's 10^(1 - emax), a binary one's part-max's
+            lo (if-let [d (case (:k (under wt)) :dec32 "1e-95" :dec64 "1e-383" (:dec128 :dec64x) "1e-6143" nil)]
+                 (let [b (java.math.BigDecimal. ^String d)] (const-node (.doubleValue b) wt b))
+                 (second (part-max wt)))
+            -lo (list 'wneg w lo)
+            inf (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) -inf (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt))
+            ord (list 'wcmp "eq" w n n)
+            big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n -lo))]
+        {:k :i :t chk/t-int
+         :n (list 'seq es
+                  (case nm
+                    "__builtin_isinf_sign" (list 'if inf '(i 1) (list 'if -inf '(i -1) '(i 0)))
+                    "__builtin_isnormal" (list 'and ord (list 'and (list 'lnot (list 'or inf -inf)) big))
+                    (let [[c-nan c-inf c-normal c-sub c-zero] (mapv #(:n (conv (ex %) chk/t-int)) (butlast args))]
+                      (list 'if (list 'lnot ord) c-nan
+                            (list 'if (list 'or inf -inf) c-inf
+                                  (list 'if big c-normal (list 'if (list 'wtest w n) c-sub c-zero)))))))})
     (if-let [wt (and (seq args) (re-matches #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)" nm)
                      (= :w (kind (:t (res-of (first args))))) (let [at (:t (res-of (first args)))] (when (or (q128? at) (dec? at)) at)))]
       ;; queue 522: fabs and the classification builtins of a _Float128 or decimal operand, inline (the natives take doubles)
@@ -2593,7 +2638,13 @@
          :n (list 'i (case (:k at)
                        :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
                        :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13 :fn 10 -1))})
-      ("__builtin_alloca" "__builtin_alloca_with_align" "alloca") {:k :i :t t :n (list 'alloca (:n (conv (ex (first args)) chk/t-ulong)))}
+      ;; __builtin_alloca_with_align's alignment a constant, in bits (a VLA's rule: vla-alloc)
+      ("__builtin_alloca" "__builtin_alloca_with_align" "alloca")
+      (let [al (if (= "__builtin_alloca_with_align" nm) (quot (int-of (second args)) 8) 16) n (:n (conv (ex (first args)) chk/t-ulong))
+            n (if (> al 16) (rounded-up (list 'alloca (list 'bin "add" "u64" n (list 'i (- al 16)))) al) (list 'alloca n))
+            ms (goto-marks)]
+        {:k :i :t t :n (if (empty? ms) n
+                         (let [s (new-slot! :i)] (list 'seq (into [(list 'ei (list 'is s n))] ms) (list 'il s))))})
       "__builtin_constant_p" {:k :i :t chk/t-int :n '(i 0)}
       "__builtin_object_size" {:k :i :t t :n (list 'i (if (#{0 1} (some-> (second args) lit-res :v)) -1 0))}
       "__builtin_dynamic_object_size" {:k :i :t t :n '(i -1)}
@@ -2645,9 +2696,12 @@
       ;; queue 126: always the checker's constant; __atomic_is_lock_free's when it folded, else the native's call
       "__atomic_always_lock_free" {:k :i :t chk/t-bool :n (list 'i (or (:v r) 0))}
       "__builtin_clear_padding" (clear-padding-call (first args))
-      ("__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater")
-      (let [[a b] args xa (ex a) xb (ex b)
-            ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))
+      ("__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater"
+       "__builtin_isunordered")
+      (let [[a b] args
+            ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))]
+       (when-not (and (= nm "__builtin_isunordered") (not= :w (kind ot))) ; of doubles: the native
+      (let [xa (ex a) xb (ex b)
             fa (:n (conv xa ot)) fb (:n (conv xb ot))]
        (if (= :w (kind ot))
         ;; a software format (queue 522): quiet, so ordered only after both compare equal to themselves (== raises nothing)
@@ -2657,18 +2711,20 @@
               c (fn [o] (list 'wcmp o w A B))]
           {:k :i :t chk/t-int
            :n (list 'seq (vec (concat ea eb))
+                    ;; isunordered too (c-byval-1222: the native's conversion to double raised its exceptions)
+                    (if (= nm "__builtin_isunordered") (list 'lnot ord)
                     (list 'and ord (case nm
                                      "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                                      "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
-                                     (c "ne"))))})
+                                     (c "ne")))))})
         {:k :i :t chk/t-int
          :n (case nm
               "__builtin_isgreater" (list 'fcmp "gt" fa fb)
               "__builtin_isgreaterequal" (list 'fcmp "ge" fa fb)
               "__builtin_isless" (list 'fcmp "lt" fa fb)
               "__builtin_islessequal" (list 'fcmp "le" fa fb)
-              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))
-      nil))))))
+              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))))
+      nil)))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
@@ -3059,8 +3115,11 @@
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))
             rk (kind t)
-            nf (when (and direct e (not lib)) (nested-of e))]
-        (cond->> (case rk
+            ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
+            ;; result's address, which the call itself puts first)
+            nf (when (and direct e (not lib)) (nested-of e))
+            argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
+        (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
@@ -3071,9 +3130,7 @@
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
           :m (let [tmp (frame-alloc! (size-of t) (align-of t))]
-               {:k :m :t t :n (list 'call callee argns 1 tmp)}))
-          ;; a nested function's static chain set before its call (CS321 (a))
-          nf (seq-node [(chain-store nf)]))))))
+               {:k :m :t t :n (list 'call callee argns 1 tmp)}))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Initializers (6.7.11): the stores that give an object its initial value
@@ -3255,17 +3312,29 @@
     (list 'do [(list 'x (list 'ei (list 'vlarestore (nth *vla-stack* depth)))) jmp])
     jmp))
 
+(defn- goto-marks
+  "The effects after room taken on the C stack (a VLA's, alloca's) in a function its nested functions jump out to: the stack
+  pointer that such a goto gives back moved below the room (gcc's update_nonlocal_goto_save_area), in the jmp_buf of each
+  label (build-code's :nl-labels)."
+  []
+  (vec (for [[_ off] (:nl-labels @*f*)]
+         (list 'ecall (list 'fnref (fn-id "__arbace_goto_mark" "__arbace_goto_mark")) [(list 'ai (list 'fp off))]))))
+
 (defn- vla-alloc [vsize loc]
   ;; the VLA's size in bytes (its type elaborated: elab's :vsize) on the stack; the storage of the declaration's
   ;; previous execution, and of its block's previous entry, freed (CS106: ci's VlaAlloc, VlaMark)
-  (let [size (list 'is (:size loc) vsize)
-        set (fn [x] (let [st (list 'is (:slot loc) x)]
-                      (list 'x (list 'ei (if-let [m (:mirror loc)] (list 'st "u64" (list 'fp m) st) st)))))]
-    (if *vla-block*
-      (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
-            md (new-slot! :i) ed (new-slot! :i)]
-        (set (list 'vlalloc md ed l size)))
-      (set (list 'alloca size)))))
+  ;; (the stack is 16-aligned: a VLA aligned more takes the difference, its address rounded up, as frame-loc!'s: c-byval-1222)
+  (let [al (:align-up loc)
+        size (cond->> (list 'is (:size loc) vsize) al (list 'bin "add" "u64" (list 'i (- (long (or al 16)) 16))))
+        room (if *vla-block*
+               (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
+                     md (new-slot! :i) ed (new-slot! :i)]
+                 (list 'vlalloc md ed l size))
+               (list 'alloca size))
+        st (list 'is (:slot loc) (rounded-up room al))
+        st (list 'x (list 'ei (if-let [m (:mirror loc)] (list 'st "u64" (list 'fp m) st) st)))
+        marks (goto-marks)]
+    (if (empty? marks) st (list 'do (into [st] (map #(list 'x %)) marks)))))
 
 (declare local-decl*)
 
@@ -4083,16 +4152,28 @@
       (walk body))
     (set acc)))
 
-(defn- param-spec [e t]
-  (let [loc (bind-local! e t nil)]
+(defn- param-spec
+  "A parameter's place, where the call stores its argument: a slot, or an offset of the frame. An object aligned above 16 stands at
+  its offset rounded up (:align-up), which a call cannot name: its argument is stored in a place of its own and copied at entry
+  (:param-moves), c-byval-1222: it was stored at the offset not rounded, and read at the address rounded."
+  [e t]
+  ;; an aggregate SysV passes in memory (above 16 bytes) stands in a stack slot, 8-aligned whatever its type's alignment
+  (when (and (= :m (kind t)) (not (var-size? t)) (> (size-of t) 16)) (swap! *f* update :frame #(* 8 (quot (+ (long %) 7) 8))))
+  (let [loc (bind-local! e t nil)
+        off (when (= :mem (:loc loc))
+              (if (:align-up loc)
+                (let [o (frame-alloc! (max 8 (size-of t)) 16)]
+                  (swap! *f* update :param-moves (fnil conj []) (list 'x (list 'ei (list 'copy (mem-loc-addr loc) (list 'fp o) (size-of t)))))
+                  o)
+                (:off loc)))]
     (case (:loc loc)
       :slot-i (list 'pi (:k loc))
       :slot-f (list 'pf (:k loc) (if (f32? t) 1 0))
       :mem (case (kind t)
-             :m (list 'pm (:off loc) "" (size-of t))
-             :w (list 'pw (:off loc) (wty t))
-             :f (list 'pm (:off loc) (fty t) 8)
-             (list 'pm (:off loc) (ity t) 8))
+             :m (list 'pm off "" (size-of t))
+             :w (list 'pw off (wty t))
+             :f (list 'pm off (fty t) 8)
+             (list 'pm off (ity t) 8))
       (refuse :builder "a parameter's place"))))
 
 (def asm-natives
@@ -4910,7 +4991,7 @@
         :else cmd))))
 
 (defn- build-code
-  "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :g}, else nil)."
+  "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :sret}, else nil)."
   [f nf]
   (binding [*in-sx* false] ; a nested function's body is statements of its own, wherever it is defined
   (let [[_ nm ps & body] f
@@ -4930,11 +5011,12 @@
               *f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
                          :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl))) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
-      (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame
-            chain-pro (when nf
-                        (let [off (frame-alloc! 8 8)]
-                          (swap! *f* assoc :chain-off off :uname (:name nf))
-                          [(list 'x (list 'ei (list 'st "u64" (list 'fp off) (list 'ld "u64" (list 'g (:g nf))))))]))
+      (let [;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
+            ;; functions within it find it
+            chain-spec (when nf
+                         (let [off (frame-alloc! 8 8)]
+                           (swap! *f* assoc :chain-off off :uname (:name nf))
+                           [(list 'pm off "u64" 8)]))
             ;; this function's own nested functions, registered before its body is built (a call may precede the definition
             ;; through an `auto` declaration)
             kept (nested-kept body)
@@ -4945,7 +5027,7 @@
                     (when *nested-log* (.add ^ArrayList *nested-log* [(:nfn de) [(:idx *u*) un] un]))
                     (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
                                                       :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
-                                                      :kept (contains? kept (:name de)) :g (static-idx [:chain un] 8 8 false)}))))
+                                                      :kept (contains? kept (:name de)) :sret (= :m (kind (:ret (unq (:t de)))))}))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
             own (body-labels body)
@@ -4997,8 +5079,8 @@
             st @*f*
             _ (when *frames* (swap! *frames* assoc (or (:uname st) (:fn-name st)) (select-keys st [:frame :locals])))]
         (list 'code id (:ni st) (:nf st) (:frame st) (if (:variadic ft) 1 0) (if (f32? rt) 1 0)
-              (vec (if sret (cons (list 'pi sret) pspecs) pspecs))
-              (let [body (list 'do (-> (vec chain-pro) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
+              (vec (concat (when sret [(list 'pi sret)]) chain-spec pspecs))
+              (let [body (list 'do (-> (vec (:param-moves st)) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
         (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))

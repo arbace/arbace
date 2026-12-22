@@ -2827,6 +2827,8 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
     (crt's fixxfti, fixunsxfti, fistu64f): a < 0 ? -fixuns(-a) : fixuns(a); fixuns: the high word (UDItype)(a / 2^64), the
     rest's low word added. An unsupported encoding (an unordered compare) gives 8000000000000000 in both words, +infinity 0,
     0, each with FE_INVALID; 1.0 raises FE_INEXACT (its high word's conversion of 2^-64).
+    From 2^128 on (c-byval-1222, its merge's review), the low word's x - 2^63 is rounded by the x87: FE_INEXACT beside
+    FE_INVALID (`fistu64f` subtracts by qAddSub for its flag); 2^128 and -LDBL_MAX are the fixture's values 8 and 9.
   - `(_Float128)x` and `(_Float16)x`: __extendxftf2 and __truncxfhf2 read x87's bits as they stand, the integer bit unread
     (crt's qunraw): a pseudo-infinity an infinity, a pseudo-NaN a NaN of its fraction (FE_INVALID when its quiet bit is
     clear), an unnormal or a pseudo-zero the normal value of its exponent, a pseudo-denormal zero. x87 to double and float
@@ -2836,7 +2838,7 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
     bytes do not cover it.
   - The fixture test/core/kernel/native-x87u2.{c,nodes,core,out}: x87u2.c, its .out gcc's lines less lflag and ulflag (the
     flags of the conversions to long and unsigned long, item 476's, printed for gcc alone). At 32b898e53 crt differed on 35
-    of its 160 lines.
+    of its 160 lines (200 since c-byval-1222).
 
 **Item 453: the stress at yields and wide copies.** `--native-stack-move` (§23.8) moved Go's stack after each step only. A
 yield returned to the code after its Gosched, and a wide copy after its copy back, with no move, so an area on the stack
@@ -3638,3 +3640,213 @@ extra `)`, a text cut short, an id twice, an id too high or absent, wrong shapes
 > functions are shared by every program: it needs the templates to say which numbers are indices, since a displacement's
 > or an immediate's size depends on them; (c) no store. Built: (a), off by default. Recommended: leave it off, and (b) only if the
 > templates get relocations for another reason, as the executable's target does (§27).
+
+## 30. A register allocator over the templates (cr12-regs-1222): what slots cost, and the design
+
+CR12-P61 (b)'s allocator. This section to §30.5 was written and committed before the code; what was built is after it. The rules a
+slot obeys are SPEC.md §34.12's.
+
+### 30.1 What loads and stores of slots cost
+
+`test/core/kernel/regs-bench.c`: n-body, a radix-2 fft, a 96 x 96 matrix product, a sieve of 65536 and a spectral norm of 128, nothing linked,
+one unit. "Raw" is the unit as raised, "passed" after `passes --passes all`. amd64 (EPYC 7763, a shared host, load about 25), 2026-12-22.
+
+**User time**, ms, best of 5 interleaved runs. The native columns hold about 65 ms of loading:
+
+| | native, raw | native, passed | gcc -O0 | gcc -O1 |
+|---|---|---|---|---|
+| n-body | 1056 | 1015 | 143 | 39 |
+| fft | 660 | 621 | 56 | 21 |
+| matmul | 967 | 704 | 197 | 37 |
+| sieve | 399 | 346 | 96 | 49 |
+| spectral | 692 | 289 | 56 | 22 |
+
+gcc -O0 keeps every variable in memory too and is 3 to 10 times faster (loading left out), so "in memory" alone is not the cost: how often is.
+One turn of matmul's inner loop (passed) is 138 instructions, 27 of them slot accesses and 13 more the reload of the float slots' base from the
+context. gcc -O0 stores a variable; the templates store every operation's result. The sum goes slot 1, 13, 17, 1 in a turn: three stores
+each waited for by the next load, on a chain that also has the addition.
+
+**Where the program counter is**, by samples (ptrace on a child, about 300 to 3900 a run; a sample falls on the instruction that waits, often the one
+after the slow one, so these are shares of blame, not of time exactly). Passed units:
+
+| | slots (float, int, and the float slots' base) | the windows' tests | a value of the block's own | a named slot (a C variable) |
+|---|---|---|---|---|
+| n-body | 48% | 8% | 36% | 10% |
+| fft | 59% | 7% | not established (9 samples in that run) | |
+| matmul | 49% | 6% | 37% | 5% |
+| sieve | 22% | 18% | 8% | 16% |
+| spectral | 50% | 2% | 38% | 4% |
+
+The last two columns are a second run's, so they do not add to the first exactly. They answer the brief's question:
+
+- **A peephole within a block would win most of the float programs' slot traffic**: three quarters and more of it is on values an operation of a block makes
+  for the next one. P7 (b) holds such values already, but only integers, and only up to the next operation with an exit; every load, store and
+  float operation has one. So in a loop over an array it holds almost nothing.
+- **It would not win the loops' own variables**: the sieve's traffic is two thirds theirs, and matmul's sum still crosses memory once a turn.
+- **Neither touches the windows' tests**, 2 to 18%, nor the compare that becomes a 0 or 1 before its branch. They stay.
+
+So both, in this order: values held within a block across exits (step 1), then variables held through a loop (step 2), each measurable alone.
+
+### 30.2 The design
+
+**What a template takes.** Nothing new. Since P7 (b) an operand is a slot or `{:r REG}` not owned, on both ISAs, and every slot goes through four functions of
+an ISA (an integer or float slot, loaded or stored). A register that stands for a slot is known there. The walk, the choice of registers, the mapping
+and the write-backs are the neutral half's; an ISA gives its lists of registers and its moves.
+
+**Step 1, within a block.**
+
+- A value of class i or f used once in its block, by a table operation, by the region's yield or as a control operation's condition, stays in its register.
+- An exit no longer ends that. The slow path is out of line already (§15.3): there, and only there, the held values are stored, the exit taken, and
+  after it those still wanted are loaded again. The straight path stores nothing.
+- A result nobody reads is not stored on the straight path.
+
+**Step 2, through a loop.** A loop (`scf.loop`) is a region with a mapping, slot to register, fixed for the whole region:
+
+- Candidates are the integer and float slots the region reads or writes: named slots, and values made outside and used inside. Weight: accesses, times 8 a loop
+  level inside the region. Less the loads and stores the mapping costs at the region's edges and around its calls. The heaviest get registers.
+- At the region's entry the mapped slots are loaded; at each way out the ones the region writes are stored.
+- A loop inside has a mapping of its own. A slot in both keeps its register; at the inner edges only the difference moves.
+- There is no live-range analysis: a register holds one slot for the whole region. That wastes registers and cannot go wrong at a join.
+
+Compared with the alternatives (decision P100): a linear scan or a colouring over the function splits live ranges and shares registers better, and needs
+liveness through `goto`, a mapping at every join and moves on edges. With 3 to 4 integer registers to give on amd64, what matters is which slots of the hot
+loop get them, and weight answers that.
+
+**The registers on amd64.** Templates keep RAX, RCX, RDX and work in R8 to R11, RDI, R15. A region takes at most 3 of the last six, and R12 (the arena's top, which only
+calls read, and which the context holds too) when it has no call. Floats: X8 to X14, which no template names, for regions and held values. Go's ABIInternal lets
+any function change all of these, and nothing in Go reads them after a return.
+
+### 30.3 What each step off the native code must see
+
+| where | what is done |
+|---|---|
+| an evaluator step, hot (an operation without a template) | held and written slots stored before it, all mapped ones loaded after |
+| the slow path of a template (a window missed, a NaN, a division's trap) | the same, out of line |
+| a fault raised by such a step | the frame is right, since the step runs with everything stored; control does not come back |
+| a yield (a back edge's poll) | written slots stored between the poll's branch and the exit; the resume is a run of loads that falls into the loop's top |
+| the stack moved by Go's runtime | only during an exit; the prologue reads the slots' address again, and no register holds an address inside the frame |
+| a signal | Go's handler runs it at an exit, as before: native code is never preempted elsewhere |
+| a native call | as a step: stored before, loaded after (the callee uses every register); its arguments still go by slots |
+| `goto` out of a region | stored on the way, then the target region's own registers loaded |
+| `goto` into a region, `goto *`, setjmp and longjmp | no mapping: a region with a label something outside jumps to gets none, nor does a function with `cf.indirect-br`, `dc.prompt` or `dc.capture` |
+| an entry from Go or a native caller | at the body's start or a resume, where no mapping holds yet or the loads follow |
+
+**The loader's check** must take a poll's stub. A back edge is `dec r13; jne T; mov eax, YIELD; ret`, the yield resuming at T. It becomes: between the
+branch and the exit any number of stores into the frame's slots, and the resume at T or at a run of loads from the frame's slots that ends at T. Nothing
+else is taken, so a poll still leaves for Go within a bounded number of instructions.
+
+**Outside the first stage**: wide values (x87, SSE limbs) stay in their area; arguments in registers; registers kept over a function's straight code.
+
+### 30.4 The rules, and the mutant of each
+
+| rule | mutant |
+|---|---|
+| G1. A slot written in a region is stored before anything that reads the frame | `--regs-no-store`: a step reads a stale slot |
+| G2. After anything that may write the frame or change registers, every mapped slot is loaded | `--regs-no-load`: a callee's clobber; `--regs-no-reload`: a step's |
+| G3. Two slots never share a register in one region, nor does a held value take a region's | `--regs-share` |
+| G4. A back edge finds the mapping the loop's top expects, a yield's resume included | `--regs-edge`: the resume skips the loads |
+| G5. Leaving a region by any way stores what it wrote | `--regs-jump`: a `goto` out does not |
+| G6. A held value is not taken past a write of its slot | the value's slot is written once, by its own operation (SSA): nothing to break |
+| G7. A held copy of a variable (`flat.slot`) is its value when it was read, not the variable's register | `--regs-alias` |
+| G8. An operation the remaining temporaries do not suffice for is not lost: it runs with the region's registers put away | `--regs off` and on must give the same operations as steps |
+
+"A stale register after a store through a pointer" (the brief's mutant) needs a slot with an address, and none has one (SPEC.md §34.12): a variable whose address is taken is
+in the frame's memory, or promoted under §34.9's rules, whose own mutants hold that case. The fixture has the program all the same.
+
+### 30.5 Decisions (CR12-P100 to CR12-P104; none ruled)
+
+> **CR12-P100. What is allocated over what.** (a) Held values within a block, and one fixed mapping a loop, by weight. (b) A linear scan over the emitted order. (c) A
+> colouring of the hot loops. Recommended: (a); (b) when functions' straight code or register arguments are wanted, since it needs the liveness (a) does without.
+
+> **CR12-P101. Who writes back.** (a) Code: the stores and loads around each exit are instructions of the image. (b) A map an exit, applied by Go before and after the step
+> (P14 (b)). Recommended: (a). The loader and Go's loop stay as they are, the check decodes these instructions as any other, and the cost is code size on
+> paths rarely run.
+
+> **CR12-P102. The poll.** (a) The check widened to a stub of slot stores and slot loads. (b) A loop's registers stored at each turn, the check unchanged. Recommended:
+> (a): (b) gives back a store a turn for each variable the loop writes.
+
+> **CR12-P103. Calls.** (a) Everything stored before and loaded after, arguments by slots. (b) Arguments and results in registers. (c) Registers a callee keeps. Recommended:
+> (a) in this stage; (b) needs the entries' and the record's convention changed on both ISAs and is worth measuring after inlining (SPEC.md §34).
+
+> **CR12-P104. The switch.** `--regs off` emits what this branch's base emits, byte for byte; `--regs block` step 1 alone; `--regs loop` both. Which one is the default is the
+> proof's to say.
+
+### 30.6 As built
+
+`arbace.kernel.native.regs` plans (which values are held, which slots a region keeps, no instruction in it); arbace.kernel.native stores,
+loads and moves by the plan; each ISA adds its register lists and four functions. What differs from the design:
+
+- **A held copy of a variable** that nothing writes before the copy's use is the variable's own register (`steady`), so it costs no temporary. A
+  held operand read once by a template with no slow path gives its register to it.
+- **A function's body is a region too** when it has a loop of jumps outside every `scf.loop`. LLVM's crops (C++'s and Rust's with them) raise
+  every loop so, and without this step 2 did nothing for them: `mul` of llvm-time-matmul was the same code with `block` and `loop`. Its
+  accesses are weighted by the backward jumps around them, and it is taken to run once. Found by the measurement, not in the design.
+- **amd64**: R15 and RDI, R12 with no call, X8 to X14. Two temporaries stay free for the templates, not three: with three a loop could hold no value, and
+  `loop` gained nothing over `block`.
+- **arm64**: x15, x4, x3 (temporaries), x27 with no call, d24 to d31. A slot past an `ldr`'s immediate (4096) gets no register, since a poll's stub is made of
+  such loads. `checkPolls` takes the stub as checkX86 does.
+- `CORE_KERNEL_REGS` is the switch's default, for the commands that pass no flag. The emission's store (§28.4) has the switch in its key.
+
+**The judge**: `bin/core-kernel native-sample --only regs`, 28 judged, 0 failed (the whole `native-sample` has the rows too). Six of them hold that emit refuses
+by name a flag that is none of its own or without its value: before, a mistyped one gave the default's image in silence. regs-sample.c has a letter a rule: a slow path in a loop, calls, yields, gotos
+(out of two loops, back into one, Duff's device), copies read across a write, more variables than registers, a variable written through its
+address, values through control, returns from a loop, `goto *`, wide values, loops of jumps. off, block and loop give the evaluator's
+status; the other ISA's images are decoded; each mutant is caught by the letter named for it; a yield made to resume at its function's
+start is refused by the check.
+
+Beyond the fixture, on amd64 with `block` and `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J,
+V), c-sample, pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, LIST8, and llvm-time-matmul, llvm-time-sieve, llvm-bits. All with
+`loop` again, and rv-memparam, after the body's region was added. With the switch off, the images of regs-sample and native-sample are the base's (e64eb4a51) byte for byte on
+both ISAs, compared again on the final code. **arm64 is decoded, not run**: its runs are the Mac's.
+
+### 30.7 Measured (2026-12-22, amd64, a shared host, load about 34)
+
+User ms, the best of 5 interleaved runs, loading included (about 80 for the bench). regs-bench's long runs:
+
+| | evaluator, raw | evaluator, passed | native, raw | native, passed | passed, `block` | passed, `loop` | raw, `loop` | gcc -O0 | gcc -O1 |
+|---|---|---|---|---|---|---|---|---|---|
+| n-body | 9,643 | 7,330 | 1,205 | 1,080 | 520 | 405 | 388 | 154 | 46 |
+| fft | 5,004 | 3,326 | 815 | 701 | 240 | 264 | 269 | 63 | 16 |
+| matmul | 14,171 | 10,029 | 1,152 | 758 | 507 | 451 | 551 | 207 | 39 |
+| sieve | 8,098 | 5,887 | 421 | 390 | 286 | 312 | 363 | 105 | 45 |
+| spectral | 13,064 | 2,420 | 722 | 331 | 192 | 183 | 425 | 66 | 21 |
+
+(The evaluator's columns are one run each; `loop`'s are from before the body's region, which none of these functions has.) Whole programs with musl, their loading much larger:
+
+| | evaluator | off | `block` | `loop` |
+|---|---|---|---|---|
+| compcert/fft | 19,910 | 1,675 | 1,148 | 1,091 |
+| binary-trees 12 (one run) | 26,544 | 20,420 | 20,827 | 20,131 |
+| llvm-time-matmul | 5,265 | 1,358 | 923 | 833 |
+| the same after the passes | not run | 907 | not run | 715 |
+| llvm-time-sieve | 4,399 | 740 | 635 | 664 |
+| the same after the passes | not run | 519 | not run | 563 |
+
+The evaluator's column is one run. The LLVM rows are one interleaved series, in which a small program linked with musl took 163 to 184 to load and run.
+gcc's times for these programs were not taken.
+
+The other programs of LIST8 and llvm-bits run under a second, most of it loading: nothing to see. compcert/fft and binary-trees were timed before the body's
+region was added.
+
+- **`block` is most of the gain**: 1.4 to 2.9 times on the bench. `loop` adds to n-body and matmul (22 and 11% less time); on the other three it is
+  inside the noise, which is 10 to 20% here.
+- **Still 1.5 to 2.5 times gcc -O0 and 4.5 to 10 times -O1**, the better of the two modes, loading (82) left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
+  and its vector's address. What is: a window's test and a taken jump over each slow path, a compare made 0 or 1 and tested again, a move
+  before most operations.
+- binary-trees gains nothing: where its time goes was not established.
+- Code, on LIST8 and the three LLVM programs: 5 to 8% fewer instructions with `block`, 4 to 5% with `loop`.
+
+### 30.8 Decisions, after the proof (none ruled)
+
+> **CR12-P104, the default.** (a) `off` until native-sample whole, TORTURE62 and ci-run have passed with `loop` on both ISAs (`CORE_KERNEL_REGS=loop`), then `loop`. (b)
+> `loop` now. (c) `block`, the simpler half and most of the gain. Recommended: (a). Built: `off`.
+
+> **CR12-P105. Loops made of jumps.** (a) The whole body one region, weighted by the backward jumps around each access. (b) A region a loop found by its back edges, with a
+> mapping each. Recommended and built: (a). It needs no new edge; (b) is better for a function with several hot loops, and is the step before a
+> linear scan (P100 (b)).
+
+> **CR12-P106. What next.** (a) Slow paths out of line, after the function's end, and a compare joined to its branch: the inner loops' largest parts now. (b) A window's test
+> once a loop. (c) P100 (b). Recommended: (a). It needs the check to take a backward jump from a cold path to its resume.
+
+**Owed, after the goal**, with `CORE_KERNEL_REGS=loop`: `bin/core-kernel native-sample` whole on both ISAs, `bin/core-kernel native --only` LIST8 and TORTURE62, ci-run natively. An executable
+(§27) with the switch on was not built; there it leaves out R12, and a trap needs no store.
