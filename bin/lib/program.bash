@@ -111,14 +111,16 @@ host_compile() {
   (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
   (when (seq (:failed r)) (shutdown-agents) (System/exit 1)))
 ' "$nss" "$out"     > "$dir/host-compile$variant.ae"
-  local mem units stamp= path unsourced; mem=$(compile_memlimit); units=$(c2j_units_dir)
+  local mem units stamp= path unsourced st=0; mem=$(compile_memlimit); units=$(c2j_units_dir)
   path=${HOST_COMPILE_PATH:+$HOST_COMPILE_PATH:}$root
   [ -z "$units" ] || stamp=$(arbace_code_stamp "$path" "$root/go/arbace/jrt") || return 2 # before the sources load: what the units' key names
   rm -f "$dir/host-compile$variant.loads"
   (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_C2J_UNITS=$units ARBACE_CODE_STAMP=$stamp ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
      ARBACE_PATH=$path ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/host-compile$variant.image \
-     ARBACE_LOADED_LOG=$dir/host-compile$variant.loads "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 \
-    || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
+     ARBACE_LOADED_LOG=$dir/host-compile$variant.loads "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 || st=$?
+  # the caller's own log of loads (the gate's audit: a step's :never-loads, test/gate/loads.edn) has this compile's too
+  if [ -n "${ARBACE_LOADED_LOG:-}" ] && [ -f "$dir/host-compile$variant.loads" ]; then cat "$dir/host-compile$variant.loads" >> "$ARBACE_LOADED_LOG" || return 2; fi
+  [ "$st" = 0 ] || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
   # every namespace loaded from a source of ARBACE_PATH (review dh4-1220, M2's sibling): one the checkout has no source of was
   # read from the host's embedded copy, which a first build kept by its key (DH4) may hold from older sources, where a
   # build from scratch fails
