@@ -14,8 +14,8 @@
 #               line of another file, from which they moved apart: fnf, a macro's fn, and the three top-level forms that are no
 #               lists, "line 1", the driver's; and the five definitions given a line of 0 or less, whose lines are absolute); the tree the edited sources' storeless one
 #   (4) mutants of the key, both edges cut (sed over a copy of units.ae): a unit's text its definition's own (the macros' edge) and
-#               the calls' interfaces left out: the units (3) emits for those edits are kept, their namespaces' trees
-#               not the storeless ones, and ARBACE_C2J_UNITS_CHECK refuses the run
+#               the calls' interfaces left out: the units (3) emits for those edits are kept, their namespaces' files
+#               and no other's not the storeless ones, and ARBACE_C2J_UNITS_CHECK refuses the run
 #   (5) the store's bound (bin/lib/c2j-units.bash): the least recently used out first; its number test/gate/caches.edn's
 # Not a gate step (by hand: test/c2j/units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
@@ -129,9 +129,11 @@ must run mutedit "$W/mut:$W/edit-src" ARBACE_C2J_UNITS="$W/mutstore" UNITS_TEST_
 same base mutcold || bad "(4) the mutant's cold tree differs"
 stale=$(comm -13 <(of mutedit emitted) "$W/oracle" | tr '\n' ' ')
 same edit mutedit && bad "(4) the mutant's stale units were not seen: its tree is the storeless one's"
-grep -q 'aot_arbace_units_fx_iface' "$W/mutedit.diff" && grep -q 'aot_arbace_units_fx_macro' "$W/mutedit.diff" && ! grep '^diff' "$W/mutedit.diff" | grep -qv 'units_fx_\(iface\|macro\)' \
-  && ok "(4) both edges cut: kept stale $stale; the trees of units-fx-iface and units-fx-macro, and no other, differ from the storeless ones" \
-  || bad "(4) the mutant's tree: $(grep '^diff' "$W/mutedit.diff" | sed 's/.*aot_/aot_/' | tr '\n' ' '); kept stale: $stale"
+# (aot.edn, the run's report, counts the call sites: fewer in the stale units)
+differ=$(sed -n 's|^diff .*/||p' "$W/mutedit.diff" | sort | tr '\n' ' ')
+[ "$differ" = "aot.edn aot_arbace_units_fx_iface.ae aot_arbace_units_fx_iface__init.ae aot_arbace_units_fx_macro.ae aot_arbace_units_fx_macro__init.ae " ] \
+  && ok "(4) both edges cut: kept stale $stale; the files of units-fx-iface and units-fx-macro, and no other's (but the report's count of call sites), differ from the storeless ones" \
+  || bad "(4) the mutant's tree differs in: $differ; kept stale: $stale"
 run mutcheck "$W/mut:$W/edit-src" ARBACE_C2J_UNITS="$W/mutstore" UNITS_TEST_SRC="$W/edit-src" ARBACE_C2J_UNITS_CHECK=1 && bad "(4) ARBACE_C2J_UNITS_CHECK passed the stale units"
 grep -q "is not its emission's" "$W/mutcheck/log" && ok "(4) ARBACE_C2J_UNITS_CHECK refuses them: $(grep -o 'units: the kept output of unit [0-9]* of [^ ]* ([^)]*)' "$W/mutcheck/log" | head -1)" \
   || bad "(4) ARBACE_C2J_UNITS_CHECK said nothing ($W/mutcheck/log)"
