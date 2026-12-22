@@ -1019,3 +1019,30 @@ non-author review found no right run that would now fail, and four more holes of
 
 mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
 program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.
+
+## 2026-12-22 17:09 UTC: dh-line-1222 lands: the definition hashes DH1 to DH4, all reuse off
+
+By the user's ruling of 16:01 UTC (the line merges now with every reuse off, its proofs right after the core plan's engineering). dh-line-1222 (2c673eab2; doc/DEFINITION-HASH-SURVEY.md, doc/go/BUILD.md) holds four slices: DH1, c2j's lines relative to each unit, so that an edit above a definition does not change its text; DH2, c2j's store of
+translated units (arbace/c2j/units.ae); DH3's joints with j2g's store, which is on main since this afternoon; DH4, a first build that may take both from the last one. Reviewed by non-authors: DH1 and DH4 on 12-20, DH2 and DH3 today, each with its fix round.
+
+What is off: ARBACE_FIRST_BUILD is `off` by default and neither store gets a directory, so none is opened; no script, step or Makefile sets them. What is on from now, and unproven as compiled Go: the relative lines, and temporaries numbered per unit instead of per namespace. In a sample of 7 namespaces with their closures 22 of 88 sources have the same bytes as
+before and 66 differ in those numbers alone; the Go program and its executable change with them. Emission takes 9 to 10% longer. gate_key and every step that reads c2j move.
+
+Alternatives: to wait for the proofs (the ruling of 12-20, replaced today), which would hold clj-build-1222 and the builds from the core behind about ten hours of builds. Checks here: the author's (units-test, line-shift-test, first-build-test, the host compile check over the five namespaces, the core's judge of Clojure's namespaces in 269 s) and
+on the merged tree the three small gate tests. Owed, in this order: the gate's build with everything off, the fixpoint, the essential gate, line-shift-test on the new executable, the whole tree before and after; then the stores cold and warm. The exact list is in the author's report (the queue, dh-line-1222.md).
+
+## 2026-12-22 17:15 UTC: mc-js-1222 lands: JavaScript compiled through the core, the fourth managed world
+
+mc-js-1222 (60c3cb6bb; doc/core/SPEC.md §32.33 to §32.43): `bin/core-kernel managed-compile js` lowers a program's units by jsi onto the core and compiles each function into Go forms, linked with jsi's own runtime: closures, generators, async functions and generators, for-await, `with` and `using` included. The builder jsi's own ahead-of-time route
+uses for generators was split from its machine (go/arbace/js/rt), so that both routes share it. On its list of 1,038 test262 runs 996 equal jsi's and 42 fail to parse as their tests expect, none differs; on 388 more, every 36th of generators, async and iteration, none differs. Nothing runs on jsi's machine without being named.
+
+The non-author review found no wrong result of the new route in about 130 programs and one MEDIUM fault of jsi's own, older than the slice, cured in its own commit with three cases: import() of a module whose evaluation is asynchronous. The other findings were gaps in tests, closed with eight mutants. MC-51, a proposal: a function over 3,000 blocks
+stays on jsi's machine, named and counted, the rest of its unit compiled (the largest function in the lists has 78). On the merged tree: the 15 programs of its own list equal, none on jsi's machine; jsi's own ahead-of-time list 15 of 15 with its 10 controls. Owed at the final head: `managed-compile js essential`, js-run's essential list, the
+gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
+
+With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
+
+## 2026-12-22 17:19 UTC: fail-open-2-1222 lands
+
+fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
+status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
