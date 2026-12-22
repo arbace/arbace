@@ -1,0 +1,45 @@
+;; bin/core-kernel clojure-emit --links' run (doc/core/SPEC.md §33.9): c2j over what LINKS_NSS load (LINKS_SOURCES of it, else all)
+;; into LINKS_OUT, and LINKS_OUT/sites, a line each link site, sorted, for two runs to be compared. A script, not a namespace: c2j
+;; compiles the namespaces a run has loaded.
+(doseq [n (read-string (str "[" (System/getenv "LINKS_NSS") "]"))] (require n))
+(require 'arbace.c2j.main)
+
+(def frame-heads
+  "What the frame of a site is written with; any other code is the unit's judge's (arbace.kernel.cljemit-check)."
+  #{"longCast" "doubleCast" "longValue" "cast" "instance?" "nil?" "or" "and" "if"})
+
+(defn frame
+  "Form f of a site with its temporaries by their places (at), what is not the site's own as :code."
+  [at f]
+  (cond (contains? at f) [:t (at f)]
+        (symbol? f) (if (contains? #{'java.lang.Long 'java.lang.Object} f) f :value)
+        (seq? f) (let [h (when (symbol? (first f)) (arbace.string/replace (name (first f)) #"^\." ""))]
+                   (if (frame-heads h) (vec (cons h (map (partial frame at) (rest f)))) :code))
+        (coll? f) :code
+        :else f))
+
+(defn site-line
+  "Site s, its place in the link plan: who calls what, as what, each value the marker holds, the tree's classes its code names and
+  the code it is linked to."
+  [form-refs pkg-of plan s]
+  (let [at (zipmap (:as (:syms s)) (range)) acc (java.util.HashSet.)]
+    (form-refs (list 'c2j/link s) acc)
+    (pr-str (:caller s) (:var s) (count (:args s)) (.getSimpleName (class (:key s))) (:psig s) (:smask s) :out (boolean (:out s)) (:conv s)
+            :args (when (:binds s) (mapv (partial frame at) (:args s)))
+            :binds (mapv (fn [[t _]] [(at t :other) (str (:tag (meta t))) (boolean (:mutable (meta t)))]) (partition 2 (:binds s)))
+            :pri (mapv (partial frame at) (:pri s)) :spass (mapv (partial frame at) (:spass s)) :guard (frame at (:guard s))
+            :classes (vec (sort (filter pkg-of acc))) :linked (get plan (:id s)))))
+
+(let [out (System/getenv "LINKS_OUT") t0 (System/currentTimeMillis)
+      link-plan (resolve 'arbace.c2j.main/link-plan) form-refs (deref (resolve 'arbace.c2j.main/form-refs)) plan-of (deref link-plan)
+      lines (atom nil)
+      r (with-redefs-fn {link-plan (fn [sites classes fn-names tops pkg-of]
+                                     (let [plan (plan-of sites classes fn-names tops pkg-of)]
+                                       (reset! lines (sort (mapv (partial site-line form-refs pkg-of plan) sites)))
+                                       plan))}
+          (fn [] ((deref (resolve 'arbace.c2j.main/run)) out (seq (remove empty? (arbace.string/split (or (System/getenv "LINKS_SOURCES") "") #" "))))))]
+  (with-open [w (arbace.java.io/writer (str out "/sites"))] (binding [*out* w] (run! println @lines)))
+  (println "links:" (count (:compiled r)) "sources," (count @lines) "sites," (pr-str (:links r)) (- (System/currentTimeMillis) t0) "ms")
+  (doseq [[s m] (:failed r)] (println "links: not compiled:" s m))
+  (shutdown-agents)
+  (System/exit (if (seq (:failed r)) 1 0)))

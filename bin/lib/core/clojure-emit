@@ -1,13 +1,14 @@
 #!/bin/bash
-# bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST] [NS ...]: core to Java forms (CR9-2 (a);
+# bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --links] [NS ...]: core to Java forms (CR9-2 (a);
 # doc/core/SPEC.md §33). Each namespace (by default those of test/core/cljemit.edn) lowered onto the core (arbace.kernel.clojure,
 # with its facts), its unit printed and read back, compiled to Java forms by arbace.kernel.cljemit, and every form's code and
 # classes judged equal to those c2j's emitter makes of the same analyzed form, in the judge's normal form
 # (arbace.kernel.cljemit-check, §33.3); the counts as test/core/cljemit.edn records them; then, with no NS named, the controls:
-# units made wrongly, the difference each time named. On the tools' host alone: no build, no j2g. Exit 1 on a failure.
+# units made wrongly, the difference each time named, and --links. On the tools' host alone: no build, no j2g. Exit 1 on a failure.
 # --show NAME: both codes of the forms of the one NS defining NAME. --record: the record's lines.
 # --forms OUT: c2j's run over what the NSs load, those NSs compiled through the core, its forms into OUT (§33.6). ARBACE_C2J_CORE=1
 #   takes every source from the core, ARBACE_C2J_CORE= none (c2j's own run, to compare the links with).
+# --links [NS ...]: c2j's own run and the core's over what the NSs load (test/core/clojure/linkcycle's), every link site compared (§33.9).
 # --program DIR TEST: a program for bin/arbace-go --build-program DIR: the one NS's source as core-emit.NAME and its upstream test
 #   file TEST (.clj) run by its -main; the command it prints builds it, that source from the core (§33.6).
 set -uo pipefail
@@ -15,7 +16,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 export GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-6GiB} ARBACE_AOT_ROOT=$root
-usage() { echo "usage: bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST] [NS ...]" >&2; exit 2; }
+usage() { echo "usage: bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --links] [NS ...]" >&2; exit 2; }
 check() { arbace_tool -p "$root/test/core/clojure" -m arbace.kernel.cljemit-check "$1" "$root" "${@:2}"; }
 
 # forms OUT NS...: c2j's run as bin/lib/program.bash's host_compile makes it, the NSs through the core
@@ -38,6 +39,32 @@ forms() {
   local st=$?
   grep '^clojure-emit:\|^aot: ' "$w/log"
   if [ $st = 0 ]; then rm -rf "$w"; else grep -v '^image:' "$w/log" | tail -20 >&2; echo "clojure-emit: c2j's run failed ($w/log)" >&2; fi
+  return $st
+}
+
+# links [NS ...]: c2j's own run and the core's over what the NSs load, every link site compared (test/core/clojure/links.ae). With no
+# NS, over test/core/clojure/linkcycle: of its namespaces pa names pb's class, in the argument of a primitive call alone, so pb's
+# call of pa stays generic, whoever makes the units
+links() {
+  local w sw n exe st=0 out path=$root srcs="" a b
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  w=$(mktemp -d "$TMPDIR/clojure-links.XXXXXX") || return 1
+  [ $# -gt 0 ] || { path=$root/test/core/clojure:$root srcs="linkcycle/num.ae linkcycle/pa.ae linkcycle/pb.ae"; set -- linkcycle.num linkcycle.pb; }
+  for n in c2j core; do
+    sw=; [ $n = c2j ] || sw=${srcs:+linkcycle/}; [ $n = c2j ] || sw=${sw:-1}
+    (cd "$root" && GOGC=${GOGC:-200} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH=$path \
+       LINKS_NSS="$*" LINKS_SOURCES=$srcs LINKS_OUT=$w/$n ARBACE_PREPARE=$w/image ARBACE_C2J_CORE=$sw "$exe" "$root/test/core/clojure/links.ae") > "$w/$n.log" 2>&1 \
+      || { grep -v '^image:' "$w/$n.log" | tail -5; echo "clojure-emit: $n's run failed ($w/$n.log)"; return 1; }
+    grep '^aot: \|^links: ' "$w/$n.log" | sed "s/^/$n: /"
+  done
+  if cmp -s "$w/c2j/sites" "$w/core/sites"; then echo "links: $(wc -l < "$w/core/sites") sites, the same in both runs"
+  else echo "links: FAILED: the runs' sites differ ($w/c2j/sites, $w/core/sites):"; diff "$w/c2j/sites" "$w/core/sites" | head -8 | cut -c1-500; st=1; fi
+  [ -z "$srcs" ] || for n in c2j core; do
+    a=$(grep -lE 'linkcycle\.pb\.R\.' "$w/$n"/arbace/aot_linkcycle_pa*.ae | wc -l) b=$(grep -hoE 'linkcycle\.pa\$[a-z_]+' "$w/$n"/arbace/aot_linkcycle_pb*.ae | sort -u | tr '\n' ' ')
+    if [ "$a" -gt 0 ] && [ -z "$b" ]; then echo "links: $n: no cycle of linkcycle's packages: pb's call of pa is generic"
+    else echo "links: $n: FAILED: linkcycle's packages: $a files of pa name pb's R, pb's name ${b:-no class of pa}"; st=1; fi
+  done
+  [ $st != 0 ] || rm -rf "$w"
   return $st
 }
 
@@ -67,10 +94,11 @@ case ${1:-} in
   --record) shift; check record "$@"; exit ;;
   --show) [ $# -ge 3 ] || usage; check show "$3" "$2"; exit ;;
   --forms) [ $# -ge 3 ] || usage; shift; forms "$@"; exit ;;
+  --links) shift; links "$@"; exit ;;
   --program) [ $# = 4 ] || usage; shift; program "$@"; exit ;;
   --*) usage ;;
 esac
 check census "$@"
 st=$?
-[ $# -gt 0 ] || check control || st=1
+[ $# -gt 0 ] || { check control || st=1; links || st=1; }
 exit $st
