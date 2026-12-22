@@ -61,13 +61,24 @@
   [k]
   (when-let [^java.util.Set fs (cx :feats)] (.add fs k)))
 
+(defn- presumed
+  "Item 406: the line gcc names for the main file's raw line `ln` (the forms' :line, SPEC §10.3): the read's :line-map
+  (arbace.repr.c/line-map, from the `#line`s and linemarkers the preprocessor executed) applied; `ln` itself without one."
+  [ln]
+  (let [lm (cx :line-map)]
+    (if (and (seq lm) (integer? ln))
+      (let [[b p] (last (take-while #(<= (long (first %)) (long ln)) lm))]
+        (if b (+ (long p) (- (long ln) (long b))) ln))
+      ln)))
+
 (defn- err!
-  "An error of the reference's that the checker diagnoses."
+  "An error of the reference's that the checker diagnoses, at the presumed line of a main-file form (item 406: a `#line`
+  applied, as gcc's diagnostics are; *line* itself stays raw, as the forms' lines and the __extension__ lines are)."
   [^String msg]
   (let [^ArrayList es (cx :errors)]
     ;; c-tails: gcc stops at no count (-fmax-errors=0, its default): 100 cut c23-constexpr-3.c's line 161 on; a runaway's bound
     (when (< (.size es) 10000)
-      (.add es (str (when *unit* (str *unit* ":")) *line* ": " msg)))))
+      (.add es (str (when *unit* (str *unit* ":")) (if *unit* *line* (presumed *line*)) ": " msg)))))
 
 (defn- pedwarn!
   "A pedwarn of gcc's, an error under -pedantic-errors (CS132): only when the file's options ask for that, and not
@@ -5267,6 +5278,7 @@
   (let [c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
+                 :line-map (:line-map rd)
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
     (binding [*cx* c]
@@ -5308,7 +5320,7 @@
           (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui] (pedwarn! msg))))
       ;; the lexical pedantic notes (arbace.repr.c.pedantic), errors under -pedantic-errors
       (doseq [[ln msg always] notes]
-        (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str ln ": " msg))))
+        (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str (presumed ln) ": " msg))))
       (when results
         (let [cs (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs)))
               {lost true cs false} (group-by #(boolean (:lost (second %))) cs)]

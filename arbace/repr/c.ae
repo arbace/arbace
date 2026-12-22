@@ -101,6 +101,79 @@
                     full (-> (concat [:positions :full]) (with-meta {:c/head ""})))]
     {:ns (ns-name-of name) :file-form file-form :forms forms :units {}}))
 
+;; ---------------------------------------------------------------------------------------------
+;; The main file's presumed lines (item 406): `#line` and GNU's linemarkers, as gcc's diagnostics name them
+
+(defn- directive-end
+  "The offset of the line after the directive line whose `#` is at `off` of `bs`: past the first new-line that is neither
+  spliced by a backslash nor inside a block comment, a string literal or a character constant (translation phases 2 and 3);
+  nil when the file ends first."
+  [^bytes bs ^long off]
+  (let [n (alength bs)
+        at (fn ^long [^long i] (if (< i n) (long (aget bs i)) -1))
+        ;; a backslash, CRs and the new-line it splices: the offset after them, else nil
+        splice (fn [^long i] (when (= 92 (at i))
+                               (let [j (loop [j (inc i)] (if (= 13 (at j)) (recur (inc j)) j))]
+                                 (when (= 10 (at j)) (inc j)))))]
+    (loop [i off st :code q 0]
+      (when (< i n)
+        (if-let [j (splice i)]
+          (recur (long j) st q)
+          (let [c (at i)]
+            (case st
+              :code (cond (= c 10) (inc i)
+                          (and (= c 47) (= (at (inc i)) 42)) (recur (+ i 2) :block q)
+                          (and (= c 47) (= (at (inc i)) 47)) (recur (+ i 2) :line q)
+                          (or (= c 34) (= c 39)) (recur (inc i) :quote c)
+                          :else (recur (inc i) :code q))
+              :line (if (= c 10) (inc i) (recur (inc i) :line q))
+              :block (if (and (= c 42) (= (at (inc i)) 47)) (recur (+ i 2) :code q) (recur (inc i) :block q))
+              :quote (cond (= c 10) (inc i)
+                           (= c 92) (recur (+ i 2) :quote q)
+                           (= c q) (recur (inc i) :code q)
+                           :else (recur (inc i) :quote q)))))))))
+
+(defn line-map
+  "Item 406: the main file's presumed lines, from the directives the preprocessor executed (its `layer`; a directive of an
+  inactive group is none): `#line N` and `#line N \"FILE\"` (libcpp's do_line; N a digit sequence, C23's digit separators
+  dropped, or `__LINE__`, the directive's own presumed line) and GNU's linemarkers `# N \"FILE\" FLAGS...` (do_linemarker).
+  [[RAW N] ...] in the file's order: from the raw line RAW of the main file `bs` on, its lines are N, N+1, ... (`presumed`);
+  nil when the main file executes none. A `#line` whose number is a macro's is left out (the raw lines go on)."
+  [layer ^bytes bs]
+  (let [ds (sort-by :off (filter (fn [e] (let [d (str (:directive e))]
+                                           (and (some? (:off e)) (or (= d "line") (re-matches #"[0-9]+" d)))))
+                                 layer))]
+    (when (seq ds)
+      (let [starts (let [a (java.util.ArrayList.)]
+                     (.add a (long 0))
+                     (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
+                     (long-array a))
+            raw (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))
+            out (reduce (fn [m e]
+                          (let [d (str (:directive e))
+                                off (long (:off e))
+                                arg (if (= d "line") (second (re-find #"^\S*?\s*line\s+([^\s\"]+)" (str (:text e)))) d)
+                                n (cond
+                                    (nil? arg) nil
+                                    (= arg "__LINE__") (let [r (raw off)
+                                                             [b p] (last (take-while #(<= (long (first %)) r) m))]
+                                                         (if b (+ (long p) (- r (long b))) r))
+                                    :else (let [s (.replace ^String arg "'" "")]
+                                            (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
+                                              (let [v (Long/parseLong s)] (when (< v 2147483648) v)))))
+                                end (directive-end bs off)]
+                            (if (and n end (< (long end) (alength bs))) (conj m [(raw end) n]) m)))
+                        [] ds)]
+        (when (seq out) out)))))
+
+(defn presumed
+  "Item 406: the presumed line of the main file's raw line `ln` under a `line-map` (nil: `ln` itself)."
+  [lm ln]
+  (if (and (seq lm) (integer? ln))
+    (let [[b p] (last (take-while #(<= (long (first %)) (long ln)) lm))]
+      (if b (+ (long p) (- (long ln) (long b))) ln))
+    ln))
+
 (defn read-c
   "Reads the C file `name` (relative to (:base cfg)) with the configuration `cfg`
   (arbace.repr.c.host/config's) and the file configuration `fc`: {:ns :file-form :forms :units}, or
@@ -122,10 +195,10 @@
     (cond
       (:panic r) {:error [(str "panic: " (:panic r))] :class :panic}
       (and (not (:recovered r)) (or (seq (:errors r)) (:notree r)))
-      ;; the lexical pedantic notes are gcc's errors beside the parser's (CS143)
+      ;; the lexical pedantic notes are gcc's errors beside the parser's (CS143), at their presumed lines (item 406)
       {:error (vec (concat (:errors r)
                            (when (= :errors (:pedantic fc))
-                             (map (fn [[l m]] (str l ": " m))
+                             (map (let [lm (line-map (:layer r) bytes)] (fn [[l m]] (str (presumed lm l) ": " m)))
                                   (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))))))}
       :else
       (let [soft (when parse/*recover* (java.util.ArrayList.))
@@ -139,6 +212,9 @@
             c (cond-> c (seq soft) (assoc :parse-errors (vec (concat (:parse-errors c) soft))))
             ;; CS214 (R5): the directory the read's relative paths are against, for the checker to read a unit's own lines
             c (assoc c :base (:base cfg))
+            ;; item 406: the main file's presumed lines, when it executes a `#line` or a linemarker (the forms' :line stay raw,
+            ;; SPEC §10.3; the checker names the presumed line, as gcc)
+            c (if-let [lm (when-not (or (:refused c) (:error c)) (line-map (:layer r) bytes))] (assoc c :line-map lm) c)
             c (if (and (= :errors (:pedantic fc)) (not (:refused c)))
                 (assoc c :notes (concat (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))
                                         ;; CS150: gcc takes the first `__extension__` of `[[...]]` as its own and the second as an
