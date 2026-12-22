@@ -146,12 +146,13 @@ CONTROLS
         cp -r "$probes/$p" "$f" "$in/"
         for o in "$probes/$p"/*.out; do mains+=("$p.$(basename "$o" .out)"); done
       done
-      cp -r "$root/test/java/forms/t03209/." "$in/"
+      cp -r "$root/test/java/forms/t03209/." "$root/test/java/forms/t03208/." "$in/"
       find "$in" -type f ! -name "*.ae" -delete
-      J2G_CORE=a10,p,t03209. ARBACE_CORE_CONTROL=emit:late-read@t03209. program_j2g "$base_exe" "$work/j2g.log" "$work/prog.gen" --input "$in" --input "$base_aot" \
+      J2G_CORE_RECORDS=1 J2G_CORE=a10,p,t03209.,t03208. ARBACE_CORE_CONTROL=emit:late-read@t03209. program_j2g "$base_exe" "$work/j2g.log" "$work/prog.gen" --input "$in" --input "$base_aot" \
         && program_build_go "$base_exe" "$(host_arch)" "$work/go" "$work/prog" "$work/build.log" "$work/prog.gen/prog" \
         || { echo "FAIL compiled probes: no program ($work/j2g.log, $work/build.log)"; exit 1; }
-      grep "^j2g core: j2g's own" "$work/j2g.log" && { echo "FAIL compiled probes: bodies left to j2g"; st=1; }
+      # a record's methods call what no node of the program does: those j2g's reach has not are j2g's
+      grep "^j2g core: j2g's own" "$work/j2g.log" | grep -v '\.\(equals(Ljava/lang/Object;)Z\|hashCode()I\|toString()Ljava/lang/String;\): calls ' && { echo "FAIL compiled probes: bodies left to j2g"; st=1; }
       main() { # MAIN: its run on the program, WORK/run/MAIN.out and .err
         mkdir -p "$work/run/$1"
         (cd "$work/run/$1" && JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true timeout 120 "$work/prog" "$root/test/java/run.ae" --load none "$in" "$1" > "$work/run/$1.out" 2> "$work/run/$1.err")
@@ -161,9 +162,14 @@ CONTROLS
         if [ $a = 0 ] && [ "$k" -gt 0 ] && cmp -s "$probes/${m/.//}.out" "$work/run/$m.out"; then echo "ok   compiled $m: as recorded, $k of the core's bodies ran"
         else echo "FAIL compiled $m: status $a, $k of the core's bodies ran, $(diff "$probes/${m/.//}.out" "$work/run/$m.out" | grep -c '^[<>]') lines differ ($work/run/$m.out)"; st=1; fi
       done
-      ARBACE_PATH=$root/test/java/forms/t03209 JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true arbace_tool "$root/test/java/run.ae" --load files "$root/test/java/forms/t03209" t03209.EvalOrder > "$work/run/want.out" 2> "$work/run/want.err"
+      for t in t03209.EvalOrder t03208.EnumsRecords; do
+        ARBACE_PATH=$root/test/java/forms/${t%.*} JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true arbace_tool "$root/test/java/run.ae" --load files "$root/test/java/forms/${t%.*}" "$t" > "$work/run/$t.want" 2> "$work/run/$t.want.err"
+      done
+      main t03208.EnumsRecords; a=$?; k=$(sed -n 's/^j2g core body //p' "$work/run/t03208.EnumsRecords.err" | sort -u | grep -c '\.\(equals(Ljava/lang/Object;)Z\|hashCode()I\|toString()Ljava/lang/String;\)$')
+      if [ $a = 0 ] && [ -s "$work/run/t03208.EnumsRecords.want" ] && cmp -s "$work/run/t03208.EnumsRecords.want" "$work/run/t03208.EnumsRecords.out"; then echo "ok   compiled t03208.EnumsRecords: as at interp, $k of the core's record methods ran; j2g's: $(grep -c "^j2g core: j2g's own" "$work/j2g.log")"
+      else echo "FAIL compiled t03208.EnumsRecords: status $a ($work/run/t03208.EnumsRecords.out)"; st=1; fi
       main t03209.EvalOrder; a=$?
-      if [ $a = 0 ] && [ -s "$work/run/want.out" ] && hit=$(diff "$work/run/want.out" "$work/run/t03209.EvalOrder.out"); [ -n "${hit:-}" ]
+      if [ $a = 0 ] && [ -s "$work/run/t03209.EvalOrder.want" ] && hit=$(diff "$work/run/t03209.EvalOrder.want" "$work/run/t03209.EvalOrder.out"); [ -n "${hit:-}" ]
       then echo "ok   compiled emit:late-read: $(tr '\n' ' ' <<< "$hit" | cut -c1-150)"
       else echo "FAIL compiled emit:late-read: status $a, not found"; st=1; fi
       rm -rf "$work/prog.gen" "$work/go"
