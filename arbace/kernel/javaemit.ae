@@ -388,6 +388,16 @@
                (= 'dc.abort (:op ab)) (= [(:r mx)] (:in ab)) (= [(:r ts) e] (:in mx)))
       c1)))
 
+(defn- adapted
+  "The value and the interface's descriptor when scf.if o, whose test is the operation test, is a Clojure fn's conversion to a
+  functional interface (§24.21: an object of it as it is, an IFn adapted by the host's adaptFn, else cast), or nil."
+  [test {[a b] :rg :as o}]
+  (let [[is? inner y] (:ops b) [h k ad] (:ops (first (:rg inner))) v (first (:in test))]
+    (when (and (= 'scf.if (:op o)) (= 'obj.is (:op test)) (= [(:r test)] (:in o)) (= [v] (:in (first (:ops a))))
+               (= 'obj.is (:op is?)) (= [v] (:in is?)) (= "arbace.lang.IFn" (:class (:at is?))) (= 'scf.if (:op inner)) (= [(:r inner)] (:in y))
+               (= "arbace.lang.Compiler$CF$Host/adaptFn" (:member (:at ad))) (= [(:r h) (:r k) v] (:in ad)))
+      [v (cname->desc (:class (:at test)))])))
+
 (defn- catch-type [classes] (reduce env/lub (map t/internal->desc classes)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -534,7 +544,10 @@
     (case (:k ctx)
       :stmt nil
       :assign (when (and x (not (and (:flag ctx) (false? (:const x))))) (c/emit! (list 'set! (:var ctx) (as x (:desc ctx)))))
-      :return (#'c/method-return! (if x (as x (:method-ret c/*f*)) ::c/void)))))
+      :return (#'c/method-return! (cond x (as x (:method-ret c/*f*))
+                                        ;; what a call without a value gives a Clojure fn: nil
+                                        (and v (t/ref? (:method-ret c/*f*))) nil
+                                        :else ::c/void)))))
 
 (declare run!* structured! call! closure! serial!)
 
@@ -646,7 +659,7 @@
                   (c/decl! s (c/gotype ty) (when (seq in) (as (first in) ty)))
                   (c/use-sym! s)
                   (set-val! r {:place s :t ty}))
-    place.get (let [p (val-of (first in))] (when (pos? (used r)) (set-val! r (temp! {:x (:place p) :t (:t p)}))))
+    place.get (let [p (val-of (first in))] (when (pos? (used r)) (set-val! r ((if (ctl? "late-read") identity temp!) {:x (:place p) :t (:t p)}))))
     place.set (let [p (val-of (first in))]
                 (c/emit! (list 'set! (:place p) (as (second in) (:t p))))
                 (when (pos? (used r)) (set-val! r (temp! {:x (:place p) :t (:t p)}))))
@@ -1035,7 +1048,7 @@
                                    none? (contains? #{nil "V"} (get (:types *e*) r))]
                                (cond
                                  (and alone? (= 'scf.yield (:op nx))) (do (run (dissoc ctx :end :chain)) nil)
-                                 (and alone? (= 'core.return (:op nx))) (do (run (if none? {:k :stmt} {:k :return})) nil)
+                                 (and alone? (= 'core.return (:op nx))) (do (run (if (and none? (= "V" (:method-ret c/*f*))) {:k :stmt} {:k :return})) nil)
                                  (and alone? (= 'scf.break (:op nx)) (not= :stmt (:k (target-ctx (:label (:at nx))))))
                                  (let [tc (target-ctx (:label (:at nx)))]
                                    (run (dissoc tc :end :chain))
@@ -1055,6 +1068,11 @@
             (cond
               (and (= 'scf.if (:op o)) (= :not (if-shape o)))
               (do (pure! r {:x (list 'not (c/cond-expr (go (first in)))) :t "Z"}) (recur more))
+
+              (and (= 'obj.is (:op o)) (adapted o nx))
+              (let [[v d] (adapted o nx)]
+                (set-val! (:r nx) (temp! (c/expr (#'a/clj-arg-convert (assoc (go v) :type OBJ) d))))
+                (recur (rest more)))
 
               (and (= 'dc.prompt (:op o)) (accessor-call o))
               (let [ac (accessor-call o) [ow nm] (split-member (:member (:at ac))) s (c/tmp) ty (type-of r) x (val-of (first (:in ac)))

@@ -4,7 +4,12 @@
   of those nodes), both in the normal form, the first difference named. The packages are defined by the core (arbace.kernel.java's
   judge hook); nothing is built, and the world is the compilation's classes and those they name.
 
-  -main: judge ROOT OUT PACKAGE...   a line a class and a line a body that differs or is refused, the census; exit 1 on a FAILED one"
+  A body is equal; ordered, equal but for the named orders it needs (orders); derived, a record's equals, hashCode or toString,
+  which j2g writes in a form of its own; different, refused or failed.
+
+  -main: judge ROOT OUT PACKAGE...   a line a class and a line a body that is not equal, the census; exit 1 on a failed one or on
+  one the recorded table (test/core/kernel/java-emit.edn) has not. JAVAEMIT_DUMP=PART writes both forms of the bodies whose name
+  has PART; JAVAEMIT_TRACE=1 a failure's stack."
   (:require [arbace.kernel.java :as j]
             [arbace.kernel.javaemit :as je]
             [arbace.string :as str]
@@ -54,6 +59,8 @@
 
 (def ^:private new-re #"(?:.*_)?New(?:_.*)?|.*_ValueOf_.*|Concat|Box|RefArrayOf|ConstRefArray|New\w+Array|\w+ArrayOf|NewMultiArray|Str|Object_New")
 
+(def ^:private synthetic "The Go fields of captured values and the outer instance." #"\.-F_(val_.*|this_\d+)")
+
 (def ^:private object-method
   {".Equals_O__Z" "Equals" ".HashCode__I" "HashCode" ".ToString__String" "ToString" ".GetClass__Class" "GetClass"
    "Equals" "Equals" "HashCode" "HashCode" "ToString" "ToString" "GetClass" "GetClass"})
@@ -66,15 +73,29 @@
     :if (let [[_ _ a b] x] (boolean (and (peek a) (peek b) (leaves? (peek a)) (leaves? (peek b)))))
     false))
 
+(defn- without-tail
+  "Steps without the continue of loop l (or of the innermost, nil) where l's body ends anyway."
+  [l steps]
+  (let [x (peek steps)]
+    (cond (nil? x) steps
+          (and (= :continue (first x)) (contains? #{l nil} (second x))) (recur l (pop steps))
+          (= :if (first x)) (conj (pop steps) (with-meta [:if (x 1) (without-tail l (x 2)) (without-tail l (x 3))] (meta x)))
+          :else steps)))
+
 (defn- live-steps
-  "Steps without those no way reaches (N4: j2g writes a jump after an arm that already left), a block nothing breaks out of its steps."
+  "Steps without those no way reaches (N4: j2g writes a jump after an arm that already left), a block or loop nothing leaves by its
+  label its steps."
   [steps]
   (loop [[x & more] steps out []]
     (if (nil? x)
       out
       (let [x (with-meta (mapv (fn w [y] (cond (and (vector? y) (vector? (first y)) (:id (meta (first y)))) (live-steps y) (vector? y) (with-meta (mapv w y) (meta y)) :else y)) x) (meta x))
+            x (cond (and (= :labelled (first x)) (= :while (ffirst (nth x 2))))
+                    (let [[_ l [[_ ss c b :as w] & after]] x] (with-meta [:labelled l (into [(with-meta [:while ss c (without-tail l b)] (meta w))] after)] (meta x)))
+                    (= :while (first x)) (with-meta (update x 3 #(without-tail nil %)) (meta x))
+                    :else x)
             used? (fn [l] (some #(and (vector? %) (#{:break :continue} (first %)) (= l (second %))) (tree-seq coll? seq x)))]
-        (cond (and (= :block (first x)) (not (used? (second x)))) (recur (concat (nth x 2) more) out)
+        (cond (and (#{:block :labelled} (first x)) (not (used? (second x)))) (recur (concat (nth x 2) more) out)
               (and (= :if (first x)) (empty? (nth x 2)) (empty? (nth x 3))) (recur more out)
               (leaves? x) (conj out x)
               :else (recur more (conj out x)))))))
@@ -224,7 +245,11 @@
                 :else
                 (let [s (nm h)]
                   (cond
-                    (and (contains? @synth s) (= [:this] (expr (first as)))) (@synth s)
+                    ;; a synthetic field of an object there is, set once before its methods run: a value, in its constructor the one set
+                    (re-matches synthetic s) (let [o (expr (first as))]
+                                               (cond (and (= [:this] o) (contains? @synth s)) (@synth s)
+                                                     (contains? @nonnull o) [:fixed s o]
+                                                     :else (step! [:get-field s o])))
                     (str/starts-with? s ".-F_") (step! [:get-field s (expr (first as))])
                     (str/starts-with? s ".-") (let [v (expr (first as))] (if (= v [:this]) v [:embedded s v]))
                     (str/starts-with? s ".Self_") (let [v (expr (first as))] (if (= v [:this]) v [:self v]))
@@ -311,7 +336,7 @@
                                (let [f (nm (first p)) o (expr (second p)) w (expr v)]
                                  (step! [:put f o w])
                                  ;; a synthetic field of this (a captured value's, the outer instance's), set once: its value
-                                 (when (and (= [:this] o) (re-matches #"\.-F_(val_.*|this_\d+)" f)) (swap! synth assoc f w)))
+                                 (when (and (= [:this] o) (re-matches synthetic f)) (swap! synth assoc f w)))
                                (assign p (expr v))))))
                     aset (step! (into [:aset] (exprs as)))
                     if (branch (expr (first as)) (body-of (second as)) (if (nnext as) (body-of (nth as 2)) []))
@@ -389,6 +414,7 @@
 ;; the judge
 
 (def ^:private lines (atom []))
+(def ^:private verdicts "{BODY VERDICT} of the run." (atom {}))
 (def ^:private census (atom {:class (sorted-map) :body (sorted-map) :why (sorted-map)}))
 (def ^:private texts (atom []))
 
@@ -443,6 +469,7 @@
   (let [key (str (:name mm) (:desc mm)) r (get-in unit [:methods [n key]]) pkg (m/pkg n)]
     (when r
       (let [say (fn [v why & more] (swap! census update-in [:body v] (fnil inc 0)) (swap! census update-in [:why [v why]] (fnil inc 0))
+                  (swap! verdicts assoc (str n "." key) v)
                   (swap! lines conj (str (name v) " " n "." key ": " why (apply str more))) v)]
         (try
           (let [theirs (fn [as?] (try (emitted #(j2g-body pkg n mm) as?) (catch Throwable e {:error e})))
@@ -459,13 +486,15 @@
                             (set (filter #(or (not= (:steps x) (:steps (theirs #{%}))) (not= (:steps y) (:steps (ours #{%})))) orders)))
                     as? (first (filter eq? (subsets all)))]
                 (cond
+                  (and (nil? as?) (= :record-object-method (:derived mm))) (say :derived "record-object-method")
                   (nil? as?)
                   (let [[p a b u v :as df] (difference (:steps (theirs all)) (:steps (ours all)))]
                     (say :different (str (when (:derived mm) (str (name (:derived mm)) " ")) (why-of df)) " at " (pr-str p) "\n    j2g:  " (show u) "\n    core: " (show v)
                          "\n    in:   " (show a) "\n    and:  " (show b)))
                   (seq as?) (say :ordered (str/join " " (sort (map name as?))))
                   :else
-                  (do (when (not= (:types x) (:types y))
+                  (do (swap! verdicts assoc (str n "." key) :equal)
+                      (when (not= (:types x) (:types y))
                         (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0)))
                       (when (some #(and (vector? %) (= "J2g_Missing" (second %))) (tree-seq coll? seq (:steps x))) (swap! census update-in [:why [:missing "equal, with a part j2g's world lacks"]] (fnil inc 0)))
                       (swap! census update-in [:body :equal] (fnil inc 0)) :equal)))))
@@ -484,9 +513,18 @@
       (doseq [[_ dc _] classes
               :let [n (str/replace (:name dc) "." "/")
                     vs (keep #(body! unit n %) (concat (remove #(= "<clinit>" (:name %)) (:methods (a/decl n))) [{:name "<clinit>" :desc "()V" :flags 8}]))
-                    v (or (some (set vs) [:failed :j2g :refused :different :ordered]) :equal)]]
+                    v (or (some (set vs) [:failed :j2g :refused :different :derived :ordered]) :equal)]]
         (swap! census update-in [:class v] (fnil inc 0))
         (swap! lines conj (str "class " (name v) " " n " " (count vs)))))))
+
+(defn- known!
+  "The verdicts against the recorded table (test/core/kernel/java-emit.edn: {BODY [VERDICT REASON]}): a body different or refused
+  that is not in it, or in it with another verdict, is new; one in it that is equal is stale. True when there is none."
+  [root]
+  (let [table (read-string (slurp (str root "/test/core/kernel/java-emit.edn")))
+        bad (for [[b v] (sort @verdicts) :let [w (first (table b))] :when (not= w (when (#{:different :refused :j2g :failed} v) v))] [b v w])]
+    (doseq [[b v w] bad] (println (str (if (nil? w) "NEW " "STALE ") b ": " (name v) (when w (str ", recorded " (name w))))))
+    (empty? bad)))
 
 (defn- judge [root out pkgs]
   (alter-var-root #'j/judged (fn [f] (fn [& xs] (let [t (apply f xs)] (swap! texts conj t) t))))
@@ -500,7 +538,7 @@
   (spit out (str/join "\n" (conj @lines "")))
   (doseq [[k n] (sort-by (comp - val) (:why @census))] (println (str "  " n "  " (name (first k)) ": " (second k))))
   (println (str "javaemit-check: classes " (pr-str (:class @census)) ", bodies " (pr-str (:body @census))))
-  (and (seq @lines) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
+  (and (known! root) (seq @lines) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
 
 (defn -main [& [cmd root & args]]
   (case cmd
