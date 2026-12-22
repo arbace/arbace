@@ -264,6 +264,87 @@ the recoveries after the first error; `recover_fn_ptr_with_generics`'s finer cas
 (the message is the same in every branch, they decide only whether the error is returned or emitted, which
 matters inside a speculative parse); `recover_raw_ref_call_args`; the text-direction lints (warnings).
 
+## What the dump costs (queue 861, after-tag 185, 2026-12-20)
+
+Until 861 the dump verb needed about 10 KB of memory a token: stdarch's arm_shared/neon/generated.rs (557,487 tokens)
+took 6.58 GB, and 36,000 small functions (648,001 tokens, 1.67 MB) ran out of memory under `ulimit -v` 8 GiB.
+
+**Where it went.** The base's dump by stage, evaluated on stage 0 (arm64): the live heap each stage adds (after a
+collection, everything before it still held) and the process's peak RSS in the stage. The namespaces themselves hold
+about 455 MB. The files are the first items of neon/generated.rs, and the first of the small functions.
+
+| file | tokens | tokens, live | tree, live | facts, live | `out`'s forms, live | text, live | peak in `out` | peak in the text |
+|---|---|---|---|---|---|---|---|---|
+| neon | 24,963 | 18 MB | 11 MB | 0 | 61 MB | 6 MB | 740 MB | 917 MB |
+| neon | 49,923 | 43 MB | 49 MB | 0 | 141 MB | 11 MB | 929 MB | 1,347 MB |
+| neon | 99,868 | 142 MB | 67 MB | 36 MB | 348 MB | 23 MB | 1,373 MB | 2,142 MB |
+| neon | 199,888 | 184 MB | 221 MB | 53 MB | 720 MB | 46 MB | 2,155 MB | 3,233 MB |
+| functions | 24,985 | 21 MB | 53 MB | 0 | 37 MB | 5 MB | 821 MB | 898 MB |
+| functions | 49,987 | 49 MB | 147 MB | 0 | 133 MB | 9 MB | 1,142 MB | 1,344 MB |
+| functions | 99,991 | 147 MB | 223 MB | 0 | 266 MB | 19 MB | 1,517 MB | 2,092 MB |
+| functions | 199,999 | 179 MB | 491 MB | 0 | 650 MB | 38 MB | 2,470 MB | 3,327 MB |
+
+At 200,000 tokens that is about 1 KB a token for the tokens, 1.2 to 2.6 KB for the parsed tree, and 3.4 to 3.8 KB for the
+same tree as forms. Printing the forms and joining them allocates about 1.5 GB more at the peak, while all of that is held.
+
+**Now** (`arbace.repr.rust.native/dump-file`) neither the forms nor the text is made, and the tree is never held whole:
+- `write-out` writes a value of the parser as `pr-str` of `out`'s form would be, straight to the file.
+- `parse-file` takes a sink, which gets the crate's attributes and then each top-level item as it is parsed. The verb
+  walks the item for its facts, writes it and drops it. The Crate's `:items` are then `[]`.
+- The facts (`rsdump/mac-exprs`, `rsdump/meta`) come after the tree in the dump, so they are written to two files beside
+  it and appended at the end.
+- The dump has its own name only when it is whole: it is written as `FILE.edn.PID-N.part` (the process, its count of such
+  files), the facts as `.PID-N.mac-exprs` and `.PID-N.meta`, and renamed at its end. So jobs dumping one file at once do not
+  meet, and a write that fails leaves the earlier dump as it was. A job deletes its own files, also when it fails. What a
+  killed job left is deleted by the next one that writes into that directory: every such file whose process is no longer alive
+  (`sweep!`). The round trip's own directories are made anew each run.
+- The facts parse macro arguments as expressions, and most such errors mean only "not expressions". The walk now runs
+  inside the file's parse, so it runs with the file's error lists unbound (`*errs*`, `*stash*`, `*late*`).
+- The re-parse budget's sum runs across the items as before. A refusal met at an early item waits for the parse's end,
+  since a parse error anywhere in the file comes first.
+- `dump-forms` still gives the forms, for `native-check`, `native-errors` and the tests. Those still cost what the
+  table says.
+
+| file | before | now |
+|---|---|---|
+| neon/generated.rs, 557,487 tokens, a dump of 67 MB | 6.58 GB, 39 s | 1.56 GB, 26 s |
+| 36,000 functions, 648,001 tokens, 65 MB | out of memory | 1.56 GB, 43 s |
+| its first 11,111 functions, 199,999 tokens | 2.98 GB, 18 s | 1.08 GB, 15 s |
+
+The dumps are the base's byte for byte where the base makes one: these, and by SHA-256 the essential round trip's 8
+files and 200 drawn at random from rust-src and rustc's sources, also with `--full`. What is left is the tokens, about 1 KB each, held to
+the end because the parser looks ahead in them, and the collector's headroom over what is live (`GOGC` 200). These are peak
+RSS: under `ulimit -v`, which counts the address space stage 0 reserves, neon/generated.rs needs 3.5 GiB.
+
+**Not bounded:** one top-level item is still held whole as a tree, so a file that is a single module gains only the
+forms and the text: 199,999 tokens of functions inside one `mod a { }` take 2.12 GB.
+
+**The trees verb** without `--depths` (`native-check --trees`) writes an indentation quadratic in the nesting. It made
+that text in memory and ran out at 5.5 GB on `m!(` nested 9,990 deep. `write-file-trees` writes it as it is made: 1.35 GB
+of text (1,350,334,401 bytes) at a peak of 1.03 GB RSS, in 3 s to a digest. Its hash is that of the `--depths` text (2 MB)
+with each number replaced by as many blanks, and the trees of the same 208 files, in both formats, are the base's.
+
+**A verb that dies** (861's review, F1). The trees verb opened `FILE.tree` and `FILE.lines` before it read, so one that ran
+out of memory left both empty. The round trip ignores the verb's exit code (xargs gives 123 for a rejected file and for a
+death alike), and its judge took two empty trees for equal. Both ends hold now:
+- `trees-file` writes the two texts under other names, as the dump's, and renames them when both are whole, the tree last. A
+  dead verb leaves no tree, which the judge reports as `:no-original` or `:not-printed`.
+- `compare-file` refuses an empty tree, and empty or missing lines, on either side, the other's included, as
+  `:original-empty` or `:printed-empty`. `compare-crate` (the interface level) refuses an empty JSON the same way.
+
+**The checks** (test/rust/dump_memory_test.ae, run by bounds-test.bash):
+- the verb's file is `dump-forms`' forms printed, on texts of every kind, with the tokens, as an expression file, rejected
+  and deep, with macro arguments that are not expressions, and nothing else is left beside it;
+- the budget's refusal runs across the items and gives way to a later parse error;
+- the sink's items are not kept;
+- the trees' texts are the expected ones, in both formats;
+- under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions, the dump of one macro call of 150,000 tokens and the
+  indented trees of `m!(` 3,000 deep are written. The controls, the same made whole as before 861, run out of memory;
+- four jobs dump one file at once, and a dead process's files are removed where a living one's are kept;
+- the judges refuse what a dead verb leaves;
+- under a file-size limit the dump's file, one of its side files and the tree's text are each refused: the verb fails, the
+  earlier output stays, nothing is left beside it.
+
 ## The nesting bound (queue 845, after-tag 72, 2026-12-20)
 
 rustc's parser has no depth bound: it grows its stack (`ensure_sufficient_stack`). Before 845 the native reader had none either.
@@ -369,10 +450,58 @@ back equal in the full layout and overflows with either removed (the fix round's
 A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
 bound they are refused by name.
 
-**The bound does not cover nested macro calls' argument re-parses.** `mac-args` starts each call's parser at level 0, and
-the dump writes every nested call's arguments again (`rsdump/mac-exprs`). The work therefore grows with the square of the
-macro nesting, and no count spans it: a 6 KB file of 2,000-deep `m!(` exhausts 6.2 GB (Go's fatal out of memory, rc 2).
-This is the review's proposed item (after-tag 164).
+**Nested macro calls: a re-parse budget, not the bound (queue 850, after-tag 164).** Their total is bounded by the
+re-parse budget, not by the bound. The dump's facts (`facts`, the helper's Facts visitor) parse every macro call's
+arguments again with a parser of their own (`mac-args`, at level 0), a nested call's inside its caller's.
+`rsdump/mac-exprs` then writes each call's arguments whole, nested calls' token streams included, as the helper does. So
+the output grows with the square of the macro nesting, while the parse and the bound see one level a call: the re-parse
+itself is linear (a call's parser takes each nested call's arguments as one token tree, and parses them again only at
+that call), and the square is what `rsdump/mac-exprs` writes. Before 850, at b88f4294c, evaluated, with every form
+printed:
+
+| `m!(` nested | Time | Printed | Peak RSS | Result |
+|---|---|---|---|---|
+| 250 | 1.3 s | 8.4 M characters | 1.3 GB | read |
+| 500 | 5.0 s | 34 M characters | 2.8 GB | read |
+| 1,000 | 21 s | 137 M characters | 6.3 GB | read |
+| 1,500 | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+| 2,000 (6 KB) | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+
+A level count carried into the re-parse would not have bounded it: 2,000 calls are a few thousand levels, within the
+bound. Instead, the walk sums the tokens of every argument stream it parses again (a nested call's tokens counted at
+each call that holds them), which are the tokens the dump writes: the budget bounds the output, not the parse. Past the
+budget, before the next re-parse, the file is refused by name: `the macro calls' arguments are parsed again past the
+budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data `:rust-mac-budget`). The sum is per file read,
+across its items and inline modules; an out-of-line `mod x;` is a file of its own, read with a budget of its own. The
+converter (`bin/repr-rust read`'s second half) reports it under a label of its own, `the native reader's re-parse
+budget refused the file: error: ...`, not as the helper's failure, so the round trip never takes it for rustc's own
+rejection (850's fix round).
+- **The budget** is 100,000 tokens or four times the file's tokens, the larger.
+- **The deepest real inputs** (the 5,172 files of the bound's scan still on disk: rust-src's library/, hashbrown, libc,
+  test/rust/, the K2 line's c2r output) re-parse at most 29,437 tokens (stdarch's aarch64 neon/generated.rs) and at most
+  1.12 times their own tokens (std/tests/seq-compare.rs). rustc's compiler sources (the corpus rustc-1.99.1-compiler,
+  2,184 files under usr/src/rustc, scanned in 850's review and again in its fix round, the same) re-parse at most 3,700
+  tokens (rustc_mir_build/src/thir/print.rs) and at most 0.96 times their own (rustc_feature/src/accepted.rs), 0 errors.
+- **The 4× term's two edges** (850's review, M2; decision 80, the user, 2026-12-20: the budget stays at 4×, both edges
+  documented):
+  - a file mostly inside 5 or more nested paren or bracket macros is refused however shallow: a 268 KB data table,
+    `vec![` nested 5 deep around 40,000 elements (80,030 tokens), is refused past its budget of 320,120 tokens, which
+    the reader read in 15.2 s at 3.73 GB before it had the bound (history: no reader since 850 reads it); 4 levels read in
+    9.1 s at 1.10 GB;
+  - the budget scales with the file, so a large file admits about its own memory again in nesting: 8,800 small
+    functions (about 150,000 tokens) read at 1.06 GB, a 540-deep `m!(` alone is refused under the floor, and the two
+    together are admitted under 4× and read at 1.22 GB (peak RSS since 861; 3.03, 2.68 and 5.34 GB before it).
+  - The alternatives decision 80 did not take: 8× (up to 8 levels spanning the file, more memory admitted), or an
+    absolute cap, `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the
+    real maximum, 29,437, far inside it).
+- **The cost at the edge:** `m!(` nested 220 deep reads in 2.3 s and 0.81 GB peak RSS, everything printed. The 2,000-deep
+  and 9,990-deep files are refused in about a second, stage 0's start included (the dump verb's whole process, wall
+  time: `m!(` 2,000 deep 1.00 s at 0.78 GB peak RSS, and five functions each of `m!(` 200 deep 0.96 s at 0.80 GB, in
+  850's fix-round review; 1.2 to 1.5 s at 0.76 to 0.81 GB for these, `vec![` 2,000 deep and `m!(` 9,990 deep in its
+  small round), at about the peak RSS of any small file on stage 0, also under `ulimit -v 3 GiB`; stage 0 does not
+  start under 2 GiB.
+- The trees verb parses no macro arguments again. At 2,000 deep it reads in 1.5 s and 0.85 GB peak RSS; its text is
+  quadratic in the depth, as for any nesting.
 
 **The checks.** test/rust/bounds-test.bash (test/rust/bounds_test.ae) is run by rust-read-essential:
 - the edges under a bound of 50: 50 open delimiters read and 51 are refused; an else-if chain 50 levels deep reads and
@@ -391,6 +520,13 @@ This is the review's proposed item (after-tag 164).
 - every parser refusal's level one past the bound (the bound checked before the descent);
 - the trees verb names the parser's refusal as the dump verb does: `rsdump/error error: the parse nests beyond MAX-NEST
   (10000)`;
+- the macro calls' re-parse budget: the dumps of `m!(` and `vec![` nested 2,000 deep and `m!(` 9,990 deep refused by
+  name within 60 s; under a budget of 99, a call of 99 argument tokens reads and of 101 is refused, and under 98, the 99
+  are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it), one
+  item of `m!(` nested 12 deep (276 tokens) reads and two such items are refused, at the top level or each in a module
+  of its own (the sum the file's, not an item's or a module's: 850's fix round and its small round), and the converter
+  reports the refusal under its own label; a negative control with the budget lifted (a fourth, beside the bound's
+  three named last);
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
 - the read path at the default bound (851): 3,330 parentheses, 4,999 generic types and 9,990 of each of sixteen other
   shapes dumped, converted, written, checked, printed and compared as the round trip compares, the trees equal within 120 s

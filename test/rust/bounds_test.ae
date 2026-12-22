@@ -32,6 +32,13 @@
     form-text-flat, decorate, close-last) on forms 20,000 deep, and native first-diff's on forms 5,000 deep (quadratic).
     Mode read-path, a process of its own (bounds-test.bash's second run).
   - Every parser refusal's level is one past the bound (the bound checked before the descent).
+  - The macro calls' re-parse budget (queue 850, arbace.repr.rust.native/*mac-budget*): the native dump of `m!(` and
+    `vec![` nested 2,000 deep (6 KB, past 6 GB before 850) and 9,990 deep refused by name within 60 s; under a budget of
+    99 tokens, one call whose arguments are 99 tokens reads and 100 tokens are refused; under 300, a 20-deep `m!(`
+    (each call under 300, their sum past it) is refused, the same 20 deep read under the budget lifted (a control); and
+    the budget is the file's: one item of `m!(` nested 12 deep (276 tokens) reads under 300, two such items are refused,
+    at the top level or each in a module of its own;
+    the converter (bin/repr-rust read's) reports the refusal under its own label, not as the helper's failure.
   - REPR_RUST_MAX_NEST: values not decimal digits naming 1 to 2^63-1 refused by name, the variable named
     (test/rust/bounds-test.bash also runs this namespace with abc, 0 and 20 in the environment).
   - The negative controls, each by the same judge: the bound lifted, the 200-deep forms read (the refusal's judge
@@ -83,6 +90,19 @@
          (let [x (second (nat/dump-forms (.getPath f) 2024 false {"version" "1.99.1"} nil))]
            (if (and (seq? x) (= 'rsdump/error (first x))) [:rejected (second x)] [:read]))
          (finally (.delete f)))))
+
+(defn- convert-error
+  "The native reader's dump of text converted as bin/repr-rust read converts it (arbace.repr.rust's read-dump, through
+  files in TMPDIR, deleted): the report's :error, or nil"
+  [^String text]
+  (let [tmp (java.io.File. (or (System/getenv "TMPDIR") ".tmp/tmp"))
+        f (java.io.File/createTempFile "bounds-test" ".rs" tmp)
+        d (java.io.File/createTempFile "bounds-test" ".edn" tmp)
+        o (java.io.File/createTempFile "bounds-test" ".ae" tmp)]
+    (try (spit f text)
+         (spit d (apply str (map #(str (pr-str %) "\n") (nat/dump-forms (.getPath f) 2024 false {"version" "1.99.1"} nil))))
+         (:error ((requiring-resolve 'arbace.repr.rust/read-dump) (.getPath d) (fn [_] (.getPath o)) nil {}))
+         (finally (.delete f) (.delete d) (.delete o)))))
 
 (defn- trees-verdict
   "The native reader's trees verb on text (nat/file-trees, through a file in TMPDIR, deleted): its first line"
@@ -363,6 +383,45 @@
     (let [l (trees-verdict ((deep-forms "unary") 20000))]
       (check (= l (str "rsdump/error error: the parse nests beyond MAX-NEST (" stk/*max-nest* ")"))
              (str "the trees verb: 20,000 unary operators refused as the dump verb names it: " l)))
+    ;; the macro calls' re-parse budget (queue 850): the dump's facts parse each call's arguments again, a nested call's
+    ;; inside its caller's, so their tokens are summed and past the budget the file is refused by name
+    (let [nest (fn [open close k] (str "fn f() { let _ = " (rep open k) "x" (rep close k) "; }\n"))
+          refusal (fn [b] [:rejected (str "error: the macro calls' arguments are parsed again past the budget (" b " tokens)")])]
+      (let [call (fn [k] (str "fn f() { m!(" (str/join " + " (repeat k "x")) "); }\n"))] ; 2k - 1 argument tokens
+        (binding [nat/*mac-budget* 99]
+          (check (= [:read] (dump-verdict (call 50))) "a call of 99 argument tokens reads under a budget of 99")
+          (check (= (refusal 99) (dump-verdict (str "fn f() { m!(" (str/join " + " (repeat 50 "x")) ", x); }\n")))
+                 "a call of 101 argument tokens refused by name under a budget of 99"))
+        (binding [nat/*mac-budget* 98]
+          (check (= (refusal 98) (dump-verdict (call 50))) "a call of 99 argument tokens refused by name under a budget of 98")))
+      (binding [nat/*mac-budget* 300]
+        (check (= (refusal 300) (dump-verdict (nest "m!(" ")" 20)))
+               "`m!(` nested 20 deep (each call's arguments under 300 tokens, their sum past it) refused under a budget of 300"))
+      (binding [nat/*mac-budget* Long/MAX_VALUE]
+        (control (= (refusal 300) (dump-verdict (nest "m!(" ")" 20))) "the budget lifted, `m!(` nested 20 deep"))
+      ;; the budget is the file's, not an item's (850's fix round, the review's M1): two items, each under it alone, their
+      ;; sum past it (`m!(` nested 12 deep spends 276 tokens)
+      (let [item (fn [nm] (str "fn " nm "() { let _ = " (rep "m!(" 12) "x" (rep ")" 12) "; }\n"))]
+        (binding [nat/*mac-budget* 300]
+          (check (= [:read] (dump-verdict (item "f"))) "one item of `m!(` nested 12 deep (276 tokens) reads under a budget of 300")
+          (check (= (refusal 300) (dump-verdict (str (item "f") (item "g"))))
+                 "two items of `m!(` nested 12 deep (276 tokens each, 552 in all) refused by name under a budget of 300")
+          ;; across modules too (850's fix-round review, L1: a reset per module survived the two top-level items)
+          (check (= (refusal 300) (dump-verdict (str "mod a {\n" (item "f") "}\nmod b {\n" (item "g") "}\n")))
+                 "two modules, each one item of `m!(` nested 12 deep (552 tokens in all), refused by name under a budget of 300")))
+      ;; the converter reports the refusal by its own label, its text intact (the review's L3: it said "the helper failed:")
+      (binding [nat/*mac-budget* 300]
+        (let [e (convert-error (nest "m!(" ")" 20))]
+          (check (= (str "the native reader's re-parse budget refused the file: " (second (refusal 300))) e)
+                 (str "the converter reports the budget's refusal by its own label: " e))))
+      ;; the budget: 100,000 tokens for the 2,000-deep files (8,000 tokens), four times its 39,972 for the 9,990-deep one
+      (doseq [[what text b] [["`m!(` nested 2,000 deep (6 KB)" (nest "m!(" ")" 2000) 100000]
+                             ["`vec![` nested 2,000 deep" (nest "vec![" "]" 2000) 100000]
+                             ["`m!(` nested 9,990 deep" (nest "m!(" ")" 9990) 159888]]]
+        (let [t0 (System/nanoTime) v (within #(dump-verdict text) 60) secs (/ (- (System/nanoTime) t0) 1e9)]
+          (check (= (refusal b) v)
+                 (str "the dump of " what ": refused by name within 60 s, the process alive: " (if (= v ::late) "not within 60 s" (second v))
+                      (format " (%.1f s)" secs))))))
     ;; REPR_RUST_MAX_NEST's values
     (doseq [v ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
       (let [[r msg named] (max-nest-verdict v)]
