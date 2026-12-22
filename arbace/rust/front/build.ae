@@ -635,7 +635,9 @@
   (let [acc (atom *names*)]
     (letfn [(w [p] (when p
                      (when (= :binding (:k p)) (swap! acc assoc (:name p) (:var p)))
-                     (doseq [x (concat [(:sub p)] (map second (:subpatterns p)) (take 1 (:pats p)))] (w x))))]
+                     ;; (item 424, FP4: an array's or a slice's elements too, a destructuring assignment's `[a, b] = ..`)
+                     (doseq [x (concat [(:sub p)] (map second (:subpatterns p)) (take 1 (:pats p))
+                                       (:prefix p) [(:slice p)] (:suffix p))] (w x))))]
       (w thir-pat))
     (set! *names* @acc)))   ; the `self` parameter's binding (a derive's `self` paths carry no resolution)
 
@@ -4062,18 +4064,26 @@
             (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code m)))}))))))))
 
 (defn- check-mutability!
-  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594): within a run with no record, THIR (a function's, a closure's or a
-  static's body, with its PARAMS' patterns) of one of the program's own bodies (*unsafety-unit* bound): the first place
-  borrowed mutably or assigned that rustc's borrow checker finds not mutable (arbace.rust.front.mutability) refuses the body
-  with rustc's code, words and place (a macro's expansion's at its outermost call's site, *expn-sites*, as rustc's primary
-  span), {:refused :e0596} or {:refused :e0594}, which build-run raises to the program's refusal; a record's run and the
-  library's bodies are not checked"
+  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594; item 424, E0381): within a run with no record, THIR (a function's, a closure's, a
+  static's, a constant's or an inline const's body (item 426), with its PARAMS' patterns) of one of the program's own
+  bodies (*unsafety-unit* bound): the first place borrowed mutably or assigned that rustc's borrow checker finds not
+  mutable (arbace.rust.front.mutability) refuses the body with rustc's code, words and place (a macro's expansion's at its
+  outermost call's site, *expn-sites*, as rustc's primary span), {:refused :e0596} or {:refused :e0594}, which build-run raises to the program's refusal; a record's run and the
+  library's bodies are not checked. Item 424: and the first use of a binding not definitely initialized (E0381,
+  mutability/check-init), the first error by its place (rustc's borrowck emits its buffered errors sorted by span)"
   [thir params]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (when-let [e (first (mutability/check thir params))]
-      (let [sp (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))
-            what (str (:code e) ": " (:words e) " --> " (span-at sp))]
-        (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))}))))))
+    (let [at (fn [e] (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e)))
+          es (concat (mutability/check thir params)
+                     (mutability/check-init thir {:overflow (boolean (:check-overflow (st)))
+                                                  :uninhabited-adt? uninhabited-adt? :needs-drop? needs-drop?}))
+          k (fn [e] (let [sp (at e)]
+                      (cond (and (vector? sp) (= 4 (count sp))) (into [0 ""] sp)
+                            (and (vector? sp) (= 5 (count sp))) (into [0 (str (first sp))] (subvec sp 1))
+                            :else [1 "" 0 0 0 0])))]
+      (when-let [e (first (sort-by k es))]
+        (let [what (str (:code e) ": " (:words e) " --> " (span-at (at e)))]
+          (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))))
 
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
@@ -4114,9 +4124,9 @@
           (let [tx (mirror-expr x)]
             (check-types! tx t)
             (when-not (unsafety/fault? "const-init") (check-unsafety! tx [] :safe))   ; (queue 827: a const's or static's initializer, no fn signature: safe)
-            ;; item 312: a static's initializer borrow-checked as a fn's body (main's rustc, data/rf312's m1); a constant's not
-            ;; (not answered yet)
-            (when (#{:static :static-mut} kind) (check-mutability! tx []))
+            ;; item 312: a static's initializer borrow-checked as a fn's body (main's rustc, data/rf312's m1); item 426: a
+            ;; constant's too (data/rf312's m4: E0596 alone)
+            (check-mutability! tx [])
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4178,6 +4188,8 @@
                              :block-context [] :check-overflow true})]   ; (an inline const is BodyOwnerKind::Const: overflow checked)
           (let [tx (mirror-expr x)]
             (check-unsafety! tx [] (if (unsafety/fault? "inline-const") :block (hir-safety-at d (:hir-id e))))   ; (queue 827: its owner's context at the const block)
+            ;; item 426: an inline const's block borrow-checked as a constant's
+            (check-mutability! tx [])
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))

@@ -32,6 +32,13 @@
 //	                                    CORE_BOUND_CONTROL=pass-escape, pass-reentry, depth-N (the limit of
 //	                                    calls in flight), swap-args, fallback-c, fallback-scheme or fallback-ocaml
 //	boundrun duo-dump CORE OUT          its Scheme side dumped, as dump-side
+//	boundrun trio CORE MODE [--facts FILE] [--controls]
+//	                                    the program test/core/bound/trio.core (doc/core/SPEC.md §36.13): duo's worlds and
+//	                                    JavaScript's, on one agent of jsi's machine (trio.go), as duo's; MODE core (its
+//	                                    lowered unit attached by corejs) or composed (jsi's machine alone); the controls
+//	                                    duo's and fallback-js
+//	boundrun trio-dump CORE SCMOUT JSOUT
+//	                                    its Scheme side dumped, as dump-side, and its JavaScript side's IR (jsi lower's print)
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -90,6 +97,28 @@ func main() {
 			}
 		}
 		os.Exit(runDuo(os.Args[2], os.Args[3], facts, controls))
+	case "trio":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun trio CORE MODE [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		facts, controls := "", false
+		for i := 4; i < len(os.Args); i++ {
+			switch {
+			case os.Args[i] == "--controls":
+				controls = true
+			case os.Args[i] == "--facts" && i+1 < len(os.Args):
+				i++
+				facts = os.Args[i]
+			}
+		}
+		os.Exit(runTrio(os.Args[2], os.Args[3], facts, controls))
+	case "trio-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun trio-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpTrio(os.Args[2], os.Args[3], os.Args[4])
 	case "duo-dump":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
