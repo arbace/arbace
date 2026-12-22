@@ -1196,6 +1196,9 @@ and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is know
 no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need
 sync/atomic here.
 
+**Committed node programs** built before the mark (the clib libraries' nodes.ae, the kernel fixtures' .nodes) stay valid input: their
+volatile accesses are plain in them until each is built again.
+
 **Decisions** (none ruled by the user):
 
 - **CS-volatile-1** (doc/c/SPEC.md): which whole aggregates an expression statement reads. As built, gcc's rule by mode.
@@ -1220,7 +1223,8 @@ sync/atomic here.
 load beside one still shared) and the mutants `volatile-drop`, `volatile-merge`, `volatile-move`, `volatile-slot`;
 `native-exe-sample`'s volsig (a loop waits for what a SIGALRM handler writes; `volatile-merge` never ends) and vollv (92 lvalue forms
 against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c2r-volatile.c, its counts pinned, its
-plain printing refused by them.
+plain printing refused by them; the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
+opt-level 1 reads it once and the wait never ends).
 
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 
