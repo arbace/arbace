@@ -1030,3 +1030,14 @@ before and 66 differ in those numbers alone; the Go program and its executable c
 
 Alternatives: to wait for the proofs (the ruling of 12-20, replaced today), which would hold clj-build-1222 and the builds from the core behind about ten hours of builds. Checks here: the author's (units-test, line-shift-test, first-build-test, the host compile check over the five namespaces, the core's judge of Clojure's namespaces in 269 s) and
 on the merged tree the three small gate tests. Owed, in this order: the gate's build with everything off, the fixpoint, the essential gate, line-shift-test on the new executable, the whole tree before and after; then the stores cold and warm. The exact list is in the author's report (the queue, dh-line-1222.md).
+
+## 2026-12-22 17:15 UTC: mc-js-1222 lands: JavaScript compiled through the core, the fourth managed world
+
+mc-js-1222 (60c3cb6bb; doc/core/SPEC.md §32.33 to §32.43): `bin/core-kernel managed-compile js` lowers a program's units by jsi onto the core and compiles each function into Go forms, linked with jsi's own runtime: closures, generators, async functions and generators, for-await, `with` and `using` included. The builder jsi's own ahead-of-time route
+uses for generators was split from its machine (go/arbace/js/rt), so that both routes share it. On its list of 1,038 test262 runs 996 equal jsi's and 42 fail to parse as their tests expect, none differs; on 388 more, every 36th of generators, async and iteration, none differs. Nothing runs on jsi's machine without being named.
+
+The non-author review found no wrong result of the new route in about 130 programs and one MEDIUM fault of jsi's own, older than the slice, cured in its own commit with three cases: import() of a module whose evaluation is asynchronous. The other findings were gaps in tests, closed with eight mutants. MC-51, a proposal: a function over 3,000 blocks
+stays on jsi's machine, named and counted, the rest of its unit compiled (the largest function in the lists has 78). On the merged tree: the 15 programs of its own list equal, none on jsi's machine; jsi's own ahead-of-time list 15 of 15 with its 10 controls. Owed at the final head: `managed-compile js essential`, js-run's essential list, the
+gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
+
+With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
