@@ -8,6 +8,7 @@
 #   K2_STD=1    the module std-linked (build-run batch's --std): undefined functions declared, linked from musl by ci, not
 #               stubbed to abort (run-built's no_std default)
 #   K2_WORK=D   the work directory's name under .tmp/k2probe/ (default work)
+#   K2_DIR=D    the work directory itself, an absolute path (queue 827: c2r-controls' unsafety probes, under its own work)
 #   K2_BUILT=1  the program's bodies as MIR building leaves them (run-built's default); else (since G1-G2) through the 21 passes to
 #               runtime MIR's SimplifyCfg-pre-optimizations, as rsi-build's route takes them (BUILD_PASS; the exported core bodies
 #               are runtime MIR too)
@@ -16,6 +17,11 @@
 #               there (K2_CORE_FILE: another export file)
 # A probe with a line `// expect: refused WORDS` is a negative control (G8's s04: a program rustc refuses, E0080): its line
 # then ends `control: refused, as it must` when the front refused it with WORDS, else `control: FAIL (..)`, and the exit is 1.
+# `// expect: failed WORDS` the same for the pipeline's failure (`the pipeline failed (..WORDS..`: queue 827's u14, inline
+# assembly the unsafety check passes and MIR building refuses); `// expect: ready` a positive control (queue 827's twins): the
+# front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1. `// expect: line
+# WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
+# codegen refuses, rust-front's const evaluation's gap).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -24,7 +30,7 @@ ulimit -v "${K2_ULIMIT:-$((8<<20))}"
 . bin/lib/tools.bash
 . bin/lib/repr-rust/front-records.bash
 work=$root/.tmp/rust-front
-bw=$root/.tmp/k2probe/${K2_WORK:-work}; mkdir -p "$bw"
+bw=${K2_DIR:-$root/.tmp/k2probe/${K2_WORK:-work}}; mkdir -p "$bw"
 stubs=$bw/stubs; mkdir -p "$stubs"
 for t in rustc rustdoc cargo gcc cc clang; do printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$stubs" > "$stubs/$t"; chmod +x "$stubs/$t"; done
 : > "$stubs/stubs.log"
@@ -67,6 +73,22 @@ for n in "${names[@]}"; do
     if [[ $got == *"refused ($exp"* ]]; then echo "$n	control: refused, as it must: ${got#run-built: $n: }"
     else echo "$n	control: FAIL (not refused with $exp: ${got:-no line})"; ctl=1; fi
     continue
+  fi
+  if exp=$(sed -n 's|^// expect: failed ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
+    if [[ $got == *"the pipeline failed ("*"$exp"* ]]; then echo "$n	control: failed, as it must: ${got#run-built: $n: }"
+    else echo "$n	control: FAIL (no pipeline failure with $exp: ${got:-no line})"; ctl=1; fi
+    continue
+  fi
+  if exp=$(sed -n 's|^// expect: line ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
+    if [[ $got == *"$exp"* ]]; then echo "$n	control: as it must: ${got#run-built: $n: }"
+    else echo "$n	control: FAIL (no line with $exp: ${got:-no line})"; ctl=1; fi
+    continue
+  fi
+  if grep -q '^// expect: ready$' "${srcs[$n]}"; then
+    if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	control: ready, as it must"
+    else echo "$n	control: FAIL (not ready: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1))"; ctl=1; continue; fi
   fi
   if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi
   if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then echo "$n	ci: $(grep "^ci-batch: $n " "$bw/ci-batch.log" | head -1)"; continue; fi

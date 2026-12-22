@@ -3694,6 +3694,10 @@ assertions (from 30, 90). Commits, in order: `1f49fb5a` (CS215), `cf190c73` and 
   --aot`, `nodes` and `repl-session` call `ensure`. A cache from before the key reads as stale: the first run after this commit rereads the
   1,968 sources (about 6 minutes with 4 threads), and so does every later edit to repr/c (the key covers the whole directory, CS220).
   Test `musl-forms-cache-key` (a made-up `CI_MUSL_FORMS`: no key and a wrong key are not fresh, the checkout's is; before: no `key`).
+  Since item 408 (2026-12-22, the VM's c282: a worktree's cache of an older repr/c was linked by a caller that never ran `ensure`) the
+  reader side checks it too: `arbace.c.runtime/library` refuses a cache whose `key` is not the checkout's (`check-musl-forms!`,
+  `:ci/musl-stale`, "bin/ci musl ensure"), the key computed in Arbace as `bin/ci musl key` computes it (`musl-forms-key`: the
+  inputs above, `c/target`, and configure's two generated headers), never read. Test `musl-forms-key-checked`.
 - **CS212 (a), three judge residues.** R2: `compare-record` no longer flags a recorded `known ...` row that now passes (an `:improved`
   list, printed as "recorded failures now pass (an improvement, not a failure; re-record)"). R4: `read-file` takes the main file as the unit's
   whole name (or the path it was read as), gcc's lines by the exact name, no longer any name ending with the base name; test file
@@ -6843,6 +6847,14 @@ stack for deep nesting (torture-compile's limits-* overflow the compiled parse t
 constant changed must change the transcript), beside the object-level controls.
 
 ## As built: queue 811, a static of no name named by its place (2026-12-18, branch `c-build-names-811-1218` from main `039f5cc05`)
+
+**At the merge with the C line (task 892, 2026-12-22, branch `c-reconcile-1222`):** the C line built the same thing
+separately, queue 885's anon-static (after-tag 288: a static of no name keyed and named by its item and a count in it,
+OWNER.LABEL.N, LABEL `clit`, `temp` or the static local's name, a nested function's static by its enclosing function's
+item). By main's rule the C line's code stays and `place-name` below is not in the merged builder; the control
+`test/c/judge/static-names.c` is kept, c.judge-test's `static-names-by-place` asserting the same two properties (one node
+program from two processes, no identity in it) and the C line's names of the same places. What follows is 811's record as
+built on its branch.
 
 Review 783's L4 (CR6's review, on the core's branch): arbace.c.build named a static of no name of its own (a block-scope
 static, a temporary of a static initializer, a compound literal of static storage) `(str key)`, its key's identity,

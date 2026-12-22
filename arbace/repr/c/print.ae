@@ -140,6 +140,8 @@
         (if (= t 'unsigned-char)
           [(str "u8" (byte-literal v)) 0]
           [(wide-literal ({'int "L" 'unsigned-short "u" 'unsigned "U"} t) v) 0])
+        ;; an int no constant but a character's has: -2147483648 is C's unary minus of a long (the converter's int-bits)
+        (and (= t 'int) (= v -2147483648)) ["L'\\x80000000'" 0]
         (and (integer? v) (= t 'unsigned-char)) [(str "u8'\\x" (Long/toHexString (long v)) "'") 0]
         (and (integer? v) (= t 'unsigned-short)) [(str "u'\\x" (Long/toHexString (long v)) "'") 0]
         (and (integer? v) (= t 'unsigned-__int128)) [(str "0x" (.toString (biginteger v) 16)) 0]
@@ -196,6 +198,27 @@
 
 (declare struct-spec enum-spec params-str)
 
+(defn- paren-attrs
+  "queue 873: the attributes after the `(` of the parenthesized declarators applied to the type form `t` (:c/paren-attrs)."
+  [t]
+  (when (instance? arbace.lang.IMeta t) (:c/paren-attrs (meta t))))
+
+(defn- paren-wrap
+  "The declarator text `inner` in the parentheses `pas` (paren-attrs, the outermost first) stood in, each with its attributes."
+  ^String [pas ^String inner]
+  (reduce (fn [in a] (str "(" (attrs-str a) (when (seq in) " ") in ")")) inner (rseq (vec pas))))
+
+(defn- star-paren?
+  "Whether a pointer's declarator is put in parentheses: on an array or function type, unless the attributes of its own
+  parentheses bring them."
+  [u]
+  (and (seq? u) ('#{array fn} (first u)) (not (paren-attrs u))))
+
+(defn- fn-form
+  "A declared or defined function's type form, its name's :c/paren-attrs its own."
+  [ps r xm]
+  (cond-> (list 'fn ps r) (:c/paren-attrs xm) (with-meta {:c/paren-attrs (:c/paren-attrs xm)})))
+
 (defn- c23-typeof? [t] (and (#{:c23 :gnu23 :c2y :gnu2y} *std*) (not (:c/gnu (meta t)))))
 
 (defn- base-spec ^String [t base]
@@ -211,8 +234,8 @@
       bit-int (str "_BitInt(" (expr-str (second t) 15 (meta t) 1) ")")
       unsigned-bit-int (str "unsigned _BitInt(" (expr-str (second t) 15 (meta t) 1) ")")
       ;; C23's spelling at C23 and later unless the converter marked GNU's (:c/gnu: gcc's __typeof__ keeps _Noreturn)
-      typeof (str (if (c23-typeof? t) "typeof(" "__typeof__(") (expr-str (second t) 16 nil nil) ")")
-      typeof-unqual (str (if (c23-typeof? t) "typeof_unqual(" "__typeof_unqual__(") (expr-str (second t) 16 nil nil) ")")
+      typeof (str (if (c23-typeof? t) "typeof(" "__typeof__(") (expr-str (second t) 16 (meta t) 1) ")")
+      typeof-unqual (str (if (c23-typeof? t) "typeof_unqual(" "__typeof_unqual__(") (expr-str (second t) 16 (meta t) 1) ")")
       typeof-type (str (if (c23-typeof? t) "typeof(" "__typeof__(") (type-name (second t)) ")")
       typeof-unqual-type (str (if (c23-typeof? t) "typeof_unqual(" "__typeof_unqual__(") (type-name (second t)) ")")
       atomic (str "_Atomic(" (type-name (second t)) ")")
@@ -230,11 +253,18 @@
 
 (defn- type-attrs-str ^String [m] (when (seq (:c/type-attrs m)) (attrs-str (:c/type-attrs m))))
 
+(defn- alignas-more-str
+  "queue 873: the alignment specifiers after a declaration's first (:c/alignas-more)."
+  ^String [m]
+  (when-let [as (:c/alignas-more m)]
+    (str/join " " (map (fn [[k x]] (str "_Alignas(" (if (= :type k) (type-name x) (expr-str x 15 nil nil)) ")")) as))))
+
 (defn- spec-meta-str ^String [m]
   (when (seq m)
     (join-sp (attrs-str (lead-attrs m))
              (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
-             (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")")))))
+             (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
+             (alignas-more-str m))))
 
 (defn- words-spec
   "A declaration's type specifiers as written, from the converter's :c/bad-specs words (CS203 (a), CS221 (a), CS232 (a)):
@@ -261,6 +291,7 @@
   ([t ^String inner base words]
   (loop [t (if (nil? t) 'int t) inner inner]
     (cond
+      (paren-attrs t) (recur (vary-meta t dissoc :c/paren-attrs) (paren-wrap (paren-attrs t) inner))
       ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) of a qualified T is the qualifier _Atomic
       ;; (`_Atomic const volatile int`: _Atomic(T) of a qualified T is a constraint violation, 6.7.3.5)
       (qual-head? t)
@@ -270,18 +301,18 @@
           (let [ptr (str "*" (when-let [a (:c/attrs (meta x))] (str (attrs-str a) " ")) (str/join " " (map qname qs)) (when (seq inner) " "))
                 [_ u] x
                 in (str ptr inner)
-                in (if (and (seq? u) ('#{array fn} (first u))) (str "(" in ")") in)]
+                in (if (star-paren? u) (str "(" in ")") in)]
             (recur u in))
           (let [[s d] (split-type x inner base words)] [(str (str/join " " (map qname qs)) " " s) d])))
       (and (seq? t) (= (first t) '*))
       (let [[_ u] t
             in (str "*" (when-let [a (:c/attrs (meta t))] (str (attrs-str a) " ")) inner)
-            in (if (and (seq? u) ('#{array fn} (first u))) (str "(" in ")") in)]
+            in (if (star-paren? u) (str "(" in ")") in)]
         (recur u in))
       (and (seq? t) (= (first t) 'array))
       (let [m (meta t)
             [size u] (if (= 3 (count t)) [(nth t 1) (nth t 2)] [nil (nth t 1)])
-            q (str/join " " (concat (when (:c/static m) ["static"]) (map name (:c/quals m))))
+            q (str/join " " (concat (when (:c/static m) ["static"]) (when-let [a (:c/index-attrs m)] [(attrs-str a)]) (map name (:c/quals m))))
             sz (cond (= size '*) "*" (some? size) (expr-str size 15 m 1) :else "")]
         (recur u (str inner "[" (join-sp q sz) "]" (when-let [a (:c/attrs m)] (str " " (attrs-str a))))))
       (and (seq? t) (= (first t) 'fn))
@@ -312,8 +343,10 @@
 (declare decl-head)
 
 (defn params-str ^String [ps]
-  (if (:c/kr (meta ps))
-    (str/join ", " (map name ps))
+  (cond
+    (:c/kr (meta ps)) (str/join ", " (map name ps))
+    (and (empty? ps) (:c/lone-attrs (meta ps))) (attrs-str (:c/lone-attrs (meta ps)))
+    :else
     (str/join ", "
               (map (fn [p]
                      (cond
@@ -324,8 +357,24 @@
                              nm (if (seq? p) (second p) (name p))
                              [s d] (split-type (:tag m) (str nm (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) nil (:c/bad-specs m))]
                          (join-sp (decl-head m) (implicit s m) (type-attrs-str m) d (attrs-str (:c/after-attrs m))))
-                       :else (let [m (meta p)] (join-sp (decl-head (:c/spec m)) (type-name (if (:c/spec m) (vary-meta p dissoc :c/spec) p)) (type-attrs-str (:c/spec m))))))
+                       ;; queue 873: the specifiers' attributes before the declarator (`int __attribute__((x)) [3]`), as a name's
+                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil)]
+                               (join-sp (decl-head sm) s (type-attrs-str sm) d))))
                    ps))))
+
+(defn- member-str
+  "A member's [specifiers declarator-with-its-width-and-attributes]; `base` a group's specifiers."
+  [m base]
+  (let [mm (meta m)]
+    (if (and (seq? m) (= (first m) 'c/bits))
+      (let [[s _] (split-type (second m) "" base)] [s (join-sp (str ": " (expr-str (nth m 2) 15 mm 2)) (attrs-str (:c/after-attrs mm)))])
+      (let [nm (if (seq? m) (second m) (name m))
+            [s d] (split-type (:tag mm) (str nm (when-let [a (:c/attrs mm)] (str " " (attrs-str a)))) base (:c/bad-specs mm))
+            bits (when (contains? mm :c/bits)
+                   (str " : " (if-let [bm (:c/bits-meta mm)]
+                                (if-let [t (:c/macro bm)] t (str "(" (expr-str (:c/bits mm) 16 nil nil) ")"))
+                                (expr-str (:c/bits mm) 15 nil nil))))]
+        [s (join-sp (str d bits) (attrs-str (:c/after-attrs mm)))]))))
 
 (defn- members-str [ms indent]
   (let [pad (apply str (repeat (inc indent) "    "))]
@@ -333,24 +382,18 @@
                      (str pad
                           (cond
                             (and (seq? m) (= (first m) 'c/static-assert)) ((resolve 'arbace.repr.c.print/static-assert-str) m)
-                            (and (seq? m) (= (first m) 'c/bits)) (let [[_ t n] m] (str (type-name t) " : " (expr-str n 15 (meta m) 2) ";"))
                             (and (seq? m) (= (first m) 'c/group))
                             (let [[_ base & fs] m
                                   [bs _] (split-type base "" nil)]
-                              (str bs " " (str/join ", " (map (fn [f] (let [mm (meta f) [_ d] (split-type (:tag mm) (name f) bs)] d)) fs)) ";"))
+                              ;; queue 873: the members' attributes and widths, which the group's print left out
+                              (str (join-sp (decl-head (meta (first fs))) bs (type-attrs-str (meta (first fs)))) " "
+                                   (str/join ", " (map (fn [f] (second (member-str f bs))) fs)) ";"))
                             ;; an anonymous member, also a qualified one (`const struct { ... };`, the kernel's struct vm_fault:
                             ;; kernel-demo K1; it was printed as a member named by its member list)
                             (and (seq? m) ('#{struct union enum} (first (loop [t m] (if (and (seq? t) (quals (first t))) (recur (second t)) t)))))
                             (let [mm (meta m)] (str (join-sp (decl-head (:c/spec mm)) (type-name (vary-meta m dissoc :c/spec :c/after-attrs)) (type-attrs-str (:c/spec mm)) (attrs-str (:c/after-attrs mm))) ";"))
                             :else
-                            (let [mm (meta m)
-                                  nm (if (seq? m) (second m) (name m))
-                                  [s d] (split-type (:tag mm) (str nm (when-let [a (:c/attrs mm)] (str " " (attrs-str a)))) nil (:c/bad-specs mm))
-                                  bits (when (contains? mm :c/bits)
-                                         (str " : " (if-let [bm (:c/bits-meta mm)]
-                                                      (if-let [t (:c/macro bm)] t (str "(" (expr-str (:c/bits mm) 16 nil nil) ")"))
-                                                      (expr-str (:c/bits mm) 15 nil nil))))]
-                              (str (join-sp (decl-head mm) s (type-attrs-str mm) (str d bits) (attrs-str (:c/after-attrs mm))) ";")))
+                            (let [mm (meta m) [s d] (member-str m nil)] (str (join-sp (decl-head mm) s (type-attrs-str mm) d) ";")))
                           "\n"))
                    ms))))
 
@@ -556,6 +599,7 @@
     (join-sp (attrs-str (lead-attrs m))
              (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
              (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
+             (alignas-more-str m)
              (when (:typedef m) "typedef")
              (when (:extern m) "extern") (when (:static m) "static") (when (:thread_local m) "_Thread_local")
              (when (:auto m) "auto") (when (:register m) "register") (when (:constexpr m) "constexpr")
@@ -614,13 +658,13 @@
                   xm (meta x)
                   ;; kernel-demo K1: gcc's __auto_type with its declaration's words and qualifiers (`static const __auto_type x`)
                   s (if (:c/auto-type xm)
-                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type")
+                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type" (type-attrs-str xm))
                       s)
                   init (when (= 3 (count f)) (str " = " (expr-str (nth f 2) 15 m 2)))]
               [s (str (join-sp d (decl-tail xm)) init)])
       c/declare (let [[_ x ps] f]
                   (if ps
-                    (let [x (vary-meta x assoc :tag (list 'fn ps (:tag (meta ps))))
+                    (let [x (vary-meta x assoc :tag (fn-form ps (:tag (meta ps)) (meta x)))
                           [s d] (declarator-str x base)
                           s (implicit s (meta ps))]
                       [s (join-sp d (decl-tail (meta x)))])
@@ -656,8 +700,10 @@
                                                                                             (if ws (join-sp (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) qs)) ws) (type-name (second f)))) m) (type-attrs-str m)) (end-attrs m) ";")
         c/group (let [[_ base & fs] f
                       [bs _] (split-type base "" nil)
-                      parts (map #(var-str % bs) fs)
-                      head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs)]
+                      ;; queue 873: a later declarator's own attributes, after its comma
+                      parts (map (fn [f] (let [[s d] (var-str f bs)] [s (join-sp (attrs-str (:c/list-attrs (meta (second f)))) d)])) fs)
+                      head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs
+                                    (type-attrs-str (meta (second (first fs)))))]
                   (str head " " (str/join ", " (map second parts)) (end-attrs m) ";"))
         c/static-assert (static-assert-str f)
         c/asm (str (asm-str f) ";")
@@ -683,7 +729,10 @@
                       ")" (when (seq body) (str " " body))))
                (let [[_ n body] f] (str "#define " n (when (seq body) (str " " body)))))
     c/undef (str "#undef " (second f))
-    c/pragma (str "#pragma " (second f))
+    ;; after-tag 227: the operator's form (§9.2) printed as the operator, its pragma a string literal again
+    c/pragma (if (:c/operator (meta f))
+               (str "_Pragma (\"" (-> ^String (second f) (.replace "\\" "\\\\") (.replace "\"" "\\\"")) "\")")
+               (str "#pragma " (second f)))
     c/directive (second f)))
 
 (def directive-heads '#{c/include c/define c/undef c/pragma c/directive})
@@ -735,9 +784,12 @@
     (empty? v) ";"
     (and (= 1 (count v)) (not (and (seq? (first v)) (decl-heads (first (first v)))))) (str (expr-str (first v) 16 (meta v) 0) ";")
     :else
-    (let [fs (binding-forms v)
-          parts (map #(var-str % nil) fs)]
-      (str (first (first parts)) " " (str/join ", " (map second parts)) ";"))))
+    (let [fs (binding-forms v)]
+      (if (every? #(and (seq? %) ('#{c/var c/declare c/typedef} (first %))) fs)
+        (let [parts (map #(var-str % nil) fs)]
+          (str (first (first parts)) " " (str/join ", " (map second parts)) ";"))
+        ;; queue 873 (after-tag 221): `for (static_assert(1, "x"); ...)`, a group, a tag: the one declaration it is
+        (if (next fs) (fail "declarations in a for's first clause" v) (decl-str (first fs)))))))
 
 (defn- sel-init
   "A C2y selection statement's declaration, `int i = 42; ` (the let block's bindings the print made it from), or \"\"."
@@ -793,7 +845,12 @@
                     ;; GNU's attributes of a label stand after its colon: a label ending its block (C23 6.8.2) with them
                     ;; (c23-labels-3.c's `e: __attribute__((unused))`), no null statement after it, which would take them
                     (outdent b (str (name (first args)) ": " (attrs-str as)))
-                    (outdent b (str attr (name (first args)) ":" (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;")))))
+                    ;; queue 873: C23's before the label, GNU's after its colon
+                    (let [gnu? #(and (seq? %) (= '__attribute__ (first %)))
+                          pre (vec (remove gnu? as)) post (vec (filter gnu? as))]
+                      (outdent b (str (when (or (seq pre) (and attr (empty? as))) (str (attrs-str pre) " ")) (name (first args)) ":"
+                                      (when (seq post) (str " " (attrs-str post)))
+                                      (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;"))))))
           ;; a range's end may be nullptr, nil (c23-nullptr-6.c's `case 1 ... nullptr:`): the form's length tells a range
           case (outdent b (str attr "case " (expr-str (first args) 15 m 1) (when (next args) (str " ... " (expr-str (second args) 15 m 2))) ":"
                                (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;")))
@@ -829,7 +886,7 @@
   (let [[_ x ps & body] f
         xm (meta x)
         pm (meta ps)
-        t (list 'fn ps (:tag pm))
+        t (fn-form ps (:tag pm) xm)
         [s d] (split-type t (str (nm-str x) (when-let [a (:c/attrs xm)] (str " " (attrs-str a)))) nil (:c/bad-specs xm))
         head (join-sp (decl-head xm) (implicit s pm) (type-attrs-str xm))
         b (StringBuilder.)]

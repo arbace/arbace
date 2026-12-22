@@ -1,0 +1,2 @@
+int ug;
+int main (void) { return ug; }
