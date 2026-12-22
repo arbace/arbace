@@ -1,7 +1,10 @@
 /* K3-S7 (doc/core/SPEC.md §15.19): declarations an object build's unit holds, each a shape c2r refused or changed before: an
    array named before its definition completes it, an enumerator the reader takes for no symbol, a constant address through an
    integer, attributes after a pointer's `*`, a file-scope asm naming an internal object, a member of no size where a bit-field's
-   run begins, gcc's isdigit folded, a structure only a member's function pointer names. Judged by core-kernel
+   run begins, gcc's isdigit folded, a structure only a member's function pointer names, an aligned member, a
+   compound literal in a static's initializer, a va_list handed to the unit's own function
+   and one a structure holds, a variadic function's address in a static, a pointer to an array of no size, a
+   conditional constant in a static. Judged by core-kernel
    c2r-objects-judge against gcc's object of this file, linked with object-decls.main.c.
    Arbace's own, EPL-1.0. */
 /* c2r-text: #[used] */
@@ -14,6 +17,14 @@
 /* c2r-mutant: bit-empty-member */
 /* c2r-mutant: isdigit-call */
 /* c2r-mutant: fnp-struct */
+/* c2r-mutant: member-aligned */
+/* c2r-mutant: static-literal */
+/* c2r-mutant: va-proto */
+/* c2r-mutant: va-decay */
+/* c2r-mutant: va-member */
+/* c2r-mutant: static-variadic */
+/* c2r-mutant: ptr-unsized */
+/* c2r-mutant: static-cond */
 enum { false, true };
 
 struct row { const char *name; int n; };
@@ -68,3 +79,34 @@ int count_digits(const char *s) {
 struct handle { int fd; };
 struct ops { int (*open)(struct handle *h); int (*id)(int v); };
 int call_id(const struct ops *o, int v) { return o->open ? -1 : o->id(v); }
+
+/* a member placed past its type's alignment, a compound literal in a static's initializer, a va_list through the unit's own
+   function */
+struct buf { char on; char data[7] __attribute__((__aligned__(8))); };
+int buf_at(struct buf *b, int i) { return b->data[i] * 100 + (int)sizeof *b + (int)__builtin_offsetof(struct buf, data); }
+
+typedef struct { struct { int v; } raw; } lock_t;
+struct head { lock_t lock; void *first; };
+struct head list = { .lock = (lock_t) { { .v = 6 } }, .first = (void *)0 };
+
+typedef __builtin_va_list va_list;
+int vsnprintf(char *, unsigned long, const char *, va_list);
+static int vput(char *to, const char *fmt, va_list ap) { return vsnprintf(to, 32, fmt, ap); }
+int put(char *to, const char *fmt, ...) {
+  va_list ap;
+  int n;
+  __builtin_va_start(ap, fmt);
+  n = vput(to, fmt, ap);
+  __builtin_va_end(ap);
+  return n;
+}
+static void * __attribute__((__used__)) __attribute__((__section__(".data.keep"))) keep_put = (void *)(unsigned long)&put;
+
+struct say { const char *fmt; va_list args; };
+int say_to(char *to, struct say *s) { return vsnprintf(to, 32, s->fmt, s->args); }
+
+struct tables { int (*cols)[]; };
+int col(struct tables *t, int i) { return (*t->cols)[i]; }
+
+#define SET_AT_START 1
+unsigned long mask = SET_AT_START ? (1 << 5) : 0;
