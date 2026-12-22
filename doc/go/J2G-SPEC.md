@@ -2455,7 +2455,6 @@ taken back in a copy.
 - **An object's string** in a concatenation is made when its operand is evaluated (§7.5): when an operand after it goes to a
   temporary, what is kept is the string, not the object.
 - **What a `finally` sees** when a `continue` leaves its `try`: §7.9.4.
-- A Clojure var called in a Java body is read, and cast to `IFn`, before its arguments.
 
 *Not j2g's*, found by the same fixtures and recorded in `test/j2g/order-known.edn`: the Java forms themselves put a `for` loop's update inside
 the `try` that a `continue` leaves, so before its `finally` (JLS 14.14.1.3), and evaluate a compound assignment's array after an
