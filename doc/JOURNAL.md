@@ -912,3 +912,30 @@ machine by name. The non-author review found one HIGH, on main too: a value that
 complex and string constants, cured too. In 2,586 corpus files the shape stands in 7 programs and was wrong in one (string-opt-5). Three MEDIUM and the LOW ones fixed, but for three forms ci refuses. The runs equal ci's, and gcc
 15.2.0's where recorded; three older fixtures were run again at the tip, rc 0. The C reader takes `__imag__ (C)(e)` now, so musl's forms are read and published again. The slices' decisions (CR4b-Q30 to Q38) are built as
 recommended, not ruled. Owed at the final head: cgo-sample and c2r-sample whole with their controls, cgo over the corpora, bin/repr-c's parse, print and round trips.
+
+## 2026-12-22 14:59 UTC: mc-haskell-c-1222 lands
+
+mc-haskell-c-1222 (94ac7e980; doc/core/SPEC.md §32.32): the follow-up to the review of Haskell's compiler. The fixture haskell_steps catches three faults no control saw: a loop that never gives its turn back,
+no test of the depth before a direct call, no update of a thunk with two or more free variables; each has its mutant (12 in all). The build's check of the globals an entry reaches reads them from the finished
+declarations now, not from the lowering's own memo. A judged run compares the names of the closures entered and compiled, not their counts. A program with two modules of one package name (A.B and A_B: hsi's
+generator puts both in one package) is refused by name. The main session read the diff as the non-author. Owed: the 50-program judge at the final head, as before.
+
+## 2026-12-22 15:01 UTC: c-atomics-1222 and cr12-exe2-1222 land
+
+c-atomics-1222 (4fcba8cba, with cr12-exe2-1222; doc/core/BACKEND-PILOT.md §30, §31; doc/core/SPEC.md §12): C's atomics are operations of their own in the core (the user's P87 (b)): load, store, read-modify-write, compare-exchange and
+fence, each with its order; no pass moves, merges or drops anything across one. The evaluator does them, amd64 with lock prefixes, arm64 with exclusive loops. With them static executables without Go (cr12-exe2) have
+arm64, threads, signals and binary128. Two non-author reviews. The first (the executables) found one HIGH and four MEDIUM; the second (the atomics) one: a store by subscript into an `_Atomic` array was plain, and showed
+80,589 forbidden outcomes per million on arm64 hardware; the author found two more of the family (access through `c ? p : q`; the alignment of `_Atomic` types). All fixed. On arm64 hardware native-exe-sample gives 20 rows, 0 failed; the litmus tests give 0 of every forbidden
+outcome, 336,923 with the fence left out; gcc 15.2.0's own run on x86-64 agrees. Decisions CR12-P99 and CS-atomics-1 to 4 are built as recommended, not ruled. Known and not cured: C++'s and Rust's lowered C still makes
+atomics plain by macros (a decision for the user); `volatile` has no mark in the core (c-volatile-1222 follows). Owed at the final head: native-exe-sample whole on amd64 (77 rows), C's dg and run corpora (arbace.c.check: the alignment and the
+conditional's type).
+
+## 2026-12-22 15:30 UTC: core-steps-1222 lands
+
+core-steps-1222 (59ce4c88a; doc/core/SPEC.md §37; queue 509): the core's checks are steps of the gate, 30 of them in the tiers --full and --weekly, each with its inputs, memory, hosts and controls. The non-author review found that five steps
+could pass without judging anything (a crash before the first row, a missing record, a table kept from an earlier run) and that eight declared fewer inputs than their drivers read, so that a change would not have run them again.
+All cured, each with a planted control (test/gate/core-cures-test.bash, 42 checks), and a data test now holds every literal path a core step's driver names to the step's inputs (test/gate/core-inputs-test.bash): it found
+seven more. The core's Haskell images had been written into hsi's own directory; they have one of their own now. core-wasm and core-kernel-flat fail until their records (wasm-results.edn, flat-results.edn) are made, which the final head's run does.
+Seven samples are proposed for the essential tier (core-steps-essential-r2-1222; CLAUDE.md's list would name them): the user's decision, so they stay in --full. The crops' older steps have the same shapes in
+places; fail-open-1222 cures them.
+The entry of c-atomics-1222 above names doc/core/BACKEND-PILOT.md §30 for the executables; it is §29 (§30 is the register allocator's).
