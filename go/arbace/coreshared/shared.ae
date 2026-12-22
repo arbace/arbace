@@ -1,0 +1,310 @@
+;; coreshared: the runtime of the places two worlds share (doc/core/SPEC.md §20.7.1). The flat world's code runs on one goroutine at a
+;; time (crt's baton orders C's threads among themselves, go/arbace/crt/sched.ae); no access here takes the baton or any lock, so a
+;; goroutine of the Go world runs, and reads and writes the places, while C does.
+(in-ns 'go.arbace.coreshared)
+
+(go/file "shared.go"
+  :doc "Package coreshared is the runtime of places shared by two worlds under Go's memory model (doc/core/SPEC.md §20.7.1): the flat
+world's lowered unit (arbace.kernel.shared) loaded on CR3's evaluator, each of its accesses to a declared place an operation of
+sync/atomic, and the Go world's pointers to the same memory.\n"
+  :imports [[fmt "fmt"] [os "os"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [time "time"] [unsafe "unsafe"]
+            [ci "arbace/ci"] [coreflat "arbace/coreflat"] [crt "arbace/crt"]])
+
+(go/type Place "Place is a declared place (bound.shared): its name, its type (i32, u32, i64, u64; u128 with Race), whether plain accesses are
+declared (:race), its memory, who waits on it, and the waits whose value had changed when they took the lock.\n"
+  (struct ^string Name
+          ^string Type
+          ^bool Race
+          ^{:tag unsafe/Pointer} P
+          ^{:tag sync/Mutex} mu
+          ^{:tag (slice (chan (struct)))} waiting
+          ^int64 late))
+
+(go/type World "World is a flat world with places another world shares: a program of ci's over crt's memory, its places by name and by address,
+the lock of its one C thread (a call from Go holds it; an access to a place never does).\n"
+  (struct ^{:tag (* ci/Prog)} Prog
+          ^{:tag (slice (* Place))} Places
+          ^{:tag (map unsafe/Pointer (* Place))} at
+          ^{:tag sync/Mutex} mu))
+
+(go/var ^{:tag string :doc "Control weakens the runtime for a negative control: plain-c (C's atomic loads and stores plain ones), lost-update (C's
+read-modify-writes a load and a store apart), store-8 (C's stores of the place x write 8), lost-wake (a wait's value read a
+millisecond before the lock is taken: read just before it, the fault is met in some runs only). Empty but in a control's run; read before any unit is opened.\n"} Control (os/Getenv "CORE_SHARED_CONTROL"))
+
+(go/func trap "trap ends op with its message.\n" [^string op ^string format & ^{:tag (slice any)} a]
+  (panic (+ op ": " (fmt/Sprintf format (spread a)))))
+
+(go/func fieldsOf "fieldsOf is a unit's header's attribute key, a vector of vectors.\n" ^{:tag (slice any)} [^any header ^string key]
+  (when [(values l ok) (assert coreflat/List header)] (and ok (== (len l) 2))
+    (when [(values m ok) (assert coreflat/Map (aget l 1))] ok
+      (range [i k (.-K m)]
+        (when (== k (conv any (conv coreflat/Kw key)))
+          (when [(values v ok) (assert coreflat/Vec (aget (.-V m) i))] ok
+            (return (conv (slice any) v)))))))
+  (return nil))
+
+(go/func Open "Open loads the lowered unit at path (arbace.kernel.shared's lower), its places the header's :shared, and runs its static
+initializers: they come before every access of either world.\n"
+  ^{:tag (* World)} [^string path]
+  (let [(values text err) (os/ReadFile path)]
+    (when (!= err nil)
+      (trap "bound.shared" "%v" err))
+    (let [(values forms rerr) (coreflat/Read (conv string text))
+          m (crt/NewMem)
+          p (ci/NewProg (crt/NewSys m nil os/Stdout os/Stderr))]
+      (when (or (!= rerr nil) (== (len forms) 0))
+        (trap "bound.shared" "%s does not read: %v" path rerr))
+      (when [(values _ lerr) (coreflat/LoadText p (conv string text))] (!= lerr nil)
+        (trap "bound.shared" "%v" lerr))
+      (let [w (addr (lit World :Prog p :at (make (map unsafe/Pointer (* Place)))))
+            t (.-Main p)]
+        (range [_ x (fieldsOf (aget forms 0) "shared")]
+          (let [d (assert coreflat/Vec x)
+                pl (addr (lit Place :Name (assert string (aget d 0)) :Type (assert string (aget d 2)) :Race (assert bool (aget d 3))))
+                n (conv uint64 (Size (.-Type pl)))
+                b (.W m (aget (.-Statics p) (assert int64 (aget d 1))) n)]
+            (set! (.-P pl) (conv unsafe/Pointer (addr (aget b 0))))
+            (when (!= (% (conv uintptr (.-P pl)) (conv uintptr (min n 8))) 0)
+              (trap (+ "bound.shared " (.-Name pl)) "at %v, not aligned to its %d bytes" (.-P pl) n))
+            (set! (.-Places w) (append (.-Places w) pl))
+            (aset (.-at w) (.-P pl) pl)))
+        (range [_ f (.-Funcs p)]
+          (when (and (!= f nil) (strings/HasPrefix (.-Name f) "bound.shared "))
+            (set! (.-Native f) (.access w (.-Name f)))))
+        (range [_ in (.-Inits p)]
+          (let [fr (addr (lit ci/Frame :T t :Base (- (.-SP t) 4096) :I (make (slice int64) (.-NI in)) :F (make (slice float64) (.-NF in))))]
+            (.Run (.-S in) fr)))
+        (.Seal m)
+        (return w)))))
+
+(go/func Size "Size is a place's type's bytes.\n" ^int [^string t]
+  (switch t
+    (case ["i32" "u32"] (return 4))
+    (case ["i64" "u64"] (return 8))
+    (case ["u128"] (return 16)))
+  (trap "bound.shared" "no type %s of a shared place" t)
+  (return 0))
+
+(go/method Place "Place is the declared place name.\n" ^{:tag (* Place)} [^{:tag (* World)} w ^string name]
+  (range [_ pl (.-Places w)]
+    (when (== (.-Name pl) name)
+      (return pl)))
+  (trap (+ "bound.shared " name) "declared by no bound.shared")
+  (return nil))
+
+(go/func of "of is pl's memory for a Go type of the types ts.\n" ^{:tag unsafe/Pointer} [^{:tag (* Place)} pl ^string what ^string t]
+  (when (!= (.-Type pl) t)
+    (trap (+ "bound.shared " (.-Name pl)) "%s of a place declared %s" what (.-Type pl)))
+  (return (.-P pl)))
+
+(go/method Int32 "Int32 is the place name as Go's *int32, for sync/atomic's functions (or, declared :race, plain accesses).\n"
+  ^{:tag (* int32)} [^{:tag (* World)} w ^string name] (return (conv (* int32) (of (.Place w name) "Int32" "i32"))))
+(go/method Uint32 "Uint32 is the place name as Go's *uint32.\n"
+  ^{:tag (* uint32)} [^{:tag (* World)} w ^string name] (return (conv (* uint32) (of (.Place w name) "Uint32" "u32"))))
+(go/method Int64 "Int64 is the place name as Go's *int64.\n"
+  ^{:tag (* int64)} [^{:tag (* World)} w ^string name] (return (conv (* int64) (of (.Place w name) "Int64" "i64"))))
+(go/method Uint64 "Uint64 is the place name as Go's *uint64.\n"
+  ^{:tag (* uint64)} [^{:tag (* World)} w ^string name] (return (conv (* uint64) (of (.Place w name) "Uint64" "u64"))))
+(go/method Pair "Pair is the place name of 16 bytes (u128, always :race) as two machine words, the low one first.\n"
+  ^{:tag (* (array 2 uint64))} [^{:tag (* World)} w ^string name] (return (conv (* (array 2 uint64)) (of (.Place w name) "Pair" "u128"))))
+
+(go/func ival "ival is an integer value as a flat i64 of the type t.\n" ^int64 [^string t ^uint64 x]
+  (switch t
+    (case ["i32"] (return (conv int64 (conv int32 x))))
+    (case ["u32"] (return (conv int64 (conv uint32 x)))))
+  (return (conv int64 x)))
+
+(go/func load "load is the atomic load of pl.\n" ^uint64 [^{:tag (* Place)} pl]
+  (when (== (Size (.-Type pl)) 4)
+    (return (conv uint64 (atomic/LoadUint32 (conv (* uint32) (.-P pl))))))
+  (return (atomic/LoadUint64 (conv (* uint64) (.-P pl)))))
+
+(go/func cas "cas is the atomic compare and swap of pl.\n" ^bool [^{:tag (* Place)} pl ^uint64 old ^uint64 new]
+  (when (== Control "lost-update")
+    (when (!= (load pl) old)
+      (return false))
+    (if (== (Size (.-Type pl)) 4)
+      (atomic/StoreUint32 (conv (* uint32) (.-P pl)) (conv uint32 new))
+      (atomic/StoreUint64 (conv (* uint64) (.-P pl)) new))
+    (return true))
+  (when (== (Size (.-Type pl)) 4)
+    (return (atomic/CompareAndSwapUint32 (conv (* uint32) (.-P pl)) (conv uint32 old) (conv uint32 new))))
+  (return (atomic/CompareAndSwapUint64 (conv (* uint64) (.-P pl)) old new)))
+
+(go/func rmw "rmw is what C's read-modify-write op of the type t writes over old.\n" ^uint64 [^string op ^string t ^uint64 old ^uint64 v]
+  (let [(values a b) (values (ival t old) (ival t v))
+        less (< a b)]
+    (when (== t "u64")
+      (set! less (< old v)))
+    (switch op
+      (case ["add"] (return (+ old v)))
+      (case ["sub"] (return (- old v)))
+      (case ["and"] (return (bit-and old v)))
+      (case ["or"] (return (bit-or old v)))
+      (case ["xor"] (return (bit-xor old v)))
+      (case ["nand"] (return (bit-not (bit-and old v))))
+      (case ["xchg"] (return v))
+      (case ["max"] (when less (return v)) (return old))
+      (case ["min"] (when less (return old)) (return v)))
+    (trap "bound.shared" "no read-modify-write %s" op)
+    (return 0)))
+
+(go/type native "native is a function of the flat world that this package answers.\n" (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg]))
+
+(go/func ai ^ci/Arg [^int64 x] (return (lit ci/Arg :K \i :I x)))
+
+(go/method access "access is the operation a lowered access names: \"bound.shared PLACE KIND TYPE GIVEN [OP]\", its first argument the place's
+address, which the check has proved to be the place's.\n"
+  ^native [^{:tag (* World)} w ^string name]
+  (let [f (strings/Fields name)
+        pl (.Place w (aget f 1))
+        (values kind t given) (values (aget f 2) (aget f 3) (aget f 4))
+        plain (== given "race")]
+    ;; an access of the other signedness is of the same memory (C's x *= 3 of an _Atomic int compares and swaps a u32)
+    (when (or (!= (Size t) (Size (.-Type pl))) (and plain (not (.-Race pl))))
+      (trap name "the place is declared %s, race %v" (.-Type pl) (.-Race pl)))
+    (when (and (== Control "plain-c") (not plain) (or (== kind "load") (== kind "store")))
+      (return (plainAccess pl kind t)))
+    (when (and (== Control "store-8") (== kind "store") (== (.-Name pl) "x"))
+      (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                (atomic/StoreUint32 (conv (* uint32) (.-P pl)) 8)
+                (return (aget a 1)))))
+    (switch kind
+      (case ["load"]
+        (when plain
+          (return (plainAccess pl kind t)))
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg] (return (ai (ival t (load pl)))))))
+      (case ["store"]
+        (when plain
+          (return (plainAccess pl kind t)))
+        (when (== (Size t) 4)
+          (let [p (conv (* uint32) (.-P pl))]
+            (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                      (atomic/StoreUint32 p (conv uint32 (.-I (aget a 1))))
+                      (return (ai (ival t (conv uint64 (.-I (aget a 1))))))))))
+        (let [p (conv (* uint64) (.-P pl))]
+          (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                    (atomic/StoreUint64 p (conv uint64 (.-I (aget a 1))))
+                    (return (aget a 1))))))
+      (case ["rmw"]
+        (let [op (aget f 5)]
+          (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                    (while true
+                      (let [old (load pl)]
+                        (when (cas pl old (rmw op t old (conv uint64 (.-I (aget a 1)))))
+                          (return (ai (ival t old))))))))))
+      (case ["cas"]
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                  (while true
+                    (let [old (load pl)]
+                      (when (or (!= (ival t old) (ival t (conv uint64 (.-I (aget a 1))))) (cas pl old (conv uint64 (.-I (aget a 2)))))
+                        (return (ai (ival t old)))))))))
+      (case ["wait"]
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                  (.wait pl (ival t (conv uint64 (.-I (aget a 1)))))
+                  (return (lit ci/Arg)))))
+      (case ["wake"]
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                  (.wake pl)
+                  (return (lit ci/Arg))))))
+    (trap name "no such access")
+    (return nil)))
+
+(go/func plainAccess "plainAccess is C's access of a place declared :race, of Go's meaning: one plain access a machine word, the low word first, so
+a value of one word is one some write wrote and a wider one may be of two writes.\n"
+  ^native [^{:tag (* Place)} pl ^string kind ^string t]
+  (let [p (.-P pl)]
+    (switch
+      (case [(== t "u128")]
+        (let [q (conv (* (array 2 uint64)) p)]
+          (when (== kind "load")
+            (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                      (return (lit ci/Arg :K \w :W (lit crt/Wide (aget q 0) (aget q 1)))))))
+          (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                    (aset q 0 (aget (.-W (aget a 1)) 0))
+                    (aset q 1 (aget (.-W (aget a 1)) 1))
+                    (return (aget a 1))))))
+      (case [(== (Size t) 4)]
+        (let [q (conv (* uint32) p)]
+          (when (== kind "load")
+            (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                      (return (ai (ival t (conv uint64 (deref q))))))))
+          (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                    (set! (deref q) (conv uint32 (.-I (aget a 1))))
+                    (return (ai (ival t (conv uint64 (.-I (aget a 1)))))))))))
+    (let [q (conv (* uint64) p)]
+      (when (== kind "load")
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                  (return (ai (conv int64 (deref q)))))))
+      (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                (set! (deref q) (conv uint64 (.-I (aget a 1))))
+                (return (aget a 1)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; waiting on a value
+
+(go/method wait "wait returns once pl was woken, at once when its value is not old. The value is read with the lock that wake takes: a store
+before a wake is either read here, or its wake finds this waiter. C's one thread keeps the baton while it waits.\n"
+  [^{:tag (* Place)} pl ^int64 old]
+  (let [early (ival (.-Type pl) (load pl))]
+    (when (== Control "lost-wake")
+      (time/Sleep time/Millisecond))
+    (.Lock (.-mu pl))
+    (when (!= Control "lost-wake")
+      (set! early (ival (.-Type pl) (load pl))))
+    (when (!= early old)
+      (inc! (.-late pl))
+      (.Unlock (.-mu pl))
+      (return))
+    (let [c (make (chan (struct)))]
+      (set! (.-waiting pl) (append (.-waiting pl) c))
+      (.Unlock (.-mu pl))
+      (<! c))))
+
+(go/method wake "wake wakes every waiter of pl and gives their number.\n" ^int [^{:tag (* Place)} pl]
+  (.Lock (.-mu pl))
+  (let [ws (.-waiting pl)]
+    (set! (.-waiting pl) nil)
+    (.Unlock (.-mu pl))
+    (range [_ c ws]
+      (close c))
+    (return (len ws))))
+
+(go/method find ^{:tag (* Place)} [^{:tag (* World)} w ^{:tag unsafe/Pointer} p]
+  (let [pl (aget (.-at w) p)]
+    (when (== pl nil)
+      (trap "bound.shared" "%v is no declared place" p))
+    (return pl)))
+
+(go/method Wait32 "Wait32 is the Go world's wait on the place p, while its value is old.\n" [^{:tag (* World)} w ^{:tag (* int32)} p ^int32 old]
+  (.wait (.find w (conv unsafe/Pointer p)) (conv int64 old)))
+
+(go/method Wake32 "Wake32 is the Go world's wake of the place p's waiters, their number its result.\n" ^int [^{:tag (* World)} w ^{:tag (* int32)} p]
+  (return (.wake (.find w (conv unsafe/Pointer p)))))
+
+(go/method Late "Late is how many waits on the place name, of either world, found its value changed when they took the lock: another world's
+store came between the waiter's own read and its wait, the moment a lost wake would need.\n"
+  ^int64 [^{:tag (* World)} w ^string name]
+  (let [pl (.Place w name)]
+    (.Lock (.-mu pl))
+    (defer (.Unlock (.-mu pl)))
+    (return (.-late pl))))
+
+(go/method Call "Call calls the flat world's function name on its one C thread, waiting for it while another goroutine has it; a C fault or
+exit is the trap.\n"
+  ^int64 [^{:tag (* World)} w ^string name & ^{:tag (slice int64)} args]
+  (.Lock (.-mu w))
+  (defer (.Unlock (.-mu w)))
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (type-switch [x r]
+                (case [(* crt/Exit)] (trap (+ "bound.import " name) "the flat world exited (status %d)" (.-Code x)))
+                (case [(* crt/Fault)] (trap (+ "bound.import " name) "the flat world faulted: %s at %#x" (.-Msg x) (.-Addr x))))
+              (panic r)))))
+  (let [f (aget (.-ByName (.-Prog w)) name)
+        ^{:tag (slice ci/Arg)} as nil]
+    (when (== f nil)
+      (trap (+ "bound.import " name) "the flat world has no such function"))
+    (range [_ x args]
+      (set! as (append as (ai x))))
+    (return (.-I (.Call (.-Prog w) (.-Main (.-Prog w)) f as)))))

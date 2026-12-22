@@ -1010,7 +1010,7 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
 
-(declare ex frame-temp)
+(declare ex place frame-temp names-volatile? volatile-copy)
 
 (defn- whole-mode
   "How gcc 15.2 for x86-64 reads a whole object of type t, its machine mode as far as unread-volatile asks: :blk by none (its
@@ -1039,14 +1039,10 @@
       :m)))
 
 (defn- unread-volatile
-  "The type of the volatile aggregate the expression e names, when nothing of its value is read where e stands for its effects
-  alone (its node is its address), and gcc reads it there (6.3.2.1p2's conversion of an lvalue, 5.1.2.4's access; one of BLKmode
-  gcc's gimplifier drops); else nil."
+  "The type of the volatile aggregate the lvalue e names, which e standing for its effects alone reads once when gcc does
+  (6.3.2.1p2's conversion of an lvalue, 5.1.2.4's access; one of BLKmode gcc's gimplifier drops); else nil."
   [e]
-  (let [r (ex-res e) t (:t r)]
-    (when (and t *f* (:lv r) (not (:bits r)) (contains? (chk/quals t) :volatile) (not (contains? (chk/quals t) :atomic))
-               (not= :array (:k (under t))) (= :m (kind t)) (not= :blk (whole-mode t)))
-      t)))
+  (when (and *f* (names-volatile? e)) (:t (ex-res e))))
 
 (defn- reads-volatile?
   "Does e for its effects alone read a volatile aggregate (unread-volatile), itself, as a comma's last operand or in an arm?"
@@ -1060,7 +1056,7 @@
   (let [arm (fn [a] (list 'seq [(for-effect a)] '(i 0)))]
     (cond
       (not (reads-volatile? e)) (effect (ex e))
-      (unread-volatile e) (let [t (unread-volatile e) a (:n (ex e))] (list 'ei (list 'copy (frame-temp t) a (size-of t))))
+      (unread-volatile e) (let [t (unread-volatile e) a (:a (place e))] (if (= :blk (whole-mode t)) (list 'ei a) (first (volatile-copy a t))))
       (= 'comma (first e)) (list 'ei (list 'seq (mapv for-effect (rest e)) '(i 0)))
       (= 4 (count e)) (let [[_ c a b] e] (list 'ei (list 'if (truth (ex c)) (arm a) (arm b))))
       :else (effect (ex e)))))
@@ -1108,9 +1104,9 @@
 
 (defn- addressed?
   "Whether the local `n` is in memory: its address is taken (by name, anywhere in the function), or its
-  type is an aggregate or a wide integer."
+  type is an aggregate, a wide integer or volatile (each access an access, doc/core/SPEC.md §12.11: a slot has none)."
   [^String n t]
-  (or (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
+  (or (contains? (chk/quals t) :volatile) (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
 
 (declare flex-extra int-of)
 
@@ -1308,7 +1304,45 @@
 
 (declare new-slot! frame-temp seq-node atomic-load atomic-store)
 
+;; C's volatile accesses (c-volatile-1222, doc/core/SPEC.md §12.11): the node of the access under the mark vol, (vol (ld "i32" A)).
+;; What an access is (5.1.2.4) is what the place's type says, whatever object it names. An atomic access has its own node, no mark.
+
+(defn- volatile-place? [{:keys [mode t]}]
+  (and (= :mem mode) (contains? (or (:q t) #{}) :volatile) (not (#{:array :fn} (:k (unq t))))))
+
+(defn- whole-volatile?
+  "Whether t is a volatile structure, union, complex or vector type of a constant size, read or written whole."
+  [t]
+  (let [q (chk/quals t)]
+    (and (contains? q :volatile) (not (contains? q :atomic)) (not (#{:array :fn} (:k (under t)))) (= :m (kind t)) (not (var-size? t)))))
+
+(defn- names-volatile?
+  "Whether the expression e is an lvalue of a whole volatile object: what takes a part of it (a member, an element of a vector, a
+  complex part) is an access to the part, at the object's own place, not to a copy of its value."
+  [e]
+  (let [r (ex-res e)] (boolean (and r (:lv r) (:t r) (not (:bits r)) (whole-volatile? (:t r))))))
+
+(defn- volatile-copy
+  "A whole volatile object at a read to a temporary: [EFFECT ADDRESS]."
+  [a t]
+  (let [tmp (frame-temp t)] [(list 'ei (list 'vol (list 'copy tmp a (size-of t)))) tmp]))
+
+(defn- copied-from
+  "The address a whole volatile object's value was read at, when n is the read of volatile-copy; else nil."
+  [n]
+  (when (and (seq? n) (= 'seq (first n)) (= 1 (count (nth n 1))))
+    (let [[_ [[_ [v [c tmp a]]]] x] n] (when (and (= 'vol v) (= 'copy c) (identical? tmp x)) a))))
+
 (defn- place-load [{:keys [mode k a t bits bitoff unit] :as pl}]
+  (cond
+    (and (volatile-place? pl) (not (atomic-place? pl)))
+    (if (and (= :m (kind t)) (not bits))
+      (if (whole-volatile? t)
+        ;; its value is an address: the object read here once, whatever the value's uses read again
+        (let [[e tmp] (volatile-copy a t)] {:k :m :t t :n (list 'seq [e] tmp)})
+        {:k :m :t t :n a})
+      (assoc (update (place-load (update pl :t #(update % :q disj :volatile))) :n #(list 'vol %)) :t t))
+    :else
   (case mode
     :slot-i {:k :i :n (list 'il k) :t t}
     :slot-f {:k :f :n (list 'fl k) :t t}
@@ -1323,11 +1357,18 @@
              :f {:k :f :n (list 'fld (fty t) a) :t t}
              :w {:k :w :n (list 'wld (wty t) a) :t t}
              :m {:k :m :n a :t t}
-             :v {:k :v :n (list 'ei a) :t t}))))
+             :v {:k :v :n (list 'ei a) :t t})))))
 
 (defn- place-store
   "A store of the node v (of the place's type) into the place: the node, its value the value stored."
   [{:keys [mode k a t bits bitoff unit vsize] :as pl} v]
+  (cond
+    ;; a whole volatile object read to be stored at once: one copy
+    (and (= :mem mode) (not bits) (not vsize) (not (atomic-place? pl)) (= :m (kind t)) (copied-from (:n v)))
+    {:k :m :t t :n (list 'vol (list 'copy a (copied-from (:n v)) (size-of t)))}
+    (and (volatile-place? pl) (not (atomic-place? pl)) (not vsize))
+    (assoc (update (place-store (update pl :t #(update % :q disj :volatile)) v) :n #(list 'vol %)) :t t)
+    :else
   (case mode
     :slot-i {:k :i :t t :n (list 'is k (:n v))}
     :slot-f {:k :f :t t :n (list 'fs k (:n v))}
@@ -1341,7 +1382,7 @@
              :f {:k :f :t t :n (list 'fst (fty t) a (:n v))}
              :w {:k :w :t t :n (list 'wst (wty t) a (:n v))}
              ;; a structure of variable size: its run-time size's bytes (CS106)
-             :m {:k :m :t t :n (if vsize (dyn-copy a (:n v) vsize) (list 'copy a (:n v) (size-of t)))}))))
+             :m {:k :m :t t :n (if vsize (dyn-copy a (:n v) vsize) (list 'copy a (:n v) (size-of t)))})))))
 
 (defn- ptr-target-size
   "The size of what a pointer type points to (1 for void and functions, GNU's)."
@@ -1579,12 +1620,17 @@
   [e rt]
   (when rt (swap! *f* assoc-in [:locals (:id e) :rtt] rt)))
 
+(declare place)
+
 (defn- aget-place
   "The place a[i] of element type t (i[a] too)."
   [a i t]
   (let [ra (res-of a) ta (chk/decay (unq (:t ra)))
         [base idx] (if (or (ptr? ta) (vec-type? ta)) [a i] [i a])
-        bn (ex base)
+        ;; an element of a volatile vector: of the object itself, its value's copy is no place
+        vq? (and (vec-type? (:t (res-of base))) (names-volatile? base))
+        bn (if vq? {:n (:a (place base))} (ex base))
+        t (if vq? (chk/qual t :volatile) t)
         in (conv (ex idx) chk/t-long)
         d (when (vm? t) (rt-dscale (rtt-of base)))]
     (cond-> {:mode :mem :t t :a (if d
@@ -1642,7 +1688,7 @@
           (let [bt (:t (res-of (first args)))
                 bp (when (complex? bt) (place (first args)))]
             (if (= :mem (:mode bp))
-              {:mode :mem :t t :a (if (= h 'real) (:a bp) (list 'adds (:a bp) '(i 1) (size-of (under (:of (under bt))))))}
+              {:mode :mem :t (if (contains? (chk/quals bt) :volatile) (chk/qual t :volatile) t) :a (if (= h 'real) (:a bp) (list 'adds (:a bp) '(i 1) (size-of (under (:of (under bt))))))}
               (refuse :builder "__real__ or __imag__ of a non-complex place")))
           (string-form? f) {:mode :mem :t t :a (:n (ex f))}
           (= h 'c/expr) (place (first args))
@@ -1667,7 +1713,7 @@
             [unit-size boff2 a2] (if (> (+ boff (long (:bits mm))) (* 8 usize))
                                    [8 boff a]
                                    [usize boff a])]
-        {:mode :mem :a a2 :t (:t mm) :bits (:bits mm) :bitoff boff2
+        {:mode :mem :a a2 :t (if (contains? (chk/quals t) :volatile) (chk/qual (:t mm) :volatile) (:t mm)) :bits (:bits mm) :bitoff boff2
          :unit (case (long unit-size) 1 "u8" 2 "u16" 4 "u32" "u64")})
       {:mode :mem :a a :t t})))
 
@@ -2324,8 +2370,9 @@
             c/expr (ex (first args))
             c/effect {:k :v :t chk/t-void :n (first args)}
             ;; GNU's __real__ and __imag__ (h-c-run): a complex operand's part; of a real operand, the operand itself and 0
-            (real imag) (let [x (ex (first args))]
+            (real imag) (let [x (if (names-volatile? (first args)) nil (ex (first args)))]
                           (cond
+                            (nil? x) (place-load (place f)) ; a volatile object's part: that part alone read, as gcc reads it
                             (complex? (:t x)) (let [[pre re im] (cparts x)] (seq-node pre (if (= h 'real) re im)))
                             (= h 'real) x
                             :else (seq-node [(effect x)] (conv {:k :i :t chk/t-int :n '(i 0)} t))))
@@ -2346,7 +2393,7 @@
             (if (str/starts-with? (name h) ".-")
               (let [base (first args)
                     rb (res-of base)
-                    bx (ex-as base :i)
+                    bx (if (names-volatile? base) {:n (:a (place base))} (ex-as base :i))
                     mm (:member r)
                     mm (if (:voff mm) (dyn-member mm (rtt-of base)) mm)
                     pl (member-place {:mode :mem :a (:n bx)} mm t)
@@ -2949,13 +2996,16 @@
 (defn- overflow-call
   "__builtin_OP_overflow(a, b, res): the exact result's wrap into *res's type, 1 when it does not fit;
   __builtin_OP_overflow_p(a, b, c): the same against c's type, nothing stored, c evaluated for its effects
-  alone. The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
+  alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
+  another thread may have written it since, c-volatile-1222). The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
   _BitInt: queue 126, for the wide operands and results)."
   [^String nm args]
   (let [[a b p] args
         op (cond (str/includes? nm "add") "add" (str/includes? nm "sub") "sub" :else "mul")
         pred (str/ends-with? nm "_overflow_p")
-        rt (if pred (under (unq (:t (res-of p)))) (unq (:to (chk/decay (unq (:t (res-of p)))))))
+        to (when-not pred (:to (chk/decay (unq (:t (res-of p))))))
+        rt (if pred (under (unq (:t (res-of p)))) (unq to))
+        marked (fn [n] (if (contains? (or (:q to) #{}) :volatile) (list 'vol n) n))
         ta (chk/decay (unq (:t (res-of a)))) tb (chk/decay (unq (:t (res-of b))))
         ;; wide enough for the exact result and for every value of rt, so rt's value widened back is exact (queue 154:
         ;; an unsigned _BitInt(162) result of a 39-bit exact result compared in 128 bits wrapped back to the same value)
@@ -2979,14 +3029,13 @@
       (let [s (temp-i)
             pa (:n (ex-as p :i))
             st (if (= :w (kind rt))
-                 (list 'ew (list 'wst (wty rt) (list 'il s) (narrow exact)))
-                 (list 'ei (list 'st (ity rt) (list 'il s) (narrow exact))))
-            back (if (= :w (kind rt)) (list 'wld (wty rt) (list 'il s)) (list 'ld (ity rt) (list 'il s)))]
+                 (list 'ew (marked (list 'wst (wty rt) (list 'il s) (narrow exact))))
+                 (list 'ei (marked (list 'st (ity rt) (list 'il s) (narrow exact)))))]
         {:k :i :t chk/t-bool
          :n (list 'seq [(list 'ew (list 'wst wt tmp (:n v)))
                         (list 'ei (list 'is s pa))
                         st]
-                  (list 'wcmp "ne" wt (widen back) exact))}))))
+                  (list 'wcmp "ne" wt (widen (narrow exact)) exact))}))))
 
 ;; gcc's type-generic bit builtins (gcc 14) and C23's <stdbit.h> builtins (__builtin_stdc_*, gcc 14; the rotates gcc
 ;; 15): natives of builtins.ae, called with the operand at its own type (not promoted; a bit-field's width its
@@ -3415,10 +3464,13 @@
                                   :string (string-stores x at y)
                                   :zero [(list 'ei (list 'zero at x))]
                                   :embed (refuse :embed "#embed in an initializer (CS75)"))))
-                            evs))]
-    (if (and zero (= :m (kind t)))
-      (into [(list 'ei (list 'zero a (size-of t)))] stores)
-      (vec stores))))
+                            evs))
+        stores (if (and zero (= :m (kind t))) (into [(list 'ei (list 'zero a (size-of t)))] stores) (vec stores))
+        ;; the initial value's stores are a volatile object's accesses too (gcc keeps each)
+        vol? (loop [t t0] (or (contains? (chk/quals t) :volatile) (and (= :array (:k (unq t))) (recur (:of (unq t))))))]
+    (if vol?
+      (mapv (fn [[h x :as e]] (if (and (seq? x) ('#{st fst wst bst wbst copy zero} (first x))) (list h (list 'vol x)) e)) stores)
+      stores)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Statements (§7.2, §7.3)
@@ -4298,7 +4350,7 @@
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
-                       (list 'x (case k :m (list 'ei (list 'is sl (if (and (empty? *cleanups*) (not (unread-volatile e))) (:n x) (held-copy x t)))) ; before a handler changes it
+                       (list 'x (case k :m (list 'ei (list 'is sl (if (empty? *cleanups*) (:n x) (held-copy x t)))) ; before a handler changes it
                                         :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
         (cond
           (decl-head? s) (list 'do (local-decl s))
@@ -4409,8 +4461,8 @@
   Call). The table of unresolved-fns (queue 837), kept equal to ci's sources by arbace.kernel.llvm/check-sample's row
   \"ci-natives\". The natives other crops' Go packages put in that table (go/arbace/hs, go/arbace/pyctypes) are their
   programs', not C's."
-  #{"__atomic_is_lock_free" "__ci_fmt_fp" "__clone" "__fesetround" "__get_tp" "__restore_rt" "__set_thread_area" "__sigsetjmp"
-    "__syscall0" "__syscall1" "__syscall2" "__syscall3" "__syscall4" "__syscall5" "__syscall6" "__syscall_cp_asm" "__unmapself"
+  #{"__arbace_goto_mark" "__atomic_is_lock_free" "__ci_fmt_fp" "__clone" "__fesetround" "__get_tp" "__restore_rt" "__set_thread_area"
+    "__sigsetjmp" "__syscall0" "__syscall1" "__syscall2" "__syscall3" "__syscall4" "__syscall5" "__syscall6" "__syscall_cp_asm" "__unmapself"
     "_fini" "_init" "_longjmp" "_setjmp" "a_and" "a_and_64" "a_barrier" "a_cas" "a_cas_p" "a_clz_64" "a_crash" "a_ctz_64" "a_dec"
     "a_fetch_add" "a_inc" "a_or" "a_or_64" "a_spin" "a_store" "a_swap" "abort_native" "fabs" "feclearexcept" "fegetenv"
     "fegetround" "feraiseexcept" "fesetenv" "fetestexcept" "longjmp" "setjmp" "siglongjmp" "sigsetjmp" "sqrt" "syscall_cp_asm"})
