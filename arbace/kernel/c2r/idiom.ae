@@ -39,7 +39,8 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.repr.c.host :as host]
             [arbace.repr.rust.native :as rnat]
-            [arbace.repr.rust.convert :as rcv]))
+            [arbace.repr.rust.convert :as rcv]
+            [arbace.repr.rust.syntax :as sx]))
 
 (def ^:dynamic *fault*
   "A mutant (the fixtures' negative controls, §15.6.3): a keyword naming the rule or the count made wrong, or nil."
@@ -86,25 +87,27 @@
            :params (loop [xs (seq ps) out []]
                      (cond (empty? xs) out
                            (= '... (first xs)) (recur (rest xs) out)
-                           (= '... (second xs)) (recur (drop 2 xs) out)
+                           ;; a C-variadic definition's `c2r_va: ...`: a parameter (review F12), of no raw type
+                           (= '... (second xs)) (recur (drop 2 xs) (if (fault? :va-param) out (conj out [(first xs) '...])))
                            :else (recur (drop 2 xs) (conj out [(first xs) (second xs)]))))
            :ret ret
            :body (vec (remove #(= '(:braces) %) r))})))))
+
+(defn- unit-ret
+  "A function's return type: its `-> T`, else `()` (review F6: a call of a unit function typed, not untyped)."
+  [r]
+  (if (or r (fault? :unit-untyped)) r '()))
 
 (defn- pat-name "A binding pattern's name: x or (mut x); nil for _ and the rest." [p]
   (cond (and (symbol? p) (not= '_ p) (nil? (namespace p))) p
         (and (seq? p) (= 'mut (first p)) (= 2 (count p))) (pat-name (second p))
         :else nil))
 
-(defn- fields
-  "A brace group's fields {KEYWORD TYPE} (mods* :name T); a name as c2r gives it (a keyword) or as repr/rust's reader does (its
-  literal record, arbace.repr.rust.syntax.Lit, around the keyword)."
-  [b]
+(defn- fields "A brace group's fields {KEYWORD TYPE} (mods* :name T)." [b]
   (loop [xs (rest b) out {}]
-    (let [k (first xs) k (if (and (map? k) (keyword? (:value k))) (:value k) k)]
-      (cond (empty? xs) out
-            (keyword? k) (recur (drop 2 xs) (assoc out k (second xs)))
-            :else (recur (rest xs) out)))))
+    (cond (empty? xs) out
+          (keyword? (first xs)) (recur (drop 2 xs) (assoc out (first xs) (second xs)))
+          :else (recur (rest xs) out))))
 
 (defn- sym-key "A path symbol as a key: core.ptr/null_mut is \"core/ptr/null_mut\", f is \"f\"." [s]
   (if (namespace s) (str (str/replace (namespace s) "." "/") "/" (name s)) (name s)))
@@ -132,7 +135,7 @@
                (reduce (fn [acc y]
                          (let [y (unrs y)]
                            (if-let [f (fn-item y)]
-                             (assoc-in acc [:foreign (pre (:name f))] {:ret (:ret f) :safe (boolean (some #{'safe} (take-while #(not= 'fn %) y)))})
+                             (assoc-in acc [:foreign (pre (:name f))] {:ret (unit-ret (:ret f)) :safe (boolean (some #{'safe} (take-while #(not= 'fn %) y)))})
                              (if-let [j (head-at y 'static)]
                                (let [v (vec y) m? (= 'mut (get v (inc j))) k (if m? (+ j 2) (inc j))]
                                  (assoc-in acc [:statics (pre (get v k))] {:mut m? :type (get v (inc k)) :foreign true}))
@@ -146,13 +149,18 @@
                                   (assoc-in acc [:records (name nm)] {:union (= 'union (get v ti)) :fields (fields b)})
                                   (vector? b) (update acc :tuples conj (name nm))
                                   :else acc))
-               (head-at x 'impl) (reduce (fn [acc y] (if-let [f (fn-item y)] (update acc :fns conj {:key (pre (:name f)) :mp mp :fn f}) acc))
+               ;; an impl's functions: functions, and the file's methods by name (their safety and return type)
+               (head-at x 'impl) (reduce (fn [acc y] (if-let [f (fn-item (unrs y))]
+                                                       (-> acc
+                                                           (update :fns conj {:key (pre (:name f)) :mp mp :fn f})
+                                                           (assoc-in [:methods (strip-raw (:name f))] {:unsafe (:unsafe f) :ret (or (:ret f) '())}))
+                                                       acc))
                                          acc (rest x))
                :else acc)))))
      acc forms)))
 
 (defn file-table "A file's (or crate's) items: items' map from top-level forms." [forms]
-  (items forms [] {:fns [] :foreign {} :statics {} :records {} :tuples #{}}))
+  (items forms [] {:fns [] :foreign {} :statics {} :records {} :tuples #{} :methods {}}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the walk: operations, types, unsafety (SPEC §15.6.1)
@@ -175,9 +183,13 @@
 (def ^:private prim-types '#{i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char})
 (defn- prim-t? [t] (contains? prim-types t))
 (defn- unchecked-method? [m] (let [n (name m)] (or (str/starts-with? n "unchecked_") (str/ends-with? n "_unchecked"))))
-(def ^:private raw-unsafe-methods '#{read write read_unaligned write_unaligned read_volatile write_volatile add sub offset
+(def ^:private raw-unsafe-methods '#{read write read_unaligned write_unaligned read_volatile write_volatile add sub offset swap
                                      byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to
                                      copy_from_nonoverlapping copy_to_nonoverlapping write_bytes replace drop_in_place})
+;; a raw receiver's methods whose result is the receiver's type (rustc 1.99.1: q9 `p.add(1).write(..)`; review F9)
+(def ^:private raw-same-methods '#{add sub offset byte_add byte_sub byte_offset})
+;; methods unsafe whatever their receiver's type (rustc 1.99.1: VaList's next_arg, q2_va_next_arg, E0133)
+(def ^:private unsafe-methods '#{next_arg})
 ;; core's paths: those known safe and their types, those known unsafe (any other core path's safety unknown)
 (def ^:private core-safe '#{"core/ptr/null_mut" "core/ptr/null" "core/mem/size_of" "core/mem/align_of" "core/mem/swap"
                             "core/sync/atomic/fence" "core/sync/atomic/compiler_fence" "core/hint/black_box"})
@@ -212,17 +224,24 @@
 
 (defn- lint! [ctx rule what] (swap! (:acc ctx) update :lint (fnil conj []) [rule what]))
 
+(defn- credit!
+  "An operation's credit to the unsafe blocks around it: the innermost alone, as rustc's unsafety check credits it (rustc
+  1.99.1: q1_nested_*; review F8); *fault* :every-block every enclosing block."
+  [ctx]
+  (if (fault? :every-block)
+    (doseq [b (:blocks ctx)] (swap! b assoc :used true))
+    (when-let [b (peek (:blocks ctx))] (swap! b assoc :used true))))
+
 (defn- unsafe-op!
-  "An unsafe operation (or one of unknown safety, kind :unknown): every enclosing unsafe block's count; bare when none holds it."
+  "An unsafe operation (or one of unknown safety, kind :unknown): its innermost unsafe block credited; bare when none holds it."
   [ctx kind]
   (cond
     (or (and (fault? :union-read) (= kind :union)) (and (fault? :asm) (= kind :asm))) nil
-    (= kind :unknown)
-    (doseq [b (:blocks ctx)] (swap! b update :unknown inc))
+    (= kind :unknown) (credit! ctx)
     :else
     (do (tick! ctx :unsafe-ops)
-        (when (empty? (:blocks ctx)) (tick! ctx :bare))
-        (doseq [b (:blocks ctx)] (when-not (and (fault? :unused-unsafe) (= kind :static)) (swap! b update :unsafe inc))))))
+        (when (and (empty? (:blocks ctx)) (not (fault? :bare-never))) (tick! ctx :bare))
+        (when-not (and (fault? :unused-unsafe) (= kind :static)) (credit! ctx)))))
 
 (defn- lookup
   "A name's {:t TYPE :kind :local|:param|:static|:fn|:foreign :mut :unsafe}: the function's own first, then the module's items,
@@ -233,16 +252,22 @@
             k (sym-key s)
             ks (distinct (concat (when-not (namespace s) [(str/join "/" (conj (:mp ctx) (strip-raw k)))])
                                  [(strip-raw k) (str/replace (strip-raw k) #"^(crate|super)/" "")]))]
-        (some (fn [k] (or (when-let [st (get statics k)] {:t (:type st) :kind :static :mut (:mut st)})
+        (some (fn [k] (or (when-let [st (get statics k)] {:t (:type st) :kind :static :mut (:mut st) :foreign (:foreign st)})
                           (when-let [f (get fnsig k)] {:t :fn :kind :fn :unsafe (:unsafe f) :ret (:ret f)})
-                          (when-let [f (get foreign k)] {:t :fn :kind :foreign :unsafe (not (:safe f)) :ret (:ret f)})))
+                          (when-let [f (get foreign k)] {:t :fn :kind :foreign :unsafe (or (not (:safe f)) (fault? :foreign-safe-unsafe)) :ret (:ret f)})))
               ks))))
 
-(defn- field-type "The type of member f (a keyword or symbol) of a value of type t, and whether t is a union." [ctx t f]
-  (when-let [r (when (symbol? t) (get (:records (:file ctx)) (name t)))]
-    [(get (:fields r) (keyword (name f))) (:union r)]))
+(defn- deref-t
+  "A type through its references (`&U`, `&mut U`, `&'a U`): the field access auto-derefs (review F5)."
+  [t]
+  (if (and (seq? t) (contains? '#{& &mut} (first t)) (not (fault? :ref-peel))) (deref-t (last t)) t))
 
-(declare ex body!)
+(defn- field-type "The type of member f (a keyword or symbol) of a value of type t, and whether t is a union." [ctx t f]
+  (let [t (deref-t t)]
+    (when-let [r (when (symbol? t) (get (:records (:file ctx)) (name t)))]
+      [(get (:fields r) (keyword (name f))) (:union r)])))
+
+(declare ex body! raw-addr! static-mut-place?)
 
 (defn- name-type
   "A name's (or a field chain's) type, and its unsafe uses (rustc 1.99.1, 58cf8f9c3, edition 2024, asked 12-22): a static mut's
@@ -252,7 +277,8 @@
   (let [[root & fs] (if (chain? s) (str/split (name s) #"\.") [(name s)])
         rs (if (chain? s) (symbol root) s)
         b (lookup ctx rs)]
-    (when (and (= :static (:kind b)) (:mut b)
+    ;; a static mut's use, and an extern static's (rustc 1.99.1: q5_extern_static E0133 "use of extern static")
+    (when (and (= :static (:kind b)) (or (:mut b) (and (:foreign b) (not (fault? :extern-static-safe))))
                (not (and static-safe? (or (empty? fs) (fault? :raw-static-field)))))
       (unsafe-op! ctx :static))
     ;; under &raw only the chain's last member is no read (union-safe?): `&raw mut u.s.f` is E0133, `&raw mut u.i` clean
@@ -267,15 +293,13 @@
     (when (seq (:blocks ctx)) (tick! ctx :ops-unsafe n))
     (when (and (fault? :unsafe-fn-body) (empty? (:blocks ctx)) (:unsafe-fn ctx)) (tick! ctx :ops-unsafe n))
     (cond (raw-t? t) (tick! ctx :ops-raw n)
-          (nil? t) (tick! ctx :ops-untyped n))
+          (and (nil? t) (not (fault? :untyped-never))) (tick! ctx :ops-untyped n))
     t))
 
-(defn- lit-val
-  "A literal's value: a number of c2r's forms, or the reader's literal record (arbace.repr.rust.syntax.Lit, {:value :line})."
-  [x]
-  (if (and (map? x) (contains? x :value)) (:value x) x))
-
-(defn- lit-zero? [x] (let [x (lit-val x)] (or (= 0 x) (and (seq? x) (= :lit (first x)) (= 0 (lit-val (second x)))))))
+;; zero-ptr's operand: 0, (:lit 0 T), either in parentheses (`(0) as *mut T`, review F9)
+(defn- lit-zero? [x] (cond (= 0 x) true
+                           (and (seq? x) (= :paren (first x))) (lit-zero? (second x))
+                           :else (and (seq? x) (= :lit (first x)) (= 0 (second x)))))
 
 (defn- ex-place
   "A place under an address operator (raw?: &raw const or &raw mut; else & or &mut, or an assignment's left side): the rules
@@ -316,6 +340,27 @@
 
 (defn- block-type "The type of a block's tail." [ctx forms] (body! ctx forms))
 
+(defn- raw-addr!
+  "`&raw const p` or `&raw mut p` (q const or mut), x the whole form: the place's rules (ex-place), an own object's address
+  (rung U), its operation of a raw type."
+  [ctx x q p]
+  (let [root (place-root p) b (when root (lookup ctx root))
+        t (ex-place ctx p true)]
+    (when (and (contains? #{:local :param} (:kind b)) (not (fault? :own-addr-never))) (swap! (:acc ctx) assoc :own-addr true))
+    (when (and (fault? :static-mut-ref) (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
+    (op! ctx (list (if (= 'const q) '*const '*mut) t))))
+
+(defn- place-indexed? "A place with an index on its path (`&SA[1]`)." [x]
+  (cond (and (seq? x) (= :index (first x))) true
+        (and (seq? x) (contains? '#{. :paren} (first x))) (place-indexed? (second x))
+        :else false))
+
+(defn- static-mut-place?
+  "A place standing on a static mut by fields alone (a reference to it is static_mut_refs's)."
+  [ctx p]
+  (let [root (place-root p) b (when root (lookup ctx root))]
+    (and (= :static (:kind b)) (:mut b) (not (place-indexed? p)))))
+
 (defn ex
   "Expression x walked: its operations counted, its type returned (nil when no rule types it)."
   [ctx x]
@@ -339,10 +384,19 @@
                     (block-type ctx args))
         (= 'unsafe h) (if (contains? '#{extern fn} (first args))
                         nil
-                        (let [b (atom {:unsafe 0 :unknown 0})
+                        (let [b (atom {:used false :nested []})
                               _ (tick! ctx :unsafe-blocks)
-                              t (block-type (update ctx :blocks conj b) args)]
-                          (when (and (zero? (:unsafe @b)) (zero? (:unknown @b))) (lint! ctx :unused-unsafe x))
+                              t (block-type (update ctx :blocks conj b) args)
+                              {:keys [used nested]} @b
+                              parent (peek (:blocks ctx))]
+                          ;; rustc's unused_unsafe (1.99.1's THIR unsafety check, q1_nested_*): a block no operation
+                          ;; credits is unnecessary, its used blocks within passed to its parent; a used block makes each
+                          ;; used block within it unnecessary ("nested under this `unsafe` block") and is one of its parent's
+                          (if used
+                            (do (doseq [n nested] (lint! ctx :unused-unsafe n))
+                                (when parent (swap! parent update :nested conj x)))
+                            (do (lint! ctx :unused-unsafe x)
+                                (when parent (swap! parent update :nested into nested))))
                           t))
         (= 'if h) (let [[c & r] args
                         elses (filter #(and (seq? %) (= 'else (first %))) r)
@@ -364,7 +418,8 @@
         (= 'loop h) (let [L (label-name (first args)) body (if L (rest args) args)]
                       (when L (labelled! ctx :loop L body))
                       (when (and L (= 1 (count body)) (seq? (first body)) (= 'match (ffirst body)) (symbol? (second (first body)))
-                                 (some #(and (seq? %) (= 'continue (first %)) (= L (label-name (second %)))) (tree-seq coll? seq body)))
+                                 (or (fault? :dispatch-nocont)
+                                     (some #(and (seq? %) (= 'continue (first %)) (= L (label-name (second %)))) (tree-seq coll? seq body))))
                         (tick! ctx :dispatch))
                       (block-type ctx body)
                       nil)
@@ -392,20 +447,21 @@
                     (tick! ctx :casts)
                     (when (and (some? et) (if (fault? :same-cast) (and (seq? et) (seq? t) (= (first et) (first t))) (= et t)))
                       (lint! ctx :same-cast (pr-str (list 'as e t))))
-                    (when (and (raw-t? t) (if (fault? :zero-ptr) (or (integer? (lit-val e)) (and (seq? e) (= :lit (first e)))) (lit-zero? e)))
+                    (when (and (raw-t? t) (if (fault? :zero-ptr) (or (integer? e) (and (seq? e) (= :lit (first e)))) (lit-zero? e)))
                       (lint! ctx :zero-ptr (pr-str (list 'as e t))))
-                    (op! ctx t))
-        (= '&raw h) (let [[q p] args
-                          root (place-root p) b (when root (lookup ctx root))
-                          t (ex-place ctx p true)]
-                      (when (contains? #{:local :param} (:kind b)) (swap! (:acc ctx) assoc :own-addr true))
-                      (when (and (fault? :static-mut-ref) (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
-                      (op! ctx (list (if (= 'const q) '*const '*mut) t)))
+                    (op! ctx (if (fault? :cast-operand) (or et t) t)))
+        (= '&raw h) (raw-addr! ctx x (first args) (second args))
+        ;; addr_of!(P) and addr_of_mut!(P): &raw const P and &raw mut P (rustc 1.99.1: q4_addr_of_*)
+        (and (symbol? h) (contains? #{"addr_of!" "addr_of_mut!"} (name h)) (= 1 n) (not (fault? :addr-of-value)))
+        (raw-addr! ctx x (if (= "addr_of!" (name h)) 'const 'mut) (first args))
         (and (contains? '#{& &mut} h) (= 1 n))
         (let [p (first args) root (place-root p) b (when root (lookup ctx root))
               t (ex-place ctx p false)]
-          (when (and (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
-          (when (contains? #{:local :param} (:kind b)) (swap! (:acc ctx) assoc :own-addr true))
+          ;; static_mut_refs (rustc 1.99.1, idiom-q-refs: `&S`, `&SP.f`, `&(S)` warned, `&SA[1]` not)
+          (when (and (or (static-mut-place? ctx p) (and (fault? :smr-index) (= :static (:kind b)) (:mut b)))
+                     (not (and (fault? :smr-amp-only) (= '&mut h))))
+            (lint! ctx :static-mut-ref (pr-str x)))
+          (when (and (contains? #{:local :param} (:kind b)) (not (fault? :own-addr-never))) (swap! (:acc ctx) assoc :own-addr true))
           (op! ctx (list h t)))
         (and (= '* h) (= 1 n)) (let [t (ex ctx (first args))]
                                  (cond (raw-t? t) (unsafe-op! ctx :deref)
@@ -425,16 +481,28 @@
                          (ex (dissoc ctx :lhs) (first args)) (rest args))
         ;; calls
         (method-head h)
-        (let [m (method-head h) rt (ex ctx (first args))]
+        (let [m (method-head h) recv (first args) rt (ex ctx recv)
+              own (get (:methods (:file ctx)) (strip-raw m))]
           (doseq [a (rest args)] (ex ctx a))
-          (cond (and (raw-t? rt) (contains? raw-unsafe-methods m)) (unsafe-op! ctx :method)
+          ;; an autoref of a static mut by a method of a type no primitive (rustc 1.99.1: `SA.len()`, `SA.iter()` warned)
+          (when (and (static-mut-place? ctx recv) (not (prim-t? rt)) (not (raw-t? rt)) (not (fault? :smr-autoref-none)))
+            (lint! ctx :static-mut-ref (pr-str x)))
+          (cond (and (raw-t? rt) (contains? raw-unsafe-methods m)
+                     (not (and (fault? :raw-rw-safe) (contains? '#{read write} m)))
+                     (not (and (fault? :raw-swap-safe) (= 'swap m))))
+                (unsafe-op! ctx :method)
+                (and (contains? unsafe-methods m) (not (fault? :next-arg-unknown))) (unsafe-op! ctx :method)
                 (and (prim-t? rt) (unchecked-method? m)) (unsafe-op! ctx :method)
                 (or (contains? safe-methods m) (and (prim-t? rt) (not (fault? :method-unknown)))) nil
-                ;; any other: of a type the forms do not say (VaList's next_arg, a struct's), its safety unknown
+                ;; a method of the file's own impl (rustc 1.99.1: q2_own_struct_method's block unnecessary)
+                (and own (not (raw-t? rt)) (not (fault? :impl-unknown))) (when (:unsafe own) (unsafe-op! ctx :method))
+                ;; any other: of a type the forms do not say (a struct's, an Option's), its safety unknown
                 (or (nil? rt) (not (fault? :method-unknown))) (unsafe-op! ctx :unknown))
           (op! ctx (cond (and (contains? same-type-methods m) (not (fault? :raw-method))) rt
+                         (and (raw-t? rt) (contains? raw-same-methods m) (not (fault? :raw-add-untyped))) rt
                          (contains? '#{read read_unaligned read_volatile} m) (pointee rt)
                          (contains? '#{write write_unaligned write_volatile} m) '()
+                         (and own (not (raw-t? rt)) (not (fault? :impl-unknown))) (:ret own)
                          :else nil)))
         (and (symbol? h) (str/ends-with? (name h) "!"))
         (do (doseq [a args] (ex ctx a))
@@ -499,12 +567,12 @@
           t (if (and (seq? t) (= :semi (first t)) (= 2 (count t))) (second t) t)]
       (cond (not (seq? t)) []
             (= 'return (first t)) [t]
-            (and (contains? '#{do unsafe} (first t)) (not (label-name (second t)))) (tail-returns (rest t))
+            (and (contains? (if (fault? :nr-unsafe) '#{do} '#{do unsafe}) (first t)) (not (label-name (second t)))) (tail-returns (rest t))
             (= 'if (first t)) (let [r (drop 2 t)
                                     elses (filter #(and (seq? %) (= 'else (first %))) r)]
                                 (concat (tail-returns (remove #(and (seq? %) (= 'else (first %))) r))
                                         (mapcat #(tail-returns (if (= 'if (second %)) (drop 3 %) (rest %))) elses)))
-            (= 'match (first t)) (mapcat #(when (and (seq? %) (= '=> (first %))) (tail-returns [(last %)])) (drop 2 t))
+            (and (= 'match (first t)) (not (fault? :nr-match))) (mapcat #(when (and (seq? %) (= '=> (first %))) (tail-returns [(last %)])) (drop 2 t))
             :else []))))
 
 (def ^:private rules [:unused-unsafe :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
@@ -537,11 +605,11 @@
   "A Rust unit's forms counted: {:fns [ROW...] :statics N :statics-mut N :statics-raw N}."
   [forms]
   (let [t (file-table forms)
-        t (assoc t :fnsig (into {} (for [{:keys [key] f :fn} (:fns t)] [key {:unsafe (:unsafe f) :ret (:ret f)}])))]
+        t (assoc t :fnsig (into {} (for [{:keys [key] f :fn} (:fns t)] [key {:unsafe (:unsafe f) :ret (unit-ret (:ret f))}])))]
     {:fns (mapv #(count-fn t %) (:fns t))
      :statics (count (:statics t))
      :statics-mut (count (filter :mut (vals (:statics t))))
-     :statics-raw (count (filter (comp raw-t? :type) (vals (:statics t))))}))
+     :statics-raw (if (fault? :statics-raw-zero) 0 (count (filter (comp raw-t? :type) (vals (:statics t)))))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a program's, a corpus's sums
@@ -570,21 +638,63 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; reading a Rust file
 
-(defn read-rs "A Rust file's forms as repr/rust's native reader and converter give them." [root ^String f]
+(defn plain
+  "Forms made plain, as their text read back gives them (review F1, F1b; SPEC §15.6.1): each literal record of repr/rust's
+  converter (arbace.repr.rust.syntax.Lit: a literal, a keyword or a string with its line) its value, everywhere in the tree;
+  the rest as it is, metadata kept (= ignores it). The one pass at the entry of the reader's path: the walk sees c2r's forms
+  and a file's alike."
+  [x]
+  (cond (sx/lit? x) (plain (:value x))
+        (seq? x) (with-meta (apply list (map plain x)) (meta x))
+        (vector? x) (with-meta (mapv plain x) (meta x))
+        (map? x) (with-meta (into (empty x) (for [[k v] x] [(plain k) (plain v)])) (meta x))
+        (set? x) (with-meta (into (empty x) (map plain x)) (meta x))
+        :else x))
+
+(defn records-left
+  "The classes of the records anywhere in forms (none in plain forms): the reader path's check."
+  [forms]
+  (sort (distinct (for [y (tree-seq coll? seq forms) :when (record? y)] (.getName (class y))))))
+
+(defn read-rs
+  "A Rust file's forms as repr/rust's native reader and converter give them, made plain (plain); a record left anywhere
+  fails by its class's name."
+  [root ^String f]
   (let [pin (#'rnat/read-pin (str root "/tools/rsdump/RUSTC_VERSION"))
         dump (rnat/dump-forms f 2024 false pin nil)
-        {:keys [forms]} (rcv/convert-file dump {:crate "main" :rel f :src-lines (vec (str/split (slurp f) #"\n" -1))})]
+        {:keys [forms]} (rcv/convert-file dump {:crate "main" :rel f :src-lines (vec (str/split (slurp f) #"\n" -1))})
+        forms (if (fault? :no-plain) forms (plain forms))
+        left (records-left forms)]
+    (when (seq left)
+      (throw (ex-info (str "the reader's forms hold records after the plain pass: " (str/join ", " left)) {:records left})))
     forms))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the fixtures: counts written by hand, and the mutants
 
-(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :method-unknown :unused-unsafe :union-read :union-index :raw-union-proj :asm :raw-deref :raw-static-field
-                        :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
+(def ^:private mutants
+  "The *fault*s, each to fail a row (SPEC §15.6.3): the namespace's own (k2-idiom-1222's first rounds), the review's twelve
+  (rv-k2-idiom's mu1-mu12, by their names: mu11's innermost credit is now the rule, its inverse every-block), and this
+  round's (the reader's plain pass, references, rustc's answers to Q1-Q9 and the refs)."
+  [:op-chain :unsafe-fn-body :raw-method :method-unknown :unused-unsafe :union-read :union-index :raw-union-proj :asm :raw-deref
+   :raw-static-field :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref
+   ;; the review's mu1-mu12
+   :bare-never :own-addr-never :cast-operand :raw-rw-safe :dispatch-nocont :nr-match :statics-raw-zero :untyped-never
+   :foreign-safe-unsafe :smr-amp-only :every-block :nr-unsafe
+   ;; this round's
+   :no-plain :ref-peel :unit-untyped :va-param :addr-of-value :extern-static-safe :raw-swap-safe :raw-add-untyped
+   :next-arg-unknown :impl-unknown :smr-index :smr-autoref-none])
+
+(declare fixture-rows*)
 
 (defn- fixture-rows
   "A fixture's rows: [ok? WHAT] for each count its NAME.edn writes, function by function (a missing lint rule 0) and the
   program's."
+  [root ^String rs ^String edn]
+  (try (fixture-rows* root rs edn)
+       (catch Throwable e [[false (str (.getName (java.io.File. rs)) " (read) " (.getMessage e))]])))
+
+(defn- fixture-rows*
   [root ^String rs ^String edn]
   (let [want (read-string (slurp edn))
         got (count-forms (read-rs root rs))
@@ -617,7 +727,13 @@
                         (println (format "   %s mutant %s: %s" (if (seq caught) "ok  " "FAIL") (name m)
                                          (if (seq caught) (str (count caught) " row(s) fail, first: " (second (first caught))) "no row fails")))
                         (boolean (seq caught)))))]
-      (boolean (and ok1 (every? true? ms))))))
+      ;; the reader path's check, its control: a record planted in plain forms is named
+      (let [named (records-left (list 'fn 'f [] (list 'g (sx/->Lit 1 7))))
+            ok2 (= ["arbace.repr.rust.syntax.Lit"] (vec named))
+            ok3 (empty? (records-left (plain (list 'fn 'f [] (list 'g (sx/->Lit 1 7))))))]
+        (println (format "   %s control records-left: a planted literal record %s; plain leaves none: %s" (if (and ok2 ok3) "ok  " "FAIL")
+                         (if ok2 "named" (str "not named: " (pr-str named))) (if ok3 "yes" "no")))
+        (boolean (and ok1 ok2 ok3 (every? true? ms)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample and its record
