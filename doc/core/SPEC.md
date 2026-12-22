@@ -17306,12 +17306,16 @@ whose value is its function's is a transfer alone.
    through the function's environment variable, so ten live parameters are one live variable. They are never written (an assigned
    variable is a cell, CR7-M3), which is why sharing them with a closure or a frame is safe, and why the one thing that writes them
    needs a proof: **a self tail call that takes its frame over**. It may only when nothing kept a reference to the frame: the
-   walk finds the environment variable used for anything but a read of a slot, and then makes a new one for the next turn.
+   walk finds the environment variable used for anything but a read of a slot or of the frame it is linked to (`.-Up`), and then
+   makes a new one for the next turn: a turn writes slots, never `Up`.
 7. **A letrec's cells** become slots of one frame of the environment when every use is a read or a write of the cell; a cell used
    as a value stays a cell (`coremanaged.Cell`).
 8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments. A tail call of
    the function by itself is a jump to its start: known from the unit when the callee is a letrec's cell written once with the
-   closure, tested when the program runs when the callee is a global.
+   closure, tested when the program runs when the callee is a global. The first needs no test because the cell read there is the one
+   of this very closure: a letrec's cells are made anew each time its scope is entered and written before they are read, so
+   within the body the name can only be the instance that runs. That is a property of the lowering (a cell `:unassigned` and
+   written in the scope that makes it), not one the walk proves.
 
 ### 32.5 Captures: two strategies, one walk
 
@@ -17363,7 +17367,8 @@ waits for a measure that shows Go's build, not ours, is the cost.
   case's `hand-attrs`), a target's own where its lowering writes others (`:attrs`); the evaluator's loader reads the same lists,
   generated, and refuses the same (until the review's F1, 2026-12-22, both skipped them: `obj.eq :not` was compiled and
   evaluated as `obj.eq`). A list says that the attribute is known, not that each value of it is: a value is checked where it is read, or by the
-  target's list. OCaml's evaluator (`coreocaml`) has no such lists.
+  target's list (`{:for #{:to :downto}}`). OCaml's evaluator (`coreocaml`) reads the names of its target's list, generated
+  (`managed-compile ocaml gen`), and judges the values itself, as it runs some the compiler does not (`:apply :exact`, a prompt of another tag).
 - A capture under `:direct`; a loop, a block or a closure of several clauses under a strategy that has no case for it.
 - A `:tail true` call that does not stand in tail position, a value used where its definition does not reach, a unit the control
   checker faults (§19.2, §19.3).
@@ -17384,8 +17389,18 @@ in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
 | `wind-plain` | a wind's thunks called in turn, no entry in the wind list | an escape skips the after |
 | `unchecked` | a `:checked` read without its check | the letrec's error is not raised |
 | `no-order` | a pending read not bound before a control point | refused by §19.2's checker, naming the operation |
+| `cross-lax` | the same, and the checker takes it | a variable read before a call that writes it shows the new value |
+| `drop-env` | the environment left out of a pushed frame | the parameter read after the call |
+| `self-untested` | a global's name taken for the procedure that runs, without the test | a global set to another procedure by a turn (`managed-global.core`: an R6RS program's own names are cells) |
+| `known-any` | any letrec cell's closure taken for the one that runs | two procedures of one letrec in turn |
+| `slot-shift` | a letrec's cells in one slot | the same |
+| `no-single` | several values taken where one is due | `(list 1 (values 1 2))` through an `if` |
+| `idiom-loose` | call/cc's idiom matched without its `:spread` | a unit whose continuation is resumed with the list of its arguments gives them singly |
 
-### 32.10 Decisions (not ruled; what is built carries the recommendation)
+The rule that no read stands before a call in one Go expression (`take-args`) has no mutant: neither crop's lowering gives a unit that needs it
+(Scheme's calls are control points, OCaml's operands are computed right to left).
+
+### 32.10 Decisions (ruled by the user on 2026-12-22, 09:09 UTC: MC-1 to MC-9 as recommended)
 
 **DECISION MC-1: the table.**
 - (a) **§12.1's bodies extended to the managed operations without control, read by the evaluator and the compiler; control by hand on
@@ -17484,12 +17499,23 @@ interpreted: one that is not compiled is refused when the program is linked, and
 - **Backtraces.** An operation's `:loc` event becomes a slot of oi's debugging information, entered and left where §23.7's evaluator does:
   a call's once its arguments are evaluated (before them from four on), a region's around the region, a raise's with the raise. The walk asks the
   target for an operation's slot (`:slot`) and knows only that a slot is entered (`:enter`), left (`:leave`), and never for a tail call.
+  - **A slot entered before the operands is entered at the first of them.** The evaluator computes a value used once inside the operation
+    that uses it. The walk writes such a value there only when it is an expression; an `if`, a `match` or a `try` makes statements
+    where it stands. So the walk looks, at each operation, along the uses of its value for the ones that enter early, and enters them there, the
+    outermost first (`enter-waiting`). What waited before that operation is bound before the slot, as the evaluator computes it before too:
+    pending values run in the order their computations start.
+  - **A break leaves the slots entered since its block**: they are counted, and the break leaves as many. A raise needs nothing, `RunTry` cuts the
+    list back.
+- **Who owns an argument slice.** A function that is not known writes its parameters of the next turn over the slice it was called with. Every
+  caller gives one it does not use again: compiled calls make it, `ApplyN` "may keep" it by its contract, `Apply` is variadic, and `applyLoop`
+  copies a borrowed one and makes a new one for a partial application.
 - **Effects.** CR11's lowering has `perform`, `runstack`, `resume` and `reperform` as primitives of oi's, not as `dc.*` operations, and oi's
   fibers (a goroutine a stack) are already one-shot captures of Go's stack. So the one-shot route is a call: `perform` waits on Go's stack like any
   primitive, the three others are closures of oi applied, so that a handler's resume in tail position is a tail call.
   32.5's coroutines at a prompt are not used.
 - **Refused by name**: a unit of another library than the stdlib that is not given as a file, a `dc.capture`, a prompt without a
-  handler, an attribute 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
+  handler and an abort of a region (OCaml's lowering writes neither: a `try` has its handler, a `raise` its value), an attribute
+  or a value of one that 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
 
 ### 32.13 What the interface had to change for a second crop
 
@@ -17517,20 +17543,27 @@ The question of the slice, for Python and Haskell. The walk's middle (analysis, 
 
 ### 32.14 The controls
 
-`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects) and `managed_ocaml` compiled, their stdout, stderr
-and status against oi's interpreter on the same dumps; then `managed_ocaml` with a fault in the compiler, each to be found:
+`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects), `managed_ocaml` and `managed_ocaml_exits` (a dump
+with events added by hand, which no source gives today: exits out of operations with an event, through a `try` too, a thousand
+times) compiled, their stdout, stderr and status against oi's interpreter on the same dumps; then `managed_ocaml`, for `slot-kept` the
+exits', with a fault in the compiler, each to be found:
 
 | mutant | the fault | found by |
 |---|---|---|
 | `plain-tail` | a tail call is a plain call | two functions in turn, 3 * 10^6 calls |
 | `no-slot` | no event is entered | the backtraces |
+| `late-enter` | an early slot entered at its call, after an argument that branches | the backtraces of five such calls lack the call's line |
+| `slot-kept` | a break leaves no slot | a backtrace longer by a line a turn |
+| `try-tail` | a call in a `try`'s body is a tail call | a handler that is gone when its call raises |
 | `one-turn` | the parameters of a self tail call are one variable for all turns | the closures of four turns |
 | `no-exit` | a break out of a `try` is not made after it | `match` with an `exception` case |
 | `one-const` | constants of equal text are one block | `==` of two functions' lists |
 
+A known call of another number of arguments needs no mutant: Go's own compiler refuses it.
+
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
-`any-attr` compiles it. Both samples hold the refusals, `test/core/kernel/managed-refused.edn`: thirteen units, one a message, each refused with
-it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+`any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
+`test/core/kernel/managed-refused.edn`: seventeen units, one a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
 way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
 (`coremanaged.Traps`); it was a Go panic.
 
@@ -17549,7 +17582,7 @@ call through the crop's closure: a slice and a test a call. *Recommended: (a).*
 **DECISION MC-13: the library.** (a) **Its units compiled as the program's are, packages kept by a key, registered in place of their
 dumps**; (b) the library on oi's interpreter: each unit a silent fallback, and most of a program's time in it. *Recommended: (a).*
 
-**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list**; (b) refused by the compiler alone: the
+**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list, for OCaml as for Scheme (names; 32.8)**; (b) refused by the compiler alone: the
 evaluator then stays the judge of what it does not read. *Recommended: (a).*
 
 ### 32.16 As built (OCaml)
