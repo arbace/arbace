@@ -17222,16 +17222,18 @@ The input is the unit as lowered (§19.6), not its lifting: what the compiled pr
 ### 32.2 The table
 
 §12.1's rule for the managed dialect: an operation that neither transfers control nor holds regions has **one body**, a Go form
-over holes, and both halves read it: `($ N)` is operand N, `($* N)` the operands from N as a list, `($cell N)` operand N as a
-cell, `($a K)` attribute K, `($rt NAME)` a name of the crop's runtime (32.3's entries `undef`, `unassigned`, `checked`). A row
-may have variants chosen by an attribute (`place.cell-get` with and without `:checked`): the choice is made when the unit loads
+over holes, and both halves read it: `($ N)` is operand N, `($ ...)` every operand as a slice, `($place N)` the storage of the
+cell that is operand N, `($a K)` attribute K, `($k K)` a constant by its number, `($loc)` a global's location, `($rt NAME)` a name
+of the crop's runtime (32.3's `:rt`). A row may have variants chosen by an attribute (`place.cell-get` with and without `:checked`): the choice is made when the unit loads
 or compiles, never when the operation runs.
 
 - **The compiler** puts the operands' Go expressions in the holes and the body in its own output.
 - **The evaluator's** half is generated: a Go function a variant, its parameters the holes. `coremanaged`'s step (run.ae) and its
   fused operand (expr.ae) call the same function, so an operation has no second text; Go inlines them.
-- The table is checked whole: every operation of managed.edn, control.edn a Scheme or a core unit may hold is a row, a row of the
-  **control** list (by hand on both sides, as §12.1's: closures, calls, returns, `scf.*`, `dc.*`, `lazy.*`), or refused by name.
+- The table is checked (`managed-compile check`): a row names an operation of the core's tables whose mark transfers no control and
+  which is not also by hand (the control list, as §12.1's: closures, calls, returns, `scf.*`, `dc.*`, `lazy.*`), and the
+  generated file is the generator's text. An operation in neither list is refused by name when a unit holds it.
+- An operation on a representation only one crop has is not a row: the target gives it (`:own`, 32.3), before the table is asked.
 
 ### 32.3 The runtime interface: a target
 
@@ -17261,7 +17263,12 @@ built; the others' columns name what the crops' machines export today, read at t
 | `capture` | the crop's own capture idioms, matched before the general `dc.*` (32.5) | call/cc: a `Cont` | `perform`: an effect | `yield`: the frame suspended | `control0#` |
 | `wind` | `dc.wind` | `DynamicWind` | none | `with` and `finally` are its exception table's | `catch#`'s frames |
 | `thunk`, `force` | §19.5 | `Promise` | `makelazyblock`, CamlinternalLazy | none | an updatable closure, `Enter` |
+| `:rt` | the table's runtime names: `undef`, `global`, `unassigned`, `checked`, `eq`, `promise` | six names | `undef` alone | not established | not established |
+| `:own` | an operation of the crop's own representation, to a Go expression and its order class | none needed | blocks, boxes, arithmetic, arrays, methods: `Program.PrimOp` by name | attributes, items, the protocols | primops, constructors |
 | `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
+
+The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
+that is a control point are Python's and **not built**: a target that needs them has no walk for them yet.
 
 **The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
 fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
@@ -17315,7 +17322,11 @@ whose value is its function's is a transfer alone.
 
 - The walk is one: at a control point it asks the strategy. `:direct` binds the call's value and goes on in the same function, no
   `kN`; loops, ifs and lets are the same code. A unit with a `:multi` capture under a `:direct` target is refused by name.
-- **How the one-shot route enters:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
+- Under `:direct` a closure is Go's own closure over Go's variables and a cell is a Go variable, so `env` is Go's; a parameter is copied
+  out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself is a
+  Go call: OCaml's loops through several functions need `:direct`'s calls to ask the crop's trampoline (oi's `TailCall`), **not
+  built**.
+- **How the one-shot route enters** (designed, **not built**: a capture under `:direct` is refused by name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
   captures are all `:one` compiles to `coremanaged`'s pooled coroutine with the region as its body; a prompt whose region captures
   nothing (an exception handler) needs none and is the crop's try. The measured bounds are §19.3's.
 - **The general `dc.*`** (Scheme's pilot has them on the heap): a prompt a marked frame, a capture the frames down to it, an abort the
@@ -17330,13 +17341,15 @@ whose value is its function's is a transfer alone.
 
 As today (SM7): a program that names eval links psyntax, whose own unit (`--aot-boot`'s) goes through **the same emitter** into the
 package `arbace/scmaot/psyntax`, booted at start; code eval makes at run time runs on si's evaluator, on the same machine, so
-compiled and evaluated procedures call each other. Nothing in the core changes for it.
+compiled and evaluated procedures call each other. Nothing in the core changes for it. As built the package is
+`arbace/scmaot/mpsyntax`, beside the AOT's, made once for its input and the compiler.
 
 ### 32.7 The unit of compilation and its key
 
 A `unit.scheme` operation (a library's invoke code, or the program) is a Go package, as `arbace.scheme.aot`'s; a crop's module in
-general. Its key is what the package is made from: the CR6 keys of its units (§16.14's `unit-keys`: a name's key moves when its text
-or what it names does), the target's name, and the digest of the compiler's namespaces. The key is written in the package's
+general. Its key is what the package is made from: the operation's text without its ids, its values numbered from its own least
+(§16.14's canonical form at a package's grain, so a library's key does not move with its place in a program), the target's name, and
+the digest of the compiler's namespaces and the core's tables. The key is written in the package's
 header, so a store of compiled packages (DH2) can be asked by it: two programs that import one library then share its package. The
 runtime is not in the key: the package is Go text, and Go's own cache keys the build. Finer than a package (a Go file a definition)
 waits for a measure that shows Go's build, not ours, is the cost.
@@ -17344,21 +17357,24 @@ waits for a measure that shows Go's build, not ours, is the cost.
 ### 32.8 Refused, by name
 
 - A capture across a Go primitive's callback: the machine's own rule at run time (§19.3), unchanged.
-- What the dumper refuses (`:refused`), as `arbace.scheme.aot`: 2 of the check's 47 programs.
+- What the dumper refuses (`:refused`), as `arbace.scheme.aot`.
 - An operation or an attribute no row and no hand-written case takes: `managedc: no rule for OP`, never skipped.
+- A capture under `:direct`; a loop, a block or a closure of several clauses under a strategy that has no case for it.
 - A `:tail true` call that does not stand in tail position, a value used where its definition does not reach, a unit the control
   checker faults (§19.2, §19.3).
 
 ### 32.9 The judge and the controls
 
 A program compiled through the core must give the evaluator's stdout and status and the AOT's, which are si's records; the Go forms
-need not be `arbace.scheme.aot`'s. `bin/core-kernel managed-compile-sample` runs the fixtures and then the mutants, each a fault put
+need not be `arbace.scheme.aot`'s. `bin/core-kernel scheme --corpus C --compiled` runs a corpus compiled, judged by si's judges against
+its records (§19.8's `--run` with the compiled program in the evaluator's place), and `--census` says what is refused without a
+build. `bin/core-kernel managed-compile sample` runs the fixtures and then the mutants, each a fault put
 in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
 
 | mutant | the fault | found by |
 |---|---|---|
 | `drop-live` | a live value left out of a pushed frame | another output |
-| `reuse-frame` | a self tail call takes its frame over though a continuation holds it | the re-entry sees the later value |
+| `reuse-frame` | a self tail call takes its frame over though the body gave it to a closure | the closures of three turns see the last one's value |
 | `tail-push` | a tail call pushes a frame | a loop of 10^7 turns outgrows its memory bound |
 | `wind-plain` | a wind's thunks called in turn, no entry in the wind list | an escape skips the after |
 | `unchecked` | a `:checked` read without its check | the letrec's error is not raised |
@@ -17370,7 +17386,7 @@ in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
 - (a) **§12.1's bodies extended to the managed operations without control, read by the evaluator and the compiler; control by hand on
   both sides.**
 - (b) The compiler's templates by hand: less now, and two texts of each operation to keep alike for every crop that follows.
-- *Recommended: (a)*, the leaning. The evidence: the operations are few (17 rows) and short, and the evaluator held three of them
+- *Recommended: (a)*, the leaning. The evidence: the operations are few (20 rows) and short, and the evaluator held three of them
   twice already (its step and its fused operand).
 
 **DECISION MC-2: the runtime.**
@@ -17412,4 +17428,30 @@ only: each call/cc then walks the frames to its prompt, a cost that grows with t
 
 ### 32.11 As built
 
-(Written with the pilot.)
+The pilot (base 685f11276; amd64; the host shared with other agents' runs, so the times are given as interleaved pairs):
+
+- **Whole**: the walk, the table with the evaluator's half generated from it, the general `dc.*` on the heap, call/cc's idiom (its
+  procedure written at the capture is compiled in place, without a closure), winds, thunks, letrec cells as slots, self tail
+  calls, eval over psyntax compiled by the same emitter. The six mutants of 32.9 are each found.
+- **What it refuses on Scheme**: nothing of si's check: its 51 programs with a dump compile to Go forms whole (4 more have none: si
+  rejects their expansion). So the "largest refused class" has no candidate there.
+- **Run**: `managed-sample`, `scheme-sample`, `managed-oneshot` (the general `dc.*`, one-shot captures on the heap), `managed-compile`,
+  and ten of the check's programs (racket/control, eval, exceptions, records/syntactic; larceny/cpointR6, nboyer; si/amb,
+  deep-recursion, eval-library, generators): si's stdout and status byte for byte, and si's judges' verdicts as recorded.
+- **Speed** (ecraven, count 1, run seconds as the program prints them, two interleaved runs each):
+
+| program | the AOT | through the core | ratio | executable, bytes |
+|---|---:|---:|---:|---:|
+| nqueens 13 | 11.60, 10.32 | 9.67, 9.50 | 0.87 | 5,336,703 / 5,327,448 |
+| ctak 32 16 8 | 21.26, 21.98 | 13.24, 13.09 | 0.61 | 5,331,381 / 5,321,046 |
+
+  nqueens gains by lets in Go's variables (the AOT makes a frame a let), ctak by the capture in place; the causes are read off the
+  code, not profiled. The build is slower: nqueens 10.5 s against 5.9 s, the difference the lowering and the unit written and
+  read as text (racket/base's 4.5 MB: 9 s to read, 7 s for its key, 7 s to compile, on namespaces the host evaluates).
+- **OCaml** (the interface's test): `ocaml_sample.core` (24 kinds of operation Scheme's units do not hold: exceptions with a
+  handler, loops, blocks, switches, boxed arithmetic, arrays, methods) is emitted whole under `:direct` and accepted by Go's
+  compiler over oi; it is **not run**. What it cost: 190 lines of target, and the walk's cases Scheme does not use (lets by name,
+  `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler). What a running OCaml lacks: the one-shot route at
+  prompts, the trampoline of 32.5, oi's backtrace events, and a compiled unit's registration in place of its dump.
+- **Not built**: `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
+  `:frames` (refused; Python and JavaScript have them, Scheme's loops are calls).
