@@ -26524,6 +26524,9 @@ decoder runs under.
 - **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
   left out when 0. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
   successors then come from the relocation's symbol.
+- **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
+  (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
+  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4).
 - **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back does not read it.
 - **A block starts** at a function, at a place some instruction of the section goes to, and after an instruction that ends a block. A
   call does not end one.
@@ -26545,7 +26548,7 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 | fixed (A2, A3 and A5 build on it) | may move |
 |---|---|
 | the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
-| `:insn`, `:ops`, `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value: each instruction set's own; RISC-V has none, amd64 needs one (A2) |
+| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
 | the instruction set's map: `:decode :encode :flow :target :imm :reloc-target` | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
 | the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
 
@@ -26558,39 +26561,126 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
 judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
 
+## 41. amd64 in the machine dialect (CRS23 A2)
+
+§40's dialect with x86-64's table (asm/amd64/table.edn), decoder and encoder: `arbace/kernel/asm/amd64.ae`, 64-bit mode alone, no `:arch`.
+What follows is amd64's own: how its operands read, and the values of `:mods` and `:enc`.
+
+### 41.1 The operands, as the table lists them
+
+- **A memory operand is five**: base, scale, index, displacement, segment, `[RDI 1 nil 0 nil]`; a displacement relative to the next
+  instruction has the base `RIP` and stays the plain number (§40.2). An index `RIZ` is a SIB byte with no index.
+- **A tied operand stands twice**: `ADD64ri8 [RDI RDI 8]`, the result and the source. Two that differ are refused (`encode`).
+- **A condition is a number**, x86's own (`JCC_1 [:target 4]` is `je`); the target is always operand 0.
+- **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
+  their own, so a size never moves.
+
+### 41.2 `:mods`: the prefixes with a meaning
+
+| modifier | when it stands |
+|---|---|
+| `:lock` | the prefix `f0` |
+| `:rep`, `:repne` | `f3`, `f2`, where no record takes them in |
+| `:addr32` | `67`, where no operand is a 32-bit register: an address with neither base nor index is then not sign-extended; on a call it does nothing |
+| `:data16` | `66`, where no record takes it in: `66 d9 /6` stores 14 bytes, not 28; an AMD machine reads a near branch with it otherwise than Intel's |
+| `:fs`, `:gs` | a segment no operand names (`maskmovdqu`'s, whose address no operand is) |
+| `:notrack` | `3e` before an indirect branch |
+
+They are the decoder's own flags and, beside them, every prefix of these that the encoder's answer does not hold. So the error is on one
+side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
+REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
+
+**A leading `lock` belongs to the instruction after it**, though LLVM's decoder reads it as one of its own. `LOCK_PREFIX` stands alone only
+where it cannot be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded
+bytes, the section's end). Level 2 refuses it, or reads it with the instruction it falls into. `xacquire` and `xrelease`, hints, are
+always records alone.
+
+### 41.3 `:enc`: the encoder's choice
+
+A map, left out when the encoder's own answer is the bytes; the least that gives them otherwise.
+
+| key | is |
+|---|---|
+| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
+| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
+| `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+
+Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
+says another register, or a `:prefix` that says a modifier, is refused too.
+
+### 41.4 The judge
+
+`bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
+...]`, CHANGE a replacement in the unit's text or a byte of the section); `asm-amd64-sum128` is the function A7 begins with,
+`asm-amd64-enc` holds the kinds of `:mods` and `:enc`.
+
+### 41.5 Decisions (built as recommended, not ruled)
+
+| | decision | instead of |
+|---|---|---|
+| CRS23-A2-B1 | `:enc` is a map of the parts that differ | the whole instruction's bytes: simpler, but it would say everything twice |
+| CRS23-A2-B2 | `:mods`, a key of `mach.insn` for every instruction set, for what has a meaning (the main session's choice) | the decoder's flags inside `:enc`, where a reader of the operation would miss them |
+| CRS23-A2-B3 | A leading `lock` is joined to its instruction, and taken apart only where something goes between | an instruction of its own always, as LLVM has it: an atomic would be two operations |
+| CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |
+| CRS23-A2-B5 | A prefix that may have a meaning is a modifier, even where it has none | a list of the records where it has: smaller units, but an omission would be silent |
+
 ## 42. arm64 on the machine level (CRS23 A3)
 
-### 42.1 The decoder (part 1)
+§40's dialect with arm64's table (asm/arm64/table.edn: LLVM 23.1.5's AArch64 records, `[MASK VALUE RUNS]` each, the runs
+arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.kernel.asm.arm64`, a line in `isas`.
 
-`arbace.asm.arm64.decode` inverts asm/arm64/table.edn's encodings (LLVM 23.1.5's AArch64 records, `[MASK VALUE RUNS]` each, the
-runs arbace.repr.asm.arm64.lenc's `assemble` fills): a 32-bit word goes to the record whose fixed bits it holds and that record's
-operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its fixed
-bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, or a
-decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of each encoding class
-(test/asm/decode-classes-arm64.edn, 278 classes, 278 words) decoded to its record and operands and encoded back to the same
-word; every class with a word; the negative controls, each failing by name: a register changed, a wrong width (sf flipped:
-ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word claimed, a tie broken, an
-immediate beyond its field, a W register in an X record, a class left out.
+### 42.1 The decoder
 
-Decisions beyond the design (each built as recommended, not ruled):
+`arbace.asm.arm64.decode` inverts the records' encodings: a 32-bit word goes to the record whose fixed bits it holds and that
+record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
+fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
+logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and five pinned words decoded to their record and
+operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
+wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
+claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
+the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out.
 
-- **CRS23-A3-B1, the operands.** In the record's order (its outs, then its ins), as LLVM's MCInst holds them: a register the
-  register record of its class at the field's number (a symbol: X0, SP, XZR, FP, LR, W3, Q1, Z2, P0, ...), or the number where
-  the table lists no registers for the class (the tuples: D0_D1, Q0_Q1_Q2_Q3, the SVE multi-vector classes, the sequential pairs);
-  an immediate the field's bits as the encoder's method leaves them (an add's 12 bits and shift as one field, a logical
-  immediate's N:immr:imms, a signed offset's two's complement in its width), signed only where the operand is relative to the
-  instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp; in the field's own unit: words, bytes or pages); a
-  tied operand its tie's value again; an operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two,
-  the register first (a shifted one of Rn's class, an extended one GPR32).
+### 42.2 On the core
+
+Every instruction is a word of 4 bytes; a section's last bytes short of a word are data. `:ops` are the decoder's; a branch's
+operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`, its place
+`OFF + 4 IMM`; the relocations that stand for it are R_AARCH64_TSTBR14, _CONDBR19, _JUMP26 and _CALL26. `:flow`: B a jump, BL
+and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and DRPS a return, UDF a stop, the branches
+above a branch, the rest next. The fixture test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that
+calls it with a frame: 14 instructions, 2 functions, 5 blocks) with its `.core`, and ten controls in `asm-sample`: a register
+changed, a flag dropped (ADDS made ADD), a wrong width (the add of W registers), a W register in an X record, a branch's
+successors swapped, a call's place moved, an immediate beyond its field, a broken tie, a register and a record the table does not
+have.
+
+### 42.3 Decisions, built as recommended, not ruled
+
+- **CRS23-A3-B1, the operands: what LLVM's MCInst holds** (main's rule, 2026-12-22). In the record's order (its outs, then its
+  ins): a register the register record of its class at the field's number (a symbol: X0, SP, XZR, W3, Q1, Z2, P0, ...; X29 and
+  X30 are FP and LR, the table's names), or the number where the table lists no registers for the class (the tuples: D0_D1,
+  Q0_Q1_Q2_Q3, the SVE multi-vector classes, the sequential pairs); an immediate its field's value as the encoder's method leaves
+  it (an add's 12 bits and shift as one field, a logical immediate's N:immr:imms, a shifter's type<<6 | amount, an extension's
+  option<<3 | amount, a register offset's extension (signed<<1) | S), signed where LLVM's decoder signs it: the operands relative
+  to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp, the PAuth returns' offset) and the simm types
+  (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); the bits an operand's value has from its record's
+  fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX); a tied operand its tie's value again; an
+  operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two, the register first (a shifted one of
+  Rn's class, an extended one GPR32).
 - **CRS23-A3-B2, no features.** Every record is a candidate whatever its predicates; the unit's `:arch` asks nothing yet.
 - **CRS23-A3-B3, an encoding class** is a record's fixed bits' mask with the word's bit runs its fields fill: the records of a
   class differ in their fixed bits' values alone. The fixture's word of a class is the first of 256 deterministic tries (the
   class's records' fixed bits, every other bit mixed) that decodes to a record of the class.
 - **CRS23-A3-B4, which record.** The main decoder namespace before LLVM's Fallback one; in each the most specific first (the
-  most fixed bits), then the names' order; a candidate is passed over when a register operand has no register at its number,
-  and where LLVM's decoder method can fail (hasCompleteDecoder = 0): PRFMroX and PRFMroW with Rt 11xxx (RPRFM's),
-  MSRpstateImm4 and MSRpstateImm1 with a PSTATE field the table's :sysops does not list (PAN, UAO and SSBS with an immediate of
-  0 or 1). LLVM's other operand decoders that refuse (an odd register of a pair, ...) are not rebuilt: such words decode here.
-- **CRS23-A3-B5, `:enc`.** The bits of a word neither fixed nor in a field (16 records: the Arm ARM's should-be and ignored
-  bits, FCMP's Rm, DUP's imm5 above its lowest set bit) are the instruction's `:enc`, the integer they make, only when not zero:
-  they change nothing the instruction does, so they are the encoder's choice and never `:mods`. arm64 has no `:mods` of its own.
+  most fixed bits), then the names' order; a candidate is passed over when a register operand has no register at its number, when
+  its logical immediate is none (isValidDecodeLogicalImmediate), and where LLVM's decoder method can fail (hasCompleteDecoder =
+  0): PRFMroX and PRFMroW with Rt 11xxx (RPRFM's), MSRpstateImm4 and MSRpstateImm1 with a PSTATE field the table's :sysops does
+  not list (PAN, UAO and SSBS with an immediate of 0 or 1). LLVM's other operand decoders that refuse (an odd register of a pair,
+  ...) are not rebuilt: such words decode here.
+- **CRS23-A3-B5, `:enc` and no `:mods`.** `:enc` is the integer the word's bits make that are neither fixed nor in a field (16
+  records: the Arm ARM's should-be and ignored bits, FCMP's Rm, DUP's imm5 above its lowest set bit) and the bits of a logical
+  immediate's immr its element's size ignores (main's rule, 2026-12-22: the operand holds the immediate without them), only when
+  not zero. They change nothing the instruction does: the encoder's choice, never `:mods`. arm64 has no modifiers: its `:encode`
+  refuses any.
+- **CRS23-A3-B6, which operand is `:target`.** The branches' alone (am_b_target, am_bl_target, am_brcond, am_tbrcond,
+  am_brcmpcond). adr, adrp, ldr's literal and the PAuth returns' offset stay plain numbers (§40.2), in the field's units (bytes,
+  pages, words).
