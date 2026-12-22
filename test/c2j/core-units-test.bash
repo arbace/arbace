@@ -12,11 +12,14 @@
 #   (4) known       the refused unit in no list: the run fails and names it
 #   (5) two classes an interface defined a second time: its user, whose class constant is then of neither, is taken from no entry;
 #                   the tree the edited sources' storeless one, and ARBACE_C2J_UNITS_CHECK passes the store
+#   (6) the code    the emitter edited once it is loaded: the store is not used and says so, nothing is written, the tree the
+#       that runs   storeless one (the review of DH3b, H1, for the emitter's sources)
 # Not a gate step (by hand: test/c2j/core-units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"
 . "$root/bin/lib/host.bash"
+. "$root/bin/lib/code-stamp.bash"
 exe=${ARBACE_HOST_EXE:-$(arbace_host_exe)}
 W=$(mktemp -d "$TMPDIR/core-units-test.XXXXXX") || exit 1
 echo "core-units-test: $W"
@@ -31,13 +34,15 @@ cp "$root"/test/c2j/units/arbace/*.ae "$root"/test/c2j/core/arbace/*.ae "$src/ar
 echo '{:refused {["arbace/core_fx.ae" "arbace.core-fx/no-odd"] "lower fi-adapt"}}' > "$W/known.edn"
 
 run() { # NAME PATH [env...]: c2j over nss, found on PATH first, into $W/NAME/aot; what became of each unit in $W/NAME/units
-  local n=$1 p=$2; shift 2
+  local n=$1 p=$2 stamp; shift 2
   mkdir -p "$W/$n"
-  printf '(doseq [n (quote [%s])] (require n))\n(require (quote arbace.c2j.main))\n(let [r (arbace.c2j.main/run "%s" (quote [%s]))]
+  stamp=$(TMPDIR=$W/$n arbace_code_stamp "$p:$root" "$root/go/arbace/jrt") || return 1
+  printf '(doseq [n (quote [%s])] (require n))\n(require (quote arbace.c2j.main))
+(when-let [f (System/getenv "UNITS_TEST_EDIT")] (require (quote arbace.kernel.cljemit)) (spit f (str (slurp f) "\\n;; edited\\n")))\n(let [r (arbace.c2j.main/run "%s" (quote [%s]))]
   (println "core-units-test:" (count (:compiled r)) "compiled," (pr-str (:failed r))) (shutdown-agents) (System/exit (if (seq (:failed r)) 1 0)))\n' \
     "$nss" "$W/$n/aot" "$(printf '"%s" ' $srcs)" > "$W/$n/run.ae"
   (cd "$root" && env GOGC=200 ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH="$p:$root" ARBACE_AOT_ROOT="$root" \
-     ARBACE_PREPARE="$W/$n/image" ARBACE_C2J_CORE_KNOWN="$W/known.edn" ARBACE_C2J_UNITS= ARBACE_C2J_UNITS_REPORT="$W/$n/units" "$@" "$exe" "$W/$n/run.ae") > "$W/$n/log" 2>&1
+     ARBACE_PREPARE="$W/$n/image" ARBACE_C2J_CORE_KNOWN="$W/known.edn" ARBACE_CODE_STAMP="$stamp" ARBACE_C2J_UNITS= ARBACE_C2J_UNITS_REPORT="$W/$n/units" "$@" "$exe" "$W/$n/run.ae") > "$W/$n/log" 2>&1
 }
 must() { "$@" || { bad "$2: the run failed ($W/$2/log)"; tail -5 "$W/$2/log" | cut -c1-300; exit 1; }; }
 same() { diff -r "$W/$1/aot" "$W/$2/aot" > "$W/$1-$2.diff"; } # the trees byte for byte
@@ -87,6 +92,12 @@ must run tcheck "$W/twice:$src" "$core" ARBACE_C2J_UNITS="$st" ARBACE_C2J_UNITS_
 same tplain twarm && [ "$(count twarm kept)" -gt 60 ] && ! awk -F'\t' '$4 == "kept" {print $3}' "$W/twarm/units" | grep -qx arbace.units-fx-twice/overloaded \
   && ok "(5) an interface defined twice: its user not kept, $(count twarm kept) others are, the storeless tree" \
   || bad "(5) $(count twarm kept) kept, of units-fx-twice: $(awk -F'\t' '$1 ~ /twice/ {print $3, $4}' "$W/twarm/units" | tr '\n' ';') ($W/tplain-twarm.diff)"
+
+# (6)
+mkdir -p "$W/late/arbace/kernel"; cp "$root/arbace/kernel/cljemit.ae" "$W/late/arbace/kernel/"
+must run late "$W/late:$src" "$core" ARBACE_C2J_UNITS="$W/latestore" UNITS_TEST_EDIT="$W/late/arbace/kernel/cljemit.ae"
+same plain late && [ ! -e "$W/latestore" ] && grep -q "the store is not used: the core's emitter: arbace/kernel/cljemit.ae changed since it started" "$W/late/log" \
+  && ok "(6) the emitter edited once loaded: the store is not used, nothing written, the storeless tree" || bad "(6) $(grep 'aot: units:' "$W/late/log" | head -2 | cut -c1-200)"
 
 [ "$fail" = 0 ] && [ -z "${KEEP:-}" ] && rm -rf "$W"
 exit $fail

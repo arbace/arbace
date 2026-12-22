@@ -27,12 +27,13 @@
                                                 slow-label! new-exit! yield-exit! slot-of unsigned-types fold-type vtype go-types
                                                 hole-attr load-widths store-widths dbits max-inline chunks wtype wint? wconst-all wide-heads
                                                 fexpr? fbin-heads record-words env-resume env-poll env-cur-slots
-                                                env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-fslots
+                                                env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-tls env-fslots
                                                 env-wslots *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
-                                                *pendable* *pending* *wregs* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
+                                                *pendable* *pending* *wregs* *wtys* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
                                                 *igoto-cmp* *frame* *slow* *fregs* *labels* *tls* *controls* *warea* wslot-off
                                                 wcount-off *wstride* *abi-mutants* env-fflags env-round
-                                                *exe* *isa-state* rel! rt-call! *wcarry* *wdiv-sign* *x87-round* *x87-mode* *x87-inexact*]]
+                                                *exe* mapped fmapped room? dead? *steady* poll-resume store-regs! regs? *regs-mutants*
+                                                *isa-state* rel! rt-call! *wcarry* *wdiv-sign* *x87-round* *x87-mode* *x87-inexact*]]
             [arbace.kernel.native.templates :as tpl]
             [arbace.string :as str])
   (:import (java.util.concurrent ConcurrentHashMap)))
@@ -64,6 +65,7 @@
 (defn- MX [base index] (list 'mem {:base base :index index}))
 (defn- MS "The memory operand [base + 8 index + disp]." [base index disp] (list 'mem {:base base :index index :scale 8 :disp disp}))
 (defn- ctx [w] (M 'rbx (* 8 w)))
+(defn- csp "The C stack's pointer: the context's word 22; an executable's is RSP itself (§29.1)." [] (if *exe* (R 'rsp) (ctx env-sp)))
 (defn- imm32? [v] (and (:c v) (<= -2147483648 (long (:c v)) 2147483647)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -98,9 +100,10 @@
   yield exit, the code resuming at l. Without the poll (emit --no-poll, a control) the bare jump."
   [l]
   (if *poll*
-    (let [code (yield-exit! l)]
+    (let [code (yield-exit! (poll-resume l))]
       (ins! (list 'decq (R 'r13)))
       (br! l #(jcc-form "ne" %))
+      (when-not (:no-store *regs-mutants*) (store-regs!)) ; the loop's written slots (§30.3); none without a mapping
       (exit! code))
     (br! l jmp-form)))
 
@@ -113,8 +116,9 @@
           (<= -2147483648 v -1) (ins! (list 'movq (R r) (imm v)))
           :else (ins! (list 'movabsq (R r) (imm v))))))
 
-(defn- slot-ld! [r slot] (ins! (list 'movq (R r) (M 'rsi (* 8 slot)))))
-(defn- slot-st! [r slot] (ins! (list 'movq (M 'rsi (* 8 slot)) (R r))))
+(defn- mov-rr! [d r] (when-not (= d r) (ins! (list 'movq (R d) (R r)))))
+(defn- slot-ld! [r slot] (if-let [q (mapped slot)] (mov-rr! r q) (ins! (list 'movq (R r) (M 'rsi (* 8 slot))))))
+(defn- slot-st! [r slot] (if-let [q (mapped slot)] (mov-rr! q r) (ins! (list 'movq (M 'rsi (* 8 slot)) (R r)))))
 
 (defn- exit! [code]
   (when *exe* (refuse "native" nil "an exit to Go in an executable (" code ")"))
@@ -177,7 +181,8 @@
         (ins! (list 'movq (R 'rcx) (M 'r12 0)))
         (ins! (list 'movq (R 'rsi) (M 'r12 8)))
         ;; (an executable's current slots and arena top are RSI and R12 alone)
-        (doseq [[off w] (if *exe* [[16 env-cur-base] [32 env-sp]] [[16 env-cur-base] [24 env-cur-fn] [32 env-sp]])]
+        (when *exe* (ins! (list 'movq (R 'rsp) (M 'r12 32))))
+        (doseq [[off w] (if *exe* [[16 env-cur-base]] [[16 env-cur-base] [24 env-cur-fn] [32 env-sp]])]
           (ins! (list 'movq (R 'rdx) (M 'r12 off)))
           (ins! (list 'movq (ctx w) (R 'rdx))))
         (when-not *exe*
@@ -504,11 +509,22 @@
 
 (def ^:private fbin-mn '{crt/FAdd addsd crt/FSub subsd crt/FMul mulsd crt/FDiv divsd})
 
+(defn- fmov-rr! [d x] (when-not (= d x) (ins! (list 'movapd (XM d) (XM x)))))
+(defn- fslots!
+  "The float slots of pairs, [XMM SLOT] ..., loaded or stored in the frame, their base read once."
+  [dir pairs]
+  (ins! (list 'movq (R 'rdx) (ctx env-fslots)))
+  (doseq [[x slot] pairs]
+    (ins! (if (= dir :ld) (list 'movsd (XM x) (M 'rdx (* 8 slot))) (list 'movsd (M 'rdx (* 8 slot)) (XM x))))))
+
 (defn- fslot! [dir x slot]
+  (if-let [q (fmapped slot)]
+  (if (= dir :ld) (fmov-rr! x q) (fmov-rr! q x))
+  (do
   (ins! (list 'movq (R 'rdx) (ctx env-fslots)))
   (if (= dir :ld)
     (ins! (list 'movsd (XM x) (M 'rdx (* 8 slot))))
-    (ins! (list 'movsd (M 'rdx (* 8 slot)) (XM x)))))
+    (ins! (list 'movsd (M 'rdx (* 8 slot)) (XM x)))))))
 
 (defn- fdone! [v] (when (and (:d v) (:own v)) (frelease! (:d v))))
 
@@ -1441,15 +1457,21 @@
     (flat/hole? x)
     (case (first x)
       $i (let [a ((:in e) (second x))]
-           (cond (map? a) (if (:r a) {:r (:r a) :t :i64 :own false} {:c (:c a) :t nil}) ; held (P7 (b)): its register, or its constant
+           (cond (and (int? a) (mapped a)) {:r (mapped a) :t :i64 :own false} ; the slot's own register (§30)
+                 (map? a) (if (:r a) {:r (:r a) :t :i64 :own (boolean (:give a))} {:c (:c a) :t nil}) ; held (P7 (b)): its register, or its constant
                  :else (let [r (alloc!)] (slot-ld! r a) {:r r :t :i64 :own true})))
       $n {:c (hole-attr (:as e) x) :t (if (= 3 (count x)) (go-types (second x) :i64) :i64)}
       $slot (if (= :i (second x))
-              (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
-              (let [d (falloc!)] (fslot! :ld d (hole-attr (:as e) x)) {:d d :t :f64 :own true}))
+              (if-let [q (mapped (hole-attr (:as e) x))] {:r q :t :i64 :own false}
+              (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true}))
+              (if-let [q (fmapped (hole-attr (:as e) x))] {:d q :t :f64 :own false}
+              (let [d (falloc!)] (fslot! :ld d (hole-attr (:as e) x)) {:d d :t :f64 :own true})))
       $f (let [a ((:in e) (second x))]
+           (if (:d a) {:d (:d a) :t :f64 :own (boolean (:give a))} ; held (§30)
+           (do
            (when-not (and (vector? a) (= :f (first a))) (refuse "native" nil "the float operand " (second x) " not a float"))
-           (let [d (falloc!)] (fslot! :ld d (second a)) {:d d :t :f64 :own true}))
+           (if-let [q (fmapped (second a))] {:d q :t :f64 :own false}
+           (let [d (falloc!)] (fslot! :ld d (second a)) {:d d :t :f64 :own true})))))
       $u64 {:c (hole-attr (:as e) x) :t :u64}
       $base (let [r (alloc!)] (ins! (list 'movq (R r) (ctx env-cur-base))) {:r r :t :i64 :own true})
       ;; the frame's varargs area (queue 692): ci's Call puts it above the frame, fr.VA = base + the frame's size rounded to 16
@@ -1459,9 +1481,10 @@
              (ins! (list 'addq (R r) (imm c)))
              {:r r :t :i64 :own true})
       $global (if *exe*
-                ;; its address, known when the executable is laid out; the main thread's thread-locals at theirs (one thread)
+                ;; its address, known when the executable is laid out; a thread-local's the running thread's (§29.2)
                 (let [r (alloc!) s (hole-attr (:as e) x)]
                   (mov-imm! r (or (get (:statics *exe*) s) (refuse "native" nil "no static " s)))
+                  (when ((:tls *exe*) s) (ins! (list 'addq (R r) (ctx env-tls))))
                   {:r r :t :i64 :own true})
                 (let [s (hole-attr (:as e) x)]
                 (when (*tls* s) (refuse "native" nil "a thread-local static"))
@@ -1662,17 +1685,19 @@
         (let [[_k [v ex] body] as
               bv (gen ex e env)
               [r own] (freg! bv)
-              b (if own {:d r :t (:t bv :f64) :own true}
-                    (let [n (falloc!)] (ins! (list 'movapd (XM n) (XM r))) {:d n :t (:t bv :f64) :own true}))
+              stable (and (regs?) (= h 'let-stable) (:d bv) (not own))
+              b (if stable bv (if own {:d r :t (:t bv :f64) :own true}
+                    (let [n (falloc!)] (ins! (list 'movapd (XM n) (XM r))) {:d n :t (:t bv :f64) :own true})))
               res (gen body e (assoc env v b))]
-          (if (= (:d res) (:d b)) (assoc res :own true) (do (frelease! (:d b)) res)))
+          (if stable res (if (= (:d res) (:d b)) (assoc res :own true) (do (frelease! (:d b)) res))))
         (#{'let-stable 'let-bind} h)
         (let [[_k [v ex] body] as
               bv (gen ex e env)
+              stable (and (regs?) (= h 'let-stable) (:r bv) (not (:own bv)))
               [r own] (reg! bv)
-              b (if own {:r r :t (vtype bv) :own true} (let [n (alloc!)] (ins! (list 'movq (R n) (R r))) {:r n :t (vtype bv) :own true}))
+              b (if stable bv (if own {:r r :t (vtype bv) :own true} (let [n (alloc!)] (ins! (list 'movq (R n) (R r))) {:r n :t (vtype bv) :own true})))
               res (gen body e (assoc env v b))]
-          (if (= (:r res) (:r b)) (assoc res :own true) (do (release! (:r b)) res)))
+          (if stable res (if (= (:r res) (:r b)) (assoc res :own true) (do (release! (:r b)) res))))
         (= h 'then) (do (doseq [s (butlast as)] (gen-stmt! s e env)) (gen (last as) e env))
         :else (refuse "native" nil "the body's " h))))
     :else (refuse "native" nil "the body's " (pr-str x))))
@@ -1725,13 +1750,13 @@
         zero-res! (fn [] (when res (let [z (alloc!)] (mov-imm! z 0) (slot-st! z (slot-of res)) (release! z))))]
     (case kd
       vlarestore (let [r (alloc!) skip (label!)]
-                   (slot-ld! r (sl :slot)) (cbz! r skip) (ins! (list 'movq (ctx env-sp) (R r))) (deflabel! skip) (release! r)
+                   (slot-ld! r (sl :slot)) (cbz! r skip) (ins! (list 'movq (csp) (R r))) (deflabel! skip) (release! r)
                    (zero-res!))
       vlamark (let [m (alloc!) sp (alloc!) l (alloc!) mark (label!) done (label!)]
-                (slot-ld! m (sl :slot)) (ins! (list 'movq (R sp) (ctx env-sp)))
+                (slot-ld! m (sl :slot)) (ins! (list 'movq (R sp) (csp)))
                 (cbz! m mark)
                 (slot-ld! l (sl :last)) (ins! (list 'cmpq (R sp) (R l))) (jcc! "ne" mark)
-                (ins! (list 'movq (ctx env-sp) (R m))) (b! done)
+                (ins! (list 'movq (csp) (R m))) (b! done)
                 (deflabel! mark) (slot-st! sp (sl :slot))
                 (deflabel! done)
                 (release! m) (release! sp) (release! l)
@@ -1739,7 +1764,7 @@
       (vlalloc alloca)
       (let [[n nown] (reg! (gen '($i 0) e {}))
             sp (alloc!) t (alloc!) slow (slow-label!)]
-        (ins! (list 'movq (R sp) (ctx env-sp)))
+        (ins! (list 'movq (R sp) (csp)))
         (when (= kd 'vlalloc)
           (let [md (alloc!) skip (label!)]
             (slot-ld! md (sl :start)) (cbz! md skip)
@@ -1754,7 +1779,7 @@
         (jcc! "b" slow)
         (when (= kd 'vlalloc)
           (slot-st! sp (sl :start)) (slot-st! t (sl :end)) (slot-st! t (sl :last)))
-        (when *vla-sp* (ins! (list 'movq (ctx env-sp) (R t))))
+        (when *vla-sp* (ins! (list 'movq (csp) (R t))))
         (when res (slot-st! t (slot-of res)))
         (when nown (release! n)) (release! sp) (release! t)))))
 
@@ -1765,21 +1790,30 @@
   (cond
     ('#{vlamark vlalloc vlarestore alloca} kd) (vla-op! kd as e res)
     (and res (= :f rcls))
-    (let [[d own] (freg! (gen body e {}))]
-      (fslot! :st d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
-      (when own (frelease! d)))
+    (let [v (gen body e {}) [d own] (freg! v)]
+      (cond
+      (dead? res) nil
+      (and (regs?) (contains? *steady* res) (:d v) (not own)) (swap! *pending* assoc res {:d d :var true})
+      (and (regs?) (*pendable* res) (room? :f own))
+      (swap! *pending* assoc res {:d (fown! [d own])})
+      :else (fslot! :st d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register"))))
+      (when (and own (not (= d (:d (get @*pending* res))))) (frelease! d)))
     (and res (= :w rcls))
     (wide-body! (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register"))
                 (wtype (or (:ty as) (refuse "native" nil "a wide result without its type"))) body e)
     res
     (let [v (gen body e {})]
-      (if (and *pending* (*pendable* res) (nil? @*slow*)
-               (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs)))
+      (if (if (regs?)
+            (and (*pendable* res) (or (:c v) (and (not (:own v)) (contains? *steady* res)) (room? :i (:own v))))
+            (and *pending* (*pendable* res) (nil? @*slow*)
+                 (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs))))
         ;; P7 (b): held for its one use, later in this block, unless an exit comes first (op!)
-        (swap! *pending* assoc res (if (:c v) {:c (:c v)} {:r (own! (reg! v))}))
-        (let [[r own] (reg! v)]
-          (slot-st! r (slot-of res))
-          (when own (release! r)))))
+        (swap! *pending* assoc res (if (:c v) {:c (:c v)} (if (and (not (:own v)) (contains? *steady* res)) {:r (:r v) :var true} {:r (own! (reg! v))})))
+        (if (dead? res)
+          (done! v)
+          (let [[r own] (reg! v)]
+            (slot-st! r (slot-of res))
+            (when own (release! r))))))
     :else (gen-stmt! body e {})))
 
 (defn- spill-forms
@@ -1793,6 +1827,17 @@
               :else (do (mov-imm! 'rax (:c h)) (ins! (list 'movq (M 'rsi off) (R 'rax)))))))
     @*items*))
 
+(defn- arg-limbs?
+  "Whether an executable's wide argument a, its type known at the call, has the limbs n of its parameter or more, the low ones the
+  parameter's (C's conversion, which the unit leaves to the call); fewer are refused (the unit converts those itself). False
+  outside an executable and for a type not known (a call's through a pointer to functions of several), where the count is
+  tested: in an executable fewer limbs than the parameter's are the call's fault."
+  [a n]
+  (when *exe*
+    (when-let [t (some-> (get @*wtys* a) wtype)]
+      (when (< (:limbs t) (long n)) (refuse "core.call" nil "a wide argument " (:name t) " narrower than its parameter"))
+      true)))
+
 (defn- wide-arg!
   "The wide operand a, of the parameter's type t, into the callee's C frame at t3 + off (queue 819, CR12-P36 (b)): crt's
   StoreWide as ci's Call runs it (the value normalized, the bytes above its limbs its extension), from the caller's area when
@@ -1804,10 +1849,11 @@
   ;; each limb from the area (RDX again: host-range! takes RAX and RCX), the top one fixed
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
         o (wslot-off k) n (:limbs t) b (mod (:n t) 64)]
-    (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-    (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
-    (ins! (list 'cmpq (R 'rax) (imm n)))
-    (jcc! "ne" (slow-label!))
+    (when-not (arg-limbs? a (:limbs t))
+      (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
+      (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
+      (ins! (list 'cmpq (R 'rax) (imm n)))
+      (jcc! (if *exe* "b" "ne") (slow-label!)))
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
     (let [hp (host-range! 'rdx (:size t) true)]
       (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
@@ -1822,9 +1868,10 @@
         o (wslot-off k) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))
         b (mod (:n t) 64)]
     (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-    (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
-    (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
-    (jcc! "ne" (slow-label!))
+    (when-not (arg-limbs? a (:limbs t))
+      (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
+      (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
+      (jcc! (if *exe* "b" "ne") (slow-label!)))
     (ins! (list 'movq (R lo) (M 'rdx o)))
     (when hi (ins! (list 'movq (R hi) (M 'rdx (+ o 8)))))
     ;; crt's fix: the top limb's bits above N sign-extended (signed) or zero
@@ -1924,7 +1971,7 @@
   on any check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide
   registers' area after its float slots, CR12-P36 (b)), the jump (RCX: CR12-A9's fixed template); the callee's return comes
   back here with the value in RAX (a wide one's limbs in RAX and R8, its count in R9)."
-  [{:keys [NI NF NW wstride frame plan va wret]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va wret pack vn pack-arg]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
@@ -1935,14 +1982,18 @@
     (jcc! "a" slow)
     ;; the C stack (ci's Call): t3 = (sp - frame - va - 16) &^ 15 (va: a variadic callee's further arguments' area, queue
     ;; 832), at least the stack's lowest address, below sp
-    (ins! (list 'movq (R t2) (ctx env-sp)))
+    (ins! (list 'movq (R t2) (csp)))
     (ins! (list 'movq (R t3) (R t2)))
     (when-not (<= (+ frame va 16) 2147483647) (refuse "native" nil "a frame too large"))
     (ins! (list 'subq (R t3) (imm (+ frame va 16))))
     (jcc! "b" slow)
+    ;; the caller's pack (§29.4): its bytes, the low half of its own record's word 3
+    (when pack-arg (ins! (list 'movl (R32 'rax) (M 'rsi (- 24 (* 8 record-words))))) (ins! (list 'subq (R t3) (R 'rax))) (jcc! "b" slow))
     (ins! (list 'andq (R t3) (imm -16)))
     (ins! (list 'cmpq (R t3) (ctx env-lo)))
     (jcc! "b" slow)
+    ;; an executable's, before the arguments are written below the caller's: a signal's frame goes below the pointer (§29.1)
+    (when *exe* (ins! (list 'movq (R 'rsp) (R t3))))
     ;; the arguments, the record (above the top: nothing changes until the jump); a float's from the caller's float slots
     ;; (the context's word 25) into the callee's, after its integer slots, rounded to a float for a float parameter
     ;; (n/call-plan's: queue 832 adds an aggregate's bytes into the C frame, the hidden result's address, a variadic callee's
@@ -1978,6 +2029,17 @@
       *exe* nil
       (n/aliased?) (do (ins! (list 'movq (R 'rax) (ctx env-cur-fn))) (ins! (list 'movq (M 'r12 24) (R 'rax))))
       :else (ins! (list 'movq (M 'r12 24) (imm *fid*))))
+    ;; the further arguments' bytes and, above them, their count, for a callee that packs them; the caller's pack after its own
+    (when pack
+      (mov-imm! 'rax (bit-or (long va) (bit-shift-left (long (or vn 0)) 32)))
+      (when pack-arg (ins! (list 'addq (R 'rax) (M 'rsi (- 24 (* 8 record-words))))))
+      (ins! (list 'movq (M 'r12 24) (R 'rax))))
+    (when pack-arg
+      (ins! (list 'movl (R32 'rcx) (M 'rsi (- 24 (* 8 record-words)))))
+      (ins! (list 'movq (R 'rdx) (ctx env-cur-base)))
+      (ins! (list 'addq (R 'rdx) (imm (bit-and-not (+ (long *frame*) 15) 15))))
+      (ins! (list 'leaq (R 'rax) (M t3 (+ vbase va (if (:pack-skew *abi-mutants*) 8 0)))))
+      (rt-call! "rt.memmove"))
     (ins! (list 'movq (M 'r12 32) (R t2)))
     ;; the callee's entry (an executable's jump is the linker's to resolve)
     (when-not *exe*
@@ -1991,7 +2053,7 @@
       (ins! (list 'movq (ctx env-cur-fn) (imm fid)))
       (ins! (list 'movq (ctx env-cur-slots) (R 'rsi))))
     (ins! (list 'movq (ctx env-cur-base) (R t3)))
-    (ins! (list 'movq (ctx env-sp) (R t3)))
+    (when-not *exe* (ins! (list 'movq (ctx env-sp) (R t3))))
     ;; its wide registers' area after its float slots (queue 819, CR12-P36 (b)), before the arena's store (the loader's fixed
     ;; template before the jump); emit --no-warea leaves the caller's (a control)
     (when (and (pos? NW) *warea*)
@@ -2339,6 +2401,10 @@
   {:name "amd64" :warm (fn [] (a/table) nil) :data (fn [] [(a/table-path)])
    :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
+   ;; the allocator's (§30.2): what a loop's slots may be in, r12 (the arena's top) where the loop has no call
+   :regs {:int '[r15 rdi] :leaf '[r12] :float '[xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14] :room 2 :froom 2}
+   :fslots! fslots! :fslot-ld! (fn [x s] (fslot! :ld x s)) :fslot-st! (fn [x s] (fslot! :st x s))
+   :arena-ld! (fn [] (ins! (list 'movq (R 'r12) (ctx env-arena))))
    :return! return! :cmp-rr! (fn [x y] (ins! (list 'cmpq (R x) (R y))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w! :copy-w-checked! copy-w-checked!
    :prologue! prologue! :assemble assemble :code-lines code-lines :mutate mutate :templates templates})

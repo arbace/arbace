@@ -1,20 +1,41 @@
-# bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10), sourced by bin/lib/core/wasm-flat: the fixture
-# test/core/kernel/wasm-flat-controls.wast and the re-entry's wasm-flat-reenter.wast pass on the evaluator and natively, and each
-# mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names, on the evaluator.
+# bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10, §22.13), sourced by bin/lib/core/wasm-flat: the scripts
+# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types}.wast pass on the evaluator and natively, no row refused
+# and every function native; more's native run leaves the evaluator no more accesses of memory, and no more steps, than its two
+# numbers; and each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator.
+# flat_steps PATTERN CENSUS: the steps of the operations that match, of a census that is there
+flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { print s + 0 }' "$2"; }
 run_wasm_flat_controls() {
-  local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d
+  local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s
   [ "$(uname -m)" = x86_64 ] && isa=amd64
-  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter > "$w/fixture.txt"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types > "$w/fixture.txt"
   flat_plans "$w/fixture.txt" "$w" || return 1
   flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
+  n=$(awk -F'\t' '{ s += $7 } END { print s + 0 }' "$w/units.tsv")
+  if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
   while read -r m want; do
     case $m in ''|'#'*) continue ;; esac
+    case $m in more-accesses|more-steps)
+      # the grown storage in the native code's windows (CR11-W36) and the calls between native functions, each with the run that
+      # must be past its number: the windows that do not move, the calls each a step
+      if [ "$m" = more-accesses ]; then n='^flat[.]' d=$w/fixed s='--native-windows off'; else n=. d=$w/stepped s='--native-calls off'; fi
+      got=$(flat_steps "$n" "$w/native/wasm-flat-more.wast.census") || got=-
+      if [ "$got" != - ] && [ "$got" -le "$want" ]; then echo "   ok   $m: $got left to the evaluator, at most $want"; else echo "   FAIL $m: $got left to the evaluator, not at most $want"; rc=1; fi
+      mkdir -p "$d/native"; grep more "$w/units.tsv" > "$d/units.tsv"; cp "$w"/wasm-flat-more.wast.{core,img} "$d/"
+      # shellcheck disable=SC2086
+      flat_side "$d" native $s
+      got=$(flat_steps "$n" "$d/native/wasm-flat-more.wast.census") || got=0
+      if [ "$got" -gt "$want" ]; then echo "   ok   $m with $s: $got"; else echo "   FAIL $m with $s: $got, not past $want"; rc=1; fi
+      continue ;;
+    esac
     d=$w/$m; mkdir -p "$d"
-    flat_tool units "$root" "$d" "$w/plans.list" - "$m" > "$d/units.log" || { cat "$d/units.log"; rc=1; continue; }
+    for s in controls reenter more deep simd exn types; do
+      case " $want" in *" $s#"*) grep "wasm-flat-$s.wast" "$w/plans.list" ;; esac
+    done > "$d/plans.list"
+    flat_tool units "$root" "$d" "$d/plans.list" - "$m" > "$d/units.log" || { cat "$d/units.log"; rc=1; continue; }
     flat_side "$d" eval; flat_tool judge "$d" eval - > "$d/judge.log" || true
-    got=$(grep ' :fail ' "$d/eval/rows.edn" | sed 's/^\["\([^"]*\)".*/\1/; s/.*wasm-flat-controls.wast//; s/.*wasm-flat-reenter.wast/reenter/' | tr '\n' ' ' | sed 's/ $//')
+    got=$(grep ' :fail ' "$d/eval/rows.edn" | sed 's/^\["\([^"]*\)".*/\1/; s/.*wasm-flat-\([a-z]*\).wast/\1/' | tr '\n' ' ' | sed 's/ $//')
     if [ -n "$got" ] && [ "$got" = "$want" ]; then echo "   ok   mutant $m fails $got"
     else echo "   FAIL mutant $m fails '$got', not '$want'"; rc=1; fi
   done < "$t/wasm-flat-controls.txt"

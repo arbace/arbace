@@ -303,7 +303,11 @@
       (and (= pc Character/TYPE) (= p Integer/TYPE) (= p (:prim (node x)))) (conv l pc p)
       ;; a call by reflection typed int (float) given as a long (double): unboxed as its type, then widened, as c2j's
       (and (nil? pc) (widened [(:prim (node x)) p])) (conv (unbox-arg (box l) (:prim (node x)) (:unchecked env)) (:prim (node x)) p)
-      (.isPrimitive p) (unbox-arg (box l) p (:unchecked env))
+      ;; a call's value converted because the place takes it so: its site may give it unboxed (c2j's prim-call), which it does not
+      ;; for a conversion the source writes, (long (f x))
+      (.isPrimitive p) (cond-> (unbox-arg (box l) p (:unchecked env))
+                         (and *facts* (#{Long/TYPE Double/TYPE} p) (= "invoke" (:op (node x))))
+                         (update 0 (fn [ops] (let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.taken true))))))
       :else (let [jc (:class (node x))]
               (when (and (fi-param? p) (not (and jc (.isAssignableFrom p jc))))
                 (refuse "lower: a fn adapted to a functional interface (FISupport) for " (.getName p)))
@@ -473,6 +477,12 @@
 
 (declare lower-fn lower-def)
 
+(defn- held
+  "l, a var's root its value's last operation: the operation marked :clojure.held (*facts*), so that a call of the value is no call
+  of the var, which c2j links (its site-key: a call whose fn is the var's own name): a one-clause condp's test."
+  [[ops v p :as l]]
+  (if (and *facts* (seq ops) (= 'unit.global-get (nth (peek (vec ops)) 2))) [(let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.held true))) v p] l))
+
 (defn- binding-init
   "A let or loop binding's init (c2j's emit-binding-init): its value, of the binding's primitive type when it has one (a case's
   arms then of it: c2j's emit-case unboxed)."
@@ -484,7 +494,7 @@
         [ops v pc :as l] (lower (taking env init p) init)]
     (cond
       (terminated? v) l
-      (nil? p) (box l)
+      (nil? p) (held (box l))
       (= p pc) l
       :else (refuse "lower: a binding of " p " initialized by " pc))))
 
@@ -926,7 +936,7 @@
             [o5 c] (static-call "arbace.lang.RT/classForNameNonLoading" "(Ljava/lang/String;)Ljava/lang/Class;" [nm])
             [o6 r] (op1 'obj.call [ns c] {:member "arbace.lang.Namespace/importClass" :desc "(Ljava/lang/Class;)Ljava/lang/Class;" :dispatch :virtual})]
         [(-> [] (into o1) (into o2) (into o3) (into o4) (into o5) (into o6)) r nil])
-      "invoke" (let [[fo fv] (box (lower env (:fexpr n)))]
+      "invoke" (let [[fo fv] (cond-> (box (lower env (:fexpr n))) (not= "var" (:op (node (:fexpr n)))) held)]
                  (if (terminated? fv) [fo none nil]
                    (let [[ao vs] (boxed-args env (:args n))
                          ;; the fn cast to IFn before the arguments' code runs, as compiled code casts it (nil passes)

@@ -26,11 +26,13 @@
 # closure as the tools' host loads it (bin/lib/core/ns-closure's ns_closure_key, as haskell-run's and python-run's: every
 # namespace arbace.kernel.ocaml loads and the files they load, never a hand list: the list before, ocaml.ae, kernel.ae, string.ae
 # and walk.ae, left out arbace/kernel/control.ae and the others the lowering loads), the host's bytes (in that key), and each
-# unit's name with its dump's digest, in order.txt's order
+# unit's name with its dump's digest, in order.txt's order; the closure's files stay in .tmp/core-ocaml/closure.txt, which ocaml_lib holds a
+# lowering's loaded namespaces to (CR11-O-D-key)
 ocaml_lib_key() {
   local oi=${OI_DIR:-$root/.tmp/oi} exe u k
   . "$root/bin/lib/core/ns-closure"; . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
-  k=$(ns_closure_key "$exe" "$root" arbace.kernel.ocaml) || return 1
+  mkdir -p "$root/.tmp/core-ocaml"; ns_closure_files "$exe" "$root" arbace.kernel.ocaml > "$root/.tmp/core-ocaml/closure.txt" || return 1
+  k=$(ns_closure_digest "$exe" "$root" "$root/.tmp/core-ocaml/closure.txt") || return 1
   { printf 'closure %s\n' "$k"
     while read -r u; do printf '%s %s\n' "$u" "$(sha256sum < "$oi/lib/$u.ae" | cut -c1-64)"; done < "$oi/lib/order.txt"; } | sha256sum | cut -c1-64
 }
@@ -44,8 +46,13 @@ ocaml_lib() {
   if [ "$(cat "$l/key" 2>/dev/null)" != "$key" ]; then
     rm -rf "${l:?}"; mkdir -p "$l"
     while read -r u; do printf '%s\t%s\t%s\n' "$u" "$oi/lib/$u.ae" "$l/$u.core"; done < "$oi/lib/order.txt" > "$l/lower.in"
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} CORE_OCAML_LOADED="$l/loaded" arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
       || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$l/lower.err" >&2; return 1; }
+    # the lowering loaded nothing its key does not cover: a namespace beyond the closure fails, the store removed
+    local extra; extra=$(ns_closure_extra "$root" "$root/.tmp/core-ocaml/closure.txt" "$l/loaded" | tr '\n' ' ')
+    if [ ! -s "$l/loaded" ] || [ -n "$extra" ]; then
+      echo "core-kernel ocaml: the lowering loaded ${extra:-an unknown closure (no $l/loaded)}outside its key (ocaml_lib_key)" >&2; rm -rf "${l:?}"; return 1
+    fi
     printf '%s\n' "$key" > "$l/key"
   fi
   cut -f1-5 "$l/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/lib.list"
@@ -101,12 +108,14 @@ ocaml_verdict() {
 # seconds on stdout as "STATUS SECONDS". OUT the merged stdout and stderr (the test's own verdict reads it, as ocamltest's
 # reference holds both); SPLIT set: OUT.stdout and OUT.stderr apart instead (core against oi, channel by channel: the review's M1).
 # Every CORE_OCAML_* the caller's environment holds is unset first (the review's M2): the reference side is oi's alone, and
-# the evaluator's side gets only the two variables named here.
+# the evaluator's side gets only the variables named here: the two, and the caller's CORE_OCAML_FIBERS when it has one (the
+# effects on the core's fibers or oi's, CR11-O29 (a)).
 ocaml_one() {
   local exe=$1 lib=$2 d=$3 u=$4 units=$5 out=$6 cap=${7:-${OCAML_RUN_TIMEOUT:-120}} split=${8:-} st=0 t0 t1 v
   local -a clean=() setv=()
   for v in $(compgen -e | grep '^CORE_OCAML_'); do clean+=(-u "$v"); done
   [ -n "$units" ] && setv=(CORE_OCAML_UNITS="$units" CORE_OCAML_LOG="$d/core.log")
+  [ -n "$units" ] && [ -n "${CORE_OCAML_FIBERS:-}" ] && setv+=(CORE_OCAML_FIBERS="$CORE_OCAML_FIBERS")
   t0=$(date +%s.%N)
   # bin/oi's limits: CAP seconds of CPU, four times it of wall time
   if [ -n "$split" ]; then
@@ -180,22 +189,27 @@ ocaml_pair() {
 # ocaml_row_class LOG UNIT ID RAW: the class of a row by its evaluator's log (the review's L1, CR11-O23 (a)), "CLASS<TAB>DETAIL<TAB>
 # NFALLBACKS<TAB>FALLBACKS": core (the program's unit on the evaluator, every unit of its run too), nolog (no log), the lowering's
 # class (RAW's refusal of ID) or the evaluator's (LOG's "oi UNIT CLASS ..."), else absent; a run whose own unit is the evaluator's
-# but which left a library unit to oi is lib-CLASS, the commonest class of its fallbacks, never core
+# but which left a library unit to oi is lib-CLASS, the commonest class of its fallbacks, never core; so is a run under
+# CORE_OCAML_FIBERS=core (its log beginning "fibers core") that a library unit left to oi ended (status 125, CR11-O29's guard)
+# before its own unit, lowered, loaded (the review's F3)
 ocaml_row_class() {
-  local log=$1 u=$2 id=$3 raw=$4 cls= det= nfb fb
+  local log=$1 u=$2 id=$3 raw=$4 cls= det= nfb fb top
   read -r nfb fb <<< "$(ocaml_fallbacks "$log")"
+  top=$(echo "$fb" | tr ',' '\n' | awk -F'[/:]' '{ c[$1] += $3 } END { for (k in c) if (c[k] > m || (c[k] == m && k < b)) { m = c[k]; b = k }; print b }')
   if [ ! -f "$log" ]; then cls=nolog; det="the evaluator's run wrote no log"
   elif grep -qx "core $u" "$log"; then cls=core
   else
     cls=$(awk -F'\t' -v id="$id" '$1 == id && $2 == "-" { print $3 }' "$raw" 2>/dev/null)
     det=$(awk -F'\t' -v id="$id" '$1 == id && $2 == "-" { print $4 }' "$raw" 2>/dev/null | head -c 140)
-    if [ -z "$cls" ]; then
+    if [ -z "$cls" ] && [ "$(head -1 "$log")" = "fibers core" ] && [ "$nfb" != 0 ] && ! grep -q "^oi $u " "$log"; then
+      cls=lib-$top; det="refused under CORE_OCAML_FIBERS=core before its unit loaded (status 125)"
+    elif [ -z "$cls" ]; then
       det=$(grep "^oi $u " "$log" 2>/dev/null | head -1 | cut -d' ' -f3- | head -c 140)
       cls=$(echo "$det" | cut -d' ' -f1); [ -n "$cls" ] || cls=absent
     fi
   fi
   if [ "$cls" = core ] && [ "$nfb" != 0 ]; then
-    cls=lib-$(echo "$fb" | tr ',' '\n' | awk -F'[/:]' '{ c[$1] += $3 } END { for (k in c) if (c[k] > m || (c[k] == m && k < b)) { m = c[k]; b = k }; print b }')
+    cls=lib-$top
     det="$nfb units on oi: $fb"
   fi
   printf '%s\t%s\t%s\t%s\n' "$cls" "$det" "$nfb" "$fb"

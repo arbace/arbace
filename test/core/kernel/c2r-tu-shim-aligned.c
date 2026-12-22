@@ -4,7 +4,8 @@
    unit with it; tu_ok's alone, naming a plain object, would be taken. Since queue 865 (doc/core/SPEC.md §15.18) tu_ral keeps
    its Rust and its asm statement alone is outlined into the shim, tu_al passed by its address (no declaration of it in the
    shim, so no alignment promised): translated, its run ci's (the Rust static's alignment, aligned(64) not printed, is the
-   older gap the review named). Its harness: c2r-tu-shim-aligned.main.c. ci prints `6.000 4.000`.
+   older gap the review named). Its harness: c2r-tu-shim-aligned.main.c. ci prints `6.000 4.000`. Item 480 pinned it
+   not yet (aligned-bar); K3-D21 (SPEC §15.20) prints tu_al in its AlignN wrapper, its alignment kept.
    c2r-run: equal
    Arbace's own, EPL-1.0. */
 double tu_al __attribute__((aligned(64))) = 36.0;

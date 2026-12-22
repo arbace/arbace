@@ -372,7 +372,7 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   after each build that uses it, and the row of test/gate/caches.edn.
 - **An epoch, once**: the emission's temporaries (`root-3`, `fncls__7`) are numbered per unit, no longer across a holder class, so
   that a unit's text does not depend on those before it; c2j's tree changes in those numbers alone, with the store or without.
-- **Proof**: `test/c2j/units-test.bash` (by hand, three to four minutes on stage 0; not a gate step): small namespaces and the fixtures
+- **Proof**: `test/c2j/units-test.bash` (by hand, four to five minutes on stage 0; not a gate step): small namespaces and the fixtures
   `test/c2j/units/`, 298 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
   used through another, an inserted definition, fns held in constant collections, an interface defined again and shifted lines edited
   together, exactly the 25 units the text names (test/c2j/units/oracle.ae)
@@ -389,9 +389,15 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
   the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
   and 29.2 s. What stays whole, now the most of a warm run: the classes and the links 6 s, the files' text 15 to 17 s. The store: 14 MB on disk.
-- **Known limit**: the code key reads the back end's sources when the store opens, not when they were loaded; an edit of them
-  between the two, in a running build, keys that run's entries as the new code's. Do not edit `arbace/c2j/` or arbace.core under
-  a build that uses the store.
+- **The code key names the code that runs** (the review of DH3b, 2026-12-22, H1: the sources were read when the store opened, after
+  the load, so an edit in between filed the old code's entries under the new code's key). The launchers take a stamp before the
+  program starts, `bin/lib/code-stamp.bash`: the ctime and inode of each source of ARBACE_PATH and of jrt's files, which `jrt-lacks?`
+  reads. `arbace.build.running` gives the sources for the key only when none has moved since, and `finish` asks again before the
+  first entry is written: a source or a file of jrt that moved, or no stamp, and the store is not used, or nothing is written, said
+  in one line. j2g's store takes the same two files (DEFINITION-HASH-SURVEY, branch `dh3b-1222`). Not seen: a ctime set by hand.
+- **Of the same review**: symbols, keywords, vars and namespaces are written between marks in the key's text (a macro may make a symbol
+  whose name writes two); an entry `ARBACE_C2J_UNITS_CHECK` refuses is removed and named, the run failing as before; a store
+  that cannot be written is a miss, counted, never an error.
 - Not yet: the whole tree's cold and warm runs and the build's share saved (owed, by night), after which the default may turn on.
 - **Decisions (not ruled)**, each built as recommended:
   - **DH2-D1 Ids and constants' numbers.** (a) holes, renamed at the assembly: no change of the runtime's id allocation or of the

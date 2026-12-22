@@ -1,0 +1,75 @@
+(ns arbace.build.running
+  "The code that runs, for the key of a store of what it makes (arbace.j2g.store, arbace.c2j.units; the review of DH3b, H1:
+  doc/DEFINITION-HASH-SURVEY.md §14.13). A key made of the sources as they are when the store is opened names other code than
+  the one loaded when a source was edited in between, and files the old code's results under the new code's key. So who starts
+  the program takes a stamp before it starts (bin/lib/code-stamp.bash, its file in ARBACE_CODE_STAMP): each source's ctime and
+  inode. Sources read later whose ctime and inode are the stamp's are the bytes that were there before the first of them was
+  loaded, a change put back included (the ctime moves). Anything else, no stamp among it, is a reason not to use the store."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import [java.io File]
+           [java.nio.file Files LinkOption]
+           [java.nio.file.attribute FileTime]
+           [java.util.concurrent TimeUnit]))
+
+(set! *warn-on-reflection* true)
+
+(defn- place
+  "File f's ctime (ns) and inode, nil when it is not there."
+  [^File f]
+  (try (let [m (Files/readAttributes (.toPath f) "unix:ctime,ino" ^"[Ljava.nio.file.LinkOption;" (make-array LinkOption 0))]
+         [(.to ^FileTime (.get m "ctime") TimeUnit/NANOSECONDS) (long (.get m "ino"))])
+       (catch java.io.IOException _ nil)))
+
+(defn read-stamp
+  "The stamp in file f (bin/lib/code-stamp.bash's): {path place}, nil when it is none."
+  [f]
+  (let [f (io/file f)]
+    (when (.isFile f)
+      (let [[head & ls] (str/split-lines (slurp f))]
+        (when (= "arbace-code-stamp 1" head)
+          (into {} (for [^String l ls
+                         :let [tab (.indexOf l "\t") dot (.indexOf l ".") sp (.indexOf l " ")
+                               ns-digits (subs (str (.substring l (inc dot) sp) "000000000") 0 9)]]
+                     [(.substring l (inc tab))
+                      [(+ (* 1000000000 (Long/parseLong (.substring l 0 dot))) (Long/parseLong ns-digits))
+                       (Long/parseLong (.substring l (inc sp) tab))]])))))))
+
+(defn code
+  "The code of the source paths ps (arbace/j2g/main.ae ...) as the program that runs loaded it, and the files of directories
+  dirs, which it reads: {:sources [[path bytes] ...] :moved (fn [] nil, or why what is there now is no longer that code)}, or a
+  string: why it is not to be told. opts: :stamp (read-stamp's), :path (ARBACE_PATH's text), :embedded whether a namespace of
+  the runtime runs as the program embeds it, not as path holds it (RT/load without ARBACE_PATH_FIRST): where the two differ,
+  both are among the sources."
+  ([ps dirs]
+   (code ps dirs {:stamp (some-> (System/getenv "ARBACE_CODE_STAMP") not-empty read-stamp) :path (System/getenv "ARBACE_PATH")
+                  :embedded (nil? (System/getenv "ARBACE_PATH_FIRST"))}))
+  ([ps dirs {:keys [stamp path embedded]}]
+   (let [entries (vec (remove str/blank? (str/split (or path "") #":")))
+         ;; (the first entry holding p, then and now: a source put before another, or taken away, is a move too)
+         file-of (fn [p there?] (some #(let [f (str % "/" p)] (when (there? f) f)) entries))
+         moved (fn []
+                 (or (some (fn [p]
+                             (let [f (file-of p #(contains? stamp %))]
+                               (cond (nil? f) (str p " is not among the sources seen before it started")
+                                     (not= f (file-of p #(.isFile (io/file %)))) (str p " is found elsewhere since it started")
+                                     (not= (get stamp f) (place (io/file f))) (str p " changed since it started"))))
+                           ps)
+                     (some (fn [d]
+                             (let [here (into {} (for [^File f (.listFiles (io/file d)) :when (.isFile f)] [(str d "/" (.getName f)) (place f)]))
+                                   then (into {} (filter (fn [[^String f]] (and (.startsWith f (str d "/")) (neg? (.indexOf f "/" (inc (count d))))))) stamp)]
+                               (when (or (empty? then) (not= here then)) (str "a file of " d " changed since it started"))))
+                           dirs)))]
+     (if (nil? stamp)
+       "the program was not told its sources from before it started (ARBACE_CODE_STAMP: bin/lib/code-stamp.bash)"
+       (let [bytes-of (fn [p] (when-let [f (file-of p #(.isFile (io/file %)))] (try (Files/readAllBytes (.toPath (io/file f))) (catch java.io.IOException _ nil))))
+             read (mapv (fn [p] [p (bytes-of p)]) ps)]
+         ;; (asked after the reading: what has not moved by now was read as it was loaded)
+         (or (moved)
+             {:sources (into read (when embedded
+                                    (for [[p ^bytes b] read
+                                          :let [ins (arbace.lang.RT/resourceAsStream nil p)
+                                                e (when ins (with-open [^java.io.InputStream i ins] (.readAllBytes i)))]
+                                          :when (and e (not (java.util.Arrays/equals b ^bytes e)))]
+                                      [(str "embedded " p) e])))
+              :moved moved}))))))

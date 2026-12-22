@@ -20,7 +20,14 @@
   [xGetIter 45] [xCall 46] [xMakeFunction 47] [xPushExcInfo 48] [xPopExcept 49] [xCheckExcMatch 50]
   [xExec 51] [xReturn 52] [xRaise 53] [xReraise 54] [xBr 55] [xCond 56] [xForIter 57] [xBad 58]
   ;; queue 795: the evaluator's own steps for what it left to pyi's loop (own.ae; doc/core/SPEC.md §31.2)
-  [xYieldValue 59] [xFormat 60] [xBuildString 61] [xGetLen 62] [xLoadBuildClass 63] [xUnpackEx 64] [xGetAwaitable 65])
+  [xYieldValue 59] [xFormat 60] [xBuildString 61] [xGetLen 62] [xLoadBuildClass 63] [xUnpackEx 64] [xGetAwaitable 65]
+  ;; and since pyi exports their work (CR11-P-D2 (b); §31.8) every other instruction's
+  [xYieldFrom 66] [xGetYieldFromIter 67] [xMatchMapping 68] [xMatchSequence 69] [xMatchKeys 70] [xCopyDictWithoutKeys 71]
+  [xMatchClass 72] [xWithEnter 73] [xAsyncWithEnter 74] [xWithExcept 75] [xExitInitCheck 76] [xGetAiter 77] [xGetAnext 78]
+  [xEndAsyncFor 79] [xCheckEgMatch 80] [xPrepReraiseStar 81] [xImportName 82] [xImportFrom 83] [xImportStar 84]
+  [xLoadDictOrGlobal 85] [xLoadDictOrDeref 86] [xSetupAnnotations 87] [xCallEx 88] [xCallIntrinsic 89] [xListExtend 90]
+  [xSetUpdate 91] [xDictUpdate 92] [xDictMerge 93] [xBuildInterpolation 94] [xBuildTemplate 95] [xDeleteAttr 96]
+  [xPrintExpr 97])
 
 (go/var
   [xcodes (lit (map string int)
@@ -37,7 +44,18 @@
             ["make-function" xMakeFunction] ["push-exc-info" xPushExcInfo] ["pop-except" xPopExcept]
             ["check-exc-match" xCheckExcMatch] ["return" xReturn] ["raise" xRaise] ["reraise" xReraise]
             ["yield-value" xYieldValue] ["format" xFormat] ["build-string" xBuildString] ["get-len" xGetLen]
-            ["load-build-class" xLoadBuildClass] ["unpack-ex" xUnpackEx] ["get-awaitable" xGetAwaitable])]
+            ["load-build-class" xLoadBuildClass] ["unpack-ex" xUnpackEx] ["get-awaitable" xGetAwaitable]
+            ["yield-from" xYieldFrom] ["get-yield-from-iter" xGetYieldFromIter] ["match-mapping" xMatchMapping]
+            ["match-sequence" xMatchSequence] ["match-keys" xMatchKeys] ["copy-dict-without-keys" xCopyDictWithoutKeys]
+            ["match-class" xMatchClass] ["with-enter" xWithEnter] ["async-with-enter" xAsyncWithEnter]
+            ["with-except" xWithExcept] ["exit-init-check" xExitInitCheck] ["get-aiter" xGetAiter] ["get-anext" xGetAnext]
+            ["end-async-for" xEndAsyncFor] ["check-eg-match" xCheckEgMatch] ["prep-reraise-star" xPrepReraiseStar]
+            ["import-name" xImportName] ["import-from" xImportFrom] ["import-star" xImportStar]
+            ["load-dict-or-global" xLoadDictOrGlobal] ["load-dict-or-deref" xLoadDictOrDeref]
+            ["setup-annotations" xSetupAnnotations] ["call-ex" xCallEx] ["call-intrinsic" xCallIntrinsic]
+            ["list-extend" xListExtend] ["set-update" xSetUpdate] ["dict-update" xDictUpdate] ["dict-merge" xDictMerge]
+            ["build-interpolation" xBuildInterpolation] ["build-template" xBuildTemplate] ["delete-attr" xDeleteAttr]
+            ["print-expr" xPrintExpr])]
   [binops (lit (map string int) ["+" 0] ["-" 1] ["*" 2] ["/" 3] ["floor-div" 4] ["%" 5] ["**" 6] ["<<" 7] [">>" 8] ["bit-and" 9]
             ["bit-or" 10] ["bit-xor" 11] ["mat-mult" 12])]
   [unops (lit (map string int) ["+" 0] ["-" 1] ["bit-not" 2])]
@@ -601,27 +619,22 @@ the moves, and the stack with each operand at its slot.\n" [^{:tag (* compiler)}
         (refuse "stack" "%s: %d results for %d pushed" name (len (.-res o)) push))
       (let [(values mv out) (.operands cp st ins pop peek)
             s (lit step :i (.-idx o) :a a :b b :d cnt :mv mv)
-            (values x ok) (aget xcodes name)
-            lbl name]
+            (values x ok) (aget xcodes name)]
         ;; a prompt's piece: an instruction that changes the stack below the prompt's depth must raise nothing (CR11-P13)
         (when [d (.-pd (.-cur cp))] (and (>= d 0) (< (- cnt pop) d) (not (aget quiet name)) (not p4Run))
           (refuse "handler-stack" "%s at %d changes the stack below its prompt's depth %d and may raise" name (.-idx o) d))
-        ;; an async generator's yield stays pyi's (its value wrapped, asyncGenWrapped unexported: queue 795, CR11-P-D3)
         (when (and ok ownOff (>= x xYieldValue))
           (set! ok false))
-        (when (and ok (== x xYieldValue) (== (bit-and (.-Flags (.-c cp)) (bit-or py/CodeGenerator py/CodeCoroutine)) (bit-or py/CodeGenerator py/CodeCoroutine)))
-          (set! ok false)
-          (set! lbl "yield-value:async"))
         (if ok
           (do
             (set! (.-x s) x)
-            (when (== x xYieldValue)
-              ;; a generator thrown into enters at its yield: pyi's instruction raises what genThrow holds (counted)
-              (set! (.-cnt s) (execCounter "yield-value:throw"))))
+            ;; an async generator's yield: its value wrapped (step b)
+            (when (and (== x xYieldValue) (== (bit-and (.-Flags (.-c cp)) (bit-or py/CodeGenerator py/CodeCoroutine)) (bit-or py/CodeGenerator py/CodeCoroutine)))
+              (set! (.-b s) 1)))
           (do
             (set! (.-x s) xExec)
-            (set! (.-op s) lbl)
-            (set! (.-cnt s) (execCounter lbl))))
+            (set! (.-op s) name)
+            (set! (.-cnt s) (execCounter name))))
         (.check cp o name a b)
         (.emit cp s)
         (return (append (append (make (slice string) 0 (+ (- cnt pop) push)) (spread (subslice out 0 (- cnt pop)))) (spread (.-res o))))))))

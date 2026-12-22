@@ -6,6 +6,7 @@
 #                     holds ARBACE_C2J_UNITS_MAX_GIB at most (default 2, as test/gate/caches.edn's row, which bin/gate --prune
 #                     reads), and the unfinished files (new-*.tmp) a stopped build left a day ago. An entry is one file, read
 #                     whole and renamed into place whole, so a build beside it finds an entry or none: no lock
+#                     (with KIB and NAME after DIR: another store's of the same layout, bin/lib/j2g-classes.bash)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/gate-cache.bash"
 
@@ -19,7 +20,8 @@ c2j_units_dir() {
 }
 
 c2j_units_trim() {
-  local lst cap=$(( ${ARBACE_C2J_UNITS_MAX_KIB:-$(( ${ARBACE_C2J_UNITS_MAX_GIB:-2} * 1048576 ))} * 1024 )) n
+  local lst cap=$(( ${2:-${ARBACE_C2J_UNITS_MAX_KIB:-$(( ${ARBACE_C2J_UNITS_MAX_GIB:-2} * 1048576 ))}} * 1024 )) n name="c2j's units"
+  name=${3:-$name}
   [ -n "${1:-}" ] && [ -d "$1" ] || return 0
   mkdir -p "$root/.tmp/tmp"
   lst=$(mktemp "$root/.tmp/tmp/c2j-units.XXXXXX") || return 1
@@ -30,5 +32,5 @@ c2j_units_trim() {
   n=$(wc -l < "$lst")
   xargs -r -d '\n' rm -f -- < "$lst"
   rm -f "$lst" "$lst.err"
-  [ "$n" = 0 ] || echo "   c2j's units: $n entries least recently used removed from $1 (at most $(( cap >> 20 )) MiB)"
+  [ "$n" = 0 ] || echo "   $name: $n entries least recently used removed from $1 (at most $(( cap >> 20 )) MiB)"
 }

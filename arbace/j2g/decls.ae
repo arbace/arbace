@@ -8,9 +8,9 @@
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
             [arbace.classes.analyze :as a]
+            [arbace.j2g.door :as door]
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
-            [arbace.j2g.jrt :as jrt]
             [arbace.j2g.code :as c]
             [arbace.classes.opcodes :as Opcodes]))
 
@@ -82,6 +82,11 @@
         (loop [nm (str "val$" (name (:sym b)))]
           (if (contains? own nm) (recur (str nm "$")) nm)))))
 
+(door/defask ^{:record #(mapv (fn [[id nm]] [(door/binding-id id) nm]) %)} capture-field-names
+  "[id field name] of each captured local of local or anonymous class o (none of another), in m/captures' order."
+  [o]
+  (mapv (fn [b] [(:id b) (capture-field-name o b)]) (m/captures o)))
+
 (defn- captured-fields
   "binding id -> Go form reading the captured local from the class's field (local and
   anonymous classes), for code of class n. Only the captures whose field extra-fields gives the class
@@ -102,15 +107,16 @@
         ;; (in a constructor, the first hop is its outer instance parameter: this$0 is not
         ;; set yet in the arguments of this(...), JCS113, "As built: JC4c")
         outer (loop [c n x tsym acc {}]
-                (let [cd (a/decl c)
+                (let [cd (m/class-facts c)
                       o (:outer cd)
-                      od (some-> o a/decl)]
+                      od (some-> o m/class-facts)]
                   (if (and cd od (:outer-instance? cd) (m/in-world? o))
                     (let [x' (if (and outer-p (= c n)) outer-p (c/outer-field x c))
                           acc (if (#{:local :anon} (:nesting od))
-                                (into acc (for [b (:captures @(:state od)) :when (field? o b)]
-                                            [(:id b) (list (symbol (str ".-" (nm/field-name (capture-field-name o b))))
-                                                           (if (m/leaf? o) x' (list (symbol (str ".Self_" (m/go-name o))) x')))]))
+                                (let [names (into {} (capture-field-names o))]
+                                  (into acc (for [b (m/captures o) :when (field? o b)]
+                                              [(:id b) (list (symbol (str ".-" (nm/field-name (get names (:id b)))))
+                                                             (if (m/leaf? o) x' (list (symbol (str ".Self_" (m/go-name o))) x')))])))
                                 acc)]
                       (recur o x' acc))
                     acc)))]
@@ -179,7 +185,10 @@
   (str "method " (str/replace n "/" ".") "." (:name mm) (:desc mm) " was refused by j2g: "
        (str/replace (str (get (:refused-methods @(:state (a/decl n))) [(:name mm) (:desc mm)])) #"\s+" " ")))
 
-(defn reached? [n mm] (contains? *reached* [n (:name mm) (:desc mm)]))
+(door/defask reached-method? "Did the reach reach method name desc of class n (*reached*)?" [n name desc]
+  (contains? *reached* [n name desc]))
+
+(defn reached? [n mm] (reached-method? n (:name mm) (:desc mm)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; types (§5.2, §5.3, §5.5)
@@ -201,7 +210,7 @@
   class may still extend (java.util.concurrent.locks.ReentrantLock: Guava's MapMakerInternalMap.Segment)?"
   [n]
   (and (some? n) (not= n "java/lang/Object") (m/hand-written? n) (not (m/interface? n))
-       (not (contains? (:types (:jrt m/*w*)) (str (m/go-name n) "_I")))))
+       (not (m/jrt-type? (str (m/go-name n) "_I")))))
 
 (declare iface-method-elem interface-closure)
 
@@ -215,22 +224,19 @@
   interface declares itself (an override), left out here."
   [pkg n own]
   (let [ifaces (interface-closure n)
-        in-iface? (fn [mm] (some (fn [j] (some #(and (= (:name mm) (:name %)) (= (:desc mm) (:desc %)))
-                                                (:methods (env/info j))))
-                                 ifaces))]
+        in-iface? (fn [mm] (some (fn [j] (m/find-method j (:name mm) (:desc mm))) ifaces))]
     (loop [s (:super (a/decl n)) acc [] seen (set own)]
       (if (hw-leaf? s)
-        (let [ms (jrt/struct-methods (:jrt m/*w*) (m/go-name s))
-              es (for [mm (:methods (env/info s))
+        (let [es (for [mm (m/methods-of s)
                        :when (m/virtual-member? mm)
                        :when (not (m/object-keys [(:name mm) (:desc mm)]))
                        :when (m/mdesc-in-world? (:desc mm))
                        :when (not (in-iface? mm))
                        :let [e (iface-method-elem pkg mm s)]
-                       :when (contains? ms (name (first e)))]
+                       :when (m/struct-method? (m/go-name s) (name (first e)))]
                    e)
               es (vals (into (sorted-map) (for [e es :when (not (seen (name (first e))))] [(name (first e)) e])))]
-          (recur (:super (env/info s)) (into acc es) (into seen (map #(name (first %)) es))))
+          (recur (m/superclass-of s) (into acc es) (into seen (map #(name (first %)) es))))
         (cons (if (or (nil? s) (= s "java/lang/Object")) (m/jrt-sym pkg "Object_I") (m/class-sym pkg s "_I"))
               acc)))))
 
@@ -253,7 +259,7 @@
   (let [d (a/decl n)]
     (concat
       (when (and (:outer-instance? d) (m/in-world? (:outer d)))
-        [(tag (symbol (nm/field-name (a/this0-name n))) (gt pkg (str "L" (:outer d) ";")))])
+        [(tag (symbol (nm/field-name (m/this0-name n))) (gt pkg (str "L" (:outer d) ";")))])
       ;; a captured local of a class declared outside the world too (A8, Go's any), as the constructor, which
       ;; decls/class-methods keeps by m/member-mdesc? of its real descriptor, sets it and the code reads it (the
       ;; Ghidra demo's DockingWindowManager's anonymous listener capturing a java.awt.Component; sleighcompile,
@@ -270,7 +276,7 @@
   (let [d (a/decl n)]
     (concat
       (when (and (:outer-instance? d) (m/in-world? (:outer d)))
-        [{:name (a/this0-name n) :desc (str "L" (:outer d) ";") :flags 0x1010}])
+        [{:name (m/this0-name n) :desc (str "L" (:outer d) ";") :flags 0x1010}])
       (when (#{:local :anon} (:nesting d))
         (for [b (:captures @(:state d)) :when (m/desc-in-world? (:type b))]
           {:name (capture-field-name n b) :desc (:type b) :flags 0x1010})))))
@@ -290,12 +296,6 @@
   [n]
   (filter #(and (m/interface? %) (not= % n)) (m/all-supertypes n)))
 
-(defn hw-markers
-  "The Is_ markers jrt's hand-written struct (and its ancestors) has."
-  [super]
-  (let [g (m/go-name super)]
-    (set (for [mn (jrt/struct-methods (:jrt m/*w*) g) :when (str/starts-with? mn "Is_")] (subs mn 3)))))
-
 (defn markers
   "The interfaces whose marker class n's struct declares: those not already marked by its
   superclass's struct."
@@ -303,13 +303,13 @@
   (let [s (:super (a/decl n))
         sup-marked (cond (or (nil? s) (= s "java/lang/Object")) #{}
                          (m/translated? s) (set (map m/go-name (interface-closure s)))
-                         :else (hw-markers s))]
+                         :else (m/hw-markers s))]
     (remove #(contains? sup-marked (m/go-name %)) (interface-closure n))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; constructors (§5.2)
 
-(defn ctor-desc [n mm] (a/ctor-real-desc n mm))
+(defn ctor-desc [n mm] (m/ctor-real-desc n (:desc mm)))
 
 (defn- ctor-call-translator
   "Translates the constructor call node of a constructor of class n (super. or this.):
@@ -347,7 +347,7 @@
             ;; jrt makes only by ReentrantReadWriteLock_New: Ghidra's ghidra.util.Lock extends it; the Ghidra demo's
             ;; sleighcompile, 2026-12-01): a J2g_Missing stub, as code/missing-reason's "jrt lacks constructor" of a new
             (and (m/hand-written? sup)
-                 (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name sup)) (nm/ctor-base (:desc (:ctor node))))))
+                 (not (m/struct-method? (m/go-name sup) (nm/ctor-base (:desc (:ctor node))))))
             (c/emit! (c/missing-expr (str "jrt lacks constructor " (str/replace sup "/" ".") (:desc (:ctor node))
                                           " for a subclass") "V"))
             :else
@@ -355,7 +355,7 @@
                   sctor (:ctor node)
                   real (if (m/translated? sup) (ctor-desc sup sctor) (:desc sctor))
                   base (nm/ctor-base real)
-                  sd (a/decl sup)
+                  sd (m/class-facts sup)
                   thisv (if leaf 't 'this)]
               (cond
                 (:enum-args node)
@@ -372,19 +372,17 @@
                                         (when (:enum-body d) (:enum-params info))
                                         (map (fn [b] (c/use-sym! (c/binding-sym b))) (:params info))
                                         ;; a local superclass's captured values, passed on (JC5)
-                                        (when (and sd (#{:local :anon} (:nesting sd)))
-                                          (for [b (:captures @(:state sd))] (:x (c/local-val {:op :local :b b})))))))
+                                        (for [b (m/captures sup)] (:x (c/local-val {:op :local :b b}))))))
                 :else
                 (let [[ps _] (t/parse-method-desc (:desc sctor))
                       lead (concat (when (and sd (:outer-instance? sd)) [[(:outer node) (str "L" (:outer sd) ";")]]))
                       vals (c/operands (concat (map first lead) (:args node)) (concat (map second lead) ps))
-                      caps (when (and sd (#{:local :anon} (:nesting sd)))
-                             (for [b (:captures @(:state sd))] (:x (c/local-val {:op :local :b b}))))]
+                      caps (for [b (m/captures sup)] (:x (c/local-val {:op :local :b b})))]
                   (c/emit! (apply list (symbol (str "." base)) ss thisv (concat (map :x vals) caps))))))))))))
 
 ;; finalization (the user's JMS1 (a), 2026-11-24; doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: java-misc-1124,
 ;; finalization"): jrt.RegisterFinalizer in the constructors' New functions of a finalizable class
-(defn finalizable?
+(door/defask finalizable?
   "Is class n finalizable as HotSpot has it: the nearest class of its superclass chain that declares finalize() is
   not Object and its finalize() has a body (an empty one, as ThreadPoolExecutor's, is not registered: HotSpot's
   has_finalizer leaves a finalize() that only returns)."
@@ -454,7 +452,7 @@
                                ;; class declared outside the world (Toolkit's DesktopPropertyChangeSupport, refused)
                                ;; keeps its constructor, the outer instance Go's any, but has no this$0 (A32, beans)
                                (when (m/in-world? (:outer d))
-                                 (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (a/this0-name n)))) 't) outer-p)))))
+                                 (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (m/this0-name n)))) 't) outer-p)))))
                            (if (:nested-call ab)
                              (c/stmt! (:body ab))
                              (do
@@ -602,7 +600,7 @@
             [bps br] (t/parse-method-desc (:desc mm))
             args (map (fn [p bp tp]
                         (cond (= bp tp) p
-                              (and (t/ref? bp) (t/ref? tp) (env/assignable? bp tp)) (c/coerce p bp tp false)
+                              (and (t/ref? bp) (t/ref? tp) (m/assignable? bp tp)) (c/coerce p bp tp false)
                               :else (:x (c/cast-val {:class tp :expr {:op :arbace.j2g.code/go :x (c/coerce p bp "Ljava/lang/Object;" false) :t "Ljava/lang/Object;"}}))))
                       ps bps tps)
             tbase (m/vbase (or (:owner tg) n) (:name tg) (:desc tg))
@@ -622,7 +620,7 @@
                                                 (let [[ps r] (t/parse-method-desc (:desc tg))]
                                                   (str "'" (m/java-type-name r) " " (str/replace (:owner tg) "/" ".") "."
                                                        (:name tg) "(" (str/join ", " (map m/java-type-name ps)) ")'")))))
-                       (and (m/hand-written? (:owner tg)) (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name (:owner tg))) (nm/impl-name tbase))))
+                       (and (m/hand-written? (:owner tg)) (not (m/struct-method? (m/go-name (:owner tg)) (nm/impl-name tbase))))
                        (apply list (symbol (str "." tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) args)
                        :else
                        (apply list (symbol (str ".Impl_" tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) this args)))
@@ -630,7 +628,7 @@
         (if (or (= "V" br) (= 'panic (first call)))
           [call]
           [(list 'return
-                 (if (and (t/ref? tr) (t/ref? br) (not= tr br) (not (env/assignable? tr br)))
+                 (if (and (t/ref? tr) (t/ref? br) (not= tr br) (not (m/assignable? tr br)))
                    ;; a bridge narrowing a generic return (Spliterators' EmptySpliterator.OfDouble's
                    ;; trySplit): javac's checkcast
                    (:x (c/cast-val {:class br :expr {:op :arbace.j2g.code/go :x (c/coerce call tr "Ljava/lang/Object;" false) :t "Ljava/lang/Object;"}}))
@@ -698,7 +696,7 @@
                     ;; package (arbace/lang's: the evaluator's that j2g writes, j2g_dyn.go)
                     fname (str g "_" base "_native")
                     f (cond
-                        (contains? (:funcs (:jrt m/*w*)) fname) (m/jrt-sym pkg fname)
+                        (m/jrt-func? fname) (m/jrt-sym pkg fname)
                         ;; arbace.lang.GoInterp's natives are goi's (GOI-SPEC.md §4.11, S32)
                         (= n "arbace/lang/GoInterp") (symbol "goi" fname)
                         ;; arbace.lang.CInterp's are ci's (doc/C23-SURVEY.md, CS103)
@@ -707,7 +705,7 @@
                         (= n "arbace/lang/SchemeInterp") (symbol "scminterp" fname)
                         :else (symbol fname))
                     call (apply list f (concat (when-not static ['t]) pn))]
-                (if (and (nm/own-class? n) (not (contains? (:funcs (:jrt m/*w*)) fname)))
+                (if (and (nm/own-class? n) (not (m/jrt-func? fname)))
                   ;; a program's own native method, which nothing implements (java-design-1123): UnsatisfiedLinkError
                   ;; when called, as the JVM's unlinked native, named as HotSpot names it ('R C.m(P, ...)'; reach.ae
                   ;; roots its constructor)
@@ -811,7 +809,7 @@
         recv (tag 't (list '* (symbol g)))
         ts (m/impl-of n ["toString" "()Ljava/lang/String;"])
         cl (m/impl-of n ["clone" "()Ljava/lang/Object;"])
-        cloneable (env/assignable? (str "L" n ";") "Ljava/lang/Cloneable;")]
+        cloneable (m/assignable? (str "L" n ";") "Ljava/lang/Cloneable;")]
     (remove nil?
             [(list 'go/method 'Ref (with-meta [recv] {:tag 'any}) (list 'when (list '== 't nil) (list 'return nil)) 't)
              ;; a class with an instance field j2g$class (the evaluator's fns: one run-time class
@@ -947,7 +945,7 @@
           d (a/decl n)
           st @(:state d)
           sup (:super d)
-          reached (contains? *reached* [n "<clinit>" "()V"])
+          reached (reached-method? n "<clinit>" "()V")
           body (binding [c/*f* (new-fn-state pkg n :static true :method-ret "V" :clinit true :method-name "<clinit>")]
                  (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
                    (c/with-block
@@ -1036,8 +1034,7 @@
   [n]
   (let [pkg (m/pkg n)
         g (m/go-name n)
-        info (m/info n)
-        ms (for [mm (:methods info) :when (m/mdesc-in-world? (:desc mm))] (assoc mm :owner n))]
+        ms (for [mm (m/methods-of n) :when (m/mdesc-in-world? (:desc mm))] (assoc mm :owner n))]
     (vec
       (concat
         [(list 'j2g/comment (str "---- " (str/replace n "/" ".") " (declared from reflection)"))

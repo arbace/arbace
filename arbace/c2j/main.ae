@@ -13,7 +13,8 @@
             [arbace.set]
             [arbace.java.io :as io]
             [arbace.c2j.emit :as e]
-            [arbace.c2j.units :as units])
+            [arbace.c2j.units :as units]
+            [arbace.build.running :as running])
   (:import [arbace.lang Compiler$AST]))
 
 (defn units
@@ -210,22 +211,28 @@
 
 (defn- open-units
   "The units' store (arbace.c2j.units, DH2) in the directory ARBACE_C2J_UNITS names, nil when unset or
-  not usable (said): ARBACE_C2J_UNITS_CHECK emits each kept unit too and compares,
-  ARBACE_C2J_UNITS_REPORT names a file saying what became of each unit. core: the core's emitter's sources (core-run's), when
-  units come from it."
+  not usable (said): its key names the code this run loaded and jrt's files as they were, by the stamp
+  taken before it started (arbace.build.running, bin/lib/code-stamp.bash). ARBACE_C2J_UNITS_CHECK
+  emits each kept unit too and compares, ARBACE_C2J_UNITS_REPORT names a file saying what became of
+  each unit. core: the core's emitter's sources (core-run's), when units come from it: read by the same
+  stamp, their digest in the text of each unit they make (arbace.c2j.units)."
   [us core]
   (when-let [dir (not-empty (System/getenv "ARBACE_C2J_UNITS"))]
-    (let [;; without ARBACE_PATH_FIRST a runtime's namespace runs as the program embeds it, not as
-          ;; ARBACE_PATH holds it (RT/load): where the two differ, both are in the key
-          embedded (when-not (System/getenv "ARBACE_PATH_FIRST")
-                     (fn [src ^bytes b]
-                       (when-let [ins (arbace.lang.RT/resourceAsStream nil src)]
-                         (let [e (with-open [i ins] (.readAllBytes i))]
-                           (when-not (java.util.Arrays/equals b e) [[(str "embedded " src) e]])))))
-          sources (back-end-sources (map first us))
-          st (units/open dir (concat sources (when embedded (mapcat (fn [[src b]] (embedded src b)) sources)))
-                         {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")
-                          :core (some-> core deref)})]
+    (let [ps (seq (map first (back-end-sources (map first us))))
+          code (if ps (running/code ps [e/jrt-dir]) "the back end's sources are not on ARBACE_PATH")
+          core (some-> core deref)
+          core (cond (nil? core) nil
+                     (string? core) (str core " is not on ARBACE_PATH")
+                     :else (running/code (map first core) []))
+          st (cond
+               (string? code) code
+               ;; (the emitter's sources moved, or are not there)
+               (string? core) (str "the core's emitter: " core)
+               :else
+               (units/open dir (:sources code)
+                           {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")
+                            :core (:sources core)
+                            :moved #(or ((:moved code)) (when core ((:moved core))))}))]
       (if (string? st) (println "aot: units: the store is not used:" st) st))))
 
 (defn- compile-all
@@ -253,8 +260,8 @@
                   (units/prepare st compiled {:classes classes :runtime-classes rt :fn-names fn-names :pools pools})))
             results (doall
                       (for [[src ss] compiled]
-                        (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt
-                                  e/*unit-code* (:code core) e/*unit-store* (when st (units/store-fn st))]
+                        (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt e/*unit-code* (:code core)
+                                  e/*unit-store* (when st (units/store-fn st))]
                           (let [before @classes]
                             (try
                               {:src src :loader (e/emit-source classes rt fn-names pools src ss)}
@@ -463,7 +470,9 @@
 (defn- form-refs
   "The names of the classes form f names (its symbols, as a class, a class's member or a
   constructor, their tags and param-tags, and the classes of array tags), into the
-  java.util.HashSet acc; a link marker's root and arguments (the code of both its outcomes)."
+  java.util.HashSet acc; of a link marker every value (the code of both its outcomes, whatever the
+  kind of its site: a key naming the forms would be forgotten by the next kind) but its var, no
+  form (its metadata's tag is not the code's)."
   [f ^java.util.HashSet acc]
   (letfn [(sym! [s]
             (when (symbol? s)
@@ -477,8 +486,7 @@
               (sym! (:tag m))
               (run! sym! (:param-tags m)))
             (cond
-              (and (seq? x) (= 'c2j/link (first x))) (let [{:keys [root args binds pri spass guard]} (second x)]
-                                                       (walk root) (run! walk args) (walk binds) (walk pri) (walk spass) (walk guard))
+              (and (seq? x) (= 'c2j/link (first x))) (run! walk (vals (dissoc (second x) :var)))
               (or (seq? x) (vector? x)) (run! walk x)
               (symbol? x) (sym! x)
               :else nil))]

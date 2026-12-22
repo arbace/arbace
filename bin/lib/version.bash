@@ -80,6 +80,8 @@ arbace_crop_paths=(
   go/arbace/corepy.ae 'go/arbace/corepy/*'
   # the core's evaluator over hsi's machine (CR11's Haskell slice 2, doc/core/SPEC.md §27.9): built into its own driver alone
   go/arbace/corehs.ae 'go/arbace/corehs/*'
+  # what the core's compiled Haskell needs of hsi's machine (doc/core/SPEC.md §32.32, MC-32): built into its own driver alone
+  go/arbace/hscompiled.ae 'go/arbace/hscompiled/*'
   # the managed worlds at the core's boundary (doc/core/SPEC.md §36): built into tools/boundrun alone
   go/arbace/coreworlds.ae 'go/arbace/coreworlds/*'
   # pyi's lazy modules (queue 208, 209, 215: _bz2's, _lzma's, _zstd's, _ssl's and _sqlite3's glue; W-P6 (a)). Queue 521

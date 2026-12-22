@@ -728,8 +728,11 @@
                               :else (recur level))))))
                 (when (= (ret) ::more) (recur ts)))
             (and eval (has-ops s)) (recur (parse-has c ts s t))
-            ;; Arbace: gcc answers the attribute and builtin operators outside #if too (cc: an identifier)
-            (and (not eval) (#{"__has_attribute" "__has_c_attribute" "__has_builtin" "__has_cpp_attribute"} s)
+            ;; Arbace: gcc answers the attribute and builtin operators outside #if too (cc: an identifier); since review 495's
+            ;; question 3 __has_feature and __has_extension too, as libcpp does (gcc-15.2.0's libcpp/init.cc:469-470, builtin
+            ;; macros on every line, macro.cc:766-769; clang's alike), and so inside an operand read here: a __has_* an operand's
+            ;; expansion gives is answered, its number no name (gcc's "requires an identifier")
+            (and (not eval) (has-ops s)
                  (= (ch (first (ts-peek-non-blank ts))) \())
             (recur (parse-has c ts s t))
             (and (not eval) (= s "__has_embed") (= (ch (first (ts-peek-non-blank ts))) \())
@@ -808,22 +811,38 @@
         :else (bad p)))))
 
 (defn- has-answer
-  "Arbace: the reference's answer to `__op(name)`, recorded (arbace.repr.c.host); 0 when not."
-  ^long [^Cpp c ^String op ^String nm]
-  (let [has (:has (.-cfg c))
-        op (case op "__has_extension" "__has_feature" op)
-        v (get has [op nm])]
-    (if (some? v)
-      (long v)
-      (do (when-let [^java.util.Set miss (:missing (.-cfg c))] (.add miss [op nm]))
-          0))))
+  "Arbace: the reference's answer to `__op(name)`, recorded (arbace.repr.c.host); 0 when not. After-tag 401 (the user, 2026-12-22): a
+  configuration with :has-refuse (C++'s, arbace.repr.cpp.host/config) refuses a name with no recorded answer by name, the operator and
+  the name at `at`'s place, {:cpp/gap :has-unrecorded} (the reader's refusal, arbace.repr.cpp/read-cpp-native), never 0 with no word;
+  a collector (:missing, pp-check's --add-missing) gathers the name and answers 0 instead; C's configuration answers 0 as before.
+  Only a well-formed operand is asked (parse-has: a malformed one has gcc's error and 0, review 495's F1).
+  After-tag 446 (review 495's F3): each operator asks its own row, __has_extension too (c-lex.cc's c_common_has_feature answers
+  it from has_feature_p with `strict_p` false: the features flagged HF_FLAG_EXT answer 1 there and 0 to __has_feature,
+  gcc-15.2.0's gcc/c-family/c-common.cc; clang's Features.def EXTENSION entries alike), no longer __has_feature's; under
+  -pedantic-errors __has_extension is __has_feature (c-lex.cc's c_common_has_feature, `strict_p |= flag_pedantic_errors`; clang's
+  documented rule too), so it asks __has_feature's row there."
+  [^Cpp c ^String op ^String nm ^Tok at]
+  (let [cfg (.-cfg c)
+        k (if (and (= op "__has_extension") (= :errors (:pedantic cfg))) "__has_feature" op)
+        v (get (:has cfg) [k nm])]
+    (cond
+      (some? v) (long v)
+      (:missing cfg) (do (.add ^java.util.Set (:missing cfg) [k nm]) 0)
+      (:has-refuse cfg)
+      (throw (ex-info (str (pos-str at) ": " op "(" nm ") has no recorded answer (bin/repr-cpp has-add " k ":" nm ")")
+                      {:cpp/gap :has-unrecorded :op op :name nm}))
+      :else 0)))
 
 (defn- parse-has
   "Arbace (cc: parseHasFeature, its own answers for __has_feature and __has_builtin, 0 else): the
   reference's __has_attribute, __has_c_attribute, __has_builtin, __has_feature, __has_extension:
-  `op ( name )`, the name an identifier or `vendor::name`, replaced by the recorded answer."
+  `op ( name )`, the name an identifier (or the attribute operators' `vendor::name`), replaced by the recorded answer."
   [^Cpp c ts ^String op ^Tok opt]
-  (skip-blank ts)
+  ;; after-tag 444: outside a directive the operator, its parenthesis and its operand may stand on several lines, and libcpp's
+  ;; c_common_has_attribute and c_common_lex_availability_macro (gcc-15.2.0's gcc/c-family/c-lex.cc) read them through
+  ;; get_token_no_padding, which knows no new-line (a directive's line ends in CPP_EOF): the `\newline` tokens are blanks here
+  ;; (c-c++-common/cpp/pr65238-1.c's `h`)
+  (loop [] (when (blank? (ts-peek ts 0)) (ts-shift ts) (recur)))
   (let [p (ts-peek ts 0)
         ;; the line's end has no position: the operator's (review 006's finding 1)
         p (if (and opt (nil? (lex/tok-position p))) opt p)]
@@ -834,31 +853,55 @@
           ts)
       (do (ts-shift ts)
           (let [closed (volatile! false)
-                raw (loop [acc []]
-                      (let [t (ts-shift ts)]
+                ;; after-tag 443: the operand's tokens as cpp_get_token gives them, macro-expanded, for every operator here:
+                ;; c_common_has_attribute (__has_attribute, __has_cpp_attribute, __has_c_attribute) and
+                ;; c_common_lex_availability_macro (__has_builtin, __has_feature, __has_extension) take each through
+                ;; get_token_no_padding (gcc-15.2.0's gcc/c-family/c-lex.cc; PR63831, PR65238), so a macro to a name, to a scoped
+                ;; name, a function-like macro's invocation and an empty expansion are read through, one token at a time from the
+                ;; stream (`expand`'s outer mode), the closing parenthesis the first one the expansion gives. (CS143's
+                ;; __has_c_attribute and __has_cpp_attribute expanded the tokens to the first written `)` instead, which broke
+                ;; on a function-like macro's invocation.)
+                next-tok (fn [] (let [w (ArrayList.)]
+                                  (expand c true false ts w)
+                                  (if (pos? (.size w)) (.get w 0) lex/eof-tok)))
+                ;; the operand's tokens, each with whether a blank or a separator stands before it (libcpp's COLON_SCOPE below)
+                raw (loop [acc [] gap false]
+                      (let [^Tok t (next-tok)]
                         (cond
                           (= (ch t) \)) (do (vreset! closed true) acc)
                           (= (ch t) :eof) acc
-                          (= (ch t) \space) (recur acc)
-                          :else (recur (conj acc t)))))
-                ;; Arbace (CS143): the macros in an attribute name of __has_c_attribute are expanded (C23 6.10.1)
-                toks* (if (contains? #{"__has_c_attribute" "__has_cpp_attribute"} op)
-                        (let [w (ArrayList.)]
-                          (expand c false false (toks (conj raw lex/eof-tok)) w)
-                          (vec (remove #(or (= (ch %) :eof) (= (ch %) \space)) w)))
-                        raw)
-                ;; Arbace (CS160): gcc's syntax errors of __has_c_attribute's operand (the identifier, the scope, the closing parenthesis)
-                _ (when (contains? #{"__has_c_attribute" "__has_cpp_attribute"} op)
-                    (let [[a b] toks* colons? #(or (= (src %) "::") (= (ch %) \:))]
-                      (cond
-                        (not= (some-> a ch) :IDENTIFIER) (eh c (str (pos-str p) ": operator \"" op "\" requires an identifier"))
-                        (and b (colons? b) (let [rest* (if (= (src b) "::") (rest (rest toks*)) (drop 3 toks*))]
-                                             (not= (some-> (first rest*) ch) :IDENTIFIER)))
-                        (eh c (str (pos-str p) ": attribute identifier required after scope"))
-                        (not @closed) (eh c (str (pos-str p) ": missing ')' after \"" op "\"")))))
-                parts (mapv src toks*)
-                nm (str/join parts)
-                v (has-answer c op nm)]
+                          (blank? t) (recur acc true)
+                          :else (recur (conj acc [t (or gap (has-sep? t))]) false))))
+                toks* (mapv first raw)
+                ;; Arbace (review 495's F1): the operand judged by its tokens, as libcpp reads it, never by their joined text (which
+                ;; read `nodis card` as `nodiscard`): gcc-15.2.0's gcc/c-family/c-lex.cc, c_common_has_attribute (the attribute
+                ;; operators: a name, or a name, a scope and a name; the scope `::` one token, or in C below C23 two `:` the first
+                ;; flagged COLON_SCOPE, the second immediately after it, c-lex.cc:358-376 and libcpp/lex.cc's `case ':'`, never in
+                ;; C++, where `: :` is no scope) and c_common_lex_availability_macro (__has_builtin, __has_feature, __has_extension:
+                ;; a name alone). Anything else is gcc's error, answered 0 with no lookup: no identifier first ("requires an
+                ;; identifier"), no identifier after the scope ("attribute identifier required after scope"), any other token
+                ;; before the closing parenthesis or none ("missing ')' after"). (CS160 checked __has_c_attribute's and
+                ;; __has_cpp_attribute's operand alone and took `: :` for a scope; after-tag 401 judged the joined text.)
+                attr? (contains? #{"__has_attribute" "__has_c_attribute" "__has_cpp_attribute"} op)
+                id? (fn [t] (= (some-> t ch) :IDENTIFIER))
+                [a b c2 d e5] toks*
+                c-scope? (and attr? (not (:cxx (.-cfg c))) b c2 (= (src b) ":") (= (src c2) ":") (not (second (raw 2))))
+                [nm err] (cond
+                           (not (id? a)) [nil (str "operator \"" op "\" requires an identifier")]
+                           (and attr? (= (some-> b ch) :COLONCOLON))
+                           (cond (not (id? c2)) [nil "attribute identifier required after scope"]
+                                 (or d (not @closed)) [nil (str "missing ')' after \"" op "\"")]
+                                 :else [(str (src a) "::" (src c2))])
+                           c-scope?
+                           (cond (not (id? d)) [nil "attribute identifier required after scope"]
+                                 (or e5 (not @closed)) [nil (str "missing ')' after \"" op "\"")]
+                                 :else [(str (src a) "::" (src d))])
+                           (or b (not @closed)) [nil (str "missing ')' after \"" op "\"")]
+                           :else [(src a)])
+                _ (when err (eh c (str (pos-str p) ": " err)))
+                ;; (after-tag 401: the operator's place, a macro's invocation where it came from one; a well-formed operand alone
+                ;; is asked, and refuses when unrecorded)
+                v (if nm (has-answer c op nm (if (and opt (lex/tok-position opt)) opt p)) 0)]
             (ts-prepend ts [(Tok. :PPNUMBER (str v) "" (.-pf ^Tok p) (.-po ^Tok p) nil nil)])
             ts)))))
 

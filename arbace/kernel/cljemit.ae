@@ -1099,16 +1099,13 @@
 (def ^:private out-convs
   "The conversions of a call's value its unboxed entry spares (c2j's consumer-conv), by member: [REPRESENTATION CONVERSION]."
   {"arbace.lang.RT/longCast" ["J" :unbox] "arbace.lang.RT/doubleCast" ["D" :unbox]
-   "arbace.lang.RT/uncheckedLongCast" ["J" :unbox-unchecked] "arbace.lang.RT/uncheckedDoubleCast" ["D" :unbox-unchecked]
-   "java.lang.Number/longValue" ["J" :number] "java.lang.Number/doubleValue" ["D" :number]})
+   "arbace.lang.RT/uncheckedLongCast" ["J" :unbox-unchecked] "arbace.lang.RT/uncheckedDoubleCast" ["D" :unbox-unchecked]})
 
 (defn- call-out
-  "The conversion the one use of a call's value v makes of it, [REPRESENTATION CONVERSION], or nil."
+  "The conversion the one use of a call's value v makes of it, [REPRESENTATION CONVERSION], or nil: one the place makes, not the source."
   [ctx v]
-  (let [u ((:user ctx) v)
-        [u c] (if (and (= 'obj.cast (:op u)) (= "java.lang.Number" (:class (:a u)))) [((:user ctx) (:r u)) :number] [u nil])]
-    (when (and (= 'obj.call (:op u)) (or c (str/starts-with? (:desc (:a u)) "(Ljava/lang/Object;)")))
-      (when-let [[t conv] (out-convs (:member (:a u)))] (when (= (= c :number) (= conv :number)) [t conv])))))
+  (let [u ((:user ctx) v)]
+    (when (and (= 'obj.call (:op u)) (:clojure.taken (:a u))) (out-convs (:member (:a u))))))
 
 (defn- linked-var
   "The var whose root call o calls and its link key [VAR KEY] (arbace.c2j.emit's site-key), when sites are taken and the root is a fn
@@ -1117,7 +1114,7 @@
   (when (and e/*link* (= 'core.call-indirect (:op o)) (<= (count (:in o)) 21))
     (let [d ((:def ctx) (first (:in o))) g (if (= 'obj.cast (:op d)) ((:def ctx) (first (:in d))) d)]
       ;; the read for this call alone: a root held by a local (condp's test) is called as any value
-      (when (and (= 'unit.global-get (:op g)) (not (:dynamic (:a g))) ((:user ctx) (:r g)) ((:user ctx) (:r d)))
+      (when (and (= 'unit.global-get (:op g)) (not (:dynamic (:a g))) (not (:clojure.held (:a g))) ((:user ctx) (:r g)) ((:user ctx) (:r d)))
         (let [^String nm (:name (:a g)) i (.indexOf nm "/") v (find-var (symbol (subs nm 0 i) (subs nm (inc i)))) key (when v (@#'e/link-key v))]
           (when key [v key]))))))
 
@@ -1134,13 +1131,15 @@
         [t conv] (when psig (call-out ctx (:r o)))
         out (= t ({Long/TYPE "J" Double/TYPE "D"} (:ret psig) :none))
         guards (keep :guard ps)
-        site (cond-> {:id (count @e/*link*) :key key :var v :caller (top-of (:name @(:cls ctx)))
+        site (cond-> {:key key :var v :caller (top-of (:name @(:cls ctx)))
                       :root (if (and (seq? fc) (= 'cast (first fc))) (nth fc 2) fc) :args (if ps (mapv :gen ps) (mapv :form xs)) :syms syms}
                ps (assoc :binds (vec (mapcat :binds ps)))
                psig (assoc :psig psig :out (when out true) :conv (when out conv) :pri (mapv :pri ps))
                mask (assoc :smask mask :spass (vec (mapcat :pass ps))
                            :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))))
-        site (reduce (fn [s k] (if-let [x (get s k)] (assoc s k (deep x)) s)) site [:root :args :binds :pri :spass :guard])]
+        site (reduce (fn [s k] (if-let [x (get s k)] (assoc s k (deep x)) s)) site [:root :args :binds :pri :spass :guard])
+        ;; numbered last: what deep realizes may hold sites, which take their own places
+        site (assoc site :id (count @e/*link*))]
     (swap! e/*link* conj site)
     [(list 'c2j/link site) (if out t "L")]))
 
