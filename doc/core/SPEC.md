@@ -26663,3 +26663,142 @@ assembler writes these.
 | CRS23-A2-B3 | A leading `lock` is joined to its instruction, and taken apart only where something goes between | an instruction of its own always, as LLVM has it: an atomic would be two operations |
 | CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |
 | CRS23-A2-B5 | A prefix that may have a meaning is a modifier, even where it has none | a list of the records where it has: smaller units, but an omission would be silent |
+
+## 44. What a machine instruction does (CRS23 A5)
+
+The design's level 2 (doc/core/CRS23-DESIGN.md; D1 (a), D2 (a)): one table an instruction set, `test/core/mach/ISA.edn`, gives each record of the
+crop's table its meaning as data. `arbace.kernel.asm.meaning` reads and checks a table and gives one instruction's statements with its
+operands in place; it knows no instruction set. The statements' words are the flat dialect's operations (§10.3), one word an operation,
+so the lowering to that dialect is a renaming and the evaluator, the compiler and the passes need nothing new but `mach.reserve`.
+
+### 44.1 The table
+
+| key | holds |
+|---|---|
+| `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
+| `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`) |
+| `:calls` | `:stack`, the stack pointer |
+| `:defs` | `{(NAME PARAMETER ...) BODY}`: an expression or a statement under a name |
+| `:rows` | the meanings |
+
+```
+(row  [RECORD ...]                      [OPERAND ...] {:mods [...]} STATEMENT ...)
+(rows [P ...] {RECORD [VALUE ...] ...}  [OPERAND ...] {:mods [...]} STATEMENT ...)
+```
+
+`rows` writes one meaning for many records, each putting its own values for `P ...`: a type, an operation, an order, a number, a
+definition's name. **An operand pattern** stands against the instruction's `:ops`, one for one. A register's name, a number and `nil`
+match only themselves, `_` anything, and any other name is bound to the operand. **The first row that matches is the meaning. An
+instruction that no row matches is refused by name.** So is one whose `:mods` (amd64's `lock`, `rep`) are not exactly the row's; a row
+without the map takes none.
+
+**A name is its value before the instruction.** Every operand and cell a row reads is what it was when the instruction began, whatever
+the row has set since: `(set d (add T a b))` and then `(lt T r a)` is right when `d` and `a` are one register. Only a `let` name that is
+`set` again changes, for loops. **A write to a part of a cell goes into the cell as it is then**, not as it was: `xchg %al, %ah` sets
+both. `instance` gives it as a statement of its own, `(put CELL AT WIDTH e)`. **An operand that is no register (`nil`) reads as 0.** Statements happen in their order, so an access that faults does so before the sets after it.
+
+**64 bits and 128 are never taken for each other**: `wide`, `join`, `lo` and `hi` are the only ways between them, and a statement that mixes
+them is refused.
+
+**Expressions.** `T` is `i8 u8 ... i64 u64`, `i128 u128`; a word reads its operands as `T` means their bits, and its value is a `T`.
+
+| words | flat operation |
+|---|---|
+| `(add T a b)` `sub mul div rem and or xor shl shr`, `(neg T a)` `(not T a)` | `num.int`; `shr` of a signed type is arithmetic. A shift by the width or more, a division by 0 and the signed overflow have no meaning here: the row tests or masks first |
+| `(eq T a b)` `ne lt le gt ge` | `num.cmp`: 1 or 0 |
+| `(cv T a)` | `num.conv`: the low bits of `a`, as a `T` |
+| `(wide T a)`, `(join hi lo)`, `(hi w)`, `(lo w)` | `num.conv` and `num.int` on 128 bits |
+| `(if c a b)` | `scf.if`: only the arm taken is evaluated |
+| `(ld T p)` | `flat.load` |
+| `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
+| `(reserve-load T O p)` `(reserve-store T O p x)` | the store's value is 0 when it is done and 1 when it is not, no other number, whatever the instruction set leaves open. A pair (`ldxp`, `stxp`) is one access of `u128` |
+| `pc`, `next` | the instruction's address, and the one after it |
+| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
+
+A word whose operands are all numbers is a number: an immediate costs nothing.
+
+**Statements.** `(let n e)`, `(set PLACE e)`, `(st T p e)`, `(atomic-store T O p e)`, `(do e)`, `(fence O)`, `(when c S ...)`, `(while c S ...)`,
+`(seq S ...)`, `(trap c "why")` (a trap when `c`), `(reserve-clear)`, `(undef CELL ...)` (no defined value: a read of one is refused), and last, at most
+one of `(goto to)`, `(br c to)`, `(call to)`, `(ret address)`, `(refuse "why")`. `to` is the operand `:target` or an address. A row that ends
+otherwise goes on to the next instruction. A `when` whose condition is known with the instruction leaves its statements or nothing, so
+`(when (same t n) (refuse "..."))` refuses some operands and not others.
+
+**The check** (`problems`) tries every row before any program meets it: each word, type, order and name known, each operand used or
+written `_`, as many operands as the crop's record has, no row behind one that takes everything, nothing after a transfer, and no
+effect done twice by a definition that uses its argument twice.
+
+**The statements run on numbers** (`run`): a small interpreter of the words above, apart from any lowering, for what a table's author
+works out by hand from a manual: `[INSTRUCTION STATE WHAT-CHANGES]`. It has no atomic access.
+
+### 44.2 RISC-V's table
+
+`test/core/mach/riscv64.edn`: 196 records, the integer base, M, A with its orders and the compressed ones. Division by zero and its overflow are
+values, as the manual says. `ret` is a jump through X1 or X5, as §40's `flow` has it. `ecall` and `fence.i` are refused (D4).
+
+### 44.3 The same form on amd64 and arm64
+
+`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 30 runs with numbers worked out by hand among it. They
+are not A7's and A8's tables, but what those start from.
+
+amd64's `add`, its four widths in one row. `EAX [RAX 0 32 :zero]`, `AX [RAX 0 16 :keep]`, `AH [RAX 8 8 :keep]` do the partial registers, so the row
+says nothing of them; the flags are cells, set like any other and dropped by the lowering where no one reads them:
+
+```
+(add-flags T a b r) (seq (zsp T r) (set CF (lt T r a)) (set OF (msb T (and T (xor T a r) (xor T b r)))) (set AF ...))
+
+(rows [T] {"ADD8rr" [u8] "ADD16rr" [u16] "ADD32rr" [u32] "ADD64rr" [u64]} [d a b]
+      (let r (add T a b)) (set d r) (add-flags T a b r))
+```
+
+arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
+
+```
+(rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
+      (let y (shifted T S b k)) (let r (add T a y)) (set d r)
+      (nz T r) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))
+```
+
+| amd64, arm64 | is written |
+|---|---|
+| a shift by `cl` | the flags' sets in a `when` of the count, `(undef OF)` in a `when` of its own |
+| `jcc`, `setcc`, `cmovcc`, `b.cond`, `csel` | one definition `(cc c)`, a `case` on the condition's number |
+| a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
+| `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
+| `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
+| `rep movs` | `while` over `let` names, the cells set after |
+| `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
+| `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
+| an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
+| the flags packed (`mrs`, `msr` of NZCV), TPIDR_EL0 | a row for the register's number; `shl`, `or`, `shr`, `and`; a cell |
+| `ldxp`, `stxp`, `casp`, `clrex` | `reserve-load u128` then `lo` and `hi`; `reserve-store u128` of a `join`; `cas u128`; `(reserve-clear)` |
+| `isb`; `svc` | a row with no statement; `(refuse "a system call")` |
+
+**No definition of flags is shared between instruction sets.** After a subtraction amd64's CF is the borrow, `(lt T a b)`, and arm64's C is its
+opposite, `(ge T a b)`.
+
+### 44.4 What is fixed, and what may still move
+
+| fixed (A6, A7 and A8 start from it) | may move |
+|---|---|
+| the table's keys, `row` and `rows`, the pattern's rule, first match, refusal by name, `:mods` exact | a further word where a flat operation has none here (floats: A6; `bswap`, `clz`: A7) |
+| a name is its value before the instruction; a partial write goes into the cell as it is | a further cell type (`f64`: A6) or kind of view (NaN boxing: A6; arm64's register pairs: A8) |
+| `nil` reads as 0; 64 and 128 bits kept apart; a failed `reserve-store` is 1 | |
+| the words above and what they mean | `:calls`: what else the lowering of calls comes to need |
+
+**A word for floats must not say which NaN comes out.** The row says it: x86 gives the first operand's made quiet, or the negative default one;
+RISC-V the positive canonical one.
+
+A word is added with its flat operation in `expressions` or `statements` of `arbace.kernel.asm.meaning` and in the lowering; none is changed.
+
+### 44.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A5-B1 | short words, one a flat operation | the operations' own forms with `:attrs` and `:type` | a row is read by eye against the manual; written out, `add`'s flags are 20 operations |
+| CRS23-A5-B2 | a name is its value before the instruction | values as they change | `d` and `a` are often one register; every flag would need its operands saved by hand |
+| CRS23-A5-B3 | partial registers in `:views`, not in the rows | masks in each row | one place to be wrong in, not one an instruction |
+| CRS23-A5-B4 | patterns and first match | conditions inside a row | a special case (`jalr x0, 0(x1)`) is a row, and what no row takes is refused |
+| CRS23-A5-B6 | `put`, a partial write as a statement | a `set` of the whole cell with the rest masked in | masked in from the value before, the second of two writes undoes the first (found by A7's author) |
+| CRS23-A5-B7 | operands as LLVM's MCInst has them; `bitmask` a word | immediates decoded by each crop | one convention for three decoders; a logical immediate's rule is a loop, which no expression here is |
+| CRS23-A5-B8 | an interpreter of the statements | expected statements alone | those are written by the code they check |
+| CRS23-A5-B5 | the table in `test/core/mach/`, not in `asm/ISA/` | beside the crop's table | a change of a meaning leaves the assembly crops' gate keys as they are |
