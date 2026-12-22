@@ -949,3 +949,13 @@ c-volatile-1222's first commit (c84fa1803; doc/c/SPEC.md, CS-volatile-1): an exp
 after it; gcc 15.2.0 reads it. A copy to a temporary now does, for the records gcc reads: 90 of 91 shapes agree, the last a volatile `_BitInt(200)`, which ci reads and gcc does not. None of torture-execute's 142
 programs that say volatile changes its node text. The main session read the change as the non-author. The mark for volatile in the core itself follows in the same branch: with the passes on, one of them (cse) shares a
 volatile load today. Owed at the final head: C's run and dg corpora, bin/ci check --aot.
+
+## 2026-12-22 15:38 UTC: k3-path-1222, k3-boot-1222 and corejrt-depth-1222 land
+
+k3-path-1222 and k3-boot-1222 (one commit here; doc/core/SPEC.md §15.20, §15.21; doc/core/K3-BRIEF.md): c2r prints the files the kernel's boot runs through, 23 of them, and Linux 7.3.8 boots with them to the end of its transcript: 759 functions in Rust in those
+files; four more (extend_brk, repair_env_string, console_lock_spinning_enable, __access_ok) hold inline assembly and stay gcc's code. An earlier message to the user said "all 23 files in Rust" without these four. 549 of the 759 are held by a
+run or a harness against C's own object. The non-author review of the three kernel slices found no HIGH and four MEDIUM: the count of Rust functions came from a table and not from the image; the judge took any number in the Memory line; a build's record was read
+from a scratch directory; a function could lose an attribute without a word. All fixed with controls. The branches' own commits stay on the local remote. The kernel's texts are in no repository; the scripts and results are in the
+kernel-demo repository, on this host only. Owed at the final head: the 23 files printed by one c2r, two builds, a boot each and the mutant; c2r-sample whole.
+
+corejrt-depth-1222 (2481a5fe2; §24.20): a test program and a mutant for Java's recursion depth on the core's twin, so that a depth not given back after a throw is seen. Tests and text only. Its five runs need the twin's executable, whose build was killed twice at 12 GiB: owed at the final head with 24.
