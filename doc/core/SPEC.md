@@ -5405,8 +5405,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
 1. **The constant fold** (818-D3's (c), now ci's): a long double constant expression the checker folds keeps its exact value
    (`:ld` in `:c.res`, folded in x87's format and rounded once), which c2r takes as ci's builder does (`res-ld`: num.arith's
    fold and `f80-folded`; cgo's `wide-folded` the same). `static long double third = 1.0L / 3;` is aaaaaaaaaaaaaaab. Control
-   `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` (the run time's) no longer differs on
-   c2r-ldouble.c where the exact fold and one rounding at run time agree (below, the proof's count).
+   `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` and `f80-fold-cmp` (818-D3's, the run time's)
+   are retired: with the exact fold, the fold and one rounding at run time agree on every line of c2r-ldouble.c (both
+   passed every judge at the item's proof, 2026-12-22), so neither mutant can be seen.
 2. **Long double to an integer of 64 bits or less**: doc/c/SPEC.md's table (fixWidth's x87 column, ci's `X87Fix` over crt's
    `Fist` and `FistU64`): `c2r_rt::f80_fist(x, w)`, x87's fistp to 16, 32 or 64 bits under truncation (a NaN, an infinity, an
    unsupported encoding or a value past the width's range the integer indefinite -2^(w-1)), the type's value its low bits,
