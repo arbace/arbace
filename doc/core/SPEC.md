@@ -17751,7 +17751,45 @@ different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is i
   var's root, the reference's value, kept): a protocol's method var is the runtime's (a declared name, CR9-60), and the check
   puts the run's changes to the runtime back after it, so the core's `extend` of its own record was lost to the core's code.
 - (b) The side's effects set while its probes run: every namespace's probes would then run on other roots than today's.
-- *Built: (a)*, for the core's run and each control's.
+- *Built: (a)*, for the core's run and each control's. Round 2 (below): the multimethods too, the core's and the twin's runs
+  in one call.
+
+**Round 2: main's review (reports/review-clj-class-1222.md; 2026-12-22, stage 0, no build).**
+- **F1, a regression: a reify in a case's default.** lower-case reaches the default from two places, so the unit holds the
+  same `obj.object` (one class name) more than once, and the evaluator refused the second as a class defined twice: the whole
+  namespace refused. corejrt.ae keys a reify's class by its operation (`*unit-objects*`, an identity map: each copy its own Dyn
+  class, the first kept by name); two `unit.class` of one name are still refused. Row: cr9.classes' `case-reify` (three copies
+  of `case_reify$reify` in the unit).
+- **F2: a record's `create` (and `map->R`) given a primitive field's value of another class.** The JVM's compiler casts it to
+  its box and unboxes it (NewInstanceExpr's statics; c2j's emit the same): ClassCastException, NullPointerException for nil.
+  `record-create` now throws as they do and stores the value as it is. The closure compiler, the samples' reference,
+  converts it (its fault, not cured here), so the check holds the JVM's answers as data,
+  test/core/clojure/cr9/jvm-answers.edn: by target, its probes and their values (`pf-create-d`, `pf-create-l`: 15 each), or
+  the constructor's primitive parameters (`->Pf`, `->M`: a Character for a double or a boolean, ClassCastException on the
+  JVM). The check judges those probes by the file and prints how many the closure compiler's own answer misses (36 of 52). A
+  Character for a long is left out (`:left-out`): RT's `longCast` takes it on the core, c2j and the closure compiler alike,
+  where the JVM's cast to Number throws (a fault of c2j's `unbox-arg`, which the core follows, out of scope).
+- **F3: the judge missed four mutants** (arity, shadow, metakeeps, volatilepublic). The reviewer's fixtures are rows of
+  cr9.classes (Pq and M: two arities, mutable, volatile and primitive fields, `m-fields` by reflection; Rc: a method's recur;
+  `re-meta`; Turn and Cap: closures over a method's loop and fields), and the four are controls of the code, bound while the
+  check runs (`code-controls`): `arbace.kernel.corejrt/*control*` while the unit loads (no-covariants, fields-public,
+  volatile-public, arity, metakeeps) and `arbace.kernel.clojure/*control*` while the namespace is lowered again (shadow; and
+  new-interfaces, arbace.core.reducers'). Each is found by the probes (the test files' verdicts reported, not required:
+  reducers' tests miss new-interfaces). `ARBACE_CORE_CONTROL` still sets either by hand.
+- **F4: a `set!` of a field not mutable** is refused by name, `set!-of-a-field-not-mutable`, as the JVM's compiler refuses it
+  ("Cannot assign to non-mutable"). The sample cr9.final holds it (deftype Fin) beside a mutable one; the check requires that
+  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). The census over the 36
+  namespaces after the change: no form refused, so no namespace of Arbace relies on such a `set!`.
+- **F5: D12 extended to multimethods.** `capture!` keeps each multimethod effect's multimethod and dispatch value; the
+  check adds to the runtime's multimethod the methods a run made for its classes (a namespace's own `print-method` of its
+  record: cr9.classes' `Sh`, `sh-print`), and after D11's second load drops the methods of a class made again (`latest-methods!`).
+  The core's and the twin's runs are given in one call. **:impls' order:** after D11's second load, a protocol's `:impls` hold
+  the sample's classes in another order than one load gives (the stale ones dropped, the new ones last), so a protocol
+  extended to the sample's record and to other types differs from the core's as a value by that order alone; no sample has
+  one, and a protocol's value is not compared beyond its fns' outcomes today.
+- **F7: the gate step.** `core-clojure-classes` (:full, test/gate/steps.edn): `bin/core-kernel clojure-sample --no-twin
+  cr9.classes cr9.final`, its inputs directories (`test/core/clojure/`, the tools, c2j's runtime, the driver). MEASURED: 16 and
+  22 s, 1.10-1.11 GB peak RSS (:mem-gib 1.5).
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
@@ -24338,6 +24376,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-kernel-cgo-census | `cgo-census --jobs 3` | :full | MEASURED: 155-171 s (822-cr4b-census-rungs), 161 s (822-review) | ESTIMATED 4 GiB (822) | 4 |
 | core-java-klass | `java-klass judge`, `controls`, `units` | :full | MEASURED: judge 19 s, controls 2 min, judge and units 45 s together (cr9b-klass-1222) | not measured | 2 |
 | core-clojure-emit | `clojure-emit` | :full | MEASURED: about 100 s (clj-emit-1222) | 6 GiB (clj-emit-1222's row) | 6 |
+| core-clojure-classes | `clojure-sample --no-twin cr9.classes cr9.final` | :full | MEASURED: 16 and 22 s (clj-class-1222, round 2) | 1.10-1.11 GB peak RSS (the same runs) | 1.5 |
 | core-managed-compile-sample | `si light`, `managed-compile sample` | :full | MEASURED: 1.5-2 min (mc-scheme-1222); over 5 min on the loaded host (mc-python-1222) | under GOMEMLIMIT 6 GiB, peak not measured | 3 |
 | core-managed-compile-ocaml | `oi stdlib`, `managed-compile ocaml sample` | :full | MEASURED: over 5 min on the loaded host (mc-python-1222) | not measured | 3 |
 | core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |

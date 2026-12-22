@@ -90,6 +90,12 @@
   name-loc), a fn's primitive signatures (:clojure.sigs, §5's source type), a form's place (unit.clojure's :clojure.at)."
   false)
 
+(def ^:dynamic *control*
+  "A control of the lowering (CR9-9, SPEC §24.28), nil or: new-interfaces, gen-interface's class made anew at analysis (CR9-49's
+  fault); shadow, a deftype's or reify's method's recur reading the entry arguments, not the turn's. The check binds it for its controls
+  (arbace.kernel.clojure-check), else ARBACE_CORE_CONTROL."
+  (System/getenv "ARBACE_CORE_CONTROL"))
+
 (def ^:private ^:dynamic *loc* nil)
 
 (def ^:private ^:dynamic *line-node* "The node of a def's :line where code makes its metadata (*facts*: c2j's meta-line)." nil)
@@ -707,8 +713,10 @@
         final? (fn [^java.lang.reflect.Field f] (java.lang.reflect.Modifier/isFinal (.getModifiers f)))]
     (case (:op tn)
       ;; a deftype's mutable field, in its methods
-      "local" (let [{:keys [v field desc prim]} (local-of env (:b tn))]
+      "local" (let [{:keys [v field desc prim mutable]} (local-of env (:b tn))]
                 (when-not field (refuse "lower: set! of a local that is no field"))
+                ;; the JVM's compiler refuses it ("Cannot assign to non-mutable"); the closure compiler takes it (the review's F4)
+                (when-not mutable (refuse "lower: set! of a field not mutable: " (:name (node (:b tn)))))
                 (let [[vo vv vp] (if prim (typed-arg env val prim) (box (lower env val)))]
                   (if (terminated? vv) [vo none nil]
                     (tail (conj (vec vo) (mk-op [] 'obj.set [v vv] :attrs {:member field :desc desc})) (box [[] vv prim])))))
@@ -1151,7 +1159,9 @@
         attempt (fn [looped]
                   (let [rec (atom false) largs (when looped (mapv #(named (fresh) %) ps))
                         env (cond-> (assoc (env-of this-v) :loop ps :method-recur rec) self (bind self {:v this-v :prim nil}))
-                        env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env (map vector ps (or largs args)))
+                        ;; the control shadow (*control*): a recur's turn reads the entry arguments, not the turn's
+                        env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env
+                                    (map vector ps (if (= "shadow" *control*) args (or largs args))))
                         [bo bv] (obj-ret env (:body m) ret)]
                     (cond
                       (and @rec (not looped)) ::again
@@ -1180,7 +1190,8 @@
         ftype (fn [lb] (or (:bindingPrim (node lb)) Object))
         env-of (fn [this-v]
                  (reduce (fn [e lb] (let [^Class c (ftype lb)]
-                                      (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)})))
+                                      (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)
+                                                  :mutable (let [m (meta (:sym (node lb)))] (boolean (or (:volatile-mutable m) (:unsynchronized-mutable m))))})))
                          {:locals {} :unchecked (boolean *unchecked-math*)} fields))
         ms (mapv #(obj-method env-of %) (:methods n))
         load-ns (when (get (:opts n) :load-ns)
@@ -1319,8 +1330,8 @@
         orig (.getRawRoot ^arbace.lang.Var v)
         keep (fn [&form &env & options]
                (let [{:keys [name]} (apply hash-map options)
-                     ;; the control new-interfaces (ARBACE_CORE_CONTROL, SPEC §24.28): the interface made anew, CR9-49's fault
-                     c (when-not (= "new-interfaces" (System/getenv "ARBACE_CORE_CONTROL")) (try (Class/forName (str name)) (catch Throwable _ nil)))]
+                     ;; the control new-interfaces (*control*, SPEC §24.28): the interface made anew, CR9-49's fault
+                     c (when-not (= "new-interfaces" *control*) (try (Class/forName (str name)) (catch Throwable _ nil)))]
                  (if c (list 'java.lang.Class/forName (str name)) (apply orig &form &env options))))]
     ;; Var.bindRoot drops :macro: set again each time
     (try (.bindRoot ^arbace.lang.Var v keep) (.setMacro ^arbace.lang.Var v)

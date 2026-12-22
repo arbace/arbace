@@ -23,9 +23,11 @@
 
 (defn- refuse [& msg] (throw (ex-info (apply str "corejrt: " msg) {:corejrt/refused true})))
 
-;; the controls of the unit's classes (ARBACE_CORE_CONTROL, CR9-9, SPEC §24.28): no-covariants a method set under its own
-;; return alone; fields-public a mutable field left public
-(def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
+;; the controls of the unit's classes (CR9-9, SPEC §24.28), read when a unit loads: no-covariants a method set under its own
+;; return alone; fields-public a mutable or volatile field left public; volatile-public a volatile one; arity a method bound
+;; to the last region of its name, whatever its arity; metakeeps a reify's withMeta keeping the metadata it had. The check
+;; binds it for its controls (arbace.kernel.clojure-check), else ARBACE_CORE_CONTROL.
+(def ^:dynamic *control* (System/getenv "ARBACE_CORE_CONTROL"))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the runtime's exceptions, as compiled code raises them
@@ -55,7 +57,13 @@
 (def ^:private ^:dynamic *unit-classes*
   "While a Clojure unit loads: an atom {CLASS-NAME INFO} of the classes it defines (unit.class, obj.object), made at its load
   (CR9-9-D3 (a)): INFO {:class Class :reify BOOLEAN :fields {NAME [INDEX DESC KIND]} :op OP :bodies [VOLATILE ...]}. A name it
-  holds resolves to the unit's class, before the runtime's registry."
+  holds resolves to the unit's class, before the runtime's registry; a reify's name to the first of its copies."
+  nil)
+
+(def ^:private ^:dynamic *unit-objects*
+  "While a Clojure unit loads: each unit.class and obj.object operation's INFO, by the operation (an IdentityHashMap): the
+  lowering copies a form it reaches from two places (a case's default, lower-case's dflt), so one reify's obj.object may be
+  in the unit twice, each copy a class of its own of the same name (the review's F1)."
   nil)
 
 (defn- unit-class
@@ -389,7 +397,7 @@
   (let [pa (into-array Class ps) seen (java.util.HashSet.)]
     (.add seen ret)
     (arbace.lang.Compiler$Dyn/setMethod c nm pa ret impl)
-    (when-not (or (.isPrimitive ret) (= control "no-covariants"))
+    (when-not (or (.isPrimitive ret) (= *control* "no-covariants"))
       (doseq [^Class i (.getInterfaces c)
               ^java.lang.reflect.Method m (.getMethods i)
               :let [r (.getReturnType m)]
@@ -397,15 +405,23 @@
                          (.isAssignableFrom r ret) (.add seen r))]
         (arbace.lang.Compiler$Dyn/setMethod c nm pa r impl)))))
 
+(def ^:private prim-boxes {Long/TYPE Long Double/TYPE Double Integer/TYPE Integer Float/TYPE Float Short/TYPE Short
+                            Byte/TYPE Byte Character/TYPE Character Boolean/TYPE Boolean})
+
 (defn- record-create
-  "A record's create(IPersistentMap) (the closure compiler's Evaluator/create): the basis fields taken from m, converted to their
-  primitive types, the rest its extmap (nil when empty); its metadata nil, its hashes 0."
+  "A record's create(IPersistentMap), as the JVM's compiler makes it (NewInstanceExpr's statics; c2j's (.doubleValue (cast
+  Double v))): the basis fields taken from m, a primitive one's value cast to its box (ClassCastException: a Long is no
+  Double) and unboxed (NullPointerException for nil), the rest its extmap (nil when empty); its metadata nil, its hashes 0.
+  The closure compiler's Evaluator/create converts the value instead (the review's F2, its fault, not cured here)."
   [^Class c basis ps ^arbace.lang.IPersistentMap m]
   (let [nb (count basis) vs (object-array (count ps))]
     (loop [i 0 ^arbace.lang.IPersistentMap rst m]
       (if (< i nb)
-        (let [k (keyword (name (nth basis i))) ^Class p (nth ps i)]
-          (aset vs i (arbace.lang.Compiler$Evaluator/prim (when (.isPrimitive p) p) (.valAt m k)))
+        (let [k (keyword (name (nth basis i))) ^Class p (nth ps i) v (.valAt m k)]
+          (when-let [^Class b (prim-boxes p)]
+            (when (nil? v) (throw (NullPointerException.)))
+            (when-not (instance? b v) (throw (class-cast v b))))
+          (aset vs i v)
           (recur (inc i) (.without rst k)))
         (do (aset vs nb nil)
             (aset vs (inc nb) (arbace.lang.RT/seqOrElse rst))
@@ -421,7 +437,8 @@
         ps (mapv (fn [[_ d]] (field-class d)) fs)
         drops (long (or (:drops a) 0))
         basis (binding [*read-eval* false] (read-string (:basis a)))]
-    (doseq [[i [_ _ kind]] (map-indexed vector fs) :when (and (dyn-hidden kind) (not= control "fields-public"))]
+    (doseq [[i [_ _ kind]] (map-indexed vector fs) :when (and (dyn-hidden kind) (not= *control* "fields-public")
+                                                              (not (and (= kind "volatile") (= *control* "volatile-public"))))]
       (arbace.lang.Compiler$Dyn/hideField c (int i)))
     (arbace.lang.Compiler$Dyn/defineCtor c (into-array Class ps) (object-array 0))
     (when (pos? drops)
@@ -433,23 +450,33 @@
       (arbace.lang.Compiler$Dyn/setStaticMethod c "create" (into-array Class [arbace.lang.IPersistentMap]) c
                                                (fn [m] (record-create c basis ps m))))))
 
+(defn- unit-object
+  "The INFO of unit.class or obj.object operation op (define-classes!'s)."
+  [op]
+  (or (some-> ^java.util.IdentityHashMap *unit-objects* (.get op)) (refuse (k/op-name op) ": no class made for " (:class (attrs-of op)))))
+
 (defn- define-classes!
-  "The classes of unit operation uop's unit.class and obj.object operations, into *unit-classes*: each class made (its
-  interfaces, its fields: a deftype's :fields, a reify's frame and, with :meta, its metadata), then each one's constructors and
-  statics, its methods set to bodies filled when their regions are compiled (fill-bodies!)."
+  "The classes of unit operation uop's unit.class and obj.object operations, into *unit-objects* (by the operation) and
+  *unit-classes* (by the name): each class made (its interfaces, its fields: a deftype's :fields, a reify's frame and, with
+  :meta, its metadata), then each one's constructors and statics, its methods set to bodies filled when their regions are
+  compiled (fill-bodies!). Two deftypes of one name are refused; two obj.object of one name (a reify the lowering copied) are
+  two classes."
   [uop]
-  (let [ops (for [[_ o] (k/all-ops [uop]) :when (#{'unit.class 'obj.object} (k/op-name o))] o)]
+  (let [ops (for [[_ o] (k/all-ops [uop]) :when (#{'unit.class 'obj.object} (k/op-name o))] o)
+        ^java.util.IdentityHashMap objs *unit-objects*]
     (doseq [o ops]
       (let [a (attrs-of o) nm (:class a) reify (= 'obj.object (k/op-name o))
             fs (if reify
                  (cond-> [["__frame" "Ljava/lang/Object;" "final"]] (:meta a) (conj ["__meta" "Larbace/lang/IPersistentMap;" "final"]))
-                 (:fields a))]
-        (when (unit-class nm) (refuse "two classes of the unit named " nm))
-        (let [c (arbace.lang.Compiler$Dyn/defineClass nm (into-array Class (map class-named (:interfaces a))) (into-array String (map first fs)))]
-          (swap! *unit-classes* assoc nm {:class c :reify reify :op o
-                                          :fields (into {} (map-indexed (fn [i [f d kind]] [f [i d kind]]) fs))}))))
+                 (:fields a))
+            known (unit-class nm)]
+        (when (and known (not (and reify (:reify known)))) (refuse "two classes of the unit named " nm))
+        (let [c (arbace.lang.Compiler$Dyn/defineClass nm (into-array Class (map class-named (:interfaces a))) (into-array String (map first fs)))
+              info {:class c :reify reify :op o :fields (into {} (map-indexed (fn [i [f d kind]] [f [i d kind]]) fs))}]
+          (.put objs o (atom info))
+          (when-not known (swap! *unit-classes* assoc nm info)))))
     (doseq [o ops]
-      (let [a (attrs-of o) nm (:class a) {^Class c :class reify :reify} (unit-class nm)]
+      (let [a (attrs-of o) nm (:class a) ia (.get objs o) {^Class c :class reify :reify} @ia ctl *control*]
         (if reify
           (do (arbace.lang.Compiler$Dyn/hideField c (int 0))
               (when (:meta a)
@@ -457,15 +484,23 @@
                 (arbace.lang.Compiler$Dyn/setMethod c "meta" (make-array Class 0) arbace.lang.IPersistentMap
                                                     (fn [this] (arbace.lang.Compiler$Dyn/getField this (int 1))))
                 (arbace.lang.Compiler$Dyn/setMethod c "withMeta" (into-array Class [arbace.lang.IPersistentMap]) arbace.lang.IObj
-                                                    (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
-                                                                   c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) m]))))))
+                                                    (if (= ctl "metakeeps")
+                                                      (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0))
+                                                                                      (or (arbace.lang.Compiler$Dyn/getField this (int 1)) m)])))
+                                                      (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) m])))))))
           (deftype-statics! c a))
-        (let [bodies (vec (for [[mn desc] (:methods a)]
-                            (let [b (volatile! nil) [ps ret] (method-types desc)]
+        (let [byname (java.util.HashMap.)
+              bodies (vec (for [[mn desc] (:methods a)]
+                            (let [b (if (= ctl "arity")
+                                      (or (.get byname mn) (let [v (volatile! nil)] (.put byname mn v) v))
+                                      (volatile! nil))
+                                  [ps ret] (method-types desc)]
                               (set-method! c mn ps ret (fn [this & args]
                                                          (if-let [f @b] (f this args) (refuse "a method of " nm " run before its region was compiled"))))
                               b)))]
-          (swap! *unit-classes* assoc-in [nm :bodies] bodies))))))
+          (swap! ia assoc :bodies bodies))))))
 
 (declare compile-fn)
 
@@ -473,7 +508,7 @@
   "Operation op's methods' regions compiled in cx, each body (mk compiled-clause) given to its method (define-classes!'s
   volatiles)."
   [cx op mk]
-  (let [a (attrs-of op) regs (regions-of op) bodies (:bodies (unit-class (:class a)))]
+  (let [a (attrs-of op) regs (regions-of op) bodies (:bodies @(unit-object op))]
     (when-not (= (count regs) (count (:methods a)) (count bodies))
       (refuse (k/op-name op) " " (:class a) ": " (count regs) " regions for " (count (:methods a)) " methods"))
     (doseq [[[_ desc] rg b] (map vector (:methods a) regs bodies)]
@@ -659,7 +694,7 @@
       ;; a reify (CR9-9 (a)): an object of its class (made at the unit's load) holding the frame it is made in, a copy inside
       ;; a loop as a closure's (CR9-39 (b)), and its metadata nil; its methods' regions compiled here, over that frame
       "obj.object"
-      (let [^Class c (or (:class (unit-class (:class a))) (refuse "obj.object: no class " (:class a)))
+      (let [^Class c (:class @(unit-object op))
             meta? (:meta a)]
         (fill-bodies! cx op (fn [cf] (let [inv (:invoke cf)]
                                        (fn [this args] (inv (arbace.lang.Compiler$Dyn/getField this (int 0)) nil (cons this args))))))
@@ -785,7 +820,7 @@
   :live-frame, :private under the control live-frame (CR9-39; also ARBACE_CORE_CONTROL=live-frame, whatever the mode). The
   unit's classes (deftype, defrecord, reify: CR9-9 (a)) are made as it loads."
   [root ^String t mode]
-  (binding [*unit-classes* (atom {})]
+  (binding [*unit-classes* (atom {}) *unit-objects* (java.util.IdentityHashMap.)]
   (let [u (k/read-unit t)
         _ (when (seq (:problems u)) (refuse "the unit: " (first (:problems u))))
         uops (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u))
@@ -813,7 +848,7 @@
         ;; the unit's classes first (CR9-9-D3 (a)), a deftype's methods compiled once they all are: a name the unit defines is its
         ;; own class for every step, and a deftype's methods capture nothing (their fields read from the receiver)
         _ (define-classes! uop)
-        _ (doseq [[_ {:keys [op reify]}] @*unit-classes* :when (not reify)]
+        _ (doseq [ia (vals *unit-objects*) :let [{:keys [op reify]} @ia] :when (not reify)]
             (fill-bodies! (assoc cx :fs nil) op (fn [cf] (let [inv (:invoke cf)] (fn [this args] (inv nil nil (cons this args)))))))
         forms (mapv (fn [rg]
                       (let [fs (new-fs nil)

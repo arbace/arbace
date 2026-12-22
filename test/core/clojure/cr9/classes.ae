@@ -79,3 +79,59 @@
   [x (vec (sort (distinct (for [^java.lang.reflect.Method m (.getMethods Pt)
                                 :when (#{"assoc" "without" "withMeta" "cons" "empty" "seq" "iterator" "entryAt"} (.getName m))]
                             (str (.getName (.getDeclaringClass m)) " " (.getName m) " " (.getName (.getReturnType m)))))))])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the review's rows (review-clj-class-1222, its programs revone, revthree, revtwo, revsev)
+
+;; F1: a reify in a case's default, which the lowering copies (lower-case's default reached from two places)
+(defn case-reify [x]
+  (let [r (case x 1 :one (reify Area (area [_] [:case x]) (scale [_ k] [k x])))]
+    (if (keyword? r) r [(area r) (scale r 2)])))
+
+;; F2: a record's create (map->R's too) casts a primitive field's value to its box, as the JVM: the JVM's answers in
+;; jvm-answers.edn, where the closure compiler, this sample's reference, converts it
+(defrecord Pf [^long l ^double d])
+(defn pf-create-d [x]
+  (try (let [p (map->Pf {:l 1 :d x})] [:ok (.-l p) (.-d p)])
+       (catch ClassCastException _ :cce) (catch NullPointerException _ :npe)))
+(defn pf-create-l [x]
+  (try (let [p (Pf/create {:l x :d 1.0 :e x})] [:ok (.-l p) (.-d p) (:e p)])
+       (catch ClassCastException _ :cce) (catch NullPointerException _ :npe)))
+
+;; F3: a protocol method of two arities, mutable, volatile and primitive fields (revone's M), the fields by reflection
+(defprotocol Pq (pa [s]) (pb [s x] [s x y]) (pc [s]))
+(deftype M [^:unsynchronized-mutable ^long n ^:volatile-mutable v ^:unsynchronized-mutable ^double d ^:unsynchronized-mutable ^boolean z]
+  Pq
+  (pa [_] [n v d z])
+  (pb [_ x] [(set! n (inc n)) (set! v x) (set! d (+ d 0.5)) (set! z (boolean (not z))) n v d z])
+  (pb [this x y] (set! v [v x]) (let [a v] (set! v y) [a v (pa this)]))
+  (pc [this] (loop [i 0] (if (< i 5) (do (set! n (+ n i)) (recur (inc i))) n))))
+(defn m-run [a] (let [m (M. 1 a 2.0 false)] [(pa m) (pb m a) (pb m a :y) (pc m) (pa m)]))
+(defn m-fields [x] [x (vec (sort (map #(.getName ^java.lang.reflect.Field %) (.getFields (class (M. 1 x 2.0 false))))))])
+
+;; F3: a method's recur, its turns counted by a mutable field (so that a recur reading the entry arguments still ends)
+(deftype Rc [^:unsynchronized-mutable k]
+  Pq
+  (pa [_] k)
+  (pb [this x] (set! k (inc k)) (if (< k 3) (recur [x k]) [x k]))
+  (pb [this x y] (set! k 0) [(pb this x) (pb this y) k])
+  (pc [this] (pa this)))
+(defn rc-run [a] (let [r (Rc. 0)] [(pb r a) (pb r a :y) (pa r)]))
+
+;; F3: a reify with metadata given other metadata (revone's re-meta)
+(defn re-meta [a]
+  (let [r ^{:a 1 :b 2} (reify Pq (pa [this] (meta this)) (pb [_ x] [x a]) (pc [_] :c)) m (with-meta r {:z a}) v (vary-meta m assoc :y 1)]
+    [(meta r) (pa r) (meta m) (pa m) (pb m 1) (meta v) (pa v) (identical? r m) (meta r) (= r r) (= r m) (= (class r) (class m)) (meta (with-meta r nil))]))
+
+;; F3: closures over a loop in a method, a mutable field read by a closure and a reify (revthree's Turn and Cap)
+(deftype Turn [xs]
+  Pq (pa [_] (loop [ys xs acc []] (if (seq ys) (recur (next ys) (conj acc (fn [] (first ys)))) (mapv #(%) acc)))))
+(defn turns [a] (pa (Turn. [a 1 2])))
+(deftype Cap [^:unsynchronized-mutable m]
+  Pq (pa [_] (let [f (fn [] m)] (set! m :later) [(f) m])) (pb [_ x] (let [r (reify arbace.lang.IDeref (deref [_] m))] (set! m x) [@r m (set! m [x x]) m])))
+(defn caps [a] (let [c (Cap. a)] [(pa c) (pb c 1)]))
+
+;; F5: a print-method of the namespace's own record (revtwo's pm)
+(defrecord Sh [x y])
+(defmethod print-method Sh [s ^java.io.Writer w] (.write w (str "#Sh<" (:x s) ">")))
+(defn sh-print [a] [(pr-str (->Sh a 1)) (pr-str [(->Sh 1 2)])])
