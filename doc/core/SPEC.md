@@ -14202,6 +14202,21 @@ handlers, which is sound only because such a run is refused anyway (CR11-O23 (a)
 never resumed keeps its coroutine (oi's keeps its goroutine); releasing it when the continuation is collected
 (`runtime.AddCleanup`, §19.3's compiled route) is the compiled route's.
 
+**As built and judged** (this host, the units lowered afresh, every run under heavy-lock with an 8 GiB address-space
+limit). `bin/core-kernel ocaml-o24-sample` (bin/lib/core/ocaml-o24; twin.ae writes `fibers core` first in a run's log when
+the switch is on, so a core row whose log lacks it fails):
+
+| run | result |
+|---|---|
+| `ocaml-o24-sample` (12:29:06Z) | o24 and fx each on oi's fibers and on the core's: oi's stdout and stderr, status 0, 23 units on the evaluator, none on oi; the 4 controls found: one-shot (status 125, `go panic: ... nil pointer` at the second resume, `twice`'s line gone), unhandled (`unhandled 100 ...` changed), bogus-switch (status 125, `CORE_OCAML_FIBERS=bogus: core or oi`), one-shot-on-oi (equal: the mutant reaches the core's fibers alone); 0 failed |
+| the same judge over 710c62691's driver (`CORE_OCAML_EXE`, failing first, 12:32:33Z) | 3 failed: o24 and fx on the core's fibers (`no 'fibers core' line: the switch did not reach the run`), bogus-switch (status 0, not refused) |
+| `ocaml-o24-sample duo` (12:35:53Z) | the rows again, then duo (§36.9) with `CORE_OCAML_FIBERS=core`: every case held, every control refused (20 ok lines; its `ml_ask_through` an effect performed in Scheme's callback, Effect.Unhandled where performed); the callback control (`CORE_OCAML_FX_CONTROL=callback`, the core's fiber left visible in the callback) found: `FAIL duo core: status 255 ... < unhandled` |
+| `bound-sample duo` on oi's fibers (the default, after it) | every case held, every control refused (oi's ApplyCallback and Root changed: Twin hidden, followed) |
+| `ocaml-run-sample` (12:37:03Z-12:37:40Z) | 3 programs, 13 controls, 0 failed; speed 1.07x (oi's fibers, the default) |
+
+The default stays oi's (CR11-O29 (a)): the switch flips when the main host's 36 effects programs (§23.9's set) run equal
+both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record.
+
 ### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
 
 The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), so it is CR11-O29.
