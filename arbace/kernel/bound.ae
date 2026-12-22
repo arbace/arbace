@@ -1,0 +1,740 @@
+(ns arbace.kernel.bound
+  "CR8, the boundary dialect (doc/core/SPEC.md §20; D4's CRS4 (b), CRS5 (b), CRS6 (a), CRS10 (b), CRS11 (a)): a boundary unit (the
+  worlds, their locks, the resources, the imports and exports with their signatures in interface types, a managed world's side)
+  checked, and its adapters generated, one a signature: first as an adapter unit of the dialect's operations (bound.handle,
+  bound.lower, bound.pin, bound.foreign-call, bound.lift), then as Go forms read from those operations, one template an
+  operation (go/arbace/corebound/adapters.ae), each file the generator's text byte for byte.
+
+  The checker: every operation defined (test/core/bound.edn, core.return test/core/flat.edn); the worlds, locks and resources
+  each import and export names declared; each signature's types interface types this stage lowers; each import's declaration a
+  unit of its flat world's program (arbace.kernel.units/split: [:fn NAME]) whose by-name key is the one the import records (an
+  adapter keyed by the declaration's unit, CRS5 (b): a stale key refused), its code's parameters the classes its signature
+  lowers to; each export's name declared by the flat world without code; each operation's locks balanced and taken in order
+  (CRS11 (a)); the program's text, its adapter unit and adapters.ae the generator's, byte for byte; the program's text CR6's
+  encoding round-trips (CRS4 (b)). Then the static negative controls.
+
+  -main gen ROOT                 test/core/bound/NAME.core (keys refreshed, a committed flat unit raised again),
+                                 NAME-adapters.core and go/arbace/corebound/adapters.ae written
+  -main check ROOT               the checks and the controls, a line each; exit 1 on a failure
+  -main raise ROOT NAME OUT      the flat world of program NAME raised into OUT (its unit's text), for tools/boundrun"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as kc]
+            [arbace.kernel.enc :as enc]
+            [arbace.kernel.units :as units]
+            [arbace.string :as str]))
+
+(def programs
+  "The boundary programs: NAME, the file of its units (the boundary unit; for a program across worlds also its flat world's unit
+  and its managed world's side)."
+  [{:name "bzip2" :file "test/core/bound/bzip2.core"}
+   {:name "mixed" :file "test/core/bound/mixed.core"}])
+
+(def adapters-file "go/arbace/corebound/adapters.ae")
+
+(defn adapters-core [nm] (str "test/core/bound/" nm "-adapters.core"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading a boundary program
+
+(defn attrs [op] (or (:attrs (k/op-opts op)) {}))
+
+(defn- named [forms nm] (vec (filter #(= nm (k/op-name %)) forms)))
+
+(defn- src [u] (:source (:header u)))
+
+(defn boundary-unit "The program's boundary unit: the one whose :source is {:crop :bound :unit NAME}." [us]
+  (first (filter #(and (= :bound (:crop (src %))) (:unit (src %))) us)))
+
+(defn parse
+  "A boundary unit's declarations: {:name :worlds :locks :resources :imports :exports}, each a vector of attribute maps in the
+  unit's order (an import's and an export's with :op, its form)."
+  [u]
+  (let [fs (:forms u)
+        decl (fn [nm] (mapv #(assoc (attrs %) :op %) (named fs nm)))]
+    {:name (:unit (src u))
+     :worlds (decl 'bound.world) :locks (decl 'bound.lock) :resources (decl 'bound.resource)
+     :imports (decl 'bound.import) :exports (decl 'bound.export)}))
+
+(defn- by-name [xs] (into {} (map (juxt :sym_name identity) xs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; interface types (§20.2)
+
+(def int-bits '{s8 [8 true] s16 [16 true] s32 [32 true] s64 [64 true] u8 [8 false] u16 [16 false] u32 [32 false] u64 [64 false]
+                char [32 false]})
+
+(defn itype-kind
+  "The kind of interface type t: :int :bool :float :string :cstring :bytes :pinned :handle :aggregate, nil for no type."
+  [t]
+  (cond (contains? int-bits t) :int
+        (= t 'bool) :bool
+        (contains? #{'f32 'f64} t) :float
+        (= t 'string) :string
+        (= t 'cstring) :cstring
+        (= t 'bytes) :bytes
+        (= t '(pinned bytes)) :pinned
+        (and (seq? t) (= 2 (count t)) (contains? #{'own 'borrow} (first t)) (string? (second t))) :handle
+        (and (seq? t) (contains? #{'list 'tuple 'record 'option 'result 'enum} (first t))) :aggregate
+        :else nil))
+
+(defn- mangle1 [t]
+  (case (itype-kind t)
+    (:int :float) (name t)
+    :bool "bool" :string "str" :cstring "cstr" :bytes "byt" :pinned "pin"
+    :handle (str (if (= 'own (first t)) "o" "b") (second t))))
+
+(defn adapter-name "The adapter of signature sig, a function of the signature and its direction." [dir sig]
+  (let [[_ ps rs] sig]
+    (str (if (= dir :import) "imp" "exp") "_" (str/join "_" (map mangle1 ps)) "__" (str/join "_" (map mangle1 rs)))))
+
+(defn flat-classes "The flat values t lowers to, by class (§20.2)." [t]
+  (case (itype-kind t)
+    (:int :bool :handle :cstring) ['i64]
+    :float ['f64]
+    (:string :bytes :pinned) ['i64 'i64]
+    nil))
+
+(defn- flat-world? [w] (= :c (:crop w)))
+
+(defn sig-problems
+  "A signature's problems for an import or an export (dir) of a boundary whose resources are res (by name), flat? telling a
+  flat resource from a managed one."
+  [dir sig res flat-res?]
+  (if-not (and (seq? sig) (= 3 (count sig)) (= 'fn (first sig)) (vector? (second sig)) (vector? (nth sig 2)))
+    [(str "its :sig " (k/pr-data sig) " is not (fn [PARAMS] [RESULTS])")]
+    (let [[_ ps rs] sig]
+      (vec (concat
+             (for [t (concat ps rs) :let [kd (itype-kind t)] :when (not kd)] (str (k/pr-data t) " is not an interface type"))
+             (for [t (concat ps rs) :when (= :aggregate (itype-kind t))] (str (k/pr-data t) ": an aggregate, not lowered at this stage"))
+             (for [t (concat ps rs) :when (and (= :handle (itype-kind t)) (not (contains? res (second t))))]
+               (str (k/pr-data t) " names no resource of the boundary"))
+             (for [t (concat ps rs) :when (and (= :handle (itype-kind t)) (re-find #"[^A-Za-z0-9_]" (second t)))]
+               (str (k/pr-data t) ": a resource's name is letters, digits and _"))
+             (when (> (count rs) 1) [(str "more than one result: " (k/pr-data rs))])
+             (if (= dir :import)
+               (concat
+                 (for [t ps :when (= :cstring (itype-kind t))] "cstring is a result's type (a flat world's string), not a parameter's")
+                 (for [t rs :when (contains? #{:string :bytes :pinned :handle} (itype-kind t))]
+                   (str (k/pr-data t) " as an import's result: not lowered at this stage"))
+                 (for [t ps :when (and (= :handle (itype-kind t)) (= 'own (first t)) (not (flat-res? (second t))))]
+                   (str (k/pr-data t) ": an own handle of a managed object given to the flat world, not lowered at this stage")))
+               (concat
+                 (for [t ps :when (not (or (contains? #{:int :bool} (itype-kind t))
+                                           (and (= :handle (itype-kind t)) (= 'borrow (first t)) (not (flat-res? (second t))))))]
+                   (str (k/pr-data t) " as an export's parameter: not lowered at this stage"))
+                 (for [t rs :when (not (contains? #{:int :bool} (itype-kind t)))]
+                   (str (k/pr-data t) " as an export's result: not lowered at this stage")))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; locks (§20.7, CRS11 (a))
+
+(defn lock-problems
+  "An operation's locks {:held [L ...] :enter [[:acquire L] ...] :exit [[:release L] ...]} run from :held against the locks'
+  orders: an acquire of a lock held or not above every held one, a release of a lock not held, a lock acquired and not released,
+  a held lock released and not taken again; and an unknown lock."
+  [orders {:keys [held enter exit] :as locks}]
+  (if-not (map? locks)
+    ["its :locks is not {:held [...] :enter [...] :exit [...]}"]
+    (let [ps (java.util.ArrayList.)
+          known (fn [l] (or (contains? orders l) (do (.add ps (str "lock " l " is declared by no bound.lock")) false)))
+          hs (reduce (fn [hs [ev l]]
+                       (if-not (known l)
+                         hs
+                         (case ev
+                           :acquire (do (when (contains? hs l) (.add ps (str "acquires lock " l ", already held")))
+                                        (doseq [m (sort hs) :when (>= (long (orders m)) (long (orders l)))]
+                                          (.add ps (str "acquires lock " l " (order " (orders l) ") while holding " m " (order " (orders m) ")")))
+                                        (conj hs l))
+                           :release (do (when-not (contains? hs l) (.add ps (str "releases lock " l ", not held"))) (disj hs l))
+                           (do (.add ps (str "an event " (k/pr-data ev) " is neither :acquire nor :release")) hs))))
+                     (set (filter known held)) (concat enter exit))]
+      (doseq [l (sort hs) :when (not (contains? (set held) l))] (.add ps (str "lock " l " acquired and not released")))
+      (doseq [l (sort held) :when (and (contains? orders l) (not (contains? hs l)))] (.add ps (str "lock " l " held on entry, released and not taken again")))
+      (vec ps))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the flat world
+
+(defn nodes-text
+  "The node program at path: a .nodes text, or a Go forms file's Nodes (go/arbace/clib/LIB/nodes.ae, bin/pyi-clib's)."
+  ^String [root ^String path]
+  (let [t (slurp (str root "/" path))]
+    (if (str/ends-with? path ".ae")
+      (or (some #(when (and (seq? %) (= 'go/var (first %)) (= 'Nodes (second %))) (nth % 2)) (k/read-forms t))
+          (throw (ex-info (str path " has no Nodes") {})))
+      t)))
+
+(defn nodes-name "The node program's name: its file's base name without .nodes, or its library's directory." ^String [^String path]
+  (let [parts (str/split path #"/")]
+    (if (str/ends-with? path ".ae") (nth parts (- (count parts) 2)) (str/replace (last parts) #"\.nodes$" ""))))
+
+(def ^:private raised-cache (atom {}))
+
+(defn raise-world
+  "The flat world w's program raised (arbace.kernel.c/raise, §10): its unit, located in NAME.nodes, :source {:crop :c :nodes NAME}
+  (kept for the run by the node text's path and SHA-256)."
+  [root w]
+  (let [p (:nodes w) nm (nodes-name p) text (nodes-text root p)
+        key [root p (enc/hex (enc/sha256 text))]]
+    (or (get @raised-cache key)
+        (let [u (kc/raise (kc/read-program text) (str nm ".nodes") {:crop :c :nodes nm})]
+          (swap! raised-cache assoc key u)
+          u))))
+
+(defn world-units
+  "The flat world's program as CR6's units by name ([:fn F], [:code F], ...: arbace.kernel.units/split) and the registry."
+  [root raised]
+  (into {} (for [u (:units (units/split raised))] [(:unit (src u)) u])))
+
+(defn- code-classes "A code unit's parameters' classes: its entry block's arguments' types." [u]
+  (let [op (first (:forms u))
+        r (first (:regions (k/op-opts op)))
+        b (second r)]
+    (mapv second (kc/block-args b))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checker
+
+(defn defs-by-name [root]
+  (into {} (for [t ["test/core/bound.edn" "test/core/flat.edn"] o (:ops (enc/read-edn (str root "/" t)))] [(str (:name o)) o])))
+
+(defn decl-key "The by-name key (hex) of the flat world's unit nm, or nil when it has none." [reg wus nm]
+  (when-let [u (get wus nm)] (units/unit-key reg u)))
+
+(defn boundary-problems
+  "A boundary unit's problems (parse's declarations b) against its flat world's units wus (by name): [STRING ...]."
+  [reg b wus]
+  (let [worlds (by-name (:worlds b))
+        res (by-name (:resources b))
+        flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
+        orders (into {} (map (juxt :sym_name :order) (:locks b)))
+        one (fn [what x ps] (for [p ps] (str what " " (:sym_name x) ": " p)))]
+    (vec (concat
+           (for [l (:locks b) :when (not (integer? (:order l)))] (str "bound.lock " (:sym_name l) ": its :order is not an integer"))
+           (for [r (:resources b) :when (not (contains? worlds (:world r)))] (str "bound.resource " (:sym_name r) ": its world " (:world r) " is declared by no bound.world"))
+           (for [r (:resources b) :when (and (flat-world? (get worlds (:world r))) (not (and (integer? (:size r)) (string? (:new r)) (string? (:drop r)))))]
+             (str "bound.resource " (:sym_name r) ": a flat resource needs :size, :new and :drop"))
+           (mapcat (fn [im]
+                     (let [w (get worlds (:world im))
+                           sp (sig-problems :import (:sig im) res flat-res?)
+                           fname (:sym_name im)
+                           dk (when (seq wus) (decl-key reg wus [:fn fname]))
+                           code (get wus [:code fname])
+                           want (when (empty? sp) (vec (mapcat flat-classes (second (:sig im)))))]
+                       (one "bound.import" im
+                            (concat
+                              (when-not (flat-world? w) [(str "its world " (:world im) " is no flat world")])
+                              (when-not (contains? worlds (:from im)) [(str "its :from " (:from im) " is declared by no bound.world")])
+                              sp
+                              (when (and (empty? sp) (not= (:adapter im) (adapter-name :import (:sig im))))
+                                [(str "its :adapter is " (:adapter im) ", its signature's " (adapter-name :import (:sig im)))])
+                              (when (not= (:decl im) [:fn fname]) [(str "its :decl is " (k/pr-data (:decl im)) ", not [:fn " (pr-str fname) "]")])
+                              (cond
+                                (empty? wus) nil
+                                (nil? dk) [(str "the flat world has no declaration [:fn " (pr-str fname) "]")]
+                                (not= dk (:decl-key im)) [(str "stale: its declaration's by-name key is " dk ", the import records " (:decl-key im)
+                                                               " (bin/core-kernel bound-gen)")]
+                                (nil? code) [(str "the flat world has no code for " fname)]
+                                (and want (not= want (code-classes code)))
+                                [(str "its signature lowers to " (count want) " flat values " (k/pr-data want) ", the code takes "
+                                      (count (code-classes code)) " " (k/pr-data (code-classes code)))])
+                              (lock-problems orders (:locks im))))))
+                   (:imports b))
+           (mapcat (fn [ex]
+                     (let [w (get worlds (:world ex))
+                           sp (sig-problems :export (:sig ex) res flat-res?)
+                           fname (:sym_name ex)]
+                       (one "bound.export" ex
+                            (concat
+                              (when (or (nil? w) (flat-world? w)) [(str "its world " (:world ex) " is no managed world")])
+                              sp
+                              (when (and (empty? sp) (not= (:adapter ex) (adapter-name :export (:sig ex))))
+                                [(str "its :adapter is " (:adapter ex) ", its signature's " (adapter-name :export (:sig ex)))])
+                              (when (seq wus)
+                                (concat (when-not (get wus [:fn fname]) [(str "the flat world declares no " fname)])
+                                        (when (get wus [:code fname]) [(str "the flat world defines " fname ": an export answers a declaration")])))
+                              (lock-problems orders (:locks ex))))))
+                   (:exports b))))))
+
+(defn defs-problems "Every operation of the units defined." [defs us]
+  (vec (distinct (for [u us [_ op] (k/all-ops (filter k/op? (:forms u)))
+                       :let [nm (str (k/op-name op))] :when (not (contains? defs nm))]
+                   (str "the operation " nm " is defined by neither test/core/bound.edn nor test/core/flat.edn")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the adapter units (§20.4)
+
+(defn- htype [kind r] (list 'dialect-type "type" "handle" {:kind kind :resource r}))
+(defn- rtype [m] (list 'dialect-type "type" "ref" m))
+
+(defn- import-arg-type [t flat-res?]
+  (case (itype-kind t)
+    :int 'i64 :bool 'i1 :float 'f64
+    (:string :bytes :pinned) (rtype {:itype t})
+    :handle (if (flat-res? (second t)) (htype (first t) (second t)) (rtype {:resource (second t)}))))
+
+(defn- val-type [t] (case (itype-kind t) :int 'i64 :bool 'i1 :float 'f64 :cstring (rtype {:itype 'string})))
+
+(defn adapter-op
+  "The adapter of signature sig in direction dir, an operation without ids: bound.adapter, its region one block of the
+  parameters, each lowered (or lifted, for an export), the call, the result lifted (or lowered), core.return."
+  [dir sig flat-res?]
+  (let [[_ ps rs] sig
+        n (volatile! -1)
+        fresh (fn [] (symbol (str "%" (vswap! n inc))))
+        ops (java.util.ArrayList.)
+        add (fn [res nm operands at ty] (.add ops (kc/mk-op res nm operands :attrs at :type ty)))
+        rt (first rs)]
+    (if (= dir :import)
+      (let [args (vec (map-indexed (fn [i t] [(symbol (str "%a" i)) (import-arg-type t flat-res?)]) ps))
+            lowered (vec (mapcat (fn [[a ty] t]
+                                   (case (itype-kind t)
+                                     (:int :bool :float) (let [v (fresh) c (first (flat-classes t))]
+                                                           (add [v] 'bound.lower [a] {:itype t} (list 'fn [ty] [c])) [[v c]])
+                                     (:string :bytes) (let [v (fresh) n (fresh)]
+                                                        (add [v n] 'bound.lower [a] {:itype t} (list 'fn [ty] ['i64 'i64]))
+                                                        [[v 'i64] [n 'i64]])
+                                     :pinned (let [v (fresh) n (fresh)]
+                                               (add [v n] 'bound.pin [a] {:itype t} (list 'fn [ty] ['i64 'i64]))
+                                               [[v 'i64] [n 'i64]])
+                                     :handle (let [v (fresh) r (second t)]
+                                               (add [v] 'bound.handle [a]
+                                                    {:op (if (flat-res? r) :get :lend) :kind (first t) :resource r} (list 'fn [ty] ['i64]))
+                                               [[v 'i64]])))
+                                 args ps))
+            r (when rt (fresh))
+            _ (add (if r [r] []) 'bound.foreign-call (mapv first lowered) {:callee :import}
+                   (list 'fn (mapv second lowered) (if rt [(first (flat-classes rt))] [])))
+            l (when rt (let [l (fresh)] (add [l] 'bound.lift [r] {:itype rt} (list 'fn [(first (flat-classes rt))] [(val-type rt)])) l))]
+        (add [] 'core.return (if l [l] []) nil (when l (list 'fn [(val-type rt)] [])))
+        (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
+                  :attrs {:dir dir :sig sig :sym_name (adapter-name dir sig)}))
+      (let [args (vec (map-indexed (fn [i t] [(symbol (str "%a" i)) (first (flat-classes t))]) ps))
+            lifted (vec (for [[[a ty] t] (map vector args ps)]
+                          (let [v (fresh)]
+                            (if (= :handle (itype-kind t))
+                              (add [v] 'bound.handle [a] {:op :get :kind (first t) :resource (second t)} (list 'fn [ty] [(rtype {:resource (second t)})]))
+                              (add [v] 'bound.lift [a] {:itype t} (list 'fn [ty] [(val-type t)])))
+                            v)))
+            r (when rt (fresh))
+            _ (add (if r [r] []) 'bound.foreign-call lifted {:callee :export}
+                   (list 'fn (vec (for [t ps] (if (= :handle (itype-kind t)) (rtype {:resource (second t)}) (val-type t))))
+                         (if rt [(val-type rt)] [])))
+            l (when rt (let [l (fresh)] (add [l] 'bound.lower [r] {:itype rt} (list 'fn [(val-type rt)] [(first (flat-classes rt))])) l))]
+        (add [] 'core.return (if l [l] []) nil (when l (list 'fn [(first (flat-classes rt))] [])))
+        (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
+                  :attrs {:dir dir :sig sig :sym_name (adapter-name dir sig)})))))
+
+(defn- signatures "A boundary's [DIR SIG] in the unit's order, each once." [b]
+  (distinct (concat (for [im (:imports b)] [:import (:sig im)]) (for [ex (:exports b)] [:export (:sig ex)]))))
+
+(defn adapter-unit "The boundary b's adapter unit: one bound.adapter a signature." [b]
+  (let [worlds (by-name (:worlds b))
+        res (by-name (:resources b))
+        flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
+        [forms nid] (k/assign-ids (vec (for [[dir sig] (signatures b)] (adapter-op dir sig flat-res?))) 1)]
+    {:header {:next-id nid :source {:crop :bound :adapters (:name b)}} :forms (vec forms)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the Go forms, read from the adapter units' operations (one template an operation) and the boundary units
+
+(defn- gq "A Go forms string literal." [s] (pr-str (str s)))
+
+(defn- gv "A value's Go name: %aN aN, %N vN." [v]
+  (let [s (subs (str v) 1)]
+    (if (str/starts-with? s "a") s (str "v" s))))
+
+(defn- go-param-type [ty]
+  (cond (= ty 'i64) "^int64" (= ty 'i1) "^bool" (= ty 'f64) "^float64"
+        (and (seq? ty) (= "handle" (nth ty 2))) "^Handle"
+        (and (seq? ty) (= "ref" (nth ty 2)))
+        (let [m (nth ty 3)]
+          (cond (:resource m) "^any" (= 'string (:itype m)) "^string" :else "^{:tag (slice byte)}"))))
+
+(defn- go-result-type [t] (case (itype-kind t) :int "^int64" :bool "^bool" :float "^float64" :cstring "^string"))
+
+(defn- int-args [t] (let [[bits signed] (int-bits t)] (str bits " " signed)))
+
+(defn- carg [c x] (if (= c 'f64) (str "(lit ci/Arg :K \\f :F " x ")") (str "(lit ci/Arg :K \\i :I " x ")")))
+
+(defn- block-of [op] (second (first (:regions (k/op-opts op)))))
+
+(defn go-adapter
+  "An adapter operation's Go forms: its block's operations read one by one."
+  ^String [op]
+  (let [{:keys [dir sig sym_name]} (attrs op)
+        b (block-of op)
+        args (kc/block-args b)
+        ops (k/block-ops b)
+        [_ ps rs] sig
+        rt (first rs)
+        ;; a value's binding(s), one an operation, the foreign call's result r; the export's arguments a[i]
+        bind (fn [o]
+               (let [nm (k/op-name o) at (attrs o) [res res2] (nth o 1) [x] (nth o 3)
+                     v (when res (gv res))
+                     v2 (when res2 (gv res2))
+                     t (:itype at)]
+                 (case nm
+                   bound.lower (if (= dir :import)
+                                 (case (itype-kind t)
+                                   :int [(str v " (LowerInt op " (gq (k/pr-data t)) " " (gv x) " " (int-args t) ")")]
+                                   :bool [(str v " (LowerBool " (gv x) ")")]
+                                   :float [(str v " " (gv x))]
+                                   :string [(str v " (conv int64 (.CopyIn w op (conv (slice byte) " (gv x) ") true))") (str v2 " (conv int64 (len " (gv x) "))")]
+                                   :bytes [(str v " (conv int64 (.CopyIn w op " (gv x) " false))") (str v2 " (conv int64 (len " (gv x) "))")])
+                                 (case (itype-kind t)
+                                   :int [(str v " (LowerInt op " (gq (k/pr-data t)) " (ResultInt op r) " (int-args t) ")")]
+                                   :bool [(str v " (LowerBool (ResultBool op r))")]))
+                   bound.pin [(str v " (conv int64 (.PinCall w op " (gv x) "))") (str v2 " (conv int64 (len " (gv x) "))")]
+                   bound.handle (case (:op at)
+                                  :get (if (= dir :import)
+                                         [(str v " (conv int64 (.Addr (.-B w) op " (gv x) " " (gq (:resource at)) "))")]
+                                         [(str v " (.Obj (.-B w) op (conv Handle (.-I (aget a " (subs (gv x) 1) "))) " (gq (:resource at)) ")")])
+                                  :lend [(str v " (conv int64 (.Lend (.-B w) op " (gq (:resource at)) " " (gv x) " 0 0))")])
+                   bound.foreign-call
+                   (let [[_ cls _] (:type (k/op-opts o))
+                         operands (nth o 3)]
+                     (if (= dir :import)
+                       [(str "r (.Call w op f (lit (slice ci/Arg)" (apply str (map (fn [y c] (str " " (carg c (gv y)))) operands cls)) "))")]
+                       [(str (if rt "r" "_") " (call (lit (slice any)" (apply str (map #(str " " (gv %)) operands)) "))")]))
+                   bound.lift (if (= dir :import)
+                                (case (itype-kind t)
+                                  :int [(str v " (LiftInt (.-I r) " (int-args t) ")")]
+                                  :bool [(str v " (!= (.-I r) 0)")]
+                                  :float [(str v " (.-F r)")]
+                                  :cstring [(str v " (LiftString op world strs (.CString w op (conv uint64 (.-I r))))")])
+                                (let [ax (str "(.-I (aget a " (subs (gv x) 1) "))")]
+                                  (case (itype-kind t)
+                                    :int [(str v " (LiftInt " ax " " (int-args t) ")")]
+                                    :bool [(str v " (!= " ax " 0)")])))
+                   core.return nil)))
+        ret (let [o (last ops) [x] (nth o 3)] (when x (gv x)))
+        call-op (first (filter #(= 'bound.foreign-call (k/op-name %)) ops))
+        void? (nil? rt)
+        before (vec (mapcat bind (take-while #(not= 'bound.foreign-call (k/op-name %)) ops)))
+        after (vec (mapcat bind (rest (drop-while #(not= 'bound.foreign-call (k/op-name %)) ops))))
+        call (first (bind call-op))
+        doc (str sym_name " is the adapter of " (k/pr-data sig) " (" (name dir) "; its operations the adapter units'): "
+                 (str/join ", " (map #(let [at (attrs %)] (str (k/op-name %) (when (:itype at) (str " " (k/pr-data (:itype at))))
+                                                              (when (:op at) (str " " (k/pr-data (:op at)) " " (:resource at)))))
+                                     (butlast ops))) ".\n")
+        sb (StringBuilder.)
+        line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        lets (fn [ind bs body]
+               (if (empty? bs)
+                 (doseq [x body] (line ind x))
+                 (let [bs (vec bs) body (vec body) n (count bs) m (count body)]
+                   (doseq [[i x] (map-indexed vector bs)]
+                     (line ind (if (zero? i) "(let [" "      ") x (if (= i (dec n)) "]" "")))
+                   (doseq [[i x] (map-indexed vector body)]
+                     (line ind "  " x (if (= i (dec m)) ")" ""))))))]
+    (if (= dir :import)
+      (do (line "(go/func " sym_name " " (gq doc))
+          (line "  " (if void? "" (str (go-result-type rt) " ")) "[^{:tag (* World)} w ^string op ^string world ^string strs ^{:tag (* ci/Func)} f"
+                (apply str (map (fn [[a ty]] (str " " (go-param-type ty) " " (gv a))) args)) "]")
+          (line "  (.Enter (.-B w))")
+          (line "  (defer (.Leave (.-B w)))")
+          (if void?
+            (lets "  " before [(str (subs call 2))])
+            (lets "  " (concat before [call] after) [(str "(return " ret ")")]))
+          (.setLength sb (dec (.length sb))) (line ")"))
+      (do (line "(go/func " sym_name " " (gq doc))
+          (line "  ^{:tag (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg])} [^{:tag (* World)} w ^string op ^string world ^string strs ^{:tag (func [(slice any)] [any])} call]")
+          (line "  (return (fn [^{:tag (* ci/Thread)} t ^{:tag (slice ci/Arg)} a] :results [ci/Arg]")
+          (line "    (.Enter (.-B w))")
+          (line "    (defer (.Leave (.-B w)))")
+          (lets "    " (concat before [call] after) [(if void? "(return (lit ci/Arg))" (str "(return (lit ci/Arg :K \\i :I " ret "))"))])
+          (.setLength sb (dec (.length sb))) (line ")))")))
+    (.toString sb)))
+
+(defn- go-type-name "A boundary unit's Go type: its name capitalized." [nm] (str (str/upper-case (subs nm 0 1)) (subs nm 1)))
+
+(defn- method-param [t flat-res?]
+  (case (itype-kind t)
+    :int "^int64" :bool "^bool" :float "^float64" :string "^string" (:bytes :pinned) "^{:tag (slice byte)}"
+    :handle (if (flat-res? (second t)) "^Handle" "^any")))
+
+(defn- event-lines [ind b op evs]
+  (for [[ev l] evs] (str ind "(" (if (= ev :acquire) ".Acquire" ".Release") " " b " " op " " (gq l) ")")))
+
+(defn go-unit
+  "A boundary unit's Go forms: its type (the flat world, its imports' functions), its constructor (locks, flat resources, the
+  functions resolved), a method a resource (New_R) and an import (I_F), an export's installer (X_F), and the generic calls a
+  managed world's glue takes (Imports, Sig, Invoke)."
+  ^String [b]
+  (let [tn (go-type-name (:name b))
+        worlds (by-name (:worlds b))
+        res (by-name (:resources b))
+        flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
+        ims (:imports b)
+        sb (StringBuilder.)
+        line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        bx "(.-B (.-W x))"]
+    (line "(go/type " tn " " (gq (str tn " is the boundary unit " (:name b) "'s imports into its flat world and exports from it (test/core/bound/"
+                                     (:name b) ".core).\n")))
+    (line "  (struct ^{:tag (* World)} W ^{:tag (slice (* ci/Func))} f))")
+    (line "")
+    (line "(go/func New" tn " " (gq (str "New" tn " is the boundary unit " (:name b) " over the flat world w: its locks declared, its flat resources' drops, its imports' functions resolved.\n")))
+    (line "  ^{:tag (* " tn ")} [^{:tag (* World)} w]")
+    (line "  (let [x (addr (lit " tn " :W w :f (make (slice (* ci/Func)) " (count ims) ")))]")
+    (doseq [l (:locks b)] (line "    (.DeclareLock (.-B w) " (gq (:sym_name l)) " " (:order l) ")"))
+    (doseq [r (:resources b) :when (flat-res? (:sym_name r))] (line "    (.FlatResource w " (gq (:sym_name r)) " " (gq (:drop r)) ")"))
+    (doseq [[i im] (map-indexed vector ims)]
+      (line "    (aset (.-f x) " i " (.Fn w " (gq (str "bound.import " (:sym_name im))) " " (gq (:sym_name im)) "))"))
+    (line "    x))")
+    (doseq [r (:resources b) :when (flat-res? (:sym_name r))]
+      (line "")
+      (line "(go/method New_" (:sym_name r) " " (gq (str "New_" (:sym_name r) " is an own handle of a new " (:sym_name r) " (" (:size r) " bytes"
+                                                       (when (:zero r) ", zeroed") ", made by " (:new r) ", freed by " (:drop r) ").\n")))
+      (line "  ^Handle [^{:tag (* " tn ")} x] (.NewFlat (.-W x) " (gq (:sym_name r)) " " (:size r) " " (gq (:new r)) " " (boolean (:zero r)) "))"))
+    (doseq [[i im] (map-indexed vector ims)]
+      (let [[_ ps rs] (:sig im) rt (first rs) op (gq (str "bound.import " (:sym_name im)))
+            from (get worlds (:from im))
+            {:keys [held enter exit]} (:locks im)]
+        (line "")
+        (line "(go/method I_" (:sym_name im) " " (gq (str "I_" (:sym_name im) " calls the flat world's " (:sym_name im) " " (k/pr-data (:sig im))
+                                                         ", C's " (:c.types im) ", from " (:from im) "; its declaration "
+                                                         (k/pr-data (:decl im)) " at by-name key " (subs (str (:decl-key im)) 0 (min 16 (count (str (:decl-key im))))) "...; its locks "
+                                                         (k/pr-data (:locks im)) ".\n")))
+        (line "  " (if rt (str (go-result-type rt) " ") "") "[^{:tag (* " tn ")} x"
+              (apply str (map-indexed (fn [j t] (str " " (method-param t flat-res?) " a" j)) ps)) "]")
+        (line "  (let [op " op "]")
+        (doseq [l held] (line "    (.MustHold " bx " op " (gq l) ")"))
+        (doseq [s (event-lines "    " bx "op" enter)] (line s))
+        (when (seq exit)
+          (line "    (defer ((fn []")
+          (doseq [s (event-lines "              " bx "op" exit)] (line s))
+          (.setLength sb (dec (.length sb))) (line ")))"))
+        (line "    " (if rt "(return " "") "(" (:adapter im) " (.-W x) op " (gq (:from im)) " " (gq (name (:strings from)))
+              " (aget (.-f x) " i ")" (apply str (map-indexed (fn [j _] (str " a" j)) ps)) ")" (if rt ")" "") "))")))
+    (doseq [ex (:exports b)]
+      (let [op (gq (str "bound.export " (:sym_name ex)))
+            w (get worlds (:world ex))
+            {:keys [held enter exit]} (:locks ex)]
+        (line "")
+        (line "(go/method X_" (:sym_name ex) " " (gq (str "X_" (:sym_name ex) " makes the flat world's declared " (:sym_name ex) " " (k/pr-data (:sig ex))
+                                                         " answer by call, the managed world " (:world ex) "'s; its locks " (k/pr-data (:locks ex)) ".\n")))
+        (line "  [^{:tag (* " tn ")} x ^{:tag (func [(slice any)] [any])} call]")
+        (line "  (let [op " op "]")
+        (line "    (.SetNative (.-W x) op " (gq (:sym_name ex)) " (" (:adapter ex) " (.-W x) op " (gq (:world ex)) " " (gq (name (:strings w))))
+        (line "      (fn [^{:tag (slice any)} args] :results [any]")
+        (doseq [l held] (line "        (.MustHold " bx " op " (gq l) ")"))
+        (doseq [s (event-lines "        " bx "op" enter)] (line s))
+        (when (seq exit)
+          (line "        (defer ((fn []")
+          (doseq [s (event-lines "                  " bx "op" exit)] (line s))
+          (.setLength sb (dec (.length sb))) (line ")))"))
+        (line "        (return (call args)))))))")))
+    (line "")
+    (line "(go/method Imports " (gq "Imports is the names of the unit's imports, in its order.\n") " ^{:tag (slice string)} [^{:tag (* " tn ")} x]")
+    (line "  (return (lit (slice string)" (apply str (map #(str " " (gq (:sym_name %))) ims)) ")))")
+    (line "")
+    (line "(go/method Sig " (gq "Sig is the import name's signature: its parameters' and its results' interface types, as text.\n")
+          " [^{:tag (* " tn ")} x ^string name] :results [(slice string) (slice string)]")
+    (line "  (switch name")
+    (doseq [im ims]
+      (let [[_ ps rs] (:sig im)]
+        (line "    (case [" (gq (:sym_name im)) "]")
+        (line "      (return (lit (slice string)" (apply str (map #(str " " (gq (k/pr-data %))) ps)) ") (lit (slice string)"
+              (apply str (map #(str " " (gq (k/pr-data %))) rs)) ")))")))
+    (.setLength sb (dec (.length sb))) (line ")")
+    (line "  (trap \"bound.import\" \"the boundary unit %s has no import %s\" " (gq (:name b)) " name)")
+    (line "  (return nil nil))")
+    (line "")
+    (line "(go/method Invoke " (gq "Invoke calls the import name with its arguments as interface values (int64, bool, float64, string, []byte, Handle, a managed object), the generic call a managed world's glue makes.\n")
+          " ^any [^{:tag (* " tn ")} x ^string name ^{:tag (slice any)} args]")
+    (line "  (switch name")
+    (doseq [im ims]
+      (let [[_ ps rs] (:sig im)
+            conv (fn [j t] (let [a (str "(aget args " j ")")]
+                             (case (itype-kind t)
+                               :int (str "(assert int64 " a ")") :bool (str "(assert bool " a ")") :float (str "(assert float64 " a ")")
+                               :string (str "(assert string " a ")") (:bytes :pinned) (str "(assert (slice byte) " a ")")
+                               :handle (if (flat-res? (second t)) (str "(assert Handle " a ")") a))))
+            call (str "(.I_" (:sym_name im) " x" (apply str (map-indexed (fn [j t] (str " " (conv j t))) ps)) ")")]
+        (line "    (case [" (gq (:sym_name im)) "]")
+        (if (seq rs)
+          (line "      (return " call "))")
+          (line "      " call " (return nil))"))))
+    (.setLength sb (dec (.length sb))) (line ")")
+    (line "  (trap \"bound.import\" \"the boundary unit %s has no import %s\" " (gq (:name b)) " name)")
+    (line "  (return nil))")
+    (.toString sb)))
+
+(defn adapters-text
+  "go/arbace/corebound/adapters.ae: the adapters of every boundary program's adapter unit (each signature once, in the programs'
+  order), then each boundary unit's type and methods."
+  ^String [bs aus]
+  (let [sb (StringBuilder.)
+        line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        seen (java.util.HashSet.)]
+    (line ";; GENERATED by arbace.kernel.bound from the boundary units test/core/bound/*.core and their adapter units (`bin/core-kernel")
+    (line ";; bound-gen`; `bin/core-kernel bound` checks it current): the adapters, one a signature, each read from its bound.adapter's")
+    (line ";; operations (doc/core/SPEC.md §20.4), then each boundary unit's imports, exports and resources over them.")
+    (line "(in-ns 'go.arbace.corebound)")
+    (line "")
+    (line "(go/file \"adapters.go\"")
+    (line "  :doc \"GENERATED by arbace.kernel.bound: the adapters, one a signature, and the boundary units' imports and exports (doc/core/SPEC.md §20.4).\\n\"")
+    (line "  :imports [[ci \"arbace/ci\"]])")
+    (doseq [au aus op (:forms au) :let [nm (:sym_name (attrs op))] :when (.add seen nm)]
+      (line "")
+      (.append sb (go-adapter op)))
+    (doseq [b bs]
+      (line "")
+      (.append sb (go-unit b)))
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a program: its units, its flat world, its generated texts
+
+(defn load-program
+  "Program p's units read, its boundary unit parsed, its flat world raised and split: {:us :b :raised :wus :problems}."
+  [root reg p]
+  (let [text (slurp (str root "/" (:file p)))
+        us (k/read-units text)
+        bu (boundary-unit us)
+        b (when bu (parse bu))
+        fw (first (filter flat-world? (:worlds b)))
+        raised (when (:nodes fw) (raise-world root fw))]
+    {:text text :us us :b b :raised raised :wus (when raised (world-units root raised))
+     :problems (vec (concat (for [u us pr (:problems u)] (str "a unit: " pr))
+                            (when-not bu ["no boundary unit (a unit of :source {:crop :bound ...})"])
+                            (when (and bu (not (:nodes fw))) ["its flat world names no :nodes"])))}))
+
+(defn regen-text
+  "Program p's text as bound-gen writes it: every import's :decl-key its declaration's by-name key now; a flat world's unit the
+  text holds (:source {:crop :c :nodes NAME}) its program raised again."
+  ^String [reg {:keys [us b raised wus]}]
+  (let [fix (fn [op] (if (= 'bound.import (k/op-name op))
+                       (let [at (attrs op) dk (decl-key reg wus [:fn (:sym_name at)])]
+                         (apply list (map (fn [x] (if (and (map? x) (contains? x :sym_name)) (cond-> x dk (assoc :decl-key dk)) x)) op)))
+                       op))]
+    (apply str (concat
+                 (when (and raised (:keep (first (filter flat-world? (:worlds b)))) (not-any? #(= :c (:crop (src %))) us))
+                   [(k/print-unit raised)])
+                 (for [u us]
+                   (cond
+                     (and raised (= :c (:crop (src u)))) (k/print-unit raised)
+                     (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
+                     :else (k/print-unit u)))))))
+
+(defn gen-all "Every program loaded; the texts bound-gen writes: {PATH TEXT}." [root]
+  (let [reg (enc/registry root)
+        ls (mapv #(load-program root reg %) programs)
+        _ (doseq [[p l] (map vector programs ls) :when (seq (:problems l))]
+            (throw (ex-info (str (:file p) ": " (first (:problems l))) {})))
+        texts (mapv #(regen-text reg %) ls)
+        bs (mapv (fn [t] (parse (boundary-unit (k/read-units t)))) texts)
+        aus (mapv adapter-unit bs)]
+    (into {adapters-file (adapters-text bs aus)}
+          (concat (for [[p t] (map vector programs texts)] [(:file p) t])
+                  (for [[p au] (map vector programs aus)] [(adapters-core (:name p)) (k/print-unit au)])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check and its controls
+
+(defn- swap-op "units us with every operation of name nm whose :sym_name is s changed by f (its attributes)." [us nm s f]
+  (mapv (fn [u] (update u :forms (fn [fs] (mapv (fn [op] (if (and (= nm (k/op-name op)) (= s (:sym_name (attrs op))))
+                                                         (apply list (map #(if (and (map? %) (contains? % :sym_name)) (f %) %) op))
+                                                         op))
+                                                fs))))
+        us))
+
+(defn check
+  "[[NAME OK DETAIL] ...]: each program's units, its boundary against its flat world, the generated texts byte for byte, CR6's
+  round trip; then the static controls."
+  [root]
+  (let [reg (enc/registry root)
+        defs (defs-by-name root)
+        gen (try (gen-all root) (catch Exception e {:error (.getMessage e)}))
+        rows (java.util.ArrayList.)
+        row (fn [nm ok d] (.add rows [nm (boolean ok) d]))
+        loaded (atom {})]
+    (doseq [p programs]
+      (let [{:keys [us b wus problems text] :as l} (load-program root reg p)
+            _ (swap! loaded assoc (:name p) l)
+            bp (when b (boundary-problems reg b wus))
+            dp (defs-problems defs us)
+            ap (when b (defs-problems defs [(adapter-unit b)]))
+            rt (enc/file-roundtrip reg (:file p) text)]
+        (row (:file p) (and (empty? problems) (empty? bp) (empty? dp) (empty? ap))
+             (if (seq (concat problems bp dp ap))
+               (str/join "; " (take 4 (concat problems bp dp ap)))
+               (str (count us) " unit(s); " (count (:imports b)) " import(s), " (count (:exports b)) " export(s), "
+                    (count (signatures b)) " signature(s); every declaration's key current, every lock balanced and in order")))
+        (row (str (:file p) " (CR6)") (:ok rt) (str (:note rt) "; " (:text-bytes rt) " bytes of text, " (:enc-bytes rt) " encoded"))
+        (when-not (:error gen)
+          (doseq [f [(:file p) (adapters-core (:name p))]]
+            (let [have (let [x (java.io.File. (str root "/" f))] (when (.exists x) (slurp x)))]
+              (row f (= have (get gen f)) (if (= have (get gen f)) "the generator's text, byte for byte" "not the generator's text: bin/core-kernel bound-gen")))))))
+    (if (:error gen)
+      (row adapters-file false (str "the generator failed: " (:error gen)))
+      (let [have (let [x (java.io.File. (str root "/" adapters-file))] (when (.exists x) (slurp x)))]
+        (row adapters-file (= have (get gen adapters-file)) (if (= have (get gen adapters-file)) "the generator's text, byte for byte" "not the generator's text: bin/core-kernel bound-gen"))))
+    ;; the static controls, each refused with its message
+    (let [{bz-us :us bz-wus :wus} (get @loaded "bzip2")
+          {mx-us :us mx-wus :wus} (get @loaded "mixed")
+          probs (fn [us wus] (boundary-problems reg (parse (boundary-unit us)) wus))
+          control (fn [nm ps expect]
+                    (row (str "control " nm) (boolean (some #(str/includes? % expect) ps))
+                         (if-let [m (first (filter #(str/includes? % expect) ps))] (str "refused: " m) (str "passed: " (first ps)))))]
+      (control "lock-not-released"
+               (probs (swap-op bz-us 'bound.import "BZ2_bzCompress" #(assoc-in % [:locks :exit] [])) bz-wus)
+               "bound.import BZ2_bzCompress: lock c/thread acquired and not released")
+      (control "lock-order"
+               (probs (swap-op mx-us 'bound.export "scm_apply1" #(assoc % :locks {:held ["c/thread"] :enter [[:acquire "scheme/machine"]] :exit [[:release "scheme/machine"]]})) mx-wus)
+               "acquires lock scheme/machine (order 1) while holding c/thread (order 2)")
+      (control "release-not-held"
+               (probs (swap-op bz-us 'bound.import "BZ2_bzCompressEnd" #(assoc % :locks {:held ["py/gil"] :enter [] :exit [[:release "c/thread"]]})) bz-wus)
+               "releases lock c/thread, not held")
+      (control "stale-key"
+               (probs (swap-op bz-us 'bound.import "BZ2_bzDecompress" #(assoc % :decl-key (apply str (repeat 64 "0")))) bz-wus)
+               "bound.import BZ2_bzDecompress: stale: its declaration's by-name key is")
+      (control "no-declaration"
+               (probs (swap-op bz-us 'bound.import "pybz2_layout" #(assoc % :sym_name "pybz2_nope" :decl [:fn "pybz2_nope"])) bz-wus)
+               "the flat world has no declaration [:fn \"pybz2_nope\"]")
+      (control "classes"
+               (probs (swap-op bz-us 'bound.import "BZ2_bzCompressEnd" #(-> % (assoc :sig '(fn [(borrow "bz_stream") s32] [s32]))
+                                                                         (assoc :adapter (adapter-name :import '(fn [(borrow "bz_stream") s32] [s32])))))
+                      bz-wus)
+               "its signature lowers to 2 flat values [i64 i64], the code takes 1 [i64]")
+      (control "not-an-itype"
+               (probs (swap-op mx-us 'bound.import "c_use_kept" #(assoc % :sig '(fn [int] [s64]))) mx-wus)
+               "int is not an interface type")
+      (control "defined-in-world"
+               (probs (swap-op mx-us 'bound.export "scm_apply1" #(assoc % :sym_name "c_map_sum")) mx-wus)
+               "the flat world defines c_map_sum: an export answers a declaration")
+      (when-not (:error gen)
+        (let [sig '(fn [(borrow "bz_stream") s64] [s32])
+              bz' (parse (boundary-unit (swap-op bz-us 'bound.import "BZ2_bzCompress" #(assoc % :sig sig :adapter (adapter-name :import sig)))))
+              mx (parse (boundary-unit mx-us))
+              text' (adapters-text [bz' mx] (mapv adapter-unit [bz' mx]))
+              have (slurp (str root "/" adapters-file))]
+          (row "control adapters-follow-signature" (and (not= text' have) (str/includes? text' "(LowerInt op \"s64\" a1 64 true)"))
+               (if (not= text' have)
+                 "BZ2_bzCompress's action declared s64: another adapter (imp_bbz_stream_s64__s32, its lowering s64), so the committed adapters.ae is stale"
+                 "BZ2_bzCompress's action declared s64: the same adapters.ae")))))
+    (vec rows)))
+
+(defn- report [rows what]
+  (doseq [[nm ok d] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " d)))
+  (let [bad (count (remove second rows))]
+    (println (str "core.bound " what ": " (count rows) " judged, " bad " failed"))
+    (zero? bad)))
+
+(defn -main [& args]
+  (let [[verb root & more] args]
+    (case verb
+      "gen" (let [texts (gen-all root)]
+              (doseq [[f t] (sort-by key texts)]
+                (spit (str root "/" f) t)
+                (println (str "bound-gen: wrote " f " (" (count t) " chars)"))))
+      "check" (when-not (report (check root) "check") (System/exit 1))
+      "raise" (let [[nm out] more
+                    p (first (filter #(= nm (:name %)) programs))
+                    reg (enc/registry root)
+                    b (parse (boundary-unit (k/read-units (slurp (str root "/" (:file p))))))
+                    fw (first (filter flat-world? (:worlds b)))]
+                (spit out (k/print-unit (raise-world root fw)))
+                (println (str "bound: raised " (:nodes fw) " into " out)))
+      (do (println "arbace.kernel.bound: gen ROOT | check ROOT | raise ROOT NAME OUT") (System/exit 2)))))

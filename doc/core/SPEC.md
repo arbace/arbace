@@ -3648,7 +3648,7 @@ every operation live in both, in the same block in both, keeps its order against
   once, as `dc.resume`'s first operand, in the capture's own region, not under an `obj.closure`, a `lazy.thunk` or a loop
   (any of which could run the use twice or let it escape). The checker refuses any other use ("its continuation escapes");
   a `:one` continuation that escapes anyway at run time (through a crop's primitive) traps on its second resume (CR7-C5).
-- **Compiled, one-shot** runs on Go's coroutines through the public `iter.Pull`, as jsi's generators do
+- **Compiled, one-shot** (and the evaluator's, §19.8, CR7-E3) runs on Go's coroutines through the public `iter.Pull`, as jsi's generators do
   (go/arbace/js/rt/coro.ae): the prompt's region is the pulled sequence's body on its own coroutine, a capture-then-abort
   (a suspend) its `yield`, a resume its `next`, the coroutine released by `stop` (its stack unwound by a recovered panic)
   when its continuation is collected (`runtime.AddCleanup`) or the run ends. No runtime patch (the survey's CRS7 (b) asked
@@ -3717,7 +3717,7 @@ case-lambda `(lam (REQ REST? BODY) ...)`; if `(if T C A)` with `(u)` for no else
 | `(letrec N (INIT ...) BODY)` | `scf.scope {:letrec N}` (§18.4) |
 | `(app F A ...)` | `core.call-indirect [%f %a ...]`, `:tail true` in tail position |
 | `(or X Y)` | `scf.elvis {:truth :scheme}`: X's value when true, else the region Y |
-| `(app (pc "call/cc") F)` | `dc.capture {:tag "scheme" :shots :multi}`, its region: `%k`'s Scheme continuation made (`obj.closure`, any count of values, its clause `dc.abort {:tag "scheme"}` whose region resumes `%k` with them), F called with it |
+| `(app (pc "call/cc") F)` | `dc.capture {:tag "scheme" :shots :multi}`, its region: `%k`'s Scheme continuation made (`obj.closure`, any count of values, its clause `dc.abort {:tag "scheme"}` whose region resumes `%k` with them: `dc.resume {:spread true}`, the clause's rest list the values sent, CR7-E2), F called with it |
 | `(app (pc "dynamic-wind") A B C)` | `dc.wind`, its three regions calling A, B and C |
 | `(app (pp "make-promise" ...) F)` | `lazy.thunk`, its region calling F (when F is a literal thunk, `(lam (0 false BODY))`, its body inlined, `:inline true`) |
 | `(app (pc "force") P)` | `lazy.force {:idempotent true :non-thunk :identity}` |
@@ -3848,3 +3848,474 @@ check`, and `cstruct-sample`) pass before and after.
 meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
 evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
 route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).
+
+#### The evaluator (CR7's second slice, 2026-12-17, branch cr7-eval-1217 from fd6bd742a, this host: arm64, light runs)
+
+The managed and control dialects now run: si's programs, lowered by §19.6, run on the core's evaluator and are judged test by
+test against si's own records, as CR3's evaluator (go/arbace/coreflat, tools/flatrun) runs the flat dialect.
+
+**Where** (CR7-E1 (b)): the package `go/arbace/coremanaged` (`read.ae` the unit's text, `load.ae` the loader, `run.ae` the
+steps, `coro.ae` the one-shot route) over si's machine (`go/arbace/scm`), whose own running is unchanged: a small exported
+surface, `go/arbace/scm/core.ae` (the frames read and set, a barrier told apart, a run swapped, forked and rejoined, `Enter`,
+`WindTo`, `ValuesOf`, and si's primitive fast paths `PrimOp`, `PrimApply1`, `PrimApply2`). `tools/managedrun` is the command
+(`managedrun [--pp PSYNTAX.ss] [--lib DIR]... [--one-shot heap|coro] UNIT FILE [ARG...]`: status the program's; a refused unit
+3, a trap of the dialects 72, an internal failure 70), built outside Arbace's executable by `bin/core-kernel managed-build`
+(bin/lib/core/managed-build, as flat-build: repr/go prints the two packages, TamaGo's go builds them, keyed).
+
+**How it runs.**
+
+- *The loader* reads a unit (`unit.scheme-dump`, `unit.scheme`), refuses what it does not take (an unknown operation, an
+  operand used out of its scope, a region's shape), and turns each function-like region (a form, a closure's clause, a wind's,
+  a thunk's) into a function: its frame an `scm.Env` (slots; `Up` the frame its closure was made in), its blocks steps. A
+  value is read by its frame's depth and slot. A function's values **share slots** by a linear scan of their ranges (definition
+  to last use, inline regions in place); a parameter, a value a nested function reads, and a value live across a step that
+  pushes a frame (a call, a prompt, a capture, a resume, a wind, a force: a point a continuation may re-enter, its frame copied
+  as it then stands) keep their own. A step knows whether its value must be one (si's `Single`) and whether it is in tail
+  position, through yields.
+- *Steps* run in a loop; a step that calls pushes si's heap frame (`resumeCall`: the value into its slot, the block continued;
+  a frame resumed a second time copies its function's frame first, so multi-shot re-entry sees the values of its capture)
+  unless it is in tail position, and transfers by si's `Apply` or, for the core's own closure of one clause, by `Enter`. So
+  si's primitives (`for-each`, `apply`, `sort`, `call-with-values`, `with-exception-handler`, conditions), si's procedures and
+  continuations and the core's closures call one another on one machine. A plain primitive of one or two operands takes si's
+  `PrimApp1`/`PrimApp2` fast path. A unit runs as si's AOT runs a program's units (psyntax booted when the unit needs it, the
+  libraries' units, their install with their visit code, the program).
+- *obj, place, unit, core, scf*: `obj.new` an object of its class with its `:mutable` fields, `obj.get`, `obj.field`,
+  `obj.set` (a field not `:mutable` traps), `obj.is`, `obj.eq` (si's `eq?`), `obj.array-*` (an index out of range traps),
+  `obj.closure` an `scm.Closure` of the clauses; `place.cell*` (a checked read of a letrec's cell before its init raises si's
+  condition); `unit.global-*` at si's locations (a gensym's by its uid); `scf.if`, `elvis`, `seq`, `scope`, `yield`.
+- *dc, the heap route* (CR7-E3: a tag any of whose captures is `:multi`, Scheme's `"scheme"`): `dc.prompt` pushes a prompt
+  frame (its tag, wind list and handler stack); `dc.capture` keeps the frames from its own to the nearest prompt of its tag,
+  left in place; `dc.abort` drops the frames to the prompt (the winds' afters run by si's reinstate) and runs its region on it;
+  `dc.resume` puts the kept frames back on the current ones (copied, each marked used, unless the current frames are their
+  prompt's) and winds into them, the winds and handlers put on the resumer's (rebased); an abort whose region resumes at once
+  is one transfer (call/cc's continuation: only the winds between the two lists run, R6RS's rule; the check slice's
+  racket/exceptions found the two-step version running an after the target shares). `dc.wind` is si's `DynamicWind` of its
+  three regions as procedures, so a first-class `call/cc` of si's and the core's dc operations share one wind list.
+- *dc, the one-shot route* (CR7-E3 (a)): a tag every capture of which in the unit is `:one` (`Unit.CoroTags`) runs each
+  prompt's region on a coroutine of Go's public `iter.Pull` (`coro.ae`), no runtime patch, as jsi's generators
+  (go/arbace/js/rt/coro.ae). The machine is one: the coroutine runs on the machine's frames while its resumer waits in `next`,
+  the runs swapped at each switch, its base (its prompt's frame) linked anew onto the resumer's frames at each resume and its
+  barriers put on the resumer's (`Rejoin`), so a raise, a handler and si's own continuations see the resumer's context, and an
+  escape out of it passes to the resumer as si's nested runs pass it. A capture leaves its frames in place and names its
+  prompt's coroutine; an abort to the prompt runs the afters out to the prompt's list on the coroutine, marks the prompt left
+  (a resumed segment comes back without it, CR7-C3), and suspends (`yield`), the resumer running the abort's region at the
+  prompt. A prompt whose region resumes a continuation of its tag (a generator's next) drives that continuation's own
+  coroutine again, its prompt live once more there: one coroutine a generator, not one a step. Otherwise an abort to a prompt
+  further out passes through each coroutine between, and a resume drives the outermost, each driving the next. A coroutine
+  whose prompt received an abort with no capture of it pending is stopped at once, and every one left when the run ends
+  (`ReleaseCoroutines`); a stop unwinds its stack by a recovered panic, its run installed meanwhile. `--one-shot heap` puts
+  every tag on the heap route: the two routes give the same output on the samples.
+- *One shot* (CR7-C5): a `:one` continuation resumed a second time traps ("a one-shot continuation resumed twice", status 72),
+  on both routes, wherever the continuation went (the checker refuses the shapes it can see, §19.3).
+- *lazy*: `lazy.thunk` is si's promise of its region (`scm.Promise`), `lazy.value` a written one, `lazy.force` si's rule: a
+  written thunk's value, else its code run and the thunk written with the value **unless a force within wrote it first**, the
+  first value staying (§19.5; R7RS 4.2.5's reentrancy, no `<<loop>>` until CR11); `:non-thunk :identity` gives a value that is
+  no thunk, `:trap` traps.
+
+**The proof.**
+
+| check | result |
+|---|---|
+| `bin/core-kernel managed-sample` (16:35:56Z–16:35:57Z) | 10 judged, 0 failed: `managed-sample.sps` (escapes out of three nested winds and a re-entry into one, a continuation re-entered into an argument, `call/cc` applied by `apply`, several and no values through a continuation, a re-entrant force whose inner value stays, a chain of forces, force of a value, raise-continuable, guard's re-raise re-entering the raise's wind, a generator on call/cc, a loop of 100,000 tail calls and a recursion 100,000 deep) gives si's 16 lines and status, si's run the same; `managed-oneshot.core` (a generator on `:one` captures inside a `dc.wind`, then obj's and lazy's families) on both routes `<>1<>2<>3<>done|7 #t #f 3 9|ran 42 42 5`, next as a prompt around more than a resume (the coroutine chain) the same |
+| its controls, each found | a one-shot continuation resumed twice: trap, status 72, on iter.Pull's route and the heap's; the wind's after emptied (as an evaluator that does not run it when a yield leaves the wind): the output differs, both routes; `lazy.force :non-thunk :trap` of a value: trap; `obj.set` of a field not `:mutable`: trap; the re-entrant force's first value overwritten (`MANAGEDRUN_CONTROL=force-overwrite`, managedrun's control switch): `outer outer 2`, not `inner inner 2` |
+| `bin/core-kernel scheme --corpus check --step 5 --run` (16:17:13Z–16:17:30Z) | 10 programs, all 10 with si's stdout and status byte for byte; judged by si's own judge (`arbace.scheme.check judge`): 9 pass, 1 non-pass (racket/exceptions' recorded item, in its class), regressions none against the record |
+| `--corpus srfi --step 3 --run` (16:17:30Z–16:17:48Z) | 4 programs, 4 with si's output; 569 checks pass, 0 fail; regressions none |
+| `--corpus r7rs --run` (16:17:48Z–16:18:01Z) | Chibi's r7rs-tests.scm: si's output; 1,234 tests, 1,234 pass; regressions none |
+| `--corpus ecraven --step 8 --run` (16:18:09Z–16:33:33Z, then slatex alone 16:34:50Z–16:34:53Z) | 8 benchmarks, all 8 with si's stdout (its timing lines aside) and status; 8 pass by their own result checks, regressions none. In the first run slatex crashed under both si and the evaluator ("call-with-output-file: failed for outputs/z0.scm"): the run had no `outputs/` directory, which bin/si makes in the shared corpus. The driver now runs ecraven in a directory of its own (the corpus linked into it, `outputs/` made), and slatex ran again alone and passed |
+| `bin/core-kernel check` | 10 samples (managed-oneshot.core one of them, printed back byte for byte), 2 pairs, 46 controls, 0 failed |
+
+The core's checks pass before (the base fd6bd742a: 15:30Z–15:32Z) and after (16:35:12Z–16:35:57Z): `check` (10 samples, 2
+pairs, 46 controls), `enc` (65), `units` (12), `c-sample` (20), `flat-sample` (5), `attach check` (18), `control` (11),
+`scheme-sample` (11), and `managed-sample` (10).
+
+**The mode** (CR7-E5 (a)): `bin/core-kernel scheme ... --run` evaluates instead of carrying: each dump lowered
+(`arbace.kernel.scheme lower-all`), run by managedrun as bin/si runs the program (its directory, its input, its library path,
+GOMEMLIMIT 1500MiB, earley's 3GiB), laid out as bin/si's runs (`NAME.out`, `.err`, `.rc`, `.stamp`) in
+`.tmp/core-kernel/scheme/CORPUS/run/` and judged by si's judges against si's records (`arbace.scheme.check judge`,
+`arbace.scheme.corpora srfi|r7rs|ecraven`, a partial run judged against the record's entries it ran: srfi's now as ecraven's);
+si's light driver runs each program too, timed, its output beside (`run-si/`, `time.tsv`: each program's two times, statuses,
+whether the stdout and status are si's byte for byte, ecraven's without its timing lines).
+
+**Speed** (GOMAXPROCS 2; si's light driver expands the program with psyntax before it runs it, the evaluator starts from the
+lowered unit, so the slices' totals favour the evaluator): check's slice 1.32 s against si's 4.59 s, srfi's 1.72 s against
+4.51 s, r7rs's 0.17 s against 1.42 s. ecraven's eight benchmarks, where running dominates, took 621.9 s against si's 295.5 s
+(2.10x): ack 122.0 s against 99.9 s, cpstak 164.4 against 89.9, ntakl 329.4 against 100.9, triangl 3.73 against 1.51; equal,
+matrix, puzzle and slatex are short, so the time si spends expanding them dominates and the evaluator is faster. Running alone, the evaluator is slower: ecraven's ack at 3 10 (a call per
+step) 7.35 s against si's 4.2 s. The profile: si runs compiled closure trees (`App`, `If`, `PrimApp2` with fixnum fast
+paths; an `Env` of the variables alone); the evaluator interprets steps, a frame of its live values per call. The slot
+sharing took ack from 8.9 s to 7.35 s (the frames' allocation 27 % of the time before); what remains is the loop's dispatch
+and the frames' reads (`run`, `get`: 30 %) and the allocations of a call's frame and heap frame.
+
+**The main host's runs** (x86_64; the records are linux-amd64's): `bin/si light`, `bin/core-kernel managed-build`,
+`bin/core-kernel managed-sample`, then every corpus whole on the evaluator: `bin/core-kernel scheme --corpus check --run`,
+`--corpus srfi --run`, `--corpus r7rs --run`, `--corpus ecraven --run` (each also runs si's light driver for the times; set
+`SI_TIMEOUT` as bin/si's).
+
+**Bounds.** The heap route's rebasing copies the winds and handlers a resumed segment carries onto the resumer's (§19.3's
+composable resume): a `dc.wind` inside such a segment, left normally after the resume, restores the list its frame recorded
+(the capture's), not the copy; Scheme's lowering resumes only at its prompt (no rebase), and no crop lowers that shape yet. A
+one-shot continuation is resumed into the frames its abort left from: resumed after its capture's region returned, or across
+a Go primitive's callback, it traps. A capture across a Go primitive's callback stays si's refused class on both routes. A
+one-shot continuation whose coroutine ended (an escape left it, or it was stopped) traps when resumed. The evaluator runs
+what §19.6 lowers and the operations of `managed-oneshot.core`; `scf.loop`, `scf.for`, `scf.break` and the managed dialect's
+operations no lowering emits yet are refused ("the evaluator has no step for ...").
+
+**DECISION CR7-E1: where the evaluator lives.**
+- (a) An extension of CR3's `go/arbace/coreflat`: one evaluator of the core; but the flat dialect's frames are memory and
+  si's primitives would call into a second machine.
+- (b) **Its own package over si's machine** (`go/arbace/coremanaged`), a small exported surface added to `go/arbace/scm`:
+  si's primitives call the core's closures on one machine, si's heap frames give multi-shot re-entry, si's wind list serves
+  `call/cc` and `dc.wind` alike.
+- (c) Inside package `scm`: no exported surface, but the core's evaluator and si's interpreter mixed in one package.
+- *Recommended: (b).* Carried: (b).
+
+**DECISION CR7-E2: the values a Scheme continuation sends.** Its clause takes any count of values (a rest list).
+- (a) **`dc.resume {:spread true}`**: the last operand a list whose elements are the values sent (as `apply`'s).
+- (b) The clause's rest list as one value, the capture's site unpacking it (a lowering of the capture's result).
+- *Recommended: (a)*: the continuation receives several values as si's does (`call-with-values` of a continuation), and the
+  resume stays one operation. Carried: (a) (scheme-sample.core again, :spread on its two resumes).
+
+**DECISION CR7-E3: the one-shot route.**
+- (a) **iter.Pull's coroutines for a tag every capture of which is `:one`, the heap frames for the others** (§19.3's plan):
+  a suspended generator keeps its Go stack, a step switches coroutines; `--one-shot heap` the other route, the same results.
+- (b) The heap frames for every tag: one route, a one-shot continuation a copy of frames as a multi-shot one.
+- *Recommended: (a)*: the compiled route is (a) (§19.3), and the evaluator proves it before the AOT takes it. Carried: (a).
+
+**DECISION CR7-E4: a one-shot continuation carried out by an abort.** §19.3's linearity rule asks that `%k` be used once, by
+a resume, in the capture's own region; a suspend (a yield: §19.1's dc/suspend) hands `%k` out through an abort to its tag.
+- (a) **The checker admits a use under a `dc.abort` to the capture's own tag**, the one resume then counted at run time
+  (CR7-C5's trap).
+- (b) A suspend as an operation of its own (`dc.suspend`), the checker's rule unchanged.
+- *Recommended: (a)*: the shape is §19.1's own, and the trap catches what the checker cannot see. Carried: (a)
+  (`arbace.kernel.control`'s `capture-problems`).
+
+**DECISION CR7-E5: the evaluator's mode in the corpora's driver.**
+- (a) **A flag of `bin/core-kernel scheme`, `--run`**: the same corpora, slices and dumps, the evaluator's runs judged by
+  si's judges instead of the round trip's.
+- (b) A verb of its own (`bin/core-kernel scheme-run`).
+- *Recommended: (a)*: one driver, one way to choose a slice. Carried: (a).
+
+## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
+
+CR8 of doc/core/PLAN.md §5, after the user's D4 (2026-12-17 ~13:47 UTC; queue 685): **CRS4 (b)**, interface types at
+boundaries, values CR6's encoding carries, so that CR8's boundary and CR10's pipe share one vocabulary; **CRS5 (b)**, adapters
+generated per signature, keyed by the declaration's unit; **CRS6 (a)**, handles in a boundary's table, `own` (freed explicitly)
+and `borrow` (released when the call that lent it returns), pinned byte arrays the zero-copy case; **CRS10 (b)**, per-side
+encodings, the boundary's string type WTF-8 beside a separate bytes type, a defined trap when a crop that requires scalar values
+receives a lone surrogate; **CRS11 (a)**, Go's memory model, with boundary operations declaring the locks they hold and release.
+(§18 and §19 are CR7's, queue 684, written beside this.) This section is the dialect's design (§20.1-§20.8), written before the
+bridge, and its decisions (§20.9). **Nothing in a DECISION block is taken**: what is built carries the recommendations, marked
+with their names.
+
+### 20.1 The parts
+
+- **A world** is one side of a boundary: a crop's code on its runtime. The flat world here is a flat-dialect unit (§10) on CR3's
+  evaluator (`go/arbace/coreflat` over ci's program and crt's memory, §12), with one C thread; a managed world is a crop's
+  runtime on Go's heap (Go's own values; si's `arbace/scm`).
+- **The boundary unit** is a kernel unit (§2) of the dialect `bound`: the worlds, their locks, the resources, and each function
+  that crosses, imported (a managed world calls a flat function) or exported (a flat world calls a managed procedure), with its
+  signature in interface types (§20.2). It holds declarations only; it names the flat world's functions by symbol, as units name
+  each other (§6, §16.8).
+- **The adapters** are generated from the boundary unit, one a signature (§20.4): first as core forms (an adapter unit of `bound`
+  operations: `bound.lower`, `bound.handle`, `bound.pin`, `bound.foreign-call`, `bound.lift`), then as Go forms from those
+  operations, in `go/arbace/corebound/adapters.ae`, which the generator's text must equal byte for byte (as `table.ae` holds
+  the flat dialect's bodies, §12.1).
+- **The runtime**, `go/arbace/corebound` (hand-written Go forms): the boundary's table of handles (§20.5), its locks (§20.7), the
+  strings' checks (§20.6), pinning, views of flat resources, and the flat world's calls with a fault turned into a trap.
+- **A program across worlds** is one core program: a text of units (§16.8), the flat world's unit, the boundary unit and each
+  managed world's unit, read by `k/read-units`, each a kernel unit.
+
+### 20.2 Interface types (CRS4 (b))
+
+Interface types are plain data (§1), so a signature and a value are what the kernel prints and CR6 encodes; the same forms are
+what CR10's pipe would carry between processes. The component model's types, with CRS10's strings:
+
+| type | values (as data) | lowered to the flat world (its classes, §10.2) |
+|---|---|---|
+| `bool` | `true`, `false` | i64: 0 or 1 |
+| `s8` `s16` `s32` `s64` `u8` `u16` `u32` `u64` | an integer in the type's range (`u64` past 2^63 a big integer) | i64, the value's bits; a value out of range is refused when lowered, a flat result wrapped to the width when lifted (C's int result bits, as `clib`'s glue converts them) |
+| `f32` `f64` | `(float "1.5" f64)`, the kernel's float attribute (§1: a double is no kernel datum) | f64 |
+| `char` | `(char N)`, N a Unicode scalar value | i64 |
+| `string` | a string: WTF-8 (§20.6) | i64 i64: the address and the length in bytes of a copy in flat memory, NUL-terminated, freed when the call returns |
+| `cstring` | a string, received from the flat world | i64: the address of NUL-terminated bytes, read as WTF-8 when lifted |
+| `bytes` | `(bytes "HEX")` (CR8-B5) | i64 i64: a copy's address and length, freed when the call returns |
+| `(pinned bytes)` | the same | i64 i64: the managed byte array itself mapped into flat memory for the call (zero copy, CRS6), unmapped when the call returns; the flat code's writes are the managed array's |
+| `(own R)`, `(borrow R)` | `(handle R N)`, N the handle's word (§20.5), meaningful in its table only | i64: for a flat resource the address its cell holds; for a managed resource the handle's word |
+| `(list T)`, `(tuple [T ...])`, `(record [[NAME T] ...])`, `(option T)`, `(result T E)`, `(enum [NAME ...])` | a vector; a map; `nil` or the value; `[:ok V]` or `[:err E]`; a keyword | not lowered yet: no import of this stage takes one (§20.8) |
+
+A signature is `(fn [PARAM-TYPES] [RESULT-TYPES])` over these, the same shape as the kernel's function types (§5), written in a
+`bound.import`'s or `bound.export`'s `:sig`. On the representation side the handle's type is `type/handle`, written
+`(dialect-type "type" "handle" {:kind own :resource "R"})` (or `borrow`): the type an adapter's block argument has (§20.4).
+
+### 20.3 The boundary unit's operations (`test/core/bound.edn`)
+
+| operation | family | attributes |
+|---|---|---|
+| `bound.world` | definition | `:sym_name`, `:crop` (`:c`, `:go`, `:scheme`, ...), `:strings` (the world's string representation: `:wtf8`, `:scalar` (scalar values required: Scheme's characters, Rust's `&str`), `:utf16`, `:bytes`), `:nodes` (a flat world's node program, a `.nodes` file or a library's `nodes.ae`, raised to its flat unit, §10), `:keep` (true: the raised unit is the program text's first unit), `:threads` (1 for a flat world's one C thread, `:many`) |
+| `bound.lock` | definition | `:sym_name` (`"c/thread"`, `"py/gil"`, `"scheme/machine"`), `:order` (an integer: locks are taken in ascending order only, §20.7), `:world` |
+| `bound.resource` | definition | `:sym_name`; `:world`, the world it lives in: a flat resource is bytes of flat memory (`:size`, `:new` and `:drop` the flat functions that make and free it, `:zero` true when made zeroed), a managed one is an object of its world (a Scheme procedure) |
+| `bound.import` | definition | `:sym_name` (the flat function), `:world` (the flat world), `:from` (the calling world), `:decl` the declaration's unit name (`[:fn "BZ2_bzCompress"]`, §16.8) and `:decl-key` its by-name key, `:sig`, `:c.types` (the C types, for the printers; the node program carries none), `:adapter` (the signature's adapter, §20.4), `:locks` (§20.7) |
+| `bound.export` | definition | `:sym_name` (the name the flat world calls, a native of its program), `:world` (the managed world that answers), `:sig`, `:adapter`, `:locks` |
+| `bound.side` | definition | `:world`, `:crop`, `:forms`: a managed world's code as its crop's own forms (Scheme's core forms, doc/scheme/SPEC.md §5), run by its crop's evaluator, until the crop is lowered onto the core (Scheme: CR7) |
+| `bound.adapter` | definition, one region | `:sym_name` (the adapter's name, a function of its signature), `:sig`, `:dir` (`:import`, `:export`); its region the adapter's operations (§20.4) |
+| `bound.lower` | value (place for `string`, `bytes`: it writes flat memory) | `:itype`: an interface value written as flat values (the component model's `canon lower`) |
+| `bound.lift` | value | `:itype`: flat values read as an interface value (`canon lift`), for the receiving world (`:strings`, §20.6) |
+| `bound.handle` | place, resource `:handles` | `:op` (`:new`, `:get`, `:drop`, `:lend`), `:kind` (`own`, `borrow`), `:resource` |
+| `bound.pin` | place, resource `:pins` | a byte array mapped into flat memory for the call |
+| `bound.foreign-call` | place, `:effects :unknown` | `:callee`: the call into the other world |
+
+`bound.lift`, `bound.lower` and `type/handle` were the three candidates no crop's head lowers to (INVENTORY §2): they are the
+boundary's own, and every adapter has them.
+
+### 20.4 Adapters per signature, keyed by the declaration's unit (CRS5 (b))
+
+- **One adapter a signature.** The generator (`arbace.kernel.bound`) groups a boundary unit's imports and exports by `:sig`
+  and gives each group one `bound.adapter`, its name a function of the signature (`imp_bbz_stream_s32_s32_s32__s32`: `imp`, a `b`orrow of `bz_stream` and three `s32`, one
+  `s32` result), its region one
+  block whose arguments are the signature's parameters in representation types (a handle `type/handle`, an integer `i64`, a
+  string or bytes the managed side's reference) and whose operations are, in order: each parameter lowered (`bound.handle :get`
+  for a handle, `bound.lower` for a scalar, a string or bytes, `bound.pin` for pinned bytes), the `bound.foreign-call` with
+  the lowered values, each result lifted (`bound.lift`), `core.return`. An export's adapter is the mirror: the flat values
+  lifted for the managed world, its procedure called, the result lowered.
+- **The adapter unit** (`(core/unit {:source {:crop :bound :adapters NAME}})`) is generated, committed beside the boundary unit
+  and checked byte for byte; the Go forms are generated from its operations, one template an operation (as §12.1's bodies, a
+  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte.
+- **Keyed by the declaration's unit.** An import's `:decl` names the flat function's declaration unit, `[:fn NAME]` (the
+  `core.func` command, §16.8), and `:decl-key` records its by-name key. The checker splits the flat world's program into its
+  units (`arbace.kernel.units/split`), computes each named declaration's by-name key, and refuses an import whose key moved
+  (a stale adapter), and an import whose function has no declaration. The key does not move when the body (`[:code NAME]`)
+  moves: an edit of bzip2's `compress.c` keeps every adapter. A signature's flat classes are checked against the code's
+  parameters (the `core.code`'s entry block's arguments, by class), since the declaration holds the name alone.
+
+### 20.5 Handles (CRS6 (a))
+
+- **The table.** A boundary has one table of cells; a cell holds a resource's name, its kind (`own` or `borrow`), its object
+  (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
+  the low 32 bits, its generation in the next 31 and its kind in the top bit (1: a borrow) (CR8-B4): a freed cell's next handle
+  has another generation, so a handle kept past its release is told from the cell's later handle, and a stale handle's message
+  says whether it was an `own` or a `borrow` one. The table is a root of Go's heap: an object a flat world holds by
+  handle stays alive until the handle is released.
+- **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
+  freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `OP: own
+  handle N (R) freed twice` (every message of the runtime is prefixed by the operation that raised it: `bound.import F`,
+  `bound.export F`, or the glue's own name).
+- **`borrow`** handles are lent by an adapter for one call (`bound.handle :lend`: a managed object passed to a flat function, a
+  flat resource passed by `borrow`), and every borrow a call lent is released when that call returns, normally or by a trap.
+  **A borrow used after its call returned is a defined trap**: `OP: borrow handle N (R) used after its call returned`. A
+  borrow is never dropped (`OP: borrow handle N (R) cannot be dropped: it is released when its call returns`).
+- **Pinned bytes** (`(pinned bytes)`, or a pin held by an `own` handle across several calls): a managed byte array's own memory
+  mapped into flat memory as a slab of its own (crt's slabs are Go slices: `pyctypes`' `mapGo`, queue 261), no copy; unmapped
+  when its call returns or its handle is dropped. No Go pointer is stored in flat memory (CR4b-Q7): the flat world holds an
+  address of its own address space.
+- **Views** (`bound/view`): a managed world reads and writes a flat resource only through its handle, within the resource's
+  size (`OP: view of R: offset 76 + 8 past its 80 bytes`); a pointer to another resource is stored by its handle
+  (`StoreAddr`), never by a number the managed side computed.
+- **Every use is checked**: a handle of another resource, of a freed cell or of another generation is refused with its message.
+  A use costs one bounds-checked slice index and two compares.
+
+### 20.6 Strings (CRS10 (b))
+
+- **The boundary's string is WTF-8** (§16.4's rule): UTF-8, an unpaired surrogate written as the three bytes its code unit
+  would take, a pair always one four-byte code point. A crop's own representation stays its own (per-side encodings): Go's and
+  pyi's strings are WTF-8 already, Java's and JavaScript's UTF-16 (transcoded at the boundary, losslessly both ways), Scheme's
+  and Rust's scalar values. `bytes` is a separate type: bytes are never validated.
+- **Lifting a string checks it**: malformed bytes (not WTF-8: an invalid sequence, an overlong form, a pair written as two
+  halves) are a defined trap, `OP: string: malformed WTF-8 at byte N`.
+- **A lone surrogate into a world that requires scalar values** (`:strings :scalar`) is a defined trap, CRS9 (b)'s rule for a
+  result with no meaning: `bound.import F: a lone surrogate U+D800 at byte N of a string for WORLD, which requires Unicode
+  scalar values` (CR8-B7). A world of `:wtf8` or `:utf16` receives it unchanged.
+
+### 20.7 Locks (CRS11 (a))
+
+- **The boundary's locks** are declared by `bound.lock`, each with an `:order`. Every import and export declares
+  `:locks {:held [L ...] :enter [[:acquire L] ...] :exit [[:release L] ...]}`: the locks its caller must hold, and the events
+  its adapter performs before and after the call (oicapi's rule made general: go/arbace/oicapi/threads.ae).
+- **The checker** (static, over the boundary unit) runs each operation's events from its `:held` set: an `:acquire` of a lock
+  held, or of a lock whose order is not above every lock held (the deadlock rule: oicapi's "no goroutine waits for the
+  interpreter's lock while its C thread holds the baton"), a `:release` of a lock not held, and, at the end, a lock acquired
+  and not released (`bound.import F: lock L acquired and not released`) or a held lock released and not taken again, are each
+  refused.
+- **The runtime** performs the events (a lock a `sync.Mutex`) and checks `:held` at each call (`bound.import F: called without
+  lock L held`; an acquire out of order `OP: acquires lock L (order N) while holding M (order K)`), so a program that breaks the declaration traps where it breaks it.
+- A place shared by two worlds runs under Go's memory model, whatever each world declares (the ruling); the bzip2 boundary
+  shares none (its resources are reached through handles, its calls serialised by `c/thread`), so no difference is recorded yet.
+
+### 20.8 The bridge: pyi's bzip2 through `clib`, on the boundary (CR8-B1 (a))
+
+Today `go/arbace/clib` loads bzip2's node program (`go/arbace/clib/bzip2`, ci's builder's output with musl's parts) into a ci
+program, and `go/arbace/pybz2` (Modules/_bz2module.c over pyi's objects) calls its functions by name with integer arguments,
+reads and writes the `bz_stream`'s fields at offsets, copies the bytes in and out, and holds the GIL around every call. On the
+boundary:
+
+- the flat world is the same node program **raised into a flat unit** (`arbace.kernel.c/raise`, §10) and run by **CR3's
+  evaluator** (`coreflat.LoadText`), its static initializers run and musl initialized as `clib.Open` does;
+- the boundary unit `test/core/bound/bzip2.core` declares the worlds (`c`, `go`), the locks (`py/gil` 1, `c/thread` 2), the
+  resources (`bz_stream`, 80 bytes zeroed, made by `malloc` and freed by `free`; `pin`, a pinned Go array) and
+  the seven imports the module calls (`BZ2_bzCompressInit`, `BZ2_bzCompress`, `BZ2_bzCompressEnd`, `BZ2_bzDecompressInit`,
+  `BZ2_bzDecompress`, `BZ2_bzDecompressEnd`, `pybz2_layout`), each `(borrow "bz_stream")` where the C takes a `bz_stream *`;
+- the glue holds a `bz_stream` by an `own` handle, writes its fields through a view, gives `next_in` and `next_out` as the
+  addresses of pinned arrays (the managed input and output blocks themselves, where `clib` copies), and drops the handle once
+  `BZ2_bz*End` has run.
+
+What is not on the boundary yet: `go/arbace/pybz2` itself still calls `clib` (moving it is the main host's step, §20.10's list),
+and the aggregate types (lists, records) wait for an import that takes one.
+
+### 20.9 Decisions for the user (CR8-B1 to CR8-B12)
+
+**DECISION CR8-B1: which bridge.**
+- (a) **pyi's bzip2 through `clib`**: a library with its own tests (bzip2 1.0.8's `make test`: three samples compressed at
+  levels 1-3 and three decompressed, one in small mode, each compared byte for byte with the tarball's), a node program already
+  committed (`go/arbace/clib/bzip2`), a glue of seven functions, one C thread under one lock; its C API proxies already behave as
+  `borrow` (the brief). The flat world runs on CR3's evaluator as it is.
+- (b) hsi's `cprog`: a C program loaded beside Haskell's RTS, its objects named by identity words that are never released
+  (cprog.ae 351-377), its foreign calls through hsi's table, its threads hooked into the RTS's scheduler: the rewrite would
+  carry hsi's machine along, and its tests are Haskell programs (hsi's records), not the library's.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B2: the managed side of the rewritten bridge.**
+- (a) **The boundary's Go side** (the glue's half in Go, as pybz2 is): the light proof's glue calls the generated imports; pybz2
+  moves onto them at the main host's run, test_bz2 judged there.
+- (b) pybz2 rewritten now on the boundary, test_bz2 (102 methods) its only proof: the VM cannot run it (32 minutes on goi,
+  a compiled pyi heavy).
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B3: a flat resource held by a managed world.**
+- (a) **A cell of the same table holding the flat address** (the component model's resources in both directions): the
+  managed side never holds a raw address; its uses are checked (§20.5).
+- (b) Raw addresses as `clib` gives them: no check, no table for flat objects.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B4: a handle's word.**
+- (a) **The index in the low 32 bits, a generation in the next 31, the kind (borrow) in the top bit**: a handle kept past its
+  release is refused even when its cell was reused, its message naming its kind.
+- (b) The index alone: a stale handle may name the cell's next object.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B5: bytes as data.**
+- (a) **The form `(bytes "HEX")`** in container 1: plain data the kernel prints and CR6 encodes today.
+- (b) A new value tag for a byte string (container 2): smaller, a container version.
+- *Recommended: (a)*, (b) when a pipe carries megabytes of bytes.
+
+**DECISION CR8-B6: when a borrow is released.**
+- (a) **When the call that lent it returns** (normally or by a trap), every borrow it lent; a use afterwards a defined trap.
+- (b) Reference counts, as pyi's C API proxies: released at the count's zero, so a flat world may keep one by counting.
+- *Recommended: (a)*: the ruling's `borrow`; a flat world that keeps a managed object asks for an `own` handle.
+
+**DECISION CR8-B7: a lone surrogate where scalar values are required.**
+- (a) **A defined trap at the lift**, its message naming the code unit, its byte offset and the receiving world.
+- (b) Each lone surrogate replaced by U+FFFD (lossy, never a trap).
+- *Recommended: (a)*, the ruling's.
+
+**DECISION CR8-B8: how locks are declared and checked.**
+- (a) **Per operation, `:held`, `:enter`, `:exit`; checked statically (balance and order) and performed and checked at run
+  time.**
+- (b) At run time only.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B9: the mixed program's managed world.**
+- (a) **C + Scheme**: Scheme's side as si's core forms (doc/scheme/SPEC.md §5) in a `bound.side` unit, run by si's evaluator
+  (`arbace/scm`) in the same process as CR3's evaluator, until CR7 lowers Scheme onto the core (its §18-§19).
+- (b) C + Clojure: Clojure's runtime on Go is jrt and the whole compiled executable (heavy on this VM).
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B10: where the adapters are generated.**
+- (a) **One adapter unit a boundary unit, and one Go file for every boundary unit** (`adapters.ae`), each checked byte for byte.
+- (b) A Go package a boundary unit.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B11: the C types of a signature.**
+- (a) **Declared in the boundary unit** (`:c.types`), the flat classes checked against the code's parameters: the node
+  program carries no C type.
+- (b) Taken from CR4a's structured unit (the checker's types) of the library's header.
+- *Recommended: (a) now, (b)* when a boundary is raised from a header rather than written.
+
+**DECISION CR8-B12: the boundary in the gate.**
+- (a) **Its own step, `core-bound`, `:full`** (`bin/core-kernel bound && bin/core-kernel bound-sample`: the checker, the
+  generated files, the library's tests both ways, the mixed program and the controls), as `core-attach` is.
+- (b) Inside `core-kernel`'s default run.
+- *Recommended: (a).*
+
+### 20.10 As built, and the light proof (queue 685, 2026-12-17)
+
+Built on branch `cr8-685-1217` (the VM, arm64, stage 0 the tools' host, every probe under `ulimit -v` 8 GiB and GOMEMLIMIT
+3 GiB, at most 2 threads). Each choice of §20.9 carried is its recommendation; none is ruled.
+
+- **The dialect's definitions**, `test/core/bound.edn` (12 operations, the interface types); `test/core/dialects.edn` has
+  `"bound"` appended at its end, version 1 at its definitions' SHA-256. `arbace.kernel.enc` takes a table of
+  `def-tables-own` into a dialect's definitions only when the dialect has operations there, so no other dialect's SHA-256 moved
+  (`bin/core-kernel enc`: 61 checks, the one more the `bound` row).
+- **The checker and generator**, `arbace/kernel/bound.ae` (`bin/core-kernel bound`, `bound-gen`, `bound-raise NAME OUT`).
+- **The runtime**, `go/arbace/corebound/bound.ae` (hand-written), and **the generated adapters**,
+  `go/arbace/corebound/adapters.ae`: 11 adapters (5 signatures of bzip2's, 6 of the mixed program's, one an export), then
+  each boundary unit's type (`Bzip2`, `Mixed`): `NewX` (its locks declared, its flat resources' drops, its functions
+  resolved), `New_R` per flat resource, `I_F` per import (its `:held` checked, its `:enter` events, its `:exit` events
+  deferred), `X_F` per export, and `Imports`, `Sig`, `Invoke`, the generic call a managed world's glue makes.
+- **The boundary programs**, `test/core/bound/`: `bzip2.core` (the boundary unit; its flat world the library's committed node
+  program `go/arbace/clib/bzip2/nodes.ae`, raised at run time: 1,167 top-level operations, 7.5 MB of text, 4.8 s, 1.34 GB),
+  `mixed.c` and its node program `mixed.nodes` (built without musl: `CI_NO_MUSL=1 bin/ci nodes`), `mixed.core` (three units:
+  the C side raised, the boundary unit, the Scheme side's `bound.side`), `mixed.out` (the program's output), and each
+  program's adapter unit `NAME-adapters.core`.
+- **The driver**, `tools/boundrun/main.go`, built with the packages it needs by `bin/lib/core/bound-build` (repr/go's lines
+  layout, TamaGo's go, `.tmp/core-bound`, keyed); `bin/lib/core/bound-sample` runs the proof (`bin/core-kernel
+  bound-sample`). The gate step `core-bound` (`:full`, CR8-B12 (a)) is appended at the end of `test/gate/steps.edn`.
+
+**The check** (`bin/core-kernel bound`, 2026-12-17 14:58:45-14:58:52 UTC, 7.1 s, 1.40 GB): 18 judged, 0 failed. Each program
+whole (operations defined, keys current, classes, locks), its CR6 round trip (bzip2.core 3,375 bytes of text, 2,393 encoded;
+mixed.core 37,974 and 13,976), its text, its adapter unit and adapters.ae the generator's byte for byte; nine static controls,
+each refused with its message:
+
+| control | the change | refused |
+|---|---|---|
+| lock-not-released | `BZ2_bzCompress`'s `:exit` emptied | `bound.import BZ2_bzCompress: lock c/thread acquired and not released` |
+| lock-order | `scm_apply1` holding `c/thread`, acquiring `scheme/machine` | `acquires lock scheme/machine (order 1) while holding c/thread (order 2)` |
+| release-not-held | `BZ2_bzCompressEnd` releasing `c/thread` | `releases lock c/thread, not held` |
+| stale-key | `BZ2_bzDecompress`'s `:decl-key` zeros | `stale: its declaration's by-name key is b54f716a..., the import records 0000...` |
+| no-declaration | an import of `pybz2_nope` | `the flat world has no declaration [:fn "pybz2_nope"]` |
+| classes | `BZ2_bzCompressEnd` given a second parameter | `its signature lowers to 2 flat values [i64 i64], the code takes 1 [i64]` |
+| not-an-itype | `c_use_kept`'s parameter `int` | `int is not an interface type` |
+| defined-in-world | the export named `c_map_sum` | `the flat world defines c_map_sum: an export answers a declaration` |
+| adapters-follow-signature | `BZ2_bzCompress`'s action declared `s64` | another adapter (`imp_bbz_stream_s64__s32`), so the committed adapters.ae is stale |
+
+**The proof** (`bin/core-kernel bound-sample`, 14:58:52-14:59:18 UTC from a cold build and raising, 25.7 s, 1.38 GB the
+raising's peak; the driver 174 MB). bzip2 1.0.8's own `make test` (its tarball by lib.conf's pin) and clib_test's case, through
+today's bridge (`clib`: the node program on ci) and through the boundary (the raised unit on CR3's evaluator, its stream an own
+handle, its input and output Go arrays pinned): 7 cases, 0 failed, each output byte for byte the other's and the tarball's.
+
+| case | bytes | clib | the boundary on CR3 |
+|---|---|---|---|
+| compress sample1.ref -1 | 32,348 | 437 ms | 856 ms |
+| compress sample2.ref -2 | 73,732 | 950 ms | 1,867 ms |
+| compress sample3.ref -3 | 235 | 2,159 ms | 4,091 ms |
+| decompress sample1.bz2 | 98,696 | 132 ms | 262 ms |
+| decompress sample2.bz2 | 212,340 | 303 ms | 588 ms |
+| decompress sample3.bz2 -s | 120,244 | 232 ms | 383 ms |
+| clib_test's TestBzip2 (-9 and back) | 60 | 1 ms | 4 ms |
+
+With `BOUND_VIA=clib,unit,nodes` (14:55:52-14:56:09 UTC) the boundary over the node program on ci gave the same bytes in
+clib's times (418, 915, 2,133, 127, 292, 237 ms): the adapters cost nothing measurable; CR3's evaluator is the factor 2.
+Then the table's controls (an own `bz_stream` freed twice, used after its free, an `s32` out of range, a view past the
+resource's 80 bytes), each refused, and no handle live at the end.
+
+The mixed program, C + Scheme as one core program: the Scheme side (si's runtime) calls six C functions through the boundary
+(pinned bytes, copied bytes, a string in and a cstring out, a borrow of a Scheme procedure that C calls back through the export
+`scm_apply1`); its output, 6 lines, is `mixed.out` byte for byte with the C side on CR3's evaluator and on ci. Then the runtime's
+controls, each refused: a borrow kept by C and used after its call (`bound.export scm_apply1: borrow handle 1 (proc) used after
+its call returned`), a lone surrogate into Scheme (`bound.import c_greeting: a lone surrogate U+D800 at byte 5 of a string for
+scheme, which requires Unicode scalar values`), an own pin freed twice, a borrow dropped, an import called without
+`scheme/machine` held, an acquire out of order; after them the program goes on (`c_map_sum` of the identity over 1..4 is 10)
+and no handle is live.
+
+**The core's checks** before and after, all green: `check` (7 samples, 2 pairs, 46 controls), `enc` (60 checks before, 61
+after), `units` (12), `c-sample` (20), `flat-sample` (5), `attach check` (18); before 14:27:15-14:27:58 UTC, after
+14:57:08-14:57:46 UTC.
+
+**Not yet on the boundary**: `go/arbace/pybz2` still calls `clib` (CR8-B2 (a): the main host's step below); the aggregates;
+`f32`, `f64` and `char` (lowered by the table, no import takes one); `(bytes "HEX")` as data (CR8-B5: no unit holds bytes yet);
+an import's result of `string`, `bytes` or a handle; an export's parameters beyond integers, bools and borrows of managed
+objects; a world of more than one thread. The Scheme side runs on si's runtime, not on the core (CR7, §18-§19).
+
+**For the main host (x86_64)**: the step itself, `bin/core-kernel bound && bin/core-kernel bound-sample`, then
+`BOUND_VIA=clib,unit,nodes bin/core-kernel bound-sample bzip2`; CR8-B2's move, `go/arbace/pybz2` onto `corebound.Bzip2` (its
+seven calls the generated `I_` methods, its stream an own `bz_stream`, its blocks pinned, the GIL its `py/gil`), with test_bz2
+compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
+`:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).

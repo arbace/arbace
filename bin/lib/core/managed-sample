@@ -1,0 +1,80 @@
+#!/bin/bash
+# bin/core-kernel managed-sample: the core's evaluator of the managed and control dialects (doc/core/SPEC.md §19.8) on its two
+# samples and its controls. test/core/kernel/managed-sample.sps (Scheme: escapes out of and re-entries into dynamic-wind, a
+# continuation re-entered into an argument, call/cc as a value, several values through a continuation, a thunk forced
+# re-entrantly, delay-force's chain, raise-continuable, guard's re-raise through a wind, a generator on call/cc, a deep
+# recursion) dumped by si's light driver, lowered (arbace.kernel.scheme lower), run by tools/managedrun, its stdout and status
+# si's (managed-sample.out, si's run recorded on this host; si runs it again here too). test/core/kernel/managed-oneshot.core
+# (a generator on :one captures inside a dc.wind, obj's and lazy's families) on iter.Pull's coroutines and on the heap frames
+# (--one-shot heap), each giving managed-oneshot.out. The controls, each to be found: a one-shot continuation resumed twice
+# (both routes: the trap, status 72); the wind's after emptied (as an evaluator that does not run it when a yield leaves the
+# wind: the output differs); lazy.force :non-thunk :trap of a value (the trap); obj.set of a field not :mutable (the trap); the
+# Scheme sample run with the re-entrant force's first value overwritten (R7RS's rule broken: the output differs). Exit 1 on a
+# failure.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+"$root/bin/lib/core/managed-build" --ensure || exit 1
+k=$root/test/core/kernel w=$root/.tmp/core-managed/sample mr=$root/.tmp/core-managed/managedrun
+pp=$root/.tmp/si/psyntax.pp.ss si=$root/.tmp/si/si-light
+rm -rf "$w"; mkdir -p "$w"
+fails=0 n=0
+ok() { n=$((n+1)); echo "   ok   $1"; }
+bad() { n=$((n+1)); fails=$((fails+1)); echo "   FAIL $1"; }
+export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
+[ -x "$si" ] && [ -f "$pp" ] || { echo "managed-sample: si's light driver is not built (bin/si light)" >&2; exit 1; }
+# the Scheme sample
+(cd "$k" && timeout 120 "$si" --pp "$pp" --lib "$root/scheme/lib" --aot-dump "$w/managed-sample.dump" managed-sample.sps < /dev/null > "$w/dump.out" 2>&1) \
+  || { bad "managed-sample.sps: si's dump failed ($w/dump.out)"; }
+arbace_tool -m arbace.kernel.scheme lower "$w/managed-sample.dump" > "$w/managed-sample.core" || bad "managed-sample: the lowering failed"
+run() { # NAME EXPECTED-RC OUT -- managedrun args: the run's stdout and stderr into $w/NAME.{out,err}, its status echoed
+  local nm=$1; shift
+  (cd "$k" && timeout 120 "$mr" "$@" > "$w/$nm.out" 2> "$w/$nm.err" < /dev/null); echo $?
+}
+rc=$(run sample --pp "$pp" --lib "$root/scheme/lib" "$w/managed-sample.core" managed-sample.sps)
+(cd "$k" && timeout 120 "$si" --pp "$pp" --lib "$root/scheme/lib" managed-sample.sps > "$w/si.out" 2>&1 < /dev/null); src=$?
+if [ "$rc" = 0 ] && cmp -s "$w/sample.out" "$k/managed-sample.out" && cmp -s "$w/si.out" "$k/managed-sample.out" && [ $src = 0 ]; then
+  ok "managed-sample.sps on the evaluator: si's stdout ($(wc -l < "$k/managed-sample.out") lines) and status 0, si's run the same"
+else bad "managed-sample.sps: status $rc (si $src), stdout $(cmp -s "$w/sample.out" "$k/managed-sample.out" && echo as || echo NOT as) recorded ($w)"; fi
+# the one-shot sample, both routes
+for r in coro heap; do
+  rc=$(run oneshot-$r --one-shot $r "$k/managed-oneshot.core" managed-oneshot)
+  if [ "$rc" = 0 ] && cmp -s "$w/oneshot-$r.out" "$k/managed-oneshot.out"; then ok "managed-oneshot.core, --one-shot $r: $(cat "$w/oneshot-$r.out")"
+  else bad "managed-oneshot.core, --one-shot $r: status $rc, $(head -c 200 "$w/oneshot-$r.out" "$w/oneshot-$r.err")"; fi
+done
+# the controls: each a mutation of a sample, found by a trap (status 72 and its message) or by the output's difference
+mutate() { # NAME FROM TO FILE: FILE with FROM (once, required) replaced by TO into $w/NAME.core
+  python3 -c 'import sys
+s=open(sys.argv[4]).read(); a=sys.argv[2]; b=sys.argv[3]
+assert s.count(a)>=1, "control "+sys.argv[1]+": its text is not in the sample"
+open(sys.argv[5],"w").write(s.replace(a,b,1))' "$1" "$2" "$3" "$4" "$w/$1.core"
+}
+trapped() { # NAME ROUTE MESSAGE WHAT
+  local rc; rc=$(run "$1-$2" --one-shot "$2" "$w/$1.core" managed-oneshot)
+  if [ "$rc" = 72 ] && grep -q "trap: $3" "$w/$1-$2.err"; then ok "control $4 (--one-shot $2): found, status 72: $(cat "$w/$1-$2.err")"
+  else bad "control $4 (--one-shot $2): not found (status $rc, $(head -c 200 "$w/$1-$2.err"))"; fi
+}
+differs() { # NAME ROUTE WHAT
+  local rc; rc=$(run "$1-$2" --one-shot "$2" "$w/$1.core" managed-oneshot)
+  if ! cmp -s "$w/$1-$2.out" "$k/managed-oneshot.out"; then ok "control $3 (--one-shot $2): found, the output $(head -c 60 "$w/$1-$2.out")"
+  else bad "control $3 (--one-shot $2): not found, the output as the sample's"; fi
+}
+mutate twice '(op [%l] place.cell-get [%loopc]' '(op [%again] dc.resume [%kk %u] :id 103)
+                  (op [%l] place.cell-get [%loopc]' "$k/managed-oneshot.core"
+for r in coro heap; do trapped twice $r "a one-shot continuation resumed twice" "a one-shot continuation resumed twice"; done
+mutate no-after '(op [%b] core.call-indirect [%display %gt] :attrs {:tail true} :id 31)' '(op [%b] core.undef [] :id 31)' "$k/managed-oneshot.core"
+for r in coro heap; do differs no-after $r "the wind's after not run when a yield leaves it"; done
+mutate force-value '(op [%f3] lazy.force [%lv]' '(op [%f3] lazy.force [%five]' "$k/managed-oneshot.core"
+trapped force-value coro "lazy.force of a value that is no thunk" "lazy.force :non-thunk :trap of a value"
+mutate set-immutable '(op [%st] obj.set [%pt %nine] :attrs {:field 1}' '(op [%st] obj.set [%pt %nine] :attrs {:field 0}' "$k/managed-oneshot.core"
+trapped set-immutable coro "obj.set of field 0 of point, which is not mutable" "obj.set of a field not :mutable"
+# R7RS 4.2.5's rule broken (forceFrame writing over a value a force within wrote first: MANAGEDRUN_CONTROL=force-overwrite,
+# a control's switch of managedrun): the Scheme sample's re-entrant force then gives 10, not 6
+(cd "$k" && MANAGEDRUN_CONTROL=force-overwrite timeout 120 "$mr" --pp "$pp" --lib "$root/scheme/lib" "$w/managed-sample.core" managed-sample.sps \
+   > "$w/reforce.out" 2> "$w/reforce.err" < /dev/null)
+if ! cmp -s "$w/reforce.out" "$k/managed-sample.out"; then
+  ok "control a re-entrant force's first value overwritten: found, $(diff "$w/reforce.out" "$k/managed-sample.out" | grep '^<' | head -1)"
+else bad "control a re-entrant force's first value overwritten: not found"; fi
+echo "core.kernel managed-sample: $n judged, $fails failed"
+[ $fails = 0 ]
