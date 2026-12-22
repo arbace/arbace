@@ -165,6 +165,13 @@ public class FxOrderFinally {
   public static String tUpdateThrowsUndeclared() {
     try { for (int i = 0; i < 3; i += undeclared()) { try { declares(i); if (i < 9) continue; } catch (Checked e) { p("caught"); break; } } } catch (Throwable e) { p(e instanceof Checked ? "C" : "no"); } return end();
   }
+  // a division by zero of a primitive local alone throws
+  public static String tUpdateDividesByZero() {
+    int z = 0; try { for (int i = 1; i < 6; i /= z) { try { if (i < 9) continue; } catch (ArithmeticException e) { p("caught"); break; } } } catch (ArithmeticException e) { p("AE"); } return end();
+  }
+  public static String tUpdateRemainderOfZero() {
+    int z = 0; try { for (int i = 1; i < 6; i %= z) { try { if (i < 9) continue; } catch (ArithmeticException e) { p("caught"); break; } } } catch (ArithmeticException e) { p("AE"); } return end();
+  }
 
   // the update runs when the monitor a continue left is free again (14.19)
   static final Object LOCK = new Object();

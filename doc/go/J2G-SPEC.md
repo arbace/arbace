@@ -2429,7 +2429,7 @@ right side (JLS 15.26: the array reference and index of `a[i] = f()` are evaluat
 `f()`).
 
 **As corrected (branch j2g-order-1222, 2026-12-22).** The two rules above decided from the nodes alone, and four orders of
-Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (229 steps, each a string in
+Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (243 steps, each a string in
 which every operand says its name, the answers java 26's); `bin/j2g-check order --controls` runs them, with each rule below
 taken back in a copy.
 

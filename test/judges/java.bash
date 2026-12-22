@@ -4,11 +4,11 @@
 # reference (CORPUS.edn) and the known rows (CORPUS-known.edn); (c)'s guard, and the reader's unit form for every file
 # (queue 871, item 324, ruled by the user 2026-12-21), with repr/java's read without javac and its printer on stage 0; the
 # unnamed package's namespace file `_.ae` (item 338, ruled by the user 2026-12-21), its files loaded through it.
-# JUDGES_BASE=REV: the cases against REV's arbace/repr/java/roundtrip.ae, names.ae (the unit form's writer), print.ae and
+# JUDGES_BASE=REV: the cases against REV's arbace/repr/java/roundtrip.ae, names.ae (the unit form's writer), print.ae, convert.ae and
 # arbace/repr/java.ae (write-output, which writes the namespace files).
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
-judges_overlay arbace/repr/java/roundtrip.ae arbace/repr/java/names.ae arbace/repr/java/print.ae arbace/repr/java.ae
+judges_overlay arbace/repr/java/{roundtrip,names,print,convert}.ae arbace/repr/java.ae
 d=$scratch/java; mkdir -p "$d/e1" "$d/e2" "$d/f1" "$d/f2" "$d/g1" "$d/g2" "$d/full" "$d/lines"
 printf ';; read from p/A.java\n' > "$d/e1/A.ae"; cp "$d/e1/A.ae" "$d/e2/A.ae"
 printf ';; read from p/A.java\n(in-ns (quote p))\n(defclass A)\n' > "$d/f1/A.ae"; cp "$d/f1/A.ae" "$d/f2/A.ae"; cp "$d/f1/A.ae" "$d/g1/A.ae"
@@ -129,6 +129,18 @@ for t in one two; do
   ae -m arbace.repr.java read --no-javac "$l/f$t" "$l/$t" > "$l/read-$t.log" 2>&1; st=$?
   p=$([ $t = one ] && echo __class.ae || echo p.ae)
   judge "files that go to one name are refused by name, nothing written: $p ($st)" \
-    "$([ $st != 0 ] && grep -q "files that go to one name: $p from .*$t/.* and " "$l/read-$t.log" && [ ! -e "$l/f$t/$p" ]; echo $?)"
+    "$([ $st != 0 ] && grep -q "files that go to one name: $p from .*$t/.* and " "$l/read-$t.log" && [ ! -e "$l/f$t" ]; echo $?)"
 done
+# `_` is a keyword since Java 9: no package's name and no type's (until then `package _;` became the unnamed package's form)
+while IFS='|' read -r t what text; do
+  mkdir -p "$l/$t"; printf '%b' "$text" > "$l/$t/K.java"
+  ae -m arbace.repr.java read --no-javac "$l/f$t" "$l/$t" > "$l/read-$t.log" 2>&1; st=$?
+  judge "_ as a name is refused by name: $what ($st)" \
+    "$([ $st != 0 ] && grep -qF "$what: _ is a keyword, no name" "$l/read-$t.log" && [ ! -e "$l/f$t/K.ae" ] && [ ! -e "$l/f$t/a" ]; echo $?)"
+done <<'NAMES'
+k1|package _|package _;\nclass K {\n}\n
+k2|package a._.b|package a._.b;\nclass K {\n}\n
+k3|class _|class _ {\n}\n
+k4|class _|class K {\n  interface _ {\n  }\n}\n
+NAMES
 judges_end

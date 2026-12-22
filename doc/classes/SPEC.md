@@ -1464,7 +1464,10 @@ nothing of the unnamed package before), with no `(ns _)` beforehand, as a packag
 alone, its `(in-ns '_)` makes a namespace that refers nothing ("Unable to resolve symbol: defclass"). A module's file
 (`module-info.java`, whose unit form is its `defmodule`) is of no package: no namespace file loads it, and a module's file
 alone gets none. A file `_.java` of the unnamed package, whose name the namespace file takes, becomes `__class.ae`, as
-`_class` is appended to a taken name above; that one is a recommendation, for the user.
+`_class` is appended to a taken name above; that one is a recommendation, for the user. Two files that would still go to one
+name are refused by name before anything is written: `_.java` beside `__class.java`, and, though Java allows it (JLS 7.1), a
+file `p.java` of the unnamed package beside a package `p`, whose namespace file is `p.ae`. `_` as a package's or a type's own name,
+a keyword since Java 9 (JLS 3.9), is refused by name.
 
 ### 9.2 Declarations before code, and cycles
 
