@@ -165,7 +165,8 @@ dd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/desc.ae" "$t/desc.java" 2>&1 | grep
 got=$(dd "$root/test")
 if [ "$got" = "$want" ]; then ok "descriptions: a // line comment opens no block comment (Test1b.java's commented-out @test)"; else no "descriptions: $got"; fi
 # its mutant guarded as §8's (java-javac-1220's fix round, the review's L4): sed's status, exactly one line changed, and a
-# run that read the commented-out description ([["test" "2"] ...: java.check loaded and run, no error in place of it)
+# run that read the commented-out description (the regex reads it as [["test" "2 // *"] ...: java.check loaded and run, no
+# error in place of it)
 mkdir -p "$t/mutd/java"
 if ! sed -E 's/\(for \[c \(block-comments text\)/(for [c (re-seq #"(?s)\/\\*.*?\\*\/" text)/' "$root/test/java/check.ae" \
      > "$t/mutd/java/check.ae" 2> "$t/mutd/sed.err"; then
@@ -174,7 +175,7 @@ else
   nd=$(diff "$root/test/java/check.ae" "$t/mutd/java/check.ae" | grep -c '^>')
   got_m=$(dd "$t/mutd")
   if [ "$nd" != 1 ]; then no "the control regex: the mutant changes $nd lines, not one"
-  elif ! printf '%s\n' "$got_m" | grep -qF '[["test" "2"]'; then
+  elif ! printf '%s\n' "$got_m" | grep -qF '[["test" "2 '; then
     no "the control regex: the mutant did not read the commented-out description: $(printf '%s\n' "$got_m" | head -2 | tr '\n' '|')"
   elif [ "$got_m" != "$want" ]; then ok "the control regex: the mutant fails (it reads the commented-out description)"
   else no "the control regex: the mutant passes"; fi
