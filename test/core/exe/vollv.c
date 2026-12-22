@@ -99,4 +99,15 @@ int L1_switch(void) { switch (g) { case 1: return 1; } return 0; }
 int L1_generic(void) { return _Generic(g, int: g, default: 0); }
 int L1_auto(void) { __auto_type x = g; return x + x; }
 int L1_builtin(void) { return __builtin_expect(g, 0); }
+typedef volatile int vi; union tu { vi x; long l; } tu; union tv { struct { vi y; } s; long l; } tv; struct ts { char c; vi m; int plain; } ts[2]; long sink; void use(int);
+int L5S5_union(union tu *p, int v) { p->x = v; tu.x = v; tu.x += 2; p->x++; tv.s.y = v; return p->x + tu.x + tv.s.y; }
+int L2S5_literal(int v) { vi *p = &(vi){ 1 }; *p = v; (vi){ 2 } = v; return *p + (vi){ 3 }; }
+int L3S4_addrderef(int v) { *&g = v; *&arr[1] = v; (*&arr)[2] = v; *&*&g += 1; return *&g + (*&arr)[2]; }
+int L4_comma(int v) { int x = (0, g); x += (v, arr[1]); (v, g) ? use(1) : use(2); return x + (0, g); }
+int L2S2_vla(int n, int v) { vi l[n][n]; l[1][1] = v; vi (*q)[n] = l; q[0][1] = v; return l[1][1] + q[0][1]; }
+int L1S1_vlaptr(int n, vi (*p)[n], int v) { p[1][0] = v; return p[1][0]; }
+int L6_reads(int v) { int x = g; long y = g; if (g) x++; switch (g) { case 1: x++; } while (g > v) x++; use(g); return x + y; }
+int L6_operands(int v) { sink = -g + !g + (g && v) + (long) g + __builtin_expect(g, 0); return ({ g; }); }
+int L3S2_incdec(vi *p) { ++*p; (*p)--; return *p; }
+int L2S2_arrmember(int i, int v) { ts[i].m = v; (&ts[i])->m += v; return ts[i].m; }
 int main(void) { return 0; }

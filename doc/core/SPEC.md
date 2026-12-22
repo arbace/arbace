@@ -1186,7 +1186,7 @@ volatile object, of the part alone; a bit-field's store one `bst` (the read of i
 complex object one `copy`, read once; an initializer's zeroing and each of its stores. `sizeof`, `typeof` and `&` make none.
 
 **LLVM IR.** `load volatile` and `store volatile` are the same marks on the direct path (`arbace.kernel.llvm.emit/as-volatile`); the
-composed path's C has the qualifier, so both give the same bytes. A volatile `llvm.memcpy` or `llvm.memset` is a call, which no pass drops.
+composed path's C has the qualifier, so both mark the same accesses. A volatile `llvm.memcpy` or `llvm.memset` is a call, which no pass drops.
 
 **Rust (c2r).** In a module (the kernel profile) `core::ptr::read_volatile` and `write_volatile` for every volatile lvalue, READ_ONCE's
 and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is known by name. A program's are still plain (CS-volatile-6). A bit-field reads its run's bytes, and writes them after a read; an old value
@@ -1221,7 +1221,7 @@ volatile accesses are plain in them until each is built again.
 
 **The checks.** `core-kernel passes check` on volatile-sample (45 accesses in 15 functions, the same and in order after the passes; a plain
 load beside one still shared) and the mutants `volatile-drop`, `volatile-merge`, `volatile-move`, `volatile-slot`;
-`native-exe-sample`'s volsig (a loop waits for what a SIGALRM handler writes; `volatile-merge` never ends) and vollv (92 lvalue forms
+`native-exe-sample`'s volsig (a loop waits for what a SIGALRM handler writes; `volatile-merge` never ends) and vollv (102 lvalue forms
 against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c2r-volatile.c, its counts pinned, its
 plain printing refused by them; the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends).
