@@ -4664,8 +4664,15 @@ with `:decline`, until nothing more is declined:
 - an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
   pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
 - a parameter of a function left machine (cf2g's), or of one a machine function calls;
-- a shape this step does not print (`:out`, the slices, `:unused`) or a target that is no Go struct (a scalar, a union): declined
-  before the raising (`refs/printable`).
+- a shape not printed yet (the slices, `:unused`) or a target of no Go value a pointer can name (a union, a structure of no Go
+  struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
+**Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
+floating type beside a structure). `:out` is printed as `:ref-mut` is, a `*T` to the caller's Go variable, `*p = v` its store: Go's
+pointer form, never the result form (the function's type changed, its stores returned). The pointer form is right on every path,
+the ways that do not return too (longjmp, exit: the review of cfacts-1222's H5, where `:out` was claimed for a store such a way
+follows); the result form is a printer's rewrite of a later slice, when cfacts' `:out` holds on those ways. A scalar target
+(`int *`, `long *`, `double *`) is a Go `*int32`, `*int64`, `*float64`: `*p` read and written, the caller's `&x`, `&a[k]`.
+
 *Who else calls it* (the review of step 1, H1). cfacts is asked with `:reserved?` the names something outside the unit calls all
 the same: the builder's library names and every name musl defines (`arbace.c.runtime/library`'s `:by-name`), for musl's own code
 calls them by name (alarm calls setitimer, sleep nanosleep): a program's own definition of one keeps its signature
@@ -4676,7 +4683,8 @@ is no printed parameter's argument: cfacts' `place-fate` over the uses less thos
 and so, in the same closure, every parameter given an object a declined parameter was given (`refs/crt-declines`): a chain of
 them settles in one round, not one round a link. The row says `refs rounds: N`. Past 16 rounds, or cfacts asked 32 times by
 `refs/settle`, nothing is printed: the program is raised as with the switch off, never with the last round's declines pending.
-*cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`.
+*cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`; so does a
+failure of what is read off its answer (the arguments, `crt-declines`): the faults ref-cfacts-throw and ref-refs-throw plant them.
 
 A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
 shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
@@ -4686,10 +4694,14 @@ may give null. A `*p` of a nil `p` is undefined in C and a fault in ci; Go panic
 program has no answer.
 
 **The controls**: cgo-controls' refs rows (test/core/kernel/cgo-refs.txt: each fixture raised with the switch on, goi 0, built,
-its run ci's, its `Go pointers:` recorded): cgo-refs-struct.c; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
+its run ci's, its `Go pointers:` recorded): cgo-refs-struct.c; cgo-refs-out.c (twelve parameters printed: `:ref` and `:ref-mut`
+of int, long and double, swap's two, `:out` of int, float and a structure, passed on by both; read_g's not, a static object
+given); cgo-refs-order.c (an object read beside a call that writes it through a printed parameter, in the caller and in a callee:
+the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members, a member array's element, an array member and a
+row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
 program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
 and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-struct.c again with the
-fault ref-cfacts-throw (off). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
+faults ref-cfacts-throw and ref-refs-throw (off). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
 printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
 (its argument also kept: declined by cgo, the object in crt's frame) not. Printed with the switch on, built and run, its output and
 status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where null was given: the run differs from ci's.
@@ -4703,6 +4715,7 @@ status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where nul
 | an argument evaluated before a later call | `t1 := f(&b)` | in place | cgo keeps C's order (§14.3), binding what a later call may change |
 | an object any other part of the program reaches by its address | crt's frame (P1), its callees' parameters declined | a Go variable | its address goes where cgo prints no Go pointer (a static, a call through a pointer) |
 | `printf` and every libc call | through ci (`cfN`) | `fmt.Printf` | cgo's tier, not a rung |
+| `:out` | `*T`, the caller's `&x` | a result (r3's `scan` returns two; `halvings` keeps its pointer) | the result form waits for an `:out` sound on the ways that do not return |
 | a `:ref` written | the same `*S` | `*S` | Go's pointer has no `const`: cfacts' `:ref` and `:ref-mut` differ only for Rust (the mutant "a written parameter taken as `:ref`" fails no Go row) |
 ### 15.8 The proof and the sample
 

@@ -85,7 +85,7 @@
 ;; address not rounded; cgo-var-struct.c), and cx-real, cx-annex,
 ;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c); §15.7.2's ref-null (a null
 ;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), ref-cfacts-throw (cfacts failing,
-;; arbace.kernel.cgo.refs/answer) and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
+;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing) and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -2027,8 +2027,8 @@
   (swap! (:declined (:refs *ctx*)) conj k)
   (machine! why))
 
-(defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct." [to]
-  (list '* (or (agg-g to) (machine! "a Go pointer to a target of no Go struct"))))
+(defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct or Go scalar." [to]
+  (list '* (or (agg-g to) (place-g to) (machine! "a Go pointer to a target of no Go value"))))
 
 (defn- ref-address
   "The Go pointer to the object at place p given to printed parameter k: &x of a Go variable, its element or member; an object in
@@ -4272,9 +4272,13 @@
         ;; the reference rungs (*refs*, arbace.kernel.cgo.refs): cfacts' shapes the printer takes, settled with cfacts; then the
         ;; program raised, and asked again without what the raising could not print (a parameter whose function, or a caller of it,
         ;; is left machine; an argument it cannot make a Go pointer), until nothing more is declined
-        target-ok? (fn [t] (let [to (:to (ctype t))]
-                             (boolean (and to (= :struct (:k (chk/unq to))) (not (frame-only? to))
-                                           (try (agg-g to) (catch arbace.lang.ExceptionInfo _ nil))))))
+        ;; a structure of a Go struct (step 1), or an integer or floating scalar (step 2): Go's own value, a Go pointer to it
+        target-ok? (fn [t] (let [to (:to (ctype t)) u (when to (chk/unq to))]
+                             (boolean (and u (not (frame-only? to))
+                                           (case (:k u)
+                                             :struct (try (agg-g to) (catch arbace.lang.ExceptionInfo _ nil))
+                                             (:char :schar :uchar :short :ushort :int :uint :long :llong :ulong :ullong :float :double) true
+                                             false)))))
         ;; the names something outside the unit calls all the same: musl's, which its own code calls by name (§15.7.1's Limits),
         ;; and the builder's library names
         reserved? (let [^java.util.HashMap bn (:by-name lib)] (fn [nm] (or (contains? build/builtin-aliases nm) (boolean (and bn (.containsKey bn nm))))))
@@ -4285,17 +4289,19 @@
                                 (loop [declined #{} n 0]
                                   (if (> n 16)
                                     (off "16 rounds, a parameter still declined")
-                                    (let [st (try (binding [*ctx* ctx] (or (refs/settle unit target-ok? declined reserved?) :cap))
+                                    ;; cfacts' answer, the arguments and the objects in crt's memory: any failure prints nothing
+                                    (let [st (try (binding [*ctx* ctx]
+                                                    (if-let [[ps d] (refs/settle unit target-ok? declined reserved?)]
+                                                      (let [pm (refs/printed ps) args (refs/arguments unit pm)]
+                                                        ;; every parameter given an object that stays in crt's memory, at once (a chain in one round)
+                                                        [ps d pm args (remove d (refs/crt-declines unit pm args))])
+                                                      :cap))
                                                   (catch Exception e (str "cfacts failed: " (.getMessage e))))]
                                       (cond
                                         (string? st) (off st)
                                         (= :cap st) (off "cfacts asked 32 times, a parameter still declined")
                                         :else
-                                        (let [[ps d] st
-                                              pm (refs/printed ps)
-                                              args (refs/arguments unit pm)
-                                              ;; every parameter given an object that stays in crt's memory, at once (a chain in one round)
-                                              cd (remove d (refs/crt-declines unit pm args))]
+                                        (let [[ps d pm args cd] st]
                                           (if (seq cd)
                                             (recur (into d cd) (inc n))
                                             (let [rx {:params pm :args args :declined (atom #{}) :answer ps}

@@ -1,6 +1,6 @@
 // cgo's reference rungs, step 1 (doc/core/SPEC.md §15.7.1, refs-go-1222): a pointer parameter to a structure, :ref or :ref-mut
 // in cfacts' answer, printed as Go's *T of the Go struct, the object a Go variable; with :null a pointer that may be nil. Each
-// parameter's answer (core.cfacts' form) beside it; the functions printed with Go pointers are named in cgo-refs.edn.
+// parameter's answer (core.cfacts' form) beside it; SPEC §15.7.2 names the parameters printed with Go pointers.
 #include <stdio.h>
 #include <stdlib.h>
 
