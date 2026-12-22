@@ -26576,7 +26576,7 @@ and in the digest, where a target's value holds what is made of it (OCaml's and 
 A Scheme program's units and a Python module's code objects are operations of one file, numbered through it (values `%N`, operations'
 and blocks' ids): an edit of one moves every later one's numbers. The compiler reads the ids (a control point's memo, an event's place,
 a refusal's text), so §32.7's key, which strips them, is not a store's key. As cgo's (§39.6, CR6-S2 (c)), such a unit is compiled in
-its own numbers (values and ids from a base above any program's, in the order the unit names them) and as it stands; the first is kept
+its own numbers (values and ids from a base above any program's, in the order of their numbers: 39.12.7) and as it stands; the first is kept
 by the own-numbered text only when the two give the same forms, else the unit is kept by its text as it stands (and its own key holds
 a mark that says so). A refusal is always the unit's as it stands. OCaml's, JavaScript's and Haskell's units are files of their own,
 numbered from their own start, and are keyed by their bytes.
@@ -26671,3 +26671,49 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
   recorder. F4 is reachable through Python's key and value (a code object's names are in its function); JavaScript's package holds
   no constant's text (it reads it from the unit at run time) and its key is the file's bytes, so its row asks only the storeless
   package.
+
+#### 39.12.7 The non-author review's round
+
+- **F1 (HIGH), the order of a closure's values.** managedc's `frame-closure` and `captured` sorted a closure's free values by text (`%10`
+  before `%9`), so the compiled text moved with how many digits a number has. Own numbers all have nine digits, so the own text was ordered
+  otherwise: a store made by one program hit on another with the env's values swapped. The cure is in two places:
+  - **In the compiler** (a commit of its own, 4a4bda54e2): `managedc/value-order` orders `%N` by N as a number, then by what follows the
+    digits, and a named value after every numbered one. The mutant `free-by-text` gives the old order. No committed file holds managedc's
+    compiled text, and the samples' six commands give main's packages byte for byte.
+  - **In the store:** own numbers are given in the order of the numbers (values by N, ids by id), not in the order the unit names them.
+    Most units name their values out of that order (73 values in scheme-sample's library), so with own numbers by first appearance the
+    own text kept a unit only where f(own) = f(op) happened to hold.
+  - **The guard** (`out-of-order`): a unit whose own numbers would put a value out of its number's order is never kept, said with the
+    count. It can fire only if own-numbers is wrong: the store's mutant `:appearance` (the old own numbers) sets it off, and
+    `:appearance-unguarded` says nothing.
+  - **Built, not ruled:** main asked for the guard over first appearance; ranking the numbers was built in its place. When unit-stores'
+    tip gives the same rule as a helper of store.ae, this copy is to give way to it.
+- **The audit: what orders by a value's text or a hash**, in managedc and the helpers Scheme's and Python's units go through:
+  - *cured:* `frame-closure` (managedc.ae) and `captured` (managedc.ae), both by value-order. `captured` also orders a join point's
+    `live` values (scf.block's handlers, `join-op`), which value-order therefore covers too.
+  - *names only* (no value number, or a number the own text keeps as it is):
+    - `join-op`'s set of labels and `try-body`'s map of labels: labels are attributes, kept verbatim.
+    - graph.ae's `(sort (keys pairs))`: stack depths. Its sorted map of entries: the IR's rows.
+    - table.ae's sorts: attribute keywords, holes' operand indices, and the table's generation, which no unit reaches.
+    - scheme.ae's `ref-kinds`: primitive kinds, membership only.
+    - python.ae's `called` (membership) and `frequencies` (counts looked up).
+    - managedc.ae's sets of `pend`, `upto`, `free`, `in-place`, `entered` and `:refs`: membership or filters of ordered vectors.
+    - emit.ae's `free-vars`: order of first use in the Go forms, whose names `fresh` gives in walk order.
+  - *keyed by bytes:* OCaml, JavaScript and Haskell. Haskell's `(sort-by str (globals nm))` orders global names, not values.
+- **F2, the reason of a unit never kept.** A row reads `managedstore/report!`'s stderr: each unit never kept with its reason.
+- **F3, the controls judge the real lists.** Python's code object goes through `stored-func` and JavaScript's file through `stored-package`,
+  the functions `funcs` and `emit` call, so the controls run them rather than a copy of the parts. A further row puts one code object at
+  two places of a module: two entries, each function its own name (`code3`, `code5`).
+- **F4, the tables of OCaml and Haskell.** No table names core.const (flat.edn and managed.edn renamed). The digest is cut, and the check
+  refuses the stale units; with the digest, the storeless refusal.
+- **F5, a wrong entry stops the run.** The check (ARBACE_UNIT_STORE_CHECK) runs in the managed layer (`through*`): each unit is made again
+  outside the store, a refusal as its text, and any difference throws the store's ::wrong, naming the unit and the two texts' first
+  difference. `keyed` passes everything but never up. `judged` accepts only that refusal, no longer "made again by the check".
+  store.ae's own check names the unit and removes the entry, but not the first difference: the shared code needs that if the two are to
+  say the same.
+- **F6, numbers moved under a unit kept as it stands, or refused.** Python's code object 0 (a value naming an id), and scheme-sample's
+  library refused under tables with no scf.if: each is made, then asked with its ids moved by 1000, and must give the moved one's value
+  and refusal.
+- **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
+  emit's `*mutant*`). The store's own `*mutant*` is a switch.
+

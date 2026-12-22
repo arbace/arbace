@@ -33,17 +33,22 @@
 (def ^:private compiler-nss
   '[arbace.kernel.managedc arbace.kernel.managedc.emit arbace.kernel.managedc.table arbace.kernel.managedc.graph arbace.kernel.managedstore])
 
-(def ^:private known
-  "The dynamic vars the parts hold (the mutant, the crops' data) or that a unit's compiling binds for itself."
-  '#{*st* *mutant* *kinds* *table* *t* *an* *turn* *fn* *labels* *depth* *u* *f* *p* *s* *top* *used* *async*})
+(def ^:private known-names
+  "The dynamic vars the parts hold (the crops' data) or that a unit's compiling binds for itself, by name in the compiler's namespaces; with
+  them the compiler's mutant (emit's, the part mutant). The store's own *mutant* is a switch."
+  '#{*st* *kinds* *table* *t* *an* *turn* *fn* *labels* *depth* *u* *f* *p* *s* *top* *used* *async*})
+
+(defn- known-of "Of NSS, the vars known-names names (NS/NAME), and emit's *mutant*." [nss]
+  (into #{'arbace.kernel.managedc.emit/*mutant*}
+        (for [n nss [s v] (ns-interns n) :when (and (:dynamic (meta v)) (known-names s))] (symbol (str n) (str s)))))
 
 (defn open
   "CROP's store (stage managedc-CROP), or nil. Every namespace the compiler loads is loaded before (the crop's -main runs in it); the
   switches are those of the compiler's namespaces loaded (a crop loads no graph, say). It
   records why each unit was made (:why), so that each one never kept is said with its reason (report!)."
   [crop & [opts]]
-  (let [cns (symbol (str "arbace.kernel.managedc." crop))]
-    (store/open (str "managedc-" crop) (merge {:nss (filterv find-ns (conj compiler-nss cns)) :known known :why true} opts))))
+  (let [cns (symbol (str "arbace.kernel.managedc." crop)) nss (filterv find-ns (conj compiler-nss cns))]
+    (store/open (str "managedc-" crop) (merge {:nss nss :known (known-of nss) :why true} opts))))
 
 (defn report!
   "The store's line on stderr, when there is one, then each unit never kept with its reason (the review of unit-stores-1222, F1); with
@@ -159,22 +164,42 @@
   "A unit the store cannot key (§39.1's never: a text no digest tells apart, such as a lone surrogate): made without the store, counted as
   never kept, its reason with it for the store's report."
   [st nm why make]
-  (swap! (:n st) #(-> % (update :made inc) (update :never inc)))
+  (swap! (:n st) #(-> % (update :made inc) (update-in [:never why] (fnil inc 0))))
   (swap! (:made st) conj [nm [(str "never kept: " why)]])
   (make))
 
 (defmacro ^:private keyed
-  "BODY, or (MAKE) without the store when the store refuses the unit's key (never)."
+  "BODY, or (MAKE) without the store when the store refuses the unit's key (never). Anything else, a wrong entry the first, goes on up."
   [st nm make & body]
   `(try ~@body
         (catch arbace.lang.ExceptionInfo e# (if (store/never? e#) (uncached ~st ~nm (.getMessage e#) ~make) (throw e#)))))
 
+(defn- refused? [e] (boolean (:core/managedc (ex-data e))))
+
+(defn- first-difference [^String a ^String b]
+  (let [n (min (count a) (count b)) i (or (first (filter #(not= (.charAt a %) (.charAt b %)) (range n))) n)
+        at (fn [^String x] (pr-str (subs x i (min (count x) (+ i 80)))))]
+    (str "at " i ": the entry's " (at a) ", the stage's " (at b))))
+
+(defn- through*
+  "store/through, its check (the store's :check: each kept unit made again) done here: the unit made again outside the store, a refusal
+  its text, and any difference a wrong entry (::store/wrong), which stops the run, naming the unit and the two texts' first difference."
+  [st nm parts emit]
+  (if-not (:check st)
+    (store/through st nm parts emit)
+    (let [v (store/through (assoc st :check false) nm parts emit)
+          t (try (store/text (store/bare (emit))) (catch arbace.lang.ExceptionInfo e (if (refused? e) (str "refused: " (.getMessage e)) (throw e))))
+          s (store/text v)]
+      (when-not (= s t)
+        (throw (ex-info (str "the units' store's " (:stage st) " entry of " (pr-str nm) " is not what the stage gives, first different "
+                             (first-difference s t) "; what else " (:dir st) " holds may be wrong too: remove it")
+                        {:arbace.kernel.store/wrong true})))
+      v)))
+
 (defn through
   "(emit)'s value for the unit NM, through the store when there is one. PARTS [[LABEL TEXT-OR-[:sha D]] ...]: the unit's own first."
   [nm parts emit]
-  (if-let [st *st*] (keyed st nm emit (given-form (store/through st nm parts #(kept-form (emit))))) (emit)))
-
-(defn- refused? [e] (boolean (:core/managedc (ex-data e))))
+  (if-let [st *st*] (keyed st nm emit (given-form (through* st nm parts #(kept-form (emit))))) (emit)))
 
 (defn through-own
   "(f OP)'s value for the unit operation OP, named NM, one of several of its file, PARTS the others (not the unit): kept by OP in its own
@@ -187,7 +212,7 @@
                 (store/never disorder " of its values given own numbers out of their numbers' order"))
             own (own-numbers op)
             truth (delay (f op))
-            v (store/through st [nm :own] (into [["unit" (store/text own)]] parts)
+            v (through* st [nm :own] (into [["unit" (store/text own)]] parts)
                              (fn []
                                (let [v (try (f own) (catch arbace.lang.ExceptionInfo e (if (refused? e) ::refused (throw e))))]
                                  (cond (identical? v ::refused) (do @truth {::as-it-stands true})
@@ -195,7 +220,7 @@
                                        :else {::as-it-stands true}))))]
         (given-form
           (if (and (map? v) (::as-it-stands v))
-            (store/through st [nm :as-it-stands] (into [["unit" (store/text op)]] parts) #(kept-form @truth))
+            (through* st [nm :as-it-stands] (into [["unit" (store/text op)]] parts) #(kept-form @truth))
             v))))
     (f op)))
 

@@ -243,6 +243,8 @@
                      (slurp (io/file r "test/core/managed.edn"))))
       :no-if (doseq [t ["test/core/cstruct.edn" "test/core/flat.edn" "test/core/managed.edn"]]
                (spit (io/file r t) ((replaced "{:name scf.if " "{:name scf.if-moved ") (slurp (io/file r t)))))
+      :no-const (doseq [t ["test/core/flat.edn" "test/core/managed.edn"]]
+                  (spit (io/file r t) ((replaced "{:name core.const " "{:name core.const-moved ") (slurp (io/file r t)))))
       :dialect (spit (io/file r "test/js/dialect.edn")
                      ((replaced "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits [:throws]"
                                 "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits []")
@@ -252,8 +254,8 @@
 
 (defn- judged
   "A control's row: RUN (fn [MOVED? DIR OPTS]) [TEXT STORE] of the samples, the input the part holds moved or not. The change moves the
-  storeless text; with the part cut the store gives the stale text (the wrong hit is real), and the check refuses it or makes the
-  storeless text (a compiler's failure); with the part, the storeless text."
+  storeless text; with the part cut the store gives the stale text (the wrong hit is real), and the check refuses it (a wrong entry
+  stops the run, whatever the stage gives instead, a refusal too); with the part, the storeless text."
   [nm run dir part]
   (let [t0 (first (run false (str dir "-off") nil)) t1 (first (run true (str dir "-off") nil))
         [_ st0] (run false dir {:dir (str dir "/s") :cut part})
@@ -263,20 +265,21 @@
         _ (run false (str dir "-whole") {:dir (str dir "-whole/s")})
         t3 (first (run true (str dir "-whole") {:dir (str dir "-whole/s")}))
         failed (fn [t] (when (map? t) (or (get t :refused) (get t :failed))))]
-    (say! (and (not= t0 t1) (not= stale t1) (or (= checked :refused) (= checked t1)) (= t1 t3)) nm
+    (say! (and (not= t0 t1) (not= stale t1) (= checked :refused) (= t1 t3)) nm
           (str (cond (= t0 t1) "the change moves nothing: no control"
                      (= stale t1) (str "the cut key gives the storeless text: no wrong hit (" (some-> st0 store/report) "; " (some-> st store/report) ")")
                      (= checked :refused) "the stale unit refused by the check"
-                     (= checked t1) (str "the stale unit made again by the check" (when-let [r (failed t1)] (str ", which fails as without a store: " (subs r 0 (min 100 (count r))))))
+                     (= checked t1) (str "the stale unit made again by the check, the run going on" (when-let [r (failed t1)] (str " (" (subs r 0 (min 100 (count r))) ")")))
                      :else "the check takes the stale unit")
                "; with the part, " (if (= t1 t3) "the storeless text" "NOT the storeless text")))))
 
 (defn- control-row [root work crop part change]
-  (judged (str "control " crop " cut " part) (variant root work crop change) (str work "/cut/" crop "-" part) part))
+  (judged (str "control " crop " cut " part (when-let [l (:label change)] (str " (" l ")"))) (variant root work crop change)
+          (str work "/cut/" crop "-" part (when (:label change) "-label")) part))
 
 (defn- controls [root work only]
   (let [want? (fn [c] (or (empty? only) (some #{c} only)))
-        roots (into {} (for [k [:no-if :dialect :digest]] [k (moved-root root work k)]))
+        roots (into {} (for [k [:no-if :no-const :dialect :digest]] [k (moved-root root work k)]))
         cd (str work "/in/moved")
         scheme-const (replaced "{:datum \"#\\\\a\" :k 33}" "{:datum \"#\\\\a\" :k 32}")]
     (doseq [[crop part change]
@@ -285,6 +288,7 @@
              ["ocaml" "unit" {:files (edit-file cd 0 (replaced "(immstring \"n\")" "(immstring \"m\")"))}]
              ["ocaml" "name" {:files (edit-file cd 0 identity "other_sample.core")}]
              ["ocaml" "digest" {:root (:digest roots)}]
+             ["ocaml" "digest" {:root (:no-const roots) :label "the tables: no core.const"}]
              ["ocaml" "mutant" {:bind {#'em/*mutant* "plain-tail"}}]
              ["python" "unit" {:files (edit-file cd 1 (replaced "(op [%722] core.const [] :attrs {:k 10}" "(op [%722] core.const [] :attrs {:k 11}"))}]
              ["python" "mutant" {:bind {#'em/*mutant* "no-test-line"}}]
@@ -298,6 +302,7 @@
              ["haskell" "shapes" {:files (edit-file cd 7 #(str/replace-first % #"\t0x[0-9a-f]+" "\t0x7"))}]
              ["haskell" "kinds" {:bind {#'*kinds-moved* :all-ctl}}]
              ["haskell" "digest" {:root (:digest roots)}]
+             ["haskell" "digest" {:root (:no-const roots) :label "the tables: no core.const"}]
              ["haskell" "mutant" {:bind {#'em/*mutant* "no-turn"}}]]
             :when (want? crop)]
       (try (control-row root work crop part change)
@@ -319,19 +324,39 @@
                         [(try (str/join "\n" (map @#'em/pf (@#'scm/stored-decls rt defs ["lib"] o false)))
                               (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) {:refused (.getMessage e)} (throw e))))
                          ms/*st*])))]
-          (judged "control scheme cut tables" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-tables") "tables"))))
+          (judged "control scheme cut tables" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-tables") "tables")
+          ;; a refused unit, made, then asked with its ids moved: the moved one's refusal, its ids in it (the review's F6, R2)
+          (let [om (first (@#'scm/unit-ops (k/read-unit (str/replace (slurp f) #":id (\d+)" (fn [[_ n]] (str ":id " (+ 1000 (Long/parseLong n))))))))
+                d (str work "/refused-moved") defs2 (ctl/defs r2)
+                go (fn [o] (try (count (@#'scm/unit-decls defs2 o false)) (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+                run2 (fn [o] (binding [ms/*st* (ms/open "scheme" {:why true :dir d})]
+                               (try (count (@#'scm/stored-decls r2 defs2 ["lib"] o false)) (catch arbace.lang.ExceptionInfo e (.getMessage e)))))
+                _ (run2 o) got (run2 om) want (go om)]
+            (say! (and (string? want) (= got want)) "a refused unit, its ids moved"
+                  (str "the moved one: " (pr-str got) (if (= got want) ", its own refusal" (str ", NOT its own " (pr-str want)))))))))
     (when (want? "python")
       (let [core (str root "/test/core/kernel/python_sample.core") o (first (@#'py/codes (:forms (k/read-unit (slurp core)))))
-            run (fn [nm dir opts] (binding [ms/*st* (when opts (ms/open "python" (merge {:why true :dir dir} opts)))]
-                                    [(@#'em/pf (ms/through-own ["python_sample" 0] o [["name" (str nm)] (ms/mutant-part)] #(@#'py/code-func % nm))) ms/*st*]))
+            run (fn [i dir opts] (binding [ms/*st* (when opts (ms/open "python" (merge {:why true :dir dir} opts)))]
+                                   [(@#'em/pf (@#'py/stored-func "python_sample" i o)) ms/*st*]))
             ]
-        (judged "control python cut name" (fn [m dir opts] (run (if m 'code1 'code0) (:dir opts) opts)) (str work "/cut/python-name") "name"))
+        (judged "control python cut name" (fn [m dir opts] (run (if m 1 0) (:dir opts) opts)) (str work "/cut/python-name") "name")
+        ;; one code object's text at two places of a module (their own texts the same): two entries, each function its own name
+        (let [d (str work "/python-twice") st (ms/open "python" {:why true :dir d})
+              [f3 f5] (binding [ms/*st* st] [(@#'em/pf (@#'py/stored-func "python_sample" 3 o)) (@#'em/pf (@#'py/stored-func "python_sample" 5 o))])]
+          (say! (and (str/includes? f3 "code3") (str/includes? f5 "code5") (not (str/includes? f5 "code3")) (zero? (long (:kept @(:n st)))))
+                "python, one code object at two places"
+                (str (store/report st) "; the second " (if (str/includes? f5 "code5") "is code5" "is NOT code5 (the first's entry)")))))
       ;; a stage that reads an operation's id: kept by the unit as it stands; the mutant :trust keeps it by its own numbers
       (let [core (str root "/test/core/kernel/python_sample.core") [o1 o2] (@#'py/codes (:forms (k/read-unit (slurp core))))
             reads-id (fn [o] [(:id (k/op-opts (first (k/block-ops (second (first (:regions (k/op-opts o))))))))])
             run (fn [o dir] (binding [ms/*st* (ms/open "python" {:why true :dir dir})] (ms/through-own ["ids"] o [] #(reads-id %))))
             d (str work "/mutant-own")
             a (do (run o1 d) (run o1 d)) b (binding [ms/*mutant* :trust] (run o1 (str d "-trust")) (run o1 (str d "-trust")))]
+        ;; a unit kept as it stands (it names an id), made, then asked with its ids moved: the moved unit's value (the review's F6, B2)
+        (let [moved (first (@#'py/codes (:forms (k/read-unit (str/replace (slurp core) #":id (\d+)" (fn [[_ n]] (str ":id " (+ 1000 (Long/parseLong n)))))))))
+              d2 (str work "/moved-ids") _ (run o1 d2) m (run moved d2)]
+          (say! (= m (reads-id moved)) "a unit kept as it stands, its ids moved"
+                (str "made " (pr-str (reads-id o1)) ", then the moved one: " (pr-str m) (if (= m (reads-id moved)) ", its own" (str ", NOT its own " (pr-str (reads-id moved)))))))
         (say! (and (= a (reads-id o1)) (not= b (reads-id o1))) "mutant own trust"
               (str "a unit whose package names an id: kept as it stands, " (pr-str a) "; kept by its own numbers whatever they give, " (pr-str b)))))
     ;; a closure's free values whose numbers have one digit and two (%9, %10) and two each (%33, %34): one program but its numbers (the
@@ -367,7 +392,8 @@
             [mv _ mwant] (binding [em/*mutant* "free-by-text"] (pair (str work "/free/s-mutant")))
             guard (fn [dir] (let [_ (run c dir) [v st] (run c dir)] [v st (never st)]))
             [gv gst gn] (guard (str work "/free/s-guard"))
-            [_ _ an] (binding [ms/*mutant* :appearance] (guard (str work "/free/s-appearance")))
+            [_ ast an] (binding [ms/*mutant* :appearance] (guard (str work "/free/s-appearance")))
+            said (let [w (java.io.StringWriter.)] (binding [*err* w ms/*st* ast] (ms/report!)) (str w))
             [_ _ un] (binding [ms/*mutant* :appearance-unguarded] (guard (str work "/free/s-unguarded")))]
         (say! (= v want) "free values %9 %10 after %33 %34"
               (str (if (= v want) "the storeless package" "NOT the storeless package: the other's (a wrong hit)") "; " (store/report st)
@@ -377,7 +403,10 @@
               (str (if (= gv (off c)) "the storeless package" "NOT the storeless package") "; " (store/report gst)))
         (say! (and (seq an) (str/includes? (second (first an)) "1 of its values given own numbers out of their numbers' order") (empty? un))
               "mutant own numbers by appearance"
-              (str "the guard: " (if (seq an) (second (first an)) "nothing said") "; without it " (if (empty? un) "nothing said (the guard needed)" "said all the same")))))
+              (str "the guard: " (if (seq an) (second (first an)) "nothing said") "; without it " (if (empty? un) "nothing said (the guard needed)" "said all the same")))
+        ;; each unit never kept said on stderr with its reason (managedstore/report!; the review's F2)
+        (say! (str/includes? said "   never kept managedc-scheme [\"free\"]: 1 of its values given own numbers out of their numbers' order")
+              "never kept, said on stderr with its reason" (str/trim (str/replace said "\n" " | ")))))
     ;; table-op over core.undef's row, ($rt undef), its operation impure by the tables (core.undef an effect): compiled as a call, not the
     ;; IllegalArgumentException of (first (second BODY)) on the symbol undef (managed-units-1222's finding, cured in managedc.ae)
     (when (want? "scheme")
@@ -386,15 +415,16 @@
         (say! (and (seq t) (not (contains? t :refused)) (not (contains? t :failed))) "table-op, an impure row whose body's operand is a hole"
               (cond (:refused t) (str "refused: " r) (:failed t) (str "failed: " (:failed t)) :else (str "compiled, " (count t) " files")))))
     ;; a lone surrogate (UTF-16's half, which UTF-8 writes as ?): in a Python code object's text, the key (a unit of "bu?p" kept, then one of
-    ;; "bu\ud800p" asked); in a JavaScript constant, the value kept. Each the storeless value, cold and warm, its unit never kept and said
+    ;; "bu\ud800p" asked); in a JavaScript constant, the value kept. Each the storeless value, cold and warm, its unit kept or never kept and
+    ;; said; through the crops' own functions (python's stored-func, js's stored-package)
     (when (want? "python")
       (let [core (str root "/test/core/kernel/python_sample.core") text (slurp core)
             code (fn [t] (let [os (@#'py/codes (:forms (k/read-unit t)))] (first (filter #(str/starts-with? (str (:qualname (@#'py/attrs %))) "bu") os))))
             a (code ((replaced ":qualname \"bump\"" ":qualname \"bu?p\"") text)) b (code ((replaced ":qualname \"bump\"" ":qualname \"bu\\ud800p\"") text))
             f #(@#'py/code-func % 'code1) d (str work "/surrogate/python")
-            run (fn [o] (binding [ms/*st* (ms/open "python" {:why true :dir d})] [(ms/through-own ["python_sample" 1] o [["name" "code1"] (ms/mutant-part)] f) ms/*st*]))
+            run (fn [o] (binding [ms/*st* (ms/open "python" {:why true :dir d})] [(@#'py/stored-func "python_sample" 1 o) ms/*st*]))
             _ (run a) [b1 st1] (run b) [b2 st2] (run b) want (f b)]
-        (say! (and (= want b1) (= want b2) (seq (never st2))) "control python surrogate"
+        (say! (and (= want b1) (= want b2) (or (seq (never st2)) (pos? (long (:kept @(:n st2)))))) "control python surrogate"
               (str (if (= want b1) "the storeless function" "the function of \"bu?p\", NOT the storeless one") ", then "
                    (if (= want b2) "the storeless function" "NOT the storeless function") "; " (store/report st2)
                    (when-let [n (seq (never st2))] (str " (" (second (first n)) ")"))))))
@@ -404,7 +434,7 @@
             u (k/read-unit (slurp f)) dialect (ms/file-part "dialect" (str root "/test/js/dialect.edn"))
             pkg #(@#'js/package-of u (get-in u [:header :source :key] "") "js_sample_wind.js")
             run (fn [] (binding [ms/*st* (ms/open "js" {:why true :dir (str d "/s")}) js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)]
-                         [(ms/through ["js" "surrogate"] [(ms/file-part "unit" f) ["source" "js_sample_wind.js"] dialect (ms/mutant-part)] pkg) ms/*st*]))
+                         [(@#'js/stored-package dialect "js_sample_wind.js" f (volatile! nil)) ms/*st*]))
             want (binding [js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)] (pkg))
             [v1] (run) [v2 st2] (run)]
         ;; a JavaScript package holds no constant's text (constant reads it from the unit at run time) and its key the file's bytes: the
