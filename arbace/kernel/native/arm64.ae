@@ -267,13 +267,23 @@
 (defn- fdone! [v] (when (and (:d v) (:own v)) (frelease! (:d v))))
 
 (defn- fmov-rr! [d x] (when-not (= d x) (ins! (list 'fmov (D d) (D x)))))
+(defn- fmem
+  "The float slot k's memory operand, x17 holding the frame's float slots (the context's word 25): past an ldr's reach (a frame of
+  more than 4095 float slots: MLIR's lowered mains, mlir-native-1222) x16 the slot's address, x17 kept, as wfar! reaches the wide
+  area. emit --fslot-near refuses such a slot, as before (a control)."
+  [k]
+  (let [off (* 8 k)]
+    (cond (neg? off) (refuse "native" nil "a float slot too far")
+          (<= off 32760) (mem (X 17) (imm off))
+          (:fslot-near *abi-mutants*) (refuse "native" nil "a float slot too far")
+          :else (do (mov-imm! 16 off) (ins! (list 'add (X 16) (X 17) (X 16))) (mem (X 16) (imm 0))))))
+
 (defn- fslots!
   "The float slots of pairs, [N SLOT] ..., loaded (:ld) or stored (:st) in the frame, their base read once."
   [dir pairs]
   (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
   (doseq [[d slot] pairs]
-    (when-not (<= 0 (* 8 slot) 32760) (refuse "native" nil "a float slot too far"))
-    (ins! (list (if (= dir :ld) 'ldr 'str) (D d) (mem (X 17) (imm (* 8 slot)))))))
+    (ins! (list (if (= dir :ld) 'ldr 'str) (D d) (fmem slot)))))
 
 (defn- fslot! [op r slot]
   (if-let [q (fmapped slot)]
@@ -281,9 +291,8 @@
     (fslot-mem! op r slot)))
 
 (defn- fslot-mem! [op r slot]
-  (when-not (<= 0 (* 8 slot) 32760) (refuse "native" nil "a float slot too far"))
   (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
-  (ins! (list op (D r) (mem (X 17) (imm (* 8 slot))))))
+  (ins! (list op (D r) (fmem slot))))
 
 
 (defn- freg!
@@ -2463,9 +2472,8 @@
       (release! g)
       (if (= cls :vf)
         (let [k (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register"))]
-          (when-not (<= 0 (* 8 k) 32760) (refuse "native" nil "a float slot too far"))
           (ins! (list 'ldr (X 17) (ctx env-fslots)))
-          (ins! (list 'ldr (X r) (mem (X 17) (imm (* 8 k))))))
+          (ins! (list 'ldr (X r) (fmem k))))
         (slot-ld! r (slot-of a)))
       (ins! (list 'str (X r) (mem (X hp) (imm 0))))
       (release! r) (release! hp))))
@@ -2617,9 +2625,8 @@
     (when-let [[cls v] res]
       (case cls
         :f (let [k (or (get *fregs* v) (refuse "native" nil "the value " v " has no float register"))]
-             (when-not (<= 0 (* 8 k) 32760) (refuse "native" nil "a float slot too far"))
              (ins! (list 'ldr (X 17) (ctx env-fslots)))
-             (ins! (list 'str (X 0) (mem (X 17) (imm (* 8 k))))))
+             (ins! (list 'str (X 0) (fmem k))))
         ;; a wide result (queue 819): its limbs and count into the caller's register, at the caller's stride
         :w (let [o (wfar! (or (get *wregs* v) (refuse "native" nil "the value " v " has no wide register")))]
              (if (> (:limbs wret 2) 2)
@@ -2791,7 +2798,7 @@
       (when (pos? (:NF me))
         (ins! (list 'ldr (X 17) (ctx env-fslots)))
         (doseq [s (range (:nf me)) :when (not (fs s))]
-          (ins! (list 'str '(reg xzr) (mem (X 17) (imm (* 8 s))))))))))
+          (ins! (list 'str '(reg xzr) (fmem s))))))))
 
 (defn- igoto!
   "GNU's goto *e (queue 692): ci's IGoto gives the control code e - crt.LabelBase; one of the function's labels is a branch to
@@ -2811,11 +2818,15 @@
     (if *exe* (n/trap! :segv) (exit! (new-exit! :ret op nil)))))
 
 (defn- copy-f!
-  "The float slot a copied into the float slot b (control of class f's yield, queue 692)."
+  "The float slot a copied into the float slot b (control of class f's yield, queue 692), its bits through a temporary; a slot
+  past an ldr's reach by fmem (x16 its address: the review's F4, a C function of more than 4095 float slots and a double
+  conditional, refused before by native.ae's shared check)."
   [a b]
   (ins! (list 'ldr (X 17) (ctx env-fslots)))
-  (ins! (list 'ldr (X 16) (mem (X 17) (imm (* 8 a)))))
-  (ins! (list 'str (X 16) (mem (X 17) (imm (* 8 b))))))
+  (let [r (alloc!)]
+    (ins! (list 'ldr (X r) (fmem a)))
+    (ins! (list 'str (X r) (fmem b)))
+    (release! r)))
 
 (defn- copy-w!
   "The wide register at the native area's offset oa copied to ob, its words (its limbs and their count: control of class w's

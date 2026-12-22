@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.coreworlds)
 
 (go/file "js.go"
-  :imports [[fmt "fmt"] [math "math"] [strings "strings"] [utf16 "unicode/utf16"] [utf8 "unicode/utf8"]
+  :imports [[fmt "fmt"] [math "math"] [slices "slices"] [strings "strings"] [utf16 "unicode/utf16"] [utf8 "unicode/utf8"]
             [corebound "arbace/corebound"] [rt "arbace/js/rt"]])
 
 (go/type JS "JS is a JavaScript world: one agent of jsi's, its one thread (§36.8), and its main realm, whose global object holds the
@@ -248,12 +248,34 @@ in int64's range; the type's own range is the caller's check.\n"
     (case ["int"]
       (when [(values n ok) (intOf v)] ok
         (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))
+    ;; a Number that is a safe integer, or a BigInt, never negative (§36.19)
+    (case ["u64"]
+      (type-switch [x v]
+        (case [float64]
+          (when (and (== x (math/Trunc x)) (>= x 0) (<= x maxSafe))
+            (return (conv uint64 x))))
+        (case [(* rt/BigInt)]
+          (when (.IsUint64 (.Int x))
+            (return (.Uint64 (.Int x)))))))
     (case ["bool"]
       (when [(values b ok) (assert bool v)] ok
         (return b)))
     (case ["float"]
       (when [(values f ok) (assert float64 v)] ok
         (return f)))
+    (case ["f32"]
+      (when [(values f ok) (assert float64 v)] ok
+        (when [(values g ok2) (corebound/F32 f)] ok2
+          (return g))))
+    ;; a string of one code point, a scalar value: one unit that is no surrogate, or a pair (§36.19)
+    (case ["char"]
+      (when [(values s ok) (assert (* rt/String) v)] ok
+        (let [u (.Units s)]
+          (when (and (== (len u) 1) (not (utf16/IsSurrogate (conv rune (aget u 0)))))
+            (return (conv rune (aget u 0))))
+          (when (== (len u) 2)
+            (when [c (utf16/DecodeRune (conv rune (aget u 0)) (conv rune (aget u 1)))] (!= c utf8/RuneError)
+              (return c))))))
     (case ["string"]
       (when [(values s ok) (assert (* rt/String) v)] ok
         (return (wtf8Of (.Units s)))))
@@ -266,19 +288,52 @@ in int64's range; the type's own range is the caller's check.\n"
     (case ["list"]
       (when [(values a ok) (assert (* rt/Array) v)] ok
         (return (.elems w op t a))))
-    (case ["tuple"]
+    (case ["tuple" "results"]
       (when [(values a ok) (assert (* rt/Array) v)] (and ok (== (conv int (.Length a)) (len (.-A t))))
         (return (.elems w op t a))))
+    ;; an option undefined or null, else its value; an option of an option no type of JavaScript's (the check's refusal, CR8-T4)
+    (case ["option"]
+      (let [(values _ u) (assert rt/Undefined v)
+            (values _ n) (assert rt/Null v)]
+        (when (or u n)
+          (return (lit corebound/Option))))
+      (return (lit corebound/Option :Some true :V (.Lift w op (aget (.-A t) 0) v))))
+    ;; a result an object of the own keys tag and val, tag "ok" or "err" (CR8-T5, CR8-T8)
+    (case ["result"]
+      (when [ps (.props w op t v resultKeys nil)] (!= ps nil)
+        (when [(values tag ok) (assert (* rt/String) (aget ps 0))] ok
+          (switch (.GoString tag)
+            (case ["ok"] (return (lit corebound/Result :V (.Lift w op (aget (.-A t) 0) (aget ps 1)))))
+            (case ["err"] (return (lit corebound/Result :Err true :V (.Lift w op (aget (.-A t) 1) (aget ps 1)))))))
+        (corebound/Wrong op "%s's object's tag %s is neither \"ok\" nor \"err\": no %s" (.-name w) (.textOf w (aget ps 0)) (.-Text t))))
+    ;; a record an object of the fields' own keys, an option's field missing none (CR8-T7, CR8-T8)
+    (case ["record"]
+      (let [opt (make (slice bool) (len (.-A t)))]
+        (range [i f (.-A t)]
+          (aset opt i (== (.-K f) "option")))
+        (when [ps (.props w op t v (.-Names t) opt)] (!= ps nil)
+          (let [out (make (slice any) (len ps))]
+            (range [i p ps]
+              (aset out i (.Lift w op (aget (.-A t) i) p)))
+            (return out)))))
+    ;; an enum a string, its case's name (CR8-T6)
+    (case ["enum"]
+      (when [(values s ok) (assert (* rt/String) v)] ok
+        (when [(values c ok2) (corebound/CaseOf t (wtf8Of (.Units s)))] ok2
+          (return c))))
     (case ["fn"]
       (when [r (jsProxyOf v)] (!= r nil)
         (return (.At r op t)))
       (when (rt/IsCallable v)
         (return (addr (lit corebound/Ref :Home w :F v :T t)))))
+    ;; a handle object; inside another type an object of a resource of JavaScript's own (§36.19)
     (case ["own" "borrow"]
       (when [(values ob isObj) (assert rt/Object v)] isObj
         (when [o (rt/OrdinaryOf ob)] (and (!= o nil) (== (.GetPrototypeOf o (.-Ag w)) (.-handleProto w)))
           (when [(values h ok) (assert corebound/Handle (.-Data o))] ok
-            (return h))))))
+            (return h))))
+      (when (== (.HomeOf (.-j w) (.-Res t)) (.-name w))
+        (return (lit corebound/Native :V v)))))
   (corebound/NoValue op t (.-name w) (.textOf w v))
   (return nil))
 
@@ -295,7 +350,7 @@ allocated by the array's length first: a sparse array of length 2^32 - 1 is the 
     (for [i 0] (< i n) (inc! i)
       (let [(values d ok) (.GetOwnProperty a (.-Ag w) (rt/IndexKey (conv uint32 i)))
             et (aget (.-A t) 0)]
-        (when (== (.-K t) "tuple")
+        (when (!= (.-K t) "list")
           (set! et (aget (.-A t) i)))
         (when (not ok)
           (corebound/Wrong op "%s's array has a hole at %d: no %s" (.-name w) i (.-Text t)))
@@ -312,8 +367,17 @@ allocated by the array's length first: a sparse array of length 2^32 - 1 is the 
           (when (or (> n maxSafeInt) (< n (- maxSafeInt)))
             (corebound/Wrong op "%d: no Number of %s's holds it exactly (past 2^53 - 1)" n (.-name w)))
           (return (conv float64 n))))
+      (case ["u64"]
+        (let [n (assert uint64 x)]
+          (when (> n (conv uint64 maxSafeInt))
+            (corebound/Wrong op "%d: no Number of %s's holds it exactly (past 2^53 - 1)" n (.-name w)))
+          (return (conv float64 n))))
       (case ["bool" "float"]
         (return x))
+      (case ["f32"]
+        (return (conv float64 (assert float32 x))))
+      (case ["char"]
+        (return (rt/StringFromUnits (utf16/AppendRune (lit (slice uint16)) (assert rune x)))))
       (case ["string"]
         (return (rt/StringFromUnits (unitsOf (corebound/LiftString op (.-name w) "utf16" (conv (slice byte) (assert string x)))))))
       (case ["bytes"]
@@ -322,27 +386,94 @@ allocated by the array's length first: a sparse array of length 2^32 - 1 is the 
           (range [i c b]
             (rt/TypedArraySetElement ag a (conv float64 i) (conv float64 c)))
           (return a)))
-      (case ["list" "tuple"]
+      (case ["list" "tuple" "results"]
         (let [xs (assert (slice any) x)
               out (make (slice rt/Value) (len xs))]
           (range [i y xs]
             (let [et (aget (.-A t) 0)]
-              (when (== (.-K t) "tuple")
+              (when (!= (.-K t) "list")
                 (set! et (aget (.-A t) i)))
               (aset out i (.Lower w op et y))))
           (return (rt/CreateArrayFromList ag out))))
+      (case ["option"]
+        (let [o (assert corebound/Option x)]
+          (when (not (.-Some o))
+            (return (lit rt/Undefined)))
+          (return (.Lower w op (aget (.-A t) 0) (.-V o)))))
+      (case ["result"]
+        (let [r (assert corebound/Result x)
+              tag "ok"
+              et (aget (.-A t) 0)]
+          (when (.-Err r)
+            (set! tag "err")
+            (set! et (aget (.-A t) 1)))
+          (return (.object w resultKeys (lit (slice rt/Value) (rt/NewString tag) (.Lower w op et (.-V r)))))))
+      (case ["enum"]
+        (return (rt/NewString (aget (.-Names t) (assert corebound/Case x)))))
+      (case ["record"]
+        (let [xs (assert (slice any) x)
+              vs (make (slice rt/Value) (len xs))]
+          (range [i y xs]
+            (aset vs i (.Lower w op (aget (.-A t) i) y)))
+          (return (.object w (.-Names t) vs))))
       (case ["fn"]
         (let [r (assert (* corebound/Ref) x)]
           (when (== (.-Home r) (conv corebound/Managed w))
             (return (.-F r)))
           (return (.proxy w r))))
       (case ["own" "borrow"]
+        (when [(values n ok) (assert corebound/Native x)] ok
+          (return (.-V n)))
         (let [o (rt/OrdinaryObjectCreate ag (.-handleProto w))]
           (set! (.-Data o) (assert corebound/Handle x))
           (rt/SetIntegrityLevel ag o rt/Frozen)
           (return o)))))
   (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name w))
   (return nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; objects of known keys: a result's (CR8-T5), a record's (CR8-T7), by CR8-T8's rules
+
+(go/var ^{:tag (slice string) :doc "resultKeys is a result's keys in JavaScript (CR8-T5).\n"} resultKeys (lit (slice string) "tag" "val"))
+
+(go/method props "props is the ordinary object v's own data properties of the names keys (CR8-T8), read without running code: an
+ordinary object only (no array, function, Proxy, handle or object with an internal slot); an own property of another name the trap
+(a symbol's not read); an accessor the trap; a name it lacks the trap, unless missing[i] lets it be missing (undefined then). nil
+when v is no ordinary object, whose trap is the caller's.\n"
+  ^{:tag (slice rt/Value)} [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^any v ^{:tag (slice string)} keys ^{:tag (slice bool)} missing]
+  (let [(values o ok) (assert (* rt/Ordinary) v)]
+    (when (or (not ok) (!= (.-Data o) nil) (!= (.-Class o) rt/ClassObject))
+      (return nil))
+    (let [ag (.-Ag w)
+          out (make (slice rt/Value) (len keys))
+          have (make (slice bool) (len keys))]
+      (range [_ k (.OwnPropertyKeys o ag)]
+        (when (.IsSymbol k)
+          (continue))
+        (let [name (wtf8Of (.Units (.String k)))
+              i (slices/Index keys name)]
+          (when (< i 0)
+            (corebound/Wrong op "%s's object has an own key %s that is none of %s's" (.-name w) (quoteUnits (.Units (.String k)) true) (.-Text t)))
+          (let [(values d _) (.GetOwnProperty o ag k)]
+            (when (== (bit-and (.-Fields d) rt/HasValue) 0)
+              (corebound/Wrong op "%s's object has an accessor at %s: no %s" (.-name w) (quoteUnits (.Units (.String k)) true) (.-Text t)))
+            (aset out i (.-Value d))
+            (aset have i true))))
+      (range [i k keys]
+        (when (not (aget have i))
+          (when (or (== missing nil) (not (aget missing i)))
+            (corebound/Wrong op "%s's object has no own key %s: no %s" (.-name w) (quoteUnits (unitsOf k) true) (.-Text t)))
+          (aset out i (lit rt/Undefined))))
+      out)))
+
+(go/method object "object is a new ordinary object of the data properties keys, values vs, in that order (Object.prototype its
+prototype).\n"
+  ^rt/Object [^{:tag (* JS)} w ^{:tag (slice string)} keys ^{:tag (slice rt/Value)} vs]
+  (let [ag (.-Ag w)
+        o (rt/OrdinaryObjectCreate ag (.Intrinsic (.-Realm w) rt/IntrinsicObjectPrototype))]
+    (range [i k keys]
+      (rt/CreateDataPropertyOrThrow ag o (rt/KeyOf k) (aget vs i)))
+    o))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; text (CR8-J2) and a value's text for a trap's message
