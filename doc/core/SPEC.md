@@ -15818,6 +15818,20 @@ CR11-G25 recommended (b) "when slice 1's lowering is next changed"; §28.9 chang
   SHA, the boundary units' keys with it): main adds the two attributes to `obj.box`'s, `core.call`'s and `core.fn-ref`'s docs
   at its second pass, with core's next version, if it wants them there.
 
+### 28.11 As built: Go's smaller refusal classes (A4 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+§28.3's run refused, beside `generic`, `fn-ref` 7, `prim` 5, `type` 4, `shape` 2 and `range` 1, and left the package
+variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; their fixture test/core/kernel/go_more_sample
+(grown a class a commit) and its controls (test/core/kernel/go-more-controls.txt) in `bin/core-kernel go-run-sample`.
+
+- **fn-ref: a method expression `T.M`.** The lowering writes `core.fn-ref {:go :method-expr :recv T :method M}` (the
+  checker's receiver type by spelling and the method's name; a generic method's own `:targs`); the evaluator selects M on T
+  as the checker does (go/types' LookupFieldOrMethod, goi's `t/lookup`) and gives goi's builder the checker's
+  `:method-expr` node (its function of the receiver first). The 7 rows, and 6 more among §28.9's generic rows (a method
+  expression in a generic body), are the evaluator's (probe). Controls: `:method "sum"` made `"area"` (main prints `600
+  600`); a method of none (`shrink`: main refused by name, `sel`). The mutant (no `:recv`/`:method` written) fails the
+  sample (main refused, `fn-ref`) and both controls.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
