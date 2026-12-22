@@ -73,6 +73,12 @@
 #                                         every program of C's run corpora built and raised (as flat's), its unit compiled and
 #                                         its node program translated by cf2g: the same forms; $work/flat-compile/compile.tsv.
 #                                         CORE_KERNEL_THREADS (default 2), GOMEMLIMIT (default 3GiB)
+#        bin/core-kernel flat-aot [--only LIST] [--corpus C,...] | --musl
+#                                         the C crop's AOT by both its routes (SPEC.md §12.10, arbace.kernel.flataot), cf2g's
+#                                         and the flat dialect's, no Go built: a program's own code, musl's units prebuilt;
+#                                         --musl: musl's units themselves. $work/flat-aot/routes.tsv, routes-musl.tsv
+#        bin/core-kernel flat-aot-sample  twelve programs by both routes, built and run by bin/ci check --aot --route flat, and
+#                                         the route's controls (bin/lib/crops/flat-aot-sample)
 #        bin/core-kernel llvm [--corpus C,...] [--only LIST] [--linked RTLIB]
 #                                         LLVM IR on the core (CR5, SPEC.md §13.4), the composed path: llvmi's modules (its
 #                                         corpora, default all) lowered as llvmi lowers them, the lowered C judged as cstruct's
@@ -851,6 +857,43 @@ run_flat_compile() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flatc compare "$root" "$fw" "$fw/built.list" "${CORE_KERNEL_THREADS:-2}"); local rc=$?
   echo "core.kernel flat-compile: $(wc -l < "$fw/units.tsv") programs listed, $(wc -l < "$fw/built.list") built; $(( $(date +%s) - t0 )) s in all"
   [ $rc = 0 ] && [ "$(wc -l < "$fw/units.tsv")" = "$(wc -l < "$fw/built.list")" ]
+}
+
+# run_flat_aot [--only LIST] [--corpus C,...] [--musl]: the C crop's AOT by both its routes (SPEC.md §12.10), cf2g's and the flat
+# dialect's (arbace.kernel.flataot), no Go built: each program read, checked and linked as bin/ci check --aot does, musl's units
+# prebuilt by the flat route, the program's own code by both; --musl: every unit of musl's by both, no program.
+# WORK/flat-aot/routes.tsv (routes-musl.tsv): a line a program, same, both-refused, cf2g-only, flat-only or differs, and why
+run_flat_aot() {
+  local corpora=$flat_corpora only= musl= fw t0 want
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      --musl) musl=1; shift ;;
+      *) echo "core-kernel flat-aot: [--only LIST] [--corpus C,...] | --musl" >&2; return 2 ;;
+    esac
+  done
+  t0=$(date +%s); fw=$work/flat-aot
+  export CI_AOT_LIB=${CI_AOT_LIB:-$main/.tmp/ci-aot-lib} GOMEMLIMIT=${GOMEMLIMIT:-4GiB}
+  if [ -n "$musl" ]; then
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+    arbace_tool -m arbace.kernel.flataot compare-musl "$fw" "${CORE_KERNEL_THREADS:-2}" || return 1
+    ! awk -F'\t' '$2 != "same" { print "   FAIL " $1 ": " $2 ": " $6; bad = 1 } END { exit !bad }' "$fw/routes-musl.tsv"; return
+  fi
+  c_list "$fw" "$corpora" "$only" || return 1
+  awk -F'\t' '{ print $0 "\tp" NR }' "$fw/list.tsv" > "$fw/programs.list"
+  arbace_tool -m arbace.kernel.flataot compare-list test/c/host "$fw" "$fw/programs.list" "${CORE_KERNEL_THREADS:-2}"
+  # every program listed has a line, of the routes' or of a build that never reached them
+  awk -F'\t' '$2 != "ok" && $3 !~ /^aot-/ { print "   not built " $1 ": " $2 " " $3 ": " $4 }' "$fw/nodes.tsv"
+  want=$(wc -l < "$fw/programs.list")
+  awk -F'\t' -v want="$want" -v s="$(( $(date +%s) - t0 ))" '
+    FNR == NR { v[$1] = $2; n[$2]++; a += $4; b += $5; if ($2 != "same" && $2 != "both-refused") { print "   FAIL " $1 ": " $2 ": " $6; bad++ } next }
+    $1 in v { next } { nb++ }
+    END { all = nb; for (k in n) all += n[k]
+          printf "core.kernel flat-aot: %d programs, %d the same forms by both routes, %d refused by both, %d differ or by one route, %d not built; translating %d s by cf2g, %d s by the flat route; %d s in all\n",
+                 want, n["same"], n["both-refused"], bad, nb, a / 1000, b / 1000, s
+          if (all != want || want == 0) { print "   FAIL " all " programs judged of " want; bad++ }
+          exit bad > 0 }' "$fw/routes.tsv" "$fw/nodes.tsv"
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -2213,6 +2256,8 @@ case ${1:-} in
   flat-sample) run_flat_sample ;;
   flat-compile-sample) arbace_tool -p "$root/test" -m arbace.kernel.flatc sample "$root" ;;
   flat-compile) shift; run_flat_compile "$@" ;;
+  flat-aot) shift; run_flat_aot "$@" ;;
+  flat-aot-sample) exec "$root/bin/lib/crops/flat-aot-sample" ;;
   flat) shift; run_flat "$@" ;;
   native-sample) shift; run_native_sample "$@" ;;
   passes) shift; arbace_tool -p "$root/test" -m arbace.kernel.passes "$@" ;;
@@ -2374,5 +2419,5 @@ case ${1:-} in
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, flat-aot, flat-aot-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac
