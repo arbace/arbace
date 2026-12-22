@@ -8,7 +8,10 @@
    without musl (CI_NO_MUSL=1 bin/ci nodes) into native-ldconv.nodes, raised into native-ldconv.core
    (arbace.kernel.cstruct/flat-text, unit name native-ldconv); fetestexcept, feclearexcept and __fesetround are ci's natives
    (crt's FFlags and RoundMode), its output through write(2). bin/core-kernel native-sample runs it natively against the
-   evaluator and native-ldconv.out, its compares' and conversions' steps bounded. */
+   evaluator and native-ldconv.out, its compares' and conversions' steps bounded. Item 454 (cr12-x87u-1222, §23.9) moved
+   native-ldconv.out (and the status, 50 to 22: the hashes are chained, so all four lines move): its pseudo-infinity, pseudo-NaNs,
+   unnormal and pseudo-zero are invalid operands now, as gcc 15.2's x86-64 code takes them (the queue's data/rv12: a compare
+   unordered with FE_INVALID, a conversion the indefinite with FE_INVALID), where crt had taken them as values. */
 long __syscall3(long, long, long, long);
 int feclearexcept(int);
 int fetestexcept(int);
@@ -99,8 +102,8 @@ static unsigned long widen(void) {
 }
 int main(void) {
   /* compares: zeros, normals, a denormal and a pseudo-denormal (scaled as exponent 1), the largest finite, infinities and a
-     pseudo-infinity (the integer bit 0: an infinity, ordered below the true one by its key), quiet and signaling NaNs, a
-     pseudo-NaN */
+     pseudo-infinity (the integer bit 0: unsupported since the 387, an invalid operand, item 454), quiet and signaling NaNs,
+     pseudo-NaNs (invalid operands too) */
   addl(0, 0); addl(0, 0x8000); addl(0x8000000000000000ul, 0x3fff); addl(0x8000000000000000ul, 0xbfff);
   addl(0xc000000000000000ul, 0x4000); addl(1, 0); addl(0x8000000000000000ul, 0); addl(0x8000000000000000ul, 1);
   addl(~0ul, 0x7ffe); addl(~0ul, 0xfffe); addl(0x8000000000000000ul, 0x7fff); addl(0x8000000000000000ul, 0xffff);
@@ -109,8 +112,9 @@ int main(void) {
   int ncmp = nl;
   /* to double and float: exact, below a half, ties to even and to odd, above a half, a carry into the next binade (each
      for the double's 11 dropped bits and the float's 40), the edges of each format's normal range (the largest binade,
-     a carry past it, the smallest normal, below it), a negative value, 0.1, zeros and a pseudo-zero, a denormal and an
-     unnormal (their steps), infinities and a pseudo-infinity, NaNs quiet and signaling with payloads, a pseudo-NaN */
+     a carry past it, the smallest normal, below it), a negative value, 0.1, zeros and a pseudo-zero, a denormal (its step) and an
+     unnormal, infinities and a pseudo-infinity, NaNs quiet and signaling with payloads, a pseudo-NaN (the pseudo-zero, the
+     unnormal, the pseudo-infinity and the pseudo-NaN the indefinite with FE_INVALID, item 454) */
   int from = nl;
   addl(0x8000000000000000ul, 0x3fff); addl(0x80000000000003fful, 0x3fff); addl(0x8000000000000400ul, 0x3fff);
   addl(0x8000000000000c00ul, 0x3fff); addl(0x8000000000000401ul, 0x3fff); addl(~0ul, 0x3fff);

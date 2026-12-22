@@ -1,0 +1,220 @@
+(ns arbace.kernel.llvm.native
+  "LLVM IR's, C++'s and Rust's units through the core's own native back end (CR12 on CR5's units; doc/core/BACKEND-PILOT.md §26).
+  A module's IR is emitted directly as its fragment (arbace.kernel.llvm.emit, no C between), linked with the layer's and musl's
+  fragments as bin/core-kernel llvm-direct links it, the linked program raised into its flat unit, and the unit's code commands
+  emitted as machine code (arbace.kernel.native). The judges of the direct emission (the unit's round trip, CR2's, the bar) are
+  llvm-direct's and are not run again here.
+
+  A line of LIST is ID PATH[,PATH...] [MUTANT,...]: more than one module are fragments of their own, linked as units (a Rust
+  program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
+  (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's; or
+  emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core.
+
+  -main units ROOT WORK LIST THREADS ISA
+        WORK/nodes/ID.core, ID.nodes and ID.img (its table ID.img.tsv); WORK/units.tsv: ID STATUS REASON NATIVE REFUSED STEPS MS.
+        STATUS ok, or a refusal by its class: refused (the emitter's direct/CLASS), unresolved (functions nothing in the link
+        defines: C++'s or Rust's lowered runtime, by class, or another name), link (the link's own), throw
+  -main census ROOT WORK LIST THREADS ISA[,ISA...]
+        no run and no image: each module's own functions emitted for each ISA, the module linked with the layer alone (a
+        module that names a runtime this host has not is counted too); then the layer's and musl's functions the modules take,
+        each source once.
+        WORK/census-own.tsv (the modules' rows as each is done, before the libc's), WORK/census-units.tsv (as units.tsv, its REASON the class of the names left), WORK/census-rows.tsv:
+        ISA ID own|lib FUNCTION VERDICT OPERATIONS WHY, VERDICT native, refused, step (an operation that is always its evaluator
+        step), call (a call with no native path, WHY its construct: arbace.kernel.native.census) or cut"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.llvm.emit :as emit]
+            [arbace.kernel.native :as n]
+            [arbace.kernel.native.census :as census]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private frag-names @#'emit/frag-names)
+(def ^:private unresolved @#'emit/unresolved)
+(def ^:private norm-objs @#'emit/norm-objs)
+(defn- esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn runtime-class
+  "Whose lowered runtime defines the name nm: \"cxx\" (cxx-runtime-name?'s, arbace.kernel.llvm.emit), \"rust\" (std's, core's
+  and alloc's v0 names, the allocator's and the personality), or nil. A v0 name (_R) is Rust's alone; Itanium's begin _Z."
+  [^String nm]
+  (cond
+    (or (str/starts-with? nm "_R") (= "rust_eh_personality" nm)) "rust"
+    (@#'emit/cxx-runtime-name? nm) "cxx"
+    :else nil))
+
+(defn- read-forms [path] ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path)))
+
+(defn module-link
+  "The modules at paths emitted and linked: {:nodes TEXT :own FN-NAMES :left NAMES :srcs SRCS} (own the functions the modules
+  define, left the functions nothing in the link defines, srcs musl's sources the link takes), or {:refused WHY}. bare: linked
+  with the layer alone, musl's functions left undefined (the census's: each module's own functions and nothing twice)."
+  [ctx paths bare]
+  (try
+    (let [mods (mapv read-forms paths)
+          eh (boolean (some emit/unwinds? mods))
+          frs (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality")] (mapv emit/emit-module mods))
+          {:keys [lib]} ctx
+          [layer-frag layer-defs layer-refs] (map ctx (if eh [:eh-layer-frag :eh-layer-defs :eh-layer-refs] [:layer-frag :layer-defs :layer-refs]))
+          names (map frag-names frs)
+          pd (reduce into #{} (map first names)) pr (reduce into #{} (map second names))
+          fks (set (for [fr frs [key] (:fns fr) :when (string? key)] key))
+          left (vec (filter fks (unresolved ctx [pd pr] layer-defs)))
+          srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
+          lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+          own (set (for [fr frs :let [nms (into {} (:fns fr))] c (:fcands fr) :when (:item c)] (or (get nms (:k c)) (str (:k c)))))]
+      {:nodes (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
+                          (into (conj frs layer-frag) (when-not bare (map #(lib-fragment lib %) srcs))) :libc-start (not bare)))
+       :own own :left left :srcs srcs})
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [c (:direct/class (ex-data e))]
+        {:refused (str "direct/" (name c) ": " (.getMessage e))}
+        {:refused (str "link: " (.getMessage e))}))))
+
+(defn left-class
+  "The class and the reason of the names a link leaves undefined."
+  [left]
+  (let [by (group-by #(or (runtime-class %) "other") left)
+        c (cond (get by "other") "a function nothing defines" (get by "rust") "Rust's lowered std" :else "C++'s lowered runtime")
+        xs (or (get by "other") (get by "rust") (get by "cxx"))]
+    (str c " (" (count xs) ": " (str/join " " (take 4 xs)) (when (> (count xs) 4) " ...") ")")))
+
+(defn flat-text ^String [^String nodes ^String id] ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
+
+(defn- par
+  "f on each item on `threads` workers, the results in the items' order."
+  [items threads f]
+  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector items)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        ;; the ISA, the emitter's flags: the callers' bindings, conveyed by future
+        ws (doall (for [_ (range threads)] (future (loop [] (when-let [[i x] (.poll q)] (.put out i (f x)) (recur))))))]
+    (doseq [w ws] @w)
+    (mapv #(.get out %) (range (count items)))))
+
+(defn- lines-of [list]
+  (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [[id ps ms] (str/split l #"\t")]] [id (str/split ps #",") ms])))
+
+(defn- units-row
+  "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
+  [ctx work id paths mutants]
+  (let [{:keys [refused nodes left own]} (module-link ctx paths false)
+        cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000))]
+    (cond
+      refused [id "refused" refused 0 0 0]
+      (seq left) [id "unresolved" (left-class left) 0 0 0]
+      (> (count nodes) cap) [id "heavy" (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES") 0 0 0]
+      :else
+      (let [f (str work "/nodes/" id) text (flat-text nodes id) unit (k/read-unit text) [img st] (n/emit-unit unit)]
+        (doseq [m (when-not (str/blank? mutants) (str/split mutants #","))]
+          (let [names (into {} (for [x (:forms unit) :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]
+            (if (str/starts-with? m "emit:")
+              (binding [emit/*rust-mutants* (set (map keyword (str/split (subs m 5) #"\+")))]
+                (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false)) id)))
+              (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
+                (spit (str f "." m ".img") (first (n/emit-unit unit)))))))
+        (spit (str f ".nodes") nodes)
+        (spit (str f ".core") text)
+        (spit (str f ".img") img)
+        (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
+        [id "ok" "" (:accepted st) (:refused st) (:steps st)]))))
+
+(defn- unit-forms
+  "A linked program's flat unit: its forms and its functions' names by index."
+  [nodes id]
+  (let [forms (:forms (k/read-unit (flat-text nodes id)))]
+    [forms (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]))
+
+(defn- census-rows
+  "The rows [ID WHERE FUNCTION VERDICT OPERATIONS WHY] of the unit's functions that take? (a predicate of a name) admits, for the
+  ISA bound."
+  [forms names id where take?]
+  (let [codes (into {} (for [x forms :when (= 'core.code (k/op-name x))] [(n/lng (:fn (:attrs (k/op-opts x)))) x]))
+        fids (set (for [[fid] codes :when (take? (get names fid (str fid)))] fid))
+        [_ st] (binding [n/*only-fns* fids] (n/emit-unit {:forms forms}))
+        nops (fn [fid] (count (n/walk-ops (:regions (k/op-opts (codes fid))))))
+        native (set (for [[fid _ v] (:rows st) :when (= "native" v)] fid))]
+    (into (vec (for [[fid fname v why] (:rows st)] [id where fname v (if (= "step" v) 1 (nops fid)) (if (= "native" v) "" (esc why))]))
+          (for [[fid kind what] (census/static-calls forms native)] [id where (get names fid) "call" 1 (str kind ": " what)]))))
+
+(defn- census-one [ctx id paths isas srcs]
+  (let [{:keys [refused nodes own left] :as m} (module-link ctx paths true)]
+    (if refused
+      {:unit [id "refused" refused 0 0 0]}
+      (let [[forms names] (unit-forms nodes id)
+            rows (vec (for [isa isas r (binding [n/*isa* (n/isa-table isa)] (census-rows forms names id "own" own))] (into [isa] r)))
+            cnt (fn [v] (count (filter (fn [[i _ _ _ vv]] (and (= i (first isas)) (= vv v))) rows)))]
+        (swap! srcs into (:srcs m))
+        {:unit [id (if (seq left) "unresolved" "ok") (if (seq left) (left-class left) "") (cnt "native") (cnt "refused") (cnt "step")]
+         :rows rows}))))
+
+(defn- census-lib
+  "The functions of the layer and of musl's sources srcs, each once, a source a unit of its own (linked with a main and nothing
+  else, the names it uses left undefined: a unit of them all costs their product): {:rows ROWS :entry NAMES :names NAMES}, entry
+  the ones with a native entry on the first ISA."
+  [ctx isas srcs threads]
+  (let [lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+        main (str (:work ctx) "/c/main.ll")
+        _ (spit main "define i32 @main() {\n  ret i32 0\n}\n")
+        rs (par (into [[:layer (:layer-frag ctx)]] (map (fn [s] [s nil]) (sort srcs))) threads
+                (fn [[src frag]]
+                  (let [frag (or frag (lib-fragment (:lib ctx) src))
+                        [defs] (frag-names frag)
+                        fns (set (map str defs))
+                        [forms names] (unit-forms (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
+                                                              [(emit/emit-module (read-forms main)) frag] :libc-start false)) (str src))]
+                    {:rows (vec (for [isa isas r (binding [n/*isa* (n/isa-table isa)] (census-rows forms names (str src) "lib" #(not= "main" %)))] (into [isa] r)))
+                     :names (filterv fns (for [x forms :when (= 'core.code (k/op-name x))] (str (get names (n/lng (:fn (:attrs (k/op-opts x))))))))
+                     :entry (filterv fns (map #(str (get names %))
+                                      (keys (binding [n/*isa* (n/isa-table (first isas)) n/*wrets* (n/unit-wrets forms)] (n/unit-callees forms)))))})))]
+    {:rows (vec (mapcat :rows rs)) :names (set (mapcat :names rs)) :entry (set (mapcat :entry rs))}))
+
+(defn- against-libc
+  "A module's rows with its calls of a function the libc's census defines (the module was linked bare) read by that census: none
+  when it has a native entry, else named so."
+  [{:keys [names entry]} rows]
+  (vec (for [[isa id where f v c why :as r] rows
+             :let [callee (when (= "call" v) (second (re-find #"^core\.call: a native of ci \(no code command\) (.*)$" why)))]
+             :when (not (and callee (entry callee)))]
+         (if (and callee (names callee)) [isa id where f v c (str "core.call: no native entry: libc's " callee)] r))))
+
+(defn- append! [work file rows]
+  (locking append! (with-open [w (java.io.FileWriter. (str work "/" file) true)] (doseq [x rows] (.write w (str (str/join "\t" (map esc x)) "\n"))))))
+
+(defn- run-list
+  "f on every line: its unit's row and its census rows are on disk as soon as it is done (FILE.part, census-own.tsv), so a run
+  stopped by its time keeps what it measured; FILE at the end, in the list's order."
+  [work file lines threads f]
+  (let [t0 (System/currentTimeMillis)
+        rows (par lines threads
+                  (fn [[id paths mutants]]
+                    (let [t (System/currentTimeMillis)
+                          r (try (f id paths mutants) (catch Throwable e {:unit [id "throw" (str (.getName (class e)) ": " (.getMessage e)) 0 0 0]}))]
+                      (let [r (update r :unit conj (- (System/currentTimeMillis) t))]
+                        (append! work (str file ".part") [(:unit r)])
+                        (when (seq (:rows r)) (append! work "census-own.tsv" (:rows r)))
+                        r))))
+        us (map :unit rows)]
+    (spit (str work "/" file) (apply str (for [u us] (str (str/join "\t" (map esc u)) "\n"))))
+    (doseq [[id v why] us :when (not= "ok" v)] (println (str "   " (str/upper-case v) " " id ": " why)))
+    (println (str "core.kernel llvm-native: " (count us) " modules, "
+                  (str/join ", " (for [[v c] (sort-by key (frequencies (map second us)))] (str c " " v)))
+                  "; own functions or, of a unit, all: " (reduce + 0 (map #(nth % 3) us)) " native, " (reduce + 0 (map #(nth % 4) us)) " refused, "
+                  (reduce + 0 (map #(nth % 5) us)) " operations always their steps; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+    rows))
+
+(defn -main [& args]
+  (let [[verb root work list threads isa] args]
+    (case verb
+      "units" (let [ctx (emit/context root work)
+                    rows (binding [n/*isa* (n/isa-table isa)]
+                           (run-list work "units.tsv" (lines-of list) (parse-long threads) (fn [id paths mutants] {:unit (units-row ctx work id paths mutants)})))]
+                (flush)
+                (System/exit (if (some #(#{"throw" "link"} (second (:unit %))) rows) 1 0)))
+      "census" (let [ctx (emit/context root work) isas (str/split isa #",") srcs (atom #{})
+                     rows (run-list work "census-units.tsv" (lines-of list) (parse-long threads) (fn [id paths _] (census-one ctx id paths isas srcs)))
+                     libc (census-lib ctx isas @srcs (parse-long threads))]
+                 (append! work "census-rows.tsv" (concat (mapcat #(against-libc libc (:rows %)) rows) (against-libc libc (:rows libc))))
+                 (flush)
+                 (System/exit (if (some #(= "throw" (second (:unit %))) rows) 1 0)))
+      (do (println "usage: arbace.kernel.llvm.native units ROOT WORK LIST THREADS ISA | census ROOT WORK LIST THREADS ISA[,ISA...]")
+          (System/exit 2)))))

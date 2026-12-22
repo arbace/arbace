@@ -9,7 +9,8 @@
 # library oi's, each of its units a fallback counted). Each dump is lowered into a unit (arbace.kernel.ocaml
 # lower-list), and each program run, interleaved R times (--reps, default 1), by the core's evaluator over oi's machine
 # (bin/lib/core/ocaml-build's oicore, its units in CORE_OCAML_UNITS) and by oi's interpreter (the same driver, CORE_OCAML_UNITS
-# unset), as bin/oi runs a plain program: `oi run LIB UNIT.ae --` in its directory, stdout and stderr in one file, stdin
+# unset), as bin/oi runs a plain program: `oi run LIB UNIT.ae --` in its directory, stdout and stderr in one file (each
+# run apart first, stdout and stderr each a file, and the merged run made only when a side wrote to both: ocaml_pair), stdin
 # /dev/null, OCAML_RUN_TIMEOUT seconds (default 120). Each run is judged by the test's own verdict (oi's .tmp/oi/own-run-oi.tsv,
 # the .reference's digest and the header's status: oi_check.ae's result-of), and the evaluator's verdict compared with oi's
 # recorded one (test/ocaml/check-oi-native.edn) and with oi's run here: equal, different, or refused (the program's unit not on
@@ -21,14 +22,18 @@
 # corpus, both lists: the main host's) writes test/core/kernel/ocaml-run-results.edn; without it a run is judged against the record when it exists (no recorded equal may
 # turn different).
 
-# ocaml_lib_key: the library cache's key (queue 794c, the review's L3): the lowering's sources (arbace/kernel/ocaml.ae and
-# what it requires: kernel.ae, string.ae, walk.ae), the tool host that runs it (its executable's digest), and each unit's name
-# with its dump's digest, in order.txt's order
+# ocaml_lib_key: the library cache's key (queue 794c, the review's L3; after-tag item 1, CR11 open item 7): the lowering's loaded
+# closure as the tools' host loads it (bin/lib/core/ns-closure's ns_closure_key, as haskell-run's and python-run's: every
+# namespace arbace.kernel.ocaml loads and the files they load, never a hand list: the list before, ocaml.ae, kernel.ae, string.ae
+# and walk.ae, left out arbace/kernel/control.ae and the others the lowering loads), the host's bytes (in that key), and each
+# unit's name with its dump's digest, in order.txt's order; the closure's files stay in .tmp/core-ocaml/closure.txt, which ocaml_lib holds a
+# lowering's loaded namespaces to (CR11-O-D-key)
 ocaml_lib_key() {
-  local oi=${OI_DIR:-$root/.tmp/oi} exe u
-  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
-  { for u in kernel/ocaml.ae kernel.ae string.ae walk.ae; do printf '%s %s\n' "$u" "$(sha256sum < "$root/arbace/$u" | cut -c1-64)"; done
-    printf 'host %s\n' "$(sha256sum < "$exe" | cut -c1-64)"
+  local oi=${OI_DIR:-$root/.tmp/oi} exe u k
+  . "$root/bin/lib/core/ns-closure"; . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  mkdir -p "$root/.tmp/core-ocaml"; ns_closure_files "$exe" "$root" arbace.kernel.ocaml > "$root/.tmp/core-ocaml/closure.txt" || return 1
+  k=$(ns_closure_digest "$exe" "$root" "$root/.tmp/core-ocaml/closure.txt") || return 1
+  { printf 'closure %s\n' "$k"
     while read -r u; do printf '%s %s\n' "$u" "$(sha256sum < "$oi/lib/$u.ae" | cut -c1-64)"; done < "$oi/lib/order.txt"; } | sha256sum | cut -c1-64
 }
 
@@ -41,8 +46,13 @@ ocaml_lib() {
   if [ "$(cat "$l/key" 2>/dev/null)" != "$key" ]; then
     rm -rf "${l:?}"; mkdir -p "$l"
     while read -r u; do printf '%s\t%s\t%s\n' "$u" "$oi/lib/$u.ae" "$l/$u.core"; done < "$oi/lib/order.txt" > "$l/lower.in"
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} CORE_OCAML_LOADED="$l/loaded" arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
       || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$l/lower.err" >&2; return 1; }
+    # the lowering loaded nothing its key does not cover: a namespace beyond the closure fails, the store removed
+    local extra; extra=$(ns_closure_extra "$root" "$root/.tmp/core-ocaml/closure.txt" "$l/loaded" | tr '\n' ' ')
+    if [ ! -s "$l/loaded" ] || [ -n "$extra" ]; then
+      echo "core-kernel ocaml: the lowering loaded ${extra:-an unknown closure (no $l/loaded)}outside its key (ocaml_lib_key)" >&2; rm -rf "${l:?}"; return 1
+    fi
     printf '%s\n' "$key" > "$l/key"
   fi
   cut -f1-5 "$l/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/lib.list"
@@ -121,19 +131,59 @@ ocaml_one() {
 }
 
 # ocaml_channels EXE LIB DIR UNIT UNITS [CAP]: a row equal on the merged stream run once more on each side with stdout and stderr
-# apart (DIR/core.out.stdout ..., oi.out.stdout ...): "same", or what differs (CR11-O26 (a))
+# apart (DIR/core.out.stdout ..., oi.out.stdout ...): "same", or what differs (CR11-O26 (a)); the sample's rows and controls
+# (--run's rows are run apart first, ocaml_pair)
 ocaml_channels() {
-  local exe=$1 lib=$2 d=$3 u=$4 units=$5 cap=${6:-${OCAML_RUN_TIMEOUT:-120}} r cs os c why=
+  local exe=$1 lib=$2 d=$3 u=$4 units=$5 cap=${6:-${OCAML_RUN_TIMEOUT:-120}} r cs os
   # the first run's log stays the row's: the run apart logs to its own
   [ -e "$d/core.log" ] && mv "$d/core.log" "$d/core.log.first"
   r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$units" "$d/core.out" "$cap" split); cs=${r%% *}
   mv "$d/core.log" "$d/core.log.apart" 2>/dev/null; [ -e "$d/core.log.first" ] && mv "$d/core.log.first" "$d/core.log"
   r=$(ocaml_one "$exe" "$lib" "$d" "$u" "" "$d/oi.out" "$cap" split); os=${r%% *}
+  ocaml_apart_diff "$d" "$cs" "$os"
+}
+
+# ocaml_apart_diff DIR CS OS: the runs apart already in DIR (core.out.stdout ..., oi.out.stdout ...), their statuses CS and OS:
+# "same", or what differs (CR11-O26 (a))
+ocaml_apart_diff() {
+  local d=$1 cs=$2 os=$3 c why=
   [ "$cs" = "$os" ] || why="status $cs, oi $os apart"
   for c in stdout stderr; do
-    cmp -s "$d/core.out.$c" "$d/oi.out.$c" || why="${why:+$why; }$c: core $(wc -c < "$d/core.out.$c") bytes, oi $(wc -c < "$d/oi.out.$c")"
+    cmp -s "$d/core.out.$c" "$d/oi.out.$c" || why="${why:+$why; }$c: core $(wc -c < "$d/core.out.$c" 2>/dev/null) bytes, oi $(wc -c < "$d/oi.out.$c" 2>/dev/null)"
   done
   echo "${why:-same}"
+}
+
+# ocaml_pair EXE LIB DIR UNIT UNITS CAP REPS: a --run row's runs, apart first (after-tag item 2, O26's doubled cost): REPS times
+# interleaved, each side with stdout and stderr apart (DIR/core.out.stdout ..., DIR/oi.out.stdout ...), the least seconds of
+# each side kept; then the merged stream each side's own verdict reads (DIR/core.out, DIR/oi.out): when neither side wrote to
+# both streams, the one it wrote (no interleaving that could differ), else one run more on each side, stdout and stderr in one
+# stream (its log core.log.merged: the first run's stays the row's). Prints "CS OS CSA OSA CBEST OBEST MERGED": the statuses
+# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart. No
+# merged runs for a row they cannot change (review R2): both sides past the limit (a timeout row), or, given ID and RAW (the
+# lowering's lines), a row whose class by the evaluator's log is not core (ocaml_row_class: a refused row)
+ocaml_pair() {
+  local exe=$1 lib=$2 d=$3 u=$4 units=$5 cap=$6 reps=${7:-1} id=${8:-} raw=${9:-} i r s cs os csa osa cbest= obest= m=0 decided=
+  for i in $(seq 1 "$reps"); do
+    rm -f "$d/core.log"
+    r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$units" "$d/core.out" "$cap" split); csa=${r%% *}; s=${r#* }
+    [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+    r=$(ocaml_one "$exe" "$lib" "$d" "$u" "" "$d/oi.out" "$cap" split); osa=${r%% *}; s=${r#* }
+    [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+  done
+  cs=$csa; os=$osa
+  if [ "$csa" = limit ] && [ "$osa" = limit ]; then decided=1
+  elif [ -n "$id" ] && [ "$(ocaml_row_class "$d/core.log" "$u" "$id" "$raw" | cut -f1)" != core ]; then decided=1; fi
+  if [ -z "$decided" ] && { { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/oi.out.stdout" ] && [ -s "$d/oi.out.stderr" ]; }; }; then
+    m=1
+    [ -e "$d/core.log" ] && mv "$d/core.log" "$d/core.log.first"
+    r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$units" "$d/core.out" "$cap"); cs=${r%% *}
+    mv "$d/core.log" "$d/core.log.merged" 2>/dev/null; [ -e "$d/core.log.first" ] && mv "$d/core.log.first" "$d/core.log"
+    r=$(ocaml_one "$exe" "$lib" "$d" "$u" "" "$d/oi.out" "$cap"); os=${r%% *}
+  else
+    cat "$d/core.out.stdout" "$d/core.out.stderr" > "$d/core.out" 2>/dev/null; cat "$d/oi.out.stdout" "$d/oi.out.stderr" > "$d/oi.out" 2>/dev/null
+  fi
+  echo "$cs $os $csa $osa $cbest $obest $m"
 }
 
 # ocaml_row_class LOG UNIT ID RAW: the class of a row by its evaluator's log (the review's L1, CR11-O23 (a)), "CLASS<TAB>DETAIL<TAB>
@@ -161,7 +211,7 @@ ocaml_row_class() {
 }
 
 run_ocaml_run() {
-  local stdlib= liboi= step=1 from=0 only= reps=1 record= w exe lib oi own id u dump d i r st s cs os cbest obest cv ov rec cls det n cap row fb nfb
+  local stdlib= liboi= step=1 from=0 only= reps=1 record= w exe lib oi own id u dump d i r st s cs os csa osa merged cbest obest cv ov rec cls det n cap row fb nfb
   while [ $# -gt 0 ]; do
     case $1 in
       --stdlib) stdlib=1; shift ;;
@@ -190,14 +240,9 @@ run_ocaml_run() {
   while IFS=$'\t' read -r id u dump d; do
     { grep -v "^$u	" "$w/lib.list"; awk -F'\t' -v id="$id" -v u="$u" 'BEGIN { OFS = "\t" } $1 == id { $1 = u; print }' "$w/units.raw" | cut -f1-5; } > "$d/units.list"
     cap=$(awk -F'\t' -v id="$id" -v t="${OCAML_RUN_TIMEOUT:-120}" '!/^#/ && $1 == id && $2 + 0 > t { t = $2 + 0 } END { print t }' "$root/test/ocaml/oi-cpu-caps.tsv")
-    cbest=; obest=
-    for i in $(seq 1 "$reps"); do
-      rm -f "$d/core.log"
-      r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$d/units.list" "$d/core.out" "$cap"); cs=${r%% *}; s=${r#* }
-      [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
-      r=$(ocaml_one "$exe" "$lib" "$d" "$u" "" "$d/oi.out" "$cap"); os=${r%% *}; s=${r#* }
-      [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
-    done
+    # apart first, merged once more only when a side wrote to both streams and the row is neither a timeout nor refused (ocaml_pair)
+    read -r cs os csa osa cbest obest merged <<< "$(ocaml_pair "$exe" "$lib" "$d" "$u" "$d/units.list" "$cap" "$reps" "$id" "$w/units.raw")"
+    [ "$merged" = 1 ] && printf '%s\n' "$id" >> "$w/merged.txt"
     cv=$(ocaml_verdict "$own" "$id" "$cs" "$d/core.out"); ov=$(ocaml_verdict "$own" "$id" "$os" "$d/oi.out")
     [ "$cs" = limit ] && cv="fail timeout $cap s"; [ "$os" = limit ] && ov="fail timeout $cap s"
     n=$(grep -F "[\"$id\" " "$rec" | head -1 | sed 's/^ *\["[^"]*" "\([a-z-]*\)".*/\1/')
@@ -208,7 +253,7 @@ run_ocaml_run() {
     if [ "$cls" != core ]; then row=refused
     elif [ "$cs" = limit ] && [ "$os" = limit ]; then row=timeout; det="both runs past the limit (CPU $cap s, wall $((4 * cap)) s)"
     elif [ "$cv" = "$ov" ] && [ "$cs" = "$os" ] && cmp -s "$d/core.out" "$d/oi.out"; then
-      det=$(ocaml_channels "$exe" "$lib" "$d" "$u" "$d/units.list" "$cap")
+      det=$(ocaml_apart_diff "$d" "$csa" "$osa")
       if [ "$det" = same ]; then row=equal; det=; else row=different; det="the channels apart: $det"; fi
     else row=different; det="core: $cs $(head -c 300 "$d/core.out" | tr '\t\n' '  ' | head -c 100)"; fi
     if [ -n "$n" ] && [ "${cv%% *}" = "$n" ]; then n=agrees; fi
@@ -218,6 +263,7 @@ run_ocaml_run() {
   done < "$w/list.tsv"
   awk -F'\t' '{ print $1 "\trefused\tno-dump\t-\t-\t-\t0\t0\t" $3 "\t-\t0" }' "$w/nodump.tsv" >> "$w/rows.tsv"
   ocaml_run_census "$w" "$stdlib" "$liboi"
+  echo "   streams: $(cat "$w/merged.txt" 2>/dev/null | wc -l) of $(wc -l < "$w/list.tsv") programs run once more merged (a side wrote to both stdout and stderr)"
   local rc=0 rf=$root/test/core/kernel/ocaml-run-results.edn
   grep -q "	different	" "$w/rows.tsv" && rc=1
   if [ -n "$record" ]; then

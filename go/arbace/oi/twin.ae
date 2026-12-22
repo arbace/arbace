@@ -165,3 +165,77 @@ callstack, caml_get_continuation_callstack's over the core's fibers); none witho
     (for [i (- (len st) 1)] (and (>= i 0) (< (len es) n)) (dec! i)
       (set! es (append es (.-id (aget st i)))))
     es))
+;; what the core's compiled code (doc/core/SPEC.md §32.12) takes of the machine beside the evaluator's: a call of a native closure
+;; without the application loop, whose tail calls are made in this loop, and a primitive's fast paths
+
+(go/method enter "enter counts a call of compiled code: its depth and its poll point.\n" [^{:tag (* Thread)} th]
+  (inc! (.-depth th))
+  (when (> (.-depth th) DepthLimit)
+    (set! (.-depth th) 0)
+    (.overflow th))
+  (.tick th))
+
+(go/method land "land makes the tail calls a compiled function left in the thread's registers, v their mark or a value, d the depth of the
+call it returns from.
+" ^Value [^{:tag (* Thread)} th ^Value v ^int d]
+  (while (== v tailMark)
+    (let [(values f a) (values (.-tcF th) (.-tcA th))]
+      (set! (values (.-tcF th) (.-tcA th)) (values nil nil))
+      (set! (.-depth th) (+ d 1))
+      (let [(values c ok) (assert (* Closure) f)]
+        (if (and ok (!= (.-Native c) nil) (== (.-Arity c) (len a)))
+          (do (.tick th)
+              (set! v ((.-Native c) th a)))
+          (set! v (.applyLoop th f a nil))))))
+  (set! (.-depth th) d)
+  v)
+
+(go/method CallN "CallN is a call of f to exactly the arguments a (a slice the caller does not use again) from compiled code.\n" ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} a]
+  (let [(values c ok) (assert (* Closure) f)]
+    (when (or (not ok) (== (.-Native c) nil) (!= (.-Arity c) (len a)))
+      (return (.call th f a)))
+    (let [d (.-depth th)]
+      (.enter th)
+      (.land th ((.-Native c) th a) d))))
+
+(go/method Call1 "Call1 is a call of the compiled function f itself, no closure and no slice between (Call2 to Call4 alike).\n" ^Value [^{:tag (* Thread)} th ^{:tag (func [(* Thread) Value] [Value])} f ^Value a]
+  (let [d (.-depth th)]
+    (.enter th)
+    (.land th (f th a) d)))
+
+(go/method Call2 ^Value [^{:tag (* Thread)} th ^{:tag (func [(* Thread) Value Value] [Value])} f ^Value a ^Value b]
+  (let [d (.-depth th)]
+    (.enter th)
+    (.land th (f th a b) d)))
+
+(go/method Call3 ^Value [^{:tag (* Thread)} th ^{:tag (func [(* Thread) Value Value Value] [Value])} f ^Value a ^Value b ^Value c]
+  (let [d (.-depth th)]
+    (.enter th)
+    (.land th (f th a b c) d)))
+
+(go/method Call4 ^Value [^{:tag (* Thread)} th ^{:tag (func [(* Thread) Value Value Value Value] [Value])} f ^Value a ^Value b ^Value c ^Value e]
+  (let [d (.-depth th)]
+    (.enter th)
+    (.land th (f th a b c e) d)))
+
+(go/method TailTo "TailTo is a tail call of f to a from compiled code: the mark a native closure returns to whoever called it.\n" ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} a]
+  (set! (values (.-tcF th) (.-tcA th)) (values f a))
+  tailMark)
+
+(go/func Field "Field is field n of v, as field_imm reads it.\n" ^Value [^Value v ^int n]
+  (when [(values b ok) (assert (* Block) v)] (and ok (< (conv uint n) (conv uint (len (.-F b)))))
+    (return (aget (.-F b) n)))
+  (field v n))
+
+(go/func SetField "SetField writes field n of v, as setfield_ptr does; its value ().\n" ^Value [^Value v ^int n ^Value x]
+  (setField v n x)
+  Unit)
+
+(go/method BoxFloat "BoxFloat is a float's box, counted in the thread's allocation as oi's float primitives count theirs.\n" ^Value [^{:tag (* Thread)} th ^float64 f]
+  (countWordsT th 1)
+  f)
+
+(go/func NewEventSlot "NewEventSlot is EventSlot of an event's fields.\n" ^{:tag (* BtSlot)} [^string def ^string file ^int l1 ^int c1 ^int eoff ^int l2 ^int c2 ^bool raise ^bool prim]
+  (set! debugInfo true)
+  (newBtSlot nil)
+  (newBtSlot (addr (lit btSlot :valid true :raise raise :prim prim :def def :file file :l1 l1 :c1 c1 :eoff eoff :l2 l2 :c2 c2))))
