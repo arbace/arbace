@@ -61,7 +61,10 @@ let () = register "ml_f32_half" (fun (x : float) -> x /. 2.)
 let () = register "ml_f32_third" (fun (x : float) -> x /. 3.)
 (* a NaN of payload 1, Stdlib's nan (Go's math.NaN() too), or of payload 2, which no float32 holds (R3, CR8-T20) *)
 external float_of_bits : int64 -> float = "caml_int64_float_of_bits"
-let () = register "ml_nan" (fun (p : int) -> if p = 1 then float_of_bits 0x7FF8000000000001L else float_of_bits 0x7FF8000000000002L)
+(* and (F3, F5) a negative one of payload 1, and a signalling one of payload 1, which Go's float32 conversion quiets *)
+let () = register "ml_nan" (fun (p : int) ->
+  if p = 1 then float_of_bits 0x7FF8000000000001L else if p = 2 then float_of_bits 0x7FF8000000000002L
+  else if p = -1 then float_of_bits 0xFFF8000000000001L else float_of_bits 0x7FF0000000000001L)
 let () = register "ml_char_succ" (fun (c : int) -> c + 1)
 
 (* option, result and enum: OCaml's own option and result (Stdlib's result, which duo-stdlib does not hold, written as it is
@@ -88,6 +91,10 @@ let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.na
 
 (* several results: a tuple, a function's too *)
 let () = register "ml_divmod" (fun (a : int) (b : int) -> (a / b, a mod b))
+(* several results of two types (F2): OCaml's, and JavaScript's lowered into OCaml *)
+let () = register "ml_num_str" (fun (n : int) -> (n + 1, "o"))
+external js_num_str : int -> int * string = "js_num_str"
+let () = register "ml_num_str_via_js" (fun (n : int) -> let (a, s) = js_num_str n in (a + 1, s ^ "!"))
 let () = register "ml_apply2" (fun (f : int -> int * int) (x : int) -> let (a, b) = f x in a + b)
 
 (* a handle inside another type: cell, a resource of OCaml's, handed out in a list, an option, a tuple and a record *)
@@ -98,6 +105,8 @@ let () = register "ml_cell_free" (fun (_ : cell) -> freed := !freed + 1)
 let () = register "ml_cells_freed" (fun () -> !freed)
 (* one cell twice in one result: two own handles of one object, whose drop would run twice (T19) *)
 let () = register "ml_cells_twice" (fun (_ : int) -> let c = { v = 1 } in [c; c])
+(* and not adjacent (F1): [c; d; c] *)
+let () = register "ml_cells_cdc" (fun (_ : int) -> let c = { v = 1 } in let d = { v = 2 } in [c; d; c])
 let rec cells k n = if k = n + 1 then [] else { v = k } :: cells (k + 1) n
 let () = register "ml_cells" (fun (n : int) -> cells 1 n)
 let rec cells_sum l = match l with [] -> 0 | c :: r -> c.v + cells_sum r

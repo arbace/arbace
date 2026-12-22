@@ -84,6 +84,7 @@ let () = register "ml_point_move" (fun (p : point) -> { x = p.x + 1; label = p.l
 type person = { name : string; nick : string option }
 let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.name | Some n -> n)
 let () = register "ml_divmod" (fun (a : int) (b : int) -> (a / b, a mod b))
+let () = register "ml_num_str" (fun (n : int) -> (n + 1, "o"))
 external py_u64_succ : int -> int = "py_u64_succ"
 external py_f32_half : float -> float = "py_f32_half"
 external py_char_up : int -> int = "py_char_up"

@@ -32,3 +32,6 @@ function js_cups_sum(cs) { let s = 0; for (const c of cs) s += py_cup_get(c); re
 function js_cups_take(n) { const cs = py_cups(n); const s = js_cups_sum(cs); for (const c of cs) drop_cup(c); return s; }
 function js_cups_back(n) { const cs = py_cups(n); const s = py_cups_sum(cs); for (const c of cs) drop_cup(c); return s; }
 function js_cups_bad() { try { py_cups_bad(); return "made"; } catch (e) { return e.message; } }
+function js_num_str(n) { return [n + 1, "j"]; }
+function js_num_str_via_py(n) { const [a, s] = py_num_str(n); return [a + 1, s + "!"]; }
+function js_cups_same() { const cs = py_cups_same(); const s = py_cup_get(cs[0]) + py_cup_get(cs[1]); drop_cup(cs[0]); drop_cup(cs[1]); return s; }

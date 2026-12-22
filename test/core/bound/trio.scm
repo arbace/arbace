@@ -139,10 +139,14 @@
 ;; several results: Scheme's values (CR8-T9)
 (define scm_divmod (lambda (a b) ((primitive values) ((primitive quotient) a b) ((primitive remainder) a b))))
 (define scm_three (lambda (a b) ((primitive values) a b 3)))
+(define scm_num_str (lambda (n) ((primitive values) ((primitive +) n 1) "s")))
 (define scm_one_value (lambda (a) a))
 ((primitive js_rows_results))
 (showw ((primitive call-with-values) (lambda () ((primitive ml_divmod) 7 2)) (primitive list)))
 (showw ((primitive call-with-values) (lambda () ((primitive js_divmod) 9 4)) (primitive list)))
+(showw ((primitive call-with-values) (lambda () ((primitive js_num_str) 1)) (primitive list)))
+(showw ((primitive call-with-values) (lambda () ((primitive ml_num_str) 1)) (primitive list)))
+(showw ((primitive call-with-values) (lambda () ((primitive ml_num_str_via_js) 1)) (primitive list)))
 (show (caught (lambda () ((primitive js_pair_bad)))))
 ;; a handle inside another type (§36.19): Scheme's tallies lent in a list, OCaml's cells handed out in one
 (define scm_lend_tallies

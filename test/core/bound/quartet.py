@@ -19,6 +19,7 @@ from bound import (scm_show, scm_upcase, scm_scale, scm_same_list, scm_apply, sc
                    scm_rows_py,
                    js_u64_succ, js_f32_neg, js_char_up, js_opt_succ, js_res_flip, js_color_next, js_point_move, js_divmod,
                    js_rows_py, js_pair_py, js_cups_sum, js_cups_take, js_cups_back, js_cups_bad,
+                   ml_num_str, scm_num_str, js_num_str, js_num_str_via_py, js_cups_same,
                    c_twice, ForeignError, ForeignExit, Handle)
 
 
@@ -324,6 +325,14 @@ class Tag(str):
     pass
 
 
+class Pair(tuple):
+    pass
+
+
+class Rec(dict):
+    pass
+
+
 # a resource of Python's, cup: its objects lent and handed out in a list (CR8-T18)
 class Cup:
     def __init__(self, n):
@@ -364,7 +373,16 @@ def py_divmod(a, b):
 
 
 def py_pair_bad(k):
-    return [(1,), [1, 2], (1, 2, 3)][k]
+    return [(1,), [1, 2], (1, 2, 3), Pair((1, 2))][k]
+
+
+def py_num_str(n):
+    return n + 1, "p"
+
+
+def py_cups_same():
+    c = Cup(5)
+    return [c, c]
 
 
 def py_cups(n):
@@ -456,6 +474,17 @@ def py_rows_types():
     show((js_cups_take(3), js_cups_sum([Cup(1), Cup(2), Cup(3)])))
     show(js_cups_back(4))
     show(py_cups_bad_row())
+    # after the review (F2 to F6): several results of two types through each world; NaNs Python makes by memoryview's cast;
+    # subclasses' instances by their base's value; one cup twice in a result, a resource with no drop
+    show((ml_num_str(1), scm_num_str(1), js_num_str(1), js_num_str_via_py(1)))
+    nans = [memoryview(bytearray(p.to_bytes(8, sys.byteorder))).cast("d")[0]
+            for p in (0x7FF8000000000001, 0xFFF8000000000001, 0x7FF8000000000002, 0x7FF0000000000001)]
+    show((ml_f32_half(nans[0]), ml_f32_half(nans[1])))
+    show(caught(ml_f32_half, nans[2]))
+    show(caught(ml_f32_half, nans[3]))
+    show((ml_char_succ(Tag("a")), ml_color_next(Tag("red")), ml_res_flip(Pair(("ok", 1))), ml_point_move(Rec(x=1, label="a")),
+          js_pair_py(3)))
+    show(js_cups_same())
 
 
 # Python's end of the program under OCaml's, JavaScript's and Python's own frames, whose catch-alls do not stop it (CR8-P9, CR8-P10)

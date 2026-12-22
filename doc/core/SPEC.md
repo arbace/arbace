@@ -23861,7 +23861,8 @@ is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world s
 
 - `u64`: Scheme's exact integer, a bignum past int64; OCaml's int, never negative, so 2^62 and past are the trap at OCaml's lower;
   JavaScript's as `s64`'s (CR8-J1), never negative, a Number back, so past 2^53 − 1 the trap at JavaScript's lower.
-- `f32`: a flonum, a float, a Number, each of which is exactly a float32's value (the infinities are, and a NaN whose payload a float32 holds, R3; the worlds' own NaN crosses, CR8-T20); any other value the
+- `f32`: a flonum, a float, a Number, each of which is exactly a float32's value (the infinities are, and a NaN whose payload a float32 holds, R3; the worlds' own NaN, a quiet NaN of payload 1 of either sign,
+  crosses, CR8-T20; a signalling NaN never does, since Go's float32 conversion quiets it); any other value the
   trap at the lift: `0.1` is no f32, `Math.fround(0.1)` is; 2^128 is past the largest finite float32, no f32 and not Infinity.
 - `char`: Scheme's character; OCaml's int that is a scalar value, `Uchar.t`'s representation; JavaScript's string of one code
   point (one unit that is no surrogate, or a pair). A surrogate, a value past 0x10FFFF, a string of two code points or none: the
@@ -23931,10 +23932,14 @@ handle of a resource the callee does not live with are refused by the check.
 `bool` is no `int`. Its rows are `quartet`'s (`py_rows_types`, after `py_main`'s): Python calls each other world's probe of each
 type, and each other world calls Python's (`ml_rows_py`, `scm_rows_py`, `js_rows_py`, their values a tuple back).
 
-- `u64` an `int` from 0 to 2^64 − 1; `f32` a `float` exactly a float32's value (`corebound.F32`); `char` a `str` of one code
+- `u64` an `int` from 0 to 2^64 − 1; `f32` a `float` exactly a float32's value (`corebound.F32`; pyi's `float('nan')` is a quiet NaN of payload 0,
+  which a float32 holds, and a program makes another NaN only from bytes, by `memoryview`'s cast); `char` a `str` of one code
   point that is a scalar value, so a lone surrogate (`"\ud800"`, a `str` of length 1 in Python) is the trap.
 - An option `None` or the value; an option of an option has no Python form (both nones `None`): the check refuses it wherever a
   Python world is a side (`world-forms`' `:python`).
+- A subclass's instance crosses by its base's value at every type §36.16's rule names (a `str` subclass's at `char` and at an
+  enum, a `tuple` subclass's as a result or as several results, a `dict` subclass's as a record); only a result's tag and a
+  record's keys must be exact `str`s.
 - A result the 2-tuple `("ok", v)` or `("err", e)`: a tuple (or a tuple subclass's instance) of exactly two whose first is an
   exact `str` (not a subclass's instance, main's ruling), `"ok"` or `"err"`; any other 2-tuple is the trap
   (`py's tuple's tag 'fine' is neither the str "ok" nor "err"`), any other value too.
@@ -24035,7 +24040,8 @@ every Python API uses, and JavaScript's (T4).
 - (b) works only at a function's top result (a result inside a list, an option or a record, or a parameter, has no exception
   form), mixes a value with the call's own errors (a `ForeignError`, a trap, a bug's `TypeError`), and parts from §36.5, where an
   exception crossing a call is the callee's error. (c) is JavaScript's idiom, not Python's.
-- *Recommended (a)*, the tag an exact `str` (a subclass's `__eq__` could run code).
+- *Recommended (a)*, the tag an exact `str` (a subclass's `__eq__` could run code). The tuple itself may be a tuple subclass's
+  instance, which crosses by its base's value, as §36.16's rule gives (the review's F6).
 
 **DECISION CR8-T15: enum in Python.** (a) A `str`, the case's name; (b) an `enum.Enum` member. *Recommended (a)*: `enum` is Lib's,
 which a side cannot import (CR8-P18), nor could the boundary make a member of a class it cannot name; `Literal["red", "green",
@@ -24080,7 +24086,8 @@ addition: a handle is the `bound.Handle` object, immutable and made by the bound
   the others' strictly, which leaves OCaml's `nan` the trap.
 - *Recommended: (a).* The runtimes' constant is what "the ordinary NaN" is in practice, and a payload a program set on purpose
   (`Int64.float_of_bits`') is still never lost silently. JavaScript holds no other: jsi reads every NaN of a typed array as its
-  one NaN.
+  one NaN. A signalling NaN of payload 1 (`0x7FF0000000000001`, OCaml's `nan` before 5.1) is the trap: Go's float32
+  conversion quiets it, so the float32 does not give its bits back.
 
 ### 36.21 As built (2026-12-22, arm64, stage 0)
 
@@ -24132,7 +24139,20 @@ addition: a handle is the `bound.Handle` object, immutable and made by the bound
     `python-import-problems` lets a Python side import the drop of a resource inside an import's result (`drop_box` of
     `ml_boxes`' list), as the generator makes one.
   - `quartet`: the resource `cup` (Python's); OCaml's, Scheme's and JavaScript's probes of trio's, Python's (`py_u64_succ` ...
-    `py_divmod`, `py_pair_bad`, `py_cups`, `py_cup_get`, `py_cups_sum`, `py_cups_bad`), 35 imports from Python and 29 into it; 49 rows after
+    `py_divmod`, `py_pair_bad`, `py_cups`, `py_cup_get`, `py_cups_sum`, `py_cups_bad`), 40 imports from Python and 31 into it; 55 rows after
     `py_main`'s; the runtime's control `py-inner-unmade` (Python's cups made for a result whose third is a box's handle: freed;
     OCaml's boxes lent back whose third was dropped: the first two not lent after it), so quartet has 14 controls.
+- **Fixed after the review of Python's column** (F1 to F6, rows and wording; the code unchanged), each row caught by the
+  reviewer's mutant that passed before it (rv_mutants.py's, or this branch's where none):
+  - F1: `ml_cells_cdc`, `[c; d; c]` of cell, the trap (`t19-last-only`).
+  - F2: one signature of results of two types, `[s64 string]`, through every world: `ml_num_str`, `scm_num_str`, `js_num_str`
+    (from JavaScript, Scheme and OCaml, `ml_num_str_via_js`), and in quartet `py_num_str` through `js_num_str_via_py`
+    (`py-results-lift-first-type`, `py-results-lower-first-type`, and each other world's lift and lower at the first type).
+  - F3: the negative quiet NaN of payload 1 crosses: `ml_nan -1`, JavaScript's `-NaN`, Python's by `memoryview`
+    (`f32-payload1-positive-only`).
+  - F4: quartet's row of `float('nan')` says payload 0 and R3; Python's NaNs of payload 1 (both signs) cross and of payload 2 trap.
+  - F5: §36.19 says a quiet NaN; the signalling NaN of payload 1 is the trap from OCaml and from Python (`f32-snan1-taken`).
+  - F6: subclasses' instances at char, enum, result, several results and record (`py-char-str-subclass-refused`,
+    `py-result-tuple-exact`, `py-record-dict-exact`); `py_cups_same`, one cup twice, two handles (`t19-ignores-drops`).
+  - The mutants' runner judges each run's facts too (no handle live, no call in flight), as bound-sample does.
 

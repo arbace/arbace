@@ -166,6 +166,9 @@ function js_rows_scalars() {
   show(caught(() => ml_char_succ("\u{10FFFF}")));
   show(caught(() => ml_nan(2)));
   show(ml_nan(1));
+  show(ml_nan(-1));
+  show(caught(() => ml_nan(0)));
+  show(ml_f32_half(-NaN));
   show(ml_f32_half(NaN));
 }
 
@@ -225,6 +228,7 @@ function js_rows_records() {
 // several results: an Array of them (CR8-T9)
 function js_divmod(a, b) { return [Math.trunc(a / b), a % b]; }
 function js_pair_bad() { return [1]; }
+function js_num_str(n) { return [n + 1, "j"]; }
 function js_rows_results() {
   show(text(ml_divmod(7, 2)));
   show(text(scm_divmod(-7, 2)));
@@ -232,6 +236,8 @@ function js_rows_results() {
   show(caught(() => ml_apply2(x => [x], 3)));
   show(caught(() => scm_one_value(1)));
   show(caught(() => scm_three(1, 2)));
+  show(text(ml_num_str(1)));
+  show(text(scm_num_str(1)));
 }
 
 // a handle inside another type (§36.19): OCaml's cells handed out in a list, an option, a tuple and a record; Scheme's tallies
@@ -257,6 +263,7 @@ function js_rows_handles() {
   show(scm_lend_tallies());
   show(caught(() => scm_tally_add(keptTally, 1)));
   show(caught(() => ml_cells_twice(0)));
+  show(caught(() => ml_cells_cdc(0)));
 }
 
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)

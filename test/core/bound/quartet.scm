@@ -69,6 +69,7 @@
   (lambda (p) ((primitive list) ((primitive cons) 'x ((primitive +) (field p 'x) 1))
                                 ((primitive cons) 'label ((primitive string-append) (field p 'label) "'")))))
 (define scm_divmod (lambda (a b) ((primitive values) ((primitive quotient) a b) ((primitive remainder) a b))))
+(define scm_num_str (lambda (n) ((primitive values) ((primitive +) n 1) "s")))
 (define scm_rows_py
   (lambda ()
     ((primitive vector) ((primitive py_u64_succ) 18446744073709551614) ((primitive py_f32_half) 0.5) ((primitive py_char_up) #\λ)
