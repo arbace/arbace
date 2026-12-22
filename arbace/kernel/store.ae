@@ -143,6 +143,29 @@
 
 (defn text "x's text (put!), every operation whole." ^String [x] (let [sb (StringBuilder.)] (put! sb x nil nil) (.toString sb)))
 
+(def ^:dynamic *mutant* "A control's: a key's numbers by first naming (:appearance), the guard (in-order?) not asked either (:appearance-unguarded)." nil)
+
+(defn number-order
+  "The place of x, a number or a value's name (%N, with what follows its digits), in the order of the numbers, never of their texts, where
+  %10 is before %9; a name of no number comes after, by its text. For whatever sorts a unit's values or labels, and for ranked."
+  [x]
+  (if (integer? x)
+    [0 x "" ""]
+    (let [s (str x)] (if-let [[_ n r] (re-matches #"%?([0-9]+)(.*)" s)] [0 (bigint n) r s] [1 0 s ""]))))
+
+(defn ranked
+  "The numbers (or value names) xs of a unit for its key: {X N}, N from base up in the order of the xs (number-order). So two units of one text
+  in ranks have their numbers in one order, and what sorts them by number sorts the ranks alike; what sorts them by their text does
+  not, and is to be cured where it sorts."
+  [base xs]
+  (into {} (map-indexed (fn [i x] [x (+ (long base) (long i))]))
+        ((if (#{:appearance :appearance-unguarded} *mutant*) identity #(sort-by number-order %)) (distinct xs))))
+
+(defn in-order?
+  "The guard of a key's numbers: whether the renumbering m, {X N}, keeps the xs in their order. A unit of one that does not is keyed as it stands."
+  [m]
+  (or (= *mutant* :appearance-unguarded) (= (map key (sort-by val m)) (sort-by number-order (keys m)))))
+
 (defn unit-text
   "A unit's form as a stage reads it that reads no operation's :loc, :id or :from. ref as put!'s."
   (^String [form] (unit-text form nil))
@@ -233,7 +256,7 @@
             {:stage stage :dir dir :salt salt :cut cut :moved (:moved code) :loaded (count (all-ns))
              :check (if (contains? opts :check) (:check opts) (= "1" (System/getenv "ARBACE_UNIT_STORE_CHECK")))
              :why (if (contains? opts :why) (:why opts) (= "1" (System/getenv "ARBACE_UNIT_STORE_WHY")))
-             :n (atom {:kept 0 :made 0 :broken 0 :never {}}) :made (atom []) :stopped (atom nil) :asked-at (long-array 1)}))))))
+             :wrong (atom nil) :left-out (atom (contains? #{"code" "switches"} cut)) :n (atom {:kept 0 :made 0 :broken 0 :never {}}) :made (atom []) :stopped (atom nil) :asked-at (long-array 1)}))))))
 
 (def max-answers "The entries one key may have, each with its own answers." 4)
 
@@ -295,12 +318,18 @@
                       moved (filter #(not= (get old %) (get new %)) (distinct (concat (map first parts) (map first (:parts e)))))]
                   (vec (mapcat (fn [l] (if (= l "code and switches") (code-moved st (get old l) (get new l)) [l])) moved))))))
 
-(defn- wrong! [st nm key i]
-  (let [f (entry-file st key i)]
-    (.delete f)
-    (throw (ex-info (str "the store's " (:stage st) " entry of " (pr-str nm) " is not what the stage gives: " f
-                         (if (.exists f) ", which could not be removed" ", removed") "; what else " (:dir st) " holds may be wrong too: remove it")
-                    {::wrong true}))))
+(defn- first-difference "Where two texts part, with what each has there." [^String a ^String b]
+  (let [n (min (.length a) (.length b)) i (long (or (first (filter (fn [^long i] (not= (.charAt a i) (.charAt b i))) (range n))) n))
+        at (fn [^String s] (pr-str (subs s (max 0 (- i 20)) (min (.length s) (+ i 40)))))]
+    (str "first difference at character " i ", kept " (at a) ", made " (at b))))
+
+(defn- wrong! [st nm key i kept made]
+  (let [f (entry-file st key i)
+        _ (.delete f)
+        why (str "the store's " (:stage st) " entry of " (pr-str nm) " is not what the stage gives (" (first-difference kept made) "): " f
+                 (if (.exists f) ", which could not be removed" ", removed") "; what else " (:dir st) " holds may be wrong too: remove it")]
+    (reset! (:wrong st) why)
+    (throw (ex-info why {::wrong true}))))
 
 (defn- escaped "A printed string's text, each lone surrogate its escape (a backslash of the string's own is printed as two)." [^String t]
   (loop [sb (StringBuilder.) t t]
@@ -342,6 +371,7 @@
    (if (nil? st)
      (if answers (first (emit)) (emit))
      (let [cut (:cut st)
+           _ (when (and cut (or (and answers (= cut "answers")) (some (fn [[l]] (= l cut)) parts))) (reset! (:left-out st) true))
            digests (into [["code and switches" (:salt st)]]
                          (for [[l t] parts :when (not= l cut)] [l (if (vector? t) (second t) (sha t))]))
            key (sha (str/join "\n" (cons (:stage st) (map #(str/join "\t" %) digests))))
@@ -361,7 +391,7 @@
          (let [[i e] hit v (text-value (:value e))]
            (.setLastModified (entry-file st key i) (System/currentTimeMillis)) ; the one taken last goes last (oldest)
            (when (:check st)
-             (when-not (= (text v) (text (bare (first (made))))) (wrong! st nm key i)))
+             (let [a (text v) b (text (bare (first (made))))] (when-not (= a b) (wrong! st nm key i a b))))
            (swap! (:n st) update :kept inc)
            v)
          (let [why (when (:why st) (why-made st nm digests answers))
@@ -389,9 +419,11 @@
          (when (pos? (long broken)) (str ", " broken " of them broken files")) (when-let [t (never-kept never)] (str ", " t)))))
 
 (defn report!
-  "The stores' reports on stderr, and with ARBACE_UNIT_STORE_WHY=1 each unit made with what moved."
+  "The stores' reports on stderr, and with ARBACE_UNIT_STORE_WHY=1 each unit made with what moved. A wrong entry the check found stops the run here
+  if what caught its exception did not."
   [& sts]
   (binding [*out* *err*]
     (doseq [st sts :when st]
       (println (str "units' store: " (report st)))
-      (doseq [[nm why] (sort-by (comp pr-str first) @(:made st))] (println (str "   made " (:stage st) " " (pr-str nm) ": " (str/join ", " (take 6 why)) (when (> (count why) 6) (str " and " (- (count why) 6) " more"))))))))
+      (doseq [[nm why] (sort-by (comp pr-str first) @(:made st))] (println (str "   made " (:stage st) " " (pr-str nm) ": " (str/join ", " (take 6 why)) (when (> (count why) 6) (str " and " (- (count why) 6) " more")))))))
+  (doseq [st sts :when st] (when-let [w @(:wrong st)] (throw (ex-info w {::wrong true})))))

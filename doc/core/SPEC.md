@@ -26120,7 +26120,8 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
 - **Why.** ARBACE_UNIT_STORE_WHY=1 names, for each unit made, the parts that moved since its last entry; for the code and the switches,
   which source or which variable; for a stage that asks (§39.3), which question's answer.
 - **The proof of a key.** ARBACE_UNIT_STORE_CHECK=1 makes every kept unit again, and stops the run at the first that differs, its entry
-  removed.
+  removed: the message names the unit and the two texts' first difference. A driver that catches a program's exception lets this one through
+  (cgo's, c2r's, native's lists), and where one is swallowed all the same the store's report stops the run.
 
 ### 39.2 The code and the switches
 
@@ -26194,6 +26195,44 @@ an outlined asm statement, an asm immediate, a nested function; and when the two
 A record's change makes every function again, since nbit-check! reads every record: a list of the records with a wide bit-field would do. The driver's second run, which judges that c2r is
 deterministic (DET), never takes the store: with one, that row compares the store with a translation.
 
+### 39.7.1 What a key takes away, and the order of numbers
+
+A key that writes a unit's numbers otherwise than the program has them is the same for two programs, and their texts must be too. Comparing at
+the making shows that for the program at hand only: 9 and 10 sorted as texts stand the other way round from 8 and 9 (managed-units-1222's review
+found such a wrong hit in Scheme's stage). So a stage behind such a key may not order by a number's text; where one did, the cure is to sort by
+the number at that place, not to put the order into the key, which would cost hits.
+
+- **native takes the numbers as they are**: its key holds the form's text with every value, label and index, and leaves out :id, :loc and :from alone.
+  goprint's key is the whole declaration.
+- **flatc** writes the functions' and the statics' indices by their rank. It sorts cases, setjmp's and the labels' codes (finish-scope, sj-body, the
+  switch), each a number of the command's own, in the key as it is, and by number; no index, nor a wide constant's name.
+- **cgo and c2r** write values, operations, objects and lines by their rank (own numbers), a C type's line in its metadata too: a line more above a
+  function no longer costs its hit. cgo's raise-fn sorts such a thing by text once, the labels a nested function jumps out to; a function with nested
+  ones is never renumbered (§39.6), nor in c2r. What else they sort by text in a function's run are names of the source, helpers and causes. A
+  set of values read in its hash order would be the same fault, and no list shows it.
+
+The rank (store/ranked, one for every stage): the numbers a unit names, in the order of the numbers (store/number-order: as numbers, %10 after %9),
+from a base up. By first naming, as it was, two units whose values stand in another order had one key, and a stage that sorts by number,
+rightly, gives them two texts. The guard (store/in-order?): a unit whose ranks are out of its numbers' order is kept as it stands.
+
+None of it is trusted to a reading. The judge's rows:
+
+- **numbers**: each function of unit-stores.c made in own numbers from 5, 95 and 995 beside the store's, and each flat command with its indices from the
+  same (over 9 to 10, 99 to 100, 999 to 1000), wants one value; a stage that names the value or the index least as a text is seen in each.
+- **order**: a unit and the same with its values (flatc: its statics) in the order turned, through one store, the stage naming the least by number: each its own.
+  store/*mutant* :appearance, the numbers by first naming, is taken by the guard; without the guard (:appearance-unguarded) it is stale.
+- **moved**: units kept as they stand (a nested function, a block-scope static, a raiser that notes its number) and refused ones (c2r's message names an
+  operation), their numbers moved over a digit more and by 1000 and more, against off; the mutants, the entry as it stands keyed by the own text and
+  its value kept under the own key, give another program's number (in cgo the first only in a
+  refused one: a frame holds objects that are no data, so a function with one is never kept as it stands). flatc's by exact indices (frame-sample.core) and native's with one refused, by 95 and 1000.
+- **part**: each part of the stage's own list that no edit moves alone, moved alone (made again) and left out (stale). A control that leaves out a part the
+  list has not fails.
+- **store**: each stage's store opens, and its key's code holds every source loaded and every file read (native's asm/amd64/table.edn; strace shows no other
+  read by the four while they make units but the C library's sources, which are units); a source or the table left out is seen. A stage whose store is
+  refused for its :known fails here, and in every row of its programs.
+
+By hand, own numbers from 5 and 95 against the store's: 4 C fixtures through cgo and 67 through c2r, one value each.
+
 ### 39.8 The judge (`bin/core-kernel unit-stores [STAGE ...]`)
 
 test/core/unit_stores.ae and bin/lib/core/unit-stores. The interface by a stage of its own over a few facts: each kind of question answered
@@ -26203,9 +26242,9 @@ one. The controls: a part of the key left out (stale, and refused by the check),
 otherwise, a variable of the environment, c2r's *wrap*, a source written after the stamp, no stamp, a directory that cannot be written. The
 mutants: marks and own numbers kept without the comparison (frame-sample.core and cgo-inits.c, each then another text), and a recorder
 that says of every map and set that it holds nothing, in cgo and c2r: the text stays the storeless one, the functions never kept. No
-program at hand makes cgo's own numbers differ. A warm run that keeps fewer than all its units fails its row.
+program at hand makes cgo's own numbers differ. The rows of numbers, parts and the key's files are §39.7.1's. A warm run that keeps fewer than all its units fails its row.
 
-`--sample` is the gate's (core-unit-stores-sample): the interface's rows, flatc's driver, a program a stage with an edit, flatc's controls.
+`--sample` is the gate's (core-unit-stores-sample): the interface's rows, flatc's driver, a program a stage with an edit, §39.7.1's rows, flatc's controls.
 
 ### 39.9 Measured
 
@@ -26491,7 +26530,7 @@ never decides whether a step runs.
 - **cgo's three facts** (CR6-S14) are the three that move between the turns of its loop, as the plan needs. They are not all a raise reads of the
   program: the other 16 (records, the callees' types, frames, the names taken; :gvar-names moves with the loop) belong in the key of the raise that follows.
 - **The unit's own key** (CR6-S24: the by-name key). cgo and c2r do not have one: they key a function by its text in its own numbers (§39.6), flatc
-  by its references' first appearance (§39.4). A `:c-fn` summary read off the structured unit must renumber it so, or every
+  by its references' ranks (§39.4). A `:c-fn` summary read off the structured unit must renumber it so, or every
   function after an edit gets a new key.
 - **Indices** (A7, CR6-S17). flatc's text no longer holds them: they are marks, filled at the link, so a renumbering moves none of its entries but
   those kept exactly. The plan's relocations are still needed for native's code, and for A7 when cf2g writes.

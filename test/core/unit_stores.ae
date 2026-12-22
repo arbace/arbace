@@ -17,6 +17,7 @@
             [arbace.kernel.asked :as asked]
             [arbace.kernel :as k]
             [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cfacts :as facts]
             [arbace.kernel.cgo :as cgo]
             [arbace.kernel.cgostore :as cgostore]
             [arbace.kernel.cstruct :as cs]
@@ -24,7 +25,9 @@
             [arbace.kernel.flatstore :as flatstore]
             [arbace.kernel.goprint :as goprint]
             [arbace.kernel.native :as native]
+            [arbace.kernel.native.store :as nstore]
             [arbace.kernel.store :as store]
+            [arbace.kernel.units :as units]
             [arbace.repr.c.host :as host]
             [arbace.string :as str]
             [arbace.walk :as walk]))
@@ -117,7 +120,9 @@
 ;; the judge
 
 (defn- all-kept? "Whether a warm run took every unit from the store, and there were some." [st]
-  (let [{:keys [kept made never]} @(:n st)] (and (pos? (long kept)) (zero? (long made)) (empty? never))))
+  (let [{:keys [kept made never]} (some-> st :n deref)] (boolean (and kept (pos? (long kept)) (zero? (long made)) (empty? never)))))
+(defn- said "The store's report, or that there was none: a stage whose store is refused gives the storeless text, and must not pass by it." [st]
+  (if st (store/report st) "NO STORE"))
 
 (defn- judge-program
   "Program P of stage SN: cold, warm and each edit against the storeless text."
@@ -127,12 +132,12 @@
         [t0 ms0] (timed #(off u))
         [[t1 st1 nm] ms1] (timed #(on u dir {}))
         [[t2 st2] ms2] (timed #(on u dir {}))
-        again (made st2 nm)]
+        again (when st2 (made st2 nm))]
     (say! (and (= t0 t1) (= t0 t2) (all-kept? st2)) (str sn " " pn)
-          (str (if (= t0 t1) "cold" "cold DIFFERS") " " (store/report st1) ", " (if (= t0 t2) "warm" "warm DIFFERS") " " (store/report st2)
-               (when (seq again) (str " (made again: " (str/join " " again) ")")) (when-let [n (seq (never st1 nm))] (str " (of never kept: " (str/join " " (take 5 n)) ")"))
+          (str (if (= t0 t1) "cold" "cold DIFFERS") " " (said st1) ", " (if (= t0 t2) "warm" "warm DIFFERS") " " (said st2)
+               (when (seq again) (str " (made again: " (str/join " " again) ")")) (when-let [n (seq (when st1 (never st1 nm)))] (str " (of never kept: " (str/join " " (take 5 n)) ")"))
                "; storeless " ms0 " ms, cold " ms1 ", warm " ms2))
-    (doseq [[en from to want] edits]
+    (doseq [[en from to want] (when st1 edits)]
       (let [u (input (edited text from to))
             [t0' ms0] (timed #(off u))
             [[t st] ms] (timed #(on u dir {}))
@@ -141,10 +146,241 @@
               (str (cond (not= t t0') "NOT the storeless text" (= t0 t0') "the edit changes nothing" :else "the storeless text") ", made again: " (str/join " " m)
                    (when (and w (not= m w)) (str " (to be: " (str/join " " (sort-by str w)) ")")) "; storeless " ms0 " ms, through the store " ms))))))
 
+;; the numbers a key takes away: one unit under numberings whose texts sort otherwise (9 before 10, 99 before 100, as numbers not as texts)
+
+(defn- made-by-base
+  "What stage sn (cgo, c2r) gives of every function in its own numbers, those from base b: [TEXT ...] in the order made. wrap: (RAISE) the stage's
+  function to put in its place."
+  [work ss sn u b wrap]
+  (let [got (atom []) through store/through hook ({"cgo" #'cgostore/cgo-through "c2r" #'cgostore/c2r-through} sn) hook0 @hook]
+    (with-redefs-fn {#'store/through (fn [st nm parts emit & more] (let [v (apply through st nm parts emit more)] (when (= :own (nth nm 2 nil)) (swap! got conj (store/text [(nth nm 1) v]))) v))
+                     hook (fn [st prog] (let [h (hook0 st prog)] (fn [f a b] (h (wrap f) a b))))}
+      #(binding [cgostore/*own-base* b] ((:on (ss sn)) u (str work "/base/" sn "-" b "-" (System/nanoTime)) {})))
+    @got))
+
+(defn- number-of [v] (Long/parseLong (subs (str v) 1)))
+(defn- values-of "The values op names, by first naming." [op] (vec (distinct (filter #(and (symbol? %) (re-matches #"%[0-9]+" (str %))) (tree-seq coll? seq op)))))
+(defn- least "Which of the values op names has the least (by v)." [by op] (let [vs (values-of op)] (.indexOf ^java.util.List vs (first (sort-by by vs)))))
+(defn- text-least "As least, by the names' texts: a stage's fault." [op] (least str op))
+
+(defn- flat-numbers
+  "Each command of the flat programs: its marked text filled for programs of other indices, against the compiler's on those indices: [N EXACT BAD], EXACT
+  the commands the stage keeps by their own (their text is another by the program's own indices already). wrap: what to put in the compiler's place."
+  [wrap]
+  (let [compiled (wrap @#'flatstore/compiled) filled @#'flatstore/filled with-refs @#'flatstore/with-refs mark @#'flatstore/mark
+        kinds @#'flatstore/kinds n (atom 0) exact (atom 0) bad (atom [])
+        coded (fn [refs] (into #{} (keep (fn [[kd v]] (when (= kd :f) v))) refs))]
+    (binding [flatc/*resolved* (atom {})]
+      (doseq [[pn file] flat-programs [i op] (map-indexed vector (:forms (flat-unit (slurp (io/file "test/core/kernel" file))))) :when (#{'core.code 'unit.init} (k/op-name op))]
+        (let [refs (second (@#'flatstore/numbered op)) at (into {} (map-indexed (fn [i r] [r i]) refs))
+              by (fn [number] (mapv (fn [i [kd]] [kd (number kd i)]) (range) refs))
+              given (fn [number] (compiled (with-refs op (fn [kd v] (number kd (at [kd v])))) 7 #{} (coded (by number))))
+              m (compiled (with-refs op (fn [kd v] (mark (kinds kd) (at [kd v])))) (mark 3 0) #{} (coded (by (fn [kd i] (mark (kinds kd) i)))))
+              same? (fn [refs r] (= (update m :go filled refs 7) r))]
+          (if (or (nil? (:go m)) (@#'flatstore/padded? (:go m)) (not (same? refs (compiled op 7 #{} (coded refs)))))
+            (swap! exact inc)
+            (doseq [[how number] [["from 5" (fn [_ i] (+ 5 (long i)))] ["from 95" (fn [_ i] (+ 95 (long i)))] ["from 995" (fn [_ i] (+ 995 (long i)))]] :when (< (count refs) 100)]
+              (swap! n inc)
+              (when-not (same? (by number) (given number)) (swap! bad conj [pn i how])))))))
+    [@n @exact @bad]))
+
+(defn- number-rows [work ss only]
+  (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
+    (let [u ((:input (ss sn)) (slurp "test/core/kernel/unit-stores.c"))
+          differ (fn [wrap] (let [[a & more] (map #(made-by-base work ss sn u % wrap) [900000000 5 95 995])]
+                                [(count a) (mapv (fn [b] (count (filter false? (map = a b)))) more) (every? #(= (count a) (count %)) more)]))
+          [n by same] (differ identity)
+          [_ by2] (differ (fn [f] (fn [d more] (assoc (f d more) :least (text-least (:op d))))))]
+      (say! (and (pos? n) same (every? zero? by) (every? pos? by2)) (str sn " numbers")
+            (str n " functions made in numbers from 900000000, from 5 (over 9 to 10), from 95 (over 99 to 100) and from 995 (over 999 to 1000): "
+                 (if (every? zero? by) "one value each" (str (str/join ", " by) " DIFFER"))
+                 "; mutant, a stage that sorts values by their text: " (if (every? pos? by2) (str (str/join ", " by2) " differ") "NOT seen")))))
+  (when (or (empty? only) (some #{"flatc"} only))
+    (let [[n exact bad] (flat-numbers identity)
+          ;; a compiler that names first the reference whose index is least as a text
+          [_ _ bad2] (flat-numbers (fn [compiled] (fn [op n tls coded]
+                                                    (let [is (vec (distinct (mapcat (fn [r] (map str (vals (select-keys (:attrs (k/op-opts r)) (keys (get units/ref-attrs (k/op-name r)))))))
+                                                                                    (map second (k/all-ops [op])))))]
+                                                      (assoc (compiled op n tls coded) :least (.indexOf ^java.util.List is (first (sort is))))))))]
+      (say! (and (pos? (long n)) (empty? bad) (seq bad2)) "flatc numbers"
+            (str n " makings of commands by other indices (from 5, from 95, from 995: over 9 to 10, 99 to 100, 999 to 1000): the marked text filled is the compiler's" (when (seq bad) (str " but of " (pr-str (vec (take 5 bad)))))
+                 "; besides, commands kept by their exact indices: " exact "; mutant, a compiler that sorts indices by their text: " (if (seq bad2) (str (count bad2) " differ") "NOT seen"))))))
+
 (defn- on! "Stage S's text of U through the store DIR, or its refusal's message." [s u dir opts]
-  (try (first ((:on s) u dir opts)) (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :refused (throw e)))
+  (try (let [[t st] ((:on s) u dir opts)]
+         ;; (a control that leaves out a part the stage's own list has not controls nothing)
+         (when (and (:cut opts) (not (some-> st :left-out deref))) (throw (ex-info (str "no part " (pr-str (:cut opts)) " was left out") {})))
+         t)
+       (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :refused (throw e)))
        ;; (a unit made beside others: the refusal wrapped)
        (catch Throwable e (if (str/includes? (str e " " (.getMessage e) " " (some-> (.getCause e) .getMessage)) "is not what the stage gives") :refused (throw e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what a stage could make of a number, a fact or a part of its key: cgo's and c2r's raiser wrapped, its value with a note of what it read
+
+(def ^:private hooks
+  {"cgo" {:at #'cgo/*through* :hook (fn [dir opts] (cgostore/cgo-through (cgostore/cgo-open (merge why {:dir dir} opts)) "p"))}
+   "c2r" {:at #'c2r/*through* :hook (fn [dir opts] (cgostore/c2r-through (cgostore/c2r-open (merge why {:dir dir} opts)) "p"))}})
+
+(defn- hooked "Stage sn's storeless text of the program u, f called in raise-fn's or translate-fn's place." [ss sn u f] (with-bindings {(:at (hooks sn)) f} ((:off (ss sn)) u)))
+(defn- noting "The raiser with (note D X) in its value." [raise note] (fn [d x] (assoc (raise d x) :noted (note d x))))
+
+(defn- at-functions "Of jobs [NAME F], each (F RAISE D X) at the first raising of its function of u, in one run of the stage." [ss sn u jobs]
+  (let [got (atom {}) begun (atom #{})]
+    (hooked ss sn u (fn [raise d x]
+                      (let [nm (str (:name d))]
+                        (when (and (some #(= nm (first %)) jobs) (not (contains? (first (swap-vals! begun conj nm)) nm)))
+                          (doseq [[i [n f]] (map-indexed vector jobs) :when (= n nm)] (let [r (f raise d x)] (swap! got assoc i r))))
+                        (raise d x))))
+    (mapv @got (range (count jobs)))))
+
+(defn- renamed "x with each value's name what f gives, its metadata kept." [f x]
+  (let [y (cond (symbol? x) (if (re-matches #"%[0-9]+" (str x)) (f x) x)
+                (seq? x) (apply list (map #(renamed f %) x))
+                (vector? x) (mapv #(renamed f %) x)
+                (map? x) (into (empty x) (map (fn [[a b]] [(renamed f a) (renamed f b)])) x)
+                (set? x) (into (empty x) (map #(renamed f %)) x)
+                :else x)]
+    (if (and (coll? x) (meta x)) (with-meta y (meta x)) y)))
+
+(def ^:private moving
+  "Functions beside unit-stores.c's: two c2r refuses, a refusal naming an operation; one cgo refuses; one with a nested function, which both take as
+  it stands; an asm statement."
+  "_BitInt(200) bits(_BitInt(200) x) { return x + 1; }
+int wider(int x) { return (int)bits(x); }
+int nest(int x) { int in(int y) { return x + y; } return in(2); }
+void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
+")
+(defn- moved "unit-stores.c with those, after a function of n statements, which moves every later number." [n]
+  (-> (slurp "test/core/kernel/unit-stores.c")
+      (str/replace "struct box {" (str (when (pos? n) (str "int before(int x) {" (apply str (repeat n " x = x + 1;\n")) " return x; }\n")) moving "struct box {"))
+      (str/replace "  tick();\n" (str "  tick(); " (when (pos? n) "before(1); ") "wider(1); nest(1); hold(&b.w);\n"))))
+
+(defn- moved-rows
+  "Functions kept as they stand, or refused, when their numbers move: over a digit more and by more than 1000, through one store, against the
+  storeless. Each function twice: as the stage gives it, and by a raiser that notes its number. (cgo keeps few as they stand: a frame, which it asks
+  for, holds objects that are no data, so such a function is never kept; a refused one is.)"
+  [work ss sn]
+  (let [note (fn [d _] [(:id (k/op-opts (:op d))) (first (values-of (:op d)))])
+        us (mapv #((:input (ss sn)) (moved %)) [1 21 181]) offs (mapv (:off (ss sn)) us)
+        ;; (the C library's own, and the one that only moves the others, as they are: time)
+        mine (into #{} (keep second) (re-seq #"(\w+)\((?:[^(){}]|\([^()]*\))*\) \{" (moved 0)))
+        run (fn [m is]
+              (let [dir (str work "/moved/" sn "-" (some-> m name)) ids (atom {}) bad (atom #{})
+                    ts (with-bindings {#'cgostore/*mutant* m}
+                         (mapv (fn [i]
+                                 (let [h ((:hook (hooks sn)) (str dir "/a") {}) h2 ((:hook (hooks sn)) (str dir "/b") {})]
+                                   (hooked ss sn (us i) (fn [raise d x]
+                                                          (if-not (mine (str (:name d))) (raise d x)
+                                                          (let [v (h raise d x) v2 (h2 (noting raise note) d x)]
+                                                            (swap! ids assoc-in [i (str (:name d))] (:id (k/op-opts (:op d))))
+                                                            (when (or (not= (:noted v2) (note d x)) (and (:machine v) (not= [(:machine v) (:why v)] ((juxt :machine :why) (raise d x))))) (swap! bad conj (str (:name d))))
+                                                            v))))))
+                               is))]
+                [ts @bad @ids]))
+        [ts bad ids] (run nil [0 1 2])
+        by (fn [i] (for [[f n] (ids 0)] [n (get-in ids [i f])]))
+        moved? (and (every? (fn [[a b]] (>= (- (long b) (long a)) 1000)) (by 2)) (some (fn [[a b]] (not= (count (str a)) (count (str b)))) (by 1)))
+        mutants (for [m [:stands-by-own :stands-as-own]] (let [[ts bad] (run m [0 1])] [m (seq bad) (not= ts (subvec offs 0 2))]))]
+    (say! (and moved? (= ts offs) (empty? bad) (every? second mutants) (or (= sn "cgo") (and (str/includes? (offs 0) "type bitint (num.conv ") (every? last mutants)))) (str sn " moved")
+          (str (count (ids 0)) " functions, their numbers over a digit more, then by 1000 and more: " (if (= ts offs) "the storeless text" "NOT the storeless text")
+               (if (seq bad) (str ", a number of another program in " (str/join " " bad)) ", each noted number the program's")
+               (when-not moved? " (the numbers did NOT move so)")
+               "; mutants " (str/join ", " (for [[m b t] mutants] (str m (if b (str ": another program's number in " (count b)) " NOT seen") (when t ", and in the text"))))))))
+
+(defn- part-rows
+  "Each part of the stage's own list that no edit moves alone: the hook asked again with it moved, a raiser noting what it read of it; and with the part left
+  out, stale. And two functions one text by first naming, their values in another order: a raiser that names the least by number."
+  [work ss sn]
+  (let [u ((:input (ss sn)) (moved 0))
+        asms (fn [d] (filter #(= 'mach.asm (k/op-name %)) (map second (k/all-ops [(:op d)]))))
+        fresh (fn [c] (reduce (fn [c a] (assoc c a (atom @(a c)))) c [:aggs :wide]))
+        cases (if (= sn "cgo")
+                [["needs t" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]
+                 ["asm operands" "hold" (fn [d _] (count (filter #(contains? (:asm-volatile facts/*ctx*) %) (asms d))))
+                  (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :asm-volatile #(if (some % (asms d)) #{} (set (asms d))))] (f d x)))]
+                 ["structs before" "alone" (fn [_ _] (contains? @(:aggs facts/*ctx*) "another"))
+                  (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :aggs #(atom (assoc @% "another" 1)))] (f d x)))]]
+                [["dispatch" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]])
+        in-ctx (fn [f] (if (= sn "cgo") (binding [facts/*ctx* (fresh facts/*ctx*)] (f)) (f)))
+        ;; [the first's note, the second's through the store, the second's own]
+        ask (fn [nm note vary cut m]
+              [nm (fn [raise d x]
+                    (binding [store/*mutant* m]
+                      (let [dir (str work "/part/" sn "-" nm "-" (System/nanoTime))
+                            go (fn [d x] (:noted (((:hook (hooks sn)) dir (if cut {:cut cut} {})) (noting raise note) d x)))
+                            a (in-ctx #(go d x))]
+                        [a (in-ctx #(vary d x go)) (in-ctx #(vary d x note))])))])
+        back (fn [d x f] (let [vs (sort-by number-of (values-of (:op d))) m (zipmap vs (reverse vs))] (f (update d :op #(renamed m %)) x)))
+        by-number (fn [d _] (least number-of (:op d)))
+        got (at-functions ss sn u (concat (mapcat (fn [[part nm note vary]] [(ask nm note vary nil nil) (ask nm note vary part nil)]) cases)
+                                          (for [m [nil :appearance :appearance-unguarded]] (ask "alone" by-number back nil m))))]
+    (doseq [[[part] [[a b want] [a2 b2]]] (map vector cases (partition 2 got))]
+        (say! (and (= b want) (not= a b) (= a a2 b2)) (str sn " part " part)
+              (str "moved alone: " (if (= b want) "made again" "STALE") (when (= a want) " (it does NOT move what is read)") "; left out: " (if (= a2 b2) "stale" "NOT seen"))))
+    (let [[[a b want] [_ b1] [a2 b2]] (take-last 3 got)]
+      (say! (and (not= a want) (= b want) (= b1 want) (= a2 a b2)) (str sn " order")
+            (str "one text by first naming, the values' order turned: " (if (= b want) "each its own" "STALE") "; mutant, own numbers by first naming: "
+                 (if (= b1 want) "taken as it stands by the guard" "NOT guarded") ", without the guard " (if (= b2 want) "NOT seen" "stale"))))))
+
+(defn- unit-by "The flat unit u with each function's and static's index moved by n." [u n]
+  (update u :forms (fn [fs] (mapv (fn [o] (@#'flatstore/with-refs o (fn [_ v] (+ (long v) (long n))))) fs))))
+
+(defn- moved-flat-rows
+  "flatc's commands kept by their exact indices, native's functions and one refused: the unit's indices moved by 95 and by 1000, through one store."
+  [work ss only]
+  (doseq [[sn file bind cut mutant] [["flatc" "frame-sample.core" {} nil {#'flatstore/*mutant* :indices}] ["native" "c-sample.core" {#'native/*refuse-fns* #{"twice"}} "context" {}]]
+          :when (or (empty? only) (some #{sn} only))]
+    (with-bindings bind
+      (let [{:keys [input off on] :as s} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) us (mapv #(unit-by u %) [0 95 1000]) offs (mapv off us)
+            [t st] (on (us 0) (str work "/moved/" sn) {}) ts (into [t] (map #(first (on % (str work "/moved/" sn) {}))) (rest us))
+            exact (count (filter #(some #{:exact} (first %)) (some-> st :made deref)))
+            unit-text store/unit-text
+            ;; native's key holds a function's own index in both its parts: the form's hidden, the context left out
+            stale (with-redefs [store/unit-text (if (= sn "native") (fn ([o] (unit-text (@#'flatstore/with-refs o (constantly 0)))) ([o ref] (unit-text o ref))) unit-text)]
+                    (with-bindings mutant (mapv #(on! s % (str work "/moved/" sn "-cut") (if cut {:cut cut} {})) us)))]
+        (say! (and st (= ts offs) (= 3 (count (distinct offs))) (= (first offs) (first stale)) (not= offs stale) (or (= sn "native") (pos? exact)) (or (= sn "flatc") (str/includes? (first offs) "refused ")))
+              (str sn " moved")
+              (str "the indices moved by 95 and by 1000, " (if (= sn "flatc") (str exact " commands kept by their exact indices") "a function refused") ": "
+                   (if (= ts offs) "the storeless text" "NOT the storeless text") "; mutant, the indices in no key: " (if (= offs stale) "NOT seen" "stale"))))))
+  (when (or (empty? only) (some #{"flatc"} only))
+    ;; a command whose statics' order is turned: a compiler that names the least
+    (let [statics (fn [op] (let [a (atom [])] (@#'flatstore/with-refs op (fn [kd v] (when (= kd :s) (swap! a conj v)) v)) (vec (distinct @a))))
+          first-least (fn [op] (let [ss (statics op)] (.indexOf ^java.util.List ss (apply min ss))))
+          op (first (filter #(and (= 'core.code (k/op-name %)) (> (count (statics %)) 1) (= 0 (first-least %))) (mapcat (fn [[_ f]] (:forms (flat-unit (slurp (io/file "test/core/kernel" f))))) flat-programs)))
+          turn (let [vs (sort (statics op))] (zipmap vs (reverse vs))) op2 (@#'flatstore/with-refs op (fn [kd v] (if (= kd :s) (turn v) v)))
+          compiled @#'flatstore/compiled
+          go (fn [m] (let [st (flatstore/open {:dir (str work "/order/flatc-" (some-> m name))})]
+                       (binding [store/*mutant* m flatc/*resolved* (atom {})]
+                         (with-redefs-fn {#'flatstore/compiled (fn [op n tls coded] (assoc (compiled op n tls coded) :least (first-least op)))}
+                           (fn [] (mapv #(:least (@#'flatstore/of-command st "p" #{} #{} % 0)) [op op2]))))))
+          want [0 (first-least op2)]]
+      (say! (and (not= 0 (second want)) (= want (go nil) (go :appearance)) (= [0 0] (go :appearance-unguarded))) "flatc order"
+            (str "a command's statics in the order turned, one text by first naming: " (if (= want (go nil)) "each its own" "STALE") "; mutant, indices by first naming: "
+                 (if (= want (go :appearance)) "kept by the exact indices by the guard" "NOT guarded") ", without the guard " (if (= want (go :appearance-unguarded)) "NOT seen" "stale"))))))
+
+(defn- code-rows
+  "Each stage's store opened, and what its key's code holds: every source the program loaded and every file the stage reads, by its bytes. A
+  store refused for the stage's own reasons fails here: the run would give the storeless text."
+  [work ss only]
+  (let [in-no-key (fn [st data]
+                    (let [ls (set (str/split-lines (slurp (io/file (:dir st) (:stage st) "code" (:salt st)))))
+                          sha-of #(store/sha-bytes (java.nio.file.Files/readAllBytes (.toPath (io/file %))))]
+                      (vec (concat (for [n (all-ns) :let [p (@#'store/ns-path (ns-name n))] :when (and (.isFile (io/file p)) (not (ls (str "source " p "\t" (sha-of p)))))] p)
+                                   (for [d data :when (not (ls (str "data " d "\t" (sha-of d))))] d)))))
+        code-lines store/code-lines table ((:data (@#'native/isa-table "amd64")))
+        opens {"flatc" #(flatstore/open %) "cgo" #(cgostore/cgo-open %) "c2r" #(cgostore/c2r-open %)
+               "native" (fn [o] (second ((:on (ss "native")) (flat-unit (slurp "test/core/kernel/c-sample.core")) (:dir o) o)))}]
+    (doseq [sn ["flatc" "native" "cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
+      (let [o {:dir (str work "/code/" sn)} data (if (= sn "native") table []) st ((opens sn) o) gone (when st (in-no-key st data))
+            less (with-redefs [store/code-lines (fn [] (update (code-lines) :lines (fn [ls] (vec (remove #(str/starts-with? % "source arbace/kernel/flat.ae") ls)))))] ((opens sn) o))
+            seen (when less (in-no-key less data))
+            no-data (when (= sn "native") (in-no-key ((opens sn) (assoc o :data [])) data))
+            w (java.io.StringWriter.) refused (binding [*err* w] ((opens sn) (assoc o :known '#{arbace.kernel.flat/moved-away})))]
+        (say! (and st (empty? gone) (= seen ["arbace/kernel/flat.ae"]) (or (not= sn "native") (= no-data table)) (nil? refused) (str/includes? (str w) "moved-away")) (str sn " store")
+              (str (cond (nil? st) "NOT opened" (seq gone) (str "in no key: " (str/join " " gone)) :else "opened, every source loaded and file read in its key")
+                   "; controls: a source left out " (if (seq seen) "seen" "NOT seen") (when (= sn "native") (str ", the ISA's table " (if (seq no-data) "seen" "NOT seen")))
+                   ", a name of its parts' that is no var " (if refused "NOT refused" "refused, no store")))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the interface by a stage of its own: F of a program's facts (a function that gives them, its atoms new each time)
@@ -198,6 +434,19 @@
   (let [f #((:call (:hooks %)) 1) facts (facts-of (assoc toy-facts :hooks {:call inc})) dir (str work "/toy/fn")
         _ (toy dir f facts) [v st] (toy dir f facts) r (store/report st)]
     (say! (and (= v 2) (not (all-kept? st)) (str/includes? r "1 never kept (1 an answer that is no data: [:hooks :get])")) "control never kept" (str "a function among the facts, the second time: " r)))
+  ;; the lines that say so: the drivers' report, each unit with why, and native's
+  (let [f #((:call (:hooks %)) 1) [_ st] (toy (str work "/toy/fn") f (facts-of (assoc toy-facts :hooks {:call inc}))) w (java.io.StringWriter.) _ (binding [*err* w] (store/report! st))
+        want "1 never kept (1 an answer that is no data: [:hooks :get])" ls (str/split-lines (str w))]
+    (say! (and (str/includes? (first ls) want) (some #(str/includes? % "made toy [\"toy\"]: ") ls) (some #(str/includes? % "never kept: an answer that is no data: [:hooks :get]") (rest ls))
+               (str/includes? (nstore/report st) want))
+          "control never kept, said" (str/join " | " (map str/trim ls))))
+  ;; a wrong entry the check finds, its exception swallowed by the stage's caller: the report stops the run, by the unit and the first difference
+  (let [dir (str work "/toy/wrong") go (fn [st v] (store/through st ["toy" "unit"] [["part" "one"]] (fn [] v)))
+        _ (go (store/open "toy" {:dir dir}) "the same, then this") st (store/open "toy" {:dir dir :check true}) r (try (go st "the same, then that") (catch Throwable _ :swallowed))
+        again (go st "the same, then that") w (java.io.StringWriter.)
+        e (try (binding [*err* w] (store/report! st)) nil (catch arbace.lang.ExceptionInfo e e)) m (str (some-> e .getMessage))]
+    (say! (and (= r :swallowed) (= again "the same, then that") e (store/wrong? e) (str/includes? m "[\"toy\" \"unit\"]") (str/includes? m "first difference at character ") (str/includes? m "is") (str/includes? m "at"))
+          "control wrong swallowed" (if e (str "the run stops: " (subs m 0 (min 210 (count m)))) "the run goes on")))
   ;; five answers of one key, the first taken again before the fifth
   (let [f #(get (:m %) 'a) dir (str work "/toy/five") go (fn [i] (Thread/sleep 5) (:kept @(:n (second (toy dir f (facts-of (assoc toy-facts :m {'a i})))))))
         ks (mapv go [1 2 3 4 1 5 1 3 2])]
@@ -267,6 +516,11 @@
   (let [ss (stages work) flat (first flat-programs)]
     (doseq [sn ["flatc" "native"]] (judge-program work sn (ss sn) flat))
     (doseq [sn ["cgo" "c2r"]] (judge-program work sn (ss sn) (update (first c-programs) 2 subvec 1 2)))
+    (code-rows work ss nil)
+    (number-rows work ss ["c2r" "flatc"])
+    (moved-flat-rows work ss nil)
+    (moved-rows work ss "c2r")
+    (doseq [sn ["cgo" "c2r"]] (part-rows work ss sn))
     (controls work ss ["flatc"])))
 
 (defn -main [& [cmd root work & only]]
@@ -279,6 +533,10 @@
               p (if (#{"cgo" "c2r"} sn) c-programs flat-programs)
               :when (not (and (= sn "native") (= "frame-sample" (first p))))]
         (judge-program work sn (ss sn) p))
+      (code-rows work ss only)
+      (number-rows work ss only)
+      (moved-flat-rows work ss only)
+      (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))] (moved-rows work ss sn) (part-rows work ss sn))
       (controls work ss only)))
   (println (str "core.kernel unit stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
   (flush)
