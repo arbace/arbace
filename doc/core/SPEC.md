@@ -21964,7 +21964,7 @@ worktree); arm64, not run.
 
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
-Written before the code; 32.43 says what was built.
+Written before the code; 32.42 says what was built.
 
 **The unit is not a graph.** Python's is one, read from a machine's code; JavaScript's (§29) is jsi's IR, which is structured: `scf.if`, `scf.loop`,
 `scf.switch`, a try as a `dc.prompt` with a handler region and a `dc.wind`, breaks by label. What asks for a graph is not its shape but
@@ -21978,15 +21978,15 @@ and the evaluator's are. Frames, cells, calls, the trampoline, the job queue, th
 | what | where | why |
 |---|---|---|
 | an SSA value | the variable `sK` of its depth among the values alive around it; a value is dropped at its last use | the walk's layouts; expressions nest, so few variables serve a long function and a branch moves nothing |
-| a static binding's slot | a Go variable when only `place.get` and `place.set` name it; else the frame's `Slots` | no one else can see such a slot; its empty state is Go's nil, which is no JavaScript value |
+| a static binding's slot | a Go variable when only a plain read, write or initialization and a block's `:holes` name it, all in one Go function; else the frame's `Slots` | no one else can see such a slot; its empty state is Go's nil, which is no JavaScript value |
 | a captured binding | jsi's `Cell` in the frame's slot, a new one where the unit says so (`place.cell`, a block's `:fresh`, a loop's `:per-iteration`) | the closures hold the cell; the lowering already made a cell only for what a closure captures |
 | the dead zone | a test only where the unit has `:tdz` | jsi's lowering proves the others; a second proof here would be a second text of it |
 | `this` before `super()`, `arguments`, `new.target` | the unit's: `%this` is a slot with `:tdz` and `:bind-this`; `obj.new {:class "Arguments" :mapped}`; `place.get {:frame}` | nothing left to decide |
 | a wait's values, and the entry's number | `f.Regs`, `f.PC`, written only when the function is left to be entered again | 32.20's |
 
 **An operation** without regions is jsi's own case, called by value: `rt.AOTCase_NAME(ag, f, &statics, operands...)`, the shape of the call read from jsi's
-table of its cases (`rt.AOTCases`, the data js2g reads). Its statics are made from **the unit's operation**, by the evaluator's reader (corejs), not from jsi's IR: what
-runs is the unit's. Three kinds are written here because they are the core's and not a case's: constants, slots and cells read and written (without `:const`), and all control.
+dialect (`test/js/dialect.edn`: a case has statics when its operation has attributes, and may throw when it has the trait `:throws`). Its statics are made from **the unit's operation**, by the evaluator's reader (corejs), not from jsi's IR: what
+runs is the unit's. Two kinds are written here because they are the core's and not a case's: the slots that are Go variables, and all control.
 The position (`f.AOTAt(op)`) is stored before each operation that may throw, call or make a function.
 
 **Exceptions: jsi's route.** A throw is the agent's register, tested after each operation whose case may throw; the test is an edge to the handler's block or out of the function
@@ -22029,6 +22029,57 @@ second form of every construct; (c) regions as function literals given to jsi's 
 **DECISION MC-47: numbers.** (a) **jsi's generic cases, a fast path only where a profile of the samples shows it**; (b) types inferred first. *Recommended: (a).*
 
 **DECISION MC-48: property access.** (a) **jsi's cases as they are** (they hold no inline cache: `getValue` walks shapes each time); (b) a cache a site. It belongs in jsi, where its machine and js2g would have it too. *Recommended: (a).*
+
+**DECISION MC-49: what checks the lowering.** (a) **Two checks apart from it, on what it produced**: what a wait keeps, read from the finished Go forms, and the slots kept in variables, asked of every
+operation again; (b) assertions inside the lowering, which share its mistakes. *Recommended: (a)*, after Haskell's `check-refs` (32.32).
+
+### 32.42 As built (JavaScript)
+
+**The files.** `arbace/kernel/managedc/js.ae` the flattening and the target; `go/arbace/corejs/compiled.ae` registers a compiled unit under jsi's key; `go/arbace/js/rt/split.ae` what a compiled body
+calls of jsi beside its cases; `bin/lib/core/managed-js` the driver, `bin/core-kernel managed-compile js ...`. The units are held to jsi's own dialect (`arbace.js.dialect`'s table and verifier) before
+anything is compiled.
+
+**What the walk gained** (`arbace/kernel/managedc/graph.ae`; Python's packages of three programs are the same bytes as before): `:blocks`, a target that gives the blocks itself; `:wait`, an operation the
+runtime may suspend more than once; `:kept`, variables of the target's own written behind the layout at a wait; `:failed`, `:raised`, a condition of its own for the errors; and what only Python's machine
+has (entries at handlers, the frame's stack, tracing, the poll) may be absent.
+
+**Pieces.** A function is one Go function, `code<I>`, but for two regions jsi enters later: a derived constructor's reading of `this` at its return and a module's body. Each is a Go function of its own, and one that
+reads a value of the function around it is refused.
+
+**What jsi gained.** Each function that waited in its middle is a step (`waitStep`): the generator's start and `yield`, `yield*`, the async generator's three, `await`, `for await`'s next and close, disposal. jsi's machine
+runs them on its coroutine; a split body's coroutine is entered by calling the body (`coroutine.begin`), so jsi's generator, async and module code is not told which it has. A split body holds no goroutine.
+
+**The checks.** `check-kept` reads the finished function: the variables live at each number it can be entered at, against what the wait of that number wrote and what the way in reads back, each from its own place; and
+no value waits at the start. `check-slots` asks every operation of a function whether it names, for a closure or in the frame, a slot kept in a variable. Neither uses what the lowering computed for itself. The faults
+`lose-local`, `lose-value` and `lose-cell` are refused by them; `lose-local-run` is the first with the check taken away, and its program does not end.
+
+**The judge** (`managed-js`; every unit's functions attached or counted: `interp-static`):
+
+| list | runs | equal to jsi and to what the test expects | units, functions compiled | units refused | made at run time |
+|---|---|---|---|---|---|
+| `own`: jsi's 11 run cases, QuickJS's `test_closure`, `test_language`, `test_loop`, `test_bigint` | 15 | 15 | 15, 227 | 0 | 22 |
+| `essential`: `test/js/essential-aot.txt` | 1038 | 996, and 42 whose source is the parse error their test expects | 1049, 3535 | 0 | 640 |
+| `essential --list`: a slice of test262's generators, async functions, iteration, destructuring, `with`, disposal (every 36th) | 388 | 342, and 46 the same way | 362, 1622 | 0 | 5 |
+
+No function of a compiled unit ran on jsi's machine in any of them, and each run took as many of jsi's steps (its limit's count) as on jsi's machine. "Made at run time" are the units of `eval` and `Function`, run by the evaluator and counted
+from its log.
+
+**The faults** (`managed-js sample`, on `test/core/kernel/managed_js.js`), each found at the line named: `drop-edge` (bigmix), `skip-finally`, `value-first` (the order of `a[i()] = f()`), `no-tdz`, `one-cell` (a loop's
+`let` shared by its closures), `twice` (ToPrimitive twice), and the four above.
+
+**Speed** (`managed-js speed`, `managed_js_speed.js`, the least of 5, interleaved, load 27 to 32, milliseconds):
+
+| program | compiled | the evaluator | jsi's machine | jsi's AOT |
+|---|---|---|---|---|
+| calls (`fib(27)`) | 495 | 851 | 936 | 795 |
+| sieve | 626 | 899 | 889 | 723 |
+| bodies (objects, floats) | 1428 | 1676 | 1606 | 1562 |
+| words (a generator, a `Map`, strings) | 670 | 808 | 858 | 813 |
+
+A processor profile of the compiled run gives `op_binary` 15 % with all it calls (ToNumeric 10 %, the boxing of a double), and property access and allocation most of the rest (`OrdinarySet` 12 %, `OrdinaryGet` 8 %, Go's
+allocator 14 %). So no number path was built (MC-47): it would win less than a tenth; an inline cache in jsi (MC-48) is what the measurement asks for.
+
+**Not built.** Tail calls out of a region with something to do on its way out are refused (jsi's lowering makes none). Code made at run time is not compiled. The Bun driver and the page are not linked with compiled units.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
