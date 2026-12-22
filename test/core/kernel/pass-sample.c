@@ -57,6 +57,28 @@ in:
   return s + m;
 }
 
+/* a loop and a switch entered past their heads by goto *, the labels' addresses in a static's table (another command of the
+   unit); once by a plain goto: a is 7 there, 3 at the head */
+static int entered(int n) {
+  static void *tab[] = { &&in, &&body, &&out };
+  int a = 7, s = 0, i = 0;
+  if (n == 1) goto *tab[0];
+  if (n == 2) goto *tab[1];
+  a = 3;
+  for (; i < 2; i++) { s += a; in: s += 10; }
+  switch (n) { case 0: s += 100; break; body: s += 1000; break; default: s += 10000; }
+  s = s * 10 + a;
+out:
+  return s;
+}
+static int passed(int n) {
+  int a = 7, s = 0, i = 0;
+  if (n) goto in;
+  a = 3;
+  for (; i < 2; i++) { s += a; in: s += 10; }
+  return s * 10 + a;
+}
+
 /* the memory: a load kept before a store of its place, a store kept */
 static int memory(int i) {
   int before = g[i]; g[i] = before * 2 + 1; int after = g[i];
@@ -80,6 +102,7 @@ int main(int argc, char **argv) {
   nothing(4); int t = 0; for (int i = 0; i < 4; i++) t = t * 10 + tri(i + 3) + later(i & 1);
   say("tri", (unsigned long)t);
   say("folds", folds()); say("regions", (unsigned long)(regions(6) * 1000L + regions(2)));
+  say("entered", (unsigned long)(entered(0) * 1000000L + entered(1)) * 10000 + entered(2) + passed(0) * 7 + passed(1));
   g[3] = 11; int m = memory(3); say("memory", (unsigned long)(m * 100L + memory(3)));
   say("calls", (unsigned long)calls);
   return (int)((h ^ (unsigned)t) & 0x3f);

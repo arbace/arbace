@@ -47,6 +47,8 @@
    "stale-copy" "a copy of a slot kept when the slot it copies is written"
    "loop-kill" "the facts before a loop kept inside it, whatever the loop writes"
    "label-keep" "the facts before a label kept after it"
+   "direct-only" "a function's goto * taken to enter no label"
+   "closed-region" "a loop and a switch taken to be entered at their heads alone"
    "shared-slots" "every inlined call of a caller in the same slots"
    "param-order" "an inlined call's parameters bound in the reverse order"})
 
@@ -684,11 +686,15 @@
                                  nil))
                        ts)))
 
-(def ^:dynamic *refs* nil) ; {:all (label-refs of the function) :computed BOOLEAN (a goto of a label's address)}
+(def ^:dynamic *refs* nil) ; {:all (label-refs of the function) :computed BOOLEAN (the function has a goto *)}
 
-(defn- entered-from-outside? "Whether a jump outside the tree t may enter it at a label inside." [t]
+(defn- entered-from-outside?
+  "Whether a jump outside the tree t may enter it at a label inside. A goto * may go to any label of its function: where its
+  address comes from (a static's table, which another command of the unit writes, memory, an argument) is not asked."
+  [t]
   (let [ns (nodes t) labels (for [n ns :when (:join (own-facts n))] (lng (:label (:attrs n) -1)))]
     (and (seq labels)
+         (not (mutant? "closed-region"))
          (or (:computed *refs*) (let [in (label-refs ns)] (some #(not= (get in %) (get (:all *refs*) %)) labels))))))
 
 (defn- kill [env slots]
@@ -756,8 +762,7 @@
     (if (:reentry (all-facts (region-trees r)))
       (do (did! :reentry-skipped) cmd)
       (binding [*refs* {:all (label-refs ns)
-                        ;; a label's address taken: a value operation naming a label
-                        :computed (some #(and (body? %) (contains? (:attrs %) :label)) ns)}]
+                        :computed (and (some #(= 'cf.indirect-br (:name %)) ns) (not (mutant? "direct-only")))}]
         (assoc cmd :region (first (fwd-region r {})))))))
 
 ;; a value a slot holds from its one store to its one read put in the read's place
@@ -843,7 +848,8 @@
       (some #(= :w (:rcls %)) ns) "a wide value"
       (some #(and (= 'core.return (:name %)) (seq (:attrs %))) ns) "an aggregate's return"
       (some #(not= :slot (first %)) (:params attrs)) "a parameter in memory"
-      (some #(and (body? %) (contains? (:attrs %) :label)) ns) "a label's address"
+      ;; the codes of labels are a function's own: a jump by an address would find the caller's
+      (some #(or (= 'cf.indirect-br (:name %)) (and (body? %) (contains? (:attrs %) :label))) ns) "a label's address"
       (> (count ns) (long max-inline-ops)) "too large")))
 
 (defn- to-value
@@ -972,8 +978,8 @@
   the functions it names) :run a function of the unit's commands and its functions' attributes}. A change of what a pass gives
   takes a new version."
   (let [each (fn [f] (fn [cs _] (mapv f cs)))]
-    {"inline" {:version 1 :key :content :run inline-pass-unit}
-     "forward" {:version 1 :key :name :run (each forward-pass)}
+    {"inline" {:version 2 :key :content :run inline-pass-unit}
+     "forward" {:version 2 :key :name :run (each forward-pass)}
      "sink" {:version 1 :key :name :run (each sink-pass)}
      "fold" {:version 1 :key :name :run (each fold-pass)}
      "dead" {:version 1 :key :name :run (each dead-pass)}}))

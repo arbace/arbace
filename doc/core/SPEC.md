@@ -17219,6 +17219,14 @@ passes over the flat dialect (§10), off everywhere by default. C is the crop it
   value nothing uses may fault and so stays, a load is not moved over a store (no aliasing rule is assumed), and a loop with
   nothing in it is not assumed to end.
 
+**Who may enter is never read off the commands that name a label.** A label's address is a number: a static's table holds it
+(written by the unit's `init` command, not the function's), memory or an argument carries it, a difference of two makes it again.
+So a `goto *` (cf.indirect-br) is taken to reach every label of its function, whatever takes their addresses; without one a
+label is entered only by the jumps and switches that name it, which are the function's own. The first version looked for a taken
+address in the function's own command, and `forward` miscompiled a loop entered through a static table (found by the non-author
+review; `direct-only` is that version, kept as a mutant). The other passes ask nothing of who enters: `sink` and the dead stores
+stop at any label, `fold` keeps any part with one, `inline` refuses a leaf with a label, a label's address or a `goto *`.
+
 Two questions decide everything: `droppable?` (a value nothing uses may go when its facts are only reads and its frame's) and
 `conflict?` (two evaluations keep their order when one writes what the other reads or writes; when both may trap, or one traps
 and the other writes memory or raises a flag; when one is unknown or may not end and the other is more than the frame's own;
@@ -17233,7 +17241,7 @@ A block is worked on as its expression trees: each value's operation under the o
 | pass | what it does |
 |---|---|
 | `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to |
-| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing |
+| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
 | `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
@@ -17273,8 +17281,9 @@ refused.
   pass-sample.c (a case a rule) with 4 arguments, native-sample.c with 7.
 - **The folds against the evaluator**: a generated unit compares 7,598 constant operations (each operator, type and edge value the
   interpreter folds), evaluated, with the value it gives; an operation it leaves is not in the count.
-- **Ten rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
-  `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `shared-slots`, `param-order`.
+- **Twelve rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
+  `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `direct-only`, `closed-region`, `shared-slots`,
+  `param-order`.
 
 - **Three programs with their library** (musl), `flat --passes all --corpus compcert --only` fannkuch, lists and nbody: each equal
   to ci's run of the program as raised and to gcc's record, their 26,327, 26,087 and 31,092 operations 18,958, 18,749 and 21,406.
@@ -17284,7 +17293,7 @@ Equal runs show the cases they reach, not every unit's: the whole run corpora ha
 
 ### 34.7 Measured (2026-12-22, x86_64, a shared host, load 10 to 30)
 
-Operations, static: c-sample 295 to 227, pass-sample 960 to 823, native-sample 6,160 to 5,156 (14 calls inlined).
+Operations, static: c-sample 295 to 227, pass-sample 1,163 to 979, native-sample 6,160 to 5,156 (14 calls inlined).
 native-sample's four compute-heavy programs, wall time in ms, the best of 5 runs, the unit's load included (about 60 for the
 evaluator, 100 natively, 9 for Go):
 
