@@ -146,16 +146,78 @@
 (defn- file-name [^String cname]
   (str "aot_" (str/replace cname "." "_") ".ae"))
 
-(declare back-end-sources)
+(declare back-end-sources path-source forms libs source-deps)
+
+;; the units from the core (doc/core/SPEC.md §33.9, CLJE-10): a switch, off by default
+
+(defn- core-switch
+  "Which sources ARBACE_C2J_CORE says to compile from the core: nil when it is unset, empty or 0; for 1, every one of arbace/; else
+  the paths, or the beginnings of paths, it lists (separated by commas): a fn of a source's path."
+  []
+  (let [s (System/getenv "ARBACE_C2J_CORE")]
+    (when-not (contains? #{nil "" "0"} s)
+      (let [ps (if (= s "1") ["arbace/"] (vec (remove str/blank? (str/split s #","))))]
+        (fn [^String src] (boolean (some #(str/starts-with? src %) ps)))))))
+
+(defn- core-known
+  "The units known to be c2j's still: {[SOURCE LINE-OF-ITS-FORM'S-NAME] REFUSAL}, of the file ARBACE_C2J_CORE_KNOWN names, else
+  test/core/c2j-core.edn under ARBACE_AOT_ROOT; none without a file."
+  []
+  (let [f (io/file (or (System/getenv "ARBACE_C2J_CORE_KNOWN") (str (or (System/getenv "ARBACE_AOT_ROOT") ".") "/test/core/c2j-core.edn")))]
+    (if (.isFile f) (:refused (read-string (slurp f))) {})))
+
+(defn- path-closure
+  "The sources on ARBACE_PATH of namespace n and of every one it requires, uses or loads: [[path bytes] ...], by path; the path of
+  one not there."
+  [n]
+  (let [path (fn [x] (str (-> (str x) (str/replace "-" "_") (str/replace "." "/")) ".ae"))]
+    (loop [todo [[n (path n)]] seen (sorted-map)]
+      (if-let [[n p] (first todo)]
+        (if (seen p)
+          (recur (rest todo) seen)
+          (if-let [b (path-source p)]
+            (recur (concat (rest todo) (for [[k d] (source-deps n (forms b))] (if (= k :ns) [d (path d)] [n d]))) (assoc seen p b))
+            p))
+        (vec seen)))))
+
+(defn- core-run
+  "What a run compiling the sources (srcs) that takes? holds of from the core needs: {:code (arbace.c2j.emit's *unit-code*) :refused
+  (an atom of the units left to c2j, [SOURCE NAME LINE REFUSAL MESSAGE] ...) :sources (path-closure's of the emitter, a delay)}. The emitter is no part of the
+  program: loaded from ARBACE_PATH here, once the program's units are read."
+  [takes?]
+  (let [unit-code (try (requiring-resolve 'arbace.kernel.cljemit/unit-code)
+                       (catch java.io.FileNotFoundException e
+                         (throw (ex-info (str "aot: ARBACE_C2J_CORE: the core's emitter is not on ARBACE_PATH: " (.getMessage e)) {} e))))
+        refused (atom [])]
+    {:refused refused :sources (delay (path-closure 'arbace.kernel.cljemit))
+     :code (unit-code takes? (fn [& row] (swap! refused conj (vec row))))}))
+
+(defn- core-count
+  "Says how many units of the run's sources (compiled: [src units] ...) came from the core and names each left to c2j; an error when
+  one is not known to be (core-known), so that no unit falls back unseen."
+  [{:keys [code refused]} compiled]
+  (let [takes? (:takes? code) us (into {} (filter (comp takes? first) compiled)) known (core-known)
+        rows (for [[src k line why msg] @refused] [[src (units/unit-name (first (nth (vec (us src)) k)))] line why msg])
+        new (remove (fn [[id _ why]] (= why (get known id))) rows)
+        gone (sort (filter (fn [[src :as id]] (and (us src) (not-any? #(= id (first %)) rows))) (keys known)))]
+    (println "aot: the core:" (- (reduce + 0 (map count (vals us))) (count rows)) "units of" (count us) "sources from it," (count rows)
+             "c2j's:" (count new) "not known to be")
+    (doseq [[[src nm] line why msg] rows] (println "aot: the core: c2j's:" src nm (str "(line " line "): " why ":") msg))
+    (doseq [[src nm] gone] (println "aot: the core: known to be c2j's and from the core now:" src nm))
+    (when (seq new)
+      (throw (ex-info (str "aot: the core refuses " (count new) " units not known to be c2j's (test/core/c2j-core.edn): "
+                           (str/join ", " (for [[[src nm] _ why] (take 10 new)] (str src " " nm " (" why ")")))) {})))))
 
 (defn- open-units
   "The units' store (arbace.c2j.units, DH2) in the directory ARBACE_C2J_UNITS names, nil when unset or
   not usable (said): ARBACE_C2J_UNITS_CHECK emits each kept unit again and compares,
-  ARBACE_C2J_UNITS_REPORT names a file saying what became of each unit."
-  [us]
+  ARBACE_C2J_UNITS_REPORT names a file saying what became of each unit. core: the core's emitter's sources (core-run's), when units
+  come from it."
+  [us core]
   (when-let [dir (not-empty (System/getenv "ARBACE_C2J_UNITS"))]
     (let [st (units/open dir (back-end-sources (map first us))
-                         {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")})]
+                         {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")
+                          :core (some-> core deref)})]
       (if (string? st) (println "aot: units: the store is not used:" st) st))))
 
 (defn- compile-all
@@ -166,23 +228,25 @@
   [us want]
   (let [all-rt (apply arbace.set/union #{} (map (comp source-classes second) us))
         var-fns (e/var-fns (for [[_ ss] us, [u _] ss] u))
-        proxies (set (for [[_ ss] us, ev (events ss) :when (= "proxy" (first ev))] (nth ev 1)))]
+        proxies (set (for [[_ ss] us, ev (events ss) :when (= "proxy" (first ev))] (nth ev 1)))
+        core (when-let [takes? (core-switch)] (core-run takes?))]
     (loop [failed #{}]
-      (let [compiled (remove (fn [[src _]] (or (not (want src)) (failed src))) us)
+      (let [_ (when core (reset! (:refused core) []))
+            compiled (remove (fn [[src _]] (or (not (want src)) (failed src))) us)
             rt (atom (apply arbace.set/difference all-rt
                             (map (comp #(arbace.set/difference % proxies) source-classes second) compiled)))
             classes (atom (apply merge {} (map (comp interfaces second) compiled)))
             fn-names (java.util.IdentityHashMap.)
             pools (atom {})
             sites (atom [])
-            st (open-units us)
+            st (open-units us (:sources core))
             _ (when st
-                (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt]
+                (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt e/*unit-code* (:code core)]
                   (units/prepare st compiled {:classes classes :runtime-classes rt :fn-names fn-names :pools pools})))
             results (doall
                       (for [[src ss] compiled]
                         (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt
-                                  e/*unit-store* (when st (units/store-fn st))]
+                                  e/*unit-code* (:code core) e/*unit-store* (when st (units/store-fn st))]
                           (let [before @classes]
                             (try
                               {:src src :loader (e/emit-source classes rt fn-names pools src ss)}
@@ -192,6 +256,7 @@
                                                       (when-let [d (not-empty (ex-data t))] (str " " (pr-str d))))}))))))
             _ (when st (units/finish st))
             bad (set (map :src (filter :error results)))]
+        (when (and core (empty? bad)) (core-count core compiled))
         (if (empty? bad)
           [(concat results (for [src failed] {:src src :error (get-in (meta failed) [:errors src])})) @classes @pools fn-names @sites]
           (recur (with-meta (into failed bad)

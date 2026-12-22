@@ -208,8 +208,14 @@ arbace_embedded_resources() {
 # shipped build's aot.key; bin/java-check's --essential-compiled compares it): the runtime key
 # and the embedded sources (the namespaces compiled and c2j, which compiles them)
 arbace_aot_key() {
-  (cd "$1" && { arbace_runtime_key "$1"; arbace_embedded_sources "$1" | xargs -d '\n' sha256sum; } \
+  (cd "$1" && { arbace_runtime_key "$1"; arbace_embedded_sources "$1" | xargs -d '\n' sha256sum; arbace_core_key "$1"; } \
      | sha256sum | cut -c1-64)
+}
+
+# arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
+# keys above, which leave the kernel out: the switch, the kernel's sources. Nothing when it is off, so that no key moves
+arbace_core_key() {
+  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
 }
 
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's

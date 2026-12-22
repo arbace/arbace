@@ -153,10 +153,12 @@
 (defn- num-op? [o nm op] (and (= nm (:op o)) (= op (:op (:a o)))))
 
 (defn- case-check
-  "An arm's region as [CHECK REGION]: its test on the key's value (nil: none) and what it gives when it holds."
+  "An arm's region as [CHECK REGION]: its test on the key's value (nil: none) and what it gives when it holds; the test's scf.if
+  yielded, or last when both its branches leave (a recur)."
   [arm dflt]
-  (let [ops (:ops arm) n (count ops) iff (when (>= n 3) (nth ops (- n 2))) c (when iff (nth ops (- n 3)))]
-    (if (and iff (= 'scf.if (:op iff)) (= [(:r iff)] (:in (peek ops))) (= [(:r c)] (:in iff))
+  (let [ops (:ops arm) t (peek ops) n (if (= 'scf.if (:op t)) (inc (count ops)) (count ops))
+        iff (when (>= n 3) (nth ops (- n 2))) c (when iff (nth ops (- n 3)))]
+    (if (and iff (= 'scf.if (:op iff)) (or (identical? t iff) (= [(:r iff)] (:in t))) (= [(:r c)] (:in iff))
              (same-region? (second (:rs iff)) dflt)
              (or (and (= 'obj.call (:op c)) (#{"arbace.lang.Util/equiv" "arbace.lang.Util/identical"} (:member (:a c))))
                  (num-op? c 'num.cmp "eq")))
@@ -207,7 +209,7 @@
       (let [[then els] (:rs f) [c :as tops] (:ops then)]
         (when (and (= 'obj.call (:op c)) (= "java.lang.Number/intValue" (:member (:a c))) (= (:in is) (:in c)))
           (when-let [[o n] (as-case tops 1)]
-            (when (and (= (inc n) (count tops)) (= [(:r o)] (:in (peek tops))) (= (:in c) (:in is)))
+            (when (and (or (= n (count tops)) (and (= (inc n) (count tops)) (= [(:r o)] (:in (peek tops))))) (= (:in c) (:in is)))
               [(-> o (assoc :r (:r f) :in (:in is) :line (:line f)) (assoc-in [:a :number] true)) (+ i 2)])))))))
 
 (defn- as-letfn
@@ -290,6 +292,7 @@
                                    "arbace.lang.RT/map" (arbace.lang.RT/map x) "arbace.lang.RT/vector" (arbace.lang.RT/vector x)
                                    "arbace.lang.RT/set" (arbace.lang.RT/set x) "arbace.lang.RT/arrayToList" (apply list x)
                                    "arbace.lang.IObj/withMeta" (with-meta x y)
+                                   "arbace.lang.RT/seq" (seq x) "arbace.lang.PersistentTreeSet/create" (apply sorted-set x)
                                    "arbace.lang.RT/readString" (read-string x)))
                       (refuse :const "a constant built by " op))))
           tops (into {} (for [o ops :when (:clojure.const (:a o))] [(:r o) (value (:r o))]))]
@@ -323,9 +326,9 @@
 
 (defn- facts
   "What a region's values are: {:types a fn of a value (its representation, L when nothing says) :uses, the number of its uses,
-  :outer?, is it used in a region its own block is not, :def its operation}."
+  :outer?, is it used in a region its own block is not, :def its operation, :user the one operation using it}."
   [region]
-  (let [up (HashMap.) ty (HashMap.) uses (HashMap.) home (HashMap.) outer (HashSet.) defs (HashMap.)
+  (let [up (HashMap.) ty (HashMap.) uses (HashMap.) home (HashMap.) outer (HashSet.) defs (HashMap.) by (HashMap.)
         root (fn [v] (loop [v v] (let [p (.get up v)] (if p (recur p) v))))
         put (fn [v t] (when v (.put ty (root v) t)))
         tie (fn [a b] (when (and a b)
@@ -339,7 +342,7 @@
                         walk (fn walk [o]
                                (let [{:keys [op r in a rs]} o
                                      all (fn [t] (doseq [v in] (put v t)))]
-                                 (doseq [v in] (use blk v))
+                                 (doseq [v in] (use blk v) (.put by v o))
                                  (when r (.put home r blk) (.put defs r o))
                                  (case op
                                    core.const (when-not (and (nil? (:type a)) (:datum a) (instance? Number (const-value a))) (put r "L"))
@@ -385,7 +388,9 @@
                     (run! walk (:ops region))))]
     (blk-ops region nil nil)
     {:types (fn [v] (or (.get ty (root v)) "L")) :put put
-     :uses (fn [v] (long (or (.get uses v) 0))) :outer? (fn [v] (.contains outer v)) :def (fn [v] (.get defs v))}))
+     :uses (fn [v] (long (or (.get uses v) 0))) :outer? (fn [v] (.contains outer v)) :def (fn [v] (.get defs v))
+     ;; the one operation of its own block a value is for, or nil
+     :user (fn [v] (when (and v (= 1 (.get uses v)) (not (.contains outer v))) (.get by v)))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a block's code: the pending expressions
@@ -433,15 +438,16 @@
 
 (defn- env-put [ctx v x] (.put ^HashMap (:env ctx) v x))
 
-(defn- const-form [ctx v t]
-  (if (lit-class t)
-    (@#'e/lift ctx v (lit-class t))
-    (@#'e/lift ctx v 'java.lang.Object)))
+(defn- const-form
+  "Constant v's code in representation t; kind, what const-field asks of a def's metadata's (DHS5): :def the map itself, :line its
+  line's number where code makes the map."
+  [ctx v t kind]
+  (@#'e/lift (case kind :def (assoc ctx :meta-const v) :line (assoc ctx :line-const v) ctx) v (or (lit-class t) 'java.lang.Object)))
 
 (def ^:private spec-read (fn [{:keys [l b]}] (list 'if (list 'nil? b) (list 'set! b (box l "J")) b)))
 
 (defn- entry-form [ctx x]
-  (cond (contains? x :const) (const-form ctx (:const x) (:ty x))
+  (cond (contains? x :const) (const-form ctx (:const x) (:ty x) (:kind x))
         (:spec x) (spec-read (:spec x))
         :else (:form x)))
 
@@ -484,7 +490,7 @@
                             (when (:eff it) (vreset! eff true))
                             it)
                         (do (vswap! st assoc-in [j :bound] true)
-                            (let [x {:form (vsym v) :ty (:ty it) :cls (:cls it)}] (env-put ctx v x) x))))))
+                            (let [x (merge {:form (vsym v) :ty (:ty it) :cls (:cls it)} (select-keys it [:out]))] (env-put ctx v x) x))))))
         xs (loop [i (dec n) acc ()] (if (neg? i) acc (recur (dec i) (cons (take1 i (nth vs i)) acc))))]
     {:xs (vec xs) :eff @eff}))
 
@@ -573,21 +579,26 @@
         [cn nm] (split-member member)
         {:keys [xs eff]} (take-ops ctx st in (if (= dispatch :static) pcs (cons (class-named cn) pcs)))]
     (cond
+      ;; a call's value its unboxed entry gives unboxed (call-out): converted already
+      (:out (get xs 0)) (push ctx st o (:form (xs 0)) t true)
+
       ;; a literal boxed is the class's constant
       (and (contains? box-members [member desc]) (contains? (xs 0) :const) (#{"J" "D"} (first ps)))
       (env-put ctx (:r o) {:const (:const (xs 0))})
 
       (contains? box-members [member desc])
-      (push ctx st o (if (:clojure.leaves a) (box-leaves ctx (:form (xs 0)) (first ps)) (box (:form (xs 0)) (first ps))) "L" eff)
+      (push ctx st o (if (:clojure.leaves a) (box-leaves ctx (:form (xs 0)) (first ps)) (box (:form (xs 0)) (first ps))) "L" eff
+            ;; what it boxes, for a call taking it unboxed (link-site)
+            (when-not (:clojure.leaves a) {:raw (:form (xs 0)) :raw-ty (first ps)}))
 
       (= dispatch :static)
       (let [m (find-method member desc)
             raw (or (= cn "arbace.lang.Reflector") (contains? #{"arbace.lang.RT" "arbace.lang.Compiler$AOT"} cn))
-            fs (arg-forms ctx xs pcs raw)]
-        (push ctx st o
-              (or (e/numbers-fast m (fn [sig] (mapv (fn [s x] (when (= s :o) (:spec x))) sig xs)) #(gs ctx %) (fn [] fs))
-                  (e/static-call-form m fs))
-              t true))
+            fs (arg-forms ctx xs pcs raw)
+            specs (fn [sig] (mapv (fn [s x] (when (= s :o) (:spec x))) sig xs))]
+        (push ctx st o (or (e/numbers-fast m specs #(gs ctx %) (fn [] fs)) (e/static-call-form m fs)) t true
+              ;; an operation of a worker's longs, for a call of a worker (link-site)
+              (when (some :spec xs) (when-let [sig (@#'e/intrinsic-probe m)] {:num {:m m :sig sig :specs (specs sig) :args fs}}))))
 
       :else
       (let [x (xs 0) args (subvec xs 1) c (class-named cn)
@@ -769,6 +780,19 @@
       :else
       [(list 'method (public (if rest? 'doInvoke 'invoke)) (into this psyms) (plain))])))
 
+(defn- live-of
+  "The analyzer's object closure, object or class k (its value's or class's name) of the unit is (arbace.kernel.clojure/*live*), in a
+  build; nil outside one. The lowering names each: none is a fault, no refusal."
+  [ctx k]
+  (when-let [^HashMap m (:live ctx)] (or (.get m k) (throw (IllegalStateException. (str "cljemit: no analyzed fn or class for " k))))))
+
+(defn- class-made!
+  "Class record rec, of closure, object or deftype o, put with the source's: its lines relative to the unit's (e/unit-record), its
+  name logged for the units' store."
+  [ctx {:keys [name] :as rec}]
+  (swap! (:classes ctx) assoc name (@#'e/unit-record ctx rec))
+  (when-let [^java.util.ArrayList l (:class-log ctx)] (.add l name)))
+
 (defn- class-name-of
   "Closure o's class (its :class, c2j's rules for a segment ending in $ and a name taken), once an operation."
   [ctx o]
@@ -776,10 +800,12 @@
     (or (.get named (:id o))
         (let [base (str/replace (e/destub (:class (:a o))) #"\$(?=\$|\z)" "\\$_")
               n (loop [k 0] (let [c (if (zero? k) base (str base "__" k))] (if (contains? @(:classes ctx) c) (recur (inc k)) c)))]
+          (when-let [self (live-of ctx (:r o))]
+            (when (.get ^java.util.IdentityHashMap (:fn-names ctx) self) (refuse :shared "a fn whose class another unit made: " n))
+            (.add ^java.util.ArrayList (:named-fns ctx) [self n]))
           (.put named (:id o) n)
           (swap! (:classes ctx) assoc n ::pending)
           n))))
-
 
 (defn- captures
   "What closure or object o captures: [[VALUE ENTRY] ...] in the order used, and its fields' symbols by value (a constant, and a
@@ -812,7 +838,7 @@
             ms (vec (mapcat #(clause-methods ctx' o % inner) (range (count clauses))))
             line (fn [m] (if-let [l (:line (:a o))] (vary-meta m assoc :c2j/line l) m))
             by (fn [f] (not-empty (into {} (for [i (range (count clauses)) :let [x (f i)] :when x] [(first (clauses i)) x]))))]
-        (swap! (:classes ctx) assoc cname
+        (class-made! ctx
                {:name cname :kind :fn :super 'java.lang.Object :source (:source ctx) :line (or (:line (:a o)) 0)
                 :interfaces (mapv (fn [[n r]] (symbol (str (if r "arbace.lang.Compiler$AOTR" "arbace.lang.Compiler$AOTF") n))) clauses)
                 :variadic (some (fn [[n r]] (when r n)) clauses)
@@ -848,7 +874,7 @@
     (when-not known
       (let [ctx' (assoc ctx :cls (@#'e/pool ctx (top-of cname)))
             ms (obj-methods ctx' o 'this (inner-entries caps fsym))]
-        (swap! (:classes ctx) assoc cname
+        (class-made! ctx
                {:name cname :kind :reify :super 'java.lang.Object :source (:source ctx) :line (:line (:a o))
                 :interfaces (mapv #(symbol (e/destub %)) (:interfaces (:a o)))
                 :members (deep (concat (for [[v] fields] (list 'field (tag (fsym v) (ty v))))
@@ -876,6 +902,10 @@
         alt (fn [k & nils] (list 'constructor (with-meta (into [this] (take k fs)) {:public true}) (list* 'this. (concat (take k fs) nils))))
         zero '(unchecked-int 0)]
     (when (seq (free-values (:rs o))) (refuse :scope "a deftype's method uses a value from around it"))
+    ;; a deftype of a name defined before: the later one is the class, the earlier one's member classes gone with it (c2j's)
+    (when (get @(:classes ctx) cname)
+      (swap! (:classes ctx) (fn [cs] (into {} (remove #(str/starts-with? (key %) (str cname "$")) cs)))))
+    (when-let [self (live-of ctx cname)] (.add ^java.util.ArrayList (:named-fns ctx) [self cname]))
     (swap! (:classes ctx) assoc cname ::pending)
     (let [members
           (concat (for [[[f d m] s] (map vector fields fs)] (list 'field (vary-meta s merge (mods m))))
@@ -900,7 +930,7 @@
                     [(list 'static-initializer
                            (list '.invoke (list 'cast 'arbace.lang.IFn (list '.getRawRoot '(arbace.lang.RT/var "arbace.core" "require")))
                                  (list 'arbace.lang.Symbol/create nm)))]))]
-      (swap! (:classes ctx) assoc cname
+      (class-made! ctx
              {:name cname :kind :deftype :super 'java.lang.Object :source (:source ctx) :line (:line a)
               :interfaces (mapv #(symbol (e/destub %)) (:interfaces a)) :members (@#'e/deep members)}))))
 
@@ -981,40 +1011,107 @@
                              ret)))]))
         sw (concat (list 'switch sm) (mapcat arm tests (rest rs)))]
     (push ctx st o (list 'label lbl (if number (list 'when (list 'instance? 'java.lang.Number (:form x)) sw) sw) (region-form ctx (first rs)))
-          "L" true)))
+          (if r ((:types ctx) r) "L") true)))
+
+(defn- cast-of "RT's cast of reference f to a long or a double, class p (an entry's parameter, F6)." [^Class p f]
+  (list (with-meta (if (= p Double/TYPE) 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast) (tagm '[java.lang.Object])) f))
+
+(defn- prim-arg
+  "Argument x of a call of an unboxed entry, for its parameter of class p, in temporary t (c2j's prim-arg): {:binds :gen, its boxed
+  value, :pri, its value as the entry takes it}: a box of p's type gives what it boxes."
+  [x ^Class p t]
+  (let [rt ({Long/TYPE "J" Double/TYPE "D"} p) c (:const x)]
+    (cond
+      (= p Object) {:binds [(tag t "L") (:form x)] :gen t :pri t}
+      (number? c) {:binds [] :gen (:form x)
+                   :pri (cond (and (= rt "J") (instance? Long c)) (long c)
+                              (and (= rt "D") (instance? Double c)) (@#'e/double-form c)
+                              :else (cast-of p (:form x)))}
+      (= rt (:raw-ty x)) {:binds [(tag t rt) (:raw x)] :gen (box t rt) :pri t}
+      :else {:binds [(tag t "L") (:form x)] :gen t :pri (cast-of p t)})))
+
+(defn- spec-arg
+  "Argument x of a call of a worker, for its parameter taken as a long when k, in temporary t (c2j's spec-arg): {:binds :gen :pass,
+  what the worker takes, :guard, the test that it is a Long}."
+  [ctx x k t]
+  (cond
+    (not k) {:binds [(tag t "L") (:form x)] :gen t :pass [t]}
+    (:spec x) {:binds [] :gen (:form x) :pass [(:l (:spec x)) (:b (:spec x))]}
+    (instance? Long (:const x)) {:binds [] :gen (:form x) :pass [(long (:const x)) (:form x)]}
+    (= "J" (:raw-ty x)) {:binds [(tag t "J") (:raw x)] :gen (box t "J") :pass [t nil]}
+    :else (or (when-let [{:keys [m sig specs args]} (:num x)] (@#'e/spec-op ctx m sig specs (delay args) t))
+              {:binds [(tag t "L") (:form x)] :gen t :guard (list 'instance? 'java.lang.Long t)
+               :pass [(list '.longValue (list 'cast 'java.lang.Long t)) t]})))
+
+(def ^:private out-convs
+  "The conversions of a call's value its unboxed entry spares (c2j's consumer-conv), by member: [REPRESENTATION CONVERSION]."
+  {"arbace.lang.RT/longCast" ["J" :unbox] "arbace.lang.RT/doubleCast" ["D" :unbox]
+   "arbace.lang.RT/uncheckedLongCast" ["J" :unbox-unchecked] "arbace.lang.RT/uncheckedDoubleCast" ["D" :unbox-unchecked]
+   "java.lang.Number/longValue" ["J" :number] "java.lang.Number/doubleValue" ["D" :number]})
+
+(defn- call-out
+  "The conversion the one use of a call's value v makes of it, [REPRESENTATION CONVERSION], or nil."
+  [ctx v]
+  (let [u ((:user ctx) v)
+        [u c] (if (and (= 'obj.cast (:op u)) (= "java.lang.Number" (:class (:a u)))) [((:user ctx) (:r u)) :number] [u nil])]
+    (when (and (= 'obj.call (:op u)) (or c (str/starts-with? (:desc (:a u)) "(Ljava/lang/Object;)")))
+      (when-let [[t conv] (out-convs (:member (:a u)))] (when (= (= c :number) (= conv :number)) [t conv])))))
+
+(defn- linked-var
+  "The var whose root call o calls and its link key [VAR KEY] (arbace.c2j.emit's site-key), when sites are taken and the root is a fn
+  whose code is known; else nil."
+  [ctx o]
+  (when (and e/*link* (= 'core.call-indirect (:op o)) (<= (count (:in o)) 21))
+    (let [d ((:def ctx) (first (:in o))) g (if (= 'obj.cast (:op d)) ((:def ctx) (first (:in d))) d)]
+      ;; the read for this call alone: a root held by a local (condp's test) is called as any value
+      (when (and (= 'unit.global-get (:op g)) (not (:dynamic (:a g))) ((:user ctx) (:r g)) ((:user ctx) (:r d)))
+        (let [^String nm (:name (:a g)) i (.indexOf nm "/") v (find-var (symbol (subs nm 0 i) (subs nm (inc i)))) key (when v (@#'e/link-key v))]
+          (when key [v key]))))))
 
 (defn- link-site
-  "The call of a var's root f (its form fc, cast to IFn) with args as a site c2j.main's link plan resolves (F5: arbace.c2j.emit's
-  link-form), when sites are taken and the var's root is a fn whose code is known; nil: the generic call. The boxed entry alone:
-  a primitive fn's own (F6) is c2j's to call."
-  [ctx f fc args]
-  (when (and e/*link* (<= (count args) 20))
-    (let [d ((:def ctx) f) g (if (= 'obj.cast (:op d)) ((:def ctx) (first (:in d))) d)]
-      (when (and (= 'unit.global-get (:op g)) (not (:dynamic (:a g))))
-        (let [^String nm (:name (:a g)) i (.indexOf nm "/") v (find-var (symbol (subs nm 0 i) (subs nm (inc i)))) key (when v (@#'e/link-key v))]
-          (when key
-            (let [deep @#'e/deep
-                  site {:id (count @e/*link*) :key key :caller (top-of (:name @(:cls ctx)))
-                        :root (deep (if (and (seq? fc) (= 'cast (first fc))) (nth fc 2) fc)) :args (mapv deep args)
-                        :syms {:r (gs ctx "root-") :w (gs ctx "linked-") :f (gs ctx "ifn-") :as (mapv (fn [_] (gs ctx "arg-")) args)}}]
-              (swap! e/*link* conj site)
-              (list 'c2j/link site))))))))
+  "The call o of var v's root (its form fc, cast to IFn), of link key key (linked-var), with the operands xs as a site c2j.main's
+  link plan resolves (arbace.c2j.emit's emit-link-site): [FORM REPRESENTATION]. Of a primitive fn's arity (F6) the arguments as its
+  unboxed entry takes them, its value unboxed when the call's one use converts it so; of an arity with a worker the longs it takes."
+  [ctx o [v key] fc xs]
+  (let [deep @#'e/deep
+        [psig mask] (e/site-facts v (count xs))
+        syms {:r (gs ctx "root-") :w (gs ctx "linked-") :f (gs ctx "ifn-") :as (mapv (fn [_] (gs ctx "arg-")) xs)}
+        ps (cond psig (mapv prim-arg xs (:params psig) (:as syms))
+                 mask (mapv #(spec-arg ctx %1 %2 %3) xs mask (:as syms)))
+        [t conv] (when psig (call-out ctx (:r o)))
+        out (= t ({Long/TYPE "J" Double/TYPE "D"} (:ret psig) :none))
+        guards (keep :guard ps)
+        site (cond-> {:id (count @e/*link*) :key key :var v :caller (top-of (:name @(:cls ctx)))
+                      :root (if (and (seq? fc) (= 'cast (first fc))) (nth fc 2) fc) :args (if ps (mapv :gen ps) (mapv :form xs)) :syms syms}
+               ps (assoc :binds (vec (mapcat :binds ps)))
+               psig (assoc :psig psig :out (when out true) :conv (when out conv) :pri (mapv :pri ps))
+               mask (assoc :smask mask :spass (vec (mapcat :pass ps))
+                           :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))))
+        site (reduce (fn [s k] (if-let [x (get s k)] (assoc s k (deep x)) s)) site [:root :args :binds :pri :spass :guard])]
+    (swap! e/*link* conj site)
+    [(list 'c2j/link site) (if out t "L")]))
 
 (defn- emit-op [ctx st {:keys [op r in a rs] :as o}]
   (let [t (when r ((:types ctx) r))]
     (case op
-      core.const (env-put ctx r {:const (const-value a)})
+      core.const (let [^HashMap live (:live ctx)]
+                   (env-put ctx r (cond-> {:const (if (and live (.containsKey live r)) (.get live r) (const-value a))}
+                                    (:clojure.line a) (assoc :kind :line)
+                                    (.contains ^HashSet (:metas ctx) r) (assoc :kind :def))))
       unit.global-get (let [^String nm (:name a) i (.indexOf nm "/")
                             c (@#'e/const-field ctx (arbace.lang.RT/var (subs nm 0 i) (subs nm (inc i))) 'arbace.lang.Var)]
                         (push ctx st o (list (if (:dynamic a) '.get '.getRawRoot) c) "L" true))
       unit.global-set (emit-global-set ctx st o)
       core.call-indirect
-      (let [{[f & args] :xs} (take-ops ctx st in [arbace.lang.IFn]) fc (cast-to ctx f arbace.lang.IFn)]
-        (push ctx st o (or (link-site ctx (first in) fc (mapv :form args))
-                           (if (> (count args) 20)
-                             (list '.applyTo fc (list (with-meta 'arbace.lang.ArraySeq/create (tagm '[java.lang.Object/1])) (list 'new 'java.lang.Object/1 (mapv :form args))))
-                             (list* '.invoke fc (map :form args))))
-              "L" true))
+      (let [lv (linked-var ctx o)
+            ;; (a site's root is cast where the generic call is made, before its arguments: link-form)
+            {[f & args] :xs} (take-ops ctx st in (when-not lv [arbace.lang.IFn])) fc (cast-to ctx f arbace.lang.IFn)]
+        (if lv
+          (let [[form t] (link-site ctx o lv fc (vec args))] (push ctx st o form t true (when-not (= t "L") {:out true})))
+          (push ctx st o (if (> (count args) 20)
+                           (list '.applyTo fc (list (with-meta 'arbace.lang.ArraySeq/create (tagm '[java.lang.Object/1])) (list 'new 'java.lang.Object/1 (mapv :form args))))
+                           (list* '.invoke fc (map :form args)))
+                "L" true)))
       clj.proto
       (let [{[x] :xs} (take-ops ctx st in) [v ^Class on ^java.lang.reflect.Method m] (:proto a)
             g (gs ctx "target-") c (@#'e/const-field ctx v 'arbace.lang.Var)
@@ -1036,9 +1133,15 @@
                 (push ctx st o (list* (with-meta (symbol (str (e/type-sym c) ".")) (tagm (mapv e/type-sym ps))) (arg-forms ctx xs ps false)) "L" true))
       obj.cast (let [{[x] :xs} (take-ops ctx st in)
                      ;; the root class's check stands for the class of the member called on it
-                     u (:user ctx)
+                     u (:member-of ctx)
                      c (if (and (= "java.lang.Object" (:class a)) (:non-null a)) (or (.get ^HashMap u r) "java.lang.Object") (:class a))]
-                 (push ctx st o (cast-to ctx x (class-named c)) "L" true {:cls c}))
+                 (cond
+                   (:out x) (push ctx st o (:form x) (:ty x) true {:out true})
+                   ;; a linked call's root: the site's to cast
+                   (and (= c "arbace.lang.IFn") (let [u ((:user ctx) r)] (and u (= r (first (:in u))) (linked-var ctx u))))
+                   (push ctx st o (:form x) "L" true)
+                   :else
+                   (push ctx st o (cast-to ctx x (class-named c)) "L" true {:cls c})))
       obj.is (let [{[x] :xs eff :eff} (take-ops ctx st in) c (class-named (:class a))]
                (push ctx st o (if (runtime-class? ctx c)
                                 (list '.isInstance (@#'e/constant ctx c) (:form x))
@@ -1097,77 +1200,74 @@
                       (run! w (:rs o))))]
     (w region) m))
 
+(defn- def-metas "The values the defs of a region, at any depth, give as their var's metadata." ^HashSet [region]
+  (let [m (HashSet.)
+        w (fn w [r] (doseq [{:keys [op in a rs pre fns]} (:ops r)]
+                      (when (= 'unit.global-set op) (when-let [v (cond (= 2 (count in)) (in 1) (:meta-only a) (first in))] (.add m v)))
+                      (run! w rs)))]
+    (w region) m))
+
 (defn emit-region
   "One top-level form's region (its op form) compiled: {:code FORM :classes {NAME RECORD} :pools {TOP POOL}}, the code the body
-  of its unit method in loader class lname. c2j-ctx, when given, is arbace.c2j.emit's context of the source being compiled (its
-  :classes, :pools, :cls and :runtime-classes): the form's classes are named beside, and put in, those of the source."
+  of its unit method in loader class lname. c2j-ctx, when given, is arbace.c2j.emit's context of the unit being compiled (its
+  :classes, :pools, :cls, :fn-names, :base ...): the form's classes are named beside, and put in, those of the source, their lines
+  and the constants' relative to :base as c2j's (DHS5); :live, the analyzer's objects by the unit's names (live-of)."
   [lname source region & [c2j-ctx]]
   (let [region (shape-region false (parse-region region))
         f (facts region)
         {:keys [classes pools] :as c} (merge {:classes (atom {}) :pools (atom {}) :source source :runtime-classes (atom #{})} c2j-ctx)
-        ctx (merge c f {:env (HashMap.) :named (HashMap.) :flagged (HashSet.) :user (receiver-classes region) :yields (yields region)
-                        ;; the form's temporaries numbered, for a c2j whose gsym numbers them so (branch dh2-1222)
-                        :temps (atom 0)})
+        ctx (merge c f {:env (HashMap.) :named (HashMap.) :flagged (HashSet.) :member-of (receiver-classes region) :yields (yields region)
+                        :temps (or (:temps c2j-ctx) (atom 0)) :named-fns (java.util.ArrayList.)
+                        ;; the defs' metadata, whose constants keep their own line apart
+                        :metas (def-metas region)})
         ctx (assoc ctx :cls (or (:cls c) (@#'e/pool ctx lname))
                    ;; a def alone at the top of its form: one or two sets of one var, the form's value the last's
                    :top (let [sets (filterv #(= 'unit.global-set (:op %)) (:ops region)) l (peek sets)]
                           (and l (= (:r l) (yields region)) (= 1 (count (distinct (map #(:name (:a %)) sets))))
                                (or (= 2 (count (:in l))) (= 1 (count sets)) (not (:meta-only (:a (first sets))))))))]
     (let [code (@#'e/deep (region-form ctx region))
-          d (when-let [o (last (filter #(= 'unit.global-set (:op %)) (:ops region)))] (some #(let [c ((:def ctx) %)] (when (= 'obj.closure (:op c)) c)) (:in o)))]
-      ;; :root, the class of the fn a def gives its var (c2j's fn-names: what calls of the var are linked to)
-      {:code code :classes @classes :pools @pools :root (when d (.get ^HashMap (:named ctx) (:id d)))})))
+]
+      ;; what calls of a var are linked to, c2j's fn-names: the classes by the analyzer's fns
+      (doseq [[self n] (:named-fns ctx)] (.put ^java.util.IdentityHashMap (:fn-names ctx) self n))
+      {:code code :classes @classes :pools @pools})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; a build's source: c2j's loader and classes, its forms compiled from the core
+;; a build's units: c2j's loader, classes, pools and sites, its units' code from the core
 
 (defn form-code
   "The code of the analyzed top-level form x of source src through the core: lowered, its unit printed and read back, compiled into
-  c2j's context ctx. Throws the lowering's refusal (:core/clojure) or the emitter's (:core/cljemit)."
+  c2j's context ctx. The analyzer's own objects, which a build's pools, sites and kept units know by identity, beside it by the
+  unit's names (arbace.kernel.clojure/*live*). Throws the lowering's refusal (:core/clojure) or the emitter's (:core/cljemit)."
   [ctx src x unchecked]
-  (let [r (binding [clj/*n* (volatile! -1) clj/*facts* src] (clj/lower-form x unchecked))
+  (let [live (HashMap.)
+        r (binding [clj/*n* (volatile! -1) clj/*facts* src clj/*live* live] (clj/lower-form x unchecked))
         ;; a value alone is code already (a unit's region yields)
         [fs nid] (k/assign-ids [clj/any-alias (list 'op [] 'unit.clojure [] :regions [r] :attrs {:kind "clojure" :name src :forms 1})] 1)
         ru (k/read-unit (k/print-unit {:header {:next-id nid :source {:crop :clojure :ns src}} :forms (vec fs)}))]
     (when-let [p (first (:problems ru))] (refuse :unit p))
-    (let [out (emit-region nil (:source ctx) (first (:regions (k/op-opts (first (filter k/op? (:forms ru)))))) ctx)
-          n (Compiler$AST/node x) i (when (and (= "def" (:op n)) (:initProvided n)) (Compiler$AST/node (:init n)))]
-      (when (and (:root out) (= "fn" (:op i))) (.put ^java.util.IdentityHashMap (:fn-names ctx) (:self i) (:root out)))
-      (:code out))))
+    (:code (emit-region nil (:source ctx) (first (:regions (k/op-opts (first (filter k/op? (:forms ru)))))) (assoc ctx :live live)))))
 
-(def nil-expr "c2j's code of a unit of none: nil's expression." (delay (clj/analyze 'arbace.core nil)))
-
-(defn through-core
-  "c2j's unit-method (orig) for the sources in srcs, a set of their paths, with each unit's code from the core: what c2j adds to a
-  unit (its line, its namespace's events) stays c2j's. A unit the core refuses, or one naming a proxy's class (made again before
-  it: the program's), is c2j's whole; tally, an atom {SRC {CLASS N}}, counts each, :core those of the core."
-  [orig srcs src-of tally]
-  (fn [ctx k u]
-    (let [src (src-of ctx) count! (fn [c] (swap! tally update-in [src c] (fnil inc 0)))]
-      (if-not (srcs src)
-        (orig ctx k u)
-        (let [classes @(:classes ctx) proxies (atom #{}) x (nth u 5)
-              ;; a unit of kind 1 is (fn* [] FORM), any form but a def: its one method's body
-              x (if (= 1 (first u)) (:body (Compiler$AST/node (first (:methods (Compiler$AST/node x))))) x)
-              code (try [(form-code (assoc ctx :unit-proxies proxies) src x (boolean (:unchecked-math ctx)))]
-                        (catch arbace.lang.ExceptionInfo x
-                          (cond (:core/clojure (ex-data x)) (str "lower " (clj/refusal-class (.getMessage x)))
-                                (:core/cljemit (ex-data x)) (str "emit " (name (:core/cljemit (ex-data x))))
-                                :else (throw x))))
-              code (if (and (vector? code) (seq @proxies)) "a proxy's class" code)]
-          (if (string? code)
-            (do (count! (str code ", the unit at line " (second u))) (reset! (:classes ctx) classes) (orig ctx k u))
-            (let [m (orig ctx k (assoc (vec u) 0 0 5 @nil-expr))]
-              (count! :core)
-              ;; (method unitK [] (do AT EVENT ... nil))
-              (with-meta (apply list (concat (butlast m) [(concat (butlast (last m)) code)])) (meta m)))))))))
-
-(defn install!
-  "From here on arbace.c2j.main's runs in this process compile the sources srcs (their paths, as c2j names them) through the core;
-  the counts, an atom {SRC {CLASS N}}."
-  [srcs]
-  (let [tally (atom {}) cur (atom nil) orig @#'e/emit-source]
-    ;; the source of the unit being compiled: emit-source's argument, which its context does not keep
-    (alter-var-root #'e/emit-source (constantly (fn [c r f p src us] (reset! cur src) (orig c r f p src us))))
-    (alter-var-root #'e/unit-method through-core (set srcs) (fn [_] @cur) tally)
-    tally))
+(defn unit-code
+  "arbace.c2j.emit's *unit-code* for the sources takes? (a fn of a source's path) holds of: a unit's code from the core, or nil, c2j's
+  own, where the core refuses it: counted (refused!, a fn of the source, the unit's index and line, the refusal's class), what the
+  attempt put in the source's classes and sites taken out. A refusal is the lowering's or the emitter's by name; any other fault is
+  the build's."
+  [takes? refused!]
+  {:takes? takes?
+   :code (fn [ctx x k line]
+           (let [src (:src ctx) classes @(:classes ctx) sites (when e/*link* @e/*link*)
+                 ^java.util.ArrayList log (:class-log ctx) logged (when log (.size log))]
+             (try [(form-code ctx src x (boolean (:unchecked-math ctx)))]
+                  (catch arbace.lang.ExceptionInfo x
+                    (let [d (ex-data x)
+                          why (cond (:core/clojure d) (str "lower " (clj/refusal-class (.getMessage x)))
+                                    (:core/cljemit d) (str "emit " (name (:core/cljemit d)))
+                                    :else (throw x))]
+                      (reset! (:classes ctx) classes)
+                      (when sites (reset! e/*link* sites))
+                      (when log (while (> (.size log) (long logged)) (.remove log (int (dec (.size log))))))
+                      (reset! (:temps ctx) 0)
+                      ;; never kept by the units' store: said at each build
+                      (when-let [n (:unit-note ctx)] (reset! n (str "the core refuses it: " why)))
+                      (refused! src k line why (.getMessage x))
+                      nil)))))})
