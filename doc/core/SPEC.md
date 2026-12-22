@@ -21874,13 +21874,26 @@ program, from the roots alone, so the runtime, arbace.core and what it, walk, se
 package that loads the script it is given. `RT.load` takes a namespace's compiled code only where its source is found beside it, so the 16
 sources are embedded; they are not evaluated.
 
-What is judged: the Java forms (§33.3); the Go forms, declaration by declaration, by signature and by what each body uses and how often
-(`test/core/clojure/run/goforms.ae`: names of locals and nesting are each side's own); the run, against the oracle's recorded results
-of the assertions of Clojure's tests of walk, set and string and four files of Arbace's own forms, and 24 cases of zip by hand.
-The mutant (`test/core/clojure/run/mutant.edn`) is one function of the core's compiled arbace.walk that gives nil: the case
-of that function, and no other, must fail.
+What is judged, and the results (2026-12-22, amd64):
 
-@@RESULTS@@
+| | the program from the core's units | from c2j's |
+|---|---:|---:|
+| units | 2,772 of 34 sources from the core, none c2j's | c2j's |
+| classes j2g could not translate | 0 | 0 |
+| recorded cases of Clojure's tests of walk, set and string (`test/core/clojure/run/cases.ae`) | 223 of 223 | 223 of 223 |
+| zip, by hand (`zip.ae`) | 24 of 24 | 24 of 24 |
+| walk's 8 cases with one function of the compiled arbace.walk giving nil (`mutant.edn`) | 7, that function's failing | |
+
+- **The recorded cases** are the self-contained assertions of Clojure's test files the oracle harvested, with the values, classes and
+  exceptions the JVM gave (test/oracle/expected/forms/harvest). Clojure's test files themselves did not run in this program: it holds no
+  clojure.test and not the reflection the oracle's driver takes. The oracle's records hold no case of zip.
+- **The Go forms** (`goforms.ae`), declaration by declaration, by signature and by what each body uses and how often, the names, numbers
+  and nesting of N1 to N3 taken away: of the 16 packages' 16,321 (the constants of a package one) 328 differ, 245 of them by more than a cast or
+  a temporary; `goforms.edn` holds the counts and the kinds. It compares no order: that is the judge's of the Java forms.
+- **What the program is not**: four classes the namespaces import (IProxy, reflect's Array and Constructor, Date) are names without
+  code, so a proxy does not work in it; macros' forms are not checked by spec.
+- **The cost**: the two runs of c2j 81 and 143 s; j2g 6 to 9 min and 7.5 GiB a side; Go's build 917 s and 11.4 GiB, of it 816 s jrt and
+  lang, which are the same on both sides, so the second program takes 45 to 150 s and 5.3 GiB.
 
 **What compiling found that comparing had not.** j2g refused six classes of arbace.core, "No accessible method invoke in
 java.lang.Object": a value cast to `IFn`, kept in a local, was called through a local tagged `Object`. The judge does not compare
@@ -21891,8 +21904,9 @@ rule on a local's type: a wrong one elsewhere is j2g's or Go's to refuse.
 **What the namespaces not judged before found**, each a form of `test/core/clojure/cr9/farfield.ae` that differs without its change: a class
 of another namespace found at run time by name, and an `isInstance` of one moved before a call that comes first (an order of effects
 changed); a protocol call's names; a value converted for a primitive parameter; a declared dynamic var's flag; a loop's
-primitive local. Four rules of the judge's were too narrow: boxes nothing reads, an int widened and cast back, a constant's class,
-and N8.
+primitive local; a letfn in a lazy body or a deftype's method, refused before; a letfn's primitive value; a long boxed and cast back
+where a later argument branches. Four rules of the judge's were too narrow: boxes nothing reads, an int widened and cast back, a
+constant's class, and N8. Judged: every namespace of arbace.repr.cpp, repr.llvm, repr.c, cpp, c and box but the one §33.14 names.
 
 **The speed.** Each unit was printed, read back and numbered before it was emitted: 12.8 of 23.7 s over four sources of 183 units. The
 emitter now takes the operations themselves; the judge makes both and holds them equal, value for value (an `Integer` among the
@@ -21918,6 +21932,14 @@ the lowering's own: two that must agree. *Recommended: (a).*
 **DECISION CLJE-18: what c2j reads and no value tells.** c2j chooses by a local's name, by the kind of node a value came from, by a
 def's place. (a) **Each such reading a fact of its own, `:clojure.*`, that no evaluator reads**; (b) c2j changed to choose by values: better
 code in places, and every baseline of the tree moves. *Recommended: (a)* while the two are compared; (b) once c2j's emitter goes.
+
+### 33.14 What is owed of the run
+
+- `--run` as a whole, from an empty DIR and Go's own cache, by night: each stage has run, emit, forms, check and mutant by the verb, j2g and
+  the build by their commands alone.
+- The oracle's own driver and more of its files on such a program: j2g's roots for the reflection it uses, so jrt and lang anew.
+- The whole tree with `ARBACE_C2J_CORE=1` through j2g, Go and the suites (§33.8): this program is 16 of its namespaces.
+- `arbace.cpp.sema`, 22,800 lines, judged: it did not finish in 10 minutes.
 
 ## 34. The passes over the flat dialect
 
