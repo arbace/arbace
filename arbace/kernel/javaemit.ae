@@ -36,6 +36,7 @@
 ;; - :pattern-flag: a record pattern's arm follows its last test; j2g sets a flag there and tests it after
 ;; - :direct-cast: a method reference's argument is cast to the interface's instantiated type, then to the method's; j2g casts it
 ;;   to the method's alone
+;; - :empty-guard: a static method without a body needs no initialization of its class where that cannot be observed; j2g writes it
 ;; - :label-equals: a pattern switch's constant label is asked equals of the selector (SwitchBootstraps); j2g asks the selector
 (def ^:dynamic *as-j2g* "What of j2g's to write in place of the unit's: a set of the names above (the judge's alone)." #{})
 
@@ -626,7 +627,10 @@
     obj.cast (let [d (cname->desc (:class at)) x (c/expr {:op :cast :class d :type d :expr (go (first in))})]
                (if (and (seq? (:x x)) (c/go-call? (:x x))) (bind! r x) (pure! r x)))
     obj.array-len (bind! r (c/expr {:op :alength :type "I" :array (go (first in))}))
-    obj.array-get (bind! r (c/expr {:op :aget :type (type-of r) :array (go (first in)) :index (go (second in))}))
+    obj.array-get (let [x (val-of (first in)) ty (type-of r)
+                        ;; the null constant as an array: the operation's NullPointerException
+                        x (if (t/array? (if (string? (:t x)) (:t x) "")) x {:x (as x (str "[" ty)) :t (str "[" ty)})]
+                    (bind! r (c/expr {:op :aget :type ty :array (go x) :index (go (second in))})))
     obj.array-set (do (c/stmt! {:op :aset :type (type-of r) :array (go (first in)) :index (go (second in)) :val (go (nth in 2))})
                       (set-val! r (val-of (nth in 2))))
     obj.array-new
@@ -674,7 +678,8 @@
                   base (cond (this? tv) (:t c/*f*)
                              (m/leaf? ow) (:x x)
                              :else (list (symbol (str ".Self_" (m/go-name ow))) (:x x)))]
-              (bind! r {:x (list (symbol (str ".-" fname)) base) :t ty}))))))
+              ;; set before a method of its object runs, and once: read where it is used
+              ((if (or (this? tv) (:nn x)) set-val! bind!) r {:x (list (symbol (str ".-" fname)) base) :t ty}))))))
     obj.set
     (let [[ow nm] (split-member (:member at)) serial? (str/includes? ow "$$Lambda/") nm (if serial? nm (numbered-field ow nm)) desc (:desc at) v (last in)]
       (cond
@@ -1176,7 +1181,7 @@
   operations; always for a derived one: an enum's valueOf reads its constants through Enum)?"
   [n mm r]
   (and (not (m/trivial-init? n))
-       (or (:derived mm) (not (m/benign-init? n)) (own-static? r (set (m/superclass-chain n))))))
+       (or (:derived mm) (not (m/benign-init? n)) (and (:empty-guard *as-j2g*) (every? #(= 'core.return (:op %)) (:ops r))) (own-static? r (set (m/superclass-chain n))))))
 
 (defn method
   "Method mm of class n, its region r: [PARAMS STATEMENTS], the parameters after the receiver's t and this."
