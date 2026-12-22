@@ -20,11 +20,19 @@
     :next     :in [ITERATOR], tried by :code; :to as :cond's, the first when the item is nil and with the iterator dropped
     :br       :to EDGE
     :return   :value (fn [in]) the statement
+    :wait     an operation of the runtime that may suspend the function more than once: :code (fn [in]) starts it and :again goes on with it, both
+              leave tmp and the target's :waits? condition; :pc P the number it is entered at
 
   and the target gives the machine's words: :line and :go-on (functions of N: the line's store, the PC's), :write (fn [exprs]), :read (fn [k]),
   :taken and :fits (fn [d]) of the frame's stack, :misfit when it holds another number, :watched and :hand-over for a tool that wants the frame, :poll [COND STATEMENT] a loop's
   turn, :handle the exception a handler takes, or nil, :lasti the place it was raised at, :fail and :bad the function's ends, :pc, :value a
-  value's type, :pair-value (fn [i a b]), :pair-none, :tag its prompts', :vars [NAME TYPE ...] and :lets [NAME E ...] its own variables."
+  value's type, :pair-value (fn [i a b]), :pair-none, :tag its prompts', :vars [NAME TYPE ...] and :lets [NAME E ...] its own variables.
+
+  A target whose unit is structured gives the blocks itself, :blocks (fn [region]), each {:name :params :base :prompt :steps} (§32.40). Such a target may say more:
+  :own-handlers? no machine enters the function at a handler; :drops? a frame that fails is dropped, its values not written; :failed the
+  condition of an error (else err's) and :raised (fn [e]) the statement that makes one (else err set); :kept [VAR ...] variables of its own
+  written behind the values at a wait and read back; :waits? the condition that a :wait's operation is suspended, :suspend the statement
+  that leaves then. :fits, :watched and :poll may be absent."
   (:require [arbace.kernel :as k]
             [arbace.kernel.managedc.emit :as em :refer [refuse mutant? tagged]]))
 
@@ -101,10 +109,16 @@
   (mapv (fn [d] (if-let [i (get pairs d)] ((:pair-value *t*) i (sv d) (qv d)) (sv d))) (range n)))
 
 (defn- write-out [n pairs] (if (pos? n) [((:write *t*) (waiting n pairs))] []))
+(defn- save "The values of a layout of N and the target's kept variables written in the frame." [n]
+  (let [vs (into (waiting n nil) (:kept *t*))] (swap! *f* update :saved (fnil max 0) (count vs)) (if (seq vs) [((:write *t*) vs)] [])))
+(defn- restore [n]
+  (deepest! n)
+  (concat (map-indexed (fn [i v] (list 'set! v ((:read *t*) i))) (into (mapv sv (range n)) (:kept *t*)))
+          (when (or (pos? n) (seq (:kept *t*))) [(:taken *t*)])))
 
 (defn- read-in "The frame's N values back in their variables, the frame's stack left empty; not the N expected: :misfit." [n pairs]
   (deepest! n)
-  (into [(list 'when (list 'not ((:fits *t*) n)) (:misfit *t*))]
+  (into (if (:fits *t*) [(list 'when (list 'not ((:fits *t*) n)) (:misfit *t*))] [])
         (if (zero? n) []
           (concat (map (fn [d] (list 'set! (sv d) ((:read *t*) d))) (range n))
                   (map (fn [d] (list 'set! (qv d) (:pair-none *t*))) (sort (keys pairs)))
@@ -115,7 +129,7 @@
   [n prompt]
   (stub! "E" [:fail n (:row prompt) (:to prompt)]
          (fn []
-           (let [leave (conj (write-out n nil) (:fail *t*))]
+           (let [leave (conj (if (:drops? *t*) [] (write-out n nil)) (:fail *t*))]
              (if-not prompt
                leave
                (let [{:keys [depth lasti to]} prompt d (if lasti (inc (long depth)) depth) b (get-in @*f* [:blocks to])]
@@ -130,7 +144,9 @@
                          leave)))))))
 
 (defn- check-err [n prompt]
-  (if (and prompt (mutant? "drop-edge")) (list 'set! '_ 'err) (list 'when '(!= err nil) (go-to (fail-label n prompt)))))
+  (let [c (:failed *t* '(!= err nil))]
+    (if (and prompt (mutant? "drop-edge")) (list 'set! '_ (:failed *t* 'err)) (list 'when c (go-to (fail-label n prompt))))))
+(defn- raised [e] (if-let [f (:raised *t*)] (f e) (list 'set! 'err e)))
 
 (defn- edge
   "The statements that go to block TO with VALUES from layout ST."
@@ -176,7 +192,7 @@
       (do (when (if (:seen? s) (not (mutant? "no-drop-line")) (not (or (:quiet? s) (:fails s)))) (out! line))
           (apply out! (code (if (:whole? s) (into (waiting d pairs2) (ones)) (xs)) (if (:pair s) (conj os (qv d)) os)))
           (when-let [[c e] (when (:fails s) ((:fails s) os))]
-            (out! (list 'when c line (list 'set! 'err e) (go-to (fail-label d prompt)))))
+            (out! (list 'when c line (raised e) (go-to (fail-label d prompt)))))
           (when (:raises? s) (out! (check-err d prompt)))
           (if (:ends? s)
             (out! (go-to (fail-label d prompt)))
@@ -212,6 +228,17 @@
         (out! go-on)
         (apply out! (:suspend s))
         (out! ((:value s) (xs)) [:label (back-label at)])
+        [st3 pairs2])
+      :wait
+      (let [l (keyword (str "W" (:pc s))) vs (cond->> (range d) (mutant? "lose-value") (map #(max 0 (dec (long %)))))]
+        (swap! *f* assoc-in [:entries (:pc s)]
+               (stub! "R" [:wait (:pc s)] (fn [] (concat (restore d) (:again s) [(go-to l)]))))
+        (out! line)
+        (apply out! (code (xs) nil))
+        (out! [:label l] (list* 'when (:waits? *t*) (concat (if (= (range d) vs) (save d) (let [w (save d)] [((:write *t*) (into (mapv sv vs) (:kept *t*)))]))
+                                                            [((:go-on *t*) (:pc s)) (:suspend *t*)])))
+        (out! (check-err d prompt))
+        (when (seq os) (out! (list 'set! (first os) 'tmp)))
         [st3 pairs2])
       :cond
       (do (when-not (mutant? "no-test-line") (out! line))
@@ -256,7 +283,9 @@
 (defn function
   "The body of the function of REGION for TARGET, a list of forms: the machine's PC says where it is entered."
   [target region]
-  (let [bs (mapv (fn [b] (let [b (update b :name #(or % 'start))] (assoc b :steps (vec ((:steps target) (:ops b)))))) (blocks region (:tag target)))
+  (let [bs (if-let [f (:blocks target)]
+             (f region)
+             (mapv (fn [b] (let [b (update b :name #(or % 'start))] (assoc b :steps (vec ((:steps target) (:ops b)))))) (blocks region (:tag target))))
         by (into {} (map (juxt :name identity) bs))
         _ (when (not= (count by) (count bs)) (refuse "two blocks of one name"))
         block (fn [n] (or (by n) (refuse "no block " n)))
@@ -271,11 +300,11 @@
         bs (filterv #(reached (:name %)) bs)]
     (binding [*t* target *f* (atom {:out [] :stubs [] :made {} :entries {} :again {} :deep 0 :blocks by :pc-of pc-of})]
       (when (seq (layout (first bs))) (refuse "the first block takes values"))
-      (doseq [h (distinct (keep #(:to (:prompt %)) bs)) :let [b (block h)]]
+      (doseq [h (when-not (:own-handlers? target) (distinct (keep #(:to (:prompt %)) bs))) :let [b (block h)]]
         (swap! *f* assoc-in [:entries (pc-of h)] (stub! "H" [:handler h] (fn [] (conj (read-in (count (layout b)) nil) (go-to (label-of b)))))))
       (doseq [b bs]
         (out! [:label (label-of b)])
-        (when-not (or (:head? b) (nil? (:at (first (:steps b)))) (mutant? "no-block-look"))
+        (when-not (or (:head? b) (nil? (:watched target)) (nil? (:at (first (:steps b)))) (mutant? "no-block-look"))
           (out! (list 'when (:watched target) (given-away (pc-of (:name b)) (count (layout b)) nil))))
         (loop [ss (:steps b) st (or (:names b) (layout b)) pairs {}]
           (if-let [s (first ss)]
@@ -287,7 +316,8 @@
             start (stub! "S" [:start] (fn [] (conj (read-in 0 nil) (go-to (label-of (first bs))))))
             stubs (:stubs @*f*)
             ents (into (sorted-map) (merge {0 start} entries again))
-            sw (list* 'switch (:pc target) (map (fn [[pc l]] (list 'case [pc] (go-to l))) ents))
+            ;; no way in but the start: no switch
+            sw (if (and (= 1 (count ents)) (:blocks target)) (go-to start) (list* 'switch (:pc target) (map (fn [[pc l]] (list 'case [pc] (go-to l))) ents)))
             body (labelled sw (concat out stubs))
             text (volatile! #{})
             _ (letfn [(go [x] (cond (symbol? x) (vswap! text conj x) (or (seq? x) (vector? x)) (run! go x)))] (run! go body))
@@ -296,4 +326,9 @@
             vars (filter (fn [[v _]] (@text v)) vars)
             lets (filter (fn [[v _]] (@text v)) (partition 2 (:lets target)))]
         [(list* 'let (vec (concat (mapcat identity lets) (mapcat (fn [[v ty]] [(tagged v ty) (list 'zero ty)]) vars)))
-                (concat (map (fn [[v _]] (list 'set! '_ v)) (concat lets vars)) [sw (:bad target)] body))]))))
+                (concat (map (fn [[v _]] (list 'set! '_ v)) (concat lets vars)) (if (= 'goto (first sw)) [sw] [sw (:bad target)]) body))]))))
+
+(defn kept "The most values FORMS' function, FUNCTION's for TARGET, keeps in its frame at a wait: the greatest number a statement of its :write takes." [target forms]
+  (let [head (first ((:write target) ['x])) most (volatile! 0)]
+    (letfn [(go [x] (cond (and (seq? x) (= head (first x))) (vswap! most max (dec (count x))) (or (seq? x) (vector? x)) (run! go x)))] (run! go forms))
+    @most))
