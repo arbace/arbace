@@ -20734,6 +20734,11 @@ function looks at `AotTracing` and gives the frame to the loop.
   An exception thrown in enters at the yield itself.
 - **The line** is `f.Lasti`, stored before each instruction that may raise, call or be seen: an event as `:slot` was for OCaml, but one store and no leave. A
   traceback's entry and a caller's `f_lineno` are read from it. An instruction that can do neither (a constant, a move) stores nothing; an unbound local stores it on its error's way.
+  Two cannot raise and store it all the same, since they may run Python that looks at its caller: `pop`, which closes the generator of a loop that is left (its
+  `finally`), and `make-function` (a watcher of new functions). The rest without a store were looked through one by one: none calls back.
+- **Tracing** is looked at at a block's start and after a call. A tool set *inside an operator, a test or an attribute* (an `__add__` that calls
+  `sys.settrace`) is therefore seen at the next of the two, and the `line` events between are lost; pyi's loop has them. pyi's own AOT loses
+  more: it looks after a call and at a jump's target, not at the block a test falls into. A look after every operator would be a load and a branch each for a program that no one writes: a difference, stated here.
 - **`finally` and `with`** need nothing: the bytecode has the body of a `finally` twice, on the way through and in a handler that raises again, and `with`'s exit is
   two operations. What they rest on is that no exception's edge is lost.
 
@@ -20744,7 +20749,8 @@ compiled code puts their operands on the frame's stack, calls, and takes the res
 
 **The judge.** 32.9's: the essential list's 21 programs, compiled, against CPython's records; the run sample; the speed program. As in the
 evaluator's runs a program's own module is what is compiled, the stdlib's modules stay on pyi's loop; every code object of the module must
-have run compiled (pyi's own count).
+have its compiled function (pyi's own count at the load), and those that ran compiled are counted as they first run (`corepy.Logged`, the log's `ran`
+lines): the difference is what the program never calls, or calls only while a tool watches.
 
 ### 32.21 Decisions (Python; not ruled, what is built carries the recommendation)
 
@@ -20764,8 +20770,8 @@ return and an entry each time. *Recommended: (a).*
 ### 32.22 The controls (Python)
 
 `bin/lib/core/managed-python sample`: the refusals (`managed-refused.edn`'s `:python` units, eight); `python_run_sample`, `python_run_own`,
-`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs run
-compiled and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
+`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs with its
+compiled function and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
 
 | mutant | the fault | found by |
 |---|---|---|
@@ -20774,6 +20780,16 @@ compiled and no frame entered with another number of values than it has; then `m
 | `lose-value` | a yield writes None for the lowest waiting value | a generator's list whose parts waited over a yield |
 | `swap-args` | a call's first two arguments in the wrong order | the first call of two |
 | `swap-keywords` | a call's keywords' names in the wrong order | `f(1, c=3, b=4)` |
+| `no-poll` | the breaker not looked at at a loop's turn | a signal in `while True: pass`: the loop never ends |
+| `no-test-line` | a test stores no line | a `__bool__` that reads its caller's line |
+| `no-drop-line` | a dropped value stores no line | a generator closed by `break` and by `return`, its `finally` reading its caller's line |
+| `no-call-look` | tracing not looked at after a call | a tool set by a call in a function without a branch: its lines' events |
+| `no-block-look` | tracing not looked at at a block's start | a tool set inside `a + 1`, then a branch: the lines after it |
+
+The last five are the non-author review's: each fault was one no program of the first list showed, and `no-drop-line` was the compiler as it stood.
+`managed_python` is also run by **pyi's own AOT** (`managed-python`'s `mp_aot`: in pycore's module, without the C libraries' packages) against pyi's loop, which found two
+faults of `arbace.python.aot`, mended with it: the same missing line, and a method's pair left as two values in a frame that goes to pyi's loop
+(`x.m(enable_trace())`: "object is not callable"). The pair is now one value there, `AotBindMethod`'s, and no pair waits over an instruction of `AotExec`'s.
 
 `bin/lib/core/managed-python essential` judges the essential list by CPython's records.
 

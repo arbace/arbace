@@ -1,5 +1,5 @@
 # What a code object compiled through the core has to get right (doc/core/SPEC.md §32.20, §32.22): its handlers, its waits, its calls.
-import sys, traceback
+import signal, sys, traceback
 
 
 class Bad(Exception):
@@ -153,6 +153,60 @@ def traced():                       # a tool set while the function runs, a valu
     return r, seen
 
 
+def closes():
+    try: yield 1
+    finally: note(sys._getframe(1).f_lineno - sys._getframe(1).f_code.co_firstlineno)
+def dropped():                      # a loop left closes its generator: the line its finally sees is the break's, the return's
+    for v in closes():
+        x = v
+        break
+    for v in closes():
+        if x:
+            return x
+
+
+class Asks:
+    def __bool__(self): return note(sys._getframe(1).f_lineno - sys._getframe(1).f_code.co_firstlineno) > 0
+def asked(v):                       # a test's own line
+    note(0)
+    x = 1
+    if v:
+        x = 2
+    while not v:
+        pass
+    return x
+
+
+def interrupted():                  # a signal at a loop's turn that calls nothing
+    def hit(s, f): raise Bad("signal")
+    old = signal.signal(signal.SIGALRM, hit)
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    try:
+        while True: pass
+    except Bad as e: return e.args
+    finally: signal.signal(signal.SIGALRM, old)
+
+
+events = []
+def tracer(f, e, a): events.append((f.f_code.co_name, e, f.f_lineno - f.f_code.co_firstlineno)); return tracer
+def watch(): sys.settrace(tracer); sys._getframe(1).f_trace = tracer; return 1
+class Adds:
+    def __add__(self, o): sys.settrace(tracer); sys._getframe(1).f_trace = tracer; return o
+    def m(self, *a): return a
+def straight():                     # a tool set by a call: the lines after it, no block between; a method's pair waiting
+    r = Adds().m(0, watch())
+    x = 1
+    return r, x
+def branch(a):                      # set inside an operator: seen at the next block
+    if a + 1:
+        x = 2
+    return x
+def seen(f, *a):
+    r = f(*a); sys.settrace(None)
+    out = events[:]; events.clear()
+    return f.__name__, r, out
+
+
 async def agen(n):
     for i in range(n): yield i
 async def aall():
@@ -169,7 +223,8 @@ def unbound(k):
 
 
 for f, a in ((tried, (7,)), (finals, (0,)), (finals, (1,)), (finals, (2,)), (nested, ()), (withs, ()), (drive, ()), (deep, (900,)), (calls, ()), (tests, ()),
-             (lines, ()), (match, ({"k": 1, "j": 2},)), (match, ([1, 2, 3, 4],)), (match, (V(4),)), (match, (3,)), (traced, ())):
+             (lines, ()), (match, ({"k": 1, "j": 2},)), (match, ([1, 2, 3, 4],)), (match, (V(4),)), (match, (3,)), (traced, ()),
+             (dropped, ()), (asked, (Asks(),)), (interrupted, ()), (seen, (straight,)), (seen, (branch, Adds()))):
     print(f.__name__, f(*a), log)
     log.clear()
 l = []

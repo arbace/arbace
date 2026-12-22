@@ -9,7 +9,8 @@
   place in the machine's code; :in [VALUE ...] what it reads, :pop P how many waiting values it takes, :out [VALUE ...] what then waits;
   :code (fn [in out]), statements over the operands' expressions and the results' variables, an error left in err when :raises?.
 
-    :op       :fails (fn [out] [COND ERROR]) an error made when COND holds; :quiet? it can neither raise nor be seen, no line is stored;
+    :op       :fails (fn [out] [COND ERROR]) an error made when COND holds; :quiet? it cannot raise and no line is stored, but when :seen?:
+              it may run the crop's code (a dropped value's close), which looks at its caller's line;
               :ends? it always raises; :whole? it reads every waiting value, its operands last; :pair I its result is two values, the second in a variable beside it, one value again by :pair-value
     :move     :layout (fn [LAYOUT]) the layout after it
     :call     answers tmp, or err; :waits COND, err says that the frame must wait: :again the machine's own call over the written frame
@@ -65,7 +66,7 @@
 (def ^:dynamic ^:private *f* nil)
 (def ^:dynamic ^:private *t* "The target." nil)
 
-(defn- out! [& forms] (swap! *f* update :out into forms) nil)
+(defn- out! [& forms] (swap! *f* update :out into (remove nil? forms)) nil)
 (defn- deepest! [d] (swap! *f* update :deep max d) nil)
 
 (defn- stub!
@@ -172,7 +173,7 @@
     (case kind
       :move (let [st4 ((:layout s) st)] (apply out! (moves st st4 what)) [st4 pairs])
       :op
-      (do (when-not (or (:quiet? s) (:fails s)) (out! line))
+      (do (when (if (:seen? s) (not (mutant? "no-drop-line")) (not (or (:quiet? s) (:fails s)))) (out! line))
           (apply out! (code (if (:whole? s) (into (waiting d pairs2) (ones)) (xs)) (if (:pair s) (conj os (qv d)) os)))
           (when-let [[c e] (when (:fails s) ((:fails s) os))]
             (out! (list 'when c line (list 'set! 'err e) (go-to (fail-label d prompt)))))
@@ -187,7 +188,7 @@
         (apply out! (code (xs) ['tmp]))
         (out! (list 'when '(!= err nil) (list 'when (:waits s) (go-to again)) (if (and prompt (mutant? "drop-edge")) '(set! _ err) (go-to (fail-label d prompt))))
               (list 'set! (sv d) 'tmp)
-              (list 'when (:watched *t*) (given-away (inc (long at)) (inc d) pairs2))
+              (when-not (mutant? "no-call-look") (list 'when (:watched *t*) (given-away (inc (long at)) (inc d) pairs2)))
               [:label (back-label at)])
         [st3 pairs2])
       :frame
@@ -213,7 +214,7 @@
         (out! ((:value s) (xs)) [:label (back-label at)])
         [st3 pairs2])
       :cond
-      (do (out! line)
+      (do (when-not (mutant? "no-test-line") (out! line))
           (apply out! (code (xs) nil))
           (when (:raises? s) (out! (check-err d prompt)))
           (out! (list* 'when (:cond s) (edge st2 (first to) what)))
@@ -228,7 +229,7 @@
         (apply out! (edge (conj st (first out)) (second to) what)))
       :br
       (let [back? (and at (<= (long ((:pc-of @*f*) (first to))) (long at))) [c poll] (:poll *t*)]
-        (when back? (out! (list 'when c line poll (check-err n prompt))))
+        (when (and back? (not (mutant? "no-poll"))) (out! (list 'when c line poll (check-err n prompt))))
         (apply out! (edge st to what)))
       :return (do (out! line ((:value s) (xs))) nil))))
 
@@ -274,7 +275,7 @@
         (swap! *f* assoc-in [:entries (pc-of h)] (stub! "H" [:handler h] (fn [] (conj (read-in (count (layout b)) nil) (go-to (label-of b)))))))
       (doseq [b bs]
         (out! [:label (label-of b)])
-        (when-not (or (:head? b) (nil? (:at (first (:steps b)))))
+        (when-not (or (:head? b) (nil? (:at (first (:steps b)))) (mutant? "no-block-look"))
           (out! (list 'when (:watched target) (given-away (pc-of (:name b)) (count (layout b)) nil))))
         (loop [ss (:steps b) st (or (:names b) (layout b)) pairs {}]
           (if-let [s (first ss)]
