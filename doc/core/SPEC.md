@@ -26570,7 +26570,9 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 - `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason;
 - repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
 
-`bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes.
+`bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes. All 5,781 are
+identical (`test/core/kernel/jvm-results.edn`): 24,565 methods, none kept as an item, 1,045,063 operations, 807 prompts; every class needs its pool's
+order kept, none an `:enc`. 27 minutes of one process, in shards (`--shard I/N`, then `--record N`).
 
 38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
 out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
