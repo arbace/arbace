@@ -8,18 +8,41 @@
   (:require [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
-            [arbace.classes.analyze :as a]))
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.door :as door]))
+
+(defn- accessor-facts [acc] (when acc (select-keys acc [:insn :owner :name :desc :itf])))
+
+(door/defask ^{:shape accessor-facts} accessor-of
+  "accessor's answer for mname, an accessor's name."
+  [o mname]
+  (when (a/decl o) (get (:accessors @(a/state o)) mname)))
 
 (defn accessor
   "The member instruction of accessor method mname of class o, {:insn kw :owner :name :desc
   :itf}, or nil."
   [o mname]
-  (when (and (string? mname) (str/starts-with? mname "access$") (a/decl o))
-    (get (:accessors @(a/state o)) mname)))
+  (when (and (string? mname) (str/starts-with? mname "access$")) (accessor-of o mname)))
 
-(defn- find-field [owner fname]
+(defn- member-facts [m] (when m (select-keys m [:name :desc :flags :owner :declarer])))
+
+(door/defask ^{:shape member-facts} find-field
+  "The field fname of class owner an accessor reads or writes."
+  [owner fname]
   (or (env/find-field owner fname)
       (throw (ex-info (str "j2g: accessor field not found " owner "." fname) {}))))
+
+(defn- declared-in [c name desc]
+  (some #(when (and (= name (:name %)) (= desc (:desc %))) %) (:methods (env/info c))))
+
+(door/defask ^{:shape member-facts} accessed-method
+  "The method name desc an accessor of class c calls, :owner its owner: c, or for a static one the first class of c's
+  superclass chain that declares it."
+  [c name desc static?]
+  (let [owner (if static?
+                (or (some #(when (declared-in % name desc) %) (env/superclass-chain c)) c)
+                c)]
+    (assoc (or (declared-in owner name desc) {:name name :desc desc :flags 0}) :owner owner)))
 
 (defn unaccess
   "The access node an accessor call node stands for, or the node itself."
@@ -38,17 +61,12 @@
                      {:op :set-static :field f :owner (:owner f) :val (first args) :type (:desc f)})
         (:invokevirtual :invokeinterface :invokestatic :invokespecial)
         (let [static? (= :invokestatic (:insn acc))
-              declared-in (fn [c] (some #(when (and (= (:name acc) (:name %)) (= (:desc acc) (:desc %))) %)
-                                        (:methods (env/info c))))
               ;; a static method the accessor's class inherits (B2, 2026-11-15: AbstractSaslImpl's protected
               ;; static traceOutput from DigestMD5Base's nested classes, javac's qualifying type the enclosing
               ;; class): the call is the declaring class's, as the JVM resolves it (JVMS 5.4.3.3); the accessor's
               ;; class has no Go function of that name
-              owner (if static?
-                      (or (some #(when (declared-in %) %) (env/superclass-chain (:owner acc))) (:owner acc))
-                      (:owner acc))
-              m (declared-in owner)
-              m (assoc (or m {:name (:name acc) :desc (:desc acc) :flags 0}) :owner owner)
+              m (accessed-method (:owner acc) (:name acc) (:desc acc) static?)
+              owner (:owner m)
               [_ r] (t/parse-method-desc (:desc acc))]
           {:op :invoke
            :kind (case (:insn acc) :invokestatic :static :invokespecial :special
