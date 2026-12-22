@@ -236,15 +236,22 @@
 (defn- local-labels? "A walk's entry of a __label__ declaration, held as its C form." [[o]]
   (and (= "core.form" (oname o)) (= 'c/local-labels (form-head o))))
 
-(defn- local-label-jump?
-  "Whether a nested function of these operations (a function's walk) jumps to one of the function's own labels or takes its
-  address (ci's longjmp out of the nested function's frame), or two blocks of the function label one name (Go's labels are the
-  function's)."
+(defn- in-function "The innermost function operation of a walk's entry (a nested one, or the walk's own)." [[o ps]]
+  (last (filter #(= "unit.defn" (oname %)) ps)))
+
+(defn- outer-label-address?
+  "Whether a function of these operations (a function's walk) takes the address of a label not its own."
   [ops]
-  (let [lbl (fn [o] (second (un (:c.form (attrs o))))) nested? (fn [ps] (some #(= "unit.defn" (oname %)) (rest ps)))
-        own (for [[o ps] ops :when (and (= "cf.label" (oname o)) (not (nested? ps)))] (lbl o))]
-    (boolean (or (and (seq own) (not (apply distinct? own)))
-                 (some (fn [[o ps]] (and (#{"cf.br" "core.label-addr"} (oname o)) (nested? ps) (some #{(lbl o)} own))) ops)))))
+  (let [lbl (fn [o] (second (un (:c.form (attrs o)))))
+        own (set (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (lbl o)]))]
+    (boolean (some (fn [[o :as x]] (and (= "core.label-addr" (oname o)) (not (own [(:id (k/op-opts (in-function x))) (lbl o)])))) ops))))
+
+(defn- local-label-twice?
+  "Whether two blocks of one function of these operations (a function's walk) label one name (Go's labels are the function's). A
+  nested function's goto to a label of the function around it is no cause (CR4b-Q36)."
+  [ops]
+  (let [own (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (second (un (:c.form (attrs o))))])]
+    (boolean (and (seq own) (not (apply distinct? own))))))
 
 (defn- jump-out-of-stmt-expr? [ops]
   (boolean
@@ -271,10 +278,9 @@
         calls (vec (for [[o] ops :when (#{"core.call" "core.builtin"} (oname o))] [(oname o) (callee o)]))
         machine (cond-> #{}
                   ;; a form cstruct keeps as C's; a __label__ declaration is no cause (queue 863, CR4b-Q28 (a): it emits
-                  ;; nothing) but when a nested function jumps to one of the function's labels, or two of its blocks label one
-                  ;; name: :local-label
+                  ;; nothing) but when two of its blocks label one name: :local-label
                   (some (fn [[o]] (and (= "core.form" (oname o)) (not= 'c/local-labels (form-head o)))) ops) (conj :unraised)
-                  (and (some local-labels? ops) (local-label-jump? ops)) (conj :local-label)
+                  (and (some local-labels? ops) (local-label-twice? ops)) (conj :local-label)
                   ;; an asm statement but an empty template's (queue 803: the builder emits nothing for one, build/empty-asm?)
                   ;; or an empty one reading a volatile object in an input operand, which the builder does not evaluate
                   ;; (queue 822, CR4b-Q17 (a): left machine, ci's own deviation from gcc)
@@ -283,13 +289,8 @@
                         ops)
                   (conj :asm)
                   ;; labels as values (queue 822, CR4b-Q22 (a)): the raiser takes them (ci's addresses, goto * a switch) but
-                  ;; beside a nested function or for a label not the function's own
-                  (and (or (has "cf.indirect-br") (has "core.label-addr"))
-                       (or (some (fn [[o ps]] (and (= "unit.defn" (oname o)) (seq ps))) ops)
-                           (let [own (set (for [[o ps] ops :when (and (= "cf.label" (oname o))
-                                                                      (not (some #(= "unit.defn" (oname %)) (rest ps))))]
-                                            (second (un (:c.form (attrs o))))))]
-                             (some (fn [[o]] (and (= "core.label-addr" (oname o)) (not (own (second (un (:c.form (attrs o)))))))) ops))))
+                  ;; for a label not the function's own
+                  (outer-label-address? ops)
                   (conj :computed-goto)
                   (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
                   (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)

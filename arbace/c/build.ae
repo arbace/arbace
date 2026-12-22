@@ -26,7 +26,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare build-nested cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape vec-as-array)
+(declare build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape vec-as-array)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -2209,7 +2209,10 @@
          :n (list 'i (case (:k at)
                        :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
                        :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13 :fn 10 -1))})
-      ("__builtin_alloca" "__builtin_alloca_with_align" "alloca") {:k :i :t t :n (list 'alloca (:n (conv (ex (first args)) chk/t-ulong)))}
+      ("__builtin_alloca" "__builtin_alloca_with_align" "alloca") (let [n (list 'alloca (:n (conv (ex (first args)) chk/t-ulong)))
+                                                                           ms (goto-marks)]
+                                                                       {:k :i :t t :n (if (empty? ms) n
+                                                                                        (let [s (new-slot! :i)] (list 'seq (into [(list 'ei (list 'is s n))] ms) (list 'il s))))})
       "__builtin_constant_p" {:k :i :t chk/t-int :n '(i 0)}
       "__builtin_object_size" {:k :i :t t :n (list 'i (if (#{0 1} (some-> (second args) lit-res :v)) -1 0))}
       "__builtin_dynamic_object_size" {:k :i :t t :n '(i -1)}
@@ -2891,17 +2894,27 @@
     (list 'do [(list 'x (list 'ei (list 'vlarestore (nth *vla-stack* depth)))) jmp])
     jmp))
 
+(defn- goto-marks
+  "The effects after room taken on the C stack (a VLA's, alloca's) in a function its nested functions jump out to: the stack
+  pointer that such a goto gives back moved below the room (gcc's update_nonlocal_goto_save_area), in the jmp_buf of each
+  label (build-code's :nl-labels)."
+  []
+  (vec (for [[_ off] (:nl-labels @*f*)]
+         (list 'ecall (list 'fnref (fn-id "__arbace_goto_mark" "__arbace_goto_mark")) [(list 'ai (list 'fp off))]))))
+
 (defn- vla-alloc [vsize loc]
   ;; the VLA's size in bytes (its type elaborated: elab's :vsize) on the stack; the storage of the declaration's
   ;; previous execution, and of its block's previous entry, freed (CS106: ci's VlaAlloc, VlaMark)
   (let [size (list 'is (:size loc) vsize)
-        set (fn [x] (let [st (list 'is (:slot loc) x)]
-                      (list 'x (list 'ei (if-let [m (:mirror loc)] (list 'st "u64" (list 'fp m) st) st)))))]
-    (if *vla-block*
-      (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
-            md (new-slot! :i) ed (new-slot! :i)]
-        (set (list 'vlalloc md ed l size)))
-      (set (list 'alloca size)))))
+        room (if *vla-block*
+               (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
+                     md (new-slot! :i) ed (new-slot! :i)]
+                 (list 'vlalloc md ed l size))
+               (list 'alloca size))
+        st (list 'is (:slot loc) room)
+        st (list 'x (list 'ei (if-let [m (:mirror loc)] (list 'st "u64" (list 'fp m) st) st)))
+        marks (goto-marks)]
+    (if (empty? marks) st (list 'do (into [st] (map #(list 'x %)) marks)))))
 
 (defn- local-decl
   "A block's declaration: the statements it runs."

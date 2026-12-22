@@ -68,8 +68,8 @@
 ;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c), arrow-step
 ;; (cgo-arrows.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). §14.14's:
 ;; cx-go-mul (Go's own complex *), cx-part (a part written clears the other), cx-div-int (integer parts divided by the floating
-;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); nested-stale, array-read
-;; (cgo-nested.c); vla-room, vla-exit, align-up (cgo-frame-room.c).
+;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); array-read
+;; (cgo-nested.c); nested-stale (cgo-nested-live.c); exit-label (a goto out to the first label), exit-mark (cgo-nested-out.c); vla-room, vla-exit, align-up (cgo-frame-room.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1883,17 +1883,15 @@
             :writes (into (set (:writes v)) (keep identity [nm])) :memw? (or (:memw? v) (= :mem (:place p))) :reads (set (:reads (or old new)))})))
 
 (defn- fn-addr
-  "A function's address: ci's code address of its id. A nested function's (CR4b-Q32 (b)) puts its closure into the package
-  variable nestedID, which its Native calls, as the builder sets its static chain there. Fault
-  (test/core/kernel/cgo-nested.c): nested-stale, the first activation's closure kept."
+  "A function's address: ci's code address of its id. A nested function's (CR4b-Q35 (a)): the variable of its parent's
+  activation that holds its closure's address (closure-room, closure-set), so each activation's is its own and two takings in one
+  are equal, as gcc's trampolines."
   [p]
-  (let [nf (:nested p)
-        id (long (or (get (:fn-ids *ctx*) (if nf (:uname nf) (:fn p))) (machine! "a function of no id")))
-        v (lit-val (+ 4194304 (* 16 id)) 'int64)]
-    (if-not nf v
-      (do (swap! *f* update :nested-taken (fnil conj #{}) id)
-          (assoc (dissoc v :c) :s [(let [x (symbol (str "nested" id)) st (list 'set! x (:sym nf))]
-                                     (if (fault? "nested-stale") (list 'when (list '== x nil) st) st))])))))
+  (if-let [nf (:nested p)]
+    (let [a (or (:addr nf) (machine! "the address of a nested function of none"))]
+      {:e a :g 'int64 :s [] :reads #{a}})
+    (let [id (long (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id")))]
+      (lit-val (+ 4194304 (* 16 id)) 'int64))))
 
 (defn- file-object
   "The place of the unit's file-scope object nm of C type t: its Go variable, or the program's static in crt's memory."
@@ -2029,7 +2027,7 @@
       place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
-                        (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (value-g ct)))
+                        (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (if ct (value-g ct) 'int64)))
       num.arith (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
@@ -2117,11 +2115,15 @@
                                (let [h (unmeta (:c.head a))]
                                  (when (and (symbol? h) (not (str/starts-with? (name h) "__"))) (name h)))
                                (machine! "a call of no name")))
+                      ;; a second return of it would need the function run again from the call, as ci.SjRun runs cf2g's
+                      _ (when (#'census/setjmp-names nm) (machine! "a call of " nm))
                       nf (nested-of (:entry (get (:c.sub a) [0])))
                       ft (or (:t nf) (get (:ftypes *ctx*) nm) (:t (:entry (get (:c.sub a) [0]))) (:t (get (:c.sub a) [0])))
                       ret (if ft (:ret ft) (or ct {:k :void}))
                       rg (when-not (= :void (:k (chk/unq ret))) (value-g ret))]
                   (cond
+                    ;; a varargs one takes its arguments as ci.Args: through its address
+                    (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs) rg (fn-addr {:nested nf}))
                     nf (do (when (not= (count vs) (count (:params (:t nf)))) (machine! "a call of " nm " with another number of arguments"))
                            (call-value nm (as-params nm (:t nf) (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)) rg nil nf))
                     ;; alloca declared (alloca.h, a prototype): the builder's builtin all the same (build.ae's call-node)
@@ -2180,7 +2182,8 @@
                           v (if (and ptr? (> (count vs) 1) (not= 1 sc)) (binary '* v (lit-val sc 'int64) 'int64) v)
                           go-var (= :local (:place p))
                           ;; ci: the value first, then the place read; a place's own values evaluated once
-                          v (if (and (not go-var) (effects? v)) (bind v) v)
+                          ;; (a Go variable a call may change too: Go leaves open whether x += f() reads x first)
+                          v (if (or (and (not go-var) (effects? v)) (and (:call? v) (shared? p))) (bind v) v)
                           vs0 (:s v) v (assoc v :s [])
                           pvs (mapv #(if (or (:call? %) (:mem? %) (seq (:s %))) (bind %) %) (place-vals p))
                           [ps pes] (seqv pvs)
@@ -3048,7 +3051,11 @@
       scf.continue ['(continue)]
       ;; C's goto and labels as Go's (§14.4): a label no goto names is left out (Go refuses one unused); goto-pass checks the
       ;; rest
-      cf.br [(list 'goto (label-kw (label-of op)))]
+      cf.br (let [l (label-of op)]
+              ;; a label of a function around this one: a panic its Exit catches (exits)
+              (if-let [[x n] (get (:outs @*f*) l)]
+                [(list 'panic (list '.To x (if (fault? "exit-label") 1 n)))]
+                [(list 'goto (label-kw l))]))
       ;; goto *e (CR4b-Q22 (a)): a switch on e over the address-taken labels' addresses
       cf.indirect-br (let [[s [e]] (seqv [(conv (first vs) 'int64)])]
                        (conj (vec s)
@@ -3568,17 +3575,55 @@
 (defn- computed-goto!
   "A function taking a label's address or holding goto *: its labels' codes and goto *'s targets in *f*, or machine."
   [name ops all]
-  (when (some #(= 'unit.defn (op-nm %)) all) (machine! "a computed goto beside a nested function"))
   (let [codes (or (get (:label-codes *ctx*) (get (:fn-ids *ctx*) name)) (machine! "a label's code out of reach (no linked program)"))
         labs (filterv #(#{'cf.label 'scf.case 'scf.default} (op-nm %)) (own-ops-of ops))
         _ (when (not= (count codes) (count labs)) (machine! "a label's code out of reach (the builder's labels and the unit's differ)"))
         lcodes (into {} (for [[o c] (map vector labs codes) :when (= 'cf.label (op-nm o))] [(label-of o) c]))
-        taken (set (for [o all :when (= 'core.label-addr (op-nm o))] (label-of o)))]
+        taken (set (for [o (own-ops-of ops) :when (= 'core.label-addr (op-nm o))] (label-of o)))]
     (doseq [l taken] (when-not (contains? lcodes l) (machine! "the address of a label not the function's own")))
     (swap! *f* assoc :lcodes lcodes :ltaken (vec (sort-by lcodes taken)))
     (swap! *f* update :goto-targets into taken)))
 
-(declare fill-closures)
+(declare fill-closures adapter-fn)
+
+(defn- out-labels
+  "The labels the gotos of a function's operations ops name that it does not define, its nested functions' included."
+  [ops]
+  (let [own (own-ops-of ops) of (fn [k] (set (for [o own :when (= k (op-nm o))] (label-of o))))
+        inner (for [o own :when (= 'unit.defn (op-nm o)) l (out-labels (region-ops (first (regions o))))] l)]
+    (remove (of 'cf.label) (distinct (concat (of 'cf.br) inner)))))
+
+(defn- exits
+  "The body of a function its nested functions jump out to (GNU's nonlocal goto; CR4b-Q36 (a)): run under x, an Exit of
+  go/arbace/ci, whose Run calls it again when a nested function's panic (Exit.To, the label's number) left it, the calls between
+  unwound; it then starts with a goto to that label (plain-fn's dispatch). Its variables stand before it, so they keep their
+  values; a return leaves its value in a variable. Where the thread's C stack pointer moves (a VLA, alloca) Mark keeps it: the
+  jump gives back what was allocated below it alone. Fault (test/core/kernel/cgo-nested-out.c): exit-mark, Mark left out."
+  [body x]
+  (let [ret-g (:ret-g @*f*)
+        ret (when ret-g (fresh-name "result"))
+        decl? #(and (seq? %) (= ::decl (first %)))
+        [decls body] (split-with decl? body)
+        lowers? (fn [c] (and (seq? c) (not (#{'if 'when 'for 'while 'switch 'do 'case 'default 'label} (first c)))
+                             (some #{'vlaDown 'ci/AllocaT 'ci/VlaAllocAt ::vla-down} (tree-seq coll? seq c))))
+        walk (fn walk [c]
+               (cond
+                 (and (seq? c) (= 'fn (first c))) [c] ; an adapter's, its returns its own
+                 (and (seq? c) (= 'return (first c))) (if (and ret (next c)) [(list 'set! ret (second c)) '(return)] ['(return)])
+                 (and (seq? c) (= 'if (first c)))
+                 [(with-meta (apply list 'if (second c) (for [b (drop 2 c)] (let [w (walk b)] (if (= 1 (count w)) (first w) (apply list 'do w))))) (meta c))]
+                 (and (seq? c) (= 'label (first c)) (= 3 (count c)))
+                 (let [w (walk (nth c 2))] (into [(with-meta (list 'label (second c) (first w)) (meta c))] (rest w)))
+                 (and (lowers? c) (not (fault? "exit-mark"))) [c (list '.Mark x 't)]
+                 (seq? c) [(with-meta (apply list (mapcat walk c)) (meta c))]
+                 :else [c]))
+        body (vec (mapcat walk body))
+        body (if (= '(return) (last body)) (pop body) body)]
+    (concat (when ret [(list ::decl (with-meta ret {:tag ret-g}) (zero-of ret-g))])
+            [(list ::decl (with-meta x {:tag 'ci/Exit}) (list 'zero 'ci/Exit))]
+            decls
+            [(list 'while (list '.Run x 't (apply list 'fn [] (nest body))))
+             (if ret (list 'return ret) '(return))])))
 
 (defn- call-ops "The calls and function names among ops, outside the nested function nm's own definition." [nm ops]
   (mapcat (fn [op] (when-not (and (= 'unit.defn (op-nm op)) (= nm (:name (defn-info op))))
@@ -3597,6 +3642,9 @@
         all (evaluated-ops-of ops)
         own (vec (own-ops-of ops))
         nested (map #(:name (defn-info %)) (filter #(= 'unit.defn (op-nm %)) (ops-of ops)))
+        ;; the labels this function's nested functions jump out to, numbered from 1; those it reaches of the functions around it
+        labels (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))
+        left (vec (sort (filter labels (distinct (mapcat #(out-labels (region-ops (first (regions %)))) (filter #(= 'unit.defn (op-nm %)) own))))))
         _ (when (and (seq nested) (not (apply distinct? nested))) (machine! "two nested functions of one name"))
         _ (nbit-uses! (#'census/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
@@ -3630,6 +3678,13 @@
                          :captured (set (for [d (ops-of ops) :when (= 'unit.defn (op-nm d))
                                               o (mapcat #(ops-of (region-ops %)) (regions d)) :when (= 'place.ref (op-nm o))
                                               p (op-args o)] p))
+                         ;; the nested functions a use other than a call names (their address), or varargs (called by it)
+                         :addressed (into (set (:addressed outer))
+                                          (for [o (ops-of ops) :let [e (:entry (if (= 'core.call (op-nm o)) (get (:c.sub (attrs o)) [0]) (:c.res (attrs o))))]
+                                                :when (and (#{'core.call 'place.ref} (op-nm o)) (= :fn (:kind e)) (not (:file-scope e))
+                                                           (or (= 'place.ref (op-nm o)) (:variadic (chk/unq (:t e)))))]
+                                            (:name e)))
+                         :outs (apply dissoc (:outs outer {}) labels) :closure-vars []
                          :top (:top nf) :base (:base nf) :cname cname :sbase (:sbase nf)
                          :variadic (boolean (:variadic t))
                          :will-read will-read :touched touched :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
@@ -3655,7 +3710,11 @@
       ;; a varargs definition (queue 803): its arguments past its parameters a Go ...ci.Arg, given to ci.Enter, whose frame
       ;; holds them in its VA area as ci's call does (va_start's and va_arg's memory, ci's addresses)
       (when (:variadic @*f*) (swap! *f* assoc :va-sym (fresh-name "va") :uses-t true))
-      (let [params (vec (for [o ops :when (= 'place.param (op-nm o))]
+      (let [exit (when (seq left)
+                   (let [x (fresh-name (if nf (str "exit" (:depth @*f*)) "exit"))]
+                     (swap! *f* #(-> % (update :outs into (map-indexed (fn [i l] [l [x (inc (long i))]]) left)) (assoc :uses-t true)))
+                     x))
+            params (vec (for [o ops :when (= 'place.param (op-nm o))]
                           (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (op-res o))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
@@ -3669,13 +3728,15 @@
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
-            _ (swap! *f* assoc :goto-targets (set (for [o own :when (= 'cf.br (op-nm o))] (label-of o))))
-            _ (let [labs (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))]
-                (when (and nf (not-every? labs (:goto-targets @*f*))) (machine! "a goto out of a nested function")))
+            _ (swap! *f* assoc :goto-targets (into (set (filter labels (for [o own :when (= 'cf.br (op-nm o))] (label-of o)))) left))
             _ (when (some #(#{'core.label-addr 'cf.indirect-br} (op-nm %)) all) (computed-goto! name ops all))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
-            body (if (seq (:goto-targets @*f*)) (goto-pass body) (drop-dead body))
+            body (if exit
+                   (exits (goto-pass (into (vec (map-indexed (fn [i l] (list 'when (list '== (list '.-Label exit) (inc (long i))) (list 'goto (label-kw l)))) left))
+                                           (if (or (nil? ret-g) (terminating? body)) body (conj (vec body) (zero-return)))))
+                          exit)
+                   (if (seq (:goto-targets @*f*)) (goto-pass body) (drop-dead body)))
             id (get (:fn-ids *ctx*) name)
             needs-t (nested-t?)
             takes-t (or (:frame @*f*) needs-t (:uses-t @*f*))
@@ -3704,6 +3765,9 @@
             body (if (and (nil? ret-g) (= '(return) (last body))) (vec (butlast body)) body)
             ;; zero-return's variable, declared first
             body (if-let [z (:zret @*f*)] (into [(list ::decl (with-meta z {:tag ret-g}) (zero-of ret-g))] body) body)
+            ;; its nested functions' addresses: each an address of this activation's, given back when it ends
+            body (into (vec (mapcat (fn [a] (let [drop (list '.DropClosure 'P a)]
+                                             [(list ::decl a '(.NewClosure P)) (if (fault? "nested-stale") drop (list 'defer drop))])) (:closure-vars @*f*))) body)
             body (fill-closures (nest body))
             _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
@@ -3717,9 +3781,11 @@
 ;; GNU's nested functions (CR4b-Q32 (a)): a closure declared where the function's definition stands, func(...) of the
 ;; parameters' Go types, its parent's Go variables captured and its parent's C frame reached by the parent's base; its own
 ;; frame, when it has one, entered as any function's, by the builder's code of its unique name (PARENT$NAME$N). Its address
-;; (CR4b-Q32 (b)): ci's code address, its Native calling the closure last put in the package variable nestedID, as ci's reads
-;; the chain last stored. Machine: a goto out of one (ci's longjmp), a varargs one, one used before its definition (through an
-;; auto declaration), two of one name in a function, a goto * beside one.
+;; (CR4b-Q35 (a)): getAddr := P.NewClosure() at its parent's start, given back when the parent ends (a defer, so a longjmp's or an
+;; Exit's panic gives it back too), and P.SetClosure(getAddr, ...) where the definition stands: a ci native over the closure. A
+;; varargs one is called by its address alone, its arguments past its parameters a Go ...ci.Arg. A goto out of one: exits.
+;; Fault (test/core/kernel/cgo-nested-live.c): nested-stale, an address given back at once, so that the next activation's is the
+;; same. Machine: one used before its definition (through an auto declaration), two of one name in a function.
 
 (defn- fill-closures
   "Statements with each nested function's placeholder its closure (kept aside while goto-pass moves the function's own)."
@@ -3732,8 +3798,7 @@
     (if (seq cs) (walk body) body)))
 
 (defn- nested-type "The Go function type of a nested function of C type t." [t]
-  (when (:variadic t) (machine! "a varargs nested function"))
-  (list 'func (vec (concat (when (nested-t?) ['(* ci/Thread)]) (map value-g (:params t))))
+  (list 'func (vec (concat (when (nested-t?) ['(* ci/Thread)]) (map value-g (:params t)) (when (:variadic t) ['& '(slice ci/Arg)])))
         (if (= :void (:k (chk/unq (:ret t)))) [] [(value-g (:ret t))])))
 
 (defn- nested-declare
@@ -3742,7 +3807,8 @@
   (let [{:keys [name t]} (defn-info op)]
     (if (and (contains? (:nested-names @*f*) name) (= :fn (:k t)) (not (get-in @*f* [:nested name])))
       (let [sym (fresh-name (go-name name)) g (nested-type t)]
-        (swap! *f* assoc-in [:nested name] {:sym sym :t t})
+        (swap! *f* assoc-in [:nested name] {:sym sym :t t :addr (when (contains? (:addressed @*f*) name)
+                                                                  (let [a (fresh-name (str (go-name name) "Addr"))] (swap! *f* update :closure-vars conj a) a))})
         [(list ::decl (with-meta sym {:tag g ::noinit true}) (list 'zero g))])
       [])))
 
@@ -3759,15 +3825,20 @@
         auto (get-in outer [:nested name])
         sym (or (:sym auto) (fresh-name (go-name name)))
         depth (inc (long (:depth outer 0)))
-        nf {:sym sym :t t :uname uname :top (or (:top outer) (:fname outer)) :base (symbol (str "base" depth)) :sbase (str (or (:sbase outer) (:fname outer)) "_" name)}
+        ;; its address's variable, its parent's
+        addr (when (contains? (:addressed outer) name)
+               (or (:addr auto) (let [a (fresh-name (str (go-name name) "Addr"))] (swap! *f* update :closure-vars conj a) a)))
+        nf {:sym sym :addr addr :t t :uname uname :top (or (:top outer) (:fname outer)) :base (symbol (str "base" depth)) :sbase (str (or (:sbase outer) (:fname outer)) "_" name)}
         _ (swap! *f* assoc-in [:nested name] nf)
         x (binding [*used* false] (plain-fn op (assoc @*f* :depth depth) nf))
         st (:state x)
         hole (fresh-name (str "closure" depth))
-        ps (vec (concat (when (nested-t?) [(with-meta 't {:tag '(* ci/Thread)})]) (:params x)))
+        ps (vec (concat (when (nested-t?) [(with-meta 't {:tag '(* ci/Thread)})]) (:params x)
+                        (when-let [va (:va x)] ['& (with-meta va {:tag '(slice ci/Arg)})])))
         closure (apply list 'fn (if (:ret-g x) (with-meta ps {:tag (:ret-g x)}) ps) (:body x))
         id (get (:fn-ids *ctx*) uname)
-        self? (contains? (:nested-used st) name)]
+        self? (contains? (:nested-used st) name)
+        by-addr (when addr [(list '.SetClosure 'P addr (adapter-fn x (nested-t?) sym))])]
     (swap! *f* (fn [f] (-> f
                            (update :names into (:names st))
                            (assoc :n (:n st))
@@ -3776,15 +3847,14 @@
                            (update :globals into (:globals st))
                            (update :folds (fnil + 0) (or (:folds st) 0))
                            (update :uses-t #(or % (:uses-t st)))
-                           (update :nested-taken (fnil into #{}) (:nested-taken st))
                            (update :nested-used (fnil into #{}) (:nested-used st))
-                           (update :nested-fns (fnil into []) (conj (vec (:nested-fns st)) {:id id :g g :ret-g (:ret-g x) :param-gs (:param-gs x)}))
+                           (update :nested-fns (fnil into []) (conj (vec (:nested-fns st)) {:id id :va (:va x)}))
                            (assoc-in [:nested name :defined] true)
                            (update :closures assoc hole closure))))
     (cond (not (contains? (:nested-called outer) name)) []
-          auto [(list 'set! sym hole)]
-          self? [(list ::decl (with-meta sym {:tag g ::noinit true}) (list 'zero g)) (list 'set! sym hole)]
-          :else [(list ::decl (decl-g! sym g) hole)])))
+          auto (into [(list 'set! sym hole)] by-addr)
+          self? (into [(list ::decl (with-meta sym {:tag g ::noinit true}) (list 'zero g)) (list 'set! sym hole)] by-addr)
+          :else (into [(list ::decl (decl-g! sym g) hole)] by-addr))))
 
 (defn- go-func
   "The plain function's form, t first when it needs one."
@@ -3794,11 +3864,11 @@
                         (when va ['& (with-meta va {:tag '(slice ci/Arg)})])))]
     (apply list 'go/func (symbol gname) (if ret-g (with-meta ps {:tag ret-g}) ps) body)))
 
-(defn- adapter
-  "cfID: the Native of the plain function's Func, its arguments read from ci's frame as cf2g's prologue reads them: a struct
-  from the bytes at its argument's address (ci.Arg K m); a struct result written to the place the caller's hidden first
+(defn- adapter-parts
+  "A Native over the plain function gname, [PARAMS BODY]: its arguments read from ci's frame as cf2g's prologue reads them: a
+  struct from the bytes at its argument's address (ci.Arg K m); a struct result written to the place the caller's hidden first
   argument gives, that address its result (build.ae's RetM convention)."
-  [{:keys [ret-g param-gs va]} id needs-t gname]
+  [{:keys [ret-g param-gs va]} needs-t gname]
   (let [sret (agg-named ret-g)
         args (for [[i g] (map-indexed vector param-gs) :let [i (if sret (inc i) i)]]
                (cond
@@ -3813,9 +3883,13 @@
                    sret [(list (:store sret) '(argI args 0) call) '(return (lit ci/Arg :K \i :I (argI args 0)))]
                    (float-g? ret-g) [(list 'return (list 'lit 'ci/Arg :K \f :F (if (= ret-g 'float64) call (list 'conv 'float64 call))))]
                    :else [(list 'return (list 'lit 'ci/Arg :K \i :I (if (= ret-g 'int64) call (list 'conv 'int64 call))))])]
-    (apply list 'go/func (symbol (str "cf" id))
-           (with-meta [(with-meta (if needs-t 't '_) {:tag '(* ci/Thread)}) (with-meta 'args {:tag '(slice ci/Arg)})] {:tag 'ci/Arg})
-           body)))
+    [(with-meta [(with-meta (if needs-t 't '_) {:tag '(* ci/Thread)}) (with-meta 'args {:tag '(slice ci/Arg)})] {:tag 'ci/Arg}) body]))
+
+(defn- adapter "cfID: the Native of the plain function's Func." [x id needs-t gname]
+  (let [[ps body] (adapter-parts x needs-t gname)] (apply list 'go/func (symbol (str "cf" id)) ps body)))
+
+(defn- adapter-fn "The Native of a nested function's closure sym." [x needs-t sym]
+  (let [[ps body] (adapter-parts x needs-t sym)] (apply list 'fn ps body)))
 
 (def ^:private helpers
   ['(go/func b2i "b2i is a C comparison's value: 1 or 0.\n" ^int32 [^bool b] (when b (return 1)) (return 0))
@@ -4041,19 +4115,15 @@
         plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
-        ;; the nested functions of the plain ones (CR4b-Q32): ID's Native calls nestedID, when its address is taken
-        nested-fns (into {} (for [n (filter plain names) nf (:nested-fns (r n))]
-                              [(:id nf) (assoc nf :needs-t (contains? needs-t n) :taken (contains? (:nested-taken (:state (r n))) (:id nf)))]))
+        ;; the nested functions of the plain ones (CR4b-Q32): no code of ci's calls one by its id
+        nested-fns (into {} (for [n (filter plain names) nf (:nested-fns (r n))] [(:id nf) nf]))
         nested-id (fn [f] (when (and (seq? f) (= 'go/func (first f)))
                             (when-let [[_ d] (re-matches #"cf([0-9]+)" (name (second f)))] (nested-fns (Long/parseLong d)))))
         forms (binding [*ctx* ctx]
                (vec (mapcat (fn [f]
                              (cond
                                (nested-id f)
-                               (let [{:keys [id g needs-t taken] :as nf} (nested-id f) sym (symbol (str "nested" id))]
-                                 (if taken
-                                   [(list 'go/var (with-meta sym {:tag g})) (adapter nf id needs-t sym)]
-                                   [(list 'go/func (second f) (with-meta [(with-meta '_ {:tag '(* ci/Thread)}) (with-meta '_ {:tag '(slice ci/Arg)})] {:tag 'ci/Arg}) (list 'panic "a nested function called by an address never taken"))]))
+                               [(list 'go/func (second f) (with-meta [(with-meta '_ {:tag '(* ci/Thread)}) (with-meta '_ {:tag '(slice ci/Arg)})] {:tag 'ci/Arg}) (list 'panic "a nested function is called by its closure or its closure's address"))]
                                (and (seq? f) (= 'go/var (first f)) (symbol? (second f))
                                     (when-let [[_ d] (re-matches #"CC([0-9]+)" (name (second f)))]
                                       (let [d (Long/parseLong d)] (and (contains? ids d) (not (:frame (r (ids d))))))))
@@ -4062,7 +4132,7 @@
                                ;; takes every argument it is given as a variadic one (the fixed ones are Go values)
                                (and (seq? f) (= 'go/var (first f)) (symbol? (second f))
                                     (when-let [[_ d] (re-matches #"CC([0-9]+)" (name (second f)))]
-                                      (:va (r (ids (Long/parseLong d))))))
+                                      (let [d (Long/parseLong d)] (or (:va (r (ids d))) (:va (nested-fns d))))))
                                (let [[_ _ [_ [_ _ & kvs]]] f
                                      kv (apply hash-map kvs)]
                                  [(list 'go/var (second f) (list 'addr (list 'lit 'ci/Code :FrameSize (:FrameSize kv) :Variadic true)))])
