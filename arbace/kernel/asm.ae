@@ -7,8 +7,10 @@
     :name    the crop's name (:asm-riscv64), the unit's :source's :crop
     :arch    the name of the features the decoder runs under when none is given (the header's :arch), or nil
     :decode  (fn [ARCH BYTES OFF] {:insn RECORD :ops [OP ...] :size N} or {:data N}: N bytes that are no instruction); BYTES a
-             vector of 0-255; OP a symbol (a register), nil (no register) or an integer; :enc when the encoder has a choice
-    :encode  (fn [ARCH RECORD OPS ENC] the bytes, a vector of 0-255), or it throws
+             vector of 0-255; OP a symbol (a register), nil (no register) or an integer; :mods [KEYWORD ...] what the bytes say beside the
+             record and its operands that has a meaning; :enc when the encoder has a choice, which has none;
+             :apart [N D1 D2] when it is two at its byte N should something go there
+    :encode  (fn [ARCH RECORD OPS MODS ENC] the bytes, a vector of 0-255), or it throws
     :flow    (fn [RECORD OPS] {:kind K :pc I}): K :next, :call (it comes back), :branch (it may fall through), :jump, :indirect,
              :return or :stop (nothing after it runs); I the operand that is relative to the instruction's place, or nil
     :target  (fn [OFF SIZE IMM] the place it goes to) and :imm its inverse (fn [OFF SIZE TARGET])
@@ -92,7 +94,7 @@
         (fn [off] (when (= "d" (second (first (rsubseq ms <= off)))) (first (subseq cuts > off))))))))
 
 (defn- items
-  "A section's bytes decoded: [{:off :size :insn :ops :enc :relocs :kind :pc :lit :to} or {:off :size :data BYTES :relocs}] in order; :lit
+  "A section's bytes decoded: [{:off :size :insn :ops :mods :enc :relocs :kind :pc :lit :to} or {:off :size :data BYTES :relocs}] in order; :lit
   true when a relocation stands for the :pc operand, :to the place it goes to (nil when nothing in this section says it)."
   [{:keys [decode flow target reloc-target] :as isa} arch {:keys [bytes symbols relocs] :as s}]
   (let [n (count bytes)
@@ -119,6 +121,20 @@
                    (conj (pop out) (assoc prev :data (into (:data prev) (:data x)) :size (+ (long (:size prev)) size)))
                    (conj out x))))))))
 
+(defn- taken-apart
+  "The items XS, each instruction that holds one of the places CUTS inside it made the two its :apart says, if it says so there."
+  [{:keys [flow]} xs cuts]
+  (if-not (some :apart xs)
+    xs
+    (vec (mapcat (fn [{:keys [off relocs] :as x}]
+                   (let [[n a b] (:apart x) at (when n (+ (long off) (long n)))]
+                     (if (and n (cuts at))
+                       (let [[ra rb] (split-with #(< (long (:offset %)) (long at)) relocs)]
+                         [(merge a (flow (:insn a) (:ops a)) {:off off :relocs ra})
+                          (merge b (select-keys x [:kind :pc :lit :to]) {:off at :relocs rb})])
+                       [x])))
+                 xs))))
+
 (def ^:private ends "The kinds that end a block." #{:branch :jump :indirect :return :stop})
 
 (defn- floor "The greatest of the sorted vector V's integers not above P, or nil." [v ^long p]
@@ -127,8 +143,9 @@
 (defn- lower-section
   "A code section's operations, with no ids: its :section item, its functions, each symbol and each run of data where it stands."
   [isa arch {:keys [name index addr align flags bytes symbols] :as s}]
-  (let [xs (items isa arch s)
-        n (count bytes)
+  (let [n (count bytes)
+        xs (items isa arch s)
+        xs (taken-apart isa xs (into (set (keep :to xs)) (comp (filter #(function-types (:type %))) (map :value)) symbols))
         addr (long addr)
         offs (mapv :off xs)
         at? (set offs)
@@ -147,7 +164,7 @@
         syms-at (group-by (fn [y] (let [v (long (:value y))] (if (< -1 v n) (floor offs v) n))) (remove #(own (:index %)) symbols))
         sym-ops (fn [p] (for [y (sort-by :index (syms-at p))]
                           (op 'unit.asm nil (cond-> (assoc (sym-attrs y) :symbol (:name y)) (not= p (:value y)) (assoc :at (- (long (:value y)) (long p)))) nil)))
-        insn-op (fn [f {:keys [off size insn ops enc relocs kind pc to lit]}]
+        insn-op (fn [f {:keys [off size insn ops mods enc relocs kind pc to lit]}]
                   (let [nm (blocks-of f) nxt (+ (long off) (long size))
                         inside (when (and to (not= kind :call) (= f (fn-of to))) (nm to))
                         falls (when (= kind :branch) (if (= nxt (end-of f)) :end (nm nxt)))
@@ -155,6 +172,7 @@
                               (if-let [g (fn-of to)] (let [y (fsyms g)] [(:name y) (:index y) (- (long to) (long g))]) (+ (long to) addr)))]
                     (op 'mach.insn (cond-> [] inside (conj inside) (and falls (not= falls :end)) (conj falls))
                         (cond-> {:insn insn :ops (if (and pc (not lit)) (assoc ops pc :target) ops)}
+                          mods (assoc :mods mods)
                           enc (assoc :enc enc)
                           far (assoc :to far)
                           (= falls :end) (assoc :fall :end)
@@ -233,9 +251,9 @@
   (loop [es (seq es) off 0 out []]
     (if-let [e (first es)]
       (let [e (case (:e e)
-                :insn (let [{:keys [insn ops enc]} e e (merge e (flow insn ops)) t (target-at ops)]
+                :insn (let [{:keys [insn ops mods enc]} e e (merge e (flow insn ops)) t (target-at ops)]
                         (when (and t (not= t (:pc e))) (refuse :operand insn "'s operand " t " is :target, but it goes nowhere by it"))
-                        (assoc e :target t :size (count (encode arch insn (if t (assoc ops t 0) ops) enc))))
+                        (assoc e :target t :size (count (encode arch insn (if t (assoc ops t 0) ops) mods enc))))
                 :data (let [b (unhex (:data e))] (assoc e :bytes b :size (count b)))
                 (assoc e :size 0))]
         (recur (next es) (+ off (long (:size e))) (conj out (assoc e :off off))))
@@ -275,14 +293,15 @@
                 :block-at (into {} (for [e es :when (= :block (:e e))] [[(:f e) (:name e)] (:off e)]))
                 :sym-place (into {} (map (juxt :index :value)) syms)}
         _ (when-not (= (count (:fn-at places)) (count fns)) (refuse :function "two functions of one name and symbol in section " (:section attrs)))
-        bytes-of (fn [{:keys [off size insn ops enc target] :as e}]
+        bytes-of (fn [{:keys [off size insn ops mods enc target] :as e}]
                    (let [t (goes-to isa addr places e)
                          ops (if target (assoc ops target (imm off size t)) ops)
-                         b (encode arch insn ops enc)
+                         b (encode arch insn ops mods enc)
                          d (decode arch b 0)]
-                     (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= enc (:enc d)) (= (count b) size (:size d)))
+                     (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= mods (:mods d)) (= enc (:enc d)) (= (count b) size (:size d)))
                        (refuse :encode insn " " (k/pr-data ops) " at " off " encodes to " (hex b) ", which is "
-                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d)) (when-not (= enc (:enc d)) (str " with :enc " (k/pr-data (:enc d))))) "no instruction")))
+                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d)) (when-not (= mods (:mods d)) (str " with :mods " (k/pr-data (:mods d))))
+                                                      (when-not (= enc (:enc d)) (str " with :enc " (k/pr-data (:enc d))))) "no instruction")))
                      b))]
     {:name (:section attrs) :index (:index attrs) :addr addr :align (:align attrs) :flags (:flags attrs)
      :bytes (into [] (mapcat (fn [e] (case (:e e) :insn (bytes-of e) :data (:bytes e) nil))) es)

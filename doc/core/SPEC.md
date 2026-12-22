@@ -26524,6 +26524,9 @@ decoder runs under.
 - **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
   left out when 0. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
   successors then come from the relocation's symbol.
+- **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
+  (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
+  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4).
 - **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back does not read it.
 - **A block starts** at a function, at a place some instruction of the section goes to, and after an instruction that ends a block. A
   call does not end one.
@@ -26545,7 +26548,7 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 | fixed (A2, A3 and A5 build on it) | may move |
 |---|---|
 | the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
-| `:insn`, `:ops`, `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value: each instruction set's own; RISC-V has none, amd64 needs one (A2) |
+| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
 | the instruction set's map: `:decode :encode :flow :target :imm :reloc-target` | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
 | the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
 
@@ -26561,8 +26564,7 @@ judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a f
 ## 41. amd64 in the machine dialect (CRS23 A2)
 
 §40's dialect with x86-64's table (asm/amd64/table.edn), decoder and encoder: `arbace/kernel/asm/amd64.ae`, 64-bit mode alone, no `:arch`.
-The dialect is as A1 fixed it; the operations' names and keys are its own, and what follows is `:enc`'s value and the readings of amd64's
-operands.
+What follows is amd64's own: how its operands read, and the values of `:mods` and `:enc`.
 
 ### 41.1 The operands, as the table lists them
 
@@ -26573,35 +26575,51 @@ operands.
 - **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
   their own, so a size never moves.
 
-### 41.2 `:enc`: what the record and its operands leave open
+### 41.2 `:mods`: the prefixes with a meaning
+
+| modifier | when it stands |
+|---|---|
+| `:lock` | the prefix `f0` |
+| `:rep`, `:repne` | `f3`, `f2`, where no record takes them in |
+| `:addr32` | `67`, where no operand is a 32-bit register: an address with neither base nor index is then not sign-extended; on a call it does nothing |
+| `:data16` | `66`, where no record takes it in: `66 d9 /6` stores 14 bytes, not 28; an AMD machine reads a near branch with it otherwise than Intel's |
+| `:fs`, `:gs` | a segment no operand names (`maskmovdqu`'s, whose address no operand is) |
+| `:notrack` | `3e` before an indirect branch |
+
+They are the decoder's own flags and, beside them, every prefix of these that the encoder's answer does not hold. So the error is on one
+side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
+REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
+
+**A leading `lock` belongs to the instruction after it**, though LLVM's decoder reads it as one of its own. `LOCK_PREFIX` stands alone only
+where it cannot be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded
+bytes, the section's end). Level 2 refuses it, or reads it with the instruction it falls into. `xacquire` and `xrelease`, hints, are
+always records alone.
+
+### 41.3 `:enc`: the encoder's choice
 
 A map, left out when the encoder's own answer is the bytes; the least that gives them otherwise.
 
 | key | is |
 |---|---|
-| `:flags` | the decoder's, a sorted vector: `:lock`, `:rep`, `:repne`, `:addr32`. Prefixes of the instruction that no operand shows |
-| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`, `3e ff e0`) |
-| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others (a REX that says nothing, a 3-byte VEX) |
+| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
+| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
 | `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
 
-- **`:flags` has a meaning, the other three have none.** A lowering must read `:flags` or refuse the instruction. `:addr32` changes
-  a meaning only where the address has neither base nor index (the 32-bit displacement is then not sign-extended); on a call it says nothing.
-- **`lock` is two things**: written first, it is an instruction of its own (`LOCK_PREFIX`, as LLVM's decoder reads it, and a branch may go
-  past it); after another prefix it is the next instruction's `:lock`.
-- Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext`
-  that says another register is refused too.
+Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
+says another register, or a `:prefix` that says a modifier, is refused too.
 
-### 41.3 The judge
+### 41.4 The judge
 
 `bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
 ...]`, CHANGE a replacement in the unit's text or a byte of the section); `asm-amd64-sum128` is the function A7 begins with,
-`asm-amd64-enc` holds every kind of `:enc`.
+`asm-amd64-enc` holds the kinds of `:mods` and `:enc`.
 
-### 41.4 Decisions (built as recommended, not ruled)
+### 41.5 Decisions (built as recommended, not ruled)
 
 | | decision | instead of |
 |---|---|---|
 | CRS23-A2-B1 | `:enc` is a map of the parts that differ | the whole instruction's bytes: simpler, but it would say everything twice |
-| CRS23-A2-B2 | The decoder's flags stand in `:enc` | a key of `mach.insn` for prefixes with a meaning: cleaner for level 2, a change of A1's dialect. To be weighed by A7 |
-| CRS23-A2-B3 | A leading `lock` stays an instruction of its own | joined to the next: one operation an atomic, but a branch past the prefix would go into an instruction |
+| CRS23-A2-B2 | `:mods`, a key of `mach.insn` for every instruction set, for what has a meaning (the main session's choice) | the decoder's flags inside `:enc`, where a reader of the operation would miss them |
+| CRS23-A2-B3 | A leading `lock` is joined to its instruction, and taken apart only where something goes between | an instruction of its own always, as LLVM has it: an atomic would be two operations |
 | CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |
+| CRS23-A2-B5 | A prefix that may have a meaning is a modifier, even where it has none | a list of the records where it has: smaller units, but an omission would be silent |
