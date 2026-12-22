@@ -208,12 +208,14 @@ unset HEAVY_LOCK_MEMAVAIL_KIB
 
 # 8. the per-job memory cap (cgroup v2's memory controller delegated at /sys/fs/cgroup; skipped without): a job past 125% of its
 #    declaration is killed alone, with the lock's message, while a job beside it in the other slot finishes
-if cgmem && command -v python3 > /dev/null; then
+if cgmem; then
   # the host's own jobs' groups (a heavy job running under the host's lock, or one that starts during the case) are not the
   # test's: only a group of these two jobs' tickets (TIME-PID) counts as left (2026-11-29: a live cppi build's failed the case)
   case_dir cgroup; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 2 > "$D/big.lock.slots"
   run A hold 1; up A
-  HEAVY_MEM_GIB=1 "$HL" python3 -c "b = bytearray(2 << 30)" 2>> "$D/stderr" & X=$!
+  # the job that passes its cap: dd's 2 GiB buffer, which its read from /dev/zero fills (resident, not only mapped; no host interpreter
+  # since queue 762, python3 before)
+  HEAVY_MEM_GIB=1 "$HL" dd if=/dev/zero of=/dev/null bs=2G count=1 2>> "$D/stderr" & X=$!
   wait $X; xs=$?; go A; wait
   [ "$xs" != 0 ] && grep -q 'passed its memory cap' "$D/stderr" && ok "8: a job past its cap (2 GiB against 1.25) was killed, with the message" || bad "8: cap: status $xs, $(cat "$D/stderr")"
   [ -n "$(at A end)" ] && ok "8: the job beside it finished" || bad "8: A: $(cat "$LOG")"
