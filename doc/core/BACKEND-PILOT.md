@@ -2923,3 +2923,103 @@ Of the older rows, those that read a report of native-sample, -agg, -fptr, -va, 
 held. c2j's check of the four changed namespaces: 0 failed. No new reference to an outside Java class.
 
 Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
+
+## 28. The emission made fast (cr12-emit-1222), as built
+
+Built from ae98b476d. No template and no word changed: every image compared is the same bytes (§28.5). Times are of a shared
+host (64 processors, load 25 to 55), so they are good for proportions, not for a second's difference.
+
+### 28.1 Where the time went
+
+One small program of LIST8 (torture-execute/20000112-1, 145 functions, 29693 instructions, amd64), by timers around the phases and by
+every function of the emitter wrapped in a clock; the emitter runs evaluated in stage 0, not compiled:
+
+| phase | before | after |
+|---|---|---|
+| the ISA's namespaces loaded | 4.9 s | the same, the unit read meanwhile |
+| the unit read and checked | 1.8 s | see 85_asm below |
+| the passes that decide callees and wide returns | 1.1 s | in the emission's |
+| the emission | 17.5 s | 2.5 s |
+
+Of the emission with the clocks on (31.7 s): the macros of a kind's body expanded again for each operation, 11.1 s for 4021 operations
+of some 50 kinds; amd64's table, 16 MB of text read by one thread, 5.2 s; the bytes printed by `format`, 2.7 s; an operation's
+keys made into a map, 2.8 s, asked some 20 times an operation.
+
+### 28.2 What was built (CR12-P75)
+
+- **Once, not each time.** A body is expanded once a body and macro table. In a pass an operation's options and classes are kept by
+  the operation's identity (`k/*op-opts*`, one map a function, one thread at a time). An instruction's line is made once a form.
+- **The table and the unit read in pieces.** amd64's table is laid out a row a line by its generator, so its sections' lines are read by
+  several threads (5.4 s to 0.6 s; the map equal, its order too); one laid out otherwise is read whole. A unit's text is cut at
+  lines that begin with `(`. A piece read to its end without an error ended between two forms, since a cut in a string or a
+  list leaves it open; if any piece fails, the text is read whole, so the forms and the errors are the reader's.
+- **Side by side** (`k/side-by-side`). The unit's checks, the passes over its functions and the functions' emission each run on up to
+  8 threads (`ARBACE_KERNEL_JOBS`), the largest function first; the results are put together in the unit's order. A function's emission reads
+  the unit and what the passes decided and writes nothing shared but caches of pure values.
+- **Overlaps.** The unit is read while the ISA's namespaces load, amd64's table while the unit is read, and `emit-list` reads the next
+  program while it emits one.
+
+These changes are in the driver (native.ae), and four outside it: `arbace/kernel.ae` (the reader and the checks of every unit, the
+threads), `arbace/asm/amd64/asm.ae` (the table's reading), and one line's making in each ISA's file.
+
+### 28.3 What it gives
+
+| | before | after |
+|---|---|---|
+| 85_asm (341 functions), arm64, emission | 38.9 s | 2.5 s |
+| 20000112-1, arm64 | 9.2 s | 1.4 s |
+| c23-float-7a, arm64 | 9.4 s | 0.7 s |
+| 85_asm, reading and checking the unit | 7.1 s | 1.6 s |
+| 85_asm, one process from start to end | not measured | 10.6 s amd64, 8.6 s arm64; with one thread 21.0 s and 19.8 s |
+| LIST8's eight units, amd64, one `emit-list` | not measured | 38.0 s, peak 2.8 GiB |
+
+thread-abort's 161911 instructions took 80.4 s before (amd64). LIST8's run that stopped at 1200 s included building the units and
+waiting for locks; how much of it was emission is not established.
+
+What is left of a single program's 9 to 11 s is mostly loading: about 3 s for stage 0 and the driver, 3 to 5 s for amd64's namespaces, of
+which 2.4 s is `arbace.asm.amd64.obj`, needed for one function. An emitter compiled ahead of time would take most of it away; not built.
+
+### 28.4 The store of functions (CR12-P76)
+
+`ARBACE_NATIVE_STORE=DIR` keeps what the emitter gave for each function (arbace/kernel/native/store.ae); unset, nothing changes. The key is
+the SHA-256 of all the emission reads:
+
+- the function's form, without its operations' and blocks' `:loc`, `:id` and `:from`;
+- what the unit decides for it and for each function it calls: the frame, the wide return, whether it has an alias; with a call through
+  a pointer, every function whose address the unit takes;
+- the emitter: every loaded namespace's source, the host executable's size and time, the ISA's table;
+- the flags: every dynamic var of the emitter's namespaces except the few the context holds, so a var added later is in the key
+  without anyone naming it.
+
+`ARBACE_NATIVE_STORE_CHECK=1` emits each kept function again and refuses a difference by name.
+
+**It gives little.** 85_asm with one constant changed keeps 340 of 341 functions and takes 7.2 s where the cold run took 8.1 s, since
+loading and reading stay. And musl's functions are *not* the same from one program to the next: their code holds their own, their
+callees' and their statics' indices, which move with the program's own functions. A second program kept 1 of 145.
+
+### 28.5 The fixtures, the controls and the proofs
+
+`bin/core-kernel native-sample --only store`, 6 rows, inside native-sample too (1 min 42 s alone on the loaded host):
+
+| row | what it holds |
+|---|---|
+| store | native-entry cold, then warm: the storeless image, 23 functions kept the second time |
+| store edited | a callee's frame grown: the storeless image of the edited unit; 21 kept, each emitted again and the same; 2 emitted |
+| store broken | a file cut short: counted, emitted again |
+| control store-cut context, flags, emitter | that part left out of the key (`--store-cut`): the stale function refused by the check |
+
+**The bytes**, compared with images emitted by ae98b476d: 85_asm, 20000112-1, c23-float-7a, native-entry and native-sample, image and table,
+on both ISAs; and of LIST8 on amd64 also binary-trees, atomic-gcc and fft. All the same. The unit's reader and checks, old and new,
+gave the same forms and problems for eight texts, seven of them broken on purpose (a string holding a line that begins with `(`, an open string, an
+extra `)`, a text cut short, an id twice, an id too high or absent, wrong shapes).
+
+### 28.6 Decisions (CR12-P75, CR12-P76; neither ruled)
+
+> **CR12-P75. Threads in the kernel's reading and checks.** (a) up to 8, `ARBACE_KERNEL_JOBS` to change it, for every reader of a long unit; (b) in
+> the native emission alone. Built and recommended: (a); the results do not depend on the number. A corpus run that already has a
+> process a program may set it to 1.
+
+> **CR12-P76. The store's functions.** (a) by their exact indices, as built; (b) with the indices as relocations, so that musl's
+> functions are shared by every program: it needs the templates to say which numbers are indices, since a displacement's
+> or an immediate's size depends on them; (c) no store. Built: (a), off by default. Recommended: leave it off, and (b) only if the
+> templates get relocations for another reason, as the executable's target does (§27).
