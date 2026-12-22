@@ -31,7 +31,9 @@
   - switch scf.switch on an i32, a string's and an enum's by the label's index composed of equals calls, a pattern's by a
     chain of obj.is and the guards (CR9b-9 (a)); java-str a StringBuilder's appends (CR9b-11 (a), CR9b-19);
   - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
-    calling the closure.
+    calling the closure;
+  - Arbace's Clojure in a Java form's body (A10, §24.21): a Clojure var's value unit.global-get :dynamic, its call
+    core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)).
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
   lambda or method reference is interp's (its class's fields the captured values, its body a region of the unit taking
   them: CR9b-24 (b), queue 738), so that it serializes."
@@ -124,6 +126,10 @@
 ;; queue 802 (CR9b-42's frames, SPEC §24.16):
 ;;   lines     no call's :loc (CR9b-46): the Java frames' lines unknown (-1) at core, as before (p802's Frames probe; t06142
 ;;             t06143 once jrt drops the core's frames, CR9b-45)
+;; A10 (the last refusals, SPEC §24.21; each found by its probe, test/core/kernel/java_probes/a10var):
+;;   var-deref-root  a Clojure var's value its root, not its thread binding (VarCall's "bound" line)
+;;   var-invoke-root  a call of a Clojure var's function its root's, not its thread binding's (VarCall's "op" line)
+;;   clj-const-string  a Clojure constant (a keyword, a quoted datum) its printed text, a String (VarCall's "const" line)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -706,7 +712,15 @@
       (let [cv (clj-const (or (:owner f) owner) fname)]
         (if (instance? arbace.lang.Var cv)
           (emit! 'core.const [] :attrs {:var (str (.-ns ^arbace.lang.Var cv) "/" (.-sym ^arbace.lang.Var cv))})
-          (refuse :get-static "a Clojure constant " fname)))
+          ;; A10 (SPEC §24.21, CR9b-50 (a)): a keyword, a quoted datum, a regex... in a Java form's body (the analyzer's
+          ;; clj-constant, read at class initialization, interp's konst of it) the core's constant of its printed text,
+          ;; read once at load; a value whose text does not read back to the same text refused, as before
+          (let [text (binding [*print-meta* true] (pr-str cv))]
+            (if (= text (try (binding [*print-meta* true *read-eval* false] (pr-str (read-string text))) (catch Exception _ nil)))
+              (if (ctl? "clj-const-string")
+                (emit! 'core.const [] :attrs {:datum (pr-str text)})
+                (emit! 'core.const [] :attrs {:datum text}))
+              (refuse :get-static "a Clojure constant " fname)))))
       (= fname "$assertionsDisabled") (const! "Z" true)
       :else (emit! 'obj.get [] :attrs (cond-> {:member (member owner fname) :desc ty :static true}
                                         (bit-test (or (:flags f) 0) 6) (assoc :volatile true))))))
@@ -733,13 +747,15 @@
 (defmethod lower* :var-deref [env an]
   (let [f (:field an) v (clj-const (:owner f) (:name f))]
     (if (instance? arbace.lang.Var v)
-      (emit! 'unit.global-get [] :attrs {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v)) :dynamic true})
+      (emit! 'unit.global-get [] :attrs (cond-> {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v))}
+                                          (not (ctl? "var-deref-root")) (assoc :dynamic true)))
       (refuse :var-deref "no var for " (:name f)))))
 
 (defmethod lower* :var-invoke [env an]
   (let [f (:field an) v (clj-const (:owner f) (:name f))]
     (if (instance? arbace.lang.Var v)
-      (let [fv (emit! 'unit.global-get [] :attrs {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v)) :dynamic true})
+      (let [fv (emit! 'unit.global-get [] :attrs (cond-> {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v))}
+                                                    (not (ctl? "var-invoke-root")) (assoc :dynamic true)))
             vs (mapv #(coerce env % "Ljava/lang/Object;") (:args an))]
         (emit! 'core.call-indirect (into [fv] vs)))
       (refuse :var-invoke "no var for " (:name f)))))
