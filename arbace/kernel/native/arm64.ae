@@ -9,7 +9,8 @@
                                                 load-widths store-widths dbits max-inline chunks wtype wint? wcheck! wconst-limbs
                                                 wslot-off wide-heads wexpr? fexpr? record-words env-resume env-poll env-cur-slots
                                                 env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-fslots
-                                                env-wslots *items* *free* *exits* *defined* *poll* *callees* *label-codes* *fid*
+                                                env-wslots mapped fmapped room? dead? *steady* poll-resume store-regs! regs? *regs-mutants* yield-exit!
+                                                *items* *free* *exits* *defined* *poll* *callees* *label-codes* *fid*
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
                                                 *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
                                                 env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
@@ -84,8 +85,9 @@
     (ins! (list op (X r) (mem (X base) (imm off))))
     (do (mov-imm! 16 off) (ins! (list op (X r) (mem (X base) (X 16)))))))
 
-(defn- slot-ld! [r slot] (based! 'ldr r 20 (* 8 slot)))
-(defn- slot-st! [r slot] (based! 'str r 20 (* 8 slot)))
+(defn- mov-rr! [d r] (when-not (= d r) (ins! (list 'mov (X d) (X r)))))
+(defn- slot-ld! [r slot] (if-let [q (mapped slot)] (mov-rr! r q) (based! 'ldr r 20 (* 8 slot))))
+(defn- slot-st! [r slot] (if-let [q (mapped slot)] (mov-rr! q r) (based! 'str r 20 (* 8 slot))))
 
 (defn- exit! [code]
   (if (< code 65536)
@@ -95,7 +97,7 @@
 
 (defn- ctx [w] (mem (X 19) (imm (* 8 w))))
 
-(declare fslot! f32-round! D x87-call! area! area-done! limb-mem gen-move! add-imm! raise-flags!)
+(declare fslot! fslot-mem! f32-round! D x87-call! area! area-done! limb-mem gen-move! add-imm! raise-flags!)
 
 (defn- wfar!
   "x17 the native area (the context's word 26), moved by x16 when the wide register k's words are past an ldr's reach: the
@@ -180,11 +182,11 @@
   poll (emit --no-poll, a control) the bare branch."
   [l]
   (if *poll*
-    (let [i (count @*exits*)]
-      (swap! *exits* conj {:kind :yield :op -1 :resume l :name "yield"})
+    (let [code (yield-exit! (poll-resume l))]
       (ins! (list 'subs (X 26) (X 26) (imm 1)))
       (br! l (fn [off] (list 'b.ne (imm off))))
-      (exit! (+ 2 i)))
+      (when-not (:no-store *regs-mutants*) (store-regs!)) ; the loop's written slots (§30.3); none without a mapping
+      (exit! code))
     (br! l (fn [off] (list 'b (imm off))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -233,7 +235,21 @@
 
 (defn- fdone! [v] (when (and (:d v) (:own v)) (frelease! (:d v))))
 
+(defn- fmov-rr! [d x] (when-not (= d x) (ins! (list 'fmov (D d) (D x)))))
+(defn- fslots!
+  "The float slots of pairs, [N SLOT] ..., loaded (:ld) or stored (:st) in the frame, their base read once."
+  [dir pairs]
+  (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
+  (doseq [[d slot] pairs]
+    (when-not (<= 0 (* 8 slot) 32760) (refuse "native" nil "a float slot too far"))
+    (ins! (list (if (= dir :ld) 'ldr 'str) (D d) (mem (X 17) (imm (* 8 slot)))))))
+
 (defn- fslot! [op r slot]
+  (if-let [q (fmapped slot)]
+    (if (= op 'ldr) (fmov-rr! r q) (fmov-rr! q r))
+    (fslot-mem! op r slot)))
+
+(defn- fslot-mem! [op r slot]
   (when-not (<= 0 (* 8 slot) 32760) (refuse "native" nil "a float slot too far"))
   (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
   (ins! (list op (D r) (mem (X 17) (imm (* 8 slot))))))
@@ -1897,15 +1913,22 @@
     (flat/hole? x)
     (case (first x)
       $i (let [a ((:in e) (second x))]
-           (cond (map? a) (if (:r a) {:r (:r a) :t :i64 :own false} {:c (:c a) :t nil}) ; held (P7 (b)): its register, or its constant
+           (cond (and (int? a) (mapped a)) {:r (mapped a) :t :i64 :own false} ; the slot's own register (§30)
+                 (map? a) (if (:r a) {:r (:r a) :t :i64 :own (boolean (:give a))} {:c (:c a) :t nil}) ; held (P7 (b)): its register, or its constant
                  :else (let [r (alloc!)] (slot-ld! r a) {:r r :t :i64 :own true})))
       $n {:c (hole-attr (:as e) x) :t (if (= 3 (count x)) (go-types (second x) :i64) :i64)}
       $slot (if (= :i (second x))
-              (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
-              (let [d (falloc!)] (fslot! 'ldr d (hole-attr (:as e) x)) {:d d :t :f64 :own true}))
+              (if-let [q (mapped (hole-attr (:as e) x))]
+                {:r q :t :i64 :own false}
+                (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true}))
+              (if-let [q (fmapped (hole-attr (:as e) x))]
+                {:d q :t :f64 :own false}
+                (let [d (falloc!)] (fslot! 'ldr d (hole-attr (:as e) x)) {:d d :t :f64 :own true})))
       $f (let [a ((:in e) (second x))]
-           (when-not (and (vector? a) (= :f (first a))) (refuse "native" nil "the float operand " (second x) " not a float"))
-           (let [d (falloc!)] (fslot! 'ldr d (second a)) {:d d :t :f64 :own true}))
+           (cond (:d a) {:d (:d a) :t :f64 :own (boolean (:give a))} ; held (§30)
+                 (not (and (vector? a) (= :f (first a)))) (refuse "native" nil "the float operand " (second x) " not a float")
+                 (fmapped (second a)) {:d (fmapped (second a)) :t :f64 :own false}
+                 :else (let [d (falloc!)] (fslot! 'ldr d (second a)) {:d d :t :f64 :own true})))
       $u64 {:c (hole-attr (:as e) x) :t :u64}
       $wt {:wt (wtype (or (get (:as e) (flat/hole-key x)) (refuse "native" nil "no attribute " (flat/hole-key x))))}
       $w (let [a ((:in e) (second x))]
@@ -2101,17 +2124,22 @@
         (let [[_k [v ex] body] as
               bv (gen ex e env)
               [r own] (freg! bv)
-              b (if own {:d r :t (:t bv :f64) :own true}
-                    (let [n (falloc!)] (ins! (list 'fmov (D n) (D r))) {:d n :t (:t bv :f64) :own true}))
+              stable (and (regs?) (= h 'let-stable) (:d bv) (not own))
+              b (cond stable bv
+                      own {:d r :t (:t bv :f64) :own true}
+                      :else (let [n (falloc!)] (ins! (list 'fmov (D n) (D r))) {:d n :t (:t bv :f64) :own true}))
               res (gen body e (assoc env v b))]
-          (if (= (:d res) (:d b)) (assoc res :own true) (do (frelease! (:d b)) res)))
+          (cond stable res (= (:d res) (:d b)) (assoc res :own true) :else (do (frelease! (:d b)) res)))
         (#{'let-stable 'let-bind} h)
         (let [[_k [v ex] body] as
               bv (gen ex e env)
+              stable (and (regs?) (= h 'let-stable) (:r bv) (not (:own bv)))
               [r own] (reg! bv)
-              b (if own {:r r :t (vtype bv) :own true} (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) {:r n :t (vtype bv) :own true}))
+              b (cond stable bv
+                      own {:r r :t (vtype bv) :own true}
+                      :else (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) {:r n :t (vtype bv) :own true}))
               res (gen body e (assoc env v b))]
-          (if (= (:r res) (:r b)) (assoc res :own true) (do (release! (:r b)) res)))
+          (cond stable res (= (:r res) (:r b)) (assoc res :own true) :else (do (release! (:r b)) res)))
         (= h 'then) (do (doseq [s (butlast as)] (gen-stmt! s e env)) (gen (last as) e env))
         :else (refuse "native" nil "the body's " h)))
     :else (refuse "native" nil "the body's " (pr-str x))))
@@ -2526,8 +2554,13 @@
     ('#{vlamark vlalloc vlarestore alloca} kd) (vla-op! kd as e res)
     (and res (= :f rcls))
     (let [[d own] (freg! (gen body e {}))]
-      (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
-      (when own (frelease! d)))
+      (cond
+        (dead? res) nil
+        (and (regs?) (contains? *steady* res) (not own)) (swap! *pending* assoc res {:d d :var true})
+        (and (regs?) (*pendable* res) (room? :f own))
+        (swap! *pending* assoc res {:d (if own d (let [n (falloc!)] (fmov-rr! n d) n))})
+        :else (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register"))))
+      (when (and own (not= d (:d (get (some-> *pending* deref) res)))) (frelease! d)))
     (and res (= :w rcls))
     (let [t (wtype (or (:ty as) (refuse "native" nil "a wide result without its type")))
           kw (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register"))]
@@ -2547,16 +2580,21 @@
         :else (wslot-st! kw (gen body e {}) t)))
     res
     (let [v (gen body e {})]
-      (if (and *pending* (*pendable* res) (nil? @*slow*)
-               (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs)))
+      (if (if (regs?)
+            (and (*pendable* res) (or (:c v) (and (not (:own v)) (contains? *steady* res)) (room? :i (:own v))))
+            (and *pending* (*pendable* res) (nil? @*slow*)
+                 (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs))))
         ;; P7 (b): held for its one use, later in this block, unless an exit comes first (op!)
         (swap! *pending* assoc res
-               (if (:c v) {:c (:c v)}
-                   (let [[r own] (reg! v)]
-                     {:r (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))})))
-        (let [[r own] (reg! v)]
-          (slot-st! r (slot-of res))
-          (when own (release! r)))))
+               (cond (:c v) {:c (:c v)}
+                     (and (not (:own v)) (contains? *steady* res)) {:r (:r v) :var true}
+                     :else (let [[r own] (reg! v)]
+                             {:r (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))})))
+        (if (dead? res)
+          (done! v)
+          (let [[r own] (reg! v)]
+            (slot-st! r (slot-of res))
+            (when own (release! r))))))
     :else (gen-stmt! body e {})))
 
 (defn- prologue!
@@ -2662,6 +2700,11 @@
   "arm64's table for arbace.kernel.native."
   {:name "arm64" :header "arbace-native 3 arm64" :unit "words" :temps temps :ftemps ftemps
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
+   ;; the allocator's (§30.2): the last three temporaries, x27 (the arena's top) where the loop has no call, d24 to d31; reach:
+   ;; the slots an ldr's immediate reaches, which a poll's stub is made of
+   :regs {:int [15 4 3] :leaf [27] :float [24 25 26 27 28 29 30 31] :room 2 :froom 2 :reach 4096}
+   :fslots! fslots! :fslot-ld! (fn [d s] (fslot! 'ldr d s)) :fslot-st! (fn [d s] (fslot! 'str d s))
+   :arena-ld! (fn [] (ins! (list 'ldr (X 27) (ctx env-arena))))
    :return! return! :cmp-rr! (fn [a b] (ins! (list 'cmp (X a) (X b))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w! :copy-w-checked! copy-w-checked! :max-limbs 16
    :prologue! prologue! :epilogue! epilogue! :assemble assemble :code-lines code-lines :mutate mutate-lines})

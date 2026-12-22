@@ -13977,6 +13977,135 @@ when its memory may grow, and a counter in the functions that make such calls.
 twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
 program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
 
+### 22.13 The second step (wasm-flat2-1222, 2026-12-22): grown storage natively, tail calls, 64-bit addresses
+
+On main with cr12-merge-1222 in it (BACKEND-PILOT §25's windows). Changed: `arbace/kernel/wasmflat.ae`, its layer and its
+controls; no operation, template or reader of the flat dialect, and no evaluator.
+
+**Grown storage** (CR11-W36). BACKEND-PILOT §25.3's windows move to the mapping a step touched, so memory_grow.wast, whose 787,810
+steps were §22.12's cost, takes no step an access any more. Two things were left. (1) A native access finds two windows for
+writable mappings, the program's static data among them: a loop over a grown memory, a grown table, a second memory and a global
+has more mappings than windows, and stepped at six accesses a round. The layer now cuts blocks up to 16 MiB from one mapping of
+64 MiB, so what a program has grown lies together. (2) `memory.grow` copied the memory at each growth. An instance has room now,
+twice what it had when it last moved, and a growth within it changes the length alone. What a function keeps is as before (the
+window, §22.10): the base may move at any growth, so it is read again after one and after a call that may make one.
+
+**Tail calls** (CR11-W34). Four cases, by the module's graph of tail calls:
+
+| a tail call | is |
+|---|---|
+| to the function itself | its arguments made, then assigned to the parameters, the other locals cleared, a `cf.br` to its start |
+| in a function whose chain may have no end: one that reaches a call through a table or a reference, a direct cycle, or another module's function of this kind | the arguments stored in the layer's `wf$targs`, the callee's tail entry in `wf$tail`, a return |
+| in a function on a cycle of calls, of another on one | the same chain: each round of the cycle would keep its frames otherwise |
+| any other | the call, its results returned as they come. Its frame stays, and so does its count (W30). In a module a function on no cycle is on the stack once, so these frames are at most the module's functions |
+
+A function of the second kind is two: the *tail entry*, its body, which takes its parameters from `wf$targs`; and the function that
+every other caller, table and export names, which stores the parameters and calls tail entries while there is a next one. So the
+stack is constant, the results and the hidden pointer for the further ones (W29) are the wrapper's, and a call that is no tail
+call costs what it did. A function record's third word is its tail entry, 0 for a function without one, which a tail call through
+a table calls as it is. The callee's window is its own, read at its entry; the caller of a function that makes a tail call reads
+its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a
+chain's step: the frame is gone. A chain that crosses modules by calls of functions without a tail entry keeps its frames and
+their counts, so it meets "call stack exhausted" at 20,000 frames where wai, which counts one, would go on.
+A trap happens before the callee is named, so none leaves a chain half made.
+
+`call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null` and `br_on_non_null` came with it, on references to functions. In
+the graph of calls a call through a reference is one through a table: it may reach any function, so a growth or a recursion
+through it is seen (§22.10's conservative rule).
+
+**64-bit addresses** (CR11-W35). An access of N bytes at address `a`, offset `o` is in bounds when `o + N <= length` and
+`a <= length - (o + N)`, the second unsigned: `o + N` is a constant, and no sum of `a` is taken before it is known to be small.
+The layer's bulk instructions compare in the same way for both widths. `memory.size`, `memory.grow` and a table's give 64-bit
+values; an import's width must be its export's. Tables of 64-bit indices came for nothing. A first size past the implementation's
+(16384 pages, 10,000,000 elements, wai's bounds) is refused as `limits`, as is a chain's function of more
+than the 1,024 parameters `wf$targs` holds (no row has one); a growth past them gives -1.
+
+**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, a type's reference to
+itself a mark, hashed (W28). Each module writes this text with its own numbers, and an import is compared with its export by it: a
+function's signature, a table's elements, a global's type (one that is not mutable may be a subtype's). A module that must not link
+for its types is refused, and `assert_unlinkable` judged where that is the reason; limits, mutability and absence stay the link's
+own check (§22.12). A fault of the lowering's own refuses its module alone, as `threw`, and its rows count as different.
+
+**The census** (`--census`): 2,647 modules, 1,932 lowered (6,808 functions; before, 1,711 and 5,955), 715 refused, 0 thrown:
+simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2.
+Lowered means lowered, as in §22.12.
+
+**What each class left would take** (sizes estimated from what this lowering and §22's readers have; nothing built):
+
+| class | modules | what it would take | size |
+|---|---|---|---|
+| simd | 420 | a v128 as two I values, 236 instructions as calls of a C layer (wai's leaves are Go), lanes' NaNs by CR11-W19 (c); then templates on both ISAs for the common ones | large: the layer about 1,500 lines; the templates a slice of CR12's own |
+| gc | 199 | structs and arrays need a collector the flat world does not have: §32's managed-C runtime, or objects of the managed dialect (§16) with the memory flat beside them; type identity for recursion groups and subtyping | large: a design first; recursion groups of function types alone, about 100 lines, would lower a part |
+| exceptions | 34 | `throw` and `try_table` over the layer's setjmp, or C++'s flag protocol (§13.7), a tag an object, a payload in `wf$targs` | medium: about 300 lines |
+| import | 35 | 17 are valid modules that link once their provider is lowered: imports.wast's 10 and imports-compact.wast's 4 (its provider refused for a tag), custom-page-sizes.wast's 2, simd_linking.wast's 1. The other 18 are `module definition`s that import what no module gives: read and validated, never linked | nothing of its own |
+| atomics | 12 | one thread: the plain access with an alignment trap, `notify` 0, `wait` a trap or a time out; more threads: a shared instance whose window every growth of another thread moves | small for one thread, large for more |
+| page-size | 9 | a page's shift in the instance and in five places of the layer and the lowering | small: about 40 lines |
+| limits | 4 | nothing: the implementation's sizes | |
+| wide-arithmetic | 2 | `add128`, `sub128`, `mul_wide` on the dialect's wide class (BACKEND-PILOT §24) | small: about 40 lines |
+| instance | (rows, not modules) | a module lowered again under another prefix for each instance | small: about 30 lines, in the harness |
+
+**Judged.** On the evaluator 64 scripts, 31,776 verdicts equal to wai's record, 0 different, 216 refused (exceptions 7, import
+10, gc 7, simd 22, instance 4, and 166 of `link`: rows of modules that must not link, which this harness does not judge).
+Natively on amd64 10 of them (the grown memories, the tail calls, call_indirect, linking, the speed script): 636 equal, 0
+different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 steps of the evaluator in all ten. arm64: not run.
+
+**The speed script** (once each, a shared host): evaluated 4.9 s before, 4.3 s after; native 0.47 s before, 0.49 s after.
+
+**Controls** (`--controls`): wasm-flat-more.wast's 70 verdicts and wasm-flat-deep.wast's 4 on both sides, and beside §22.12's eight:
+
+| mutant | what is faulty | rows failed |
+|---|---|---|
+| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 56, deep#2 |
+| tail-params | a function's tail call to itself assigns its parameters one after another | more#11, 18 |
+| tail-locals | such a call keeps the other locals | more#12 |
+| no-leave | a tail call's frame stays counted | more#8, 9, 13, 56, deep#2 |
+| ref-uncounted | a call through a reference reaches no function in the graph of calls | more#44, 46 |
+| chain-frames | a direct tail call on a cycle a call, its count given back while the frame stays (the review's F1) | deep#1 to 3: the process ends |
+| importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
+| self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
+| any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
+| wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
+| low-32 | a 64-bit address cut to 32 bits | more#24 |
+
+No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
+most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
+do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. All steps have a bound of
+their own, 2,000: it takes 1,214, and with every call a step (`--native-calls off`) 5,096,639. A recursion 40,000 calls deep through
+a reference takes 936 of them, where the native code's nesting ends; wasm-flat-deep.wast, 19,900 rounds of 32 chained calls, takes
+about 369,000 there, so it is a script of its own.
+
+The same bound holds the one mapping (W36): before it, the program took 120,448 steps. The refusal of more than 1,024 parameters has
+no row.
+
+### 22.14 Decisions the second step adds (CR11-W34 to CR11-W37), not ruled: what is built carries the recommended option
+
+**CR11-W34: tail calls.** The flat dialect has none: C's node program has no such call, and neither ci, the compiler nor an ISA's
+template can give a frame up for another's.
+- (a) **In the lowering**: a jump to itself, a chain run by the wrapper of the function it began in, no cost to other calls. A step
+  of a chain is a few stores and a call through a pointer.
+- (b) An operation, `core.call {:tail true}` (and `core.call-indirect`'s): the frame is replaced. Its facts for the passes (§34): a
+  call's reads and writes, `:control` with no way on, and no address of the frame may be live, for the frame ends before the
+  callee begins; its result is the function's. It needs ci's call, the compiler, both ISAs' call templates (the arena's record
+  written over) and the loader's check; LLVM's `musttail` (§13) would use it.
+- (c) A cycle's functions made one, a switch on which of them runs: jumps for direct calls, nothing for a call through a table.
+- *Recommended: (a) now, (b) when LLVM's musttail or a measured program asks.*
+
+**CR11-W35: a 64-bit access's bound.** (a) **`a` compared with the length less the access's end.** (b) The sum, its carry tested: a
+test more. (c) The address cut to 48 bits and compared: wrong for the rest. *Recommended: (a).*
+
+**CR11-W36: where grown storage is.**
+- (a) **One mapping of 64 MiB for blocks up to 16 MiB, doubling as they grow, never freed in it**: at most as much is left behind
+  as is in use. A larger block is a mapping of its own, freed when it moves, and three such in one loop step again.
+- (b) musl's allocator for each: a mapping each, and the step an access this slice removes.
+- (c) The largest size reserved at first, never moved: 1 GiB of addresses a memory, on a host that may count them.
+- (d) More windows in the native code: every access that misses pays a test (CR12-P53 (b)).
+- *Recommended: (a).*
+
+**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, a type's own name in
+its text a mark, hashed.** With no recursion group and no declared supertype taken (gc), equal text is equal type in every module.
+(b) Refused, as before. When
+recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
@@ -14586,6 +14715,186 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
   cannot reach either side.
 - (b) Unset once at the top of the run's function: one place, but a helper called alone (a control, a probe) would inherit.
 - *Recommended: (a).*
+
+### 23.13 CR11-O24 (b): the effects on the core's own delimited control, measured and built behind a switch (ocaml-fibers-o24-1222)
+
+Branch ocaml-fibers-o24-1222 from 710c62691, this host (arm64, stage 0, light runs, CPUs shared with other agents). CR11-O24
+(a) (§23.9) left OCaml's fibers oi's: perform and the externals oi's primitives, runstack, resume and reperform oi's native
+closures, a fiber a goroutine handed over by unbuffered channels under oi's lock. (b) puts them on the core's delimited
+control. This section is the measurement (b) waited on, the design, and what is built behind `CORE_OCAML_FIBERS`.
+
+**The programs** (test/core/kernel/ocaml_o24.ml, its Lambda by the native typer `ocaml_o24.ae`, oi's output at the sample's
+sizes `ocaml_o24.out`): `CASE N` runs one case, no argument every case at the sample's size.
+
+| case | what it does |
+|---|---|
+| gen | a generator via effects: an iterator turned into a pull function, each next a resume of the stored continuation (not in tail position) |
+| deep | 100 nested handlers, N performs from the innermost handled by the outermost (99 reperforms and a 100-fiber resume each) |
+| shallow | Effect.Shallow: continue_with a fresh handler at each of N performs |
+| tight | perform and continue in a tight loop: one deep handler, continue in tail position |
+| disc | N handlers each entered, performed to and discontinued with an exception the body catches |
+| twice | N continuations each resumed twice: the second Continuation_already_resumed |
+| unhandled | N effects performed with no handler (Effect.Unhandled), and N through a handler that does not match (a reperform to the top) |
+| live | N generators each suspended at once, all alive together, then each resumed to its end |
+
+**The configurations**: **oi** (oi's driver alone, 710c62691's build), **(a)** (the program's unit and the stdlib's 71 on the
+evaluator, CR11-O24 (a) as built), **(b)** (the same units, `CORE_OCAML_FIBERS=core`: the prototype below). Each the least
+of 5 wall times, interleaved (run r of every case and configuration before run r+1 of any), 11:38:50Z-11:42:31Z, the host's
+1-minute load 7.9-10.2, GOMAXPROCS 4, an 8 GiB address-space limit, GOMEMLIMIT 6GiB; CPU the user and system time of that
+run; RSS the least of the 5 maximum resident sets; allocation Go's TotalAlloc at exit (a measurement build's hook:
+`tools/oneshot/o24.sh build a` at 710c62691, `build b` at the switch's commit, then `units`, `measure` and `summary`). A case's time a operation is its best less `gen 0`'s (each configuration's
+start: oi 0.04 s, (a) and (b) 0.09 s, the 71 units loaded) over N. Every run's output was the same in the three
+configurations, status 0, no unit left to oi.
+
+| case, N | oi | (a) | (b) | (b) against (a), a operation | (b) against oi, a operation |
+|---|---|---|---|---|---|
+| gen, 10^6 yields | 1.70 s (1.66 µs a yield) | 1.91 s (1.82 µs) | **1.40 s (1.31 µs)** | 1.39x | 1.27x |
+| deep, 10^5 performs through 100 handlers | 8.35 s (83 µs a perform) | 7.97 s (79 µs) | **5.59 s (55 µs)** | 1.43x | 1.51x |
+| shallow, 10^5 | 0.19 s (1.5 µs) | 0.25 s (1.6 µs) | **0.21 s (1.2 µs)** | 1.33x | 1.25x |
+| tight, 10^6 | 1.19 s (1.15 µs) | 1.29 s (1.20 µs) | **0.94 s (0.85 µs)** | 1.41x | 1.35x |
+| disc, 10^5 | 0.45 s (4.1 µs) | 0.50 s (4.1 µs) | **0.33 s (2.4 µs)** | 1.71x | 1.71x |
+| twice, 10^5 | 0.51 s (4.7 µs) | 0.60 s (5.1 µs) | **0.32 s (2.3 µs)** | 2.22x | 2.04x |
+| unhandled, 10^5 (2 a turn) | 0.55 s (5.1 µs) | 0.60 s (5.1 µs) | **0.44 s (3.5 µs)** | 1.46x | 1.46x |
+| live, 10^5 fibers | 0.75 s, 999 MB | 0.82 s, 978 MB | **0.71 s, 980 MB** | 1.18x a turn | 1.15x |
+
+The medians keep the order (gen 1.86 / 2.00 / 1.84 s, deep 10.0 / 8.99 / 7.14 s, tight 1.33 / 1.43 / 1.09 s, twice
+0.55 / 0.64 / 0.37 s). **Allocation** is the interpreter's, not the fibers': a yield allocates 2,151 B on oi, 2,183 B on (a),
+2,151 B on (b) (gen), a perform through 100 handlers 99.7 KB, 102.9 KB and 99.7 KB; the switch itself allocates nothing
+either way beyond a message (oi's channel messages are values, (b)'s one small struct a switch). **Memory a live fiber** is
+a Go stack either way (a goroutine's, or the coroutine's goroutine under iter.Pull): ~9.7 KB on oi ((999 - 33) MB /
+10^5), ~9.2 KB on (b) ((980 - 65) MB / 10^5); RSS at the other cases is the start's plus a few MB. **The CPU** beside the wall time: oi's
+hand-off wakes another P (gen 1.88 s of CPU in 1.70 s), (b)'s coroutine switch does not hand over a P (1.60 s in 1.40 s, the
+rest the collector's). So (b) is faster at every case, 1.18x to 2.2x against (a), never larger, and its outputs are oi's: the
+numbers support it.
+
+**§19.3's route.** The evaluator over oi's machine runs on the Go stack: oi's nodes are Go closures calling one another, a
+frame of OCaml's a Go frame, as compiled code's are. It has no heap frames to copy, so the heap route (the evaluator's one-shot
+route since queue 735, si's frames) is not open to it; the route is **iter.Pull's** (704-1 (a), the user 2026-12-18: the
+compiled route; 868's decision 4, mc-scheme-1222's §32: iter.Pull when a crop's captures are all `:one`, which OCaml's
+are). So (b) is the compiled route's model running in an evaluator, as `managedrun --one-shot coro` is for the managed
+dialect (§19.8), and needs no runtime patch.
+
+**The design** (go/arbace/coreocaml/fx.ae; the switch read in twin.ae's init). A stack is a prompt of OCaml's tag whose
+handlers are the stack's three:
+
+| OCaml's | the core's delimited control | fx.ae |
+|---|---|---|
+| `caml_alloc_stack hval hexn heff` | a prompt not yet entered, its handler regions the three closures | a `fiber`: the handlers, then its worker, its thread, its parent |
+| `%runstack s f a` | `dc.prompt` (the stack's), its region `f a`; the region's value to retc, its exception to exnc, an abort carrying an effect to effc with `%k` and the fiber | the region a job on a pooled worker (an `iter.Pull` coroutine, at most 64 kept, as coremanaged's coro.ae), run on the fiber's own `oi.Thread` (its backtrace slots, depth and tail-call registers, as oi's fiber has); the region's message dispatched in the resumer's thread as a tail call (`TwinTail`) |
+| `%perform e` | `dc.capture {:shots :one}` to the nearest prompt, its region a `dc.abort` carrying `e` and `%k` (§19.3's suspend), then the value sent applied | the region yields `(effect e k)` to the resumer; `k` a block of Cont_tag `[fiber; fiber]` (oi's shape); on resume, `f arg` applied at the perform |
+| `%resume s f a`, `continue`, `discontinue` | `dc.resume` under the stack's prompt again, `f a` the value sent (continue's identity, discontinue's raise) | the fiber's worker driven by `next`, the resumer the fiber's new parent |
+| `%reperform e k last` | `dc.abort` to the next prompt out carrying `e` and a continuation that resumes that prompt's region and then `k` (CR7-C3's composition) | the parent fiber's region yields `(effect e k2)`, k2 its own; resumed, it tail-resumes `k` with what it was sent; with no prompt out, `k` resumed with Effect.Unhandled raised at its perform |
+| `caml_continuation_use_noexc`, `..._and_update_handler_noexc` | the one-shot take (`:shots :one`'s linearity at run time) | oi's `ContinuationUse` (the block emptied), the handlers updated for Shallow's continue_with |
+| `caml_get_continuation_callstack` | the slots in flight on the continuation's fibers | the fibers' threads' slots, innermost first (oi's rule, queue 384; `oi.CallstackIds`) |
+
+**The rules on the core, a second implementation beside oi's.** One shot: the take empties the continuation; a resume of
+an emptied one, or of a stack whose region ended, raises Effect.Continuation_already_resumed (oi raises it by name too:
+`RaiseNamed`). Unhandled: a perform on a thread running no core fiber raises Effect.Unhandled with the effect; a reperform
+with no prompt out resumes the performer with it raised (oi's `reperformN`). A callback from C (oi's `ApplyCallback`, the
+managed boundary's §36.6) runs on no handler: the thread's core fiber (`Thread.Twin`, oi's one new field) is hidden as oi's
+own fiber is, so an effect performed in it whose handler is outside is Unhandled where it is performed. A thread's root
+(`oi.Root`, the boundary's thread check, §36.8) follows a core fiber to the thread that ran it last, as it follows oi's.
+**Kept equal by a judge against oi** (`bin/core-kernel ocaml-o24-sample`, step 3): the o24 sample and the effects program
+(ocaml_run_fx) run three ways, oi alone, the evaluator on oi's fibers, the evaluator on the core's, each equal to oi's
+output, stdout and stderr apart, no unit left to oi; with controls that must fail: a continuation resumed twice let through,
+a perform with no handler returning, and the callback rule off (duo's effect through Scheme, §36.9).
+
+**What changes, what stays oi's.** The lowering is unchanged in (b) as built (CR11-O29 (a) below): the effects stay
+`core.call-indirect {:via :prim}` of `["ocaml" NAME]`, and the evaluator gives the names the core's meaning when the switch
+is on. What stays oi's: the values (the continuation's block, the stack an opaque value), the exceptions Effect.Unhandled and
+Continuation_already_resumed (by their registered names), the threads (each fiber an `oi.Thread`), the domains and the
+interpreter's lock (a coroutine switch keeps it held: no lock is given up at a switch, where oi's hand-off gives it up and
+takes it again), and a unit left to oi, whose effects would be oi's: a core fiber and an oi fiber do not see each other's
+handlers, which is sound only because such a run is refused: by the judge (CR11-O23 (a)), and under the switch by the run
+itself, which ends at that unit by name (§23.14's guard). Not built: a suspended continuation
+never resumed keeps its coroutine (oi's keeps its goroutine); releasing it when the continuation is collected
+(`runtime.AddCleanup`, §19.3's compiled route) is the compiled route's.
+
+**As built and judged** (this host, the units lowered afresh, every run under heavy-lock with an 8 GiB address-space
+limit). `bin/core-kernel ocaml-o24-sample` (bin/lib/core/ocaml-o24; twin.ae writes `fibers core` first in a run's log when
+the switch is on, so a core row whose log lacks it fails):
+
+| run | result |
+|---|---|
+| `ocaml-o24-sample` (12:29:06Z) | o24 and fx each on oi's fibers and on the core's: oi's stdout and stderr, status 0, 23 units on the evaluator, none on oi; the 4 controls found: one-shot (status 125, `go panic: ... nil pointer` at the second resume, `twice`'s line gone), unhandled (`unhandled 100 ...` changed), bogus-switch (status 125, `CORE_OCAML_FIBERS=bogus: core or oi`), one-shot-on-oi (equal: the mutant reaches the core's fibers alone); 0 failed |
+| the same judge over 710c62691's driver (`CORE_OCAML_EXE`, failing first, 12:32:33Z) | 3 failed: o24 and fx on the core's fibers (`no 'fibers core' line: the switch did not reach the run`), bogus-switch (status 0, not refused) |
+| `ocaml-o24-sample duo` (12:35:53Z) | the rows again, then duo (§36.9) with `CORE_OCAML_FIBERS=core`: every case held, every control refused (20 ok lines; its `ml_ask_through` an effect performed in Scheme's callback, Effect.Unhandled where performed); the callback control (`CORE_OCAML_FX_CONTROL=callback`, the core's fiber left visible in the callback) found: `FAIL duo core: status 255 ... < unhandled` |
+| `bound-sample duo` on oi's fibers (the default, after it) | every case held, every control refused (oi's ApplyCallback and Root changed: Twin hidden, followed) |
+| `ocaml-run-sample` (12:37:03Z-12:37:40Z) | 3 programs, 13 controls, 0 failed; speed 1.07x (oi's fibers, the default) |
+| §23.14's guard over the merge's own builds (main's a8bec7934 merged at 0aa4adfbd; its driver and ocaml_o24.ae compiled without the guard, `CORE_OCAML_EXE`, `O24_MC_EXE`; failing first, 12:47:54Z) | 2 failed: left-to-oi not refused (status 2, `Fatal error: exception Stdlib.Effect.Unhandled(Ocaml_o24.Yield(1))`: the unit's perform on oi's fibers, its handler on the core's), compiled not refused (status 0, the switch ignored); every other row as before |
+| at 45586cdcb (the guard): `ocaml-o24-sample duo` (12:48:24Z-13:01:16Z), `ocaml-run-sample` (-13:01:40Z), run-judging-test (-13:02:03Z), core-kernel-help-test | every row and control as above; left-to-oi and compiled refused by name, status 125, and each let through by the mutant `mixed` (status 2 and 0); compiled o24 without the switch ocaml_o24.out's; duo on the core's fibers and its callback control held; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-fibers-env and main's hs-aot-fn); core-kernel-help-test ok |
+| the review's round over 352fd08ef's driver (`CORE_OCAML_EXE`, failing first, 13:24:49Z) | 4 failed: unh on oi's fibers and on the core's (`Raised by primitive operation at unknown location`; the core's also without the perform's frame), bt on the core's (`Called from Backtrace_effects ... line 41` and the continuation's `line 20` gone), compiled o24 (the old program's build, without `stale`); run-judging-test over 352fd08ef's bin/lib/core (13:24:55Z): `FAIL ocaml-row-class: a guarded run gave absent`; the narrowed one-shot mutant on the old o24 program (without `stale`): equal to oi's, not found |
+| at c08e0b4fc (the round's fixes): `ocaml-o24-sample duo` (13:30:31Z-13:32:51Z), `ocaml-run-sample` (-13:33:32Z), run-judging-test (-13:34:18Z) | 0 failed: o24, fx, unh and bt equal three ways (bt the test's .reference, status 2); callstack-stop and perform-call found, one-shot found as a wrong answer (`stale ... k1 100 already resumed` changed); the earlier controls and the guard's as before; duo's core mode held, its callback control found; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-row-class's two new checks among it) |
+
+The default stays oi's (CR11-O29 (a)): the switch flips when the main host's 36 effects programs (§23.9's set) run equal
+both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record (ocaml-run's `ocaml_one`
+passes a caller's CORE_OCAML_FIBERS to the evaluator's side alone, every other CORE_OCAML_* still unset: run-judging-test's
+ocaml-fibers-env case, failing on 710c62691's ocaml-run, where the switch never reached a run, and on a mutant that gives it
+to the reference's side too).
+
+### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
+
+The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), so it is CR11-O29.
+
+**DECISION CR11-O29: OCaml's effects on the core's own delimited control** (CR11-O24 (b)).
+- (a) **The evaluator's own fibers on iter.Pull's coroutines, carried by the primitives' names (the lowering unchanged),
+  behind `CORE_OCAML_FIBERS=core|oi`; oi's the default until the judge passes on the main host's 36 effects programs (§23.9)
+  both ways, then the core's**: 1.2x to 2.2x faster than (a) of CR11-O24 on the o24 cases, the same memory, a second
+  implementation of the one-shot and Unhandled rules held equal to oi's by the o24 judge.
+- (b) The same fibers, the lowering writing the effects as `dc.*` operations (runstack a `dc.prompt` whose operands are the
+  stack, the function and its argument, perform a `dc.capture {:shots :one}` whose region is a `dc.abort` carrying the effect
+  and `%k`, resume a `dc.resume` after the take): the unit says what the evaluator does, but control.edn's `dc.prompt` takes a
+  stack's three handlers as operands (an attribute added, `dc`'s version moved), and the lowering of Stdlib__Effect and of
+  duo.ml changes for no run-time difference. The form the compiled OCaml will need; worth it then.
+- (c) CR11-O24 (a) stays: oi's fibers, no second implementation to keep equal, and the evaluator 1.2x-2.2x slower at effects
+  than it could be.
+- *Recommended: (a)*, and (b) when OCaml's units are compiled ahead of time (the compiled route takes the operations, not the
+  names).
+
+*Against mc-ocaml-1222 (§32 on main since this branch's base, DECISION MC-10 (a)):* the compiled units call oi's effects'
+primitives, oi's fibers. A run that mixes compiled units and units on the evaluator under `CORE_OCAML_FIBERS=core` would put
+two fiber machines in one program, an effect of one unseen by the handlers of the other (as a unit left to oi, refused by
+CR11-O23 (a)); so until MC-10 and CR11-O29 meet at (b) (one lowering to `dc.*`, one route: 32.5's coroutines compiled, fx.ae
+evaluated), the switch is for runs on the evaluator alone, and a driver that links compiled units should refuse it by name.
+
+*The guard, as built (after main's a8bec7934 merged).* fx.ae's `fibersAlone` ends a run under `CORE_OCAML_FIBERS=core` that is
+not on the evaluator alone, status 125, its stderr `coreocaml: CORE_OCAML_FIBERS=core: WHAT, whose effects are oi's fibers': the
+core's fibers are for runs on the evaluator alone`, where WHAT is
+- `a program of compiled units`: compiled.ae's `Main`, before anything runs (MC-10 (a)'s programs call oi's primitives);
+- `unit NAME left to oi`: twin.ae's `compile` (oi.TwinCompile) when it leaves a unit to oi's compiler (not listed, refused by
+  the lowering or the evaluator, unread), after its `oi NAME ...` log line.
+
+A run with no `CORE_OCAML_UNITS` is not refused: the evaluator taken directly (tools/boundrun's duo calls `coreocaml.Load`, §36)
+is on the evaluator alone with no list, and a driver with neither list nor compiled units never reaches the effects' names.
+Judged by `ocaml-o24-sample`'s rows `left-to-oi` (o24's row, its unit left out of the list) and `compiled` (ocaml_o24.ae
+compiled by bin/lib/core/managed-ocaml, its run without the switch ocaml_o24.out's first), each refused by name, and each let
+through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both failing first on the merge's own builds (below).
+
+*The non-author review's round (at 352fd08ef: equal on every semantic probe; four findings).*
+- **F1, `Printexc.get_callstack` in a core fiber:** oi's caml_get_current_callstack (go/arbace/oi/ext_sys.ae) followed only oi's
+  fibers' parents; it now follows a core fiber's thread to the thread that ran it last (`Thread.Twin`'s `TwinParent`, `oi.Root`'s
+  chain).
+- **F2, a continuation's callstack at its perform:** only runstack, resume and reperform are applied as oi's compiler applies
+  them (`effectCall`, oi.EffectFn's three); perform and the four externals are primitives (`leafOp`, leafWith over an
+  implementation given: fx.ae's `fxOp` in place of oi's PrimOp), their event's slot in flight at the suspension, as oi's. With it,
+  an external's and an effects' primitive's event is a primitive's (load.ae's `primKind`): Effect.Unhandled raised at a perform is
+  "Raised by primitive operation at" the perform, where the evaluator, on oi's fibers too, gave "at unknown location" and the
+  perform as a caller.
+- **The judge's rows for both:** `bt`, OCaml's testsuite/tests/backtrace/backtrace_effects.ml from the pinned corpus typed with
+  `--debug` and run with `OCAMLRUNPARAM=b=1` (the judge's runs take a row's OCAMLRUNPARAM, every other one unset), its .reference
+  and status 2 three ways; `unh`, test/core/kernel/ocaml_o24_unhandled.ml (Unhandled at the top, through a handler, uncaught), its
+  .out. Controls `callstack-stop` (oi.TwinCallstackStop, F1's walk stopped) and `perform-call` (perform as effectCall, F2), each
+  found.
+- **F3, the flip's class of a guarded row:** ocaml-run's `ocaml_row_class` classes a run whose log begins `fibers core`, has `oi`
+  lines and no `oi UNIT` line `lib-CLASS`, "refused under CORE_OCAML_FIBERS=core before its unit loaded (status 125)" (main's
+  choice of the review's first option); run-judging-test's ocaml-row-class case holds it, and the same log without the switch's
+  line still `absent`.
+- **F4, the one-shot judge:** ocaml_o24.ml's `stale` case (the first continuation resumed again while its fiber waits at its
+  second perform: Continuation_already_resumed by the take's rule alone), and the `one-shot` control narrowed to the take (a stack
+  whose region ended still refused): found as a wrong answer, where the old control was found only as a crash.
+- **Not done:** a line when the switch is set and the run is on oi's fibers alone. coreocaml's init in a driver with no units list cannot
+  tell whether the run will take the evaluator (boundrun's duo in its core mode) or not (its composed mode, its fallback
+  controls), and a line on stderr would break duo.expect's composed mode under the switch. The judge's duo line now names its core mode alone as the core's.
 
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
@@ -20566,9 +20875,10 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 **Decisions, not ruled; what is built carries the recommended option.**
 
 **DECISION CR11-P-D9: the level of pyi's exports.**
-- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
-  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
-  pyi's one function, called by pyi's own instruction too**.
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; each
+  instruction's work is pyi's one function, called by pyi's loop, by its AOT (`AotExec`) and by the evaluator, none spelled in
+  corepy** (as built since py-own-f-1222, §31.9; py-own-1222 had spelled thirteen in corepy by CR11-P-D2 (a)'s rule, and the loop
+  kept its own inline copy of eight).
 - (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
   the evaluator would run nothing it did not run before, and the count would say it does.
 - (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
@@ -20585,6 +20895,124 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
 core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
 first record, now without these refusals).
+
+### 31.9 One copy of each, and three answers made CPython's (py-own-f-1222, 2026-12-22)
+
+Branch py-own-f-1222 from 556f7b165, the arm64 host (stage 0, light runs): the py-own review's F1, F2 and its questions (a) and
+(b), and two findings of the mc-python review. CR11-P-D9 (a) now holds literally (its text above): no instruction's work is
+spelled in corepy, and pyi's loop runs the same function its AOT and the evaluator call. No dialect, operation or lowering
+changes; pyi's IR changes for one pattern (below), so python_sample.ir and its unit were made again.
+
+**The changes, one a line.**
+- F1: `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go) reify a 3.15 `LazyImport` placeholder found in the mapping (`lazyReify`),
+  as the loop's inline cases did; the evaluator and pyi's AOT had answered the placeholder itself.
+- F1: the loop's inline list-extend, set-update, dict-update, dict-merge, unpack-ex, load-dict-or-global, load-dict-or-deref and
+  call-ex call the exports (`AotListExtend`, `AotSetUpdate`, `AotUnpackEx` new; `AotDictUpdate`, `AotDictMerge`, the two above,
+  `AotCallEx`); `AotExec`'s cases too.
+- F1, call-ex on the loop: through `AotCallEx` it ends as call's `callStack` does, entering the callee by `t.enter` and running
+  the periodic check after a callable not a Python function's (CPython's CALL_FUNCTION_EX ends with `_CHECK_PERIODIC`); the
+  loop's copy had neither (CR11-P-D11).
+- Question (a): the instructions corepy spelled are pyi's exports, pyi's own instruction calling each: `AotFormat`,
+  `AotBuildString`, `AotInterpolation` (format.go), `AotGetLen` (match.go), `AotLoadBuildClass` (class.go), `AotGetAwaitable`
+  (coro.go), `AotWithExcept` (with.go), `AotExitInitCheck` (attr.go), `AotSetupAnnotations` (annotate.go), `AotYieldFromIter`
+  (gen.go; `kept`: the operand left in place, a generator or coroutine, or the coroutine-in-a-generator TypeError).
+  `AotFormat` takes the spec as a value (nil the empty spec), its "a format spec not a str" SystemError after the pop.
+- F2: `stopIterationValue` (gen.go, `_PyGen_FetchStopIterationValue`) reads the exception's `value` member, which CPython's
+  reads (`->value`), where it read the first argument; exported for the thrown case as `AotThrownEnd`, which pyi's yield-from
+  and corepy's `ownYieldFrom` call. Every caller takes it: `genSendTo`, anext's and asyncio's ends too (CR11-P-D12).
+- mc-python, break: corepy's pop step pops with `py.AotDrop`, pyi's AOT's pop, which closes a for loop's fresh generator
+  (queue 339's `dropLoopGen`), as pyi's loop and CPython's POP_TOP do: a break or a return out of `for x in gen()` runs the
+  generator's GeneratorExit and finally there, before the next statement; the evaluator had left it suspended.
+- mc-python, mapping patterns: `arbace.python.compile`'s match-mapping emits, for a pattern with keys, get-len, the keys'
+  count and compare `>=` before match-keys, as CPython's `codegen_pattern_mapping` does: a registered Mapping without
+  `__len__` raises TypeError where pyi matched it. `{}` and `{**rest}` check none, as CPython's. The IR changes, so pyi's
+  loop, its AOT and the evaluator take it alike.
+- The fixtures: `go/arbace/py/aot_own_test.ae` (`TestLazyReifyOneCopy`: the loop and both exports on a placeholder) and
+  `gen_own_test.ae` (`TestThrownEndValue`); test/core/kernel/python_run_own.py's `thrown_end`, `take_first`, `return_first`
+  and `no_len`, each checked against CPython 3.14.10's answer (`expect`), the program ending with status 1 when one differs;
+  python-run-sample requires its status 0 now, beside the evaluator's output equal to the loop's. Its `Maps` gets the
+  `__len__` CPython requires.
+- python-run-controls.txt's wrong-exception follows its operation (`%949` now `%954`: python_run_sample.py's `case {"k": v}`
+  lowers five more operations before it).
+
+**Question (b).** python_run_own.py has 104 code objects now (90 at the base, 14 the fixtures'); the evaluator's log (by
+qualified name, the nine lambdas one name) shows six never called: `T`, both `U` (generic's lazy bound, constraints and default),
+`NoExit.__enter__`, `BadEnter.__aexit__` and `NoLen.get` (the length check raises before match-keys would call it; at the base it
+was called and `Maps.__len__` was not). Their IR holds nop, const, load-global, load-fast, load-attr, build-map, build-tuple,
+compare, jump-if-false, call, call-intrinsic not-implemented-error, raise and return: none of the 37, so no call was added.
+
+**Results** (2026-12-22, this host, light runs):
+
+| run | UTC | result |
+|---|---|---|
+| the Go tests on the base's printed module (`TestLazyReifyOneCopy`, `TestThrownEndValue`) | 11:15 | fail first: both exports answer `<lazy_import 'sys'>`; the thrown end 1 for 99 |
+| python_run_own.py at the base (the fixtures, the base's evaluator and compiler) | 12:25-12:31 | different: the evaluator's break and return rows; status 1 on both sides (the thrown end, the mapping row) |
+| the Go tests and `go vet ./py` at the tip | 12:42 | ok, vet clean |
+| python-sample (python_sample.ir and its unit made again) | 12:38 | 29 judged, 0 failed |
+| python_run_own.py, python_run_sample.py and the py-own review's five programs at the tip | 12:39-12:40 | all seven equal, status 0; fallbacks 0 but the trace program's `trace*14` |
+| `bin/core-kernel python-run-sample` | 12:42-12:47 | ok, rc 0: the own program equal at status 0, 98 of its 104 code objects called, all on the evaluator |
+| `bin/core-kernel python --run --essential` | 12:47-12:47 | 21 equal, 0 refused, 0 fallbacks, 277 code objects on the evaluator, geomean 0.735; rc 1 for NOTHING JUDGED (no record on this host), as expected |
+| c2j: `bin/arbace-go --host-compile-check` over arbace.python.compile, alone at 24 GiB | 12:48 | `aot: 38 sources compiled, 4492 classes; 0 failed`, rc 0 |
+
+
+**Mutants**, each alone in the tree and run once on python_run_own.py (12:41 UTC): the pop step back to `py.AotPop` (the
+evaluator's output differs from the loop's, status 1: the break and return rows); the compiler's length check left out (both
+sides status 1, the mapping row); corepy's own.ae as F1's commit left it, its own thrown rule (differs, status 1, 1 for 99);
+the loop's inline load-dict-or-global without the reification and the base's `stopIterationValue` (the Go tests fail).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D11: call-ex on pyi's loop.**
+- (a) **`AotCallEx`, the one copy: the loop enters the callee and runs the periodic check after a native callable, as call does
+  and CPython's CALL_FUNCTION_EX**.
+- (b) The loop's own inline call-ex kept beside the export: the loop unchanged, two copies, the evaluator's differing from
+  the loop's on a periodic event.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D12: whose end reads StopIteration's `value`.**
+- (a) **Every caller of `stopIterationValue` (yield-from thrown into, `genSendTo`, anext, asyncio): CPython's
+  `_PyGen_FetchStopIterationValue` reads `->value` for all of them**.
+- (b) The thrown case alone (`AotThrownEnd` its own rule): the others keep the first argument, which differs from CPython's only
+  when a program sets `value`.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved again (`go/arbace/py`, `arbace/python/compile.ae`), and pyi's IR changed for mapping
+patterns with keys. Owed, as §31.8's: the gate build at the key; bin/pyi's runtime check, `check --aot`, its bytecode check
+against CPython's and its records at the new IR; core-python-run-sample and core-run-judging; `python --run --record` for
+`--essential`, `--aot` and `--lib-test`.
+
+**After the review (py-own-f-1222's second round, 2026-12-22).** The review found no wrong output in its scope; main 5e6e15c54
+merged, and two older faults it found on both sides cured, each against CPython 3.14.10's answer run at its pin on the
+main host.
+- The merge: main's 71f2526ff exported corepy's own steps by name (`OwnX`) for the code arbace.kernel.managedc.python compiles
+  from a unit (§32.20); each keeps this branch's body (pyi's export called) under main's name, parameters and results, so the
+  compiled code and the evaluator call the same step and no instruction's work is spelled twice. py's `aot_unit.go`
+  (`AotHandle`, `AotBindMethod`, `AotDiscard`, `AotTake`) is main's, unchanged.
+- O1: `aotInvoke` (aot.go), AotCallEx's call, stamps a generator function's generator with its caller's instruction
+  (`stampGen`), as callStack and AotCallV do: `for x in gen(*args): break` closes it at the break, CPython's answer
+  `[('q5', 'finally'), 'q5 after break']`, where both sides left it suspended.
+- O2: BaseException's `__new__` leaves StopIteration's `value` and SystemExit's `code` None (`clearInitFields`), as
+  BaseException_new leaves them NULL; their `__init__` sets them, so a subclass whose `__init__` skips the base's reads None
+  (`None None (5,)`), where pyi gave the arguments'. `stopIterationValue` (CR11-P-D12) reads None for such a value, as
+  `_PyGen_FetchStopIterationValue` does.
+- The nit: match-mapping's key count is a long, so it and a later 1 are one const (`const!` keys by the value's type);
+  python_sample.ir and its unit made again, no output changed.
+- The fixtures: python_run_own.py's `spread_first` (the review's q5) and `SkipsStop`, `SkipsExit` (q6), each failing first
+  on both sides (status 1) and each fix's mutant, built into the evaluator's printed runtime, failing them again.
+- Left as they are, both sides equal: the review's p4 (a generator held by a local closed when its frame ends) and p7 (one
+  made by another function's frame closed at the break), which reference counting closes and pyi's loop-held rule does not
+  see.
+- Two found on the way (both before this branch): py.ae's `:init-order` lacked main's `AotNoSelf`, which reading the package
+  back puts after `AotStackCall` (put there); and an uncaught SystemExit's status came from its arguments where CPython's
+  `_Py_HandleSystemExit` (Python/pythonrun.c) reads its `code` attribute: `systemExitStatus` reads it, so a code set after
+  construction is the status (7) and a subclass whose `__init__` skips the base's exits 0 (`TestSystemExitCode`, failing
+  first at 1 and 3; its mutant, the arguments read for a code not an int, failing it again).
+- Results (this host, light runs): python-sample 29 judged, 0 failed (13:12); the own program, the sample, the review's two
+  programs and its five earlier ones all equal at status 0 (13:12-13:14; the review's drop program still differs from
+  CPython at p4 and p7 alone, its match program is CPython's); the Go tests and `go vet ./py` ok (13:15); python-run-sample
+  ok, the own program at status 0 with 104 of its 110 code objects called, all on the evaluator (13:16-13:21);
+  `python --run --essential` 21 equal, 0 fallbacks, rc 1 for no record (13:21-13:23); c2j over arbace.python.compile 0 failed
+  (13:23-13:24).
 
 ## 32. The managed and control dialects' compiler (queue 868, Scheme first)
 

@@ -814,3 +814,67 @@ number. All fixed, with fixtures (test/core/clojure/linkcycle, links.ae) that fa
 for c2j.emit's and c2j.main's own. Census: 2,008 of 2,008 forms in 36 namespaces, 20 controls. CLJE-1 to CLJE-15 are built as recommended, not ruled.
 Owed: a whole go-build, the fixpoint and j2g-edge at the final head (c2j's source changed). Next: the first namespaces from the core run as
 compiled Go (clj-run-1222).
+
+## 2026-12-22 13:31 UTC: cpp-items-444-1222 lands
+
+cpp-items-444-1222 (0a2cf9943; doc/cpp/SPEC.md, doc/c/SPEC.md), written on the Mac: the operand of C++'s `__has_*` operators as libcpp reads it. Over several
+lines outside a directive (444), its name's halves apart and macro-expanded (443), and `__has_extension` with an answer of its own (446): 61 more
+names with g++ 15.2.0's and clang 23.1.5's answers at their pins. The non-author review found two mediums (F1, a name's two halves joined; F2, a
+macro's parenthesised value marked with a function, which the .ae text cannot hold), both cured with mutants. 2,413 round trips of
+the recorded lists, 0 regressions; on the merged tree pp-check --essential rc 0, target verify 37 files, the three fixtures 0 failing. Left open: `omp::` under
+-fopenmp, `__has_feature` at other standards. Owed: `bin/cppi lower-essential` at the final head. The three failures of the enum-header fixture on
+main are not this branch's (872 with 855); their cure is enum-header-1222.
+
+## 2026-12-22 13:46 UTC: wasm-flat2-1222 lands
+
+wasm-flat2-1222 (1af730cd9; doc/core/SPEC.md §22.13, §22.14): Wasm natively, the second step. A memory that grows stays native without a step an access;
+tail calls (return_call, return_call_indirect, return_call_ref) run natively in a bounded stack; memory64's addresses are checked in 64 bits. The non-author
+review found that memory safety holds (no access outside a memory in any probe) and six findings: three MEDIUM (a chain of tail calls whose frames grew; an
+imported function's type taken by its index in the wrong module; a module's own type against another's), three LOW, all fixed, with rows and mutants; fixing the
+second had first left the host's functions without a signature, seen by a row and cured. The whole controls run: 115 verdicts equal on the evaluator and on
+native amd64, every function native, 19 mutants found. CR11-W34 to CR11-W37 are built as recommended, not ruled. Owed: the 64-script corpus once at the final head, arm64
+on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm-flat3-1222).
+
+## 2026-12-22 13:55 UTC: bin/pyi run on main cured
+
+mc-python-1222 (5e6e15c54) added the variable AotNoSelf to go/arbace/py without its place in the package's :init-order, so goi's checker refused the package and
+every `bin/pyi run` over the checkout's forms failed on main from 12:57 UTC; the Go builds don't read that list. Found on cr8-py-1222 by its author's new fixture and on the
+Mac by reading. 256469098 of that branch taken onto main (cherry-pick); a program over the checkout's forms runs to its end again.
+
+## 2026-12-22 13:59 UTC: ocaml-fibers-o24-1222 lands
+
+ocaml-fibers-o24-1222 (60d3ebd24; doc/core/SPEC.md §23.13, §23.14), written on the Mac: OCaml's effects on the core's own delimited control instead of oi's fibers, for runs
+wholly on the evaluator, behind a switch (CORE_OCAML_FIBERS=core; oi's stay the default, CR11-O29 (a), built as recommended, not ruled); a run that leaves a unit to oi is
+refused by name. The non-author review found two faults in callstacks taken inside a fiber (F1, F2), a class of the judge's (F3) and a one-shot control that a
+wrong continuation passed (F4), all fixed. Found on the way, on oi's fibers too: an unhandled effect's backtrace named the caller for the primitive (c08e0b4fc). The sample on
+arm64: four programs three ways, 0 failed, every mutant caught. On the merged tree on amd64 the boundary's programs duo and trio pass with every control (40 rows).
+Owed: ocaml-o24-sample, ocaml-run-sample, bin/oi's essential checks and tools/oneshot/o24.sh on amd64, and the OCaml corpus's backtrace rows, which may move toward oi's.
+
+## 2026-12-22 14:03 UTC: cr12-regs-1222 lands
+
+cr12-regs-1222 (49481e16e; doc/core/BACKEND-PILOT.md §30, P61 (b)): a register allocator over the native back end's templates, on amd64 and arm64. A region's (a block's or
+a loop's) most used variables live in registers, written back where the evaluator's machine must see them (a call, a trap, a slow path). Off by default
+(`--regs off|block|loop`): off emits what it emitted before, byte for byte. Measured on the benchmarks: n-body 1080 ms to 405, fft 701 to 264. The non-author review ran 445 random
+programs in 1,906 native runs, 0 differing from the evaluator, and found no wrong result; two MEDIUM, both before loop can be a default: a function that passes a struct or an
+__int128 by value in a register loop is refused whole, and loop's planning grows with the square of a function's jumps (a 512-case switch: 128 s against 22). They are cured in
+cr12-regs2-1222, with slow paths out of line and compares joined to their branches. The decisions P100 and after are built as recommended, not ruled. Owed: native-sample whole with the 28
+rows, LIST8, the run corpora with loop, arm64 on hardware (running on the Mac).
+
+## 2026-12-22 14:12 UTC: j2g's kept classes land (DH3a, DH3b), off by default
+
+dh3b-main-1222 (43a23b618; doc/DEFINITION-HASH-SURVEY.md §14, doc/go/J2G-SPEC.md §4.1): the nine commits of dh3a-1222 and dh3b-1222 that concern j2g, taken alone onto main.
+The door (DH3a): a class's translation reads the world of the other classes through one namespace, so that what it asked is known; 1,388 classes' printed Go is
+byte for byte as before. The store (DH3b): each class's translation is kept by a key and taken again while nothing it asked has moved: ARBACE_J2G_CLASSES=1, off by default. Two
+non-author reviews: DH3a's, one correction; DH3b's, one HIGH (a source edited between j2g's load and the key's reading kept the old translation under the new key), two MEDIUM, four
+LOW, all fixed with mutants; the launcher now records each source's time and inode before j2g loads. bin/j2g-unit 744 pass. DH3-D6 to DH3-D15 are built as
+recommended, not ruled. The rest of the build-hash line (DH1, DH2, DH4) stays off main until the user rules on its proofs. Owed: the gate's j2g build twice
+with the store on, bin/j2g-edge verify (3 new class references), a --program run, arm64. With it, a cure of the gate's cache table: three of the core's directories had
+no row since today's landings, so caches-table would have failed.
+
+## 2026-12-22 14:13 UTC: py-own-f-1222 lands
+
+py-own-f-1222 (90246614a; doc/core/SPEC.md §31.9), written on the Mac: the fixes of the review of Python's own steps on the evaluator (the core's
+Python calls pyi's exported steps instead of spelling out copies of them). A module's lazy import read as a value; the value of a StopIteration raised by hand; a generator closed when a loop over it is left by break or return; an uncaught SystemExit's
+status read from its `code`, as CPython 3.14's _Py_HandleSystemExit does (0 and 7 on both probes at the pin). The non-author review found no wrong output and two observations, both
+cured. The merge keeps mc-python-1222's names for the exports both branches made. On the merged tree python-run-sample is ok, its control finding each of the 39 operations left to pyi when the own
+steps are off. Owed: `bin/pyi runtime vet`, the gate's python steps, python --run over the corpus, go-build at the final head.

@@ -29,9 +29,12 @@ frame over, as oi's application node does).
 (go/method Root "Root is the thread a chain of fibers stands on: th itself, or for a fiber's the root of the thread that ran or resumed it
 last (a system thread or a domain has a root of its own; the core's boundary tells them apart by it, doc/core/SPEC.md §36.8).
 " ^{:tag (* Thread)} [^{:tag (* Thread)} th]
-  (while (and (!= (.-fiber th) nil) (!= (.-parent (.-fiber th)) nil))
-    (set! th (.-parent (.-fiber th))))
-  th)
+  (while true
+    (if (and (!= (.-fiber th) nil) (!= (.-parent (.-fiber th)) nil))
+      (set! th (.-parent (.-fiber th)))
+      (if (and (!= (.-Twin th) nil) (!= (.TwinParent (.-Twin th)) nil))
+        (set! th (.TwinParent (.-Twin th)))
+        (return th)))))
 
 (go/method CallExact "CallExact is the application node's call of f to the arguments a (a slice the caller does not use again).\n" ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} a]
   (.call th f a))
@@ -106,6 +109,66 @@ so that a handler's resume in tail position is a tail call), nil for any other n
       (return reperformFn)))
   nil)
 
+;; The core's own fibers (CR11-O29, CORE_OCAML_FIBERS=core; doc/core/SPEC.md §23.13): go/arbace/coreocaml/fx.ae runs OCaml's
+;; effects on the core's delimited control, a fiber a coroutine of Go's iter.Pull; what it needs of oi's threads is here.
+
+(go/type TwinFiber "TwinFiber is the core's evaluator's fiber a thread runs: the thread that ran or resumed it last (Root's chain).\n"
+  (interface (TwinParent ^{:tag (* Thread)} [])))
+
+(go/method FiberThread "FiberThread is a new thread of th's domain for the core's fiber tw (oi's fibers have one each: their backtrace's
+slots, their depth, their tail call's registers).
+" ^{:tag (* Thread)} [^{:tag (* Thread)} th ^TwinFiber tw]
+  (addr (lit Thread :Dom (.-Dom th) :Twin tw)))
+
+(go/method TwinTail "TwinTail is a native closure's tail call of f to args (as oi's fibers' dispatch makes it): the thread's registers set,
+the mark returned.
+" ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} args]
+  (set! (values (.-tcF th) (.-tcA th)) (values f args))
+  tailMark)
+
+(go/method FiberExn "FiberExn is an exception leaving a fiber's thread th (oi's fiber's start): the raise stashed up to the fiber's base,
+the slots unwound, the backtrace the handler's thread takes.
+" ^{:tag (slice int)} [^{:tag (* Thread)} th ^{:tag (* Exn)} e]
+  (.stash th e 0)
+  (.unwind th 0)
+  (append (lit (slice int)) (spread (.-btBuf th))))
+
+(go/method FiberBacktrace "FiberBacktrace gives th the backtrace bt of the exception v out of a fiber (oi's dispatch of msgExn).\n"
+  [^{:tag (* Thread)} th ^{:tag (slice int)} bt ^Value v]
+  (when (and backtraceActive debugInfo)
+    (set! (.-btBuf th) bt)
+    (set! (.-btExn th) v)))
+
+(go/func UnhandledOf "UnhandledOf is Effect.Unhandled's exception for eff (reperform's with no handler left), ok false when the program
+registered none.
+" [^Value eff] :results [Value bool]
+  (let [(values v ok) (NamedValue "Effect.Unhandled")]
+    (when (not ok)
+      (return nil false))
+    (let [ctor v]
+      (when [(values b ok2) (assert (* Block) v)] (and ok2 (== (.-Tag b) 0))
+        (set! ctor (aget (.-F b) 0)))
+      (return (addr (lit Block :Tag 0 :F (lit (slice Value) ctor eff))) true))))
+
+(go/var "RaiseFn is the native closure raising its argument (reperform's resume with no handler left).\n" [RaiseFn raiseFn])
+
+(go/var "TwinCallbackKeep leaves the core's fiber visible in a callback from C (ApplyCallback): a negative control alone
+(CORE_OCAML_FX_CONTROL=callback, the o24 judge's), never set otherwise.
+" [^bool TwinCallbackKeep])
+
+(go/var "TwinCallstackStop stops caml_get_current_callstack's walk at a core's fiber (its parent not followed): a negative control alone
+(CORE_OCAML_FX_CONTROL=callstack-stop, the o24 judge's bt row), never set otherwise.
+" [^bool TwinCallstackStop])
+
+(go/method CallstackIds "CallstackIds appends to es the ids of the slots in flight on th, the innermost first, up to n of them (a continuation's
+callstack, caml_get_continuation_callstack's over the core's fibers); none without debugging information.
+" ^{:tag (slice Value)} [^{:tag (* Thread)} th ^{:tag (slice Value)} es ^int n]
+  (when (not debugInfo)
+    (return es))
+  (let [st (.-bt th)]
+    (for [i (- (len st) 1)] (and (>= i 0) (< (len es) n)) (dec! i)
+      (set! es (append es (.-id (aget st i)))))
+    es))
 ;; what the core's compiled code (doc/core/SPEC.md §32.12) takes of the machine beside the evaluator's: a call of a native closure
 ;; without the application loop, whose tail calls are made in this loop, and a primitive's fast paths
 
