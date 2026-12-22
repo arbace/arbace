@@ -76,7 +76,7 @@
 
 ;; add128's carry; the high half of a product; a page of one byte
 (module $W
-  (memory 3 8 (pagesize 1))
+  (memory (export "m") 3 8 (pagesize 1))
   (func (export "add") (param i64 i64 i64 i64) (result i64 i64) (i64.add128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
   (func (export "muls") (param i64 i64) (result i64 i64) (i64.mul_wide_s (local.get 0) (local.get 1)))
   (func (export "size") (result i32) (memory.size))
@@ -89,3 +89,8 @@
 (assert_return (invoke $W "load" (i32.const 4)) (i32.const 0))
 (assert_trap (invoke $W "load" (i32.const 5)) "out of bounds memory access")
 (assert_return (invoke $W "grow" (i32.const 4)) (i32.const -1))
+;; a memory of another page is another type
+(register "W" $W)
+(assert_unlinkable (module (import "W" "m" (memory 0))) "memory types incompatible")
+(module $P (import "W" "m" (memory 0 (pagesize 1))) (func (export "size") (result i32) (memory.size)))
+(assert_return (invoke $P "size") (i32.const 5))
