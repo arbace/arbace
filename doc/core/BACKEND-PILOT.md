@@ -2977,7 +2977,7 @@ ci replaces the functions of musl whose bodies are assembly. Each becomes a temp
 the callee's frame of §15, so a call of one is a call like any other: `__syscall0` to `__syscall6` and the cancellation
 point's (`syscall`), musl's atomics (`lock`ed operations, `xchg`), `__get_tp` (`%fs:0`, musl's own reading) and
 `__set_thread_area` (`arch_prctl`), the setjmp family, `sqrt`, `fabs`, the fenv natives over crt's two words (`FFlags`,
-`RoundMode`: two words of `.bss`), `__ci_fmt_fp` (answers -1: musl's own `fmt_fp` runs, by x87), the traps, `_init` and `_fini`.
+`RoundMode`: two words of `.bss`, the x87 templates') and the SSE unit's own control word (P65), `__ci_fmt_fp` (answers -1: musl's own `fmt_fp` runs, by x87), the traps, `_init` and `_fini`.
 A native without a template is refused by name.
 
 ### 27.5 What is refused, and by what rule
@@ -2988,7 +2988,7 @@ functions whose address it takes. Every reached function is emitted; every reaso
 
 Three checks stand behind the refusal, each on the finished file and not on the emitter's word:
 
-- no function has an exit left, and every `ud2` of the code is a trap the emitter declared;
+- every `ud2` of the code is a trap the emitter declared (an operation it refused leaves one it did not);
 - each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
 - the load segments the kernel will map are at the addresses the code holds as constants.
 
@@ -3016,7 +3016,9 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 >
 > **CR12-P65. Where crt and the hardware differ** (§24.2: a result tiny before its rounding, two NaNs of one payload, an
 > operand the x87 does not support; an SSE operation's NaN). (a) The hardware's answer (as built); (b) crt's, written as
-> templates. Recommended: (a): it is what gcc's program gives, and P47 asks the same of crt.
+> templates. Recommended: (a): it is what gcc's program gives, and P47 asks the same of crt. It follows that `<fenv.h>` reads
+> and sets both places: a flag is raised when crt's word or MXCSR has it, and `fesetround` turns both units, where ci's SSE
+> operations always round to nearest and raise nothing. The denormal operand's flag, which crt does not keep, is left out.
 >
 > **CR12-P66. setjmp.** (a) The frame's state in the jmp_buf: return address, slots, base, C stack pointer, and the three
 > areas' offsets packed in one word, five words in all, so `__builtin_setjmp`'s buffer holds it too (as built); (b) as ci, through an
@@ -3033,3 +3035,71 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 >
 > **CR12-P69. The arena.** (a) 1 GiB reserved, not committed; past it, or past the C stack's 8 MiB, the call's own test
 > faults (SIGSEGV), as ci's stack overflow does (as built); (b) grown on a fault. Recommended: (a).
+>
+> **CR12-P70. A wide result whose type the call does not name** (a call through a pointer, returns of several types). (a) Room
+> for the widest type among the functions the program takes the address of, each candidate copying by its own (as built); (b)
+> refused, as the image under Go steps. Recommended: (a).
+>
+> **CR12-P71. A division of more than 128 bits.** (a) The runtime's `rt.wdiv`, a bit at a time (as built); (b) Knuth's
+> algorithm D by `divq`. Recommended: (a) until a program's time asks for (b): its cost is the width squared.
+
+### 27.7 As built, and what ran
+
+`bin/core-kernel native-exe build UNIT OUT` writes the executable; `native-exe-sample` is its check
+(`bin/lib/core/native-exe`). All numbers are of 2026-12-22 on the loaded amd64 host (load average 24 to 30), so a time is a
+size of effect and not a benchmark.
+
+**Programs.** Status and output are ci's for a program that only writes, `puts`, `printf("hello...")` through musl, and seven of
+LIST8's eight: `20000112-1.c`, `fft.c`, `long-double-load.c`, `binary-trees.c` (with 14; with no argument both end by SIGSEGV),
+`c23-float-7a.c`, `bitint-122.c`, `atomic-gcc.c`. The eighth, `85_asm-outside-function.c`, is refused by name.
+
+**Against cf2g's executable** (the same node program through `bin/ci aot` and TamaGo's Go):
+
+| | Arbace's | cf2g's |
+|---|---|---|
+| hello, the file | 205488 bytes | 5594322 bytes |
+| hello, a run from the shell (200 runs, three times) | 0.9 to 1.5 ms | 10.6 to 11.1 ms |
+| hello, resident memory | 2060 KB | 16080 KB |
+| `fft.c`, three runs | 0.70 to 0.77 s | 0.55 to 0.66 s |
+| `binary-trees.c` 14, three runs | 1.3 to 1.6 s | 4.8 to 5.3 s |
+
+The program that only writes is 55640 bytes with musl's start. On `fft.c`'s float loops Go's compiler is the faster;
+why was not measured (P61's missing register allocator is the guess).
+
+**The fixture** `test/core/exe/ops.c` holds what an executable runs by the machine or its runtime where the image under Go
+steps: divisions of 200, 256 and 700 bits, copies past the inline size and overlapping, setjmp across frames, `goto *e`, a
+call with too many arguments, the bit builtins, the SSE flags and rounding directions. `ops.out` is gcc 15.2.0's output but for
+the line `overlap` (undefined in C, the evaluator's); the evaluator gives the same but for the line `floats` (P65). Six
+arguments pick a fault, each ending by the signal gcc's program ends by.
+
+**Existing fixtures** agree with the evaluator (`c-sample`, `native-sample` with ten arguments, `-agg`, `-big`, `-fenv`,
+`-fptr`, `-many`, `-null`, `-oob`, `-ro`, `-smem`, `-wcalls`, `-wheld`, `-wlstack`, `-wret`). Three differ from it as P65 says:
+`-x87u`, `-ldconv`, and `-ldrand` in its lines `tiny`, `unsupported` and `nans`. All three print what gcc 15.2.0's program
+prints at -O0 (the denormal operand's flag masked there; at -O2 gcc's own `compare` and `narrow` lines of `-ldrand` change).
+`-va`, `-shape`, `-wframes` and `-wlimbs` are refused (§27.8).
+
+**Controls**, each caught by name: a relocation off by one ("_start: the jump at 350 lands at 1 bytes past the entry of
+init.0") and refused operations left in the image ("main: 3 refused operations left in its code"), both by the finished
+file's check; a native taken out of the table, by the refusal; a wrong system call number, by the run (its first part,
+`divu200`, is missing: no static check knows the number a program passes). Six mutants of the runtime's rules are caught at
+the part that uses the rule: the direction of an overlapping copy, a long division's signs, longjmp's float slots, the flags
+and the rounding of the SSE unit, a division's fault.
+
+### 27.8 The census: what a whole program needs that no template has
+
+Static, over what each program reaches: the eight programs, the three above and the pilot's fixtures. No corpus was counted, so
+how often each class occurs is not established.
+
+| the class | where | what it takes |
+|---|---|---|
+| `_Float128`'s arithmetic and conversions | `native-wlimbs`, `native-wframes` | crt's software format as runtime routines, or compiled from C |
+| `__builtin_va_arg_pack` | `native-va`, `native-shape` | the caller's variadic area passed on |
+| machine code in the source (`mach.fetch`) | `85_asm-outside-function.c` | repr/asm's bytes placed as a function with System V's frame (P61 (b)) |
+| an unprototyped call whose argument is of another class | `native-wframes` (`kr`) | a trap at the call, since C leaves it undefined |
+| `__clone`, `fork`, `__restore_rt` | no program here | P67 |
+
+### 27.9 What is next
+
+A register allocator over the same templates (P61 (b)); an entry for a function's address the
+kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
+and the natives; then a static corpus census to order them.
