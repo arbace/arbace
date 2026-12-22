@@ -14171,7 +14171,8 @@ and 6,808), 142 refused, 0 thrown.
 lanes read signed; a negated NaN), none in the three scripts after their fix; nine scripts of exceptions, eleven of pages, limits,
 wide arithmetic, instances and imports. Natively, amd64: 16 scripts, one or more of each kind of lane and imports.wast, 5,341
 verdicts equal, 0 different; the type scripts (type-rec, -subtyping, -equivalence, -canon, tag) 145 equal on each side, 0 different,
-1 refused. The run of all of them at the tip, on both sides: not finished when this was written.
+1 refused. At the end (6806ce7ff) 114 scripts on both sides, those named here and wasm-flat-sample.txt's: 34,587 verdicts equal,
+0 different, 194 refused, every function native, 0 refused by the loader.
 Against wai, the three fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: all agree but three rows,
 simd#15 and 18, whose NaN is W19's here and the operand's there, and exn#24, a message's words.
 
