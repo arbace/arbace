@@ -1,0 +1,74 @@
+(ns cr9.classes
+  "The fixture of clj-class-1222 (CR9-9 (a), doc/core/SPEC.md §24.26): deftype, defrecord and reify as classes on the core's
+  evaluator (arbace.kernel.corejrt), failing until them: the lowering refused each of these forms (class new-instance) and their
+  vars stayed the runtime's; the check now requires every form lowered. A deftype with a mutable and a primitive field and a
+  protocol inline, a record (its map behaviour: lookup, assoc, dissoc, equality, hash, keys, its extmap, its factories, its
+  basis), a protocol extended to the record, reifies (an interface's int return, Object's toString, metadata, made in a loop over
+  its variable), each reached by a fn of the grid. Its reference is this source loaded by the closure compiler; no test file.")
+
+(defprotocol Area
+  (area [s])
+  (scale [s k]))
+
+;; a deftype: a primitive field, a mutable one, a protocol and an interface inline
+(deftype Counter [^long start ^:unsynchronized-mutable n]
+  arbace.lang.IDeref
+  (deref [_] [start n])
+  Area
+  (area [_] (+ start (if (number? n) n 0)))
+  (scale [this k] (set! n (* k (if (number? n) n 1))) this))
+
+(defn counter-run [x]
+  (let [c (Counter. 3 nil)]
+    [(area c) @(scale c x) (area c) @(scale c 2) (instance? Counter c) (.-start c)]))
+
+(defn counter-fields
+  "The public fields of a Counter's class, by reflection: the mutable one hidden (CR9-9-D7 (a))."
+  [x]
+  [x (vec (sort (map #(.getName ^java.lang.reflect.Field %) (.getFields (class (Counter. 1 x))))))])
+
+;; a record
+(defrecord Pt [x ^long y])
+
+(defn pt-map [a]
+  (let [p (->Pt a 2)]
+    [p (:x p) (:y p) (get p :q :none) (contains? p :x) (count p) (keys p) (vals p) (seq p)
+     (assoc p :x 9) (assoc p :z a) (dissoc p :x) (dissoc (assoc p :z 1) :z) (conj p [:k 1]) (into {} p)
+     (.-x p) (.-y p) (meta (with-meta p {:m a})) (record? p) (instance? Pt p)]))
+
+(defn pt-equal [a]
+  (let [p (->Pt a 2)]
+    [(= p (->Pt a 2)) (= p (->Pt a 3)) (= p {:x a :y 2}) (= (assoc p :z 1) (assoc (->Pt a 2) :z 1)) (hash p) (.hashCode p)
+     (.equals p (->Pt a 2)) (pr-str p)]))
+
+(defn pt-factories [a]
+  [(map->Pt {:x a :y 4}) (map->Pt {:x a :y 4 :w 5}) (:w (map->Pt {:x a :y 4 :w 5})) (Pt/getBasis) (Pt. a 5) (Pt. a 5 {:m 1} {:e 2})])
+
+(extend-protocol Area
+  Pt
+  (area [p] [:pt (:x p) (:y p)])
+  (scale [p k] (assoc p :x [k (:x p)])))
+
+(defn shapes [k] [(area (->Pt 1 2)) (scale (->Pt 1 2) k) (satisfies? Area (->Pt 1 2)) (satisfies? Area (Counter. 1 nil))])
+
+;; reifies: an int return, Object's toString, metadata, over captured values
+(defn counted-of [a]
+  (reify
+    arbace.lang.Counted
+    (count [_] (if (integer? a) (int a) 7))
+    Object
+    (toString [_] (str "r:" a))))
+
+(defn reify-ops [a]
+  (let [r (counted-of a) m (with-meta r {:k a})]
+    [(count r) (str r) (meta r) (meta m) (count m) (str m) (instance? arbace.lang.IObj r)]))
+
+;; reifies made in a loop, each over its turn's value
+(defn reifies-in-loop [n]
+  (loop [i 0 acc []]
+    (if (< i 3)
+      (recur (inc i) (conj acc (reify arbace.lang.IDeref (deref [_] [i n]))))
+      (mapv deref acc))))
+
+;; a reify implementing a protocol inline
+(defn reify-area [a] (let [s (reify Area (area [_] [:r a]) (scale [this k] [this k]))] [(area s) (second (scale s a))]))
