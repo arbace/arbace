@@ -1,0 +1,577 @@
+;; What x86-64's instructions do (CRS23 A7; the form: doc/core/SPEC.md §44, amd64's own: §46), over the crop's records (asm/amd64/table.edn).
+;; From the Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 2, and judged against the processor and x86i, flags included.
+{:isa :asm-amd64
+ ;; FS and GS are the segments' base addresses; the other segments' are 0. DF is the string instructions' direction
+ :cells [[u64 [RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15 FS GS]]
+         [flag [CF PF AF ZF SF OF DF]]]
+ :views {EAX [RAX 0 32 :zero] ECX [RCX 0 32 :zero] EDX [RDX 0 32 :zero] EBX [RBX 0 32 :zero]
+         ESP [RSP 0 32 :zero] EBP [RBP 0 32 :zero] ESI [RSI 0 32 :zero] EDI [RDI 0 32 :zero]
+         R8D [R8 0 32 :zero] R9D [R9 0 32 :zero] R10D [R10 0 32 :zero] R11D [R11 0 32 :zero]
+         R12D [R12 0 32 :zero] R13D [R13 0 32 :zero] R14D [R14 0 32 :zero] R15D [R15 0 32 :zero]
+         AX [RAX 0 16 :keep] CX [RCX 0 16 :keep] DX [RDX 0 16 :keep] BX [RBX 0 16 :keep]
+         SP [RSP 0 16 :keep] BP [RBP 0 16 :keep] SI [RSI 0 16 :keep] DI [RDI 0 16 :keep]
+         R8W [R8 0 16 :keep] R9W [R9 0 16 :keep] R10W [R10 0 16 :keep] R11W [R11 0 16 :keep]
+         R12W [R12 0 16 :keep] R13W [R13 0 16 :keep] R14W [R14 0 16 :keep] R15W [R15 0 16 :keep]
+         AL [RAX 0 8 :keep] CL [RCX 0 8 :keep] DL [RDX 0 8 :keep] BL [RBX 0 8 :keep]
+         SPL [RSP 0 8 :keep] BPL [RBP 0 8 :keep] SIL [RSI 0 8 :keep] DIL [RDI 0 8 :keep]
+         R8B [R8 0 8 :keep] R9B [R9 0 8 :keep] R10B [R10 0 8 :keep] R11B [R11 0 8 :keep]
+         R12B [R12 0 8 :keep] R13B [R13 0 8 :keep] R14B [R14 0 8 :keep] R15B [R15 0 8 :keep]
+         AH [RAX 8 8 :keep] CH [RCX 8 8 :keep] DH [RDX 8 8 :keep] BH [RBX 8 8 :keep]
+         CS :zero DS :zero ES :zero SS :zero RIZ :zero EIZ :zero RIP :next}
+ :calls {:stack RSP}
+
+ :defs
+ {;; an address: its registers of 32 bits cut the sum to 32, before the segment's base
+  (sum base scale index disp) (add u64 (add u64 base (mul u64 index scale)) disp)
+  (offset base scale index disp) (if (or u64 (eq u64 (width base) 32) (eq u64 (width index) 32))
+                                   (cv u32 (sum base scale index disp)) (sum base scale index disp))
+  (ea base scale index disp seg) (add u64 seg (offset base scale index disp))
+
+  ;; the flags of a result R of A and B
+  (msb T r) (shr T r (sub u8 (bits T) 1))
+  (zsp T r) (seq (set ZF (eq T r 0)) (set SF (msb T r))
+                 (set PF (and u32 (shr u32 0x9669 (and u32 (xor u32 r (shr u32 r 4)) 15)) 1)))
+  (adjust T a b r) (set AF (and u32 (shr u32 (xor u32 (xor u32 a b) r) 4) 1))
+  (sum-flags T a b r) (seq (zsp T r) (adjust T a b r) (set OF (msb T (and T (xor T a r) (xor T b r)))))
+  (difference-flags T a b r) (seq (zsp T r) (adjust T a b r) (set OF (msb T (and T (xor T a b) (xor T a r)))))
+  (add-flags T a b r) (seq (sum-flags T a b r) (set CF (lt T r a)))
+  (adc-flags T a b r) (seq (sum-flags T a b r) (set CF (if CF (le T r a) (lt T r a))))
+  ;; after a subtraction CF is the borrow
+  (sub-flags T a b r) (seq (difference-flags T a b r) (set CF (lt T a b)))
+  (sbb-flags T a b r) (seq (difference-flags T a b r) (set CF (if CF (le T a b) (lt T a b))))
+  (logic-flags T a b r) (seq (zsp T r) (set CF 0) (set OF 0) (undef AF))
+  (adc T a b) (add T (add T a b) CF)
+  (sbb T a b) (sub T (sub T a b) CF)
+
+  ;; an operation on a register, in memory, in memory under a lock, and for its flags alone
+  (alu T d a b op flags) (seq (let r (op T a b)) (set d r) (flags T a b r))
+  (alu-memory T p b op flags) (seq (let q p) (let a (ld T q)) (let r (op T a b)) (st T q r) (flags T a b r))
+  (alu-locked T p b op flags) (seq (let a (rmw op T seq_cst p b)) (let r (op T a b)) (flags T a b r))
+  (test T a b op flags) (seq (let r (op T a b)) (flags T a b r))
+
+  ;; a condition's number
+  (cc c) (case c 0 OF 1 (eq u8 OF 0) 2 CF 3 (eq u8 CF 0) 4 ZF 5 (eq u8 ZF 0) 6 (or u8 CF ZF) 7 (eq u8 (or u8 CF ZF) 0)
+           8 SF 9 (eq u8 SF 0) 10 PF 11 (eq u8 PF 0) 12 (ne u8 SF OF) 13 (eq u8 SF OF)
+           14 (or u8 ZF (ne u8 SF OF)) 15 (eq u8 (or u8 ZF (ne u8 SF OF)) 0))
+
+  ;; shifts, in 64 bits: a count of up to 31 may pass a narrow operand's width. CF is the last bit out. A count of 0 leaves the flags; after
+  ;; another than 1 OF is undefined, and CF after a shl or shr by the width or more
+  (shl-value T S a n) (cv T (shl u64 a n))
+  (shr-value T S a n) (cv T (shr u64 (cv T a) n))
+  (sar-value T S a n) (cv T (shr i64 (cv S a) n))
+  (shl-flags T S a n r) (seq (let c (and u64 (shr u64 (shl u64 a (sub u32 n 1)) (sub u32 (bits T) 1)) 1))
+                             (set CF c) (set OF (xor u64 (msb T r) c)) (when (ge u32 n (bits T)) (undef CF)))
+  (shr-flags T S a n r) (seq (set CF (and u64 (shr u64 (cv T a) (sub u32 n 1)) 1)) (set OF (msb T a)) (when (ge u32 n (bits T)) (undef CF)))
+  (sar-flags T S a n r) (seq (set CF (and u64 (shr i64 (cv S a) (sub u32 n 1)) 1)) (set OF 0))
+  (shift-flags T S a n r flags) (when (ne u32 n 0) (zsp T r) (flags T S a n r) (undef AF) (when (ne u32 n 1) (undef OF)))
+  (shift T S m d a k value flags) (seq (let n (and u32 k m)) (let r (value T S a n)) (set d r) (shift-flags T S a n r flags))
+  (shift-memory T S m p k value flags)
+  (seq (let q p) (let a (ld T q)) (let n (and u32 k m)) (let r (value T S a n)) (st T q r) (shift-flags T S a n r flags))
+
+  ;; rotations: by the count's rest by the width, the flags by the count: CF and OF alone
+  (back T n) (and u32 (sub u32 (bits T) n) (sub u32 (bits T) 1))
+  (within T n) (and u32 n (sub u32 (bits T) 1))
+  (rol-value T a n) (or T (shl T a (within T n)) (shr T a (back T (within T n))))
+  (ror-value T a n) (or T (shr T a (within T n)) (shl T a (back T (within T n))))
+  (rol-flags T r) (seq (set CF (and T r 1)) (set OF (xor T (msb T r) (and T r 1))))
+  (ror-flags T r) (seq (set CF (msb T r)) (set OF (xor T (msb T r) (and T (shr T r (sub u32 (bits T) 2)) 1))))
+  (rotate-flags T n r flags) (when (ne u32 n 0) (flags T r) (when (ne u32 n 1) (undef OF)))
+  (rotate T m d a k value flags) (seq (let n (and u32 k m)) (let r (value T a n)) (set d r) (rotate-flags T n r flags))
+  (rotate-memory T m p k value flags)
+  (seq (let q p) (let a (ld T q)) (let n (and u32 k m)) (let r (value T a n)) (st T q r) (rotate-flags T n r flags))
+
+  ;; shld and shrd: the bits that come in are B's
+  (shld-value T a b n) (if n (or T (shl T a n) (shr T b (back T n))) (cv T a))
+  (shrd-value T a b n) (if n (or T (shr T a n) (shl T b (back T n))) (cv T a))
+  (shld-out T a n) (and T (shr T a (back T n)) 1)
+  (shrd-out T a n) (and T (shr T a (sub u32 n 1)) 1)
+  (double-flags T a n r out) (when (ne u32 n 0) (zsp T r) (set CF (out T a n)) (set OF (msb T (xor T a r))) (undef AF) (when (ne u32 n 1) (undef OF)))
+  (double T d a b k value out) (seq (let n (within T k)) (let r (value T a b n)) (set d r) (double-flags T a n r out))
+  (double-memory T p b k value out)
+  (seq (let q p) (let a (ld T q)) (let n (within T k)) (let r (value T a b n)) (st T q r) (double-flags T a n r out))
+
+  ;; one bit: CF is what it was, ZF stays
+  (bit-flags T a n) (seq (set CF (and T (shr T a (within T n)) 1)) (undef OF SF AF PF))
+  (one T n) (shl T 1 (within T n))
+  (bts-value T a m) (or T a m)
+  (btr-value T a m) (and T a (not T m))
+  (btc-value T a m) (xor T a m)
+  ;; a bit's number in a register reaches past the operand, either way: the word it is in
+  (bit-word T S p n) (add u64 p (mul i64 (shr S n (if (eq u64 (bits T) 64) 6 5)) (shr u64 (bits T) 3)))
+
+  ;; products. CF and OF say that the upper half is more than the lower one's sign or 0
+  (product-flags c) (seq (set CF c) (set OF c) (undef SF ZF AF PF))
+  (imul S d a b) (seq (let p (mul i64 (cv S a) (cv S b))) (set d p) (product-flags (ne i64 p (cv S p))))
+  (imul-64 d a b) (seq (let p (mul i128 (wide i64 a) (wide i64 b))) (let l (lo p)) (set d l) (product-flags (ne u64 (hi p) (shr i64 l 63))))
+  (mul-8 S b) (seq (let p (mul i64 (cv S AL) (cv S b))) (set AX p) (product-flags (ne i64 (cv i16 p) (cv S p))))
+  (mul-16 S b) (seq (let p (mul i64 (cv S AX) (cv S b))) (set AX p) (set DX (shr u64 p 16)) (product-flags (ne i64 (cv i32 p) (cv S p))))
+  (mul-32 S b) (seq (let p (mul i64 (cv S EAX) (cv S b))) (set EAX p) (set EDX (shr u64 p 32)) (product-flags (ne i64 p (cv S p))))
+  (mul-64 S b) (seq (let p (mul u128 (wide S RAX) (wide S b))) (let l (lo p)) (let h (hi p)) (set RAX l) (set RDX h)
+                    (product-flags (ne u64 h (if (lt S -1 0) (shr i64 l 63) 0))))
+
+  ;; quotients: the error of a division by 0 and of a quotient that does not fit
+  (no-flags) (undef CF OF SF ZF AF PF)
+  (divide T n b q-to r-to) (seq (let c (cv T b)) (trap (eq u64 c 0) "division error") (let q (div u64 n c)) (trap (ne u64 q (cv T q)) "division error")
+                                (let r (rem u64 n c)) (set q-to q) (set r-to r) (no-flags))
+  (divide-signed T S n b q-to r-to)
+  (seq (let c (cv S b)) (trap (eq u64 c 0) "division error") (trap (and u64 (eq i64 c -1) (eq i64 n (shl i64 1 63))) "division error")
+       (let q (div i64 n c)) (trap (ne i64 q (cv S q)) "division error") (let r (rem i64 n c)) (set q-to q) (set r-to r) (no-flags))
+  (divide-64 b) (seq (let c b) (trap (ge u64 RDX c) "division error") (let n (join RDX RAX))
+                     (let q (lo (div u128 n (wide u64 c)))) (let r (lo (rem u128 n (wide u64 c)))) (set RAX q) (set RDX r) (no-flags))
+  (divide-signed-64 b)
+  (seq (let c b) (trap (eq u64 c 0) "division error")
+       (trap (and u64 (eq i64 c -1) (and u64 (eq u64 RAX 0) (eq u64 RDX (shl i64 1 63)))) "division error")
+       (let n (join RDX RAX)) (let w (div i128 n (wide i64 c))) (let q (lo w)) (trap (ne u64 (hi w) (shr i64 q 63)) "division error")
+       (let r (lo (rem i128 n (wide i64 c)))) (set RAX q) (set RDX r) (no-flags))
+
+  ;; compare and exchange: the accumulator with the operand, which takes B when they are equal, and the accumulator the operand when not
+  (cmpxchg-memory T acc p b) (seq (let q p) (let a (ld T q)) (st T q (if (eq T acc a) b a)) (when (ne T acc a) (set acc a))
+                                  (sub-flags T acc a (sub T acc a)))
+  (cmpxchg-locked T acc p b) (seq (let a (cas T seq_cst p acc b)) (when (ne T acc a) (set acc a)) (sub-flags T acc a (sub T acc a)))
+
+  ;; the stack
+  (push v) (seq (let sp (sub u64 RSP 8)) (st u64 sp v) (set RSP sp))
+  (call-to p) (seq (let to p) (push next) (call to))
+
+  ;; string instructions: one step, and under rep as many as RCX says
+  (step T) (if DF (neg u64 (shr u64 (bits T) 3)) (shr u64 (bits T) 3))
+  (stos T acc) (seq (st T RDI acc) (set RDI (add u64 RDI (step T))))
+  (rep-stos T acc) (seq (let p RDI) (let n RCX) (while (ne u64 n 0) (st T p acc) (set p (add u64 p (step T))) (set n (sub u64 n 1)))
+                        (set RDI p) (set RCX 0))
+  (scas T acc again) (seq (let p RDI) (let n RCX) (let b 0) (let go (ne u64 n 0))
+                          (while go (set b (ld T p)) (set p (add u64 p (step T))) (set n (sub u64 n 1)) (set go (and u64 (ne u64 n 0) (again T acc b))))
+                          (when (ne u64 RCX 0) (sub-flags T acc b (sub T acc b))) (set RDI p) (set RCX n))
+  (cmps T seg again) (seq (let p RSI) (let q RDI) (let n RCX) (let a 0) (let b 0) (let go (ne u64 n 0))
+                          (while go (set a (ld T (add u64 seg p))) (set b (ld T q)) (set p (add u64 p (step T))) (set q (add u64 q (step T)))
+                                 (set n (sub u64 n 1)) (set go (and u64 (ne u64 n 0) (again T a b))))
+                          (when (ne u64 RCX 0) (sub-flags T a b (sub T a b))) (set RSI p) (set RDI q) (set RCX n))
+
+  (swapped-32 a) (or u32 (or u32 (shl u32 a 24) (shl u32 (and u32 a 0xFF00) 8)) (or u32 (and u32 (shr u32 a 8) 0xFF00) (shr u32 a 24)))}
+
+ :rows
+ [;; ---- two operands: add, adc, sub, sbb, and, or, xor
+  (rows [T op flags] {"ADD8rr" [u8 add add-flags] "ADD8rr_REV" [u8 add add-flags] "ADD8ri" [u8 add add-flags]
+                      "ADD16rr" [u16 add add-flags] "ADD16rr_REV" [u16 add add-flags] "ADD16ri" [u16 add add-flags]
+                      "ADD16ri8" [u16 add add-flags] "ADD32rr" [u32 add add-flags] "ADD32rr_REV" [u32 add add-flags]
+                      "ADD32ri" [u32 add add-flags] "ADD32ri8" [u32 add add-flags] "ADD64rr" [u64 add add-flags]
+                      "ADD64rr_REV" [u64 add add-flags] "ADD64ri32" [u64 add add-flags] "ADD64ri8" [u64 add add-flags]
+                      "ADC8rr" [u8 adc adc-flags] "ADC8rr_REV" [u8 adc adc-flags] "ADC8ri" [u8 adc adc-flags]
+                      "ADC16rr" [u16 adc adc-flags] "ADC16rr_REV" [u16 adc adc-flags] "ADC16ri" [u16 adc adc-flags]
+                      "ADC16ri8" [u16 adc adc-flags] "ADC32rr" [u32 adc adc-flags] "ADC32rr_REV" [u32 adc adc-flags]
+                      "ADC32ri" [u32 adc adc-flags] "ADC32ri8" [u32 adc adc-flags] "ADC64rr" [u64 adc adc-flags]
+                      "ADC64rr_REV" [u64 adc adc-flags] "ADC64ri32" [u64 adc adc-flags] "ADC64ri8" [u64 adc adc-flags]
+                      "SUB8rr" [u8 sub sub-flags] "SUB8rr_REV" [u8 sub sub-flags] "SUB8ri" [u8 sub sub-flags]
+                      "SUB16rr" [u16 sub sub-flags] "SUB16rr_REV" [u16 sub sub-flags] "SUB16ri" [u16 sub sub-flags]
+                      "SUB16ri8" [u16 sub sub-flags] "SUB32rr" [u32 sub sub-flags] "SUB32rr_REV" [u32 sub sub-flags]
+                      "SUB32ri" [u32 sub sub-flags] "SUB32ri8" [u32 sub sub-flags] "SUB64rr" [u64 sub sub-flags]
+                      "SUB64rr_REV" [u64 sub sub-flags] "SUB64ri32" [u64 sub sub-flags] "SUB64ri8" [u64 sub sub-flags]
+                      "SBB8rr" [u8 sbb sbb-flags] "SBB8rr_REV" [u8 sbb sbb-flags] "SBB8ri" [u8 sbb sbb-flags]
+                      "SBB16rr" [u16 sbb sbb-flags] "SBB16rr_REV" [u16 sbb sbb-flags] "SBB16ri" [u16 sbb sbb-flags]
+                      "SBB16ri8" [u16 sbb sbb-flags] "SBB32rr" [u32 sbb sbb-flags] "SBB32rr_REV" [u32 sbb sbb-flags]
+                      "SBB32ri" [u32 sbb sbb-flags] "SBB32ri8" [u32 sbb sbb-flags] "SBB64rr" [u64 sbb sbb-flags]
+                      "SBB64rr_REV" [u64 sbb sbb-flags] "SBB64ri32" [u64 sbb sbb-flags] "SBB64ri8" [u64 sbb sbb-flags]
+                      "AND8rr" [u8 and logic-flags] "AND8rr_REV" [u8 and logic-flags] "AND8ri" [u8 and logic-flags]
+                      "AND16rr" [u16 and logic-flags] "AND16rr_REV" [u16 and logic-flags] "AND16ri" [u16 and logic-flags]
+                      "AND16ri8" [u16 and logic-flags] "AND32rr" [u32 and logic-flags] "AND32rr_REV" [u32 and logic-flags]
+                      "AND32ri" [u32 and logic-flags] "AND32ri8" [u32 and logic-flags] "AND64rr" [u64 and logic-flags]
+                      "AND64rr_REV" [u64 and logic-flags] "AND64ri32" [u64 and logic-flags] "AND64ri8" [u64 and logic-flags]
+                      "OR8rr" [u8 or logic-flags] "OR8rr_REV" [u8 or logic-flags] "OR8ri" [u8 or logic-flags]
+                      "OR16rr" [u16 or logic-flags] "OR16rr_REV" [u16 or logic-flags] "OR16ri" [u16 or logic-flags]
+                      "OR16ri8" [u16 or logic-flags] "OR32rr" [u32 or logic-flags] "OR32rr_REV" [u32 or logic-flags]
+                      "OR32ri" [u32 or logic-flags] "OR32ri8" [u32 or logic-flags] "OR64rr" [u64 or logic-flags]
+                      "OR64rr_REV" [u64 or logic-flags] "OR64ri32" [u64 or logic-flags] "OR64ri8" [u64 or logic-flags]
+                      "XOR8rr" [u8 xor logic-flags] "XOR8rr_REV" [u8 xor logic-flags] "XOR8ri" [u8 xor logic-flags]
+                      "XOR16rr" [u16 xor logic-flags] "XOR16rr_REV" [u16 xor logic-flags] "XOR16ri" [u16 xor logic-flags]
+                      "XOR16ri8" [u16 xor logic-flags] "XOR32rr" [u32 xor logic-flags] "XOR32rr_REV" [u32 xor logic-flags]
+                      "XOR32ri" [u32 xor logic-flags] "XOR32ri8" [u32 xor logic-flags] "XOR64rr" [u64 xor logic-flags]
+                      "XOR64rr_REV" [u64 xor logic-flags] "XOR64ri32" [u64 xor logic-flags] "XOR64ri8" [u64 xor logic-flags]}
+        [d a b] (alu T d a b op flags))
+  (rows [T op flags] {"ADD8rm" [u8 add add-flags] "ADD16rm" [u16 add add-flags] "ADD32rm" [u32 add add-flags]
+                      "ADD64rm" [u64 add add-flags] "ADC8rm" [u8 adc adc-flags] "ADC16rm" [u16 adc adc-flags]
+                      "ADC32rm" [u32 adc adc-flags] "ADC64rm" [u64 adc adc-flags] "SUB8rm" [u8 sub sub-flags]
+                      "SUB16rm" [u16 sub sub-flags] "SUB32rm" [u32 sub sub-flags] "SUB64rm" [u64 sub sub-flags]
+                      "SBB8rm" [u8 sbb sbb-flags] "SBB16rm" [u16 sbb sbb-flags] "SBB32rm" [u32 sbb sbb-flags]
+                      "SBB64rm" [u64 sbb sbb-flags] "AND8rm" [u8 and logic-flags] "AND16rm" [u16 and logic-flags]
+                      "AND32rm" [u32 and logic-flags] "AND64rm" [u64 and logic-flags] "OR8rm" [u8 or logic-flags]
+                      "OR16rm" [u16 or logic-flags] "OR32rm" [u32 or logic-flags] "OR64rm" [u64 or logic-flags]
+                      "XOR8rm" [u8 xor logic-flags] "XOR16rm" [u16 xor logic-flags] "XOR32rm" [u32 xor logic-flags]
+                      "XOR64rm" [u64 xor logic-flags]}
+        [d a base scale index disp seg] (let b (ld T (ea base scale index disp seg))) (alu T d a b op flags))
+  (rows [T op flags] {"ADD8mr" [u8 add add-flags] "ADD8mi" [u8 add add-flags] "ADD16mr" [u16 add add-flags] "ADD16mi" [u16 add add-flags]
+                      "ADD16mi8" [u16 add add-flags] "ADD32mr" [u32 add add-flags] "ADD32mi" [u32 add add-flags]
+                      "ADD32mi8" [u32 add add-flags] "ADD64mr" [u64 add add-flags] "ADD64mi32" [u64 add add-flags]
+                      "ADD64mi8" [u64 add add-flags] "ADC8mr" [u8 adc adc-flags] "ADC8mi" [u8 adc adc-flags] "ADC16mr" [u16 adc adc-flags]
+                      "ADC16mi" [u16 adc adc-flags] "ADC16mi8" [u16 adc adc-flags] "ADC32mr" [u32 adc adc-flags]
+                      "ADC32mi" [u32 adc adc-flags] "ADC32mi8" [u32 adc adc-flags] "ADC64mr" [u64 adc adc-flags]
+                      "ADC64mi32" [u64 adc adc-flags] "ADC64mi8" [u64 adc adc-flags] "SUB8mr" [u8 sub sub-flags]
+                      "SUB8mi" [u8 sub sub-flags] "SUB16mr" [u16 sub sub-flags] "SUB16mi" [u16 sub sub-flags]
+                      "SUB16mi8" [u16 sub sub-flags] "SUB32mr" [u32 sub sub-flags] "SUB32mi" [u32 sub sub-flags]
+                      "SUB32mi8" [u32 sub sub-flags] "SUB64mr" [u64 sub sub-flags] "SUB64mi32" [u64 sub sub-flags]
+                      "SUB64mi8" [u64 sub sub-flags] "SBB8mr" [u8 sbb sbb-flags] "SBB8mi" [u8 sbb sbb-flags] "SBB16mr" [u16 sbb sbb-flags]
+                      "SBB16mi" [u16 sbb sbb-flags] "SBB16mi8" [u16 sbb sbb-flags] "SBB32mr" [u32 sbb sbb-flags]
+                      "SBB32mi" [u32 sbb sbb-flags] "SBB32mi8" [u32 sbb sbb-flags] "SBB64mr" [u64 sbb sbb-flags]
+                      "SBB64mi32" [u64 sbb sbb-flags] "SBB64mi8" [u64 sbb sbb-flags] "AND8mr" [u8 and logic-flags]
+                      "AND8mi" [u8 and logic-flags] "AND16mr" [u16 and logic-flags] "AND16mi" [u16 and logic-flags]
+                      "AND16mi8" [u16 and logic-flags] "AND32mr" [u32 and logic-flags] "AND32mi" [u32 and logic-flags]
+                      "AND32mi8" [u32 and logic-flags] "AND64mr" [u64 and logic-flags] "AND64mi32" [u64 and logic-flags]
+                      "AND64mi8" [u64 and logic-flags] "OR8mr" [u8 or logic-flags] "OR8mi" [u8 or logic-flags]
+                      "OR16mr" [u16 or logic-flags] "OR16mi" [u16 or logic-flags] "OR16mi8" [u16 or logic-flags]
+                      "OR32mr" [u32 or logic-flags] "OR32mi" [u32 or logic-flags] "OR32mi8" [u32 or logic-flags]
+                      "OR64mr" [u64 or logic-flags] "OR64mi32" [u64 or logic-flags] "OR64mi8" [u64 or logic-flags]
+                      "XOR8mr" [u8 xor logic-flags] "XOR8mi" [u8 xor logic-flags] "XOR16mr" [u16 xor logic-flags]
+                      "XOR16mi" [u16 xor logic-flags] "XOR16mi8" [u16 xor logic-flags] "XOR32mr" [u32 xor logic-flags]
+                      "XOR32mi" [u32 xor logic-flags] "XOR32mi8" [u32 xor logic-flags] "XOR64mr" [u64 xor logic-flags]
+                      "XOR64mi32" [u64 xor logic-flags] "XOR64mi8" [u64 xor logic-flags]}
+        [base scale index disp seg b] (alu-memory T (ea base scale index disp seg) b op flags))
+  ;; adc and sbb under a lock are left out: no operation adds the carry in one access
+  (rows [T op flags] {"ADD8mr" [u8 add add-flags] "ADD8mi" [u8 add add-flags] "ADD16mr" [u16 add add-flags] "ADD16mi" [u16 add add-flags]
+                      "ADD16mi8" [u16 add add-flags] "ADD32mr" [u32 add add-flags] "ADD32mi" [u32 add add-flags]
+                      "ADD32mi8" [u32 add add-flags] "ADD64mr" [u64 add add-flags] "ADD64mi32" [u64 add add-flags]
+                      "ADD64mi8" [u64 add add-flags] "SUB8mr" [u8 sub sub-flags] "SUB8mi" [u8 sub sub-flags] "SUB16mr" [u16 sub sub-flags]
+                      "SUB16mi" [u16 sub sub-flags] "SUB16mi8" [u16 sub sub-flags] "SUB32mr" [u32 sub sub-flags]
+                      "SUB32mi" [u32 sub sub-flags] "SUB32mi8" [u32 sub sub-flags] "SUB64mr" [u64 sub sub-flags]
+                      "SUB64mi32" [u64 sub sub-flags] "SUB64mi8" [u64 sub sub-flags] "AND8mr" [u8 and logic-flags]
+                      "AND8mi" [u8 and logic-flags] "AND16mr" [u16 and logic-flags] "AND16mi" [u16 and logic-flags]
+                      "AND16mi8" [u16 and logic-flags] "AND32mr" [u32 and logic-flags] "AND32mi" [u32 and logic-flags]
+                      "AND32mi8" [u32 and logic-flags] "AND64mr" [u64 and logic-flags] "AND64mi32" [u64 and logic-flags]
+                      "AND64mi8" [u64 and logic-flags] "OR8mr" [u8 or logic-flags] "OR8mi" [u8 or logic-flags]
+                      "OR16mr" [u16 or logic-flags] "OR16mi" [u16 or logic-flags] "OR16mi8" [u16 or logic-flags]
+                      "OR32mr" [u32 or logic-flags] "OR32mi" [u32 or logic-flags] "OR32mi8" [u32 or logic-flags]
+                      "OR64mr" [u64 or logic-flags] "OR64mi32" [u64 or logic-flags] "OR64mi8" [u64 or logic-flags]
+                      "XOR8mr" [u8 xor logic-flags] "XOR8mi" [u8 xor logic-flags] "XOR16mr" [u16 xor logic-flags]
+                      "XOR16mi" [u16 xor logic-flags] "XOR16mi8" [u16 xor logic-flags] "XOR32mr" [u32 xor logic-flags]
+                      "XOR32mi" [u32 xor logic-flags] "XOR32mi8" [u32 xor logic-flags] "XOR64mr" [u64 xor logic-flags]
+                      "XOR64mi32" [u64 xor logic-flags] "XOR64mi8" [u64 xor logic-flags]}
+        [base scale index disp seg b] {:mods [lock]} (alu-locked T (ea base scale index disp seg) b op flags))
+  ;; the accumulator and an immediate
+  (rows [op flags] {"ADD8i8" [add add-flags] "ADC8i8" [adc adc-flags] "SUB8i8" [sub sub-flags] "SBB8i8" [sbb sbb-flags]
+                    "AND8i8" [and logic-flags] "OR8i8" [or logic-flags] "XOR8i8" [xor logic-flags]} [b] (alu u8 AL AL b op flags))
+  (rows [op flags] {"ADD16i16" [add add-flags] "ADC16i16" [adc adc-flags] "SUB16i16" [sub sub-flags] "SBB16i16" [sbb sbb-flags]
+                    "AND16i16" [and logic-flags] "OR16i16" [or logic-flags] "XOR16i16" [xor logic-flags]} [b] (alu u16 AX AX b op flags))
+  (rows [op flags] {"ADD32i32" [add add-flags] "ADC32i32" [adc adc-flags] "SUB32i32" [sub sub-flags] "SBB32i32" [sbb sbb-flags]
+                    "AND32i32" [and logic-flags] "OR32i32" [or logic-flags] "XOR32i32" [xor logic-flags]} [b] (alu u32 EAX EAX b op flags))
+  (rows [op flags] {"ADD64i32" [add add-flags] "ADC64i32" [adc adc-flags] "SUB64i32" [sub sub-flags] "SBB64i32" [sbb sbb-flags]
+                    "AND64i32" [and logic-flags] "OR64i32" [or logic-flags] "XOR64i32" [xor logic-flags]} [b] (alu u64 RAX RAX b op flags))
+
+  ;; ---- the flags alone: cmp, test
+  (rows [T op flags] {"CMP8rr" [u8 sub sub-flags] "CMP8rr_REV" [u8 sub sub-flags] "CMP8ri" [u8 sub sub-flags]
+                      "CMP16rr" [u16 sub sub-flags] "CMP16rr_REV" [u16 sub sub-flags] "CMP16ri" [u16 sub sub-flags]
+                      "CMP16ri8" [u16 sub sub-flags] "CMP32rr" [u32 sub sub-flags] "CMP32rr_REV" [u32 sub sub-flags]
+                      "CMP32ri" [u32 sub sub-flags] "CMP32ri8" [u32 sub sub-flags] "CMP64rr" [u64 sub sub-flags]
+                      "CMP64rr_REV" [u64 sub sub-flags] "CMP64ri32" [u64 sub sub-flags] "CMP64ri8" [u64 sub sub-flags]
+                      "TEST8rr" [u8 and logic-flags] "TEST8ri" [u8 and logic-flags] "TEST16rr" [u16 and logic-flags]
+                      "TEST16ri" [u16 and logic-flags] "TEST32rr" [u32 and logic-flags] "TEST32ri" [u32 and logic-flags]
+                      "TEST64rr" [u64 and logic-flags] "TEST64ri32" [u64 and logic-flags]}
+        [a b] (test T a b op flags))
+  (rows [T] {"CMP8rm" [u8] "CMP16rm" [u16] "CMP32rm" [u32] "CMP64rm" [u64]}
+        [a base scale index disp seg] (let b (ld T (ea base scale index disp seg))) (test T a b sub sub-flags))
+  (rows [T op flags] {"CMP8mr" [u8 sub sub-flags] "CMP8mi" [u8 sub sub-flags] "CMP16mr" [u16 sub sub-flags] "CMP16mi" [u16 sub sub-flags]
+                      "CMP16mi8" [u16 sub sub-flags] "CMP32mr" [u32 sub sub-flags] "CMP32mi" [u32 sub sub-flags]
+                      "CMP32mi8" [u32 sub sub-flags] "CMP64mr" [u64 sub sub-flags] "CMP64mi32" [u64 sub sub-flags]
+                      "CMP64mi8" [u64 sub sub-flags] "TEST8mr" [u8 and logic-flags] "TEST8mi" [u8 and logic-flags]
+                      "TEST16mr" [u16 and logic-flags] "TEST16mi" [u16 and logic-flags] "TEST32mr" [u32 and logic-flags]
+                      "TEST32mi" [u32 and logic-flags] "TEST64mr" [u64 and logic-flags] "TEST64mi32" [u64 and logic-flags]}
+        [base scale index disp seg b] (let a (ld T (ea base scale index disp seg))) (test T a b op flags))
+  (rows [op flags] {"CMP8i8" [sub sub-flags] "TEST8i8" [and logic-flags]} [b] (test u8 AL b op flags))
+  (rows [op flags] {"CMP16i16" [sub sub-flags] "TEST16i16" [and logic-flags]} [b] (test u16 AX b op flags))
+  (rows [op flags] {"CMP32i32" [sub sub-flags] "TEST32i32" [and logic-flags]} [b] (test u32 EAX b op flags))
+  (rows [op flags] {"CMP64i32" [sub sub-flags] "TEST64i32" [and logic-flags]} [b] (test u64 RAX b op flags))
+
+  ;; ---- one operand: inc and dec leave CF
+  (rows [T op flags] {"INC8r" [u8 add sum-flags] "INC16r" [u16 add sum-flags] "INC32r" [u32 add sum-flags] "INC64r" [u64 add sum-flags]
+                      "DEC8r" [u8 sub difference-flags] "DEC16r" [u16 sub difference-flags] "DEC32r" [u32 sub difference-flags]
+                      "DEC64r" [u64 sub difference-flags]}
+        [d a] (alu T d a 1 op flags))
+  (rows [T op flags] {"INC8m" [u8 add sum-flags] "INC16m" [u16 add sum-flags] "INC32m" [u32 add sum-flags] "INC64m" [u64 add sum-flags]
+                      "DEC8m" [u8 sub difference-flags] "DEC16m" [u16 sub difference-flags] "DEC32m" [u32 sub difference-flags]
+                      "DEC64m" [u64 sub difference-flags]}
+        [base scale index disp seg] (alu-memory T (ea base scale index disp seg) 1 op flags))
+  (rows [T op flags] {"INC8m" [u8 add sum-flags] "INC16m" [u16 add sum-flags] "INC32m" [u32 add sum-flags] "INC64m" [u64 add sum-flags]
+                      "DEC8m" [u8 sub difference-flags] "DEC16m" [u16 sub difference-flags] "DEC32m" [u32 sub difference-flags]
+                      "DEC64m" [u64 sub difference-flags]}
+        [base scale index disp seg] {:mods [lock]} (alu-locked T (ea base scale index disp seg) 1 op flags))
+  (rows [T] {"NEG8r" [u8] "NEG16r" [u16] "NEG32r" [u32] "NEG64r" [u64]} [d a] (alu T d 0 a sub sub-flags))
+  (rows [T] {"NEG8m" [u8] "NEG16m" [u16] "NEG32m" [u32] "NEG64m" [u64]} [base scale index disp seg]
+        (let p (ea base scale index disp seg)) (let a (ld T p)) (let r (neg T a)) (st T p r) (sub-flags T 0 a r))
+  (rows [T] {"NOT8r" [u8] "NOT16r" [u16] "NOT32r" [u32] "NOT64r" [u64]} [d a] (set d (not T a)))
+  (rows [T] {"NOT8m" [u8] "NOT16m" [u16] "NOT32m" [u32] "NOT64m" [u64]} [base scale index disp seg]
+        (let p (ea base scale index disp seg)) (st T p (not T (ld T p))))
+
+  ;; ---- moves
+  (rows [T] {"MOV8rr" [u8] "MOV8rr_REV" [u8] "MOV8ri" [u8] "MOV16rr" [u16] "MOV16rr_REV" [u16] "MOV16ri" [u16] "MOV32rr" [u32]
+             "MOV32rr_REV" [u32] "MOV32ri" [u32] "MOV64rr" [u64] "MOV64rr_REV" [u64] "MOV64ri" [u64] "MOV64ri32" [u64]}
+        [d a] (set d (cv T a)))
+  (rows [T] {"MOV8rm" [u8] "MOV16rm" [u16] "MOV32rm" [u32] "MOV64rm" [u64]}
+        [d base scale index disp seg] (set d (ld T (ea base scale index disp seg))))
+  (rows [T] {"MOV8mr" [u8] "MOV8mi" [u8] "MOV16mr" [u16] "MOV16mi" [u16] "MOV32mr" [u32] "MOV32mi" [u32] "MOV64mr" [u64] "MOV64mi32" [u64]}
+        [base scale index disp seg a] (st T (ea base scale index disp seg) a))
+  (rows [F] {"MOVZX16rr8" [u8] "MOVZX32rr8" [u8] "MOVZX64rr8" [u8] "MOVZX32rr16" [u16] "MOVZX64rr16" [u16] "MOVSX16rr8" [i8]
+             "MOVSX32rr8" [i8] "MOVSX64rr8" [i8] "MOVSX32rr16" [i16] "MOVSX64rr16" [i16] "MOVSX64rr32" [i32]}
+        [d a] (set d (cv F a)))
+  (rows [F] {"MOVZX16rm8" [u8] "MOVZX32rm8" [u8] "MOVZX64rm8" [u8] "MOVZX32rm16" [u16] "MOVZX64rm16" [u16] "MOVSX16rm8" [i8]
+             "MOVSX32rm8" [i8] "MOVSX64rm8" [i8] "MOVSX32rm16" [i16] "MOVSX64rm16" [i16] "MOVSX64rm32" [i32]}
+        [d base scale index disp seg] (set d (ld F (ea base scale index disp seg))))
+  ;; lea reads no memory, and no segment
+  (row ["LEA16r" "LEA64_32r" "LEA64r"] [d base scale index disp _] (set d (offset base scale index disp)))
+  (rows [T] {"CMOV16rr" [u16] "CMOV32rr" [u32] "CMOV64rr" [u64]} [d a b c] (set d (cv T (if (cc c) b a))))
+  (rows [T] {"CMOV16rm" [u16] "CMOV32rm" [u32] "CMOV64rm" [u64]}
+        [d a base scale index disp seg c] (let b (ld T (ea base scale index disp seg))) (set d (if (cc c) b (cv T a))))
+  (row ["SETCCr"] [d c] (set d (cc c)))
+  (row ["SETCCm"] [base scale index disp seg c] (st u8 (ea base scale index disp seg) (cc c)))
+  (row ["XCHG8rr" "XCHG16rr" "XCHG32rr" "XCHG64rr"] [d e a b] (set d b) (set e a))
+  (row ["XCHG16ar"] [d a] (set d AX) (set AX a))
+  (row ["XCHG32ar"] [d a] (set d EAX) (set EAX a))
+  (row ["XCHG64ar"] [d a] (set d RAX) (set RAX a))
+  ;; an exchange with memory locks without the prefix
+  (rows [T] {"XCHG8rm" [u8] "XCHG16rm" [u16] "XCHG32rm" [u32] "XCHG64rm" [u64]}
+        [d a base scale index disp seg] (let v (rmw xchg T seq_cst (ea base scale index disp seg) a)) (set d v))
+  (rows [T] {"XCHG8rm" [u8] "XCHG16rm" [u16] "XCHG32rm" [u32] "XCHG64rm" [u64]}
+        [d a base scale index disp seg] {:mods [lock]} (let v (rmw xchg T seq_cst (ea base scale index disp seg) a)) (set d v))
+  (rows [T] {"XADD8rr" [u8] "XADD16rr" [u16] "XADD32rr" [u32] "XADD64rr" [u64]}
+        [d e a b] (let r (add T a b)) (set e a) (set d r) (add-flags T a b r))
+  (rows [T] {"XADD8rm" [u8] "XADD16rm" [u16] "XADD32rm" [u32] "XADD64rm" [u64]} [d b base scale index disp seg]
+        (let p (ea base scale index disp seg)) (let a (ld T p)) (let r (add T a b)) (st T p r) (set d a) (add-flags T a b r))
+  (rows [T] {"XADD8rm" [u8] "XADD16rm" [u16] "XADD32rm" [u32] "XADD64rm" [u64]} [d b base scale index disp seg] {:mods [lock]}
+        (let a (rmw add T seq_cst (ea base scale index disp seg) b)) (set d a) (add-flags T a b (add T a b)))
+  (row ["CMPXCHG8rm"] [base scale index disp seg b] (cmpxchg-memory u8 AL (ea base scale index disp seg) b))
+  (row ["CMPXCHG16rm"] [base scale index disp seg b] (cmpxchg-memory u16 AX (ea base scale index disp seg) b))
+  (row ["CMPXCHG32rm"] [base scale index disp seg b] (cmpxchg-memory u32 EAX (ea base scale index disp seg) b))
+  (row ["CMPXCHG64rm"] [base scale index disp seg b] (cmpxchg-memory u64 RAX (ea base scale index disp seg) b))
+  (row ["CMPXCHG8rm"] [base scale index disp seg b] {:mods [lock]} (cmpxchg-locked u8 AL (ea base scale index disp seg) b))
+  (row ["CMPXCHG16rm"] [base scale index disp seg b] {:mods [lock]} (cmpxchg-locked u16 AX (ea base scale index disp seg) b))
+  (row ["CMPXCHG32rm"] [base scale index disp seg b] {:mods [lock]} (cmpxchg-locked u32 EAX (ea base scale index disp seg) b))
+  (row ["CMPXCHG64rm"] [base scale index disp seg b] {:mods [lock]} (cmpxchg-locked u64 RAX (ea base scale index disp seg) b))
+  (row ["CBW"] [] (set AX (cv i8 AL)))
+  (row ["CWDE"] [] (set EAX (cv i16 AX)))
+  (row ["CDQE"] [] (set RAX (cv i32 EAX)))
+  (row ["CWD"] [] (set DX (shr i16 AX 15)))
+  (row ["CDQ"] [] (set EDX (shr i32 EAX 31)))
+  (row ["CQO"] [] (set RDX (shr i64 RAX 63)))
+  (row ["BSWAP32r"] [d a] (set d (swapped-32 a)))
+  (row ["BSWAP64r"] [d a] (let l (swapped-32 a)) (let h (swapped-32 (shr u64 a 32))) (set d (or u64 (shl u64 l 32) h)))
+
+  ;; ---- shifts and rotations: by 1, by an immediate, by CL
+  (rows [T S m value flags] {"SHL8ri" [u8 i8 31 shl-value shl-flags] "SHL16ri" [u16 i16 31 shl-value shl-flags]
+                             "SHL32ri" [u32 i32 31 shl-value shl-flags] "SHL64ri" [u64 i64 63 shl-value shl-flags]
+                             "SHR8ri" [u8 i8 31 shr-value shr-flags] "SHR16ri" [u16 i16 31 shr-value shr-flags]
+                             "SHR32ri" [u32 i32 31 shr-value shr-flags] "SHR64ri" [u64 i64 63 shr-value shr-flags]
+                             "SAR8ri" [u8 i8 31 sar-value sar-flags] "SAR16ri" [u16 i16 31 sar-value sar-flags]
+                             "SAR32ri" [u32 i32 31 sar-value sar-flags] "SAR64ri" [u64 i64 63 sar-value sar-flags]}
+        [d a k] (shift T S m d a k value flags))
+  (rows [T S m value flags] {"SHL8r1" [u8 i8 31 shl-value shl-flags] "SHL16r1" [u16 i16 31 shl-value shl-flags]
+                             "SHL32r1" [u32 i32 31 shl-value shl-flags] "SHL64r1" [u64 i64 63 shl-value shl-flags]
+                             "SHR8r1" [u8 i8 31 shr-value shr-flags] "SHR16r1" [u16 i16 31 shr-value shr-flags]
+                             "SHR32r1" [u32 i32 31 shr-value shr-flags] "SHR64r1" [u64 i64 63 shr-value shr-flags]
+                             "SAR8r1" [u8 i8 31 sar-value sar-flags] "SAR16r1" [u16 i16 31 sar-value sar-flags]
+                             "SAR32r1" [u32 i32 31 sar-value sar-flags] "SAR64r1" [u64 i64 63 sar-value sar-flags]}
+        [d a] (shift T S m d a 1 value flags))
+  (rows [T S m value flags] {"SHL8rCL" [u8 i8 31 shl-value shl-flags] "SHL16rCL" [u16 i16 31 shl-value shl-flags]
+                             "SHL32rCL" [u32 i32 31 shl-value shl-flags] "SHL64rCL" [u64 i64 63 shl-value shl-flags]
+                             "SHR8rCL" [u8 i8 31 shr-value shr-flags] "SHR16rCL" [u16 i16 31 shr-value shr-flags]
+                             "SHR32rCL" [u32 i32 31 shr-value shr-flags] "SHR64rCL" [u64 i64 63 shr-value shr-flags]
+                             "SAR8rCL" [u8 i8 31 sar-value sar-flags] "SAR16rCL" [u16 i16 31 sar-value sar-flags]
+                             "SAR32rCL" [u32 i32 31 sar-value sar-flags] "SAR64rCL" [u64 i64 63 sar-value sar-flags]}
+        [d a] (shift T S m d a CL value flags))
+  (rows [T S m value flags] {"SHL8mi" [u8 i8 31 shl-value shl-flags] "SHL16mi" [u16 i16 31 shl-value shl-flags]
+                             "SHL32mi" [u32 i32 31 shl-value shl-flags] "SHL64mi" [u64 i64 63 shl-value shl-flags]
+                             "SHR8mi" [u8 i8 31 shr-value shr-flags] "SHR16mi" [u16 i16 31 shr-value shr-flags]
+                             "SHR32mi" [u32 i32 31 shr-value shr-flags] "SHR64mi" [u64 i64 63 shr-value shr-flags]
+                             "SAR8mi" [u8 i8 31 sar-value sar-flags] "SAR16mi" [u16 i16 31 sar-value sar-flags]
+                             "SAR32mi" [u32 i32 31 sar-value sar-flags] "SAR64mi" [u64 i64 63 sar-value sar-flags]}
+        [base scale index disp seg k] (shift-memory T S m (ea base scale index disp seg) k value flags))
+  (rows [T S m value flags] {"SHL8m1" [u8 i8 31 shl-value shl-flags] "SHL16m1" [u16 i16 31 shl-value shl-flags]
+                             "SHL32m1" [u32 i32 31 shl-value shl-flags] "SHL64m1" [u64 i64 63 shl-value shl-flags]
+                             "SHR8m1" [u8 i8 31 shr-value shr-flags] "SHR16m1" [u16 i16 31 shr-value shr-flags]
+                             "SHR32m1" [u32 i32 31 shr-value shr-flags] "SHR64m1" [u64 i64 63 shr-value shr-flags]
+                             "SAR8m1" [u8 i8 31 sar-value sar-flags] "SAR16m1" [u16 i16 31 sar-value sar-flags]
+                             "SAR32m1" [u32 i32 31 sar-value sar-flags] "SAR64m1" [u64 i64 63 sar-value sar-flags]}
+        [base scale index disp seg] (shift-memory T S m (ea base scale index disp seg) 1 value flags))
+  (rows [T S m value flags] {"SHL8mCL" [u8 i8 31 shl-value shl-flags] "SHL16mCL" [u16 i16 31 shl-value shl-flags]
+                             "SHL32mCL" [u32 i32 31 shl-value shl-flags] "SHL64mCL" [u64 i64 63 shl-value shl-flags]
+                             "SHR8mCL" [u8 i8 31 shr-value shr-flags] "SHR16mCL" [u16 i16 31 shr-value shr-flags]
+                             "SHR32mCL" [u32 i32 31 shr-value shr-flags] "SHR64mCL" [u64 i64 63 shr-value shr-flags]
+                             "SAR8mCL" [u8 i8 31 sar-value sar-flags] "SAR16mCL" [u16 i16 31 sar-value sar-flags]
+                             "SAR32mCL" [u32 i32 31 sar-value sar-flags] "SAR64mCL" [u64 i64 63 sar-value sar-flags]}
+        [base scale index disp seg] (shift-memory T S m (ea base scale index disp seg) CL value flags))
+  (rows [T m value flags] {"ROL8ri" [u8 31 rol-value rol-flags] "ROL16ri" [u16 31 rol-value rol-flags]
+                           "ROL32ri" [u32 31 rol-value rol-flags] "ROL64ri" [u64 63 rol-value rol-flags]
+                           "ROR8ri" [u8 31 ror-value ror-flags] "ROR16ri" [u16 31 ror-value ror-flags]
+                           "ROR32ri" [u32 31 ror-value ror-flags] "ROR64ri" [u64 63 ror-value ror-flags]}
+        [d a k] (rotate T m d a k value flags))
+  (rows [T m value flags] {"ROL8r1" [u8 31 rol-value rol-flags] "ROL16r1" [u16 31 rol-value rol-flags]
+                           "ROL32r1" [u32 31 rol-value rol-flags] "ROL64r1" [u64 63 rol-value rol-flags]
+                           "ROR8r1" [u8 31 ror-value ror-flags] "ROR16r1" [u16 31 ror-value ror-flags]
+                           "ROR32r1" [u32 31 ror-value ror-flags] "ROR64r1" [u64 63 ror-value ror-flags]}
+        [d a] (rotate T m d a 1 value flags))
+  (rows [T m value flags] {"ROL8rCL" [u8 31 rol-value rol-flags] "ROL16rCL" [u16 31 rol-value rol-flags]
+                           "ROL32rCL" [u32 31 rol-value rol-flags] "ROL64rCL" [u64 63 rol-value rol-flags]
+                           "ROR8rCL" [u8 31 ror-value ror-flags] "ROR16rCL" [u16 31 ror-value ror-flags]
+                           "ROR32rCL" [u32 31 ror-value ror-flags] "ROR64rCL" [u64 63 ror-value ror-flags]}
+        [d a] (rotate T m d a CL value flags))
+  (rows [T m value flags] {"ROL8mi" [u8 31 rol-value rol-flags] "ROL16mi" [u16 31 rol-value rol-flags]
+                           "ROL32mi" [u32 31 rol-value rol-flags] "ROL64mi" [u64 63 rol-value rol-flags]
+                           "ROR8mi" [u8 31 ror-value ror-flags] "ROR16mi" [u16 31 ror-value ror-flags]
+                           "ROR32mi" [u32 31 ror-value ror-flags] "ROR64mi" [u64 63 ror-value ror-flags]}
+        [base scale index disp seg k] (rotate-memory T m (ea base scale index disp seg) k value flags))
+  (rows [T value out] {"SHLD32rri8" [u32 shld-value shld-out] "SHLD64rri8" [u64 shld-value shld-out]
+                       "SHRD32rri8" [u32 shrd-value shrd-out] "SHRD64rri8" [u64 shrd-value shrd-out]}
+        [d a b k] (double T d a b k value out))
+  (rows [T value out] {"SHLD32rrCL" [u32 shld-value shld-out] "SHLD64rrCL" [u64 shld-value shld-out]
+                       "SHRD32rrCL" [u32 shrd-value shrd-out] "SHRD64rrCL" [u64 shrd-value shrd-out]}
+        [d a b] (double T d a b CL value out))
+  (rows [T value out] {"SHLD32mri8" [u32 shld-value shld-out] "SHLD64mri8" [u64 shld-value shld-out]
+                       "SHRD32mri8" [u32 shrd-value shrd-out] "SHRD64mri8" [u64 shrd-value shrd-out]}
+        [base scale index disp seg b k] (double-memory T (ea base scale index disp seg) b k value out))
+
+  ;; ---- single bits
+  (rows [T] {"BT16rr" [u16] "BT16ri8" [u16] "BT32rr" [u32] "BT32ri8" [u32] "BT64rr" [u64] "BT64ri8" [u64]} [a n] (bit-flags T a n))
+  (rows [T op] {"BTS16rr" [u16 bts-value] "BTS16ri8" [u16 bts-value] "BTS32rr" [u32 bts-value] "BTS32ri8" [u32 bts-value]
+                "BTS64rr" [u64 bts-value] "BTS64ri8" [u64 bts-value] "BTR16rr" [u16 btr-value] "BTR16ri8" [u16 btr-value]
+                "BTR32rr" [u32 btr-value] "BTR32ri8" [u32 btr-value] "BTR64rr" [u64 btr-value] "BTR64ri8" [u64 btr-value]
+                "BTC16rr" [u16 btc-value] "BTC16ri8" [u16 btc-value] "BTC32rr" [u32 btc-value] "BTC32ri8" [u32 btc-value]
+                "BTC64rr" [u64 btc-value] "BTC64ri8" [u64 btc-value]}
+        [d a n] (set d (op T a (one T n))) (bit-flags T a n))
+  (rows [T] {"BT16mi8" [u16] "BT32mi8" [u32] "BT64mi8" [u64]}
+        [base scale index disp seg n] (let a (ld T (ea base scale index disp seg))) (bit-flags T a n))
+  (rows [T op] {"BTS16mi8" [u16 bts-value] "BTS32mi8" [u32 bts-value] "BTS64mi8" [u64 bts-value] "BTR16mi8" [u16 btr-value]
+                "BTR32mi8" [u32 btr-value] "BTR64mi8" [u64 btr-value] "BTC16mi8" [u16 btc-value] "BTC32mi8" [u32 btc-value]
+                "BTC64mi8" [u64 btc-value]}
+        [base scale index disp seg n]
+        (let p (ea base scale index disp seg)) (let a (ld T p)) (st T p (op T a (one T n))) (bit-flags T a n))
+  (rows [T op] {"BTS16mi8" [u16 or] "BTS32mi8" [u32 or] "BTS64mi8" [u64 or] "BTC16mi8" [u16 xor] "BTC32mi8" [u32 xor] "BTC64mi8" [u64 xor]}
+        [base scale index disp seg n] {:mods [lock]} (let a (rmw op T seq_cst (ea base scale index disp seg) (one T n))) (bit-flags T a n))
+  (rows [T] {"BTR16mi8" [u16] "BTR32mi8" [u32] "BTR64mi8" [u64]} [base scale index disp seg n] {:mods [lock]}
+        (let a (rmw and T seq_cst (ea base scale index disp seg) (not T (one T n)))) (bit-flags T a n))
+  (rows [T S] {"BT32mr" [u32 i32] "BT64mr" [u64 i64]}
+        [base scale index disp seg n] (let a (ld T (bit-word T S (ea base scale index disp seg) n))) (bit-flags T a n))
+  (rows [T S op] {"BTS32mr" [u32 i32 bts-value] "BTS64mr" [u64 i64 bts-value] "BTR32mr" [u32 i32 btr-value] "BTR64mr" [u64 i64 btr-value]
+                  "BTC32mr" [u32 i32 btc-value] "BTC64mr" [u64 i64 btc-value]}
+        [base scale index disp seg n]
+        (let p (bit-word T S (ea base scale index disp seg) n)) (let a (ld T p)) (st T p (op T a (one T n))) (bit-flags T a n))
+  ;; of 0, bsf and bsr set ZF and leave no defined value
+  (rows [T] {"BSF16rr" [u16] "BSF32rr" [u32] "BSF64rr" [u64]} [d _ a]
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (ctz T a)) (when (eq T a 0) (undef d)))
+  (rows [T] {"BSR16rr" [u16] "BSR32rr" [u32] "BSR64rr" [u64]} [d _ a]
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (sub u32 (sub u32 (bits T) 1) (clz T a))) (when (eq T a 0) (undef d)))
+  (rows [T] {"BSF16rm" [u16] "BSF32rm" [u32] "BSF64rm" [u64]} [d _ base scale index disp seg]
+        (let a (ld T (ea base scale index disp seg)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (ctz T a)) (when (eq T a 0) (undef d)))
+  (rows [T] {"BSR16rm" [u16] "BSR32rm" [u32] "BSR64rm" [u64]} [d _ base scale index disp seg]
+        (let a (ld T (ea base scale index disp seg)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (sub u32 (sub u32 (bits T) 1) (clz T a))) (when (eq T a 0) (undef d)))
+  (rows [T op] {"TZCNT16rr" [u16 ctz] "TZCNT32rr" [u32 ctz] "TZCNT64rr" [u64 ctz] "LZCNT16rr" [u16 clz] "LZCNT32rr" [u32 clz] "LZCNT64rr" [u64 clz]}
+        [d a] (let r (op T a)) (set d r) (set CF (eq T a 0)) (set ZF (eq T r 0)) (undef OF SF AF PF))
+  (rows [T] {"POPCNT16rr" [u16] "POPCNT32rr" [u32] "POPCNT64rr" [u64]}
+        [d a] (set d (popcnt T a)) (set ZF (eq T a 0)) (set CF 0) (set OF 0) (set SF 0) (set AF 0) (set PF 0))
+
+  ;; ---- products and quotients
+  (rows [S] {"IMUL16rr" [i16] "IMUL32rr" [i32]} [d a b] (imul S d a b))
+  (row ["IMUL64rr"] [d a b] (imul-64 d a b))
+  (rows [S] {"IMUL16rri" [i16] "IMUL16rri8" [i16] "IMUL32rri" [i32] "IMUL32rri8" [i32]} [d a b] (imul S d a b))
+  (row ["IMUL64rri32" "IMUL64rri8"] [d a b] (imul-64 d a b))
+  (rows [T S] {"IMUL16rm" [u16 i16] "IMUL32rm" [u32 i32]} [d a base scale index disp seg]
+        (let b (ld T (ea base scale index disp seg))) (imul S d a b))
+  (row ["IMUL64rm"] [d a base scale index disp seg] (let b (ld u64 (ea base scale index disp seg))) (imul-64 d a b))
+  (rows [T S] {"IMUL16rmi" [u16 i16] "IMUL16rmi8" [u16 i16] "IMUL32rmi" [u32 i32] "IMUL32rmi8" [u32 i32]} [d base scale index disp seg b]
+        (let a (ld T (ea base scale index disp seg))) (imul S d a b))
+  (row ["IMUL64rmi32" "IMUL64rmi8"] [d base scale index disp seg b] (let a (ld u64 (ea base scale index disp seg))) (imul-64 d a b))
+  (rows [mul S] {"MUL8r" [mul-8 u8] "MUL16r" [mul-16 u16] "MUL32r" [mul-32 u32] "MUL64r" [mul-64 u64]
+                 "IMUL8r" [mul-8 i8] "IMUL16r" [mul-16 i16] "IMUL32r" [mul-32 i32] "IMUL64r" [mul-64 i64]} [b] (mul S b))
+  (rows [mul S] {"MUL8m" [mul-8 u8] "MUL16m" [mul-16 u16] "MUL32m" [mul-32 u32] "MUL64m" [mul-64 u64]
+                 "IMUL8m" [mul-8 i8] "IMUL16m" [mul-16 i16] "IMUL32m" [mul-32 i32] "IMUL64m" [mul-64 i64]}
+        [base scale index disp seg] (let b (ld S (ea base scale index disp seg))) (mul S b))
+  (row ["DIV8r"] [b] (divide u8 AX b AL AH))
+  (row ["DIV16r"] [b] (divide u16 (or u64 (shl u64 DX 16) AX) b AX DX))
+  (row ["DIV32r"] [b] (divide u32 (or u64 (shl u64 EDX 32) EAX) b EAX EDX))
+  (row ["DIV64r"] [b] (divide-64 b))
+  (row ["DIV8m"] [base scale index disp seg] (let b (ld u8 (ea base scale index disp seg))) (divide u8 AX b AL AH))
+  (row ["DIV16m"] [base scale index disp seg] (let b (ld u16 (ea base scale index disp seg))) (divide u16 (or u64 (shl u64 DX 16) AX) b AX DX))
+  (row ["DIV32m"] [base scale index disp seg] (let b (ld u32 (ea base scale index disp seg))) (divide u32 (or u64 (shl u64 EDX 32) EAX) b EAX EDX))
+  (row ["DIV64m"] [base scale index disp seg] (divide-64 (ld u64 (ea base scale index disp seg))))
+  (row ["IDIV8r"] [b] (divide-signed u8 i8 (cv i16 AX) b AL AH))
+  (row ["IDIV16r"] [b] (divide-signed u16 i16 (cv i32 (or u32 (shl u32 DX 16) AX)) b AX DX))
+  (row ["IDIV32r"] [b] (divide-signed u32 i32 (or u64 (shl u64 EDX 32) EAX) b EAX EDX))
+  (row ["IDIV64r"] [b] (divide-signed-64 b))
+  (row ["IDIV8m"] [base scale index disp seg] (let b (ld u8 (ea base scale index disp seg))) (divide-signed u8 i8 (cv i16 AX) b AL AH))
+  (row ["IDIV16m"] [base scale index disp seg]
+       (let b (ld u16 (ea base scale index disp seg))) (divide-signed u16 i16 (cv i32 (or u32 (shl u32 DX 16) AX)) b AX DX))
+  (row ["IDIV32m"] [base scale index disp seg]
+       (let b (ld u32 (ea base scale index disp seg))) (divide-signed u32 i32 (or u64 (shl u64 EDX 32) EAX) b EAX EDX))
+  (row ["IDIV64m"] [base scale index disp seg] (divide-signed-64 (ld u64 (ea base scale index disp seg))))
+
+  ;; ---- the stack and control
+  (row ["PUSH64r" "PUSH64rmr" "PUSH64i8" "PUSH64i32"] [a] (push a))
+  (row ["PUSH64rmm"] [base scale index disp seg] (let v (ld u64 (ea base scale index disp seg))) (push v))
+  (row ["POP64r" "POP64rmr"] [d] (let v (ld u64 RSP)) (set RSP (add u64 RSP 8)) (set d v))
+  ;; an address over RSP is of the RSP after the pop
+  (row ["POP64rmm"] [RSP scale index disp seg]
+       (let v (ld u64 RSP)) (st u64 (ea RSP scale index (add u64 disp 8) seg) v) (set RSP (add u64 RSP 8)))
+  (row ["POP64rmm"] [base scale index disp seg] (let v (ld u64 RSP)) (st u64 (ea base scale index disp seg) v) (set RSP (add u64 RSP 8)))
+  (row ["LEAVE64"] [] (let v (ld u64 RBP)) (set RSP (add u64 RBP 8)) (set RBP v))
+  (row ["JCC_1" "JCC_4"] [to c] (br (cc c) to))
+  (row ["JRCXZ"] [to] (br (eq u64 RCX 0) to))
+  (row ["JMP_1" "JMP_4"] [to] (goto to))
+  (row ["JMP64r"] [a] (goto a))
+  (row ["JMP64r"] [a] {:mods [notrack]} (goto a))
+  (row ["JMP64m"] [base scale index disp seg] (goto (ld u64 (ea base scale index disp seg))))
+  (row ["JMP64m"] [base scale index disp seg] {:mods [notrack]} (goto (ld u64 (ea base scale index disp seg))))
+  (row ["CALL64pcrel32"] [to] (push next) (call to))
+  (row ["CALL64pcrel32"] [to] {:mods [addr32]} (push next) (call to))
+  (row ["CALL64r"] [a] (call-to a))
+  (row ["CALL64m"] [base scale index disp seg] (call-to (ld u64 (ea base scale index disp seg))))
+  (row ["RET64"] [] (set RSP (add u64 RSP 8)) (ret (ld u64 RSP)))
+  (row ["RET64"] [] {:mods [rep]} (set RSP (add u64 RSP 8)) (ret (ld u64 RSP)))
+  (row ["RETI64"] [n] (set RSP (add u64 (add u64 RSP 8) n)) (ret (ld u64 RSP)))
+
+  ;; ---- strings
+  (row ["STOSB"] [RDI] (stos u8 AL))
+  (row ["STOSW"] [RDI] (stos u16 AX))
+  (row ["STOSL"] [RDI] (stos u32 EAX))
+  (row ["STOSQ"] [RDI] (stos u64 RAX))
+  (row ["STOSB"] [RDI] {:mods [rep]} (rep-stos u8 AL))
+  (row ["STOSW"] [RDI] {:mods [rep]} (rep-stos u16 AX))
+  (row ["STOSL"] [RDI] {:mods [rep]} (rep-stos u32 EAX))
+  (row ["STOSQ"] [RDI] {:mods [rep]} (rep-stos u64 RAX))
+  (rows [T] {"MOVSB" [u8] "MOVSW" [u16] "MOVSL" [u32] "MOVSQ" [u64]} [RDI RSI seg]
+        (st T RDI (ld T (add u64 seg RSI))) (set RDI (add u64 RDI (step T))) (set RSI (add u64 RSI (step T))))
+  (rows [T] {"MOVSB" [u8] "MOVSW" [u16] "MOVSL" [u32] "MOVSQ" [u64]} [RDI RSI seg] {:mods [rep]}
+        (let p RDI) (let q RSI) (let n RCX)
+        (while (ne u64 n 0) (st T p (ld T (add u64 seg q))) (set p (add u64 p (step T))) (set q (add u64 q (step T))) (set n (sub u64 n 1)))
+        (set RDI p) (set RSI q) (set RCX 0))
+  (row ["SCASB"] [RDI] (let b (ld u8 RDI)) (test u8 AL b sub sub-flags) (set RDI (add u64 RDI (step u8))))
+  (row ["SCASB"] [RDI] {:mods [repne]} (scas u8 AL ne))
+  (row ["SCASB"] [RDI] {:mods [rep]} (scas u8 AL eq))
+  (rows [T] {"CMPSB" [u8] "CMPSW" [u16] "CMPSL" [u32] "CMPSQ" [u64]} [RDI RSI seg] {:mods [rep]} (cmps T seg eq))
+  (rows [T] {"CMPSB" [u8] "CMPSW" [u16] "CMPSL" [u32] "CMPSQ" [u64]} [RDI RSI seg] {:mods [repne]} (cmps T seg ne))
+
+  ;; ---- the flags themselves; no operation; what stops
+  (row ["CLC"] [] (set CF 0))
+  (row ["STC"] [] (set CF 1))
+  (row ["CMC"] [] (set CF (eq u8 CF 0)))
+  (row ["CLD"] [] (set DF 0))
+  (row ["STD"] [] (set DF 1))
+  (row ["NOOP" "PAUSE" "ENDBR64"] [])
+  (row ["NOOPWr" "NOOPLr" "NOOPQr"] [_])
+  (row ["NOOPW" "NOOPL" "NOOPQ" "PREFETCHT0" "PREFETCHT1" "PREFETCHT2" "PREFETCHNTA" "PREFETCHW"] [_ _ _ _ _])
+  (row ["MFENCE"] [] (fence seq_cst))
+  (row ["TRAP"] [] (trap 1 "an undefined instruction"))
+  (row ["HLT"] [] (trap 1 "a privileged instruction"))
+  (row ["SYSCALL"] [] (refuse "a system call"))
+
+  ;; ---- x87: refused until where its registers are is decided (doc/core/SPEC.md §46.4)
+  (row ["ABS_F" "CHS_F" "F2XM1" "FCOMPP" "FCOS" "FDECSTP" "FINCSTP" "FLDL2E" "FLDL2T" "FLDLG2" "FLDLN2" "FLDPI" "FNCLEX" "FNINIT" "FNOP"
+        "FNSTSW16r" "FPATAN" "FPREM" "FPREM1" "FPTAN" "FRNDINT" "FSCALE" "FSIN" "FSINCOS" "FXTRACT" "FYL2X" "FYL2XP1" "LD_F0" "LD_F1"
+        "SQRT_F" "TST_F" "UCOM_FPPr" "WAIT" "XAM_F"]
+       [] (refuse "x87: its register stack is not decided"))
+  (row ["ADD_FPrST0" "ADD_FST0r" "ADD_FrST0" "CMOVBE_F" "CMOVB_F" "CMOVE_F" "CMOVNBE_F" "CMOVNB_F" "CMOVNE_F" "CMOVNP_F" "CMOVP_F"
+        "COMP_FST0r" "COM_FIPr" "COM_FIr" "COM_FST0r" "DIVR_FPrST0" "DIVR_FST0r" "DIVR_FrST0" "DIV_FPrST0" "DIV_FST0r" "DIV_FrST0" "FFREE"
+        "FFREEP" "LD_Frr" "MUL_FPrST0" "MUL_FST0r" "MUL_FrST0" "ST_FPrr" "ST_Frr" "SUBR_FPrST0" "SUBR_FST0r" "SUBR_FrST0" "SUB_FPrST0"
+        "SUB_FST0r" "SUB_FrST0" "UCOM_FIPr" "UCOM_FIr" "UCOM_FPr" "UCOM_Fr" "XCH_F"]
+       [_] (refuse "x87: its register stack is not decided"))
+  (row ["ADD_F32m" "ADD_F64m" "ADD_FI16m" "ADD_FI32m" "DIVR_F32m" "DIVR_F64m" "DIVR_FI16m" "DIVR_FI32m" "DIV_F32m" "DIV_F64m" "DIV_FI16m"
+        "DIV_FI32m" "FBLDm" "FBSTPm" "FCOM32m" "FCOM64m" "FCOMP32m" "FCOMP64m" "FICOM16m" "FICOM32m" "FICOMP16m" "FICOMP32m" "FLDCW16m"
+        "FLDENVm" "FNSTCW16m" "FNSTSWm" "FRSTORm" "FSAVEm" "FSTENVm" "ILD_F16m" "ILD_F32m" "ILD_F64m" "ISTT_FP16m" "ISTT_FP32m"
+        "ISTT_FP64m" "IST_F16m" "IST_F32m" "IST_FP16m" "IST_FP32m" "IST_FP64m" "LD_F32m" "LD_F64m" "LD_F80m" "MUL_F32m" "MUL_F64m"
+        "MUL_FI16m" "MUL_FI32m" "ST_F32m" "ST_F64m" "ST_FP32m" "ST_FP64m" "ST_FP80m" "SUBR_F32m" "SUBR_F64m" "SUBR_FI16m" "SUBR_FI32m"
+        "SUB_F32m" "SUB_F64m" "SUB_FI16m" "SUB_FI32m"]
+       [_ _ _ _ _] (refuse "x87: its register stack is not decided"))]}

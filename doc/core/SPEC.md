@@ -26802,3 +26802,71 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B7 | operands as LLVM's MCInst has them; `bitmask` a word | immediates decoded by each crop | one convention for three decoders; a logical immediate's rule is a loop, which no expression here is |
 | CRS23-A5-B8 | an interpreter of the statements | expected statements alone | those are written by the code they check |
 | CRS23-A5-B5 | the table in `test/core/mach/`, not in `asm/ISA/` | beside the crop's table | a change of a meaning leaves the assembly crops' gate keys as they are |
+
+## 46. What amd64's instructions do (CRS23 A7)
+
+`test/core/mach/amd64.edn` in §44's form: the integer instructions, 835 records, x87's 134 among them, which are refused by name. The operands are those of
+§41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
+
+### 46.1 The state
+
+- **Cells**: 16 registers of 64 bits; `FS` and `GS`, the segments' base addresses; the flags `CF PF AF ZF SF OF` and `DF`, a string
+  instruction's direction. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
+- **Flags are cells set like any other.** A lowering drops the sets nobody reads; no row says "lazy".
+- **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
+  operand's width or more, four flags after a product, all six after a quotient, a `bsf`'s register when its source is 0. A program that reads one
+  is refused, though each processor gives it some value.
+- **Not held, so refused**: the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call, `adc` and `sbb` under a lock.
+
+### 46.2 What the form needed
+
+| | |
+|---|---|
+| `(clz T a)` `(ctz T a)` `(popcnt T a)` | words, `num.bits`; of 0, `clz` and `ctz` give the width |
+| `:target` in an address | the address itself. `RIP` beside it reads as 0: `instance` sees to it, and `ea` is one definition for every address |
+| `pc`, `next` in a definition's body | the instruction's own addresses, as in a row |
+| `run` | memory as bytes (`:bytes`), one thread's `rmw` and `cas`, quotients |
+
+`rep` is a `while`; when a store of it faults, the registers do not say how far it came, as the processor's do.
+
+### 46.3 The judge
+
+`bin/core-kernel asm-amd64-meaning` (`arbace.kernel.asm.amd64-judge`) gives every record of the table, with each set of modifiers it has a row for,
+operands and states from a seed, and runs each **three ways: by the statements, by this processor, by x86i**. It writes one static executable: a
+block an instruction that loads a state (16 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
+writes the state it left. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
+undefined is not compared. The judged bytes must decode to the instruction they were made from.
+
+- A state that traps (a division) is left out of that executable; one for each record that can trap runs in an executable of its own, and the
+  signal is compared.
+- §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
+- **Controls**: ten faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+  count not cut, a condition's opposite, a lost scale, a wrong push, a direction), each of which the processor must contradict, in the cell named.
+
+Measured: 698 records (all but x87's, `syscall`, and `hlt` and `ud2`, which only trap), 1,599 instructions, 9,594 states, seed 7: **the
+processor differs from the statements in none**, and the 18 traps end with their signals on both. x86i differs in 24 states, all of one fault
+of its own: `xchg` of a register with memory whose address that register is in writes the register first and takes the address from it
+(`:xchg-address`). The gate step's run is 3,200 states with the controls, 51 s and 2.1 GiB.
+
+### 46.4 x87: open, not ruled
+
+Its registers are a stack: `ST0` is the register whose number is in TOP, three bits of the status word, and `fld` and `fstp` move it. Musl and
+busybox use it for `long double`. Every record of it has a row that refuses it by name until one of these is chosen:
+
+| | how TOP is held | it costs |
+|---|---|---|
+| a | **a cell**, the eight registers an array indexed by it | every access is indexed by a number known only when it runs, so no pass sees which register it is, and each `fadd` is a load, a mask and a store more. Nothing is refused, and `fnstsw` and `fnsave` read what they should |
+| b | **known when the unit is made**: a pass gives each instruction its TOP, from 0 at a function's entry, and names the registers R0 to R7 in its operands | an analysis before the lowering. It needs to know whether a called function leaves a value in `ST0`, which the machine code does not say; a function whose paths meet with different TOPs is refused. The registers are then cells like the others |
+| c | **b where it holds, a for the rest** | both of them, and a program's functions agree on the array at every call, so b's registers go to it and back there |
+
+Open beside it, for each: a type of 80 bits for the cells (the flat dialect has it as a wide value, crt's), the tag word, that says which
+registers are empty, and the precision the control word asks for.
+
+### 46.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
+| CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register undefined | unchanged, as AMD's manual says | Intel's Volume 2, the table's source; to be changed if a compiled program is refused for it |
+| CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
+| CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
