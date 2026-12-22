@@ -12123,7 +12123,7 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
 | derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
-| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused; javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get` (untested: none of the 428) |
+| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | interp's FiAdapter: `obj.is`, the host's `adaptFn` for an IFn, else `obj.cast` (A10, CR9b-49, §24.21); javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get :dynamic`, then `core.call-indirect` for a call (A10's probe a10var, §24.21); a Clojure constant's `get-static` `core.const {:datum}` of its printed text (CR9b-50, §24.21) |
 
 The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
 the same control marks), `obj.monitor` (`#{:unwind}`, recursive), `unit.java`, and the attributes above in the docs of
@@ -13769,6 +13769,87 @@ $PWD --load files $p p776.NAME`):
    NAME.twin.out beside the others.
 3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
    its frames (CR9b-47: the twin keeps the seed's frames) fail it.
+
+### 24.21 The lowering's last refusals (A10: `fi-adapter`, `var-deref`, `var-invoke`; branch core-lower-last-1222 from 7b02b0896; this host: arm64, stage 0, no build)
+
+No test of java-check's 3360 reaches these kinds (§24.13's census), so each was asked first whether any source reaches it.
+
+**Who makes them (arbace/classes/analyze.ae).** Java text never does: repr/java's read writes Java's operators, calls,
+lambdas and literals, never a Clojure function's call, a Clojure fn or a keyword. Arbace's own Java forms do, since a
+Java form's body is Clojure too (§5.13 of doc/classes/SPEC.md):
+- `:var-invoke`: a call whose head resolves to a Clojure var with no `:inline` for its arity (`clj-call-node`, `var-invoke-node`),
+  as `(str "a" x)` in a method's body; past 20 arguments the same call is a `:var-deref` called through IFn (`analyze-fn-call`);
+- `:var-deref`: a symbol resolving to a var used as a value (`analyze-symbol`), as `+` in `(reduce + xs)` or a dynamic var;
+- `:fi-adapter`: an argument converted as Clojure converts it (`clj-arg-convert`, a method chosen by `clj-select`: `:clojure`
+  bodies only, the methods of the class a Clojure `fn` inside a method's body becomes, `classes/lower.ae`'s `:clojure-fn`), a
+  reference not convertible to a `@FunctionalInterface` parameter other than Callable, Runnable and Comparator
+  (`clj-fi-method`): Clojure's `FISupport.maybeEmitFIAdapter`.
+- A fourth refusal of the same family met on the way: a Clojure constant (a keyword, a quoted datum, a regex: `clj-constant`,
+  a `get-static` of the class's `const__N` read at class initialization) was refused at `get-static` ("a Clojure constant").
+
+**What was built.**
+- `var-deref` and `var-invoke` were lowered already (`unit.global-get :dynamic`, then `core.call-indirect`), as interp's
+  CF$VarDeref and CF$VarInvoke run them (`Var.deref` at each run: a thread binding seen, a root changed later seen). Their
+  "no var for" refusal is unreachable: `clj-var-field` records every var constant as `{:kind :var}`, which `clj-const-value`
+  answers with `RT/var`, a Var always (interned). It stays as a guard; no test pins it (it would need a forged node).
+- `fi-adapter` (**CR9b-49 (a)**): interp's CF$FiAdapter in managed and control operations: `obj.is {:class C}` passes an
+  object of the interface as it is; else `obj.is {:class "arbace.lang.IFn"}` adapts an IFn by the host's adapter,
+  `obj.get` of `Compiler$CF$Rt/HOST` then `obj.call :virtual Compiler$CF$Host/adaptFn (Class, Object)` with `core.const
+  {:class C}` (on stage 0 GoHost's, `Reflector.boxArg`: the interface's FnInvokers adapter or jrt's `AdaptFn`); else
+  `obj.cast {:class C}` (nil passes, another object a ClassCastException through the host's `checkCast`). No new operation,
+  no dialect bump.
+- A Clojure constant (**CR9b-50 (a)**): `core.const {:datum TEXT}`, TEXT its printed text (`*print-meta*`), read once at load
+  as interp's `konst` holds the value it read; a value whose text does not read back to the same text (`*read-eval*` off)
+  is refused as before.
+- Controls (arbace/kernel/java.ae's list): `fi-adapter` (an IFn cast, never adapted), `var-deref-root` and `var-invoke-root`
+  (the root, not the thread binding), `clj-const-string` (the constant's text as a String).
+
+**The probes** (CR9b-34 (a): run by hand; forms written by hand, the package's comment giving what each line checks):
+test/core/kernel/java_probes/a10var (VarCall: calls, 21 arguments, `+` as a value, a dynamic var and a dynamic var's fn under
+`binding`, `alter-var-root` between two calls, a keyword, a quoted symbol and list, a regex) and a10fi (FiFn: in a Clojure
+fn's body, Function, Supplier, Predicate with a truthy result and BiFunction adapted; a Function, nil and a String passed,
+each the value of `identity`'s call so that the analyzer sees an Object). NAME.out is interp's output; the core's equals
+it. An object both an IFn and of the interface is not made: a Java form's class extending `arbace.lang.AFn` does not load
+on stage 0's interp ("duplicate class definition: arbace.lang.IFn"), so CF$FiAdapter's order (the interface first) is
+built as read, not checked.
+
+**The proof** (stage 0, `ulimit -v 8388608`, 2026-12-22; the command of §24.12 with this host's executable, `ROOT` the
+probes' directory, which loads every probe package):
+
+| run | UTC | status | result |
+|---|---|---|---|
+| interp VarCall, FiFn | 08:44:10–08:44:13 | 0, 0 | VarCall.out (10 lines), FiFn.out (7 lines) |
+| core VarCall, FiFn | 08:44:13–08:44:18 | 0, 0 | equal to interp's; census of the probes' packages: `:fi-adapter` 8, `:var-deref` 3, `:var-invoke` 34, nothing refused |
+| base (7b02b0896's java.ae), each package alone | 08:44:18–08:44:20 | 125, 125 | VarCall `core-refused: get-static (a Clojure constant const__11)`, FiFn `core-refused: fi-adapter` |
+| control `var-deref-root` | 08:44:20–08:44:22 | 0 | "hello thread" for "bound thread" |
+| control `var-invoke-root` | 08:44:22–08:44:25 | 0 | "root op 2" for "bound op 2" |
+| control `clj-const-string` | 08:44:25–08:44:27 | 1 | the "const" line lost: ClassCastException, a String for a Pattern |
+| control `fi-adapter` | 08:44:27–08:44:30 | 1 | no line: ClassCastException, the fn for a Function |
+| core p725's Dflt beside them | 08:44:30–08:44:32 | 0 | equal to Dflt.out |
+
+c2j's compile check over arbace.kernel.java (`bin/arbace-go --host-compile-check`, HEAVY_MEM_GIB=24, under heavy-lock,
+08:44:42–08:57:24 UTC with the lock's queue): "aot: 47 sources compiled, 6388 classes; 0 failed", status 0. No java-check
+row reaches the changed lowering (none of the 3360 has these kinds), so no row was run. The text forms are operations the
+dialects had (no core-read-test owed, test/core/dialects.edn unchanged).
+
+**DECISION CR9b-49: how the core adapts a Clojure fn to a functional interface.**
+- (a) **The host's adapter, interp's route** (built): `obj.is`, `adaptFn` of `Rt/HOST`, `obj.cast`, the same adapter object
+  interp makes.
+- (b) An `obj.closure {:iface}` whose clause calls FnInvokers' invoker on the captured fn (j2g's `fi-adapter-val`, the JVM's
+  LambdaMetafactory site), a lambda class made at lowering for each site.
+- (c) A new operation (`obj.adapt {:iface}`), a dialect bump.
+- *Recommended: (a)*: interp is the oracle and no operation is added; (b) when the core no longer leans on interp's host.
+
+**DECISION CR9b-50: a Clojure constant in a Java form's body.**
+- (a) **`core.const {:datum}` of its printed text** (built), refused when the text does not read back to itself.
+- (b) Kept refused (Java text never makes one).
+- *Recommended: (a)*: the constant is a value the core's `core.const` already reads, and the probe's Clojure needs it.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; `p=$PWD/test/core/kernel/java_probes`): `for m in a10var.VarCall
+a10fi.FiFn; do ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae
+--core $PWD --load files $p $m; done`: each status 0, its output its `.out`; the twin's steps used are ones it had
+(`stGlobalGet`'s `dyn`, `stCall`, java.ae's `obj.is`, `obj.get`, `obj.call`, `obj.cast`, `core.const`). Every earlier probe's
+run now loads a10var and a10fi too (the probes' directory is one root).
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
