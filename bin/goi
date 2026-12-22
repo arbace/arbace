@@ -267,6 +267,26 @@ linux_forms() {
   echo "$dir"
 }
 
+# annotations_forms CORPUS: .tmp/repr-go/forms/CORPUS, bin/repr-go read --corpus's, for goi annotations. fail-open-3-1222: they
+# were reused whenever the directory existed: forms of another reader or Go, or a failed read's part (its directory made
+# first), judged goi's annotations, and a std read's failure was dropped. Now reused only under their key (the corpus, Go's
+# VERSION, repr/go's reader and its script: FORMS.goi-key, written after a read that passed) and when no write since
+# (the directory not newer than the key); else read again, a failure fatal
+annotations_forms_key() {
+  { echo "$1"; cat "$goroot/VERSION"
+    (cd "$root" && find arbace/repr/go.ae arbace/repr/go bin/repr-go bin/lib/repr-go tools/godump -type f | LC_ALL=C sort | xargs sha256sum); } \
+    | sha256sum | cut -c1-16
+}
+annotations_forms() {
+  local c=$1 f=$root/.tmp/repr-go/forms/$1 k
+  k=$(annotations_forms_key "$c")
+  if [ -d "$f" ] && [ -f "$f.goi-key" ] && [ "$(cat "$f.goi-key")" = "$k" ] && ! [ "$f" -nt "$f.goi-key" ]; then return 0; fi
+  rm -f "$f.goi-key"
+  "${GOI_REPR_GO:-$root/bin/repr-go}" read --corpus "$c" > "$root/.tmp/goi-$c-read.log" 2>&1 ||
+    { echo "bin/goi: bin/repr-go read --corpus $c failed (.tmp/goi-$c-read.log)" >&2; return 1; }
+  echo "$k" > "$f.goi-key"
+}
+
 # table_go_forms: the forms of the list's packages that are go/'s (arbace and arbace/*): each package's file
 # go/P.ae and the files its (load "...") lines name (relative to its directory), one path a line. For the key:
 # the generator reads their declarations into the digest goi's checker reads (py-eval-1122: the key named only
@@ -1477,7 +1497,7 @@ run_program_list() {
 # the reference test/goi/check-linux-amd64.edn (a program passing there and not now fails the
 # check; --record writes it) and the known differences test/goi/check-known.edn
 check() {
-  local record="" jobs=16 only="" essential="" listf="" ref=$root/test/goi/check-linux-amd64.edn known=$root/test/goi/check-known.edn
+  local record="" jobs=16 only="" essential="" listf="" unknown="" ref=$root/test/goi/check-linux-amd64.edn known=$root/test/goi/check-known.edn
   aot=""
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1560,6 +1580,10 @@ check() {
   # GT8.7: --list FILE, the ids (blank and # lines ignored), whole lines, as a selection like --only
   if [ -n "$listf" ]; then
     grep -v '^[[:space:]]*\(#\|$\)' "$listf" > "$cwork/list-ids.txt" || true
+    # fail-open-3-1222: an id in neither this run's programs nor the reference (a program gone or renamed, a typo) was dropped
+    # unsaid (missing_rows names only the reference's); each is an `unknown:` line, failing as a missing one
+    unknown=$(grep -vxF -f "$list" "$cwork/list-ids.txt" | while IFS= read -r x; do
+                [ -f "$ref" ] && grep -qF " [\"$x\" :" "$ref" || echo "   unknown: $x (in neither this run's programs nor $(basename "$ref"))"; done)
     grep -Fx -f "$cwork/list-ids.txt" "$list" > "$list.only" || true; mv "$list.only" "$list"
     listf=$cwork/list-ids.txt
   fi
@@ -1701,6 +1725,7 @@ check() {
   # (its forms gone: the list takes the programs repr/go converted); neither recorded over
   local missing
   missing=$(missing_rows "$list" "$cwork/results.tsv" "$( [ -n "$record$essential" ] || [ ! -f "$ref" ] || echo "$ref")" "$only" "$listf")
+  [ -z "${unknown:-}" ] || missing=$(printf '%s\n%s' "$missing" "$unknown" | sed '/^$/d')
   [ -z "$missing" ] || echo "$missing"
   if [ -n "$record" ] && [ -n "$missing" ]; then echo "   not recorded: programs without a result" >&2; return 1; fi
   if [ -n "$record" ]; then
@@ -1731,7 +1756,7 @@ check() {
   # caller reads them: sed -nE 's/^   failing: (.+)$/\1/p'; the divergences' --partial adds its own)
   failing() {
     { printf '%s\n' "$regress" | sed -nE 's/^   regression: ([^ :]+): .*/\1/p'
-      printf '%s\n' "$missing" | sed -nE 's/^   (no result|missing): ([^ :]+) \(.*/\2/p'; } | sed '/^$/d;s/^/   failing: /'
+      printf '%s\n' "$missing" | sed -nE 's/^   (no result|missing|unknown): ([^ :]+) \(.*/\2/p'; } | sed '/^$/d;s/^/   failing: /'
   }
   if [ -n "$regress" ] || [ -n "$missing" ]; then
     [ -z "$regress" ] || echo "$regress"
@@ -2088,11 +2113,9 @@ case $cmd in
     [ -n "$forms" ] || for c in "${corpora[@]}"; do
       case $c in
         linux-*)
-          [ -d "$root/.tmp/repr-go/forms/$c" ] || "$root/bin/repr-go" read --corpus "$c" > "$root/.tmp/goi-$c-read.log" 2>&1 ||
-            { echo "bin/goi: bin/repr-go read --corpus $c failed (.tmp/goi-$c-read.log)" >&2; exit 1; }
+          annotations_forms "$c" || exit 1
           # the directory tests and the programs import std: its forms too
-          [ "$c" = linux-amd64 ] || [ -d "$root/.tmp/repr-go/forms/linux-amd64" ] ||
-            "$root/bin/repr-go" read --corpus linux-amd64 > "$root/.tmp/goi-linux-amd64-read.log" 2>&1 ;;
+          [ "$c" = linux-amd64 ] || annotations_forms linux-amd64 || exit 1 ;;
       esac
     done
     arbace_tool -m arbace.go.check annotations "$@" ;;
