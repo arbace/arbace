@@ -13793,7 +13793,8 @@ than the 1,024 parameters `wf$targs` holds (no row has one); a growth past them 
 **A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, hashed (W28).
 
 **The census** (`--census`): 2,647 modules, 1,932 lowered (6,808 functions; before, 1,711 and 5,955), 715 refused, 0 thrown:
-simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2. Lowered means lowered, as in §22.12.
+simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2.
+Lowered means lowered, as in §22.12.
 
 **What each class left would take** (sizes estimated from what this lowering and §22's readers have; nothing built):
 
