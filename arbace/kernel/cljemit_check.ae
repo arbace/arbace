@@ -1,0 +1,682 @@
+(ns arbace.kernel.cljemit-check
+  "The judge of arbace.kernel.cljemit (doc/core/SPEC.md §33.3): the Java forms it makes of a namespace's unit against c2j's own, form
+  by form, on the tools' host alone. Each top-level form is lowered (arbace.kernel.clojure/lower-ns) and, on the very node lowered,
+  c2j's emitter run (arbace.c2j.emit/emit-source); the unit is printed, read back and emitted; both codes are brought to one
+  normal form and compared. The normal form is the code's meaning in order: every step with an effect (a call, a var's or a
+  mutable field's read, a cast, a throw, a branch, a loop) in the order it runs, its operands terms over the steps before it. What
+  it takes away, and nothing else (CLJE-3):
+    N1  names: a local's, a temporary's, a captured value's field and its place in the constructor (a fn's body read where the fn is
+        made, its captured fields the values given)
+    N2  nesting: an expression in its use's form, or bound by a let before it, where the order of effects is the same
+    N3  a constant's number: const-K is its value, printed with its metadata and class
+    N4  a value with no effect that nothing uses (a do's constant, a captured value never read)
+    N5  one operation, two spellings: a literal's box and the constant, the methods arbace.kernel.clojure's intrinsics table gives
+        one num operation, a widening Java makes itself, a method named by its cast target or by its class, a cast that cannot fail (a constant of the class, a new
+        array of the type, a value cast to it before, a field declared of it), a boolean and its box
+    N6  try's two parts: catches inside finally
+    N7  a loop nothing turns is a let
+  The lines the two put on their steps are compared beside, not in the verdict.
+
+  -main census ROOT [NS ...]     the namespaces' forms judged (those of test/core/cljemit.edn); exit 1 when one differs, or the counts
+                                 are not the recorded ones
+  -main record ROOT NS ...       the record's lines
+  -main control ROOT             units made wrongly, the difference each time named
+  -main show ROOT NS NAME ...    c2j's code and the emitter's of the forms defining NAME, and where their normal forms part"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.clojure :as clj]
+            [arbace.kernel.cljemit :as em]
+            [arbace.c2j.emit :as e]
+            [arbace.string :as str])
+  (:import (java.util HashMap)))
+
+(set! *warn-on-reflection* false)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the normal form
+
+(def ^:private none [:none])
+
+(defn- const-text [v]
+  (binding [*print-meta* true *print-dup* false *print-length* nil *print-level* nil *print-namespace-maps* false]
+    (cond (class? v) (.getName ^Class v) (var? v) (str v)
+          (instance? java.util.regex.Pattern v) (str v)
+          :else (pr-str v))))
+
+(defn- const-term [v]
+  (cond (nil? v) [:lit nil]
+        (or (string? v) (instance? Boolean v)) [:lit v]
+        :else [:const (.getName (class v)) (const-text v) ]))
+
+(def ^:private vals* "A constant term's value, by the term (the casts that cannot fail)." (atom {}))
+
+(defn- konst [v] (let [t (const-term v)] (when-not (contains? @vals* t) (swap! vals* assoc t v)) t))
+
+(def ^:private pure-ops
+  '#{unchecked-add unchecked-subtract unchecked-multiply unchecked-divide unchecked-remainder unchecked-inc unchecked-dec unchecked-negate
+     bit-and bit-or bit-xor bit-shift-left bit-shift-right unsigned-bit-shift-right bit-and-int bit-shift-right-int < <= > >= == nil? some? identical? not and or})
+
+(def ^:private pure-tests "pure-ops that give a boolean." '#{< <= > >= == nil? some? identical? not and or})
+
+(def ^:private pure-statics
+  #{'java.lang.Boolean/TRUE 'java.lang.Boolean/FALSE 'java.lang.Long/MIN_VALUE 'java.lang.Long/MAX_VALUE
+    'arbace.lang.PersistentList/EMPTY 'arbace.lang.PersistentVector/EMPTY 'arbace.lang.PersistentArrayMap/EMPTY 'arbace.lang.PersistentHashSet/EMPTY})
+
+(def ^:private prim-desc {'long "J" 'int "I" 'double "D" 'boolean "Z" 'float "F" 'char "C" 'short "S" 'byte "B"})
+
+(defn- type-desc [t]
+  (let [ns (namespace t) n (if ns (Long/parseLong (name t)) 0) c (symbol (or ns (name t)))]
+    (str (apply str (repeat n "[")) (or (prim-desc c) (str "L" (str/replace (str c) "." "/") ";")))))
+
+(def ^:private klass (memoize (fn [^String n] (try (Class/forName n false nil) (catch Throwable _ nil)))))
+
+(def ^:private overload
+  "The parameters of class c's one method (constructor when m is nil) of name m and n parameters, as type symbols, or :many."
+  (memoize (fn [^String c ^String m n]
+             (let [k (klass c)
+                   ps (distinct (for [x (when k (if m (concat (.getMethods ^Class k) (.getDeclaredMethods ^Class k)) (.getDeclaredConstructors ^Class k)))
+                                      :when (or (nil? m) (= m (.getName ^java.lang.reflect.Method x)))
+                                      :let [ps (vec (if m (.getParameterTypes ^java.lang.reflect.Method x) (.getParameterTypes ^java.lang.reflect.Constructor x)))]
+                                      :when (= n (count ps))]
+                                  (mapv e/type-sym ps)))]
+               (if (= 1 (count ps)) (first ps) :many)))))
+
+(def ^:private intrinsics @#'clj/intrinsics)
+
+(def ^:private boxes #{'java.lang.Long 'java.lang.Double 'java.lang.Integer 'java.lang.Boolean 'java.lang.Character 'java.lang.Float 'java.lang.Short 'java.lang.Byte})
+
+(declare nf)
+
+(defn- step
+  "A step of the block being read: its value's term."
+  [S f kind & xs]
+  (let [n (vswap! (:n S) inc)]
+    (vswap! (:steps S) conj (into [n kind] xs))
+    (when-let [l (and (instance? arbace.lang.IObj f) (:c2j/line (meta f)))] (vswap! (:lines S) assoc [(:lvl S) n] l))
+    [:v (:lvl S) n]))
+
+(defn- block "f's code in a block of its own: [STEPS TERM]." [S f]
+  (let [S (assoc S :steps (volatile! [])) t (f S)] [@(:steps S) t]))
+
+(defn- blk [S x] (block S #(nf % x)))
+
+(defn- seq-nf "The forms xs in order, the last one's term." [S xs]
+  (loop [xs xs t [:lit nil]]
+    (if (seq xs)
+      (let [t (nf S (first xs))] (if (= t none) none (recur (rest xs) t)))
+      t)))
+
+(defn- recurs? "Does a loop's body turn it (a recur in it and in no loop inside)?" [f]
+  (and (seq? f) (not= 'loop (first f)) (or (= 'recur (first f)) (some #(if (vector? %) (some recurs? %) (recurs? %)) (rest f)))))
+
+(defn- vals-nf "The forms xs' terms, in order." [S xs] (mapv #(nf S %) xs))
+
+(defn- own-array
+  "Term t, a new array one place alone does not use (more than one read of it, one in a loop, a closure's): an object of its own, a
+  step. When any other is made nothing can tell."
+  [S t]
+  (if (= :arr (first t)) (let [v (step S nil :arr (second t) (nth t 2))] (vswap! (:cast S) assoc v (str (second t))) v) t))
+
+(defn- reads "The reads of local s in form f, one in a loop counted twice." [s f]
+  (cond (= s f) 1
+        (and (seq? f) (= 'loop (first f))) (* 2 (reduce + 0 (map #(reads s %) (rest f))))
+        (or (seq? f) (vector? f)) (reduce + 0 (map #(reads s %) f))
+        :else 0))
+
+(defn- bind [S s t]
+  (let [g (str (:tag (meta s)))]
+    (when (and (contains? #{"long" "double" "int" "float" "char" "short" "byte" "boolean"} g) (not= :lit (first t))) (vswap! (:prim S) assoc t g))
+    (assoc-in S [:env s] t)))
+
+(defn- class-code
+  "Class record c's methods where one is made with captured values args: its fields the values' terms (N1)."
+  [S c args]
+  (let [ms (:members c)
+        fields (vec (for [[h nm] (filter seq? ms) :when (and (= 'field h) (not (:static (meta nm))) (not= '__meta nm))] (symbol (str ".-" nm))))
+        caps (zipmap fields args)
+        muts (atom #{})
+        _ ((fn w [x] (cond (and (seq? x) (= 'set! (first x)) (seq? (second x)) (= 'this (second (second x)))) (do (swap! muts conj (first (second x))) (run! w (drop 2 x)))
+                           (coll? x) (run! w x)))
+           (filter #(= 'method (first %)) ms))
+        S (assoc S :this (:name c) :caps caps :order (mapv #(get caps %) fields) :muts @muts :lvl (inc (:lvl S)) :env {} :consts (get (:pools S) (em/top-of (:name c))))]
+    [:clos (:name c) (:kind c) (:super c) (:interfaces c) (:variadic c) (:prims c) (:specs c)
+     (vec (for [[h nm ps & body :as m] ms :when (= 'method h)]
+            (let [ps' (drop-while '#{this this__ self} ps)
+                  S (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) i])) (assoc S :n (volatile! -1)) (map-indexed vector ps'))]
+              (when-let [l (:c2j/line (meta m))] (vswap! (:lines S) assoc [(:name c) (str nm) (count ps')] l))
+              [(str nm) (mapv #(str (:tag (meta %))) ps') (str (:tag (meta ps))) (block S #(seq-nf % body))])))]))
+
+(defn- deftype-code
+  "A deftype's class record c: its members in order, a method's or a constructor's code read with its parameters by place."
+  [S c]
+  (let [S (assoc S :this (:name c) :caps {} :muts #{} :lvl 1 :env {} :consts (get (:pools S) (:name c)))
+        tg #(str (:tag (meta %)))
+        code (fn [ps body] (block (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) i])) (assoc S :n (volatile! -1))
+                                          (map-indexed vector (drop-while '#{this this__} ps)))
+                                  #(seq-nf % body)))]
+    [:deftype (:name c) (str (:super c)) (mapv str (:interfaces c))
+     (vec (for [[h & xs] (:members c)]
+            (case h
+              field (let [[f] xs] [:field (str f) (tg f) (into (sorted-map) (select-keys (meta f) [:public :final :volatile]))])
+              constructor (let [[ps & body] xs] [:constructor (mapv tg ps) (code ps body)])
+              method (let [[nm ps & body] xs] [:method (str nm) (boolean (:static (meta nm))) (mapv tg ps) (tg ps) (code ps body)])
+              static-initializer [:clinit (code [] xs)])))]))
+
+(defn- const-of [S s]
+  (let [s (name s) x (get (:consts S) s ::no)] (if (= x ::no) (throw (ex-info (str "no constant " s " in " (:this S) " " (keys (:pools S))) {})) (konst x))))
+
+(defn- cannot-fail? [t ty]
+  (if (= ty 'java.lang.Object) true (case (first t)
+    :lit (or (nil? (second t)) (let [k (klass (str ty))] (boolean (and k (instance? k (second t))))))
+    :const (let [k (klass (str ty))] (boolean (and k (instance? k (get @vals* t)))))
+    :arr (= ty (second t))
+    :class (= ty (quote java.lang.Class))
+    :box (= (str ty) (second t))
+    false)))
+
+(defn- class-of-term [S t]
+  (case (first t)
+    :const (second t)
+    :lit (when (string? (second t)) "java.lang.String")
+    :v (get @(:cast S) t)
+    :arr (str (second t))
+    nil))
+
+(defn- member-args
+  "A call's arguments' terms and the parameters' types they are for (its tags', else the one overload's: N5)."
+  [S f c m args]
+  (let [ts (or (:param-tags (meta (first f))) (when c (overload (str c) m (count args))))
+        as (vals-nf S args)]
+    ;; j2g resolves an overload no tag tells by the arguments' types: what is known of them here (nil: nothing)
+    [as (if (= :many ts) [:untold (mapv (fn [a t] (if (and (seq? a) (= 'cast (first a))) (str (second a)) (class-of-term S t))) args as)] (some-> ts vec))]))
+
+(defn- prim-of "The primitive type of term t, by its literal, its operation, its local's tag or its member's return, or nil." [S t]
+  (let [ty {"i64" "long" "i32" "int" "f64" "double" "f32" "float" "u16" "char" "i16" "short" "i8" "byte"}]
+    (case (first t)
+      :lit (when (some? (second t)) ({Long "long" Double "double" Integer "int" Float "float" Character "char"} (class (second t))))
+      :num (if (#{"add" "sub" "mul" "div" "rem" "neg" "inc" "dec" "and" "or" "xor" "shl" "shr" "ushr"} (second t)) (ty (nth t 2)) "boolean")
+      :conv (ty (second t))
+      :int "int"
+      :op ('{bit-and-int "int" bit-shift-right-int "int"} (second t) (when-not (pure-tests (second t)) (some #(prim-of S %) (drop 2 t))))
+      (get @(:prim S) t))))
+
+(defn- returned
+  "Term v, the value of class c's member m called with n arguments: its return's primitive type kept, when its overloads agree."
+  [S v c m n]
+  (let [rs (when-let [k (and (string? c) (klass c))]
+             (distinct (for [^java.lang.reflect.Method x (concat (.getMethods ^Class k) (.getDeclaredMethods ^Class k))
+                             :when (and (= m (.getName x)) (= n (.getParameterCount x)))]
+                         (.getReturnType x))))]
+    (when (and (= 1 (count rs)) (.isPrimitive ^Class (first rs))) (vswap! (:prim S) assoc v (.getName ^Class (first rs))))
+    v))
+
+(defn- field-read "Term v, the value read of class c's field nm (nil: maybe the class's being read): its primitive type kept." [S v c nm]
+  (when-let [f (when (nil? c) (first (filter #(= nm (str %)) (for [[h f] (filter seq? (:members (get (:classes S) (:this S)))) :when (= 'field h)] f))))]
+    (when (prim-desc (:tag (meta f))) (vswap! (:prim S) assoc v (str (:tag (meta f))))))
+  (let [^java.lang.reflect.Field x (when-let [k (some-> c str klass)] (try (.getField ^Class k nm) (catch NoSuchFieldException _ nil)))]
+    (when (and x (.isPrimitive (.getType x))) (vswap! (:prim S) assoc v (.getName (.getType x))))
+    v))
+
+(defn- instance-call [S f c m recv args]
+  (let [r (nf S recv) c (or (some-> c str) (when (= recv 'this) :this) (when (and (seq? recv) (= 'cast (first recv))) (str (second recv))) (class-of-term S r))
+        [as ts] (member-args S f (when (string? c) c) m args)]
+    (if (some #{none} (cons r as)) none (returned S (step S f :call c m ts r as) c m (count args)))))
+
+(defn- static-call [S f c m args]
+  (let [[as ts] (member-args S f c m args) d (when (and (vector? ts) (not= :untold (first ts))) (str "(" (apply str (map type-desc ts)) ")"))
+        in (when d (some (fn [ret] (get intrinsics [(str c) m (str d ret)])) ["J" "D" "Z" "I"]))]
+    (cond
+      (some #{none} as) none
+      (and (= m "valueOf") (boxes c) d (prim-desc (first ts))) (let [a (first as)] (if (and (= :lit (first a)) (= (str c) (.getName (class (second a))))) (konst (second a)) [:box (str c) a]))
+      (= :identity (:op in)) (first as)
+      in (let [{:keys [op attrs zero]} in]
+           (cond (= op 'num.conv) (if (#{["i32" "i64"] ["f32" "f64"] ["u16" "i32"] ["u16" "i64"]} [(:from attrs) (:ty attrs)]) (first as) [:conv (:ty attrs) (:from attrs) (first as)])
+                 zero [:num (:op attrs) (:ty attrs) [(first as) [:lit (if (= "f64" (:ty attrs)) 0.0 0)]]]
+                 (= "trap" (:overflow attrs)) (step S f :num (:op attrs) (:ty attrs) as)
+                 :else [:num (:op attrs) (:ty attrs) as]))
+      ;; a class compiled code cannot name: the constant it is in the unit, wherever it is looked up (N3)
+      (and (= m "classForNameNonLoading") (= :lit (ffirst as))) [:class (second (first as))]
+      :else (returned S (step S f :static (str c) m ts as) (str c) m (count args)))))
+
+(defn- new-code
+  "(new C arg ...): an array, a class of the unit's (its code), any other."
+  [S f [c & args]]
+  (cond
+    (and (namespace c) (vector? (first args))) (let [ts (vals-nf S (first args))] (if (some #{none} ts) none [:arr c ts]))
+    (get (:classes S) (str c)) (let [rec (get (:classes S) (str c))
+                                     as (mapv #(own-array S %) (vals-nf S args))
+                                 ;; a reify's first is its metadata
+                                 [mta as] (if (some #(and (= 'field (first %)) (= '__meta (second %))) (filter seq? (:members rec))) [(first as) (rest as)] [nil as])
+                                     ;; a letfn's fellows, given after (their fields set): by the fn they are
+                                     as (vec (map-indexed (fn [i a] (or (get-in S [:fellows (str c) i]) a)) as))]
+                                 (if (contains? (:open S) (str c)) (step S f :new-self (str c) mta
+                                                                         ;; each field its own value: the copy withMeta makes
+                                                                         (if (= (vec as) (:order S)) :copy (vec as)))
+                                   (step S f :new (class-code (update S :open (fnil conj #{}) (str c)) rec as) mta)))
+    :else (let [as (vals-nf S args)] (if (some #{none} as) none (step S f :newc (str c) nil as)))))
+
+(defn- fellows
+  "A letfn's code objects' fields set after they are made: {CLASS {INDEX [:fellow K]}}, and the let's body without the sets."
+  [S bs body]
+  (let [objs (into {} (for [[s x] (partition 2 bs) :when (str/starts-with? (name s) "body-")] [s (str (second x))]))
+        fns (into {} (map-indexed (fn [i [s]] [s i]) (remove (fn [[s]] (str/starts-with? (name s) "body-")) (partition 2 bs))))]
+    (if (empty? objs) [S body]
+      (let [set? (fn [x] (and (seq? x) (= 'set! (first x)) (seq? (second x)) (contains? objs (second (second x)))))
+            sets (atom {})
+            strip (fn strip [x] (cond (and (seq? x) (= 'do (first x)))
+                                      (let [ys (remove (fn [y] (when (set? y)
+                                                                 (let [[_ [fld o] v] y c (objs o) rec (get (:classes S) c)
+                                                                       names (for [[h nm] (filter seq? (:members rec)) :when (and (= 'field h) (not (:static (meta nm))))] (str ".-" nm))]
+                                                                   (swap! sets assoc-in [c (.indexOf ^java.util.List (vec names) (str fld))] [:fellow (fns v)]) true)))
+                                                       x)]
+                                        (with-meta (apply list ys) (meta x)))
+                                      :else x))
+            body (mapv strip body)]
+        [(update S :fellows merge @sets) body]))))
+
+(defn- try-nf [S f]
+  (let [[body hs] (split-with #(not (and (seq? %) ('#{catch finally} (first %)))) (rest f))
+        cs (filter #(= 'catch (first %)) hs) fin (first (filter #(= 'finally (first %)) hs))
+        inner (fn [S] (if (seq cs)
+                        (step S f :try (block S #(seq-nf % body))
+                              (vec (for [[_ c e & h] cs] [(str c) (block S (fn [S] (let [n (vswap! (:n S) inc)] (seq-nf (bind S e [:caught (:lvl S) n]) h))))])))
+                        (seq-nf S body)))]
+    (if fin
+      (let [[ss t] (block S #(seq-nf % (rest fin)))] (step S f :finally (block S inner) [ss (if (= t none) none [:lit nil])]))
+      (inner S))))
+
+(defn- uncast "A cast's object." [S t] (get @(:under S) t t))
+
+(defn- box-static "A static field's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5)." [place t]
+  (let [k (klass (namespace place)) ty (when (and k (not= "fn-class" (name place))) (.getType (.getField ^Class k (name place)))) b (when (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
+    (if b [:box ('{boolean "java.lang.Boolean" long "java.lang.Long" int "java.lang.Integer" double "java.lang.Double"} b) t] t)))
+
+(defn- set-nf [S f [_ place x]]
+  (cond
+    (and (symbol? place) (nil? (namespace place)))
+    (let [t (nf S x)] (step S f :set (get (:env S) place) t) t)
+    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (box-static place (uncast S t)))))
+    (and (= 'this (second place)) (contains? (:caps S) (first place))) (let [t (nf S x)] (step S f :set-captured (get (:caps S) (first place)) t) t)
+    :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t) (uncast S t))))))
+
+(defn- sym-nf [S s]
+  (cond
+    ;; a mutable local's read a step, as a set! is: which value it reads is its place among them
+    (contains? (:env S) s) (let [t (get (:env S) s)] (if (#{:mut :mut-param} (first t)) (step S s :get t) t))
+    (#{'this 'this__} s) [:this] (= s 'self) [:self (:this S)]
+    (nil? (namespace s)) (const-of S s)
+    (str/starts-with? (name s) "const-") (const-of S s)
+    (= s 'java.lang.Boolean/TRUE) [:lit true] (= s 'java.lang.Boolean/FALSE) [:lit false]
+    (pure-statics s) [:lit s]
+    :else (let [t (step S s :get-static (str s)) k (klass (namespace s)) f (when (and k (not= "fn-class" (name s))) (.getField ^Class k (name s)))]
+            (when f (let [ty (.getType ^java.lang.reflect.Field f)] (vswap! (if (.isPrimitive ty) (:prim S) (:cast S)) assoc t (.getName ty)))) t)))
+
+(defn- branch [S f test a b]
+  (let [t (nf S test)]
+    (if (= t none) none
+      (let [A (block S a) B (block S b)]
+        (if (and (= none (second A)) (= none (second B))) (do (step S f :if t A B) none)
+          (let [v (step S f :if t A B) [p q] (keep #(when-not (= none (second %)) (or (prim-of S (second %)) :none)) [A B])]
+            ;; both branches of one primitive type: its own
+            (when (and (string? p) (or (nil? q) (= p q))) (vswap! (:prim S) assoc v p))
+            v))))))
+
+(defn- nf
+  "Form f's term, its steps added to the block's: none when control leaves in it."
+  [S f]
+  (cond
+    (nil? f) [:lit nil]
+    (symbol? f) (sym-nf S f)
+    (not (seq? f)) [:lit f]
+    :else
+    (let [[h & as] f _ (when-not (symbol? h) (throw (ex-info (str "the judge reads no form headed by " (pr-str h)) {:form f}))) nm (when (symbol? h) (name h)) ns (when (symbol? h) (namespace h))]
+      (cond
+        ns (if (str/starts-with? nm ".") (instance-call S f ns (subs nm 1) (first as) (rest as)) (static-call S f (symbol ns) nm as))
+        (str/starts-with? nm ".-")
+        (let [[o] as]
+          (if (and (= o 'this) (contains? (:caps S) h))
+            (let [t (get (:caps S) h)] (if (contains? (:muts S) h) (field-read S (step S f :captured t) nil (subs nm 2)) t))
+            (let [t (nf S o)] (if (= t none) none (field-read S (step S f :get-field (subs nm 2) (class-of-term S t) t) (class-of-term S t) (subs nm 2))))))
+        (and (str/starts-with? nm ".") (not= nm ".")) (instance-call S f nil (subs nm 1) (first as) (rest as))
+        (and (str/ends-with? nm ".") (not= nm ".")) (let [c (subs nm 0 (dec (count nm))) [ts t] (member-args S f c nil as)]
+                                                      (if (some #{none} ts) none (step S f :newc c t ts)))
+        :else
+        (case h
+          do (seq-nf S as)
+          let (let [[bs & body] as [S body] (fellows S bs body)]
+                (loop [bs (partition 2 bs) S S]
+                  (if-let [[[s x] & more] (seq bs)]
+                    (let [t (nf S x) t (if (and (= :arr (first t)) (< 1 (reads s (list more body)))) (own-array S t) t)]
+                      (cond (= t none) none
+                            (:mutable (meta s)) (recur more (bind S s [:mut (step S f :mut t)]))
+                            :else (recur more (cond-> (bind S s t) (= 'int (:tag (meta s))) (update :ints (fnil conj #{}) t)))))
+                    (seq-nf S body))))
+          if (let [[c a b] as] (branch S f c #(nf % a) #(nf % b)))
+          when (branch S f (first as) #(seq-nf % (rest as)) (fn [_] [:lit nil]))
+          loop (if-not (recurs? (last as))
+                 ;; no turn: a let (N7)
+                 (nf S (with-meta (apply list 'let as) (meta f)))
+                 (let [[bs & body] as
+                     ;; a later init reads an earlier local: its init's value
+                     inits (loop [bs (partition 2 bs) S S acc []] (if-let [[[s x] & more] (seq bs)] (let [t (nf S x)] (recur more (bind S s t) (conj acc t))) acc))
+                     vs (mapv (fn [_] (vswap! (:n S) inc)) inits)
+                     S' (reduce (fn [S [[s] v]] (bind S s [:v (:lvl S) v])) S (map vector (partition 2 bs) vs))]
+                 (if (some #{none} inits) none
+                   (step S f :loop (mapv (fn [[s]] (str (:tag (meta s)))) (partition 2 bs)) inits (block S' #(seq-nf % body))))))
+          recur (let [ts (vals-nf S as)] (when-not (some #{none} ts) (step S f :recur ts)) none)
+          throw (let [t (nf S (first as))] (when-not (= t none) (step S f :throw t)) none)
+          try (try-nf S f)
+          set! (set-nf S f f)
+          new (new-code S f as)
+          cast (let [[c x] as t (nf S x)]
+                 (cond (= t none) none
+                       (or (cannot-fail? t c) (= (str c) (class-of-term S t))) t
+                       :else (let [v (step S f :cast (str c) t)] (vswap! (:cast S) assoc v (str c)) (vswap! (:under S) assoc v t) v)))
+          instance? (let [t (nf S (second as))] (if (= t none) none [:is (str (first as)) t]))
+          ;; a widening Java makes itself; a floating operand's long is a conversion (a type not known here: kept as written)
+          double (nf S (first as))
+          long (let [t (nf S (first as)) p (prim-of S t)]
+                 (cond (= t none) none (#{"double" "float"} p) [:conv "i64" p t] (or p (contains? (:ints S) t)) t :else [:long t]))
+          unchecked-int (let [t (nf S (first as))] (cond (contains? (:ints S) t) t (= :lit (first t)) [:int (second t)] :else [:conv "i32" "i64" t]))
+          unchecked-float [:conv "f32" "f64" (nf S (first as))]
+          unchecked-char [:lit (char (first as))]
+          label (let [[l sw d] as] (step S f :label (blk (assoc S :lbl l) sw) (blk S d)))
+          break (let [t (nf S (second as))] (when-not (= t none) (step S f :break (if (= (first as) (:lbl S)) 0 (first as)) t)) none)
+          switch (let [t (nf S (first as))] (step S f :switch t (mapv (fn [[i x]] [i (blk S x)]) (partition 2 (rest as)))) [:lit nil])
+          (if (pure-ops h)
+            (if ('#{and or} h)
+              (let [bs (mapv #(blk S %) as)] (if (every? #(empty? (first %)) bs) (into [:op h] (map second bs)) (step S f h bs)))
+              (into [:op h] (vals-nf S as)))
+            (throw (ex-info (str "the judge reads no " h) {:form h}))))))))
+
+(defn- pools-of "Each top class's constants by their field's name." [pools]
+  (into {} (for [[top p] pools] [top (into {} (for [[s _ v] (:consts @p)] [(name s) v]))])))
+
+(defn normal
+  "The normal form of code made in loader class lname with its classes and pools: {:nf [STEPS TERM] :lines {PLACE LINE}}."
+  [lname {:keys [code classes pools]}]
+  (let [ps (pools-of pools) S {:n (volatile! -1) :steps (volatile! []) :lines (volatile! {}) :cast (volatile! {}) :prim (volatile! {}) :under (volatile! {}) :lvl 0 :env {} :classes classes :pools ps :consts (get ps lname)}]
+    ;; the code, then the deftypes' classes it defines, by name
+    {:nf [(block S #(nf % code)) (vec (for [[_ c] (sort-by key classes) :when (= :deftype (:kind c))] (deftype-code S c)))] :lines @(:lines S)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the comparison
+
+(defn- untold-alike?
+  "Is a or b parameters its side does not tell ([:untold [TYPE ...]]), and nothing known of either against the other?"
+  [a b]
+  (let [u? #(and (vector? %) (= :untold (first %)))]
+    (if (and (u? a) (u? b))
+      (every? true? (map #(or (nil? %1) (nil? %2) (= %1 %2)) (second a) (second b)))
+      (or (u? a) (u? b)))))
+
+(defn- same-but-untold? "Equal, but for parameters one side does not tell?" [a b]
+  (or (= a b) (untold-alike? a b)
+      (and (vector? a) (vector? b) (= (count a) (count b)) (every? true? (map same-but-untold? a b)))))
+
+(defn- step? [x] (and (vector? x) (number? (first x)) (keyword? (second x))))
+
+(defn- part
+  "Where a and b part, in the order they run: [PATH A B STEP], the innermost place and the step it is in (a's), or nil."
+  [a b path in]
+  (cond
+    (= a b) nil
+    ;; the parameters neither its tags nor its class's one overload tell: j2g's resolution chooses them
+    (untold-alike? a b) nil
+    ;; one kind of step: what it holds first, then its number (a step more or less before it)
+    (and (step? a) (step? b))
+    (or (when (and (= (second a) (second b)) (= (count a) (count b)))
+          (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) a)) (range 2 (count a)))))
+        (when-not (same-but-untold? (vec (rest a)) (vec (rest b))) [path a b in]))
+    (or (step? a) (step? b)) [path a b in]
+    ;; steps, one after the other: the first that differs
+    (and (vector? a) (vector? b) (or (step? (first a)) (step? (first b))))
+    (or (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) in)) (range (min (count a) (count b)))))
+        (when-not (= (count a) (count b)) [path (get a (count b)) (get b (count a)) in]))
+    (and (vector? a) (vector? b) (= (count a) (count b)) (not (#{:v :param :lit :const} (first a)))
+         (or (not (keyword? (first a))) (= (first a) (first b))))
+    (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) in)) (range (count a))))
+    :else [path a b in]))
+
+(defn- head-of [x]
+  (cond (and (vector? x) (number? (first x))) (let [[_ k a b] x] (str (name k) (when (#{:call :static} k) (str " " a "/" b)) (when (#{:cast :newc :num} k) (str " " a))))
+        (and (vector? x) (keyword? (first x))) (str (name (first x)) (when (#{:op :num :clos} (first x)) (str " " (second x))))
+        (nil? x) "nothing" :else (let [s (pr-str x)] (subs s 0 (min 40 (count s))))))
+
+(defn judge
+  "The normal forms of c2j's code and the emitter's: nil when equal, else [\"C2J | EMITTED\" PATH A B], after the step they are in."
+  [ref out]
+  (if-let [[path a b in] (part (:nf ref) (:nf out) [] nil)]
+    [(str (when in (str (head-of in) ": ")) (head-of a) " | " (head-of b)) path a b]
+    ;; none found and not equal: a judge's own fault, never a pass
+    (when-not (= (:nf ref) (:nf out)) (when-not (same-but-untold? (:nf ref) (:nf out)) ["unlocated" [] nil nil]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a namespace
+
+(defn- interfaces
+  "The interfaces a build of the loaded namespaces compiles, as c2j.main's record of their events has them (a call of a method of
+  one is guarded: SA142): every protocol's, and definterface's by the sources' text. {NAME RECORD}."
+  []
+  (let [named (fn [n text] (map #(str (munge (str n)) "." (munge (second %))) (re-seq #"(?m)^\(definterface\s+(?:\^\S+\s+)*([^\s()]+)" text)))
+        text (fn [path] (or (try (slurp path) (catch Throwable _ nil)) ""))]
+    (into {} (map (fn [n] [n {:name n :kind :interface}])
+                  (concat (for [n (all-ns) [_ v] (ns-interns n) :let [p (when (.isBound ^arbace.lang.Var v) (.getRawRoot ^arbace.lang.Var v))]
+                                :when (and (map? p) (not (sorted? p)) (class? (:on-interface p)))]
+                            (.getName ^Class (:on-interface p)))
+                          (for [n (conj (map ns-name (all-ns)) 'arbace.gvec)
+                                i (named (if (= n 'arbace.gvec) 'arbace.core n)
+                                         (text (str (or (System/getenv "ARBACE_AOT_ROOT") ".") "/" (str/replace (munge (str n)) "." "/") ".ae")))]
+                            i))))))
+
+(defn reference
+  "c2j's code for the analyzed top-level form x (arbace.c2j.emit's emit-source, one unit of kind 0, no call linked: F5's linking
+  is a pass over the program, c2j.main's), among the build's interfaces ifs."
+  [src lname x unchecked ifs]
+  (let [classes (atom ifs) pools (atom {})
+        r (e/emit-source classes (atom #{}) (java.util.IdentityHashMap.) pools src [[[0 1 1 nil nil x []] unchecked]])
+        m (first (filter #(and (seq? %) (= 'method (first %)) (= 'unit0 (second %))) (:form r)))
+        ;; (method unit0 [] (do (Compiler$AOT/at L C) CODE))
+        ;; an interface made at run time (gen-interface's) c2j's loader makes again before it: the program's, not the form's
+        code (last (nth m 3))]
+    {:code code :classes (apply dissoc @classes (keys ifs)) :pools @pools}))
+
+(defn lowered
+  "Namespace ns-sym lowered beside c2j's code of each form: {:ns :src :lname :unit :refs {INDEX {:head :ref}} :order [INDEX ...]}."
+  [root ns-sym]
+  (let [refs (volatile! {}) src (clj/ns-file ns-sym) lname (str (str/replace (subs src 0 (- (count src) 3)) "/" ".") "__init")
+        base (when (str/starts-with? (str ns-sym) "cr9.") (str root "/test/core/clojure"))
+        ;; the classes the source defines, classes of the program as c2j.main's record of a build has them
+        own (do (require ns-sym)
+                (set (for [f (binding [clj/*src-root* base] (clj/source-forms root ns-sym))
+                           :when (and (seq? f) (#{'deftype 'defrecord 'definterface 'defprotocol} (first f)))]
+                       (str (munge (str ns-sym)) "." (munge (str (second f)))))))
+        ifs (merge (interfaces) (into {} (for [n own :let [c (try (Class/forName n) (catch Throwable _ nil))] :when (and c (.isInterface ^Class c))]
+                                           [n {:name n :kind :interface}])))
+        u (binding [clj/*facts* true clj/*src-root* base e/*event-classes* own
+                    clj/*on-form* (fn [i f x um] (vswap! refs assoc i {:head (@#'clj/form-head f) :um um
+                                                                       :ref (try (reference src lname x um ifs)
+                                                                                 (catch Throwable t {:error (str (.getMessage t))}))}))]
+            (clj/lower-ns root ns-sym))]
+    {:ns ns-sym :own own :ifs ifs :src src :lname lname :unit u :refs @refs :order (vec (sort (keys @refs)))}))
+
+(defn verdicts
+  "The forms of a lowered namespace judged, from its unit's text read back (mutate, when given, first applied to the operations):
+  [{:head :verdict :why ...} ...] in order, a verdict :equal, :differs (:why its class), :refused (by the lowering or the emitter:
+  :why the class). only: a predicate of a form's head."
+  [{:keys [ns own ifs src lname unit refs order]} & [{:keys [mutate only keep]}]]
+  (let [ru (k/read-unit (k/print-unit (if mutate
+                                       (let [[fs n] (k/assign-ids (mutate (:forms unit)) (:next-id (:header unit)))]
+                                         (-> unit (assoc :forms fs) (assoc-in [:header :next-id] n)))
+                                       unit)))
+        _ (when (seq (:problems ru)) (throw (ex-info (str "unit: " (first (:problems ru))) {})))
+        opts (k/op-opts (first (filter k/op? (:forms ru))))
+        file (subs src (inc (.lastIndexOf ^String src "/")))
+        want? (or only (constantly true))]
+    (vec (concat
+           (binding [*ns* (the-ns ns) e/*event-classes* own]
+             (doall
+               (for [[i r] (map vector order (:regions opts)) :let [{:keys [head ref]} (refs i)] :when (want? head)]
+                 (let [out (try (update (em/emit-region lname file r {:classes (atom ifs) :unchecked-math (:um (refs i))}) :classes #(apply dissoc % (keys ifs)))
+                                (catch arbace.lang.ExceptionInfo x
+                                  (if-let [c (:core/cljemit (ex-data x))] {:refused c :msg (.getMessage x)} (throw x))))]
+                   (merge {:i i :head head}
+                          (cond
+                            (:error ref) {:verdict :no-reference :why (:error ref)}
+                            (:refused out) {:verdict :refused :why (str "emit " (name (:refused out))) :msg (:msg out)}
+                            :else
+                            (let [a (normal lname ref)
+                                  ;; code the normal form cannot read (a name bound nowhere): different, in the judge's words
+                                  b (try (normal lname out) (catch arbace.lang.ExceptionInfo x {:unread (.getMessage x)}))
+                                  d (if-let [m (:unread b)] [(str "judge: " (first (str/split m #" in "))) [] nil m] (judge a b))]
+                              (merge (if d {:verdict :differs :why (d 0) :path (d 1) :a (d 2) :b (d 3)} {:verdict :equal})
+                                     {:lines (count (:lines a)) :lines-equal (count (filter (fn [[k v]] (= v (get (:lines b) k))) (:lines a)))})))
+                          (when keep {:ref ref :out out}))))))
+           (for [[[i head cls] msg] (map vector (:refused (:attrs opts)) (:refused-msgs unit)) :when (want? head)]
+             {:i i :head head :verdict :refused :why (str "lower " cls) :msg msg})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls: a unit lowered wrongly, the difference named
+
+(defn- in-form
+  "FORMS (a unit's) with the first block of the form setting var nm whose operations f changes (f of their vector: the new ones, or
+  nil), a block before those inside it."
+  [nm f forms]
+  (let [done (volatile! false)]
+    (letfn [(region [r] (if @done r (list* 'region (block (second r)) (drop 2 r))))
+            (op [o] (if (or @done (not (k/op? o))) o
+                      (apply list (concat (take 4 o) (mapcat (fn [[k v]] [k (if (= k :regions) (mapv region v) v)]) (k/op-pairs o))))))
+            (block [b]
+              (let [os (vec (k/block-ops b)) head (take (- (count b) (count os)) b) os' (f os)]
+                (if os' (do (vreset! done true) (apply list (concat head os'))) (apply list (concat head (mapv op os))))))
+            (sets? [r] (some #(and (k/op? %) (= 'unit.global-set (k/op-name %)) (= nm (:name (:attrs (k/op-opts %))))) (tree-seq seqable? seq r)))
+            (unit [o] (apply list (concat (take 4 o) (mapcat (fn [[k v]] [k (if (= k :regions) (mapv #(if (sets? %) (region %) %) v) v)]) (k/op-pairs o)))))]
+      (let [out (mapv #(if (and (k/op? %) (= 'unit.clojure (k/op-name %))) (unit %) %) forms)]
+        (when-not @done (throw (ex-info (str "control: no such code in " nm) {})))
+        out))))
+
+(defn- at "os with the first operation p holds of (p of os and its index) replaced by f's, n operations wide." [p n f]
+  (fn [os] (when-let [i (first (filter #(p os %) (range (count os))))] (vec (concat (subvec os 0 i) (f (subvec os i (+ i n))) (subvec os (+ i n)))))))
+
+(defn- opn? [nm & [attrs]] (fn [o] (and (k/op? o) (= nm (k/op-name o)) (= (or attrs {}) (select-keys (:attrs (k/op-opts o)) (keys attrs))))))
+
+(defn- mop [r nm in & [attrs]] (list* 'op (if r [r] []) nm in (when attrs [:attrs attrs])))
+
+(def ^:private box-long {:member "java.lang.Long/valueOf" :desc "(J)Ljava/lang/Long;" :dispatch :static})
+
+(def controls
+  "A unit made wrongly in one form, and what the judge must say of it: [NAME NS FORM'S-VAR WHAT CHANGE \"C2J | EMITTED\"]."
+  [["boxed-primitive" 'arbace.string "trimr" "a long's operation made on boxes"
+    (at (fn [os i] ((opn? 'num.int {:ty "i64"}) (os i))) 1
+        (fn [[o]] [(mop '%m1 'obj.call (nth o 3) box-long)
+                   (mop '%m2 'obj.call ['%m1] {:member "arbace.lang.Numbers/unchecked_dec" :desc "(Ljava/lang/Object;)Ljava/lang/Number;" :dispatch :static})
+                   (mop (first (nth o 1)) 'obj.call ['%m2] {:member "arbace.lang.RT/longCast" :desc "(Ljava/lang/Object;)J" :dispatch :static})]))
+    "if: static arbace.lang.RT/intCast | if"]
+   ["keyword-callsite-lost" 'arbace.zip "branch?" "a keyword's invoke made an IFn's"
+    (at (fn [os i] ((opn? 'obj.call {:member "arbace.lang.Keyword/invoke"}) (os i))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'core.call-indirect (nth o 3))]))
+    "call arbace.lang.Keyword/invoke: \"arbace.lang.Keyword\" | \"arbace.lang.IFn\""]
+   ["last-use-dropped" 'cr9.sample "once-twice" "a ^:once fn's last read of a captured value not clearing it"
+    (at (fn [os i] (and ((opn? 'place.cell-get) (os i)) (some-> (get os (+ i 2)) ((opn? 'place.cell-set))))) 3
+        (fn [[o]] [o]))
+    "new: captured | nothing"]
+   ["recur-as-call" 'arbace.zip "root" "a recur made a call of the fn"
+    (at (fn [os i] ((opn? 'scf.continue) (os i))) 1
+        (fn [[o]] [(mop '%m1 'unit.global-get [] {:name "arbace.zip/root"}) (mop '%m2 'core.call-indirect (into ['%m1] (nth o 3)))
+                   (mop nil 'scf.yield ['%m2])]))
+    "new: loop | cast arbace.lang.IFn"]
+   ["operands-swapped" 'arbace.set "subset?" "a call's two arguments exchanged"
+    (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (= 3 (count (nth (os i) 3))))) 1
+        (fn [[o]] (let [[f a b] (nth o 3)] [(apply list (assoc (vec o) 3 [f b a]))])))
+    "call arbace.lang.IFn/invoke: v | param"]
+   ["effects-exchanged" 'arbace.walk "walk" "a var read after the call before it"
+    (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (some-> (get os (inc i)) ((opn? 'unit.global-get))))) 2
+        (fn [[a b]] [b a]))
+    "if: cast arbace.lang.IFn | call arbace.lang.Var/getRawRoot"]
+   ["reify-arguments-swapped" 'arbace.core.reducers "reducer" "a call's last two arguments exchanged in a reify's method"
+    (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (= 4 (count (nth (os i) 3))))) 1
+        (fn [[o]] (let [[f a b c] (nth o 3)] [(apply list (assoc (vec o) 3 [f a c b]))])))
+    "call arbace.core.protocols.CollReduce/coll_reduce: v | param"]
+   ["field-not-final" 'arbace.core.reducers "->Cat" "a deftype's fields mutable"
+    (at (fn [os i] ((opn? 'unit.class) (os i))) 1
+        (fn [[o]] [(apply list (assoc (vec o) 7 (update (nth o 7) :fields (partial mapv (fn [[f d]] [f d "mutable"])))))]))
+    "{:final true, :public true} | {}"]
+   ["guard-lost" 'cr9.protoarg "guard-long" "a compiled interface's method called with no look at its target"
+    (at (fn [os i] ((opn? 'obj.call {:dispatch :interface}) (os i))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'obj.call (nth o 3) (assoc (:attrs (k/op-opts o)) :dispatch :virtual))]))
+    "new: and | cast cr9.protoarg.Shape"]])
+
+(def pairs
+  "Two codes of different meaning and what the judge must say of them: [NAME WHAT CODE CODE \"ONE | OTHER\"]."
+  '[["literal-cast" "a cast of true to String, which fails" (cast java.lang.String true) true "cast java.lang.String | nothing"]
+    ["array-identity" "one array twice, and two" (let [a (new java.lang.Object/1 [])] (identical? a a))
+     (identical? (new java.lang.Object/1 []) (new java.lang.Object/1 [])) "arr | nothing"]
+    ["array-over-turns" "one array over a loop's turns, and one made at each" (let [a (new java.lang.Object/1 [])] (loop [i 0] (if (f/x a) (recur i) nil)))
+     (loop [i 0] (if (f/x (new java.lang.Object/1 [])) (recur i) nil)) "arr | loop"]
+    ["mutable-read" "a mutable local read before its set!, and after" (let [^:mutable m 1] (let [r m] (do (set! m 2) r)))
+     (let [^:mutable m 1] (do (set! m 2) m)) "get | set"]
+    ["long-of-double" "a double made a long, and not" (java.lang.Long/toString (long 1.5)) (java.lang.Long/toString 1.5) "static java.lang.Long/toString: conv | lit"]
+    ["overload-by-type" "a char[] printed as an Object, and as chars" (.println java.lang.System/out (cast java.lang.Object (new char/1 [])))
+     (.println java.lang.System/out (new char/1 [])) "call java.io.PrintStream/println: \"java.lang.Object\" | \"char/1\""]])
+
+(defn- pair-control "Each of pairs judged different as its row says, and each code equal to itself: ok still." [ok]
+  (reduce (fn [ok [nm what a b why]]
+            (let [n #(normal "pair" {:code % :classes {} :pools {}}) d (judge (n a) (n b)) ok? (and (nil? (judge (n a) (n a))) (= why (first d)))]
+              (println (str "control " nm " (" what "): " (if ok? "caught" "MISSED") ": " (or (first d) "equal")))
+              (and ok ok?)))
+          ok pairs))
+
+(defn- expected "test/core/cljemit.edn: {NS {:forms N :equal N :refused {CLASS N}}}." [root]
+  (:census (read-string (slurp (str root "/test/core/cljemit.edn")))))
+
+(defn- tally [rs] {:forms (count rs) :equal (count (filter #(= :equal (:verdict %)) rs)) :refused (into (sorted-map) (frequencies (keep #(when (= :refused (:verdict %)) (:why %)) rs)))})
+
+(defn census
+  "Each namespace's forms judged, a line each and one a form not equal: true when each is as test/core/cljemit.edn records it, no
+  form different."
+  [root nss & [{:keys [record]}]]
+  (let [want (when-not record (expected root)) nss (or (seq nss) (keys want))]
+    (reduce (fn [ok n]
+              (let [rs (verdicts (lowered root n)) t (tally rs) bad (remove #(#{:equal :refused} (:verdict %)) rs)
+                    ok? (and (empty? bad) (or record (= t (get want n))))]
+                (println (if record (pr-str n t)
+                             (str "cljemit " n ": " (:equal t) " of " (:forms t) " forms c2j's" (when (seq (:refused t)) (str ", refused " (pr-str (:refused t))))
+                                  ", lines " (reduce + 0 (keep :lines-equal rs)) " of " (reduce + 0 (keep :lines rs))
+                                  (if ok? "" (str " -- FAIL" (when (empty? bad) (str ", recorded " (pr-str (get want n)))))))))
+                (doseq [r bad] (println "  " (:verdict r) (:head r) "--" (:why r) (:path r)))
+                (when (and record (System/getenv "CLJEMIT_REFUSED")) (doseq [r rs :when (= :refused (:verdict r))] (println "   refused" (:head r) "--" (:msg r))))
+                (flush)
+                (and ok ok?)))
+            true nss)))
+
+(defn control
+  "Each control's unit judged: true when its form differs as its row says and its true unit does not; then the pairs."
+  [root]
+  (let [units (into {} (for [n (distinct (map second controls))] [n (lowered root n)]))]
+    (pair-control
+     (reduce (fn [ok [nm n v what change why]]
+              (let [only #(str/ends-with? (str %) (str " " (str/replace v "->" ""))) judge1 (fn [m] (first (verdicts (units n) {:only only :mutate m})))
+                    good (judge1 nil) r (judge1 (partial in-form (str n "/" v) change))
+                    ok? (and (= :equal (:verdict good)) (= :differs (:verdict r)) (= why (:why r)))]
+                (println (str "control " nm " (" what "): " (if ok? "caught" "MISSED") ": " (name (:verdict r)) " " (:why r)))
+                (and ok ok?)))
+            true controls))))
+
+(defn show [root ns-sym nms]
+  (doseq [r (verdicts (lowered root ns-sym) {:keep true :only (fn [h] (some #(str/ends-with? (str h) (str " " %)) nms))})]
+    (println "=====" (:head r))
+    (binding [*print-meta* false]
+      (doseq [[k x] [["c2j" (:ref r)] ["core" (:out r)]]]
+        (println "==" k) (prn (:code x)) (doseq [[_ c] (:classes x)] (println "  class" (:name c) (:interfaces c)) (doseq [m (:members c)] (print "    ") (prn m))))
+      (println "==" (:verdict r) (:why r) (:path r)) (prn (:a r)) (prn (:b r)))))
+
+(defn -main [& args]
+  (let [[cmd root & more] args
+        ok (case cmd
+             "census" (census root (map symbol more))
+             "record" (census root (map symbol more) {:record true})
+             "control" (control root)
+             "show" (do (show root (symbol (first more)) (rest more)) true)
+             (do (println "usage: arbace.kernel.cljemit-check census ROOT [NS ...] | record ROOT NS ... | control ROOT | show ROOT NS NAME ...") false))]
+    (flush)
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

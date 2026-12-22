@@ -1,0 +1,82 @@
+#!/bin/bash
+# The static linux/amd64 executable Arbace compiles alone (cr12-exe-1222, doc/core/BACKEND-PILOT.md §27; arbace.kernel.native.exe):
+# the flat dialect through Arbace's own templates, encoder and linker, with no Go runtime, no cgo and no host toolchain.
+# Usage: bin/core-kernel native-exe build UNIT.core OUT [--without NATIVE,...] [--mutant NAME]
+#        bin/core-kernel native-exe census UNIT.core ID       what the program reaches that has no template, a row an operation
+#        bin/core-kernel native-exe-sample                    test/core/exe/ops.core built and run against ops.out, its faults,
+#                                                             two of the pilot's fixtures; the refusal; the controls and mutants
+# The sample writes .tmp/core-kernel/native-exe/. Environment: GOMEMLIMIT (default 3GiB).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+exe_tool() { arbace_tool -m arbace.kernel.native.exe "$@" 2>&1 | { grep -v '^recur arg\|^Reflection warning\|Auto-boxing' || true; }; }
+if [ "${1:-}" != --sample ]; then
+  case ${1:-} in build|census) ;; *) echo "core-kernel native-exe: build UNIT OUT [--without NATIVE,...] [--mutant NAME] | census UNIT ID" >&2; exit 2 ;; esac
+  exe_tool "$@"; exit
+fi
+if [ "$(uname -s)/$(uname -m)" != Linux/x86_64 ]; then echo "core-kernel native-exe-sample: the executables are linux/amd64's; this host is not" >&2; exit 2; fi
+
+w=$root/.tmp/core-kernel/native-exe d=$root/test/core n=0 bad=0
+rm -rf "${w:?}"; mkdir -p "$w"
+row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
+# exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
+exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o" 2> /dev/null < /dev/null ) 2> /dev/null; }
+# part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
+part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
+
+# the programs: UNIT OUTPUT-FILE STATUS
+while read -r u o want; do
+  b=$w/$(basename "$u")
+  if ! exe_tool build "$d/$u.core" "$b" > "$b.log"; then row bad "$u: no executable: $(tail -1 "$b.log")"; continue; fi
+  exe_run "$b" "$b.out"; st=$?
+  if [ "$st" = "$want" ] && cmp -s "$b.out" "$d/$o"; then row ok "$u: status $st, output as recorded; $(sed -n 's/^core.kernel exe: \(.*\);.*/\1/p' "$b.log" | tail -1)"
+  else row bad "$u: status $st (want $want), the first part that differs: $(part "$b.out" "$d/$o")"; fi
+done << 'ROWS'
+exe/ops exe/ops.out 41
+kernel/native-wret kernel/native-wret.out 19
+kernel/native-agg kernel/native-agg.out 45
+ROWS
+# the faults, the machine's own: ARG STATUS WHAT
+while read -r a want what; do
+  exe_run "$w/ops" "$w/fault.out" "$a"; st=$?
+  if [ "$st" = "$want" ]; then row ok "ops $a: $what: $st"; else row bad "ops $a: $what: $st, not $want"; fi
+done << 'ROWS'
+d 136 a division by 0
+w 136 a division of 200 bits by 0
+n 139 a call through NULL
+r 139 a store into read-only data
+s 139 a recursion without end
+t 132 __builtin_trap
+ROWS
+
+# refused LABEL TEXT UNIT FLAG...: no executable, and TEXT in the reason
+refused() {
+  local l=$1 t=$2 u=$3; shift 3
+  rm -f "$w/no"; exe_tool build "$d/$u.core" "$w/no" "$@" > "$w/no.log"
+  if [ -e "$w/no" ]; then row bad "$l: an executable was written"
+  elif grep -qF "$t" "$w/no.log"; then row ok "$l: $(grep -F -m1 "$t" "$w/no.log" | cut -c1-160)"
+  else row bad "$l: the reason does not say \"$t\": $(tail -1 "$w/no.log")"; fi
+}
+refused "an operation without a template" "refused main: num.int (wbin): a division ci/WDiv of q128" kernel/native-wlimbs
+refused "control: a native out of the table" "refused __syscall3: the native __syscall3 has no template" exe/ops --without __syscall3
+refused "control: a relocation off by one" "lands at 1 bytes past the entry of init.0" exe/ops --mutant rel-skew
+refused "control: refused operations left in the file" "main: 3 refused operations left in its code" kernel/native-wlimbs --mutant leave-refused
+# the mutants the run's judge rejects: NAME ARG (- none) WHAT, the first part that must differ (a status for a fault)
+while read -r m a what; do
+  if ! exe_tool build "$d/exe/ops.core" "$w/$m" --mutant "$m" > "$w/$m.log"; then row bad "mutant $m: not built: $(tail -1 "$w/$m.log")"; continue; fi
+  if [ "$a" = - ]; then exe_run "$w/$m" "$w/$m.out"; got=$(part "$w/$m.out" "$d/exe/ops.out"); else exe_run "$w/$m" "$w/$m.out" "$a"; got=$?; fi
+  if [ "$got" = "$what" ]; then row ok "mutant $m: caught at $what"; else row bad "mutant $m: caught at ${got:-nothing}, not $what"; fi
+done << 'ROWS'
+sys-skew - divu200
+copy-forward - overlap
+wdiv-abs - divs200
+sj-floats - jumps
+flags-crt - floats
+round-crt - floats
+de-segv d 139
+ROWS
+echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
+[ "$bad" = 0 ]

@@ -8,6 +8,11 @@
 # nofib_src_deps, nofib_c_srcs, boot_stdin_name and boot_stdin_put).
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
+# hsi_c_hash: C's builder's hash (arbace/c), which c.ok holds so that a program's C node program is rebuilt when C's builder
+# changes (837's review); its two users set c_hash from it, bin/lib/hsi/check and haskell-run's hs_env (H42's fix round, F1:
+# merge dbc67951f left haskell-run without one, so its empty c_hash equalled the missing c.ok and no program's C was built)
+hsi_c_hash() { (cd "$root" && find arbace/c -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16); }
+
 # hsi_plan_add ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND: one row of the plan, into $plan (the caller's)
 hsi_plan_add() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$@" >> "$plan"; }
 
@@ -130,14 +135,15 @@ hsi_run_native() {
   # the stubs' headers, and a capi stub's #include of the test's own header (its directory)
   [ -d "$prog/stubs" ] && cflags+=(-I"$prog/stubs" -I"$src")
   if [ ${#cfiles[@]} -gt 0 ]; then
-    if [ ! -f "$prog/c.ok" ]; then
+    # (837's review: c.ok holds arbace/c's hash, c_hash, so a program's C node program is rebuilt when C's builder changes)
+    if [ -z "${c_hash:-}" ] || [ "$(cat "$prog/c.ok" 2>/dev/null)" != "$c_hash" ]; then
       # the C functions the Haskell calls: those musl defines linked too (cnodes --refs)
       grep -oh '(ffi (static "[^"]*"' "$stg"/*.ae 2> "$prog/refs.err" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u > "$prog/c.refs" || true
       if ! (cd "$src" && "$root/bin/hsi" cnodes "$prog/c.nodes" --refs "$prog/c.refs" ${cflags[@]+"${cflags[@]}"} -I"$rtsinc" "${cfiles[@]}") > "$prog/c.log" 2>&1; then
         local e; e=$(grep -v '^==\|^Reflection\|^$' "$prog/c.log" | tail -n 1 | cut -c1-160 | sed 's/\\/\\\\/g; s/"/\\"/g')
         echo "{:id \"$id\" :result :hsi :status 3 :message \"hsi: ci: $e\" :reason :c-build :dump $td :run 0}" > "$res"; return 1
       fi
-      touch "$prog/c.ok"
+      echo "${c_hash:-}" > "$prog/c.ok"
     fi
     la+=(--c "$prog/c.nodes")
     # a -no-hs-main program: its C's main is the entry (hsi run --c-main)
