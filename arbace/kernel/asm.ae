@@ -7,8 +7,10 @@
     :name    the crop's name (:asm-riscv64), the unit's :source's :crop
     :arch    the name of the features the decoder runs under when none is given (the header's :arch), or nil
     :decode  (fn [ARCH BYTES OFF] {:insn RECORD :ops [OP ...] :size N} or {:data N}: N bytes that are no instruction); BYTES a
-             vector of 0-255; OP a symbol (a register), nil (no register) or an integer; :enc when the encoder has a choice
-    :encode  (fn [ARCH RECORD OPS ENC] the bytes, a vector of 0-255), or it throws
+             vector of 0-255; OP a symbol (a register), nil (no register) or an integer; :mods [KEYWORD ...] what the bytes say beside the
+             record and its operands that has a meaning; :enc when the encoder has a choice, which has none;
+             :apart [N D1 D2] when it is two at its byte N should something go there
+    :encode  (fn [ARCH RECORD OPS MODS ENC] the bytes, a vector of 0-255), or it throws
     :flow    (fn [RECORD OPS] {:kind K :pc I}): K :next, :call (it comes back), :branch (it may fall through), :jump, :indirect,
              :return or :stop (nothing after it runs); I the operand that is relative to the instruction's place, or nil
     :target  (fn [OFF SIZE IMM] the place it goes to) and :imm its inverse (fn [OFF SIZE TARGET])
@@ -31,7 +33,9 @@
 
 (def isas
   "The instruction sets by their crop's name, each loaded when first asked for."
-  {:asm-riscv64 (delay @(requiring-resolve 'arbace.kernel.asm.riscv64/isa))})
+  {:asm-riscv64 (delay @(requiring-resolve 'arbace.kernel.asm.riscv64/isa))
+   :asm-amd64 (delay @(requiring-resolve 'arbace.kernel.asm.amd64/isa))
+   :asm-arm64 (delay @(requiring-resolve 'arbace.kernel.asm.arm64/isa))})
 
 (defn refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
 
@@ -92,7 +96,7 @@
         (fn [off] (when (= "d" (second (first (rsubseq ms <= off)))) (first (subseq cuts > off))))))))
 
 (defn- items
-  "A section's bytes decoded: [{:off :size :insn :ops :enc :relocs :kind :pc :lit :to} or {:off :size :data BYTES :relocs}] in order; :lit
+  "A section's bytes decoded: [{:off :size :insn :ops :mods :enc :relocs :kind :pc :lit :to} or {:off :size :data BYTES :relocs}] in order; :lit
   true when a relocation stands for the :pc operand, :to the place it goes to (nil when nothing in this section says it)."
   [{:keys [decode flow target reloc-target] :as isa} arch {:keys [bytes symbols relocs] :as s}]
   (let [n (count bytes)
@@ -119,6 +123,20 @@
                    (conj (pop out) (assoc prev :data (into (:data prev) (:data x)) :size (+ (long (:size prev)) size)))
                    (conj out x))))))))
 
+(defn- taken-apart
+  "The items XS, each instruction that holds one of the places CUTS inside it made the two its :apart says, if it says so there."
+  [{:keys [flow]} xs cuts]
+  (if-not (some :apart xs)
+    xs
+    (vec (mapcat (fn [{:keys [off relocs] :as x}]
+                   (let [[n a b] (:apart x) at (when n (+ (long off) (long n)))]
+                     (if (and n (cuts at))
+                       (let [[ra rb] (split-with #(< (long (:offset %)) (long at)) relocs)]
+                         [(merge a (flow (:insn a) (:ops a)) {:off off :relocs ra})
+                          (merge b (select-keys x [:kind :pc :lit :to]) {:off at :relocs rb})])
+                       [x])))
+                 xs))))
+
 (def ^:private ends "The kinds that end a block." #{:branch :jump :indirect :return :stop})
 
 (defn- floor "The greatest of the sorted vector V's integers not above P, or nil." [v ^long p]
@@ -127,8 +145,9 @@
 (defn- lower-section
   "A code section's operations, with no ids: its :section item, its functions, each symbol and each run of data where it stands."
   [isa arch {:keys [name index addr align flags bytes symbols] :as s}]
-  (let [xs (items isa arch s)
-        n (count bytes)
+  (let [n (count bytes)
+        xs (items isa arch s)
+        xs (taken-apart isa xs (into (set (keep :to xs)) (comp (filter #(function-types (:type %))) (map :value)) symbols))
         addr (long addr)
         offs (mapv :off xs)
         at? (set offs)
@@ -147,7 +166,7 @@
         syms-at (group-by (fn [y] (let [v (long (:value y))] (if (< -1 v n) (floor offs v) n))) (remove #(own (:index %)) symbols))
         sym-ops (fn [p] (for [y (sort-by :index (syms-at p))]
                           (op 'unit.asm nil (cond-> (assoc (sym-attrs y) :symbol (:name y)) (not= p (:value y)) (assoc :at (- (long (:value y)) (long p)))) nil)))
-        insn-op (fn [f {:keys [off size insn ops enc relocs kind pc to lit]}]
+        insn-op (fn [f {:keys [off size insn ops mods enc relocs kind pc to lit]}]
                   (let [nm (blocks-of f) nxt (+ (long off) (long size))
                         inside (when (and to (not= kind :call) (= f (fn-of to))) (nm to))
                         falls (when (= kind :branch) (if (= nxt (end-of f)) :end (nm nxt)))
@@ -155,6 +174,7 @@
                               (if-let [g (fn-of to)] (let [y (fsyms g)] [(:name y) (:index y) (- (long to) (long g))]) (+ (long to) addr)))]
                     (op 'mach.insn (cond-> [] inside (conj inside) (and falls (not= falls :end)) (conj falls))
                         (cond-> {:insn insn :ops (if (and pc (not lit)) (assoc ops pc :target) ops)}
+                          mods (assoc :mods mods)
                           enc (assoc :enc enc)
                           far (assoc :to far)
                           (= falls :end) (assoc :fall :end)
@@ -233,9 +253,9 @@
   (loop [es (seq es) off 0 out []]
     (if-let [e (first es)]
       (let [e (case (:e e)
-                :insn (let [{:keys [insn ops enc]} e e (merge e (flow insn ops)) t (target-at ops)]
+                :insn (let [{:keys [insn ops mods enc]} e e (merge e (flow insn ops)) t (target-at ops)]
                         (when (and t (not= t (:pc e))) (refuse :operand insn "'s operand " t " is :target, but it goes nowhere by it"))
-                        (assoc e :target t :size (count (encode arch insn (if t (assoc ops t 0) ops) enc))))
+                        (assoc e :target t :size (count (encode arch insn (if t (assoc ops t 0) ops) mods enc))))
                 :data (let [b (unhex (:data e))] (assoc e :bytes b :size (count b)))
                 (assoc e :size 0))]
         (recur (next es) (+ off (long (:size e))) (conj out (assoc e :off off))))
@@ -275,14 +295,15 @@
                 :block-at (into {} (for [e es :when (= :block (:e e))] [[(:f e) (:name e)] (:off e)]))
                 :sym-place (into {} (map (juxt :index :value)) syms)}
         _ (when-not (= (count (:fn-at places)) (count fns)) (refuse :function "two functions of one name and symbol in section " (:section attrs)))
-        bytes-of (fn [{:keys [off size insn ops enc target] :as e}]
+        bytes-of (fn [{:keys [off size insn ops mods enc target] :as e}]
                    (let [t (goes-to isa addr places e)
                          ops (if target (assoc ops target (imm off size t)) ops)
-                         b (encode arch insn ops enc)
+                         b (encode arch insn ops mods enc)
                          d (decode arch b 0)]
-                     (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= enc (:enc d)) (= (count b) size (:size d)))
+                     (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= mods (:mods d)) (= enc (:enc d)) (= (count b) size (:size d)))
                        (refuse :encode insn " " (k/pr-data ops) " at " off " encodes to " (hex b) ", which is "
-                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d))) "no instruction")))
+                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d)) (when-not (= mods (:mods d)) (str " with :mods " (k/pr-data (:mods d))))
+                                                      (when-not (= enc (:enc d)) (str " with :enc " (k/pr-data (:enc d))))) "no instruction")))
                      b))]
     {:name (:section attrs) :index (:index attrs) :addr addr :align (:align attrs) :flags (:flags attrs)
      :bytes (into [] (mapcat (fn [e] (case (:e e) :insn (bytes-of e) :data (:bytes e) nil))) es)
@@ -389,8 +410,37 @@
      ["data" "a byte of the data changed" (j (swap1 t "00000000ffffffff" "00000000ffffff7f")) "bytes: number 61"]
      ["symbol" "a symbol's item left out" (j (str/replace t #"[^\n]*first_alias[^\n]*\n" "")) "symbols: number"]]))
 
+(defn- controls-arm64
+  "The controls on sum128 of asm-arm64 (CRS23 A3, doc/core/SPEC.md §42): [NAME WHAT THE-JUDGE'S-ANSWER PART-OF-THE-REASON] each
+  must give."
+  [ds crop ss]
+  (let [t (k/print-unit (lower crop ss)) j #(judge-text ds % ss false)]
+    [["arm64-register" "a register changed" (j (swap1 t "[X2 X2 X4 0]" "[X2 X2 X5 0]")) "bytes: number 18 is 5, not 4"]
+     ["arm64-flag" "a flag dropped: ADDS made ADD" (j (swap1 t "\"ADDSXrs\"" "\"ADDXrs\"")) "bytes: number 19 is 139, not 171"]
+     ["arm64-width" "a wrong width: the add of W registers" (j (swap1 t "\"ADDSXrs\" :ops [X2 X2 X4 0]" "\"ADDSWrs\" :ops [W2 W2 W4 0]")) "bytes: number 19 is 43, not 171"]
+     ["arm64-width-register" "an X record with a W register" (j (swap1 t "[X2 X2 X4 0]" "[X2 X2 W4 0]")) "ADDSXrs's W4 is no register of GPR64"]
+     ["arm64-successors" "a branch's two successors swapped" (j (swap1 t ":succ [b2 b1]" ":succ [b1 b2]")) "falls through to b2, which does not follow"]
+     ["arm64-call" "a call's place moved a word into its function" (j (swap1 t ":to [\"sum128\" 1 0]" ":to [\"sum128\" 1 4]")) "bytes: number 44 is 246, not 245"]
+     ["arm64-immediate" "an immediate beyond its field" (j (swap1 t "[X1 X1 1]" "[X1 X1 16384]")) "SUBSXri's imm 16384 is beyond its field of 14 bits"]
+     ["arm64-tie" "a written-back base not its base" (j (swap1 t "[X0 X4 X0 8]" "[X1 X4 X0 8]")) "LDRXpost's wback X1 is tied to Rn, X0"]
+     ["arm64-no-register" "a register the table does not have" (j (swap1 t "[X0 X2 X3 0]" "[X0 X2 X33 0]")) "X33 is no register of GPR64"]
+     ["arm64-record" "a record the table does not have" (j (swap1 t "ADCXr" "ADCXq")) "record: ADCXq"]]))
+
 (defn fixture "A fixture's crop and sections." [f]
   (let [{:keys [crop sections]} (first (k/read-forms (slurp f)))] [crop (mapv #(update % :bytes unhex) sections)]))
+
+(defn- own-controls
+  "The controls a fixture F carries itself, :controls [[NAME WHAT CHANGE PART-OF-THE-REASON] ...]: CHANGE [FROM TO] of the unit's text, or
+  {:byte [PLACE BYTE]} of the first section's."
+  [ds f]
+  (when-let [cs (seq (:controls (first (k/read-forms (slurp f)))))]
+    (let [[crop ss] (fixture f) t (k/print-unit (lower crop ss)) base (str/replace (.getName (java.io.File. ^String f)) #"^asm-|\.edn$" "")]
+      (for [[nm what change want] cs]
+        [(str base " " nm) what
+         (if (map? change)
+           (nth (judge ds crop (update-in ss [0 :bytes] assoc (first (:byte change)) (second (:byte change))) nil) 2)
+           (judge-text ds (swap1 t (first change) (second change)) ss false))
+         want]))))
 
 (defn check-sample
   "[[KIND NAME OK DETAIL] ...]: each fixture lowered to the unit beside it and judged; the controls."
@@ -410,7 +460,9 @@
                             [(name crop) (read-string (slurp f)) (:operands isa)])
                           (read-string (slurp (str dir "mach-meaning-forms.edn"))))
            (let [on (fn [f g] (let [[crop ss] (fixture (str dir f))] (g ds crop ss)))]
-             (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-relax.edn" relocated-controls))]
+             (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-relax.edn" relocated-controls)
+                                              (on "asm-arm64-sum128.edn" controls-arm64)
+                                              (mapcat #(own-controls ds (str dir %)) names))]
                [:control n (boolean (and got (str/includes? got want))) (str what ": " (or got "not refused") (when-not (and got (str/includes? got want)) (str " (expected " want ")")))]))))))
 
 (defn -main [& args]

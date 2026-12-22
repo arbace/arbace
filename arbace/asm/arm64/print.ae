@@ -1,0 +1,128 @@
+(ns arbace.asm.arm64.print
+  "A decoded arm64 instruction (arbace.asm.arm64.decode's record and operands) as GNU text, for a64i's judge (CRS23 A3; doc/core/SPEC.md
+  §42): the record's :asm, its first variant, with each operand as LLVM 23.1.5's AArch64InstPrinter prints it (printOperand,
+  printImm, printImmHex, printImmScale, printUImm12Offset, printAddSubImm, printLogicalImm, printShifter, printShiftedRegister,
+  printArithExtend, printMemExtend, printAlignedLabel, printAdrAdrpLabel, printCondCode, printBarrierOption, printPrefetchOp,
+  printVectorIndex, printTypedVectorList of one register, printPostIncOperand, printComplexRotationOp, printFPImmOperand (#%.8f),
+  printRPRFMOperand;
+  written again from the printer's behaviour, no code copied), in the record's own spelling, never an alias's (`orr x0, xzr, x1`,
+  not `mov x0, x1`). A branch's or adr's label is a byte offset from the instruction (`b #-16`), adrp's the pages' bytes. An
+  operand whose printer is not here gives nil: the instruction is not printed, and the judge counts it apart."
+  (:require [arbace.asm.arm64.decode :as d]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private conds ["eq" "ne" "hs" "lo" "mi" "pl" "vs" "vc" "hi" "ls" "ge" "lt" "gt" "le" "al" "nv"])
+(def ^:private shift-names ["lsl" "lsr" "asr" "ror" "msl"])
+(def ^:private extend-names ["uxtb" "uxth" "uxtw" "uxtx" "sxtb" "sxth" "sxtw" "sxtx"])
+
+(defn- reg-name [r] (when (symbol? r) (first (get (:regs (d/table)) (name r)))))
+
+(defn- hex ^String [^long v] (if (neg? v) (str "-0x" (Long/toHexString (- v))) (str "0x" (Long/toHexString v))))
+
+(defn logical-imm
+  "LLVM's decodeLogicalImmediate: the mask that the N:immr:imms field V stands for in WIDTH bits (its element replicated)."
+  ^long [^long v ^long width]
+  (let [n (bit-and (bit-shift-right v 12) 1) immr (bit-and (bit-shift-right v 6) 0x3f) imms (bit-and v 0x3f)
+        len (- 63 (Long/numberOfLeadingZeros (bit-or (bit-shift-left n 6) (bit-and (bit-not imms) 0x3f))))
+        size (bit-shift-left 1 len) r (bit-and immr (dec size)) s (bit-and imms (dec size))
+        emask (if (= size 64) -1 (dec (bit-shift-left 1 size)))
+        ones (unchecked-dec (bit-shift-left 1 (inc s)))
+        elt (if (zero? r) ones (bit-and (bit-or (unsigned-bit-shift-right ones r) (bit-shift-left ones (- size r))) emask))]
+    (loop [p elt sz size]
+      (if (>= sz width)
+        (if (= width 64) p (bit-and p 0xffffffff))
+        (recur (bit-or p (bit-shift-left p sz)) (* 2 sz))))))
+
+(defn fp-imm
+  "An 8-bit FP immediate's value (the Arm ARM's VFPExpandImm): (-1)^a (16 + efgh)/16 2^n, n from bcd (000 1, ..., 011 4,
+  100 -3, ..., 111 0)."
+  ^double [^long v]
+  (let [s (bit-and (bit-shift-right v 7) 1) e (- (bit-xor (bit-and (bit-shift-right v 4) 7) 4) 3) m (bit-and v 15)
+        x (* (/ (+ 16.0 m) 16.0) (Math/pow 2.0 (double e)))]
+    (if (= s 1) (- x) x)))
+
+(defn- arg-of [^String p]
+  (when-let [[_ a] (re-find #"<([^>]*)>" p)] (mapv str/trim (str/split (str/replace a "'" "") #","))))
+
+(defn- op-text
+  "The text of an operand of type TY with value V at PC, or nil."
+  [insn ty v sp?]
+  (let [o (get (:operands (d/table)) ty) p (or (:print o) "")]
+    (cond
+      (#{:rc :regop} (:kind o)) (case (first (str/split p #"<"))
+                                  ("" "printOperand") (reg-name v)
+                                  "printVRegOperand" (when-let [n (reg-name v)] (str "v" (subs n 1)))
+                                  "printPostIncOperand" (if (= 'XZR v) (str "#" (first (arg-of p))) (reg-name v))
+                                  "printTypedVectorList" (let [[n k] (arg-of p)]
+                                                           (when-let [r (reg-name v)]
+                                                             (when (= n "0") (str "{v" (subs r 1) "." (str/replace k "'" "") "}"))))
+                                  nil)
+      (not (integer? v)) nil
+      :else
+      (let [v (long v)]
+        (case (first (str/split p #"<"))
+          ("" "printImm" "printOperand") (str "#" v)
+          "printImmHex" (str "#" (hex v))
+          ("printImmScale" "printUImm12Offset") (str "#" (* v (Long/parseLong (first (arg-of p)))))
+          "printArithExtend" (let [e (bit-and (bit-shift-right v 3) 7) a (bit-and v 7) lsl? (and sp? (or (= e 2) (= e 3)))]
+                               (cond (and lsl? (zero? a)) "" lsl? (str ", lsl #" a) :else (str ", " (extend-names e) (when (pos? a) (str " #" a)))))
+          "printAddSubImm" (str "#" (bit-and v 0xfff) (when (pos? (bit-shift-right v 12)) ", lsl #12"))
+          "printLogicalImm" (str "#" (hex (logical-imm v (if (str/includes? p "int32") 32 64))))
+          "printShifter" (let [t (bit-shift-right v 6) a (bit-and v 0x3f)] (if (and (zero? t) (zero? a)) "" (str ", " (shift-names t) " #" a)))
+          "printCondCode" (conds (bit-and v 15))
+          "printAlignedLabel" (str "#" (* 4 v))
+          "printAdrAdrpLabel" (if (= insn "ADRP") (str "#" (* 4096 v)) (str "#" v))
+          "printMemExtend" (let [[k bits] (arg-of p) signed (= 1 (bit-and (bit-shift-right v 1) 1)) shift (= 1 (bit-and v 1))
+                                 amt (Long/numberOfTrailingZeros (quot (Long/parseLong bits) 8))]
+                             (if (and (= k "x") (not signed))
+                               (if shift (str "lsl #" amt) "")
+                               (str (if signed "sxt" "uxt") k (when shift (str " #" amt)))))
+          "printBarrierOption" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :db])) (str "#" v))
+          "printPrefetchOp" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :prfm])) (str "#" v))
+          "printVectorIndex" (str "[" v "]")
+          "printComplexRotationOp" (let [[a r] (arg-of p)] (str "#" (+ (* v (Long/parseLong a)) (Long/parseLong r))))
+          "printFPImmOperand" (str "#" (format "%.8f" (fp-imm v)))
+          "printRPRFMOperand" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :rprfm])) (str "#" v))
+          nil)))))
+
+(defn- complex-text
+  "Rm_and_shift's and Rm_and_extend's text: the register, then its shift or extension (an extension of [W]SP's operation that is
+  UXTW or UXTX printed as lsl, and nothing when its amount is 0 too, as printArithExtend does)."
+  [cname r ^long k sp?]
+  (when-let [rn (reg-name r)]
+    (if (= cname "Rm_and_shift")
+      (let [t (bit-shift-right k 6) a (bit-and k 0x3f)] (if (and (zero? t) (zero? a)) rn (str rn ", " (shift-names t) " #" a)))
+      (let [e (bit-and (bit-shift-right k 3) 7) a (bit-and k 7)
+            lsl? (and sp? (or (= e 2) (= e 3)))]
+        (cond (and lsl? (zero? a)) rn
+              lsl? (str rn ", lsl #" a)
+              :else (str rn ", " (extend-names e) (when (pos? a) (str " #" a))))))))
+
+(defn- template ^String [^String s] (str/replace s #"\{([^|}]*)(\|[^}]*)?\}" "$1"))
+
+(defn insn-text
+  "The text of record INSN with operands OPS, or nil when an operand's printer is not here."
+  [insn ops]
+  (let [rec (get (:insns (d/table)) insn)
+        ss (d/slots-of insn)
+        vs (zipmap (map :name ss) ops)
+        sp? (boolean (some #{'SP 'WSP} [(vs "Rd") (vs "Rn")]))
+        texts (reduce (fn [m [n ty]]
+                        (let [t (if (nil? ty)
+                                  (complex-text n (vs "Rm") (long (or (vs "shift") (vs "extend") 0)) sp?)
+                                  (op-text insn ty (vs n) sp?))]
+                          (if (nil? t) (reduced nil) (assoc m n t))))
+                      {} (concat (:outs rec) (:ins rec)))]
+    (when texts
+      (let [missing (atom nil)
+            out (str/replace (template (:asm rec)) #"\$\{?(\w+)\}?(?=(\.)?)"
+                             (fn [[_ n dot]]
+                               (let [t (texts n)]
+                                 (cond (nil? t) (do (reset! missing n) "")
+                                       ;; a vector register with its arrangement after it: v, whatever its class's name
+                                       (and dot (re-matches #"[bhsdq]\d+" t)) (str "v" (subs t 1))
+                                       :else t))))]
+        (when-not @missing
+          (-> out (str/replace #",\s*\]" "]") (str/replace #"\t" " ") (str/replace #",\s*$" "") str/trim))))))

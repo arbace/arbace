@@ -1,0 +1,330 @@
+(ns arbace.asm.arm64.decode
+  "arm64's decoder at the level of its table's records (CRS23 A3; doc/core/SPEC.md §42): a 32-bit word back to the record of
+  asm/arm64/table.edn (LLVM's AArch64 records as arbace.asm.arm64.gen writes them) whose fixed bits it holds, and that record's
+  operands, by inverting the encoding the table gives each record ([MASK VALUE RUNS], RUNS [FIELD FIELD-LO WORD-LO WIDTH] each:
+  the bits arbace.repr.asm.arm64.lenc's assemble sets). `encode` is the way back, the same runs filled.
+
+  Which record: among those whose fixed bits the word holds (the main decoder namespace first, then LLVM's Fallback one), the
+  most specific first (the most fixed bits, as TableGen's DecoderEmitter tries a more specific encoding before a less specific
+  one that also matches), then the table's order of names; a candidate whose register operand has no register of its class at
+  the field's number is passed over, as a failing operand decoder ends LLVM's try of it, and so is one whose decoder method LLVM
+  lets fail (`incomplete`, CRS23-A3-B4). Features are not asked: every
+  record is a candidate (CRS23-A3-B2).
+
+  The operands, in the record's order (its outs, then its ins), each what LLVM's MCInst holds (CRS23-A3-B1): a register operand
+  the register of its class at its field's number, a symbol (X0, SP, XZR, FP, LR, W3, Q1, Z2, P0, ...), or the number itself where
+  the table lists no registers for the class (a tuple: D0_D1, Q0_Q1_Q2_Q3, ...); an immediate its field's value as the encoder's
+  method leaves it (an add's 12 bits and shift as one 14-bit field, a logical immediate's N:immr:imms), signed where LLVM's
+  decoder signs it: the operands relative to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp) and
+  the simm types (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); a tied operand (`$Rn = $wback`) its
+  tie's value again; an operand with no field (an implicit 0) 0; a register with its shift or extension that the table names by
+  no operand (Rm_and_shift, Rm_and_extend) as two, the register first. A logical immediate that is none (LLVM's
+  isValidDecodeLogicalImmediate) refuses the record. The word's bits that are neither fixed nor in a field (16 records: the Arm
+  ARM's should-be and ignored bits) and the bits of a logical immediate's immr its element's size ignores are :enc, the integer
+  they make in the word, only when not zero (CRS23-A3-B5): the operand holds its immediate without them."
+  (:require [arbace.repr.asm.arm64.lenc :as lenc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn table [] @lenc/table)
+
+(defn- runs-of [rec] (nth (:enc rec) 2))
+
+(defn- field-names [rec] (distinct (map first (runs-of rec))))
+
+(defn- field-width
+  "The width of field FLD: its highest bit, over its runs, plus one."
+  ^long [rec fld]
+  (reduce max 0 (for [[f flo _ w] (runs-of rec) :when (= f fld)] (+ (long flo) (long w)))))
+
+(defn- covered ^long [rec]
+  (reduce (fn [^long a [_ _ ilo w]] (bit-or a (bit-shift-left (dec (bit-shift-left 1 (long w))) (long ilo)))) 0 (runs-of rec)))
+
+(defn- ties
+  "{OPERAND HOLDER} of the record's constraints (`$Rn = $wback`): of two tied operands, the one with no field of its own takes the
+  value of the one that has it, wherever it stands."
+  [rec]
+  (let [fs (set (field-names rec))]
+    (into {} (for [[a b] (lenc/ties rec)]
+               (if (contains? fs a) [b a] [a b])))))
+
+(def ^:private complex-subs
+  "A register-and-shift operand the table names by no type (the 32 records of arith_shifted_reg and arith_extended_reg): its
+  fields, the register first (LLVM's sub-operand order), the register's type: a shifted one Rn's (GPR32 or GPR64), an extended
+  one GPR32 (arith_extended_reg32 and arith_extended_reg32_i64; the X form with an X register is ADDXrx64's, a record of its
+  own)."
+  {"Rm_and_shift" [["Rm" :rn] ["shift" nil]] "Rm_and_extend" [["Rm" "GPR32"] ["extend" nil]]})
+
+(defn- slots
+  "The record's operands as decode and encode see them: [{:name N :field F-or-nil :type T :tie EARLIER-or-nil} ...]."
+  [rec]
+  (let [tied (ties rec) fs (set (field-names rec))]
+    (vec (mapcat (fn [[n ty]]
+                   (cond
+                     (and (nil? ty) (complex-subs n))
+                     (for [[f t] (complex-subs n)] {:name f :field f :type (if (= t :rn) (some (fn [[o ty]] (when (= o "Rn") ty)) (:ins rec)) t)})
+                     (contains? tied n) [{:name n :tie (tied n) :type ty}]
+                     (contains? fs n) [{:name n :field n :type ty}]
+                     :else [{:name n :type ty :implicit true}]))
+                 (concat (:outs rec) (:ins rec))))))
+
+(def slots-of (memoize (fn [insn] (when-let [r (get (:insns (table)) insn)] (slots r)))))
+
+(defn- reg-class [ty] (let [o (get (:operands (table)) ty)] (when (#{:rc :regop} (:kind o)) (:rc o))))
+
+(defn- pcrel? [ty] (= "OPERAND_PCREL" (:type (get (:operands (table)) ty))))
+
+(defn- signed?
+  "Whether an operand's field holds a signed number, as LLVM's MCInst holds it: the operands relative to the instruction's
+  place (OPERAND_PCREL) and the simm types (simm9, simm7s8, ...; their DecodeSImm), in the field's units (CRS23-A3-B1)."
+  [ty]
+  (and ty (or (pcrel? ty) (str/starts-with? ty "simm"))))
+
+(defn- xform
+  "An operand's field and the value LLVM's MCInst holds, where its EncoderMethod maps one to the other (AArch64MCCodeEmitter;
+  the decoder's method the inverse): [DECODE ENCODE] functions of a long, or nil. getFixedPointScaleOpValue (64 - fbits),
+  getVecShiftR<N>OpValue (N - shift), getVecShiftL<N>OpValue (shift - N, in the field's bits), getSVEIncDecImm (imm - 1) and
+  getVecShifterOpValue (lsl #0, 8, 16, 24 as 0-3), getMoveVecShifterOpValue (msl #8 and #16 as 0-1, the MC value MSL above
+  the amount's six bits); getImm8OptLsl keeps its field. A fixed
+  point scale of a 32-bit integer below 32 is none (DecodeFixedPointScaleImm32 refuses it)."
+  [ty]
+  (when-let [em (:encoder (get (:operands (table)) ty))]
+    (or (when-let [[_ n] (re-matches #"getVecShiftR(\d+)OpValue" em)] (let [b (Long/parseLong n)] [(fn [^long v] (- b v)) (fn [^long v] (- b v))]))
+        (when-let [[_ n] (re-matches #"getVecShiftL(\d+)OpValue" em)] (let [b (Long/parseLong n)] [(fn [^long v] v) (fn [^long v] (when (< -1 v b) v))]))
+        (case em
+          "getFixedPointScaleOpValue" [(fn [^long v] (- 64 v)) (fn [^long v] (- 64 v))]
+          "getSVEIncDecImm" [(fn [^long v] (inc v)) (fn [^long v] (dec v))]
+          "getVecShifterOpValue" [(fn [^long v] (* 8 v)) (fn [^long v] (when (zero? (rem v 8)) (quot v 8)))]
+          ;; MSL #8 or #16: the shifter (MSL, 4, above the amount's six bits)
+          "getMoveVecShifterOpValue" [(fn [^long v] (+ 264 (* 8 v))) (fn [^long v] (when (#{264 272} v) (quot (- v 264) 8)))]
+          nil))))
+
+(defn- logical-width
+  "32 or 64 when the operand is a logical immediate (logical_imm32, logical_imm64), else nil."
+  [ty]
+  (when-let [p (:print (get (:operands (table)) ty))]
+    (cond (= p "printLogicalImm<int32_t>") 32 (= p "printLogicalImm<int64_t>") 64)))
+
+(defn- logical-ignored
+  "A logical immediate N:immr:imms in WIDTH bits: the bits of immr its element's size ignores (a mask of the 13 bits), or nil when
+  it is no immediate (LLVM's isValidDecodeLogicalImmediate: N in 32 bits, no element, an element all ones)."
+  [^long v ^long width]
+  (let [n (bit-and (bit-shift-right v 12) 1) imms (bit-and v 0x3f)
+        len (- 63 (Long/numberOfLeadingZeros (bit-or (bit-shift-left n 6) (bit-and (bit-not imms) 0x3f))))]
+    (when (and (not (and (= width 32) (= n 1))) (pos? len))
+      (let [levels (dec (bit-shift-left 1 len))]
+        (when-not (= levels (bit-and imms levels))
+          (bit-shift-left (bit-and 0x3f (bit-not levels)) 6))))))
+
+(def ^:private operand-bits
+  "The bits of an operand's value that its record's fixed bits hold, not its field, which LLVM's decoder puts in the MCInst all the
+  same: arith_extendlsl64's extension (UXTX or SXTX, option<1:0> fixed 11, DecodeAddSubERegInstruction's six bits) and
+  tbz_imm32_63's bit 5 (b5, fixed 1 in TBZX and TBNZX: DecodeTestAndBranch's bit)."
+  {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20})
+
+(defn- word-bits
+  "The word's bits that hold the bits M of field FLD."
+  ^long [rec fld ^long m]
+  (reduce (fn [^long acc [f flo ilo wd]]
+            (if (= f fld)
+              (bit-or acc (bit-shift-left (bit-and (bit-shift-right m (long flo)) (dec (bit-shift-left 1 (long wd)))) (long ilo)))
+              acc))
+          0 (runs-of rec)))
+
+(defn- sext ^long [^long v ^long n] (let [s (- 64 n)] (bit-shift-right (bit-shift-left v s) s)))
+
+(defn- field-value ^long [rec fld ^long w]
+  (reduce (fn [^long acc [f flo ilo wd]]
+            (if (= f fld)
+              (bit-or acc (bit-shift-left (bit-and (bit-shift-right w (long ilo)) (dec (bit-shift-left 1 (long wd)))) (long flo)))
+              acc))
+          0 (runs-of rec)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the index: records by the word's top byte, each bucket most specific first
+
+(defn- top-bytes
+  "The values of bits 31-24 a record's fixed bits allow."
+  [^long mask ^long value]
+  (let [m (bit-and (bit-shift-right mask 24) 0xff) v (bit-and (bit-shift-right value 24) 0xff)]
+    (filter #(= (bit-and (long %) m) v) (range 256))))
+
+(def ^:private index
+  (delay
+    (let [ins (:insns (table))
+          recs (for [[n r] (sort-by key ins) :let [[mask value] (:enc r)]]
+                 {:name n :mask (long mask) :value (long value) :ns (if (= "Fallback" (:decoder-ns r)) 1 0)
+                  :bits (Long/bitCount (long mask)) :rec r})
+          order (sort-by (fn [x] [(:ns x) (- (long (:bits x))) (:name x)]) recs)
+          buckets (object-array 256)]
+      (doseq [i (range 256)] (aset buckets (int i) (transient [])))
+      (doseq [x order b (top-bytes (:mask x) (:value x))]
+        (aset buckets (int b) (conj! (aget buckets (int b)) x)))
+      (mapv persistent! buckets))))
+
+(defn- decode-slot
+  "The operand's value from word W, or ::fail when its register class has no register at the field's number, or its logical
+  immediate is none."
+  [rec vals {:keys [field type implicit]} ^long w]
+  (cond
+    implicit 0
+    :else
+    (let [v (field-value rec field w)]
+      (if-let [c (reg-class type)]
+        (if-let [rs (get (:regclasses (table)) c)]
+          (if (< v (count rs)) (symbol (nth rs v)) ::fail)
+          v)
+        (if-let [lw (logical-width type)]
+          (if-let [ign (logical-ignored v lw)] (bit-and v (bit-not (long ign))) ::fail)
+          (cond (signed? type) (sext v (field-width rec field))
+                (xform type) (if (and (re-matches #"fixedpoint_.*_i32" type) (< v 32)) ::fail ((first (xform type)) v))
+                :else (bit-or v (long (operand-bits type 0)))))))))
+
+(defn- ignored-bits
+  "The word's bits of record REC's logical immediates that their element's size ignores, in word W (CRS23-A3-B5)."
+  ^long [rec ss ^long w]
+  (reduce (fn [^long acc {:keys [field type]}]
+            (if-let [lw (when (and field type) (logical-width type))]
+              (let [v (field-value rec field w)]
+                (bit-or acc (word-bits rec field (bit-and v (long (or (logical-ignored v lw) 0))))))
+              acc))
+          0 ss))
+
+(defn- pstate? [k ^long v] (some #(= v (long (second %))) (get-in (table) [:sysops k])))
+
+(def ^:private incomplete
+  "The records whose decoder method can fail where their fixed bits match (LLVM's hasCompleteDecoder = 0), each a test of the
+  operands decoded: false sends the word on to the next candidate, the Fallback namespace's among them (CRS23-A3-B4). Written
+  again from llvm-project 23.1.5's AArch64Disassembler.cpp (DecodePRFMRegInstruction: Rt 11xxx is RPRFM's;
+  DecodeSystemPStateImm0_15Instruction and DecodeSystemPStateImm0_1Instruction: a PSTATE field the table's :sysops lists, PAN,
+  UAO and SSBS with an immediate of 0 or 1), the features not asked (CRS23-A3-B2)."
+  {"PRFMroX" (fn [vs] (not= 0x18 (bit-and (long (vs "Rt")) 0x18)))
+   "PRFMroW" (fn [vs] (not= 0x18 (bit-and (long (vs "Rt")) 0x18)))
+   "MSRpstateImm4" (fn [vs] (let [f (long (vs "pstatefield"))]
+                              (and (pstate? :pstate15 f) (not (and (#{3 4 25} f) (> (long (vs "imm")) 1))))))
+   "MSRpstateImm1" (fn [vs] (pstate? :pstate1 (long (vs "pstatefield"))))})
+
+(defn- reserved
+  "The shifted and extended register records' reserved operands, which LLVM's DecodeThreeAddrSRegInstruction and
+  DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or subtract shifted by ROR, a W
+  record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
+  [insn]
+  (cond
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rs" insn)
+    (let [w? (= \W (nth insn (- (count insn) 3)))]
+      (fn [vs] (let [k (long (vs "shift"))] (and (not= 3 (bit-shift-right k 6)) (not (and w? (>= (bit-and k 0x3f) 32)))))))
+    (re-matches #"(AND|ANDS|BIC|BICS|EON|EOR|ORN|ORR)Wrs" insn)
+    (fn [vs] (< (bit-and (long (vs "shift")) 0x3f) 32))
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rx(64)?" insn)
+    (fn [vs] (<= (bit-and (long (or (vs "extend") (vs "ext"))) 7) 4))))
+
+(defn- decode-as [{:keys [rec name]} ^long w]
+  (let [ss (slots-of name)
+        vals (reduce (fn [vals s] (if (:tie s) vals
+                                      (let [v (decode-slot rec vals s w)] (if (= v ::fail) (reduced nil) (assoc vals (:name s) v)))))
+                     {} ss)
+        vals (when (and vals (if-let [f (or (incomplete name) (reserved name))] (f vals) true)) vals)]
+    (when vals
+      (let [out (mapv (fn [s] (if (:tie s) (get vals (:tie s)) (get vals (:name s)))) ss)
+            rest-bits (bit-or (bit-and w (bit-not (bit-or (long (first (:enc rec))) (covered rec))) 0xffffffff) (ignored-bits rec ss w))]
+        (cond-> {:insn name :ops out}
+          (not (zero? rest-bits)) (assoc :enc rest-bits))))))
+
+(defn decode-word
+  "The record and operands of word W: {:insn NAME :ops [...] :enc BITS?}, or nil when no record of the table holds it."
+  [^long w]
+  (some (fn [x] (when (= (bit-and w (long (:mask x))) (long (:value x))) (decode-as x w)))
+        (nth @index (bit-and (bit-shift-right w 24) 0xff))))
+
+(defn reason
+  "Why no record of the table holds word W: :unallocated when none has its fixed bits, else :operand (each record whose fixed bits
+  it holds has a register field with no register of the class at its number, or a decoder method that refuses it)."
+  [^long w]
+  (if (some (fn [x] (= (bit-and w (long (:mask x))) (long (:value x)))) (nth @index (bit-and (bit-shift-right w 24) 0xff)))
+    :operand
+    :unallocated))
+
+(defn encoding-class
+  "A record's encoding class: its fixed bits' mask and the word's bit runs its fields fill, [MASK [[LO WIDTH] ...]]; the records
+  of one class differ in their fixed bits' values alone (CRS23-A3-B3)."
+  [rec]
+  (let [[m _ runs] (:enc rec)] [m (vec (sort (distinct (map (fn [[_ _ ilo w]] [ilo w]) runs))))]))
+
+(defn decode
+  "The instruction at OFF of BS (a vector of 0-255, little-endian words): {:insn :ops :enc? :size 4 :word W}, or {:fail REASON
+  :size N :word W} (N 4, or the bytes left when fewer)."
+  [bs ^long off]
+  (let [n (min 4 (- (count bs) off))]
+    (if (< n 4)
+      {:fail :short :size n}
+      (let [w (reduce (fn [^long a ^long i] (bit-or a (bit-shift-left (long (nth bs (+ off i))) (* 8 i)))) 0 (range 4))]
+        (if-let [r (decode-word w)]
+          (assoc r :size 4 :word w)
+          {:fail (reason w) :size 4 :word w})))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the way back
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
+
+(defn- slot-field
+  "The field value of operand value V in slot S of record INSN, or it refuses."
+  ^long [insn rec {:keys [name field type]} v]
+  (let [width (field-width rec field)]
+    (if-let [c (reg-class type)]
+      (if-let [rs (get (:regclasses (table)) c)]
+        (let [i (.indexOf ^java.util.List rs (str v))]
+          (cond (not (symbol? v)) (refuse :operand insn "'s " name " is " (pr-str v) ", no register of " c)
+                (neg? i) (refuse :operand insn "'s " v " is no register of " c)
+                :else i))
+        (if (and (integer? v) (<= 0 (long v)) (< (long v) (bit-shift-left 1 width)))
+          (long v)
+          (refuse :operand insn "'s " name " " (pr-str v) " is no number of " c)))
+      (let [v0 (if (integer? v) (long v) (refuse :operand insn "'s " name " is " (pr-str v) ", no integer"))
+            v (if-let [[_ enc] (xform type)]
+                (or (enc v0) (refuse :operand insn "'s " name " " v0 " is no value of " type))
+                v0)
+            v (if-let [b (operand-bits type)]
+                (if (= (long b) (bit-and v (long b))) (bit-and v (bit-not (long b)))
+                    (refuse :operand insn "'s " name " " v " lacks the bits " b " its record fixes"))
+                v)
+            fits (if (signed? type)
+                   (and (<= (- (bit-shift-left 1 (dec width))) v) (< v (bit-shift-left 1 (dec width))))
+                   (and (<= 0 v) (< v (bit-shift-left 1 width))))]
+        (when-not fits (refuse :operand insn "'s " name " " v0 " is beyond its field of " width " bits"))
+        (when-let [lw (logical-width type)]
+          (let [ign (logical-ignored v lw)]
+            (cond (nil? ign) (refuse :operand insn "'s " name " " v " is no logical immediate of " lw " bits")
+                  (pos? (bit-and v (long ign))) (refuse :operand insn "'s " name " " v " sets bits of immr its element ignores (they are :enc)"))))
+        (bit-and v (dec (bit-shift-left 1 width)))))))
+
+(defn encode-word
+  "The word of record INSN with operands OPS (decode-word's) and the bits ENC (or nil); it refuses an operand that does not fit."
+  ^long [insn ops enc]
+  (let [rec (or (get (:insns (table)) insn) (refuse :record insn " is no instruction of asm/arm64/table.edn"))
+        ss (slots-of insn)
+        _ (when-not (= (count ss) (count ops)) (refuse :operand insn " has " (count ss) " operands, not " (count ops)))
+        vals (zipmap (map :name ss) ops)
+        [mask value] (:enc rec)
+        fields (reduce (fn [m [s v]]
+                         (cond
+                           (:tie s) (do (when-not (= v (vals (:tie s)))
+                                          (refuse :operand insn "'s " (:name s) " " (pr-str v) " is tied to " (:tie s) ", " (pr-str (vals (:tie s)))))
+                                        m)
+                           (:implicit s) (do (when-not (= v 0) (refuse :operand insn "'s " (:name s) " is implicit, 0, not " (pr-str v))) m)
+                           :else (assoc m (:field s) (slot-field insn rec s v))))
+                       {} (map vector ss ops))
+        w (reduce (fn [^long acc [f flo ilo wd]]
+                    (bit-or acc (bit-shift-left (bit-and (bit-shift-right (long (fields f)) (long flo)) (dec (bit-shift-left 1 (long wd))))
+                                                (long ilo))))
+                  (long value) (runs-of rec))
+        free (bit-or (bit-and (bit-not (bit-or (long mask) (covered rec))) 0xffffffff)
+                     (reduce (fn [^long acc {:keys [field type] :as s}]
+                               (if-let [lw (when (and field type) (logical-width type))]
+                                 (bit-or acc (word-bits rec field (long (or (logical-ignored (long (vals (:name s))) lw) 0))))
+                                 acc))
+                             0 ss))
+        e (long (or enc 0))]
+    (when-not (= e (bit-and e free)) (refuse :enc insn "'s :enc " e " sets bits its record fixes or its fields hold"))
+    (bit-or w e)))
