@@ -26251,14 +26251,20 @@ reads no accessor, CR8-T8), which the count shows function by function.
 
 **DECISION CR8-J17: what is counted of JavaScript's side.**
 - (a) Each function of the unit (each `js.func`, the script's included) marks its first entry in its first piece; TOTAL the unit's
-  functions; ELSEWHERE the unit left elsewhere and the functions jsi's machine ran.
+  functions; ELSEWHERE the unit left elsewhere and the functions jsi's machine ran (`AOTCounts`, Static and Dynamic: the controls
+  `js-static` and `js-dynamic` run a script no package compiled, known at build or made at run time, and must find 2 elsewhere).
 - (b) Each piece (a region entered later, a wait's resumption) counted: a generator's resumption is no new function.
-- *Recommended: (a).*
+- *Recommended: (a).* The record holds the set of functions not entered too, not their number alone (`:js-missed`, the facts' `missed
+  js`; the review of mc-bound-js, M2). No function of trio's or quartet's has a later piece (no `codeN_k`), so the rule that the
+  first piece marks the entry is exercised by no row: a function long enough to be split would need new rows and expectations,
+  not added here.
 
 **DECISION CR8-J18: the evaluator's way as the reference.**
-- (a) Each compiled run held to its expectation (CR8-C6 (a)) and also to the mode core's run of the evaluators' executable, byte for
-  byte: two runs agreeing judge nothing alone (§36.9, CR8-C6 (b)), but beside the expectation the second says the compiled sides
-  change nothing the evaluator's way prints, the stderr's text and the refused kinds included.
+- (a) Each compiled run held to its expectation (CR8-C6 (a)), and to the mode core's run of the evaluators' executable in what the
+  expectation does not hold: the handles live, the calls in flight and the lock at the end, and the runtime controls' verdicts
+  (ok or FAIL a control). Two runs agreeing judge nothing alone (§36.9, CR8-C6 (b)), and stdout, stderr, status and refused kinds
+  are held to the expectation in both runs already, so comparing those again would find nothing more (the review of
+  mc-bound-js, L2); the compiled run is held to `locks-held false` too.
 - (b) The expectation alone, as before.
 - *Recommended: (a)*, one run more a program.
 
@@ -26291,6 +26297,16 @@ reads no accessor, CR8-T8), which the count shows function by function.
   `refuse-side` with JavaScript's sides refused (each program as its expectation, `js the lowered unit on corejs's evaluator (the
   compiler refused it: ...)`, found by the record), `refused-recorded` with the record's `:js :refused` (trio and quartet pass the
   judge, their skip-js none). Every earlier control and mutant as in §36.24.
+- **jsi's machine in the mode compiled** (the review of mc-bound-js, M1): `js-static` and `js-dynamic` (`CORE_BOUND_CONTROL`) run, after
+  the side's script, a second script no package compiled, its one function called, on jsi's machine, marked known at build
+  (`AOTKnown`: interp-static) or made at run time (interp-dynamic). In trio and quartet each must give the record's RAN and TOTAL
+  with 2 elsewhere, on js's count alone, the rows as the expectation's: so a `jsMachine` that counts Static alone, that quartet leaves
+  out, or that is gone, fails.
+- **The set, not the number** (the review's M2): the facts give `missed SIDE` (the indices in the package's `Entered` of the
+  functions not entered) for Scheme, OCaml and JavaScript; compiled.edn holds JavaScript's, trio `[15 16 17 18 34 96 107 123]`,
+  quartet `[]`, so a package that marks each entry at another function's index (the reviewer's V2) fails though the count is the
+  same; the control `js-shifted` (trio's facts with that set shifted by one) differs on js's set alone. Scheme's and OCaml's sets
+  are in the facts, not yet held.
 - **Failing first at bd7133f45**: the base's mode compiled writes `count js -` and `js the lowered unit on corejs's evaluator (no
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.

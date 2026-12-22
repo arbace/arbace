@@ -94,6 +94,24 @@ func codesOf(c *py.Code) int {
 	return n
 }
 
+// missedOf is the indices of the functions not entered, a space between, "none" for none (the review of mc-bound-js, M2: the
+// count's set, not its number alone, so that a package that marks another function's entry is found).
+func missedOf(fns []bool) string {
+	var b strings.Builder
+	for i, e := range fns {
+		if !e {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(strconv.Itoa(i))
+		}
+	}
+	if b.Len() == 0 {
+		return "none"
+	}
+	return b.String()
+}
+
 func ranOf(fns []bool) int {
 	n := 0
 	for _, e := range fns {
@@ -136,6 +154,9 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 				}
 				t = strings.Replace(t, line, "\n"+name+" "+compiled+"\n", 1)
 				t += "count " + name + " " + count() + "\n"
+				if fns, ok := map[string][]bool{"scheme": cs.schemeFns, "ocaml": cs.ocamlFns, "js": cs.jsFns}[name]; ok {
+					t += "missed " + name + " " + missedOf(fns) + "\n"
+				}
 			}
 			side("scheme", "CR7's evaluator", "the compiled unit on si's machine", func() string {
 				return fmt.Sprintf("%d %d %d", ranOf(cs.schemeFns), len(cs.schemeFns), elsewhere["scheme"])

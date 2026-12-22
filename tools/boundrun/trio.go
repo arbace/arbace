@@ -132,6 +132,28 @@ func (t *trio) initJS(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun: js threw at its script")
 		return 2
 	}
+	// the machine's own controls (CORE_BOUND_CONTROL=js-static, js-dynamic; the review of mc-bound-js, M1): a second script, its one
+	// function called, which no package compiled, run on jsi's machine: marked known at build (AOTKnown: interp-static) or made at
+	// run time (interp-dynamic). The mode compiled counts the functions it ran there elsewhere (jsMachine), two, which the record
+	// finds on js's count alone.
+	if c := os.Getenv("CORE_BOUND_CONTROL"); core && (c == "js-static" || c == "js-dynamic") {
+		text := "(function () { return 1; })();\n"
+		u2, err := jsLower(text)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "boundrun:", err)
+			return 70
+		}
+		uc := rt.NewUnitCode(u2, text)
+		if c == "js-static" {
+			uc.AOTKnown()
+		}
+		var o2 rt.Outcome
+		t.js.Script(func() { o2 = rt.ScriptEvaluation(t.ag, uc) })
+		if o2.Abort != nil || o2.Threw {
+			fmt.Fprintln(os.Stderr, "boundrun: the control's script failed:", c)
+			return 70
+		}
+	}
 	return 0
 }
 

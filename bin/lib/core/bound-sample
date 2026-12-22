@@ -50,7 +50,8 @@
 #           too (mc-bound-js-1222): each its expectation's and the evaluator's way's (the mode core, byte for byte), its runtime
 #           controls on compiled closures, a line a side of the functions that ran compiled held to test/core/bound/compiled.edn;
 #           the count's own control (skip-SIDE: a compiled side silently not entered, skip-js among them) and five of the
-#           compiler's faults in every side (wind-plain, try-tail, no-exit, keep-closures, skip-handler), each found; a side refused
+#           compiler's faults in every side (wind-plain, try-tail, no-exit, keep-closures, drop-edge), each found; jsi's machine
+#           running a script no package compiled (js-static, js-dynamic), found on js's count as elsewhere; a side refused
 #           (refuse-side) left to its evaluator by name and found by the record; the compiler's list (:managedc) against its closure
 #           and the key
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
@@ -313,9 +314,13 @@ for p in "${parts[@]}"; do
       cfact() { sed -n "s/^$2 //p" "$cw/$1.facts" 2> /dev/null; }
       cexpected() { cmp -s "$cw/$1.out" "$cw/expect.out" && cmp -s "$cw/$1.err" "$cw/expect.err" \
                     && [ "$(cat "$cw/$1.status")" = "$(cat "$cw/expect.status")" ] && [ "$(cfact "$1" refused)" = "$(cat "$cw/expect.refused")" ]; }
-      # NAME REF: run NAME as run REF (the evaluator's way), byte for byte: stdout, stderr, status and refused kinds
-      csame() { cmp -s "$cw/$1.out" "$cw/$2.out" && cmp -s "$cw/$1.err" "$cw/$2.err" && cmp -s "$cw/$1.status" "$cw/$2.status" \
-                && [ "$(cfact "$1" refused)" = "$(cfact "$2" refused)" ]; }
+      # NAME: its runtime controls' verdicts, a line each: ok or FAIL and the control's name
+      cverdicts() { sed 's/^   \(ok  \|FAIL\) control \([^:]*\):.*/\1 \2/' "$cw/$1.controls"; }
+      # NAME REF: run NAME as run REF (the evaluator's way) in what the expectation does not hold (the review of mc-bound-js, L2;
+      # stdout, stderr, status and refused kinds are held to it, both runs): the handles live, the calls in flight and the lock at
+      # the end, and the runtime controls' verdicts
+      csame() { local f; for f in handles-live in-flight locks-held; do [ "$(cfact "$1" $f)" = "$(cfact "$2" $f)" ] || return 1; done
+                cmp -s <(cverdicts "$1") <(cverdicts "$2"); }
       # NAME PROGRAM: the counts against the record, a word a side ("scheme 40/43" or "scheme 0/43 (recorded 40)"); its status 1 when one is not the record's
       ccount() { local nm=$1 pg=$2 rec=${3:-$rec} side want got line out="" st=0
         for side in scheme ocaml py js; do
@@ -326,7 +331,11 @@ for p in "${parts[@]}"; do
           if [ "$got" = - ]; then out+="$side on its evaluator, no target (the record: ${want:-none}); "; st=1
           elif [[ $got == *" refused" ]]; then out+="$side refused by the compiler, on its evaluator, $(echo "$got" | cut -d' ' -f3) elsewhere$([ "$want" = refused ] && [ "$(echo "$got" | cut -d' ' -f3)" -ge 1 ] || echo " (the record: ${want:-none}; a refused side runs elsewhere)"); "
             [ "$want" = refused ] && [ "$(echo "$got" | cut -d' ' -f3)" -ge 1 ] || st=1
-          elif [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
+          elif [ "$got" = "$want" ] && grep -q ":$pg .*:$side-missed \[" "$rec" \
+               && [ "$(cfact "$nm" "missed $side")" != "$(sed -n "s/.*:$pg .*:$side-missed \[\([0-9 ]*\)\].*/\1/p" "$rec" | sed 's/^$/none/')" ]; then
+            # the set of functions not entered (the review of mc-bound-js, M2), where the record holds it
+            out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, not entered $(cfact "$nm" "missed $side") (the record: not entered $(sed -n "s/.*:$pg .*:$side-missed \[\([0-9 ]*\)\].*/\1/p" "$rec")); "; st=1
+          elif [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere$(grep -q ":$pg .*:$side-missed \[" "$rec" && echo ", not entered $(cfact "$nm" "missed $side")"); "
           else out+="$side $(echo "$got" | cut -d' ' -f1) of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere (the record: ${want:-none}); "; st=1; fi
         done
         echo "${out%; }"; return $st; }
@@ -341,16 +350,17 @@ for p in "${parts[@]}"; do
         crun "$x" compiled $pg
         # the evaluator's way, the reference (mode core, every managed side on its evaluator): the compiled run's rows its, byte for byte
         env "${clean[@]}" "$run" "$pg" "$b/$pg.core" core --facts "$cw/core.facts" > "$cw/core.out" 2> "$cw/core.err" < /dev/null; echo $? > "$cw/core.status"
-        if csame compiled core && cexpected core; then ok "$pg compiled as the evaluator's way: stdout ($(wc -l < "$cw/core.out") lines), stderr, status $(cat "$cw/core.status") and refused kinds byte for byte"
-        else bad "$pg compiled differs from the evaluator's way (mode core): status $(cat "$cw/compiled.status") and $(cat "$cw/core.status"): $(diff "$cw/core.out" "$cw/compiled.out" | grep '^[<>]' | head -1) ($cw)"; fi
+        env "${clean[@]}" "$x" "$pg" "$b/$pg.core" compiled --controls < /dev/null 2> /dev/null | grep -a '^   ok   control\|^   FAIL control' > "$cw/compiled.controls"
+        env "${clean[@]}" "$run" "$pg" "$b/$pg.core" core --controls < /dev/null 2> /dev/null | grep -a '^   ok   control\|^   FAIL control' > "$cw/core.controls"
+        if csame compiled core && cexpected core; then ok "$pg compiled as the evaluator's way (mode core, itself $pg.expect's): handles live $(cfact core handles-live), calls in flight $(cfact core in-flight), the lock held $(cfact core locks-held), the runtime's $(wc -l < "$cw/core.controls") controls' verdicts"
+        else bad "$pg compiled differs from the evaluator's way (mode core): handles live $(cfact compiled handles-live) and $(cfact core handles-live), in flight $(cfact compiled in-flight) and $(cfact core in-flight), the lock $(cfact compiled locks-held) and $(cfact core locks-held), controls: $(diff <(cverdicts compiled) <(cverdicts core) | grep '^[<>]' | head -1); core $(cexpected core && echo as || echo NOT as) $pg.expect ($cw)"; fi
         if counts=$(ccount compiled $pg) && cexpected compiled && [ "$(cfact compiled fallbacks)" = 0 ] && [ "$(cfact compiled handles-live)" = 0 ] \
-             && [ "$(cfact compiled in-flight)" != "1" ]; then
-          ok "$pg compiled ($(cfact compiled scheme); $(cfact compiled ocaml)$([ $pg = duo ] || echo "; $(cfact compiled js)")): $pg.expect's stdout ($(wc -l < "$cw/compiled.out") lines), stderr, status $(cat "$cw/compiled.status") and refused kinds ($(cfact compiled refused)); 0 fallbacks, no handle live; $counts"
-        else bad "$pg compiled: status $(cat "$cw/compiled.status"), fallbacks $(cfact compiled fallbacks), handles live $(cfact compiled handles-live), refused $(cfact compiled refused); $counts: $(diff "$cw/expect.out" "$cw/compiled.out" | grep '^[<>]' | head -1) ($cw)"; fi
-        env "${clean[@]}" "$x" "$pg" "$b/$pg.core" compiled --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$cw/controls.out"
-        if [ "$(grep -c '^   ok' "$cw/controls.out")" = "$nctl" ] && ! grep -q '^   FAIL' "$cw/controls.out"; then
-          ok "$pg compiled: the runtime's $nctl controls on its compiled closures ($(grep -o 'control [a-z-]*' "$cw/controls.out" | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ $//'))"
-        else bad "$pg compiled: the runtime's controls, $(grep -c '^   ok' "$cw/controls.out") of $nctl hold: $(grep -m1 FAIL "$cw/controls.out")"; fi
+             && [ "$(cfact compiled in-flight)" != "1" ] && [ "$(cfact compiled locks-held)" = false ]; then
+          ok "$pg compiled ($(cfact compiled scheme); $(cfact compiled ocaml)$([ $pg = duo ] || echo "; $(cfact compiled js)")): $pg.expect's stdout ($(wc -l < "$cw/compiled.out") lines), stderr, status $(cat "$cw/compiled.status") and refused kinds ($(cfact compiled refused)); 0 fallbacks, no handle live, no lock held; $counts"
+        else bad "$pg compiled: status $(cat "$cw/compiled.status"), fallbacks $(cfact compiled fallbacks), handles live $(cfact compiled handles-live), lock held $(cfact compiled locks-held), refused $(cfact compiled refused); $counts: $(diff "$cw/expect.out" "$cw/compiled.out" | grep '^[<>]' | head -1) ($cw)"; fi
+        if [ "$(grep -c '^   ok' "$cw/compiled.controls")" = "$nctl" ] && ! grep -q '^   FAIL' "$cw/compiled.controls"; then
+          ok "$pg compiled: the runtime's $nctl controls on its compiled closures ($(grep -o 'control [a-z-]*' "$cw/compiled.controls" | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ $//'))"
+        else bad "$pg compiled: the runtime's controls, $(grep -c '^   ok' "$cw/compiled.controls") of $nctl hold: $(grep -m1 FAIL "$cw/compiled.controls")"; fi
         # the count's own control: a compiled side silently not entered, its unit on its evaluator; every row equal, only the count finds it
         sides="scheme ocaml"; [ $pg = trio ] && sides="scheme ocaml js"; [ $pg = quartet ] && sides="scheme ocaml py js"
         for sd in $sides; do
@@ -388,6 +398,25 @@ for p in "${parts[@]}"; do
           c=$(ccount js-evaluator $pg "$rec")
           if [ "$(cdiffer "$c")" = js ]; then ok "control js-evaluator: a JavaScript side left on corejs's evaluator (count js -) differs on js's count alone"
           else bad "control js-evaluator: a JavaScript side on corejs's evaluator gave the sides '$(cdiffer "$c")' ($c)"; fi
+          # the set, not the number (the review of mc-bound-js, M2): the facts of a package that marks each function's entry at the
+          # next one's index (the reviewer's V2, the verb's index off by one), the count the same, differ on js's set alone
+          if [ "$(cfact compiled "missed js")" != none ]; then
+            n=$(cfact compiled "count js" | cut -d' ' -f2)
+            sed "s/^missed js .*/missed js $(cfact compiled "missed js" | tr ' ' '\n' | awk -v n="$n" '{ print ($1 + 1) % n }' | sort -n | tr '\n' ' ' | sed 's/ $//')/" "$cw/compiled.facts" > "$cw/js-shifted.facts"
+            c=$(ccount js-shifted $pg "$rec")
+            if [ "$(cdiffer "$c")" = js ]; then ok "control js-shifted: each entry marked at the next function's index, the count the same, differs on js's set alone ($(echo "$c" | tr ';' '\n' | grep '^ *js ' | sed 's/^ //'))"
+            else bad "control js-shifted: a set of functions not entered shifted by one not found (the sides that differ: '$(cdiffer "$c")'; $c)"; fi
+          fi
+          # jsi's machine running JavaScript in the mode compiled (the review of mc-bound-js, M1): a second script that no package
+          # compiled, known at build (interp-static) or made at run time (interp-dynamic), its two functions counted elsewhere
+          # (jsMachine: AOTCounts' Static and Dynamic both), found on js's count alone, the rows as the expectation's
+          for mc in js-static js-dynamic; do
+            crun "$x" $mc $pg CORE_BOUND_CONTROL=$mc
+            c=$(ccount $mc $pg) want=$(sed -n "s/.*:$pg .*:js \[\([0-9]*\) \([0-9]*\)\].*/\1 \2 2/p" "$rec")
+            if [ "$(cdiffer "$c")" = js ] && [ "$(cfact $mc "count js")" = "$want" ] && cexpected $mc; then
+              ok "control $mc: a script run by jsi's machine counted elsewhere, on js's count alone: $(cfact $mc "count js") (rows as $pg.expect's)"
+            else bad "control $mc: jsi's machine's functions not counted elsewhere: count js $(cfact $mc "count js"), wanted $want (the sides that differ: $(cdiffer "$c"); rows $(cexpected $mc && echo as || echo NOT as) $pg.expect's)"; fi
+          done
         fi; }
       x=$out/compiled/boundrun
       for pg in duo trio quartet; do
