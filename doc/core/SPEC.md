@@ -16021,6 +16021,13 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   variable's initializer refused too (a region no tree took, `var-init -`, aside), which is what catches the mutant
   (the binding nil again: `counts` refused, class `type`).
 
+- **The rows left, none the evaluator's.** not-checked (6): four rows call `syscall.Mmap`, which tamago's library
+  does not define (fixedbugs/issue15002, issue79874, issue8606b, recover4), and two disagree on the forms' `:init-order`
+  annotation with goi's checker (fixedbugs/issue22326, issue58671; issue4162 too in the whole run): goi's checker refuses
+  them before any function runs, so they are goi's checker's rows, and the platform's. no-log (noinit): goi itself
+  refuses its `go:linkname` (status 125, both sides out of scope). type (bigmap): stays refused by name, CR11-G19 (a)
+  (two types of the package spelled `map[T]V`).
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
