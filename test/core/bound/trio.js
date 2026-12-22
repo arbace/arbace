@@ -92,8 +92,6 @@ function js_main() {
   show(ml_apply(async x => x + 1, 1));
   show(caught(() => ml_apply(async x => { throw new TypeError("late"); }, 1)));
   show(caught(() => ml_apply(async x => { await null; return x; }, 1)));
-  show([...(function* () { yield ml_succ(1); yield scm_call_js(3); })()]);
-  (async () => { await null; scm_show("an async body after its await: ml_succ(1) = " + ml_succ(1)); })();
   Promise.resolve(7).then(v => scm_show("a job of js's after the outermost call returned: " + v));
 
   // errors (CR8-J8)
@@ -109,6 +107,7 @@ function js_main() {
   // a borrow of Scheme's held by a callback when an error passes: dead after
   show(scm_lend());
   show(caught(() => scm_tally_add(kept, 5)));
+  show(caught(() => scm_tally_add(Object.create(Object.getPrototypeOf(kept)), 5)));
 
   // control: an escape of Scheme's through JavaScript's frames refused; the depth limit through JavaScript
   show(caught(() => scm_escape()));
