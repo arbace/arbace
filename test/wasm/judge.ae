@@ -79,7 +79,13 @@
         ;; judged on what ran (a recorded id not listed neither run nor missing)
         only (when-let [f (not-empty (System/getenv "REPR_WASM_ONLY_IDS"))]
                (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (map str/trim (str/split-lines (slurp f))))))
-        in-run? (fn [[id]] (and (or (empty? ids) (contains? ids (first (str/split id #"/")))) (or (nil? only) (contains? only id))))
+        ;; queue 871, rule 2: REPR_WASM_ONLY_SCRIPTS=FILE (bin/repr-wasm wast --only): the scripts FILE lists are the run's plan; their
+        ;; recorded rows are the run's (until 871 the run's set was taken from its own rows, so a script that wrote none was not missed)
+        scripts (when-let [f (not-empty (System/getenv "REPR_WASM_ONLY_SCRIPTS"))]
+                  (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (map str/trim (str/split-lines (slurp f))))))
+        script-of (fn [^String id] (let [s (subs id (inc (.indexOf id "/")))] (first (str/split s #"#"))))
+        in-run? (fn [[id]] (and (or (empty? ids) (contains? ids (first (str/split id #"/")))) (or (nil? only) (contains? only id))
+                                (or (nil? scripts) (contains? scripts (script-of id)))))
         old-run (filter in-run? old)
         oldm (into {} (map (fn [[i r]] [i r]) old-run))
         runm (into {} (map (fn [[i r]] [i r]) run))
@@ -91,6 +97,12 @@
                       (apply str (for [[k n] (sort-by str (dissoc by :pass))] (str ", " n " " (name k))))))))
     (doseq [r run :when (and (not= :pass (second r)) (not (classify classes r)))]
       (swap! problems conj (str "unclassed: " (first r) " " (nth r 2))))
+    (let [wrote (set (map (comp script-of first) run))]
+      (doseq [f (sort scripts) :when (not (contains? wrote f))] (swap! problems conj (str "no line: testsuite/" f))))
+    ;; queue 871, rule 2: REPR_WASM_ONLY_IDS's ids are the plan: one recorded nowhere and absent from the run has no line (a
+    ;; recorded one is `recorded, not run` below)
+    (let [recorded (set (map first old))]
+      (doseq [i (sort only) :when (not (or (contains? runm i) (contains? recorded i)))] (swap! problems conj (str "no line: " i))))
     (if (seq record)
       (let [kept (remove in-run? old)
             rows (sort-by first (concat kept run))]
@@ -100,7 +112,16 @@
         (doseq [[i r] oldm :when (and (= r :pass) (not= (runm i) :pass))]
           (swap! problems conj (str "was :pass, now " (runm i) ": " i)))
         (doseq [[i] run :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i)))
-        (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i)))))
+        (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i)))
+        ;; queue 871, rule 3: a recorded non-pass names the result and class it expects (its recorded result, the class of its
+        ;; recorded reason); a non-pass with another (a crash where a message was recorded, :fail where :skip was) fails
+        (let [runrow (into {} (map (fn [r] [(first r) r]) run))]
+          (doseq [[i r :as row] old-run
+                  :let [now (runrow i)]
+                  :when (and (not= r :pass) now (not= :pass (second now))
+                             (not= [r (classify classes row)] [(second now) (classify classes now)]))]
+            (swap! problems conj (str "recorded as " r " " (classify classes row) ", now " (second now) " "
+                                      (or (classify classes now) "unclassed") ": " i))))))
     (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
     (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
     (if (empty? @problems)

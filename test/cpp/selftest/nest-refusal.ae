@@ -1,0 +1,40 @@
+;; 843's review, M1 (test/cpp/selftest/nest-refusal.sh, under REPR_CPP_MAX_NEST=40): 39 prefix operators (`- - ... 1`, 41 levels)
+;; refused by name, :nest-limit, by diag/diagnose (read-map's status :refused), tcheck/compare-file (native-refused) and
+;; codegen/gen-one (gen.refused's class nest-limit); 38 (40 levels) read by each, the control. Prints a line a case; exits 1 when
+;; one does not behave. Read with the Clojure reader.
+(ns cpp-selftest-nest-refusal
+  (:require [arbace.repr.cpp.diag :as diag] [arbace.repr.cpp.tcheck :as tcheck] [arbace.cpp.codegen :as codegen]
+            [arbace.repr.cpp.parse :as ps] [arbace.string :as str]))
+(let [[w] *command-line-args*
+      bad (atom 0)
+      ok (fn [good what detail] (println (str (if good "ok   " "BAD  ") what (when-not good (str ": " detail)))) (when-not good (swap! bad inc)))
+      rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))
+      file (fn [k] (let [f (str w "/neg" k ".cpp")] (spit f (str "int x = " (rep "- " k) "1;\n")) f))]
+  (ok (= 40 ps/*max-nest*) "the bound is REPR_CPP_MAX_NEST's 40" ps/*max-nest*)
+  (diag/load-sema!)
+  (doseq [[k refused] [[39 true] [38 false]]]
+    (let [f (file k) nm (str "neg" k ".cpp")
+          ;; the dg check's own front end
+          d (try (diag/read-map nm (diag/diagnose f nm "c++17" [])) (catch Throwable t {:status :crash :message (str t)}))
+          ;; the tree check, over a clang dump with no nodes (status 0): the native parse is what it reaches
+          _ (.mkdirs (java.io.File. (str w "/dump")))
+          _ (spit (str w "/dump/" nm ".edn") "{:header true}\n")
+          _ (spit (str w "/dump/" nm ".status") "0\n")
+          t (tcheck/compare-file w nm "c++17" "" f)
+          ;; cppi's code generator
+          out (str w "/gen-" k)
+          c (codegen/gen-one f "c++17" out)
+          gr (let [g (java.io.File. (str out "/gen.refused"))] (when (.exists g) (str/trim (slurp g))))]
+      (if refused
+        (do (ok (and (= :refused (:status d)) (str/starts-with? (str (:message d)) "nest-limit: repr/cpp: the parse nests beyond"))
+                (str "diag: " k " prefix operators refused by name") (pr-str (select-keys d [:status :message])))
+            (ok (and (= "native-refused" (:status t)) (str/starts-with? (str (:detail t)) "nest-limit: "))
+                (str "tcheck: " k " prefix operators native-refused by name") (pr-str t))
+            (ok (and (= :nest-limit c) (str/starts-with? (str gr) "nest-limit\t"))
+                (str "cppi codegen: " k " prefix operators refused, class nest-limit") (pr-str [c gr])))
+        (do (ok (#{:accepted :rejected} (:status d)) (str "control: diag reads " k " prefix operators") (pr-str (select-keys d [:status :message])))
+            (ok (not (#{"native-refused" "crash"} (:status t))) (str "control: tcheck reads " k " prefix operators") (pr-str (select-keys t [:status :detail])))
+            (ok (not= :nest-limit c) (str "control: cppi codegen reads " k " prefix operators") (pr-str [c gr]))))))
+  (println "nest-refusal:" @bad "not behaving")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))

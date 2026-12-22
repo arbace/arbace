@@ -14,12 +14,12 @@ printf 'crash.C\tcrash\t0\tjava.lang.NullPointerException\n' >> "$w/read.tsv"
 mkdir -p "$w/orig"; echo 0 > "$w/orig/rc.C.status"; printf 'rc.C\tc++23\t\tP\t\n' >> "$w/list.tsv"
 printf 'rc.C\tcrash\t0\tprint: a literal\n' >> "$w/read.tsv"
 rt_obj "$w" loc.C gxx 0 0 differs; rt_obj "$w" loc.C clang 0 0
-echo "(other forms)" > "$w/forms2/pr.C.ae"; echo 1 > "$w/dump2/pr.C.status"; echo "pr.C:1:1: error: a rejected print" > "$w/dump2/pr.C.err"; rt_obj "$w" pr.C gxx 0 1; rt_obj "$w" pr.C clang 0 1
+echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$w/forms2/pr.C.ae"; echo 1 > "$w/dump2/pr.C.status"; echo "pr.C:1:1: error: a rejected print" > "$w/dump2/pr.C.err"; rt_obj "$w" pr.C gxx 0 1; rt_obj "$w" pr.C clang 0 1
 echo "(other norm)" > "$w/dump2/ast.C.norm"; rt_obj "$w" ast.C gxx 0 0; rt_obj "$w" ast.C clang 0 0 differs
 # review 018's R6: print-rejected and forms-differ are two classes of level 1: forms that differ (the print dumped fine) are not a
 # rejected print, a rejected print is not forms that differ
-echo "(other forms)" > "$w/forms2/fd.C.ae"; rt_obj "$w" fd.C gxx 0 0; rt_obj "$w" fd.C clang 0 0
-echo "(other forms)" > "$w/forms2/rj.C.ae"; echo 1 > "$w/dump2/rj.C.status"; echo "rj.C:1:1: error: a rejected print" > "$w/dump2/rj.C.err"; rt_obj "$w" rj.C gxx 0 1; rt_obj "$w" rj.C clang 0 1
+echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$w/forms2/fd.C.ae"; rt_obj "$w" fd.C gxx 0 0; rt_obj "$w" fd.C clang 0 0
+echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$w/forms2/rj.C.ae"; echo 1 > "$w/dump2/rj.C.status"; echo "rj.C:1:1: error: a rejected print" > "$w/dump2/rj.C.err"; rt_obj "$w" rj.C gxx 0 1; rt_obj "$w" rj.C clang 0 1
 arbace_tool -m arbace.repr.cpp.rtcheck judge "$w" "$known" > "$t/rt.log" 2>&1; st=$?
 v() { awk -F'\t' -v n="$2" '$1==n {print $2}' "$1/results.tsv"; }
 [ $st = 1 ] && ok "the round trip's judge fails (exit 1)" || bad "the round trip's judge: exit $st"

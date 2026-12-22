@@ -25,12 +25,24 @@
 #  13. FIFO at four slots with room for one job beside two holders: five waiters run in order, one at a time, beside them;
 #  14. the two-slot version's waiters (the file at f9374cfdf, test/gate/fixtures/heavy-lock-f9374cfdf): with slots 1 and 2 held, a later ticket passes an old waiter
 #      that fits into slot 3; --queue marks the old ticket; the old one runs when slot 1 frees.
+#  15. HEAVY_MEM_GIB=all capped (the user's ruling GM-1 (b) of 2026-12-17): on a fake cgroup root (plain files, no kernel), its
+#      group's memory.max exactly the floor less 2 (54 GiB; 18 at a floor of 20), memory.oom.group 0, pids.max 40000
+#      (HEAVY_LOCK_ALL_PIDS), +pids in the parent; a counted oom_kill reported, the job's status kept; refused below MemTotal;
+#      uncapped with a word at HEAVY_LOCK_CGROUP=0; a 24 GiB job's group as before (125%, oom.group 1); `all` runs alone, both
+#      ways, with memory to spare (the controls: the version before GM-1 (b) runs it beside a holder); on the real kernel
+#      (cgroup v2, the test's own parent), at a floor of 3 (a cap of 1 GiB) a process past it is killed and the job goes on.
+#  16. a signal (TERM, HUP) to a job's process group: heavy-lock exits 143 with its group removed (a fake root); the control
+#      HEAVY_LOCK_TEST_OLD_SIG (the version before, a bin/heavy-lock) leaves it.
+# The cgroups (cases 2b, 8, 12, 15): never the host's arbace-lock/ (its live jobs' groups): HEAVY_LOCK_CGROUP_ROOT is a parent of
+# the test's own, /sys/fs/cgroup/arbace-lock-test-PID (made with +memory +pids when the root has the memory controller and
+# this runs as root, removed at the end), else a directory with no controller (the real-cgroup cases skipped).
 # The jobs hold on conditions, not for fixed times (2026-12-14, as lanes-test's since d3140242c): a holder until the test has seen
 # what it waits for (hold, go), each step when the one before is seen: a job's start (up), a waiter's first look without a slot
 # (looked) or its ticket (ticketed), its message (saidmem), a plain flock blocked (blocked), each 30 s at most. With sleeps of 0.3 s
 # between them and holders of 1 to 4 s, a run under strace failed case 5 (the plain flock before the ticket) and case 13 (the
 # holders gone before the waiters), the lock right in both.
-# HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14).
+# HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14). HEAVY_LOCK_TEST_CGROUP=0: no
+# cgroup of the test's own made (the real-cgroup cases skipped).
 # Usage: test/gate/heavy-lock-test.bash
 # gate-tests: alone (its jobs hold on each other)
 set -uo pipefail
@@ -43,8 +55,20 @@ ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 HL=${HEAVY_LOCK_TEST_HL:-$here/bin/heavy-lock}
 export HEAVY_LOCK_POLL=0.1
-unset ARBACE_HEAVY_HELD ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB HEAVY_LOCK_SLOTS HEAVY_LOCK_SMALL_GIB HEAVY_LOCK_BACKFILL
+unset ARBACE_HEAVY_HELD ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB HEAVY_LOCK_SLOTS HEAVY_LOCK_SMALL_GIB HEAVY_LOCK_BACKFILL \
+  HEAVY_LOCK_CGROUP HEAVY_LOCK_CAP_PCT HEAVY_LOCK_ALL_PIDS HEAVY_LOCK_MEMTOTAL_KIB ARBACE_MEM_FLOOR_GIB
 G=1048576
+# the test's own cgroup parent (never the host's arbace-lock/, where the live jobs' groups are)
+CGR=/sys/fs/cgroup/arbace-lock-test-$$
+# (HEAVY_LOCK_TEST_CGROUP=0: none made, the real-cgroup cases skipped: a host where no test may make a cgroup, a clean run beside)
+if [ "${HEAVY_LOCK_TEST_CGROUP:-1}" != 0 ] && grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && mkdir "$CGR" 2>/dev/null \
+   && echo "+memory +pids" > "$CGR/cgroup.subtree_control" 2>/dev/null; then
+  trap 'for c in "$CGR"/arbace-lock/*/; do rmdir "$c" 2>/dev/null; done; rmdir "$CGR/arbace-lock" "$CGR" 2>/dev/null' EXIT
+else
+  rmdir "$CGR" 2>/dev/null; CGR=$T/no-cgroup; mkdir -p "$CGR"
+fi
+export HEAVY_LOCK_CGROUP_ROOT=$CGR
+cgmem() { grep -qw memory "$CGR/cgroup.subtree_control" 2>/dev/null; }
 
 # a job: NAME's start and end (nanoseconds), its slot and the slot files it holds open in $T/N/log; it runs SECONDS, or with
 # hold until the test lets it go (go NAME; at most 10 minutes)
@@ -110,13 +134,13 @@ before C start B start && before C start A end && ok "2: C (1 GiB, fits beside A
 
 # 2b. the head's need at its cap (cgroup v2's memory controller; skipped without): a head whose raw need fits but whose
 #     125% does not (6 GiB, 7.5 against 10 - 2 - A's 1.25) does not cancel the backfill (2026-11-29: it did, the queue idle)
-if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+if cgmem; then
   case_dir mem-cap; export HEAVY_LOCK_MEMAVAIL_KIB=$((10 * G))
   run A hold 1; up A; run B 0.2 6; looked B; run C 0.2 1; up C; go A; wait
   before A end B start && ok "2b: B (6 GiB, 7.5 at its cap) waited for A" || bad "2b: B ran beside A: $(cat "$LOG")"
   before C start A end && ok "2b: C backfilled beside A past a head that fits only raw" || bad "2b: C did not backfill: $(cat "$LOG")"
 else
-  echo "skip 2b: no cgroup v2 memory controller at /sys/fs/cgroup"
+  echo "skip 2b: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # 3. FIFO with room for one job only
@@ -184,25 +208,27 @@ unset HEAVY_LOCK_MEMAVAIL_KIB
 
 # 8. the per-job memory cap (cgroup v2's memory controller delegated at /sys/fs/cgroup; skipped without): a job past 125% of its
 #    declaration is killed alone, with the lock's message, while a job beside it in the other slot finishes
-if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && command -v python3 > /dev/null; then
+if cgmem; then
   # the host's own jobs' groups (a heavy job running under the host's lock, or one that starts during the case) are not the
   # test's: only a group of these two jobs' tickets (TIME-PID) counts as left (2026-11-29: a live cppi build's failed the case)
   case_dir cgroup; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 2 > "$D/big.lock.slots"
   run A hold 1; up A
-  HEAVY_MEM_GIB=1 "$HL" python3 -c "b = bytearray(2 << 30)" 2>> "$D/stderr" & X=$!
+  # the job that passes its cap: dd's 2 GiB buffer, which its read from /dev/zero fills (resident, not only mapped; no host interpreter
+  # since queue 762, python3 before)
+  HEAVY_MEM_GIB=1 "$HL" dd if=/dev/zero of=/dev/null bs=2G count=1 2>> "$D/stderr" & X=$!
   wait $X; xs=$?; go A; wait
   [ "$xs" != 0 ] && grep -q 'passed its memory cap' "$D/stderr" && ok "8: a job past its cap (2 GiB against 1.25) was killed, with the message" || bad "8: cap: status $xs, $(cat "$D/stderr")"
   [ -n "$(at A end)" ] && ok "8: the job beside it finished" || bad "8: A: $(cat "$LOG")"
-  left=$(ls /sys/fs/cgroup/arbace-lock 2>/dev/null | grep -E -- "-($X|$(cat "$D/pid.A"))\$")
+  left=$(ls "$CGR/arbace-lock" 2>/dev/null | grep -E -- "-($X|$(cat "$D/pid.A"))\$")
   [ -n "$left" ] && bad "8: a job group left: $left" || ok "8: no job group left"
   unset HEAVY_LOCK_MEMAVAIL_KIB
 else
-  echo "skip 8: no cgroup v2 memory controller at /sys/fs/cgroup"
+  echo "skip 8: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # N slots (2026-11-29). The cap the memory rule reads each job at: 125% with cgroup v2's memory controller, else 100%; the
 # figures below hold at both
-cg=; grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && cg=1
+cg=; cgmem && cg=1
 
 # 9. three slots by the file
 case_dir three; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 3 > "$D/big.lock.slots"
@@ -245,7 +271,7 @@ if [ -n "$cg" ]; then
   before A end C start && ok "12: C (5 GiB, 6.25 at its cap) waited" || bad "12: C ran beside A and B: $(cat "$LOG")"
   before D start A end && [ "$(slot D)" = 3 ] && ok "12: D backfilled into slot 3 past a head that fits only raw" || bad "12: D: $(cat "$LOG")"
 else
-  echo "skip 12: no cgroup v2 memory controller at /sys/fs/cgroup"
+  echo "skip 12: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # 13. FIFO at four slots with room for one job beside two holders: A, B (1 GiB) hold slots 1, 2 with 7.5 available; one
@@ -276,6 +302,113 @@ else
   bad "14: no fixture test/gate/fixtures/heavy-lock-f9374cfdf (the two-slot version, bin/heavy-lock at f9374cfdf)"
 fi
 unset HEAVY_LOCK_MEMAVAIL_KIB
+
+# 15. HEAVY_MEM_GIB=all capped (GM-1 (b)). A fake root: plain files where the kernel's are (the group's files written, never
+#     enforced); its jobs log their group's files (found by their PID in its cgroup.procs). heavy-lock's rmdir of a fake group
+#     fails (its files), five looks a second apart: the three groups are made at once, on three locks
+FCG=$T/cgfake; mkdir -p "$FCG"; echo "cpu memory pids" > "$FCG/cgroup.subtree_control"
+cat > "$T/cgjob" <<'EOF'
+#!/bin/bash
+g=$(grep -lx "$$" "$HEAVY_LOCK_CGROUP_ROOT"/arbace-lock/*/cgroup.procs 2>/dev/null | head -1)
+g=${g%/cgroup.procs}
+echo "$1 start $(date +%s%N) ${ARBACE_HEAVY_SLOT:-0}" >> "$LOG"
+echo "$1 group ${g:+$(cat "$g/memory.max" "$g/memory.oom.group" 2>/dev/null | tr '\n' ' ')}$( [ -e "$g/pids.max" ] && cat "$g/pids.max" || echo -)" >> "$LOG"
+[ "$2" = oom ] && [ -n "$g" ] && echo "oom_kill 1" > "$g/memory.events"   # the kernel's count, faked
+echo "$1 end $(date +%s%N)" >> "$LOG"
+exit 3
+EOF
+chmod +x "$T/cgjob"
+grp() { awk -v n="$1" '$1 == n && $2 == "group" {$1 = $2 = ""; sub(/^ +/, ""); print}' "$2"; }
+export HEAVY_LOCK_MEMTOTAL_KIB=$((60 * G)) HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G))
+case_dir all-cap; LA=$LOG
+HEAVY_LOCK_CGROUP_ROOT=$FCG HEAVY_MEM_GIB=all "$HL" "$T/cgjob" X oom 2> "$D/stderr.X" & PX=$!
+case_dir all-floor; LB=$LOG
+mkdir -p "$D/cg"; echo "memory pids" > "$D/cg/cgroup.subtree_control"
+HEAVY_LOCK_CGROUP_ROOT=$D/cg ARBACE_MEM_FLOOR_GIB=20 HEAVY_LOCK_ALL_PIDS=500 HEAVY_MEM_GIB=all "$HL" "$T/cgjob" Y - 2> "$D/stderr.Y" & PY=$!
+case_dir all-24; LC=$LOG
+mkdir -p "$D/cg"; echo "memory pids" > "$D/cg/cgroup.subtree_control"
+HEAVY_LOCK_CGROUP_ROOT=$D/cg HEAVY_MEM_GIB=24 "$HL" "$T/cgjob" Z - 2> "$D/stderr.Z" & PZ=$!
+wait $PX; sx=$?; wait $PY; sy=$?; wait $PZ; sz=$?
+[ "$(grp X "$LA")" = "$((54 * G * 1024)) 0 40000" ] && ok "15: all: memory.max 54 GiB exactly (the floor 56 less 2), memory.oom.group 0, pids.max 40000" \
+  || bad "15: all's group: $(grp X "$LA")"
+grep -qw pids "$FCG/arbace-lock/cgroup.subtree_control" && ok "15: all: +pids in the parent's subtree_control" || bad "15: parent's subtree_control: $(cat "$FCG/arbace-lock/cgroup.subtree_control")"
+[ "$sx" = 3 ] && grep -q '1 process(es) of the job passed the cap (54 GiB, HEAVY_MEM_GIB=all' "$T/all-cap/stderr.X" \
+  && ok "15: all: a counted oom_kill reported (one process, the job going on), the job's status 3 kept" || bad "15: oom report: status $sx, $(cat "$T/all-cap/stderr.X")"
+[ "$(grp Y "$LB")" = "$((18 * G * 1024)) 0 500" ] && [ "$sy" = 3 ] && ok "15: all at a floor of 20: memory.max 18 GiB, HEAVY_LOCK_ALL_PIDS 500" || bad "15: floor 20: $(grp Y "$LB") status $sy"
+[ "$(grp Z "$LC")" = "$((30 * G * 1024)) 1 -" ] && [ "$sz" = 3 ] && ok "15: a 24 GiB job's group as before: 125% (30 GiB), oom.group 1, no pids limit" || bad "15: 24 GiB: $(grp Z "$LC") status $sz"
+case_dir all-memtotal
+HEAVY_LOCK_MEMTOTAL_KIB=$((53 * G)) HEAVY_LOCK_CGROUP_ROOT=$FCG HEAVY_MEM_GIB=all "$HL" "$T/cgjob" R - 2> "$D/stderr.R"; sr=$?
+[ "$sr" = 2 ] && ! has_start R && grep -q 'MemTotal 53 GiB below the cap of 54 GiB' "$D/stderr.R" && ok "15: all refused below MemTotal 54 GiB (status 2, never ran)" || bad "15: MemTotal 53: status $sr, $(cat "$LOG" "$D/stderr.R")"
+case_dir all-nocg
+HEAVY_LOCK_CGROUP=0 HEAVY_LOCK_CGROUP_ROOT=$FCG HEAVY_MEM_GIB=all "$HL" "$T/cgjob" U - 2> "$D/stderr.U"; su=$?
+[ "$su" = 3 ] && [ "$(grp U "$LOG")" = - ] && grep -q 'runs uncapped' "$D/stderr.U" && ok "15: HEAVY_LOCK_CGROUP=0: all runs uncapped, saying so" || bad "15: uncapped: status $su, $(cat "$LOG" "$D/stderr.U")"
+rm -rf "$FCG" "$T"/all-*/cg
+# `all` alone with memory to spare (no cgroup: the 100% rule, where 54 GiB fits 100 - 2): it waits for a holder, and a ticket
+# waits for it; the controls: the version before GM-1 (b) (HEAVY_LOCK_TEST_OLD_ALL, a bin/heavy-lock) runs both beside
+seen() { has_look "$1" || has_start "$1"; }  # waiting in turn, or running at once (the control)
+alone_case() {  # alone_case HEAVY-LOCK: "X-after-A B-after-X" (1 each when it waited)
+  local hl=$1 r1=0 r2=0
+  case_dir "alone-$2"
+  HEAVY_LOCK_CGROUP=0 run A hold 1 "$hl"; up A; HEAVY_LOCK_CGROUP=0 run X 0.2 all "$hl"; await seen X > /dev/null; sleep 0.3; go A; wait
+  before A end X start && r1=1
+  again
+  HEAVY_LOCK_CGROUP=0 run X hold all "$hl"; up X > /dev/null; HEAVY_LOCK_CGROUP=0 run B 0.2 1 "$hl"; await seen B > /dev/null; sleep 0.3; go X; wait
+  before X end B start && r2=1
+  echo "$r1 $r2"
+}
+r=$(alone_case "$HL" new)
+[ "$r" = "1 1" ] && ok "15: all runs alone with memory to spare: it waited for a 1 GiB holder, and a 1 GiB ticket waited for it" || bad "15: alone: $r"
+if [ -n "${HEAVY_LOCK_TEST_OLD_ALL:-}" ]; then
+  r=$(alone_case "$HEAVY_LOCK_TEST_OLD_ALL" old)
+  [ "$r" = "0 0" ] && ok "15: the control: the version before GM-1 (b) ran all beside a holder both ways" || bad "15: control: $r"
+fi
+# on the real kernel (the test's own parent): at a floor of 3, a cap of 1 GiB; a process of the job asking 2 GiB is killed, the
+# job's shell goes on (memory.oom.group 0), and heavy-lock reports it. The process is dd's 2 GiB buffer, filled by its read
+# from /dev/zero as case 8's is (no host interpreter since the fourth rehearsal, queue 774; python3 before)
+if cgmem && grep -qw pids "$CGR/cgroup.subtree_control"; then
+  case_dir all-real
+  ARBACE_MEM_FLOOR_GIB=3 HEAVY_MEM_GIB=all "$HL" bash -c 'g=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); echo "max $(cat "$g/memory.max") $(cat "$g/memory.oom.group") $(cat "$g/pids.max")"; dd if=/dev/zero of=/dev/null bs=2G count=1; echo "dd $?"; echo survived' > "$D/out" 2> "$D/stderr"; s=$?
+  grep -qx "max $((G * 1024)) 0 40000" "$D/out" && ok "15: real: the group's memory.max 1 GiB (a floor of 3), oom.group 0, pids.max 40000" || bad "15: real group: $(cat "$D/out")"
+  grep -qx 'dd 137' "$D/out" && grep -qx survived "$D/out" && [ "$s" = 0 ] && ok "15: real: the process past the cap killed, the job going on (status 0)" || bad "15: real kill: status $s, $(cat "$D/out")"
+  grep -q 'process(es) of the job passed the cap (1 GiB' "$D/stderr" && ok "15: real: heavy-lock reported the kill" || bad "15: real report: $(cat "$D/stderr")"
+  [ -z "$(ls -d "$CGR"/arbace-lock/*/ 2>/dev/null)" ] && ok "15: real: no group left" || bad "15: real: left $(ls "$CGR/arbace-lock")"
+else
+  echo "skip 15 (real): no cgroup v2 memory and pids controllers of the test's own ($CGR)"
+fi
+unset HEAVY_LOCK_MEMTOTAL_KIB HEAVY_LOCK_MEMAVAIL_KIB
+
+# 16. a signal to a job's process group (TERM, HUP) removes its group (the review of 2026-12-17: heavy-lock's `exit 143` trap
+#     skipped the rmdir): on a fake root, the job (heavy-lock's group of its own, setsid) empties its group's plain files (so
+#     that a plain rmdir can succeed, as the kernel's does) and waits; the process group signalled, heavy-lock exits 143 and
+#     its group is gone. The control: the version before (HEAVY_LOCK_TEST_OLD_SIG, a bin/heavy-lock) leaves it
+cat > "$T/sigjob" <<'EOF'
+#!/bin/bash
+g=$(grep -lx "$$" "$HEAVY_LOCK_CGROUP_ROOT"/arbace-lock/*/cgroup.procs 2>/dev/null | head -1); g=${g%/cgroup.procs}
+[ -n "$g" ] && for f in cgroup.procs memory.max memory.oom.group pids.max; do rm -f "$g/$f"; done
+echo "$1 start $(date +%s%N) ${g:--}" >> "$LOG"
+sleep 60
+EOF
+chmod +x "$T/sigjob"
+sig_case() {  # sig_case HEAVY-LOCK SIGNAL NAME: prints "STATUS GROUP-LEFT(0/1)"
+  local hl=$1 sg=$2 g pg st left=0
+  case_dir "sig-$3"; mkdir -p "$D/cg"; echo "memory pids" > "$D/cg/cgroup.subtree_control"
+  HEAVY_LOCK_CGROUP_ROOT=$D/cg HEAVY_MEM_GIB=1 setsid "$hl" "$T/sigjob" S 2> "$D/stderr.S" < /dev/null & pg=$!
+  await has_start S > /dev/null
+  g=$(awk '$1 == "S" && $2 == "start" {print $4}' "$LOG" < /dev/null)
+  # (setsid made the group, heavy-lock its leader: $!; never another group signalled)
+  [ "$(awk '{sub(/^.*\) /, ""); print $3}' "/proc/$pg/stat" 2>/dev/null < /dev/null)" = "$pg" ] && kill -"$sg" -- "-$pg"
+  wait "$pg"; st=$?
+  [ -n "$g" ] && [ "$g" != - ] && [ -d "$g" ] && left=1
+  echo "$st $left"
+}
+for sg in TERM HUP; do
+  r=$(sig_case "$HL" "$sg" "$sg")
+  [ "$r" = "143 0" ] && ok "16: SIG$sg to the job's group: heavy-lock exits 143, its group removed" || bad "16: SIG$sg: status and group left: $r ($(cat "$T/sig-$sg/stderr.S"))"
+done
+if [ -n "${HEAVY_LOCK_TEST_OLD_SIG:-}" ]; then
+  r=$(sig_case "$HEAVY_LOCK_TEST_OLD_SIG" TERM old)
+  [ "$r" = "143 1" ] && ok "16: the control: the version before leaves its group after SIGTERM" || bad "16: control: $r"
+fi
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"
 exit "$fail"

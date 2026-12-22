@@ -7,7 +7,8 @@
   follows go/printer (go1.27.1 src/go/printer/nodes.go: binaryExpr, cutoff, walkBinary,
   the depth rules of exprList, controlClause, funcBody, fieldList, valueSpec, keepTypeColumn)
   so that gofmt leaves the output as it is."
-  (:require [arbace.repr.go.print-emit :as e :refer [tok sp vtab]]
+  (:require [arbace.repr.go.lit :as lit]
+            [arbace.repr.go.print-emit :as e :refer [tok sp vtab]]
             [arbace.repr.go.print-text :as text]
             [arbace.repr.go.types :as ty]
             [arbace.string :as str]))
@@ -94,8 +95,9 @@
 
 (defn wrap-full
   "Mode :full: the forms with each literal child that carries a position (its parent's
-  :go/apos) replaced by a PL with its spelling (:go/atext) and parentheses (:go/aparens), in
-  the forms and in the type forms of :tag and :type-params metadata."
+  :go/apos) replaced by a PL with its spelling (:go/atext, else the spelling its text in the
+  forms gave it: a PL of arbace.repr.go.print/read-forms-spelled) and parentheses
+  (:go/aparens), in the forms and in the type forms of :tag and :type-params metadata."
   [x]
   (let [wrap-meta (fn [m] (cond-> m
                             (:tag m) (update :tag wrap-full)
@@ -106,14 +108,71 @@
             apos (:go/apos m) atext (:go/atext m) apar (:go/aparens m)
             kids (map-indexed (fn [i c]
                                 (let [c (wrap-full c)]
-                                  (if (and (contains? apos i) (not (keyword? c)) (not (symbol? c))
-                                           (not (coll? c)))
+                                  (cond
+                                    (and (pl? c) (contains? apos i))
+                                    (->PL (:v c) (get apos i) (or (get atext i) (:text c)) (get apar i))
+                                    (and (contains? apos i) (not (keyword? c)) (not (symbol? c))
+                                         (not (coll? c)))
                                     (->PL c (get apos i) (get atext i) (get apar i))
-                                    c)))
+                                    :else c)))
                               x)]
         (with-meta (if (seq? x) (apply list kids) (vec kids)) (wrap-meta m)))
       (symbol? x) (let [m (meta x)]
                     (if (or (:tag m) (:type-params m)) (with-meta x (wrap-meta m)) x))
+      :else x)))
+
+(defn- spelling-fail [msg x text]
+  (throw (ex-info (str msg ": " (pr-str text) " in " (pr-str x))
+                  {:form x :spelling text :line (:line (meta x))})))
+
+(defn checked-spelling
+  "The recorded spelling text (:go/atext's, :go/text's) of the literal value v of form x (for
+  the message), refused (an exception) unless it denotes v, an imaginary literal's when
+  imaginary? (the inner value of (imaginary x)): a negative number's spelling is its operand's
+  (WF-6-H1 (c))."
+  ([x v text] (checked-spelling x v text false))
+  ([x v text imaginary?]
+  (let [a (if (and (number? v) (text/negative-number? v))
+            (if (instance? Double v) (Math/abs (double v)) (-' v))
+            v)]
+    (if (and (string? text) (= (boolean imaginary?) (str/ends-with? text "i"))
+             (lit/spelling-denotes? text a))
+      text
+      (spelling-fail "a literal's recorded spelling does not denote its value" x text)))))
+
+(defn wrap-spelled
+  "Layouts :lines and :gofmt (WF-6-H1 (c)): the forms with each literal child its parent's
+  :go/atext spells replaced by a PL with that spelling (no position), checked against its
+  value (checked-spelling; a child that is not a literal refused), in the forms and in the type
+  forms of :tag and :type-params metadata. A form with nothing to wrap stays as it is."
+  [x]
+  (let [wrap-meta (fn [m] (cond-> m
+                            (:tag m) (update :tag wrap-spelled)
+                            (:type-params m) (update :type-params wrap-spelled)))]
+    (cond
+      (or (seq? x) (vector? x))
+      (let [m (meta x)
+            atext (:go/atext m)
+            kids (mapv (fn [i c]
+                         (let [c (wrap-spelled c)]
+                           (if-let [t (get atext i)]
+                             (cond
+                               (pl? c) (->PL (:v c) nil (checked-spelling x (:v c) t) nil)
+                               (or (number? c) (char? c)) (->PL c nil (checked-spelling x c t) nil)
+                               ;; a string's recorded spelling (a :positions :full package's forms, `...` raw) is
+                               ;; not WF-6-H1's: its value kept, its quotes the printer's as before (queue 881)
+                               (string? c) c
+                               :else (spelling-fail (str "a recorded spelling of child " i ", not a literal") x t))
+                             c)))
+                       (range) x)
+            m2 (when m (wrap-meta m))]
+        (if (and (every? true? (map identical? kids x)) (identical? m m2))
+          x
+          (with-meta (if (seq? x) (apply list kids) kids) m2)))
+      (symbol? x) (let [m (meta x)]
+                    (if (or (:tag m) (:type-params m))
+                      (let [m2 (wrap-meta m)] (if (identical? m m2) x (with-meta x m2)))
+                      x))
       :else x)))
 
 (defn- with-parens
@@ -167,7 +226,15 @@
   [f]
   (and (seq? f) (contains? binary-ops (op f)) (>= (count f) 3)))
 
-(defn- negative-literal? [f] (and (number? f) (text/negative-number? f)))
+(defn- spelled-pl?
+  "A literal with its spelling outside mode :full (wrap-spelled, read-forms-spelled), which
+  classifies as its value."
+  [f]
+  (and (pl? f) (not (e/full?))))
+
+(defn- negative-literal? [f]
+  (let [f (if (spelled-pl? f) (:v f) f)]
+    (and (number? f) (text/negative-number? f))))
 
 (defn unary?
   "A unary operator form (Go's UnaryExpr or StarExpr), or a negative literal."
@@ -178,9 +245,10 @@
 (defn- unary-op [f] (if (negative-literal? f) "-" (unary-ops (op f))))
 
 (defn- unary-operand [f]
-  (if (negative-literal? f)
-    (if (instance? Double f) (Math/abs (double f)) (-' f))
-    (second f)))
+  (cond
+    (and (spelled-pl? f) (negative-literal? f)) (assoc f :v (unary-operand (:v f)))
+    (negative-literal? f) (if (instance? Double f) (Math/abs (double f)) (-' f))
+    :else (second f)))
 
 (defn- bin-op [f] (first (binary-ops (op f))))
 (defn- bin-prec [f] (second (binary-ops (op f))))
@@ -888,6 +956,7 @@
         (symbol? k) (count (ident-string k))
         (string? k) (count (text/go-string k))
         (number? k) (count (str k))
+        (pl? k) (count (str (when (negative-literal? k) "-") (:text k)))
         :else 10))))
 
 (defn- composite-lit [f depth]
@@ -989,16 +1058,33 @@
           (literal v (:text f)))))))
 
 (defn- lit-list-tok
-  "The token of a literal list ((rune n), (imaginary x), (byte-string ...)): its spelling in
-  mode :full (:go/text), else s."
+  "The token of a literal list ((rune n), (imaginary x), (byte-string ...)): its spelling
+  (:go/text; outside mode :full, of (rune n) and (imaginary x), checked against its value,
+  WF-6-H1 (c)), else s."
   [f s]
-  (ptok (or (when (e/full?) (:go/text (meta f))) s) (fp f :value-pos)))
+  (let [t (:go/text (meta f))
+        t (cond
+            (e/full?) t
+            (nil? t) nil
+            (= (op f) "rune")
+            (let [v (second f) v (if (pl? v) (:v v) v)]
+              (if (and (string? t) (str/starts-with? t "'")
+                       (= (try (lit/rune-value t) (catch Exception _ nil)) v))
+                t
+                (spelling-fail "a literal's recorded spelling does not denote its value" f t)))
+            (= (op f) "imaginary")
+            (let [v (second f)]
+              (checked-spelling f (if (pl? v) (:v v) v) t true))
+            :else (spelling-fail "a recorded spelling of a literal list other than rune and imaginary" f t))]
+    (ptok (or t s) (fp f :value-pos))))
 
 (defn expr1
   "go/printer's expr1: prints f as an operand of precedence at least prec1."
   [f prec1 depth]
   (e/break-to! (line-of f))
   (cond
+    (and (spelled-pl? f) (negative-literal? f) (< 6 prec1))
+    (do (tok "(") (print-pl f) (tok ")"))
     (pl? f) (print-pl f)
     (and (e/full?) (:go/parens (meta f)))
     (with-parens (:go/parens (meta f)) #(expr1 (vary-meta f dissoc :go/parens) 0 depth))
@@ -1047,7 +1133,7 @@
         "fn" (func-lit f)
         "rune" (lit-list-tok f (text/go-rune (long (second f))))
         "imaginary" (let [x (second f)]
-                      (lit-list-tok f (str (text/go-number x) "i")))
+                      (lit-list-tok f (str (if (pl? x) (:text x) (text/go-number x)) "i")))
         "byte-string" (lit-list-tok f (text/go-byte-string (rest f)))
         "go/call" (let [[_ g & xs] f]
                     (name-tok g)

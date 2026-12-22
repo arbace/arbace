@@ -4,6 +4,12 @@
 # :mem-gib and 1.1 x its passes' largest peak (the larger of :maxrss-kib and :tree-peak-kib, up to half a GiB); DECLARED and
 # DISK-GIB (the 18th and 19th) are the table's :mem-gib and :disk-gib; a step over its declaration by the margin (10% and
 # 0.5 GiB) in two passes is printed UNDER with the figure to declare, one in a single pass is not; :disk-gib moves no key.
+# The budget (the user's ruling of 2026-12-15; doc/GATE-SURVEY.md, "As built: the memory floor"): with GATE_MEM_BUDGET_GIB a
+# step that may run and declares more is refused at plan time (exit 1, no plan.tsv, the step, its declaration and the budget
+# named); one at the budget is admitted; a step over it that is skipped on its pass is not refused; without the variable (the
+# planner alone) nothing is refused. gate.plan budget-check: test/gate/steps.edn, every step and part (GATE_ALL_PARTS=1, as a
+# clean run plans them), within the default budget (52); its control: the table as it was before the declarations' change
+# (java-compiled 58, java-interp's own 53, put back in a copy) is refused at 52, naming both and nothing else.
 # Seconds, no build, no gate run. Usage: test/gate/admit-test.bash
 # needs: exe (the planner on stage 0)
 set -u
@@ -33,7 +39,7 @@ table ":disk-gib 3"
 (cd "$r" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > "$t/files.sha256"
 printf '{:gate "g"}\n' > "$t/hosts.edn"; : > "$t/ancestors.txt"
 store=$t/store; mkdir -p "$store"
-export GATE_STEPS=$r/test/gate/steps.edn GATE_CANARY=0; unset GATE_LOADS
+export GATE_STEPS=$r/test/gate/steps.edn GATE_CANARY=0; unset GATE_LOADS GATE_MEM_BUDGET_GIB
 plan() { local d=$1; rm -rf "$d"; mkdir -p "$d"; cp "$t/files.sha256" "$t/hosts.edn" "$t/ancestors.txt" "$d/"
   (cd "$here" && arbace_tool -p "$here/test" -m gate.plan plan "$r" "$d" "$store" full) > "$d.out" 2>&1; }
 col() { awk -F'\t' -v n="$2" -v c="$3" '$1 == n {print $c}' "$1/plan.tsv"; }
@@ -52,4 +58,33 @@ grep -q 'UNDER  low: declared 2 GiB, 2 passes above it .* declare :mem-gib 5' "$
 k1=$(col "$t/a" disk 3); table ":disk-gib 9"; plan "$t/b"; k2=$(col "$t/b" disk 3)
 [ -n "$k1" ] && [ "$k1" = "$k2" ] && ok ":disk-gib in no key" || no ":disk-gib moved the key: $k1 $k2"
 [ "$(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)" = bin/tool ] && ok "the command still the last column" || no "the last column: $(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)"
+
+# the budget: high declares 8, low 2. At 8 (high exactly at the budget) the plan is made; at 7.5 high is refused, named
+GATE_MEM_BUDGET_GIB=8 plan "$t/c" && [ -s "$t/c/plan.tsv" ] && ! grep -q REFUSED "$t/c.out" \
+  && ok "budget 8: high (8, at the budget) admitted, the plan made" || no "budget 8: $(cat "$t/c.out")"
+GATE_MEM_BUDGET_GIB=7.5 plan "$t/d"; st=$?
+[ $st = 1 ] && [ ! -e "$t/d/plan.tsv" ] && grep -q 'REFUSED  high: declares :mem-gib 8 GiB (test/gate/steps.edn), over the budget of 7.5 GiB (decision run)' "$t/d.out" \
+  && ! grep -q 'REFUSED  low' "$t/d.out" && grep -q '^gate plan: REFUSED: 1 step(s)' "$t/d.out" \
+  && ok "budget 7.5: high (8) refused at plan time, named with its declaration and the budget, no plan.tsv; low (2) not" \
+  || no "budget 7.5: status $st: $(cat "$t/d.out")"
+# a step skipped on its pass at this key is not refused (it does not run): high's pass recorded at its current key
+hk=$(col "$t/c" high 3)
+printf '{:step "high" :key "%s" :commit "c" :worktree "t" :date "2026-11-19T00:00:00Z" :secs 10 :maxrss-kib 1048576 :tree-peak-kib 0}\n' "$hk" > "$store/high/$hk.edn"
+GATE_MEM_BUDGET_GIB=7.5 plan "$t/e"; st=$?
+[ $st = 0 ] && [ "$(col "$t/e" high 2)" = skip ] && ok "budget 7.5: high skipped on its pass is not refused" || no "skipped high: status $st, $(col "$t/e" high 2): $(grep -i 'refused\|high' "$t/e.out" | head -3)"
+rm -f "$store/high/$hk".*
+# the planner alone, no budget: nothing refused
+plan "$t/f" && ! grep -q REFUSED "$t/f.out" && ok "no GATE_MEM_BUDGET_GIB: nothing refused" || no "no budget: $(cat "$t/f.out")"
+# the real table within the default budget, every part (a clean run's plan); the table before the change refused
+budget=$( (. "$here/bin/lib/mem-floor.bash"; unset GATE_MEM_BUDGET_GIB ARBACE_MEM_FLOOR_GIB; mem_budget_gib) )
+(cd "$here" && unset GATE_STEPS && GATE_ALL_PARTS=1 GATE_MEM_BUDGET_GIB="$budget" arbace_tool -p "$here/test" -m gate.plan budget-check "$here") > "$t/bc.out" 2>&1; st=$?
+[ $st = 0 ] && grep -q "^gate plan budget-check: [0-9]* steps and parts, 0 over the budget of $budget GiB" "$t/bc.out" \
+  && ok "test/gate/steps.edn: every step and part within the budget of $budget GiB ($(grep -o '[0-9]* steps and parts' "$t/bc.out"))" || no "budget-check: status $st: $(cat "$t/bc.out")"
+# (the control: the table with java-compiled's and java-interp's declarations as they were until 2026-12-17)
+sed -e 's/^\(  {:name java-compiled :heavy :inner :mem-gib \)41 /\158 /' -e 's/^\(  {:name java-interp :heavy true :mem-gib \)16 /\153 /' \
+  "$here/test/gate/steps.edn" > "$t/old-steps.edn"
+(cd "$here" && GATE_STEPS=$t/old-steps.edn GATE_ALL_PARTS=1 GATE_MEM_BUDGET_GIB="$budget" arbace_tool -p "$here/test" -m gate.plan budget-check "$here") > "$t/bc-old.out" 2>&1; st=$?
+[ $st = 1 ] && grep -q 'REFUSED  java-compiled: declares :mem-gib 58 GiB' "$t/bc-old.out" && grep -q 'REFUSED  java-interp (the step.s own, its parts beside): declares :mem-gib 53 GiB' "$t/bc-old.out" \
+  && [ "$(grep -c REFUSED "$t/bc-old.out")" = 2 ] \
+  && ok "control: the old declarations (java-compiled 58, java-interp's own 53) refused at $budget GiB, nothing else" || no "control: status $st: $(cat "$t/bc-old.out")"
 exit $bad

@@ -1,0 +1,877 @@
+;; corepy: a unit.python compiled against its code object (doc/core/SPEC.md §26.9). Each operation is read as the instruction the
+;; lift reads it as (§26.2's table: its name and attributes, its operands' and results' counts), and its operands are found on the
+;; stack the loader simulates: a block's arguments at the slots above its base (a piece's blocks above the prompt's depth, the
+;; prompt block's arguments below), each result at the slot pyi's instruction pushes it to, copy and swap moving names. An operand
+;; not at the slot its instruction reads is moved there first (never in a unit the lowering made: the controls'), a branch's values
+;; moved to its target's argument slots. Every dc.prompt becomes rows of the code object's exception table (its piece's
+;; instructions, its handler's instruction, its depth, its lasti), installed when they differ from the IR's; so do the lines of
+;; the :loc's and an instruction whose attributes say another than the IR's.
+(in-ns 'go.arbace.corepy) (go/file "load.go" :imports [
+    [fmt "fmt"]
+    [py "arbace/py"]])
+
+(go/const
+  [xNop 0] [xPop 1] [xCopy 2] [xSwap 3] [xConst 4] [xLoadFast 5] [xStoreFast 6] [xDeleteFast 7] [xLoadFastAndClear 8]
+  [xLoadCellAndClear 9] [xStoreCell 10] [xLoadDeref 11] [xStoreDeref 12] [xDeleteDeref 13] [xLoadClosure 14] [xLoadLocals 15]
+  [xLoadGlobal 16] [xStoreGlobal 17] [xDeleteGlobal 18] [xLoadName 19] [xStoreName 20] [xDeleteName 21]
+  [xBinary 22] [xInplace 23] [xUnary 24] [xNot 25] [xToBool 26] [xCompare 27] [xIs 28] [xContains 29]
+  [xBuildTuple 30] [xBuildList 31] [xBuildSet 32] [xBuildMap 33] [xBuildSlice 34] [xListAppend 35] [xSetAdd 36] [xMapAdd 37]
+  [xListToTuple 38] [xUnpackSequence 39] [xLoadAttr 40] [xStoreAttr 41] [xSubscr 42] [xStoreSubscr 43] [xDeleteSubscr 44]
+  [xGetIter 45] [xCall 46] [xMakeFunction 47] [xPushExcInfo 48] [xPopExcept 49] [xCheckExcMatch 50]
+  [xExec 51] [xReturn 52] [xRaise 53] [xReraise 54] [xBr 55] [xCond 56] [xForIter 57] [xBad 58]
+  ;; queue 795: the evaluator's own steps for what it left to pyi's loop (own.ae; doc/core/SPEC.md §31.2)
+  [xYieldValue 59] [xFormat 60] [xBuildString 61] [xGetLen 62] [xLoadBuildClass 63] [xUnpackEx 64] [xGetAwaitable 65]
+  ;; and since pyi exports their work (CR11-P-D2 (b); §31.8) every other instruction's
+  [xYieldFrom 66] [xGetYieldFromIter 67] [xMatchMapping 68] [xMatchSequence 69] [xMatchKeys 70] [xCopyDictWithoutKeys 71]
+  [xMatchClass 72] [xWithEnter 73] [xAsyncWithEnter 74] [xWithExcept 75] [xExitInitCheck 76] [xGetAiter 77] [xGetAnext 78]
+  [xEndAsyncFor 79] [xCheckEgMatch 80] [xPrepReraiseStar 81] [xImportName 82] [xImportFrom 83] [xImportStar 84]
+  [xLoadDictOrGlobal 85] [xLoadDictOrDeref 86] [xSetupAnnotations 87] [xCallEx 88] [xCallIntrinsic 89] [xListExtend 90]
+  [xSetUpdate 91] [xDictUpdate 92] [xDictMerge 93] [xBuildInterpolation 94] [xBuildTemplate 95] [xDeleteAttr 96]
+  [xPrintExpr 97])
+
+(go/var
+  [xcodes (lit (map string int)
+            ["nop" xNop] ["pop" xPop] ["copy" xCopy] ["swap" xSwap] ["const" xConst] ["load-fast" xLoadFast] ["store-fast" xStoreFast]
+            ["delete-fast" xDeleteFast] ["load-fast-and-clear" xLoadFastAndClear] ["load-cell-and-clear" xLoadCellAndClear]
+            ["store-cell" xStoreCell] ["load-deref" xLoadDeref] ["store-deref" xStoreDeref] ["delete-deref" xDeleteDeref]
+            ["load-closure" xLoadClosure] ["load-locals" xLoadLocals] ["load-global" xLoadGlobal] ["store-global" xStoreGlobal]
+            ["delete-global" xDeleteGlobal] ["load-name" xLoadName] ["store-name" xStoreName] ["delete-name" xDeleteName]
+            ["binary" xBinary] ["inplace" xInplace] ["unary" xUnary] ["not" xNot] ["to-bool" xToBool] ["compare" xCompare]
+            ["is" xIs] ["contains" xContains] ["build-tuple" xBuildTuple] ["build-list" xBuildList] ["build-set" xBuildSet]
+            ["build-map" xBuildMap] ["build-slice" xBuildSlice] ["list-append" xListAppend] ["set-add" xSetAdd] ["map-add" xMapAdd]
+            ["list-to-tuple" xListToTuple] ["unpack-sequence" xUnpackSequence] ["load-attr" xLoadAttr] ["store-attr" xStoreAttr]
+            ["subscr" xSubscr] ["store-subscr" xStoreSubscr] ["delete-subscr" xDeleteSubscr] ["get-iter" xGetIter] ["call" xCall]
+            ["make-function" xMakeFunction] ["push-exc-info" xPushExcInfo] ["pop-except" xPopExcept]
+            ["check-exc-match" xCheckExcMatch] ["return" xReturn] ["raise" xRaise] ["reraise" xReraise]
+            ["yield-value" xYieldValue] ["format" xFormat] ["build-string" xBuildString] ["get-len" xGetLen]
+            ["load-build-class" xLoadBuildClass] ["unpack-ex" xUnpackEx] ["get-awaitable" xGetAwaitable]
+            ["yield-from" xYieldFrom] ["get-yield-from-iter" xGetYieldFromIter] ["match-mapping" xMatchMapping]
+            ["match-sequence" xMatchSequence] ["match-keys" xMatchKeys] ["copy-dict-without-keys" xCopyDictWithoutKeys]
+            ["match-class" xMatchClass] ["with-enter" xWithEnter] ["async-with-enter" xAsyncWithEnter]
+            ["with-except" xWithExcept] ["exit-init-check" xExitInitCheck] ["get-aiter" xGetAiter] ["get-anext" xGetAnext]
+            ["end-async-for" xEndAsyncFor] ["check-eg-match" xCheckEgMatch] ["prep-reraise-star" xPrepReraiseStar]
+            ["import-name" xImportName] ["import-from" xImportFrom] ["import-star" xImportStar]
+            ["load-dict-or-global" xLoadDictOrGlobal] ["load-dict-or-deref" xLoadDictOrDeref]
+            ["setup-annotations" xSetupAnnotations] ["call-ex" xCallEx] ["call-intrinsic" xCallIntrinsic]
+            ["list-extend" xListExtend] ["set-update" xSetUpdate] ["dict-update" xDictUpdate] ["dict-merge" xDictMerge]
+            ["build-interpolation" xBuildInterpolation] ["build-template" xBuildTemplate] ["delete-attr" xDeleteAttr]
+            ["print-expr" xPrintExpr])]
+  [binops (lit (map string int) ["+" 0] ["-" 1] ["*" 2] ["/" 3] ["floor-div" 4] ["%" 5] ["**" 6] ["<<" 7] [">>" 8] ["bit-and" 9]
+            ["bit-or" 10] ["bit-xor" 11] ["mat-mult" 12])]
+  [unops (lit (map string int) ["+" 0] ["-" 1] ["bit-not" 2])]
+  [compares (lit (map string int) ["<" 0] ["<=" 1] ["==" 2] ["!=" 3] [">" 4] [">=" 5])]
+  [intrinsics (lit (map string int) ["assertion-error" 0] ["not-implemented-error" 1] ["typevar" 2] ["typevar-with-constraints" 3]
+                ["typevartuple" 4] ["paramspec" 5] ["typealias" 6] ["subscript-generic" 7] ["set-function-type-params" 8])]
+  [partBits (lit (map string int) ["defaults" 1] ["kwdefaults" 2] ["annotate" 4] ["closure" 8])]
+  [^{:tag (map string py/Op)} opIndex]
+  [^{:tag (map string bool)} quiet (lit (map string bool)
+                                       ;; the instructions that raise nothing: one of them may change the stack below a prompt's depth
+                                       ["nop" true] ["pop" true] ["copy" true] ["swap" true] ["const" true] ["store-fast" true]
+                                       ["load-fast-and-clear" true] ["load-cell-and-clear" true] ["store-cell" true]
+                                       ["load-closure" true] ["push-exc-info" true] ["pop-except" true])])
+
+(go/func ops "ops is pyi's operations by name.\n" ^{:tag (map string py/Op)} []
+  (when (== opIndex nil)
+    (set! opIndex (make (map string py/Op)))
+    (range [i n (py/OpNames)]
+      (aset opIndex n (conv py/Op i))))
+  (return opIndex))
+
+(go/type step "step is one operation of a compiled unit: its kind, its instruction, the stack's depth before it, the moves before
+it (source and destination slots, in pairs), and a branch's targets, depths and moves.\n" (struct
+    ^int x
+    ^int i
+    ^int a
+    ^int b
+    ^int d
+    ^bool first
+    ^bool fall
+    ^{:tag (slice int32)} mv
+    ^int on
+    ^int slot
+    ^{:tag (slice int)} t
+    ^{:tag (slice int)} sp
+    ^{:tag (slice (slice int32))} bm
+    ^{:tag (slice bool)} back
+    ^{:tag (slice string)} tn
+    ;; an xExec's instruction (queue 795): its name and the run's count of its executions on pyi's loop (execCounter)
+    ^string op
+    ^{:tag (* int64)} cnt))
+
+(go/type prog "prog is a code object's compiled unit: its steps and each instruction's first step (-1: none).\n" (struct
+    ^{:tag (slice step)} steps
+    ^{:tag (slice int32)} entry
+    ^string qual))
+
+(go/type blk "blk is a block as the loader sees it: the names below its arguments (a piece's block: its prompt's), its first
+step, its first instruction.\n" (struct
+    ^{:tag (* ublock)} b
+    ^{:tag (slice string)} base
+    ^int start
+    ^int pc
+    ^int pd
+    ^{:tag (* uop)} prompt))
+
+(go/type compiler (struct
+    ^{:tag (* py/Code)} c
+    ^string sym
+    ^{:tag (map string (* blk))} blocks
+    ^{:tag (slice (* blk))} order
+    ^{:tag (slice step)} steps
+    ^{:tag (map string vec)} prims
+    ^{:tag (map int bool)} seen
+    ^{:tag (slice py/Instr)} instrs
+    ^bool instrsCopied
+    ^vec unitConsts
+    ^{:tag (* blk)} cur))
+
+(go/func pcOf "pcOf is the first instruction of a block (descending into a prompt's region), -1 when none.\n" ^int [^{:tag (* ublock)} b]
+  (range [_ o (.-ops b)]
+    (when (>= (.-idx o) 0)
+      (return (.-idx o)))
+    (when (== (.-name o) "dc.prompt")
+      (range [_ r (.-regions o)]
+        (range [_ rb r]
+          (when [p (pcOf rb)] (>= p 0)
+            (return p))))))
+  (return -1))
+
+(go/func Compile "Compile compiles the unit.python operation u against its code object c (a *refusal panics out of it).\n" ^{:tag (* prog)} [^{:tag (* uop)} u ^{:tag (* py/Code)} c]
+  (when (or (!= (.-name u) "unit.python") (!= (len (.-regions u)) 1))
+    (refuse "attach" "not a unit.python of one region"))
+  (when (or (!= (.attrStr u "name") (.-Name c)) (!= (.attrStr u "qualname") (.-Qualname c)))
+    (refuse "attach" "the unit's code %s is not the code object's %s" (.attrStr u "qualname") (.-Qualname c)))
+  (let [cp (addr (lit compiler :c c :sym (.attrStr u "sym") :blocks (lit (map string (* blk))) :prims (lit (map string vec))
+                                :seen (lit (map int bool)) :instrs (.-Instrs c)))]
+    (let [(values uc _) (assert vec (aget (.-attrs u) "consts"))]
+      (set! (.-unitConsts cp) uc))
+    ;; the blocks: the top region's, a prompt block's region's after it (their base its arguments below its depth)
+    (range [_ b (aget (.-regions u) 0)]
+      (if (and (== (len (.-ops b)) 1) (== (.-name (aget (.-ops b) 0)) "dc.prompt"))
+        (let [p (aget (.-ops b) 0)
+              d (.attrInt p "depth")]
+          (when (or (!= (len (.-regions p)) 1) (!= (len (.-succ p)) 1) (> d (len (.-args b))) (!= (len (.-args p)) (len (.-args b))))
+            (refuse "prompt" "%s: a prompt's shape" (.-name b)))
+          (range [k a (.-args p)]
+            (when (!= a (aget (.-args b) k))
+              (refuse "prompt" "%s: the prompt's operands are not its block's arguments" (.-name b))))
+          (when (!= (.attrStr p "tag") "python")
+            (refuse "prompt" "%s: a prompt of tag %q" (.-name b) (.attrStr p "tag")))
+          (.add cp (addr (lit blk :b b :pc (pcOf b) :pd -1 :prompt p)))
+          (range [_ rb (aget (.-regions p) 0)]
+            (.add cp (addr (lit blk :b rb :base (subslice (.-args b) 0 d) :pc (pcOf rb) :pd d)))))
+        (.add cp (addr (lit blk :b b :pc (pcOf b) :pd -1)))))
+    (range [_ k (.-order cp)]
+      (.block cp k))
+    ;; the branches' targets
+    (range [i _ (.-steps cp)]
+      (let [s (addr (aget (.-steps cp) i))]
+        (for [j 0] (< j (len (.-tn s))) (inc! j)
+          (when (!= (aget (.-tn s) j) "")
+            (aset (.-t s) j (.-start (aget (.-blocks cp) (aget (.-tn s) j))))))))
+    (.table cp u)
+    (let [p (addr (lit prog :steps (.-steps cp) :entry (make (slice int32) (len (.-Instrs c))) :qual (.-Qualname c)))]
+      (range [i _ (.-entry p)]
+        (aset (.-entry p) i -1))
+      (range [i s (.-steps p)]
+        (when (and (.-first s) (< (.-i s) (len (.-entry p))))
+          (aset (.-entry p) (.-i s) (conv int32 i))))
+      (when (.-instrsCopied cp)
+        (set! (.-Instrs c) (.-instrs cp)))
+      (return p))))
+
+(go/method add [^{:tag (* compiler)} cp ^{:tag (* blk)} k]
+  (when (!= (.-name (.-b k)) "")
+    (when [(values _ dup) (aget (.-blocks cp) (.-name (.-b k)))] dup
+      (refuse "block" "two blocks %s" (.-name (.-b k))))
+    (aset (.-blocks cp) (.-name (.-b k)) k))
+  (set! (.-order cp) (append (.-order cp) k)))
+
+(go/func find "find is the slot of name in st, the topmost first (-1: none).\n" ^int [^{:tag (slice string)} st ^string n]
+  (for [i (- (len st) 1)] (>= i 0) (dec! i)
+    (when (== (aget st i) n)
+      (return i)))
+  (return -1))
+
+(go/method emit ^int [^{:tag (* compiler)} cp ^step s]
+  (when (>= (.-i s) 0)
+    (when (not (aget (.-seen cp) (.-i s)))
+      (aset (.-seen cp) (.-i s) true)
+      (set! (.-first s) true)))
+  (set! (.-steps cp) (append (.-steps cp) s))
+  (return (- (len (.-steps cp)) 1)))
+
+(go/method block "block compiles a block's operations from its arguments' stack.\n" [^{:tag (* compiler)} cp ^{:tag (* blk)} k]
+  (set! (.-start k) (len (.-steps cp)))
+  (set! (.-cur cp) k)
+  (when (!= (.-prompt k) nil)
+    ;; a prompt block: its region's blocks follow it, the first its entry
+    (return))
+  (let [st (append (append (make (slice string) 0 (+ (len (.-base k)) (len (.-args (.-b k))) 8)) (spread (.-base k))) (spread (.-args (.-b k))))
+        ops (.-ops (.-b k))
+        ended false]
+    (for [i 0] (< i (len ops)) (inc! i)
+      (when ended
+        (refuse "block" "%s goes on after its end" (.-name (.-b k))))
+      (let [o (aget ops i)]
+        (switch (.-name o)
+          (case ["cf.br"]
+            (.branch cp o st)
+            (set! ended true))
+          (case ["cf.cond-br"]
+            (.cond cp o st)
+            (set! ended true))
+          (case ["core.fn-ref"]
+            (let [(values p ok) (assert vec (aget (.-attrs o) "prim"))]
+              (when (or (not ok) (!= (len (.-res o)) 1) (< (len p) 2) (!= (aget p 0) (conv any "python")))
+                (refuse "prim" "a fn-ref of no prim of python's"))
+              (aset (.-prims cp) (aget (.-res o) 0) p)))
+          (case ["obj.send"]
+            (if (== (.attrKw o "msg") "next")
+              (do
+                (when (or (>= (+ i 1) (len ops)) (!= (.-name (aget ops (+ i 1))) "cf.cond-br"))
+                  (refuse "for-iter" "a next not followed by its branch"))
+                (.forIter cp o (aget ops (+ i 1)) st)
+                (inc! i)
+                (set! ended true))
+              (set! st (.instr cp o st))))
+          (default
+            (set! st (.instr cp o st))
+            (switch (.-name o)
+              (case ["core.return" "dc.abort"]
+                (set! ended true)))))))
+    (when (not ended)
+      (.emit cp (lit step :x xBad :i -1 :d (len st))))))
+
+(go/method classify "classify is the instruction an operation is (§26.2's table read back): its name and arguments.\n" [^{:tag (* compiler)} cp ^{:tag (* uop)} o] :results [string int int]
+  (let [n (len (.-args o))]
+    (switch (.-name o)
+      (case ["core.nop"]
+        (when (.has o "copy")
+          (return "copy" (.attrInt o "copy") 0))
+        (when (.has o "swap")
+          (return "swap" (.attrInt o "swap") 0))
+        (when (.isTrue o "discard")
+          (return "pop" 0 0))
+        (return "nop" 0 0))
+      (case ["core.const"]
+        (return "const" (.attrInt o "k") 0))
+      (case ["place.get"]
+        (when (.isTrue o "locals")
+          (return "load-locals" 0 0))
+        (when (.isTrue o "dict")
+          (return "load-dict-or-deref" (.attrInt o "deref") 0))
+        (when (.has o "closure")
+          (return "load-closure" (.attrInt o "closure") 0))
+        (when (.has o "cell")
+          (return "load-cell-and-clear" (.attrInt o "cell") 0))
+        (when (.has o "deref")
+          (return "load-deref" (.attrInt o "deref") 0))
+        (when (.isTrue o "clear")
+          (return "load-fast-and-clear" (.attrInt o "local") 0))
+        (return "load-fast" (.attrInt o "local") 0))
+      (case ["place.set"]
+        (when (.has o "local")
+          (when (.isTrue o "delete")
+            (return "delete-fast" (.attrInt o "local") 0))
+          (return "store-fast" (.attrInt o "local") 0))
+        (when (.has o "cell")
+          (return "store-cell" (.attrInt o "cell") 0))
+        (when (.isTrue o "delete")
+          (return "delete-deref" (.attrInt o "deref") 0))
+        (return "store-deref" (.attrInt o "deref") 0))
+      (case ["unit.global-get"]
+        (when (.has o "builtin")
+          (return "load-build-class" 0 0))
+        (when (.isTrue o "dict")
+          (return "load-dict-or-global" (.attrInt o "names") 0))
+        (when (.isTrue o "locals")
+          (return "load-name" (.attrInt o "names") 0))
+        (return "load-global" (.attrInt o "names") 0))
+      (case ["unit.global-set"]
+        (when (.isTrue o "locals")
+          (when (.isTrue o "delete")
+            (return "delete-name" (.attrInt o "names") 0))
+          (return "store-name" (.attrInt o "names") 0))
+        (when (.isTrue o "delete")
+          (return "delete-global" (.attrInt o "names") 0))
+        (return "store-global" (.attrInt o "names") 0))
+      (case ["obj.send"]
+        (let [m (.attrKw o "msg")]
+          (switch m
+            (case ["binary" "inplace"]
+              (let [(values s _) (assert sym (aget (.-attrs o) "op"))
+                    (values b ok) (aget binops (conv string s))]
+                (when (not ok)
+                  (refuse "attr" "the operator %v" (aget (.-attrs o) "op")))
+                (return m b 0)))
+            (case ["unary"]
+              (let [(values s _) (assert sym (aget (.-attrs o) "op"))
+                    (values b ok) (aget unops (conv string s))]
+                (when (not ok)
+                  (refuse "attr" "the unary operator %v" (aget (.-attrs o) "op")))
+                (return m b 0)))
+            (case ["compare"]
+              (let [(values s _) (assert sym (aget (.-attrs o) "op"))
+                    (values b ok) (aget compares (conv string s))]
+                (when (not ok)
+                  (refuse "attr" "the comparison %v" (aget (.-attrs o) "op")))
+                (return m b 0)))
+            (case ["not"]
+              (return "not" 0 0))
+            (case ["bool"]
+              (return "to-bool" 0 0))
+            (case ["contains"]
+              (return "contains" (b2i (.isTrue o "not")) 0))
+            (case ["append"]
+              (return "list-append" (.attrInt o "depth") 0))
+            (case ["add"]
+              (return "set-add" (.attrInt o "depth") 0))
+            (case ["setitem"]
+              (when (.has o "depth")
+                (return "map-add" (.attrInt o "depth") 0))
+              (return "store-subscr" 0 0))
+            (case ["extend"]
+              (return "list-extend" (.attrInt o "depth") 0))
+            (case ["update"]
+              (when (== (.attrStr o "of") "set")
+                (return "set-update" (.attrInt o "depth") 0))
+              (return "dict-update" (.attrInt o "depth") 0))
+            (case ["merge"]
+              (return "dict-merge" (.attrInt o "depth") 0))
+            (case ["unpack"]
+              (when (.has o "before")
+                (return "unpack-ex" (.attrInt o "before") (.attrInt o "after")))
+              (return "unpack-sequence" (len (.-res o)) 0))
+            (case ["getattr"]
+              (return "load-attr" (.attrInt o "names") 0))
+            (case ["setattr"]
+              (return "store-attr" (.attrInt o "names") 0))
+            (case ["delattr"]
+              (return "delete-attr" (.attrInt o "names") 0))
+            (case ["getitem"]
+              (return "subscr" 0 0))
+            (case ["delitem"]
+              (return "delete-subscr" 0 0))
+            (case ["iter"]
+              (return "get-iter" 0 0))
+            (case ["aiter"]
+              (return "get-aiter" 0 0))
+            (case ["anext"]
+              (return "get-anext" 0 0))
+            (case ["await"]
+              (when (.has o "where")
+                (return "get-awaitable" (.attrInt o "where") 0))
+              (return "get-awaitable" 0 0))
+            (case ["enter"]
+              (return "with-enter" 0 0))
+            (case ["aenter"]
+              (return "async-with-enter" 0 0))
+            (case ["exit"]
+              (return "with-except" 0 0))
+            (case ["format"]
+              (return "format" (convOf o) (b2i (.isTrue o "spec"))))
+            (case ["match-class"]
+              (when [(values v ok) (assert vec (aget (.-attrs o) "n"))] (and ok (== (len v) 2))
+                (let [(values x _) (assert int (aget v 0))
+                      (values y _) (assert int (aget v 1))]
+                  (return "match-class" x y)))
+              (return "match-class" (.attrInt o "n") 0))
+            (case ["len"]
+              (return "get-len" 0 0))
+            (case ["match-keys"]
+              (return "match-keys" 0 0))
+            (case ["copy-without"]
+              (return "copy-dict-without-keys" 0 0)))
+          (refuse "op" "obj.send of :msg :%s" m)))
+      (case ["obj.eq"]
+        (return "is" (b2i (.isTrue o "not")) 0))
+      (case ["obj.is"]
+        (when (.isTrue o "except")
+          (return "check-exc-match" 0 0))
+        (when (.isTrue o "mapping")
+          (return "match-mapping" 0 0))
+        (when (.isTrue o "sequence")
+          (return "match-sequence" 0 0))
+        (refuse "op" "an obj.is of no instruction"))
+      (case ["core.tuple"]
+        (when (.isTrue o "spread")
+          (return "list-to-tuple" 0 0))
+        (return "build-tuple" n 0))
+      (case ["obj.new"]
+        (switch (.attrStr o "class")
+          (case ["list"]
+            (return "build-list" n 0))
+          (case ["set"]
+            (return "build-set" n 0))
+          (case ["dict"]
+            (return "build-map" (/ n 2) 0))
+          (case ["slice"]
+            (return "build-slice" n 0))
+          (case ["Interpolation"]
+            (return "build-interpolation" (convOf o) (b2i (.isTrue o "spec"))))
+          (case ["Template"]
+            (return "build-template" n 0)))
+        (refuse "op" "obj.new of class %q" (.attrStr o "class")))
+      (case ["str.concat"]
+        (return "build-string" n 0))
+      (case ["obj.closure"]
+        (let [(values parts ok) (assert vec (aget (.-attrs o) "parts"))
+              bits 0]
+          (when (not ok)
+            (refuse "attr" "make-function's parts"))
+          (range [_ p parts]
+            (let [(values k _) (assert kw p)
+                  (values bit ok2) (aget partBits (conv string k))]
+              (when (not ok2)
+                (refuse "attr" "make-function's part %v" p))
+              (set! bits + bit)))
+          (return "make-function" (.attrInt o "k") bits)))
+      (case ["unit.import"]
+        (when (.isTrue o "star")
+          (return "import-star" 0 0))
+        (when (.isTrue o "from")
+          (return "import-from" (.attrInt o "names") 0))
+        (when (.has o "lazy")
+          (return "import-name" (.attrInt o "names") (.attrInt o "lazy")))
+        (return "import-name" (.attrInt o "names") 0))
+      (case ["core.call-indirect"]
+        (when (== (.attrKw o "via") "prim")
+          (when (< n 1)
+            (refuse "prim" "a prim's call of no function"))
+          (let [(values p ok) (aget (.-prims cp) (aget (.-args o) 0))]
+            (when (not ok)
+              (refuse "prim" "a prim's call of %s, no fn-ref of this block's" (aget (.-args o) 0)))
+            (let [(values nm _) (assert string (aget p 1))]
+              (when (== nm "intrinsic")
+                (let [(values k _) (assert kw (aget p 2))
+                      (values ix ok2) (aget intrinsics (conv string k))]
+                  (when (or (!= (len p) 3) (not ok2))
+                    (refuse "prim" "the intrinsic %v" p))
+                  (return "call-intrinsic" ix (- n 1))))
+              (when (!= (len p) 2)
+                (refuse "prim" "the prim %v" p))
+              (return nm 0 0))))
+        (when (.isTrue o "spread")
+          (return "call-ex" (b2i (.isTrue o "kw-dict")) 0))
+        (when (.has o "kw")
+          (return "call" (- n 1) (.attrInt o "kw")))
+        (return "call" (- n 1) -1))
+      (case ["dc.abort"]
+        (when (!= (.attrStr o "tag") "python")
+          (refuse "abort" "an abort of tag %q" (.attrStr o "tag")))
+        (switch (.attrKw o "raise")
+          (case ["raise"]
+            (return "raise" n 0))
+          (case ["reraise"]
+            (when (.has o "lasti")
+              (return "reraise" (.attrInt o "lasti") 0))
+            (return "reraise" 0 0)))
+        (refuse "abort" "an abort of :raise %v" (aget (.-attrs o) "raise")))
+      (case ["core.return"]
+        (return "return" 0 0))
+      (case ["dc.capture"]
+        (return "yield-value" 0 0)))
+    (refuse "op" "the operation %s" (.-name o))
+    (return "" 0 0)))
+
+(go/func b2i ^int [^bool b]
+  (when b
+    (return 1))
+  (return 0))
+
+(go/func convOf "convOf is a format's conversion as pyi's instruction keeps it (its letter, 0 for none).\n" ^int [^{:tag (* uop)} o]
+  (let [s (.attrStr o "conv")]
+    (when (== s "")
+      (return 0))
+    (return (conv int (aget s 0)))))
+
+(go/func effect "effect is how instruction name reads the stack (§26.2's table): what it pops, pushes, and the positions it reads
+below what it pops (1 the topmost left).\n" [^string name ^int a ^int b] :results [int int (slice int)]
+  (switch name
+    (case ["nop" "delete-fast" "delete-deref" "delete-global" "delete-name" "setup-annotations"]
+      (return 0 0 nil))
+    (case ["pop" "store-fast" "store-cell" "store-deref" "store-global" "store-name" "import-star" "print-expr" "exit-init-check"
+           "return" "reraise" "pop-except" "delete-attr"]
+      (return 1 0 nil))
+    (case ["const" "load-fast" "load-fast-and-clear" "load-cell-and-clear" "load-deref" "load-closure" "load-locals" "load-global"
+           "load-name" "load-build-class"]
+      (return 0 1 nil))
+    (case ["load-dict-or-deref" "load-dict-or-global" "unary" "not" "to-bool" "list-to-tuple" "load-attr" "get-iter" "get-aiter"
+           "get-awaitable" "get-yield-from-iter" "yield-value"]
+      (return 1 1 nil))
+    (case ["binary" "inplace" "compare" "is" "contains" "subscr" "import-name" "yield-from" "prep-reraise-star"]
+      (return 2 1 nil))
+    (case ["build-tuple" "build-list" "build-set" "build-slice" "build-string" "build-template"]
+      (return a 1 nil))
+    (case ["build-map"]
+      (return (* 2 a) 1 nil))
+    (case ["list-append" "set-add" "list-extend" "set-update" "dict-update"]
+      (return 1 0 (lit (slice int) a)))
+    (case ["map-add"]
+      (return 2 0 (lit (slice int) a)))
+    (case ["dict-merge"]
+      (return 1 0 (lit (slice int) (+ a 2) a)))
+    (case ["unpack-sequence"]
+      (return 1 a nil))
+    (case ["unpack-ex"]
+      (return 1 (+ a b 1) nil))
+    (case ["store-attr" "delete-subscr" "end-async-for"]
+      (return 2 0 nil))
+    (case ["store-subscr"]
+      (return 3 0 nil))
+    (case ["call"]
+      (return (+ a 1) 1 nil))
+    (case ["call-ex"]
+      (when (!= a 0)
+        (return 3 1 nil))
+      (return 2 1 nil))
+    (case ["call-intrinsic"]
+      (return b 1 nil))
+    (case ["make-function"]
+      (let [k 0]
+        (for [v b] (!= v 0) (set! v (>> v 1))
+          (set! k + (bit-and v 1)))
+        (return k 1 nil)))
+    (case ["get-anext" "check-exc-match" "import-from" "match-mapping" "match-sequence" "get-len"]
+      (when (== name "check-exc-match")
+        (return 1 1 (lit (slice int) 1)))
+      (return 0 1 (lit (slice int) 1)))
+    (case ["raise"]
+      (return a 0 nil))
+    (case ["push-exc-info" "with-enter" "async-with-enter"]
+      (return 1 2 nil))
+    (case ["check-eg-match"]
+      (return 2 2 nil))
+    (case ["with-except"]
+      (return 0 1 (lit (slice int) 4 3 2 1)))
+    (case ["format"]
+      (when (!= b 0)
+        (return 2 1 nil))
+      (return 1 1 nil))
+    (case ["build-interpolation"]
+      (when (!= b 0)
+        (return 3 1 nil))
+      (return 2 1 nil))
+    (case ["match-class"]
+      (return 3 1 nil))
+    (case ["match-keys"]
+      (return 0 1 (lit (slice int) 2 1)))
+    (case ["copy-dict-without-keys"]
+      (return 1 1 (lit (slice int) 1))))
+  (refuse "op" "no stack effect for %s" name)
+  (return 0 0 nil))
+
+(go/method operands "operands lays the operands ins where an instruction reading pop values and the positions peek finds them:
+the moves, and the stack with each operand at its slot.\n" [^{:tag (* compiler)} cp ^{:tag (slice string)} st ^{:tag (slice string)} ins ^int pop ^{:tag (slice int)} peek] :results [(slice int32) (slice string)]
+  (let [cnt (len st)
+        ^{:tag (slice int32)} mv nil
+        ^{:tag (slice int)} pos nil]
+    (when (or (> pop cnt) (!= (len ins) (+ pop (len peek))))
+      (refuse "stack" "%d operands for %d popped of %d and %d read" (len ins) pop cnt (len peek)))
+    (range [_ k peek]
+      (when (or (< k 1) (> k (- cnt pop)))
+        (refuse "stack" "a read below the stack"))
+      (set! pos (append pos (- (- cnt pop) k))))
+    (for [j 0] (< j pop) (inc! j)
+      (set! pos (append pos (+ (- cnt pop) j))))
+    (let [out st]
+      (range [k p pos]
+        (when (!= (aget st p) (aget ins k))
+          (let [src (find st (aget ins k))]
+            (when (< src 0)
+              (refuse "stack" "the operand %s is on no slot" (aget ins k)))
+            (set! mv (append mv (conv int32 src) (conv int32 p))))))
+      (when (!= mv nil)
+        (set! out (append (make (slice string) 0 cnt) (spread st)))
+        (range [k p pos]
+          (aset out p (aget ins k))))
+      (return mv out))))
+
+(go/method instr "instr compiles one operation that is an instruction of pyi's (not a branch): the stack after it.\n" ^{:tag (slice string)} [^{:tag (* compiler)} cp ^{:tag (* uop)} o ^{:tag (slice string)} st]
+  (let [(values name a b) (.classify cp o)
+        ins (.-args o)
+        cnt (len st)]
+    (when (== (.-name o) "core.call-indirect")
+      (when (== (.attrKw o "via") "prim")
+        (set! ins (subslice ins 1))))
+    (when (< (.-idx o) 0)
+      (refuse "loc" "%s has no instruction" (.-name o)))
+    (switch name
+      (case ["copy"]
+        (when (or (< a 1) (> a cnt) (!= (len ins) 0) (!= (len (.-res o)) 0))
+          (refuse "stack" "copy %d of %d" a cnt))
+        (.emit cp (lit step :x xCopy :i (.-idx o) :a a :d cnt))
+        (return (append (append (make (slice string) 0 (+ cnt 1)) (spread st)) (aget st (- cnt a)))))
+      (case ["swap"]
+        (when (or (< a 1) (> a cnt) (!= (len ins) 0) (!= (len (.-res o)) 0))
+          (refuse "stack" "swap %d of %d" a cnt))
+        (let [out (append (make (slice string) 0 cnt) (spread st))
+              x (aget out (- cnt 1))]
+          (aset out (- cnt 1) (aget out (- cnt a)))
+          (aset out (- cnt a) x)
+          (.emit cp (lit step :x xSwap :i (.-idx o) :a a :d cnt))
+          (return out))))
+    (when (== name "yield-value")
+      (set! ins (yielded o)))
+    (let [(values pop push peek) (effect name a b)]
+      (when (!= (len (.-res o)) push)
+        (refuse "stack" "%s: %d results for %d pushed" name (len (.-res o)) push))
+      (let [(values mv out) (.operands cp st ins pop peek)
+            s (lit step :i (.-idx o) :a a :b b :d cnt :mv mv)
+            (values x ok) (aget xcodes name)]
+        ;; a prompt's piece: an instruction that changes the stack below the prompt's depth must raise nothing (CR11-P13)
+        (when [d (.-pd (.-cur cp))] (and (>= d 0) (< (- cnt pop) d) (not (aget quiet name)) (not p4Run))
+          (refuse "handler-stack" "%s at %d changes the stack below its prompt's depth %d and may raise" name (.-idx o) d))
+        (when (and ok ownOff (>= x xYieldValue))
+          (set! ok false))
+        (if ok
+          (do
+            (set! (.-x s) x)
+            ;; an async generator's yield: its value wrapped (step b)
+            (when (and (== x xYieldValue) (== (bit-and (.-Flags (.-c cp)) (bit-or py/CodeGenerator py/CodeCoroutine)) (bit-or py/CodeGenerator py/CodeCoroutine)))
+              (set! (.-b s) 1)))
+          (do
+            (set! (.-x s) xExec)
+            (set! (.-op s) name)
+            (set! (.-cnt s) (execCounter name))))
+        (.check cp o name a b)
+        (.emit cp s)
+        (return (append (append (make (slice string) 0 (+ (- cnt pop) push)) (spread (subslice out 0 (- cnt pop)))) (spread (.-res o))))))))
+
+(go/func yielded "yielded is a yield's operand: the value its capture's abort hands out (python-yield's second operand).\n" ^{:tag (slice string)} [^{:tag (* uop)} o]
+  (when (or (!= (.attrStr o "tag") "python-gen") (!= (.attrKw o "shots") "one") (!= (len (.-regions o)) 1) (!= (len (aget (.-regions o) 0)) 1))
+    (refuse "yield" "a capture of another shape than a yield's"))
+  (let [kb (aget (aget (.-regions o) 0) 0)]
+    (when (or (!= (len (.-args kb)) 1) (!= (len (.-ops kb)) 1) (!= (.-name (aget (.-ops kb) 0)) "dc.abort"))
+      (refuse "yield" "a yield's capture region"))
+    (let [ab (aget (.-ops kb) 0)]
+      (when (or (!= (.attrStr ab "tag") "python-gen") (!= (len (.-regions ab)) 1) (!= (len (aget (.-regions ab) 0)) 1))
+        (refuse "yield" "a yield's abort"))
+      (let [vb (aget (aget (.-regions ab) 0) 0)]
+        (when (or (!= (len (.-ops vb)) 2) (!= (.-name (aget (.-ops vb) 0)) "obj.new") (!= (.attrStr (aget (.-ops vb) 0) "class") "python-yield")
+                  (!= (len (.-args (aget (.-ops vb) 0))) 2) (!= (aget (.-args (aget (.-ops vb) 0)) 0) (aget (.-args kb) 0))
+                  (!= (.-name (aget (.-ops vb) 1)) "scf.yield"))
+          (refuse "yield" "a yield's value"))
+        (return (subslice (.-args (aget (.-ops vb) 0)) 1 2))))))
+
+(go/method check "check sets what instruction o is on the code object: its IR's instruction when another (an AotExec reads it),
+the constant its core.const names, the code its closure makes.\n" [^{:tag (* compiler)} cp ^{:tag (* uop)} o ^string name ^int a ^int b]
+  (let [c (.-c cp)
+        i (.-idx o)]
+    (when (>= i (len (.-Instrs c)))
+      (refuse "loc" "instruction %d of %d" i (len (.-Instrs c))))
+    (let [(values op ok) (aget (ops) name)]
+      (when (not ok)
+        (refuse "op" "pyi has no operation %s" name))
+      (let [in (lit py/Instr :Op op :A (conv int32 a) :B (conv int32 b))]
+        (when (!= (aget (.-instrs cp) i) in)
+          (when (not (.-instrsCopied cp))
+            (set! (.-instrs cp) (append (make (slice py/Instr) 0 (len (.-instrs cp))) (spread (.-instrs cp))))
+            (set! (.-instrsCopied cp) true))
+          (debugf "%s: instruction %d is the unit's %v, the IR's %v" (.-Qualname c) i in (aget (.-instrs cp) i))
+          (aset (.-instrs cp) i in))))
+    (switch name
+      (case ["const"]
+        (when (or (< a 0) (>= a (len (.-Consts c))))
+          (refuse "const" "constant %d of %d" a (len (.-Consts c))))
+        (.constant cp a))
+      (case ["make-function"]
+        (when (or (< a 0) (>= a (len (.-Consts c))))
+          (refuse "const" "code constant %d of %d" a (len (.-Consts c))))
+        (when [(values _ ok) (assert (* py/CodeObject) (aget (.-Consts c) a))] (not ok)
+          (refuse "code" "constant %d is no code object" a))
+        (when (.has o "code")
+          (let [(values s _) (assert lst (aget (.-attrs o) "code"))]
+            (when (or (!= (len s) 2) (!= (aget s 1) (conv any (fmt/Sprintf "%s.%d" (.-sym cp) a))))
+              (refuse "code" "make-function of %v, constant %d" (aget (.-attrs o) "code") a))))))))
+
+(go/method constant "constant sets constant k of the code object to the unit's when they differ (an integer, a string, None, a
+bool; the other constants the IR's).\n" [^{:tag (* compiler)} cp ^int k]
+  (let [c (.-c cp)
+        u (.-unitConsts cp)]
+    (when (>= k (len u))
+      (refuse "const" "constant %d of the unit's %d" k (len u)))
+    (let [cur (aget (.-Consts c) k)
+          ^{:tag py/Object} want nil]
+      (type-switch [x (aget u k)]
+        (case [nil]
+          (set! want py/None))
+        (case [bool]
+          (set! want (py/NewBool x)))
+        (case [int]
+          (when [(values v ok) (assert (* py/Int) cur)] ok
+            (when [(values n ok2) (.Int64 v)] (and ok2 (== n (conv int64 x)))
+              (return)))
+          (set! want (py/NewInt (conv int64 x))))
+        (case [string]
+          (when [(values v ok) (assert (* py/Str) cur)] ok
+            (when (== (.String v) x)
+              (return)))
+          (set! want (py/NewStr x)))
+        (default
+          (return)))
+      (when (== want cur)
+        (return))
+      (aset (.-Consts c) k want))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; branches
+
+(go/method target "target is a branch to block name with values vs from stack st: the moves, the depth after.\n" [^{:tag (* compiler)} cp ^string name ^{:tag (slice string)} vs ^{:tag (slice string)} st] :results [(slice int32) int]
+  (let [(values k ok) (aget (.-blocks cp) name)]
+    (when (not ok)
+      (refuse "branch" "a branch to no block %s" name))
+    (let [base (.-base k)
+          ^{:tag (slice int32)} mv nil]
+      (when (!= (len vs) (len (.-args (.-b k))))
+        (refuse "branch" "%d values for %s's %d arguments" (len vs) name (len (.-args (.-b k)))))
+      (when (> (len base) (len st))
+        (refuse "stack" "a branch to %s below its prompt's depth" name))
+      (range [j n base]
+        (when (!= (aget st j) n)
+          (refuse "stack" "a branch to %s with slot %d not its prompt's %s" name j n)))
+      (range [j v vs]
+        (let [dst (+ (len base) j)]
+          (when (or (>= dst (len st)) (!= (aget st dst) v))
+            (let [src (find st v)]
+              (when (< src 0)
+                (refuse "stack" "the value %s of a branch to %s is on no slot" v name))
+              (set! mv (append mv (conv int32 src) (conv int32 dst)))))))
+      (return mv (+ (len base) (len vs))))))
+
+(go/method branch [^{:tag (* compiler)} cp ^{:tag (* uop)} o ^{:tag (slice string)} st]
+  (when (!= (len (.-succ o)) 1)
+    (refuse "branch" "a cf.br of %d successors" (len (.-succ o))))
+  (let [nm (aget (.-succ o) 0)
+        (values mv sp) (.target cp nm (.-args o) st)
+        s (lit step :x xBr :i (.-idx o) :d (len st) :fall (.isTrue o "fall") :t (make (slice int) 1) :sp (lit (slice int) sp)
+               :bm (lit (slice (slice int32)) mv) :back (make (slice bool) 1) :tn (lit (slice string) nm))
+        k (aget (.-blocks cp) nm)]
+    (when (and (>= (.-idx o) 0) (>= (.-pc k) 0) (<= (.-pc k) (.-idx o)))
+      (aset (.-back s) 0 true))
+    ;; an instruction resumed after its call or its yield goes on at the next instruction's first step: a fall moves nothing
+    (when (and (.-fall s) (or (!= mv nil) (!= sp (len st))))
+      (refuse "entry" "a fall into %s moves values" nm))
+    (.emit cp s)))
+
+(go/func onOf ^int [^string on]
+  (switch on
+    (case ["false"]
+      (return 0))
+    (case ["true"]
+      (return 1))
+    (case ["none"]
+      (return 2))
+    (case ["not-none"]
+      (return 3)))
+  (refuse "cond" "a cf.cond-br on :%s" on)
+  (return 0))
+
+(go/func split "split is a cf.cond-br's operands: its condition, its two successors' values.\n" [^{:tag (* uop)} o] :results [string (slice string) (slice string)]
+  (let [(values av ok) (assert vec (aget (.-attrs o) "args"))]
+    (when (or (not ok) (!= (len av) 2) (!= (len (.-succ o)) 2) (< (len (.-args o)) 1))
+      (refuse "cond" "a cf.cond-br's shape"))
+    (let [(values n1 ok1) (assert int (aget av 0))
+          (values n2 ok2) (assert int (aget av 1))]
+      (when (or (not ok1) (not ok2) (!= (+ 1 n1 n2) (len (.-args o))))
+        (refuse "cond" "a cf.cond-br's :args %v for %d operands" av (len (.-args o))))
+      (return (aget (.-args o) 0) (subslice (.-args o) 1 (+ 1 n1)) (subslice (.-args o) (+ 1 n1))))))
+
+(go/method cond [^{:tag (* compiler)} cp ^{:tag (* uop)} o ^{:tag (slice string)} st]
+  (let [(values c v1 v2) (split o)
+        slot (find st c)]
+    (when (< slot 0)
+      (refuse "stack" "the condition %s is on no slot" c))
+    (let [(values mv1 sp1) (.target cp (aget (.-succ o) 0) v1 st)
+          (values mv2 sp2) (.target cp (aget (.-succ o) 1) v2 st)]
+      (.emit cp (lit step :x xCond :i (.-idx o) :d (len st) :on (onOf (.attrKw o "on")) :slot slot :t (make (slice int) 2)
+                     :sp (lit (slice int) sp1 sp2) :bm (lit (slice (slice int32)) mv1 mv2) :back (make (slice bool) 2)
+                     :tn (lit (slice string) (aget (.-succ o) 0) (aget (.-succ o) 1)))))))
+
+(go/method forIter "forIter compiles a for-iter: the next's send and its branch, one step (AotForIter).\n" [^{:tag (* compiler)} cp ^{:tag (* uop)} o ^{:tag (* uop)} cb ^{:tag (slice string)} st]
+  (when (or (!= (len (.-args o)) 1) (!= (len (.-res o)) 1) (not (.isTrue o "end")) (!= (.attrKw cb "on") "exhausted") (< (.-idx o) 0))
+    (refuse "for-iter" "a next's shape"))
+  (let [(values c v1 v2) (split cb)]
+    (when (!= c (aget (.-res o) 0))
+      (refuse "for-iter" "a for-iter's branch on %s, not its next's %s" c (aget (.-res o) 0)))
+    (let [(values mv st2) (.operands cp st (.-args o) 0 (lit (slice int) 1))
+          (values mv1 sp1) (.target cp (aget (.-succ cb) 0) v1 st2)
+          stB (append (append (make (slice string) 0 (+ (len st2) 1)) (spread st2)) c)
+          (values mv2 sp2) (.target cp (aget (.-succ cb) 1) v2 stB)]
+      ;; the exhausted branch: the iterator popped, its values below it
+      (for [j 0] (< j (len mv1)) (set! j + 2)
+        (when (>= (conv int (aget mv1 j)) (- (len st2) 1))
+          (refuse "for-iter" "the exhausted branch reads the iterator's slot")))
+      (.emit cp (lit step :x xForIter :i (.-idx o) :d (len st) :mv mv :t (make (slice int) 2) :sp (lit (slice int) sp1 sp2)
+                     :bm (lit (slice (slice int32)) mv1 mv2) :back (make (slice bool) 2)
+                     :tn (lit (slice string) (aget (.-succ cb) 0) (aget (.-succ cb) 1)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the exception table and the lines
+
+(go/func allOps "allOps is every operation of the blocks, in their regions too.\n" ^{:tag (slice (* uop))} [^{:tag (slice (* ublock))} bs ^{:tag (slice (* uop))} out]
+  (range [_ b bs]
+    (range [_ o (.-ops b)]
+      (set! out (append out o))
+      (range [_ r (.-regions o)]
+        (set! out (allOps r out)))))
+  (return out))
+
+(go/func handlerAt ^{:tag (* py/Handler)} [^{:tag (slice py/Handler)} hs ^int pc]
+  (range [i _ hs]
+    (when (and (>= (conv int32 pc) (.-Start (aget hs i))) (< (conv int32 pc) (.-End (aget hs i))))
+      (return (addr (aget hs i)))))
+  (return nil))
+
+(go/method table "table makes the code object's exception table its prompts' (each piece's instructions to its handler's, its
+depth and lasti) and its lines the :loc's, each where it differs from the IR's.\n" [^{:tag (* compiler)} cp ^{:tag (* uop)} u]
+  (let [c (.-c cp)
+        n (len (.-Instrs c))
+        hs (make (slice py/Handler) n)
+        has (make (slice bool) n)]
+    (range [_ k (.-order cp)]
+      (when (!= (.-prompt k) nil)
+        (let [p (.-prompt k)
+              (values h ok) (aget (.-blocks cp) (aget (.-succ p) 0))]
+          (when (or (not ok) (< (.-pc h) 0))
+            (refuse "handler" "%s's handler %s is no block of an instruction" (.-name (.-b k)) (aget (.-succ p) 0)))
+          (range [_ o (allOps (aget (.-regions p) 0) nil)]
+            (when (and (>= (.-idx o) 0) (< (.-idx o) n))
+              (aset has (.-idx o) true)
+              (aset hs (.-idx o) (lit py/Handler :Target (conv int32 (.-pc h)) :Depth (conv int32 (.attrInt p "depth"))
+                                      :Lasti (.isTrue p "lasti"))))))))
+    (let [same true]
+      (for [i 0] (< i n) (inc! i)
+        (let [cur (handlerAt (.-Handlers c) i)]
+          (when (!= (aget has i) (!= cur nil))
+            (set! same false)
+            (break))
+          (when (and (aget has i) ^:go/paren (or (!= (.-Target cur) (.-Target (aget hs i))) (!= (.-Depth cur) (.-Depth (aget hs i))) (!= (.-Lasti cur) (.-Lasti (aget hs i)))))
+            (set! same false)
+            (break))))
+      (when (not same)
+        (let [^{:tag (slice py/Handler)} out nil]
+          (for [i 0] (< i n) (inc! i)
+            (when (aget has i)
+              (let [h (aget hs i)
+                    last (- (len out) 1)]
+                (if (and (>= last 0) (== (.-End (aget out last)) (conv int32 i)) (== (.-Target (aget out last)) (.-Target h))
+                         (== (.-Depth (aget out last)) (.-Depth h)) (== (.-Lasti (aget out last)) (.-Lasti h)))
+                  (set! (.-End (aget out last)) (conv int32 (+ i 1)))
+                  (do
+                    (set! (.-Start h) (conv int32 i))
+                    (set! (.-End h) (conv int32 (+ i 1)))
+                    (set! out (append out h)))))))
+          (debugf "%s: the exception table its prompts' (%d rows for the IR's %d)" (.-Qualname c) (len out) (len (.-Handlers c)))
+          (set! (.-Handlers c) out))))
+    (when (== (len (.-Lines c)) n)
+      (let [^{:tag (slice int)} lines nil]
+        (range [_ o (allOps (aget (.-regions u) 0) nil)]
+          (when (and (>= (.-idx o) 0) (< (.-idx o) n) (!= (aget (.-Lines c) (.-idx o)) (.-line o)))
+            (when (== lines nil)
+              (set! lines (append (make (slice int) 0 n) (spread (.-Lines c)))))
+            (aset lines (.-idx o) (.-line o))))
+        (when (!= lines nil)
+          (debugf "%s: the lines the unit's" (.-Qualname c))
+          (set! (.-Lines c) lines))))))

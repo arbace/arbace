@@ -31,14 +31,22 @@ for a in "$@"; do case $a in --tools) tools=1 ;; --record) rec=1 ;; --native-onl
 native=; case $(uname -m) in x86_64|amd64) native=1 ;; esac
 if [ -z "$native" ]; then
   [ -z "$rec" ] && [ -z "$nonly" ] || { echo "rv64i go-check: --record and --native-only need an amd64 host (the native side is linux/amd64's; this is $(uname -m))" >&2; exit 2; }
-  echo "rv64i go-check: not an amd64 host ($(uname -m)): rv64i's side alone, judged by the wants recorded from the amd64 runs"
+  [ -n "${RV64I_GO_LOCKED:-}" ] || echo "rv64i go-check: not an amd64 host ($(uname -m)): rv64i's side alone, judged by the wants recorded from the amd64 runs"
 fi
-[ -n "$nonly" ] || rv64i_ensure || exit 1
+[ -n "$nonly" ] || [ -n "${RV64I_GO_LOCKED:-}" ] || rv64i_ensure || exit 1
 gw=$root/.tmp/rv64i/go gocache=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache} td=$root/test/asm/rv64i-go
 mkdir -p "$gw" "$gocache"
 # one run at a time in .tmp/rv64i/go (queue 723): a run rm -rf's and rebuilds each NAME's directory and truncates rows.txt, and
-# its controls read them after; on amd64 the essential gate's rv64i-go-essential and rv64i-go-native (two chains) run it at once
-exec {gwlock}> "$gw.lock"; flock "$gwlock"
+# its controls read them after; on amd64 the essential gate's rv64i-go-essential and rv64i-go-native (two chains) run it at once.
+# The lock is held by this process alone, which runs the check again as its child with the lock's fd closed and waits for it
+# (queue 751, 742's review L1): no process the check starts (go builds, rv64i's and the native runs under timeout, the controls,
+# procs's guard) inherits it, so an orphan left by a run cannot keep the lock once the check has exited. Not `flock -o`: this
+# VM's flock is busybox's, which has no -o and hands its own fd to the command it runs (util-linux's does too without -o).
+if [ -z "${RV64I_GO_LOCKED:-}" ]; then
+  exec {gwlock}> "$gw.lock" && flock "$gwlock" || { echo "rv64i go-check: cannot lock $gw.lock" >&2; exit 1; }
+  RV64I_GO_LOCKED=1 "${BASH_SOURCE[0]}" "$@" {gwlock}>&-
+  exit $?
+fi
 sides=(); [ -n "$nonly" ] || sides+=(rv64i); [ -z "$native" ] || sides+=(native)
 csi=${sides[0]} # the side the controls are judged on
 [ -n "$nonly" ] && csi=native

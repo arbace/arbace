@@ -113,7 +113,7 @@ jscorp_check() {
   [ "$h" = "${JSC_COMMIT[$n]}" ] || { jscorp_die "$d is at $h, not the pin ${JSC_COMMIT[$n]}"; return 1; }
   t=$(git -C "$d" rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) || t=none
   [ "$t" = "${JSC_TREE[$n]}" ] || { jscorp_die "$d's tree is $t, the pin's ${JSC_TREE[$n]}"; return 1; }
-  dirty=$(git --no-optional-locks -C "$d" status --porcelain --untracked-files=no 2>&1 | head -5)
+  dirty=$(git --no-optional-locks -C "$d" status --porcelain --untracked-files=no 2>&1 | sed -n 1,5p)
   [ -z "$dirty" ] || { jscorp_die "$d has changes to tracked files: $(echo "$dirty" | tr '\n' ' ')"; return 1; }
   if [ -z "${JSC_NO_CORPORA_EDN:-}" ]; then
     for want in "${JSC_COMMIT[$n]}" "${JSC_TREE[$n]}"; do
@@ -337,7 +337,7 @@ jscorp_check_npm() {
     [ "$have" = "${JSC_NPM_COMMIT[$n]}" ] || { jscorp_die "npm-$n: $p is at $have, not the pin ${JSC_NPM_COMMIT[$n]}"; return 1; }
     have=$(git -C "$p" rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) || have=none
     [ "$have" = "${JSC_NPM_TREE[$n]}" ] || { jscorp_die "npm-$n: $p's tree is $have, the pin's ${JSC_NPM_TREE[$n]}"; return 1; }
-    have=$(git --no-optional-locks -C "$p" status --porcelain --untracked-files=no 2>&1 | head -3)
+    have=$(git --no-optional-locks -C "$p" status --porcelain --untracked-files=no 2>&1 | sed -n 1,3p)
     [ -z "$have" ] || { jscorp_die "npm-$n: $p has changes to tracked files: $(echo "$have" | tr '\n' ' ')"; return 1; }
     echo "${JSC_NPM_COMMIT[$n]} ${JSC_NPM_TREE[$n]}" > "$p.verified.new" && mv "$p.verified.new" "$p.verified"
     echo "js corpora: npm-$n: $p at ${JSC_NPM_COMMIT[$n]}, tree ${JSC_NPM_TREE[$n]}, tracked files unchanged"
@@ -371,10 +371,10 @@ jscorp_npm_entry() {
   d=$(jscorp_npm_dir "$1") || return 1
   pj=$d/package.json
   # package.json's top-level fields, each on its own line at two spaces' indent (as the four packages write them)
-  m=$(sed -n 's/^  "module": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
+  m=$(sed -n 's/^  "module": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
   if [ -n "$m" ]; then echo "$m esm"; return 0; fi
-  m=$(sed -n 's/^  "main": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
-  t=$(sed -n 's/^  "type": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
+  m=$(sed -n 's/^  "main": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
+  t=$(sed -n 's/^  "type": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
   [ -n "$m" ] || { jscorp_die "npm-$1: $pj names no module and no main"; return 1; }
   if [ "$t" = module ]; then echo "$m esm"; else echo "$m cjs"; fi
 }

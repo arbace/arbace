@@ -4,6 +4,8 @@
 # keyed by its forms and js's, so that jsi's own build (bin/jsi build) never compiles the Bun host; and the check of the Bun
 # samples. Sourced by bin/jsi with its root and the verb's arguments; corpora.bash and tools.bash sourced first.
 #
+#   bun build                        the driver built when its key changed (bun_build), its path printed (the gate's
+#                                    jsi-bun-build: the checks that run the driver find it built, 2026-12-17)
 #   bun run [--mount GUEST=HOST[:ro]|GUEST=:tmp]... [--cwd GUEST] [--conditions NAME]... [--layer DIR] FILE [ARG...]
 #                                    one run of the driver (its usage: go/arbace/jsi/bun's header); without --mount FILE's
 #                                    directory is mounted at /app
@@ -57,14 +59,14 @@ bun_dir=$root/.tmp/jsi/bun
 
 bun_exe() { echo "${JSI_BUN_EXE:-$bun_dir/bun}"; }
 
-bun_usage() { sed -n '7,43p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+bun_usage() { sed -n '7,45p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # bun_key: the SHA-256 of the driver's forms, js's (the Bun host among them, and since JS11.4i the page world's WebAssembly API
 # with wai, arbace/wai, which it links) and Go's VERSION; and js/bun, the TypeScript the driver embeds: bun:test's (JS10.2)
 # and the Node layer's (JS10.4)
 bun_key() {
   local goroot; goroot=$(jscorp_goroot)
-  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/bun.ae go/arbace/jsi/bun js/bun go/arbace/wai.ae go/arbace/wai bin/lib/jsi/go-overlay \
+  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/bun.ae go/arbace/jsi/bun js/bun go/arbace/wai.ae go/arbace/wai bin/lib/jsi/go-overlay go/arbace/libm.ae go/arbace/libm \
        -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_sqlite_links -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_tls_links -type f | LC_ALL=C sort | xargs sha256sum)
@@ -75,7 +77,9 @@ bun_key() {
 # go-overlay's files over TamaGo's GOROOT/src (JSS93 (a), the user, 2026-12-13: crypto/tls's ClientHello offering the signature
 # algorithms node:tls's sigalgs names, a one-file patch of go1.27.1's handshake_client.go; JSS100 (a), the user, 2026-12-13:
 # crypto/x509's parser.go loading an IPv4-mapped IPv6 or malformed iPAddress SAN as BoringSSL does, and handshake_client.go's
-# SNI sent for a zoned host whose zone id is not Node's), each file applied only over the
+# SNI sent for a zoned host whose zone id is not Node's; queue 695's DECISION 695-5 (a), not ruled: crypto/rsa's fips.go
+# giving SignPSS an empty salt, WebCrypto's and node:crypto's saltLength 0, fips140/rsa's constant-time signature), each file
+# applied only over the
 # GOROOT file its .base.sha256 names (else a refusal); the JSON in .tmp/jsi/bun/overlay.json. No other build takes it (never
 # overlay/go, never anything in gate_key: bin/lib/jsi is among arbace_crop_paths' libraries)
 bun_go_overlay() {
@@ -91,8 +95,8 @@ bun_go_overlay() {
       first=0
       printf '"%s":"%s"' "$goroot/src/$rel" "$f"
     done < <(cd "$ov" && find . -name '*.go' | LC_ALL=C sort | sed "s|^\\.|$ov|")
-    printf '}}\n'; } > "$json.new" || return 1
-  mv -f "$json.new" "$json"
+    printf '}}\n'; } > "$json.new.$$" || return 1
+  mv -f "$json.new.$$" "$json"   # (queue 723: a file of its own, two callers at once wrote one json.new)
   echo "-overlay=$json"
 }
 
@@ -108,14 +112,26 @@ bun_sqlite_links="go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt go
 bun_tls_links="x509roots/go/arbace/x509roots/fallback/bundle.ae x509roots/go/arbace/x509roots/fallback/bundle"
 
 # bun_build: the driver built when its key changed ($JSI_BUN_EXE: that executable instead); prints nothing
+# one build at a time under .tmp/jsi/bun/bun.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/jsi/bun/print, failed each other's, as rv64i's in GG5's fourth clean run; js-full's jsi-bun and
+# js-bun's chain both build it)
+bun_current() { [ -x "$bun_dir/bun" ] && [ -d "$bun_dir/print/mod" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$1" ]; }
 bun_build() {
   [ -z "${JSI_BUN_EXE:-}" ] || return 0
-  local key goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
+  local key; key=$(bun_key)
+  bun_current "$key" && return 0
+  mkdir -p "$bun_dir"
+  ( flock 9
+    bun_current "$key" && exit 0
+    rm -f "$bun_dir/key"
+    bun_build_locked && echo "$key" > "$bun_dir/key" ) 9> "$bun_dir/bun.lock"
+}
+bun_build_locked() {
+  local goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
   goroot=$(jscorp_goroot)
-  key=$(bun_key)
-  if [ -x "$exe" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
+  ln -s "$root/go/arbace/libm.ae" "$root/go/arbace/libm" "$src/go/arbace/" # queue 675: arbace/js/jsmath's pow
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
   ln -s "$root/go/arbace/jsi/bun.ae" "$root/go/arbace/jsi/bun" "$src/go/arbace/jsi/"
   # bun:test (JS10.2): js/bun/test.ts embedded as the Bun host's lib/test.ts (its digest in go/arbace/js/bun.ae's :embed-files)
@@ -125,7 +141,7 @@ bun_build() {
   mkdir -p "$src/go/arbace/x509roots/fallback"
   for f in $bun_tls_links; do ln -s "$root/$f" "$src/go/arbace/x509roots/fallback/"; done
   ovl=$(bun_go_overlay) || return 1
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   # the Node layer (JS10.4): js/bun embedded as the package arbace/js/bunts, made here (not forms: go:embed's files)
   mkdir -p "$out/mod/js/bunts" && cp -r "$root/js/bun" "$out/mod/js/bunts/src"
   printf '%s\n' "// Package bunts is the Node layer's TypeScript (js/bun), embedded: made by bin/lib/jsi/bun.bash." "package bunts" "" \
@@ -133,9 +149,8 @@ bun_build() {
     "// Sources is js/bun's tree." "func Sources() fs.FS { s, _ := fs.Sub(src, \"src\"); return s }" > "$out/mod/js/bunts/bunts.go"
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_BUN_GOCACHE:-${GOCACHE:-$bun_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/)
+     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$bun_dir/key"
 }
 
 # bun_gotest: the HTTP engine's own Go tests (go/arbace/js/bun/http's _test files, JS10.7), the package printed alone with them
@@ -234,12 +249,13 @@ bun_control() {
 # verdict, the reason; a failing test stated with its reason): rows test/PATH > describe > name, each test's verdict a row of its
 # own, a reported test not stated and a stated one not reported failing
 
-# bun_tests_run DIR OUT: DIR's test files run, OUT/{report,out,err,status}
+# bun_tests_run DIR OUT [OPTION...]: DIR's test files run (with more of the driver's options), OUT/{report,out,err,status}
 bun_tests_run() {
   local d=$1 o=$2 st=0
+  shift 2
   rm -rf "$o"; mkdir -p "$o"
   (bun_sig_ignored; cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
-     $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
+     "$@" $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   [ -f "$o/report" ] || : > "$o/report"
 }
@@ -272,8 +288,8 @@ bun_tests_rows() {
 }
 
 # bun_tests_control ID MODE ARG...: a controls.tsv line for a control of the suite: replace-text FILE OLD NEW ROW (a copy of the
-# suite whose FILE has its first OLD replaced by NEW, ROW's verdict judged against its statement), other-report ROW OTHER (ROW's
-# report judged against OTHER's statement), self ROW
+# suite whose FILE has its first OLD replaced by NEW, ROW's verdict judged against its statement), fault NAME ROW (the suite run
+# with the driver's --fault NAME), other-report ROW OTHER (ROW's report judged against OTHER's statement), self ROW
 bun_tests_control() {
   local cid=$1 mode=$2 sd=$root/test/js/bun-apps/tests cp o v
   o=$work/runs/$(echo "$cid" | tr '/ >' '___')
@@ -284,6 +300,7 @@ bun_tests_control() {
       OLD=$4 NEW=$5 perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/ or die "no text\n"' "$cp/$3" \
         || { printf '%s\tBROKEN\tthe text %s not found in %s\n' "$cid" "$4" "$3"; return; }
       bun_tests_run "$cp" "$o"; v=$(bun_tests_rows "$o/report" "$sd/want.report" "$6" "$6") ;;
+    fault) bun_tests_run "$sd" "$o" --fault "$3"; v=$(bun_tests_rows "$o/report" "$sd/want.report" "$4" "$4") ;;
     other-report) v=$(bun_tests_rows "$work/runs/tests/report" "$sd/want.report" "$3" "$4") ;;
     self) v=$(bun_tests_rows "$work/runs/tests/report" "$sd/want.report" "$3" "$3") ;;
     *) printf '%s\tBROKEN\tunknown mode %s\n' "$cid" "$mode"; return ;;
@@ -447,6 +464,7 @@ bun_main() {
   case ${1:-} in
     --check) shift; bun_check "$@"; return ;;
     --go-test) shift; bun_gotest; return ;;
+    build) shift; [ $# = 0 ] || bun_usage; bun_build && bun_exe; return ;;
     run|test) ;;
     *) bun_usage ;;
   esac

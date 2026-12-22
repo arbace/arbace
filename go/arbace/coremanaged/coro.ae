@@ -1,0 +1,418 @@
+;; coremanaged: the one-shot route on coroutines (doc/core/SPEC.md §19.3, §19.8): the compiled route's, which the evaluator runs
+;; only when asked (managedrun --one-shot coro: Unit.CoroTags the tags every capture of the unit takes :one); by default every
+;; tag is on the heap frames (704-1 (b), the user 2026-12-18). Such a prompt runs its region on a coroutine of Go's public
+;; iter.Pull, as jsi's generators do (go/arbace/js/rt/coro.ae): no runtime patch. The machine is one: a coroutine runs on the machine's frames and dynamic state while its resumer waits in
+;; next, the two runs swapped (scm.SwapRun) at each switch; its frames start with its prompt's frame (base) and the barrier of
+;; its nested run, and base is linked anew onto the resumer's frames at each resume (scm.Rejoin: the resumer's barriers below
+;; its own), so a raise, a handler and si's own continuations see the resumer's context.
+;;
+;; A capture to such a prompt leaves its frames in place, the continuation (DCont.cos) naming the coroutine of its prompt; an
+;; abort to it runs the winds' afters out to the prompt's list on the coroutine, marks the prompt left (dead: a resumed segment
+;; comes back without its prompt, CR7-C3), and suspends: iter.Pull's yield hands the abort to the resumer, which runs the
+;; abort's region at the prompt. An abort to a prompt further out passes through every coroutine between (each suspends with
+;; it), and a resume of the continuation drives the outermost again, each driving the next, so the Go stacks of the chain are
+;; the continuation. The resumed coroutine winds into the capture's list (put on the resumer's) and delivers the values sent
+;; to the capture's frames. A coroutine whose prompt received an abort with no capture of it pending is stopped at once;
+;; every one left is stopped when the run ends (ReleaseCoroutines), so no goroutine outlives its run. A stop unwinds the
+;; coroutine's stack by a recovered panic (coroKilled), the coroutine's run installed meanwhile, no after region run.
+;;
+;; The Go coroutines are pooled (704-3, CR7-OS2): a prompt's coroutine (coro: its run, its captures, its end) runs on a worker,
+;; one iter.Pull whose body runs regions in a loop, each region's end a suspension with coroDone; a worker whose region ended
+;; goes back to the pool (at most coroPoolMax kept, the rest stopped) with its stack grown, and the next prompt takes it, so a
+;; handler entered costs two switches and no new goroutine. A worker holds nothing of its last region once it is back (its job
+;; and coro cleared before it suspends); each region has a coro of its own, so a continuation of an ended region (its coro
+;; ended) traps and never drives the worker's next region. A worker a region left by a panic (an escape, a trap) or a stop
+;; is done, never pooled; ReleaseCoroutines stops the pooled ones.
+(in-ns 'go.arbace.coremanaged)
+
+(go/file "coro.go" :imports [[iter "iter"] [scm "arbace/scm"]])
+
+(go/type coroReq "coroReq is an abort a coroutine suspends with: its frame and step, the coroutine of its prompt.\n"
+  (struct ^{:tag (* scm/Env)} f ^{:tag (* opc)} c ^{:tag (* coro)} target))
+
+(go/type coroIn "coroIn is a resume sent into a suspended coroutine: the continuation and its values.\n"
+  (struct ^{:tag (* DCont)} dk ^{:tag (slice any)} vals))
+
+(go/type coroWorker "coroWorker is a Go coroutine that runs prompts' regions one after another: iter.Pull's next and stop, the
+yield it suspends through, the region it runs next (job, cleared when it starts).\n"
+  (struct ^{:tag (func [] [(* coroReq) bool])} next ^{:tag (func [])} stop ^{:tag (func [(* coroReq)] [bool])} yield
+          ^{:tag (func [])} job))
+
+(go/type coro "coro is a one-shot prompt's coroutine: the worker it runs on, its base frame (the prompt's), its run while
+suspended (st, its first nb barriers the resumer's) and its resumer's while it runs (out), the resume sent in, its region's
+value, the captures of its prompt not yet resumed.\n"
+  (struct ^{:tag (* coroWorker)} w
+          ^{:tag (* scm/K)} base ^{:tag scm/RunState} st ^int nb ^{:tag scm/RunState} out ^{:tag (* coroIn)} in ^any res
+          ^bool started ^bool ended ^bool running ^int pending))
+
+(go/type coroKilled "coroKilled is the panic that unwinds a stopped coroutine's stack.\n" (struct))
+
+(go/type regionNode "regionNode is a prompt's region run on its coroutine.\n" (struct ^{:tag (* blk)} b))
+
+(go/method Run [^{:tag (* regionNode)} n ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} e] :results [any bool]
+  (return (run m e (.-b n) 0)))
+
+(go/type windNode "windNode winds the machine to a wind list (a nested run's: the afters out, the befores in).\n"
+  (struct ^{:tag (* scm/Wind)} w))
+
+(go/method Run [^{:tag (* windNode)} n ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} e] :results [any bool]
+  (return (.WindTo m (.-w n))))
+
+(go/var ^{:tag (map string bool) :doc "coroTags is the tags on the coroutines (the running unit's CoroTags: none unless asked).\n"} coroTags)
+
+(go/var ^{:tag (* coro) :doc "cur is the coroutine running (nil: the run's own Go stack).\n"} cur)
+
+(go/var ^{:tag (map (* coro) bool) :doc "live is the coroutines started and not ended.\n"} live)
+
+(go/const [^int coroPoolMax 64])
+
+(go/var ^{:tag (slice (* coroWorker)) :doc "pool is the workers whose region ended, kept for the next prompts (at most
+coroPoolMax).\n"} pool)
+
+(go/var ^{:tag bool :doc "ControlNoPool starts every prompt's region on a new worker, as before 711 (the pool's measure).\n"}
+  ControlNoPool)
+
+(go/var ^{:tag bool :doc "ControlPoolShare gives a pooled worker's next region the coro of its last one (the region's state reset,
+the same coro), a pool that leaks one fiber's identity into the next: a negative control (tools/oneshot/oneshot.sh pool).\n"}
+  ControlPoolShare)
+
+(go/var ^{:tag (* coroReq) :doc "coroDone is the suspension a worker's region ends with.\n"} coroDone (addr (lit coroReq)))
+
+(go/var ^{:tag int :doc "WorkersMade counts the workers made (a pooled one reused is not counted): managed-sample's pool rows.\n"}
+  WorkersMade)
+
+(go/var ^{:tag (* coroIn) :doc "coroKill is the resume that unwinds a suspended coroutine (kill): its suspend panics coroKilled.\n"}
+  coroKill (addr (lit coroIn)))
+
+(go/var ^{:tag bool :doc "ControlDropWinds leaves the resumer's wind list in place when a panic leaves a coroutine (the review's
+HIGH 1 brought back: the region's afters skipped), for a negative control (bin/core-kernel managed-sample's grid).\n"}
+  ControlDropWinds)
+
+(go/var ^{:tag bool :doc "ControlKillStop kills as before queue 748 (the worker stopped, not pooled; the coroutines an abort
+passed through left suspended), for a negative control (bin/core-kernel managed-sample's kill rows).\n"} ControlKillStop)
+
+(go/func runJob "runJob runs a worker's job; a kill's unwinding (coroKilled) ends the job, the worker kept (queue 748).\n"
+  [^{:tag (func [])} job]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values _ ok) (assert coroKilled p)] (not ok)
+                (panic p))))))
+  (job))
+
+(go/func newWorker "newWorker is a worker: its body runs each job given it, suspending with coroDone after each, until stopped.\n"
+  ^{:tag (* coroWorker)} []
+  (inc! WorkersMade)
+  (let [w (addr (lit coroWorker))]
+    (set! (values (.-next w) (.-stop w))
+          (^{:inst [(* coroReq)]} iter/Pull
+            (fn [^{:tag (func [(* coroReq)] [bool])} yield]
+              (set! (.-yield w) yield)
+              (defer ((fn []
+                        (when [p (recover)] (!= p nil)
+                          (when [(values _ ok) (assert coroKilled p)] (not ok)
+                            (panic p))))))
+              (while true
+                (let [job (.-job w)]
+                  (set! (.-job w) nil)
+                  (runJob job))
+                (when (not (yield coroDone))
+                  (return))))))
+    w))
+
+(go/func takeWorker "takeWorker is a pooled worker, else a new one.\n" ^{:tag (* coroWorker)} []
+  (let [n (len pool)]
+    (when (and (> n 0) (not ControlNoPool))
+      (let [w (aget pool (- n 1))]
+        (aset pool (- n 1) nil)
+        (set! pool (subslice pool 0 (- n 1)))
+        (return w))))
+  (newWorker))
+
+(go/func putWorker "putWorker keeps w, whose region ended, for the next prompt, or stops it when the pool is full.\n"
+  [^{:tag (* coroWorker)} w]
+  (when (or (>= (len pool) coroPoolMax) ControlNoPool)
+    ((.-stop w))
+    (return))
+  (set! pool (append pool w)))
+
+(go/var ^{:tag (* coro) :doc "lastCo is the coro whose region ended last, kept under ControlPoolShare alone.\n"} lastCo)
+
+(go/func newCoro "newCoro is a new prompt's coro (ControlPoolShare: the last ended one's, reset, when a worker is pooled).\n"
+  ^{:tag (* coro)} []
+  (when (and ControlPoolShare (!= lastCo nil) (> (len pool) 0))
+    (set! (deref lastCo) (lit coro))
+    (return lastCo))
+  (addr (lit coro)))
+
+(go/func coroTag ^bool [^string tag] (aget coroTags tag))
+
+(go/func baseMark "baseMark is the prompt of co's region, nil once co ended or while it runs.\n" ^{:tag (* promptMark)}
+  [^{:tag (* coro)} co]
+  (when (or (.-ended co) (.-running co) (== (.-base co) nil))
+    (return nil))
+  (assert (* promptMark) (.-A (.-base co))))
+
+(go/func coroPrompt "coroPrompt is dc.prompt c on the one-shot route: its region started on a new coroutine and driven.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [any bool]
+  ;; a prompt whose region is a resume of a continuation of its tag (a generator's next, §19.1): the continuation's own
+  ;; coroutine driven again, its prompt live once more where this one stands (no coroutine a step, as jsi's generators)
+  (let [r0 (addr (aget (.-ops (aget (.-regs c) 0)) 0))]
+    (when (and (== (.-kind r0) kResume) (.-tail r0))
+      (when [(values dk ok) (assert (* DCont) (arg f r0 0))] (and ok (> (len (.-cos dk)) 0))
+        (let [co (aget (.-cos dk) 0)
+              pm (baseMark co)]
+          (when (and (!= pm nil) (== (.-tag pm) (.-s c)))
+            (let [(values _ vals) (resumeArgs f r0)]
+              (set! (.-dead pm) false)
+              (set! (.-w pm) (.-W m))
+              (set! (.-h pm) (.-H m))
+              (dec! (.-pending co))
+              (return (coroDrive m co (addr (lit coroIn :dk dk :vals vals))))))))))
+  (let [co (newCoro)
+        pm (addr (lit promptMark :tag (.-s c) :w (.-W m) :h (.-H m) :co co))
+        b (aget (.-regs c) 0)
+        w (takeWorker)]
+    (set! (.-w co) w)
+    (set! (.-job w) (fn []
+                      (.PushK m promptFrame nil pm nil)
+                      (set! (.-base co) (.Frames m))
+                      (set! (.-res co) (.Exec m (addr (lit regionNode :b b)) f))))
+    (when (== live nil)
+      (set! live (make (map (* coro) bool))))
+    (aset live co true)
+    (return (coroDrive m co nil))))
+
+(go/func drive "drive runs co to its next suspension or its end: the request it suspended with, or nil and its region's value.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* coro)} co ^{:tag (* coroIn)} in] :results [^{:tag (* coroReq)} req ^any v]
+  (when (or (.-ended co) (== (.-w co) nil))
+    (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))
+  (if (.-started co)
+    (do (set! (.-Next (.-base co)) (.Frames m))
+        (set! (.-nb co) (.Rejoin m (addr (.-st co)) (.-nb co))))
+    (do (set! (.-started co) true)
+        (set! (values (.-st co) (.-nb co)) (.ForkRun m))))
+  (set! (.-in co) in)
+  (set! (.-out co) (.SwapRun m (.-st co)))
+  (let [prev cur]
+    (set! cur co)
+    (set! (.-running co) true)
+    ;; a panic out of the coroutine (an escape to the resumer's frames, a trap, an exit): the resumer's run back, the coroutine
+    ;; ended (iter.Pull has unwound it). The wind list goes out as the coroutine left it (it extends the resumer's: Rejoin,
+    ;; the resume's rebase), so the escape's reinstate runs the region's afters (finally, defer) on its way to its target, as
+    ;; the heap frames do (queue 748, the review's HIGH 1)
+    (defer ((fn []
+              (when (.-running co)
+                (set! cur prev)
+                (set! (.-running co) false)
+                (set! (.-ended co) true)
+                (delete live co)
+                (let [w (.-W m)]
+                  (.SwapRun m (.-out co))
+                  (when (not ControlDropWinds)
+                    (set! (.-W m) w)))
+                (endCoro co)))))
+    (let [(values r ok) ((.-next (.-w co)))]
+      (set! cur prev)
+      (set! (.-running co) false)
+      (set! (.-st co) (.SwapRun m (.-out co)))
+      (when (or (not ok) (== r coroDone))
+        (set! (.-ended co) true)
+        (delete live co)
+        ;; the region ended: its worker back to the pool, holding nothing of it
+        (when ok
+          (putWorker (.-w co))
+          (when ControlPoolShare
+            (set! lastCo co)))
+        (let [res (.-res co)]
+          (endCoro co)
+          (return nil res)))
+      (return r nil))))
+
+(go/func coroDrive "coroDrive drives co with resume in until its region ends (its value delivered) or an abort reaches its prompt
+(the abort's region run here, at the prompt); an abort to a prompt further out suspends the running coroutine with it.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* coro)} co ^{:tag (* coroIn)} in] :results [any bool]
+  (while true
+    (let [(values req v) (drive m co in)]
+      (when (== req nil)
+        (return v true))
+      (when (== (.-target req) co)
+        (when (== (.-pending co) 0)
+          (kill m co))
+        ;; the abort's region runs at its prompt, the prompt still there (§19.1, as the heap frames run it above the prompt's
+        ;; frame): a region that may reach a prompt of its tag (a call, a control operation) runs as a new prompt of the tag
+        ;; (one tail resume: coroPrompt's fast path, no coroutine), a plain one (a yield's record) here (queue 748)
+        (when (not (plainRegion (aget (.-regs (.-c req)) 0)))
+          (return (coroPrompt m (.-f req) (.-c req))))
+        (return (run m (.-f req) (aget (.-regs (.-c req)) 0) 0)))
+      (when (== cur nil)
+        (trap "an abort to a prompt tagged %q no coroutine holds" (.-s (.-c req))))
+      (set! in (passOn m co req))
+      (when (.-ended co)
+        (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))))
+  (return nil true))
+
+(go/func plainRegion "plainRegion is whether region b's steps, its nested regions' included, can reach no prompt: each a step
+that neither calls nor raises (a constant, a slot's or a cell's read or write, an object's or an array's step, a closure made,
+a branch, a yield or a return) and its fused operands no primitive's application. A call, a control operation, a force, and a
+primitive (list-sort's comparator calls back, any primitive's error raises to the handlers: queue 779, M2) are not plain.\n"
+  ^bool [^{:tag (* blk)} b]
+  (for [i 0] (< i (len (.-ops b))) (inc! i)
+    (let [c (addr (aget (.-ops b) i))]
+      (switch (.-kind c)
+        (case [kConst kLit kPl kMissing kUndef kGlobalGet kGlobalSet kCell kCellGet kCellSet kYield kReturn kNew kGet kSet
+               kField kArrayNew kArrayGet kArraySet kArrayLen kIs kEq kIf kElvis kSeq kScope]
+          (range [_ x (.-ex c)]
+            (when (not (plainExpr x))
+              (return false)))
+          (range [_ r (.-regs c)]
+            (when (not (plainRegion r))
+              (return false))))
+        (case [kClosure kThunk])
+        (default (return false)))))
+  true)
+
+(go/func plainExpr "plainExpr is whether fused operand x applies no primitive (a read, a constant, a closure made, obj.eq).\n"
+  ^bool [^expr x]
+  (type-switch [e x]
+    (case [(* exSlot) (* exUp) (* exRef) (* exConst) (* exLit) (* exGlobal) (* exClosure)] (return true))
+    (case [(* exEq)] (return (and (plainExpr (.-a e)) (plainExpr (.-b e)))))
+    (case [(* exCellGet)] (return (plainExpr (.-a e)))))
+  false)
+
+(go/func passOn "passOn suspends the running coroutine with req, an abort to a prompt further out that co, suspended, passed on;
+if the running coroutine is killed meanwhile (its prompt took the abort with nothing to resume), co is killed with it when no
+capture of its own prompt is pending (queue 748: nothing can resume it then).\n"
+  ^{:tag (* coroIn)} [^{:tag (* scm/M)} m ^{:tag (* coro)} co ^{:tag (* coroReq)} req]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values _ ok) (assert coroKilled p)] (and ok (== (.-pending co) 0) (not ControlKillStop))
+                (kill m co))
+              (panic p)))))
+  (suspend cur req))
+
+(go/func endCoro "endCoro lets an ended coro's region go: its worker, its runs, its base frame, its last resume and value.\n"
+  [^{:tag (* coro)} co]
+  (set! (.-w co) nil)
+  (set! (.-st co) (lit scm/RunState))
+  (set! (.-out co) (lit scm/RunState))
+  (set! (.-base co) nil)
+  (set! (.-in co) nil)
+  (set! (.-res co) nil))
+
+(go/func suspend "suspend hands req to co's resumer and waits for the next resume; a stop unwinds co from here.\n"
+  ^{:tag (* coroIn)} [^{:tag (* coro)} co ^{:tag (* coroReq)} req]
+  (when (not ((.-yield (.-w co)) req))
+    (panic (lit coroKilled)))
+  (let [in (.-in co)]
+    (set! (.-in co) nil)
+    (when (== in coroKill)
+      (panic (lit coroKilled)))
+    in))
+
+(go/func kill "kill stops suspended coroutine co, its run installed while its stack unwinds: resumed with coroKill, its suspend
+panics coroKilled, which its worker's runJob recovers; the worker, suspended at its region's end, goes back to the pool (queue
+748: a handler that aborts with nothing pending no longer costs a new coroutine). No after region runs.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* coro)} co]
+  (when (or (.-ended co) (.-running co) (not (.-started co)))
+    (return))
+  (set! (.-ended co) true)
+  (delete live co)
+  (let [out (.SwapRun m (.-st co))
+        w (.-w co)]
+    (when ControlKillStop
+      ((.-stop w))
+      (.SwapRun m out)
+      (endCoro co)
+      (return))
+    (set! (.-in co) coroKill)
+    (let [(values r ok) ((.-next w))]
+      (.SwapRun m out)
+      (when (and ok (== r coroDone))
+        (putWorker w))))
+  (endCoro co))
+
+(go/func coroCapture "coroCapture is dc.capture's continuation on the one-shot route: its frames left in place, the coroutine of its
+prompt p named.\n"
+  ^{:tag (* DCont)} [^{:tag (* scm/M)} m ^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^bool one]
+  (let [co (.-co (assert (* promptMark) (.-A p)))]
+    (inc! (.-pending co))
+    (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one one :cross (and one (crossesCallback top p))
+               :cos (lit (slice (* coro)) co)
+               :pw (.-w (assert (* promptMark) (.-A p))) :ph (.-h (assert (* promptMark) (.-A p)))))))
+
+(go/func coroAbort "coroAbort is dc.abort c to prompt p on the one-shot route: the afters run out to the prompt's wind list, the
+prompt left, the running coroutine suspended with the abort; resumed, the capture's frames get the values sent.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* scm/Env)} f ^{:tag (* opc)} c ^{:tag (* scm/K)} p] :results [any bool]
+  (let [pm (assert (* promptMark) (.-A p))]
+    (when (== cur nil)
+      (trap "an abort to a prompt tagged %q off its coroutine" (.-tag pm)))
+    (when (!= (.-W m) (.-w pm))
+      (.Exec m (addr (lit windNode :w (.-w pm))) nil))
+    (set! (.-H m) (.-h pm))
+    (set! (.-dead pm) true)
+    (let [at (.Frames m)
+          in (suspend cur (addr (lit coroReq :f f :c c :target (.-co pm))))
+          dk (.-dk in)]
+      ;; the capture's frames are below the abort's on this coroutine, no nested run between (else its Go stack is not theirs)
+      (for [x at] (!= x (.-top dk)) (set! x (.-Next x))
+        (when (or (== x nil) (.IsBarrier x))
+          (trap "a one-shot continuation resumed into frames its abort did not leave from (a capture's region left, or a Go primitive's callback between)")))
+      (.SetFrames m (.-top dk))
+      (let [w (rebaseW (.-w dk) (.-pw dk) (.-W m))
+            h (rebaseH (.-h dk) (.-ph dk) (.-H m))]
+        (releaseUsed dk)
+        (when (!= w (.-W m))
+          (.Exec m (addr (lit windNode :w w)) nil))
+        (set! (.-H m) h))
+      (return (scm/ValuesOf (.-vals in)) true))))
+
+(go/func resumeRunning "resumeRunning is dc.resume of a continuation of the running coroutine's prompt (a capture's region that
+resumes its %k, §19.3's linear shape, a handler that does not unwind): as the heap frames resume it (resumeK), the frames from
+the capture down to the coroutine's region barrier copied onto base, the winds and handlers rebased from the prompt's, so both
+routes give the composable resume of §19.1 (queue 748, the review's MEDIUM 2).\n"
+  [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals ^{:tag (* scm/K)} base ^{:tag (* scm/Wind)} w0
+   ^{:tag (* scm/Hs)} h0] :results [any bool]
+  (let [co (aget (.-cos dk) 0)
+        ^{:tag (* scm/K)} rb nil]
+    (for [x (.-top dk)] (!= x nil) (set! x (.-Next x))
+      (when (== (.-Next x) (.-p dk))
+        (set! rb x)
+        (break)))
+    (when (or (== rb nil) (not (.IsBarrier rb)))
+      (trap "a one-shot continuation's frames do not reach its coroutine's region"))
+    (dec! (.-pending co))
+    (let [top (copySeg (.-top dk) rb base)
+          w (.-w dk)
+          h (.-h dk)]
+      (when (!= w0 (.-pw dk))
+        (set! w (rebaseW (.-w dk) (.-pw dk) w0)))
+      (when (!= h0 (.-ph dk))
+        (set! h (rebaseH (.-h dk) (.-ph dk) h0)))
+      (releaseUsed dk)
+      (return (.Apply m (addr (lit scm/Cont :K top :W w :H h)) vals)))))
+
+(go/func coroResume "coroResume is dc.resume of a one-shot route's continuation: its prompt's coroutine driven again.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals] :results [any bool]
+  (let [co (aget (.-cos dk) 0)]
+    (when (.-ended co)
+      (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))
+    ;; its own coroutine running it is resumeRunning's (resumeK); one running further out (the resume in a capture's region
+    ;; on a nested one-shot prompt's coroutine) would run the outer stack above the inner: the coroutines' bound (CR7-OS8)
+    (when (.-running co)
+      (trap "a one-shot continuation resumed in its capture's region across another one-shot prompt's coroutine (the coroutine route's bound)"))
+    (dec! (.-pending co))
+    (return (coroDrive m co (addr (lit coroIn :dk dk :vals vals))))))
+
+(go/func ReleaseCoroutines "ReleaseCoroutines stops every coroutine still suspended and every pooled worker (a run's end): the
+count of coroutines.\n"
+  ^int [^{:tag (* scm/M)} m]
+  (let [n 0]
+    (range [co _ live]
+      (when (not (.-running co))
+        (kill m co)
+        (inc! n)))
+    (range [_ w pool]
+      ((.-stop w)))
+    (set! pool nil)
+    (set! lastCo nil)
+    n))

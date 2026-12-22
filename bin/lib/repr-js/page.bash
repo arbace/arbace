@@ -36,8 +36,10 @@ page_abs() { (cd "$1" && pwd); }
 page_engine() { grep -qE '^[^;]*:engine +true' "$1/page.edn"; }
 
 # page_files OUT: the page's files, sorted, as the record holds them: all but the two the build names by jsi's key (JS8.3,
-# doc/js/SPEC.md §16.4: engine/jsi.wasm and engine/engine.edn, which would move the record with every jsi commit)
-page_files() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vxE 'engine/(jsi\.wasm|engine\.edn)' | LC_ALL=C sort); }
+# doc/js/SPEC.md §16.4: engine/jsi.wasm and engine/engine.edn, which would move the record with every jsi commit), and the
+# guard's mark .jsi-work (OUT is guarded as a --work: outside .tmp/jsi and .tmp/repr-js it must be absent, empty or a page
+# bin/js page wrote; the coordinator, 2026-12-17)
+page_files() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vxE 'engine/(jsi\.wasm|engine\.edn)|\.jsi-work' | LC_ALL=C sort); }
 
 # page_build DIR OUT WORK: the page of DIR into OUT (replaced); the summary on stdout
 page_build() {
@@ -45,8 +47,10 @@ page_build() {
   dir=$(page_abs "$1") || return 2
   [ -f "$dir/page.edn" ] || { echo "bin/js page: no page.edn in $1" >&2; return 2; }
   case "$(realpath -m "$out")/" in "$dir"/*|"$root"/) echo "bin/js page: OUT $out is inside the app or the checkout's root" >&2; return 2 ;; esac
+  # OUT is replaced whole: guarded as a --work is (the coordinator, 2026-12-17), before anything is built; marked when written
+  out=$(arbace_work_resolve jsi "$out") || return 2
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/out"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/out"
   : > "$list"; : > "$dumps"
   while IFS= read -r f; do
     case $f in *.d.ts) continue ;; *.ts) goal=ts ;; *.js|*.mjs) goal=module ;; *.wgsl) goal=wgsl ;; *) continue ;; esac
@@ -99,7 +103,7 @@ page_build() {
     } > "$work/out/engine/engine.edn"
     echo "page: the engine: jsi.wasm, $(stat -c %s "$wasm") bytes at jsi's key $(cut -c1-12 <<< "$key")"
   fi
-  rm -rf "$out"; mkdir -p "$(dirname "$out")"; mv "$work/out" "$out"
+  rm -rf "$out"; mkdir -p "$(dirname "$out")"; mv "$work/out" "$out"; : > "$out/.jsi-work"
 }
 
 # page_judge OUT EXPECTED: the build's files against the record (the same paths, each its SHA-256); the differences on stdout
@@ -116,9 +120,9 @@ page_mutate() {
   local kind=$1 dir=$2 f
   case $kind in
     ts) # the slider's const (page.edn's :const) is not the control's: its values are the slider's
-        local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | head -1)
+        local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | sed -n 1p)
         for f in $(cd "$dir" && find . -name '*.ts' ! -name '*.d.ts' | LC_ALL=C sort); do
-          if grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -qvE "const ${own:-^} "; then
+          if [ "$(grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -cvE "const ${own:-^} ")" -gt 0 ]; then
             awk -v own="${own:-^}" 'done != 1 && $0 !~ ("const " own " ") && match($0, /^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;/) {
                    s = substr($0, RSTART, RLENGTH); if (match(s, /[0-9]+;$/)) {
                      n = substr(s, RSTART, RLENGTH - 1); print "ts: " FILENAME ": " substr(s, 1, RSTART - 1) n " -> " n + 1 > "/dev/stderr"
@@ -126,7 +130,7 @@ page_mutate() {
             mv "$dir/$f.new" "$dir/$f"; sed "s|$dir/||" "$dir.what"; return 0
           fi
         done ;;
-    wgsl) f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | head -1)
+    wgsl) f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | sed -n 1p)
           if [ -n "$f" ]; then
             awk 'done != 1 && match($0, /[0-9]/) { d = substr($0, RSTART, 1); e = (d + 1) % 10
                    print "wgsl: " FILENAME ": line " NR ": " d " -> " e > "/dev/stderr"
@@ -181,7 +185,7 @@ page_check_app() {
                 <(sed -n 's/.*:path "\([^"]*\)".*:sha256 "\([^"]*\)".*/\1 \2/p' "$ctl/out/manifest.edn") | grep -c '^>') files changed)"; fi
   done
   # JS7.6: a .wgsl file the grammar rejects (its first file with a stray '@' at its end) stops the build with the parser's message
-  f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | head -1)
+  f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | sed -n 1p)
   if [ -n "$f" ]; then
     ctl=$w/control-wgsl-reject; mkdir -p "$ctl"; cp -r "$dir" "$ctl/$name"; printf '@\n' >> "$ctl/$name/$f"
     if page_build "$ctl/$name" "$ctl/out" "$ctl/work" > "$ctl.log" 2>&1; then bad "control wgsl-reject (${f#./}): the build did not stop"

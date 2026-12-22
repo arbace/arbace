@@ -11,7 +11,7 @@ c_only_set() {
   local f=$1 corpora=$2 who=$3 bad
   [ -f "$f" ] || { echo "$who: --only $f is not a file" >&2; exit 2; }
   f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
-  bad=$(grep -v '^[[:space:]]*\(#\|$\)' "$f" | awk -F/ -v a=",$corpora," 'index(a, "," $1 ",") == 0 || NF < 2' | head -5 | tr '\n' ' ')
+  bad=$(grep -v '^[[:space:]]*\(#\|$\)' "$f" | awk -F/ -v a=",$corpora," 'index(a, "," $1 ",") == 0 || NF < 2' | sed -n 1,5p | tr '\n' ' ')
   [ -z "$bad" ] || { echo "$who: --only lists files outside the corpora ($corpora), or not CORPUS/NAME: $bad" >&2; exit 2; }
   export REPR_C_ONLY=$f
 }

@@ -1,0 +1,456 @@
+;; corewasm: the core's evaluator over wai's machine (doc/core/SPEC.md §22.6; CR11-3 (a), CR11-4 (a)): a unit lowered from a
+;; module by arbace.kernel.wasm (§22.2) read, each core.func loaded into steps over wai's store, instances and stack, and
+;; registered as the module's functions (wai.RegisterAOT, by the module's bytes' SHA-256), so that wai's driver runs the
+;; testsuite's commands with every function of the module evaluated from its unit.
+(in-ns 'go.arbace.corewasm) (go/file "load.go" :doc "corewasm: the core's evaluator over wai's machine (doc/core/SPEC.md §22.6; CR11-3 (a), CR11-4 (a)): a unit lowered from a\nmodule by arbace.kernel.wasm (§22.2) read, each core.func loaded into steps over wai's store, instances and stack, and\nregistered as the module's functions (wai.RegisterAOT, by the module's bytes' SHA-256), so that wai's driver runs the\ntestsuite's commands with every function of the module evaluated from its unit.\n" :imports [
+
+
+    ^{:line 8} [fmt "fmt"]
+    ^{:line 9} [sort "sort"]
+    ^{:line 10} [strconv "strconv"]
+    ^{:line 11} [strings "strings"]])
+
+
+
+(go/type op "op is an operation of a unit: its results, name, operands, regions and attributes.\n" (struct
+    ^{:line 16 :tag (slice string)} res
+    ^{:line 17 :tag string} name
+    ^{:line 18 :tag (slice string)} args
+    ^{:line 19 :tag (slice (* region))} regions
+    ^{:line 20 :tag Map} attrs
+    ^{:line 21 :tag int64} id
+    ^{:line 22 :tag int} tnp ; its :type's parameters and results, -1 when it has none
+    ^{:line 23 :tag int} tnr))
+
+
+
+(go/type region "region is a region's block: its arguments and operations.\n" (struct
+    ^{:line 28 :tag (slice string)} args
+    ^{:line 29 :tag (slice (* op))} ops))
+
+
+^{:go/end 39} (go/func attr [^Map a ^string k] :results [any bool]
+  (range [i x (.-K a)]
+    (when [(values kw ok) (assert Kw x)] (and ok (== (conv string kw) k))
+      (return (aget (.-V a) i) true)))
+
+
+  (return nil false))
+
+
+^{:go/end 48} (go/func attrInt ^int64 [^Map a ^string k ^int64 d]
+  (when [(values v ok) (attr a k)] ok
+    (when [(values n ok) (assert int64 v)] ok
+      (return n)))
+
+
+  ^{:line 47} d)
+
+
+^{:go/end 53} (go/func attrBool ^bool [^Map a ^string k]
+  (let [(values v ok) (attr a k)]
+    (and ok (== v true))))
+
+
+^{:go/breaks [[4 61]] :go/end 62} (go/func attrKw ^string [^Map a ^string k]
+  (when [(values v ok) (attr a k)] ok
+    (when [(values s ok) (assert Kw v)] ok
+      (return (conv string s))))
+
+
+  "")
+
+
+^{:go/breaks [[4 70]] :go/end 71} (go/func attrSym ^string [^Map a ^string k]
+  (when [(values v ok) (attr a k)] ok
+    (when [(values s ok) (assert Sym v)] ok
+      (return (conv string s))))
+
+
+  "")
+
+
+^{:go/end 87} (go/func names [^any x] :results [(slice string) error]
+  (let [(values v ok) (assert Vec x)]
+    (when (not ok)
+      (return nil (fmt/Errorf "not a vector of values: %v" x)))
+
+    (let [out (make (slice string) (len v))]
+      (range [i e v]
+        (let [(values s ok) (assert Sym e)]
+          (when (not ok)
+            (return nil (fmt/Errorf "not a value: %v" e)))
+
+          (aset out i (conv string s))))
+
+      (return out nil))))
+
+
+
+^{:go/end 138} (go/func parseOp "parseOp reads (op [RESULTS] NAME [OPERANDS] :regions [...] :attrs {...} :type T :id N).\n" [^any x] :results [(* op) error]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv Sym "op")))
+      (return nil (fmt/Errorf "not an operation: %v" x)))
+
+    (let [o (addr (lit op :tnp -1 :tnr -1))
+        ^{:line 96 :tag error} err (zero error)]
+      (when [(set! (values (.-res o) err) (names (aget l 1)))] (!= err nil)
+        (return nil err))
+
+      (let [(values nm ^:assign ok) (assert Sym (aget l 2))]
+        (when (not ok)
+          (return nil (fmt/Errorf "an operation's name: %v" (aget l 2))))
+
+        (set! (.-name o) (conv string nm))
+        (when [(set! (values (.-args o) err) (names (aget l 3)))] (!= err nil)
+          (return nil err))
+
+        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+          (let [(values k _) (assert Kw (aget l i))]
+            (switch k
+              (case ["regions"]
+                (let [(values rs ok) (assert Vec (aget l (+ i 1)))]
+                  (when (not ok)
+                    (return nil (fmt/Errorf "%s: regions not a vector" (.-name o))))
+
+                  (range [_ r rs]
+                    (let [(values g err) (parseRegion r)]
+                      (when (!= err nil)
+                        (return nil err))
+
+                      (set! (.-regions o) (append (.-regions o) g))))))
+
+              (case ["attrs"]
+                (when [(set! (values (.-attrs o) ok) (assert Map (aget l (+ i 1))))] (not ok)
+                  (return nil (fmt/Errorf "%s: attrs not a map" (.-name o)))))
+
+              (case ["id"]
+                (set! (values (.-id o) _) (assert int64 (aget l (+ i 1)))))
+              (case ["type"]
+                (when [(values t ok) (assert List (aget l (+ i 1)))] (and ok (== (len t) 3) (== (aget t 0) (conv Sym "fn")))
+                  (let [(values p _) (assert Vec (aget t 1))
+                      (values r _) (assert Vec (aget t 2))]
+                    (set! (values (.-tnp o) (.-tnr o)) (values (len p) (len r)))))))))
+
+
+
+        (return o nil)))))
+
+
+
+^{:go/end 175} (go/func parseRegion "parseRegion reads (region (block nil [[%a T] ...] :id N OP...)).\n" [^any x] :results [(* region) error]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (!= (len l) 2) (!= (aget l 0) (conv Sym "region")))
+      (return nil (fmt/Errorf "not a region: %v" x)))
+
+    (let [(values b ^:assign ok) (assert List (aget l 1))]
+      (when (or (not ok) (< (len b) 3) (!= (aget b 0) (conv Sym "block")))
+        (return nil (fmt/Errorf "not a block: %v" (aget l 1))))
+
+      (let [g (addr (lit region))
+          (values as ^:assign ok) (assert Vec (aget b 2))]
+        (when (not ok)
+          (return nil (fmt/Errorf "a block's arguments")))
+
+        (range [_ a as]
+          (let [(values p ok) (assert Vec a)]
+            (when (or (not ok) (!= (len p) 2))
+              (return nil (fmt/Errorf "a block's argument: %v" a)))
+
+            (let [(values s _) (assert Sym (aget p 0))]
+              (set! (.-args g) (append (.-args g) (conv string s))))))
+
+        (for [i 3] (< i (len b)) (inc! i)
+          (when [(values _ ok) (assert Kw (aget b i))] ok
+            (inc! i)
+            (continue))
+
+          (let [(values o err) (parseOp (aget b i))]
+            (when (!= err nil)
+              (return nil err))
+
+            (set! (.-ops g) (append (.-ops g) o))))
+
+        (return g nil)))))
+
+
+
+
+(go/type fnc "fnc is a core.func loaded: its parameters, locals and results; base the offset from the frame's fp of its values' slots\n(above the locals and the results' copy), size the frame's (the callees' arguments go at fp+size).\n" (struct
+    ^{:line 180 :tag int} np ^int nl ^int nr
+    ^{:line 181 :tag int} base ^int size
+    ^{:line 182 :tag (slice int)} args
+    ^{:line 183 :tag (slice step)} body
+    ^{:line 184 :tag (slice int)} res))
+
+
+
+
+(go/type label "label is a branch's target as the loader sees it: its kind, the slots its values go to (a loop's: its region's arguments),\na catch label's slot of the caught exception's reference.\n" (struct
+    ^{:line 190 :tag byte} kind
+    ^{:line 191 :tag (slice int)} dst
+    ^{:line 192 :tag int} exn))
+
+
+(go/const
+  ^{:line 196} [^{:tag byte :val 0} lBlock iota]
+  ^{:line 197} [^{:val 1} lLoop]
+  ^{:line 198} [^{:val 2} lFunc]
+  ^{:line 199} [^{:val 3} lCatch])
+
+
+
+(go/type refusal "refusal is an operation the evaluator does not take (its class and why): the module is not registered.\n" (struct ^string class ^string why))
+
+^{:go/end 205} (go/method Error ^string [^{:tag (* refusal)} r] (+ (.-class r) ": " (.-why r)))
+
+^{:go/end 207} (go/func refuse ^error [^string class ^string f & ^{:tag (slice any)} a] (addr (lit refusal class (fmt/Sprintf f (spread a)))))
+
+
+(go/type lc "lc is the loader's state over one function.\n" (struct
+    ^{:line 211 :tag (* unit)} u
+    ^{:line 212 :tag (* fnc)} fn
+    ^{:line 213 :tag (map string int)} slots
+    ^{:line 214 :tag (slice (* label))} labels
+    ^{:line 215 :tag int} n
+    ^{:line 216 :tag (map string Map)} prims))
+
+
+^{:go/end 224} (go/method slot ^int [^{:tag (* lc)} c ^string name]
+  (let [s (+ (.-base (.-fn c)) (.-n c))]
+    (inc! (.-n c))
+    (aset (.-slots c) name s)
+    ^{:line 223} s))
+
+
+^{:go/end 232} (go/method slotsOf ^{:tag (slice int)} [^{:tag (* lc)} c ^{:tag (slice string)} ns]
+  (let [out (make (slice int) (len ns))]
+    (range [i n ns]
+      (aset out i (.slot c n)))
+
+    ^{:line 231} out))
+
+
+^{:go/end 244} (go/method use [^{:tag (* lc)} c ^{:tag (slice string)} ns] :results [(slice int) error]
+  (let [out (make (slice int) (len ns))]
+    (range [i n ns]
+      (let [(values s ok) (aget (.-slots c) n)]
+        (when (not ok)
+          (return nil (refuse "operand" "%s is defined nowhere before its use" n)))
+
+        (aset out i s)))
+
+    (return out nil)))
+
+
+^{:go/end 251} (go/method target [^{:tag (* lc)} c ^int64 d] :results [(* label) error]
+  (when (or (< d 0) (>= (conv int d) (len (.-labels c))))
+    (return nil (refuse "label" "a branch to depth %d of %d labels" d (len (.-labels c)))))
+
+  (return (aget (.-labels c) (- (len (.-labels c)) 1 (conv int d))) nil))
+
+
+
+(go/type unit "unit is a loaded unit: its functions by defined index, the number of imported functions.\n" (struct
+    ^{:line 255 :tag int} nimp
+    ^{:line 256 :tag (map int (* fnc))} funcs))
+
+
+
+^{:go/breaks [[5 270]] :go/end 271} (go/func terminal "terminal: an operation after which its block's operations are never reached (Wasm's unreachable code).\n" ^bool [^{:tag (* op)} o]
+  (switch (.-name o)
+    (case ["core.trap" "core.return" "dc.abort"]
+      (return true))
+    (case ["scf.break" "scf.continue"]
+      (let [(values _ on) (attr (.-attrs o) "on")]
+        (return (and (not (attrBool (.-attrs o) "if")) (not on)))))
+    (case ["core.call" "core.call-indirect"]
+      (return (attrBool (.-attrs o) "tail"))))
+
+  false)
+
+
+
+^{:go/end 307} (go/func Load "Load reads a unit's text and loads its functions.\n" [^string text] :results [(* unit) error]
+  (let [(values forms err) (Read text)]
+    (when (!= err nil)
+      (return nil (refuse "read" "%v" err)))
+
+    (let [u (addr (lit unit :funcs (lit (map int (* fnc)))))
+        ^{:line 280 :tag (slice (* op))} fs (zero (slice (* op)))]
+      (range [_ x forms]
+        (let [(values l ok) (assert List x)]
+          (when (or (not ok) (== (len l) 0) (!= (aget l 0) (conv Sym "op")))
+            (continue))
+
+          (let [(values o err) (parseOp x)]
+            (when (!= err nil)
+              (return nil (refuse "read" "%v" err)))
+
+            (switch (.-name o)
+              (case ["unit.import"]
+                (when (== (attrSym (.-attrs o) "kind") "func")
+                  (inc! (.-nimp u))))
+
+              (case ["core.func"]
+                (set! fs (append fs o)))))))
+
+
+      (range [_ o fs]
+        (let [(values f err) (.loadFunc u o)]
+          (when (!= err nil)
+            (return nil err))
+
+          (aset (.-funcs u) (- (conv int (attrInt (.-attrs o) "index" 0)) (.-nimp u)) f)))
+
+      (return u nil))))
+
+
+^{:go/end 346} (go/method loadFunc [^{:tag (* unit)} u ^{:tag (* op)} o] :results [(* fnc) error]
+  (when (!= (len (.-regions o)) 1)
+    (return nil (refuse "func" "core.func %d: %d regions" (.-id o) (len (.-regions o)))))
+
+  (let [(values decl _) (attr (.-attrs o) "decl")
+      (values dm _) (assert Map decl)
+      ^{:line 315} nloc 0]
+    (when [(values v ok) (attr dm "locals")] ok
+      (when [(values lv ok) (assert Vec v)] ok
+        (set! nloc (len lv))))
+
+
+    (let [(values np nr err) (typeCounts o)]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [f (addr (lit fnc :np np :nl (+ np nloc) :nr nr))]
+        (set! (.-base f) (.-nl f))
+        (when (> nr (.-base f))
+          (set! (.-base f) nr))
+
+        (let [c (addr (lit lc :u u :fn f :slots (lit (map string int)) :prims (lit (map string Map))))
+            ^{:line 331} body (aget (.-regions o) 0)]
+          (when (!= (len (.-args body)) np)
+            (return nil (refuse "func" "core.func %d: %d arguments for %d parameters" (.-id o) (len (.-args body)) np)))
+
+          (set! (.-args f) (.slotsOf c (.-args body)))
+          (set! (.-res f) (make (slice int) nr))
+          (range [i (.-res f)]
+            (aset (.-res f) i (.slot c (fmt/Sprintf "result#%d" i))))
+
+          (set! (.-labels c) (lit (slice (* label)) (lit _ :kind lFunc :dst (.-res f))))
+          (when [(set! (values (.-body f) err) (.block c body (.-res f)))] (!= err nil)
+            (return nil err))
+
+          (set! (.-size f) (+ (.-base f) (.-n c)))
+          (return f nil))))))
+
+
+
+^{:go/end 354} (go/func typeCounts "typeCounts reads the operation's :type, (fn [PARAMS] [RESULTS]).\n" [^{:tag (* op)} o] :results [int int error]
+  (when (< (.-tnp o) 0)
+    (return 0 0 (refuse "type" "%s %d: no :type" (.-name o) (.-id o))))
+
+  (return (.-tnp o) (.-tnr o) nil))
+
+
+
+
+^{:go/end 384} (go/method block "block loads a region's operations up to its scf.yield, whose values go to dst; operations after a terminal one are left\n(unreachable).\n" [^{:tag (* lc)} c ^{:tag (* region)} g ^{:tag (slice int)} dst] :results [(slice step) error]
+  (let [^{:tag (slice step)} ss (zero (slice step))]
+    (range [_ o (.-ops g)]
+      (when (== (.-name o) "scf.yield")
+        (let [(values as err) (.use c (.-args o))]
+          (when (!= err nil)
+            (return nil err))
+
+          (when (!= (len as) (len dst))
+            (return nil (refuse "yield" "scf.yield %d: %d values for %d" (.-id o) (len as) (len dst))))
+
+          (set! ss (append ss (moveStep as dst)))
+          (break)))
+
+      (let [(values s err) (.op c o)]
+        (when (!= err nil)
+          (return nil err))
+
+        (when (!= s nil)
+          (set! ss (append ss s)))
+
+        (when (terminal o)
+          (break))))
+
+
+    (return ss nil)))
+
+
+
+
+^{:go/end 405} (go/func sortedKey "sortedKey is an operation's key in the instruction table: its name and the attributes that say which instruction it is,\nsorted, :msg aside (doc/core/SPEC.md §22.6).\n" ^string [^string name ^Map a]
+  (let-type [kv (struct ^string k ^string v)]
+    (let [^{:tag (slice kv)} xs (zero (slice kv))]
+      (range [i k (.-K a)]
+        (let [(values kw ok) (assert Kw k)]
+          (when (or (not ok) (aget immKeys (conv string kw)) (== kw "msg"))
+            (continue))
+
+          (set! xs (append xs (lit kv (conv string kw) (pr (aget (.-V a) i)))))))
+
+      (sort/Slice xs ^{:go/end 398} (fn ^bool [^int i ^int j] (< (.-k (aget xs i)) (.-k (aget xs j)))))
+      (let [^strings/Builder b (zero strings/Builder)]
+        (.WriteString b name)
+        (range [_ x xs]
+          (.WriteString b (+ " :" (.-k x) " " (.-v x))))
+
+        (.String b)))))
+
+
+
+^{:go/end 446} (go/func pr "pr prints a value as the Clojure printer does, for the table's keys.\n" ^string [^any v]
+  (type-switch [x v]
+    (case [Kw]
+      (return (+ ":" (conv string x))))
+    (case [Sym]
+      (return (conv string x)))
+    (case [bool]
+      (return (strconv/FormatBool x)))
+    (case [int64]
+      (return (strconv/FormatInt x 10)))
+    (case [string]
+      (return (strconv/Quote x)))
+    (case [nil]
+      (return "nil"))
+    (case [Vec]
+      (let [^strings/Builder b (zero strings/Builder)]
+        (.WriteString b "[")
+        (range [i e x]
+          (when (> i 0)
+            (.WriteString b " "))
+
+          (.WriteString b (pr e)))
+
+        (.WriteString b "]")
+        (return (.String b))))
+    (case [List]
+      (let [^strings/Builder b (zero strings/Builder)]
+        (.WriteString b "(")
+        (range [i e x]
+          (when (> i 0)
+            (.WriteString b " "))
+
+          (.WriteString b (pr e)))
+
+        (.WriteString b ")")
+        (return (.String b)))))
+
+  (fmt/Sprintf "%v" v))
+
+
+
+(go/var ^{:doc "immKeys are the attributes that hold an instruction's immediates (arbace.kernel.wasm's imm-keys).\n"} immKeys (keySet "local global table memory data elem func exn depth typeidx src field count align offset lane lanes depths else heap ref value bits hex types cast-from cast-to prim"))
+
+^{:go/end 457} (go/func keySet ^{:tag (map string bool)} [^string s]
+  (let [m (lit (map string bool))]
+    (range [_ k (strings/Fields s)]
+      (aset m k true))
+
+    ^{:line 456} m))

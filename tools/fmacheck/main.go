@@ -9,12 +9,17 @@
 //	                   of a conversion to its own type, as FILE:LINE:COL; exit status 1 when there is one
 //	fmacheck -w DIR    rewrites them: a*b as T(a*b), a *= b as a = T(a * (b)), T float64 or float32
 //
-// It type-checks the package from source (GOROOT the toolchain's), with no dependency beyond Go's standard library.
+// It type-checks the package from source (GOROOT the toolchain's), with no dependency beyond Go's standard library. The
+// package is its files that build for the target, as go build would take them (queue 675, slice 10): go/build's default
+// context, GOOS, GOARCH, CGO_ENABLED and the file names' suffixes from the environment and //go:build lines from the files
+// (crt's spawn_linux.go and spawn_other.go each declare DieBy); a file of another target is neither judged nor rewritten,
+// so judge each target its files build for (GOOS=tamago for crt's _other files).
 package main
 
 import (
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -43,7 +48,20 @@ func main() {
 	}
 	dir := args[0]
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, dir, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, parser.ParseComments)
+	var matchErr error
+	pkgs, err := parser.ParseDir(fset, dir, func(fi os.FileInfo) bool {
+		if strings.HasSuffix(fi.Name(), "_test.go") {
+			return false
+		}
+		ok, err := build.Default.MatchFile(dir, fi.Name())
+		if err != nil && matchErr == nil {
+			matchErr = err
+		}
+		return ok
+	}, parser.ParseComments)
+	if err == nil {
+		err = matchErr
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fmacheck:", err)
 		os.Exit(2)

@@ -116,6 +116,18 @@
 #                          queue 600k: export's (core-check, alloc-check --export), build's, compare's and own's processes take
 #                          bin/lib/repr-rust/gomem.bash's GOMEMLIMIT and GOGC (LIB_UNIT_GOMEMLIMIT, LIB_UNIT_GOGC; outside the gate a
 #                          quarter of MemAvailable within 1800-4500MiB and GOGC 200, not the caller's GOMEMLIMIT or GOGC; the gate's as before)
+#   bin/rust-front c2r-core export|pack|stage|check|oracle
+#                          K2 (doc/core/SPEC.md §15.5, K2-Q2 (a)): c2r's closed vocabulary of core, test/core/k2/c2r-core-keys.txt's
+#                          bodies built from core's sources by core-check's export (no debug assertions, the sysroot core's release
+#                          setting; one inside the judge's modules :equal against rustc's built MIR, any other :judge :instance),
+#                          packed once as rust-c2r-core and read at check time with no record and no rustc (stage prints the file;
+#                          the K2 probes' RF_CORE_NATIVE, test/core/k2/probes/run.bash). check holds the pack to the judge record
+#                          test/core/k2/c2r-core-judge.edn (every non-equal body in a named class, none unclassed). oracle (the
+#                          oracle tier, by hand with rustc 1.99.1) packs rustc's built MIR of every key at the export's setting as
+#                          rust-c2r-core-built (test/rust/records/rust-c2r-core-built.sha256), which export then judges against in
+#                          place of rust-core-built. C2R_CORE_DEBUG=1: the export with debug assertions on (rust-core-built's
+#                          setting), its own directory, never packed: the evidence run. Light but slow cold: core's interface pass
+#                          (~30 minutes) once, then the pass cache in .tmp/rust-front/c2r-core/ (a few minutes a key list)
 #   bin/rust-front std-names-native
 #                          C4-1 (a) (doc/rust/FRONTEND-SURVEY.md, "As built: C4-1"; arbace.rust.front.std-names): std's names (the
 #                          helper's std-names.edn's forms) from the crates' sources: core's, alloc's, std_detect's and std's module
@@ -125,6 +137,9 @@
 #   bin/rust-front type-id-check   524-1 (a): mono's type_id_hash (TypeId::of's constants, rustc's ported) against every TypeId::of
 #                          constant of the pack rust-front-rsi, a program-local ADT's refused, the crossed control differing
 #                          (test/rust/front/type_id_check.ae), light
+#   bin/rust-front json-bounds   queue 847: cargo-meta's read-json nesting bound (test/rust/front/json_bounds_test.ae: 50 deep
+#                          read and 51 refused under a bound of 50 per kind, 600 siblings, 1,000,000 refused by name,
+#                          REPR_RUST_JSON_MAX_NEST validated, the bound lifted the control); seconds, run by essential
 #   bin/rust-front rind-test   RIND5: collect's `[..].len()` constant and simd_swizzle!'s block (test/rust/front/swizzle1.rs, main
 #                          built), test/rust/front/rind_test.ae
 #   bin/rust-front auto-test   queue 600k: typeck's auto traits (holds?: Send, Sync, Unpin, UnwindSafe) of test/rust/front/auto1.rs's
@@ -950,6 +965,24 @@ case ${1:-} in
     shift
     fd=$(records_front) || exit 1
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.auto-test "$fd" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$|lex.ae|expand_format' ;;
+  json-bounds)
+    # queue 847 (after-tag 74, 152): read-json's bound, test/rust/front/json_bounds_test.ae; no pack, no toolchain
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.json-bounds-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    st=${PIPESTATUS[0]}
+    # the variable through the environment: abc and 0 refused by name at the namespace's load, 20 taken
+    for v in abc 0 20; do
+      out=$(REPR_RUST_JSON_MAX_NEST=$v GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.json-bounds-test bound 2>&1); rc=$?
+      case $v in
+        20) want='json-bounds: the bound 20' ;;
+        *) want="REPR_RUST_JSON_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not \"$v\"" ;;
+      esac
+      if { [ $v = 20 ] && [ $rc = 0 ]; } || { [ $v != 20 ] && [ $rc != 0 ]; }; then
+        if grep -q -F -e "$want" <<< "$out"; then echo "ok   REPR_RUST_JSON_MAX_NEST=$v through the environment"; continue; fi
+      fi
+      echo "FAIL REPR_RUST_JSON_MAX_NEST=$v through the environment (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | head -3)"; st=1
+    done
+    [ $st = 0 ] && echo "json-bounds: the environment's 3 cases, 0 failing" || echo "json-bounds: FAIL"
+    exit $st ;;
   rind-test)
     # RIND5 (doc/rust/FRONTEND-SURVEY.md, "As built: RIND5's swizzle"): test/rust/front/rind_test.ae over the pack rust-front-std's
     # names and interface: lower-const-arg's `[..].len()` and its negative case, then test/rust/front/swizzle1.rs's main built
@@ -1002,6 +1035,9 @@ case ${1:-} in
       echo "rust-front essential: mono control: $(grep -c '^   ' "$ess/mono-control.log") facts of a1 and a2 against each other's records differ, as they must"
     else echo "rust-front essential: FAIL: mono-check's control did not differ ($ess/mono-control.log)"; st=1; fi
     [ "$calls" = 0 ] || { echo "rust-front essential: FAIL: $calls calls of a stubbed toolchain ($stubs/stubs.log)"; st=1; }
+    # queue 847: cargo-meta's read-json bound (its own line, outside the summary held to essential-known.txt)
+    if "$0" json-bounds > "$ess/json-bounds.log" 2>&1; then echo "rust-front essential: $(grep '^json-bounds: ' "$ess/json-bounds.log" | tr '\n' ' ')"
+    else echo "rust-front essential: FAIL: json-bounds ($ess/json-bounds.log): $(grep '^FAIL\|^json-bounds: ' "$ess/json-bounds.log" | head -3 | tr '\n' ' ')"; st=1; fi
     known=$root/test/rust/front/essential-known.txt
     if [ $rec = 1 ]; then
       [ $st = 0 ] || { echo "rust-front essential: not recorded: the run failed"; exit 1; }
@@ -1029,6 +1065,7 @@ case ${1:-} in
   core-records) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; . "$root/test/oracle-records/oracle.bash"; [ "${1:-}" = make ] || { echo "usage: bin/rust-front core-records make" >&2; exit 2; }; core_records_make ;;
   core-essential) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_essential "$@"; exit $? ;;
   core-attrs) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_attrs; exit $? ;;
+  c2r-core) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; c2r_core "$@"; exit $? ;;
   core-export) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_export "$@"; exit $? ;;
   alloc-iface) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; alloc_iface "$@"; exit $? ;;
   lib-export) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; rf_libsrc_take || exit 1; lib_export "$@"; exit $? ;;

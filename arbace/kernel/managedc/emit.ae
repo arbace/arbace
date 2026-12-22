@@ -1,0 +1,142 @@
+(ns arbace.kernel.managedc.emit
+  "What the walk and the targets share (doc/core/SPEC.md §32): a package's state (its fresh names, declarations, set-up), Go forms
+  built from statements, the free variables of a form (§32.4, 4: a continuation's live values), a package written as .ae files."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse "A unit not compiled, by name (§32.8)." [& msg] (throw (ex-info (apply str "managedc: " msg) {:core/managedc true})))
+
+(def mutants
+  "The faults a control may put in the compiler (§32.9)."
+  #{"drop-live" "reuse-frame" "tail-push" "wind-plain" "unchecked" "no-order" "any-attr" "plain-tail" "no-slot" "one-turn" "no-exit" "one-const" "late-enter" "slot-kept" "try-tail"
+    "cross-lax" "self-untested" "known-any" "slot-shift" "drop-env" "no-single" "idiom-loose"})
+
+(def ^:dynamic *mutant* "The control's fault, or nil." nil)
+(defn mutant? [nm] (= nm *mutant*))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a package's state
+
+(def ^:dynamic *u* "The package being made (an atom): :n, :decls, :inits, :setups, :memo, :conts." nil)
+
+(defn new-unit [] (atom {:n 0 :decls [] :inits [] :setups [] :memo {} :conts []}))
+
+(defn fresh "A new name: PREFIX and a number no other name of the package has." [prefix]
+  (symbol (str prefix (:n (swap! *u* update :n inc)))))
+
+(defn decl! [form] (swap! *u* update :decls conj form) nil)
+(defn init! [form] (swap! *u* update :inits conj form) nil)
+(defn setup! [form] (swap! *u* update :setups conj form) nil)
+
+(defn tagged [sym tag] (with-meta sym {:tag tag}))
+
+(defn memo!
+  "The package variable of key K: made the first time, TAG its type, its value VALUE set by the package's init, or, LATE, by its
+  setup (when the machine is there)."
+  ([k prefix tag value] (memo! k prefix tag value false))
+  ([k prefix tag value late]
+   (or (get-in @*u* [:memo k])
+       (let [s (fresh prefix)]
+         (swap! *u* assoc-in [:memo k] s)
+         (decl! (list 'go/var (tagged s tag)))
+         ((if late setup! init!) (list 'set! s value))
+         s))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; statements: Go forms, and [:bind S E TAG], S := E for the statements after it (TAG: a var of that type with no value)
+
+(defn var-name?
+  "Whether symbol S is one of the walk's variables: a value (t), an environment (e), a cell (c)."
+  [s]
+  (and (symbol? s) (nil? (namespace s))
+       (let [^String n (name s) c (.charAt n 0)]
+         (and (or (= c \t) (= c \e) (= c \c)) (> (.length n) 1)
+              (loop [i 1] (or (= i (.length n)) (and (Character/isDigit (.charAt n i)) (recur (inc i)))))))))
+
+(defn- vars-into "SEEN with the variables X reads (one only assigned is no use to Go)." [seen x]
+  (cond (and (seq? x) (= 'set! (first x)))
+        (let [p (second x)] (reduce vars-into seen (concat (remove symbol? (if (and (seq? p) (= 'values (first p))) (rest p) [p])) (nnext x))))
+        (symbol? x) (if (var-name? x) (conj seen x) seen)
+        (or (seq? x) (vector? x)) (reduce vars-into seen x)
+        :else seen))
+
+(defn block
+  "Statements as the forms of a body: a binding's scope the statements after it; a variable nothing after it uses is not made, its
+  expression still run."
+  [stmts]
+  (loop [rev (reverse stmts) acc () used #{}]
+    (if (empty? rev)
+      acc
+      (let [s (first rev)]
+        (if (and (vector? s) (= :bind (first s)))
+          (let [[_ v e tag] s]
+            (cond
+              ;; a branch's variable no one reads: its branches still run
+              (and tag (not (contains? used v))) (recur (rest rev) (list (list* 'let [(tagged v tag) nil] (list 'set! '_ v) acc)) used)
+              (not (contains? used v)) (recur (rest rev) (cons (list 'set! '_ e) acc) (vars-into used e))
+              tag (recur (rest rev) (list (list* 'let [(tagged v tag) nil] acc)) used)
+              :else (recur (rest rev) (list (list* 'let [v e] acc)) (vars-into used e))))
+          (recur (rest rev) (cons s acc) (vars-into used s)))))))
+
+(defn do-form [stmts] (let [b (block stmts)] (if (= 1 (count b)) (first b) (list* 'do b))))
+
+(defn free-vars
+  "The walk's variables the forms of a body use and do not bind, in order of first use. What binds: a let, a for's and an if's first
+  vector (a target may be a (values ...)), a function's parameters."
+  [forms]
+  (let [used (atom []) seen (atom #{}) bound (atom #{})]
+    (letfn [(bind [x] (cond (symbol? x) (swap! bound conj x) (coll? x) (run! bind x) :else nil))
+            (walk [x]
+              (cond
+                (symbol? x) (when (and (var-name? x) (not (@seen x))) (swap! seen conj x) (swap! used conj x))
+                (and (seq? x) (contains? '#{let for if} (first x)) (vector? (second x)))
+                (do (doseq [[l r] (partition 2 (second x))] (walk r) (bind l))
+                    (run! walk (nnext x)))
+                (and (seq? x) (= 'fn (first x)))
+                (do (bind (second x)) (run! walk (nnext x)))
+                (or (seq? x) (vector? x)) (run! walk x)
+                :else nil))]
+      (run! walk forms))
+    (vec (remove @bound @used))))
+
+(defn bare-use?
+  "Whether X uses variable S for anything but a read of a slot or of the frame above it: (.-V S), (.-Up S)."
+  [s x]
+  (cond (symbol? x) (= x s)
+        (and (seq? x) (= 2 (count x)) (contains? '#{.-V .-Up} (first x)) (= s (second x))) false
+        (or (seq? x) (vector? x)) (boolean (some #(bare-use? s %) x))
+        :else false))
+
+(defn replace-heads "Form X with each list headed by H made (F LIST), innermost first." [h f x]
+  (cond (seq? x) (let [y (with-meta (apply list (map #(replace-heads h f %) x)) (meta x))] (if (= h (first y)) (f y) y))
+        (vector? x) (with-meta (mapv #(replace-heads h f %) x) (meta x))
+        :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a package as text
+
+(defn- pf
+  "Form X as text: its tag alone of its metadata, a map (the reader takes no list after ^), an import's :alias, a loop's label."
+  ^String [x]
+  (let [tag (:tag (meta x))
+        body (cond (seq? x) (str "(" (str/join " " (map pf x)) ")")
+                   (vector? x) (str "[" (str/join " " (map pf x)) "]")
+                   :else (pr-str x))]
+    (cond (:alias (meta x)) (str "^:alias " body) tag (str "^{:tag " (pf tag) "} " body) :else body)))
+
+(defn write-package!
+  "The package of Go path PATH (arbace/X/Y), named NM, under SRC/go/, its one file's declarations DECLS; HEAD the comment that says
+  what it is made from (its key, §32.7)."
+  [src path nm imports head decls]
+  (let [rel (subs path (count "arbace/"))
+        dir (java.io.File. (str src "/go/arbace/" rel))
+        ns-name (str "go.arbace." (str/replace rel "/" "."))]
+    (.mkdirs dir)
+    (spit (java.io.File. (str src "/go/arbace/" rel ".ae"))
+          (str ";; " head "\n" (pf (list 'ns (symbol ns-name) '(:require [arbace.go :as go]))) "\n\n"
+               (pr-str (list 'go/package (symbol nm) :path path :files ["unit.go"])) "\n\n"
+               (pr-str (list 'load (str (last (str/split rel #"/")) "/unit"))) "\n"))
+    (spit (java.io.File. dir "unit.ae")
+          (str ";; " head "\n" (pr-str (list 'in-ns (list 'quote (symbol ns-name)))) "\n\n"
+               (str/join "\n\n" (map pf (cons (list 'go/file "unit.go" :imports imports) decls))) "\n"))))

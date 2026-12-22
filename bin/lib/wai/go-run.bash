@@ -3,7 +3,7 @@
 # small programs of test/wasm/go-run.txt, each built for GOOS=wasip1 GOARCH=wasm by TamaGo's go (GOPATH mode in its directory with
 # its action's build flags, as goi's gc reference is built; cached by the source's, the flags' and the toolchain's hashes) and run
 # by wai's light driver (`waidriver run`: WASI preview 1, $GOROOT preopened read-only at its own path, $GOROOT/test the working
-# directory, /tmp a scratch directory), judged against gc's linux/amd64 build and run of the original as goi's check judges goi:
+# directory, /tmp a scratch directory), judged against gc's linux build (the host's arch: item 285) and run of the original as goi's check judges goi:
 # exit status, standard output byte for byte, standard error up to the goroutines' traces (goi's gc references, the main
 # checkout's .tmp/goi-check/gcref, read by goi's own key; a missing one made the same way into .tmp/wai-go/gcref); a program gc's
 # own run does not pass is a skip, as goi's. Rows [go/ID RESULT REASON] against test/wasm/go-results.edn, classes
@@ -31,8 +31,9 @@ gorun_limit() {
 }
 
 # goi's definitions of stderr_head and run_env, taken from bin/goi's text: they are in goi's reference key (declare -f), so the
-# keys made here are goi's
-eval "$(sed -n '/^stderr_head() {$/,/^}$/p; /^run_env() {$/,/^}$/p' "$root/bin/goi")"
+# keys made here are goi's; and gcref_arch, gcref_goarch_env, gcref_key_arch and gcref_noexec, the reference's arch, its key's arch
+# line and the exec-format rule (after-tag items 285, 412)
+eval "$(sed -n '/^stderr_head() {$/,/^}$/p; /^run_env() {$/,/^}$/p; /^gcref_[a-z_]*() {$/,/^}$/p' "$root/bin/goi")"
 
 gorun_action_of() {
   awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print; exit}' "$1"
@@ -66,7 +67,7 @@ gorun_parse() {
 
 gorun_gc_env() {
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GO111MODULE=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
-    GOOS=linux GOARCH=amd64 GOAMD64=v1 GOCACHE="$gorun_dir/gocache-linux"
+    GOOS=linux $(gcref_goarch_env) GOCACHE="$gorun_dir/gocache-linux"
 }
 
 # gorun_ref PROGRAM: gc's reference (goi's gc_ref: the same key, layout and judgment), sets ref; 1 with a row printed when gc's
@@ -75,11 +76,14 @@ gorun_ref() {
   local p=$1 g=$goroot/test/$1 key rt gst x
   key=$( { cat "$goroot/VERSION"; for x in "${files[@]}"; do echo "$x"; cat "$(dirname "$g")/$x"; done
            echo "flags:"; printf '%s\n' ${bflags[@]+"${bflags[@]}"}; echo "args:"; printf '%s\n' ${args[@]+"${args[@]}"}
-           declare -f stderr_head run_env; } | sha256sum | cut -c1-24)
+           declare -f stderr_head run_env
+           # the arch (item 285): linux/amd64's key stays goi's (its store and the main host's are shared), another's holds it
+           gcref_key_arch; } | sha256sum | cut -c1-24)
+  # goi's references (bin/goi's gc_ref: the same key, its arch included, item 412)
   ref=$main/.tmp/goi-check/gcref/$key
-  [ -f "$ref/exit" ] && return 0
+  [ -f "$ref/exit" ] && ! gcref_noexec "$ref" && return 0
   ref=$gorun_dir/gcref/$key
-  [ -f "$ref/exit" ] && return 0
+  [ -f "$ref/exit" ] && ! gcref_noexec "$ref" && return 0
   rt=$ref.tmp.$$; rm -rf "$rt"; mkdir -p "$rt"
   if ! (cd "$(dirname "$g")" && env $(gorun_gc_env) "$goroot/bin/go" build ${bflags[@]+"${bflags[@]}"} -o "$rt/exe" "${files[@]}") > "$rt/build.log" 2>&1; then
     printf '%s\tfail\tgc reference: the original'"'"'s build failed: %s\n' "go/$p" "$(head -1 "$rt/build.log" | cut -c1-200)"; rm -rf "$rt"; return 1
@@ -89,12 +93,19 @@ gorun_ref() {
   case $gst in 124|137|152) rm -rf "$rt"; printf '%s\tfail\tgc reference: the original timed out\n' "go/$p"; return 1 ;; esac
   stderr_head "$rt/err.raw" > "$rt/err"
   echo $gst > "$rt/exit"
+  # an exec-format failure is no verdict (item 285): never cached, the program a fail row
+  if gcref_noexec "$rt"; then
+    printf '%s\tfail\tgc reference: the original cannot be executed here (linux/%s, status %s): %s\n' "go/$p" "$(gcref_arch)" "$gst" \
+      "$(head -1 "$rt/err.raw" | sed "s|$rt/||" | cut -c1-160 | tr '\t' ' ')"; rm -rf "$rt"; return 1
+  fi
   if [ -f "$goroot/test/${p%.go}.out" ]; then
     if cat "$rt/out" "$rt/err.raw" | cmp -s - "$goroot/test/${p%.go}.out"; then echo ok; else echo differs; fi > "$rt/golden"
   else
     echo none > "$rt/golden"
   fi
   rm -f "$rt/exe"
+  # a cached entry with no verdict (an older run's exec-format failure) is replaced
+  if [ -d "$ref" ] && gcref_noexec "$ref"; then rm -rf "${ref:?}"; fi
   mkdir -p "${ref%/*}"; mv -T "$rt" "$ref" 2>"$rt.mv.err" || rm -rf "$rt"; rm -f "$rt.mv.err"
 }
 

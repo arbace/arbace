@@ -1,0 +1,857 @@
+;; corejs: the evaluator (doc/core/SPEC.md §29.8): each core operation a step over jsi's frame (its registers the SSA values),
+;; each region a rt.Region. The dataflow and the core's control (scf.if, scf.and, scf.or, scf.elvis, scf.loop, scf.block,
+;; scf.break, scf.continue, scf.switch, dc.prompt, dc.wind, dc.abort, core.return, scf.yield) are the evaluator's, read from
+;; the core unit; each other operation is a leaf, jsi's case for the js op its `:js` names (rt's exported entry AOTCase_NAME,
+;; its statics made from the core operation's attributes, never from jsi's own IR), a region-taking leaf given the core's
+;; regions. A step is counted where jsi's machine counts one, by rt.AOTStep (J-S2-D1 (b)).
+(in-ns 'go.arbace.corejs) (go/file "eval.go" :doc "corejs: the evaluator (doc/core/SPEC.md §29.8): each core operation a step over jsi's frame (its registers the SSA values),\neach region a rt.Region. The dataflow and the core's control (scf.if, scf.and, scf.or, scf.elvis, scf.loop, scf.block,\nscf.break, scf.continue, scf.switch, dc.prompt, dc.wind, dc.abort, core.return, scf.yield) are the evaluator's, read from\nthe core unit; each other operation is a leaf, jsi's case for the js op its `:js` names (rt's exported entry AOTCase_NAME,\nits statics made from the core operation's attributes, never from jsi's own IR), a region-taking leaf given the core's\nregions. A step is counted where jsi's machine counts one (J-S2-D1).\n" :imports [
+
+
+    ^{:line 10} [os "os"]
+    ^{:line 11} [strconv "strconv"]
+
+    ^{:line 13} [ir "arbace/js/ir"]
+    ^{:line 14} [rt "arbace/js/rt"]])
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the evaluator: each operation a step over the frame (its registers the SSA values), each region a rt.Region
+
+(go/type step (func [^{:tag (* rt/Frame)} f] [rt/Value rt/Ctl]))
+
+(go/const ^{:tag rt/Ctl :val 250} ctlYield 250) ; a region's scf.yield: the value its owner takes
+
+
+
+(go/type refusal "refusal is a unit the evaluator does not take: its class, its operation (the core operation being compiled, the innermost)\nand why; the unit is left to jsi's machine and named so (J-S2-D2)\n" (struct ^string class ^string why ^string op))
+
+
+(go/var ^{:doc "stepOn is whether the evaluator counts its loops' steps (CORE_JS_STEP=off: not, the step's control)\n"} stepOn (!= (os/Getenv "CORE_JS_STEP") "off"))
+
+
+
+
+^{:go/end 39} (go/func countStep "countStep is jsi's machine's step where the machine counts one, a turn of a loop the evaluator runs itself: rt's\nexported step (rt.AOTStep, CR11-J9 (a), J-S2-D1), the step limit's abort and, every 1,024 steps, a stopped cluster's stop.\n" [^{:tag (* rt/Agent)} ag]
+  (when (not stepOn)
+    (return))
+
+  (rt/AOTStep ag))
+
+
+
+(go/type comp (struct ^int nregs))
+
+^{:go/end 72} (go/method region ^rt/Region [^{:tag (* comp)} c ^block b]
+  (let [steps (make (slice step) (len (.-ops b)))]
+    (range [i o (.-ops b)]
+      (aset steps i (.op c o)))
+
+    (let [arg -1]
+      (cond (== (len (.-args b)) 1) (do
+          (set! arg (aget (.-args b) 0))
+          (.use c arg))
+        (> (len (.-args b)) 1)
+        (panic (lit refusal :class "shape" :why (+ "a block of " (strconv/Itoa (len (.-args b))) " arguments"))))
+
+      ^{:go/end 71} (fn [^{:tag (* rt/Frame)} f ^rt/Value a] :results [rt/Value rt/Ctl]
+        (when (>= arg 0)
+          (aset (.-Regs f) arg a))
+
+        (range [_ s steps]
+          (when [(values v ctl) (s f)] (!= ctl rt/CtlNormal)
+            (when (== ctl ctlYield)
+              (return v rt/CtlNormal))
+
+            (return nil ctl)))
+
+
+        (return nil rt/CtlNormal)))))
+
+
+
+^{:go/end 78} (go/method use [^{:tag (* comp)} c ^int v]
+  (when (>= v (.-nregs c))
+    (set! (.-nregs c) (+ v 1))))
+
+
+
+^{:go/end 790} (go/method op ^step [^{:tag (* comp)} c ^{:tag (* op)} o]
+  (defer (^{:go/end 89} (fn []
+        (when [r (recover)] (!= r nil)
+          (when [(values rf ok) (assert refusal r)] (and ok (== (.-op rf) ""))
+            (set! (.-op rf) (.-name o))
+            (panic rf))
+
+          (panic r)))))
+
+
+  (let [(values j _) (assert kw (.get (.-attrs o) "js"))
+      ^{:line 91} name (conv string j)]
+    (when (or (== name "try") (== name "try-catch"))
+      (return (.try c o)))
+
+    (let [(values want ok) (aget coreOf name)]
+      (when (not ok)
+        (panic (lit refusal :class "op" :why (+ "js." name " (" (.-name o) ") not in the evaluator"))))
+
+      (when (!= want (.-name o))
+        (panic (lit refusal :class "op" :why (+ "js." name " as " (.-name o) ", the table's " want))))
+
+      (range [_ v (.-res o)]
+        (.use c v))
+
+      (range [_ v (.-args o)]
+        (.use c v))
+
+      (let [jo (jsOp o name)
+          ^{:line 109} A ^{:go/end 109} (fn ^int [^int i] (aget (.-args o) i))
+          ^{:line 110} res -1]
+        (when (> (len (.-res o)) 0)
+          (set! res (aget (.-res o) 0)))
+
+        (let [rest ^{:go/end 114} (fn ^{:tag (slice int)} [^int from] (subslice (.-args o) from))
+            ^{:line 115} vals ^{:go/end 121} (fn ^{:tag (slice rt/Value)} [^{:tag (* rt/Frame)} f ^{:tag (slice int)} idx]
+              (let [vs (make (slice rt/Value) (len idx))]
+                (range [i k idx]
+                  (aset vs i (aget (.-Regs f) k)))
+
+                ^{:line 120} vs))
+
+            ;; a leaf: jsi's case at the op's location, its throw tested, its value in the result's register
+            ^{:line 123} L ^{:go/end 136} (fn ^step [^{:tag (func [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] [rt/Value])} call]
+              ^{:go/end 135} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                (let [ag (.Agent f)]
+                  (.AOTAt f jo)
+                  (let [v (call ag f)]
+                    (when (.Abrupt ag)
+                      (return nil rt/CtlThrow))
+
+                    (when (>= res 0)
+                      (aset (.-Regs f) res v))
+
+                    (return nil rt/CtlNormal)))))
+
+
+            ^{:line 137} R ^{:go/end 137} (fn ^rt/Region [^int i] (.region c (aget (.-regs o) i)))
+            ;; a region's op run by jsi's case: its control, a throw the case leaves in the register
+            ^{:line 139} RC ^{:go/end 149} (fn ^step [^{:tag (* ir/Op)} jo ^{:tag (func [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] [rt/Ctl])} call]
+              ^{:go/end 148} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                (let [ag (.Agent f)]
+                  (.AOTAt f jo)
+                  (let [ctl (call ag f)]
+                    (when (and (== ctl rt/CtlNormal) (.Abrupt ag))
+                      (return nil rt/CtlThrow))
+
+                    (return nil ctl)))))]
+
+
+          (switch name
+            ;; leaves
+            (case ["const"]
+              (let [s (rt/AOTStatic_const jo)]
+                (return (L ^{:go/end 154} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_const ag f (addr s)))))))
+            (case ["concat"]
+              (let [s (rt/AOTStatic_concat jo)]
+                (return (L ^{:go/end 157} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_concat ag f (addr s) (vals f (.-args o))))))))
+            (case ["get-local"]
+              (let [s (rt/AOTStatic_get_local jo)]
+                (return (L ^{:go/end 160} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get_local ag f (addr s)))))))
+            (case ["set-local"]
+              (let [(values s a) (values (rt/AOTStatic_set_local jo) (A 0))]
+                (return (L ^{:go/end 163} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_set_local ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["init-local"]
+              (let [(values s a) (values (rt/AOTStatic_init_local jo) (A 0))]
+                (return (L ^{:go/end 166} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_init_local ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["new-cell"]
+              (let [s (rt/AOTStatic_new_cell jo)]
+                (return (L ^{:go/end 169} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_new_cell ag f (addr s)) nil)))))
+            (case ["get-cell"]
+              (let [s (rt/AOTStatic_get_cell jo)]
+                (return (L ^{:go/end 172} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get_cell ag f (addr s)))))))
+            (case ["set-cell"]
+              (let [(values s a) (values (rt/AOTStatic_set_cell jo) (A 0))]
+                (return (L ^{:go/end 175} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_set_cell ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["init-cell"]
+              (let [(values s a) (values (rt/AOTStatic_init_cell jo) (A 0))]
+                (return (L ^{:go/end 178} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_init_cell ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["get-captured"]
+              (let [s (rt/AOTStatic_get_captured jo)]
+                (return (L ^{:go/end 181} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get_captured ag f (addr s)))))))
+            (case ["set-captured"]
+              (let [(values s a) (values (rt/AOTStatic_set_captured jo) (A 0))]
+                (return (L ^{:go/end 184} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_set_captured ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["global-declare"]
+              (let [s (rt/AOTStatic_global_declare jo)]
+                (return (L ^{:go/breaks [3] :go/end 190} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_global_declare ag f (addr s) (vals f (.-args o)))
+                      nil)))))
+
+            (case ["global-get"]
+              (let [s (rt/AOTStatic_global_get jo)]
+                (return (L ^{:go/end 193} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_global_get ag f (addr s)))))))
+            (case ["global-typeof"]
+              (let [s (rt/AOTStatic_global_typeof jo)]
+                (return (L ^{:go/end 196} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_global_typeof ag f (addr s)))))))
+            (case ["global-set"]
+              (let [(values s a) (values (rt/AOTStatic_global_set jo) (A 0))]
+                (return (L ^{:go/end 199} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_global_set ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["global-init"]
+              (let [(values s a) (values (rt/AOTStatic_global_init jo) (A 0))]
+                (return (L ^{:go/end 202} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_global_init ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["name-ref"]
+              (let [s (rt/AOTStatic_name_ref jo)]
+                (return (L ^{:go/end 205} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_ref ag f (addr s)))))))
+            (case ["ref-get"]
+              (let [(values s a) (values (rt/AOTStatic_ref_get jo) (A 0))]
+                (return (L ^{:go/end 208} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_ref_get ag f (addr s) (aget (.-Regs f) a)))))))
+            (case ["ref-set"]
+              (let [(values s a b) (values (rt/AOTStatic_ref_set jo) (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 214} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_ref_set ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["binary"]
+              (let [(values s a b) (values (rt/AOTStatic_binary jo) (A 0) (A 1))]
+                (return (L ^{:go/end 217} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_binary ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+            (case ["unary"]
+              (let [(values s a) (values (rt/AOTStatic_unary jo) (A 0))]
+                (return (L ^{:go/end 220} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_unary ag f (addr s) (aget (.-Regs f) a)))))))
+            (case ["typeof"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 223} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_typeof ag f (aget (.-Regs f) a)))))))
+            (case ["to-numeric"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 226} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_to_numeric ag f (aget (.-Regs f) a)))))))
+            (case ["inc"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 229} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_inc ag f (aget (.-Regs f) a)))))))
+            (case ["dec"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 232} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_dec ag f (aget (.-Regs f) a)))))))
+            (case ["to-string"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 235} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_to_string ag f (aget (.-Regs f) a)))))))
+            (case ["to-property-key"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 238} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_to_property_key ag f (aget (.-Regs f) a)))))))
+            (case ["require-object-coercible"]
+              (let [a (A 0)]
+                (return (L ^{:go/breaks [3] :go/end 244} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_require_object_coercible ag f (aget (.-Regs f) a))
+                      nil)))))
+
+            (case ["get-named"]
+              (let [(values s a) (values (rt/AOTStatic_get_named jo) (A 0))]
+                (return (L ^{:go/end 247} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get_named ag f (addr s) (aget (.-Regs f) a)))))))
+            (case ["get"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/end 250} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get ag f (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+            (case ["set-named"]
+              (let [(values s a b) (values (rt/AOTStatic_set_named jo) (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 256} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_set_named ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["set"]
+              (let [(values s a b d) (values (rt/AOTStatic_set jo) (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 262} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_set ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["object"]
+              (return (L ^{:go/end 264} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_object ag f)))))
+            (case ["array"]
+              (return (L ^{:go/end 266} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_array ag f)))))
+            (case ["define-field"]
+              (let [(values a b d) (values (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 272} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_define_field ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["array-append"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 278} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_array_append ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["completion"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 281} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_completion ag f (aget (.-Regs f) a)) nil)))))
+            (case ["closure"]
+              (let [s (rt/AOTStatic_closure jo)]
+                (return (L ^{:go/end 284} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_closure ag f (addr s)))))))
+            (case ["this"]
+              (return (L ^{:go/end 286} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_this ag f)))))
+            (case ["param"]
+              (let [s (rt/AOTStatic_param jo)]
+                (return (L ^{:go/end 289} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_param ag f (addr s)))))))
+            (case ["rest"]
+              (let [s (rt/AOTStatic_rest jo)]
+                (return (L ^{:go/end 292} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_rest ag f (addr s)))))))
+            (case ["new"]
+              (let [(values s a as) (values (rt/AOTStatic_new jo) (A 0) (rest 1))]
+                (return (L ^{:go/end 295} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_new ag f (addr s) (aget (.-Regs f) a) (vals f as)))))))
+            (case ["call"]
+              ;; a call: its control too (a strict tail call returns CtlTail to the machine's trampoline)
+              (let [(values s a t as) (values (rt/AOTStatic_call jo) (A 0) (A 1) (rest 2))]
+                (return ^{:go/end 311} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [ag (.Agent f)]
+                      (.AOTAt f jo)
+                      (let [(values v ctl) (rt/AOTCase_call ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) t) (vals f as))]
+                        (when (!= ctl rt/CtlNormal)
+                          (return nil ctl))
+
+                        (when (.Abrupt ag)
+                          (return nil rt/CtlThrow))
+
+                        (aset (.-Regs f) res v)
+                        (return nil rt/CtlNormal)))))))
+
+            (case ["regexp"]
+              (let [s (rt/AOTStatic_regexp jo)]
+                (return (L ^{:go/end 314} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_regexp ag f (addr s)))))))
+            (case ["template-object"]
+              (let [s (rt/AOTStatic_template_object jo)]
+                (return (L ^{:go/end 317} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_template_object ag f (addr s)))))))
+            (case ["name-get"]
+              (let [s (rt/AOTStatic_name_get jo)]
+                (return (L ^{:go/end 320} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_get ag f (addr s)))))))
+            (case ["name-set"]
+              (let [(values s a) (values (rt/AOTStatic_name_set jo) (A 0))]
+                (return (L ^{:go/end 323} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_set ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["name-init"]
+              (let [(values s a) (values (rt/AOTStatic_name_init jo) (A 0))]
+                (return (L ^{:go/end 326} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_init ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["name-typeof"]
+              (let [s (rt/AOTStatic_name_typeof jo)]
+                (return (L ^{:go/end 329} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_typeof ag f (addr s)))))))
+            (case ["name-delete"]
+              (let [s (rt/AOTStatic_name_delete jo)]
+                (return (L ^{:go/end 332} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_name_delete ag f (addr s)))))))
+            (case ["name-callee"]
+              (let [(values s r2) (values (rt/AOTStatic_name_callee jo) (aget (.-res o) 1))]
+                (return (L ^{:go/end 339} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (let [(values v t) (rt/AOTCase_name_callee ag f (addr s))]
+                        (aset (.-Regs f) r2 t)
+                        ^{:line 338} v))))))
+
+            (case ["var-set"]
+              (let [(values s a) (values (rt/AOTStatic_var_set jo) (A 0))]
+                (return (L ^{:go/end 342} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_var_set ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["annexb-set"]
+              (let [(values s a) (values (rt/AOTStatic_annexb_set jo) (A 0))]
+                (return (L ^{:go/end 345} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_annexb_set ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["eval-declare"]
+              (let [s (rt/AOTStatic_eval_declare jo)]
+                (return (L ^{:go/breaks [3] :go/end 351} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_eval_declare ag f (addr s) (vals f (.-args o)))
+                      nil)))))
+
+            (case ["delete-named"]
+              (let [(values s a) (values (rt/AOTStatic_delete_named jo) (A 0))]
+                (return (L ^{:go/end 354} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_delete_named ag f (addr s) (aget (.-Regs f) a)))))))
+            (case ["delete"]
+              (let [(values s a b) (values (rt/AOTStatic_delete jo) (A 0) (A 1))]
+                (return (L ^{:go/end 357} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_delete ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+            (case ["super-base"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 360} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_super_base ag f (aget (.-Regs f) a)))))))
+            (case ["super-get-named"]
+              (let [(values s a b) (values (rt/AOTStatic_super_get_named jo) (A 0) (A 1))]
+                (return (L ^{:go/end 365} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_super_get_named ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+
+            (case ["super-get"]
+              (let [(values a b d) (values (A 0) (A 1) (A 2))]
+                (return (L ^{:go/end 370} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_super_get ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d)))))))
+
+            (case ["super-set-named"]
+              (let [(values s a b d) (values (rt/AOTStatic_super_set_named jo) (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 376} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_super_set_named ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["super-set"]
+              (let [(values s a b d e) (values (rt/AOTStatic_super_set jo) (A 0) (A 1) (A 2) (A 3))]
+                (return (L ^{:go/breaks [3] :go/end 382} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_super_set ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d) (aget (.-Regs f) e))
+                      nil)))))
+
+            (case ["define-method"]
+              (let [(values s a b d) (values (rt/AOTStatic_define_method jo) (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 388} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_define_method ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["set-prototype"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 394} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_set_prototype ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["copy-data-properties"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 400} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_copy_data_properties ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["object-rest"]
+              (let [(values a as) (values (A 0) (rest 1))]
+                (return (L ^{:go/end 403} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_object_rest ag f (aget (.-Regs f) a) (vals f as)))))))
+            (case ["array-spread"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 409} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_array_spread ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["array-hole"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 412} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_array_hole ag f (aget (.-Regs f) a)) nil)))))
+            (case ["get-iterator"]
+              (let [(values s a) (values (rt/AOTStatic_get_iterator jo) (A 0))]
+                (return (L ^{:go/end 415} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_get_iterator ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["iterator-step"]
+              (let [s (rt/AOTStatic_iterator_step jo)]
+                (return (L ^{:go/end 418} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_iterator_step ag f (addr s)))))))
+            (case ["iterator-rest"]
+              (let [s (rt/AOTStatic_iterator_rest jo)]
+                (return (L ^{:go/end 421} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_iterator_rest ag f (addr s)))))))
+            (case ["iterator-close"]
+              (let [s (rt/AOTStatic_iterator_close jo)]
+                (return (L ^{:go/end 424} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_iterator_close ag f (addr s)) nil)))))
+            (case ["debugger"]
+              (return (L ^{:go/end 426} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_debugger ag f) nil))))
+            (case ["method"]
+              (let [(values s a) (values (rt/AOTStatic_method jo) (A 0))]
+                (return (L ^{:go/end 429} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_method ag f (addr s) (aget (.-Regs f) a)))))))
+            (case ["set-function-name"]
+              (let [(values s a b) (values (rt/AOTStatic_set_function_name jo) (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 435} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_set_function_name ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["super-constructor"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 438} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_super_constructor ag f (aget (.-Regs f) a)))))))
+            (case ["super-call"]
+              (let [(values s a b as) (values (rt/AOTStatic_super_call jo) (A 0) (A 1) (rest 2))]
+                (return (L ^{:go/end 443} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_super_call ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) b) (vals f as)))))))
+
+            (case ["init-fields"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 449} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_init_fields ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["new-target"]
+              (return (L ^{:go/end 451} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_new_target ag f)))))
+            (case ["callee"]
+              (return (L ^{:go/end 453} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_callee ag f)))))
+            (case ["arguments"]
+              (let [s (rt/AOTStatic_arguments jo)]
+                (return (L ^{:go/end 456} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_arguments ag f (addr s)))))))
+            (case ["class"]
+              (let [(values s r2) (values (rt/AOTStatic_class jo) (aget (.-res o) 1))]
+                (return (L ^{:go/end 463} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (let [(values c p) (rt/AOTCase_class ag f (addr s))]
+                        (aset (.-Regs f) r2 p)
+                        ^{:line 462} c))))))
+
+            (case ["class-extends"]
+              (let [(values s a r2) (values (rt/AOTStatic_class_extends jo) (A 0) (aget (.-res o) 1))]
+                (return (L ^{:go/end 470} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (let [(values c p) (rt/AOTCase_class_extends ag f (addr s) (aget (.-Regs f) a))]
+                        (aset (.-Regs f) r2 p)
+                        ^{:line 469} c))))))
+
+            (case ["class-fields"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/breaks [3] :go/end 476} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_class_fields ag f (aget (.-Regs f) a) (aget (.-Regs f) b))
+                      nil)))))
+
+            (case ["private-name"]
+              (let [s (rt/AOTStatic_private_name jo)]
+                (return (L ^{:go/end 479} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_private_name ag f (addr s)))))))
+            (case ["private-get"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/end 482} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_private_get ag f (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+            (case ["private-set"]
+              (let [(values a b d) (values (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 488} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_private_set ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["private-in"]
+              (let [(values a b) (values (A 0) (A 1))]
+                (return (L ^{:go/end 491} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_private_in ag f (aget (.-Regs f) a) (aget (.-Regs f) b)))))))
+            (case ["private-field-add"]
+              (let [(values a b d) (values (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 497} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_private_field_add ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["private-method-add"]
+              (let [(values a b d) (values (A 0) (A 1) (A 2))]
+                (return (L ^{:go/breaks [3] :go/end 503} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_private_method_add ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d))
+                      nil)))))
+
+            (case ["private-accessor-add"]
+              (let [(values a b d e) (values (A 0) (A 1) (A 2) (A 3))]
+                (return (L ^{:go/breaks [3] :go/end 509} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f]
+                      (rt/AOTCase_private_accessor_add ag f (aget (.-Regs f) a) (aget (.-Regs f) b) (aget (.-Regs f) d) (aget (.-Regs f) e))
+                      nil)))))
+
+            (case ["using"]
+              (let [(values s a) (values (rt/AOTStatic_using jo) (A 0))]
+                (return (L ^{:go/end 512} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_using ag f (addr s) (aget (.-Regs f) a)) nil)))))
+            (case ["eval"]
+              ;; a call, as call: its control too
+              (let [(values s a t as) (values (rt/AOTStatic_eval jo) (A 0) (A 1) (rest 2))]
+                (return ^{:go/end 528} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [ag (.Agent f)]
+                      (.AOTAt f jo)
+                      (let [(values v ctl) (rt/AOTCase_eval ag f (addr s) (aget (.-Regs f) a) (aget (.-Regs f) t) (vals f as))]
+                        (when (!= ctl rt/CtlNormal)
+                          (return nil ctl))
+
+                        (when (.Abrupt ag)
+                          (return nil rt/CtlThrow))
+
+                        (aset (.-Regs f) res v)
+                        (return nil rt/CtlNormal)))))))
+
+            ;; suspension (dc.capture :shots :one): jsi runs a generator's or an async function's whole body (here the core's region)
+            ;; on an iter.Pull coroutine of its own (coroStart, asyncStart); its cases suspend that coroutine and resume it, the
+            ;; value or the completion sent in as the result or the control
+            (case ["generator-start"]
+              (return (RC jo ^{:go/end 533} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_generator_start ag f)))))
+            (case ["yield"]
+              (let [(values s a) (values (rt/AOTStatic_yield jo) (A 0))]
+                (return ^{:go/end 548} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [ag (.Agent f)]
+                      (.AOTAt f jo)
+                      (let [(values v ctl) (rt/AOTCase_yield ag f (addr s) (aget (.-Regs f) a))]
+                        (when (!= ctl rt/CtlNormal)
+                          (return nil ctl))
+
+                        (when (.Abrupt ag)
+                          (return nil rt/CtlThrow))
+
+                        (aset (.-Regs f) res v)
+                        (return nil rt/CtlNormal)))))))
+
+            ;; modules (CR11-J11 (a)): the module's body jsi's case (ExecuteModule's environment and its cells) with the core's region;
+            ;; import() and import.meta leaves, the loading and linking the host's
+            (case ["module-body"]
+              (let [(values s body) (values (rt/AOTStatic_module_body jo) (R 0))]
+                (return (RC jo ^{:go/end 553} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_module_body ag f (addr s) body))))))
+            (case ["import-call"]
+              (let [(values a as) (values (A 0) (rest 1))]
+                (return (L ^{:go/end 556} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_import_call ag f (aget (.-Regs f) a) (vals f as)))))))
+            (case ["import-meta"]
+              (return (L ^{:go/end 558} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_import_meta ag f)))))
+            (case ["pending"]
+              (let [s (rt/AOTStatic_pending jo)]
+                (return (L ^{:go/end 561} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_pending ag f (addr s) (vals f (.-args o))))))))
+            (case ["await"]
+              (let [a (A 0)]
+                (return (L ^{:go/end 564} (fn ^rt/Value [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_await ag f (aget (.-Regs f) a)))))))
+            ;; regions run by jsi's case with the core's region (rt.Region): scope entry and records, enumeration, iteration's
+            ;; close, a derived constructor's exit, an optional chain, disposal
+            (case ["scope-record"]
+              (let [(values s body) (values (rt/AOTStatic_scope_record jo) (R 0))]
+                (return (RC jo ^{:go/end 569} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_scope_record ag f (addr s) body))))))
+            (case ["with"]
+              (let [(values a body) (values (A 0) (R 0))]
+                (return (RC jo ^{:go/end 572} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_with ag f (aget (.-Regs f) a) body))))))
+            (case ["iterator-guard"]
+              ;; a dc.wind of three regions, the body the second (SPEC §29.2: the before and after empty)
+              (let [(values s body) (values (rt/AOTStatic_iterator_guard jo) (R 1))]
+                (return (RC jo ^{:go/end 576} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_iterator_guard ag f (addr s) body))))))
+            (case ["for-of"]
+              (let [(values s a body) (values (rt/AOTStatic_for_of jo) (A 0) (R 0))]
+                (return (RC jo ^{:go/end 579} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_for_of ag f (addr s) (aget (.-Regs f) a) body))))))
+            (case ["dispose-scope"]
+              (let [(values s body) (values (rt/AOTStatic_dispose_scope jo) (R 1))]
+                (return (RC jo ^{:go/end 582} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_dispose_scope ag f (addr s) body))))))
+            (case ["derived-return"]
+              (let [(values a this) (values (A 0) (R 0))]
+                (return (RC jo ^{:go/end 585} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_derived_return ag f (aget (.-Regs f) a) this))))))
+            (case ["optional"]
+              (let [(values s a chain) (values (rt/AOTStatic_optional jo) (A 0) (R 0))]
+                (return ^{:go/end 597} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [ag (.Agent f)]
+                      (.AOTAt f jo)
+                      (let [(values v ctl) (rt/AOTCase_optional ag f (addr s) (aget (.-Regs f) a) chain)]
+                        (when (!= ctl rt/CtlNormal)
+                          (return nil ctl))
+
+                        (aset (.-Regs f) res v)
+                        (return nil rt/CtlNormal)))))))
+
+            ;; regions of scope entry and enumeration: jsi's case with the core's region (the slots' holes and fresh cells,
+            ;; EnumerateObjectProperties)
+            (case ["block"]
+              (let [(values s body) (values (rt/AOTStatic_block jo) (R 0))]
+                (return ^{:go/end 604} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (return nil (rt/AOTCase_block (.Agent f) f (addr s) body))))))
+
+            (case ["for-in"]
+              (let [(values s a body) (values (rt/AOTStatic_for_in jo) (A 0) (R 0))]
+                (return ^{:go/end 615} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [ag (.Agent f)]
+                      (.AOTAt f jo)
+                      (let [ctl (rt/AOTCase_for_in ag f (addr s) (aget (.-Regs f) a) body)]
+                        (when (and (== ctl rt/CtlNormal) (.Abrupt ag))
+                          (return nil rt/CtlThrow))
+
+                        (return nil ctl)))))))
+
+            ;; the core's control, the evaluator's own
+            (case ["result"]
+              (let [a (A 0)]
+                (return ^{:go/end 619} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl] (return (aget (.-Regs f) a) ctlYield)))))
+            (case ["return"]
+              (let [a (A 0)]
+                (return ^{:go/end 622} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl] (set! (.-Ret f) (aget (.-Regs f) a)) (return nil rt/CtlReturn)))))
+            (case ["throw"]
+              (let [a (A 0)]
+                (return ^{:go/end 629} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (.AOTAt f jo)
+                    (.ThrowValue (.Agent f) (aget (.-Regs f) a))
+                    (return nil rt/CtlThrow)))))
+
+            (case ["throw-error"]
+              (let [s (rt/AOTStatic_throw_error jo)]
+                (return ^{:go/end 635} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (.AOTAt f jo)
+                    (return nil (rt/AOTCase_throw_error (.Agent f) f (addr s)))))))
+
+            (case ["if" "cond"]
+              (let [(values a th el) (values (A 0) (R 0) (R 1))]
+                (return ^{:go/end 648} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [r el]
+                      (when (rt/ToBoolean (aget (.-Regs f) a))
+                        (set! r th))
+
+                      (let [(values v ctl) (r f nil)]
+                        (when (and (== ctl rt/CtlNormal) (>= res 0))
+                          (aset (.-Regs f) res v))
+
+                        (return nil ctl)))))))
+
+            (case ["and" "or" "coalesce" "default"]
+              (let [(values a rhs) (values (A 0) (R 0))]
+                (return ^{:go/end 675} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [v (aget (.-Regs f) a)
+                        ^{:line 653 :tag bool} take (zero bool)] ; the operand is the value
+                      (switch name
+                        (case ["and"]
+                          (set! take (not (rt/ToBoolean v))))
+                        (case ["or"]
+                          (set! take (rt/ToBoolean v)))
+                        (case ["coalesce"]
+                          (let [(values _ u) (assert rt/Undefined v)
+                              (values _ n) (assert rt/Null v)]
+                            (set! take (and (not u) (not n)))))
+                        (case ["default"]
+                          (let [(values _ u) (assert rt/Undefined v)]
+                            (set! take (not u)))))
+
+                      (when (not take)
+                        (let [^rt/Ctl ctl (zero rt/Ctl)]
+                          (when [(set! (values v ctl) (rhs f nil))] (!= ctl rt/CtlNormal)
+                            (return nil ctl))))
+
+
+                      (aset (.-Regs f) res v)
+                      (return nil rt/CtlNormal))))))
+
+            (case ["label"]
+              (let [(values id body) (values (conv int (assert int64 (.get (.-attrs o) "label"))) (R 0))]
+                (return ^{:go/end 684} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                    (let [(values _ ctl) (body f nil)]
+                      (when (and (== ctl rt/CtlBreak) (== (.-Target f) id))
+                        (return nil rt/CtlNormal))
+
+                      (return nil ctl))))))
+
+            (case ["break" "continue"]
+              (let [(values id ctl) (values (conv int (assert int64 (.get (.-attrs o) "label"))) rt/CtlBreak)]
+                (when (== name "continue")
+                  (set! ctl rt/CtlContinue))
+
+                (return ^{:go/end 690} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl] (set! (.-Target f) id) (return nil ctl)))))
+            (case ["loop"]
+              (when [(values b _) (assert bool (.get (.-attrs o) "copy-record"))] b
+                ;; a loop whose per-iteration environment is a run-time record (a sloppy direct eval in it): jsi's case with the
+                ;; core's regions, its record copied by rt's perIteration (unexported: J-S2-D5)
+                (let [(values s test body update) (values (rt/AOTStatic_loop jo) (R 0) (R 1) (R 2))]
+                  (return (RC jo ^{:go/end 696} (fn ^rt/Ctl [^{:tag (* rt/Agent)} ag ^{:tag (* rt/Frame)} f] (rt/AOTCase_loop ag f (addr s) test body update))))))
+
+              (let [id (conv int (assert int64 (.get (.-attrs o) "label")))
+                  (values kind _) (assert kw (.get (.-attrs o) "kind"))
+                  ^{:line 700 :tag (slice int)} per (zero (slice int))]
+                (when [(values v ok) (assert vec (.get (.-attrs o) "per-iteration"))] ok
+                  (range [_ x v]
+                    (set! per (append per (conv int (assert int64 x))))))
+
+
+                (let [(values test body update) (values (R 0) (R 1) (R 2))
+                    ^{:line 707} copyCells ^{:go/end 711} (fn [^{:tag (* rt/Frame)} f]
+                      (range [_ s per]
+                        ;; a slot of no cell is rt's fault, as its cellAt's (queue 797d, L6 of 797's review), not a Go panic
+                        (let [(values c ok) (assert (* rt/Cell) (aget (.-Slots f) s))]
+                          (when (not ok)
+                            (panic (addr (lit rt/Abort :Reason (+ "internal: slot " (strconv/Itoa s) " holds no cell")))))
+                          (aset (.-Slots f) s (addr (lit rt/Cell :V (.-V c)))))))]
+
+
+                  (return ^{:go/end 745} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                      (copyCells f)
+                      (for [first true] _ (set! first false)
+                        (when (not (and first (== kind "do-while")))
+                          (let [(values v ctl) (test f nil)]
+                            (when (!= ctl rt/CtlNormal)
+                              (return nil ctl))
+
+                            (when (and (!= v nil) (not (rt/ToBoolean v)))
+                              (return nil rt/CtlNormal))))
+
+
+                        (countStep (.Agent f))
+                        (let [(values _ ctl) (body f nil)]
+                          (switch ctl
+                            (case [rt/CtlNormal])
+                            (case [rt/CtlContinue]
+                              (when (!= (.-Target f) id)
+                                (return nil ctl)))
+
+                            (case [rt/CtlBreak]
+                              (when (== (.-Target f) id)
+                                (return nil rt/CtlNormal))
+
+                              (return nil ctl))
+                            (default
+                              (return nil ctl)))
+
+                          (copyCells f)
+                          (when [(values _ ctl) (update f nil)] (!= ctl rt/CtlNormal)
+                            (return nil ctl)))))))))
+
+
+
+            (case ["switch"]
+              (let [(values id a) (values (conv int (assert int64 (.get (.-attrs o) "label"))) (A 0))
+                  ^{:line 748} def -1]
+                (when [(values d ok) (assert int64 (.get (.-attrs o) "default"))] ok
+                  (set! def (conv int d)))
+
+                (let [rs (make (slice rt/Region) (len (.-regs o)))]
+                  (range [i (.-regs o)]
+                    (aset rs i (R i)))
+
+                  (let [n (/ (len rs) 2)]
+                    (return ^{:go/end 787} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+                        (let [from -1]
+                          (for [i 0] (and (< i n) (< from 0)) (inc! i)
+                            (when (== i def)
+                              (continue))
+
+                            (let [(values v ctl) ((aget rs (* 2 i)) f nil)]
+                              (when (!= ctl rt/CtlNormal)
+                                (return nil ctl))
+
+                              (when (rt/IsStrictlyEqual (aget (.-Regs f) a) v)
+                                (set! from i))))
+
+
+                          (when (< from 0)
+                            (set! from def))
+
+                          (when (< from 0)
+                            (return nil rt/CtlNormal))
+
+                          (for [i from] (< i n) (inc! i)
+                            (let [(values _ ctl) ((aget rs (+ (* 2 i) 1)) f nil)]
+                              (when (and (== ctl rt/CtlBreak) (== (.-Target f) id))
+                                (return nil rt/CtlNormal))
+
+                              (when (!= ctl rt/CtlNormal)
+                                (return nil ctl))))
+
+
+                          (return nil rt/CtlNormal)))))))))
+
+
+          (panic (lit refusal :class "op" :why (+ "js." name " not in the evaluator"))))))))
+
+
+
+
+^{:go/end 857} (go/method try "try: dc.prompt \"js\" (its body, then its handler given the caught value) and dc.wind (its after region on every exit of its\nbody, the pending exit resumed unless the after region exits itself: JLS's and ECMA-262's finally, CR9b-7 (a))\n" ^step [^{:tag (* comp)} c ^{:tag (* op)} o]
+  (let [j (conv string (assert kw (.get (.-attrs o) "js")))]
+    (when [(values tag _) (assert string (.get (.-attrs o) "tag"))] (!= tag "js")
+      (panic (lit refusal :class "op" :why (+ (.-name o) " tagged " tag))))
+
+    (let [prompt ^{:go/end 812} (fn ^step [^{:tag (* op)} p]
+          (when (or (!= (.-name p) "dc.prompt") (!= (len (.-regs p)) 2))
+            (panic (lit refusal :class "shape" :why "a catch not a prompt of two regions")))
+
+          (let [(values body handler) (values (.region c (aget (.-regs p) 0)) (.region c (aget (.-regs p) 1)))]
+            ^{:go/end 811} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+              (let [(values _ ctl) (body f nil)]
+                (when (== ctl rt/CtlThrow)
+                  (let [exc (.Catch (.Agent f))]
+                    (set! (values _ ctl) (handler f exc))))
+
+                (return nil ctl)))))]
+
+
+      (when (or (== j "try-catch") (== (.-name o) "dc.prompt"))
+        (return (prompt o)))
+
+      (when (or (!= (.-name o) "dc.wind") (!= (len (.-regs o)) 3))
+        (panic (lit refusal :class "shape" :why "a finally not a wind of three regions")))
+
+      (let [(values keep _) (assert bool (.get (.-attrs o) "keep-completion"))
+          ^{:line 820 :tag step} body (zero step)]
+        (if [(values hasCatch _) (assert bool (.get (.-attrs o) "catch"))] hasCatch (do
+            (when (!= (len (.-ops (aget (.-regs o) 1))) 1)
+              (panic (lit refusal :class "shape" :why "a finally's body not its catch's prompt alone")))
+
+            (set! body (prompt (aget (.-ops (aget (.-regs o) 1)) 0))))
+
+          (let [r (.region c (aget (.-regs o) 1))]
+            (set! body ^{:go/end 828} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl] (let [(values _ ctl) (r f nil)] (return nil ctl))))))
+
+        (let [(values before after) (values (.region c (aget (.-regs o) 0)) (.region c (aget (.-regs o) 2)))]
+          ^{:go/end 856} (fn [^{:tag (* rt/Frame)} f] :results [rt/Value rt/Ctl]
+            (let [ag (.Agent f)]
+              (when [(values _ ctl) (before f nil)] (!= ctl rt/CtlNormal)
+                (return nil ctl))
+
+              (let [(values _ ctl) (body f)
+                  ^{:line 837 :tag rt/Value} exc (zero rt/Value)]
+                (when (== ctl rt/CtlThrow)
+                  (set! exc (.Catch ag)))
+
+                (let [(values target ret completion) (values (.-Target f) (.-Ret f) (.-Completion f))]
+                  (when keep
+                    (set! (.-Completion f) (lit rt/Undefined)))
+
+                  (when [(values _ fctl) (after f nil)] (!= fctl rt/CtlNormal)
+                    (return nil fctl))
+
+                  (set! (values (.-Target f) (.-Ret f)) (values target ret))
+                  (when keep
+                    (set! (.-Completion f) completion))
+
+                  (when (== ctl rt/CtlThrow)
+                    (.ThrowValue ag exc))
+
+                  (return nil ctl))))))))))

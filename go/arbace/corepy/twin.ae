@@ -1,0 +1,222 @@
+;; corepy: the evaluator taken by pyi (doc/core/SPEC.md §26.9). CORE_PYTHON_UNITS names an index of units, a line an IR
+;; text (HASH TAB COUNT TAB STATE: HASH.ir its IR text, COUNT its code objects, STATE "unit" when HASH.core is its unit's text, else
+;; the lowering's refusal CLASS:WHY). Each IR text with a unit is registered with pyi's AOT (py.AotRegister): when pyi loads that
+;; text, its code objects get one native function each, which compiles its unit.python against the code object at its first call
+;; and runs it (a refusal: the code object back on pyi's loop for good). CORE_PYTHON_LOG, when set, gets a line a code object:
+;; "core QUALNAME HASH" (evaluated; HASH its IR text's) or "pyi QUALNAME CLASS WHY" (pyi's loop: the evaluator's refusal),
+;; QUALNAME one word (its spaces made _); a line
+;; an IR text without a unit, "nounit HASH CLASS WHY"; a line a registered IR text whose code objects pyi attached, at the first
+;; call of any of them, "mod HASH FILENAME" (queue 743: a text pyi loaded and did not attach, aotAttach's count of code objects not
+;; the unit's, has none); and at the end of the run, from pyi's own count (PYI_AOT_STATS), "stats native N loop M": the code
+;; objects pyi loaded with the evaluator's functions attached, and those it loaded with none (an IR text outside the index or
+;; without a unit, or whose count differs: every one of them on pyi's loop). Queue 795 (count.ae): a line a compiled code object
+;; with steps left to pyi's loop, "exec QUALNAME HASH NAME*N,...", and at the end "execs TOTAL NAME*N,..." (the instructions run by
+;; py.AotExec, by name), "toloop N" (py.AotToLoop's frames) and "tframes N" (py.AotTracedFrames: the entries into frames a tracing
+;; tool kept on pyi's loop).
+;; CORE_PYTHON_OWN=off: the evaluator's own steps (own.ae) left out, their instructions pyi's. CORE_PYTHON_DEBUG=1: what the evaluator installs on a
+;; code object, on stderr. Main is the driver: pycore IR FILE [ARGS...], FILE's program from its IR text, sys.path FILE's directory
+;; then CORE_PYTHON_PATH's; pycore --count IR... (queue 743), each IR text's code objects counted as pyi's aotAttach counts them
+;; (the code object, then its code constants', in preorder), a line each: COUNT, or "error WHY".
+(in-ns 'go.arbace.corepy) (go/file "twin.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+    [filepath "path/filepath"]
+    [strconv "strconv"]
+    [debug "runtime/debug"]
+    [strings "strings"]
+    [py "arbace/py"]])
+
+(go/var
+  [^{:tag (* os/File)} logf]
+  [^bool verbose]
+  ;; CORE_PYTHON_P4=run: CR11-P13's refusal left out (its probe: the evaluator runs the code object and finds the stack short)
+  [^bool p4Run]
+  ;; CORE_PYTHON_OWN=off (queue 795): the evaluator's own steps left out, their instructions pyi's (AotExec) as before them: the
+  ;; own operations' probe's control (python-run-sample: the probe must find them left to pyi)
+  [^bool ownOff])
+
+(go/func logLine [^string format & ^{:tag (slice any)} a]
+  (when (!= logf nil)
+    (fmt/Fprintf logf (+ format "\n") (spread a))))
+
+(go/func debugf [^string format & ^{:tag (slice any)} a]
+  (when verbose
+    (fmt/Fprintf os/Stderr (+ "corepy: " format "\n") (spread a))))
+
+(go/type module "module is an IR text's unit, read at its first code object's first call: its text and the spans of its unit.python
+operations (each parsed at its own code object's first call); its IR text's hash, and whether a call of its code objects was
+logged (\"mod\").\n" (struct
+    ^string path
+    ^string hash
+    ^bool seen
+    ^bool read
+    ^string err
+    ^{:tag (slice byte)} text
+    ^{:tag (slice int)} spans))
+
+(go/type native "native is one code object's native function: its unit, the code object it was compiled for and its program.\n" (struct
+    ^{:tag (* module)} m
+    ^int i
+    ^{:tag (* py/Code)} code
+    ^{:tag (* prog)} p))
+
+(go/method load "load reads the module's unit: the spans of its unit.python operations, in preorder.\n" [^{:tag (* module)} m]
+  (set! (.-read m) true)
+  (let [(values b err) (os/ReadFile (.-path m))]
+    (when (!= err nil)
+      (set! (.-err m) (+ "read " (.Error err)))
+      (return))
+    (set! (.-text m) b)
+    (let [fs (topForms b)
+          head (conv (slice byte) "(op [] unit.python ")]
+      (for [i 0] (< i (len fs)) (set! i + 2)
+        (when (and (<= (+ (aget fs i) (len head)) (len b)) (== (conv string (subslice b (aget fs i) (+ (aget fs i) (len head)))) (conv string head)))
+          (set! (.-spans m) (append (.-spans m) (aget fs i) (aget fs (+ i 1)))))))))
+
+(go/func logName "logName is c's qualified name as the log spells it, one word: a space made _ (queue 743: \"<generic parameters of
+f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
+  (return (strings/ReplaceAll (.-Qualname c) " " "_")))
+
+(go/method compile "compile is n's program for code object c, nil when refused (logged).\n" ^{:tag (* prog)} [^{:tag (* native)} n ^{:tag (* py/Code)} c]
+  (let [m (.-m n)]
+    (when (not (.-read m))
+      (.load m))
+    (when (!= (.-err m) "")
+      (logLine "pyi %s read %s" (logName c) (.-err m))
+      (return nil))
+    (when (>= (* 2 (.-i n)) (len (.-spans m)))
+      (logLine "pyi %s attach the unit has %d code objects" (logName c) (/ (len (.-spans m)) 2))
+      (return nil))
+    (let [(values p rf) (compileSafe (subslice (.-text m) (aget (.-spans m) (* 2 (.-i n))) (aget (.-spans m) (+ (* 2 (.-i n)) 1))) c)]
+      (when (!= rf nil)
+        (logLine "pyi %s %s %s" (logName c) (.-class rf) (strings/ReplaceAll (.-why rf) "\n" " "))
+        (return nil))
+      (logLine "core %s %s" (logName c) (.-hash m))
+      (when [x (staticExecs p)] (!= x "")
+        (logLine "exec %s %s %s" (logName c) (.-hash m) x))
+      (return p))))
+
+(go/func compileSafe "compileSafe is the unit.python operation of text read and compiled, its refusal returned.\n" [^{:tag (slice byte)} text ^{:tag (* py/Code)} c] :results [^{:tag (* prog)} p ^{:tag (* refusal)} rf]
+  (defer ((fn []
+           (when [r (recover)] (!= r nil)
+             (if [(values x ok) (assert (* refusal) r)] ok
+               (set! rf x)
+               (do
+                 (set! rf (addr (lit refusal :class "panic" :why (fmt/Sprint r))))
+                 (when verbose
+                   (set! (.-why rf) (+ (.-why rf) " " (conv string (debug/Stack)))))))))))
+  (let [(values fs err) (readForms text)]
+    (when (or (!= err nil) (!= (len fs) 1))
+      (return nil (addr (lit refusal :class "read" :why (fmt/Sprint err)))))
+    (set! p (Compile (parseOp (aget fs 0)) c))
+    (return)))
+
+(go/method call "call is the native function: the code object's program run on its frame.\n" [^{:tag (* native)} n ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
+  (when (not exitHooked)
+    (hookExit t))
+  (let [c (.-Code f)]
+    (when (not (.-seen (.-m n)))
+      (set! (.-seen (.-m n)) true)
+      (logLine "mod %s %s" (.-hash (.-m n)) (.-Filename c)))
+    (when (!= c (.-code n))
+      (set! (.-code n) c)
+      (set! (.-p n) (.compile n c))
+      (when (== (.-p n) nil)
+        (set! (.-Native c) nil)))
+    (when (== (.-p n) nil)
+      (return nil py/AotToLoop))
+    (return (.run (.-p n) t f))))
+
+(go/func register "register registers every IR text of the index CORE_PYTHON_UNITS names that has a unit (its files beside it).\n" [^string index]
+  (let [(values b err) (os/ReadFile index)
+        dir (filepath/Dir index)]
+    (when (!= err nil)
+      (fmt/Fprintf os/Stderr "corepy: %v\n" err)
+      (os/Exit 125))
+    (range [_ l (strings/Split (conv string b) "\n")]
+      (let [fs (strings/SplitN l "\t" 3)]
+        (when (== (len fs) 3)
+          (if (!= (aget fs 2) "unit")
+            (logLine "nounit %s %s" (aget fs 0) (strings/Replace (aget fs 2) ":" " " 1))
+            (let [(values ir rerr) (os/ReadFile (filepath/Join dir (+ (aget fs 0) ".ir")))
+                  (values n nerr) (strconv/Atoi (aget fs 1))]
+              (when (or (!= rerr nil) (!= nerr nil))
+                (fmt/Fprintf os/Stderr "corepy: index line %q: %v %v\n" l rerr nerr)
+                (os/Exit 125))
+              (let [m (addr (lit module :path (filepath/Join dir (+ (aget fs 0) ".core")) :hash (aget fs 0)))
+                    natives (make (slice py/NativeFunc) n)]
+                (for [i 0] (< i n) (inc! i)
+                  (let [nf (addr (lit native :m m :i i))]
+                    (aset natives i (.-call nf))))
+                (py/AotRegister "" (conv string ir) natives)))))))))
+
+(go/func countCodes "countCodes is c's code objects as aotAttach counts them: c, then its code constants' code objects, in preorder.\n" ^int [^{:tag (* py/Code)} c]
+  (let [n 1]
+    (range [_ k (.-Consts c)]
+      (when [(values co ok) (assert (* py/CodeObject) k)] ok
+        (set! n (+ n (countCodes (.-Code co))))))
+    (return n)))
+
+(go/func countMain "countMain is pycore --count IR...: each IR text's code objects (countCodes), a line each.\n" []
+  (range [_ p (subslice os/Args 2)]
+    (let [(values b err) (os/ReadFile p)]
+      (if (!= err nil)
+        (fmt/Printf "error %s\n" (strings/ReplaceAll (.Error err) "\n" " "))
+        (let [(values c rerr) (py/ReadIR (conv string b))]
+          (if (!= rerr nil)
+            (fmt/Printf "error %s\n" (strings/ReplaceAll (.Error rerr) "\n" " "))
+            (fmt/Printf "%d\n" (countCodes c)))))))
+  (os/Exit 0))
+
+(go/func logStats "logStats logs pyi's own count of the run's code objects (PYI_AOT_STATS's file sp, then removed): \"stats native N loop M\".\n" [^string sp]
+  (let [(values b err) (os/ReadFile sp)
+        nat "?"
+        lp "?"]
+    (when (!= err nil)
+      (return))
+    (set! _ (os/Remove sp))
+    (range [_ l (strings/Split (conv string b) "\n")]
+      (let [(values k v ok) (strings/Cut l " ")]
+        (when ok
+          (when (== k "native")
+            (set! nat v))
+          (when (== k "interpreted")
+            (set! lp v)))))
+    (logLine "stats native %s loop %s" nat lp)))
+
+(go/func Main "Main is pycore's main: pycore IR FILE [ARGS...], or pycore --count IR....\n" []
+  (when (and (>= (len os/Args) 2) (== (aget os/Args 1) "--count"))
+    (countMain))
+  (when (< (len os/Args) 3)
+    (fmt/Fprintln os/Stderr "usage: pycore IR FILE [ARGS...]")
+    (os/Exit 2))
+  (let [(values ir err) (os/ReadFile (aget os/Args 1))]
+    (when (!= err nil)
+      (fmt/Fprintf os/Stderr "pycore: %v\n" err)
+      (os/Exit 2))
+    (set! verbose (== (os/Getenv "CORE_PYTHON_DEBUG") "1"))
+    (set! p4Run (== (os/Getenv "CORE_PYTHON_P4") "run"))
+    (set! ownOff (== (os/Getenv "CORE_PYTHON_OWN") "off"))
+    (let [sp ""]
+      (when [lp (os/Getenv "CORE_PYTHON_LOG")] (!= lp "")
+        (let [(values lf lerr) (os/OpenFile lp (bit-or os/O_WRONLY os/O_CREATE os/O_APPEND) 0644)]
+          (when (== lerr nil)
+            (set! logf lf)
+          (logLine "start %d" (os/Getpid))
+            ;; pyi's own count of the code objects it attached and left to its loop, written at AotMain's end (a file of this
+            ;; process's own: a child pycore of the program names its own)
+            (set! sp (+ lp ".stats." (strconv/Itoa (os/Getpid))))
+            (set! _ (os/Setenv "PYI_AOT_STATS" sp)))))
+      (when [dir (os/Getenv "CORE_PYTHON_UNITS")] (!= dir "")
+        (register dir))
+      (let [file (aget os/Args 2)
+            path (lit (slice string) (filepath/Dir file))]
+        (range [_ d (strings/Split (os/Getenv "CORE_PYTHON_PATH") ":")]
+          (when (!= d "")
+            (set! path (append path d))))
+        (let [st (py/AotMain (conv string ir) file (subslice os/Args 2) path)]
+          (when (!= logf nil)
+            (logStats sp)
+            (logEnd)
+            (.Close logf))
+          (os/Exit st))))))

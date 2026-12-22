@@ -1,0 +1,81 @@
+(ns arbace.attach.haskell
+  "CR10's Haskell reader (doc/core/SPEC.md §17.11, queue 787): repr/haskell's native reader (doc/haskell/NATIVE.md, no GHC:
+  GHC 9.14.1's lexer and grammar's tables, the Haddock pass, unlit and GHC's C preprocessor natively, the GHC installation read as
+  data), its dump converted into Haskell forms (arbace.repr.haskell/convert-dump) and written as the forms file
+  bin/repr-haskell read writes (arbace.repr.haskell.write/forms-text), and its printer, as the attached server's verbs, and
+  `read-local`, the same function in process.
+
+  :read is a module {:path :file :flags :inst :hspp :full}: `:path` the module's file (an .hsc module's X.hsc, whose hsc2hs
+  output X.hs beside it is read), `:file` the name it is read under, relative to the directory the read runs in, which is the
+  path less it (the corpus's file of the module, `src/GHC/Word.hs`; absent, the path's last name, the read run in its
+  directory), `:flags` GHC's flags as the corpus plans them (absent, none: GHC2021), `:inst` the GHC installation's tree
+  (bin/repr-haskell target derive's .tmp/repr-haskell/target/derived: its LIBDIR, its sysroot/ the installation's files are
+  read under; absent, none: a module that needs no preprocessing, a module CPP turns on refused, {:class :request}, queue
+  787c), `:hspp` the directory of the hsc2hs records (X.hs.hspp.edn) of an .hsc module, `:full` mode :full (the text and the lexer's tokens with the comments, so that the print
+  is the module's text). Its value {:forms FORMS}, FORMS the forms file's forms as Arbace's reader reads them back (what
+  bin/repr-haskell print reads; the converter's literal records, arbace.repr.haskell.syntax/Lit, never leave the reader: CR10-H1),
+  with :misread when that text does not read back as the forms (the converter's check, a read's status :misread), or {:error
+  TEXT}, TEXT the messages ghc -fno-code prints for a module GHC rejects. :print {:forms FORMS} is the module's Haskell text
+  (arbace.repr.haskell.print/print-module: mode :full's the original text, or a CPP module's module view; else the braces
+  layout). No sorted map or set and no record: the forms' maps are the reader's (CR10-A15 (a), the user 2026-12-18). :inst and
+  :hspp are absolute paths, a relative one refused (queue 787c, the review's L6: the server's directory is not the client's, and
+  the read runs in the module's)."
+  (:require [arbace.repr.haskell :as rh]
+            [arbace.repr.haskell.cpp :as cpp]
+            [arbace.repr.haskell.driver :as drv]
+            [arbace.repr.haskell.native :as nv]
+            [arbace.repr.haskell.print :as pr]
+            [arbace.repr.haskell.write :as wr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [^String msg] (throw (ex-info (str "attach haskell: " msg) {:class :request})))
+
+(defn converted
+  "repr/haskell's native read of {:path :file :flags :inst :hspp :full} converted: {:forms FORMS} with the converter's own forms
+  (their literals arbace.repr.haskell.syntax/Lit records), or {:error TEXT}. read-local hands them as the forms file holds them."
+  [{:keys [path file flags inst hspp full]}]
+  (let [^String path (or path (refuse ":path names the module's file"))
+        f (java.io.File. path)
+        ^String file (or file (.getName f))
+        _ (when-not (or (= path file) (str/ends-with? path (str "/" file)))
+            (refuse (str ":file " (pr-str file) " is not the end of :path " (pr-str path))))
+        dir (let [d (subs path 0 (- (count path) (count file)))]
+              (.getAbsolutePath (java.io.File. ^String (if (= d "") "." d))))
+        _ (when-not (every? string? flags) (refuse ":flags is GHC's flags, strings"))
+        _ (doseq [[k v] [[:inst inst] [:hspp hspp]]]
+            (when (and v (not (and (string? v) (.isAbsolute (java.io.File. ^String v)))))
+              (refuse (str k " " (pr-str v) " is not an absolute path"))))
+        libdir (when inst (str/trim (slurp (str inst "/LIBDIR"))))]
+    (binding [cpp/*cwd* dir cpp/*sysroot* (when inst (str inst "/sysroot"))]
+      (let [installation (when libdir (drv/installation libdir))
+            d (try (nv/dump-text installation (vec flags) file :hspp hspp :full (boolean full))
+                   (catch Exception e
+                     (case (:class (ex-data e))
+                       :rejected {:error (:messages (ex-data e))}
+                       ;; (queue 787c, the review's L2: a NullPointerException before)
+                       :no-installation (refuse (str (.getMessage e) ": the request names no :inst"))
+                       (throw e))))]
+        (if (:error d)
+          d
+          {:forms (:forms (rh/convert-dump (read-string (str "[" (:text d) "]")) (:file d)))})))))
+
+(defn read-local
+  "repr/haskell's native read of {:path :file :flags :inst :hspp :full}: {:forms FORMS} (with :misread) or {:error TEXT}, FORMS
+  the forms file's (arbace.repr.haskell.write/forms-text's text read back, CR10-H1)."
+  [args]
+  (let [c (converted args)]
+    (if (:error c)
+      c
+      (let [forms (:forms c)
+            back (wr/read-all (wr/forms-text forms))
+            d (wr/check-read forms back)]
+        (cond-> {:forms back} d (assoc :misread (pr-str d)))))))
+
+(defn print-local
+  "repr/haskell's print of {:forms FORMS}: the module's Haskell text (mode :full's the original, else the braces layout)."
+  ^String [{:keys [forms]}]
+  (:text (pr/print-module (vec forms))))
+
+(def verbs {:read read-local :print print-local})

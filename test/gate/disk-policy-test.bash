@@ -21,6 +21,7 @@ ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 root=$here logs=$T/logs store=$T/store
 mkdir -p "$logs/plan" "$store"
+unset GATE_DISK_FLOOR   # the default floor (25 GiB) is what this test checks; bin/gate-tests sets 0 for the others
 export ARBACE_GATE_STORE=$store GATE_DISK_FREE_FILE=$T/free GATE_CACHES=none GATE_DISK_POLL=1
 . "$here/bin/lib/gate-cache.bash"
 . "$here/bin/lib/gate-run.bash"

@@ -49,7 +49,7 @@ oracle_judge_bytecode() {
   work=$oracle_work/judge-bytecode${self:+-selftest}
   rm -rf "${work:?}"; mkdir -p "$work"
   # a process a thousand cases of the record or so (its `cases:`, the manifest's first), at most ORACLE_BC_SHARDS
-  local n; n=$(sed -n 's/^cases: //p' "$dir/env.txt" | head -1); n=$(( (n + 999) / 1000 )); [ "$n" -gt "$oracle_bc_shards" ] && n=$oracle_bc_shards
+  local n; n=$(sed -n 's/^cases: //p' "$dir/env.txt" | sed -n 1p); n=$(( (n + 999) / 1000 )); [ "$n" -gt "$oracle_bc_shards" ] && n=$oracle_bc_shards
   for k in $(seq 0 $((n - 1))); do
     oracle_bc_tool rows "$oracle_stage" "$dir" "$work/rows-$k.edn" --shard "$k/$n" --threads "${REPR_MLIR_THREADS:-4}" ${only:+--only "$only"} || return 1
     rows+=("$work/rows-$k.edn")

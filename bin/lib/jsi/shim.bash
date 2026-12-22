@@ -30,36 +30,46 @@ shim_exe() { echo "${JSI_SHIM_EXE:-$shim_dir/shim}"; }
 
 shim_usage() { sed -n '7,20p' "$root/bin/lib/jsi/shim.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-# shim_key: the SHA-256 of the driver's forms, js's (the page world and WebAssembly's API among them), wai's and Go's VERSION
+# shim_key: the SHA-256 of the driver's forms, js's (the page world and WebAssembly's API among them), wai's, libm's (queue 675) and Go's VERSION
 # (the Bun host, go/arbace/js/bun, left out: JS10.1, bin/lib/jsi/bun.bash)
 # (the WHATWG classes, go/arbace/js/whatwg, left out too: JS10.6, installed by the Bun host alone so far)
 shim_key() {
   local goroot; goroot=$(jscorp_goroot)
-  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/shim.ae go/arbace/jsi/shim go/arbace/wai.ae go/arbace/wai \
+  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/shim.ae go/arbace/jsi/shim go/arbace/wai.ae go/arbace/wai go/arbace/libm.ae go/arbace/libm \
        -type f -not -path "go/arbace/js/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
     head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # shim_build: the driver built when its key changed ($JSI_SHIM_EXE: that executable instead); prints nothing
+# one build at a time under .tmp/jsi/shim/shim.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/jsi/shim/print, failed each other's, as rv64i's in GG5's fourth clean run)
+shim_current() { [ -x "$shim_dir/shim" ] && [ -d "$shim_dir/print/mod" ] && [ "$(cat "$shim_dir/key" 2>/dev/null)" = "$1" ]; }
 shim_build() {
   [ -z "${JSI_SHIM_EXE:-}" ] || return 0
-  local key goroot out=$shim_dir/print src=$shim_dir/print-root exe=$shim_dir/shim
+  local key; key=$(shim_key)
+  shim_current "$key" && return 0
+  mkdir -p "$shim_dir"
+  ( flock 9
+    shim_current "$key" && exit 0
+    rm -f "$shim_dir/key"
+    shim_build_locked && echo "$key" > "$shim_dir/key" ) 9> "$shim_dir/shim.lock"
+}
+shim_build_locked() {
+  local goroot out=$shim_dir/print src=$shim_dir/print-root exe=$shim_dir/shim
   goroot=$(jscorp_goroot)
-  key=$(shim_key)
-  if [ -x "$exe" ] && [ "$(cat "$shim_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
+  ln -s "$root/go/arbace/libm.ae" "$root/go/arbace/libm" "$src/go/arbace/" # queue 675: arbace/js/jsmath's pow
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
   rm -rf "$src/go/arbace/js/bun" "$src/go/arbace/js/bun.ae"
   rm -rf "$src/go/arbace/js/whatwg" "$src/go/arbace/js/whatwg.ae"
   ln -s "$root/go/arbace/jsi/shim.ae" "$root/go/arbace/jsi/shim" "$src/go/arbace/jsi/"
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_SHIM_GOCACHE:-$shim_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath -o "$exe.new" ./jsi/shim/)
+     "$goroot/bin/go" build -p 2 -trimpath -o "$exe.new" ./jsi/shim/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$shim_dir/key"
 }
 
 # the programs: built for js/wasm by TamaGo's go, cached by their sources' and Go's hash
@@ -112,29 +122,52 @@ shim_build_scene() {
   echo "$out"
 }
 
-# shim_run OUTDIR MODE ARGS...: one run of the driver: OUTDIR/{out,err,status}
+# shim_run OUTDIR MODE ARGS...: one run of the driver: OUTDIR/{out,err,status}; with shim_aot set (the core's twin of the
+# driver, bin/lib/core/js-shim: queue 881) its AOT counts' line (`jsi aot: ...`) is taken out of err (the whole in err.all) and
+# its counts written to OUTDIR/counts (INTERP-STATIC<TAB>INTERP-DYNAMIC<TAB>UNIT); jsi's own driver prints no such line
 shim_run() {
   local o=$1 st=0; shift
   mkdir -p "$o"
   (ulimit -v 4194304; exec timeout "${JSI_SHIM_TIMEOUT:-600}" "$(shim_exe)" "$@") > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
+  if [ -n "${shim_aot:-}" ]; then
+    mv "$o/err" "$o/err.all"; grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+    sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+  fi
 }
 
 shim_clean() { head -1 "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
 
-# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
-# another program's, for the controls; EXTRA: more of the driver's options); a row
-shim_own() {
-  local n=$1 wd=$root/test/wasm/js/${2:-$1} exe o opts=() a st want pre=() post=()
-  shift; [ $# -gt 0 ] && shift
-  exe=$(shim_build_own "$n") || { printf 'js/%s\tfail\t%s\n' "$n" "$exe"; return; }
-  o=$work/runs/$n${1:+-ctl}; rm -rf "$o"; mkdir -p "$o/scratch"
+# shim_own_run NAME OUTDIR [EXTRA...]: a program built and run through wasm_exec_node.js with its args file's options and
+# arguments (EXTRA: more of the driver's options); 1 and the build's message on stdout when it does not build (also called by
+# bin/lib/core/js-hosts for the core's twin)
+shim_own_run() {
+  local n=$1 o=$2 exe a opts=() pre=() post=()
+  shift 2
+  exe=$(shim_build_own "$n") || { echo "$exe"; return 1; }
+  rm -rf "$o"; mkdir -p "$o/scratch"
   if [ -f "$root/test/wasm/js/$n/args" ]; then
     for a in $(cat "$root/test/wasm/js/$n/args"); do opts+=("${a//SCRATCH/$o/scratch}"); done
   fi
   while [ ${#opts[@]} -gt 0 ] && [ "${opts[0]#--}" != "${opts[0]}" ]; do pre+=("${opts[0]}" "${opts[1]}"); opts=("${opts[@]:2}"); done
   post=(${opts[@]+"${opts[@]}"})
   shim_run "$o" node ${pre[@]+"${pre[@]}"} "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" ${post[@]+"${post[@]}"}
+}
+
+# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
+# another program's, for the controls; EXTRA: more of the driver's options); a row
+shim_own() {
+  local n=$1 wd=$root/test/wasm/js/${2:-$1} o msg
+  shift; [ $# -gt 0 ] && shift
+  o=$work/runs/$n${1:+-ctl}
+  msg=$(shim_own_run "$n" "$o" "$@") || { printf 'js/%s\tfail\t%s\n' "$n" "$msg"; return; }
+  shim_own_judge "$n" "$wd" "$o"
+}
+
+# shim_own_judge NAME WANT-DIR OUTDIR: the row of NAME's run in OUTDIR judged against WANT-DIR's statement (also called by
+# bin/lib/core/js-shim for the core's twin)
+shim_own_judge() {
+  local n=$1 wd=$2 o=$3 st want
   st=$(cat "$o/status")
   want=0; [ -f "$wd/want.status" ] && want=$(cat "$wd/want.status")
   if [ "$st" != "$want" ]; then
@@ -159,6 +192,13 @@ shim_test() {
   exe=$(shim_build_test) || { printf 'js/syscall_js\tfail\t%s\n' "$exe"; return; }
   o=$work/runs/syscall_js; rm -rf "$o"
   shim_run "$o" node "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" -test.v -test.count=1
+  shim_test_judge "$o"
+}
+
+# shim_test_judge OUTDIR: the rows of syscall/js's run in OUTDIR, a row a test and one for the binary (also called by
+# bin/lib/core/js-shim for the core's twin)
+shim_test_judge() {
+  local o=$1 st
   st=$(cat "$o/status")
   awk '/^--- PASS: Test/ { printf "js/syscall_js/%s\tpass\t\n", $3 }
        /^--- SKIP: Test/ { printf "js/syscall_js/%s\tskip\tskipped by the test\n", $3 }
@@ -182,6 +222,13 @@ shim_scene() {
   ln -s "$root/wasm/web/index.html" "$pg/index.html"; ln -s "$glue" "$pg/arbace.js"; ln -s "$exe" "$pg/arbace.wasm"
   frames=$(sed -n 's/^{:frames \([0-9]*\).*/\1/p' "$d/expected/frames.edn")
   shim_run "$o" page --frames "$frames" --input "$d/$input" --record "$o/frames.edn" "$@" "$pg"
+  shim_scene_judge "$o" "$shift"
+}
+
+# shim_scene_judge OUTDIR SHIFT: the scene's row of the run in OUTDIR, its frames judged by test/wasm/frames.ae against wai's
+# statements shifted by SHIFT (also called by bin/lib/core/js-shim for the core's twin)
+shim_scene_judge() {
+  local o=$1 shift=$2 d=$root/test/wasm/js/scene st
   st=$(cat "$o/status")
   [ "$st" = 0 ] || { printf 'js/scene\tfail\tstatus %s: %s\n' "$st" "$(grep -m1 . "$o/err" | cut -c1-160 | tr '\t"\\' '  /')"; return; }
   cmp -s "$o/out" "$d/want.out" || { printf 'js/scene\tfail\tstandard output differs from want.out\n'; return; }

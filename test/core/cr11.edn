@@ -1,0 +1,105 @@
+;; The operations CR11 adds (doc/core/PLAN.md, CR11; doc/core/SPEC.md §22; CR11-5 (a), the user 2026-12-17): the crops onto the
+;; core, Wasm first. An operation enters when two or more crops' heads lower to its candidate (doc/core/INVENTORY.md §9's counts,
+;; :crops here) or when it carries a crop's core semantics a call would hide; anything else is a call of the crop's runtime
+;; (CR11-6 (a): core.fn-ref {:prim [CROP NAME]} and core.call-indirect {:via :prim}). The keys are test/core/managed.edn's and
+;; test/core/flat.edn's, with :crops the candidate's crops by INVENTORY §9 (the rule's evidence). Read with the Clojure reader
+;; by arbace.kernel.control (every definition's :control mark) and arbace.kernel.wasm (the operations Wasm's lowering emits);
+;; hashed by arbace.kernel.enc for the dialects' versions (test/core/dialects.edn, a table of def-tables-own: it moves only
+;; the dialects it holds operations of). The attributes each operation takes from Wasm's instructions are SPEC.md §22.2's, from
+;; OCaml's Lambda §23.2's, from Python's IR (queue 710) §26.2's, from jsi's IR (queue 782) §29.2's.
+{:ops
+ [;; the unit
+  {:name unit.import :candidates [unit/import] :crops 12 :family :place :effects :unknown :control #{:unwind} :definition true
+   :doc "a name taken from another unit at instantiation: :module, :name, :kind (func, table, memory, global, tag), :index in its index space, :desc its type; Python's executed import (SPEC §26): :python true the module :names I names imported (its operands the level and the fromlist; :lazy F 3.15's), :from true a name taken from the operand module, :star true its public names into the frame's namespace; JavaScript's (SPEC §29): :dynamic true import(), a promise of the module namespace (its specifier's ToString may throw: #{:unwind}), :meta true import.meta"}
+  {:name unit.export :candidates [unit/export] :crops 6 :family :place :effects :unknown :control #{} :definition true
+   :doc "a definition given to other units: :name, :kind, :index"}
+  {:name unit.wasm :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "a Wasm module's item with no operation of the core (a type, a recursive group, a tag, a custom section, the names, the data count) as its form, :item; or the binary's layer, :layer (doc/wasm/SPEC.md §5): what prints the module back byte for byte (as unit.scheme and unit.clojure, the crop's own unit)"}
+  ;; the flat world
+  {:name flat.memory :candidates [flat/memory] :crops 3 :family :place :effects :unknown :control #{} :definition true
+   :doc "an address space declared: :index (a unit may hold several), :decl its limits (:min and :max in pages, :i64 64-bit addresses, :page the page size's log2); its accesses trap out of bounds (CRS9 (b)), never fault"}
+  ;; numerics
+  {:name num.bits :candidates [num/bits] :crops 10 :family :value :speculatable true :control #{}
+   :doc "bit counting and rotation by :op (:clz :ctz :popcnt :rotl :rotr) at :ty"}
+  {:name num.math :candidates [num/math] :crops 12 :family :value :speculatable true :control #{}
+   :doc "a function IEEE defines exactly by :op (:abs :neg :ceil :floor :trunc :nearest :sqrt :min :max :copysign) at :ty; NaNs as the crop's rules"}
+  {:name num.vector :candidates [num/vector] :crops 9 :family :value :control #{}
+   :doc "a SIMD operation: :shape (\"i8x16\" ... \"f64x2\", \"v128\") and :op, the lane's (:lane) or the shuffle's (:lanes); relaxed SIMD the reference interpreter's choice"}
+  ;; values and control
+  {:name core.select :candidates [core/select] :crops 12 :family :value :speculatable true :control #{}
+   :doc "the first operand when the last is nonzero, else the second, without a branch; :types the result's types when stated"}
+  ;; the managed world
+  {:name obj.box :candidates [obj/box] :crops 4 :family :value :control #{:unwind}
+   :doc "a primitive value made an immediate object (:box :i31, never traps) or taken back out of one (:unbox :i31, :signed; a null traps); OCaml's boxed numbers (CR11-8): :box/:unbox :int32, :int64, :nativeint or :float, a value put in a fresh box or read out of one; Go's (SPEC §25): :iface T a value put in an interface value of type T (its dynamic type the operand's :type; :implicit true the checker's implicit conversion)"}
+  {:name obj.array-copy :candidates [obj/array-copy] :crops 6 :family :place :effects [[:read :heap [:operand 2]] [:write :heap [:operand 0]]] :control #{:unwind}
+   :doc "elements of a managed array (or a table, :of :table) copied from another, filled (:fill true) or initialized from a segment (:from :data or :elem); out of range traps"}
+  ;; OCaml (SPEC §23, queue 703): the uniform representation's tag (CR11-8), messages, the crop's unit, the short circuits;
+  ;; scf.block (Wasm's, OCaml's) and the managed scf.switch are test/core/managed.edn's since queue 713 (CR11-U1, CR11-U2)
+  {:name obj.tag :candidates [obj/tag] :crops 9 :family :value :speculatable true :control #{}
+   :doc "a value's tag: a block's header tag; :ocaml true OCaml's Obj.tag (caml_obj_tag: 1000 an immediate, 1001 out of the heap, 1002 unaligned); :con :ordinal (Haskell's dataToTag#, SPEC §27): an evaluated constructor's ordinal in its type, from 0; JavaScript's (SPEC §29): typeof, the operand's type's name as a string"}
+  {:name obj.send :candidates [obj/send] :crops 5 :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a message sent: its operands the receiver, the message (OCaml's :kind :public a method's label hash, :self an index in the receiver's class, :cached a label with its cache), then the arguments; the method the receiver's class finds, applied :curried to the receiver and the arguments; Python's dunder protocol (SPEC §26): :msg :binary or :inplace or :compare (:op the operator), :unary, :not, :bool, :contains (:not true), :getattr, :setattr, :delattr (:names I), :getitem, :setitem, :delitem, :append, :add, :extend, :update (:of), :merge (:depth A: the container A items down the stack), :unpack (:before, :after), :iter, :aiter, :anext, :next (:end true: the end marker when exhausted), :await (:where), :enter, :aenter, :exit, :format (:conv, :spec), :len, :match-class (:n), :match-keys, :copy-without; JavaScript's (SPEC §29): an abstract operation that may run user code, :js its op (:binary and :unary with :op the operator, :get-named, :get, :set-named, :set, :delete-named, :delete with :name or the key operand and :strict, :to-numeric, :to-property-key, :to-string, :require-object-coercible, :copy-data-properties, :object-rest, :array-append, :array-spread, :array-hole, :get-iterator, :iterator-step, :iterator-rest, :iterator-close, :using, :init-fields), :super true super.x (its base obj.proto {:home true}), :private true #x in o (:js :private-in; a TypeError when o is not an object)"}
+  {:name unit.ocaml :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "an OCaml compilation unit (a Lambda program, doc/ocaml/SPEC.md §11.2): :module the unit's identifier, :size its module block's size, :required the units whose initialisation runs first, :meta the dump's; its region the initialisation, ending with the module block's unit.global-set"}
+  {:name scf.and :candidates [scf/if] :crops 13 :family :value :recursive true :control #{}
+   :doc "a short circuit in a managed region: its operand, then its region only when the operand is true (:truth :ocaml), the value the last evaluated (OCaml's &&); :truth :go Go's &&, its region an i1's; JavaScript's (SPEC §29): :truth :js && (ToBoolean)"}
+  {:name scf.or :candidates [scf/if] :crops 13 :family :value :recursive true :control #{}
+   :doc "a short circuit in a managed region: its operand, then its region only when the operand is false (:truth :ocaml), the value the last evaluated (OCaml's ||); :truth :go Go's ||; JavaScript's (SPEC §29): :truth :js || (ToBoolean)"}
+  ;; Python (SPEC §26, queue 710): pyi's IR, its blocks and branches in a managed region (CR11-10 (a)), the crop's unit
+  {:name unit.python :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "a Python code object (pyi's IR, doc/python/PYI-SPEC.md §3): its attributes the code object's fields but its instructions, its exception table, its lines and its positions (its nested code objects' constants {:code (sym S)}), :sym S its name in the unit (\"co\" the module's, \"co.I\" its constant I's); its one region the instructions as blocks (SPEC §26.1), entered by a block of no name branching to the first instruction's; run by :apply :python's binding of the frame (the slots place.get and place.set name)"}
+  {:name cf.br :candidates [cf/br] :crops 13 :family :place :effects :unknown :control #{:terminator}
+   :doc "in a managed region (CR11-10 (a)): a branch to its successor, a block of its region or of a region around it (leaving the regions between: a prompt's piece), its operands the block's arguments; :fall true a fall into the next block (no instruction of the crop's); a crop's jump carries the jump's :loc; Go's goto (SPEC §25): :go :goto :label L, no successor, a jump to its function's cf.label {:label L} in a structured body (C's goto's rule, flat.edn and cstruct.edn)"}
+  {:name cf.cond-br :candidates [cf/cond-br] :crops 8 :family :place :effects :unknown :control #{:terminator}
+   :doc "a conditional branch in a managed region (CR11-10 (a)): its first operand the condition, then the first successor's arguments and the second's, :args [N1 N2] how many each; to the first when the condition holds by :on: :true or :false (:truth :python, the operand's truth), :none or :not-none (identity with None), :exhausted (the operand an obj.send {:msg :next :end true}'s end marker); else to the second"}
+  {:name core.tuple :candidates [core/tuple] :crops 10 :family :value :control #{}
+   :doc "an immutable tuple of its operands (Python's tuple); :spread true: of its one operand's items (a list made a tuple)"}
+  ;; atomics (CR11-13 (a): wai runs one thread, so each is plain)
+  {:name conc.atomic :candidates [conc/atomic] :crops 12 :family :place :effects :unknown :control #{:unwind :suspend}
+   :doc "an atomic access by :op (:load :store :rmw with :rmw the operation, :wait, :notify, :fence), :ty and :size, sequentially consistent; a misaligned or out of bounds address traps"}
+  ;; Go (SPEC §25, queue 708): the crop's unit, the managed place (CR11-9), goroutines and channels (CR11-13 (a)), slices, maps
+  ;; and strings (CR11-5: the brief's listed operations)
+  {:name unit.go :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "a Go package's item with no operation of the core (a file's head, an import, a type, a constant) as its form, :item; :var true a package variable's declaration, its regions its initializers (each yields its values), :form its surface; :file on a file's first operation, its path"}
+  {:name place.ref :candidates [place/ref] :crops 4 :family :value :control #{}
+   :doc "a managed place (CR11-9): an object and a path, never an address: :var a variable's cell (its operand), :global a package variable by name, :deref a pointer's target (its operand non-null, obj.cast's), :field F with :path (the checker's indices through embedded fields) the field of its operand (a place, or with :deref a pointer's target), :index (:array :slice :ptr-array) its operands' element (the index in bounds, obj.cast {:bounds}'s), :key a map's entry; read by place.cell-get, written by place.cell-set"}
+  {:name obj.slice :candidates [obj/slice] :crops 1 :family :place :effects :unknown :control #{:unwind}
+   :doc "a slice (an array's window: the array, an offset, a length and a capacity) by :op: :len and :cap, :append (:spread its last operand a slice spread), :copy (its result the count), :clear (every element zero), :slice (:parts the operands given of low, high and max; out of range raises), :lit (:keys its elements' indices when keyed), :make (its operands the length and the capacity given); a nil slice its zero"}
+  {:name obj.map :candidates [obj/map] :crops 2 :family :place :effects :unknown :control #{:unwind}
+   :doc "a hash map by :op: :make (its operand the size hint when given), :lit, :len, :get (:ok true a second result, whether the key is there; a missing key the zero value), :set (a nil map raises), :delete, :clear; iteration order unspecified (scf.loop {:range :map})"}
+  {:name conc.chan :candidates [conc/chan] :crops 2 :family :place :effects :unknown :control #{:unwind :suspend}
+   :doc "a channel by :op: :make (its operand the buffer's size when given), :send (the channel, the value), :recv (:ok true a second result, false once closed and drained), :close, :len, :cap; a send or receive suspends the goroutine until its partner (CR11-13 (a): the operations; select a call of the crop's runtime, its choice an scf.switch {:on :select}); :mvar true Haskell's MVar# (SPEC §27), a channel of one place: :make empty, :recv takeMVar# (suspends while empty), :send putMVar# (suspends while full), the waiters woken first in, first out; its operands then the primop's (the State# token last, :primop its name), MVar's variants calls of hsi's table"}
+  {:name conc.spawn :candidates [conc/spawn] :crops 6 :family :place :effects :unknown :control #{:unwind}
+   :doc "a call run in a new thread of control (Go's go statement): its operands a call's (:call :func with :callee, :method with :method and :recv, :interface with :member, :indirect the callee first, :builtin), evaluated here, the call made there; no result; Haskell's fork# (:call :indirect, :primop, SPEC §27): its operands the IO action and the State# token, the action applied to a fresh token there, the new thread inheriting the masking state, its result the new thread's ThreadId#; :on true forkOn# (its first operand the capability)"}
+  {:name str.concat :candidates [str/concat] :crops 5 :family :value :control #{:unwind}
+   :doc "the strings of its operands joined in order, a string (immutable: Go's byte strings, Python's str) that may be an operand itself or new (a value: its allocation no effect, SPEC §7); Go's + (SPEC §25): never unwinds (a result too long is a fatal throw); Python's f-string's parts after format (BUILD_STRING, SPEC §26): may raise (OverflowError, MemoryError), hence :unwind (CR11-M3 (a)); JavaScript's (SPEC §29): a template literal's pieces (ToString each)"}
+  {:name str.index :candidates [str/index] :crops 3 :family :value :control #{:unwind}
+   :doc "a string's byte at an index; out of range raises (:raise)"}
+  {:name str.slice :candidates [str/slice] :crops 2 :family :value :control #{:unwind}
+   :doc "a string's substring by byte offsets, :parts the operands given of low and high; out of range raises (:raise)"}
+  {:name str.compare :candidates [str/compare] :crops 4 :family :value :speculatable true :control #{}
+   :doc "two strings compared bytewise by :op (:eq :ne :lt :le :gt :ge), an i1"}
+  {:name str.transcode :candidates [str/transcode] :crops 3 :family :value :effects [[:alloc :heap [:result 0]]] :control #{}
+   :doc "a string made from or into another representation, :from and :to (:string, :bytes, :runes, :rune): Go's conversions between strings, byte slices, rune slices and a code point (UTF-8, invalid sequences U+FFFD)"}
+  ;; Haskell (SPEC §27, queue 715): the crop's unit; its threads and MVars are conc.spawn and conc.chan above (queue 708's), each
+  ;; with Haskell's sentence (fork#, the MVar's make, take and put)
+  {:name unit.haskell :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "a Haskell module's STG (doc/haskell/STG-SPEC.md): :header the stg/module map, :data its stg/data forms as [TYCON [[CON TAG FIELD-REPS MARKS WORKER?] ...]] (each constructor's tag, CR11-8); its region the module's top-level bindings, each a unit.global-set {:name :reps} of its right-hand side's value (:rec N on the first of a recursive group of N, :string true a string literal's flat.global), a name no local binder holds read by unit.global-get; the module loaded when one of its names is first needed (hsi's loader)"}
+  ;; JavaScript (SPEC §29, queue 782): jsi's IR (doc/js/SPEC.md §11.2) onto the core, CR11-J1 to CR11-J12 (a) (the user,
+  ;; 2026-12-18); the other operations it lowers to carry JavaScript's sentence (SPEC §29.2)
+  {:name unit.js :candidates [unit/module] :crops 11 :family :place :effects :unknown :control #{} :definition true
+   :doc "a JavaScript function of a unit (jsi's js.func, doc/js/SPEC.md §11.2): its attributes jsi's (:sym, :kind, :strict, :parent, :captures, :params, :slots, :regs ...), its region the body; f0 the script's, module's or eval's body, the unit one source at one goal and strictness (CR11-J2, the header's :source :goal, :strictness and :key); each operation lowered from jsi's IR carries :js its op's name and :loc [:js START END] (SPEC §29.2)"}
+  {:name unit.global-declare :candidates [unit/var] :crops 7 :family :place :effects :unknown :control #{:unwind}
+   :doc "a script's global declarations made (GlobalDeclarationInstantiation): :functions (their closures the operands), :vars, :lets, :consts, :annexb the names; a SyntaxError (an abort to \"js\") on a collision with a lexical declaration"}
+  {:name place.lookup :candidates [place/lookup] :crops 1 :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a name, :name, resolved at run time through the records around it (CR11-J4): the scf.scope records (:record :declarative or :object, with's), the function's, the global's; read, or :write true written (:strict a ReferenceError when unresolved), :init true initialised, :typeof true read with no ReferenceError, :delete true deleted, :callee true read with its this (two results), :ref true a reference (two-phase, its :deref true read or written later), :var true a var's write from a direct eval, :annexb true Annex B's function-in-block copy; an object record's lookup may run user code (has, get, set traps and accessors)"}
+  {:name obj.property :candidates [obj/property] :crops 1 :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a property defined by its descriptor (CR11-J3; DefinePropertyOrThrow): :define :data an object literal's or a class's field (the operands the object, the key, the value), :method a method, getter or setter (:kind, :enumerable), :name a function's name set (:prefix), :fields a class's field initialiser installed"}
+  {:name obj.proto :candidates [obj/proto] :crops 1 :family :place :effects :unknown :control #{:unwind}
+   :doc "the prototype link (CR11-J3): :set true the operand's [[Prototype]] set (__proto__: in a literal), :home true a method's home object's prototype (super's base), :constructor true the derived constructor's parent constructor (super())"}
+  {:name obj.class :candidates [obj/class] :crops 10 :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a class (CR11-J3): its constructor and prototype made from the unit.js :func (:captures, :name, :computed-name, :source the class's text), the two its results; :extends true a derived class, the operand its heritage (a TypeError when not a constructor or null)"}
+  {:name core.eval :candidates [core/eval] :crops 6 :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "source evaluated at run time: :apply :js a call that may be a direct eval (its operands the callee, this and the arguments; direct when the callee is %eval%: the text a new unit at :goal :eval with the caller's records, :strict its strictness, :function, :method, :derived, :field what the caller allows, :privates its private names); :declare true an eval's declarations (EvalDeclarationInstantiation: :functions, :vars, :annexb; a SyntaxError on a collision)"}
+  {:name num.generic :candidates [num/generic] :crops 4 :family :value :control #{:unwind}
+   :doc "an operation on a number of the crop's tower, :op: JavaScript's \"inc\" and \"dec\" a Number's or a BigInt's ++ and -- (the operand ToNumeric's already)"}]}

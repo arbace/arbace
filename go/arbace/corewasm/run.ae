@@ -1,0 +1,1261 @@
+(in-ns 'go.arbace.corewasm) (go/file "run.go" :imports [
+
+
+    ^{:line 4} [wai "arbace/wai"]
+    ^{:line 5} [binary "encoding/binary"]
+    ^{:line 6} [math "math"]
+    ^{:line 7} [strconv "strconv"]])
+
+
+
+
+(go/type step "step is an operation loaded: it runs in the frame at fp of function f and gives next, a branch's depth (the labels it\nleaves, 0 the innermost around it), or one of ret, thrown and tailc.\n" (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp] [int]))
+
+(go/const
+  ^{:line 15} [^{:val -1} next -1]
+  ^{:line 16} [^{:val -2} ret -2] ; core.return: the results in the function's slots
+  ^{:line 17} [^{:val -3} thrown -3] ; an exception, curExn, past curSkip labels before a handler may take it (a delegate's)
+  ^{:line 18} [^{:val -4} tailc -4]) ; a tail call left to wai's Machine.run
+
+
+
+(go/var "curExn is the exception being thrown and curSkip the labels it passes before a handler takes it (one machine, one thread).\n"
+  ^{:line 23} [^{:tag (* wai/Exn)} curExn]
+  ^{:line 24} [^int curSkip])
+
+
+^{:go/end 34} (go/func runSteps ^int [^{:tag (slice step)} ss ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+  (range [_ s ss]
+    (when [r (s m f fp)] (!= r next)
+      (return r)))
+
+
+  ^{:line 33} next)
+
+
+
+^{:go/end 47} (go/func out "out is a label's operation's code once its region ran: next when it ends there, else one label fewer.\n" ^int [^int r]
+  (switch
+    (case [(or (== r next) (== r 0))]
+      (return next))
+    (case [(> r 0)]
+      (return (- r 1)))
+    (case [(and (== r thrown) (> curSkip 0))]
+      (dec! curSkip)))
+
+  ^{:line 46} r)
+
+
+^{:go/end 63} (go/func moveStep ^step [^{:tag (slice int)} from ^{:tag (slice int)} to]
+  (when (== (len from) 1)
+    (let [(values a d) (values (aget from 0) (aget to 0))]
+      (return ^{:go/end 56} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+          (let [st (.X_stack m)]
+            (aset st (+ fp d) (aget st (+ fp a)))
+            ^{:line 55} next)))))
+
+
+  ^{:go/end 62} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+    (let [st (.X_stack m)]
+      (move st fp from to)
+      ^{:line 61} next)))
+
+
+
+
+^{:go/end 81} (go/func move "move copies the values of slots from to slots to (each read before any is written: a loop's arguments may be its own).\n" [^{:tag (slice wai/V)} st ^int fp ^{:tag (slice int)} from ^{:tag (slice int)} to]
+  (switch (len from)
+    (case [0])
+    (case [1]
+      (aset st (+ fp (aget to 0)) (aget st (+ fp (aget from 0)))))
+    (default
+      (let [^{:tag (array 8 wai/V)} buf (zero (array 8 wai/V))
+          ^{:line 73} vs (subslice buf _ 0)]
+        (range [_ a from]
+          (set! vs (append vs (aget st (+ fp a)))))
+
+        (range [i d to]
+          (aset st (+ fp d) (aget vs i)))))))
+
+
+
+
+
+
+^{:go/end 107} (go/method Native "Native is a loaded function as wai's machine runs a function translated (wai.NativeFn): its parameters at fp, its results\nleft there.\n" ^{:tag (* wai/Exn)} [^{:tag (* fnc)} fn ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+  (.X_ensure m (+ fp (.-size fn) 16))
+  ^{:go/breaks [[7 106]]} (let [st (.X_stack m)]
+    (for [i (.-np fn)] (< i (.-nl fn)) (inc! i)
+      (aset st (+ fp i) (lit wai/V)))
+
+    (range [i a (.-args fn)]
+      (aset st (+ fp a) (aget st (+ fp i))))
+
+    (switch [r (runSteps (.-body fn) m f fp)] r
+      (case [thrown]
+        (let [e curExn]
+          (set! (values curExn curSkip) (values nil 0))
+          (return e)))
+      (case [tailc]
+        (return nil)))
+
+    (set! st (.X_stack m))
+    (range [i a (.-res fn)]
+      (aset st (+ fp i) (aget st (+ fp a))))
+
+    nil))
+
+
+
+^{:go/end 158} (go/method op "op loads one operation.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (switch (.-name o)
+    (case ["scf.block" "scf.loop" "scf.if"]
+      (return (.structured c o)))
+    (case ["dc.prompt"]
+      (return (.prompt c o)))
+    (case ["scf.break" "scf.continue"]
+      (return (.branch c o)))
+    (case ["core.return"]
+      (let [(values as err) (.use c (.-args o))]
+        (when (!= err nil)
+          (return nil err))
+
+        (let [res (.-res (.-fn c))]
+          ^{:go/breaks [2]} (return ^{:go/end 127} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (move (.X_stack m) fp as res)
+              ^{:line 126} ret)
+            nil))))
+    (case ["core.call" "core.call-indirect"]
+      (return (.call c o)))
+    (case ["core.fn-ref"]
+      (when [(values _ ok) (attr (.-attrs o) "prim")] ok
+        (when (!= (len (.-res o)) 1)
+          (return nil (refuse "prim" "core.fn-ref %d: %d results" (.-id o) (len (.-res o)))))
+
+        (aset (.-prims c) (aget (.-res o) 0) (.-attrs o))
+        (return nil nil)))
+
+    (case ["dc.abort"]
+      (when (attrBool (.-attrs o) "rethrow")
+        (let [(values l err) (.target c (attrInt (.-attrs o) "depth" 0))]
+          (when (!= err nil)
+            (return nil err))
+
+          (when (!= (.-kind l) lCatch)
+            (return nil (refuse "rethrow" "dc.abort %d: a rethrow to a label not a catch" (.-id o))))
+
+          (let [x (.-exn l)]
+            ^{:go/breaks [2]} (return ^{:go/end 151} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (set! (values curExn curSkip) (values (assert (* wai/Exn) (aget (.-Objs (.-St m)) (.-L (aget (.X_stack m) (+ fp x))))) 0))
+                ^{:line 150} thrown)
+              nil))))))
+
+
+  (when [(values s err) (.native c o)] (or (!= s nil) (!= err nil))
+    (return s err))
+
+  (.leaf c o "" (.-attrs o) (.-args o)))
+
+
+
+^{:go/end 247} (go/method structured "structured loads scf.block, scf.loop and scf.if.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [(values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (let [res (.slotsOf c (.-res o))
+        ^{:line 167 :tag int} cond (zero int)]
+      (when (== (.-name o) "scf.if")
+        (when (== (len as) 0)
+          (return nil (refuse "if" "scf.if %d: no condition" (.-id o))))
+
+        (set! (values cond as) (values (aget as (- (len as) 1)) (subslice as _ (- (len as) 1)))))
+
+      (let [^{:tag (slice (slice step))} bodies (zero (slice (slice step)))
+          ^{:line 175 :tag (slice (slice int))} args (zero (slice (slice int)))]
+        (range [_ g (.-regions o)]
+          (when (!= (len (.-args g)) (len as))
+            (return nil (refuse "region" "%s %d: %d arguments for %d operands" (.-name o) (.-id o) (len (.-args g)) (len as))))
+
+          (let [a (.slotsOf c (.-args g))
+              ^{:line 181} l (addr (lit label :kind lBlock :dst res))]
+            (when (== (.-name o) "scf.loop")
+              (set! l (addr (lit label :kind lLoop :dst a))))
+
+            (set! (.-labels c) (append (.-labels c) l))
+            (let [(values b err) (.block c g res)]
+              (set! (.-labels c) (subslice (.-labels c) _ (- (len (.-labels c)) 1)))
+              (when (!= err nil)
+                (return nil err))
+
+              (set! bodies (append bodies b))
+              (set! args (append args a)))))
+
+        (switch (.-name o)
+          (case ["scf.block"]
+            (when (!= (len bodies) 1)
+              (return nil (refuse "region" "scf.block %d: %d regions" (.-id o) (len bodies))))
+
+            (let [(values b a) (values (aget bodies 0) (aget args 0))]
+              ^{:go/breaks [2]} (return ^{:go/end 203} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (move (.X_stack m) fp as a)
+                  (out (runSteps b m f fp)))
+                nil)))
+          (case ["scf.loop"]
+            (when (!= (len bodies) 1)
+              (return nil (refuse "region" "scf.loop %d: %d regions" (.-id o) (len bodies))))
+
+            (let [(values b a) (values (aget bodies 0) (aget args 0))]
+              ^{:go/breaks [[2 217]]} (return ^{:go/end 217} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (move (.X_stack m) fp as a)
+                  (while true
+                    (let [r (runSteps b m f fp)]
+                      (when (!= r 0)
+                        (return (out r))))))
+
+
+                nil))))
+
+        (when (or (== (len bodies) 0) (> (len bodies) 2))
+          (return nil (refuse "region" "scf.if %d: %d regions" (.-id o) (len bodies))))
+
+        (let [(values t ta) (values (aget bodies 0) (aget args 0))]
+          (when (== (len bodies) 1)
+            (when (!= (len as) (len res))
+              (return nil (refuse "region" "scf.if %d: no else and other results than its parameters" (.-id o))))
+
+            ^{:go/breaks [2]} (return ^{:go/end 235} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (when (!= (conv uint32 (.-L (aget st (+ fp cond)))) 0)
+                    (move st fp as ta)
+                    (return (out (runSteps t m f fp))))
+
+                  (move st fp as res)
+                  ^{:line 234} next))
+              nil))
+
+          (let [(values e ea) (values (aget bodies 1) (aget args 1))]
+            ^{:go/breaks [2]} (return ^{:go/end 246} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (when (!= (conv uint32 (.-L (aget st (+ fp cond)))) 0)
+                    (move st fp as ta)
+                    (return (out (runSteps t m f fp))))
+
+                  (move st fp as ea)
+                  (out (runSteps e m f fp))))
+              nil)))))))
+
+
+
+(go/type catchc "catchc is a try_table's catch clause: its kind (catch, catch_ref, catch_all, catch_all_ref), tag, label's depth.\n" (struct
+    ^{:line 251 :tag bool} ref ^bool all
+    ^{:line 252 :tag int} tag
+    ^{:line 253 :tag int} depth
+    ^{:line 254 :tag (slice int)} dst))
+
+
+
+^{:go/end 397} (go/method prompt "prompt loads dc.prompt {:tag \"wasm\"}: a try_table (:catches), a legacy try (:handlers, a region each) or try ... delegate.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [(values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (when [(values v _) (attr (.-attrs o) "tag")] (or (!= v "wasm") (== (len (.-regions o)) 0))
+      (return nil (refuse "prompt" "dc.prompt %d: not Wasm's" (.-id o))))
+
+    (let [res (.slotsOf c (.-res o))
+        ;; the catches' labels are the try_table's context's, outside its own
+        ^{:line 268 :tag (slice catchc)} cs (zero (slice catchc))]
+      (when [(values v ok) (attr (.-attrs o) "catches")] ok
+        (range [_ x (assert Vec v)]
+          (let [(values l _) (assert List x)]
+            (when (< (len l) 2)
+              (return nil (refuse "prompt" "dc.prompt %d: a catch %v" (.-id o) x)))
+
+            (let [(values k _) (assert Sym (aget l 0))
+                ^{:line 276} cc (lit catchc :ref (or (== k "catch_ref") (== k "catch_all_ref")) :all (or (== k "catch_all") (== k "catch_all_ref")))
+                ^{:line 277} d (assert int64 (aget l (- (len l) 1)))]
+              (when (not (.-all cc))
+                (set! (.-tag cc) (conv int (assert int64 (aget l 1)))))
+
+              (let [(values t err) (.target c d)]
+                (when (!= err nil)
+                  (return nil err))
+
+                (set! (values (.-depth cc) (.-dst cc)) (values (conv int d) (.-dst t)))
+                (set! cs (append cs cc)))))))
+
+
+      (let [^{:tag (slice Vec)} hs (zero (slice Vec))]
+        (when [(values v ok) (attr (.-attrs o) "handlers")] ok
+          (range [_ x (assert Vec v)]
+            (set! hs (append hs (assert Vec x)))))
+
+
+        (let [delegate (conv int (attrInt (.-attrs o) "delegate" -1))]
+          (when (!= (len (.-regions o)) (+ 1 (len hs)))
+            (return nil (refuse "prompt" "dc.prompt %d: %d regions for %d handlers" (.-id o) (len (.-regions o)) (len hs))))
+
+          (let [body (aget (.-regions o) 0)]
+            (when (!= (len (.-args body)) (len as))
+              (return nil (refuse "region" "dc.prompt %d: %d arguments for %d operands" (.-id o) (len (.-args body)) (len as))))
+
+            (let [ba (.slotsOf c (.-args body))]
+              (set! (.-labels c) (append (.-labels c) (addr (lit label :kind lBlock :dst res))))
+              (let [(values b ^:assign err) (.block c body res)]
+                (set! (.-labels c) (subslice (.-labels c) _ (- (len (.-labels c)) 1)))
+                (when (!= err nil)
+                  (return nil err))
+
+                (when (> (len hs) 0)
+                  (let [exn (.slot c (+ "exn#" (strconv/FormatInt (.-id o) 10)))]
+                    (let-type [handler (struct
+                          ^{:line 313 :tag bool} all
+                          ^{:line 314 :tag int} tag
+                          ^{:line 315 :tag (slice int)} args
+                          ^{:line 316 :tag (slice step)} body)]
+
+                      (let [^{:tag (slice handler)} hl (zero (slice handler))]
+                        (range [i h hs]
+                          (let [g (aget (.-regions o) (+ 1 i))
+                              ^{:line 321} hd (lit handler :all (== (len h) 1))]
+                            (when (not (.-all hd))
+                              (set! (.-tag hd) (conv int (assert int64 (aget h 1)))))
+
+                            (set! (.-args hd) (.slotsOf c (.-args g)))
+                            (set! (.-labels c) (append (.-labels c) (addr (lit label :kind lCatch :dst res :exn exn))))
+                            (let [(values hb err) (.block c g res)]
+                              (set! (.-labels c) (subslice (.-labels c) _ (- (len (.-labels c)) 1)))
+                              (when (!= err nil)
+                                (return nil err))
+
+                              (set! (.-body hd) hb)
+                              (set! hl (append hl hd)))))
+
+                        ^{:go/breaks [2]} (return ^{:go/end 357} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                            (move (.X_stack m) fp as ba)
+                            (let [r (runSteps b m f fp)]
+                              (when (or (!= r thrown) (> curSkip 0))
+                                (return (out r)))
+
+                              (let [e curExn]
+                                (range [_ h hl]
+                                  (when (and (not (.-all h)) (!= (aget (.-Tags (.-Inst f)) (.-tag h)) (.-Tag e)))
+                                    (continue))
+
+                                  (set! curExn nil)
+                                  (let [st (.X_stack m)]
+                                    (aset st (+ fp exn) (.ExnRef m e))
+                                    (when (not (.-all h))
+                                      (range [i a (.-args h)]
+                                        (aset st (+ fp a) (aget (.-Vals e) i))))
+
+
+                                    (return (out (runSteps (.-body h) m f fp)))))
+
+                                ^{:line 356} r)))
+                          nil)))))
+
+                (when (>= delegate 0)
+                  ^{:go/breaks [2]} (return ^{:go/end 368} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (move (.X_stack m) fp as ba)
+                      (let [r (runSteps b m f fp)]
+                        (when (and (== r thrown) (== curSkip 0))
+                          (set! curSkip delegate)
+                          (return thrown))
+
+                        (out r)))
+                    nil))
+
+                ^{:go/breaks [2]} (return ^{:go/end 396} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (move (.X_stack m) fp as ba)
+                    (let [r (runSteps b m f fp)]
+                      (when (or (!= r thrown) (> curSkip 0))
+                        (return (out r)))
+
+                      (let [e curExn]
+                        (range [_ cc cs]
+                          (when (and (not (.-all cc)) (!= (aget (.-Tags (.-Inst f)) (.-tag cc)) (.-Tag e)))
+                            (continue))
+
+                          (set! curExn nil)
+                          (let [st (.X_stack m)
+                              ^{:line 383} n 0]
+                            (when (not (.-all cc))
+                              (range [_ v (.-Vals e)]
+                                (aset st (+ fp (aget (.-dst cc) n)) v)
+                                (inc! n)))
+
+
+                            (when (.-ref cc)
+                              (aset st (+ fp (aget (.-dst cc) n)) (.ExnRef m e)))
+
+                            (return (.-depth cc))))
+
+                        ^{:line 395} r)))
+                  nil)))))))))
+
+
+
+
+^{:go/end 565} (go/method branch "branch loads scf.break and scf.continue: to a block's label an exit, to a loop's its next iteration (CR11-W7 (a): br and\nbr_if to a loop are scf.continue, a plain scf.break never goes to a loop).\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [(values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (let [res (.slotsOf c (.-res o))
+        ^{:line 407} cont (== (.-name o) "scf.continue")
+        ^{:line 408} check ^{:go/breaks [[4 415]] :go/end 416} (fn ^error [^{:tag (* label)} l ^bool plain]
+          (when (and cont (!= (.-kind l) lLoop))
+            (return (refuse "continue" "scf.continue %d: to a label not a loop's" (.-id o))))
+
+          (when (and (not cont) plain (== (.-kind l) lLoop))
+            (return (refuse "break" "scf.break %d: to a loop's label" (.-id o))))
+
+          nil)]
+
+      (when (attrBool (.-attrs o) "switch")
+        (let [(values dv _) (attr (.-attrs o) "depths")
+            (values ds _) (assert Vec dv)
+            ^{:line 420} els (attrInt (.-attrs o) "else" 0)]
+          (when (== (len as) 0)
+            (return nil (refuse "break" "scf.break %d: no index" (.-id o))))
+
+          (let [(values x vs) (values (aget as (- (len as) 1)) (subslice as _ (- (len as) 1)))
+              ^{:line 425 :tag (slice int)} tds (zero (slice int))
+              ^{:line 426 :tag (slice (slice int))} dsts (zero (slice (slice int)))]
+            (range [_ d (append (append (lit Vec) (spread ds)) els)]
+              (let [(values l err) (.target c (assert int64 d))]
+                (when (!= err nil)
+                  (return nil err))
+
+                (when (!= (len (.-dst l)) (len vs))
+                  (return nil (refuse "break" "scf.break %d: %d values for %d" (.-id o) (len vs) (len (.-dst l)))))
+
+                (set! tds (append tds (conv int (assert int64 d))))
+                (set! dsts (append dsts (.-dst l)))))
+
+            (let [n (conv uint32 (- (len tds) 1))]
+              ^{:go/breaks [2]} (return ^{:go/end 447} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)
+                      ^{:line 441} i (conv uint32 (.-L (aget st (+ fp x))))]
+                    (when (>= i n)
+                      (set! i n))
+
+                    (move st fp vs (aget dsts i))
+                    (aget tds i)))
+                nil)))))
+
+      (let [d (attrInt (.-attrs o) "depth" 0)
+          (values l ^:assign err) (.target c d)]
+        (when (!= err nil)
+          (return nil err))
+
+        (let [(values dd dst) (values (conv int d) (.-dst l))
+            ^{:line 455} on (attrKw (.-attrs o) "on")]
+          (when (== on "")
+            (when [err (check l (not (attrBool (.-attrs o) "if")))] (!= err nil)
+              (return nil err))
+
+            (when (not (attrBool (.-attrs o) "if"))
+              (when (!= (len as) (len dst))
+                (return nil (refuse "break" "%s %d: %d values for %d" (.-name o) (.-id o) (len as) (len dst))))
+
+              ^{:go/breaks [2]} (return ^{:go/end 467} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (move (.X_stack m) fp as dst)
+                  ^{:line 466} dd)
+                nil))
+
+            (when (or (== (len as) 0) (!= (- (len as) 1) (len dst)) (!= (len res) (len dst)))
+              (return nil (refuse "break" "%s %d: %d values for %d" (.-name o) (.-id o) (- (len as) 1) (len dst))))
+
+            (let [(values x vs) (values (aget as (- (len as) 1)) (subslice as _ (- (len as) 1)))]
+              ^{:go/breaks [2]} (return ^{:go/end 481} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)]
+                    (when (!= (conv uint32 (.-L (aget st (+ fp x)))) 0)
+                      (move st fp vs dst)
+                      (return dd))
+
+                    (move st fp vs res)
+                    ^{:line 480} next))
+                nil)))
+
+          (when (or cont (== (len as) 0))
+            (return nil (refuse "break" "%s %d: :on %s" (.-name o) (.-id o) on)))
+
+          (let [r (aget as (- (len as) 1))]
+            (switch on
+              (case ["null"]
+                ;; the label takes the values below the reference; else the reference stays, non-null
+                (when (or (!= (len dst) (- (len as) 1)) (!= (len res) (len as)))
+                  (return nil (refuse "break" "scf.break %d: br_on_null's arity" (.-id o))))
+
+                (let [vs (subslice as _ (- (len as) 1))]
+                  ^{:go/breaks [2]} (return ^{:go/end 502} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (let [st (.X_stack m)]
+                        (when (== (.-H (aget st (+ fp r))) 0)
+                          (move st fp vs dst)
+                          (return dd))
+
+                        (move st fp as res)
+                        ^{:line 501} next))
+                    nil)))
+              (case ["non-null"]
+                (when (or (!= (len dst) (len as)) (!= (len res) (- (len as) 1)))
+                  (return nil (refuse "break" "scf.break %d: br_on_non_null's arity" (.-id o))))
+
+                (let [vs (subslice as _ (- (len as) 1))]
+                  ^{:go/breaks [2]} (return ^{:go/end 516} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (let [st (.X_stack m)]
+                        (when (!= (.-H (aget st (+ fp r))) 0)
+                          (move st fp as dst)
+                          (return dd))
+
+                        (move st fp vs res)
+                        ^{:line 515} next))
+                    nil)))
+              (case ["cast" "cast-fail"]
+                (when (or (!= (len dst) (len as)) (!= (len res) (len as)))
+                  (return nil (refuse "break" "scf.break %d: br_on_cast's arity" (.-id o))))
+
+                (let [(values tv _) (attr (.-attrs o) "cast-to")
+                    ^{:line 522} want (== on "cast")
+                    ^{:line 523 :tag int32} ht (zero int32)
+                    (values ^bool null ^bool ready) (zero bool)
+                    ^{:line 525 :tag error} rerr (zero error)]
+                  ^{:go/breaks [2]} (return ^{:go/end 541} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (when (not ready)
+                        (set! (values null ht rerr) (refType tv (.-Mod (.-Inst f))))
+                        (when (!= rerr nil)
+                          (wai/X_trap (+ "core: " (.Error rerr))))
+
+                        (set! ready true))
+
+                      (let [st (.X_stack m)]
+                        (when (== (.X_refTest m (aget st (+ fp r)) null ht) want)
+                          (move st fp as dst)
+                          (return dd))
+
+                        (move st fp as res)
+                        ^{:line 540} next))
+                    nil)))
+              (case ["cast-desc" "cast-desc-fail"]
+                ;; br_on_cast_desc_eq (custom descriptors): the reference and its descriptor; the label, or the values on, take the
+                ;; values below the descriptor
+                (when (or (< (len as) 2) (!= (len dst) (- (len as) 1)) (!= (len res) (- (len as) 1)))
+                  (return nil (refuse "break" "scf.break %d: br_on_cast_desc_eq's arity" (.-id o))))
+
+                (let [(values tv _) (attr (.-attrs o) "cast-to")
+                    (values tl _) (assert List tv)
+                    ^{:line 550} null (and (== (len tl) 3) (== (aget tl 1) (conv Sym "null")))
+                    ^{:line 551} want (== on "cast-desc")
+                    (values d vs) (values (aget as (- (len as) 1)) (subslice as _ (- (len as) 1)))]
+                  (set! r (aget vs (- (len vs) 1)))
+                  ^{:go/breaks [2]} (return ^{:go/end 562} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (let [st (.X_stack m)]
+                        (when (== (.X_descTest m (aget st (+ fp r)) (aget st (+ fp d)) null) want)
+                          (move st fp vs dst)
+                          (return dd))
+
+                        (move st fp vs res)
+                        ^{:line 561} next))
+                    nil))))
+
+            (return nil (refuse "break" "%s %d: :on %s" (.-name o) (.-id o) on))))))))
+
+
+
+^{:go/end 661} (go/method call "call loads core.call and core.call-indirect (:via :table, :ref or :prim, wai's primitives as calls: CR11-W3 (a)).\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [via (attrKw (.-attrs o) "via")]
+    (when (== via "prim")
+      (when (== (len (.-args o)) 0)
+        (return nil (refuse "prim" "core.call-indirect %d: no callee" (.-id o))))
+
+      (let [(values pa ok) (aget (.-prims c) (aget (.-args o) 0))]
+        (when (not ok)
+          (return nil (refuse "prim" "core.call-indirect %d: its callee not a core.fn-ref {:prim ...}" (.-id o))))
+
+        (let [(values pv _) (attr pa "prim")
+            (values pl _) (assert Vec pv)]
+          (when (or (!= (len pl) 2) (!= (aget pl 0) "wasm"))
+            (return nil (refuse "prim" "core.call-indirect %d: a primitive %v" (.-id o) pv)))
+
+          (return (.leaf c o (assert string (aget pl 1)) pa (subslice (.-args o) 1))))))
+
+    (let [(values as err) (.use c (.-args o))]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [res (.slotsOf c (.-res o))
+          ^{:line 590} tail (attrBool (.-attrs o) "tail")
+          ^{:line 591} size (addr (.-size (.-fn c)))
+          ^{:line 592 :tag (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^{:tag (slice wai/V)} st ^int fp] [(* wai/Func)])} callee (zero (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^{:tag (slice wai/V)} st ^int fp] [(* wai/Func)]))]
+        (switch
+          (case [(== (.-name o) "core.call")]
+            (let [i (conv int (attrInt (.-attrs o) "func" 0))]
+              (set! callee ^{:go/end 596} (fn ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^{:tag (slice wai/V)} st ^int fp] (aget (.-Funcs (.-Inst f)) i)))))
+          (case [(== via "table")]
+            (when (== (len as) 0)
+              (return nil (refuse "call" "core.call-indirect %d: no index" (.-id o))))
+
+            (let [(values t x ti) (values (conv int (attrInt (.-attrs o) "table" 0)) (conv int (attrInt (.-attrs o) "typeidx" 0)) (aget as (- (len as) 1)))]
+              (set! as (subslice as _ (- (len as) 1)))
+              (set! callee ^{:go/end 605} (fn ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^{:tag (slice wai/V)} st ^int fp]
+                  (.IndirectTarget m (aget (.-Tables (.-Inst f)) t) (aget (.-Types (.-Mod (.-Inst f))) x) (.-L (aget st (+ fp ti))))))))
+
+          (case [(== via "ref")]
+            (when (== (len as) 0)
+              (return nil (refuse "call" "core.call-indirect %d: no reference" (.-id o))))
+
+            (let [ri (aget as (- (len as) 1))]
+              (set! as (subslice as _ (- (len as) 1)))
+              (set! callee ^{:go/end 612} (fn ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^{:tag (slice wai/V)} st ^int fp] (.RefTarget m (aget st (+ fp ri)))))))
+          (default
+            (return nil (refuse "call" "%s %d: :via %s" (.-name o) (.-id o) via))))
+
+        (let [n (len as)]
+          (when tail
+            ^{:go/breaks [2]} (return ^{:go/end 630} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)
+                    ^{:line 620} g (callee m f st fp)
+                    ^{:line 621} base (+ fp @size)]
+                  (.X_ensure m (+ base n 16))
+                  (set! st (.X_stack m))
+                  (range [j a as]
+                    (aset st (+ base j) (aget st (+ fp a))))
+
+                  (copy (subslice st fp (+ fp n)) (subslice st base (+ base n)))
+                  (.X_tailTo m g)
+                  ^{:line 629} tailc))
+              nil))
+
+          ^{:go/breaks [2]} (return ^{:go/end 660} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)
+                  ^{:line 634} g (callee m f st fp)
+                  ^{:line 635} base (+ fp @size)]
+                (.X_ensure m (+ base n 16))
+                (set! st (.X_stack m))
+                (range [j a as]
+                  (aset st (+ base j) (aget st (+ fp a))))
+
+                (when (!= (.-Host g) nil)
+                  (let [args (make (slice wai/V) n)]
+                    (copy args (subslice st base (+ base n)))
+                    (let [rs (.HostCall m g args (+ base n))]
+                      (set! st (.X_stack m))
+                      (range [j r res]
+                        (aset st (+ fp r) (aget rs j)))
+
+                      (return next))))
+
+                (when [e (.X_run m g base)] (!= e nil)
+                  (set! (values curExn curSkip) (values e 0))
+                  (return thrown))
+
+                (set! st (.X_stack m))
+                (range [j r res]
+                  (aset st (+ fp r) (aget st (+ base j))))
+
+                ^{:line 659} next))
+            nil))))))
+
+
+
+
+^{:go/end 787} (go/method native "native loads the operations the evaluator runs itself: constants, locals, globals, integers' arithmetic, comparisons and\nconversions, the trapping ones by their :msg (CR11-11 (a)), integer loads and stores, select; nil for the others.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [a (.-attrs o)
+      ^{:line 667} ty (attrSym a "ty")]
+    ;; the floats, bulk memory and the tables are the evaluator's own (CR11-W18 (a)), each with its instruction's operands
+    ;; and results, else refused (CR11-W15 (a))
+    (when (own o)
+      (let [(values k nr) (shape o)]
+        (when (or (!= (len (.-args o)) k) (!= (len (.-res o)) nr))
+          (return nil (refuse "own" "%s %d: %d operands and %d results, not its instruction's %d and %d" (.-name o) (.-id o) (len (.-args o)) (len (.-res o)) k nr)))))
+
+    (switch (.-name o)
+      (case ["core.const"]
+        (when (or (!= (len (.-res o)) 1) (!= (len (.-args o)) 0) (!= (len (.-regions o)) 0))
+          (return nil nil))
+
+        (let [^wai/V v (zero wai/V)]
+          (switch
+            (case [(attrBool a "null")])
+            (case [(== ty "i32")]
+              (set! (.-L v) (conv uint64 (conv uint32 (attrInt a "value" 0)))))
+            (case [(== ty "i64")]
+              (set! (.-L v) (conv uint64 (attrInt a "value" 0))))
+            (case [(or (== ty "f32") (== ty "f64"))]
+              (set! (.-L v) (conv uint64 (attrInt a "bits" 0)))
+              (when (== ty "f32")
+                (set! (.-L v) bit-and 0xffffffff)))
+
+            (default
+              (return nil nil)))
+
+          (let [r (.slot c (aget (.-res o) 0))]
+            ^{:go/breaks [2]} (return ^{:go/end 692} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (aset (.X_stack m) (+ fp r) v)
+                ^{:line 691} next)
+              nil))))
+      (case ["place.get"]
+        (let [i (conv int (attrInt a "local" 0))]
+          (when (>= i (.-nl (.-fn c)))
+            (return nil (refuse "local" "place.get %d: local %d of %d" (.-id o) i (.-nl (.-fn c)))))
+
+          (let [r (.slot c (aget (.-res o) 0))]
+            ^{:go/breaks [2]} (return ^{:go/end 703} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (aget st (+ fp i)))
+                  ^{:line 702} next))
+              nil))))
+      (case ["place.set"]
+        (let [(values as err) (.use c (.-args o))]
+          (when (!= err nil)
+            (return nil err))
+
+          (let [(values i x) (values (conv int (attrInt a "local" 0)) (aget as 0))]
+            (when (>= i (.-nl (.-fn c)))
+              (return nil (refuse "local" "place.set %d: local %d of %d" (.-id o) i (.-nl (.-fn c)))))
+
+            (when (attrBool a "tee")
+              (let [r (.slot c (aget (.-res o) 0))]
+                ^{:go/breaks [2]} (return ^{:go/end 720} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp i) (aget st (+ fp x)))
+                      (aset st (+ fp r) (aget st (+ fp x)))
+                      ^{:line 719} next))
+                  nil)))
+
+            ^{:go/breaks [2]} (return ^{:go/end 726} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp i) (aget st (+ fp x)))
+                  ^{:line 725} next))
+              nil))))
+      (case ["unit.global-get"]
+        (let [i (conv int (attrInt a "global" 0))
+            ^{:line 729} r (.slot c (aget (.-res o) 0))]
+          ^{:go/breaks [2]} (return ^{:go/end 733} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (aset (.X_stack m) (+ fp r) (.-Val (aget (.-Globals (.-Inst f)) i)))
+              ^{:line 732} next)
+            nil)))
+      (case ["unit.global-set"]
+        (let [(values as err) (.use c (.-args o))]
+          (when (!= err nil)
+            (return nil err))
+
+          (let [(values i x) (values (conv int (attrInt a "global" 0)) (aget as 0))]
+            ^{:go/breaks [2]} (return ^{:go/end 743} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (set! (.-Val (aget (.-Globals (.-Inst f)) i)) (aget (.X_stack m) (+ fp x)))
+                ^{:line 742} next)
+              nil))))
+      (case ["core.nop"]
+        (when [(values _ err) (.use c (.-args o))] (!= err nil)
+          (return nil err))
+
+        (return ^{:go/end 748} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp] next) nil))
+      (case ["core.select"]
+        (let [(values as err) (.use c (.-args o))]
+          (when (!= err nil)
+            (return nil err))
+
+          (when (or (!= (len as) 3) (!= (len (.-res o)) 1))
+            (return nil (refuse "select" "core.select %d" (.-id o))))
+
+          (let [(values x y z r) (values (aget as 0) (aget as 1) (aget as 2) (.slot c (aget (.-res o) 0)))]
+            ^{:go/breaks [2]} (return ^{:go/end 766} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (if (!= (conv uint32 (.-L (aget st (+ fp z)))) 0)
+                    (aset st (+ fp r) (aget st (+ fp x)))
+
+                    (aset st (+ fp r) (aget st (+ fp y))))
+
+                  ^{:line 765} next))
+              nil))))
+      (case ["core.trap"]
+        (let [(values msg ok) (attr a "msg")
+            (values s _) (assert string msg)]
+          (when (not ok)
+            (return nil (refuse "trap" "core.trap %d: no :msg" (.-id o))))
+
+          ^{:go/breaks [2]} (return ^{:go/end 776} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (wai/X_trap s)
+              ^{:line 775} next)
+            nil)))
+      (case ["num.int"]
+        (return (.numInt c o ty)))
+      (case ["num.cmp"]
+        (return (.numCmp c o ty)))
+      (case ["num.conv"]
+        (return (.numConv c o ty)))
+      (case ["num.float" "num.math"]
+        (return (.numFloat c o ty)))
+      (case ["flat.copy"]
+        (return (.memOp c o)))
+      (case ["obj.array-get" "obj.array-set" "obj.array-len" "obj.array-copy"]
+        (when (own o)
+          (return (.tableOp c o))))
+      (case ["flat.load" "flat.store"]
+        (return (.flat c o ty))))
+
+    (return nil nil)))
+
+
+^{:go/end 798} (go/func msgs ^{:tag (slice string)} [^Map a]
+  (let [(values v _) (attr a "msg")
+      (values l _) (assert Vec v)
+      ^{:line 792 :tag (slice string)} out (zero (slice string))]
+    (range [_ x l]
+      (let [(values s _) (assert string x)]
+        (set! out (append out s))))
+
+    ^{:line 797} out))
+
+
+^{:go/end 948} (go/method numInt [^{:tag (* lc)} c ^{:tag (* op)} o ^string ty] :results [step error]
+  (let [a (.-attrs o)]
+    (when (or ^:go/paren (and (!= ty "i32") (!= ty "i64")) (!= (len (.-args o)) 2) (!= (len (.-res o)) 1))
+      (return nil nil))
+
+    (let [(values as err) (.use c (.-args o))]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [(values x y) (values (aget as 0) (aget as 1))
+          ^{:line 810} opn (attrKw a "op")
+          (values sg hasSg) (attr a "signed")
+          ^{:line 812} signed (and hasSg (== sg true))
+          (values ^string zmsg ^string omsg) (zero string)]
+        (when [ms (msgs a)] (> (len ms) 0)
+          (set! zmsg (aget ms 0))
+          (when (> (len ms) 1)
+            (set! omsg (aget ms 1))))
+
+
+        (switch opn
+          (case ["div" "rem"]
+            (when (or (== zmsg "") ^:go/paren (and (== opn "div") signed (== omsg "")))
+              (return nil (refuse "trap" "num.int %d: %s without its :msg" (.-id o) opn)))))
+
+
+        (let [^{:tag (func [^uint32 a ^uint32 b] [uint32])} f32 (zero (func [^uint32 a ^uint32 b] [uint32]))
+            ^{:line 827 :tag (func [^uint64 a ^uint64 b] [uint64])} f64 (zero (func [^uint64 a ^uint64 b] [uint64]))]
+          (switch opn
+            (case ["add"]
+              (set! (values f32 f64) (values ^{:go/end 830} (fn ^uint32 [^uint32 a ^uint32 b] (+ a b)) ^{:go/end 830} (fn ^uint64 [^uint64 a ^uint64 b] (+ a b)))))
+            (case ["sub"]
+              (set! (values f32 f64) (values ^{:go/end 832} (fn ^uint32 [^uint32 a ^uint32 b] (- a b)) ^{:go/end 832} (fn ^uint64 [^uint64 a ^uint64 b] (- a b)))))
+            (case ["mul"]
+              (set! (values f32 f64) (values ^{:go/end 834} (fn ^uint32 [^uint32 a ^uint32 b] (* a b)) ^{:go/end 834} (fn ^uint64 [^uint64 a ^uint64 b] (* a b)))))
+            (case ["and"]
+              (set! (values f32 f64) (values ^{:go/end 836} (fn ^uint32 [^uint32 a ^uint32 b] (bit-and a b)) ^{:go/end 836} (fn ^uint64 [^uint64 a ^uint64 b] (bit-and a b)))))
+            (case ["or"]
+              (set! (values f32 f64) (values ^{:go/end 838} (fn ^uint32 [^uint32 a ^uint32 b] (bit-or a b)) ^{:go/end 838} (fn ^uint64 [^uint64 a ^uint64 b] (bit-or a b)))))
+            (case ["xor"]
+              (set! (values f32 f64) (values ^{:go/end 840} (fn ^uint32 [^uint32 a ^uint32 b] (bit-xor a b)) ^{:go/end 840} (fn ^uint64 [^uint64 a ^uint64 b] (bit-xor a b)))))
+            (case ["shl"]
+              (set! (values f32 f64) (values ^{:go/end 842} (fn ^uint32 [^uint32 a ^uint32 b] (<< a (bit-and b 31))) ^{:go/end 842} (fn ^uint64 [^uint64 a ^uint64 b] (<< a (bit-and b 63))))))
+            (case ["shr"]
+              (if signed (do
+                  (set! f32 ^{:go/end 845} (fn ^uint32 [^uint32 a ^uint32 b] (conv uint32 (>> (conv int32 a) (bit-and b 31)))))
+                  (set! f64 ^{:go/end 846} (fn ^uint64 [^uint64 a ^uint64 b] (conv uint64 (>> (conv int64 a) (bit-and b 63))))))
+
+                (set! (values f32 f64) (values ^{:go/end 848} (fn ^uint32 [^uint32 a ^uint32 b] (>> a (bit-and b 31))) ^{:go/end 848} (fn ^uint64 [^uint64 a ^uint64 b] (>> a (bit-and b 63)))))))
+
+            (case ["div"]
+              (if signed (do
+                  (set! f32 ^{:go/end 860} (fn ^uint32 [^uint32 a ^uint32 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (when (and (== a 0x80000000) (== b 0xffffffff))
+                        (wai/X_trap omsg))
+
+                      (conv uint32 (/ (conv int32 a) (conv int32 b)))))
+
+                  (set! f64 ^{:go/end 869} (fn ^uint64 [^uint64 a ^uint64 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (when (and (== a (<< 1 63)) (== b math/MaxUint64))
+                        (wai/X_trap omsg))
+
+                      (conv uint64 (/ (conv int64 a) (conv int64 b))))))
+
+                (do
+                  (set! f32 ^{:go/end 876} (fn ^uint32 [^uint32 a ^uint32 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (/ a b)))
+
+                  (set! f64 ^{:go/end 882} (fn ^uint64 [^uint64 a ^uint64 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (/ a b))))))
+
+
+            (case ["rem"]
+              (if signed (do
+                  (set! f32 ^{:go/end 894} (fn ^uint32 [^uint32 a ^uint32 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (when (== b 0xffffffff)
+                        (return 0))
+
+                      (conv uint32 (% (conv int32 a) (conv int32 b)))))
+
+                  (set! f64 ^{:go/end 903} (fn ^uint64 [^uint64 a ^uint64 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (when (== b math/MaxUint64)
+                        (return 0))
+
+                      (conv uint64 (% (conv int64 a) (conv int64 b))))))
+
+                (do
+                  (set! f32 ^{:go/end 910} (fn ^uint32 [^uint32 a ^uint32 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (% a b)))
+
+                  (set! f64 ^{:go/end 916} (fn ^uint64 [^uint64 a ^uint64 b]
+                      (when (== b 0)
+                        (wai/X_trap zmsg))
+
+                      (% a b))))))
+
+
+            (default
+              (return nil nil)))
+
+          (let [r (.slot c (aget (.-res o) 0))]
+            (when (== ty "i32")
+              (when (== opn "add")
+                ^{:go/breaks [2]} (return ^{:go/end 928} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (lit wai/V :L (conv uint64 (+ (conv uint32 (.-L (aget st (+ fp x)))) (conv uint32 (.-L (aget st (+ fp y))))))))
+                      ^{:line 927} next))
+                  nil))
+
+              (when (== opn "sub")
+                ^{:go/breaks [2]} (return ^{:go/end 935} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (lit wai/V :L (conv uint64 (- (conv uint32 (.-L (aget st (+ fp x)))) (conv uint32 (.-L (aget st (+ fp y))))))))
+                      ^{:line 934} next))
+                  nil))
+
+              ^{:go/breaks [2]} (return ^{:go/end 941} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)]
+                    (aset st (+ fp r) (lit wai/V :L (conv uint64 (f32 (conv uint32 (.-L (aget st (+ fp x)))) (conv uint32 (.-L (aget st (+ fp y))))))))
+                    ^{:line 940} next))
+                nil))
+
+            ^{:go/breaks [2]} (return ^{:go/end 947} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (lit wai/V :L (f64 (.-L (aget st (+ fp x))) (.-L (aget st (+ fp y))))))
+                  ^{:line 946} next))
+              nil)))))))
+
+
+^{:go/end 955} (go/func b2v ^wai/V [^bool b]
+  (when b
+    (return (lit wai/V :L 1)))
+
+  (lit wai/V))
+
+
+^{:go/end 1049} (go/method numCmp [^{:tag (* lc)} c ^{:tag (* op)} o ^string ty] :results [step error]
+  (let [a (.-attrs o)]
+    (when (or (== ty "f32") (== ty "f64"))
+      (return (.numFCmp c o ty)))
+
+    (when (or (and (!= ty "i32") (!= ty "i64")) (!= (len (.-res o)) 1))
+      (return nil nil))
+
+    (let [(values as err) (.use c (.-args o))]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [pred (attrKw a "pred")
+          (values sg _) (attr a "signed")
+          ^{:line 968} signed (== sg true)]
+        (when (== pred "eqz")
+          (when (!= (len as) 1)
+            (return nil nil))
+
+          (let [(values x r) (values (aget as 0) (.slot c (aget (.-res o) 0)))
+              ^{:line 974} mask (conv uint64 math/MaxUint64)]
+            (when (== ty "i32")
+              (set! mask 0xffffffff))
+
+            ^{:go/breaks [2]} (return ^{:go/end 982} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (b2v (== (bit-and (.-L (aget st (+ fp x))) mask) 0)))
+                  ^{:line 981} next))
+              nil)))
+
+        (when (!= (len as) 2)
+          (return nil nil))
+
+        (let [(values x y) (values (aget as 0) (aget as 1))
+            ^{:line 988 :tag (func [^uint64 a ^uint64 b] [bool])} cmp (zero (func [^uint64 a ^uint64 b] [bool]))]
+          (switch pred
+            (case ["eq"]
+              (set! cmp ^{:go/end 991} (fn ^bool [^uint64 a ^uint64 b] (== a b))))
+            (case ["ne"]
+              (set! cmp ^{:go/end 993} (fn ^bool [^uint64 a ^uint64 b] (!= a b))))
+            (case ["lt"]
+              (set! cmp ^{:go/end 995} (fn ^bool [^uint64 a ^uint64 b] (< a b)))
+              (when signed
+                (set! cmp ^{:go/end 997} (fn ^bool [^uint64 a ^uint64 b] (< (conv int64 a) (conv int64 b))))))
+
+            (case ["gt"]
+              (set! cmp ^{:go/end 1000} (fn ^bool [^uint64 a ^uint64 b] (> a b)))
+              (when signed
+                (set! cmp ^{:go/end 1002} (fn ^bool [^uint64 a ^uint64 b] (> (conv int64 a) (conv int64 b))))))
+
+            (case ["le"]
+              (set! cmp ^{:go/end 1005} (fn ^bool [^uint64 a ^uint64 b] (<= a b)))
+              (when signed
+                (set! cmp ^{:go/end 1007} (fn ^bool [^uint64 a ^uint64 b] (<= (conv int64 a) (conv int64 b))))))
+
+            (case ["ge"]
+              (set! cmp ^{:go/end 1010} (fn ^bool [^uint64 a ^uint64 b] (>= a b)))
+              (when signed
+                (set! cmp ^{:go/end 1012} (fn ^bool [^uint64 a ^uint64 b] (>= (conv int64 a) (conv int64 b))))))
+
+            (default
+              (return nil nil)))
+
+          (let [r (.slot c (aget (.-res o) 0))]
+            (when (== ty "i32")
+              ;; i32's values as 64-bit ones of the same order: signed, sign-extended
+              (let [ext ^{:go/end 1020} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 v)))]
+                (when signed
+                  (set! ext ^{:go/end 1022} (fn ^uint64 [^uint64 v] (conv uint64 (conv int64 (conv int32 (conv uint32 v)))))))
+
+                (when (== pred "eq")
+                  ^{:go/breaks [2]} (return ^{:go/end 1029} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (let [st (.X_stack m)]
+                        (aset st (+ fp r) (b2v (== (conv uint32 (.-L (aget st (+ fp x)))) (conv uint32 (.-L (aget st (+ fp y)))))))
+                        ^{:line 1028} next))
+                    nil))
+
+                (when (and (== pred "lt") (not signed))
+                  ^{:go/breaks [2]} (return ^{:go/end 1036} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                      (let [st (.X_stack m)]
+                        (aset st (+ fp r) (b2v (< (conv uint32 (.-L (aget st (+ fp x)))) (conv uint32 (.-L (aget st (+ fp y)))))))
+                        ^{:line 1035} next))
+                    nil))
+
+                ^{:go/breaks [2]} (return ^{:go/end 1042} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (b2v (cmp (ext (.-L (aget st (+ fp x)))) (ext (.-L (aget st (+ fp y)))))))
+                      ^{:line 1041} next))
+                  nil)))
+
+            ^{:go/breaks [2]} (return ^{:go/end 1048} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (b2v (cmp (.-L (aget st (+ fp x))) (.-L (aget st (+ fp y))))))
+                  ^{:line 1047} next))
+              nil)))))))
+
+
+
+^{:go/end 1060} (go/func truncChk "truncChk is wai's truncation check with the operation's own messages: ms[0] out of range, ms[1] NaN.\n" ^float64 [^float64 f ^float64 lo ^float64 hi ^{:tag (slice string)} ms]
+  (when (!= f f)
+    (wai/X_trap (aget ms 1)))
+
+  (when (not (and (> f lo) (< f hi)))
+    (wai/X_trap (aget ms 0)))
+
+  (math/Trunc f))
+
+
+^{:go/end 1125} (go/method numConv [^{:tag (* lc)} c ^{:tag (* op)} o ^string ty] :results [step error]
+  (let [a (.-attrs o)]
+    (when (or (!= (len (.-args o)) 1) (!= (len (.-res o)) 1))
+      (return nil nil))
+
+    (let [from (attrSym a "from")
+        (values sg hasSg) (attr a "signed")
+        ^{:line 1069} signed (== sg true)
+        ^{:line 1070 :tag (func [^uint64 v] [uint64])} fn (zero (func [^uint64 v] [uint64]))]
+      (switch (attrKw a "op")
+        (case ["wrap"]
+          (when (and (== ty "i32") (== from "i64"))
+            (set! fn ^{:go/end 1074} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 v))))))
+
+        (case ["extend"]
+          (when (and (== ty "i64") (== from "i32") hasSg)
+            (if signed
+              (set! fn ^{:go/end 1079} (fn ^uint64 [^uint64 v] (conv uint64 (conv int64 (conv int32 (conv uint32 v))))))
+
+              (set! fn ^{:go/end 1081} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 v)))))))
+
+
+        (case ["trunc"]
+          (let [ms (msgs a)]
+            (when (!= (len ms) 2)
+              (return nil (refuse "trap" "num.conv %d: trunc without its two :msg" (.-id o))))
+
+            (let [fl ^{:go/end 1089} (fn ^float64 [^uint64 v] (math/Float64frombits v))]
+              (when (== from "f32")
+                (set! fl ^{:go/end 1091} (fn ^float64 [^uint64 v] (conv float64 (math/Float32frombits (conv uint32 v))))))
+
+              (switch
+                (case [(and (== ty "i32") signed (== from "f32"))]
+                  (set! fn ^{:go/end 1095} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 (conv int32 (truncChk (fl v) -2.147483904E9 2.147483648E9 ms)))))))
+                (case [(and (== ty "i32") signed)]
+                  (set! fn ^{:go/end 1097} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 (conv int32 (truncChk (fl v) -2.147483649E9 2.147483648E9 ms)))))))
+                (case [(== ty "i32")]
+                  (set! fn ^{:go/end 1099} (fn ^uint64 [^uint64 v] (conv uint64 (conv uint32 (truncChk (fl v) -1.0 4.294967296E9 ms))))))
+                (case [(and (== ty "i64") signed (== from "f32"))]
+                  (set! fn ^{:go/end 1103} (fn ^uint64 [^uint64 v]
+                      (conv uint64 (conv int64 (truncChk (fl v) -9223373136366403584.0M 9223372036854775808.0M ms))))))
+
+                (case [(and (== ty "i64") signed)]
+                  (set! fn ^{:go/end 1107} (fn ^uint64 [^uint64 v]
+                      (conv uint64 (conv int64 (truncChk (fl v) -9223372036854777856.0M 9223372036854775808.0M ms))))))
+
+                (case [(== ty "i64")]
+                  (set! fn ^{:go/end 1109} (fn ^uint64 [^uint64 v] (conv uint64 (truncChk (fl v) -1.0 18446744073709551616.0M ms)))))))))
+
+        ;; the others the floats' (float.go, CR11-W18 (a))
+        (default
+          (set! fn (convOf (attrKw a "op") ty from signed (attrInt a "width" 0)))))
+
+
+      (when (== fn nil)
+        (return nil nil))
+
+      (let [(values as err) (.use c (.-args o))]
+        (when (!= err nil)
+          (return nil err))
+
+        (let [(values x r) (values (aget as 0) (.slot c (aget (.-res o) 0)))]
+          ^{:go/breaks [2]} (return ^{:go/end 1124} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)]
+                (aset st (+ fp r) (lit wai/V :L (go/call fn (.-L (aget st (+ fp x))))))
+                ^{:line 1123} next))
+            nil))))))
+
+
+
+^{:go/end 1209} (go/method flat "flat loads an integer's (and a float's, as bits) load and store of linear memory, through wai's bounds (Memory.X_at).\n" [^{:tag (* lc)} c ^{:tag (* op)} o ^string ty] :results [step error]
+  (let [a (.-attrs o)]
+    (when [(values _ ok) (attr a "op")] (or ok (== ty "v128"))
+      (return nil nil))
+
+    (let [size (attrInt a "size" 0)]
+      (when (== size 0)
+        (switch ty
+          (case ["i32" "f32"]
+            (set! size 4))
+          (case ["i64" "f64"]
+            (set! size 8))
+          (default
+            (return nil nil))))
+
+
+      (let [(values mi off) (values (conv int (attrInt a "memory" 0)) (conv uint64 (attrInt a "offset" 0)))
+          (values as err) (.use c (.-args o))]
+        (when (!= err nil)
+          (return nil err))
+
+        (let [n (conv uint64 size)]
+          (when (== (.-name o) "flat.store")
+            (when (!= (len as) 2)
+              (return nil (refuse "flat" "flat.store %d" (.-id o))))
+
+            (let [(values p v) (values (aget as 0) (aget as 1))]
+              ^{:go/breaks [2]} (return ^{:go/end 1169} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)
+                      ^{:line 1157} b (.X_at (aget (.-Mems (.-Inst f)) mi) (.-L (aget st (+ fp p))) off n)]
+                    (switch n
+                      (case [1]
+                        (aset b 0 (conv byte (.-L (aget st (+ fp v))))))
+                      (case [2]
+                        (.PutUint16 binary/LittleEndian b (conv uint16 (.-L (aget st (+ fp v))))))
+                      (case [4]
+                        (.PutUint32 binary/LittleEndian b (conv uint32 (.-L (aget st (+ fp v))))))
+                      (default
+                        (.PutUint64 binary/LittleEndian b (.-L (aget st (+ fp v))))))
+
+                    ^{:line 1168} next))
+                nil)))
+
+          (when (or (!= (len as) 1) (!= (len (.-res o)) 1))
+            (return nil (refuse "flat" "flat.load %d" (.-id o))))
+
+          (let [(values sg hasSg) (attr a "signed")
+              ^{:line 1175} signed (and hasSg (== sg true))
+              (values p r) (values (aget as 0) (.slot c (aget (.-res o) 0)))
+              ^{:line 1177 :tag (func [^uint64 v] [uint64])} ext (zero (func [^uint64 v] [uint64]))]
+            (switch
+              (case [(not signed)]
+                (set! ext ^{:go/end 1180} (fn ^uint64 [^uint64 v] v)))
+              (case [(== n 1)]
+                (set! ext ^{:go/end 1182} (fn ^uint64 [^uint64 v] (conv uint64 (conv int64 (conv int8 v))))))
+              (case [(== n 2)]
+                (set! ext ^{:go/end 1184} (fn ^uint64 [^uint64 v] (conv uint64 (conv int64 (conv int16 v))))))
+              (default
+                (set! ext ^{:go/end 1186} (fn ^uint64 [^uint64 v] (conv uint64 (conv int64 (conv int32 v)))))))
+
+            (let [mask (conv uint64 math/MaxUint64)]
+              (when (== ty "i32")
+                (set! mask 0xffffffff))
+
+              ^{:go/breaks [2]} (return ^{:go/end 1208} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)
+                      ^{:line 1194} b (.X_at (aget (.-Mems (.-Inst f)) mi) (.-L (aget st (+ fp p))) off n)
+                      ^{:line 1195 :tag uint64} v (zero uint64)]
+                    (switch n
+                      (case [1]
+                        (set! v (conv uint64 (aget b 0))))
+                      (case [2]
+                        (set! v (conv uint64 (.Uint16 binary/LittleEndian b))))
+                      (case [4]
+                        (set! v (conv uint64 (.Uint32 binary/LittleEndian b))))
+                      (default
+                        (set! v (.Uint64 binary/LittleEndian b))))
+
+                    (aset st (+ fp r) (lit wai/V :L (bit-and (ext v) mask)))
+                    ^{:line 1207} next))
+                nil))))))))
+
+
+
+^{:go/end 1220} (go/func refType "refType reads a reference type's form, (ref null H) or (ref H): nullable and its heap type's code over module mod.\n" [^any x ^{:tag (* wai/Module)} mod] :results [bool int32 error]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 2) (!= (aget l 0) (conv Sym "ref")))
+      (return false 0 (refuse "ref" "not a reference type: %v" x)))
+
+    (let [null (and (== (len l) 3) (== (aget l 1) (conv Sym "null")))
+        (values h err) (heapOf (aget l (- (len l) 1)) mod)]
+      (return null h err))))
+
+
+
+^{:go/end 1241} (go/func heapOf "heapOf is a heap type's code: an abstract one's by name, a type index's canonical id (exact: with HExactBit).\n" [^any x ^{:tag (* wai/Module)} mod] :results [int32 error]
+  (type-switch [h x]
+    (case [Sym]
+      (when [(values c ok) (wai/HeapCode (conv string h))] ok
+        (return c nil)))
+
+    (case [int64]
+      (when (< (conv int h) (len (.-Types mod)))
+        (return (conv int32 (aget (.-Types mod) h)) nil)))
+
+    (case [List]
+      (when (and (== (len h) 2) (== (aget h 0) (conv Sym "exact")))
+        (when [(values i ok) (assert int64 (aget h 1))] (and ok (< (conv int i) (len (.-Types mod))))
+          (return (bit-or (conv int32 (aget (.-Types mod) i)) wai/HExactBit) nil)))))
+
+
+
+  (return 0 (refuse "heap" "a heap type %v" x)))

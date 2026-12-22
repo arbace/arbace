@@ -4,408 +4,730 @@ An append-only log of important decisions and actions, oldest first. Never edit 
 a new entry to correct or supersede one. The goal is that the progress could be recreated from this
 log.
 
-This journal starts over at the cut (the great-great milestone, doc/GREAT-GREAT-SURVEY.md, GGS18 (a)): this repository began
-with no history. Everything before it is arbace-2026's (https://github.com/arbace/arbace-2026): its journal at the tag
-`arbace-2026-final` (2026-12-08 to the cut), then the journals at its milestone tags `arbace-reaps-15-crops-v1` (2026-11-07 to
-12-08), `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
-`arbace-inside-itself-v1`, and on the frozen branches `arbace-for-golang` and `arbace-for-java-26` (doc/AGENDA.md, "History").
+This journal starts over at the tag `arbace-reaps-18-crops-v1` (2026-12-22; the user, 2026-12-20: "after the tag the journal should
+be reset"). Its journal from the cut (2026-12-14) to the tag is doc/JOURNAL.md at that tag
+(https://github.com/arbace/arbace/blob/arbace-reaps-18-crops-v1/doc/JOURNAL.md): the cut, the trim and GG1-GG5. Everything before
+the cut is arbace-2026's (https://github.com/arbace/arbace-2026): its journal at the tag `arbace-2026-final` (2026-12-08 to the
+cut), then the journals at its milestone tags `arbace-reaps-15-crops-v1` (2026-11-07 to 12-08), `arbace-reaps-4-crops-v1`,
+`arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and `arbace-inside-itself-v1`, and on the
+frozen branches `arbace-for-golang` and `arbace-for-java-26` (doc/AGENDA.md, "History").
 
-## 2026-12-14: the cut, this repository from arbace-2026's `arbace-2026-final`, and the trim (GG4)
+## 2026-12-22 05:20 UTC: the journal starts over after the tag arbace-reaps-18-crops-v1
 
-**What.** The fresh repository arbace/arbace, after GG3's freeze (the final tag on arbace-2026's last main commit) and the user's
-rename of the old repository to arbace/arbace-2026 (doc/GREAT-GREAT-SURVEY.md §1, §8; GGS1-GGS24 all ruled (a) by the user,
-2026-12-09, with the corrections of queue 654 and the rulings F3 (a), F4 (a) of 2026-12-10).
+The tag `arbace-reaps-18-crops-v1` (annotated, the tag object 105d69a2e) names main's 94f191a57, the commit that holds the last
+clean run's record (`test/gate/clean-arbace-reaps-18-crops-v1.edn`, as the run wrote it: `:failed`, its four failures and the three
+its proofs found fixed forward, each step proven alone after the run) and the milestone's journal made complete, its last entry the
+known wrong results and losses at the tag. Created locally at 04:14 UTC by the user's night instruction ("all i want is to have the
+tag in the morning"); main (039f5cc05..94f191a57) and the tag pushed to GitHub's origin at 05:19 UTC on the user's word ("push main
+and the tag arbace-reaps-18-crops-v1 to GitHub, please"), the tag alone by name (arbace-2026's tags stay off this repository).
+What it holds (the tag's message): REAP for eighteen crops, 72 of 72 cells checked with 0 problems; crops-score with every crop at
+100 maturity and independence, completeness 100 for sixteen, C++ 99.9 and JVM .class 99.6.
 
-- **arbace-2026**: https://github.com/arbace/arbace-2026, the whole history. Its final tag `arbace-2026-final` (GG3, GGS2 (a))
-  is commit `f24b1345a3526401bb435204737429e77f9d41b3`, tree `955ca43229fb95baf7f20da1b4c025ac796c6215`.
-- **The root** `3fc09232b8965f5c268b101e36567ce56a37487b`: `git commit-tree 955ca43229fb95baf7f20da1b4c025ac796c6215` with no parent (§1.2), so its tree object is the final tag's, byte for
-  byte. Checked: `git rev-parse 3fc09232b8965f5c268b101e36567ce56a37487b^{tree}` is `955ca43229fb95baf7f20da1b4c025ac796c6215`, and `git log -1 --format=%P 3fc09232b8965f5c268b101e36567ce56a37487b` is empty. Anyone can
-  check it in a clone of this repository with one shallow fetch of the tag:
-  `git fetch --depth 1 https://github.com/arbace/arbace-2026.git tag arbace-2026-final`, then compare
-  `git rev-parse "$(git rev-list --max-parents=0 HEAD)^{tree}"` with `git rev-parse 'arbace-2026-final^{tree}'`.
-- **The trim**: the root's one child, the commit this entry is part of (a commit cannot name its own id: `git rev-list --reverse
-  3fc09232b8965f5c268b101e36567ce56a37487b..HEAD | head -1` names it). Its diff against the root is every removal and every forced edit below
-  (`git diff --stat 3fc09232b8965f5c268b101e36567ce56a37487b TRIM`).
-- **The rule for old SHAs**: a commit SHA cited in a kept document, record or code comment names an arbace-2026 commit. Read it
-  at https://github.com/arbace/arbace-2026/commit/SHA, or `bin/arbace-2026 show SHA:PATH` (GGS10 (a)). A cited path this tree
-  lacks is listed in doc/ARBACE-2026.md (a document) or is one of the box's (same file). The kept tree cites old commits about
-  3,700 times in `doc/`, 300 in records and 61 in code comments (the survey's §1.3, an estimate): none is rewritten.
+This commit, the first after the tag and before any merge (.tmp/gg3/journal-reset-plan.md, step 3): the journal starts over, the
+tag's journal (975 lines, 2026-12-14 to 2026-12-22) kept at the tag; the places that pointed at the cut's entry here point at the tag
+(CLAUDE.md's "Where the history is", README.md's documents list, doc/ARBACE-2026.md's head, doc/AGENDA.md's head, its "Next" and its
+"History"). No gate step declares doc/JOURNAL.md (checked against GT7's plan inputs). The alternative, appending to the cut's journal,
+was not taken: the user's rule is a journal per milestone (CLAUDE.md, "Records"). Owed at the first core merge (step 4): the core
+branches carry nine entries of their own (core-1215 on, 322 lines) on top of the old journal; that merge's conflict in doc/JOURNAL.md
+is resolved once, this journal with those nine entries appended, so the later core merges have them in their base.
 
-**The milestone's tag: the user's amendment (2026-12-13).** GGS2 (a) named the fresh repository's first tag, on the proved trim
-commit, `arbace-great-great-v1`. The user amended it on 2026-12-13: the tag is **`arbace-reaps-18-crops-v1`**, on the commit GG5
-proves (the clean run cloned from GitHub, §7), in place of `arbace-great-great-v1`; arbace-2026's own tag stays
-`arbace-2026-final`, at GG3. The survey's ruled text is left as written (GGS2 still reads `arbace-great-great-v1`); this entry
-and the documents the trim writes (CLAUDE.md, README.md, doc/AGENDA.md) name `arbace-reaps-18-crops-v1`.
+## 2026-12-22 05:28 UTC: the journal's reset pushed; the user's rulings of the morning; eight branches bundled and deleted from mac
 
-**The removals** (GGS13 (a): §4.2 whole, measured against the root; `git diff --stat
---diff-filter=D`), 488 files and 2,485,241 bytes of blobs, by top-level directory:
+The reset (824aac318) pushed to GitHub's origin on the user's word ("Yes, then ask decidables"), 94f191a57..824aac318. Then eight
+decidables asked, each ruled as recommended (the questions and answers in .tmp/gg3/decisions-for-user-1218.md, "RULED ... 2026-12-22"):
+- **The essential budget's three exceptions kept as measured**: `:essential-mem-gib-by {:cpp 5 :ocaml 4 :rust 3.5 :js 3.5}` in
+  test/gate/steps.edn's `:budgets`, held PROVISIONAL at the tag (fix #5), now ruled; the alternative, slimming oi-essential,
+  rust-read-essential and jsi-bun-essential under GTS215's 3 GiB, not taken.
+- **Item 419** (ci ignores `scalar_storage_order`: 8 where gcc gives 0): refused by name now under queue 870's rule, the six rows that
+  pass without reading the bytes (pr86659-1, pr86659-2, pr87623 at eval and AOT) a refusal class with evidence, the attribute built
+  after; the alternatives, refusing for good or building at once, not taken.
+- **Item 401** (the native C++ reader's silent 0 for an unrecorded `__has_*` name): the corpora's names recorded from the pinned g++
+  (`bin/repr-cpp has-add`), then an unrecorded name refused by name after a census.
+- **CR12-P44** (first entries, 1427 steps in 98 programs): (c), a caller's direct callees checked and their `fntab` entries filled at
+  the caller's own first entry, no new exit kind; not (d)'s check exit, (b)'s check at load or (a) as now.
+- **Confirmed as built**: CR12-P43 (a)-(d) (long double's compares and conversions natively on arm64, cr12-next-1221 c85b057da);
+  items 400 (C++: `__has_*` outside `#if` prints its answer) and 403 (MLIR: an alias in an op's custom form expanded in the form);
+  C's SPEC notes §7.9, §10.3 (gcc's words for a main-file linemarker under -pedantic-errors) and §11.2.
+- **GG6's branches**: the six of F4 (a) (doc/GREAT-GREAT-SURVEY.md §8.1, their tips as its table lists them), `js114-sweepu-1212`
+  (f06e302f7, the en-US Intl commit held by JSS8 (a)) and `js-row-1211` (4c4e3d4c2) bundled in `.tmp/keep/branches-gg6-1222.bundle`
+  (8 heads, `git bundle verify` okay, prerequisite `arbace-2026-final`), their tips listed in `.tmp/keep/deleted-branches-gg6-1222.txt`,
+  then deleted from `mac` each with `--force-with-lease` at its bundled tip, and the local ones removed.
+Left for the user: the parts of the nine modules that make no sense on Arbace, as they are measured; the MLIR oracle bundle (data/218)
+on the host Mac when they choose.
 
-| Directory | Files | Bytes | What |
-|---|---:|---:|---|
-| `tamago/` | 297 | 882,536 | `tamago/goos/`: TamaGo's `goos` module as Go forms, the guest's board |
-| `box/` | 151 | 787,757 | the monitor, the launcher, the board, the test guests, purego (`box/go/`, 146), `box/mac/` (4), `box/README.md`; its 7 arm64 `.s` moved, below |
-| `doc/` | 11 | 524,243 | the box's surveys (go/BOX-SURVEY, go/HOST-VM-SURVEY, go/KERNEL-USER-SURVEY, go/PROCESS-SPEC), the UI's (IOS-REPL-SURVEY), and the uncited histories (GO-FORMS-REPL-SURVEY, REPR-HASKELL-SURVEY, classes/COMPILER-NOTES, classes/NATIVE-ATTR, cpp/CC1PLUS-SURVEY, go/MARMOT-SURVEY) |
-| `bin/` | 8 | 123,174 | `bin/box-{arm64-vm,convert,mac-bundle,rebuild,smoke,suite,tools,vendor}` |
-| `test/` | 8 | 62,037 | `test/arbace-box-results.edn`, `test/oracle/known-go-box-amd64.edn`, `test/goi/box.txt`, `test/goi/check-box-{amd64,arm64,known,known-arm64}.edn`, `test/box-build/hello/main.go` |
-| `overlay/` | 2 | 34,208 | `overlay/go/syscall.ae` and `overlay/go/syscall/fs_tamago.ae` (TamaGo's file system patched for the guests; the package's only file) |
-| `go/` | 4 | 32,471 | `go/arbace/jrt/{hostbox,netbox,spawn,management}_tamago.ae` (jrt for `GOOS=tamago`) |
-| `arbace/` | 3 | 31,981 | `arbace/box/{elf,print,rebuild}.ae` (the box's rebuild; embedded, required by no kept namespace) |
-| `tools/` | 4 | 6,834 | `tools/chrootrun`, `tools/elfsyms` |
+## 2026-12-22 05:32 UTC: the rulings pushed; four more decidables ruled
 
-Moved, not removed: the box's seven arm64 assembly files (`box/go/arbace/box/{board/boot_arm64.s, guest/cmd/bare/bare_arm64.s,
-purego/sys_arm64.s, purego/sys_unix_arm64.s, purego/zcallback_arm64.s, purego/internal/fakecgo/{asm,trampolines}_arm64.s}`) to
-`test/asm/corpora/a64-box/` with the same relative paths, so the corpus `:a64-box`'s ids and arm64's REAP rows are unchanged
-(`bin/repr-asm --arch arm64 roundtrip a64-box`: 7 files, 7 pass).
+2743cfee3 pushed to GitHub's origin on the user's word ("Yes, then ask decidables"). The four still open, three of them noted on
+2026-12-20 and not asked before, each ruled as recommended (.tmp/gg3/decisions-for-user-1218.md, "RULED 05:32 UTC 2026-12-22"):
+- **C SPEC §10.3, 406's recommendation** (noted by the Mac as not covered by the morning's question, which named only the forms' raw
+  line and 416's gcc's words): a main-file diagnostic stays `LINE: message`, the presumed line with no file name, when `#line` names
+  another file, where gcc writes `FILE:LINE:`: every judge of ci's reads that form as the main file's (dg's `error-line`,
+  `main-file?`); not gcc's `FILE:LINE`.
+- **86** (869, c-static-kept-869-1220 e1c9ea11c): ci folds after the tag what gcc -O0 folds in constant statements, so an undefined
+  call behind `if (0)` and its kin drops and the program links (torture's 20030330-1.c, medce-1.c, c23-unreachable-1.c pass again);
+  until then their rows stay recorded as refused (837's rule); not (a), refusing for good.
+- **82** (J-S4-D10, 866, doc/core/SPEC.md §29.17): the 42 test262 tests with no unit on the core accepted as "refused, no unit" only
+  when the test expects that SyntaxError, as built (ff9ffc288); not (b), counting them equal, or (c), a cause row each.
+- **83** (J-S4-D11): the Wasm shim's js/hello on the core as built, and the shim's whole 45-row corpus on the core as the next step.
 
-**The forced edits.**
+## 2026-12-22 05:35 UTC: pushing main without asking each time
 
-- `bin/arbace-go`: `--build --box`, `--smoke --box`, `--box` and their functions (`box_build`, `box_append`, `box_smoke`,
-  `box_key`), the `ARBACE_BOX_*` lines of the header, the source of `bin/lib/box-overlay.bash` (no caller left in it).
-- `bin/goi`: `check --box` (with `--arch` and `--bundle`), `box_run`, `box_input`, the box's branches of `check_one`, `check_dir`,
-  `check_err_gc`, `controls_of` and `check`; `check_divergences` loses its BOX argument (`test/goi/judge-test.bash` follows);
-  `test/goi/divergences.ae` judges linux/amd64's reference alone; `test/goi/divergences.edn` loses the box-only classes
-  `:arch-constraint` and `:box-console`.
-- `go/arbace/jrt.ae`: the four `_tamago` files out of the package's `:files` and loads; jrt's comments name them as
-  arbace-2026's (`programhost`, `store`, `spawn`, `thread`, `tls`, `vm`, `natives`, `net_linux`; `arbace/j2g/jrt.ae`,
-  `arbace/lang/Compiler.ae`, `overlay/go/runtime/arbace_local.ae` likewise).
-- `test/gate/steps.edn`: `repr-go-native` loses its clean-only parts `goos-amd64`, `goos-arm64`, `box` and `purego`;
-  `asm-arm64-essential`'s input `"box/"` dropped (the moved corpus is under `:asm`'s `test/asm/`), in
-  `test/gate/crops/asm.edn` too; the `claude-md` step reads doc/LAYOUT.md, doc/ARBACE-2026.md and doc/ALPINE.md.
-  `test/gate/loads.edn`: the three removed namespaces out of every closure. `test/gate/caches.edn`: the row `.tmp/box*` (owner
-  `bin/box-*`) removed.
-- `bin/repr-go` and `bin/lib/repr-go/native-corpus`: the corpora `box` and `purego` (they printed `box/` with `bin/box-vendor`).
-  `goos-amd64` and `goos-arm64` stay in the tool (they read Go's module cache by `bin/tamago-vendor`'s pins, not `tamago/goos/`).
-- `test/asm/corpora.edn`: `:a64-box`'s `:dir` is `test/asm/corpora/a64-box`; `bin/repr-asm`'s header says so.
-- The Makefile: the box's 13 targets (`box`, `box-smoke`, `box-oracle`, `box-suite`, `box-goi`, `box-tools`, `box-rebuild`,
-  `box-convert`, `mac-bundle`, `mac-bundle-convert`, `arm64-vm-check`, `arm64-vm-goi`, `box-vendor-verify`), out of `.PHONY`
-  and `VERIFY` too; `tamago-verify`'s line says it is entangled.
-- LICENSE.md: go-whim's box entry narrowed to the two moved go-whim files, purego's to its five moved `.s`; `overlay/go/syscall`'s,
-  `tamago/goos/`'s and the box distribution's entries and "TamaGo's goos module" text removed.
-- `bin/lib/fresh.bash`: `arbace_guest_key_fresh` (the box's guest image key; no caller left) removed, its header updated.
-- `bin/lib/arbace2026.bash` (queue 654's correction, §2.3, §3.2): the fourth place `https://github.com/arbace/arbace` dropped,
-  the header's paragraph with it, and the pin `arbace-2026-final f24b1345a3526401bb435204737429e77f9d41b3 955ca43229fb95baf7f20da1b4c025ac796c6215` added.
-- Comments naming removed scripts: `bin/gate`, `bin/jrt`, `bin/lib/{store,tls}-checks.bash`, `bin/x509roots-vendor`,
-  `x509roots/README.md`, `tools/tlsserver/main.go`, `test/arbace-go-rlwrap.py`. `test/crops/independence.edn`'s two evidence
-  strings that quoted CLAUDE.md name doc/LAYOUT.md (the sentences moved; no score reads them).
-- Links: README.md, doc/ARBACE.md, doc/G2C-SURVEY.md, doc/STANDALONE-SURVEY.md and doc/VENDOR-NOTES.md's
-  `github.com/arbace/arbace/{blob,tree}/...` links name arbace-2026 (§1.3: the redirect stops once this repository holds the
-  name). The release URLs stay: the seed's asset is published again here (§2.3), and the frozen jar's places
-  (`test/oracle/frozen-jar.url`) list arbace-2026's release too.
+e048f6fd7 pushed to GitHub's origin on the user's word, which added: "then you are allowed to push without asking each time". Since
+the milestone each push of main had been asked; from now on main's fast-forward pushes of finished, checked work go without asking
+(doc/AGENDA.md, "Standing rules"). Tags, releases (the seed's assets), deletions on GitHub and force pushes are still asked first.
 
-**Kept, as ruled.** The entangled box (GGS14 (a), §4.3), recorded in CLAUDE.md as "entangled, deferred" with the rule that no new
-code depends on `arbace.box.*` or `tamago/` beyond it: `tamago/goroot/`, `tamago/cmd/`, the store and spawn, `arbace.box.plan`,
-`arbace.box.convert` with `bin/tamago-vendor` and `bin/toolchain-vendor`, `bin/lib/box-overlay.bash`, `tools/goplan`,
-doc/go/BOX-NOTES.md; and `arbace/box/build.ae`, which §4.2 listed as leaving but `arbace.box.convert` requires. Their texts name
-parts that left (`bin/tamago-vendor`'s goos module and `check`, `bin/toolchain-vendor check`'s tool guests, `plan-check`'s
-`bin/box-vendor print`, `box-overlay.bash`'s `overlay/go/syscall.ae`): dead until the box's resolution, left unchanged by GGS14.
-The harnesses in no gate step (GGS15 (a)). The clean records of arbace-2026's milestones in `test/gate/` (no code reads them;
-§4.4 lists them as leaving, unruled). `test/repr/go/native-check-results.edn`'s `box` and `purego` rows (Go's read cell's record;
-they go at its next `bin/reap record-native-check`, so no REAP row moves in the trim).
+## 2026-12-22 05:59 UTC: item 425, rust-front's mutability check, ruled as built; rustc's second round of answers
 
-**The documents** (GGS16 (a), GGS17 (a), GGS18 (a); §5). A document stays when code, a record, CLAUDE.md, README, the agenda's open
-work cites it, or it is a vendoring record; measured on this tree (149 Markdown documents but alliin's record): the 4 box and UI
-surveys and 7 cited by nothing left, listed with their URLs in the new doc/ARBACE-2026.md. CLAUDE.md is the contract of §5.2,
-151 lines (it was 882), its layout and history moved to doc/LAYOUT.md, which says it is a reference and not binding;
-`test/docs/claude-md-test.bash` holds the contract's rules and counts and the reference's lists against the code, with 17
-negative controls (8 on CLAUDE.md, 9 on doc/LAYOUT.md). The journal starts over with this entry; the agenda is rewritten;
-README says where the history is and drops "Arbace in the box" to a paragraph.
+The Mac's rf-312-1222 (9776a3a2b, from k2c-merge-1221's 3c020f741) ports rustc 1.99.1's check_access_permissions, is_mutable and
+report_mutability_error into `arbace.rust.front.mutability` (doc/core/SPEC.md §15.5): E0596 for a mutable borrow (`&mut`, `&raw mut`,
+`addr_of_mut!`, an autoref) of an immutable static's place or of a non-mut binding bound with its value, E0594 for an assignment
+to such a place. rustc 1.99.1 and gcc 15.2 at their pins here answered the Mac's probes (data/rf312 in the queue, 04:36 and 05:55
+UTC): b01-b14 word for word and line:column as rust-front; a static's and a constant's initializers and an extern block's immutable
+static checked alike (E0596); `&raw mut` of a `let x: i32;` before its assignment E0381, not E0596; and main's two probes for the
+check's third mutant: an immutable static of `*mut i32` initialized by `&raw mut` of an immutable static gives E0277 (not Sync) then
+E0596, the same wrapped in a Sync type E0596 alone (its control, item 426). Asked at once (item 425), the user ruled each as
+recommended: (a) the check stays on THIR, covering what needs no dataflow, the dataflow cases (E0381, item 424) later; not a port of
+MIR's borrow checker now; (b) c2r's judge keeps no verdict of its own for E0596/E0594: rust-front's refusal is the program's, as
+rustc's. Found on the way (item 423, Medium): core-kernel-c2r-sample is red on k2c-merge-1221's head itself (874's 4c2b4b063 keeps
+`__builtin_va_copy` a call, which c2r refuses before its va-ptr-store rules), so that step is red on the merged line until 423's cure.
 
-**Checks on the trim** (light, no gate: the user's rule of 2026-12-14, no redundant tests; GG5 runs everything): `bin/markers-check`,
-`make check-makefile`, `test/docs/claude-md-test.bash`, `bin/records-check` (0 problems), `gate.crops check` (0 problems) and
-`test/goi/judge-test.bash` pass; `bin/reap` (72 of 72 cells) and `bin/crops-score --judge --strict` (18 crops, 0 problems) print the
-same at the final tag and after the trim, byte for byte.
+## 2026-12-15: the core's plan, and its first step beside the clean run
 
-**Next**: GG5, the proof (§7, shortened by §7.2): `bin/gate --full --clean --from https://github.com/arbace/arbace.git`, the one whole
-run, on the commit it proves the tag `arbace-reaps-18-crops-v1`. GG6 after.
+The user asked for doc/CORE-SURVEY.md to be read thoroughly and made into an executable plan, and remembered its first step as
+light enough to start beside GG5's clean run. It is: CR0, the semantic inventory (CRS22 (a)), needs no build and no lock.
 
-**Alternatives** (the survey's §9, each ruled (a)): the root already trimmed (GGS1 (c): loses the byte-for-byte root); the trim in
-two commits (GGS1 (b): the first would not pass alone); only the unkeyed part of the box (GGS13 (b): saves the key move, which the
-proof's fresh build pays anyway); the stricter document rule (GGS16 (b)); CLAUDE.md unchanged or its detail left in arbace-2026
-alone (GGS17 (b), (c)).
+**The plan**: doc/core/PLAN.md, on branch `core-1215` (from main `240e8b5ee`).
 
-## 2026-12-14: the clean run's pinned inputs, checked as its clone will check them
+- Seven rules every stage keeps. The two new ones beside the survey's invariants: each stage records its bounds, time and peak memory
+  against the crop's present machine, with GG5's clean record as the baselines (the user's challenge of 2026-12-13); and core work
+  stays on branches until the tag `arbace-reaps-18-crops-v1`.
+- CR0 in five steps:
+  - CR0.1-CR0.3 in the main session: the axes and the candidate core operations; the inventory's format and its check, with negative
+    controls; a pilot on Scheme, C and WebAssembly.
+  - CR0.4: the other fifteen crops, by agents in three batches.
+  - CR0.5: the report.
+- The check reads each crop's heads from the crop's own table or SPEC section (its "universe"), so completeness is not the
+  inventory's own claim.
+- Four measurements the survey left open (§8): M1 the lowered representations' sizes; M2 goi on cf2g's output; M3 go-whim's graph
+  over Arbace's namespaces; M4 the baselines. They run after the clean run.
+- The open questions in four batches, D1-D4, each brought to the user before the stage that needs it. CRS24 is overtaken (MLIR and
+  JavaScript were built as today's crops) and is not asked again.
 
-**What.** GG3's rehearsal found that `bin/gate --pins`, the clean run's first step, failed in a clone of its own. Run again here as the
-clean run runs it (a clone with no shared objects under `.tmp/gate-clean/`, its environment, an empty `.tmp/`): two faults.
+**Alternatives**:
 
-- **The platform.** Since the own platform (JOP3 (a), 2026-12) it is no input from outside: the `javac-tool` step builds it from
-  jdk26u's sources and holds it to `jdk/javac/platform.sha256`. The clean run checks its pins before any build, so it would have
-  stopped there. `bin/gate`'s `clean_pins` now says that it is not built yet; a platform that is there and is not the pin's still
-  fails. The builds run before every check, so no check meets a missing platform.
-- **Inputs never fetched on this host:** JavaScript's corpora `typescript-cases`, `typescript-baselines` and `typescript-go`, and
-  Unicode 17.0.0's files (`bin/repr-js corpus fetch ID`, `bin/jsi ucd fetch`; all as pinned). Nothing to change in the tree.
+- Nothing until the tag (the agenda's order). The user chose to start the light step now.
+- Starting with CR1, the kernel. Without the inventory its operations would be chosen from the survey's estimates, and D1 would have
+  no evidence.
+- All eighteen crops by agents at once. The pilot comes first, because a vocabulary fixed before three crops have tried it would be
+  revised in fifteen files instead of three; and the week's allowance (55% used at 34% elapsed) argues for batches.
 
-The rehearsal's other two failures (`bin/repr-asm corpus check`, `bin/repr-mlir corpus check`) were of its clone's place: under
-`.tmp/gate-clean/` both find the main checkout's corpora.
+## 2026-12-15: CR0 done on the branch: eighteen inventories and the report
 
-**Checked.** Every line of `bin/gate --pins` in such a clone holds; JavaScript's was run by itself after the fetch.
+The user said "Go on" with CR0 beside the clean run, the week's allowance now 144% over two subscriptions, shared with the Mac, until
+2026-12-19 21:00 UTC.
 
-## 2026-12-14: GG4 done: the repository published, this host and the server moved to it
+**The pilot** (CR0.3, the main session): Scheme, WebAssembly and C, 11 levels, 1,344 heads; seven candidates added (140). Findings in
+doc/core/PLAN.md §2.3.
 
-**What**, on the user's approval of each outward step:
+**CR0.4**, the other fifteen crops: ten agents, each in its own worktree and branch from `core-1215`, pushed to `mac`, each writing one
+inventory, one block of proposals at the end of `candidates.edn` and its universes' files in the gate step's inputs:
 
-- **GitHub.** `main` pushed to the empty https://github.com/arbace/arbace: the root `3fc09232b`, the trim `e45db5107`, the pins' fix
-  `fe11a04dd`; one pack of 120 MB (§4.5 estimated 100). The seed published again as the release `seed-c8aea390`, with the command
-  `bin/seed --publish-commands` prints and the same asset as arbace-2026's. The frozen jar was not: `test/oracle/frozen-jar.url`
-  lists arbace-2026's release.
-- **Checked in a fresh clone of GitHub:** one root, whose tree is `955ca4322`, equal to the tree of `arbace-2026-final` fetched from
-  arbace-2026 by one shallow fetch; the seed's asset as pinned; `bin/arbace-2026 fetch` and `check` of the final tag by pin;
-  `bin/seed --check`, `bin/markers-check`.
-- **This host** (GGS19 (a)): `origin` is the fresh repository; the remote `arbace-2026` the old one, its tags not fetched; `/root/arbace`
-  and `.tmp/` stay, `main` and `next` on the new history. The old local branches and tags are there until GG6, so nothing is pushed
-  with `--tags` or `--follow-tags` until then.
-- **The bare repository the Mac works with** (GGS20 (a)): `main` (it was `f24b1345a`) and `next` (it was `2e9583def`) replaced once by
-  `fe11a04dd`, the one exception to never forcing; both old heads are ancestors of `arbace-2026-final`. Its work branches are as they
-  were. The Mac's session was told how to move its clone.
+- Sonnet, medium: Go, LLVM IR, the JVM's class files, MLIR (batch 1); the three assembly crops together, Python (batch 2).
+- Opus, medium: Clojure with Java, C++, Rust, JavaScript, OCaml, Haskell (batch 3, started as slots freed; up to six agents at once).
 
-**Next**: GG5, whose extent the user decides (doc/AGENDA.md).
+The main session reviewed each report, merged each branch into `core-1215` (the conflicts in `steps.edn` and `candidates.edn` resolved
+as unions by `.tmp/cr0/union.py`, scratch) and reran the check on every merged crop. What the reviews changed:
 
-## 2026-12-15: GG5's first clean run stopped at its second build; the fixes, found without another run
+- LLVM IR's intrinsics and debug info read the generated files line by line, so the heads held comments, the `ns`, the `def` and each
+  intrinsic's type signature. The check gained `:take :first-words`, and the levels read the tables' defs: 16,423 intrinsic names
+  (the patterns' trailing ` .*` removed, one lookahead rewritten), 30 debug-info node kinds instead of 507 lines.
+- C++'s runtime, Clojure's and the Java forms' definers and x86i's routines were named "FILE TOP: NAME": `:calls` gained
+  `:symbols true`, and the heads and patterns were renamed. `__cxa_call_unexpected` became one head, x86i's `nop` one entry.
+- Python's check took 2 m 9 s over 29 MB of `go/arbace/py`: `:calls` and `:fields` now skip a file whose text never names their head
+  (28 s, the same heads).
+- a64i's `OpSYS` is a single const: `:consts` reads those too, and it has its entry.
+- Go and Python both proposed `str/concat`: one entry, both named.
 
-**The run** (the user's approval of 2026-12-14, the subsets: `GATE_CLEAN_ROTATION=0`): `bin/gate --full --clean --concurrent --from
-https://github.com/arbace/arbace.git --tag arbace-reaps-18-crops-v1` on `a9dadc1c9`, from 20:24 UTC. The pins, makefile, markers,
-seed, stage 0 and the plan (501 steps: 4 always, 6 builds, 443 checks, 46 after them, 2 absent) passed. `go-build` built (91 min
-under strace, 634 min of CPU, peak 35.3 GiB), its audit one undeclared read. `javac-tool` failed after 65 min: the first own
-platform built from the committed pack in a clean clone matched its pin in all 68 compiled modules but one line. A build that fails
-ends the run with no record (`bin/gate`), so no `--only` can follow it: the next run is a whole one. 190 min. The logs are in
-`.tmp/gate-clean/a9dadc1c9df21fc4e50bae0af1f967f87551c931.logs/`, and the clone is kept beside them.
+**The result**: `bin/core-inventory` passes on all eighteen crops: 115 levels, 40,365 heads (37,130 core, 1,220 front, 937 syntax,
+1,078 library), about 3,070 entries, 276 heads from explicit lists, 144 of 144 controls failing as they must, 2 m 54 s and 1.3 GB
+(the step's `:mem-gib` raised to 2). 32 candidates proposed (172 with the 140).
 
-**The platform.** The pin's line `gensrc/jdk.hotspot.agent` is the empty listing's: that module generates no `.java` file
-(sa.properties alone), the pack holds `.java` files alone, so tar never made its directory, while the pin was written from the
-generated sources themselves. `own_gensrc_unpack` (test/javac-platform/own.bash) makes a directory for each of the build's 16
-generated modules; `test/gate/javac-platform-test.bash` checks the pin's lines against the sources packed, with tar alone as the
-control. Built cold again in the kept clone (572 s): the platform's `pin.sha256` and the ct.sym (11076142 bytes) are the pins'.
+**CR0.5**: doc/core/INVENTORY.md, its tables generated by `bin/core-inventory report` (new): the counts against the survey's
+estimates, the proposals with recommendations (merge `mach/intrinsic` and `mach/target-op`; widen `place/ref` to flat memory; adopt the
+rest), the axes' missing values (the hardware memory models, an event loop, OCaml 5's model, TypeScript's typing, saturation, scalable
+vectors, the transcendentals' place), the evidence for D1's questions, the inventory's weak spots and the crops' owners' findings. The
+exit waits for the user's reading; D1 follows it.
 
-**The audit's gaps.** A step's audit runs only in the clean run, and the planner skips a step that passed at its key; a read that
-nobody declared moves no key, so nothing read for the first time since the last clean audit (2026-11-07) had been looked at. Found
-here, each of which fails its step's audit (a passed step whose audit fails is no pass, so it would have taken another round):
+**Alternatives**:
 
-- **The builds' own traces**: `go-build`'s from the run, and the other five built cold again in the kept clone with the gate's own
-  runner and audit (`bin/lib/gate-run.bash`'s `step` and `audit_compare`), each alone under the big lock. `bin/gate-policy` (go-build
-  and javac-tool; environment only, in no key by design: an implicit file of the audit, as `bin/heavy-lock` is);
-  `scheme/psyntax/psyntax.pp.ae` (javac-tool: a cold build's first tool, the host that compiles repr/java's reader, is j2g's program
-  without `--embed`, so it holds si's generated resource); `bin/repr-java` (javac-tool: the own ct.sym's read of
-  CreateSymbols.java); `arbace/lang/RT.ae` (cpp-runtime: `bin/cppi rt_closure` reads RT.toolSource's prefixes); and the check
-  `pyi-aot-runtime`'s command runs (one sample against the goldens: `test/python/`, `arbace/repr/python/`, `bin/build-go`; 176
-  files; cold, `bin/repr-go` too), which its declaration, the runtime alone, did not cover.
-- **The oracle toolchains' pins** (the user's ruling of 2026-12-10), which the crops' scripts read when they start: each step's
-  declaration (gate.audit's own functions) against the pins its command's scripts read (strace of each pin library's `*_pin_path`).
-  202 steps read GCC's pin undeclared, 206 `bin/lib/crops/apk-pin.bash`, 26 LLVM's, a few Python's, Scheme's, rustc's, RISC-V's
-  and GHC's. New groups `:apk-pin`, `:gcc-pin` and `:llvm-pin`, joined to the crops' groups and to six steps' own lists.
-- **The libraries a crop's script sources at its top level**, read whenever it runs: each step's command, its scripts and their
-  top-level sources closed over, written as a made-up trace and judged by gate.audit in the kept clone, all 479 steps. 103 failed,
-  on 12 files: go-whim's resolver `bin/lib/crops/gowhim.bash` (2026-12-10; `bin/repr-c`, `bin/repr-ocaml` and `bin/repr-scheme`: 78
-  steps), `bin/lib/heavy.bash`, `bin/lib/repr-c/sysroot.bash`, `tools/pydump/records.bash`, `test/oracle-records/oracle.bash` and
-  `cpp.bash`, `test/javac-platform/`, `bin/lib/limit.bash`, `bin/lib/repr-java/platform.bash` and `bin/repr-mlir`. Each declared
-  where its script is: the groups `:c`, `:scheme`, `:ocaml`, `:ocaml-capi`, `:hsi`, `:rsi`, `:rust`, `:pyi` and `:wai`, and seven
-  steps' own lists.
+- Sending each faulty inventory back to its agent. The fixes were mechanical renamings and a new extractor option, cheaper in the
+  merge than in a second agent run.
+- Listing Python's ten registering files instead of its directory: faster without the prefilter, but a registration in an eleventh file
+  would go unseen.
+- Reading LLVM's intrinsics with `:lines` and patterns over whole lines, as the agent did: the heads would be table rows, not names.
 
-Afterwards every build's trace and all 479 made-up traces pass gate.audit. Not covered this way: a read behind a function (a
-library sourced on one path, a data file), and the checks' own verdicts; only a whole run tests those.
+## 2026-12-15: D1 ruled, and the vocabulary and the inventories follow
 
-**Measured**, cold, under strace, each alone: `cpp-runtime` 133 min (7.2 h of CPU, 8.8 GiB in one process); `javad-build` 26 min
-(4.3 h of CPU, 34.6 GiB); `cpp-ppref` 1 s (the main checkout's shared cache, by design); `pyi-aot-runtime` 22 min (6.5 GiB in one process, 7.4 GiB
-anonymous in its cgroup: the 6 GiB it declared was killed at heavy-lock's 7 GiB cap, now 9; one attempt's trace aborted in its Go
-build, `ptrace(PTRACE_LISTEN): I/O error`, which `bin/gate` reruns, twice at most). The builds run one after
-another, so a whole run spends about 5.5 hours on them before its first check.
+The user read CR0's report (doc/core/INVENTORY.md: "The inventory is absolutely marvellous. Ask the decidables, please") and ruled
+D1 in two dialogs of four questions, each with the survey's options, its recommendation and the inventory's evidence. Every
+recommendation was taken:
 
-**Alternatives.** `--only` after the fix (impossible: the failed build left no record); `:audit-known` entries for the gaps (each
-is a real input: a change to one would pass at a stale key); `bin/lib/` whole in `:lib-tools` (every key would move with every
-library, which GTS23 (a) ruled out); every check run cold by hand now (that is the clean run itself, and the user's rule is one
-whole run).
+- CRS3 (b), two memory worlds with explicit boundary operations, lifetime an attribute of allocation; CRS8 (b), representation types
+  checked, source types as attributes; CRS9 (b), one defined result or a trap, the UB flags checked in a checked mode; CRS13 (b),
+  locations and go-whim's stable ids with the record of superseded ids; the kernel's two families, values pure and places as effects
+  with a declared ordering. Recorded in doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)", and doc/core/PLAN.md §4.
+- The inventory's own: the 32 proposals adopted (their comment headers now say so), `mach/target-op` merged into `mach/intrinsic`,
+  `place/ref` widened to the flat world (a candidate's axis may now hold a set: the check's vocabulary rule reads each member); the
+  axes' values added (`:erased-gradual`; `:saturating`, `:scalable-vector`; `:event-loop`, `:ocaml5`, `:x86-tso`, `:arm64-mca`,
+  `:rvwmo`; `:defined-result`; `:token`); the transcendentals a candidate of their own, `num/transcendental`.
 
-**Next**: the fixes (branch `gg5-fix-1214`, on our own server) go to GitHub's main and a whole clean run starts, both on the user's
-word.
+What moved in the inventories: the transcendentals of LLVM IR and Haskell (from `:library`), MLIR's `math.*`, `llvm.intr.*` and
+`spirv.CL.*` (split from their exact neighbours), Rust's intrinsics, Scheme's tower and `fl` functions, JavaScript's `Math`, x87's;
+the assembly crops' 34 atomic and fence entries given their ISA's model; arm64's and RISC-V's division `:defined-result`;
+JavaScript's jobs `:event-loop` and TypeScript's types `:erased-gradual`; OCaml's atomics and domains `:ocaml5`; Haskell's 12 primop
+families that touch places or the world `:state :token`; LLVM's saturating intrinsics and conversions and Wasm's `trunc_sat`
+`:saturating`; arm64's SVE, RISC-V's V and LLVM's scalable types and vector intrinsics `:scalable-vector`; C++'s `new`, `delete` and
+allocation functions `flat/alloc`, its references `place/ref`. `bin/core-inventory` passes on all eighteen crops (115 levels, 0
+problems, 144 of 144 controls); the report's tables were regenerated (37,189 core heads, 59 more than before the ruling), its sections
+1 to 8 kept as written, with a note of the ruling.
 
-## 2026-12-17: GG5's third clean run, and the fixes before the fourth
+**Next**: CR1, the kernel, from the ruled vocabulary (doc/core/PLAN.md §5), after the clean run's record and the tag.
 
-**The run.** The third whole clean run of `240e8b5ee` ran from 18:22 UTC on 2026-12-15 to 10:07 UTC on 2026-12-17 (39 h 37 min),
-with the 56 GiB floor, a fixed 54 GiB cap and `GATE_MEM_BUDGET_GIB=52`: 500 steps, 357 passed, 64 failed, 79 not run behind a
-failure, the 2 arm64 steps absent, 58 deferred and retried at the end; oom_kill 2 (javad, below); 65 passing steps' audits not
-recorded. It could not give the tag: `j2g-edge` was stale after the trim (below). The second whole run of the same commit
-(2026-12-15, 06:17 to 12:14 UTC) had stopped at its sixth build, `javad-build`, with no fault of the code: the host's balloon held
-MemTotal at 28 GiB and the run's cgroup (26 GiB) killed j2g (dmesg: anon-rss 27.9 GB; 11 steps passed; logs
-`.tmp/gate-clean/gg5-1215-0617.logs/`). From it came the floor (a run starts only at MemTotal 56 GiB or more) and the cap fixed at
-54 GiB; the user approved the third run on those terms. The user's rulings of the morning: let it finish; then ONE fix commit on
-main, pushed to GitHub, and the fourth whole run (same floor and cap); the backlog fixed before it, by agents in worktrees doing
-light work; `repr-java-roundtrip`'s jdk part re-recorded (about 1 h) and every non-pass classed; then, to need no fifth run: a GT7
-fix round (`--clean --tag ... --only failed`) may complete the tag's record when the fourth run's remaining fixes touch no shipped
-code (arbace/, go/, overlay/, jdk/), so every core-touching fix lands before it; the fourth run starts right after the third ends
-and the re-record, with no heavy pre-proofs, the host frozen (no apk upgrade) while it runs. Logs:
-`.tmp/gate-clean/240e8b5ee8607c327638e4eeb049e73d1b2013f4.logs/` (the step logs in its gate/).
+## 2026-12-15: CR1 built on the branch: the kernel, its reader and printer, MLIR's corpus as units
 
-**What failed, by cause** (each fixed on `gg5-fix-1216`, fast-forwarded onto main with this entry):
-- *The trim's leftovers.* `j2g-edge`: jdk/edge.edn still asked for java.nio.ByteOrder (re-recorded, 7ae4fed80; provenance's
-  :jdk-edge). `fixpoint`: j2g's embed scan read a constructor call as an import list, so edge-asked.edn differed by a gensym
-  (056b623e4).
-- *The rotation's subsets.* Six java-interp and six java-compiled-full parts: "N tests' forms not in the read's cache". Their
-  subsets ran files java-read's subset had not read. `java-read` now rotates the union of its fed steps' subsets (`:rotate :feeds`,
-  `feed-problems` in test/gate/plan.ae; 5 new rotation cases, 73 pass; +288 reads, about 75 s) (jinterp-1216, 19d6ffdb2).
-- *The host moved under the pins.* At 06:51 UTC the host's libxml2 went 2.13.9 → 2.15.4 and broke the libLLVM of the pinned trees
-  (rsi-runtime). libxml2 2.13.9 pinned beside LLVM 23.1.5, Chromium, rustc and std's clang 23.1.6 (8e701961e, cf27edf5b); the shared
-  trees re-taken after the run (`bin/repr-llvm llvm take`, `bin/jsi chromium take`, `bin/repr-rust rustc take`, `bin/rsi std-clang
-  take`, 2026-12-17 ~10:20 UTC, each tree's compiler running). The fourth run holds the host frozen.
-- *A fresh clone is not a worktree.* The main checkout looked up only from a linked worktree (GCC's tarball, 051f995d0; rsi's UI
-  pack); the clone's Go cache a directory of its own, never trimmed under a live build (1c2a4cc83, 7a515343d); tests that inherited
-  the gate's environment (f5a48cd9e, be536edbf, 8451d9009, b4960e6a6, 907a80c6d).
-- *Undeclared inputs.* 33 steps' audits found inputs their keys lacked (320d52c98).
-- *The crops' backlog.* Java (repr-java-roundtrip.jdk's compile, javac-platform-rebuild's StAX, javac-verify's records: fced1c644;
-  repr-java-attr.jdk: 45f8ba03a; java-project's A15 and programs-full.classpath: 0f3cb6dcf; suite-aot's java.xml outside classes
-  from the platform's class files, the user's D343-1 (a) amendment: 518576b94); Haskell (5037bc459); C++ (cpp-selftest's
-  concepts-diag, 03623f993); Rust (rsi's std IR as an oracle pack, `bin/rsi std-record|std-verify|std-ir`, recorded at its pin:
-  cf27edf5b, the user's "record it now").
-- *Races in a fresh clone*, found by a read-only sweep of the 286 steps the run had not reached (four read-only agents by crop):
-  unlocked unpacking shared by steps that start together (repr-c's GCC tests 2c3cb3f6b, repr-jvm's pack, javad's variant builds,
-  mlir's corpus, ci's musl, repr-c's sysroots and ccdump, repr-llvm's rt pack, llvmi's trees: 41e03fdcc, 62ff1d9cc, each a lock, a
-  recheck and a publish by rename, proved by concurrent runs from an empty .tmp); x86i's lockstep under the audit's tracer (its
-  PTRACE_TRACEME refused: those rows keep their record under a tracer, judged by the nightly); jvmi-aot-b2j's jls corpus made by no
-  step; jvm-weekly's jvmi work apart from jvm-full's; rv64i-torture after rv64i-essential.
-- *A pin behind its ruling.* Rust's UI IR pack (`test/rust/ir/ui.sha256`) predated C3X-1 (b) (2026-11-23: std re-pinned, 110 → 120
-  units, the samples' and synthetic packs re-made, the UI pack on the "Left:" list): against the current std 91 of 93 programs'
-  x.ll differ, and 34 of 93 reference std symbols the new std keeps internal. The user: re-pin. The pack re-made against the current
-  std, made twice in two places byte for byte (b5f1c75f…), link-ir's thin-LTO ModuleID cut to the file's name (039b7a68f).
+The user: "Go ahead with CR1, please". CR1 is doc/core/PLAN.md §5's first stage after D1: the kernel's spec, its reader and its
+printer, proved by core forms printing back byte for byte and by MLIR's generic-form corpus read and printed as core forms byte
+for byte. Built on branch core-1215 (rule 6: nothing on main before the tag), beside GG5's clean run, light (no build, the light
+cap, stage 0 of the clean run's clone as the tools' host).
 
-**Overnight (12-16/17), by cause.**
-- *Stage 0 behind the checkout.* Stage 0 is seed c8aea390 (printed at arbace-2026 a53c2f839, 2026-11-30); a step that evaluates
-  a namespace changed since reloads it from source on stage 0's older runtime: gcc's limits-*.c and two mutants of them overflowed
-  the evaluated C parse (c-parse, c-roundtrip, their mutants: 411e7bd91, bc328b449), and goi's stub table, compiled into stage 0,
-  warned on every pyi wheel ("no stub left for methods of type func() int", c0c9b0261). Each now runs on the gate's own
-  executable; a re-seed after the tag ends the skew.
-- *The lanes.* Every step runs with the lock held for it (ARBACE_HEAVY_HELD=1): `bin/jvmi night` refused that (6666afb35, it now
-  runs as it is); javad's decompiler over java.base, outside the big lock and with no Go memory limit, grew to 55.7 GB in 53 s and
-  the run's cgroup killed it, in jvm-source.nine and again in jvm-source-weekly (a26bec649: javad at GOMEMLIMIT 30GiB, capped at the
-  gate's admission; the steps' :mem-gib 34 and 44; the nine modules proved under the lanes' settings, 9,857 of 9,857 as the record,
-  peak 30.5 GiB; the limit moves no output, since the decompiler rethrows OutOfMemoryError and jrt throws it only for array and
-  native limits).
-- *Real bugs.* pyi's runtime (feed11d23): the shutdown's set mirror (pyctypes' seqLen looked up `len` after builtins had left
-  sys.modules), `object.__new__()`'s arguments checked on unchecked builtins (a regression of queue 587, dae9ea687), MAP_32BIT,
-  an abstract socket's name, SIGINT's default in the smoke runs; repr/rust's printer put an item-less file's end one line past
-  (93 comment-only files in three corpora, c05fbafd7); hsi's heap-goal floor (75387f07a); cppi (23a2e5f32, fe3ceb8ab); oi's C
-  API intrinsics (196028abf); llvmi's x86_fp80 (f6a3d21d3, the Mac's 671 confirmed on x86_64: unfixed 0 of 5, fixed 5 of 5).
-- *Records behind the tree.* MLIR's quantile control (6c0c16931) and verifier census (eab794036); wai's Go rows
-  (00b3a539f, 4d90cc560: REAP and crops-score); OCaml's rollup and class texts (6aa52f2de, 9c03dffb6, acaa75b07); Python's
-  q-id-keeps-nothing outcome at CPython's pin (09dbab0c0); Haskell's AsyncRerun (e12b9866b); C's run-level budgets measured
-  alone (d781cfdaa, 85a57f62d).
-- *A record made on arm64.* mliri-synth-aot, never run on amd64 since its record (2026-12-08, the arm64 VM, where gc fuses m2g's
-  products): pre-run on the fix branch, 566 of 566 passing but 45 rows' stdout digests other (arith-float's and arith-smallfloat's
-  addf, subf, mulf and divf, complex div, mul and sub, math's sqrt, vector's fma); re-recorded on amd64, the records' target, only
-  those digests changed (e3c5930dc; its message names the rows loosely, this list is exact).
-- *Load.* Bun's seven rows that moved with the host's load, classed by measured times (3b17e2aef, 113cdb961). Two TLS idle-timeout
-  rows hang about one run in ten alone, a real jsi hang: left unclassed (the user's RISK-1 (a)), classed in a GT7 round only if
-  they fail.
-- *Disk.* 13 GB free at 02:04; 58 steps deferred at 02:58 (22.4 GiB, under the 25 GiB floor) and retried at the run's end. Freed
-  without touching a running step's trees: the Ghidra demo's and kernel-demo's work archived (9.6 GB → 2.08 GB, 1.9 GB → 244 MB,
-  their entries counted), kernel-demo's Linux trees (the tarball kept), merged worktrees (their logs in .tmp/keep/worktrees-1217).
-- *Pre-runs.* The steps the run left notrun were run on the fix branch: jvmi-essential 911/911, ocaml-judges and oi's AOT, and the
-  whole Haskell chain (haskell-iface-own alone 3 h 45 min), all passing.
+**The spec**, doc/core/SPEC.md:
 
-**Alternatives.** A fifth run (the user: a GT7 fix round instead, when nothing shipped changes); heavy pre-proofs of the fixes
-(the user: start at once); the UI pack left out of the clean run (the user: re-pin); moving std's pin back (would undo C3X-1 (b)).
+- **The kernel's forms are the MLIR crop's, unchanged** (doc/mlir/SPEC.md §2-§5, doc/mlir/ATTRS.md's `dialect-attr` and
+  `dialect-type`). CRS2 (b) took MLIR's generic shape on the condition that the crop's forms double as the kernel's; they do, and
+  the kernel adds three things: a unit's header `(core/unit {:next-id N :source S})`, every operation's `:id`, and `:from`, the ids
+  it supersedes (CRS13 (b), go-whim's rule: an id survives every edit, is never given twice, `:next-id` never goes down).
+  Considered: a shape of the core's own with MLIR as one printer (against CRS2 (b)'s condition, and two vocabularies to keep in
+  step); go-whim's `#N` marks (a `#` dispatch, which the forms' plain-data rule excludes; `:id N` is a key); ids on blocks and
+  values too (blocks are addressed by their operation's id and an index, values by their names, as go-whim ids lists and the atoms
+  edges start from); ids unique beyond a unit (left to D3's CRS21; units name each other by symbol).
+- **One canonical text, no layer**: the crop forms stay the source of truth and only transpiled or rewritten code prints from the
+  core (CRS13 (b)), so keeping a writer's spacing is the crops' business. Maps and sets print in their members' printed order.
+- **Types, numerics, memory** as D1 ruled: representation types in signatures, a crop's source type an attribute in its dialect
+  (CRS8 (b)); one defined result or a trap, licences such as `nsw` attributes the checked mode traps on (CRS9 (b)); two worlds,
+  the world a value lives in its type's, crossing an operation of the boundary (CRS3 (b)).
+- **Definitions and the two families** (§7): an operation's definition as data, `:family` `:value` or `:place`, a place
+  operation's effects `[KIND RESOURCE ON]` or `:unknown`, `:recursive`, `:speculatable`; ordering rules for place operations
+  under the crop's memory model (the axis `:concurrency`); no definition means place with unknown effects (MLIR's rule). MLIR's
+  dialects' definitions derived from mlir/ods.edn by the traits and decorators MLIR's `MemoryEffectOpInterface` reads.
 
-**Disk.** Free disk fell to 26, 24 and 20 GB as java-compiled-full built (the clone's Go cache 19 GB, its TMPDIR 15 GB). Freed: the
-shared /root/.cache/go-build (18 GB → 6 MB: no running build used it, each go process's environment checked), merged worktrees
-(their logs kept in .tmp/keep/worktrees-1216), the finished flat record's work. Later the floor did defer: at 02:04 (13 GB free) and
-from 08:20 (the disk at 0 GB while jvm-aot's shard builds and a pre-run's MLIR AOT work shared it; no step logged ENOSPC) 58 steps
-waited and were retried at the end, one at a time; the gate's cheap prune freed 12 → 40.9 GB at 09:03. Freed by hand: queue and
-seed-source scratch clones, worktrees' Go-host and MLIR caches (11 GB).
+**Built**: `arbace.kernel` (arbace/kernel.ae: reader, printer, checks of shape, data and identity, samples and controls),
+`arbace.kernel.mlir` (arbace/kernel/mlir.ae: MLIR's forms as units and back, the corpus run, the definitions, the census, the
+record), `bin/core-kernel` (`make core-kernel`), test/core/kernel/ (three samples, 21 controls, the record mlir-results.edn); the
+full tier's step `core-kernel` (`:mem-gib 2.5`); the kernel's paths out of every key like a crop's until a stage embeds them
+(bin/lib/version.bash, arbace/j2g/embed.ae, test/gate/audit.ae; test/gate/gate-key-crops-test.bash passes); the caches row
+`.tmp/core-kernel`; test/gate's costs, chain-needs, crops and caches coverage tests pass; `make check-makefile` passes.
 
-**The run's end, and what it still showed (12-17).** The end-of-run retry ran the 58 deferred steps one at a time; its last
-chain, JavaScript's, failed at jsi-check and left eight notrun. Not the tracer, though strace aborted thrice (PTRACE_LISTEN):
-jsi check's two default shards of 46,190 runs each spent 1,379 s of CPU against their 1,200 s limit and reached `ulimit -v`'s 4 GiB
-(jsi's heap grows over a batch), and the thousands of runs then retried alone are where the trace aborted. Measured: 6,000 runs take
-49 s of CPU untraced and 52 s under the audit's own strace, with two shards and the agent shards beside. At `--jobs 8`: 248 s, each
-shard 320-361 s of CPU and about 1 GB (ee5ea46b6, its :mem-gib 3.5 → 8).
+**Results**: the samples read and print back byte for byte, the 21 controls are rejected each with its message. MLIR's read
+corpora (the core tier, the core conversions' inputs, the samples: 10,138 sections): 9,573 pass as units (91,389 operations), 565
+are not read by MLIR's reader (all read errors, the invalid cases), 0 fail, and all of the read level's 9,569 passes pass; the 12
+controls of that level (an operation renamed, `:next-id` lowered, a space added, the layer dropped, on three sections) are rejected
+by their judges.
 
-The JS chain's full steps had never passed through the gate on this host (the crop was built on the Mac). Pre-run on the fix branch,
-capped: jsi-check and jsi-aot pass (246 s, 7.5 GiB; 985 s, 6.4 GiB), jsi-ucd passes; js-read was killed at a 4 GiB cap (declared
-1.5) and ran again at 16 GiB: rc 0, 681 s, the tree's peak 7.1 GiB (four shards of about 1.2 GB); js-ts (3.7 GiB), js-page, jsi-page
-(1.6 GiB), jsi-shim and jsi-programs (at its 4 GiB cap) pass, their declarations raised to what they took (js-read 7, js-ts 4,
-jsi-page 2, jsi-programs 4, jsi-bun 3); jsi-bun, its controls grown to 686 since JS11 (a few held only at their 300 s timeout),
-passes too: 396 of 396 rows, 686 of 686 controls, 3,325 s. jsi-bun-aot (4,893 s) filled an 8 GiB cap, two rows unclassed at it, a
-leak measure and a timeout (declared 8 GiB now; classed in a GT7 round only if they fail); wai-aot and wai-go-aot pass.
+**A finding, fixed in the MLIR crop**: the first run failed 8 sections (Linalg's and Tensor's) at the last judge, their forms equal
+to the reader's and their text not. MLIR's reader marks the operations it builds (a short form's payload) in the forms' metadata,
+and `linalg.map`'s and `linalg.reduce`'s printers chose the short form by it; no text keeps metadata, the crop's own `.ae` text
+included (its round trip compares forms by equality, which ignores metadata, and prints from the reader's forms). The printers now
+ask the printer's flags (`arbace.repr.mlir.asm/written-as`, mode `:full`'s `c`, `i`, `g`), which equal the metadata whenever the
+forms come from the reader, so the crop's records cannot move (rule 1). Checked: `bin/repr-mlir roundtrip` holds its record (6 min
+13 s, peak 2.5 GiB); print-check binds `*mlir-opt*` and never reaches the test. doc/mlir/SPEC.md §6 states the rule: metadata is no
+part of the forms. Alternatives: printing metadata into the units (`^{...}`: not plain data, and not what equality sees); judging by
+equality alone (it was equality that hid the bug).
 
-**The steps' table.** The planner and the audit read test/gate/steps.edn; a crop's fragment is spliced into it once and kept beside
-it. Compared as data, two of the fix branch's fixes had reached only the fragments: jvm-source's memory (a26bec649: at the table's
-4 GiB, javad's limit, capped at the admission, would have been 4096 MiB) and rv64i-torture's :needs (cafa0f400); both now in the
-table (ee5ea46b6). What still differs is what differed at 240e8b5ee. The 65 passing steps whose audits found undeclared inputs
-were judged again against the fix branch (gate.audit over the run's own traces, JDK and GATE_ALL_PARTS as the gate sets them): 62
-passed as they stood, three were declared (javad-check's :jdk, its P1 reference run on jdk26u's JVM; ocaml-read's checks part, whose
-embed-check loads arbace.j2g.embed; jsi-ucd's platform pin), so all 65 pass. (ee5ea46b6's message counts 61 and four, with
-rv64i-torture among the four: its audit already passed, its :needs a separate fix.) The loads, every audited step's closure,
-made again from the run (9eef011bb: 538, 406 of them this run's).
+**The two families on MLIR** (§9's table): of mlir/ods.edn's 3,460 operations, 1,501 are value operations and 1,959 place; of the
+corpus's 91,389 operations, 56.6% are value operations, 5.9% place operations with declared effects, 10.5% with effects computed in
+C++ (LLVM's load and store, vector transfers, Linalg, the transform dialect: their `getEffects` to port), 17.6% definitions
+(`func.func`, `llvm.func`, `builtin.module`: unknown only by MLIR's rule, counted apart), 7.3% undeclared (calls, NVVM's and
+OpenMP's intrinsics), 2.0% unregistered. No operation needed a third family.
 
-**The jdk round trip re-recorded** (the user's ruling, made with the third run's javac tool by the user's choice, 12-17; f1ca70a5d):
-4,860 s. Its forms level crashed once the originals compiled: classify-classes described each class file's
-difference with the host's `javap`, which this host lacks and the contract keeps out of check time; it now reads repr/jvm's symbolic
-forms (one line an instruction, the pool by its entries), loaded only when a class differs, and the forms level's comparison was
-recorded again from the same trees (205 s). Every non-pass is in the known files with its reason: forms 56 and 62 missing (the 62
-files javac rejects), ae 321 and 62 missing, classes 1,449 (each with what differs), anew 88 (each javac's rejection); 17 known
-differences now pass. Both levels pass in check mode against the new records. The fix branch's repr/java decls change may move
-rows under the fourth run's tool; if so, a record fix in a GT7 round.
+**Bounds** (rule 4): the MLIR level 62 to 70 s for 10,138 sections, the step 98 s, peak 1.6 GiB; the crop's read level on the same
+host and day 6 min 13 s, peak 2.5 GiB (with its attributes' level and controls). GG5's record, the plan's baseline, is not yet
+taken; the kernel's own share of the 62 to 70 s was not measured apart.
 
-Also before the fourth run: the pinned toolchain trees re-taken (LLVM 23.1.5, Chromium, rustc 1.99.1, std's clang 23.1.6, each
-compiler run), mliri-synth-aot's record made on amd64 (e3c5930dc).
+Not run: no gate (none asked). The step's proof is at the merged head, after the tag. **Next** by the plan: D2 (CRS23, CRS17,
+CRS18, CRS14 with CRS15) before CR2.
 
-**Next**: this commit on main, pushed to GitHub (the user's approval of 2026-12-16); the fourth whole clean run on it, the host
-frozen from its start to its end.
+## 2026-12-15: D2 ruled, and K2 moves beside CR3
 
-## 2026-12-17: the core's D3 ruled; the Mac's next tasks
+After the restart (18:05 UTC) and with GG5's third clean run started, the user ruled D2 in two dialogs, each question with the
+survey's options and its recommendation. Every recommendation was taken:
 
-The user ruled the core plan's third batch (doc/core/PLAN.md §4, D3, before CR6 and CR10), each on the survey's recommendation
-(doc/CORE-SURVEY.md, CRS19-CRS21): CRS20 (b), a binary encoding of forms after MLIR's bytecode, the text canonical and text <->
-binary byte for byte; CRS21 (b) now and (c) after, a content key per unit at every stage with per-unit summaries in place of
-whole-program analyses, then structural sharing in memory (stable ids the identity, hashes the keys: go-whim's measured design);
-CRS19 (c), readers and printers as separately compiled crop programs attached over a pipe ((a) kept for development, (b) for the
-core and its evaluator, (d) research after the own back end). Alternatives: text only, an off-the-shelf format (CBOR, Transit,
-Fressian: none knows the reader's symbols, metadata and positions); whole-program builds as now; every crop compiled into the
-executable (858 MB, every crop's change moving the keys) or evaluated (the Rust front 81% in the evaluator).
+- CRS23 (a), the flat hub first (C, then LLVM IR, C++ and Rust), then Scheme, then Clojure and Java; CRS17 (c), one evaluator from
+  staged definitions, each crop's machine its oracle; CRS18 (a) now, core → Go forms, with (c), the own back end, as the horizon;
+  CRS14 (c) now and (b) as the aim, with CRS15's pairs C → Rust, then C → Go, then Java → Go made idiomatic. Recorded in
+  doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)", and doc/core/PLAN.md §4.
+- The choice the plan's §5 left to D2: with c2r written as core passes, its passes need C in the core's structured flat dialect,
+  which the plan had in CR4, after CR3. Asked with three options: the structured dialect right after CR2 and K2 over it beside CR3
+  (recommended); K2 waits for CR4, as the plan's calendar had it (K2 about 1.5 to 2 months away); c2r over C forms now, its shared
+  passes ported in CR4 (K2 at once, a port later, and c2r not core passes from its first line). The user took the first.
 
-The same morning the user confirmed the night's 35 decisions taken on their recommended options (675's goi, scm, py, oi and jsi
-slices; 670-D10 to D22; RISK-1 (a)) and ruled 676's three (D1 (b), D2 (a), D3 (b)). New tasks for the Mac (queue at e048af66a): 677
-(jsi's TLS idle-timeout hang and the loop's stalls), 678 (crt's half-precision NaNs; ldexpl into x87's subnormals), 675's slices 6
-and 7, 679 (CR6). All of it on branches, merged after the tag.
+The plan's stages follow: CR4 splits into CR4a (C forms raised into the structured flat dialect; judged by C forms printed back from
+the core and by lowering to the node program, which ci runs with per-test verdicts equal to C's records) and CR4b (C → Go printed
+idiomatically, K3 onwards); K2 becomes a row of its own, over CR4a, beside CR3, with the kernel-demo survey's K2 proof (GCC's
+torture `execute` through c2r by its own verdicts) and the idiom counted. The order: CR2, CR4a, then CR3 and K2 side by side, CR4b,
+CR5.
 
-Later that day the Mac finished and the user ruled, each on the recommendation unless named: CR6 (the core's binary forms and units,
-task 679) D1-D13, its phase 2 P1-P10 (cr6-p2-1217: the `.aeb` container, every committed forms tree, 11,802 files, round trip byte
-for byte at 91% of the text's size; 56 C programs split, linked and lowered per unit byte for byte) and P11-P12 (cr6-cr4a-1217:
-CR4a's per-program corpus judge, `--units`); 678-D1/D2 (crt-f16-678-1217); 675's FMA slices: F1-F3, M1-M5 and M6 (d)
-(fma-goimath-1217: goi's math made gc-amd64's bits on every host, amd64's Exp and Log ported into gomath/gcamd64, S9-1..S9-6), slice
-8 (fma-wai-1217, W8-1..W8-3), js/bun's follow-up (fma-jsi-bun-1217, B1-B3) and slice 10 (fma-ci-1217: fmacheck honours //go:build,
-ci's four products and crt's one, C10-1..C10-5); 670-D23..D40 and 680-D1..D4 (c-sx-680-1217); 677, jsi's TLS idle-timeout hang (the
-fourth run's RISK-1): D1 (a) the wait for a request yields to the loop's turns first, D2 (a) a timer late by 100 ms runs before the
-next completion, D3 (a) both rules guarded by driver faults and samples, D3-E (a) in --essential (jsi-tls-677-1217, jsi-tls-d3-1217;
-7 hangs in 32 runs before, none in 255 after), D4 (a) glob-walk-speed's limit to 1,500 ms once x86_64 is measured; wai's forms
-re-read to today's reader (wai-forms-1217): WF-1 (b), the 203 dropped comments put back by hand rather than lost, WF-2..WF-6; K2's
-statement-expression jumps (k2-sxj-1217: four ways c2r printed wrong Rust, fixed): sxj-1 (b), ci's stmt-expr-jumps.c as a derived
-fixture, sxj-2 (a). All on branches, merged after the tag.
+**Next**: CR2, the flat dialect by raising C's node program (doc/core/PLAN.md §5).
 
-## 2026-12-17: the core's D4 ruled
+## 2026-12-15: CR1's review: ten findings fixed, and blocks take ids (the user)
 
-The core plan's fourth batch (doc/core/PLAN.md §4, D4, before CR7-CR9; the plan and survey on the core branches, mac/cr6-cr4a-1217
-c3dfc96ca), brought to the user with a brief written from doc/CORE-SURVEY.md (CRS4-CRS7, CRS10-CRS12), doc/core/INVENTORY.md and
-what CR1-CR6 built (doc/core/SPEC.md); the brief is kept in the queue (reports/d4/d4-brief-1217.md). The user ruled each on the
-brief's recommendation:
-- CRS7 (b), delimited control the one control primitive, with two additions CR2 left waiting: a `:control` mark in the operations'
-  definitions (terminator, may unwind, may suspend, may capture), without which no pass may move anything across a return, jump,
-  call or setjmp; and one-shot or multi-shot an attribute of `dc/capture`, one-shot compiled on Go's public `iter.Pull` as jsi's
-  coroutines already are (go/arbace/js/rt/coro.ae), not on a runtime patch as the survey had it. Only Scheme and Haskell need
-  multi-shot.
-- CRS12 (a), split: what `lazy/thunk` and `lazy/force` mean (a thunk a write-once place) now, since CR7 meets Scheme's promises and
-  CR9 Clojure's delay and lazy sequences; blackholing and STG's update frames at CR11.
-- CRS11 (a), Go's memory model, with a boundary operation declaring the locks it holds and releases (oicapi's deadlock rule made
-  general) and a place two crops share under Go's model, any difference a recorded class. The facts the survey left out: crt runs
-  C threads one at a time on a deterministic baton (go/arbace/crt/sched.ae), pyi, oi and wai serialise too; only goi and jrt (Go,
-  Java, Clojure) and hsi with -N above 1 run in parallel.
-- CRS4 (b), interface types at boundaries, values CR6's encoding carries, so CR8's boundary and CR10's pipe share one vocabulary;
-  CRS5 (b), adapters generated per signature, keyed by the declaration's unit (CR6).
-- CRS10 (b), each side's encoding explicit, the boundary's string type WTF-8 with a separate bytes type and a defined trap when a
-  crop that requires scalar values receives a lone surrogate: the survey's "Unicode scalar values" cannot carry the lone surrogates
-  CR6 found in jdk/forms (its string table WTF-8 for that reason, SPEC §16.4), and Go's strings are unvalidated bytes.
-- CRS6 (a), handles in the boundary's table, of two kinds as in WebAssembly's component model, `own` (freed explicitly) and
-  `borrow` (released when the call returns; pyi's C API proxies already work so), pinned byte arrays the zero-copy case.
-Alternatives: per-crop control kept (a), with the core only marking it; laziness decided whole at CR11; one logical thread at the
-core (crt's baton for all); one universal value model or calling convention; one string type for every crop; raw pointers across
-the boundary with the collector told. The brief also found data to correct: the inventory's report merges a candidate's default
-axes into each entry (test/core/inventory.ae), so OCaml's one-shot effect captures and C++'s coroutine frame count as multi-shot;
-asm-amd64.edn classes monitor/mwait as Go's memory model (a hardware wait under x86-TSO); the inventory sees no boundary or lock
-(the bridges and the GIL, baton and oi lock are runtime code, not form heads). Those go with the core's next work, after the tag.
+The Mac reviewed CR1 (`8212a2be2`) on its arm64 host: `bin/core-kernel` reproduced the record (33 s, peak 2.0 GB; 9,573 sections
+pass, 565 unread, 0 fail; the 12 MLIR controls rejected) and ten findings came with probes. One finding was a design question, put
+to the user: blocks and their arguments had no stable identity (addressed by an operation's id with region and block indexes, which
+shift when a pass inserts or splits a block; go-whim gives every node an id for that reason). Options: blocks take ids (recommended),
+block names unique and never reused, or positions kept with supersession at operation grain. **The user: blocks take ids.**
+
+The fixes, by an agent on branch core-cr1fix-1215 (one commit, `94ee229c1`, fast-forwarded into core-1215):
+
+- **Blocks take ids**: `(block NAME ARGS :id N :from [N ...] OP ...)`, keys as an operation's, from the unit's one id space, given
+  after the block's operation and before its own operations; block arguments are a block's id with an index, values stay named,
+  regions positional. `strip-ids` gives back the MLIR crop's forms exactly (all 9,573 sections pass).
+- **Identity across versions**: `succession-problems OLD NEW` (the new `:next-id` not below the old; a live id live before or new;
+  never given again nor resurrected; `:from` naming ids the old version gave, live or superseded there), `bin/core-kernel succession
+  OLD NEW`, two pairs of samples (flat-0 → flat → flat-2) and seven controls. A unit's versions share one id space; a split keeps
+  its parent's and names it in `:source`'s `:parent` (SPEC §6).
+- **The checks**: the MLIR level's `:next-id` control expected only the prefix every unit judge prints, so it passed with the
+  identity judge stubbed out; it now expects that judge's message, and each of the four MLIR controls was proved by stubbing its
+  judge (the six judges are vars for that). The header is plain data too, and `:source` checked by its contents. Names must read
+  back equal to themselves. Numbers are integers only: the corpus holds 236,263 numbers, all integers, and a double breaks the forms'
+  equality judge either way (`(= ##NaN ##NaN)` is false, `(= 0.0 -0.0)` true); floating values are MLIR's `(float "TEXT" T)`.
+  Empty `:succ`, `:attrs` and `:regions` refused (MLIR never yields them); `:props {}` kept (MLIR's `<{}>`, twice in the corpus).
+- **The census where each operation stands**: a recursive operation is place when its regions hold a place operation (MLIR's
+  `getEffectsRecursively`: only recursive operations' regions entered, definitions not). Value operations are 48,466 (53.0%), not
+  51,746 (56.6%): 1,063 recursive value, 3,280 recursive place. The reviewer's 3,304 also entered pure operations' regions (24
+  occurrences apart). Definitions widened to a `Symbol` that is isolated, a symbol table, or has no operands and regions (33 → 53;
+  `memref.global` and five others, 73 occurrences, from undeclared). Effects keep ODS's full/partial and stage when not the defaults
+  (20 definitions, e.g. `memref.copy`'s full read); `[:operand I]` is ODS's operand group, resolved through `operandSegmentSizes`.
+
+**Results**: `bin/core-kernel check`: 5 samples, 2 succession pairs, 45 controls (21 kept, their messages made exact; 24 new), each
+rejected with its message, about 3 s. The MLIR level against the new record: 0 fail, 76 to 97 s for the sections, the whole 110 to
+140 s, peak 1.9 GB (the step's 2.5 GiB holds), on a host shared with the clean run. test/gate's coverage tests and `make
+check-makefile` pass. The MLIR crop's records did not move (rule 1).
+
+**Next**: core-1215 merged into CR2's branch (its raising gives blocks their ids); the Mac re-reviews the fixes.
+
+## 2026-12-15: CR1's re-review: an id's kind across versions, and no split before D3 (the user)
+
+The Mac re-reviewed the fixes (`94ee229c1`): all ten addressed, its arm64 run giving the same counts (37 s, 2.1 GB), the census rule
+confirmed as MLIR's `getEffectsRecursively`. Three new gaps in what the fixes added: an id that changes kind between versions (an
+operation's id given to a block) passed the succession judge; split siblings sharing their parent's id space could each give the
+same new id, which no judge sees; a child's `:parent` was not tied to the old unit's `:source`. The second is D3's question (CRS21:
+a unit's granularity, keys and ids beyond a unit), put to the user with four options (defer to D3, recommended; disjoint ranges;
+a fresh id space per child; a judge over siblings). **The user: no stage splits a unit before D3**; CR2 raises one unit per program.
+
+The round (by the same agent, `ec214c2df`, fast-forwarded into core-1215): the succession judge requires an id live in both
+versions to name an operation in both or a block in both (a control, proved against the previous kernel, which passes it); the
+reader refuses `:source`'s `:parent` until D3, with the Mac's case as the reason in SPEC §6, and D3 to tie a child to its parent;
+§6 states that `:from` names what an operation replaced in the version before, so the chain back to the import holds over the
+versions (a log of passes, go-whim's acts: D3's or CR6's); the definitions rule takes a symbol with no operand, result or region
+(`test.symbol_with_result` stays undeclared: one occurrence moves); the name cache is bounded (200,000); and, the Mac's suggestion,
+`bin/core-kernel mlir` runs its four controls again with each judge stubbed, none of which may be rejected as it names (so the
+controls' property is checked by the step, not once by hand).
+
+**Results**: `bin/core-kernel`: 5 samples, 2 pairs, 46 controls, 9,573 sections pass, 565 not read, 0 fail, the 4 stubbed controls
+as required; the census 48,466 value (53.0%), definitions 16,165 and undeclared 6,634; 92 to 110 s, peak 1.87 GB.
+
+## 2026-12-15: CR2 built on the branch: C's node program as the flat dialect
+
+CR2 (doc/core/PLAN.md §5) by one agent on branch core-cr2-1215, beside GG5's third clean run: light (6 GiB caps, no lock, no build,
+no corpus run), core-1215 merged in twice as the kernel's review rounds landed, fast-forwarded into core-1215 (`589349e59`).
+
+**The dialect** (doc/core/SPEC.md §10, test/core/flat.edn): 60 operations in 9 dialects (core, flat, place, num, scf, cf, dc, mach,
+unit), covering every kind ci's loader takes (the inventory's `:nodes` universe), each defined in §7's shape. The commands are
+definitions (place, effects unknown: functions, code, statics and their aliases, machine code, the entry), `unit.init` recursive;
+22 value operations with no effect (constants, addresses, arithmetic by class, comparisons, `cf.label`, `cf.br`, `return`, `trap`),
+10 recursive structured ones (`scf.scope`, `if`, `and`, `or`, `elvis`, `seq`, `stmt-expr`, `loop`, `switch`, `yield`), 14 places
+with declared effects (slots on `:frame`, loads, stores, bit-fields, copies on `:default`, alloca and the VLAs on `:stack`, the
+varargs), and four with unknown effects (calls, `setjmp` as `dc.capture` and `dc.prompt`). All effects partial (a flat address
+names no whole object).
+
+**The choices** (§10.2, each with its rejected alternative): the representation types are ci's three classes (`i64`, `f64`, a wide
+type), the C type the attribute `:ty` (CRS8 (b)): a pointer type would be a guess the node program cannot check, and per-C-type
+values would need conversions it never writes; overflow is the operation's (`num.int` wraps to its `:ty`, its division traps:
+CRS9 (b)); the flat world is ci's one memory, the frame's slots places, the stack pointer a resource (CRS3 (b)); an unused result
+is the effect (no discard operation for ci's `ei`, `ef`, `ew`); the labels and jumps stay operations with their codes, not a graph
+of blocks (C's `goto` into a scope is no CFG without restructuring: CR4a builds the graph); one operation per evaluation rule, the
+kinds of one rule told apart by their classes. One unit a program, musl's part included, as the user ruled; ids given in creation
+order as the raising makes each operation and block (the sample proves it equal to `assign-ids`), no `:from` (an import is the
+first version). Its check enforces the ruling beyond the reader's `:parent` refusal (the Mac's note): exactly one unit a program,
+whose `:source` names it, and no two units with one `:source`.
+
+**Results** (8 programs of C's run corpora: binary-trees, atomic-gcc, fft, bitint-122, c23-float-7a, lacc's long-double-load,
+tcc's asm test with machine code, torture's 20000112-1; and the sample): every node program raised, printed, read back, lowered and
+printed by `program-text` byte for byte; 13,348 commands, 199,063 operations, by family where they stand: value 54.3% with no
+effect plus 1,165 recursive; place 50,083 declared, 19,445 recursive, 7,106 unknown, 13,119 definitions. The sample and four of the
+programs lowered from their printed core text and run by stage 0's ci: status and output equal to the originals and to gcc's
+recorded runs. 11 controls (9 judges, 2 for the one-unit rule), each rejected with its message. `bin/core-kernel check`, the
+inventory's check (144 controls) and test/gate's coverage tests pass. C's records did not move.
+
+**Bounds** (rule 4): 47 s for the 8 programs on 4 threads (278 s with the controls and the start), peak 4.2 GiB under GOMEMLIMIT
+4GiB (without it, out of memory at the 6 GiB cap: the run now sets it); for binary-trees the judge 25-30 s (the kernel's read 8-11
+s, its print 5-6 s), the raise 1.5 s; the core text about 11 times the node text. ci's own build of the same programs was not timed
+apart. The whole-corpus proof (about 2,100 programs) is estimated at 1.25-1.5 h on 4 threads, peak about 4.5 GiB; the corpora's
+largest programs were not measured.
+
+**Findings for the C crop's owners**: ci's loader accepts a bare integer as an effect the builder never writes (the raising refuses
+it); `static` carries a sixth element, the name, which the loader ignores (kept as `:name`); the node program has no source
+locations, so an operation's location is its command's line in the node text.
+
+**Next**: the Mac's review; `bin/core-kernel c --record`, the proof at the merged head, after the clean run (rule 7); then CR4a.
+
+## 2026-12-15: CR2's review: the lowering judges where an operation stands; control operations ordered
+
+The Mac reviewed CR2 (`589349e59`): five findings, two important.
+
+- **The lowering ignored where an operation stands**: it rebuilt each node tree from its values' uses, with the values shared by
+  every block of a command, so two mutations of the sample, a read swapped before the write it depends on and a read hoisted out of a
+  loop's condition, lowered to the node text byte for byte and passed every judge. It would have hidden from CR3 an evaluator's order
+  and from CR4a a hoisted value. Options: a stack discipline in the lowering (chosen: it states the rule CR3's evaluator also needs),
+  or the lowering's result raised again and compared (simpler, but it refuses every unit that is not the raising's own). Now each
+  block keeps the values defined and not yet used; an operation's operands must be the top of that stack in ci's order (a call's
+  callee, then its arguments right to left); a value from another block is refused; a value left pending at a block's end is an
+  effect, lowered as ci's `ei`, `ef`, `ew` where it stands. The two mutations are controls, applied to every program. SPEC §10 states
+  CR4a's contract: values block-local, each used once, in ci's order; a shared or hoisted value needs a spill to a fresh slot, a later
+  lowering's work; §7's merging of equal operations gives units this dialect refuses.
+- **`core.return`, `cf.br`, `cf.indirect-br`, `cf.label` and `core.trap` were values with no effect**, so §7 let a pass move a store
+  across them or remove them (a trap in statement position, and its exit 132, lost). MLIR's terminators are pure only because they
+  end a block; here they stand mid-block. Options: place with unknown effects now (chosen: D1's two families kept, MLIR's rule for an
+  operation without the interface), or a control mark in §7 (D4's, CRS7).
+- `unit.init` is a definition: ci runs the inits at program start, after every command has loaded, in their commands' order; the
+  one-unit rule can now fire in a run (the rows kept by list line: a list naming one program twice fails on its shared `:source`);
+  the `:next-id` control names its judge's message. In §10 for later stages: slot accesses all conflict on `:frame` (a target by
+  slot is a later pass's); a loop whose condition is empty or constant is never removed as dead (C11 6.8.5p6); the entry block's
+  arguments are unused (parameters go through slots); CR3's structured nodes need ci's re-entry at a label (Has/Enter).
+
+The round (`7c0cd99d6`, the same agent, fast-forwarded into core-1215): the sample 19 judged, 0 failed; `bin/core-kernel check` and the
+coverage tests pass; the 8 programs pass with 35 controls rejected, 50 s for the programs, 318 s in all, peak 4.2 GiB. By family where
+they stand: value 53.0% (104,830 with no effect, 627 recursive), place unknown 10,421 (3,315 labels, jumps and returns more),
+definitions 13,348 (the 229 inits). The raising did not change.
+
+**Next**: the Mac's look at its two mutations against the new lowering (the morning); CR2's proof, `bin/core-kernel c --record`,
+after the clean run.
+
+## 2026-12-22 06:0x UTC: the cleanup after the tag
+
+On the user's word ("go ahead with the cleanup and the merges"): the last clean run's clone `.tmp/gate-clean/f94f94c1a...` removed
+(41 GB; its `.logs` kept, the record cites them) and eight worktrees whose commits are in main (chk-872, cppeq-a, cppeq-b,
+gg5-aot-fix-1220, gg5-gate-exit-1220, gg5-gt7-fix-1220, gg5-short-1220, dry-opt1; no report or record names scratch in them;
+dry-opt1's three uncommitted edits kept as `.tmp/keep/worktrees-1222/dry-opt1-7dde5ae35.patch`): 23 GB free to 77 GB. Kept: the
+worktrees of branches still to merge (box-1220, dh1-1220, dh4-1220, judges-census-1220) and the review worktrees.
+
+## 2026-12-22 06:0x UTC: the merges handed to the Mac as task 892; main frozen
+
+The merge plan (.tmp/keep/MERGE-PLAN-1218.md: the fourth rehearsal's 85 merges in eight lines, and every update since, 12-18 to
+12-22) carried out for real by the Mac, which ran the four rehearsals and holds the per-line checks, from main 39fd62f2c onto
+`after-tag-merge-1222` on mac; main frozen here until it lands by a fast-forward. Then here: the plan's "After the last merge" items
+and every branch's owed runs, once at the merged head. The alternative, merging here, would redo the rehearsal's tooling on this
+host for the same resolutions.
+
+## 2026-12-22 06:12 UTC: item 427 ruled; data/c276b answered
+
+c-items-276b-1222 (e84644d1b) models `va_list` as x86-64's `struct __va_list_tag[1]`; gcc 15.2 and clang 23 here agree with ci on
+its three probes (vsize `24 8 1 1 1`, vchain, vcopy; status 0). Item 427 (doc/c/SPEC.md §7.9), ruled by the user as recommended:
+ci keeps its own values inside that layout (gp_offset 48 and fp_offset 176 after `va_start`, reg_save_area unwritten, every
+argument through overflow_arg_area), the prelude's typedef `void *`; not gcc's values (the register save area filled at entry).
+
+## 2026-12-22 07:26 UTC: three rulings (the user)
+
+- Item 429 (c-items-419-1222's scalar_storage_order): refuse only "big-endian"; "little-endian", x86-64's own order, has no effect
+  under gcc and ci already equals gcc, so pr86659-2.c stays a pass (four records move to :scalar-storage-order, not six). The
+  alternative, refusing both orders as built, was not taken.
+- M1 (java-loader-1220's fix round 71eedd952): a method a world superclass lacks is found by the host probe worldSuperHas (a plain
+  Object through superCall; a ClassCastException means the key exists), kept until a host native comes with the re-seed; the
+  alternative, a stage-0 rebuild now, was not taken. Item 440 holds the cases that need the native.
+- The proofs owed on the merged head wait for the night shift (19:00 UTC); by day only light runs and re-records. Running them
+  right after main lands was the alternative.
+
+## 2026-12-22: C items 433 and 434, and data/c433 (07:30 UTC 2026-12-22)
+
+- 433 and 434 are built on c-items-433-1222 (afad0afa0, 74763dc9f, from 5814df3e6), under decision 86. Three folds: a switch
+  index that folds but is no integer constant expression; `__builtin_longjmp` and `__builtin_return` as noreturn; a computed
+  goto whose every destination is one of the function's own labels. The census moved 0 records; the controls failed first.
+- Built, not ruled (both keep code where the answer is unknown): a true fold counts as 1 only for a comparison, `!`, `&&` or
+  `||`; the known-goto rule needs every computed goto known, and a nested function's goto counts as unknown.
+- data/c433 (queue 78389ad13): gcc 15.2 keeps q15, q16, q18 and q19 and drops q17, at -O0 and -O2; clang 23.1.5 the same. So
+  q17 (a label's address taken, no computed goto in the function) is a fold to build; q15 and q16 become table rows.
+- Item 442 (Low): convert_single_case_switch; no probe yet.
+
+## 2026-12-22: the C reconcile, and gcc's check of six self-verdict programs (07:49 UTC 2026-12-22)
+
+- c-reconcile-1222 final at 04b88dcff (dbc67951f plus records): k2c-merge-1221, the C chain, k3-s6, rf-312 and c-judge-852 with
+  after-tag-merge-1222 at 71aaeab67. Its census equals c276b's in all five parts: no row moved. ci-run 69 of 69 at eval and AOT. C eval
+  2379 -> 2397, AOT 2382 -> 2400, read 5475 -> 5479. 438 closed by it (x87-nan.c passes); 435 moot (814's fold is not the code).
+- Six ci-run programs joined :ref-runs-extra (CS299 (c), judged by their own verdict), so no ref-gcc15 rows are made for them. gcc 15.2
+  run once over them (queue e78b63284, data/ciself): five exit 0 at -O0; f16-x87-edges.c exits 1 at -O0 on one row (7d01 + 7e02:
+  gcc -O0 gives 7e02, -O2 7f01, ci 7f01): item 451. x87-nan.c is confirmed at -O0; at -O2 36 rows differ.
+- Item 450: judge_test.ae's stale-refusal test read live records, and medce-1.c now passes: a fixture-only record pair instead.
+
+## 2026-12-22: the review of cr12-next-1221 and cr12-wl-1221, and crt's unsupported x87 encodings (07:52 UTC 2026-12-22)
+
+- A non-author review (the Mac, reports/review-cr12-next-wl-1222.md): both READY, no High or Medium. L1: the stack-move stress
+  misses yields and WCopy (item 453).
+- Item 454: crt, and arm64's templates after it, took x87's unsupported encodings (pseudo-infinity, pseudo-NaN, unnormal,
+  pseudo-zero) as values in compares and in conversions to double and float. gcc 15.2 on x86-64 (queue eed338065, data/rv12) answers as Intel's SDM,
+  vol. 1 §8.2.2: unordered, or the indefinite NaN, each with FE_INVALID; 70 of 130 lines differ from crt's. Fixed on cr12-x87u-1222.
+
+## 2026-12-22: the scores after the merge (08:26 UTC 2026-12-22)
+
+- crops-score --record at the merged tip: 17 of 18 crops' maturity falls (only Haskell keeps 1.0), because P9 (the user, 2026-12-21 10:05 UTC, "Confirm as built")
+  credits a family of controls only when a census row holds it and catches every planted fault: 40 of 156 families today. No check got
+  worse; item 316 fills the rows.
+- Resolutions in 892 by intent: c-dg's stale :builder-refusals entry for ftoi-file-array.c (838 refuses it in the checker), c2r-rustc in :shared,
+  450's fixture-only record pair and judge-test's cut output.
+
+## 2026-12-22: js-shim-881-1222 joins the merge (08:30 UTC 2026-12-22)
+
+- 422 (ruled 12-22, "As built, then all 45"): the JS shim's 45 rows run on the core, 45 equal, 8 controls, 4 judge mutants caught.
+- The merged line at 685f11276 could not build jsi, the shim, jscore or the Bun driver, and no light check showed it. Three faults, each from a merge of
+  two right branches: repr/go's wrap-spelled (8c808999a) refused string spellings go/arbace/js's forms carry; core js-build linked js without libm (queue
+  675); whatwg.ae's embedded files' hashes stale after origins-deep-1217's license notices. Cured by 618ecb402, ee701fdbc, be490aabd, so 881 was
+  merged as 892's last line rather than in the second pass. Alternative considered: main without it, broken until then.
+
+## 2026-12-22: core-build-libm-1222 (08:4x UTC 2026-12-22)
+
+- Two evaluators built outside Arbace's executable did not build, and no check showed it: managedrun (scm's libm and gomath since queue 675; found and
+  cured by mc-scheme-1222, 638ceae9a) and boundrun (the same, and coreflat's a64i since queue 682). Cured in bin/lib/core/{managed,bound}-build. The
+  check that would show it (item 464: each script's package list against its forms' imports, nothing built) is a design so far.
+
+## 2026-12-22: four rulings (09:07 UTC 2026-12-22, the user, each as recommended)
+
+- DH3-D2: j2g's cache first, with holes for position-dependent names, before J2C4's stable names (the order of 2026-12-10 replaced); the count first (DH3a), the store
+  only if a run gets at least a minute shorter. CR11-W19 (c): Wasm's NaN results by the standard's deterministic profile. CR12-P48: SSE3 checked once at load.
+  Item 461: the pragma's little-endian taken as the attribute's.
+- The user raised this host's agents from 8 to 13 (08:59 UTC).
+- 09:09 UTC, the second round, each "Confirm as built (Recommended)": MC-1 to MC-9; CR12-P45 to P47 and P49 to P53; DH2-D1 to D4 with DH3-D1, D3, D4; PS1 to PS6.
+
+## 2026-12-22: core-samples-1222 (09:11 UTC 2026-12-22)
+
+- `bin/core-kernel check` (the core-kernel step, full tier) failed on 21 of 38 samples on the merged line: they kept the text from before the indentation cap
+  (CR6-Q1 (b), c20c310a6). Printed again, forms and metadata equal, only leading spaces moved; 0 failed. Found by core-passes-1222's author.
+- 09:13 UTC, the third round, each as recommended: 401 (a), (b) and 444; CR9b-49, CR9b-50; J-S4-D12 to D15, CR11-W18, W20, W21, CR9b-48; OCaml's loaded-files
+  check with the next change of its evaluator.
+
+## 2026-12-22 09:38 UTC: two x87 regressions on the merged line
+
+Two x87 regressions the merged line carried, found by cr12-x87u-1222's author on the Mac: c-reconcile's qmag had dropped review 775's M3, and the after-tag merge review 780's L1 (test/c/run/x87-nan.c,
+12 rows). Neither file was in a record the merge reran, so its light checks were green. Main landed with them (the alternative, taking 454's crt change and its owed records into the same merge, was larger), cured by the
+CR12 merge. gcc's answers to data/x87u: libgcc's conversions of an x87 value to _Float128 and _Float16 read an unsupported encoding's bits as they stand; only the x87's own instructions call it invalid.
+
+## 2026-12-22 09:48 UTC: the after-tag merges land on main (task 892)
+
+main fast-forwards from 39fd62f2c to ac906d16e, the Mac's `after-tag-merge-1222`: nine lines of merges (the plan of
+.tmp/keep/MERGE-PLAN-1218.md, 85 merges at the fourth rehearsal and what finished since), 1,679 commits, 2,736 files. The core's plan is in it
+through CR12's first slices, with C, C++, Rust, Wasm, JavaScript, Haskell, the AOT line, repr/go and the gate's own changes. The
+Mac's report, by line, with each conflict, run and slip: the queue's reports/after-tag-merge-1222.md.
+
+- Green at the tip: the light checks only (makefile's kin, judge-test's 172 tests, c2j over 52 namespaces, `core-kernel check`, the C
+  corpus ci-run at eval and AOT, C's essentials, the dialects). Read here before landing: no secret, no kernel text, no conflict marker.
+- Red on the way and cured, each its own commit: c-dg-essential (355d10c30), costs-test (b1b4785bd), the dialects read (bae6cbb60),
+  judge-test (3e6444504, ac906d16e), 21 core samples and three generated files (71346ba4d, 7784ddb1c), and evaluators that did not build (js-shim-881-1222, core-build-libm-1222, above).
+- Not run: the gate, and every heavy check the merges owe. The user, 09:37 UTC: "heavy tests should come after the /goal". So main carries
+  what those would find until then; the alternative, holding main for them, was not taken (a consolidation gate never holds main).
+- Known wrong at the tip: x87-nan.c's 12 rows and native-ldconv's order of a pseudo-denormal (below), cured by the CR12 merge.
+- Slips that stay in the history: 6d0246253 (a merge named "tmp", no trailers), 2704070a5 (crops-test red, superseded by 77f968b38).
+- Item 478: `bin/ci check --judge --record` with no run before it rewrites the record without the corpus's rows; a guard is owed.
+
+## 2026-12-22 09:37 UTC: the goal and its allowance (the user)
+
+The user's goal since 09:17 UTC: "having all the engineering done for the core plan". On the allowance: "239% to be burned in less than
+3 days for good ... it is an excellent opportunity to work out the core plan. heavy tests should come after the /goal". So the night shift
+of proofs planned for 19:00 UTC does not start; the owed lists wait and run once, at the head that holds every slice. The slices that
+finished today go through a non-author review and then the second pass of merges.
+
+## 2026-12-22 09:59 UTC: continuous merging (the user); java-loader-1220, java-javac-1220 and core-passes-1222 land
+
+The user: "it is a good idea to do continuous merging and clean up the obsoleted resources frequently". So a branch lands as soon as its
+non-author review is closed and its findings fixed, with the light checks its files need, and its worktree, builds and branch go right
+after. 371 branches whose tips were in main were deleted (312 on mac, 59 here; names and commits in .tmp/keep/branches-merged-1222.txt).
+
+- **java-loader-1220** (71eedd952): the class-file loader's MethodHandles.lookup, a world superclass's protected and unlisted methods,
+  serializable lambdas, type annotations, the line table. Reviewed; M1 ruled (07:26 UTC). Owed: `bin/jvmi check --corpus b2j`.
+- **java-javac-1220** (5202a8161): javac on Arbace refuses and takes options and operands as javac does. Reviewed. Its Main.java and
+  FileManager.java compiled here for the first time, by Arbace's own javac over a patched jdk.compiler (rc 0). Ruled once "after their heavy runs"; those now
+  follow the goal. Owed: javac-tool's build, corpora-test.
+- **core-passes-1222** (772840fcc): inline, dead, forward, fold and sink over the flat dialect (doc/core/SPEC.md §34). The review's high
+  finding (`forward` kept a value into a loop entered by `goto *` through a static label table) fixed, with a fixture and two mutants.
+- Checks here: `core-kernel check` (39 samples, 46 controls, 0 failed), passes-sample (17 judged, 0 bad), 48 namespaces compiled by c2j (0
+  failed), reap and crops-score recorded again.
+
+## 2026-12-22 10:05 UTC: c-items-429-1222 lands
+
+c-items-429-1222 (190ce5dbc, item 429, the user's ruling of 07:26 UTC): `scalar_storage_order("little-endian")` is taken, only "big-endian"
+refused; pr86659-2.c passes at eval and AOT again. Reviewed by a non-author (by reading: the rule, the four rows and the counts agree).
+`#pragma scalar_storage_order little-endian` is still refused: item 461, ruled, next on the Mac. Scores and matrix recorded again.
+
+## 2026-12-22 10:25 UTC: core-wasm-floats-1222 lands
+
+core-wasm-floats-1222 (93e7a255d, doc/core/SPEC.md §22.8): Wasm's floats, bulk memory and tables as the core evaluator's own steps. The
+non-author review's five findings are in it: NaN results by the standard's deterministic profile in one definition (CR11-W19 (c), the user,
+2026-12-22), the evaluator judged by the exact canonical NaN while wai keeps the spec's patterns (CR11-W32, not ruled), a record
+refused when `own` refuses, and the rows that killed surviving mutants. On amd64 here: 318 assertions, 314 equal, 4 `det-nan` (wai's
+NaN bits, #234 to #237; three on arm64), 0 different, 21 controls. Owed: the testsuite's `--record`.
+
+## 2026-12-22 11:09 UTC: core-lower-last-1222 lands
+
+core-lower-last-1222 (9c54e9251, the Mac's A10 with A3; doc/core/SPEC.md §24.21): the last refusals of the Java lowering are gone: a Clojure
+fn passed for a functional interface (fi-adapter, through the host's one adapter object), Clojure vars and constants in a Java
+form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
+fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
+p776 on the compiled twin.
+
+## 2026-12-22 11:12 UTC: cr8-managed-1222 lands
+
+cr8-managed-1222 (30cacfa55, doc/core/SPEC.md §36): two managed worlds in one program call each other through the core's boundary, C the
+third: Scheme and OCaml each implement one interface (corebound.Managed), an adapter per signature lifts and lowers the values, an
+error comes home with its identity, borrowed handles are counted, a continuation that would cross is refused. The program is
+test/core/bound/duo. The non-author review (item 489) had one finding, fixed: a cyclic list at the lift ended the process out of memory;
+it is the trap now, its text bounded at 160 bytes. `bin/core-kernel bound` at the merged head: 49 judged, 0 failed. CR8-M12 to M21 are built
+as recommended, not ruled. JavaScript's world is next (cr8-js-1222, the Mac).
+
+## 2026-12-22 11:13 UTC: wasm-flat-1222 lands
+
+wasm-flat-1222 (8dccfeb8f, doc/core/SPEC.md §22.10 to §22.12): a Wasm module lowered to the core's flat dialect, run by the core's evaluator and by
+the native templates: 17 of the testsuite's scripts, 8,721 verdicts equal to wai's record, evaluated and native, on amd64 and on arm64 (the
+Mac). The non-author review (item 488) found one fault, a memory window kept over a call that re-enters the module through a table and
+grows its memory (a wrong trap, or a write into freed memory); fixed by the conservative rule (any import may reach any function), with
+the review's two modules as rows and three new mutants. A cycle of calls across modules is counted at wai's depth (CR11-W30). Owed:
+`wasm-flat --controls` on arm64, the 10 other scripts on the fix.
+
+## 2026-12-22 11:15 UTC: a correction to wasm-flat-1222's landing
+
+wasm-flat-1222 landed (c98ad8b24) with core-kernel-help-test failing: the new verb wasm-flat was missing from bin/core-kernel's no-verb
+message. The test had been run before the landing and its result not read. Fixed here; the landing script now runs it and refuses.
+
+## 2026-12-22 11:19 UTC: clj-emit-1222 lands
+
+clj-emit-1222 (2c440e0eb, doc/core/SPEC.md §33): a Clojure unit lowered to the core is written out again as c2j's Java forms
+(arbace.kernel.cljemit; `bin/core-kernel clojure-emit`, --forms and --program), judged form by form against c2j's own over 35 namespaces.
+The non-author review (item 487) found an unbound local in a protocol call's fallback branch, calls to a compiled interface's methods
+without c2j's isDyn guard, and that the judge could not see the second, its reference being compiled outside a build's context. The judge
+was repaired first (the build's classes and events; five pairs of different meaning it took as equal are controls now), then the
+emitter: 1,999 of 2,000 forms equal, one refused by name (cr9.sample's sorted set), none different (1,990 of 1,991 by the old judge). Link
+sites of functions deeper than a definition's root (F3) follow on clj-build-1222. CLJE-1 to 9 are built as recommended, not ruled. Nothing
+calls the emitter by default.
+
+## 2026-12-22 11:20 UTC: cr9b-klass-1222 lands
+
+cr9b-klass-1222 (2666b9011, doc/core/SPEC.md §24.22 to §24.25; the program unit's version 17): the classes of Java forms run by the core are
+made by its own unit (arbace.kernel.javaklass: members, enums, records, lambdas, serialization) and no longer by interp. Judged against
+interp's: 163 classes, 0 different. The non-author review (item 490) had four findings, fixed: a serializable lambda registered only when its
+site had run (its class is still made late), the judge blind to sealed lists, enum constants and that registration, a frame of the
+unit's own on a deserialization's stack, and a merge conflict. Owed: the control klass:permits and run 3 on the gate's executable (stage 0
+has no `permits`).
+
+## 2026-12-22 11:31 UTC: core-passes2-1222 lands
+
+core-passes2-1222 (283742f31, doc/core/SPEC.md §34.9 to §34.13): three more passes over the flat dialect, off by default: `promote` (a place of the
+frame that nothing else names becomes a slot), `cse`, and `inline` for leaves whose traps the call rules out. Judged by passes-sample: 43
+programs, 0 bad. The non-author review (item 492) found that a function's frame was dropped while a call still wrote its struct result
+there; one predicate now says what names a frame, for the escape count and for the size (§34.9's table, each entry with its row), and
+the review's programs and mutants are in the sample. PS7 to PS10 are built as recommended, not ruled. Owed: `flat --passes all` and `native
+--passes all` over the corpora, LIST8 and TORTURE62 with the corrected pass, arm64, a gate row.
+
+## 2026-12-22 11:38 UTC: core-run-keys-1222 lands
+
+core-run-keys-1222 (19294c4f6; after-tag items 1 and 2, CR11's open items 7 and 8; doc/core/SPEC.md §31.7): the library cache of `ocaml --run` is
+keyed by the closure of files arbace.kernel.ocaml loads, as every other core driver's (the hand list lacked arbace/kernel/control.ae);
+`ocaml --run` and `go --run` judge each row's two streams apart first, and run it merged only when a side wrote to both. The non-author
+review (item 494) had two findings, fixed: a merged run is no longer made for a timed out or refused row, and a fixture where one side
+alone writes both streams. run-judging-test at the merged head: ok. Not built, open: CR11-O-D-key (a check of the namespaces a lowering
+loaded against the key's closure, for OCaml as for Python and Haskell; recommended, later).
+
+## 2026-12-22 11:40 UTC: core-go-generics-1222 lands
+
+core-go-generics-1222 (1604637d5; doc/core/SPEC.md §28.9 to §28.11): on the core's Go evaluator now run generic functions and generic
+types' methods (one builder an instance), the conversions of several values written by the lowering (CR11-G25 (b)), method expressions,
+package unsafe's builtins, ranges over functions, composite literals of a type parameter's core type, and package variables'
+initializers (CR11-G21 (b)): about 617 of the 628 generic rows. The non-author review (item 496) found two wrong outputs, fixed: a type
+parameter's spelling won over an inner type of the same name, and two blank variables of one line took one initializer; both are now
+refused by name and their function or initializer stays goi's. A new sample, go_refuse_sample, names the functions the evaluator must
+refuse. go-run-sample on the Mac at the tip: 6 programs, 31 controls, 0 failed; run-judging-test at the merged head: ok. CR11-G26 (b) is
+built as recommended, not ruled. Owed: go-run-sample once at the merged head, and the records of `go --run`.
+
+## 2026-12-22 11:41 UTC: the C line lands: items 442, 451, 461, 478, 493 and c-complex-1222
+
+Four branches, landed as one:
+
+- c-items-433-1222 (6f2897b99, item 442), read by a non-author.
+- c-complex-1222 (db815cd46; doc/c/SPEC.md): ci's complex arithmetic as gcc 15.2's: a real operand stays real, products and quotients by
+  Annex G, a complex constant's value folded as gcc folds it (a zero's sign kept), the operands of a complex operation evaluated in gcc's
+  order, and GNU's `a ?: b` of a complex, floating or wide operand. Reviewed, the findings fixed. Open for the user: a plain scalar
+  operation's operand order (gcc's differs from ci's left to right; recommended: follow gcc, a slice of its own).
+- c-items-461-1222 (971488900): `#pragma scalar_storage_order little-endian` built, as the attribute's (429); a NaN of either operand
+  taken for f16-x87-edges.c's sum of two NaNs (451); `bin/ci check --judge --record` with no run to judge refused, nothing written (478).
+- judge-record-493-1222 (420b5a325): the same refusal in C++'s judge.
+
+bin/ci judge-test over the merged head: its 179 tests in five processes. A script of mine for the split left out bin/ci's sysroot, so
+c23-constants read the host's headers and failed; run again with bin/ci's own setup it passes, with the seven new tests and
+anon-statics-reproducible, whose list this landing updates (the folded product has one temporary, not seven): 124 assertions, 0 failed.
+The other tests passed under the host's headers, which is weaker; the whole judge-test runs once more in the gate after the core plan.
+Owed: `bin/cppi check --corpus samples`, then `--judge --record` (the record unchanged), and C's records at the final head.
+
+## 2026-12-22 11:53 UTC: cr12-merge-1222 lands, CR12's native path as one line
+
+cr12-merge-1222 (e64eb4a51; doc/core/BACKEND-PILOT.md §15 to §28): the flat core emitted as the host's own code. In one line now: the
+entry from compiled code and the store of emitted functions, static linux/amd64 executables Arbace makes alone (`native-exe`), x87 and long
+double by gcc 15.2's bytes with their flags, the units of LLVM IR, C++ and Rust run natively, and the emission made fast (P75, P76).
+Off by default: nothing emits native code unless asked. The non-author review (reports/review-cr12-merge-1222.md): ready; nothing
+memory-unsafe found, no native result different from the evaluator's over 25,600 lines of long double conversions and 1,500 rounds of
+mapping, unmapping and calls. It found three faults for a slice of their own (c-byval-1222): FE_INEXACT missing for a long double of 2^128
+or more to __int128 (low); on main before this, a struct aligned above 16 and passed by value read from the wrong place (medium);
+`__builtin_isunordered` on long doubles raising flags (low). cr12-exe-1222's own review findings (the vDSO, the arena) are being fixed on
+cr12-exe2-1222. The merge with main: bin/core-kernel's verbs; core-kernel-help-test ok; passes-sample's first 39 rows ok, then my
+time limit. CR12-P55, P57 to P73, P75 and P76 are built as recommended, not ruled. Owed: the list in reports/cr12-merge-1222.md (native-sample
+whole on both hosts, llvm-native, the corpora, go-build with c2j and j2g's run, ci-run's records).
+
+## 2026-12-22 11:55 UTC: hs-index-h42-1222 lands
+
+hs-index-h42-1222 (e52fb4a73; doc/core/SPEC.md §27.22, §27.23): the index of Haskell's closures that the core's evaluator registers at start is read
+in one pass (corehs's parseIndex) where two splits and fmt.Sscanf read it: 13 to 15 ms from 47 to 60, the same 44,960 keys; the old parser
+stays as the reference (`CORE_HASKELL_REGISTER=sscanf`). The reader is stricter: hex digits followed by other text are refused. The
+non-author review (item 497) found the parsers alike on every line the writers can make, and two faults of main's, fixed here:
+`haskell --run` never set the hash that says when a program's C is built (from the merge dbc67951f), so programs with C were refused on both
+sides; and the `\\\\` operators' keys were copied in Go's quoted spelling, which no lookup asks for. haskell-run-sample on the Mac: 11
+programs equal, 0 fallbacks, 26 controls, 0 failed. CR11-H43 (a) is built as recommended, not ruled. Owed: haskell-run-sample once here at
+the final head.
+
+## 2026-12-22 11:57 UTC: py-own-1222 lands, with the octal literals of item 473
+
+py-own-1222 (1b7cc0947; doc/core/SPEC.md §31.8): 32 Python instructions pyi did not export run on the core's evaluator by its own steps, so the
+essential programs no longer fall back for them (CR11-P-D2 (b) with CR11-P-D7 (a), ruled 2026-12-18; CR11-P-D9 built as recommended, not
+ruled). The non-author review (item 491): two low findings and two questions, which follow on py-own-f-1222. Item 473: ten files of
+pyi's runtime spelled Go's octal literals 0777 where repr/go now reads 8r777; rewritten by the runtime check's own print and read, and
+compared: 42 lines changed, only in that spelling. `bin/pyi runtime print` of the merged tree passed; `bin/pyi runtime read`, the way back,
+did not finish in 40 minutes on stage 0 (pyi's changed runtime is interpreted there) and is owed at the gate's build, with the records of
+§31.8's last paragraph.
+
+## 2026-12-22 12:00 UTC: mc-ocaml-1222 lands: Scheme and OCaml compiled through the core
+
+mc-ocaml-1222 (04fbae573, with mc-scheme-1222; doc/core/SPEC.md §32): the core's managed and control dialects compiled ahead of time to Go
+(arbace.kernel.managedc, its targets managedc.scheme and managedc.ocaml; `bin/core-kernel managed-compile`), where only the evaluator ran
+them. Off by default: a program is compiled when asked. Two non-author reviews: the first's F1 to F5 and the second's (item 485: a slot
+entered before the first of its operands and left by a break, a key that did not cover what the lowering loads, attributes the
+evaluator let pass) are fixed. At the branch: Scheme's 5 fixtures and 13 mutants, OCaml's 4 programs and 8 mutants, ocaml-run-sample's 3
+programs and 14 controls. At the merge: `bound-sample duo` (the program of Scheme and OCaml together), every case held and every control
+refused; the compile check of 45 sources, 0 failed; run-judging-test ok. The key of ocaml's library, written twice on two branches, is one now,
+with this branch's check that a lowering loaded nothing outside it (CR11-O-D-key). MC-10 to MC-14 are built as recommended, not ruled.
+Owed: `scheme --corpus check --run` and `--compiled`, `ocaml --run` (the evaluator now refuses attributes it has no rule for), the gate's
+build. mc-python-1222 and mc-haskell-1222 build on it.
+
+## 2026-12-22 12:29 UTC: mlir-core-1222 lands
+
+mlir-core-1222 (1f3c0465c; doc/core/SPEC.md §35): MLIR's standard dialects (arith, math, index, scf, cf, func, memref, vector, tensor, linalg, affine,
+complex, bufferization, and the llvm dialect's part) lowered to the core's flat dialect (arbace.kernel.mlirflat, `bin/core-kernel mlir-flat`):
+782 of the 1,240 runs, the others refused by name. The non-author review (reports/review-mlir-core-1222.md) found no recorded verdict wrong and four
+faults on inputs the corpora lack: arith's rounding mode dropped, linalg's casts taken as signed or as none, math.clampf of a NaN (in
+mliri too), refused runs lost from the judge's count. All fixed, and their general cause with them: arbace/kernel/mlirflat/attrs.ae says
+for every attribute of the 345 lowered operations whether it is read, dropped (for a named reason) or refused, a check holds the table to
+the pinned .td files, and an attribute no code read is a refusal. The branch's sample: 38 of 38 as recorded or refused as listed, 11 of 11
+controls (the last run apart, after a time limit). MLF-1 to MLF-6 are built as recommended, not ruled. Owed: the sample once whole; mliri's
+eval and AOT records after clampf's change. sparse_tensor and scalable vectors follow on mlir-core2-1222.

@@ -5,7 +5,7 @@
 const specialSchemes: Record<string, number | null> = { ftp: 21, file: null, http: 80, https: 443, ws: 80, wss: 443 };
 
 function isSpecialScheme(s: string): boolean {
-  return Object.prototype.hasOwnProperty.call(specialSchemes, s);
+  return s === "http" || s === "https" || s === "file" || s === "ws" || s === "wss" || s === "ftp";
 }
 
 type URLRecord = {
@@ -15,9 +15,9 @@ type URLRecord = {
 
 const C0_CONTROL = (c: number) => c >= 0 && c <= 0x1f;
 const isASCIIDigit = (c: string) => c >= "0" && c <= "9";
-const isASCIIHex = (c: string) => /^[0-9A-Fa-f]$/.test(c);
-const isASCIIAlpha = (c: string) => /^[A-Za-z]$/.test(c);
-const isASCIIAlnum = (c: string) => /^[A-Za-z0-9]$/.test(c);
+const isASCIIHex = (c: string) => (c >= "0" && c <= "9") || (c >= "A" && c <= "F") || (c >= "a" && c <= "f");
+const isASCIIAlpha = (c: string) => (c >= "A" && c <= "Z") || (c >= "a" && c <= "z");
+const isASCIIAlnum = (c: string) => (c >= "0" && c <= "9") || isASCIIAlpha(c);
 
 // the percent-encode sets, by code point
 function inC0ControlSet(c: number) {
@@ -412,7 +412,8 @@ function parseHost(input: string, isOpaque: boolean): any {
     return parseIPv6(input.slice(1, -1));
   }
   if (isOpaque) return parseOpaqueHost(input);
-  const domain = utf8Decode(percentDecodeString(input));
+  // an ASCII host without an escape is its own percent-decoding and UTF-8 decoding (queue 683)
+  const domain = !input.includes("%") && !/[^\x00-\x7f]/.test(input) ? input : utf8Decode(percentDecodeString(input));
   const ascii = domainToASCII(domain);
   if (ascii === null) return null;
   if (endsInANumber(ascii)) return parseIPv4(ascii);
@@ -448,8 +449,10 @@ function isDoubleDot(s: string) {
 }
 
 // the parser's runs, in an ASCII input: code points its state only appends, taken at once (what ends a run goes through the state; the
-// deliberate fault url-run-past-query, a control's: an opaque path's run over its ?)
+// deliberate fault url-run-past-query, a control's: an opaque path's run over its ?); the authority's and the host's (queue 683) stop
+// also at what their states look at (a backslash, which only a special scheme's ends them, and a host's brackets)
 const pathRun = /[^/\\?#]+/y, opaqueRun = faults.has("url-run-past-query") ? /[^# ]+/y : /[^?# ]+/y;
+const authorityRun = /[^@/\\?#]+/y, hostRun = /[^:/\\?#[\]]+/y;
 function runAt(re: RegExp, s: string, p: number): string {
   re.lastIndex = p;
   const m = re.exec(s);
@@ -623,7 +626,11 @@ function basicURLParse(input: string, base: URLRecord | null, url?: URLRecord, s
           buffer = "";
           state = "host";
         } else {
-          buffer += c;
+          const run = ascii ? runAt(authorityRun, input, p) : "";
+          if (run !== "") {
+            buffer += run;
+            p += run.length - 1;
+          } else buffer += c;
         }
         break;
       case "host":
@@ -652,7 +659,11 @@ function basicURLParse(input: string, base: URLRecord | null, url?: URLRecord, s
         } else {
           if (c === "[") insideBrackets = true;
           if (c === "]") insideBrackets = false;
-          buffer += c;
+          const run = ascii ? runAt(hostRun, input, p) : "";
+          if (run !== "") {
+            buffer += run;
+            p += run.length - 1;
+          } else buffer += c;
         }
         break;
       case "port":

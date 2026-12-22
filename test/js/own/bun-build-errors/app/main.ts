@@ -3,7 +3,9 @@
 // (JS11.4; build-error.test.ts). Its neighbours load: a name the file declares, a property or a string of that name, an export or a
 // top-level await beside it (an ES module, where module is undefined), a TypeScript import of types alone. An identifier whose
 // escape gives a character that cannot stand there is named whole. And names declared twice are all reported, in an AggregateError of
-// their BuildMessages (256 at most, as Bun's), one alone as itself, and one before another error of the text alone as well.
+// their BuildMessages (256 at most, as Bun's), one alone as itself. Queue 687 (JSS95): the parser goes on past what Bun's goes on past
+// (a token, a semicolon or an identifier that is not there; a name declared twice), so one declared twice before another error of the
+// text is reported with it, and a text with several syntax errors reports them all.
 const said = (e: any) => [e.name, e.message.replaceAll(import.meta.dir, ""), ...(e.notes ?? []).map((n: any) => n.text)].join(" | ");
 
 for (const file of ["./mixed.js", "./both.js", "./typeof.mjs", "./values.ts"]) {
@@ -24,7 +26,7 @@ for (const file of ["./first.js", "./pragma.js", "./inside.js"]) {
   console.log(file, byImport, byImport === byRequire ? "(require the same)" : byRequire);
 }
 
-for (const file of ["./twice.js", "./once.js", "./other.js", "./many.js"]) {
+for (const file of ["./twice.js", "./once.js", "./other.js", "./many.js", "./broken.ts"]) {
   const errors: any[] = [];
   await import(file).catch(e => errors.push(e));
   try { require(file); } catch (e) { errors.push(e); }

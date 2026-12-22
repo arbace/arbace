@@ -1021,7 +1021,13 @@
       "stringify" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (items-text input)) :suffix 'None)) :span (foreign-span m) :attrs [])}
       ;; queue 600g (slice 34g): inline assembly (`asm!`, stdarch's sse2.rs) is not lowered: an expression the lowering takes
       ;; as an error (its function refused), so the rest of the module expands (core_arch::x86::sse2's _mm_pause beside it)
-      "asm" {:ast (list 'Expr :kind (list 'InlineAsm) :span (foreign-span m) :attrs [])}
+      ;; (queue 827's fix round, L2: its span the call's, `core::arch::asm!(..)`'s first token, as rustc's InlineAsm expression
+      ;; has the macro call's, where the unsafety check names it)
+      "asm" {:ast (list 'Expr :kind (list 'InlineAsm) :span (if (pos? (long (first (:span call)))) (vec (:span call)) (foreign-span m)) :attrs [])}
+      ;; queue 831 (K3-S5): module-level assembly (`global_asm!`, c2r's `.weak` and `.set` lines) is no item of the crate's
+      ;; MIR: in an item's place nothing, its template's lines the module's `module asm` (mono's program-facts reads them,
+      ;; :global-asm), as rustc_codegen_ssa's codegen_global_asm appends them to the module
+      "global_asm" {:ast []}
       "line" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (first (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       ;; queue 600 H5: the root file's path as rustc was given it (*file-name*), else its canonical path
@@ -1209,7 +1215,7 @@
     (dump-tts->items (second (fget args :tokens)) nil)))
 
 (def ^:private std-builtins #{"cfg_select" "pattern_type" "include_str" "format_args" "format_args_nl" "const_format_args" "panic" "unreachable" "assert" "stringify"
-                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm"})
+                              "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm" "global_asm"})
 
 (declare expand-form)
 
@@ -1442,6 +1448,18 @@
         ^objects toks toks
         by-span (into {} (for [i (range (dec (alength toks))) :let [^Tok t (aget toks i)]] [(lx/span-vec src (.-lo t) (.-hi t)) i]))
         crate (nat/out tree src toks mt ed)]
+    ;; queue 831's fix round (L6): from edition 2024 an unsafe attribute (no_mangle, export_name, link_section) without
+    ;; `unsafe(...)` is an error (rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, unsafe_since Edition2024;
+    ;; check_attribute_safety: "unsafe attribute used without unsafe")
+    (when (>= ed 2024)
+      (doseq [x (tree-seq coll? seq crate)
+              :when (and (seq? x) (= 'Attribute (first x)))
+              :let [k (fget x :kind)]
+              :when (and (seq? k) (= 'Normal (first k)))
+              :let [item (fget (second k) :item) segs (:segments (apply hash-map (rest (fget item :path))))
+                    nm (when (= 1 (count segs)) (second (fget (first segs) :ident)))]
+              :when (and (#{"no_mangle" "export_name" "link_section"} nm) (= 'Default (fget item :unsafety)))]
+        (throw (ex-info (str "expand: unsafe attribute used without unsafe: `" nm "` (edition " ed ")") {:expand true}))))
     (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
                       :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
               *std-marks* (atom #{})

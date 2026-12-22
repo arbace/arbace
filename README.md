@@ -224,8 +224,9 @@ seed was printed from (the seed's `SEED.edn`).
 - [doc/AGENDA.md](doc/AGENDA.md): where the work stands and what comes next
 - [doc/go/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-golang/doc/go/FREEZE.md)
   (on `arbace-for-golang`): Arbace for Golang: build, run, verify, the frozen branch
-- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since the cut, 2026-12-14;
-  the earlier history in arbace-2026: its journal at `arbace-2026-final`, then at the tags `arbace-reaps-15-crops-v1`,
+- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since the tag `arbace-reaps-18-crops-v1`,
+  2026-12-22; from the cut, 2026-12-14, to that tag the journal at the tag; the earlier history in arbace-2026: its journal
+  at `arbace-2026-final`, then at the tags `arbace-reaps-15-crops-v1`,
   `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
   `arbace-inside-itself-v1` and on the frozen branches)
 - [doc/ARBACE-2026.md](doc/ARBACE-2026.md): what the trim left in arbace-2026 (the box, and eleven documents, the UI's survey among them)

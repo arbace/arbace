@@ -66,7 +66,8 @@
                          ;; one (blank or comment lines, a closing brace between), its line too
                          (if (and brk (lit/lit? c)) (conj breaks (if (= l (inc cursor0)) i [i l])) breaks)
                          (if (and (lit/lit? c) (:pos c)) (assoc apos i (:pos c)) apos)
-                         ;; mode :full: a literal's spelling, parentheses and key colon
+                         ;; mode :full: a literal's spelling, parentheses and key colon;
+                         ;; mode :lines: its spelling (WF-6-H1 (c))
                          (if (lit/lit? c)
                            (reduce (fn [af [k mk]] (if-let [v (get c k)] (assoc-in af [mk i] v) af))
                                    afull [[:spell :go/atext] [:parens :go/aparens] [:colon :go/acolon]])
@@ -76,7 +77,8 @@
             m (cond-> m
                 (and lines? (seq breaks)) (assoc :go/breaks breaks)
                 (and (= *mode* :full) (seq apos)) (assoc :go/apos apos)
-                (= *mode* :full) (merge (into {} (map (fn [[k v]] [k (into (sorted-map) v)])) afull)))]
+                (= *mode* :full) (merge (into {} (map (fn [[k v]] [k (into (sorted-map) v)])) afull))
+                (and lines? (seq (:go/atext afull))) (assoc :go/atext (into (sorted-map) (:go/atext afull))))]
         [(with-meta x' m) cursor]))
     :else [x cursor]))
 
@@ -159,20 +161,23 @@
     :else (throw (ex-info (str "can't write " (class x)) {:x x}))))
 
 (defn- lit-children-meta
-  "Mode :full: the metadata of a list or vector for its literal children (positions,
-  spellings, parentheses, key colons), for one written in metadata (prep does the others)."
+  "The metadata of a list or vector for its literal children, for one written in metadata
+  (prep does the others): mode :full their positions, spellings, parentheses and key colons,
+  mode :lines their spellings (WF-6-H1 (c))."
   [x]
   (reduce (fn [m [i c]]
             (if (lit/lit? c)
               (reduce (fn [m [k mk]] (if-let [v (get c k)] (update m mk #(assoc (or % (sorted-map)) i v)) m))
-                      m [[:pos :go/apos] [:spell :go/atext] [:parens :go/aparens] [:colon :go/acolon]])
+                      m (if (= *mode* :full)
+                          [[:pos :go/apos] [:spell :go/atext] [:parens :go/aparens] [:colon :go/acolon]]
+                          [[:spell :go/atext]]))
               m))
           {} (map-indexed vector x)))
 
 (defn text
   "x as text on one line (metadata values, the package file)."
   [x]
-  (str (meta-prefix (if (and (= *mode* :full) (or (seq? x) (vector? x)) (not (:arbace.repr.go.convert/raw (meta x))))
+  (str (meta-prefix (if (and (#{:full :lines} *mode*) (or (seq? x) (vector? x)) (not (:arbace.repr.go.convert/raw (meta x))))
                       (let [lm (lit-children-meta x)]
                         (if (seq lm) (vary-meta x merge lm) x))
                       x))

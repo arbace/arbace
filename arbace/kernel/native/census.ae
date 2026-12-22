@@ -1,0 +1,144 @@
+(ns arbace.kernel.native.census
+  "The census of CR12's native runs (doc/core/BACKEND-PILOT.md §22.1, queue 862): what still steps, by kind and construct. Its input
+  is flatrun --native-census's file, a row an exit that ran a step (FN NAME OP-INDEX OPERATION COUNT), joined with the unit the
+  image was emitted from: a table operation's construct is its type and width; a call's, why its callee has no native entry or
+  its plan is none (arbace.kernel.native's callee-frame and call-plan, whose conditions this reading names), or that it has a
+  native path, so that the step is the path's slow exit (the callee's first entry, which Go checks, or a wide operand Go holds).
+
+  -main DIR [--isa arm64|amd64] ID UNIT CENSUS [ID UNIT CENSUS ...]
+                          DIR/census.tsv: KIND CONSTRUCT STEPS PROGRAMS, the steps summed over the runs, most first;
+                          DIR/census-fns.tsv: ID FN NAME KIND CONSTRUCT STEPS
+  -main DIR [--isa ISA] --list FILE
+                          the runs from FILE, a line ID UNIT CENSUS (tabs)"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.native :as n]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- wide-limbs [t] (let [s (str t)] (when (re-matches #"[suqd][0-9]+" s) (:limbs (n/wtype s)))))
+
+(defn no-entry
+  "Why the code command op has no native entry: the first of callee-frame's conditions it fails; \"another condition\" when none
+  of those named here is it."
+  [op max-limbs]
+  (let [as (:attrs (k/op-opts op))
+        ops (n/walk-ops (:regions (k/op-opts op)))
+        is? (fn [names] (some (fn [o] (contains? names (k/op-name o))) ops))
+        ret-aggs (for [o ops :when (= 'core.return (k/op-name o)) :let [a (:attrs (k/op-opts o))] :when (:size a)] (n/lng (:size a)))
+        wret? (some (fn [o] (and (= 'core.return (k/op-name o)) (= [:w] (first (n/op-sig (k/op-opts o)))))) ops)]
+    (or (when (is? '#{dc.prompt dc.capture}) "setjmp's prompt")
+        (when (is? '#{cf.indirect-br}) "goto *e")
+        (when (or (is? '#{core.va-pack-len}) (some (fn [o] (some #{:pack} (:args (:attrs (k/op-opts o))))) ops)) "__builtin_va_arg_pack")
+        (some (fn [p]
+                (when (= :mem (first p))
+                  (let [t (n/nm (nth p 2)) l (wide-limbs t)]
+                    (cond
+                      (and (= "" t) (> (n/lng (nth p 3)) (long n/max-inline))) "an aggregate parameter over the inline limit"
+                      (= "" t) nil
+                      (nil? l) (str "a scalar parameter in memory (" t ")")
+                      (> (long l) (long max-limbs)) (str "a wide parameter over the ISA's limbs (" t ")")))))
+              (:params as))
+        (when (> (long (n/fn-wlimbs ops)) (long max-limbs)) "a wide type over the ISA's limbs")
+        (when (some #(> (long %) (long n/max-inline)) ret-aggs) "an aggregate result over the inline limit")
+        (when wret? "a wide result of no known type or over the ISA's limbs")
+        "another condition")))
+
+(defn- no-plan
+  "Why a call of the marks and classes of as and ocls, args its operands, has no plan for the callee frame c."
+  [c as args ocls]
+  (let [marks (:args as)
+        np (count (:params c))
+        sret (if-let [[sv] (:sret as)] (if (zero? (n/lng sv)) 0 1) 0)
+        xs (mapv vector args (or marks (repeat nil)) ocls)]
+    (cond
+      (some keyword? marks) "__builtin_va_arg_pack() passed on"
+      (< (+ (count xs) sret) np) "fewer arguments than parameters"
+      (and (:variadic c) (some (fn [[_ _ kk]] (= :w kk)) (drop (- np sret) xs))) "a wide variadic argument (over the area's limbs, or of no known type)"
+      (and (:variadic c) (some (fn [[_ m _]] (and (vector? m) (> (n/lng (second m)) (long n/max-inline)))) (drop (- np sret) xs)))
+      "an aggregate variadic argument over the inline limit"
+      :else "an argument or result of another class, or the call's shape")))
+
+(defn construct
+  "The construct of the operation o of the unit: callees fid -> its native frame, codes fid -> its core.code; wtys the wide
+  types of o's function's values, stride its wide registers'."
+  [o {:keys [callees codes max-limbs fnrefs wtys wregs stride]}]
+  (let [opts (k/op-opts o) as (:attrs opts) [ocls rcls] (n/op-sig opts) args (nth o 3) [res] (nth o 1)
+        plan (fn [c args ocls] (binding [n/*wtys* (atom wtys) n/*wregs* wregs n/*wstride* stride] (n/call-plan c as args ocls)))]
+    (case (str (k/op-name o))
+      "core.call" (let [fid (when (number? (:fn as)) (n/lng (:fn as)))]
+                    (if-let [c (get callees fid)]
+                      (if (and (plan c args ocls) (or (nil? res) (= #{rcls} (:rets c)))) "a native path: its callee's first entry, or an operand Go holds"
+                          (str "no plan: " (no-plan c as args ocls)))
+                      (if-let [code (get codes fid)] (str "no native entry: " (no-entry code max-limbs))
+                              "a native of ci (no code command)")))
+      "core.call-indirect" (let [fit (count (for [fid fnrefs :let [c (get callees fid)] :when (and c (plan c (rest args) (rest ocls)))] fid))
+                                 more (count (for [fid fnrefs :when (and (get codes fid) (not (get callees fid)))] fid))]
+                             (str "through a pointer: " (cond (zero? fit) "no candidate" (<= fit (long n/max-icands)) "at most 8 candidates" (<= fit 64) "9 to 64 candidates" :else "over 64 candidates")
+                                  (when (pos? more) " (and address-taken functions with no native entry)")))
+      (str (str/join " " (for [kk [:t :ty :from :op :w :size :n :signed] :let [v (get as kk)] :when (some? v)] (str (name kk) " " (if (string? v) v (pr-str v)))))
+           (when (seq ocls) (str " (" (str/join "," (map #(if % (name %) "-") ocls)) ")"))))))
+
+(defn- unit-info
+  "What construct reads of a unit's forms: {:env ITS-MAP :info (fn [FN] {:ops :wtys :stride :wregs})}."
+  [forms]
+  (let [codes (into {} (for [x forms :when (= 'core.code (k/op-name x))] [(n/lng (:fn (:attrs (k/op-opts x)))) x]))
+        ;; a call by an alias is of its function (n/fn-aliases): before cr12-entry-1222 it read as a native of ci
+        codes (into codes (for [[a b] (n/fn-aliases forms) :let [x (get codes b)] :when x] [a x]))
+        wrets (n/unit-wrets forms)
+        callees (binding [n/*wrets* wrets] (n/unit-callees forms))
+        fnrefs (vec (sort (set (for [x forms o (cons x (n/walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
+                                 (n/lng (:fn (:attrs (k/op-opts o))))))))
+        env {:callees callees :codes codes :fnrefs fnrefs :max-limbs (get n/*isa* :max-limbs 2)}
+        info (memoize (fn [fid] (let [ops (vec (n/walk-ops (:regions (k/op-opts (codes fid)))))]
+                                  {:ops ops
+                                   :wtys (into {} (for [o ops :let [[r] (nth o 1) ty (or (:ty (:attrs (k/op-opts o))) (:name (binding [n/*wrets* wrets] (n/call-wtype o))))] :when (and r ty)] [r ty]))
+                                   :stride (binding [n/*wrets* wrets] (n/fn-wstride ops (get n/*isa* :max-limbs 2)))
+                                   :wregs (into {} (for [o ops :let [[r] (nth o 1) [_ rc] (n/op-sig (k/op-opts o))] :when (and r (= :w rc))] [r 0]))})))]
+    {:env env :info info}))
+
+(defn census
+  "The rows [FN NAME KIND CONSTRUCT STEPS] of one run: UNIT's text and the census file's."
+  [unit text]
+  (let [{:keys [env info]} (unit-info (:forms (k/read-unit unit)))]
+    (vec (for [l (str/split-lines text) :when (not (str/blank? l))
+               :let [[fid fname op kind cnt] (str/split l #"\t") fid (parse-long fid) op (parse-long op)
+                     {:keys [ops wtys wregs stride]} (info fid)
+                     ;; a call through a pointer with candidates left out (the exit's name, coreflat's: KIND(cut:LEFT/ALL))
+                     [_ base left all] (re-matches #"(.*)\(cut:(\d+)/(\d+)\)" kind)
+                     kind (if base (str base "(cut)") kind)]]
+           [fid fname kind (cond
+                             base (str "through a pointer: " left " of " all " candidates left out (max-site-code, max-tcands)")
+                             (neg? op) "a wide yield Go copies"
+                             :else (construct (nth ops op) (assoc env :wtys wtys :wregs wregs :stride stride))) (parse-long cnt)]))))
+
+(defn static-calls
+  "The calls of the functions `native` (a set of indices) of the unit's forms that have no native path as emitted, each always
+  its evaluator step: [[FN KIND WHAT] ...], WHAT census's construct, a native's of ci with its name."
+  [forms native]
+  (let [names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))
+        info (unit-info forms)]
+    (vec (for [x forms :when (= 'core.code (k/op-name x))
+               :let [fid (n/lng (:fn (:attrs (k/op-opts x))))] :when (contains? native fid)
+               :let [fi (delay ((:info info) fid))]
+               o (n/walk-ops (:regions (k/op-opts x))) :when ('#{core.call core.call-indirect} (k/op-name o))
+               :let [what (construct o (merge (:env info) (select-keys @fi [:wtys :wregs :stride])))
+                     callee (get names (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (n/lng f))))]
+               :when (not (or (re-find #"^a native path|^through a pointer: (at most|9 to|over)" what)
+                              ;; its body in place (CR12-P57)
+                              (and (str/starts-with? what "a native of ci") callee (n/bit-body callee))))]
+           [fid (str (k/op-name o)) (if (str/starts-with? what "a native of ci") (str what " " callee) what)]))))
+
+(defn -main [dir & args]
+  (let [isa (or (second (drop-while #(not= "--isa" %) args)) "arm64")
+        args (if (some #{"--isa"} args) (concat (take-while #(not= "--isa" %) args) (drop 2 (drop-while #(not= "--isa" %) args))) args)
+        runs (if (= "--list" (first args))
+               (for [l (str/split-lines (slurp (second args))) :when (not (str/blank? l))] (str/split l #"\t"))
+               (partition 3 args))
+        rows (binding [n/*isa* (n/isa-table isa)]
+               (vec (for [[id unit cf] runs :when (.exists (java.io.File. ^String cf)) r (census (slurp unit) (slurp cf))] (into [id] r))))
+        tot (reduce (fn [m [id _ _ kind what cnt]] (-> m (update-in [[kind what] 0] (fnil + 0) cnt) (update-in [[kind what] 1] (fnil conj #{}) id))) {} rows)]
+    (spit (str dir "/census-fns.tsv") (apply str (for [r rows] (str (str/join "\t" r) "\n"))))
+    (spit (str dir "/census.tsv")
+          (apply str (for [[[kind what] m] (sort-by (fn [[kk m]] [(- (long (get m 0))) kk]) tot)] (str kind "\t" what "\t" (get m 0) "\t" (count (get m 1)) "\n"))))
+    (println (str "core.kernel native census: " (count runs) " runs, " (reduce + 0 (map last rows)) " steps of " (count tot) " kinds and constructs"))))

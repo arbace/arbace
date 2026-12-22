@@ -402,7 +402,12 @@
         (loop []
           (let [t (lex/scan (.-s p))]
             (if (= (ch t) :eof)
-              (do (aset l 0 [t]) (aset l 1 true))
+              (if (.isEmpty out)
+                (do (aset l 0 [t]) (aset l 1 true))
+                ;; Arbace (after-tag 247): a last line whose new-line a backslash spliced away is a line all the same (gcc warns,
+                ;; "backslash-newline at end of file"; cc drops its tokens): its tokens, then the new-line it lacks, the end next
+                (do (.add out (Tok. \newline "\n" (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t)))
+                    (aset l 0 (vec out))))
               (do (.add out t)
                   (if (= (ch t) \newline) (aset l 0 (vec out)) (recur))))))
         (ch (first (aget l 0)))))))
@@ -416,23 +421,58 @@
 
 (declare p-group)
 
+(def ^:private ^:dynamic *deferred*
+  "Item 414: while parse-file parses a file, a volatile set true when a directive of it numbers lines only as it is executed (a
+  #line inside a conditional group or whose operands are no digit sequence and string literal, a GNU linemarker): such a file's
+  positions depend on its execution, so its parse is not shared (file-cache)."
+  nil)
+
+(defn- line-number
+  "A #line's or linemarker's line number: a digit sequence's value (Arbace: C23's digit separators dropped; cc: ParseUint refuses
+  them, the #line ignored) below 2^31, else nil."
+  [^Tok t]
+  (when (= (ch t) :PPNUMBER)
+    (let [s (.replace (src t) "'" "")]
+      (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
+        (let [v (Long/parseLong s)] (when (< v 2147483648) v))))))
+
+(defn- put-line-info!
+  "lex/add-line-info for the preprocessor's executed directives (item 414): one may come before the last info (a conditional
+  group's #line before a later one the parse added), so it goes in its place; one at an offset that has an info replaces it when
+  it differs (the file name an earlier executed #line gave); an offset from the end is ignored."
+  [^CFile f ^long off ^String filename ^long line]
+  (let [^ArrayList is (.-infos f)
+        n (.size is)]
+    (when (or (zero? n) (< off (.-size f)))
+      (let [i (loop [i n] (if (and (pos? i) (> (long (nth (.get is (dec i)) 0)) off)) (recur (dec i)) i))
+            v [off filename line]]
+        (if (and (pos? i) (= off (long (nth (.get is (dec i)) 0))))
+          (when (not= v (.get is (dec i))) (.set is (int (dec i)) v))
+          (.add is (int i) v))))))
+
+(defn- line-info!
+  "A #line's or linemarker's alternative position, from the line after its new-line on: its number `ln`, its string literal
+  `t-name`'s file name or the directive's own presumed one. [the offset it applies from, ln], or nil."
+  [ln ^Tok t-name line]
+  (when ln
+    (let [fname (if (and t-name (= (ch t-name) :STRINGLITERAL))
+                  (let [s (src t-name)] (subs s 1 (dec (count s))))
+                  (nth (lex/tok-position (line 0)) 0))
+          ^Tok nl (peek line)]
+      (when-let [f (.-pf nl)] (put-line-info! f (inc (.-po nl)) fname ln))
+      [(inc (.-po nl)) ln])))
+
 (defn- line-directive
-  "A #line's alternative position, as cppParser.groupPart records it."
-  [gp]
-  (when (>= (count gp) 4)
-    (let [^Tok t2 (gp 2)
-          ln (if (= (src t2) "__LINE__")
-               (long (nth (lex/tok-position t2) 1))
-               ;; Arbace: C23's digit separators (cc: ParseUint refuses them, the #line ignored)
-               (let [s (.replace (src t2) "'" "")]
-                 (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
-                   (let [v (Long/parseLong s)] (when (< v 2147483648) v)))))]
-      (when ln
-        (let [fname (if (= (ch (gp 3)) :STRINGLITERAL)
-                      (let [s (src (gp 3))] (subs s 1 (dec (count s))))
-                      (nth (lex/tok-position (gp 0)) 0))
-              ^Tok nl (peek gp)]
-          (lex/add-line-info (.-pf nl) (inc (.-po nl)) fname ln))))))
+  "A #line's alternative position, as cppParser.groupPart records it while it parses the file. Arbace (item 414, gcc's answers
+  data/c406): only a #line outside every conditional group whose operands are a digit sequence and at most a string literal, which
+  every execution of the file numbers alike; the rest number lines only when the preprocessor executes them (next-line's
+  line-executed!, the same rule after 6.10.4p5's macro replacement): an inactive group's #line numbers nothing (6.10.1p6)."
+  [gp in-if]
+  (let [n (count gp)
+        ln (when (and (not in-if) (#{4 5} n)) (line-number (gp 2)))]
+    (if (and ln (or (= n 4) (= (ch (gp 3)) :STRINGLITERAL)))
+      (line-info! ln (when (= n 5) (gp 3)) gp)
+      (when-let [v *deferred*] (vreset! v true)))))
 
 (defn- p-group-part [^Parser p in-if]
   (let [c (p-rune p)]
@@ -465,14 +505,17 @@
           ;; Arbace: #warning (C23), #embed (C23) are control lines
           (#{"include" "include_next" "define" "undef" "line" "error" "pragma" "\n" "warning" "embed"} verb)
           (let [gp (p-shift p)]
-            (when (= verb "line") (line-directive gp))
+            (when (= verb "line") (line-directive gp in-if))
             [:control gp])
           (or (elif-verbs verb) (#{"else" "endif"} verb))
           (if in-if
             nil
             (do ((.-eh p) (str (pos-str (first (aget ^objects (.-line p) 0))) ": unexpected #" verb))
                 [:nondir (p-shift p)]))
-          :else [:nondir (p-shift p)]))
+          :else (let [gp (p-shift p)]
+                  ;; item 414: a GNU linemarker numbers lines when it is executed (next-line's)
+                  (when (and *deferred* (line-number (nth gp 1 lex/eof-tok))) (vreset! *deferred* true))
+                  [:nondir gp])))
       (= c :eof) [:eof (first (p-shift p))]
       :else [:text (p-shift p)])))
 
@@ -504,9 +547,11 @@
         (let [errs (ArrayList.)
               f (lex/new-file name bs)
               p (Parser. (lex/scanner f (fn [m] (.add errs m)) trigraphs?) (object-array 2) (fn [m] (.add errs m)))
-              g (p-group p false)
+              deferred (volatile! false)
+              g (binding [*deferred* deferred] (p-group p false))
               r [g (vec errs)]]
-          (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r)
+          ;; item 414: a file whose executed directives number its lines is parsed anew for each unit (its own CFile)
+          (when-not @deferred (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r))
           r))))
 
 (def ^:dynamic *reentry*
@@ -1326,8 +1371,12 @@
     (case (ch t)
       (:CHARCONST :LONGCHARCONST) (do (ts-shift s)
                                       (let [v (char-const-value c t)]
-                                        ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5)
-                                        (if (and (= (ch t) :CHARCONST) (.startsWith ^String (src t) "u8")) (UVal. v) v)))
+                                        ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5), and a u or U one
+                                        ;; (queue 874); an L one is the target's wchar_t, an int: from 0x80000000 negative (libcpp's
+                                        ;; wide_str_to_charconst)
+                                        (cond (= (ch t) :CHARCONST) (if (.startsWith ^String (src t) "u8") (UVal. v) v)
+                                              (.startsWith ^String (src t) "L") (if (>= (long v) 0x80000000) (- (long v) 0x100000000) v)
+                                              :else (UVal. v))))
       :IDENTIFIER
       (do (ts-shift s)
           (let [nm (src t)]
@@ -1389,8 +1438,8 @@
                       (if (= (ch (token s)) \))
                         (do (ts-shift s) (if (has-include? c t arg (= nm "__has_include_next")) 1 0))
                         (do (eh c (str (pos-str (token s)) ": expected ')'")) 0)))))
-              ;; Arbace: true and false are 1 and 0 in C23's #if (6.10.1)
-              (and (= nm "true") (or (#{:c23 :gnu23} (:std (.-cfg c))) (:cxx (.-cfg c)))) 1 ; Arbace (CX2): C++ too
+              ;; Arbace: true and false are 1 and 0 in C23's #if (6.10.1); nullptr is an identifier there, 0
+              (and (= nm "true") (or (#{:c23 :gnu23 :c2y :gnu2y} (:std (.-cfg c))) (:cxx (.-cfg c)))) 1 ; Arbace (CX2): C++ too
               (= (rune-of s) \()
               (loop [] (ts-shift s) (case (ch (token s)) (\) :eof) (do (ts-shift s) 0) (recur)))
               :else 0)))
@@ -2136,6 +2185,26 @@
       (slot! c INCLUDED (Included. (.-using cur) s (.-path cur) (.-entry cur)))
       (record! c {:directive "system" :file (.-path cur) :entry (.-entry cur) :off (.-po t) :system s}))))
 
+(defn- line-executed!
+  "Item 414 (gcc's answers data/c406): an executed #line's alternative position, as libcpp's do_line takes it: its operands
+  macro-replaced (6.10.4p5: `#line L`, L a macro, a header's or -D's too; `#line __LINE__`, the directive's own presumed line), a
+  digit sequence and at most a string literal. [the offset it applies from, the number], or nil. One the parse applied already
+  (line-directive) changes nothing but the file name an earlier executed #line gave (put-line-info!)."
+  [^Cpp c line]
+  (when (>= (count line) 4)
+    (let [w (ArrayList.)
+          _ (expand c false false (toks (tokens->cpp (subvec line 2) true (macros-of c))) w)
+          ts (vec (remove #(or (blank? %) (= (ch %) :eof)) w))]
+      (when (seq ts)
+        (line-info! (line-number (ts 0)) (when (> (count ts) 1) (ts 1)) line)))))
+
+(defn- linemarker-executed!
+  "Item 414: an executed GNU linemarker `# N [\"FILE\" [FLAGS...]]` numbers the lines after it as #line does (libcpp's
+  do_linemarker; no macro replaced): [the offset it applies from, N], or nil."
+  [line]
+  (when (>= (count line) 3)
+    (line-info! (line-number (line 1)) (when (> (count line) 3) (line 2)) line)))
+
 (defn- ucn-dollar-check!
   "C23 (6.4.3): a universal character name in an identifier names no character of the basic set, \\u0024 ($) among them since
   C23, which C11 allowed; gcc's error at C23 and later, whatever -fdollars-in-identifiers says (gcc.dg/cpp/c23-ucnid-2.c).
@@ -2203,7 +2272,11 @@
               ;; assembler pseudo-ops"), and `# 33` no linemarker (tcc-pp's 13.S)
               :nondir (if (some-> ^String (slot c MAIN) (.endsWith ".S"))
                         (do (pop-tos! c) (x 1))
-                        (do (pop-tos! c) (record-directive! c (x 1)) (linemarker! c (x 1)) (recur)))
+                        (do (pop-tos! c)
+                            ;; item 414: the linemarker's numbering recorded too (arbace.repr.c/line-map, the checker's lines)
+                            (let [[at n] (linemarker-executed! (x 1))]
+                              (if n (record-directive! c (x 1) :next at :presumed n) (record-directive! c (x 1))))
+                            (linemarker! c (x 1)) (recur)))
               :eof (do (slot! c EOFLINE (x 1))
                        (if (zero? (.size ^ArrayList (.-stack c)))
                          [(x 1)]
@@ -2212,8 +2285,11 @@
               (let [line (x 1)]
                 (pop-tos! c)
                 (when (>= (count line) 3)
-                  (let [verb (src (line 1))]
-                    (when-not (= (count x) 3) (record-directive! c line))
+                  (let [verb (src (line 1))
+                        ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
+                        ;; (arbace.repr.c/line-map, the checker's lines: one source)
+                        [at n] (when (= verb "line") (line-executed! c line))]
+                    (when-not (= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
                     (case verb
                       "define" (define! c line)
                       "undef" (undef! c line)

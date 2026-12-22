@@ -19,6 +19,7 @@
   positions included (mode :full), to those of the helper's dump: the annotations the converter
   reads equal go/types', types compared by the type forms they give. bin/repr-go read --reader
   native --forms runs -main read: the final forms written as bin/repr-go read writes the helper's."
+  (:refer-clojure :exclude [read])
   (:require [arbace.string :as str]
             [arbace.go.check :as ck]
             [arbace.go.check.env :as e]
@@ -143,7 +144,8 @@
         _ (phase! :native (- t1 t0))]
     (if (:error n)
       {:job j :n n :rejected (str (:file n) ": " (:error n))}
-      (let [ctx (rg/dump-context n (str (:key j) ".edn") (:goroot j))
+      (let [;; the text from the job's own directory (CR10-G8 (b), queue 812)
+            ctx (assoc (rg/dump-context n (str (:key j) ".edn") (:goroot j)) :text-dir (:dir j))
             rc (cv/convert-package n (assoc ctx :positions :full :raw true :source-text @conform-raw))
             src (raw-source rc (merge (:import-map j) more-imports))]
         (phase! :raw (- (System/nanoTime) t1))
@@ -911,6 +913,22 @@
                [k [st msg]]))
     {}))
 
+(defn- refuse-not-found!
+  "A package the loads' :args name and the loader cannot find, however spelled (the loader's :not-found, the argument:
+  ./nosuch for /nosuch; a :sub load's too), refused by name before any job runs, by read and check alike (queue 812; it
+  threw a NullPointerException without a message, and a check that judges nothing must not pass). verb names the command."
+  [verb nm loads]
+  (when-let [[[l r] :as nf] (seq (for [[l _ res] loads r res
+                                       :when (string? (:not-found r))]
+                                   [l r]))]
+    (throw (ex-info (str verb ": spec " (pr-str nm) ": the load's :args name "
+                         (str/join ", " (for [[_ r] nf]
+                                          (if (= (:not-found r) (:key r))
+                                            (pr-str (:key r))
+                                            (str (pr-str (:not-found r)) " (" (:key r) ")"))))
+                         ", which the loader cannot find (:mode " (:mode l) ", :cwd " (:cwd l) "): " (:msg r))
+                    {:refused :not-found :packages (mapv (comp :not-found second) nf) :msg (:msg r)}))))
+
 (defn- check-corpus
   "per dump of corpus spec: E-tree, raw, E-ann, E-forms (-main's check). only (GT8, --only): nil, or the set
   of ids NAME/KEY the check is restricted to (the others' dumps neither checked nor missing; a selected
@@ -921,6 +939,7 @@
         sel? (fn [k] (or (nil? only) (contains? only (str nm "/" k))))
         dumps (str/replace (:dumps spec) #"/+$" "")
         loads (spec-loads spec)
+        _ (refuse-not-found! "check" nm loads)
         load-ms (/ (- (System/nanoTime) t0) 1e6)
         helper (into {} (for [p (rd/dump-files [dumps])
                               :let [k (str/replace (subs p (inc (count dumps))) #"\.edn$" "")]
@@ -1052,7 +1071,7 @@
                 res (try
                       (rg/convert-data ad path (str k ".edn") t0 t1
                                        (merge opts {:out (str out (when (:sub j) (str "/" (:sub j)))) :positions positions
-                                                    :goroot (:goroot j) :check true}))
+                                                    :goroot (:goroot j) :text-dir (:dir j) :check true}))
                       (catch Throwable ex
                         {:path path :fail (str (.getName (class ex)) ": " (.getMessage ex))
                          :trace (vec (take 12 (map str (.getStackTrace ex))))}))
@@ -1076,6 +1095,7 @@
   (let [t0 (System/nanoTime)
         nm (:name spec)
         loads (spec-loads spec)
+        _ (refuse-not-found! "read" nm loads)
         work (vec (mapcat (fn [[l js]]
                             (let [[sess-of js] (load-sessions l js)]
                               (for [j js]
@@ -1102,7 +1122,57 @@
                      nm (count (remove :fail conv)) (count (filter :rejected rs)) (count (filter :fail conv))
                      (count (filter #(pos? (or (:errors %) 0)) rs)) wall))
     (println (str nm ": phases (s summed over the jobs, the process's so far): " (phases-text)))
-    {:status status :corpus nm :dumps (count conv)}))
+    {:status status :corpus nm :dumps (count conv) :results rs}))
+
+(defn read
+  "One corpus spec's final forms, in process (queue 789: CR10's attach go reads through this, doc/core/SPEC.md §17.11): what
+  -main read makes of the spec, which is a wrapper over this. spec the spec's map (as read-spec reads it); opts :full (mode
+  :full, else :lines), :out DIR (the forms written into DIR as -main read writes them; absent, into a temporary directory
+  removed before returning: DIR is written only when asked), :jobs (default 1), :forms (go/parser's forms, default
+  tamago/goroot), :pool (the executor the jobs run on, -main's; default one of :jobs threads, shut down after), :print :text
+  :text-known :quiet :report :tsv as -main read's, :values (default true; false: no forms read back, -main's). Prints what
+  -main read prints for the spec (bind *out* to keep it). The standard library's sessions stay (-main drops them after each
+  group of specs, drop-std-sessions!). Returns read-corpus's {:status :corpus :dumps} with :jobs, one a job in the spec's
+  order: {:key :package :status (\"ok\", \"errors\" or \"fail\", the summary line's) :tsv (the summary line) :errors (the
+  checker's errors' count) :fail :rejected :syntax-errors (go/parser's rejection in gc's words) :forms}, :forms (with :values,
+  a job converted: no :fail, no :rejected) the package file's forms but its load forms, then the forms of each file it
+  loads, in order, each file read as arbace.repr.go/read-all reads it (with its lines). With :values, no load of the spec may
+  have a :sub."
+  [spec opts]
+  (let [opts (merge {:jobs 1 :forms "tamago/goroot" :values true} opts)
+        values (:values opts)
+        _ (when (and values (some :sub (:loads spec)))
+            (throw (ex-info "read: a spec whose loads have a :sub gives no :values" {:spec (:name spec)})))
+        _ (ps/load! (:forms opts))
+        _ (reset! forms-dir (:forms opts))
+        _ (reset! conform-raw false)
+        _ (when (:print opts) (require 'arbace.repr.go.print))
+        _ (when (and (nil? @prefetch) (not= "0" (System/getenv "REPR_GO_PREFETCH")))
+            (reset! prefetch {:pool (Executors/newFixedThreadPool (:jobs opts)) :permits (Semaphore. (int (:jobs opts)))}))
+        tmp (when-not (:out opts)
+              (.toFile (java.nio.file.Files/createTempDirectory "repr-go-read" (make-array java.nio.file.attribute.FileAttribute 0))))
+        out (or (:out opts) (.getPath ^File tmp))
+        own-pool (when-not (:pool opts) (Executors/newFixedThreadPool (:jobs opts)))
+        pool (or (:pool opts) own-pool)
+        forms-of (fn [x]
+                   (let [pf (File. (str out "/" (rg/ns-dir (:ns x)) ".ae"))
+                         pfs (rg/read-all (slurp pf))
+                         load? #(and (seq? %) (= 'load (first %)))]
+                     (into (vec (remove load? pfs))
+                           (for [f (filter load? pfs) p (rest f) y (rg/read-all (slurp (File. (.getParentFile pf) (str p ".ae"))))] y))))]
+    (try
+      (let [r (read-corpus spec pool out (if (:full opts) :full :lines)
+                           (select-keys opts [:print :text :text-known :quiet :report :tsv :jobs]))]
+        (assoc (dissoc r :results)
+               :jobs (mapv (fn [x]
+                             (cond-> (select-keys x [:key :package :tsv :errors :fail :rejected :syntax-errors])
+                               true (assoc :status (first (str/split (str (:tsv x)) #"\t")))
+                               (and values (not (:fail x)) (not (:rejected x))) (assoc :forms (forms-of x))))
+                           (:results r))))
+      (finally
+        (some-> ^java.util.concurrent.ExecutorService own-pool .shutdown)
+        (when tmp
+          (doseq [^File f (reverse (file-seq tmp))] (.delete f)))))))
 
 (defn -main
   "check [--jobs N] [--forms DIR] [--known FILE] [--report FILE] [--only FILE] SPEC...
@@ -1181,10 +1251,16 @@
         groups (vals (group-by #(nth % 2) (sort-by (fn [[i _ ks]] [(count ks) (first ks) i]) specs)))
         results (->> (for [g (sort-by #(apply min (map first %)) groups)
                            :let [rs (doall (for [[i sp] g]
-                                             [i (if (= cmd "read")
-                                                  (read-corpus sp pool (:out opts) (if (:full opts) :full :lines)
-                                                               (select-keys opts [:print :text :text-known :quiet :report :tsv :jobs]))
-                                                  (check-corpus sp pool known only))]))]]
+                                             [i (try
+                                                  (if (= cmd "read")
+                                                    (read sp (assoc (select-keys opts [:full :out :jobs :forms :print :text :text-known :quiet :report :tsv])
+                                                                    :pool pool :values false))
+                                                    (check-corpus sp pool known only))
+                                                  ;; a package the loader cannot find: its one line, status 1 (queue 812)
+                                                  (catch arbace.lang.ExceptionInfo ex
+                                                    (when-not (:refused (ex-data ex)) (throw ex))
+                                                    (binding [*out* *err*] (println (.getMessage ex)))
+                                                    (System/exit 1)))]))]]
                        (do (drop-std-sessions!) (System/gc) rs))
                      (apply concat)
                      (sort-by first)

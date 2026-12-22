@@ -3,7 +3,11 @@
 ;; actions run, on the executable under test (not the tools' host: the runtime must be the
 ;; checkout's). A script, run as
 ;;
-;;   EXE test/java/run.ae [--load files|do|none] ROOT MAIN [-DNAME=VALUE]... -- [ARG...]
+;;   EXE test/java/run.ae [--core CHECKOUT] [--load files|do|none] ROOT MAIN [-DNAME=VALUE]... -- [ARG...]
+;;
+;; --core CHECKOUT (bin/java-check's core level, queue 709, doc/core/SPEC.md §24): the bodies lowered onto the core and run
+;; by its evaluator (arbace.kernel.java's install!, CHECKOUT the core's tables); a body the lowering refuses prints
+;; "java-check: core-refused: KIND (...)" and exits 125.
 ;;
 ;; ROOT is the test's forms as repr/java wrote them (a namespace file per Java package, PKG.ae,
 ;; loading its class files PKG/C.ae). With --load files (the default since JC2, JCS33 (a)), each
@@ -156,7 +160,9 @@
         out (volatile! [])
         names (fn [xs] (distinct (concat (import-list xs) (qualified-packages xs))))]
     (letfn [(visit [p]
-              (when-not (or (own p) (@seen p))
+              ;; arbace.lang is the runtime's own package, never a library: a checkout on ARBACE_PATH holds its forms too
+              ;; (arbace/lang.ae), whose IFn defined again the host refuses (item 467: a class extending arbace.lang.AFn)
+              (when-not (or (own p) (@seen p) (= p "arbace.lang"))
                 (vswap! seen conj p)
                 (when-let [[nsf cfs d] (library ds p)]
                   (run! visit (names (mapcat read-all cfs)))
@@ -268,8 +274,24 @@
         (doseq [^Thread t ts] (.join t))
         (recur)))))
 
+(defn- core-refused!
+  "The core level (CR9b, queue 709): a refusal of the lowering in e's causes printed as \"java-check: core-refused: KIND\"
+  (KIND its node kind), the status 125; else nothing."
+  [^Throwable e]
+  (when-let [kd (some-> (resolve 'arbace.kernel.java/refused-kind) (apply [e]))]
+    (.flush System/out)
+    (.println System/err (str "java-check: core-refused: " (let [k (first kd)] (if (keyword? k) (name k) (pr-str k))) " (" (one-line (second kd)) ")"))
+    (.flush System/err)
+    (System/exit 125)))
+
 (defn -main [& argv]
-  (let [[mode [root main & more]] (if (= "--load" (first argv)) [(second argv) (drop 2 argv)] ["files" argv])
+  (let [[core argv] (if (= "--core" (first argv)) [(second argv) (drop 2 argv)] [nil argv])
+        _ (when core
+            ;; the core level: the bodies lowered onto the core and run by its evaluator (arbace.kernel.java),
+            ;; CHECKOUT the core's tables' root
+            (require 'arbace.kernel.java)
+            ((resolve 'arbace.kernel.java/install!) core))
+        [mode [root main & more]] (if (= "--load" (first argv)) [(second argv) (drop 2 argv)] ["files" argv])
         [props [_ & args]] (split-with #(not= "--" %) more)]
     (doseq [p props :let [[_ k v] (re-matches #"-D([^=]+)=(.*)" p)] :when k]
       (System/setProperty k v))
@@ -280,6 +302,7 @@
                (if (= "files" mode) (require! pkgs) (define! pkgs))))
            true
            (catch Throwable e
+             (core-refused! e)
              (.println System/err (str "java-check: load-failed: " (one-line (cause e))))
              (.flush System/err)
              false))
@@ -297,6 +320,7 @@
     (try
       (eval (list (symbol main "main") (list 'into-array 'String (vec args))))
       (catch Throwable e
+        (core-refused! e)
         (.flush System/out)
         (.print System/err "Exception in thread \"main\" ")
         (.printStackTrace ^Throwable e)

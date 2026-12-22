@@ -12,7 +12,8 @@
   flagged; the crop's is the mean of its four cells.
   Maturity: the checklist of doc/CROPS-SCORE.md, each item an equal share, each measured on the
   tree: the four cells recorded, none unclassed, negative controls of the cells' check families
-  (test/crops/crops.edn's :controls rules), gate steps (essential and --full, test/gate/steps.edn,
+  (since P9, queue 891 (h): each family credited by the judges census, test/judges-census/census.edn,
+  when its judges caught every planted fault), gate steps (essential and --full, test/gate/steps.edn,
   half for a GT9 fragment test/gate/crops/CROP.edn only), a REAP row, records without an absolute
   path.
   Independence: per stage (read, eval, AOT, print, judge) the reviewed facts of
@@ -178,6 +179,84 @@
 
 (defn- item [id title value evidence] {:id id :title title :value (double value) :evidence evidence})
 
+;; ---- the judges census (P9, queue 891 (h), the user's "yes, after the tag"; doc/JUDGES-CENSUS.md): the :controls item credits
+;; a check family by the census's record of its judges (judge x planted fault, verdict), test/judges-census/census.edn, not by
+;; a regexp over its control file; --judge holds the data to the census's table (census-drift)
+
+(def ^:private census-file "test/judges-census/census.edn")
+(def ^:private census-doc "doc/JUDGES-CENSUS.md")
+
+(defn- census-now
+  "A census row's verdicts now: the table's (:verdicts, fault 1 to 6), with the census branch's fixes (:fixed, fault to verdict)
+  over them."
+  [r]
+  (reduce (fn [v [f x]] (assoc v (dec f) x)) (vec (:verdicts r)) (:fixed r)))
+
+(defn census-credit
+  "A check family's credit by the census ROWS (census.edn's): the rows of CROP whose :families matches the family's NAME (its
+  source's :name in test/reap/cells.edn), and whether they credit it: held by one row at least, no row's verdict now \"M\" (every
+  planted fault caught, or equal and legitimately so), one \"C\" at least among them. A control file alone (crops.edn's
+  :controls) credits nothing. {:rows [ROW ...] :credited BOOL :missed [\"row R: faults F, ...\" ...]}"
+  [rows crop name]
+  (let [held (filter #(and (some #{crop} (:crops %)) (:families %) (re-find (:families %) name)) rows)
+        missed (for [r held :let [fs (keep-indexed (fn [i v] (when (= "M" v) (inc i))) (census-now r))] :when (seq fs)]
+                 (str "row " (:row r) ": fault" (when (next fs) "s") " " (str/join ", " fs) " missed"))]
+    {:rows (mapv :row held)
+     :credited (boolean (and (seq held) (empty? missed) (some (fn [r] (some #{"C"} (census-now r))) held)))
+     :missed (vec missed)}))
+
+(defn census-table
+  "The census's table in TEXT (doc/JUDGES-CENSUS.md: the rows under the line \"| Crop | Judge ...\" and its rule), as rows
+  {:row :crop :judge :verdicts :fixed?}: the cells split at each | not escaped (\\| stays in the cell), each verdict cell by its
+  first letter (\"M\" when it holds a **M** anywhere), :fixed? when the \"Fixed here\" cell begins with yes; a row of other than
+  twelve cells {:row N :bad LINE}."
+  [text]
+  (let [body (->> (str/split-lines (or text ""))
+                  (drop-while #(not (str/starts-with? % "| Crop | Judge")))
+                  (drop 2)
+                  (take-while #(str/starts-with? % "|")))
+        verdict (fn [c] (if (str/includes? c "**M**")
+                          "M"
+                          (or (second (re-find #"^(L\*|C|M|L|-)(?:[^A-Za-z]|$)" (str/replace c "**" ""))) c)))]
+    (vec (map-indexed
+          (fn [i l]
+            (let [cs (mapv #(str/replace (str/trim %) "\u0001" "\\|")
+                           (butlast (rest (str/split (str/replace l "\\|" "\u0001") #"\|" -1))))]
+              (if (= 12 (count cs))
+                {:row (inc i) :crop (cs 0) :judge (cs 1) :verdicts (mapv verdict (subvec cs 3 9))
+                 :fixed? (str/starts-with? (cs 11) "yes")}
+                {:row (inc i) :bad l})))
+          body))))
+
+(defn census-drift
+  "The census's data ROWS against its table TABLE (census-table's): a line for each difference (the count of rows, a row's
+  number, Crop and Judge cells, six verdicts, and its fixes against the \"Fixed here\" column's yes); empty when they agree."
+  [rows table]
+  (concat
+   (when (empty? table) [(str census-doc ": no table (the line \"| Crop | Judge ...\")")])
+   (when (not= (count rows) (count table))
+     [(str census-file " has " (count rows) " rows, " census-doc "'s table " (count table))])
+   (for [[r t] (map vector rows table)
+         :let [n (:row t)
+               d (cond (:bad t) (str "a table row of other than twelve cells: " (:bad t))
+                       (not= n (:row r)) (str ":row " (:row r) " at the table's row " n)
+                       (not= (:crop t) (:crop r)) (str "Crop " (pr-str (:crop r)) ", the table's " (pr-str (:crop t)))
+                       (not= (:judge t) (:judge r)) (str "Judge " (pr-str (:judge r)) ", the table's " (pr-str (:judge t)))
+                       (not= (:verdicts t) (vec (:verdicts r))) (str "verdicts " (pr-str (vec (:verdicts r))) ", the table's " (pr-str (:verdicts t)))
+                       (not= (:fixed? t) (boolean (seq (:fixed r))))
+                       (str (if (seq (:fixed r)) "fixes recorded, the table's \"Fixed here\" not yes" "no fixes recorded, the table's \"Fixed here\" yes"))
+                       (some (fn [[f _]] (not= "M" (get (vec (:verdicts r)) (dec f)))) (:fixed r))
+                       (str "a fix of a fault the table does not mark M: " (pr-str (:fixed r))))]
+         :when d]
+     (str census-file " row " n ": " d))))
+
+(defn- census-rows
+  "The census's rows in tree T, else the checkout's (a ref from before P9), else none."
+  [t]
+  (or (edn t census-file)
+      (when (.isFile (File. ^String (str *root* "/" census-file))) (read-file census-file))
+      []))
+
 (defn- maturity [t cfg config m steps]
   (let [crop (:id cfg)
         spec (cells-spec t)
@@ -189,13 +268,11 @@
         unclassed (for [r checked s (:sources r)
                         :when (and (not (:absent s)) (not= (:not s) (reduce + (map second (:classes s)))))]
                     (str (name (second (:cell r))) ": " (:name s)))
-        covered (fn [s] (some (fn [rule]
-                                (and (re-find (:source rule) (:name s))
-                                     (when-let [x (text t (:file rule))]
-                                       (if (:match rule) (re-find (:match rule) x) true))
-                                     rule))
-                              (:controls cfg)))
-        ctl (for [s checks] [s (covered s)])
+        ;; P9 (queue 891 (h)): a family credited by the judges census (census-credit), not by its control file's regexp;
+        ;; crops.edn's :controls rules name the control files, printed beside
+        census (census-rows t)
+        ctl (for [s checks] [s (census-credit census crop (:name s))])
+        rule-file (fn [s] (some (fn [rule] (when (re-find (:source rule) (:name s)) (:file rule))) (:controls cfg)))
         cs (crop-steps cfg steps)
         live (remove #(= :oracle (:phase %)) cs)
         in-steps (filter #(= :steps (:where %)) live)
@@ -218,13 +295,17 @@
                                       (let [p (reduce + (map #(:pending % 0) checked))]
                                         (when (pos? p) (str "; " p " pending the user's decision"))))))
                (item :controls "negative controls for its check families"
-                     (if (seq checks) (/ (count (filter second ctl)) (count checks)) 0)
+                     (if (seq checks) (/ (count (filter #(:credited (second %)) ctl)) (count checks)) 0)
                      (if (empty? checks) "no check family (no REAP row)"
-                         (str (count (filter second ctl)) " of " (count checks) " check families"
-                              (when-let [x (seq (remove second ctl))]
-                                (str "; none for: " (str/join "; " (map #(str (level-names (:level (first %))) " " (:name (first %))) x))))
-                              (when-let [x (seq (distinct (keep #(:file (second %)) ctl)))]
-                                (str "; controls " (str/join ", " x))))))
+                         (let [fam (fn [[s]] (str (level-names (:level s)) " " (:name s)))]
+                           (str (count (filter #(:credited (second %)) ctl)) " of " (count checks)
+                                " check families credited by the judges census (" census-file ")"
+                                (when-let [x (seq (filter #(empty? (:rows (second %))) ctl))]
+                                  (str "; held by no census row: " (str/join "; " (map fam x))))
+                                (when-let [x (seq (filter #(seq (:missed (second %))) ctl))]
+                                  (str "; a planted fault missed: " (str/join "; " (map #(str (fam %) " (" (str/join "; " (:missed (second %))) ")") x))))
+                                (when-let [x (seq (distinct (keep #(rule-file (first %)) ctl)))]
+                                  (str "; control files " (str/join ", " x)))))))
                (item :gate "gate steps: essential and --full" (+ (part :essential) (part :full))
                      (if (empty? cs) "no step in test/gate/steps.edn or test/gate/crops/"
                          (str (str/join ", " (for [ph [:essential :full :oracle]
@@ -1027,8 +1108,9 @@
 
 (defn- judge-check
   "--judge: the checkout's matrix judged afresh by reap.main (its readers and judging), against
-  test/reap/matrix.edn; the differences."
-  []
+  test/reap/matrix.edn; the differences. With `keep?`, only the cells [LANG LEVEL] it keeps."
+  ([] (judge-check (constantly true)))
+  ([keep?]
   (require 'reap.main)
   (let [spec (read-file "test/reap/cells.edn")
         judge @(ns-resolve 'reap.main 'judge-cell)
@@ -1037,11 +1119,26 @@
     (with-bindings {(ns-resolve (quote reap.main) (quote *root*)) *root*}
       (doall
        (for [[k c] (:cells spec)
+             :when (keep? k)
              :let [r (record k (judge c)) o (old k)]
              :when (not= (select-keys r [:checked :pass :design :deferred :pending])
                          (select-keys o [:checked :pass :design :deferred :pending]))]
          (str (pr-str k) ": judged " (pr-str (select-keys r [:pass :design :deferred :pending]))
-              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending]))))))))
+              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending])))))))))
+
+(defn row-judge-problems
+  "after-tag 156 (queue 852, 840's review M2): the cells of each crop of CFGS with :judge-row (test/crops/crops.edn) judged
+  afresh by reap.main from the checks' records on every run of the checkout, as bin/reap judges them, not only under --judge:
+  a cell of test/reap/matrix.edn (and so the score cell test/crops/scores.edn takes from it) that is not its records' fails by
+  name. Three branches each made the same edit of C's matrix and score cells (2358 to 2359), which git merged once: matrix and
+  scores agreed with each other, wrong, and only bin/reap saw the records differ."
+  ([cfgs] (row-judge-problems cfgs judge-check))
+  ([cfgs judge]
+   ;; (judge: judge-check, or the self-test's stand-in, 852's review F2: a cell for each it keeps)
+   (let [rows (set (map :id (filter :judge-row cfgs)))]
+    (when (seq rows)
+      (map #(str "test/reap/matrix.edn: " % " (the crop's :judge-row: its cells judged from the records, as bin/reap does)")
+           (judge (fn [[lang _]] (contains? rows lang))))))))
 
 ;; ---- the record (CSP1 (b)): test/crops/scores.edn, the checkout's scores; any difference fails until --record writes it
 
@@ -1314,6 +1411,40 @@
      (when (contains? picked ["enc/d" :fixup]) ["1207 riscv64 control (a file the other record lacks) passed"])
      (when-not (= 3 (count problems)) [(str "1207 riscv64: problems " (pr-str problems) ", not the three controls'")]))))
 
+(defn- census-tests
+  "P9 (queue 891 (h)): the :controls item's census credit and the table's tie on fabricated rows, each rule with its control."
+  []
+  (let [row {:row 1 :crop "X" :crops [:x] :judge "`j` a.ae:1" :verdicts ["L" "C" "C" "C" "C" "-"] :families #"^bin/x check"}
+        cr (fn [rows nm] (census-credit rows :x nm))
+        head "| Crop | Judge | Tier | 1 | 2 | 3 | 4 | 5 | 6 | Ev | Controls | Fixed here |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        tab (census-table (str "text\n" head "| X | `j` a.ae:1 | E | L | C | C (x) | **C** | C | - | D | c | - |\n\nafter\n"))
+        tab2 (census-table (str head "| X | `j` a.ae:1 | E | **M** | C | C | C | C | - | D | c | yes |\n"
+                                "| Y | `k` \\|\\| b | E | C | - | - | - | - | C (counts); **M**: one | R | c | proposal |\n"))
+        rows2 [(assoc row :verdicts ["M" "C" "C" "C" "C" "-"] :fixed {1 "C"})
+               {:row 2 :crop "Y" :crops [:y] :judge "`k` \\|\\| b" :verdicts ["C" "-" "-" "-" "-" "M"]}]]
+    (concat
+     (when-not (:credited (cr [row] "bin/x check (a corpus)")) ["P9: a family whose judge caught every planted fault not credited"])
+     (when (:credited (cr [(assoc-in row [:verdicts 2] "M")] "bin/x check (a corpus)"))
+       ["P9 control (a census row's C turned M) passed: the family still credited"])
+     (when-not (= ["row 1: fault 3 missed"] (:missed (cr [(assoc-in row [:verdicts 2] "M")] "bin/x check")))
+       [(str "P9: the missed fault misnamed: " (pr-str (:missed (cr [(assoc-in row [:verdicts 2] "M")] "bin/x check"))))])
+     (when-not (:credited (cr [(assoc row :verdicts ["M" "C" "C" "C" "C" "-"] :fixed {1 "C"})] "bin/x check"))
+       ["P9: a fault the branch fixed (:fixed) still counted missed"])
+     (when (:credited (cr [row] "bin/y check"))
+       ["P9 control (a family no census row holds, which a control file's regexp would match) passed: credited"])
+     (when (:credited (census-credit [row] :y "bin/x check")) ["P9 control (another crop's row) passed: credited"])
+     (when (:credited (cr [row (assoc row :row 2 :verdicts ["-" "-" "-" "-" "-" "M"])] "bin/x check"))
+       ["P9 control (one of two rows holding the family misses a fault) passed: credited"])
+     (when (:credited (cr [(assoc row :verdicts ["L" "-" "-" "-" "-" "-"])] "bin/x check"))
+       ["P9 control (a row that caught nothing, equal or not planted) passed: credited"])
+     (when (seq (census-drift [row] tab)) [(str "P9: the data refused against its own table: " (first (census-drift [row] tab)))])
+     (when (seq (census-drift rows2 tab2)) [(str "P9: a fixed row, an escaped |, a **M** cell refused: " (first (census-drift rows2 tab2)))])
+     (when (empty? (census-drift [(assoc-in row [:verdicts 2] "M")] tab)) ["P9 control (a verdict of the data not the table's) passed: no drift"])
+     (when (empty? (census-drift [row (assoc row :row 2)] tab)) ["P9 control (a row the table lacks) passed: no drift"])
+     (when (empty? (census-drift [(assoc row :judge "`j` a.ae:2")] tab)) ["P9 control (another Judge cell) passed: no drift"])
+     (when (empty? (census-drift [(assoc rows2 0 row) (second rows2)] tab2)) ["P9 control (a fix the data lacks, the table's yes) passed: no drift"])
+     (when (empty? (census-drift [row] [])) ["P9 control (no table) passed: no drift"]))))
+
 (defn self-test
   "The failures of the rulings' tests (empty when every test passes and every control fails as it must)."
   []
@@ -1546,12 +1677,21 @@
      (counting-1122c-tests)
      (other-level-1123-tests)
      (elsewhere-1207-tests)
+     ;; after-tag 156 (852's review F2): a :judge-row crop's cells judged on a plain run, the other crops' not; a judge standing
+     ;; in for judge-check names each cell it keeps as differing
+     (let [cells [[:c :eval] [:c :aot] [:go :eval]]
+           judge (fn [keep?] (for [k cells :when (keep? k)] (str (pr-str k) ": judged differs")))
+           got (vec (row-judge-problems [{:id :c :judge-row true} {:id :go}] judge))]
+       (concat (when-not (= 2 (count got)) [(str "after-tag 156: a :judge-row crop's two cells not judged on a plain run: " (pr-str got))])
+               (when (some #(str/includes? % "[:go ") got) ["after-tag 156 control (a crop without :judge-row) judged"])
+               (when (seq (row-judge-problems [{:id :c} {:id :go}] judge)) ["after-tag 156 control (no :judge-row crop) judged"])))
      (when-let [p (out-of-cases-problem oc-f oc-m)] [(str "c-cpp-golden: a list with its reasons refused: " p)])
      (when (out-of-cases-problem {:score 1} nil) ["c-cpp-golden: a fact without :out-of-cases refuted"])
      (when-not (out-of-cases-problem oc-f (assoc-in oc-m ["c/bf.c" :why] " ")) ["c-cpp-golden control (an entry with no written reason) passed"])
      (when-not (out-of-cases-problem oc-f (assoc-in oc-m ["c/bf.c" :kind] :defined)) ["c-cpp-golden control (an entry of no out kind) passed"])
      (when-not (out-of-cases-problem oc-f (assoc oc-m "c/x.c" {:kind :undefined :levels [:eval] :why "one more"})) ["c-cpp-golden control (5 cases listed, 4 stated) passed"])
      (when-not (out-of-cases-problem oc-f nil) ["c-cpp-golden control (no list file) passed"])
+     (census-tests)
      (when-not (= c37 {:self 37 :recorded 36}) [(str "RFP53: 37 of 73 own counted " (pr-str c37))])
      (when-not (= "90.1" (indep c37)) [(str "RFP53: 37 of 73 own gives " (indep c37) ", the plan 90.1")])
      (when-not (= "80.0" (indep {:self 0 :recorded 73})) [(str "RFP53: none own gives " (indep {:self 0 :recorded 73}) ", not 80.0")])
@@ -1707,7 +1847,7 @@
     (when (some #{"--self-test"} args)
       (let [fails (self-test)]
         (doseq [x fails] (println (str "   FAIL " x)))
-        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
+        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22, after-tag 156's :judge-row): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
         (shutdown-agents)
         (System/exit (if (empty? fails) 0 1))))
     (let [o (parse-args args)
@@ -1727,8 +1867,15 @@
           own? (and (nil? (:ref o)) (not (:newest o)) (empty? (:inputs o)))
           _ (when (and (:record o) (not (and own? (nil? (:crop o)))))
               (throw (ex-info "crops-score: --record records the checkout's scores of every crop (no --ref, --newest, --input, --crop)" {})))
-          judged (when (:judge o) (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
-                                          (map #(str "self-test: " %) (self-test))))
+          judged (if (:judge o)
+                   (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
+                           (map #(str "self-test: " %) (self-test))
+                           ;; P9: the census's data held to its table (the checkout's)
+                           (when (nil? (:ref o))
+                             (let [f (File. ^String (str *root* "/" census-doc))]
+                               (census-drift (census-rows {:ref nil}) (census-table (when (.isFile f) (slurp f)))))))
+                   ;; after-tag 156: a :judge-row crop's cells judged on every run of the checkout (--judge judges them all)
+                   (when own? (row-judge-problems cfgs)))
           na (for [s scores p (:na-problems s)] (str "n/a rules (OC222 (a), D625-2 (a)): " p))
           diffs (when (and own? (not (:record o))) (record-diffs scores))
           problems (concat judged na (when (:strict o) refuted) diffs)]

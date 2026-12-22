@@ -153,7 +153,11 @@ the code it must reproduce:
 ```
 
 - **Name.** A simple symbol names a class in the package of the current namespace, munged as
-  `deftype` does (`my-app.core` gives package `my_app.core`). A dotted symbol is a full class
+  `deftype` does (`my-app.core` gives package `my_app.core`). The namespace `_`, the forms' marker
+  of Java's unnamed package (repr/java's `(in-ns '_)`, item 324), is the unnamed package,
+  `:package ""`: its classes are named by their simple names, `D` and `D$E`, not `_.D`, and
+  `Class.getPackageName()` gives `""`, as in Java (item 335, ruled by the user, 2026-12-21: `_` is
+  the forms' marker only, no package). A dotted symbol is a full class
   name: `(defclass clojure.lang.Keyword ...)`. A Java form nested in another class body names
   a member class, `Outer$Name`. The class name itself is not munged; characters the JVM forbids
   (`. ; [ / < >`) are an error.
@@ -1416,7 +1420,8 @@ both items.
 
 ### 9.1 Namespaces, packages and files
 
-A Java form's package is its namespace's (munged), as for `deftype`. For Java packages with many
+A Java form's package is its namespace's (munged), as for `deftype`; the namespace `_`'s is the
+unnamed package (§4.1). For Java packages with many
 classes the recommended layout follows `clojure.core`, which loads `core_print.clj` and others
 into one namespace:
 

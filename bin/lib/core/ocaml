@@ -1,0 +1,77 @@
+# CR11's OCaml driver (queue task 703; doc/core/SPEC.md §23), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel ocaml [--stdlib | --testsuite] [--step N] [--record]`.
+#
+# The inputs are oi's Lambda forms (CR11-2 (a): the native typer's simplified translation, what oi runs; doc/ocaml/SPEC.md
+# §11.2): the stdlib's units and lib/testing's as bin/oi stdlib leaves them (.tmp/oi/lib/, its order.txt, and
+# .tmp/oi/testlib/Testing.ae), and the run corpus's programs (bin/oi corpus's .tmp/oi/corpus.tsv: kind run, with no flags, no
+# libraries, no arguments and no directives) each typed and translated by the native typer (arbace.repr.ocaml.typer lambda
+# --simplify over the native library's sources, as bin/oi run-native does) in a copy of its directory's .ml file. A program the
+# typer gives no Lambda (an error form, a failure, another unit it needs) has no dump: a row of class no-dump, never a failure.
+# Every dump is then judged in one process (arbace.kernel.ocaml judge: lowered, printed, read back, checked, lifted to the
+# dump's forms and bytes, the unit its lift's lowering). Rows in $work/ocaml/rows.tsv (ID RESULT CLASS MS DETAIL), the census
+# beside them. --step N: every Nth unit of each list. --record (both lists whole) writes test/core/kernel/ocaml-results.edn;
+# without it a run is judged against the record when it exists (no recorded pass may fail).
+# The typer: GOMAXPROCS 2, GOMEMLIMIT 1500MiB, 240 s a program (OI_TYPER_TIMEOUT), one at a time; the judge GOMEMLIMIT 2GiB.
+
+run_ocaml() {
+  local which=both step=1 record= w oi top tests exe n=0 id kind flags incs args env base u d
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --stdlib) which=stdlib; shift ;;
+      --testsuite) which=testsuite; shift ;;
+      --step) step=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel ocaml: [--stdlib | --testsuite] [--step N] [--record]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ "$which" != both ] || [ "$step" != 1 ]; } && { echo "core-kernel ocaml: --record records both lists whole" >&2; return 2; }
+  oi=${OI_DIR:-$root/.tmp/oi}
+  top=${OI_TOP:-$root/.tmp/repr-ocaml/ocaml-5.5.0}; tests=$top/testsuite/tests
+  w=$work/ocaml; rm -rf "${w:?}"; mkdir -p "$w/src"; : > "$w/list.tsv"; : > "$w/nodump.tsv"
+  if [ "$which" != testsuite ]; then
+    [ -s "$oi/lib/order.txt" ] || { echo "core-kernel ocaml: $oi/lib/order.txt missing (bin/oi stdlib)" >&2; return 1; }
+    { cat "$oi/lib/order.txt"; echo "@Testing"; } | awk -v s="$step" '(NR - 1) % s == 0' | while read -r u; do
+      case $u in @*) printf 'testlib/%s\t%s\n' "${u#@}" "$oi/testlib/${u#@}.ae" ;; *) printf 'stdlib/%s\t%s\n' "$u" "$oi/lib/$u.ae" ;; esac
+    done >> "$w/list.tsv"
+  fi
+  if [ "$which" != stdlib ]; then
+    [ -s "$oi/corpus.tsv" ] || { echo "core-kernel ocaml: $oi/corpus.tsv missing (bin/oi corpus)" >&2; return 1; }
+    [ -d "$oi/stdlib-native-build" ] || { echo "core-kernel ocaml: $oi/stdlib-native-build missing (bin/oi stdlib)" >&2; return 1; }
+    [ -d "$tests" ] || { echo "core-kernel ocaml: $tests missing (bin/repr-ocaml corpus fetch)" >&2; return 1; }
+    . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+    awk -F'\t' '$2 == "run" && $3 == "" && $4 == "" && $5 == "" && $6 == ""' "$oi/corpus.tsv" | LC_ALL=C sort -t "$(printf '\t')" -k1,1 |
+      awk -v s="$step" '(NR - 1) % s == 0' > "$w/programs.tsv"
+    while IFS=$'\t' read -r id kind flags incs args env; do
+      base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$w/src/$id
+      mkdir -p "$d"; cp "$tests/$id.ml" "$d/" 2>/dev/null || { printf 'testsuite/%s\tno-dump\tno source\n' "$id" >> "$w/nodump.tsv"; continue; }
+      n=$((n + 1))
+      if (cd "$d" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=2 timeout "${OI_TYPER_TIMEOUT:-240}" \
+            "$exe" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$base.ml" "$base.ml" > "$u.ae" 2> typer.err) &&
+         [ -s "$d/$u.ae" ] && ! grep -q '^(ocaml/error' "$d/$u.ae"; then
+        printf 'testsuite/%s\t%s\n' "$id" "$d/$u.ae" >> "$w/list.tsv"
+      else
+        printf 'testsuite/%s\tno-dump\t%s\n' "$id" "$(head -c 200 "$d/$u.ae" "$d/typer.err" 2>/dev/null | grep -v '^==>' | tr '\t\n' '  ' | head -c 160)" >> "$w/nodump.tsv"
+      fi
+    done < "$w/programs.tsv"
+    echo "core.ocaml: $n programs typed, $(wc -l < "$w/nodump.tsv") with no dump"
+  fi
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml judge "$root" "$w/rows.tsv" "$w/list.tsv") 2> "$w/stderr.log"
+  local rc=$? rec=$root/test/core/kernel/ocaml-results.edn
+  grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/stderr.log" >&2
+  [ -s "$w/rows.tsv" ] || return 1
+  awk -F'\t' '{ print $1 "\trefused\t" $2 "\t0\t" $3 }' "$w/nodump.tsv" >> "$w/rows.tsv"
+  [ -s "$w/nodump.tsv" ] && echo "   refused no-dump: $(wc -l < "$w/nodump.tsv") (the typer gave no Lambda: no unit exists)"
+  if [ -n "$record" ]; then
+    { echo ';; CR11'"'"'s OCaml round trip (doc/core/SPEC.md §23; bin/core-kernel ocaml --record): the stdlib'"'"'s units, lib/testing and the'
+      echo ';; run corpus'"'"'s plain programs, each Lambda dump lowered into a unit, printed, read back, checked and lifted back to the'
+      echo ';; dump'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused CLASS -> count, :failing ids.'
+      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$w/rows.tsv"
+    } > "$rec"
+    echo "core.kernel ocaml: recorded test/core/kernel/ocaml-results.edn"
+  elif [ -f "$rec" ]; then
+    awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$w/rows.tsv" || rc=1
+  fi
+  return $rc
+}

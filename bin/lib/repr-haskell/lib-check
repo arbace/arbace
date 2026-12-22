@@ -109,10 +109,14 @@ mkdir -p "$w" "$out"
 # (-DBIGNUM_NATIVE, GHC.Internal.Bignum.Backend.GMP left out: REPR_HASKELL_BIGNUM=native, bin/repr-haskell's corpus_bignum), so
 # the closures and the elaborated code name Backend.Native as the interfaces and the -O0 reference do
 bignum=native
+# the work directory's dumps kept by the read's inputs: the bignum backend, and the key of the hsc2hs outputs the read takes (decision
+# 94 (b), queue 889: ci's, read in place, made first when they are not: bin/repr-haskell target hsc-key); dumps kept before, read
+# with the pack's (after-tag 192's "borrowed") or under the bignum alone, are read again; none for a package without .hsc modules
+ndkey="bignum $bignum, hsc2hs ci $("$root/bin/repr-haskell" target hsc-key "$pkg" | tail -1) (queue 889)"
 if [ -n "${LIB_CHECK_DUMPS:-}" ]; then
   [ -d "$LIB_CHECK_DUMPS" ] || { echo "lib-check: no $LIB_CHECK_DUMPS (LIB_CHECK_DUMPS)" >&2; exit 1; }
-  rm -rf "$w/nd"; cp -r "$LIB_CHECK_DUMPS" "$w/nd"; echo "$bignum" > "$w/nd.bignum"
-elif [ ! -d "$w/nd/src" ] || [ "$(cat "$w/nd.bignum" 2>"$TMPDIR/lib-check-bignum.err")" != "$bignum" ]; then
+  rm -rf "$w/nd"; cp -r "$LIB_CHECK_DUMPS" "$w/nd"; echo "$ndkey" > "$w/nd.bignum"
+elif [ ! -d "$w/nd/src" ] || [ "$(cat "$w/nd.bignum" 2>"$TMPDIR/lib-check-bignum.err")" != "$ndkey" ]; then
   # queue 425: the read and the copy under the native reads' lock (bin/repr-haskell's ndumps_locked: the read's rm -rf of the
   # shared ndumps/ghc-9.14.1 lost a parallel lib-check's dumps before its copy, ceabce537), the key read again under it (a
   # lib-check of the same package and work directory may have made them while this one waited), as bin/lib/hsi/aot's library
@@ -120,10 +124,10 @@ elif [ ! -d "$w/nd/src" ] || [ "$(cat "$w/nd.bignum" 2>"$TMPDIR/lib-check-bignum
   # before)
   mkdir -p "$root/.tmp/repr-haskell"
   exec 9> "$root/.tmp/repr-haskell/ndumps.lock"; flock 9
-  if [ ! -d "$w/nd/src" ] || [ "$(cat "$w/nd.bignum" 2>"$TMPDIR/lib-check-bignum.err")" != "$bignum" ]; then
+  if [ ! -d "$w/nd/src" ] || [ "$(cat "$w/nd.bignum" 2>"$TMPDIR/lib-check-bignum.err")" != "$ndkey" ]; then
     echo "== lib-check: the native dumps of $pkg (bin/repr-haskell read --reader native --corpus, bignum $bignum)" >&2
     REPR_HASKELL_NDUMPS_HELD=1 REPR_HASKELL_BIGNUM=$bignum REPR_HASKELL_ONLY_PACKAGES=$pkg "$root/bin/repr-haskell" read --reader native --corpus > "$w/read.log" 2>&1
-    rm -rf "$w/nd"; cp -r "$nd" "$w/nd"; echo "$bignum" > "$w/nd.bignum"
+    rm -rf "$w/nd"; cp -r "$nd" "$w/nd"; echo "$ndkey" > "$w/nd.bignum"
   fi
   flock -u 9; exec 9>&-
 fi
@@ -157,7 +161,7 @@ fi
 sd=$(cd "$nd" && find . -mindepth 1 -maxdepth 1 -type d -name '[a-z]*' | sed 's|^\./||' | sort)
 # (queue 363: a package of several source directories, template-haskell's `hs-source-dirs: ./vendored-filepath .`: modules at
 # the root beside a lowercase directory, or several lowercase directories, read as one tree of links, the root's first)
-root_mods=$(cd "$nd" && find . -mindepth 1 -maxdepth 1 \( -type d -name '[A-Z]*' -o -name '[A-Z]*.edn' \) | head -1)
+root_mods=$(cd "$nd" && find . -mindepth 1 -maxdepth 1 \( -type d -name '[A-Z]*' -o -name '[A-Z]*.edn' \) -print -quit)
 if [ -z "$sd" ]; then sdp=$nd
 elif [ -z "$root_mods" ] && [ "$sd" = "${sd%%$'\n'*}" ]; then sdp=$nd/$sd
 else
@@ -343,10 +347,10 @@ if [ "$ifaces" = own ]; then
     # the installation's unit id (test/haskell/target/installation.edn; ghc-internal's is wired in): Typeable's module records
     # (hs-judge-1120, round 5: a Setup script, PKG-Setup, is compiled into the unit main, as cabal-install compiles it)
     case $pkg in *-Setup) unit=main ;; *)
-    unit=$(sed -n "s/^ *{\{0,1\} *\"$pkg\" {:id \"\([^\"]*\)\".*/\1/p" "$root/test/haskell/target/installation.edn" | head -1)
+    unit=$(sed -n "s/^ *{\{0,1\} *\"$pkg\" {:id \"\([^\"]*\)\".*/\1/p" "$root/test/haskell/target/installation.edn" | sed -n 1p)
     # hs-pkgs-1122: a Hackage package (test/haskell/hackage.edn) is no unit of the installation: its id NAME-VERSION, as the GHC
     # side's Setup registers it (--ipid)
-    [ -n "$unit" ] || unit=$(sed -n "s/.*{:name \"$pkg\" :version \"\([^\"]*\)\".*/$pkg-\1/p" "$root/test/haskell/hackage.edn" | head -1)
+    [ -n "$unit" ] || unit=$(sed -n "s/.*{:name \"$pkg\" :version \"\([^\"]*\)\".*/$pkg-\1/p" "$root/test/haskell/hackage.edn" | sed -n 1p)
     ;; esac
     [ -n "$unit" ] || { echo "lib-check: no unit id of $pkg in test/haskell/target/installation.edn" >&2; exit 1; }
     # HF10-P30 (a), P17: the packages below, transitively, in dependency order (their .cabal files' library build-depends, as the

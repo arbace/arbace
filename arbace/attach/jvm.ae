@@ -1,0 +1,38 @@
+(ns arbace.attach.jvm
+  "CR10's class file reader (doc/core/SPEC.md §17.11, queue 740): repr/jvm's reader and printer as the attached server's verbs,
+  and `read-local`, the same function in process. :read is a class file's forms: a file ({:path}) or a jar's entry ({:jar :entry};
+  CR6 carries no bytes, so the server reads them, CR10-A22), decoded by arbace.repr.jvm.full/decode (:mode :full, the default,
+  the round trip's), lifted to the symbolic forms (:symbolic, arbace.repr.jvm/symbolic) or those without their choices (:bare);
+  its value {:forms [FORM]}. A file repr/jvm does not decode throws, both ways. :print is the class file's bytes, as hex (CR10-A23):
+  a symbolic form assembled, a :full one encoded."
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]))
+
+(set! *warn-on-reflection* true)
+
+(defn class-bytes
+  "The bytes of {:path} or {:jar :entry}."
+  ^bytes [{:keys [path jar entry]}]
+  (if jar
+    (with-open [z (java.util.zip.ZipFile. ^String jar)]
+      (let [e (or (.getEntry z ^String entry) (throw (ex-info (str "no entry " entry " in " jar) {:jvm/no-entry entry})))]
+        (with-open [in (.getInputStream z e)] (.readAllBytes in))))
+    (jvm/slurp-bytes path)))
+
+(defn read-local
+  "repr/jvm's read of {:path} or {:jar :entry}, with :mode (:full, :symbolic, :bare): {:forms [FORM]}."
+  [{:keys [mode] :as req}]
+  (let [f (full/decode (class-bytes req))]
+    {:forms [(case (or mode :full)
+               :full f
+               :symbolic (jvm/symbolic f)
+               :bare (sym/bare (jvm/symbolic f)))]}))
+
+(defn print-local
+  "repr/jvm's print of {:forms [FORM]}: the class file's bytes as hex (lower case)."
+  ^String [{:keys [forms]}]
+  (let [form (first forms)]
+    (.formatHex (java.util.HexFormat/of) ^bytes (if (= 'jvm/class (first form)) (jvm/assemble form) (full/encode form)))))
+
+(def verbs {:read read-local :print print-local})

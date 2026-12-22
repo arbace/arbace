@@ -730,24 +730,26 @@ interfaces made at run time).\n"
                   (set! ps (append ps p))
                   (set! key (+ key (.Descriptor p))))))
             (set! key (+ key ")" (.Descriptor (jrt/NN ret))))
+            ;; by key: a proxy's method of a slot too (queue 823, CR9-84 (b)), which an interface's invoker made at run
+            ;; time (addInterfaceMethod's, dyncf's) finds there, as for any other class's method
+            (aset (.-ByKey dc) key impl)
             (let [(values i ok) (aget (.-SlotMap dc) key)]
               (when ok (aset (.-Slots dc) i impl))
               ;; a proxy's method with a slot is reached by reflection through its
               ;; superclass's or interface's member, which calls the Go method (the slot,
               ;; else the superclass's implementation)
               (when (and ok (.-Proxy dc)) (return)))
-            (aset (.-ByKey dc) key impl)
             (let [info (.Info c)]
               (set! (.-Methods info)
                     (append (.-Methods info)
                             (lit jrt/MethodInfo :Name (.String name) :Params ps :Return ret :Modifiers jrt/AccPublic
+                                 ;; dynCall: the fn's invoke of the arity, without a seq, for up to 3
+                                 ;; arguments (dynCallFast), as the Dyn's Go methods call it (queue 801's review, M1)
                                  :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
-                                           (let [a (lit (slice any) this)]
-                                             (range [_ x args] (set! a (append a (jrt/Box x))))
-                                             (let [r (.ApplyTo_ISeq__O impl (RT_Seq_O__ISeq (jrt/RefArrayOf jrt/Object_class (spread a))))]
-                                               (when (== r dynSuper)
-                                                 (panic (jrt/Thrown (jrt/UnsupportedOperationException_New_String name))))
-                                               (dynConvert ret r))))))))))
+                                           (let [r (dynCall impl this args)]
+                                             (when (== r dynSuper)
+                                               (panic (jrt/Thrown (jrt/UnsupportedOperationException_New_String name))))
+                                             (dynConvert ret r)))))))))
    (list 'go/func (symbol (native-name "setStaticMethod" "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;Larbace/lang/IFn;)V"))
          [(tag 'c '(* jrt/Class)) (tag 'name '(* jrt/String)) (tag 'params '(* jrt/RefArray)) (tag 'ret '(* jrt/Class)) (tag 'impl 'IFn)]
          '(let [info (.Info c)]
@@ -816,10 +818,23 @@ interfaces made at run time).\n"
                                                (when (!= w nil)
                                                  (return ((.-Invoke w) this args))))))
                                          (let [d (dynOf this)
-                                               impl (aget (.-ByKey (.DynClassOf d)) key)]
+                                               dc (.DynClassOf d)
+                                               impl (aget (.-ByKey dc) key)]
                                            (when (== impl nil)
                                              (panic (dynAbstract d (dynAbstractText c name ps ret))))
-                                           (dynConvert ret (dynCall impl d args)))))))))
+                                           ;; queue 823: a proxy's fn (setMethod keeps it by key, CR9-84 (b)) reads the
+                                           ;; proxy's map at the call: a mapped fn's result; an interface's method
+                                           ;; with no mapping throws UnsupportedOperationException from the fn itself
+                                           ;; (proxy-method-fn), as Clojure's proxy; a superclass's method with no
+                                           ;; mapping answers dynSuper, and the superclass's member runs
+                                           ;; (dynSuperMember), as Clojure's proxy calls super's
+                                           (let [r (dynCall impl d args)]
+                                             (when (and (== r dynSuper) (.-Proxy dc))
+                                               (let [w (dynSuperMember (.-Super (.Info (.-Cls dc))) (.String name) ps)]
+                                                 (when (== w nil)
+                                                   (panic (dynAbstract d (dynAbstractText c name ps ret))))
+                                                 (return ((.-Invoke w) this args))))
+                                             (dynConvert ret r)))))))))
    (list 'go/func (symbol (native-name "defineFnClass" "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Class;"))
          (with-meta [(tag 'name '(* jrt/String)) (tag 'super '(* jrt/Class))] {:tag '(* jrt/Class)})
          '(jrt/DefineDynamic (addr (lit jrt/ClassInfo :Name (.String (jrt/NN name))
@@ -896,6 +911,25 @@ arguments, boxed.\n"
                 (range [j p ps]
                   (when (!= (aget (.-Params m) j) p) (set! same false)))
                 (when same (return m)))))))
+      nil)
+   '(go/func dynSuperMember
+      "dynSuperMember: the instance member name(ps) with an invoker, public or protected, of class s or the nearest of its
+superclasses declaring it, or nil: what a proxy's method runs when its fn answers dynSuper (Clojure's generated method calls
+super's, a protected one too; queue 823's review, L1).\n"
+      ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/Class)} s ^string name ^{:tag (slice (* jrt/Class))} ps]
+      (while (!= s nil)
+        (let [info (.Info s)]
+          (jrt/EnsureMembers info)
+          (range [i _ (.-Methods info)]
+            (let [m (addr (aget (.-Methods info) i))]
+              (when (and (== (.-Name m) name) (!= (.-Invoke m) nil) (== (len (.-Params m)) (len ps))
+                         (!= (bit-and (.-Modifiers m) (bit-or jrt/AccPublic jrt/AccProtected)) 0)
+                         (== (bit-and (.-Modifiers m) jrt/AccStatic) 0))
+                (let [same true]
+                  (range [j p ps]
+                    (when (!= (aget (.-Params m) j) p) (set! same false)))
+                  (when same (return m))))))
+          (set! s (.-Super info))))
       nil)
    '(go/func dynOf ^dynObject [^any o]
       (let [(values d ok) (assert dynObject o)]

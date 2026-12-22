@@ -598,6 +598,13 @@
   (if (printer? pq) (get (aget ^objects pq 6) [:attr n]) (.get (l/attr-alias-values pq) n)))
 (defn type-alias-value "The value of the type alias `!n`, on a parser or a printer." [pq ^String n]
   (if (printer? pq) (get (aget ^objects pq 6) [:type n]) (.get (l/type-alias-values pq) n)))
+(defn resolve-attr-alias
+  "An attribute's form seen through its aliases, on a parser or a printer (lex/alias-end): what the C++ holds, the alias being
+  only its spelling."
+  [pq a]
+  (if (printer? pq) (l/alias-end a 'attr-alias #(attr-alias-value pq (second %)) nil) (l/resolve-attr-alias pq a)))
+(defn resolve-type-alias "A type's form seen through its aliases, on a parser or a printer (lex/alias-end)." [pq t]
+  (if (printer? pq) (l/alias-end t 'type-alias #(type-alias-value pq (second %)) nil) (l/resolve-type-alias pq t)))
 
 (defn parse-attribute-text
   "The string `s` parsed as an attribute in p's context (its aliases), as mlir::parseAttribute does in the op's context."
@@ -789,7 +796,7 @@
        (let [at (l/tstart p)]
          (l/consume! p)
          (let [a (b/parse-attr p)
-               a (if (and (seq? a) (= 'attr-alias (first a))) (attr-alias-value p (second a)) a)]
+               a (resolve-attr-alias p a)]
            (l/expect! p :greater "expected '>' to close properties")
            (when-not (map? a) (refuse! p :custom-cpp "a properties attribute that is no dictionary"))
            (doseq [[k v] a] (set-property! state (if (keyword? k) (name k) (str k)) v))
@@ -803,7 +810,7 @@
      (l/expect! p :colon "expected ':' followed by operation type")
      (let [tpos (l/tstart p)
            t (b/parse-type p)
-           t (if (and (seq? t) (= 'type-alias (first t))) (type-alias-value p (second t)) t)]
+           t (resolve-type-alias p t)]
        (when-not (and (seq? t) (= 'fn (first t))) (l/fail! p "expected function type" tpos))
        (add-types! state (nth t 2))
        (let [n (count operands) m (count (second t))]
@@ -1043,6 +1050,9 @@
   dialect pushed for its regions, its parser (the registry's, else the format engine's) run on a fresh OperationState, the
   state made into the op's form, the trailing location, the results' count checked as parseOperation checks it."
   [p results ^long start ^long depth]
+  ;; one level of the nesting bound (queue 847's review, H1): a custom form's region costs 8 to 10 evaluated calls a level,
+  ;; its parse-region-body's charge 2 and this one 3
+  (l/nested p
   (let [name-loc (l/tstart p)
         spelled (l/spelling p)
         _ (when (= "" spelled) (l/fail! p "empty operation name is invalid"))
@@ -1094,7 +1104,7 @@
             (let [want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
               (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
               (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
-          op)))))
+          op))))))
 
 (reset! g/custom-op-hook parse-custom-operation)
 
@@ -1135,6 +1145,9 @@
   (the opaque form) when nothing is registered for the dialect or the mnemonic."
   [p what ^String dialect ^long data-start type]
   (try
+    ;; charged 2 (queue 847's review, H1: a dialect type's level, `!emitc.ptr<` in another, costs 17 evaluated calls with
+    ;; parse-type's)
+    (l/charged p 2
     (let [d (or (get (:dialect-hooks *tool*) dialect) (.get dialect-registry dialect))]   ;; *tool*: its dialect's hooks first (L13)
       (if-let [f (if (= what :attr) (:parse-attribute d) (:parse-type d))]
         (if (= what :attr) (f p type) (f p))
@@ -1142,7 +1155,7 @@
           (when (l/keyword-like? p)
             (when-let [e (.get reg (str dialect "." (l/spelling p)))]
               (l/consume! p)
-              (if (= what :attr) ((:parse e) p type) ((:parse e) p)))))))
+              (if (= what :attr) ((:parse e) p type) ((:parse e) p))))))))
     ;; a port's {:mlir/unported WHAT}: the part is not ported, the symbol stays opaque (an {:mlir/error ...} stays an error)
     (catch arbace.lang.ExceptionInfo e
       (if (contains? (ex-data e) :mlir/unported) nil (throw e)))))
@@ -1275,8 +1288,9 @@
 (defn op-name "The op's full name (a string)." ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) n)))
 (defn op-operands [op] (nth op 3))
 (defn op-results "The result names as written (`%x:2` a group)." [op] (nth op 1))
-(defn op-operand-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
-(defn op-result-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
+;; the op's function type seen through its aliases (a generic op's `: !f`, task 876 after 193's review, finding 2)
+(defn op-operand-types [op] (let [t (l/seen (:type (op-opts op)))] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
+(defn op-result-types [op] (let [t (l/seen (:type (op-opts op)))] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
 (defn op-props [op] (or (:props (op-opts op)) {}))
 (defn op-discardable-attrs [op] (or (:attrs (op-opts op)) {}))
 (defn op-regions [op] (or (:regions (op-opts op)) []))
@@ -1409,6 +1423,13 @@
   (let [^String fl (q-flags q) i (op-index q op)]
     (if (and (>= i 0) (< i (.length fl))) (.charAt fl (int i)) \g)))
 
+(defn written-as
+  "How the op was written, as the printer `q` knows it (flag-of): \\c read custom, \\i not written (implicit-op), \\g generic or
+  made by a printer. A printer asks this, never the op's metadata, so that forms read back from text (the .ae text, the
+  core's units: doc/core/SPEC.md) print as the forms the parser made (CR1)."
+  ^Character [q op]
+  (flag-of q op))
+
 (defn- index-ops!
   "The section's ops by identity to their pre-order index (op-flags' order)."
   [q forms]
@@ -1528,12 +1549,18 @@
 (defn- top-items [q x]
   (if (= 'op (first x)) (print-op q x 0) (.addAll (q-items q) (pr/top-items x))))
 
-(defn- section-aliases [forms]
+(defn section-aliases "A section's alias definitions {[:attr NAME] VALUE [:type NAME] VALUE}." [forms]
   (into {} (keep (fn [x] (case (first x)
                            attr-alias-def [[:attr (second x)] (nth x 2)]
                            type-alias-def [[:type (second x)] (nth x 2)]
                            nil)))
         forms))
+
+(defn forms-alias-scope
+  "lex's *alias-scope* of a section's alias definitions {[:attr NAME] VALUE [:type NAME] VALUE} (section-aliases'): a walk
+  over read forms, no place for a refusal (task 876)."
+  [aliases]
+  [(fn [x] (get aliases [(if (= 'type-alias (first x)) :type :attr) (second x)])) nil])
 
 (defn section-items
   "A section's items [depth text] in mode :full (each op as it was written, `flags` mode :full's string; \"\" all generic),
@@ -1541,8 +1568,10 @@
   ([forms flags] (section-items forms flags :full))
   ([forms flags mode]
    (let [q (new-printer flags (section-aliases forms) mode)]
-     (index-ops! q forms)
-     (doseq [x forms] (top-items q x))
+     ;; task 876: the helpers that look at a type or an attribute see its aliases' values, the section's definitions
+     (binding [l/*alias-scope* (forms-alias-scope (aget ^objects q 6))]
+       (index-ops! q forms)
+       (doseq [x forms] (top-items q x)))
      (vec (q-items q)))))
 
 (defn op-flags
@@ -1666,7 +1695,8 @@
   :verify-hook's message, or nil. Each op's dialects' verifyOperationAttribute (verify-op-attributes) before its :verify
   (E1g); a success's :remarks go to *port-remarks* when bound."
   [forms]
-  (binding [*verify-forms* forms]
+  ;; task 876: the verifiers' accessors see the section's aliases (an op written generic through `: !f`, 193's finding 2)
+  (binding [*verify-forms* forms l/*alias-scope* (forms-alias-scope (section-aliases forms))]
     (let [tops (filter #(and (seq? %) (= 'op (first %))) forms)]
       (or (some (fn walk [op]
                   (let [reg (.get op-registry (op-name op))]

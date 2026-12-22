@@ -1,0 +1,109 @@
+#!/bin/bash
+# The fusion check over Arbace's own Go (queue 675, slice 7; 674's fmascan2 made a tool): tools/fmascan lists every fused
+# multiply-add instruction of a Go executable (arm64's FMADD/FMSUB/FNMADD/FNMSUB, amd64's VFMADD... family) with its
+# package, function and source line, and fails on one at an own site (a file of arbace/, every package Arbace prints)
+# whose line is not an explicit math.FMA call (Math.fma, C's fma, OCaml's Float.fma, CPython's fma()), nor a known site.
+# Go's standard library (runtime, math, compress/flate, ...) is listed, not judged. The tool is built by the pinned
+# toolchain (ARBACE_GOROOT) into .tmp/fmascan/, kept by its sources' digest; its own header documents the output.
+#
+# Usage: bin/fmascan [-q] [--known FILE] [--src DIR] EXE
+#                                              scan EXE (a crop's AOT build, the gate's executable), its own lines read
+#                                              in DIR (a list, :), the go/ or printed module it was built from (default go/);
+#                                              -q: only the own sites and the totals
+#        bin/fmascan stage0 [-q]               scan stage 0 (ARBACE_HOST_EXE, else bin/lib/host.bash's), with
+#                                              test/fma/known-stage0.edn, the sites the seed fuses before 675's slices
+#                                              (pending the user's ruling, 675-F3)
+#        bin/fmascan selftest                  the tool's test: its fixture (tools/fmascan/testdata) built for arm64
+#                                              fused and unfused and for amd64 at GOAMD64=v1 and v3, each scan's
+#                                              verdict and counts checked, the fused builds the negative controls
+# Exit status: 0 when no own site fails, 1 when one does (or a known site is stale), 2 on an error.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+go=${ARBACE_GOROOT:-/root/tamago-go}
+work=$root/.tmp/fmascan
+
+die() { echo "fmascan: $*" >&2; exit 2; }
+
+# build: the tool at its sources' digest, its path printed
+build() {
+  local key exe
+  key=$(cd "$root/tools/fmascan" && cat go.mod main.go | sha256sum | cut -c1-16)
+  exe=$work/bin/fmascan-$key
+  if [ ! -x "$exe" ]; then
+    mkdir -p "$work/bin"
+    (cd "$root/tools/fmascan" && GOROOT=$go GOCACHE=$work/gocache CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= \
+      "$go/bin/go" build -o "$exe.new" .) >&2 || die "building tools/fmascan"
+    mv -f "$exe.new" "$exe"
+  fi
+  echo "$exe"
+}
+
+scan() {  # scan [fmascan's options] EXE
+  local exe; exe=$(build)
+  GOROOT=$go "$exe" -src "${src:-$root/go}" -go "$go/bin/go" "$@"
+}
+
+# expect NAME WANT-STATUS WANT-SUMMARY-REGEXP EXE [OPTIONS]: one self-test case
+expect() {
+  local name=$1 want=$2 re=$3 exe=$4; shift 4
+  local st=0 out
+  out=$(GOROOT=$go "$tool" -src "$root/tools/fmascan/testdata" -go "$go/bin/go" "$@" "$exe") || st=$?
+  echo "$out" | sed "s|^|  $name: |"
+  local sum; sum=$(echo "$out" | tail -1)
+  if [ "$st" != "$want" ] || ! [[ $sum =~ $re ]]; then
+    echo "fmascan selftest: FAIL, $name: status $st (want $want), summary not matching /$re/" >&2; fails=$((fails + 1))
+  fi
+}
+
+selftest() {
+  tool=$(build); fails=0
+  local d=$work/selftest fx=$root/tools/fmascan/testdata/arbace
+  rm -rf "$d"; mkdir -p "$d"
+  local b
+  for b in "arm64 v1 fused" "arm64 v1 unfused" "amd64 v1 fused" "amd64 v3 fused" "amd64 v3 unfused"; do
+    set -- $b
+    (cd "$fx" && GOROOT=$go GOCACHE=$work/gocache CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOOS=linux GOARCH=$1 \
+      GOAMD64=$2 "$go/bin/go" build -trimpath -tags "$3" -o "$d/fx-$1-$2-$3" .) || die "selftest: building the fixture ($b)"
+  done
+  # arm64: fused, Madd's FMADDD fails and Exact's math.FMA is explicit; unfused, Exact's alone, ok
+  expect arm64-fused 1 'FAIL.* fused instructions, 2 in own sites \(explicit 1, known 0, failing 1\)' "$d/fx-arm64-v1-fused"
+  expect arm64-unfused 0 'ok.* fused instructions, 1 in own sites \(explicit 1, known 0, failing 0\)' "$d/fx-arm64-v1-unfused"
+  # amd64 at v1: gc never fuses a product, the runtime's included; math.FMA's VFMADD231SD (behind its CPU test) is the
+  # executable's one fused instruction, explicit (the fused arm64 and v3 builds have the runtime's too, reported as go)
+  expect amd64-v1 0 'ok.*: 1 fused instructions, 1 in own sites \(explicit 1, known 0, failing 0\)' "$d/fx-amd64-v1-fused"
+  # amd64 at v3: Madd fused, as on arm64; unfused, ok
+  expect amd64-v3-fused 1 'FAIL.* fused instructions, 2 in own sites \(explicit 1, known 0, failing 1\)' "$d/fx-amd64-v3-fused"
+  expect amd64-v3-unfused 0 'ok.* fused instructions, 1 in own sites \(explicit 1, known 0, failing 0\)' "$d/fx-amd64-v3-unfused"
+  # a known file: Madd's site known passes; known and no longer fused (the unfused build) is stale, and fails
+  local line; line=$(grep -n 'a\*b + c' "$fx/fx/fused.go" | cut -d: -f1)
+  printf ';; the self-test'"'"'s known site\n["arbace/fx/fused.go:%s"]\n' "$line" > "$d/known.edn"
+  expect arm64-known 0 'ok.*explicit 1, known 1, failing 0\), 0 stale' "$d/fx-arm64-v1-fused" -known "$d/known.edn"
+  expect arm64-stale 1 'FAIL.*explicit 1, known 0, failing 0\), 1 stale' "$d/fx-arm64-v1-unfused" -known "$d/known.edn"
+  # -own narrowed to nothing: the fused site is reported, not judged
+  expect arm64-not-own 0 'ok.* fused instructions, 0 in own sites' "$d/fx-arm64-v1-fused" -own '^none/'
+  [ "$fails" = 0 ] || { echo "fmascan selftest: FAIL, $fails cases" >&2; exit 1; }
+  echo "fmascan selftest: ok, 8 cases (the fused builds failing, the unfused and v1 passing, known and stale sites)"
+}
+
+case ${1:-} in
+  -h|--help|"") sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; [ -n "${1:-}" ]; exit $? ;;
+  selftest) selftest ;;
+  stage0)
+    shift
+    . "$root/bin/lib/host.bash"
+    host=$(arbace_host_exe) || exit 2
+    scan -known "$root/test/fma/known-stage0.edn" "$@" "$host" ;;
+  *)
+    args=()
+    while [ $# -gt 1 ]; do
+      case $1 in
+        -q) args+=(-q) ;;
+        --known) args+=(-known "$2"); shift ;;
+        --src) src=$2; shift ;;
+        *) die "unknown option $1" ;;
+      esac
+      shift
+    done
+    scan "${args[@]}" "$1" ;;
+esac

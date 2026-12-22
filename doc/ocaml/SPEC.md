@@ -85,7 +85,8 @@ A node may end in **one map** (and no field is a map), with these keys, each pre
 | `:stack` | a vector of locs | positions are on and the node has a `loc_stack` (types, patterns, expressions) |
 | `:content-loc` | a loc | a string constant, positions on: the span of the content without the delimiters |
 
-The top-level forms' map carries `:file` and `:ocaml` (§8.5). The reader of forms ignores keys it does not know.
+The top-level forms' map carries `:file` and `:ocaml` (§8.5), and a toplevel script's `:hash-bang` (§9, S35). The reader of
+forms ignores keys it does not know.
 
 ### 1.4 What a consumer may rely on
 
@@ -1214,6 +1215,22 @@ qualified: the forms are data, not code.
 argument `(string "f")`, `(int "1")`, `(ident LID)` or `(bool true)` (`Pdir_string`, `Pdir_int`, `Pdir_ident`,
 `Pdir_bool`).
 
+A script that begins with a hash-bang (`#!/usr/bin/env ocaml`, topkg's `pkg/pkg.ml`) is read as the toplevel reads it
+(queue 825, S35): toploop.ml's `use_lexbuf` (toplevel/toploop.ml:35, "Skip initial #! line if any") runs lexer.mll's
+`skip_hash_bang` (parsing/lexer.mll:905-910) before `Parse.use_file`, which consumes the three lines `"#!" [^'\n']* '\n'
+[^'\n']* "\n!#\n"` (a `#!/bin/sh` line, an `exec ocaml "$0" "$@"` line, then `!#`) when they match, else the one line `"#!"
+[^'\n']* '\n'`, else nothing (a `#!` with no newline after it is not skipped, and is then the parser's syntax error). The
+lines it consumes are not phrases: the reader skips them (blanked, their newlines kept, so every later position is the
+toplevel's: `update_loc` counts the lines) and holds their text, byte for byte, in the file form's map as `:hash-bang TEXT`
+(`(ocaml/toplevel [PHRASE...] {:file "pkg.ml" :ocaml "5.5.0" :hash-bang "#!/usr/bin/env ocaml\n"})`); in mode `:full` the
+layout's first gap holds them too, from the file's bytes (§11.1). The printer of mode `:lines` writes `:hash-bang` first, then
+the phrases; mode `:full`'s print is the file's bytes. Only a toplevel read (`ocaml/toplevel`, attach's `:toplevel`) skips:
+`Parse.implementation` and `Parse.interface` have no skip, and neither has `ocdump --use-file` (`Parse.use_file` alone), so
+a `.ml` read as an implementation that begins with `#!` stays the parser's syntax error, as ocamlc's (arbace.repr.ocaml.lex's
+`hash-bang-length` and `blank-hash-bang`; bin/repr-ocaml own-read's script read uses them, unchanged). `bin/repr-ocaml read` and
+`print` (the REAP cells' path) have no toplevel mode, so a `#!` script is held only through attach's `:toplevel` read
+(`bin/core-kernel attach`; queue 825's review, L2).
+
 A file the compiler's parser rejects is `(ocaml/error KIND MESSAGE {:loc ...})` instead of the file form, with
 `KIND` `:syntax` (`Syntaxerr.Error`), `:lexer` (`Lexer.Error`), `:other` (any other located error) or
 `:exception` (an exception without a location). `MESSAGE` is the compiler's text without the location. The
@@ -1513,6 +1530,11 @@ above (their attributes and positions in the item's map).
 - **S34** (O4) A dump read back by Arbace's reader is checked against the node table of §11.2 (heads, arities, constants,
   positions) by `arbace.repr.ocaml.lambda`; there is no converter between the helper's dump and the stored forms, the dump is the
   forms (the helper writes the final vocabulary directly, OC8 (a)).
+- **S35** (queue 825) A toplevel script's hash-bang lines (§9) are held in the file form's map, `:hash-bang TEXT`, not as a
+  phrase. Ruled as built (the user, 2026-12-19); the alternative was a phrase form `(hash-bang TEXT)` first in the phrases' vector:
+  `Parse.use_file` never sees the lines (the toplevel skips them before it parses), so a phrase would be a node the
+  Parsetree does not have (S1, S5), and every consumer of the phrases would meet it; the map holds what the file says
+  around its tree, as `:file` does, and both printers give it back.
 
 ### 13.2 Open questions
 
@@ -1537,6 +1559,29 @@ For each corpus: the files `ocamlc -c` compiles alone (the `.cmi` level's passes
 waits for the next pass; the outputs under `.tmp/repr-ocaml/ty/CORPUS/cmi`), each dumped by `ocdump --mode types` (and `lambda`
 for the `.ml` files) twice; every dump read by Arbace's reader and shaped by §11.2's table; the second run byte for byte the first;
 a compiler error on a file `ocamlc` compiled is a failure unless classed in `test/ocaml/dumps-known.edn`.
+
+### 14.4 The round trip's judge, queue 871 (ruled by the user, 2026-12-21)
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/ocaml.bash` runs as the gate step `ocaml-rt-judges` (test/gate/crops/ocaml.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+`compare` and `full` take the level's plan, `--list FILE` (the read's list, one path a line relative to the corpus's base;
+`bin/repr-ocaml roundtrip` passes it): a planned file with no dump of the original, or in mode `:full` no parse dump, is
+`:no-dump`, a failure the summary counts ("planned with no dump") and `--record` refuses, where the rows were the dumps found and a
+read that died left its files out of the totals (after-tag 214). A `--list` that names no file plans nothing, and the level fails
+(the review of 871, F7; `bin/repr-ocaml` runs no corpus whose `--only-list` part is empty, so an empty plan is a corpus whose
+files are absent). Rule 1 holds by the dump's reader: an empty dump is refused (EOF), so two empty dumps never compare
+equal, and the refused file is `:unreadable` alone, a failure `--record` refuses, the judge going on to its summary (the
+review of 871, F9: it crashed whole, with no summary and no id for the rotation); the source itself is never "no reading".
+A known row names the class it expects (`:diff`, `:not-printed`, ...) with its difference, and a failure of another class
+fails (rule 3, held before).
 
 ### 14.2 What comes after (the plan, survey §11)
 

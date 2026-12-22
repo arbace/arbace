@@ -170,7 +170,7 @@ case ${1:-} in
       echo "repr-mlir ods oracle: the results are the record's ($ods_record)"
     else
       echo "repr-mlir ods oracle: the results differ from the record's:"
-      d=$(diff "$ods_record" "$o/results.edn" || true); printf '%s\n' "$d" | head -20; st=1
+      d=$(diff "$ods_record" "$o/results.edn" || true); sed -n '1,20p' <<< "$d"; st=1
     fi
     # the controls: one JSON field changed must be reported at that record and field
     ods_tool oracle-controls "$ods_controls" "$o/mine" "$o/controls" > "$o/controls.tsv" || st=1

@@ -187,8 +187,8 @@ pyrec_verify_dump() {
     if [ -n "$out" ]; then
       printf '%s\t%s\t%s\n' "$out/$(head -1 "$list")$ext" "$r/$(tail -1 "$list")$ext" "$corpus $kind: $(head -1 "$list") against $(tail -1 "$list")'s record" > "$v/pair"
     else
-      grep -F -- "$(head -1 "$list")"$'\t' "$r.live.tsv" | head -1 | cut -f2- > "$r.pair-live"
-      grep -F -- "$(tail -1 "$list")"$'\t' "$r.tsv" | head -1 | cut -f2- > "$r.pair-rec"
+      grep -m1 -F -- "$(head -1 "$list")"$'\t' "$r.live.tsv" | cut -f2- > "$r.pair-live"
+      grep -m1 -F -- "$(tail -1 "$list")"$'\t' "$r.tsv" | cut -f2- > "$r.pair-rec"
       printf '%s\t%s\t%s\n' "$r.pair-live" "$r.pair-rec" "$corpus $kind rows: $(head -1 "$list") against $(tail -1 "$list")'s record" > "$v/pair"
     fi
   fi

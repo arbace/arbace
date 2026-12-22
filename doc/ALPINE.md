@@ -22,7 +22,7 @@ apk add alpine-base alpine-sdk atop bash bat bison chrony cloud-init coreutils c
   github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt \
   mkinitfs mosh mount nvme-cli openssh openssh-client-default openssh-server-pam pigz procps \
   py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree \
-  ugrep util-linux-misc vim wabt wasmtime wget zip
+  util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -90,7 +90,9 @@ libraries (freetype, alsa-lib) stay, through ffmpeg; no pinned tree loads a purg
 curses, bz2, lzma, ssl, ctypes and readline import. Then `apk add gmp-dev libffi-dev && apk del ghc` (the user, 2026-12-10, once GHC's pin
 merged, below; 8 packages, ghc with GHC's `-fllvm` llvm15 and clang16, about 1.75 GB): the line above holds 57 (world 82 entries, the 491
 installed); with no system ghc the pinned one compiles, and `bin/repr-haskell record-native-inputs --verify` gives its 337 entries, all
-equal, in the namespace below.
+equal, in the namespace below. Then `apk del ugrep` (the user, 2026-12-21: no script calls `ug` or `ugrep`, and `/bin/grep` is GNU
+grep; `bzip3-libs`, its only dependent library, purged with it, linked by nothing else): the line above holds 56 (world 81 entries, the
+489 installed).
 
 None of the line's names is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 431 packages, and the other 68 come by
@@ -313,16 +315,17 @@ ca-certificates, Chez (with `lz4-libs` named), Chibi and the cross compilers, an
 packages there), and `ghc` (with `gmp-dev` and `libffi-dev` named), above; the pinned Chibi, riscv-none-elf-gcc and GHC taken
 and run there (GHC's aarch64 apk, `:ghc` 1a4bb7ba there, the records' b9908216 x86_64's); no Chez there at all: Chez's pin is x86_64's alone, the reference's machine
 ta6le, so the host `:chez` is this host's; each removal made there too; the pinned LLVM tree alone compiles, links and runs
-FileCheck there):
+FileCheck there; then `apk del ugrep` (the user, 2026-12-21, on both hosts: nothing of Arbace's calls it; `bzip3-libs`, which
+only it needed, went with it; 49 names, 348 installed there):
 
 ```sh
 apk add alpine-base alpine-sdk atop bash bat bison chrony coreutils cpio curl diffutils doas e2fsprogs elfutils-dev fastfetch \
   ffmpeg findutils flex github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt=7.3.8-r0 \
-  mkinitfs mosh openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep \
+  mkinitfs mosh openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata \
   util-linux-misc vim wabt wasmtime wget zip
 ```
 
-46 names are the two lines'. The differences, each accepted:
+45 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted

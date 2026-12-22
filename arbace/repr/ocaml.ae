@@ -118,6 +118,19 @@
 
 ;; ---- compare ----
 
+(defn- planned-files
+  "The files a level was planned for (--list FILE: one path a line, relative to the corpus's base, as the read's list), or nil:
+  the judge holds its rows to them (queue 871, rule 2: a job that dies without its line fails the count). A list that names no
+  file plans nothing, and the level fails (the review of 871, F7: a run that judged nothing passed); bin/repr-ocaml runs no
+  corpus whose --only-list part is empty, so an empty list is a corpus whose files are absent"
+  [opts what]
+  (when-let [l (get opts "--list")]
+    (let [xs (vec (remove str/blank? (str/split-lines (slurp l))))]
+      (when (empty? xs)
+        (println (str what ": the plan " l " names no file: nothing judged, a failure (queue 871, rule 2)"))
+        (System/exit 1))
+      xs)))
+
 (defn- first-diff
   "The path to the first difference of two forms, with both sides"
   [a b path]
@@ -146,14 +159,25 @@
                     (read-string (slurp known-file)) {})
         files (files-under orig ".ae")
         names (set (map #(strip-ae (rel orig %)) files))
-        known (if (get opts "--record") {} (select-keys known-all names))
+        ;; queue 871, rule 2: the files the read was given (--list, the corpus's list): one without its dump is a read that died
+        ;; before it wrote it, a failure, not a file the round trip never had
+        planned (planned-files opts "compare")
+        no-dump (remove names planned)
+        known (if (get opts "--record") {} (select-keys known-all (into names planned)))
         ok (atom 0) rejects (atom {}) diffs (atom {}) fails (atom []) unstable (atom 0) unstable-files (atom [])]
+    (doseq [r no-dump]
+      (swap! diffs assoc r {:class :no-dump :message "no dump of the original: the read died before it wrote one"}))
     (doseq [f files]
       (let [r (strip-ae (rel orig f))
-            a (cv/convert (slurp f))]
-        (if (cv/error-form? a)
+            ;; the review of 871, F9: a dump that does not read (an empty one: the read died as it wrote it) is that file's
+            ;; :unreadable, a failure, and the judge goes on to its summary, where it crashed whole
+            [a ^Throwable ex] (try [(cv/convert (slurp f)) nil] (catch Throwable t [nil t]))]
+        (cond
+          ex (swap! diffs assoc r {:class :unreadable :message (str "the original's dump does not read: " (.getMessage ex))})
+          (cv/error-form? a)
           (let [[_ kind msg] a]
             (swap! rejects assoc r {:class (reject-class r kind) :kind kind :message msg}))
+          :else
           (let [cf (str cand "/" r ".ae")]
             (if-not (.exists (File. ^String cf))
               (swap! diffs assoc r {:class :not-printed :message "no dump of the printed file (the printer failed)"})
@@ -180,7 +204,7 @@
         (doseq [[r v] unexpected-rej] (println "UNEXPECTED REJECT" r (pr-str v))))
       (doseq [[r v] unexpected-diff] (println "DIFF" r (pr-str v)))
       (doseq [[r _] gone] (println "GONE (listed, no longer occurs)" r))
-      (println (str "compare: " n " files: " @ok " equal, " (count @rejects) " rejected by the helper ("
+      (println (str "compare: " n " files" (when (seq no-dump) (str " (and " (count no-dump) " planned with no dump)")) ": " @ok " equal, " (count @rejects) " rejected by the helper ("
                     (pr-str (frequencies (map :class (vals @rejects)))) "), " (count @diffs) " differ, "
                     (count @fails) " failures, " @unstable " unstable"))
       (when (get opts "--report")
@@ -189,7 +213,7 @@
                           :unstable-files @unstable-files})))
       ;; a record accepts the helper's rejections and the trees' differences (data about the corpus), not the printer's own failures:
       ;; a file not printed or printed to text the helper rejects, or a print that is not stable (review 008's finding 8)
-      (let [print-failures (filter (fn [[_ v]] (#{:not-printed :printed-rejected} (:class v))) @diffs)]
+      (let [print-failures (filter (fn [[_ v]] (#{:not-printed :printed-rejected :no-dump :unreadable} (:class v))) @diffs)]
         (when (get opts "--record")
           (doseq [[r v] print-failures] (println "NOT RECORDED (the printer's failure)" r (pr-str (:class v))))
           (when (and (empty? print-failures) (zero? @unstable))
@@ -209,8 +233,11 @@
         known-all (if (and known-file (.exists (File. ^String known-file))) (read-string (slurp known-file)) {})
         files (files-under parse ".ae")
         names (set (map #(strip-ae (rel parse %)) files))
-        known (if (get opts "--record") {} (select-keys known-all names))
+        planned (planned-files opts "full")
+        known (if (get opts "--record") {} (select-keys known-all (into names planned)))
         ok (atom 0) rejects (atom {}) fails (atom {})]
+    (doseq [r (remove names planned)]
+      (swap! fails assoc r {:class :no-dump :message "no parse dump: the read died before it wrote one"}))
     (doseq [f files]
       (let [r (strip-ae (rel parse f))
             lf (str layout "/" r ".ae")]
@@ -447,9 +474,9 @@
     (case verb
       "read" (do-read (pa #{"-o" "--root"}))
       "print" (do-print (pa #{"-o" "--root"}))
-      "full" (do-full (pa #{"--src" "--parse" "--layout" "--out" "--forms" "--known" "--rt-known" "--report"}))
+      "full" (do-full (pa #{"--src" "--parse" "--layout" "--out" "--forms" "--known" "--rt-known" "--report" "--list"}))
       "dumps" (do-dumps (pa #{"--mode" "--root" "--again" "--known" "--times"}))
-      "compare" (do-compare (pa #{"--orig" "--cand" "--printed" "--known" "--report"}))
+      "compare" (do-compare (pa #{"--orig" "--cand" "--printed" "--known" "--report" "--list"}))
       "results" (do-results (pa #{"--corpus" "--list" "--compare" "--full" "--read" "--print" "--reader" "--own-root" "--own-controls" "--own-controls-root"}))
       "own-results" (do-own-results (pa #{"--read" "--corpus" "--root" "--controls" "--controls-root"}))
       (do (println "usage: -m arbace.repr.ocaml read|print|compare ...") (System/exit 2)))))

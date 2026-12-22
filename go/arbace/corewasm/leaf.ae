@@ -1,0 +1,285 @@
+(in-ns 'go.arbace.corewasm) (go/file "leaf.go" :imports [
+
+
+    ^{:line 4} [wai "arbace/wai"]
+    ^{:line 5} [sha256 "crypto/sha256"]
+    ^{:line 6} [hex "encoding/hex"]
+    ^{:line 7} [fmt "fmt"]
+    ^{:line 8} [os "os"]
+    ^{:line 9} [strings "strings"]])
+
+
+
+(go/type row "row is the instruction table's line for an operation: the instruction's name, its immediates' kind and keys.\n" (struct ^string name ^string kind ^string k1 ^string k2))
+
+(go/var
+  ^{:line 16} [table (lit (map string row))]
+  ^{:line 17} [opsByName (lit (map string (slice opk)))])
+
+
+(go/type opk (struct
+    ^{:line 21 :tag uint16} op
+    ^{:line 22 :tag string} kind))
+
+
+^{:go/end 36} (go/func init []
+  (range [_ l twinTable]
+    (let [f (strings/Split l "\t")]
+      (aset table (aget f 0) (lit row (aget f 1) (aget f 2) (aget f 3) (aget f 4)))))
+
+  ;; wai's own table (wai.OpRows: PREFIX CODE NAME KIND, its ops from 1 in order)
+  (range [i l (wai/OpRows)]
+    (let [f (strings/Fields l)
+        ^{:line 33} nm (strings/Trim (aget f 2) "\"")]
+      (aset opsByName nm (append (aget opsByName nm) (lit opk (conv uint16 (+ i 1)) (aget f 3)))))))
+
+
+
+
+
+
+^{:go/end 92} (go/method leaf "leaf loads an operation the evaluator leaves to wai's semantics (the crop's runtime, CR11-4 (a)): the instruction the\ntable names for it, its immediates from its attributes (canonical type ids from the instance's module when it first\nruns), run by wai's machine as a code of its own over the operands; a trap is wai's, an exception thrown.\n" [^{:tag (* lc)} c ^{:tag (* op)} o ^string prim ^Map a ^{:tag (slice string)} args] :results [step error]
+  (when (own o)
+    (return nil (refuse "own" "%s %d is the evaluator's own step, never a leaf (CR11-W18 (a))" (.-name o) (.-id o))))
+
+  (let [key (sortedKey (.-name o) a)]
+    (when (!= prim "")
+      (set! key (+ "prim " prim)))
+
+    (let [(values rw ok) (aget table key)]
+      (when (not ok)
+        (return nil (refuse "table" "no instruction is %s" key)))
+
+      (when [(values _ ok) (aget opsByName (.-name rw))] (not ok)
+        (return nil (refuse "table" "wai has no %s" (.-name rw))))
+
+      (switch (.-kind rw)
+        (case [":br-table" ":br-on-cast"]
+          (return nil (refuse "control" "%s (%s) is control" (.-name o) (.-name rw)))))
+
+      (let [(values as err) (.use c args)]
+        (when (!= err nil)
+          (return nil err))
+
+        (when (!= leafCount nil)
+          (aset leafCount (.-name rw) (+ (aget leafCount (.-name rw)) 1)))
+
+        (let [res (.slotsOf c (.-res o))
+            (values k nr size) (values (len as) (len res) (addr (.-size (.-fn c))))
+            ^{:line 63 :tag (* wai/Code)} code (zero (* wai/Code))
+            ^{:line 64 :tag (* wai/Func)} lf (zero (* wai/Func))]
+          ^{:go/breaks [2]} (return ^{:go/end 91} (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (when (or (== lf nil) (!= (.-Inst lf) (.-Inst f)))
+                (when (== code nil)
+                  (let [(values cd err) (buildCode rw a (.-Mod (.-Inst f)) k nr)]
+                    (when (!= err nil)
+                      (wai/X_trap (+ "core: " (.Error err))))
+
+                    (set! code cd)))
+
+                (set! lf (addr (lit wai/Func :Code code :Inst (.-Inst f) :Const true))))
+
+              (let [base (+ fp @size)]
+                (.X_ensure m (+ base k nr 8))
+                (let [st (.X_stack m)]
+                  (range [i x as]
+                    (aset st (+ base i) (aget st (+ fp x))))
+
+                  (when [e (.ExecCode m lf base)] (!= e nil)
+                    (set! (values curExn curSkip) (values e 0))
+                    (return thrown))
+
+                  (set! st (.X_stack m))
+                  (range [i r res]
+                    (aset st (+ fp r) (aget st (+ base i))))
+
+                  ^{:line 90} next)))
+            nil))))))
+
+
+^{:go/end 94} (go/func u32 ^uint32 [^Map a ^string k] (conv uint32 (attrInt a k 0)))
+
+
+^{:go/end 214} (go/func buildCode "buildCode is the instruction's code over k operands and nr results: the instruction, then a return of its results.\n" [^row rw ^Map a ^{:tag (* wai/Module)} mod ^int k ^int nr] :results [(* wai/Code) error]
+  (let [cands (aget opsByName (.-name rw))
+      ^{:line 99} o (aget cands 0)]
+    (when (> (len cands) 1)
+      (let [want (.-kind rw)]
+        (switch
+          (case [(== (.-name rw) "select")]
+            (set! want ":none")
+            (when [(values _ ok) (attr a "types")] ok
+              (set! want ":select-t")))
+
+          (case [(strings/HasPrefix (.-name rw) "ref.")]
+            (set! want ":ref-test")
+            (when [(values rv ok) (attr a "ref")] ok
+              (when [(values l ok) (assert List rv)] (and ok (== (len l) 3))
+                (set! want ":ref-null-test")))))
+
+
+
+        (range [_ c cands]
+          (when (== (.-kind c) want)
+            (set! o c)))))
+
+
+
+    (let [canon ^{:go/end 127} (fn [^uint32 x] :results [uint32 error]
+          (when (>= (conv int x) (len (.-Types mod)))
+            (return 0 (fmt/Errorf "type %d of %d" x (len (.-Types mod)))))
+
+          (return (conv uint32 (aget (.-Types mod) x)) nil))
+
+        ^{:line 128} in (lit wai/Ins :Op (.-op o))
+        ^{:line 129} cd (addr (lit wai/Code :NParams k :NLocals k :NResults nr :MaxHeight (+ k nr 4)))
+        ^{:line 130 :tag error} err (zero error)]
+      (switch (.-kind o)
+        (case [":idx"]
+          (set! (.-A in) (u32 a (.-k1 rw))))
+        (case [":idx2" ":idx2-rev"]
+          (set! (values (.-A in) (.-B in)) (values (u32 a (.-k1 rw)) (u32 a (.-k2 rw)))))
+        (case [":idx-field"]
+          (set! (values (.-A in) (.-B in)) (values (u32 a "typeidx") (u32 a "field"))))
+        (case [":idx-u32"]
+          (set! (values (.-A in) (.-B in)) (values (u32 a "typeidx") (u32 a "count"))))
+        (case [":mem" ":mem-lane"]
+          (set! (values (.-A in) (.-D in) (.-C in)) (values (u32 a "memory") (u32 a "align") (conv uint64 (attrInt a "offset" 0))))
+          (when (== (.-kind o) ":mem-lane")
+            (set! (.-B in) (u32 a "lane"))))
+
+        (case [":lane"]
+          (set! (.-A in) (u32 a "lane")))
+        (case [":shuffle"]
+          (let [^{:tag (array 16 byte)} v (zero (array 16 byte))
+              (values lv _) (attr a "lanes")
+              (values l _) (assert Vec lv)]
+            (when (!= (len l) 16)
+              (return nil (fmt/Errorf "i8x16.shuffle's lanes %v" lv)))
+
+            (range [i x l]
+              (let [(values n _) (assert int64 x)]
+                (aset v i (conv byte n))))
+
+            (set! (.-V128s cd) (append (.-V128s cd) v))))
+        (case [":v128"]
+          (let [(values hv _) (attr a "hex")
+              (values s _) (assert string hv)
+              (values b err) (hex/DecodeString s)]
+            (when (or (!= err nil) (!= (len b) 16))
+              (return nil (fmt/Errorf "v128 %v" hv)))
+
+            (let [^{:tag (array 16 byte)} v (zero (array 16 byte))]
+              (copy (subslice v) b)
+              (set! (.-V128s cd) (append (.-V128s cd) v)))))
+        (case [":heap"]
+          (let [(values hv _) (attr a "heap")]
+            (when [(set! (values (.-E in) err) (heapOf hv mod))] (!= err nil)
+              (return nil err))))
+
+        (case [":ref-test" ":ref-null-test"]
+          (let [(values rv _) (attr a "ref")]
+            (when [(set! (values _ (.-E in) err) (refType rv mod))] (!= err nil)
+              (return nil err))
+
+            (when (== (.-kind o) ":ref-null-test")
+              (set! (.-D in) 1))))
+
+        (case [":i32"]
+          (set! (.-C in) (conv uint64 (conv uint32 (attrInt a "value" 0)))))
+        (case [":i64"]
+          (set! (.-C in) (conv uint64 (attrInt a "value" 0))))
+        (case [":f32"]
+          (set! (.-C in) (bit-and (conv uint64 (attrInt a "bits" 0)) 0xffffffff)))
+        (case [":f64"]
+          (set! (.-C in) (conv uint64 (attrInt a "bits" 0)))))
+
+      ;; as wai's compiler leaves them: a struct's or array's type its canonical id, a 64-bit memory's or table's size and growth
+      (let [n (.-name rw)]
+        (switch
+          (case [(or (strings/HasPrefix n "struct.") ^:go/paren (and (strings/HasPrefix n "array.") (!= n "array.len")) (== n "ref.get_desc"))]
+            (when [(set! (values (.-A in) err) (canon (.-A in)))] (!= err nil)
+              (return nil err))
+
+            (when (== n "array.copy")
+              (when [(set! (values (.-B in) err) (canon (.-B in)))] (!= err nil)
+                (return nil err))))
+
+
+          (case [(or (== n "memory.size") (== n "memory.grow"))]
+            (when (and (< (conv int (.-A in)) (len (.-MemTypes mod))) (.-Addr64 (aget (.-MemTypes mod) (.-A in))))
+              (set! (.-D in) 1)))
+
+          (case [(or (== n "table.size") (== n "table.grow"))]
+            (when (and (< (conv int (.-A in)) (len (.-TabTypes mod))) (.-Addr64 (.-L (aget (.-TabTypes mod) (.-A in)))))
+              (set! (.-D in) 1))))
+
+
+        (set! (.-Ins cd) (lit (slice wai/Ins) in (lit _ :Op wai/OpReturn :A (conv uint32 nr))))
+        (return cd nil)))))
+
+
+
+
+
+^{:go/end 276} (go/func register "register loads the units CORE_WASM_UNITS lists (WASM<tab>CORE a line) and registers each module's functions under its\nbytes' SHA-256; CORE_WASM_LOG gets a line a module: WASM, ok or refused, the refusal's class and why. A module refused is\nleft to wai's interpreter, which the driver's AOT check counts against each command that calls it.\n" []
+  (let [lst (os/Getenv "CORE_WASM_UNITS")]
+    (when (== lst "")
+      (return))
+
+    (let [(values b err) (os/ReadFile lst)]
+      (when (!= err nil)
+        (fmt/Fprintln os/Stderr "corewasm:" err)
+        (os/Exit 1))
+
+      (let [^{:tag (* os/File)} log (zero (* os/File))]
+        (when [p (os/Getenv "CORE_WASM_LOG")] (!= p "")
+          (when [(set! (values log err) (os/Create p))] (!= err nil)
+            (fmt/Fprintln os/Stderr "corewasm:" err)
+            (os/Exit 1))
+
+          (defer (.Close log)))
+
+        (let [note ^{:go/end 241} (fn [^string f & ^{:tag (slice any)} a]
+              (when (!= log nil)
+                (fmt/Fprintf log f (spread a))))]
+
+
+          ;; an AOT program for wai's driver even when every module is refused (a command that called a function on the
+          ;; interpreter fails)
+          (wai/RegisterAOT (lit (array 32 byte)) (lit (map int wai/NativeFn)))
+          (range [_ l (strings/Split (conv string b) "\n")]
+            (let [f (strings/Split l "\t")]
+              (when (!= (len f) 2)
+                (continue))
+
+              (let [(values wb err) (os/ReadFile (aget f 0))]
+                (when (!= err nil)
+                  (note "%s\trefused\tread\t%v\n" (aget f 0) err)
+                  (continue))
+
+                (let [(values ct ^:assign err) (os/ReadFile (aget f 1))]
+                  (when (!= err nil)
+                    (note "%s\trefused\tno-unit\t%v\n" (aget f 0) err)
+                    (continue))
+
+                  (set! leafCount (lit (map string int)))
+                  (let [(values u ^:assign err) (Load (conv string ct))]
+                    (when (!= err nil)
+                      (let [cls "load"]
+                        (when [(values r ok) (assert (* refusal) err)] ok
+                          (set! cls (.-class r)))
+
+                        (note "%s\trefused\t%s\t%s\n" (aget f 0) cls (strings/ReplaceAll (.Error err) "\t" " "))
+                        (continue)))
+
+                    (let [fns (lit (map int wai/NativeFn))]
+                      (range [i fn (.-funcs u)]
+                        (aset fns i (.-Native fn)))
+
+                      (wai/RegisterAOT (sha256/Sum256 wb) fns)
+                      (note "%s\tok\t%d\t%s\n" (aget f 0) (len fns) (census)))))))))))))
+
+
+
+^{:go/end 278} (go/func init [] (register))

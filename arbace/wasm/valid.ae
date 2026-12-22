@@ -750,17 +750,25 @@
 
 (defn- table-of [m] {:at (addr m) :rt (vt (:type m)) :lim m})
 
-(defn- check-func-body [c it]
-  (let [[_ _ m & body] it
+(defn func-context
+  "The context a function's body is checked in (its locals, its results, its label), from the module's (context): [C' TS2], TS2
+  its results (arbace.kernel.wasm's lowering, CR11, types each instruction in it)."
+  [c it]
+  (let [[_ _ m] it
         [ts1 ts2] (func-type c (:type m))
-        lts (mapv (fn [t] (let [v (vt t)] (check-val c v) [(defaultable? v) v])) (:locals m))
-        c' (assoc c :locals (into (mapv (fn [t] [true t]) ts1) lts) :results ts2 :labels (list ts2))]
+        lts (mapv (fn [t] (let [v (vt t)] (check-val c v) [(defaultable? v) v])) (:locals m))]
+    [(assoc c :locals (into (mapv (fn [t] [true t]) ts1) lts) :results ts2 :labels (list ts2)) ts2]))
+
+(defn- check-func-body [c it]
+  (let [[_ _ _ & body] it
+        [c' ts2] (func-context c it)]
     (try (check-block c' body [[] ts2])
          (catch arbace.lang.ExceptionInfo e
            (if-let [m (:wasm/invalid (ex-data e))] (throw (ex-info m {:wasm/invalid m :func (second it)})) (throw e))))))
 
-(defn check
-  "nil when the module's items are valid; else throws ex-info {:wasm/invalid MESSAGE} (valid.ml's check_module)."
+(defn context
+  "The module's context, its items checked but the functions' bodies, the start function and the exports (check's first part;
+  arbace.kernel.wasm's lowering, CR11, types the instructions in it); throws ex-info {:wasm/invalid MESSAGE} as check does."
   [items]
   (let [by (group-by kind-of items)
         c0 {:types [] :tags [] :globals [] :mems [] :tables [] :funcs [] :datas [] :elems [] :locals [] :labels () :results []
@@ -812,6 +820,13 @@
                           (check-const c o (:at tb))))
                       (update c :elems conj rt)))
                   c (by 'wasm/elem))]
+    c))
+
+(defn check
+  "nil when the module's items are valid; else throws ex-info {:wasm/invalid MESSAGE} (valid.ml's check_module)."
+  [items]
+  (let [by (group-by kind-of items)
+        c (context items)]
     (run! #(check-func-body c %) (by 'wasm/func))
     (doseq [[_ x] (by 'wasm/start)]
       (require! (= [[] []] (func-type c (func c x))) "start function must not have parameters or results"))

@@ -1,0 +1,67 @@
+;; goi's interpreter tests (bin/goi test): snan's signaling NaN through the moves snan does not
+;; reach (review 768a's M2): unsafe loads and stores, a named float32 in an interface, a map and a
+;; method (value), a map's key, an array, range, append, copy, a field through a pointer, select, a
+;; captured cell, compiled code calling an interpreted func (a typed adapter), and the operations
+;; that quiet (++, complex64's +, float64 of a named float32). min, max and int32 of a NaN are left
+;; out: gc's differ between amd64 and arm64.
+(ns go.t.snan2 (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "snan2.go" :imports [[fmt "fmt"] [math "math"] [slices "slices"] [unsafe "unsafe"]])
+
+(go/type F32 float32)
+
+(go/method Bits ^uint32 [^F32 f] (math/Float32bits (conv float32 f)))
+
+(go/type S (struct ^float32 X))
+
+(go/func show [^string what ^float32 f]
+  (fmt/Printf "%s %08x\n" what (math/Float32bits f)))
+
+(go/func main []
+  (let [^uint32 u 0x7fa00000
+        f @(conv (* float32) (conv unsafe/Pointer (addr u)))]
+    (show "unsafe-load" f)
+    (let [^uint32 w 0]
+      (set! @(conv (* float32) (conv unsafe/Pointer (addr w))) f)
+      (fmt/Printf "unsafe-store %08x\n" w))
+    (let [^any i (conv F32 f)]
+      (show "iface-named" (conv float32 (assert F32 i))))
+    (fmt/Printf "method %08x\n" (.Bits (conv F32 f)))
+    (let [mv (.-Bits (conv F32 f))]
+      (fmt/Printf "method-value %08x\n" (mv)))
+    (let [m (lit (map float32 int) [f 1])]
+      (range [k m]
+        (show "map-key-range" k)))
+    (let [mm (lit (map string F32) ["a" (conv F32 f)])]
+      (show "map-named" (conv float32 (aget mm "a"))))
+    (let [a (lit (array 2 float32) f f)]
+      (show "array" (aget a 1))
+      (range [_ x (subslice a 0)]
+        (show "range-slice" x)
+        (break)))
+    (let [s (append (conv (slice float32) nil) f)
+          d (make (slice float32) 1)]
+      (show "append" (aget s 0))
+      (copy d s)
+      (show "copy" (aget d 0)))
+    (let [p (addr (lit S))]
+      (set! (.-X p) f)
+      (show "ptr-field" (.-X p)))
+    (let [c (make (chan float32) 1)]
+      (select
+        (case (>! c f) (fmt/Print "")))
+      (select
+        (case [x (<! c)] (show "select" x))))
+    (let [g f]
+      ((fn [] (set! g (- g))))
+      (show "cell" g))
+    (let [idx (slices/IndexFunc (lit (slice float32) f) (fn ^bool [^float32 x] (show "adapter-arg" x) true))]
+      (fmt/Println "index" idx))
+    (let [h f]
+      (inc! h)
+      (show "inc" h))
+    (let [z (complex f 1)
+          z2 (+ z z)]
+      (show "c64-add-real" (real z2)))
+    (fmt/Printf "float64-named %016x\n" (math/Float64bits (conv float64 (conv F32 f))))
+    (fmt/Println f (conv F32 f))))

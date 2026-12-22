@@ -104,7 +104,8 @@ core_check() {
   lib=$(core_lib) || return 1
   m=$(core_modules) || return 1
   fd=$(records_front) || return 1
-  if [ "${1:-}" = --records ]; then shift; od=$(core_records_stage) || return 1; fi
+  # (K2: CORE_ORACLE_DIR another staged oracle of the same layout, c2r-core's rust-c2r-core-built)
+  if [ "${1:-}" = --records ]; then shift; if [ -n "${CORE_ORACLE_DIR:-}" ]; then od=$CORE_ORACLE_DIR; else od=$(core_records_stage) || return 1; fi; fi
   [ -f "$od/index.tsv" ] || { echo "core-check: no oracle (bin/rust-front core-oracle, by hand with rustc; or --records)" >&2; return 1; }
   if [ $# -eq 0 ]; then set -- $(sed "s|^|$lib/core/src/|" "$root/test/rust/front/core-modules.txt"); fi
   cd "$root" && GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-1800MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.core-check "$lib" --check "$fd" "$od" "${CORE_CACHE_DIR:-$work/core}" "$m" "$@" 2>&1 |
@@ -136,6 +137,9 @@ core_essential() {
   elif ! diff "$known" "$ess/summary.txt" > "$ess/known.diff"; then
     echo "rust-core essential: FAIL: the summary differs from $known:"; head -20 "$ess/known.diff"; st=1
   else echo "rust-core essential: the summary is test/rust/front/core-essential-known.txt's"; fi
+  # K2: the pack rust-c2r-core held to its judge record (test/core/k2/c2r-core-judge.edn): every body equal or in a named class
+  ( c2r_core check ) > "$ess/c2r-judge.log" 2>&1 || { echo "rust-core essential: FAIL: c2r-core check ($ess/c2r-judge.log)"; st=1; }
+  grep -E '^c2r-core check: [0-9]+ bodies' "$ess/c2r-judge.log"
   return $st
 }
 
@@ -501,4 +505,109 @@ lib_export() {
     grep --line-buffered -v -E "$filt"
   [ -s "$out" ] && echo "lib-export: $(grep -c '^(core/body' "$out") bodies of $c in $out" &&
     rf_export_positions "$out" lib-export
+}
+
+# K2 (doc/core/SPEC.md §15.5, K2-Q2 (a)): c2r's closed vocabulary of core (test/core/k2/c2r-core-keys.txt: the integer types'
+# wrapping and unchecked methods, the raw pointers' methods, ptr's read and write, to_bits and from_bits, Range's iteration, the
+# slice and array index by a range, CStr::as_ptr, the panic paths) exported once from core's sources by core-check's module run
+# at the keys (CORE_EXPORT_KEYS, as `lib-unit export core`: without debug assertions, a body inside rust-core-built's modules
+# :equal against rustc's built MIR there, one outside :judge :instance), into $work/c2r-core/c2r-core.edn; the pass cache
+# (CORE_PASS_CACHE) kept in $work/c2r-core, keyed as lib-unit's. Packed as rust-c2r-core (test/rust/records/rust-c2r-core.*),
+# read at check time with no record and no rustc (`c2r-core stage`: the file's path, its digest checked against the pin; the
+# probes' RF_CORE_NATIVE).
+#   c2r_core export | pack | stage
+c2r_core() {
+  local d=$work/c2r-core keys=$root/test/core/k2/c2r-core-keys.txt out m lib files pin=$root/test/rust/records/rust-c2r-core.sha256
+  local filt='^Reflection warning|recur arg|^Auto-boxing' opin=$root/test/rust/records/rust-c2r-core-built.sha256
+  local judge=$root/test/core/k2/c2r-core-judge.edn
+  # C2R_CORE_DEBUG=1: the export with debug assertions on (rust-core-built's setting, rustc's default at -C opt-level=0), its own
+  # directory and pass cache: the evidence run for the bodies that differ by the setting, never packed
+  if [ "${C2R_CORE_DEBUG:-}" = 1 ]; then d=$work/c2r-core-debug; export CORE_DEBUG_ASSERTIONS=1; fi
+  out=$d/c2r-core.edn; mkdir -p "$d"
+  case ${1:-} in
+    oracle)
+      # the oracle tier, by hand with rustc 1.99.1 (the helper as rustc, as core-oracle): core's built MIR at the export's
+      # setting, core_flags and -C debug-assertions=off (neither cfg(debug_assertions) nor cfg(ub_checks): the sysroot's core,
+      # built in release), every body of the module files owning a key, packed as rust-c2r-core-built (index.tsv and bodies/,
+      # rust-core-built's layout); the export then judges every body against it (CORE_ORACLE_DIR)
+      local o=$d/oracle od=$d/oracle-pack mf
+      lib=$(core_lib) || return 1
+      [ -x "$helper" ] || { echo "c2r-core oracle: no helper (bin/repr-rust helper; rustc 1.99.1, the oracle tier)" >&2; return 1; }
+      [ -s "$d/keys.txt" ] || { echo "c2r-core oracle: no $d/keys.txt (bin/rust-front c2r-core export first)" >&2; return 1; }
+      rm -rf "$o"; mkdir -p "$o/mir"
+      # shellcheck disable=SC2086
+      (cd "$o" && RUSTC_BOOTSTRAP=1 "$helper" rustc -- $core_flags -C debug-assertions=off -o core.rmeta "--remap-path-prefix=$lib=library" \
+         -Zdump-mir-dir=mir "$lib/core/src/lib.rs" > rustc.log 2>&1) || { echo "c2r-core oracle: rustc failed ($o/rustc.log)" >&2; return 1; }
+      (cd "$o/mir" && for f in *; do printf '%s\t' "$f"; head -1 "$f" | sed 's/^\/\/ MIR for `\(.*\)` after built$/\1/'; done) > "$o/index.tsv"
+      rm -rf "$od"; mkdir -p "$od/rust-c2r-core-built/bodies"
+      # each key's body file and the bodies nested in it (precondition_check, runtime): the file names' key prefixes
+      sed 's/^/core./' "$d/keys.txt" > "$od/prefixes"
+      awk -F'\t' 'NR==FNR {pre[NR]=$0; n=NR; next} {for (i=1; i<=n; i++) if (index($1, pre[i] ".") == 1 || index($1, pre[i] "-") == 1) {print; break}}' \
+        "$od/prefixes" "$o/index.tsv" > "$od/rust-c2r-core-built/index.tsv"
+      awk -F'\t' '{print $1}' "$od/rust-c2r-core-built/index.tsv" | while read -r mf; do printf '//// %s\n' "$mf"; cat "$o/mir/$mf"; done \
+        > "$od/rust-c2r-core-built/bodies/c2r.mir"
+      (cd "$od/rust-c2r-core-built" && find . -type f -printf '%P\n' | LC_ALL=C sort | awk -v k="$(c2r_oracle_key)" '{print $0 "\t" k}') > "$od/ids"
+      . "$root/test/oracle-records/oracle.bash"
+      oracle_make "$opin" "$od" "$od/ids" "bin/rust-front c2r-core oracle" rustc ;;
+    check)
+      # at check time, no rustc: every key of the pack classed in the judge record (test/core/k2/c2r-core-judge.edn), each
+      # class agreeing with the pack's entry (:equal true only for :equal; every other a named non-pass), none unclassed
+      local f ou; f=$(C2R_CORE_DEBUG='' c2r_core stage) || return 1
+      . "$root/test/oracle-records/oracle.bash"
+      # the judge's oracle: rust-c2r-core-built when pinned, else rust-core-built (core_records_stage)
+      if [ -f "$opin" ]; then ou=$(oracle_unpack "$opin")/rust-c2r-core-built || return 1; else ou=$(core_records_stage) || return 1; fi
+      cd "$root" && { arbace_tool -m arbace.rust.front.c2r-judge "$f" "$judge" "$ou/index.tsv" 2>&1; echo "exit $?" > "$d/check.status"; } | grep -v -E "$filt"
+      [ "$(cat "$d/check.status")" = "exit 0" ] ;;
+    export)
+      m=$(core_modules) || return 1; lib=$(core_lib) || return 1
+      export CORE_IFACE_EXTRA=${CORE_IFACE_EXTRA:-test/rust/front/lib-unit-iface-extra.txt}
+      # the judge: rust-c2r-core-built (rustc's built MIR at the export's setting, every key) when pinned, else rust-core-built
+      if [ -f "$opin" ] && [ "${C2R_CORE_DEBUG:-}" != 1 ]; then
+        . "$root/test/oracle-records/oracle.bash"
+        local ou; ou=$(oracle_unpack "$opin") || return 1; export CORE_ORACLE_DIR=$ou/rust-c2r-core-built
+      fi
+      grep -v '^#' "$keys" | sed '/^$/d' > "$d/keys.txt"
+      files=$(cd "$root" && arbace_tool -e "(require '[arbace.rust.front.alloc-check :as a] '[arbace.string :as str])
+        (let [ms (a/read-modules \"$m\") by (into {} (for [x ms] [(:path x) (:file x)]))
+              ks (for [l (str/split-lines (slurp \"$d/keys.txt\")) :when (seq l)] (str \"core::\" (str/replace l \"-\" \"::\")))]
+          (doseq [f (sort (distinct (keep #(get by (a/owner (map :path ms) %)) ks)))] (println f)))" 2>&1 | grep -v -E "$filt")
+      [ -n "$files" ] || { echo "c2r-core export: no module file owns the keys" >&2; return 1; }
+      echo "c2r-core export: $(wc -l < "$d/keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
+      if [ "${CORE_PASS_CACHE:-}" != none ]; then export CORE_PASS_CACHE=${CORE_PASS_CACHE:-$d/pass.edn}; else unset CORE_PASS_CACHE; fi
+      rm -f "$out.new"
+      # shellcheck disable=SC2086
+      CORE_EXPORT_KEYS=$d/keys.txt CORE_EXPORT=$out.new core_check --records $files > "$d/export.log"
+      grep -E '^core-check: (the |export|total)|refused' "$d/export.log" | tail -20
+      [ -s "$out.new" ] || { echo "c2r-core export: no body exported ($d/export.log)" >&2; return 1; }
+      rf_export_positions "$out.new" "c2r-core export" || return 1
+      mv "$out.new" "$out"
+      echo "c2r-core export: $(grep -c '^(core/body' "$out") bodies in $out ($(grep -c ':equal true' "$out") equal to rustc's built MIR)" ;;
+    pack)
+      [ -s "$out" ] || { echo "c2r-core pack: no $out (bin/rust-front c2r-core export)" >&2; return 1; }
+      . "$root/test/oracle-records/oracle.bash"
+      rm -rf "$d/pack"; mkdir -p "$d/pack/rust-c2r-core"
+      cp "$out" "$d/pack/rust-c2r-core/c2r-core.edn"; cp "$d/keys.txt" "$d/pack/rust-c2r-core/keys.txt"
+      printf 'c2r-core.edn\t%s\nkeys.txt\t%s\n' "$(c2r_core_key)" "$(c2r_core_key)" > "$d/pack/ids"
+      oracle_make "$pin" "$d/pack" "$d/pack/ids" "bin/rust-front c2r-core export; bin/rust-front c2r-core pack" none ;;
+    stage)
+      . "$root/test/oracle-records/oracle.bash"
+      local man got u
+      [ -f "$pin" ] || { echo "c2r-core: no pin $pin (bin/rust-front c2r-core export, pack)" >&2; return 1; }
+      man=$(oracle_manifest "$pin")
+      got=$(awk -F'\t' '!/^#/ && $1 == "c2r-core.edn" {print $2; exit}' "$man")
+      [ "$got" = "$(c2r_core_key)" ] || { echo "c2r-core: STALE: rust-c2r-core (the key list or core's copy changed since the pack)" >&2; return 1; }
+      u=$(oracle_unpack "$pin") || return 1
+      echo "$u/rust-c2r-core/c2r-core.edn" ;;
+    *) echo "usage: bin/rust-front c2r-core export|pack|stage|check|oracle" >&2; return 2 ;;
+  esac
+}
+# rust-c2r-core-built's key: the key list, core's copy, the helper, the flags with the setting
+c2r_oracle_key() {
+  local lib; lib=$(core_lib) || return 1
+  { grep -v '^#' "$root/test/core/k2/c2r-core-keys.txt" | sed '/^$/d'; (cd "$lib/core" && find . -type f -name '*.rs' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+    rfr_helper_hash; echo "$core_flags -C debug-assertions=off"; } | sha256sum | cut -c1-64
+}
+# the pack's key: the key list, core's copy (the pinned rust-src's sources, as core_records' key reads them) and rust-core-built's pin
+c2r_core_key() {
+  { grep -v '^#' "$root/test/core/k2/c2r-core-keys.txt" | sed '/^$/d'; cat "$root/tools/rsdump/apks.sha256" "$core_pin"; } | sha256sum | cut -c1-64
 }

@@ -1,0 +1,463 @@
+;; coreocaml: the control, calls and closures (doc/core/SPEC.md §23.7), each as oi's compiler builds the Lambda node it lowers
+;; (compile.go: applyNode and applyEvNode, function, ifthenelse, switchNode, stringswitch, staticcatch, trywith, while, for, send;
+;; prim.go's seqop), over oi's frames.
+(in-ns 'go.arbace.coreocaml) (go/file "ctl.go" :imports [
+    [oi "arbace/oi"]])
+
+(go/method sub "sub is the operands but the first (a call's callee, a primitive's reference).\n" ^operands [^operands a]
+  (let [r (lit operands :ns (subslice (.-ns a) 1) :esc (subslice (.-esc a) 1) :prims (subslice (.-prims a) 1))]
+    (range [_ i (.-ord a)]
+      (when (> i 0)
+        (set! (.-ord r) (append (.-ord r) (- i 1)))))
+    (range [_ e (.-esc r)]
+      (when e
+        (set! (.-anyEsc r) true)))
+    r))
+
+(go/method call "call is core.call-indirect: a primitive of oi's table by its reference (:via :prim), or an application (:apply
+:curried, OCaml's: too few arguments a partial application, too many the result applied again, oi's call; :apply :exact, the
+callee's arity the arguments' number or the call fails); in tail position a tail call; its event's slot entered once the callee
+and the arguments are evaluated (before the arguments for four or more), else in a unit with events a pc of unknown location.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (when (== (len (.-args o)) 0)
+    (refuse "shape" "core.call-indirect of no callee"))
+  (when (== (attrKw o "via") "prim")
+    (let [a (.take c (.-args o))]
+      (when (== (aget (.-prims a) 0) "")
+        (refuse "shape" "core.call-indirect :via :prim of no core.fn-ref"))
+      (when [fx (oi/EffectFn (aget (.-prims a) 0))] (!= fx nil)
+        (return (effectCall fx (.sub a) tail)))
+      (return (.leafWith c o (aget (.-prims a) 0) (.sub a) nil))))
+  (let [mode (attrKw o "apply")
+        exact (== mode "exact")]
+    (when (and (!= mode "curried") (not exact))
+      (refuse "attr" "core.call-indirect :apply %s" mode))
+    (let [a (.take c (.-args o))
+          k (- (len (.-args o)) 1)
+          ns (.-ns a)
+          ord (.-ord a)
+          escs (.-esc a)
+          ^{:tag (* oi/BtSlot)} sl nil
+          early false]
+      (when (and (not tail) (!= (.-info o) nil) (not (.-dropLoc o)))
+        (set! sl (.slotOf c o))
+        (set! early (>= k 4)))
+      (when (and (not tail) (== sl nil) (.-debug c))
+        (set! sl (oi/BtUnknown false)))
+      (when tail
+        (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                  (let [vs (oi/TailArgs fr k)
+                        ^Value fv nil]
+                    (range [_ i ord]
+                      (let [v ((aget ns i) fr)]
+                        (when (and (aget escs i) (isExit v))
+                          (return v))
+                        (if (== i 0)
+                          (set! fv v)
+                          (aset vs (- i 1) v))))
+                    (when exact
+                      (exactCheck fv k))
+                    (oi/TailCall fr fv vs)))))
+      (when (and (== sl nil) (not exact) (not (.-anyEsc a)) (.rightToLeft a))
+        (switch k
+          (case [1]
+            (let [(values n0 n1) (values (aget ns 0) (aget ns 1))]
+              (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                        (let [v0 (n1 fr)
+                              fv (n0 fr)]
+                          (.CallExact (.-Th fr) fv (lit (slice Value) v0)))))))
+          (case [2]
+            (let [(values n0 n1 n2) (values (aget ns 0) (aget ns 1) (aget ns 2))]
+              (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                        (let [v1 (n2 fr)
+                              v0 (n1 fr)
+                              fv (n0 fr)]
+                          (.CallExact (.-Th fr) fv (lit (slice Value) v0 v1)))))))))
+      (fn ^Value [^{:tag (* oi/Frame)} fr]
+        (let [th (.-Th fr)
+              vs (make (slice Value) k)
+              ^Value fv nil]
+          (when early
+            (.BtPush th sl))
+          (range [_ i ord]
+            (let [v ((aget ns i) fr)]
+              (when (and (aget escs i) (isExit v))
+                (when early
+                  (.BtPop th))
+                (return v))
+              (if (== i 0)
+                (set! fv v)
+                (aset vs (- i 1) v))))
+          (when exact
+            (exactCheck fv k))
+          (when (and (!= sl nil) (not early))
+            (.BtPush th sl))
+          (let [v (.CallExact th fv vs)]
+            (when (!= sl nil)
+              (.BtPop th))
+            v))))))
+
+(go/func effectCall "effectCall is an effects' primitive (runstack, resume, reperform) as oi's compiler applies it (applyFn): its
+native closure (oi.EffectFn) applied to the operands, a tail call in tail position (a handler's continue in tail position grows no
+stack), no event's slot (CR11-O24 (a), queue 794).
+" ^{:tag oi/Node} [^Value fx ^operands b ^bool tail]
+  (let [k (len (.-ns b))
+        ns (.-ns b)
+        ord (.-ord b)
+        escs (.-esc b)]
+    (when tail
+      (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                (let [vs (oi/TailArgs fr k)]
+                  (range [_ i ord]
+                    (let [v ((aget ns i) fr)]
+                      (when (and (aget escs i) (isExit v))
+                        (return v))
+                      (aset vs i v)))
+                  (oi/TailCall fr fx vs)))))
+    (fn ^Value [^{:tag (* oi/Frame)} fr]
+      (let [vs (make (slice Value) k)]
+        (range [_ i ord]
+          (let [v ((aget ns i) fr)]
+            (when (and (aget escs i) (isExit v))
+              (return v))
+            (aset vs i v)))
+        (.CallExact (.-Th fr) fx vs)))))
+
+(go/func exactCheck "exactCheck is :apply :exact's rule: the callee a function of the arguments' number.\n" [^Value f ^int k]
+  (let [(values cl ok) (assert (* oi/Closure) f)]
+    (when (or (not ok) (!= (.-Arity cl) k))
+      (oi/Internalf "core.call-indirect :apply :exact: %s applied to %d arguments" (oi/Describe f) k))))
+
+(go/method closure "closure is obj.closure {:apply :curried}: its region a function of oi's (its parameters its frame's first slots),
+the variables it uses from enclosing functions captured by value into its environment when the closure is made (a cell shared).
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (isTrue o "tupled")
+    (refuse "attr" "a tupled function"))
+  (when (!= (attrKw o "apply") "curried")
+    (refuse "attr" "obj.closure :apply %s" (attrKw o "apply")))
+  (when (!= (len (.-regions o)) 1)
+    (refuse "shape" "obj.closure of %d regions" (len (.-regions o))))
+  (let [r (aget (.-regions o) 0)
+        outer (.-f c)
+        name (.-name outer)]
+    (when [nm (aget (.-recName c) (.-res o))] (!= nm "")
+      (set! name nm))
+    (let [g (newFnc outer name)]
+      (range [_ a (.-args r)]
+        (.newVar g a))
+      (set! (.-f c) g)
+      (let [(values body _) (.block c r true)]
+        (set! (.-f c) outer)
+        (let [code (addr (lit oi/Code :Arity (len (.-args r)) :NSlots (.-nslots g) :Body body :Name (+ (.-unit c) "." name)))
+              caps (make (slice oi/Node) (len (.-free g)))]
+          (range [j nm (.-free g)]
+            (let [(values i env) (.lookup outer nm)]
+              (aset caps j (reader i env))))
+          (when (== (len caps) 0)
+            (return (fn ^Value [(* oi/Frame)] (addr (lit oi/Closure :Arity (.-Arity code) :Code code)))))
+          (fn ^Value [^{:tag (* oi/Frame)} fr]
+            (let [env (make (slice Value) (len caps))]
+              (range [j rd caps]
+                (aset env j (rd fr)))
+              (addr (lit oi/Closure :Arity (.-Arity code) :Code code :Env env)))))))))
+
+(go/method cond1 "cond1 is an operation's one operand, its node and whether it may leave by an exit.\n" [^{:tag (* ld)} c ^{:tag (* op)} o] :results [oi/Node bool]
+  (when (!= (len (.-args o)) 1)
+    (refuse "shape" "%s of %d operands" (.-name o) (len (.-args o))))
+  (let [a (.take c (.-args o))]
+    (return (aget (.-ns a) 0) (aget (.-esc a) 0))))
+
+(go/method control "control is scf.if, scf.switch, scf.and, scf.or, scf.block, scf.loop and dc.prompt.\n" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (let [f (.-f c)
+        rs (.-regions o)]
+    (switch (.-name o)
+      (case ["scf.if"]
+        (when (or (!= (attrKw o "truth") "ocaml") (!= (len rs) 2))
+          (refuse "attr" "scf.if of no :truth :ocaml, or not two regions"))
+        (let [(values cn ce) (.cond1 c o)
+              (values t _) (.block c (aget rs 0) tail)
+              (values e _) (.block c (aget rs 1) tail)]
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [v (cn fr)]
+                      (when [(values i ok) (assert int v)] (and ok (== i 0))
+                        (return (e fr)))
+                      (when (and ce (isExit v))
+                        (return v))
+                      (t fr))))))
+      (case ["scf.and" "scf.or"]
+        (when (or (!= (attrKw o "truth") "ocaml") (!= (len rs) 1))
+          (refuse "attr" "%s of no :truth :ocaml, or not one region" (.-name o)))
+        (let [(values an ae) (.cond1 c o)
+              (values b _) (.block c (aget rs 0) tail)
+              isAnd (== (.-name o) "scf.and")]
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [v (an fr)]
+                      (when (and ae (isExit v))
+                        (return v))
+                      (when (and isAnd (not (oi/Truth v)))
+                        (return (oi/BoxInt 0)))
+                      (when (and (not isAnd) (oi/Truth v))
+                        (return (oi/BoxInt 1)))
+                      (b fr))))))
+      (case ["scf.switch"]
+        (return (.switchNode c o tail)))
+      (case ["scf.block"]
+        (when (!= (len rs) 2)
+          (refuse "shape" "scf.block of %d regions" (len rs)))
+        (let [(values n _) (attrInt o "label")
+              h (aget rs 1)
+              ex (addr (lit exit :n n :tok (addr (lit exitTok n))))]
+          (range [_ a (.-args h)]
+            (set! (.-slots ex) (append (.-slots ex) (.newVar f a))))
+          (set! (.-exits f) (append (.-exits f) ex))
+          (let [(values b _) (.block c (aget rs 0) tail)]
+            (set! (.-exits f) (subslice (.-exits f) _ (- (len (.-exits f)) 1)))
+            (let [(values hn _) (.block c h tail)
+                  tok (.-tok ex)]
+              (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                        (let [v (b fr)]
+                          (when (== v (conv Value tok))
+                            (return (hn fr)))
+                          v)))))))
+      (case ["scf.loop"]
+        (return (.loop c o)))
+      (case ["dc.prompt"]
+        (when (or (!= (len rs) 2) (!= (len (.-args (aget rs 1))) 1))
+          (refuse "shape" "dc.prompt of no body and one-argument handler"))
+        (let [tag (attrStr o "tag")
+              (values b _) (.block c (aget rs 0) false)
+              i (.newVar f (aget (.-args (aget rs 1)) 0))
+              (values h _) (.block c (aget rs 1) tail)]
+          (when (== tag "ocaml")
+            (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                      (let [(values v ex) (oi/RunTry b fr)]
+                        (when (!= ex nil)
+                          (aset (.-S fr) i (.-V ex))
+                          (return (h fr)))
+                        v))))
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [(values v x ok) (runPrompt b fr tag)]
+                      (when ok
+                        (aset (.-S fr) i x)
+                        (return (h fr)))
+                      v))))))
+    (refuse "op" "%s" (.-name o))
+    nil))
+
+(go/func runPrompt "runPrompt runs a prompt's body of another tag than OCaml's: an abort to it is caught (ok), its value x.\n" [^{:tag oi/Node} b ^{:tag (* oi/Frame)} fr ^string tag] :results [^Value v ^Value x ^bool ok]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values at isAt) (assert (* abortTok) r)] (and isAt (== (.-tag at) tag))
+                (set! (values x ok) (values (.-v at) true))
+                (return))
+              (panic r)))))
+  (return (b fr) nil false))
+
+(go/method switchNode "switchNode is scf.switch: on OCaml's values (:on :ocaml: an immediate's case by its value, a block's by its tag,
+else the default region, oi's fail), or on a string's bytes (:on :string, :cases each case region's keys); :default true the
+region after the cases (CR11-U2 (a)).
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (let [rs (.-regions o)
+        (values cn ce) (.cond1 c o)]
+    (when (== (attrKw o "on") "string")
+      (let [(values keys _) (assert oi/SVec (aget (.-attrs o) "cases"))
+            dflt (isTrue o "default")
+            cases (lit (map string oi/Node))
+            ^{:tag oi/Node} def nil
+            nd 0]
+        (when dflt
+          (set! nd 1))
+        (when (!= (len rs) (+ (len keys) nd))
+          (refuse "shape" "scf.switch :on :string of %d regions for %d cases" (len rs) (len keys)))
+        (range [i ks keys]
+          (let [(values n _) (.block c (aget rs i) tail)
+                (values kv ok) (assert oi/SVec ks)]
+            (when (not ok)
+              (refuse "attr" "scf.switch :on :string: a case's keys %v" ks))
+            (range [_ k kv]
+              (aset cases (conv string (oi/BytesOf k)) n))))
+        (when dflt
+          (set! (values def _) (.block c (aget rs (len keys)) tail)))
+        (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                  (let [v (cn fr)]
+                    (when (and ce (isExit v))
+                      (return v))
+                    (when [(values n ok) (aget cases (conv string (.-B (oi/AsBytes v))))] ok
+                      (return (n fr)))
+                    (when (== def nil)
+                      (oi/Internalf "stringswitch: no case"))
+                    (def fr))))))
+    (when (!= (attrKw o "on") "ocaml")
+      (refuse "attr" "scf.switch :on %s" (attrKw o "on")))
+    (let [(values nc _) (attrInt o "numconsts")
+          (values nb _) (attrInt o "numblocks")
+          (values ck _) (assert oi/SVec (aget (.-attrs o) "consts"))
+          (values bk _) (assert oi/SVec (aget (.-attrs o) "blocks"))
+          fail (isTrue o "default")
+          consts (make (slice oi/Node) nc)
+          blocks (make (slice oi/Node) nb)
+          ^{:tag oi/Node} fl nil
+          nf 0]
+      (when fail
+        (set! nf 1))
+      (when (!= (len rs) (+ (len ck) (len bk) nf))
+        (refuse "shape" "scf.switch of %d regions for %d cases" (len rs) (+ (len ck) (len bk))))
+      (range [i k ck]
+        (let [(values n _) (.block c (aget rs i) tail)
+              (values j ok) (assert int k)]
+          (when (or (not ok) (< j 0) (>= j nc))
+            (refuse "attr" "scf.switch: a constant case %v of %d" k nc))
+          (aset consts j n)))
+      (range [i k bk]
+        (let [(values n _) (.block c (aget rs (+ (len ck) i)) tail)
+              (values j ok) (assert int k)]
+          (when (or (not ok) (< j 0) (>= j nb))
+            (refuse "attr" "scf.switch: a block case %v of %d" k nb))
+          (aset blocks j n)))
+      (when fail
+        (set! (values fl _) (.block c (aget rs (+ (len ck) (len bk))) tail)))
+      (range [i n consts]
+        (when (== n nil)
+          (aset consts i fl)))
+      (range [i n blocks]
+        (when (== n nil)
+          (aset blocks i fl)))
+      (fn ^Value [^{:tag (* oi/Frame)} fr]
+        (let [v (cn fr)
+              ^{:tag oi/Node} n nil]
+          (if [(values i ok) (assert int v)] ok
+            (when (and (>= i 0) (< i (len consts)))
+              (set! n (aget consts i)))
+            (do
+              (when (and ce (isExit v))
+                (return v))
+              (let [t (oi/Tag v)]
+                (when (and (>= t 0) (< t (len blocks)))
+                  (set! n (aget blocks t))))))
+          (when (== n nil)
+            (set! n fl))
+          (when (== n nil)
+            (oi/Internalf "switch: no case for %s" (oi/Describe v)))
+          (n fr))))))
+
+(go/method loop "loop is scf.loop: {:while true} its condition's region and its body's, each turn a poll point; {:for :to|:downto}
+over its two operands (evaluated as the unit defines them), its region's argument the counter, as oi's for.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (let [rs (.-regions o)]
+    (when (isTrue o "while")
+      (when (!= (len rs) 2)
+        (refuse "shape" "scf.loop :while of %d regions" (len rs)))
+      (let [(values cn _) (.block c (aget rs 0) false)
+            (values bn _) (.block c (aget rs 1) false)]
+        (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                  (while true
+                    (let [v (cn fr)]
+                      (when (isExit v)
+                        (return v))
+                      (when (not (oi/Truth v))
+                        (return oi/Unit))
+                      (when [x (bn fr)] (isExit x)
+                        (return x))
+                      (.Tick (.-Th fr))))))))
+    (let [dir (attrKw o "for")]
+      (when (or (and (!= dir "to") (!= dir "downto")) (!= (len rs) 1) (!= (len (.-args (aget rs 0))) 1) (!= (len (.-args o)) 2))
+        (refuse "shape" "scf.loop of no :while nor :for"))
+      (let [a (.take c (.-args o))
+            i (.newVar (.-f c) (aget (.-args (aget rs 0)) 0))
+            (values bn _) (.block c (aget rs 0) false)
+            up (== dir "to")]
+        (fn ^Value [^{:tag (* oi/Frame)} fr]
+          (let [(values vs x) (evalAll a fr)]
+            (when (!= x nil)
+              (return x))
+            (let [(values lo hi) (values (oi/AsInt (aget vs 0)) (oi/AsInt (aget vs 1)))]
+              (if up
+                (for [k lo] (<= k hi) (inc! k)
+                  (aset (.-S fr) i (oi/BoxInt k))
+                  (when [y (bn fr)] (isExit y)
+                    (return y))
+                  (.Tick (.-Th fr))
+                  (when (== k oi/MaxInt)
+                    (break)))
+                (for [k lo] (>= k hi) (dec! k)
+                  (aset (.-S fr) i (oi/BoxInt k))
+                  (when [y (bn fr)] (isExit y)
+                    (return y))
+                  (.Tick (.-Th fr))
+                  (when (== k oi/MinInt)
+                    (break))))
+              oi/Unit)))))))
+
+(go/method lazyThunk "lazyThunk is lazy.thunk {:prim \"makelazyblock\"}: its region the closure's application to () (the lowering's
+form); on oi's machine the lazy block of the closure (Lazy's tag 246), oi's makelazyblock over the operand.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (or (!= (attrStr o "prim") "makelazyblock") (!= (len (.-regions o)) 1))
+    (refuse "attr" "lazy.thunk of no :prim makelazyblock"))
+  (let [ops (.-ops (aget (.-regions o) 0))]
+    (when (or (!= (len ops) 3) (!= (.-name (aget ops 0)) "core.const") (!= (.-name (aget ops 1)) "core.call-indirect")
+              (!= (.-name (aget ops 2)) "scf.yield") (!= (len (.-args (aget ops 1))) 2)
+              (!= (aget (.-args (aget ops 1)) 1) (.-res (aget ops 0))) (!= (aget (.-args (aget ops 2)) 0) (.-res (aget ops 1)))
+              (!= (attrKw (aget ops 1) "apply") "curried"))
+      (refuse "shape" "lazy.thunk's region is no closure's application to ()"))
+    (when [(values v _) (attrInt (aget ops 0) "value")] (!= v 0)
+      (refuse "shape" "lazy.thunk's region applies its closure to no ()"))
+    (.leafWith c o "makelazyblock" (.take c (lit (slice string) (aget (.-args (aget ops 1)) 0))) nil)))
+
+(go/method lazyForce "lazyForce is lazy.force {:non-thunk :identity :reentry :raise} (CR11-12): a forward block its value, a lazy block
+(or one being forced: :reentry :raise, CamlinternalLazy's Undefined) forced by CamlinternalLazy.force_lazy_block as ocamlc's inline
+test calls it (a tail call in tail position), anything else itself.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (when (!= (attrKw o "non-thunk") "identity")
+    (refuse "attr" "lazy.force :non-thunk %s" (attrKw o "non-thunk")))
+  (let [re (attrKw o "reentry")]
+    (when (and (!= re "raise") (!= re "first-wins"))
+      (refuse "attr" "lazy.force :reentry %s" re))
+    (let [(values xn xe) (.cond1 c o)
+          raise (== re "raise")
+          force (oi/FastPrim "field_imm 1" (lit (slice oi/Node) (.GlobalGet (.-p c) "CamlinternalLazy")))
+          ^{:tag (* oi/BtSlot)} sl nil]
+      (when (and (not tail) (.-debug c))
+        (set! sl (oi/BtUnknown false)))
+      (fn ^Value [^{:tag (* oi/Frame)} fr]
+        (let [v (xn fr)]
+          (when (and xe (isExit v))
+            (return v))
+          (let [t (oi/Tag v)]
+            (when (== t oi/TagForward)
+              (return (aget (.-F (oi/AsBlock v)) 0)))
+            (when (or (== t oi/TagLazy) (and raise (== t oi/TagForcing)))
+              (let [fv (force fr)]
+                (when tail
+                  (let [vs (oi/TailArgs fr 1)]
+                    (aset vs 0 v)
+                    (return (oi/TailCall fr fv vs))))
+                (let [th (.-Th fr)]
+                  (when (!= sl nil)
+                    (.BtPush th sl))
+                  (let [r (.CallExact th fv (lit (slice Value) v))]
+                    (when (!= sl nil)
+                      (.BtPop th))
+                    (return r)))))
+            v))))))
+
+(go/method send "send is obj.send: a method of the object (its class's table by index for :self, else the public method by its
+label's hash), applied to the object and the arguments; a tail call in tail position.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (when (< (len (.-args o)) 2)
+    (refuse "shape" "obj.send of %d operands" (len (.-args o))))
+  (let [a (.take c (.-args o))
+        self (== (attrKw o "kind") "self")]
+    (fn ^Value [^{:tag (* oi/Frame)} fr]
+      (let [(values vs x) (evalAll a fr)]
+        (when (!= x nil)
+          (return x))
+        (let [ov (aget vs 0)
+              mv (aget vs 1)
+              ^Value meth nil]
+          (if self
+            (set! meth (aget (.-F (oi/AsBlock (aget (.-F (oi/AsBlock ov)) 0))) (oi/AsInt mv)))
+            (set! meth (oi/GetPublicMethod ov (oi/AsInt mv))))
+          (let [all (append (lit (slice Value) ov) (spread (subslice vs 2)))]
+            (when tail
+              (return (oi/TailCall fr meth all)))
+            (.ApplyN (.-Th fr) meth all)))))))

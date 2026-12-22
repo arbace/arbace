@@ -407,8 +407,10 @@ throwsClause).\n"
 
 (go/type Method
   "Method is java.lang.reflect.Method (final: *Method): a method of a member table and the
-class whose table lists it.\n"
-  (struct Executable ^{:tag (* MethodInfo)} info))
+class whose table lists it; route: an interface's instance member, not private, the members
+dynReceiver may route (set once by newMethod: the interpreter's calls test it before the receiver's
+header, queue 801's review, H2).\n"
+  (struct Executable ^{:tag (* MethodInfo)} info ^bool route))
 
 (go/var Method_class
   (Define (addr (lit ClassInfo :Name "java.lang.reflect.Method" :Kind KindClass
@@ -417,7 +419,8 @@ class whose table lists it.\n"
 
 (go/func newMethod ^{:tag (* Method)} [^{:tag (* Class)} c ^{:tag (* MethodInfo)} info]
   (addr (lit Method :Executable (lit Executable :clazz c :params (.-Params info) :mods (.-Modifiers info))
-             :info info)))
+             :info info
+             :route (and (== (bit-and (.-Modifiers info) (bit-or AccStatic AccPrivate)) 0) (.IsInterface__Z c)))))
 
 (go/method Info "Info is the method's member table entry.\n"
   ^{:tag (* MethodInfo)} [^{:tag (* Method)} m] (.-info m))
@@ -465,7 +468,8 @@ java.lang.String.valueOf(java.lang.Object).\n"
   "Invoke_O_O1__O is Method.invoke: for an instance method, NullPointerException for a null
 receiver and IllegalArgumentException for one that is not an instance of the declaring class;
 the arguments checked and converted (convertArgs); the method called through its invoker,
-virtually; an exception it throws wrapped in InvocationTargetException; a primitive result
+virtually (an interface's method on an object of a class made at run time: the class's own,
+dynReceiver); an exception it throws wrapped in InvocationTargetException; a primitive result
 boxed, void giving null.\n"
   ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} args]
   (let [info (.-info m)]
@@ -481,10 +485,85 @@ boxed, void giving null.\n"
       (when (not (.IsInstance_O__Z (.-clazz m) obj))
         (panic (IllegalArgumentException_New_String
                  (Str (+ "object of type " (.GoName (GetClass obj)) " is not an instance of " (.GoName (.-clazz m))))))))
-    (let [cargs (convertArgs (.-params m) args)]
-      (when (== (.-Invoke info) nil)
+    (let [cargs (convertArgs (.-params m) args)
+          inv (.-Invoke (.dynReceiver m obj))]
+      (when (== inv nil)
         (panic (AbstractMethodError_New_String (Str (+ (.GoName (.-clazz m)) "." (.-Name info))))))
-      (Box (callWrapping (fn ^any [] ((.-Invoke info) obj cargs)))))))
+      (Box (callWrapping (fn ^any [] (inv obj cargs)))))))
+
+(go/method dynReceiver
+  "dynReceiver is the member Method.invoke calls on receiver obj: m's own, unless m is an interface's
+instance method, not private, and obj an object of a class made at run time (a Dynamic marked
+dynamic: a proxy, reify, deftype or class of Java forms the evaluator made). Then it is the public
+method of m's name and parameters that Class.getMethod finds on the object's class (publicMethods),
+when a class declares it (the receiver's class or a superclass, not an interface), as an instance
+method with an invoker, its return assignable to m's, and not abstract unless a compiled class declares
+it (dynReceiverOf): Java's dispatch (JLS 15.12.4.4), CR9-54 (b), queue 765. The interface's invoker
+converts the receiver to the interface's Go type, which such an object (j2g's Dyn or a DynSub_C) has
+for an interface of the closed world only; a compiled namespace's interface outside it (an AOT
+package's: pprint's PrettyFlush on pprint's proxy of Writer) it has not, and the conversion panicked. Otherwise m's: a private method's invoker is not
+virtual (JCS350 (a)), and a proxy's method of a slot is its interface's member, whose Go method
+reaches the slot. The choice is kept per class and member (dynReceiverCache, cleared with the
+public member lists by ClearReflectionCaches).\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Method)} m ^any obj]
+  (let [info (.-info m)]
+    (when (or (not (.-route m)) (== obj nil))
+      (return info))
+    ;; the header's flag first, a load (queue 801: the interpreter's typed calls ask it at each call); then the type
+    (when (not (IsDynamic obj))
+      (return info))
+    (let [(values _ dyn) (assert Dynamic obj)]
+      (when (not dyn)
+        (return info)))
+    (let [rc (GetClass obj)]
+      (when (or (== rc nil) (== rc (.-clazz m)))
+        (return info))
+      (let [k (lit dynReceiverKey :rc rc :info info)
+            (values v ok) (.Load dynReceiverCache k)]
+        (when ok
+          (return (assert (* MethodInfo) v)))
+        (let [r (dynReceiverOf rc info)]
+          (.Store dynReceiverCache k r)
+          r)))))
+
+(go/type dynReceiverKey "dynReceiverKey is dynReceiverCache's key: the receiver's class and the interface's member.\n"
+  (struct ^{:tag (* Class)} rc ^{:tag (* MethodInfo)} info))
+
+(go/var ^{:tag sync/Map :doc "dynReceiverCache is dynReceiver's choice by dynReceiverKey (a *MethodInfo).\n"} dynReceiverCache)
+
+(go/func dynReceiverOf
+  "dynReceiverOf is dynReceiver's choice for the interface's member info on an object of class rc: the
+most specific of rc's public methods (publicMethods) of info's name and parameters that are instance
+methods with a return assignable to info's; it when a class declares it, with an invoker, and not
+abstract unless the class that declares it is compiled, else info. A compiled class's abstract method
+(Writer's flush, which a proxy of Writer has as a slot and lists in no Methods) has a virtual invoker:
+j2g's C_invoke converts the receiver to C_I, which the proxy's DynSub_C has, its Go method the slot (queue
+801, 772b's M3, CR9-76); a class made at run time has no Go type of its own, its abstract method's invoker
+none to reach.\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Class)} rc ^{:tag (* MethodInfo)} info]
+  (let [ms (.publicMethods rc)
+        ^{:tag (* reflMember)} best nil]
+    (range [i e ms]
+      (when (and (== (.-Name (.-m e)) (.-Name info)) (== (bit-and (.-Modifiers (.-m e)) AccStatic) 0)
+                 (.assignableFrom (.-Return info) (.-Return (.-m e))) (sameParams (.-Params (.-m e)) (.-Params info)))
+        (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+          (set! best (addr (aget ms i))))))
+    (when (or (== best nil) (== (.-m @best) info) (== (.-Invoke (.-m @best)) nil) (.IsInterface__Z (.-decl @best))
+              (and (!= (bit-and (.-Modifiers (.-m @best)) AccAbstract) 0) (dynamicClass (.-decl @best))))
+      (return info))
+    (.-m @best)))
+
+(go/func dynamicClass "dynamicClass: whether DefineDynamic made c (a class made at run time).\n"
+  ^bool [^{:tag (* Class)} c]
+  (.RLock registryMu)
+  (defer (.RUnlock registryMu))
+  (aget dynamicClasses c))
+
+(go/func DynReceiver
+  "DynReceiver is the member a call of interface method m on obj takes (Method.invoke's, dynReceiver):
+for the twin's obj.call of an interface's method (arbace/corejrt's stVirtual, queue 801, CR9-77).\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Method)} m ^any obj]
+  (.dynReceiver m obj))
 
 (go/method Ref ^any [^{:tag (* Method)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Method)} t] Method_class)
@@ -1175,10 +1254,12 @@ adapter.\n"
 (go/func ClearReflectionCaches
   "ClearReflectionCaches forgets the public member lists computed so far, of every class: a class
 made at run time had its members published again (the Java forms' sibling classes,
-doc/STANDALONE-NOTES.md, SA90 (b)), and its subclasses' lists hold them too.\n"
+doc/STANDALONE-NOTES.md, SA90 (b)), and its subclasses' lists hold them too; and Method.invoke's
+choices made from them (dynReceiverCache).\n"
   []
   (.Clear publicMethodsCache)
-  (.Clear publicFieldsCache))
+  (.Clear publicFieldsCache)
+  (.Clear dynReceiverCache))
 
 (go/method publicMethods
   "publicMethods computes Class.getMethods' list once per class: the public methods the class

@@ -8,9 +8,15 @@
   What goi cannot run (§11.3) ends the run before it starts, on standard error:
   goi: unsupported: REASON, status 125 (a form of a later milestone, an import neither listed in
   the table nor interpreted); goi: error: MESSAGE, status 126 (a check error or a builder's
-  failure: goi's bug on a valid program)."
+  failure: goi's bug on a valid program).
+
+  Queue 766: an import the table does not list (nor its digest interpret) is read from the forms root, ROOT/go/PATH.ae, as a
+  directory test's packages are (cf2g's arbace/cix86 and its own imports, a program's prebuilt C library units); and with
+  GOI_CHECK_CACHE=DIR, each interpreted package whose whole check passed in an earlier run, under the same key, is checked
+  without its plain functions' bodies, each checked and built on its first call (check-cached)."
   (:require [arbace.string :as str]
             [arbace.go.repl :as repl]
+            [arbace.go.check :as ck]
             [arbace.go.check.load :as load]
             [arbace.go.check.env :as env]
             [arbace.go.check.code :as code]
@@ -191,7 +197,7 @@
       src)))
 
 (defn- convert-hash!
-  "gc's -d=converthash=qy (or =y) in the run's go build flags (GOI_GCFLAGS), by goi's GOARCH (the run's :config, the table's):
+  "gc's -d=converthash=qy (or =y) in the run's go build flags (GOI_GCFLAGS), by goi's GOARCH (the run's :config: goi's target, arbace.go.repl/config):
   every function's float-to-integer conversions are the new ones (gc's ConvertHash matching every position): on amd64 the
   builder's SatFto* nodes (arbace.go.build/convert-hash :amd64; AMD64.rules' Cvt*Fto* under ConvertHash); on arm64, whose signed
   and 64-bit conversions are native either way (FCVTZS, FCVTZU: saturating, a NaN 0), only a uint32's, which ssagen reverts to
@@ -203,12 +209,179 @@
                (re-find #"-d=(?:[^ ]*,)?converthash=q?y(?:[ ,]|$)" flags))
       (reset! b/convert-hash (keyword (get-in src [:config :goarch]))))))
 
+;;; The check cache (queue 766; review 772a): a package's whole check once per content
+
+(def ^:private cache-version "The cache's format and rule: in every key." "goi-check-cache-2")
+
+(def ^:private cache-sources
+  "goi's checker and builder, and the forms' reader and printer goi's loader uses (arbace.repr.go.print, .types), as this
+  process loaded them, in every key; with ARBACE_PATH, every file under arbace/go/ and arbace/repr/go/ of each of its
+  directories too (RT.toolSource evaluates any of them that differs from the executable's copy: review 772a, M5)."
+  ["arbace/go/check.ae" "arbace/go/build.ae" "arbace/go/repl.ae" "arbace/go/run.ae" "arbace/go/generic.ae" "arbace/go/embed.ae"
+   "arbace/go/check/code.ae" "arbace/go/check/code_branch.ae" "arbace/go/check/code_call.ae" "arbace/go/check/code_expr.ae"
+   "arbace/go/check/code_stmt.ae" "arbace/go/check/const.ae" "arbace/go/check/decl.ae" "arbace/go/check/env.ae"
+   "arbace/go/check/infer.ae" "arbace/go/check/load.ae" "arbace/go/check/types.ae"
+   "arbace/repr/go/print.ae" "arbace/repr/go/types.ae"])
+
+(def ^:private cache-off
+  "Set when the cache could not be written (review 772a, M3): the run goes on uncached, the warning printed once."
+  (atom false))
+
+(defn- cache-dir ^String [] (when-not @cache-off (not-empty (System/getenv "GOI_CHECK_CACHE"))))
+
+(defn- hex ^String [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) b)))
+
+(defn- path-dirs
+  "ARBACE_PATH's directories, in order."
+  []
+  (vec (remove #(or (str/blank? %) (str/starts-with? % "store:")) (some-> (System/getenv "ARBACE_PATH") (str/split #":")))))
+
+(def ^:private base-key
+  "The key's part every package shares: the cache's version, the configuration, the executable (its version, arbace.version:
+  its compiled back end, reader and embedded sources), the digest goi checks against (GOI_DIGEST's when set, else the
+  executable's: repl's digest-index), ARBACE_GOI_FROM_SOURCE, the resolved ARBACE_PATH, goi's sources as loaded and every file
+  under arbace/go/ and arbace/repr/go/ of ARBACE_PATH's directories."
+  (delay
+    (let [md (java.security.MessageDigest/getInstance "SHA-256")
+          up (fn [^bytes b] (.update md b))
+          ups (fn [^String s] (up (.getBytes s "UTF-8")))
+          dirs (path-dirs)]
+      (ups (str cache-version "\n" (pr-str (into (sorted-map) @repl/config)) "\n"))
+      (ups (str "version " (System/getProperty "arbace.version") "\n"))
+      (ups (str "from-source " (System/getenv "ARBACE_GOI_FROM_SOURCE") "\npath " (str/join ":" dirs) "\n"))
+      (ups (str "digest " (or (:text @@#'repl/digest-index) "none") "\n"))
+      (doseq [^String f cache-sources]
+        (let [b (or (some (fn [^String d] (let [g (File. d f)] (when (.isFile g) (java.nio.file.Files/readAllBytes (.toPath g))))) dirs)
+                    (when-let [in (arbace.lang.RT/resourceAsStream nil f)] (try (.readAllBytes in) (finally (.close in))))
+                    (.getBytes (str "absent " f) "UTF-8"))]
+          (ups (str "\n" f "\n")) (up b)))
+      (doseq [[i ^String d] (map-indexed vector dirs)
+              sub ["arbace/go" "arbace/repr/go"]
+              :let [dir (File. d ^String sub)]
+              :when (.isDirectory dir)
+              ^File g (sort-by #(.getPath ^File %) (filter #(.isFile ^File %) (file-seq dir)))]
+        (ups (str "\n" i " " (subs (.getPath g) (count d)) "\n"))
+        (up (java.nio.file.Files/readAllBytes (.toPath g))))
+      (hex (.digest md)))))
+
+(defn- outside-import
+  "The first import of src neither in the key nor the executable's (review 772a, H1): not unsafe or C, not a listed package
+  (from-source's are not), not one the digest interprets, not one of keys (loaded and keyed by this run: a package of the forms
+  root or a directory test's, keyed itself only when its own imports are); or nil."
+  [src keys]
+  (first (for [p (imports-of src)
+               :when (not (or (#{"unsafe" "C"} p) (repl/listed? p) (repl/interpretable? p) (contains? keys p)))]
+           p)))
+
+(defn- key-files
+  "The files package source src's key hashes: its package file and the forms files beside it (its directory's, recursively,
+  sorted); nil when one of them loads a file outside them ((load \"/...\") or a relative path that leaves them: review 772a,
+  L3), which no key covers."
+  [src]
+  (let [^File pf (.getCanonicalFile (File. ^String (:pf src)))
+        dir (File. (str/replace (.getPath pf) #"\.ae$" ""))
+        files (sort-by #(.getPath ^File %) (cons pf (when (.isDirectory dir) (filter #(.isFile ^File %) (file-seq dir)))))
+        inside (set (map #(.getPath ^File %) files))]
+    (when (every? (fn [^File f]
+                    (every? (fn [[_ ^String p]]
+                              (and (not (str/starts-with? p "/"))
+                                   (contains? inside (.getPath (.getCanonicalFile (File. (.getParentFile f) (str p ".ae")))))))
+                            (re-seq #"\(load\s+\"([^\"]*)\"" (slurp f))))
+                  files)
+      files)))
+
+(defn- package-key
+  "Package source src's key: base-key, its key-files and the keys of the interpreted packages it imports (keys: path -> key);
+  nil when it has no key-files."
+  ^String [src keys]
+  (when-let [files (key-files src)]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        ^File pf (first (filter #(= (.getPath ^File %) (.getPath (.getCanonicalFile (File. ^String (:pf src))))) files))]
+    (.update md (.getBytes (str @base-key "\n" (:path src) "\n") "UTF-8"))
+    (doseq [^File f files]
+      (.update md (.getBytes (str (subs (.getPath f) (count (.getParent pf))) "\n") "UTF-8"))
+      (.update md (java.nio.file.Files/readAllBytes (.toPath f))))
+    (doseq [p (sort (distinct (filter #(contains? keys %) (imports-of src))))]
+      (.update md (.getBytes (str "import " p " " (get keys p) "\n") "UTF-8")))
+    (hex (.digest md)))))
+
+(defn- cache-file ^File [^String k] (when-let [d (cache-dir)] (File. (str d "/" (subs k 0 2) "/" k ".edn"))))
+
+(defn- order-names
+  "A checked package's initialization order as names: each initializer's variables, [name file line] each."
+  [r]
+  (mapv (fn [lhs] (mapv (fn [v] [(env/o v :name) (env/o v :file) (env/o v :line)]) lhs)) (:order r)))
+
+(defn- trace [& xs]
+  (when (System/getenv "GOI_CHECK_CACHE_TRACE")
+    (binding [*out* *err*] (println (str/join " " (cons "goi: check cache:" xs))) (flush))))
+
+(defn- read-entry
+  "The entry of file f for package path, or nil: read with *read-eval* false (review 772a, M2: a shared directory), its
+  version and path the expected ones and its order a vector."
+  [^File f path]
+  (when (.isFile f)
+    (let [e (try (binding [*read-eval* false] (read-string (slurp f))) (catch Exception _ nil))]
+      (when (and (map? e) (= cache-version (:version e)) (= path (:path e)) (vector? (:order e)))
+        e))))
+
+(defn- check-cached
+  "src checked (check!), through the cache when GOI_CHECK_CACHE names one: [r key hit?], key nil when src imports a package
+  outside the key (outside-import: no entry used or written). A hit (an entry of src's key, written after a whole check and an
+  eager build passed) checks src's declarations with arbace.go.check/*defer-bodies* src's path (its plain bodies checked on
+  their first call) and takes the entry's initialization order (a body's references, unchecked, would order it otherwise); a
+  hit whose check fails, or whose order is not the entry's variables', is checked whole again (a miss)."
+  [src extra keys]
+  (let [out (when (cache-dir) (outside-import src keys))
+        _ (when out (trace "off" (:path src) (str "(imports " out ", outside the key)")))
+        k (when (and (cache-dir) (not out)) (package-key src keys))
+        _ (when (and (cache-dir) (not out) (not k)) (trace "off" (:path src) "(loads a file outside its directory)"))
+        ^File f (when k (cache-file k))
+        entry (when f (read-entry f (:path src)))
+        hit (when entry
+              (no-assembly! src)
+              (no-linkname! src)
+              (let [r (binding [ck/*defer-bodies* (:path src)] (repl/check-source src extra))]
+                (when (empty? (:errors r))
+                  (let [by (into {} (map (fn [lhs nm] [nm lhs]) (:order r) (order-names r)))
+                        want (:order entry)]
+                    (when (and (= (count want) (count by)) (every? #(contains? by %) want))
+                      (assoc r :order (mapv by want)))))))]
+    (if hit
+      (do (trace "hit" (:path src) k) [hit k true])
+      (do (when k (trace "miss" (:path src) k)) [(check! src extra) k false]))))
+
+(defn- cache-put!
+  "The entry of key k after src's whole check r and its eager build passed: written through a temporary name (parallel runs
+  share the cache). A cache that cannot be written (review 772a, M3) is warned of once and left: the run goes on uncached."
+  [^String k src r]
+  (when-let [^File f (cache-file k)]
+    (try
+      (.mkdirs (.getParentFile f))
+      (let [tmp (File. (str f ".tmp-" (java.util.UUID/randomUUID)))]
+        (spit tmp (pr-str {:version cache-version :path (:path src) :order (order-names r)}))
+        (when-not (.renameTo tmp f) (.delete tmp)))
+      (catch Exception ex
+        (reset! cache-off true)
+        (binding [*out* *err*]
+          (println (str "goi: check cache: " (System/getenv "GOI_CHECK_CACHE") " not written (" (.getMessage ex) "): running uncached"))
+          (flush))))))
+
+(defn- deferred-check-error!
+  "Program mode's end for a deferred body that does not check (review 772a, M4): its first error as a check error's, status 126,
+  named as a stale cache entry's."
+  [path errs]
+  (let [er (first errs)]
+    (fail 126 "error" (str "check: " path ": " (:file er) ":" (:line er) ": " (:msg er)
+                           " (a body the check cache deferred: its entry was stale)"))))
+
 (defn run
   "Runs the program of package file pf (forms root root) with args: its exit status. The
   interpreted packages it imports (a directory test's) are checked, defined and initialized
   first, in dependency order."
   [root ^File pf args]
   (reset! b/program-mode true)
+  (reset! ck/deferred-error deferred-check-error!)
   ;; program mode's depth limit (1,000,000, or ARBACE_GOI_DEPTH) and the goroutines' stack sized for it (GC42 (b))
   (b/set-depth-limit! true)
   ;; os.Args, and goi's program mode from now on (its warnings at the REPL only)
@@ -217,6 +390,11 @@
               (full-forms? root pf) (full-lines true))
         _ (when (empty? (:files src)) (fail 125 "unsupported" "no Go files for the configuration"))
         index (delay (dir-test-index pf))
+        ;; an import neither listed nor the digest's to interpret: from the forms root (queue 766)
+        root-package (fn [path]
+                       (when-not (or (repl/listed? path) (repl/interpretable? path) (repl/from-source? path))
+                         (let [f (File. (str root "/" (load/ns->file (load/path->ns path))))] (when (.isFile f) f))))
+        pkeys (atom {})
         srcs (atom {})
         inits (volatile! {})
         deps (volatile! {})
@@ -244,20 +422,23 @@
     ;; the interpreted imports: each loaded once, its own imports first
     (letfn [(load! [path seen]
               (when-not (or (contains? @srcs path) (repl/listed? path) (contains? seen path))
-                (when-let [^File f (get @index path)]
+                (when-let [^File f (or (get @index path) (root-package path))]
                   (let [s (cond-> (load/package-source {:dir root} path @repl/config f)
                             (full-forms? root f) (full-lines true))]
                     (doseq [p (imports-of s)] (load! p (conj seen path)))
                     (when-not (contains? @srcs path)
-                      (let [r (check! s extra)]
+                      (let [[r k hit] (check-cached s extra @pkeys)]
                         (swap! srcs assoc path s)
-                        (define s r)))))))]
+                        (when k (swap! pkeys assoc path k))
+                        (define s r)
+                        (when (and k (not hit)) (cache-put! k s r))))))))]
       (doseq [p (imports-of src)] (load! p #{(:path src)})))
     (convert-hash! src)
     (let [src (maymorestack src extra)
-          r (check! src extra)
+          [r k hit] (check-cached src extra @pkeys)
           _ (swap! srcs assoc (:path src) src)
-          {:keys [main]} (define src r)]
+          {:keys [main]} (define src r)
+          _ (when (and k (not hit)) (cache-put! k src r))]
       (when-not main
         (fail 126 "error" "no main function"))
       (b/op "RunProgram" (object-array (mapcat @inits (init-order))) main))))

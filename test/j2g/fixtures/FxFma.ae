@@ -1,0 +1,72 @@
+;; j2g's fixtures (doc/go/J2G-NOTES.md, "Fixtures"): no fused multiply-add (J2G-SPEC §7.4, §13.5;
+;; queue 674). Java rounds every product (JLS 15.4: strict since Java 17); Go may fuse x*y + z,
+;; even across statements ("t = x*y; r = t + z"), and gc does on arm64 (FMADD, FMSUB, FNMADD,
+;; FNMSUB; cmd/compile's ARM64.rules) and on amd64 at GOAMD64=v3. Each method below is one shape
+;; gc fuses unless j2g converts the product. The inputs are static fields, not constants (gc folds
+;; constants, rounding each operation): A = 1+2^-27, so A*A = 1+2^-26+2^-54 exactly, rounded to
+;; C = 1+2^-26; FA = 1+2^-13 and FC = 1+2^-12 likewise in float. Rounded, each shape gives 0.0
+;; (or 2^-26 in tExact); fused it keeps the 2^-54 (2^-26 in float) the rounding drops.
+
+(in-ns 'j2g.fixtures)
+
+(do
+
+(defclass ^:public FxFma
+  (field ^:static ^double A 1.000000007450580596923828125)
+  (field ^:static ^double C 1.00000001490116119384765625)
+  (field ^:static ^float FA (float 1.0001220703125))
+  (field ^:static ^float FC (float 1.000244140625))
+  (field ^:static ^double D 0.0)
+
+  ;; double: each shape of ARM64.rules
+  (method ^:static addR ^double [^double a ^double b ^double c] (unchecked-add (unchecked-multiply a b) c))
+  (method ^:static addL ^double [^double a ^double b ^double c] (unchecked-add c (unchecked-multiply a b)))
+  (method ^:static subR ^double [^double a ^double b ^double c] (unchecked-subtract (unchecked-multiply a b) c))
+  (method ^:static subL ^double [^double a ^double b ^double c] (unchecked-subtract c (unchecked-multiply a b)))
+  (method ^:static negProd ^double [^double a ^double b ^double c]
+    (unchecked-add (unchecked-negate (unchecked-multiply a b)) c))
+  (method ^:static negOperand ^double [^double a ^double b ^double c]
+    (unchecked-add (unchecked-multiply (unchecked-negate a) b) c))
+  (method ^:static negProdSub ^double [^double a ^double b ^double c]
+    (unchecked-subtract (unchecked-negate (unchecked-multiply a b)) c))
+  ;; across statements: a compound assignment, a local, a static field, an array element, a call
+  (method ^:static compound ^double [^double a ^double b ^double c]
+    (let [^:mutable ^double x c] (set! x (unchecked-add x (unchecked-multiply a b))) x))
+  (method ^:static viaLocal ^double [^double a ^double b ^double c]
+    (let [^double t (unchecked-multiply a b)] (unchecked-add t c)))
+  (method ^:static viaField ^double [^double a ^double b ^double c]
+    (set! D (unchecked-multiply a b)) (unchecked-add D c))
+  (method ^:static viaArray ^double [^double a ^double b ^double c]
+    (let [arr (new double/1 1)]
+      (aset arr 0 c)
+      (aset arr 0 (unchecked-add (aget arr 0) (unchecked-multiply a b)))
+      (aget arr 0)))
+  (method ^:static mul ^double [^double a ^double b] (unchecked-multiply a b))
+  (method ^:static viaCall ^double [^double a ^double b ^double c] (unchecked-add (FxFma/mul a b) c))
+  (method ^:static twoProducts ^double [^double a ^double b ^double c ^double d]
+    (unchecked-add (unchecked-multiply a b) (unchecked-multiply c d)))
+
+  ;; float
+  (method ^:static addRf ^float [^float a ^float b ^float c] (unchecked-add-float (unchecked-multiply-float a b) c))
+  (method ^:static subLf ^float [^float a ^float b ^float c] (unchecked-subtract-float c (unchecked-multiply-float a b)))
+  (method ^:static negProdSubf ^float [^float a ^float b ^float c]
+    (unchecked-subtract-float (unchecked-negate-float (unchecked-multiply-float a b)) c))
+  (method ^:static viaLocalf ^float [^float a ^float b ^float c]
+    (let [^float t (unchecked-multiply-float a b)] (unchecked-add-float t c)))
+
+  (method ^:public ^:static tDouble ^String []
+    (let [^double a A ^double c C ^double m (unchecked-negate C)]
+      (java-str (FxFma/addR a a m) " " (FxFma/addL a a m) " " (FxFma/subR a a c) " " (FxFma/subL a a c)
+                " " (FxFma/negProd a a c) " " (FxFma/negOperand a a c) " " (FxFma/negProdSub a a m))))
+  (method ^:public ^:static tAcross ^String []
+    (let [^double a A ^double m (unchecked-negate C)]
+      (java-str (FxFma/compound a a m) " " (FxFma/viaLocal a a m) " " (FxFma/viaField a a m)
+                " " (FxFma/viaArray a a m) " " (FxFma/viaCall a a m) " " (FxFma/twoProducts a a (unchecked-negate a) a))))
+  (method ^:public ^:static tFloat ^String []
+    (let [^float a FA ^float c FC ^float m (unchecked-negate-float FC)]
+      (java-str (FxFma/addRf a a m) " " (FxFma/subLf a a c) " " (FxFma/negProdSubf a a m) " " (FxFma/viaLocalf a a m))))
+  (method ^:public ^:static tExact ^String []
+    ;; a result that is not zero: A*A - 1 is 2^-26 rounded, 2^-26 + 2^-54 fused
+    (java-str (FxFma/addR A A -1.0) " " (FxFma/subL A A 1.0) " " (Math/fma A A -1.0))))
+
+)

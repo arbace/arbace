@@ -40,6 +40,46 @@ unset GATE_TESTS_NESTED GATE_TESTS_IN_NESTED
 # removal of empty directories took a running test's fresh scratch/logs (the parallel run's lost logs/files.sha256); the tests
 # that check the prune give their own table (caches-test, disk-policy-test)
 export GATE_CACHES=none
+# heavy-lock-test's real cgroups (its own parent under /sys/fs/cgroup, a process killed past a 1 GiB cap) not beside another
+# heavy job (the user's ruling of 2026-12-17, the review's decision 4): HEAVY_LOCK_TEST_CGROUP=0 when another holder of the
+# host's big lock is active, else the real cases run. Read-only, from the lock's tickets (bin/heavy-lock's LOCK.queue:
+# TIME-PID holding the process's start time, .s-TIME-PID "STARTTIME STATE NEED" with STATE the slot held), never the lock
+# taken nor its queue made: a holder is a ticket whose state names a slot and whose process lives at its start time, this
+# run's own ancestors left out (the gate's step under heavy-lock holds a ticket itself). A caller's HEAVY_LOCK_TEST_CGROUP stands
+# heavy_others LOCK: the other holders' tickets, a line each ("TICKET slot S")
+heavy_others() {
+  local q=$1.queue t pid st s x anc=" " p=$$
+  [ -d "$q" ] || return 0
+  while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do
+    anc="$anc$p "; x=$(cat "/proc/$p/stat" 2>/dev/null) || break; x=${x##*) }; set -- $x; p=$2
+  done
+  for t in "$q"/[0-9]*-[0-9]*; do
+    [ -f "$t" ] || continue
+    t=${t##*/} pid=${t##*-}
+    case $anc in *" $pid "*) continue ;; esac
+    read -r st s _ < "$q/.s-$t" 2>/dev/null || continue
+    case $s in ''|*[!0-9]*) continue ;; esac
+    x=$(cat "/proc/$pid/stat" 2>/dev/null) || continue; x=${x##*) }; set -- $x
+    [ "${20}" = "$st" ] && [ "$(cat "$q/$t" 2>/dev/null)" = "$st" ] && echo "$t slot $s"
+  done
+}
+if [ -z "${HEAVY_LOCK_TEST_CGROUP+set}" ]; then
+  hl_lock=${ARBACE_HEAVY_LOCK:-}
+  if [ -z "$hl_lock" ]; then
+    hl_common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+    if [ "$(basename "${hl_common:-x}")" = .git ]; then hl_lock=$(dirname "$hl_common")/.tmp/big.lock; else hl_lock=$root/.tmp/big.lock; fi
+  fi
+  hl_others=$(heavy_others "$hl_lock")
+  if [ -n "$hl_others" ]; then
+    export HEAVY_LOCK_TEST_CGROUP=0
+    echo "gate-tests: another holder of $hl_lock is active ($(echo $hl_others | cut -c1-120)): HEAVY_LOCK_TEST_CGROUP=0, heavy-lock-test's real cgroup cases skipped"
+  fi
+fi
+# the disk floor (queue 734's finding, 2026-12-18): the tests' made-up steps declare no :disk-gib, and a test runs on
+# whatever the host has free, so run_one's disk_admit (GATE_DISK_FLOOR, default 25 GiB) must not hold them: below it each
+# waited GATE_DISK_WAIT (1800 s) and needs-wait-test hung on a host with 17 GB free. disk-policy-test, which checks the
+# floor itself, unsets it for its own values
+export GATE_DISK_FLOOR=0
 [ -n "$nested" ] && export GATE_TESTS_IN_NESTED=1   # (gate-tests-test then does not run gate-reads-test again)
 n=0 failed= skipped= unrun=
 # each test's log: TMPDIR/gate-tests.NAME.log; --nested's TMPDIR/gate-tests.nested.NAME.log, kept apart from the outer run's, which

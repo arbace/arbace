@@ -1,0 +1,809 @@
+(ns arbace.kernel.ocaml
+  "OCaml onto the core, CR11's second crop, slice 1 (doc/core/SPEC.md §23; CR11-2 (a), CR11-3 (a), CR11-7, CR11-8, CR11-11,
+  CR11-12): oi's Lambda forms (doc/ocaml/SPEC.md §11.2: the native typer's simplified translation, what oi runs) lowered into
+  one core unit a compilation unit, the managed and control dialects (§18, §19) and CR11's operations (test/core/cr11.edn):
+
+  - a variable an SSA value: a let a regionless scf.scope binding its operand for the rest of its block (its kind, value kind and
+    name kept), a mutable variable a place.cell, a letrec's functions cells written in order (§18.4);
+  - a function an obj.closure {:apply :curried} (CR11-7), an application a core.call-indirect {:apply :curried}, the arguments
+    evaluated right to left as ocamlc evaluates them, the function last;
+  - blocks obj.new {:tag T}, fields obj.field/obj.get/obj.set, Obj.tag obj.tag, isint obj.is {:immediate true}, a switch on
+    immediates and tags scf.switch {:on :ocaml}; boxed numbers (Int32, Int64, Nativeint, floats) taken out and put back by
+    obj.box around num.int, num.float and num.cmp (CR11-8);
+  - raise a dc.abort {:tag \"ocaml\"} carrying the exception, a try a dc.prompt whose handler region takes it; Division_by_zero
+    and Invalid_argument the trapping operations' :raise (CR11-11); a static exit an scf.break to its scf.block, both
+    naming it by :label, the exit's number (CR11-U1 (a));
+  - a lazy block lazy.thunk, Lazy.force (the inline test ocamlc's Matching writes) lazy.force {:non-thunk :identity :reentry
+    :raise} (CR11-12);
+  - every other primitive and external a call of oi's primitive table (CR11-6 (a): core.fn-ref {:prim [\"ocaml\" NAME]}).
+
+  Effects (runstack, perform, resume, reperform, the fibers' externals) are calls of oi's table as every other primitive
+  (CR11-O24 (a), queue 794; refused, class :effects, from slice 1 to 707): the fibers stay oi's. The judge: lowered, printed,
+  read back, printed again, every operation defined by a table of the core, the control checker, lifted (every operand pending
+  in its region or a variable in scope), the lifted Lambda the input's forms and printed the input's bytes, and the unit its
+  lift's lowering (an operand's order, a name, an attribute moved is caught).
+
+  -main sample ROOT             test/core/kernel/ocaml_sample.ae lowered to ocaml_sample.core byte for byte and judged, the
+                                primitive table one to one over the sample's names, ocaml_sample_fx.ae judged as the sample, then
+                                the controls; exit 1 on a failure
+  -main judge ROOT OUT LIST     each dump of LIST (ID TAB FILE a line) judged: a row a dump in OUT (ID RESULT CLASS MS DETAIL),
+                                the census in OUT.census, the totals and the refusals by class on stdout; exit 1 on a failure
+  -main lower-list LIST RAW     each dump of LIST (ID TAB DUMP TAB OUT a line) lowered, its unit printed to OUT; RAW a row a
+                                dump (ID OUT ok, or ID - CLASS WHY OP, OP the primitive refused or -): slice 2's evaluator's
+                                units (bin/lib/core/ocaml-run)
+  -main mutants UNIT CTL DIR    slice 2's controls: CTL's lines (NAME FIND REPLACE WHAT) each write UNIT with FIND's first
+                                occurrence replaced to DIR/NAME.core; a FIND the unit lacks fails
+  -main lower FILE              a dump's unit
+  -main lift FILE               a unit's Lambda dump"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str msg) {:core/ocaml cls})))
+(defn- refuse-at
+  "A refusal naming the Lambda primitive or form it stopped at (lower-list's OP column: a fallback counted by its operation, queue 794)."
+  [cls at & msg] (throw (ex-info (apply str msg) {:core/ocaml cls :core/op at})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the primitives: each Lambda primitive the core operation it lowers to and the attributes that say which (§23.2)
+
+(def effect-prims
+  "The primitives and externals of effects (OCaml 5's fibers): calls of oi's table as every other primitive (CR11-O24 (a), queue
+  794; refused, class :effects, from slice 1 to 707): the fibers stay oi's machine's, as its blocks and floats do."
+  #{"runstack" "perform" "resume" "reperform" "caml_alloc_stack" "caml_continuation_use_noexc"
+    "caml_continuation_use_and_update_handler_noexc" "caml_get_continuation_callstack"})
+
+(def ^:private int-ops
+  {"+" :add "-" :sub "*" :mul "/" :div "mod" :rem "and" :and "or" :or "xor" :xor "lsl" :shl "lsr" :ushr "asr" :shr "~" :neg})
+(def ^:private cmp-ops {"<" :lt "<=" :le ">" :gt ">=" :ge "==" :eq "!=" :ne})
+(def ^:private float-ops {"+." :add "-." :sub "*." :mul "/." :div "~." :neg "abs." :abs})
+(def ^:private fcmp-ops {"==." :eq "!=." :ne "<." :lt "<=." :le ">." :gt ">=." :ge})
+(def ^:private bint-ops {"add" :add "sub" :sub "mul" :mul "div" :div "mod" :rem "and" :and "or" :or "xor" :xor "lsl" :shl
+                         "lsr" :ushr "asr" :shr "neg" :neg})
+(def ^:private boxes {"Int32" [:int32 'i32] "Int64" [:int64 'i64] "Nativeint" [:nativeint 'i64]})
+(def ^:private box-names {:int32 "Int32" :int64 "Int64" :nativeint "Nativeint"})
+(def ^:private dbz ["ocaml" "Division_by_zero"])
+(def ^:private oob ["ocaml" "Invalid_argument" "index out of bounds"])
+
+(defn- inv [m] (into {} (for [[a b] m] [b a])))
+(def ^:private int-ops' (inv int-ops))
+(def ^:private cmp-ops' (inv cmp-ops))
+(def ^:private float-ops' (inv float-ops))
+(def ^:private fcmp-ops' (inv fcmp-ops))
+(def ^:private bint-ops' (inv bint-ops))
+
+(defn classify
+  "A primitive's name as the core holds it: {:op SYM :attrs MAP}, :box [BOX] when its operands (all, or the first of a shift)
+  are boxed numbers taken out by obj.box and its result (:boxed true) put back in one; {:op :call} a call of oi's table;
+  {:op :and}/{:op :or} the short circuits; {:op :raise}; an effect's {:op :call :effect true} (CR11-O24 (a))."
+  [^String nm]
+  (let [rm (fn [re] (re-matches re nm))]
+    (cond
+      (effect-prims nm) {:op :call :effect true}
+      (#{"raise" "reraise" "raise_notrace"} nm) {:op :raise :attrs {:tag "ocaml" :raise (keyword nm)}}
+      (= nm "&&") {:op 'scf.and :attrs {:truth :ocaml}}
+      (= nm "||") {:op 'scf.or :attrs {:truth :ocaml}}
+      (= nm "makelazyblock") {:op :lazy}
+      (rm #"(makeblock|makemutable) (\d+)( \(.*\))?")
+      (let [[_ h t s] (rm #"(makeblock|makemutable) (\d+)( \(.*\))?")]
+        {:op 'obj.new :attrs (cond-> {:tag (Long/parseLong t)} s (assoc :shape (subs s 1)) (= h "makemutable") (assoc :mutable :all))})
+      (rm #"field_(imm|mut|int) (\d+)")
+      (let [[_ k n] (rm #"field_(imm|mut|int) (\d+)")]
+        (case k "imm" {:op 'obj.field :attrs {:field (Long/parseLong n)}}
+                "mut" {:op 'obj.get :attrs {:field (Long/parseLong n)}}
+                "int" {:op 'obj.get :attrs {:field (Long/parseLong n) :imm true}}))
+      (rm #"floatfield (\d+)") {:op 'obj.get :attrs {:field (Long/parseLong (second (rm #"floatfield (\d+)"))) :float true}}
+      (= nm "field_computed") {:op 'obj.get :attrs {:computed true}}
+      (rm #"setfield_(imm|ptr)(\([a-z-]+\))?( (\d+)|_computed)")
+      (let [[_ k init _ n] (rm #"setfield_(imm|ptr)(\([a-z-]+\))?( (\d+)|_computed)")]
+        {:op 'obj.set :attrs (cond-> {:value (keyword k)} init (assoc :init (subs init 1 (dec (count init))))
+                                n (assoc :field (Long/parseLong n)) (nil? n) (assoc :computed true))})
+      (rm #"setfloatfield (\d+)") {:op 'obj.set :attrs {:field (Long/parseLong (second (rm #"setfloatfield (\d+)"))) :float true}}
+      (rm #"(set)?global (.+)")
+      (let [[_ s g] (rm #"(set)?global (.+)") p (str/ends-with? g "!")]
+        {:op (if s 'unit.global-set 'unit.global-get) :attrs (cond-> {:name (if p (subs g 0 (dec (count g))) g)} (not p) (assoc :local true))})
+      (= nm "caml_obj_tag") {:op 'obj.tag :attrs {:ocaml true}}
+      (= nm "isint") {:op 'obj.is :attrs {:immediate true}}
+      (= nm "==") {:op 'obj.eq :attrs {:ocaml true}}
+      (= nm "!=") {:op 'obj.eq :attrs {:not true}}
+      (int-ops nm) {:op 'num.int :attrs (cond-> {:ty 'i63 :op (int-ops nm) :overflow "wrap"} (#{"/" "mod"} nm) (assoc :raise dbz))}
+      (rm #"(-?\d+)\+") {:op 'num.int :attrs {:ty 'i63 :op :add :overflow "wrap" :imm (Long/parseLong (second (rm #"(-?\d+)\+")))}}
+      (cmp-ops nm) {:op 'num.cmp :attrs {:ty 'i63 :op (cmp-ops nm)}}
+      (float-ops nm) {:op 'num.float :attrs {:ty 'f64 :op (float-ops nm)} :box [:float] :boxed true}
+      (fcmp-ops nm) {:op 'num.cmp :attrs {:ty 'f64 :op (fcmp-ops nm)} :box [:float]}
+      (= nm "float_of_int") {:op 'num.conv :attrs {:ty 'f64 :from 'i63} :boxed true :box []}
+      (rm #"(Int32|Int64|Nativeint)\.([a-z]+)")
+      (let [[_ b o] (rm #"(Int32|Int64|Nativeint)\.([a-z]+)") [bx ty] (boxes b)]
+        (if-let [op (bint-ops o)]
+          {:op 'num.int :attrs (cond-> {:ty ty :op op :overflow "wrap"} (#{"div" "mod"} o) (assoc :raise dbz))
+           :box (if (#{"lsl" "lsr" "asr"} o) [bx nil] [bx]) :boxed true}
+          {:op :call}))
+      (rm #"(Int32|Int64|Nativeint)\.(==|!=|<|<=|>|>=)")
+      (let [[_ b o] (rm #"(Int32|Int64|Nativeint)\.(==|!=|<|<=|>|>=)") [bx ty] (boxes b)]
+        {:op 'num.cmp :attrs {:ty ty :op (cmp-ops o)} :box [bx]})
+      (rm #"array\.(unsafe_)?(get|set|length)\[([a-z]+)\]")
+      (let [[_ u o kd] (rm #"array\.(unsafe_)?(get|set|length)\[([a-z]+)\]")]
+        (if (and u (= o "length"))
+          {:op :call}
+          {:op ({"get" 'obj.array-get "set" 'obj.array-set "length" 'obj.array-len} o)
+           :attrs (cond-> {:kind kd} u (assoc :unsafe true) (and (not u) (not= o "length")) (assoc :raise oob))}))
+      :else {:op :call})))
+
+(defn prim-name
+  "The primitive's name back from its operation and attributes (classify's inverse); nil when none is."
+  [op at box]
+  (case op
+    obj.new (str (if (= :all (:mutable at)) "makemutable " "makeblock ") (:tag at) (when (:shape at) (str " " (:shape at))))
+    obj.field (str "field_imm " (:field at))
+    obj.get (cond (:computed at) "field_computed" (:float at) (str "floatfield " (:field at))
+                  (:imm at) (str "field_int " (:field at)) :else (str "field_mut " (:field at)))
+    obj.set (if (:float at) (str "setfloatfield " (:field at))
+                (str "setfield_" (name (:value at)) (when (:init at) (str "(" (:init at) ")"))
+                     (if (:computed at) "_computed" (str " " (:field at)))))
+    unit.global-get (str "global " (:name at) (when-not (:local at) "!"))
+    unit.global-set (str "setglobal " (:name at) (when-not (:local at) "!"))
+    obj.tag "caml_obj_tag"
+    obj.is "isint"
+    obj.eq (if (:not at) "!=" "==")
+    num.int (cond
+              (= 'i63 (:ty at)) (if (contains? at :imm) (str (:imm at) "+") (int-ops' (:op at)))
+              :else (str (box-names box) "." (bint-ops' (:op at))))
+    num.cmp (cond (= 'i63 (:ty at)) (cmp-ops' (:op at))
+                  (= :float box) (fcmp-ops' (:op at))
+                  :else (str (box-names box) "." (cmp-ops' (:op at))))
+    num.float (float-ops' (:op at))
+    num.conv "float_of_int"
+    (obj.array-get obj.array-set obj.array-len)
+    (str "array." (when (:unsafe at) "unsafe_") ({'obj.array-get "get" 'obj.array-set "set" 'obj.array-len "length"} op) "[" (:kind at) "]")
+    scf.and "&&"
+    scf.or "||"
+    nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering (§23.1)
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *fault*
+  "The controls' faulty lowerings: :drop-op (the first num.int left out, its value then undefined), :swap-args (an application's
+  arguments evaluated left to right), :tag-changed (the first obj.new's :tag one more)."
+  nil)
+(def ^:dynamic *seen* nil)
+
+(def ^:private any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+
+(defn- mk-op [results nm operands & {:keys [regions attrs loc]}]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc loc]))))
+
+(defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
+
+(defn- node [x]
+  (when-not (seq? x) (refuse-at :shape "node" "not a Lambda node: " (k/pr-data x)))
+  (when (and (> (count x) 1) (map? (last x))) (refuse-at :loc (first x) "a node with a location map: " (first x)))
+  [(first x) (vec (rest x))])
+
+(declare lower-value lower-tail)
+
+(defn- end-region
+  "A region of args whose operations are x's in tail position, ended by END (scf.yield or core.return) unless x ends in a
+  terminator."
+  [env args x end]
+  (let [[ops v] (lower-tail env x)]
+    (mk-region args (if (some? v) (conj ops (mk-op [] end [v])) ops))))
+
+(defn- lower-args
+  "Arguments evaluated right to left (ocamlc's order): [OPS VALUES] with VALUES in the arguments' order."
+  [env xs]
+  (let [xs (vec xs)
+        idx (if (= *fault* :swap-args) (range (count xs)) (reverse (range (count xs))))
+        ls (into {} (mapv (fn [i] [i (lower-value env (xs i))]) idx))]
+    [(vec (mapcat #(first (ls %)) idx)) (mapv #(second (ls %)) (range (count xs)))]))
+
+(defn- unboxed
+  "The operands of a boxed primitive taken out of their boxes (BOX: [B] every operand, [B nil] the first alone)."
+  [vs box]
+  (let [ps (map-indexed (fn [i v] (let [b (if (< i (count box)) (nth box i) (first box))]
+                                    (if b (let [u (fresh)] [[(mk-op [u] 'obj.box [v] :attrs {:unbox b})] u]) [[] v])))
+                        vs)]
+    [(vec (mapcat first ps)) (mapv second ps)]))
+
+(defn- lazy-force?
+  "Lazy.force as ocamlc's Matching inlines it (inline_lazy_force_cond, after Simplif): [X TAG] or nil."
+  [x]
+  (when (and (seq? x) (= 'let (first x)) (= 6 (count x)))
+    (let [[_ kind vk tag d b] x]
+      (when (and (= :alias kind) (= "" vk) (seq? d) (= 3 (count d)) (= 'prim (first d)) (= "caml_obj_tag" (second d))
+                 (vector? (nth d 2)) (= 1 (count (nth d 2))) (seq? (first (nth d 2))) (= 'var (first (first (nth d 2)))))
+        (let [xv (first (nth d 2)) tv (list 'var tag)
+              is (fn [n] (list 'prim "==" [tv (list 'const (list 'int n))]))]
+          (when (= b (list 'ifthenelse (is 250) (list 'prim "field_mut 0" [xv])
+                           (list 'ifthenelse (list 'prim "||" [(is 246) (is 244)])
+                                 (list 'apply (list 'prim "field_imm 1" [(list 'prim "global CamlinternalLazy!" [])]) [(list 'prim "opaque" [xv])])
+                                 xv)))
+            [xv tag]))))))
+
+(defn- lazy-force-form [xv tag]
+  (let [tv (list 'var tag) is (fn [n] (list 'prim "==" [tv (list 'const (list 'int n))]))]
+    (list 'let :alias "" tag (list 'prim "caml_obj_tag" [xv])
+          (list 'ifthenelse (is 250) (list 'prim "field_mut 0" [xv])
+                (list 'ifthenelse (list 'prim "||" [(is 246) (is 244)])
+                      (list 'apply (list 'prim "field_imm 1" [(list 'prim "global CamlinternalLazy!" [])]) [(list 'prim "opaque" [xv])])
+                      xv)))))
+
+(defn- lower-prim [env nm args]
+  (let [c (classify nm)]
+    (when *seen* (swap! *seen* conj nm))
+    (case (:op c)
+      :raise (refuse-at :lower nm "a raise in value position")
+      (scf.and scf.or)
+      (let [_ (when-not (= 2 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
+            [oa va] (lower-value env (first args)) r (fresh)]
+        [(conj oa (mk-op [r] (:op c) [va] :regions [(end-region env [] (second args) 'scf.yield)] :attrs (:attrs c))) r])
+      :lazy
+      (let [_ (when-not (= 1 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
+            [oa va] (lower-value env (first args)) u (fresh) y (fresh) r (fresh)]
+        [(conj oa (mk-op [r] 'lazy.thunk [] :regions [(mk-region [] [(mk-op [u] 'core.const [] :attrs {:value 0})
+                                                                       (mk-op [y] 'core.call-indirect [va u] :attrs {:apply :curried})
+                                                                       (mk-op [] 'scf.yield [y])])]
+                         :attrs {:prim "makelazyblock"}))
+         r])
+      :call
+      (let [[oa vs] (lower-args env args) f (fresh) r (fresh)]
+        [(conj oa (mk-op [f] 'core.fn-ref [] :attrs {:prim ["ocaml" nm]}) (mk-op [r] 'core.call-indirect (into [f] vs) :attrs {:via :prim})) r])
+      (let [[oa vs] (lower-args env args)
+            [ou us] (if (:box c) (unboxed vs (:box c)) [[] vs])
+            at (cond-> (:attrs c)
+                 (= :all (get-in c [:attrs :mutable])) (assoc :mutable (vec (range (count args))))
+                 (and (= *fault* :tag-changed) (= 'obj.new (:op c))) (update :tag inc))
+            r (fresh)
+            op (mk-op [r] (:op c) us :attrs at)]
+        (if (:boxed c)
+          (let [b (fresh)] [(-> oa (into ou) (conj op) (conj (mk-op [b] 'obj.box [r] :attrs {:box (or (first (:box c)) :float)}))) b])
+          [(-> oa (into ou) (conj op)) r])))))
+
+(defn- bind-params [env ps vs] (into env (map (fn [[id _] v] [id {:v v}]) ps vs)))
+
+(defn- wrap
+  "x (a binding, a sequence, a terminator) in value position: an scf.scope whose region holds it."
+  [env x]
+  (let [r (fresh)] [[(mk-op [r] 'scf.scope [] :regions [(end-region env [] x 'scf.yield)])] r]))
+
+(defn lower-value
+  "A Lambda node in value position: [OPS VALUE], the operations to append to the current block and the node's value."
+  [env x]
+  (let [[h a] (node x)]
+    (case h
+      var (let [e (or (env (a 0)) (refuse-at :lower "var" "a variable bound nowhere: " (a 0)))]
+            (case (:kind e)
+              nil [[] (:v e)]
+              :rec (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)])] r])
+              :mut (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)] :attrs {:var true})] r])))
+      mutvar (let [e (env (a 0))]
+               (when-not (= :mut (:kind e)) (refuse-at :lower "mutvar" "a mutvar of no mutable variable: " (a 0)))
+               (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)])] r]))
+      const (let [c (a 0) r (fresh)
+                  at (case (first c) int {:value (second c)} char {:value (second c) :char true} {:datum c})]
+              [[(mk-op [r] 'core.const [] :attrs at)] r])
+      apply (let [[oa vs] (lower-args env (a 1)) [of vf] (lower-value env (a 0)) r (fresh)]
+              [(-> oa (into of) (conj (mk-op [r] 'core.call-indirect (into [vf] vs) :attrs {:apply :curried}))) r])
+      function (let [[kind ps rvk body] a
+                     vs (vec (repeatedly (count ps) fresh)) r (fresh)]
+                 [[(mk-op [r] 'obj.closure [] :regions [(end-region (bind-params env ps vs) vs body 'core.return)]
+                          :attrs (cond-> {:apply :curried :clauses [[(count ps) false]] :params ps :ret rvk} (= kind :tupled) (assoc :tupled true)))]
+                  r])
+      (let mutlet letrec sequence staticraise) (if-let [[xv tag] (lazy-force? x)]
+                                                 (let [[o v] (lower-value env xv) r (fresh)]
+                                                   [(conj o (mk-op [r] 'lazy.force [v] :attrs {:non-thunk :identity :reentry :raise :tag-var tag})) r])
+                                                 (wrap env x))
+      prim (let [[nm args] a]
+             (if (= :raise (:op (classify nm))) (wrap env x) (lower-prim env nm args)))
+      switch (let [[s nc cs nb bs fail] a [os vs] (lower-value env s) r (fresh)
+                   rs (concat (map #(end-region env [] (second %) 'scf.yield) cs) (map #(end-region env [] (second %) 'scf.yield) bs)
+                              (when (some? fail) [(end-region env [] fail 'scf.yield)]))]
+               [(conj os (mk-op [r] 'scf.switch [vs] :regions rs
+                                :attrs (cond-> {:on :ocaml :numconsts nc :consts (mapv first cs) :numblocks nb :blocks (mapv first bs)}
+                                         (some? fail) (assoc :default true))))
+                r])
+      stringswitch (let [[s cs dflt] a [os vs] (lower-value env s) r (fresh)
+                         rs (concat (map #(end-region env [] (second %) 'scf.yield) cs) (when (some? dflt) [(end-region env [] dflt 'scf.yield)]))]
+                     [(conj os (mk-op [r] 'scf.switch [vs] :regions rs
+                                      :attrs (cond-> {:on :string :cases (mapv (comp vector first) cs)} (some? dflt) (assoc :default true))))
+                      r])
+      staticcatch (let [[body [n vars] handler] a vs (vec (repeatedly (count vars) fresh)) r (fresh)]
+                    [[(mk-op [r] 'scf.block [] :regions [(end-region env [] body 'scf.yield)
+                                                         (end-region (bind-params env vars vs) vs handler 'scf.yield)]
+                             :attrs {:label n :vars vars})]
+                     r])
+      trywith (let [[body id handler] a e (fresh) r (fresh)]
+                [[(mk-op [r] 'dc.prompt [] :regions [(end-region env [] body 'scf.yield) (end-region (assoc env id {:v e}) [e] handler 'scf.yield)]
+                         :attrs {:tag "ocaml" :name id})]
+                 r])
+      ifthenelse (let [[c t e] a [oc vc] (lower-value env c) r (fresh)]
+                   [(conj oc (mk-op [r] 'scf.if [vc] :regions [(end-region env [] t 'scf.yield) (end-region env [] e 'scf.yield)]
+                                    :attrs {:truth :ocaml}))
+                    r])
+      while (let [[c b] a r (fresh)]
+              [[(mk-op [r] 'scf.loop [] :regions [(end-region env [] c 'scf.yield) (end-region env [] b 'scf.yield)] :attrs {:while true})] r])
+      for (let [[id lo hi dir b] a [ol vl] (lower-value env lo) [oh vh] (lower-value env hi) i (fresh) r (fresh)]
+            [(-> ol (into oh) (conj (mk-op [r] 'scf.loop [vl vh] :regions [(end-region (assoc env id {:v i}) [i] b 'scf.yield)]
+                                           :attrs {:for dir :name id})))
+             r])
+      assign (let [[id v] a e (env id)]
+               (when-not (= :mut (:kind e)) (refuse-at :lower "assign" "an assign of no mutable variable: " id))
+               (let [[o vv] (lower-value env v) r (fresh)] [(conj o (mk-op [r] 'place.cell-set [(:v e) vv])) r]))
+      send (let [[kind m o args] a [oa vs] (lower-args env args) [oo vo] (lower-value env o) [om vm] (lower-value env m) r (fresh)]
+             [(-> oa (into oo) (into om) (conj (mk-op [r] 'obj.send (into [vo vm] vs) :attrs {:kind kind}))) r])
+      event (let [[l & more] a [o v] (lower-value env l) loc (vec (cons :event more)) lst (peek o)]
+              (if (and lst (= [v] (nth lst 1)) (not (contains? (k/op-opts lst) :loc)))
+                [(conj (pop o) (apply list (concat lst [:loc loc]))) v]
+                (let [r (fresh)] [[(mk-op [r] 'scf.scope [] :regions [(end-region env [] l 'scf.yield)] :loc loc)] r])))
+      ifused (let [[id l] a r (fresh)]
+               [[(mk-op [r] 'scf.scope [] :regions [(end-region env [] l 'scf.yield)] :attrs {:ifused id})] r])
+      (refuse-at :shape (k/pr-data h) "no Lambda node " (k/pr-data h)))))
+
+(defn lower-tail
+  "A Lambda node in tail position of its region: [OPS VALUE], VALUE nil when the operations end in a terminator. A binding's or
+  a sequence's body continues the region."
+  [env x]
+  (let [[h a] (node x)]
+    (case h
+      let (if (lazy-force? x)
+            (lower-value env x)
+            (let [[kind vk id d b] a [od vd] (lower-value env d) r (fresh)
+                  [ob vb] (lower-tail (assoc env id {:v r}) b)]
+              [(into (conj od (mk-op [r] 'scf.scope [vd] :attrs {:let kind :vk vk :name id})) ob) vb]))
+      mutlet (let [[vk id d b] a [od vd] (lower-value env d) c (fresh)
+                   [ob vb] (lower-tail (assoc env id {:v c :kind :mut}) b)]
+               [(into (conj od (mk-op [c] 'place.cell [vd] :attrs {:mutlet true :vk vk :name id})) ob) vb])
+      sequence (let [[x1 x2] a [o1 v1] (lower-value env x1) [o2 v2] (lower-tail env x2)
+                     o1 (if (and (= *fault* :drop-op) (some #(= 'num.int (k/op-name %)) o1))
+                          (let [i (first (keep-indexed (fn [i o] (when (= 'num.int (k/op-name o)) i)) o1))] (into (subvec o1 0 i) (subvec o1 (inc i))))
+                          o1)]
+                 [(-> o1 (conj (mk-op [] 'core.nop [v1] :attrs {:discard true})) (into o2)) v2])
+      letrec (let [[bs b] a n (count bs) cs (vec (repeatedly n fresh))
+                   env2 (into env (map (fn [[id _] c] [id {:v c :kind :rec}]) bs cs))
+                   cops (vec (map-indexed (fn [i [[id _] c]] (mk-op [c] 'place.cell [] :attrs (cond-> {:unassigned true :rec true :name id} (zero? i) (assoc :letrec n))))
+                                          (map vector bs cs)))
+                   iops (vec (mapcat (fn [i [_ f] c] (let [[o v] (lower-value env2 f)] (conj o (mk-op [] 'place.cell-set [c v] :attrs {:init i}))))
+                                     (range) bs cs))
+                   [ob vb] (lower-tail env2 b)]
+               [(-> cops (into iops) (into ob)) vb])
+      staticraise (let [[n args] a [o vs] (lower-args env args)] [(conj o (mk-op [] 'scf.break vs :attrs {:label n})) nil])
+      prim (let [[nm args] a c (classify nm)]
+             (if (= :raise (:op c))
+               (let [_ (when-not (= 1 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
+                     [o v] (lower-value env (first args))]
+                 [(conj o (mk-op [] 'dc.abort [v] :attrs (:attrs c))) nil])
+               (lower-value env x)))
+      (lower-value env x))))
+
+(defn lower-dump
+  "A Lambda dump (ocaml/lambda (lambda-program MODULE SIZE [REQUIRED...] CODE) META) lowered into one unit: {:header H :forms
+  [...]}, ids in creation order."
+  [d id]
+  (when-not (and (seq? d) (= 'ocaml/lambda (first d)) (= 3 (count d))) (refuse-at :shape "ocaml/lambda" "not an ocaml/lambda dump"))
+  (let [[_ p meta] d]
+    (when-not (and (seq? p) (= 'lambda-program (first p)) (= 5 (count p))) (refuse-at :shape "lambda-program" "not a lambda-program"))
+    (let [[_ m size req code] p]
+      (binding [*n* (volatile! -1)]
+        (let [u (mk-op [] 'unit.ocaml [] :regions [(end-region {} [] code 'scf.yield)]
+                       :attrs {:module m :size size :required req :meta meta})
+              [fs nid] (k/assign-ids [any-alias u] 1)]
+          {:header {:next-id nid :source {:crop :ocaml :unit id}} :forms (vec fs)})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lifting: a unit back into the Lambda dump
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+(defn- block-of [r] (second r))
+(defn- block-args [r] (mapv first (nth (block-of r) 2)))
+
+(declare lift-region)
+
+(defn- take!
+  "Operand v's form: the pending form an earlier operation of the region left (taken), else a variable in scope."
+  [pend env v o]
+  (if (contains? @pend v)
+    (let [f (@pend v)] (vswap! pend dissoc v) f)
+    (let [e (env v)]
+      (cond
+        (nil? e) (refuse :lift "lift: " v " is used by " (k/op-name o) " before it is defined in its region")
+        (:cell e) (refuse :lift "lift: the cell " v " used as a value by " (k/op-name o))
+        :else (list 'var (:id e))))))
+
+(defn- lam! [x] (if (and (map? x) (not (:lambda x))) (refuse :lift "lift: a box or a primitive's reference used as a Lambda node") x))
+
+(defn- prim-form
+  "The form of an operation that is a primitive (classify's inverse); its operands taken."
+  [pend env o]
+  (let [nm (k/op-name o) at (attrs o) vs (nth o 3)]
+    (case nm
+      obj.box (if (contains? at :unbox)
+                {:unbox (:unbox at) :x (take! pend env (first vs) o)}
+                (let [n (take! pend env (first vs) o)]
+                  (when-not (and (map? n) (:boxed n) (= (:box at) (:bx n)))
+                    (refuse :lift "lift: a box of no boxed primitive"))
+                  (list 'prim (:name n) (:args n))))
+      (let [xs (mapv #(take! pend env % o) vs)
+            bx (some #(when (and (map? %) (:unbox %)) (:unbox %)) xs)
+            args (mapv #(if (and (map? %) (:unbox %)) (:x %) (lam! %)) xs)
+            at' (if (and (= 'obj.new nm) (vector? (:mutable at)))
+                  (do (when-not (= (:mutable at) (vec (range (count vs)))) (refuse :lift "lift: obj.new's :mutable not every field"))
+                      (assoc at :mutable :all))
+                  at)
+            pn (prim-name nm at' bx)
+            c (when pn (classify pn))]
+        (when-not (and pn (= nm (:op c)) (= at' (:attrs c)))
+          (refuse :lift "lift: no primitive is " nm " " (k/pr-data at)))
+        (let [want (when (:box c) (mapv (fn [i] (if (< i (count (:box c))) (nth (:box c) i) (first (:box c)))) (range (count xs))))]
+          (when (and (:box c) (not= want (mapv #(when (and (map? %) (:unbox %)) (:unbox %)) xs)))
+            (refuse :lift "lift: " pn "'s operands not taken out of their boxes"))
+          (if (:boxed c)
+            {:boxed true :bx (or (first (:box c)) :float) :name pn :args args}
+            (list 'prim pn args)))))))
+
+(defn- loc-wrap [o f] (if-let [l (:loc (k/op-opts o))] (do (when-not (= :event (first l)) (refuse :lift "lift: a :loc of no event")) (apply list 'event f (rest l))) f))
+
+(defn- lift-expr
+  "An operation that is an expression: its Lambda form, its operands taken."
+  [pend env o]
+  (let [nm (k/op-name o) at (attrs o) rs (regions o) vs (nth o 3)
+        tk #(take! pend env % o)
+        sub (fn [r env'] (lift-region r env' :yield))]
+    (loc-wrap o
+      (case nm
+        core.const (cond (:char at) (list 'const (list 'char (:value at)))
+                         (contains? at :value) (list 'const (list 'int (:value at)))
+                         :else (list 'const (:datum at)))
+        core.fn-ref (do (when-not (= "ocaml" (first (:prim at))) (refuse :lift "lift: a reference to no OCaml primitive"))
+                        {:fnref (second (:prim at))})
+        core.call-indirect
+        (cond
+          (= :prim (:via at)) (let [f (tk (first vs))]
+                                (when-not (and (map? f) (:fnref f)) (refuse :lift "lift: a primitive's call whose callee is no OCaml primitive"))
+                                (when-not (= :call (:op (classify (:fnref f)))) (refuse :lift "lift: " (:fnref f) " is an operation, not a call"))
+                                (list 'prim (:fnref f) (mapv (comp lam! tk) (rest vs))))
+          (= {:apply :curried} at) (let [args (mapv (comp lam! tk) (rest vs)) f (lam! (tk (first vs)))] (list 'apply f args))
+          :else (refuse :lift "lift: an application of no OCaml mode " (k/pr-data at)))
+        obj.closure (let [r (rs 0) ps (:params at) as (block-args r)]
+                      (when-not (and (= :curried (:apply at)) (= [[(count ps) false]] (:clauses at)) (= (count ps) (count as))
+                                     (= 1 (count rs)) (= (set (keys at)) (cond-> #{:apply :clauses :params :ret} (:tupled at) (conj :tupled))))
+                        (refuse :lift "lift: a closure of no OCaml function " (k/pr-data at)))
+                      (list 'function (if (:tupled at) :tupled :curried) ps (:ret at)
+                            (lift-region r (into env (map (fn [v [id _]] [v {:id id}]) as ps)) :return)))
+        place.cell-get (let [e (env (first vs))]
+                         (cond (and (:cell e) (= :rec (:cell e)) (empty? at)) (list 'var (:id e))
+                               (and (:cell e) (= :mut (:cell e)) (empty? at)) (list 'mutvar (:id e))
+                               (and (:cell e) (= :mut (:cell e)) (= {:var true} at)) (list 'var (:id e))
+                               :else (refuse :lift "lift: a cell's read of no variable")))
+        place.cell-set (let [e (env (first vs))]
+                         (when-not (and (= :mut (:cell e)) (empty? at)) (refuse :lift "lift: an assign of no mutable variable"))
+                         (list 'assign (:id e) (lam! (tk (second vs)))))
+        lazy.thunk (let [r (rs 0) ops (vec (k/block-ops (block-of r)))]
+                     (when-not (and (= {:prim "makelazyblock"} at) (= 3 (count ops)) (empty? (block-args r))
+                                    (= '(core.const core.call-indirect scf.yield) (map k/op-name ops))
+                                    (= {:value 0} (attrs (ops 0))) (= {:apply :curried} (attrs (ops 1)))
+                                    (= 2 (count (nth (ops 1) 3))) (= (second (nth (ops 1) 3)) (first (nth (ops 0) 1)))
+                                    (= (nth (ops 2) 3) (nth (ops 1) 1)))
+                       (refuse :lift "lift: a lazy.thunk of no lazy block"))
+                     (let [x (lam! (tk (first (nth (ops 1) 3))))] (list 'prim "makelazyblock" [x])))
+        lazy.force (do (when-not (= (dissoc at :tag-var) {:non-thunk :identity :reentry :raise}) (refuse :lift "lift: a force of no Lazy.force " (k/pr-data at)))
+                       (let [x (lam! (tk (first vs)))]
+                         (when-not (and (seq? x) (= 'var (first x))) (refuse :lift "lift: Lazy.force of no variable"))
+                         (lazy-force-form x (:tag-var at))))
+        scf.switch (let [s (lam! (tk (first vs))) rs (vec rs)]
+                     (case (:on at)
+                       :ocaml (let [nc (count (:consts at)) nb (count (:blocks at))]
+                                (when-not (and (= (count rs) (+ nc nb (if (:default at) 1 0))) (contains? #{nil true} (:default at))) (refuse :lift "lift: a switch's regions not its cases"))
+                                (list 'switch s (:numconsts at) (mapv (fn [n r] [n (sub r env)]) (:consts at) (subvec rs 0 nc))
+                                      (:numblocks at) (mapv (fn [n r] [n (sub r env)]) (:blocks at) (subvec rs nc (+ nc nb)))
+                                      (when (:default at) (sub (peek rs) env))))
+                       :string (let [nc (count (:cases at))]
+                                 (when-not (and (= (count rs) (+ nc (if (:default at) 1 0))) (contains? #{nil true} (:default at)) (every? #(and (vector? %) (= 1 (count %))) (:cases at)))
+                                   (refuse :lift "lift: a switch's regions not its cases"))
+                                 (list 'stringswitch s (mapv (fn [[c] r] [c (sub r env)]) (:cases at) (subvec rs 0 nc))
+                                       (when (:default at) (sub (peek rs) env))))
+                       (refuse :lift "lift: a switch of no OCaml dispatch")))
+        scf.block (let [[b h] rs as (block-args h)]
+                    (when-not (= (count as) (count (:vars at))) (refuse :lift "lift: a static catch's arguments not its variables"))
+                    (list 'staticcatch (sub b env) [(:label at) (:vars at)] (sub h (into env (map (fn [v [id _]] [v {:id id}]) as (:vars at))))))
+        dc.prompt (let [[b h] rs [e] (block-args h)]
+                    (when-not (and (= "ocaml" (:tag at)) (= 2 (count rs))) (refuse :lift "lift: a prompt of no OCaml try"))
+                    (list 'trywith (sub b env) (:name at) (sub h (assoc env e {:id (:name at)}))))
+        scf.if (do (when-not (= {:truth :ocaml} at) (refuse :lift "lift: an if of no OCaml truth"))
+                   (let [c (lam! (tk (first vs)))] (list 'ifthenelse c (sub (rs 0) env) (sub (rs 1) env))))
+        scf.loop (cond
+                   (:while at) (list 'while (sub (rs 0) env) (sub (rs 1) env))
+                   (:for at) (let [hi (lam! (tk (second vs))) lo (lam! (tk (first vs))) [i] (block-args (rs 0))]
+                               (list 'for (:name at) lo hi (:for at) (sub (rs 0) (assoc env i {:id (:name at)}))))
+                   :else (refuse :lift "lift: a loop of no OCaml while or for"))
+        obj.send (let [args (mapv (comp lam! tk) (drop 2 vs)) m (lam! (tk (second vs))) ob (lam! (tk (first vs)))]
+                   (list 'send (:kind at) m ob args))
+        scf.scope (cond
+                    (:ifused at) (list 'ifused (:ifused at) (sub (rs 0) env))
+                    (and (seq rs) (empty? at)) (sub (rs 0) env)
+                    :else (refuse :lift "lift: a scope of no Lambda node"))
+        (scf.and scf.or) (let [a1 (lam! (tk (first vs)))]
+                           (when-not (= {:truth :ocaml} at) (refuse :lift "lift: a short circuit of no OCaml truth"))
+                           (list 'prim (if (= nm 'scf.and) "&&" "||") [a1 (sub (rs 0) env)]))
+        (prim-form pend env o)))))
+
+(defn- statement? [o]
+  (let [nm (k/op-name o) at (attrs o)]
+    (or (and (= 'scf.scope nm) (contains? at :let)) (and (= 'place.cell nm) (or (:mutlet at) (:rec at)))
+        (and (= 'core.nop nm) (:discard at)))))
+
+(defn- lift-ops
+  "The operations of a region from i on, as one Lambda node: its expressions pending until a statement (a binding, a sequence's
+  first part, a terminator) or the region's end takes them. END :yield or :return."
+  [ops i env end]
+  (let [pend (volatile! {}) n (count ops)
+        clean! (fn [what] (when (seq @pend) (refuse :lift "lift: " (first (keys @pend)) " is used by nothing before " what)))]
+    (loop [j i]
+      (when (= j n) (refuse :lift "lift: a region that does not end with its " (name end)))
+      (let [o (ops j) nm (k/op-name o) at (attrs o) vs (nth o 3)]
+        (cond
+          (statement? o)
+          (case nm
+            scf.scope (let [d (lam! (take! pend env (first vs) o)) r (first (nth o 1))]
+                        (clean! "a let")
+                        (when-not (= #{:let :vk :name} (set (keys at))) (refuse :lift "lift: a let's attributes"))
+                        (list 'let (:let at) (:vk at) (:name at) d (lift-ops ops (inc j) (assoc env r {:id (:name at)}) end)))
+            core.nop (let [d (lam! (take! pend env (first vs) o))]
+                       (clean! "a sequence")
+                       (list 'sequence d (lift-ops ops (inc j) env end)))
+            place.cell (if (:mutlet at)
+                         (let [d (lam! (take! pend env (first vs) o)) c (first (nth o 1))]
+                           (clean! "a mutlet")
+                           (list 'mutlet (:vk at) (:name at) d (lift-ops ops (inc j) (assoc env c {:id (:name at) :cell :mut}) end)))
+                         (let [nb (or (:letrec at) (refuse :lift "lift: a letrec's cell before its first"))
+                               cells (subvec ops j (min n (+ j nb)))
+                               _ (when-not (and (= nb (count cells)) (every? #(and (= 'place.cell (k/op-name %)) (:rec (attrs %))) cells))
+                                   (refuse :lift "lift: a letrec's cells"))
+                               env2 (into env (map (fn [c] [(first (nth c 1)) {:id (:name (attrs c)) :cell :rec}]) cells))
+                               _ (clean! "a letrec")
+                               [j2 fns] (loop [q (+ j nb) fns []]
+                                          (if (= nb (count fns))
+                                            [q fns]
+                                            (let [p (if (< q n) (ops q) (refuse :lift "lift: a letrec's init missing"))]
+                                              (if (and (= 'place.cell-set (k/op-name p)) (contains? (attrs p) :init))
+                                                (let [ci (nth (nth cells (count fns)) 1)]
+                                                  (when-not (and (= (count fns) (:init (attrs p))) (= (first ci) (first (nth p 3))))
+                                                    (refuse :lift "lift: a letrec's inits out of order"))
+                                                  (let [f (lam! (take! pend env2 (second (nth p 3)) p))]
+                                                    (clean! "a letrec's init")
+                                                    (recur (inc q) (conj fns f))))
+                                                (let [f (lift-expr pend env2 p)] (vswap! pend assoc (first (nth p 1)) f) (recur (inc q) fns))))))]
+                           (list 'letrec (mapv (fn [c f] [(:name (attrs c)) f]) cells fns) (lift-ops ops j2 env2 end)))))
+          (#{'scf.yield 'core.return} nm)
+          (do (when-not (= nm (if (= end :yield) 'scf.yield 'core.return)) (refuse :lift "lift: a region ended by " nm))
+              (when-not (= (inc j) n) (refuse :lift "lift: " nm " before its region's end"))
+              (let [f (lam! (take! pend env (first vs) o))] (clean! (str nm)) f))
+          (= 'dc.abort nm)
+          (do (when-not (= (inc j) n) (refuse :lift "lift: an abort before its region's end"))
+              (let [c (if (keyword? (:raise at)) (classify (name (:raise at))) {})]
+                (when-not (and (= :raise (:op c)) (= at (:attrs c))) (refuse :lift "lift: an abort of no OCaml raise " (k/pr-data at)))
+                (let [f (lam! (take! pend env (first vs) o))] (clean! "a raise") (list 'prim (name (:raise at)) [f]))))
+          (= 'scf.break nm)
+          (do (when-not (= (inc j) n) (refuse :lift "lift: a break before its region's end"))
+              (when-not (= #{:label} (set (keys at))) (refuse :lift "lift: a break of no static exit"))
+              (let [args (mapv #(lam! (take! pend env % o)) vs)] (clean! "a static raise") (list 'staticraise (:label at) args)))
+          :else
+          (let [rs (nth o 1)]
+            (when-not (= 1 (count rs)) (refuse :lift "lift: " nm " with " (count rs) " results"))
+            (let [f (lift-expr pend env o)] (vswap! pend assoc (first rs) f))
+            (recur (inc j))))))))
+
+(defn lift-region [r env end] (lift-ops (vec (k/block-ops (block-of r))) 0 env end))
+
+(defn lift-unit
+  "A unit lower-dump made, read back into its Lambda dump."
+  [{:keys [forms]}]
+  (let [ops (filter k/op? forms)
+        u (first ops)]
+    (when-not (and (= 1 (count ops)) (= 'unit.ocaml (k/op-name u))) (refuse :lift "lift: a unit of no one unit.ocaml"))
+    (let [at (attrs u)]
+      (list 'ocaml/lambda (list 'lambda-program (:module at) (:size at) (:required at) (lift-region ((regions u) 0) {} :yield)) (:meta at)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks and the judge (§23.3)
+
+(defn defs
+  "The core's definitions by name: the control checker's tables'."
+  [root]
+  (ctl/defs root))
+
+(defn- undefined-ops [defs u]
+  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [n (str (k/op-name o))] :when (not (contains? defs n))] n)))
+
+(defn census [u] (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn judge-text
+  "A unit's text judged against its dump (FORM, the input's TEXT): nil, or the first reason it fails."
+  [defs ^String text form ^String input id]
+  (let [ru (k/read-unit text)]
+    (cond
+      (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+      (not= text (k/print-unit ru)) "unit: printed again, other bytes"
+      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
+      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      :else
+      (let [l (try (lift-unit ru) (catch Exception e (msg e)))]
+        (cond
+          (string? l) l
+          (not= l form) "lift: other forms than the dump's"
+          (not= (str (k/pr-data l) "\n") input) "bytes: other bytes than the dump's"
+          (not= text (k/print-unit (lower-dump l id))) "check: the unit is not its lift's lowering (an operand's order, a name or an attribute changed)"
+          :else nil)))))
+
+(defn judge-dump
+  "One dump's text judged through the core: [RESULT CLASS DETAIL CENSUS], RESULT :pass, :fail or :refused (CLASS its reason's)."
+  [defs id ^String input]
+  (let [form (try (first (k/read-forms input)) (catch Throwable e (str "read: " (msg e))))]
+    (cond
+      (string? form) [:refused :not-read form nil]
+      (and (seq? form) (= 'ocaml/error (first form))) [:refused :not-typed (str (nth form 2 "")) nil]
+      :else
+      (let [u (try (lower-dump form id) (catch Throwable e (if-let [c (:core/ocaml (ex-data e))] [c (msg e)] [:lower (msg e)])))]
+        (if (vector? u)
+          [:refused (first u) (second u) nil]
+          (let [t (k/print-unit u)
+                why (try (judge-text defs t form input id) (catch Throwable e (str "crash: " (msg e))))]
+            (if why [:fail :core why nil] [:pass :- "" (census u)])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn- swap1 [^String s ^String a ^String b]
+  (let [i (.indexOf s a)] (when (neg? i) (refuse :control "control: no " a)) (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- drop-line [^String s ^String sub]
+  (let [i (.indexOf s sub)
+        _ (when (neg? i) (refuse :control "control: no " sub))
+        a (inc (.lastIndexOf s "\n" i)) b (.indexOf s "\n" i)]
+    (str (subs s 0 a) (subs s (inc b)))))
+
+(defn- swap-lines
+  "The first line holding a and the next line after it swapped."
+  [^String s ^String a]
+  (let [ls (vec (str/split-lines s)) i (first (keep-indexed (fn [i l] (when (str/includes? l a) i)) ls))]
+    (when-not i (refuse :control "control: no " a))
+    (str (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) "\n")))
+
+(defn check-sample
+  "The sample's checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [af (str root "/test/core/kernel/ocaml_sample.ae")
+        cf (str root "/test/core/kernel/ocaml_sample.core")
+        fx (str root "/test/core/kernel/ocaml_sample_fx.ae")
+        ds (defs root)
+        input (slurp af)
+        form (first (k/read-forms input))
+        id "ocaml_sample"
+        seen (atom #{})
+        u (binding [*seen* seen] (lower-dump form id))
+        t (k/print-unit u)
+        want (slurp cf)
+        judged (judge-dump ds id input)
+        fxj (judge-dump ds "ocaml_sample_fx" (slurp fx))
+        jt (fn [s] (judge-text ds s form input id))
+        faulty (fn [f] (k/print-unit (binding [*fault* f] (lower-dump form id))))
+        controls
+        [["drop-op" "a lowering that drops an operation (the first num.int of a sequence's first part)" #(jt (faulty :drop-op)) "before it is defined"]
+         ["swap-args" "a lowering that evaluates arguments left to right" #(jt (faulty :swap-args)) "not its lift's lowering"]
+         ["tag-lowered" "a lowering that changes a block's tag" #(jt (faulty :tag-changed)) "lift: other forms"]
+         ["tag-changed" "a block's :tag changed in the unit (obj.new :tag 248 to 249)" #(jt (swap1 t ":attrs {:tag 248}" ":attrs {:tag 249}")) "lift: other forms"]
+         ["arity-mode" "an application's :apply :curried made :exact" #(jt (swap1 t ":attrs {:apply :curried}" ":attrs {:apply :exact}")) "no OCaml mode"]
+         ["closure-mode" "a closure's :apply :curried made :exact" #(jt (swap1 t ":attrs {:apply :curried :clauses" ":attrs {:apply :exact :clauses")) "no OCaml function"]
+         ["op-removed" "an operation's line removed from the unit (the first num.int)" #(jt (drop-line t " num.int ")) "before it is defined"]
+         ["op-undefined" "an operation renamed to one no table defines" #(jt (swap1 t " obj.tag " " obj.tagx ")) "defined by no table"]
+         ["operand-undefined" "an operand renamed to a value defined nowhere"
+          #(jt (str/replace-first t #"(core\.call-indirect \[)(%\d+)" "$1%999999")) "before it is defined"]
+         ["order-swapped" "two operations swapped (an argument's core.const and the next, a primitive's core.fn-ref)"
+          #(jt (swap-lines t "(op [%1] core.const")) "not its lift's lowering"]
+         ["reentry" "Lazy.force's :reentry :raise made :first-wins" #(jt (swap1 t ":reentry :raise" ":reentry :first-wins")) "no Lazy.force"]
+         ["raise-tag" "a raise's abort to another prompt (:tag \"scheme\")" #(jt (swap1 t ":raise :raise :tag \"ocaml\"" ":raise :raise :tag \"scheme\"")) "no OCaml raise"]
+         ["trap" "a division's :raise dropped" #(jt (swap1 t " :raise [\"ocaml\" \"Division_by_zero\"]" "")) "no primitive"]
+         ["unbox-dropped" "a boxed number's obj.box :unbox removed (Int64.mul on the boxes)"
+          #(jt (str/replace-first t #"(?m)^ *\(op \[(%\d+)\] obj\.box \[(%\d+)\] :attrs \{:unbox :int64\}[^\n]*\n" "")) "lift: "]
+         ["case-moved" "a switch's case key changed" #(jt (swap1 t ":consts [0]" ":consts [1]")) "lift: other forms"]
+         ["name-changed" "a let's name changed" #(jt (swap1 t ":name \"area_1004\"" ":name \"area_1005\"")) "lift: other forms"]
+         ["discard-dropped" "a sequence's core.nop removed (its first part's value used by nothing)" #(jt (drop-line t " core.nop ")) "used by nothing"]
+         ["spacing" "a space added" #(jt (swap1 t "(op " "(op  ")) "printed again"]
+         ["bytes" "the dump's text with a space more (its forms equal)" #(judge-text ds t form (str/replace-first input " " "  ") id) "bytes: other bytes"]]
+        controls (vec (remove #(nil? (nth % 3)) controls))
+        ctab (for [nm (sort @seen) :let [c (classify nm)] :when (symbol? (:op c))]
+               [nm (= nm (prim-name (:op c) (:attrs c) (first (:box c))))])]
+    (vec (concat
+           [[:sample "ocaml_sample.core" (= t want) (if (= t want) "the sample's lowering byte for byte" "the lowering gives other bytes than ocaml_sample.core")]
+            [:sample "the primitive table" (every? second ctab)
+             (str (count @seen) " primitives, " (count ctab) " operations each named back; " (or (first (remove second ctab)) "one to one"))]
+            [:sample "ids' order" (let [[fs nid] (k/assign-ids (k/strip-ids (:forms u)) 1)] (and (= (vec fs) (:forms u)) (= nid (:next-id (:header u)))))
+             "k/assign-ids over the forms stripped gives the same ids"]
+            (let [[v c d st] judged] [:sample id (= v :pass) (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str " " (reduce + (vals st)) " operations")))])
+            (let [[v c d st] fxj] [:sample "ocaml_sample_fx (effects as oi's primitives, CR11-O24)" (= v :pass)
+                                    (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str " " (reduce + (vals st)) " operations")))])]
+           ;; (queue 794c, CR11-O25 (a)) a lowering's refusal names its class and the Lambda form or primitive it stopped at, the
+           ;; units list's OP column (the review's two dumps)
+           (for [[nm body want] [["a variable bound nowhere" "(var \"nowhere_1\")" [:lower "var"]]
+                                 ["&& of one argument" "(prim \"&&\" [(const (int 1))])" [:shape "&&"]]]]
+             (let [txt (str "(ocaml/lambda (lambda-program \"Probe\" 0 [] (prim \"setglobal Probe!\" [(prim \"makeblock 0\" [" body "])])) {:file \"probe.ml\" :ocaml \"5.5.0\"})")
+                   got (try (lower-dump (first (k/read-forms txt)) "probe") [:lowered nil]
+                            (catch Throwable e [(:core/ocaml (ex-data e)) (:core/op (ex-data e))]))]
+               [:sample (str "a refusal's operation: " nm) (= got want) (str "refused " (pr-str got) ", want " (pr-str want))]))
+           (for [[n doc f w] controls]
+             (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control n (boolean (and m (str/includes? m w))) (str doc ": " (or m "accepted"))]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.ocaml sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root out lst] args
+                  ds (defs root)
+                  rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                  sb (StringBuilder.) tot (atom {}) cls (atom {}) cen (atom {}) fx (atom 0) t00 (System/nanoTime)]
+              (doseq [[id path] rows]
+                (let [t0 (System/nanoTime)
+                      [v c d st] (judge-dump ds id (slurp path))
+                      ms (quot (- (System/nanoTime) t0) 1000000)]
+                  (swap! tot update v (fnil inc 0))
+                  (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
+                  (when st (swap! cen #(merge-with + % st)))
+                  (when (= v :fail) (println (str "   FAIL " id ": " d)))
+                  (.append sb (str id "\t" (name v) "\t" (name c) "\t" ms "\t" d "\n"))))
+              (spit out (str sb))
+              (spit (str out ".census") (apply str (for [[n c] (sort-by (comp - val) @cen)] (str n "\t" c "\n"))))
+              (println (str "core.ocaml: " (reduce + (vals @tot)) " units: " (:pass @tot 0) " equal, "
+                            (:fail @tot 0) " failed, " (:refused @tot 0) " refused; "
+                            (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+              (doseq [[[v c] n] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " n)))
+              (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+    "lower-list" (let [[_ lst raw] args
+                       rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                       sb (StringBuilder.) tot (atom {})]
+                   (doseq [[id path out] rows]
+                     (let [form (try (first (k/read-forms (slurp path))) (catch Throwable e (str "read: " (msg e))))
+                           u (cond (string? form) [:not-read form]
+                                   (and (seq? form) (= 'ocaml/error (first form))) [:not-typed (str (nth form 2 ""))]
+                                   :else (try (lower-dump form id)
+                                              (catch Throwable e (if-let [c (:core/ocaml (ex-data e))] [c (msg e) (:core/op (ex-data e))] [:lower (msg e)]))))]
+                       (if (vector? u)
+                         (do (swap! tot update (first u) (fnil inc 0))
+                             (.append sb (str id "\t-\t" (name (first u)) "\t" (str/replace (str (second u)) #"[\t\n]" " ") "\t" (or (nth u 2 nil) "-") "\n")))
+                         (do (spit out (k/print-unit u))
+                             (swap! tot update :ok (fnil inc 0))
+                             (.append sb (str id "\t" out "\tok\t\n"))))))
+                   (spit raw (str sb))
+                   ;; the namespaces this run loaded (CORE_OCAML_LOADED), which ocaml-run's key must cover (§31.7)
+                   (when-let [lf (System/getenv "CORE_OCAML_LOADED")]
+                     (spit lf (apply str (for [n (sort (map str @@#'arbace.core/*loaded-libs*))] (str n "\n")))))
+                   (println (str "core.ocaml lower: " (count rows) " units: " (:ok @tot 0) " lowered"
+                                 (apply str (for [[c n] (sort-by key (dissoc @tot :ok))] (str ", " n " refused " (name c)))))))
+    "mutants" (let [[_ unit ctl dir] args
+                    t (slurp unit)]
+                ;; the run's controls (bin/lib/core/ocaml-run, CR11's slice 2): each line NAME TAB FIND TAB REPLACE TAB DOC, the unit
+                ;; with FIND's first occurrence replaced written to DIR/NAME.core; a FIND the unit lacks is a failure
+                (doseq [l (str/split-lines (slurp ctl)) :when (and (not (str/blank? l)) (not (str/starts-with? l ";")))]
+                  (let [[nm find repl] (str/split l #"\t")
+                        repl (or repl "")]
+                    (when-not (str/includes? t find) (println (str "   FAIL control " nm ": the unit holds no " find)) (System/exit 1))
+                    (spit (str dir "/" nm ".core") (swap1 t find repl)))))
+    "lower" (do (print (k/print-unit (lower-dump (first (k/read-forms (slurp (second args)))) (or (nth args 2 nil) (second args))))) (flush))
+    "lift" (println (k/pr-data (lift-unit (k/read-unit (slurp (second args))))))
+    (do (println "arbace.kernel.ocaml: sample ROOT | judge ROOT OUT LIST | lower-list LIST RAW | mutants UNIT CONTROLS DIR | lower FILE [ID] | lift FILE")
+        (System/exit 2))))

@@ -1,0 +1,89 @@
+#!/bin/bash
+# The idiom measure of CR4b (task 669): a directory of printed Go files, one package (the way `bin/ci aot NODES OUT` writes
+# OUT/prog.go), counted by Go's pinned toolchain: the files gofmt would change (gofmt -l) and go vet's findings on the package.
+# The package is placed in a module "arbace" beside go/arbace/{ci,crt,emu,x86i,cix86} printed by bin/ci cirun-build (its
+# imports), so vet type-checks it offline (GOFLAGS=-mod=mod, GOPROXY=off); GO_IDIOM_MODULE names another module root to use
+# instead (it must hold go.mod and the packages the files import). GO_IDIOM_PKG (default p) names the package's directory
+# progs/PKG in the module, and the measure's scratch files: callers measuring at once give each its own (bin/core-kernel cgo's
+# jobs); the lock is held only while the module is made. The files stay in progs/PKG, where a caller builds them.
+# Usage: bin/lib/core/go-idiom [--max N] DIR
+#   prints:  gofmt-changed N          (files; the names follow, one a line, as "  gofmt FILE")
+#            vet-findings M           (lines of go vet's report that name a file:line, one finding each)
+#            vet-kinds K1=n1 K2=n2    (the analyzer a finding comes from, when vet names it, else "other")
+#            then the first N (default 10) findings as "  vet LINE"
+#   a package that does not type-check prints "vet-findings -1" and its errors: no count is claimed.
+#   exit 0 when measured, 2 on usage, 1 when the toolchain or the module is missing.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+max=10
+while [ $# -gt 0 ]; do
+  case $1 in
+    --max) max=$2; shift 2 ;;
+    -*) echo "usage: bin/lib/core/go-idiom [--max N] DIR" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# = 1 ] && [ -d "$1" ] || { echo "usage: bin/lib/core/go-idiom [--max N] DIR" >&2; exit 2; }
+dir=$(cd "$1" && pwd)
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go gofmt=$goroot/bin/gofmt
+[ -x "$go" ] && [ -x "$gofmt" ] || { echo "go-idiom: no toolchain at $goroot" >&2; exit 1; }
+work=$root/.tmp/go-idiom
+pkg=${GO_IDIOM_PKG:-p}
+# a package name, never a path: the callers' p, cgo_pN[_cf2g], ctl_NAME[_pN][_cf2g] (queue 730)
+case $pkg in ''|.*|*/*) echo "go-idiom: GO_IDIOM_PKG=$pkg is no package name" >&2; exit 2 ;; esac
+mkdir -p "$work"; exec 9>"$work/lock"; flock 9
+mod=${GO_IDIOM_MODULE:-$work/mod}
+if [ -z "${GO_IDIOM_MODULE:-}" ]; then
+  "$root/bin/ci" cirun-build --ensure > "$work/cirun-build.log" 2>&1 || { cat "$work/cirun-build.log" >&2; exit 1; }
+  if [ ! -f "$mod/.key" ] || [ "$(cat "$mod/.key")" != "$(cat "$root/.tmp/ci/key")" ]; then
+    rm -rf "$mod"; mkdir -p "$mod"
+    for p in ci crt emu x86i cix86; do cp -r "$root/.tmp/ci/go/$p" "$mod/"; done
+    printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+    cp "$root/.tmp/ci/key" "$mod/.key"
+  fi
+fi
+# the module made: the lock left to the other packages' measures (a package's own files and scratch are its own)
+[ "$pkg" = p ] || flock -u 9
+rm -rf "$mod/progs/$pkg"; mkdir -p "$mod/progs/$pkg"
+n=0; for f in "$dir"/*.go; do [ -f "$f" ] && { cp "$f" "$mod/progs/$pkg/"; n=$((n+1)); }; done
+[ "$n" -gt 0 ] || { echo "go-idiom: no .go files in $dir" >&2; exit 2; }
+# gofmt: the files that would change
+changed=$("$gofmt" -l "$dir"/*.go 2> "$work/$pkg.gofmt.err"); [ -s "$work/$pkg.gofmt.err" ] && cat "$work/$pkg.gofmt.err" >&2
+nchanged=$(printf '%s' "$changed" | grep -c .)
+echo "gofmt-changed $nchanged"
+printf '%s\n' "$changed" | grep . | sed 's/^/  gofmt /'
+# vet: the package, offline
+env CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off GOCACHE=${GO_IDIOM_GOCACHE:-$root/.tmp/gocache} GOMAXPROCS=4 \
+  bash -c 'cd "$1" && "$2" vet "./progs/$3"' _ "$mod" "$go" "$pkg" > "$work/$pkg.vet.out" 2>&1
+st=$?
+# a type error or a build failure shows as "# pkg" then errors without "vet:" analyzers: count only when vet ran
+if [ $st -ne 0 ] && grep -qE 'vet: |cannot find|undefined:|: declared and not used|build failed' "$work/$pkg.vet.out" && ! grep -qE '^[^ ]+\.go:[0-9]+:[0-9]+: [a-z]' "$work/$pkg.vet.out"; then
+  echo "vet-findings -1"; head -"$max" "$work/$pkg.vet.out" | sed 's/^/  vet /'; exit 0
+fi
+if grep -qE '^vet: ' "$work/$pkg.vet.out"; then
+  echo "vet-findings -1"; head -"$max" "$work/$pkg.vet.out" | sed 's/^/  vet /'; exit 0
+fi
+grep -E '^[^ #][^ ]*\.go:[0-9]+(:[0-9]+)?: ' "$work/$pkg.vet.out" > "$work/$pkg.vet.findings"
+m=$(wc -l < "$work/$pkg.vet.findings")
+echo "vet-findings $m"
+# the kind: vet's text carries no analyzer name, so the kind is the message's leading words (printf, unusedresult, ...)
+kinds=$(sed -E 's/^[^ ]+ //' "$work/$pkg.vet.findings" | awk '
+  { k="other"
+    if ($0 ~ /Printf|Sprintf|Errorf|Fprintf|format %|arg list|wrong type for/) k="printf"
+    else if ($0 ~ /unreachable code/) k="unreachable"
+    else if ($0 ~ /self-assign/) k="assign"
+    else if ($0 ~ /result of .* call not used/) k="unusedresult"
+    else if ($0 ~ /copies lock|passes lock|lock by value/) k="copylocks"
+    else if ($0 ~ /possible misuse of unsafe.Pointer/) k="unsafeptr"
+    else if ($0 ~ /composite literal uses unkeyed fields/) k="composites"
+    else if ($0 ~ /suspect or|redundant|always (true|false)/) k="bools"
+    else if ($0 ~ /shift/) k="shift"
+    else if ($0 ~ /struct field tag/) k="structtag"
+    else if ($0 ~ /loop variable|captured/) k="loopclosure"
+    else if ($0 ~ /should have signature/) k="stdmethods"
+    c[k]++ }
+  END { for (k in c) printf "%s=%d ", k, c[k] }')
+echo "vet-kinds ${kinds:-none}"
+head -"$max" "$work/$pkg.vet.findings" | sed 's/^/  vet /'

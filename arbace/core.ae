@@ -6051,18 +6051,47 @@
 
 (def ^:declared ^:redef load)
 
+;; Arbace (hand change 37, CLJ-2735): a namespace's vars exist before its load has bound them: a compiled
+;; namespace's loader interns all of them when its load starts (its constants, Compiler$AOT),
+;; a source's declare does, and the ns form adds the lib to *loaded-libs* before the defs run.
+;; So neither resolve nor *loaded-libs* tells another thread that the load has ended:
+;; load-one marks the lib it loads, and requiring-resolve waits for another thread's mark.
+(def ^:private loading-libs
+  "The libs load-one is loading, each [thread latch]: the thread loading it, and a latch
+  released when its load ends."
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- await-load
+  "Waits until another thread's load of lib (load-one) ends; true when there was one. Not
+  while this thread holds the require lock: a load on another thread then is not a serialized
+  one (CLJ-1876's), and might itself wait for the lock."
+  [lib]
+  (when-let [mark (.get ^java.util.concurrent.ConcurrentHashMap loading-libs lib)]
+    (when-not (or (identical? (nth mark 0) (Thread/currentThread))
+                  (Thread/holdsLock arbace.lang.RT/REQUIRE_LOCK))
+      (.await ^java.util.concurrent.CountDownLatch (nth mark 1))
+      true)))
+
 (defn- load-one
   "Loads a lib given its name. If need-ns, ensures that the associated
   namespace exists after loading. If require, records the load so any
   duplicate loads can be skipped."
   [lib need-ns require]
-  (load (root-resource lib))
-  (throw-if (and need-ns (not (find-ns lib)))
-            "namespace '%s' not found after loading '%s'"
-            lib (root-resource lib))
-  (when require
-    (dosync
-     (commute *loaded-libs* conj lib))))
+  ;; (hand change 37) the lib marked as loading, by this thread, until its load ends: requiring-resolve on another thread
+  ;; waits for it (await-load)
+  (let [mark [(Thread/currentThread) (java.util.concurrent.CountDownLatch. 1)]]
+    (.put ^java.util.concurrent.ConcurrentHashMap loading-libs lib mark)
+    (try
+      (load (root-resource lib))
+      (throw-if (and need-ns (not (find-ns lib)))
+                "namespace '%s' not found after loading '%s'"
+                lib (root-resource lib))
+      (when require
+        (dosync
+         (commute *loaded-libs* conj lib)))
+      (finally
+        (.remove ^java.util.concurrent.ConcurrentHashMap loading-libs lib mark)
+        (.countDown ^java.util.concurrent.CountDownLatch (nth mark 1))))))
 
 (defn- load-all
   "Loads a lib given its name and forces a load of any libs it directly or
@@ -6247,7 +6276,13 @@ fails, attempts to require sym's namespace and retries."
   {:added "1.10"}
   [sym]
   (if (qualified-symbol? sym)
-    (or (resolve sym)
+    ;; (hand change 37, CLJ-2735) a var found while another thread loads its namespace is returned
+    ;; once that load has ended (await-load), not interned and unbound, or bound and calling
+    ;; one that is not yet
+    (or (when-let [v (resolve sym)]
+          (if (and (var? v) (await-load (.-name (.-ns ^arbace.lang.Var v))))
+            (resolve sym)
+            v))
         (do (-> sym namespace symbol serialized-require)
             (resolve sym)))
     (throw (IllegalArgumentException. (str "Not a qualified symbol: " sym)))))

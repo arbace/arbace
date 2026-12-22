@@ -1,6 +1,29 @@
 // The install: each class a global of the realm (writable, configurable, not enumerable, as Web IDL's interface objects),
 // but those the host keeps its own (host.skip); the classes returned, for the host.
-// URLSearchParams' inspection (the Bun host's alone), Node's: its pairs as "key => value"
+// URLSearchParams' inspection (the Bun host's alone): its pairs as "key => value", ported from Node's lib/internal/url.js
+// (URLSearchParams' [inspect.custom]; nodejs/node), whose notice follows (LICENSE.md, "Node.js").
+/*
+ * Copyright Joyent, Inc. and other Node contributors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit
+ * persons to whom the Software is furnished to do so, subject to the
+ * following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+ * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 if (host.bun) {
   $defineProperty(URLSearchParams.prototype, $Symbol.for("nodejs.util.inspect.custom"), {
     value: function (this: any, depth: any, options: any, inspect: any) {
@@ -23,6 +46,7 @@ if (host.bun) {
 // size", test/js/bun/util/inspect.test.js, "Blob inspect"): the size as bun.fmt.size writes it (a count under 512 in bytes, else
 // the 1000-based unit of the integer log2 divided by 9, one decimal when the value is within 0.1 of a whole number, else two), a
 // Blob as "Blob (SIZE)" (and its type), a file's as "FileRef (PATH)" with its type, a Response as its fields and its body.
+// sizeText is ported from Bun's src/bun_core/fmt.rs (SizeFormatter's Display, bun-v1.4.5; MIT: LICENSE.md's Bun entry).
 if (host.bun) {
   const sizeText = (n: number): string => {
     if (n === 0) return "0 KB";

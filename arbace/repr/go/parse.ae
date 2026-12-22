@@ -479,17 +479,25 @@
    :ignored-other-files :embed-patterns :embed-files :test-go-files :test-embed-patterns
    :test-embed-files :dir-test :local-imports :imports])
 
+(defn text-digest
+  "The SHA-256 of bytes bs, in lowercase hex."
+  [^bytes bs]
+  (apply str (map #(format "%02x" (bit-and 0xff (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-256") bs))))
+
 (defn native-dump
   "The native dump of loader job j ({:header :dir :files}): its header and its files parsed by
   go/parser under goi and dumped, without annotations: {:godump 2 ... :name :files [{:file
   :go-version :ast :comments}] :directives [:warnings]}, plus :times {:parse-ms :dump-ms
-  :bytes}; or {:error message :file} when a file does not parse."
+  :bytes} and :texts {file {:size :sha256}}, the files it read (mode :full's text is checked against them, CR10-G8
+  (b), queue 812); or {:error message :file} when a file does not parse."
   [goroot-forms j]
   (let [dir (:dir j)
         lang (get-in j [:header :config :go-version])
         rs (for [f (:files j)]
-             (let [path (str dir "/" f)]
-               (assoc (parse-file goroot-forms path) :file f :path path)))]
+             (let [path (str dir "/" f)
+                   bs (java.nio.file.Files/readAllBytes (.toPath (File. path)))]
+               (assoc (parse-file goroot-forms path) :file f :path path
+                      :text {:size (alength bs) :sha256 (text-digest bs)})))]
     (if-let [e (some #(when (:error %) %) rs)]
       {:error (:error e) :file (:file e)}
       (let [warns (vec (mapcat :warnings rs))
@@ -507,7 +515,8 @@
           (seq warns) (assoc :warnings warns)
           true (assoc :times {:parse-ms (reduce + (map :parse-ms rs))
                               :dump-ms (reduce + (map :dump-ms rs))
-                              :bytes (reduce + (map #(.length (File. ^String (:path %))) rs))}))))))
+                              :bytes (reduce + (map #(.length (File. ^String (:path %))) rs))}
+                      :texts (into {} (for [r rs] [(:file r) (:text r)]))))))))
 
 ;;; E-tree: the native dump against the helper's
 
@@ -598,7 +607,7 @@
     (.mkdirs (.getParentFile f))
     (spit f (str ";; repr/go's native dump (arbace.repr.go.parse): the tree of a Go package, no annotations\n"
                  (binding [*print-length* nil *print-level* nil *print-meta* false]
-                   (pr-str (dissoc n :times)))
+                   (pr-str (dissoc n :times :texts)))
                  "\n"))))
 
 (defn- read-spec [^String f]

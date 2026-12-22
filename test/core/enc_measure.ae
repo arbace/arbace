@@ -1,0 +1,300 @@
+;; CR6 phase 1's measurements (doc/core/SPEC.md §16.9; queue 679), kept so that the main host can run them over larger inputs.
+;; Light: nothing is built or run but the reader, the prototype encoding (arbace.kernel.enc) and the raising of c-sample.
+;;
+;;   arbace_tool -p test -m core.enc-measure trees LABEL DIR EXT EVERY   the reader's time, names, back-references in nodes
+;;   arbace_tool -p test -m core.enc-measure sizes LIST                  bytes with positions inline and apart; decode time
+;;   arbace_tool -p test -m core.enc-measure share LIST MIN              bytes with back-references (MIN bytes and more)
+;;   arbace_tool -p test -m core.enc-measure units DIR                   CR2 programs' units: distinct as they stand, normalized
+;;   arbace_tool -p test -m core.enc-measure edits ROOT                  one edit of c-sample.nodes: the units it moves
+;;
+;; LIST is a file of paths, one a line.
+(ns core.enc-measure
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as kc]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; trees
+
+
+
+(defn files [^String dir ^String ext every]
+  (let [all (->> (file-seq (java.io.File. dir))
+                 (filter #(.isFile ^java.io.File %))
+                 (filter #(.endsWith (.getName ^java.io.File %) ext))
+                 (map #(.getPath ^java.io.File %))
+                 sort vec)]
+    (vec (take-nth (long every) all))))
+
+(def eof (Object.))
+
+(defn read-all [^String text]
+  (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. text))]
+    (loop [acc (transient [])]
+      (let [x (read {:eof eof :read-cond :allow} r)]
+        (if (identical? x eof) (persistent! acc) (recur (conj! acc x)))))))
+
+;; hash-consing: every node an id; a collection's key its kind, its metadata's id and its children's ids. Positions
+;; (:line, :column) are counted and left out of the key, as a positions section apart from the tree would hold them.
+(def ^:dynamic ^java.util.HashMap *ids* nil)
+(def ^:dynamic ^java.util.HashMap *stats* nil)
+(def ^:dynamic ^java.util.HashSet *names* nil)
+(def ^:dynamic ^java.util.IdentityHashMap *ann* nil)
+
+(defn bump! [k ^long n] (.put *stats* k (+ (long (or (.get *stats* k) 0)) n)))
+(defn intern! [k] (or (.get *ids* k) (let [i (.size *ids*)] (.put *ids* k i) i)))
+
+(declare node)
+
+(defn meta-id [x]
+  (when-let [m (meta x)]
+    (let [m2 (dissoc m :line :column)]
+      (when (contains? m :line) (bump! :positions 1))
+      (when (seq m2) (bump! :metas 1) (first (node m2))))))
+
+(defn atom-key [x]
+  (cond (symbol? x) (do (bump! :symbols 1) [:sym (str x)])
+        (keyword? x) (do (bump! :keywords 1) [:kw (str x)])
+        (string? x) (do (bump! :strings 1) [:str x])
+        (instance? Long x) (do (bump! :ints 1) [:l x])
+        (integer? x) (do (bump! :bigints 1) [:N (str x)])
+        (instance? Double x) (do (bump! :doubles 1) [:d (str x)])
+        (char? x) (do (bump! :chars 1) [:c (str x)])
+        (or (true? x) (false? x) (nil? x)) (do (bump! :consts 1) [:k x])
+        :else (do (bump! :others 1) [:o (str (class x)) (pr-str x)])))
+
+(defn node
+  "[id size], a node's id and its count of nodes; kept in *ann* by identity for the collections."
+  [x]
+  (if (or (seq? x) (vector? x) (map? x) (set? x))
+    (or (.get *ann* x)
+        (let [kind (cond (seq? x) :list (vector? x) :vec (map? x) :map :else :set)
+              kids (if (map? x) (mapcat identity x) x)
+              rs (mapv node kids)
+              mid (meta-id x)
+              r [(intern! (into [kind mid] (map first rs))) (reduce + 1 (map second rs))]]
+          (bump! :colls 1)
+          (.put *ann* x r)
+          r))
+    (let [k (atom-key x)
+          mid (when (symbol? x) (meta-id x))]
+      (when (#{:sym :kw :str} (first k)) (.add *names* (second k)))
+      (bump! :atoms 1)
+      [(intern! (if mid [:with-meta (intern! k) mid] k)) 1])))
+
+;; what back-references would elide: a subtree already seen in the scope (a set of ids), of at least `min` nodes, its
+;; nodes counted as elided (a maximal one: its children are not visited)
+(defn elide [x ^java.util.HashSet seen ^long min-size acc]
+  (let [[id sz] (if (or (seq? x) (vector? x) (map? x) (set? x)) (.get *ann* x) [nil 1])]
+    (cond (nil? id) acc
+          (and (>= (long sz) min-size) (.contains seen id)) (-> acc (update :refs inc) (update :elided + sz))
+          :else (do (.add seen id)
+                    (reduce (fn [a k] (elide k seen min-size a)) acc (if (map? x) (mapcat identity x) x))))))
+
+(defn trees
+  "A tree's files (every EVERYth, sorted), bytes, top-level forms, today's reader's time, its atoms and distinct names, and
+  the nodes back-references would elide within a top-level form, a file and the tree."
+  [label dir ext every]
+  (let [fs (files dir ext every)
+        stats (java.util.HashMap.)
+        tree-names (java.util.HashSet.)
+        tree-seen (java.util.HashSet.)
+        z {:refs 0 :elided 0}
+        acc (atom {:unit z :file z :tree z})
+        bytes (atom 0) forms (atom 0) read-ns (atom 0) fails (atom []) file-names (atom 0) nodes (atom 0)]
+    (binding [*ids* (java.util.HashMap.) *stats* stats]
+      (doseq [f fs]
+        (let [text (slurp f)
+              t0 (System/nanoTime)
+              xs (try (read-all text) (catch Throwable e (swap! fails conj [f (.getMessage e)]) nil))
+              t1 (System/nanoTime)]
+          (when xs
+            (swap! bytes + (alength (.getBytes ^String text "UTF-8")))
+            (swap! read-ns + (- t1 t0))
+            (swap! forms + (count xs))
+            (let [fnames (java.util.HashSet.)]
+              (binding [*names* fnames *ann* (java.util.IdentityHashMap.)]
+                (doseq [x xs] (swap! nodes + (long (second (node x)))))
+                (swap! file-names + (.size fnames))
+                (.addAll tree-names fnames)
+                (swap! acc update :unit #(reduce (fn [a x] (elide x (java.util.HashSet.) 2 a)) % xs))
+                (let [seen (java.util.HashSet.)]
+                  (swap! acc update :file #(reduce (fn [a x] (elide x seen 2 a)) % xs)))
+                (swap! acc update :tree #(reduce (fn [a x] (elide x tree-seen 2 a)) % xs)))))))
+      {:label label :files (count fs) :bytes @bytes :forms @forms :read-ms (quot (long @read-ns) 1000000)
+       :fails (count @fails) :fail-sample (vec (take 3 @fails))
+       :nodes @nodes :distinct-nodes-tree (.size ^java.util.HashMap *ids*)
+       :names-distinct-per-file-sum @file-names :names-distinct-tree (.size tree-names)
+       :elision @acc
+       :counts (into (sorted-map) stats)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sizes
+
+(defn strip [x ^java.util.ArrayList ps]
+  (let [m (when (instance? arbace.lang.IMeta x) (meta x))
+        _ (when (contains? m :line) (.add ps [(:line m) (:column m 0)]))
+        m2 (not-empty (dissoc m :line :column))
+        y (cond (seq? x) (apply list (map #(strip % ps) x))
+                (vector? x) (mapv #(strip % ps) x)
+                (map? x) (into {} (map (fn [[k v]] [(strip k ps) (strip v ps)]) x))
+                (set? x) (into #{} (map #(strip % ps) x))
+                :else x)]
+    (if (instance? arbace.lang.IMeta y) (with-meta y (when m2 (strip m2 ps))) y)))
+(defn pos-bytes ^long [ps]
+  (let [e (java.io.ByteArrayOutputStream.)]
+    (enc/emit-varint! e (count ps))
+    (reduce (fn [^long last [l c]] (enc/emit-signed! e (- (long l) last)) (enc/emit-varint! e (long c)) (long l)) 0 ps)
+    (.size e)))
+(defn sizes
+  "The files of a list: their text, their encoding with positions as metadata, without them, the positions' section
+  estimated, and the read and decode times."
+  [list-file]
+  (let [tot (atom {:files 0 :text 0 :with-pos 0 :tree 0 :pos 0 :positions 0 :read 0 :dec 0})]
+    (doseq [f (line-seq (java.io.BufferedReader. (java.io.FileReader. ^String list-file)))]
+      (let [s (slurp f)
+            t0 (System/nanoTime) xs (enc/read-text f s) t1 (System/nanoTime)
+            ps (java.util.ArrayList.)
+            ys (mapv #(strip % ps) xs)
+            b (enc/encode ys)
+            t2 (System/nanoTime) zs (enc/decode b) t3 (System/nanoTime)]
+        (when (enc/difference ys zs) (throw (ex-info (str "differs: " f) {})))
+        (swap! tot #(-> % (update :files inc) (update :text + (alength (.getBytes ^String s "UTF-8")))
+                        (update :with-pos + (alength ^bytes (enc/encode xs)))
+                        (update :tree + (alength b)) (update :pos + (pos-bytes ps)) (update :positions + (.size ps))
+                        (update :read + (- t1 t0)) (update :dec + (- t3 t2))))))
+    (let [t @tot] (assoc t :read-ms (quot (long (:read t)) 1000000) :dec-ms (quot (long (:dec t)) 1000000)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; share
+
+(defn alone ^bytes [t x] (let [e (java.io.ByteArrayOutputStream.)] (enc/emit-value! e t x) (.toByteArray e)))
+(defn emit-shared! [^java.io.ByteArrayOutputStream e t ^java.util.HashMap seen ^long min-size x]
+  (let [b (alone t x) key (java.nio.ByteBuffer/wrap b)]
+    (if-let [i (and (>= (alength b) min-size) (.get seen key))]
+      (do (enc/emit-byte! e 17) (enc/emit-varint! e (long i)))
+      (do (cond
+            (and (or (seq? x) (vector? x)) (seq (meta x)))
+            (do (enc/emit-byte! e 12) (enc/emit-value! e t (meta x)) (emit-shared! e t seen min-size (with-meta x nil)))
+            (or (seq? x) (vector? x))
+            (do (enc/emit-byte! e (if (seq? x) 8 9)) (enc/emit-varint! e (count x)) (doseq [y x] (emit-shared! e t seen min-size y)))
+            :else (.write e b 0 (alength b)))
+          (when (>= (alength b) min-size) (.put seen key (.size seen)))))))
+(defn share
+  "The files of a list encoded with back-references (a subtree of min-size bytes or more met before: a tag and its
+  index) within a top-level form and within a file, against the plain encoding."
+  [list-file min-size]
+  (let [tot (atom {:files 0 :plain 0 :unit 0 :file 0})]
+    (doseq [f (line-seq (java.io.BufferedReader. (java.io.FileReader. ^String list-file)))]
+      (let [ys (mapv #(strip % (java.util.ArrayList.)) (enc/read-text f (slurp f)))
+            size (fn [scope]
+                   (let [t (enc/new-table) body (java.io.ByteArrayOutputStream.) out (java.io.ByteArrayOutputStream.)
+                         fs (java.util.HashMap.)]
+                     (doseq [y ys] (emit-shared! body t (if (= scope :file) fs (java.util.HashMap.)) min-size y))
+                     (enc/emit-table! out t) (+ (.size out) (.size body))))]
+        (swap! tot #(-> % (update :files inc) (update :plain + (alength ^bytes (enc/encode ys)))
+                        (update :unit + (size :unit)) (update :file + (size :file))))))
+    @tot))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; units
+
+(defn sha ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and 0xff (long %))) d))))
+(defn attrs-of [op] (:attrs (k/op-opts op)))
+(defn names [forms]
+  (let [fns (into {} (for [o forms :when (and (k/op? o) (= 'core.func (k/op-name o)))] [(:fn (attrs-of o)) (:sym_name (attrs-of o))]))
+        data (reduce (fn [m o] (if (and (k/op? o) (= 'flat.data (k/op-name o)))
+                                 (update m (:static (attrs-of o)) str (:offset (attrs-of o)) ":" (:bytes (attrs-of o)) ";") m)) {} forms)
+        sts (into {} (for [o forms :when (and (k/op? o) (= 'flat.static (k/op-name o)))]
+                       (let [a (attrs-of o) n (:static a)]
+                         [n (or (:name a) (str "anon:" (:size a) ":" (:align a) ":" (:ro a) ":" (sha (str (get data n)))))])))]
+    {:fn fns :static sts}))
+(defn normalize [op {fns :fn sts :static}]
+  (let [ids (java.util.HashMap.)
+        nid (fn [i] (or (.get ids i) (let [n (inc (.size ids))] (.put ids i n) n)))
+        walk (fn walk [x]
+               (cond
+                 (k/op? x) (let [[_ res nm opnds & kvs] x
+                                 kvs (->> (partition 2 kvs)
+                                          (remove #(= :loc (first %)))
+                                          (mapcat (fn [[kk v]]
+                                                    [kk (case kk
+                                                          :id (nid v)
+                                                          :from (mapv nid v)
+                                                          :attrs (cond-> v
+                                                                   (contains? v :fn) (update :fn #(get fns % [:unresolved %]))
+                                                                   (contains? v :static) (update :static #(get sts % [:unresolved %])))
+                                                          :regions (mapv walk v)
+                                                          v)])))]
+                             (apply list 'op res nm opnds kvs))
+                 (and (seq? x) (= 'region (first x))) (apply list 'region (map walk (rest x)))
+                 (and (seq? x) (= 'block (first x))) (let [ps (k/block-pairs x) ops (k/block-ops x)]
+                                                       (apply list 'block (nth x 1) (nth x 2)
+                                                              (concat (mapcat (fn [[kk v]] [kk (case kk :id (nid v) :from (mapv nid v) v)]) ps)
+                                                                      (map walk ops))))
+                 :else x))]
+    (walk op)))
+(defn units
+  "Every .core unit of DIR (a CR2 program) split into its top-level operations, keyed as they stand and normalized."
+  [dir]
+  (let [raw (java.util.HashMap.) norm (java.util.HashMap.) nm-keys (java.util.HashSet.)
+        tot (atom {:programs 0 :text 0 :units 0 :read-ms 0 :dec-ms 0 :enc 0 :enc-units 0 :hash-ms 0 :norm-ms 0 :unresolved 0})]
+    (doseq [f (sort (.list (java.io.File. ^String dir))) :when (.endsWith ^String f ".core")]
+      (let [s (slurp (str dir "/" f))
+            t0 (System/nanoTime) xs (k/read-forms s) t1 (System/nanoTime)
+            b (enc/encode xs) t2 (System/nanoTime) _ (enc/decode b) t3 (System/nanoTime)
+            forms (vec (rest xs)) nms (names forms)
+            t4 (System/nanoTime)
+            ns (mapv #(normalize % nms) forms)
+            t5 (System/nanoTime)
+            ks (mapv (fn [o n] [(sha (k/pr-data o)) (sha (k/pr-data n))]) forms ns)
+            t6 (System/nanoTime)
+            per-unit (reduce + (map #(alength ^bytes (enc/encode [%])) ns))]
+        (doseq [[r n] ks] (.put raw r (inc (long (or (.get raw r) 0)))) (.put norm n (inc (long (or (.get norm n) 0)))))
+        (swap! tot #(-> % (update :programs inc) (update :text + (count s)) (update :units + (count forms))
+                        (update :read-ms + (quot (- t1 t0) 1000000)) (update :dec-ms + (quot (- t3 t2) 1000000))
+                        (update :enc + (alength b)) (update :enc-units + per-unit)
+                        (update :norm-ms + (quot (- t5 t4) 1000000)) (update :hash-ms + (quot (- t6 t5) 1000000))
+                        (update :unresolved + (count (filter (fn [n] (re-find #":unresolved" (k/pr-data n))) ns)))))
+        (binding [*out* *err*] (println f (count forms) "units" (count s) "bytes"))))
+    (assoc @tot :distinct-raw (.size raw) :distinct-norm (.size norm))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; edits
+
+(defn edit-units [^String text]
+  (let [cmds (kc/read-program text)
+        {:keys [forms]} (kc/raise cmds "c-sample.nodes" {:crop :c :nodes "c-sample"})
+        nms (names forms)]
+    {:raw (mapv k/pr-data forms) :norm (mapv #(k/pr-data (normalize % nms)) forms)}))
+(defn moved [a b] (let [sa (frequencies a)] (count (remove #(pos? (long (get sa % 0))) b))))
+(defn edits
+  "c-sample.nodes edited three ways, raised, split; the units each edit moves, as they stand and normalized."
+  [root]
+  (let [t (slurp (str root "/test/core/kernel/c-sample.nodes"))
+        base (edit-units t)
+        edits {"e1: twice's constant 2 made (1 + 1), two operations more"
+               (str/replace-first t "(i 2))))]))" "(bin \"add\" \"i32\" (i 1) (i 1)))))]))")
+               "e2: a static inserted before the first function (a new index, no index shifted)"
+               (str/replace-first t "(data 4 0" "(static 5 4 4 0 \"[0 \\\"extra\\\"]\")\n(data 4 0")
+               "e3: the static greeting's index 1 and counter's 3 swapped (a link order changed)"
+               (-> t (str/replace "(static 1 " "(static X ") (str/replace "(static 3 " "(static 1 ") (str/replace "(static X " "(static 3 ")
+                   (str/replace "(g 1)" "(g X)") (str/replace "(g 3)" "(g 1)") (str/replace "(g X)" "(g 3)"))}]
+    (into [[:units (count (:raw base))]]
+          (for [[nm e] edits]
+            (let [v (edit-units e)]
+              [nm {:units (count (:raw v)) :raw-moved (moved (:raw base) (:raw v)) :norm-moved (moved (:norm base) (:norm v))}])))))
+
+(defn -main [& [verb & args]]
+  (case verb
+    "trees" (let [[label dir ext every] args] (prn (trees label dir ext (Long/parseLong every))))
+    "sizes" (prn (sizes (first args)))
+    "share" (prn (share (first args) (Long/parseLong (second args))))
+    "units" (prn (units (first args)))
+    "edits" (doseq [r (edits (first args))] (prn r))
+    (do (println "usage: core.enc-measure trees LABEL DIR EXT EVERY | sizes LIST | share LIST MIN | units DIR | edits ROOT") (System/exit 2))))

@@ -1,0 +1,44 @@
+#!/bin/bash
+# The core's boundary (doc/core/SPEC.md §20) built outside Arbace's executable, as bin/lib/core/flat-build builds tools/flatrun: the
+# Go forms of go/arbace/{crt,ci,emu,x86i,cix86,a64i,coreflat,corebound,clib,clib/bzip2,libm,gomath,scm,coremanaged,oi,coreocaml,coreworlds} printed by repr/go (lines layout) into the
+# module .tmp/core-bound/go (module arbace), tools/boundrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a private
+# GOCACHE) into .tmp/core-bound/boundrun: one executable holding CR3's evaluator, ci (the oracle and today's bridge, clib), si's
+# runtime (arbace/scm) and the boundary between them. Keyed: .tmp/core-bound/key holds the digest of what the build is made from;
+# --ensure keeps the build when the key is the checkout's.
+# Usage: bin/core-kernel bound-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-bound
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+# coreflat links a64i (queue 682); scm the libm port and the vendored math (queue 675); coreworlds oi's machine and its evaluator (§36)
+pkgs="crt ci emu x86i cix86 a64i coreflat corebound clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi coreocaml coreworlds"
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+key() {
+  (cd "$root" && {
+     { for p in $pkgs; do find "go/arbace/$p.ae" -type f; find "go/arbace/$p" -maxdepth 1 -type f; done
+       find tools/boundrun bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go bin/lib/core/bound-build -type f; } \
+       2>"$TMPDIR/bound-key.err" | LC_ALL=C sort -u | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/bound-key.err")"; } | sha256sum | cut -c1-64)
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/boundrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/bound-key.err")" = "$(key)" ]; then
+    echo "kept $out/boundrun (its key the checkout's)"; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel bound-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+rm -rf "$out/go"; mkdir -p "$out/go/boundrun"
+printf 'module arbace\n\ngo 1.27\n' > "$out/go/go.mod"
+for p in $pkgs; do
+  mkdir -p "$out/go/$p"
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$out/go/$p" > "$out/print-${p//\//-}.log" 2>&1 \
+    || { cat "$out/print-${p//\//-}.log" >&2; exit 1; }
+done
+rm -f "$out"/go/*/*_test.go
+cp "$root"/tools/boundrun/*.go "$out/go/boundrun/"
+(cd "$out/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$out/boundrun" ./boundrun)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/boundrun"

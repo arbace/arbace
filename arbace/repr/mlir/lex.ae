@@ -186,12 +186,20 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the parser's state: a mutable array [text kind start end prev-end items aliases line-starts ...]
 
+(def ^:private ^ThreadLocal open-levels
+  "The levels open on this thread, every state's (queue 847's review, L5): a state made while another parses (a format's
+  re-parse of a type's text, attrs' state-at) starts at the levels open, so that a re-parse nests on its caller's count as
+  it does on its stack. nil (none) outside a parse."
+  (ThreadLocal.))
+
+(defn open-now "The levels open on this thread (open-levels; 0 outside a parse)." ^long [] (long (or (.get open-levels) 0)))
+
 (defn state
   "A parser state over the text `s`, at its first token. Beside the token, the custom syntax's context (ML4,
   arbace.repr.mlir.asm): the default-dialect stack (ParserState::defaultDialectStack, \"builtin\" at the top level), the
   aliases' values and the stack of the custom operations being parsed."
   [^String s]
-  (let [a (object-array 16)
+  (let [a (object-array 18)
         t (next-token s 0)]
     (aset a 0 s) (aset a 1 (t 0)) (aset a 2 (t 1)) (aset a 3 (t 2)) (aset a 4 (Long/valueOf 0))
     (aset a 5 (java.util.ArrayList.))
@@ -200,6 +208,8 @@
     (aset a 10 (doto (java.util.ArrayList.) (.add "builtin")))
     (aset a 11 (java.util.HashMap.)) (aset a 12 (java.util.HashMap.))
     (aset a 13 (java.util.ArrayList.))
+    ;; the levels open (queue 847): this thread's, a state made inside another's parse nesting on its count
+    (aset a 15 (Long/valueOf (open-now)))
     a))
 
 (defn text ^String [^objects st] (aget st 0))
@@ -217,6 +227,10 @@
 (defn op-frames "The stack of the custom operations being parsed (arbace.repr.mlir.asm's frames)." ^java.util.ArrayList [^objects st] (aget st 13))
 (defn ssa-scopes "The SSA name scopes (arbace.repr.mlir.names), nil until the reader makes them (queue 633, P9)." [^objects st] (aget st 14))
 (defn set-ssa-scopes! [^objects st s] (aset st 14 s))
+(defn alias-memo
+  "The state's memo of its aliases' expansions (slot 17; names/canon's, after-tag 194), made when first asked for."
+  ^java.util.HashMap [^objects st]
+  (or (aget st 17) (let [m (java.util.HashMap.)] (aset st 17 m) m)))
 
 (defn line-col
   "The 1-based [line column] of offset `pos` in `s`."
@@ -286,6 +300,176 @@
   [^objects st ^long pos]
   (aset st 4 (Long/valueOf pos))
   (set-token! st (next-token (text st) pos)))
+
+;; the parse's nesting bound (queue 847, after-tag 74; doc/mlir/SPEC.md §5): slot 15 of the state, the levels open
+
+(defn max-nest-of
+  "REPR_MLIR_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal :max-nest naming the
+  variable (as repr/llvm's, queue 842's review L2)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "mlir: REPR_MLIR_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:mlir/refused :max-nest})))))
+
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound (queue 847, after-tag 74): a region's body (generic/parse-region-body, the generic and the
+  custom forms' regions), an attribute and a type (builtin/parse-attr, parse-type), a location, a dense literal's nested
+  lists and complex elements, an affine expression's operand and operator chains, and LLVM's types (dispatch-parse) each
+  open one level; past MAX-NEST's 1,000 the parse is refused by name, ex-data {:mlir/refused :nest} (never an :mlir/error:
+  MLIR has no such error), unless REPR_MLIR_MAX_NEST names another (the REPR_ family, which bin/gate drops from its
+  steps). The bound only refuses: a text it reads reads to the same forms. The corpus nests 19 brackets deep at most and
+  an affine map chains 26 operators; the evaluated reader stopped at the evaluator's StackOverflowError, and a compiled one
+  would die of Go's."
+  (if-let [v (System/getenv "REPR_MLIR_MAX_NEST")] (max-nest-of v) 1000))
+
+(defn refuse-nest!
+  "The refusal :nest, the parse `d` levels deep, at `pos`."
+  [^objects st ^long d ^long pos]
+  (let [[l c] (line-col (text st) pos)]
+    (throw (ex-info (str l ":" c ": the parse nests " d " deep, past MAX-NEST (" *max-nest* ")")
+                    {:mlir/refused :nest :depth d :max-nest *max-nest* :at pos :line l :col c}))))
+
+(defn alias-at
+  "Where the alias `x` is used in the state's text: its form's :mlir/at (builtin/parse-extended's), when the text has it
+  there (a form read again from another text, format's re-parses, keeps that text's); the current token's start else."
+  ^long [^objects st x]
+  (let [at (:mlir/at (meta x)) s (text st)]
+    (if (and at (.regionMatches s (inc (long at)) ^String (second x) 0 (.length ^String (second x))))
+      (long at)
+      (tstart st))))
+
+(defn refuse-alias-chain!
+  "The refusal of a chain of aliases longer than MAX-NEST links by name, ex-data {:mlir/refused :alias-chain}: the alias
+  `used`, at its use in the parser state `st`; `st` nil (a printer, a walk over read forms): no place."
+  [st used]
+  (let [pos (when st (alias-at st used)) [ln c] (when st (line-col (text st) pos))]
+    (throw (ex-info (str (when st (str ln ":" c ": ")) "an alias chain of more than MAX-NEST (" *max-nest* ") links ("
+                         (if (= 'type-alias (first used)) "!" "#") (second used) ")")
+                    (cond-> {:mlir/refused :alias-chain :links (inc (long *max-nest*)) :max-nest *max-nest*}
+                      st (assoc :at pos :line ln :col c))))))
+
+(defn alias-end
+  "`x` seen through its aliases, the one resolver of every path (after-tag 193): an alias whose value is another alias
+  (`!t2 = !t1`) followed in a loop, the last one's value; a form that is no alias, or one with no value, as it is. `kind`
+  the aliases followed, type-alias or attr-alias, nil both; `value-of` (fn [alias-form] its value, nil when undefined),
+  `st` the parser state of a refusal's place, nil without one. The paths each had their own loop, which stopped silently
+  after 1, 16, 32 or 64 links, so that a valid text got a wrong error or a wrong one passed; a chain cannot cycle in a text
+  (an alias is defined before its use), and past MAX-NEST links it is refused (refuse-alias-chain!). It costs no stack, but
+  each lookup walks it."
+  [x kind value-of st]
+  (loop [v x n 0]
+    (let [h (when (seq? v) (first v))]
+      (if (and (or (= 'type-alias h) (= 'attr-alias h)) (or (nil? kind) (= kind h)))
+        (let [w (value-of v)]
+          (cond (nil? w) v
+                (< n (long *max-nest*)) (recur w (inc n))
+                :else (refuse-alias-chain! st x)))
+        v))))
+
+(defn- alias-value-in [^objects st v]
+  (.get (if (= 'type-alias (first v)) (type-alias-values st) (attr-alias-values st)) (second v)))
+
+(defn resolve-alias "alias-end of a type or an attribute, the aliases defined so far in the parser state `st`." [st x]
+  (alias-end x nil #(alias-value-in st %) st))
+
+(def ^:dynamic *alias-scope*
+  "The aliases a form is seen through where no parser state is at hand (task 876): nil, or [value-of st] as alias-end takes
+  them, bound by the reader to its section's state (generic/parse-section) and by the printer to the section's definitions
+  (asm/section-items), so that the helpers which look at a type or an attribute (ops/common's shaped-type?, element-type,
+  ..., llvm's compatible-type?, asm's accessors) see an alias's value while the forms keep the alias as written (the user,
+  2026-12-08: MLIR's forms stay faithful)."
+  nil)
+
+(defn alias-scope "*alias-scope*'s value for the parser state `st`." [st] [#(alias-value-in st %) st])
+
+(defn seen
+  "`x` seen through its aliases in *alias-scope* (alias-end, a chain past MAX-NEST refused by name), as it is outside one or
+  when it is no alias."
+  [x]
+  (if (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h))))
+    (if-let [s *alias-scope*] (alias-end x nil (nth s 0) (nth s 1)) x)
+    x))
+
+(defn expand-aliases
+  "`x` with every alias in it replaced by its value, throughout, the one expansion of every walk over forms (task 876,
+  after-tag 219 and 220): `value-of` (fn [alias-form] its value, nil when undefined), a chain of aliases followed by
+  alias-end (past MAX-NEST refused by name); `undefined` (fn [alias-form]) what an alias with no value becomes (it may
+  throw); `pre`, when given, (fn [form expand]) applied to each list before its parts are walked (an opaque body's aliases:
+  print/opaque-aliases-expanded), `expand` expanding a form there. An alias's expansion is made once a call and shared, so
+  that `!tN = tuple<!tN-1, !tN-1>` costs its definitions, not its tree (after-tag 194's shape); the levels inside the
+  aliases' expansions are counted, a chain of aliases each wrapping the last refused by name past MAX-NEST
+  (:mlir/refused :nest; the walks recursed on it and overflowed between 3,000 and 6,000, 219), a memo's hit charging its
+  height. The forms' metadata kept; a part that holds no alias kept identical."
+  ([x value-of undefined] (expand-aliases x value-of undefined nil))
+  ([x value-of undefined pre]
+   (let [memo (java.util.HashMap.)
+         deep! (fn [^long d] (throw (ex-info (str "an alias's expansion nests " d " deep, past MAX-NEST (" *max-nest* ")")
+                                             {:mlir/refused :nest :depth d :max-nest *max-nest*})))
+         alias? (fn [x] (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h)))))
+         ;; [form height]; d nil outside an alias's expansion, else the levels inside expansions so far
+         walk (fn walk [x d]
+                (when (and d (> (long d) (long *max-nest*))) (deep! d))
+                (let [d1 (when d (inc (long d)))
+                      parts (fn [xs] (let [rs (mapv #(walk % d1) xs)] [(mapv first rs) (inc (long (reduce max 0 (map second rs))))]))]
+                  (cond (alias? x)
+                        (let [k [(first x) (second x)]
+                              e (or (.get memo k)
+                                    (let [v (alias-end x nil value-of nil)
+                                          e (if (alias? v) [(undefined v) 0] (walk v (or d 0)))]
+                                      (.put memo k e) e))
+                              dd (+ (long (or d 0)) (long (second e)))]
+                          (when (> dd (long *max-nest*)) (deep! dd))
+                          e)
+                        (seq? x) (let [x (if pre (pre x (fn [y] (first (walk y d)))) x) [ys h] (parts x)]
+                                   [(if (every? true? (map identical? ys x)) x (with-meta (apply list ys) (meta x))) h])
+                        (vector? x) (let [[ys h] (parts x)] [(if (every? true? (map identical? ys x)) x (with-meta ys (meta x))) h])
+                        (map? x) (let [ks (keys x) vs (vals x) [ys h] (parts vs)]
+                                   [(if (every? true? (map identical? ys vs)) x (into (empty x) (map vector ks ys))) h])
+                        :else [x 0])))]
+     (first (walk x nil)))))
+
+(defn seen-all
+  "`x` with every alias in it seen through (expand-aliases in *alias-scope*; an undefined one as it is), throughout: what
+  MLIR's uniqued type or attribute is, to compare two forms as Type's and Attribute's operator== compare them (task 876)."
+  [x]
+  (if-let [s *alias-scope*] (expand-aliases x (nth s 0) identity) x))
+
+(defn resolve-type-alias "alias-end of a type in the parser state `st`." [st t] (alias-end t 'type-alias #(alias-value-in st %) st))
+(defn resolve-attr-alias "alias-end of an attribute in the parser state `st`." [st a] (alias-end a 'attr-alias #(alias-value-in st %) st))
+
+(defn nest-in!
+  "w levels deeper (one by default; a level's charge, below): past *max-nest*, the refusal :nest at the current token."
+  ([^objects st] (nest-in! st 1))
+  ([^objects st ^long w]
+   (let [d (+ (long (or (aget st 15) 0)) w)]
+     (when (> d (long *max-nest*)) (refuse-nest! st d (tstart st)))
+     (aset st 15 (Long/valueOf d))
+     (.set open-levels (Long/valueOf d))
+     nil)))
+
+(defn nest-out!
+  "w levels back (one by default)."
+  ([^objects st] (nest-out! st 1))
+  ([^objects st ^long w]
+   (let [d (- (long (aget st 15)) w)]
+     (aset st 15 (Long/valueOf d))
+     (.set open-levels (Long/valueOf d))
+     nil)))
+
+(defmacro nested
+  "BODY one level deeper in the state ST (nest-in!), the level given back however BODY ends."
+  [st & body]
+  `(let [st# ~st] (nest-in! st#) (try ~@body (finally (nest-out! st#)))))
+
+(defmacro charged
+  "BODY W levels deeper in the state ST: a level charged its evaluated cost (queue 847's review, H1, as 835 charges
+  syntax-quote's levels). The evaluator stops at MAX_DEPTH's 10,000 nested evaluated calls; a level that costs E of them
+  is charged at least E / 5, so that every kind is refused by name at half the depth where the stack would run out or
+  less (doc/mlir/SPEC.md §5's table)."
+  [st w & body]
+  `(let [st# ~st w# (long ~w)] (nest-in! st# w#) (try ~@body (finally (nest-out! st# w#)))))
 
 (defn is? [^objects st k] (identical? k (kind st)))
 (defn kw? "The current token is the keyword `w`." [^objects st ^String w]
@@ -370,6 +554,31 @@
             \" (let [t (lex-string s j (inc j) n)] (if (= :error (t 0)) [:error j (t 3)] (recur (long (t 2)))))
             \u0000 [:error j "unexpected nul or EOF in pretty dialect name"]
             (recur (inc j))))))))
+
+(defn body-end-in
+  "dialect-body-end for the state st's text, from i: each `<`, `[`, `(` or `{` inside a body a scan passes kept with its end
+  in the state (slot 16), so that a dialect symbol nested in another's body is not scanned again (queue 847's review: a
+  million nested `!llvm.array<` scanned its rest at each level, 141 s evaluated before the bound refused it)."
+  [^objects st ^long i]
+  (let [^java.util.HashMap m (or (aget st 16) (let [m (java.util.HashMap.)] (aset st 16 m) m))]
+    (if-let [e (.get m (Long/valueOf i))]
+      e
+      (let [s (text st) n (.length s) stack (java.util.ArrayDeque.) at (java.util.ArrayDeque.)]
+        (loop [j i]
+          (if (>= j n)
+            (dialect-body-end s i)
+            (let [c (.charAt s (int j))]
+              (case c
+                (\< \[ \( \{) (do (.push stack c) (.push at (Long/valueOf j)) (recur (inc j)))
+                \- (recur (if (= 0x3e (ch s (inc j) n)) (+ j 2) (inc j)))
+                (\> \] \) \}) (let [want (case c \> \< \] \[ \) \( \} \{)]
+                                (if (or (.isEmpty stack) (not= want (.peek stack)))
+                                  (dialect-body-end s i)
+                                  (do (.pop stack) (.put m (.pop at) (Long/valueOf (inc j)))
+                                      (if (.isEmpty stack) (Long/valueOf (inc j)) (recur (inc j))))))
+                \" (let [t (lex-string s j (inc j) n)] (if (= :error (t 0)) (dialect-body-end s i) (recur (long (t 2)))))
+                \u0000 (dialect-body-end s i)
+                (recur (inc j))))))))))
 
 (defn tokens
   "The lexical level: the text's tokens [KIND START END], in order, a dialect symbol's `<...>` body (a `#` or `!` identifier
