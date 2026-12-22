@@ -146,4 +146,68 @@ public class FxOrderFinally {
     for (int i = 0; i < 9; i++) { try { if (i == 1) continue; if (i == 3) break; p("b"); } finally { p(i); } switch (i) { case 0: continue; case 2: p("two"); break; default: p("no"); } p("e"); } return end();
   }
   public static String tNoCondition() { for (int i = 0; ; i++) { try { if (i < 2) continue; if (i == 3) break; p("b"); } finally { p(i); } p("e"); } return end(); }
+
+  // an update that unboxes may throw, and one that runs a call may throw what it does not declare: no catch of the body takes either
+  static Integer box = 1;
+  public static String tUnboxAssign() {
+    Integer b = 1; try { for (int i = 0; i < 3; i = b) { try { b = null; if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tUnboxPlus() {
+    Integer b = null; try { for (int i = 0; i < 3; i += b) { try { if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tUnboxField() {
+    box = null; try { for (int i = 0; i < 3; i += box) { try { if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  static class Checked extends Exception { }
+  @SuppressWarnings("unchecked") static <T extends Throwable> void raise(Throwable t) throws T { throw (T) t; }
+  static int undeclared() { FxOrderFinally.<RuntimeException>raise(new Checked()); return 1; }
+  static void declares(int i) throws Checked { if (i > 9) throw new Checked(); }
+  public static String tUpdateThrowsUndeclared() {
+    try { for (int i = 0; i < 3; i += undeclared()) { try { declares(i); if (i < 9) continue; } catch (Checked e) { p("caught"); break; } } } catch (Throwable e) { p(e instanceof Checked ? "C" : "no"); } return end();
+  }
+
+  // the update runs when the monitor a continue left is free again (14.19)
+  static final Object LOCK = new Object();
+  public static String tMonitorFree() {
+    for (int i = 0; i < 3; p("h" + Thread.holdsLock(LOCK)), i++) { synchronized (LOCK) { if (i < 2) continue; p("in"); } p("e"); } return end();
+  }
+  public static String tMonitorFreeLabelled() {
+    o: for (int i = 0; i < 2; p("h" + Thread.holdsLock(LOCK)), i++) { for (int j = 0; j < 2; j++) { synchronized (LOCK) { if (j == 1) continue o; } } } return end();
+  }
+  public static String tResourcesAlone() {
+    for (int i = 0; i < 3; i += step("u")) { try (Res r = new Res(i); Res q = new Res(i + 10)) { if (i == 1) continue; p("b"); } p("a"); } return end();
+  }
+
+  // the program's own labels by the name of the converter's (for_body): around the loop, a block's, within it; two such loops
+  static Object nx(Object x, int n) { p("nx" + n); return n < 3 ? x : null; }
+  public static String tLabelOfLoop() {
+    int n = 0;
+    for_body: for (int i = 0; i < 3; i += step("U")) {
+      for (Object y = "u"; y instanceof String u; y = nx(u, n), n++) { try { if (n == 1) break for_body; if (n < 9) continue; p("no"); } finally { p("g" + n); } p("t"); }
+      p("e");
+    }
+    return end();
+  }
+  public static String tLabelOfBlock() {
+    int n = 0;
+    for_body: { for (Object y = "u"; y instanceof String u; y = nx(u, n), n++) { try { if (n == 1) break for_body; if (n < 9) continue; p("no"); } finally { p("g" + n); } p("t"); } p("no"); }
+    return end();
+  }
+  public static String tLabelWithin() {
+    int n = 0;
+    o: for (Object x = "s"; x instanceof String t; x = nx(t, n), n++) {
+      for_body: for (int i = 0; i < 2; i++) { try { if (n == 1) continue o; if (n == 0) continue for_body; } finally { p("f" + n + i); } p("i"); }
+      p("e");
+    }
+    return end();
+  }
+  public static String tPatternForInAnother() {
+    int n = 0;
+    for (Object x = "s"; x instanceof String t; x = nx(t + n, n), n++) {
+      int k = 0;
+      try { for (Object y = t; y instanceof String u; y = nx(u, k), k++) { try { if (k == 1) continue; p("b" + u); } finally { p("g" + k); } p("i"); } if (n == 1) continue; p("m"); } finally { p("f" + n); }
+      p("e");
+    }
+    return end();
+  }
 }

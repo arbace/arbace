@@ -159,4 +159,33 @@ public class FxOrderAssign {
     try { p.vf = i("x", 5); } catch (RuntimeException e) { i(e.getClass().getSimpleName(), 0); }
     try { p.f += i("y", 5); } catch (RuntimeException e) { i(e.getClass().getSimpleName(), 0); } return all() + r;
   }
+
+  // the array is read before an index that reassigns it without a call, new or = of its own (15.26.2): a class's initialization, a
+  // string made of an object, a record pattern's accessor
+  static int[] other = {10, 20, 30};
+  static void takeother() { a = other; }
+  static class First { static int at; static { at = 1; takeother(); } }
+  static class Second { static int at; static { at = 1; takeother(); } }
+  static class Third { static final int AT = 1; static { takeother(); } }
+  static class Named { public String toString() { takeother(); return "t"; } }
+  record Point(int x) { public int x() { takeother(); return x; } }
+  static String both(int[] old) { String r = old[0] + "" + old[1] + old[2] + " " + other[0] + other[1] + other[2]; other = new int[] {10, 20, 30}; return end() + r; }
+  public static String tIndexInitializes() { reset(); int[] old = a; a[First.at] += 5; return both(old); }
+  public static String tIndexInitializesInc() { reset(); int[] old = a; int v = a[Second.at]++; return v + " " + both(old); }
+  public static String tIndexConstant() { reset(); a[Third.AT] += 5; return all(); }
+  public static String tIndexToString() { reset(); int[] old = a; Named t = new Named(); a[("" + t) == null ? 1 : 0] += 5; return both(old); }
+  public static String tIndexToStringAssigned() { reset(); int[] old = a; Named t = new Named(); String q = "q"; a[(q += t) == null ? 1 : 0] -= 5; return q + both(old); }
+  public static String tIndexRecordPattern() { reset(); int[] old = a; Object x = new Point(2); a[x instanceof Point(int y) ? y : 0] += 5; return both(old); }
+  public static String tIndexOfLiterals() {
+    reset(); Object x = null; int y = 2; a[x == null ? 1 : 0] += 5; a[x != null ? 1 : y]++; int v = a[x == null ? 0 : 1]--; --a[x == null ? y > 1 ? 2 : 1 : 0]; return all() + v;
+  }
+  // an array no index can change is read in its place
+  static final int[] kept = {1, 2, 3};
+  public static String tIndexOfKept() { kept[i("i", 1)] += i("v", 4); int[] b = {1, 2}; b[i("j", 1)]++; return end() + kept[1] + b[1]; }
+  // an int shifted by a long: the distance's low five bits (15.19)
+  static int shifted;
+  public static String tShiftByLong() {
+    shifted = -8; shifted >>>= 1L << 32 | 1; int l = 3; long d = (1L << 33) + 2; l <<= d; int r = -100 >> d; short h = -9; h >>= d; long q = 1L << d;
+    return shifted + " " + l + " " + r + " " + h + " " + q + " " + (5 << 0x100000001L);
+  }
 }
