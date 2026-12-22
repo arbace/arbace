@@ -801,3 +801,16 @@ non-author review found one wrong output (two function literals on one line whos
 runtime.Caller, both cured with a mutant each; 38 controls. Built as recommended, not ruled: issue29504 refused by name; two types under one name and
 line refused rather than keyed by column. go-run-sample passed at the tip on arm64 with main at 5e6e15c54 (0 failed). One merge commit has no trailers
 (227e39814). Owed: core-go-run-sample and one whole go --run at the final head.
+
+## 2026-12-22 13:23 UTC: clj-links-1222 lands
+
+clj-links-1222 (1340afe81; doc/core/SPEC.md §33.9): the core's Clojure emitter makes c2j's links. With ARBACE_C2J_CORE (off by default) c2j's back
+end takes a source's units from the core: 34 sources of arbace/, 2,772 units, none left to c2j, and their 18,512 linked call sites are equal to
+c2j's own in caller, variable, arity, signature, conversion, bindings and guard. The non-author review on the Mac found that c2j with the switch off
+no longer wrote main's program (F1: an argument's code left the package graph, so a link could close a Go import cycle) and a function declared
+and never defined (F2); it also saw that the first comparison ignored conversions and bindings. The wider one (`bin/core-kernel clojure-emit
+--links`) found three more faults, all in the core's emitter: a value left unboxed, a call linked that c2j does not link, two sites under one
+number. All fixed, with fixtures (test/core/clojure/linkcycle, links.ae) that failed first. With the switch off the 34 sources' trees are main's but
+for c2j.emit's and c2j.main's own. Census: 2,008 of 2,008 forms in 36 namespaces, 20 controls. CLJE-1 to CLJE-15 are built as recommended, not ruled.
+Owed: a whole go-build, the fixpoint and j2g-edge at the final head (c2j's source changed). Next: the first namespaces from the core run as
+compiled Go (clj-run-1222).
