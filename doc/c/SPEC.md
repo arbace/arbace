@@ -2430,6 +2430,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   mapping and the start of the next (`MAP_FIXED` at its end) reads and writes both, as the machine does page by page; a byte
   of the access no mapping holds, or a read-only one for a store, traps there (the 12-22 sweep's row 21: crt's memory faulted
   at the access's first byte, mmap-straddle-run).
+- **A fault a handler cures**: a synchronous SIGSEGV goes to the program's handler at the first byte of the access no mapping
+  holds; when the handler returns the access is made again once, as Linux reruns the instruction, so a handler that maps the
+  page cures it (the 12-22 sweep's row 23, segv-cure-run); a second fault there ends the run, where Linux would call the
+  handler again forever. A store across two pages writes nothing before its fault.
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs

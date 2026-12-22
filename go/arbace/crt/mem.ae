@@ -151,21 +151,29 @@
       (when (== n 0)
         (return nil))
 
-      (let [b (make (slice byte) n)
-            ^int o 0]
-        (range [_ q (.span m a n false)]
-          (copy (subslice b o) q)
-          (set! o (+ o (len q))))
-        (return b)))
+      (let [ps (.span m a n false)]
+        (when (== (len ps) 1) ; one slab's after a handler mapped it (span's retry)
+          (return (aget ps 0)))
+
+        (let [b (make (slice byte) n)
+              ^int o 0]
+          (range [_ q ps]
+            (copy (subslice b o) q)
+            (set! o (+ o (len q))))
+          (return b))))
 
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
 
 
 
-^{:go/end 152} (go/method W "W is the bytes [a, a+n) for writing.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+^{:go/end 152} (go/method W "W is the bytes [a, a+n) for writing: one writable slab's (after a handler mapped them: span's retry); across two\nmappings a fault at a (Store*, Move and Fill write across them).\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
   (let [d (.w m a n)]
     (when (and (== d nil) (!= n 0))
+      (let [ps (.span m a n true)]
+        (when (== (len ps) 1)
+          (return (aget ps 0))))
+
       (fault a))
 
     d))
@@ -178,23 +186,34 @@
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
 
-(go/method span "span is the pieces of [a, a+n) the adjacent slabs that hold them hold, in order (an access across two mappings, which\nthe machine makes byte by byte through its pages: the 12-22 sweep's row 21, an 8-byte store and load at the end of one\nmapping and the start of the next); it faults at the first byte no slab holds, or no writable one when w.\n" ^{:tag (slice (slice byte))} [^{:tag (* Mem)} m ^uint64 a ^uint64 n ^bool w]
-  (let [^{:tag (slice (slice byte))} out (zero (slice (slice byte)))
-        e (+ a n)
-        ^uint64 p a
-        ^uint64 nx a]
-    (when (< e a)
-      (fault a))
+(go/method span "span is the pieces of [a, a+n) the adjacent slabs that hold them hold, in order (an access across two mappings, which\nthe machine makes byte by byte through its pages: the 12-22 sweep's row 21, an 8-byte store and load at the end of one\nmapping and the start of the next). At the first byte no slab holds (no writable one when w) the fault goes to the program's\nhandler (SyncHook) and, when it returns, the access is made again once, as the machine reruns the instruction (a handler\nthat maps the page cures it: the 12-22 sweep's row 23); a second fault, or none handled, ends the run (Raise).\n" ^{:tag (slice (slice byte))} [^{:tag (* Mem)} m ^uint64 a ^uint64 n ^bool w]
+  (when (< (+ a n) a)
+    (fault a))
 
-    (for [] (< p e) (set! p nx)
-      (let [s (.find m p 1)]
-        (when (or (== s nil) (and w (.-RO s)))
-          (fault p))
+  (for [i 0] (< i 2) (inc! i)
+    (let [^{:tag (slice (slice byte))} out (zero (slice (slice byte)))
+          e (+ a n)
+          ^uint64 p a
+          ^uint64 bad e]
+      (while (< p e)
+        (let [s (.find m p 1)]
+          (when (or (== s nil) (and w (.-RO s)))
+            (set! bad p)
+            (break))
 
-        (set! nx (min e (.End s)))
-        (set! out (append out (subslice (.-B s) (- p (.-Base s)) (- nx (.-Base s)))))))
+          (let [nx (min e (.End s))]
+            (set! out (append out (subslice (.-B s) (- p (.-Base s)) (- nx (.-Base s)))))
+            (set! p nx))))
 
-    out))
+      (when (== bad e)
+        (return out))
+
+      (when (or (== i 1) (== SyncHook nil))
+        (fault bad))
+
+      (SyncHook (addr (lit Fault :Sig SIGSEGV :Addr bad :Msg "segmentation fault")))))
+
+  nil)
 
 (go/method put "put stores the bytes b at a, in its slab or across adjacent ones (span).\n" [^{:tag (* Mem)} m ^uint64 a ^{:tag (slice byte)} b]
   (let [^int o 0]
