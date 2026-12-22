@@ -8,11 +8,15 @@
 #     which fmacheck must find;
 #   - jsi's executable disassembled: no FMA instruction in a function of arbace/js, arbace/jsi or arbace/libm (JavaScript has
 #     no fma; on amd64 at GOAMD64=v1 there is none to find, the count is arm64's);
+#   - the Bun driver's (bin/lib/jsi/bun.bash, built when its key changed; slice 5's coverage widened to js/bun, the user's ruling
+#     of 2026-12-17): tools/fmacheck over its print's arbace/js/bun packages and arbace/jsi/bun, its negative control (the
+#     Getrusage time conversion of js/bun's process.go unconverted in a copy, which fmacheck must find), and the driver's
+#     executable disassembled as jsi's;
 #   - test/js/fma/math-bits.js run by jsi (--zone utc) equal to math-bits.out, and math-bits-derive.go.txt's output over
 #     arbace/js/jsmath equal to it too.
 # --record (the oracle tier, x86-64 only: Chromium's arm64 build fuses llvm-libc's atan and atan2) first writes math-bits.out
 # from the pinned Chromium headless shell's run of the fixture (bin/lib/jsi/chromium-pin.bash), the page's print lines.
-# Sourced by bin/jsi after corpora.bash and build.bash.
+# Sourced by bin/jsi after corpora.bash, build.bash, tools.bash and jsi/bun.bash.
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
@@ -38,8 +42,60 @@ jsi_fma_record() {
   echo "fma-check: $out recorded from Chromium $(chromium_pin_version)'s run ($(wc -l < "$out") lines)"
 }
 
+# jsi_fma_objdump GO EXE MOD OUT: EXE's FMA instructions (objdump's FILE:LINE, counted into OUT) in its arbace/js, arbace/jsi
+# and arbace/libm functions, none allowed but at a line of MOD's print that calls math.FMA (those in $fma_allowed); else dies
+jsi_fma_objdump() {
+  local go=$1 exe=$2 mod=$3 out=$4 n e f file line src bad=0
+  fma_allowed=""
+  "$go/bin/go" tool objdump -s '^arbace/(js|jsi|libm)[./]' "$exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
+    | sort | uniq -c > "$out" || true
+  while read -r n e; do
+    file=${e%:*}; line=${e##*:}; src=""
+    # objdump names the file alone: its line in whichever of the print's files of that name calls math.FMA
+    for f in $(find "$mod" -name "$(basename "$file")"); do
+      [ -n "$src" ] && [[ $src == *math.FMA\(* ]] || src=$(sed -n "${line}p" "$f")
+    done
+    if [[ $src == *math.FMA\(* ]]; then fma_allowed+=" $e ($n)"; else echo "fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
+  done < "$out"
+  [ $bad = 0 ] || jsi_fma_die "fused multiply-adds in $exe's arbace/js, arbace/jsi and arbace/libm functions ($out)"
+}
+
+# jsi_fma_bun GO D: the Bun driver's own packages (js/bun's, whose time conversions slice 5 left fused, and the driver's):
+# fmacheck over the print of bin/lib/jsi/bun.bash's build, its control, and the driver's FMA instructions
+jsi_fma_bun() {
+  local go=$1 d=$2/bun bmod=$bun_dir/print/mod bexe p n bpkgs
+  bun_build || jsi_fma_die "building the Bun driver (bin/lib/jsi/bun.bash)"
+  bexe=$(bun_exe)
+  [ -d "$bmod/js/bun" ] && [ -d "$bmod/jsi/bun" ] || jsi_fma_die "the Bun driver's print ($bmod) lacks arbace/js/bun or arbace/jsi/bun"
+  rm -rf "$d"; mkdir -p "$d/control/js"
+  bpkgs=$(cd "$bmod" && GOROOT=$go GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off \
+    "$go/bin/go" list ./js/bun/... ./jsi/bun/...) || jsi_fma_die "go list in $bmod"
+  n=0
+  for p in $bpkgs; do
+    (cd "$bmod" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$2/fmacheck" "./${p#arbace/}") > "$d/fmacheck.log" 2>&1 \
+      || { cat "$d/fmacheck.log" >&2; jsi_fma_die "a product of $p may fuse (tools/fmacheck -w on the printed Go, read back)"; }
+    n=$((n + 1))
+  done
+  # the control: process.go's Getrusage conversion, float64(t.Sec)*1000000.0 + float64(t.Usec), unconverted must be found
+  printf 'module arbace\n\ngo 1.27\n' > "$d/control/go.mod"
+  for p in "$bmod"/*/; do p=$(basename "$p"); [ "$p" = js ] || ln -s "$bmod/$p" "$d/control/$p"; done
+  for p in "$bmod"/js/*; do [ "$(basename "$p")" = bun ] || ln -s "$p" "$d/control/js/"; done
+  mkdir -p "$d/control/js/bun"
+  for p in "$bmod"/js/bun/*; do ln -s "$p" "$d/control/js/bun/"; done
+  rm "$d/control/js/bun/process.go"
+  sed 's/^\(\t*return \)float64(float64(t\.Sec)\*1000000\.0) + float64(t\.Usec)$/\1float64(t.Sec)*1000000.0 + float64(t.Usec)/' \
+    "$bmod/js/bun/process.go" > "$d/control/js/bun/process.go"
+  cmp -s "$d/control/js/bun/process.go" "$bmod/js/bun/process.go" && jsi_fma_die "the Bun control's change was not made (process.go)"
+  if (cd "$d/control" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$2/fmacheck" ./js/bun > "$d/control.log" 2>&1); then
+    jsi_fma_die "the Bun control passed: fmacheck did not find process.go's unconverted product"; fi
+  grep -q 'process.go:.*float64(t\.Sec)\*1000000\.0$' "$d/control.log" || jsi_fma_die "the Bun control failed otherwise ($d/control.log)"
+  echo "fma-check: the Bun control (process.go's time conversion unconverted) found by fmacheck, as it must"
+  jsi_fma_objdump "$go" "$bexe" "$bmod" "$d/fma.txt"
+  echo "fma-check: tools/fmacheck finds every product of the Bun driver's $n packages (js/bun's, jsi/bun) converted; $(basename "$bexe") has no FMA instruction in arbace/js, arbace/jsi and arbace/libm functions${fma_allowed:+ but at math.FMA lines:$fma_allowed}"
+}
+
 jsi_fma_check() {
-  local go mod=$jsi_dir/print/mod d=$jsi_dir/fma p f n e bad=0 allowed="" file line src
+  local go mod=$jsi_dir/print/mod d=$jsi_dir/fma p n
   local want=$root/test/js/fma/math-bits.out
   go=$(jscorp_goroot)
   case "${1:-}" in
@@ -74,19 +130,9 @@ jsi_fma_check() {
     jsi_fma_die "the control passed: fmacheck did not find NumberBinary's unconverted product"; fi
   grep -q 'ops_oper.go:.*x \* y$' "$d/control.log" || jsi_fma_die "the control failed otherwise ($d/control.log)"
   echo "fma-check: the control (NumberBinary's product unconverted) found by fmacheck, as it must"
-  # the executable's FMA instructions (objdump's FILE:LINE): none in arbace/js, arbace/jsi and arbace/libm but at math.FMA's lines
-  "$go/bin/go" tool objdump -s '^arbace/(js|jsi|libm)[./]' "$exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
-    | sort | uniq -c > "$d/fma.txt" || true
-  while read -r n e; do
-    file=${e%:*}; line=${e##*:}; src=""
-    # objdump names the file alone: its line in whichever of the print's files of that name calls math.FMA
-    for f in $(find "$mod" -name "$(basename "$file")"); do
-      [ -n "$src" ] && [[ $src == *math.FMA\(* ]] || src=$(sed -n "${line}p" "$f")
-    done
-    if [[ $src == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
-  done < "$d/fma.txt"
-  [ $bad = 0 ] || jsi_fma_die "fused multiply-adds in $exe's arbace/js, arbace/jsi and arbace/libm functions ($d/fma.txt)"
-  echo "fma-check: tools/fmacheck finds every product of jsi's $(echo $pkgs | wc -w) packages converted; $(basename "$exe") has no FMA instruction in their functions${allowed:+ but at math.FMA lines:$allowed}"
+  jsi_fma_objdump "$go" "$exe" "$mod" "$d/fma.txt"
+  echo "fma-check: tools/fmacheck finds every product of jsi's $(echo $pkgs | wc -w) packages converted; $(basename "$exe") has no FMA instruction in their functions${fma_allowed:+ but at math.FMA lines:$fma_allowed}"
+  jsi_fma_bun "$go" "$d"
   # the fixture: the derivation and jsi's run each equal to math-bits.out
   printf 'module arbace\n\ngo 1.27\n' > "$d/derive/go.mod"
   ln -s "$mod/js/jsmath" "$d/derive/js/jsmath"; ln -s "$mod/libm" "$d/derive/libm"
