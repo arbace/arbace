@@ -3358,6 +3358,21 @@ no hoisting into statements as Go needs.
   - A va_list read as a value, an argument to a va_list parameter above all, is its clone (`vprintf(fmt, ap.clone())`): ci
     passes the pointer by value, so the callee's `va_arg` never moves the caller's list, and the clone keeps that in Rust with
     no liveness analysis.
+  - **Item 423: x86-64's `va_list` and `va_copy` a call** (the C line since after-tag 276 and queue 874; C's §7.9). ci's
+    `va_list` is now gcc's `struct __va_list_tag[1]`: a va_list object decays to the tag's address wherever C uses it as a value
+    (va_start, va_arg, va_end, va_copy's operands, an argument), a va_list parameter is `struct __va_list_tag *`, a `va_list *`
+    a pointer to the array; the checker's `:proto` is a flag, no longer the parameter forms. c2r keeps the shapes above: a
+    decayed va_list object is the va_list read as a value (its place kept for the builtins); a parameter is a VaList or a *mut
+    VaList by its adjusted type (`va-proto`, the tag's name `__va_list_tag`), so a parameter written `struct __va_list_tag *`
+    is one too, being the same type; a cast written `(va_list *)` is a *mut VaList; `__builtin_va_copy (d, s)` takes the rules
+    of a VaList stored (`aq = ap.clone()` into an own va_list, va-ptr-store's `p.write(v)` through a `va_list *` in a variadic
+    definition, refused `c2r-va` into an array's element, a member or a static, and through a pointer outside a variadic
+    definition), as when parse.ae made it `d = s`. **Decisions, not ruled (for the user):** (a) the parameter told by its
+    type, not its spelling; (b) a va_list passed by value stays its clone although gcc and ci now give the callee the caller's
+    list: C17 7.16p3 leaves the caller's list indeterminate after such a call, so only an undefined program tells them apart,
+    and c2r-variadic.c's `sums`, which passed one list twice unrestarted (defined under the old pointer, undefined now), restarts
+    it between the calls; (c) the checker's `struct __va_list_tag` is printed as any record the program's types name (repr(C),
+    its layout line judged; a va_list parameter's or a `va_list *`'s C type names it) though no printed code uses it.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
@@ -3830,12 +3845,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   mutable capture of an immutable binding `&uniq`, and rustc's error is then the closure body's); a match guard (its bindings
   reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
   place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
-  `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
-  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  `used binding `x` isn't initialized on any path leading to this point`, item 424's check below); an assignment to a binding
+  (E0384, the dataflow's); another crate's static.
   **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
   bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
   (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
-  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  first), and (item 426) a constant's initializer and an inline const's block (rustc refuses data/rf312's m4, `const P: *mut
+  i32 = &raw mut K;`, with E0596 alone at the borrow, 11:21, no const-checking or final-value error first or instead; an
+  immutable static's initializer the same, m5b's `static P: S = S(&raw mut K);` of a Sync `S`, 9:17 alone); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
   (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
   std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
   an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
@@ -3849,22 +3866,88 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
   (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
   answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
-  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. Round 2 (2026-12-22 05:55 UTC, answers-amd64-round2.txt): b13 and b14 as written; m4 E0596 alone (11:21);
+  m5b E0596 alone (9:17); m5a (m5b's shape without the Sync wrapper, `static P: *mut i32 = &raw mut K;`) E0277 first
+  (`*mut i32` cannot be shared between threads safely, 7:11), then E0596: rust-front has no check of a static's Sync bound,
+  so it refuses m5a with E0596 alone (the program refused either way, by another code first). **Item 426's controls:** b15
+  (m4's shape), b16 (m5b's), b17 (an inline const's `const { &raw mut K }`, rustc's answer asked: .tmp/for-main/rf426), each
+  held to its words and its line:column. On the base (7c5bcce6f) b15 and b17 were refused by codegen (`unsupported const
+  unevaluated const P`), not by the check, and b16 already refused (an immutable static's initializer was checked): b16 is the
+  control of the mutant "only a `static mut`'s initializer checked". **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
   unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
   (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
   mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
-  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
-- **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
-  (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
-  queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. E0381 is item 424's check (below); E0384 stays open.
+- **E0381, the initialization check** (item 424; after-tag 63, 818's review L2 and M1; data/rf312's m3, main's rustc
+  2026-12-22: `let x: i32; let p = &raw mut x;` is E0381 alone at 12:13, `used binding `x` isn't initialized on any path
+  leading to this point`, and rust-front built it). arbace.rust.front.mutability's check-init ports the part of rustc_borrowck
+  that reports E0381 (lib.rs's check_if_full_path_is_moved and check_if_path_or_child_is_moved over MaybeUninitializedPlaces,
+  uninitialized_error_reported's one error a local; diagnostics/conflict_errors.rs's report_use_of_moved_or_uninitialized,
+  E0381 where no move reaches the use, else E0382, and report_use_of_uninitialized's words with is_init_reachable and
+  ConditionVisitor), over the same THIR, as a flow over its structured control instead of MIR's dataflow. **Its rule:** a
+  use of a binding declared by a `let` without an initializer, where the binding may be uninitialized on a path reaching the
+  use, is E0381 `used binding `x` WORDS`: a read or a move at the operand's place (as_operand's temporary: `x`, `s.a`, `a[i]`
+  whole), a shared, mutable or raw borrow (an autoref's too) at the borrow's; WORDS `isn't initialized` when no assignment
+  of it but one holding the use exists, `isn't initialized on any path leading to this point` when assignments exist and none
+  reaches the use, `is possibly-uninitialized` when one does (on a path to it, or later in the use's basic block: the
+  init's block dominates the use's, is_init_reachable), ConditionVisitor's filter applied (an `if` or a `match` after the use
+  with an arm assigning the binding and one not counts no reaching assignment). The flow: `if`, `match`, `&&` and `||` join
+  their arms' states, a labeled block its breaks' and its end's, a `loop` its breaks'; `return`, `break`, `continue` and an
+  expression of type `!` end the path, and code no path reaches is not judged (the dataflow's bottom). Basic blocks are
+  counted where MIR building ends one: a call, a branch, a loop, an index's bounds check, a division's and (with overflow
+  checks) an arithmetic's or a negation's Assert, inline assembly, and (the fix round's W1, W2) an assignment to a place
+  whose type needs drop (build_drop_and_replace's Drop first; its init's span the left side's) and a block's end dropping
+  its bindings that need drop; a labeled block ends one only when a break targets it (W3).
+  The errors of the mutability check and this one are ordered by their places (rustc's borrowck emits its buffered errors
+  sorted by span), the first refusing the body, `E0381: WORDS --> FILE:L:C`, raised by build-run to the program's refusal
+  (the record-less regex) as E0596's. **Decisions (not ruled; the recommended options, built):** (a) a flow over THIR's
+  structured control, not MIR's dataflow (rust-front's MIR keeps no spans, so MIR's errors would have no place); the basic
+  block count for the words is an approximation (a statement temporary's drop not counted). (b) **Left** (no judgment, a
+  miss rather than a false refusal), each named: a binding assigned anywhere inside a loop (the back edge; rustc's
+  StorageDead counts as a move there: data/rf426's n6, rustc's `is possibly-uninitialized` at 12:28), assigned in a match
+  guard (the guards' fake edges), a match's or an `if let`'s scrutinee place (n2: rustc's E0381 at the match, 11:5), a
+  destructuring `let`'s or `let _`'s initializer place (rustc reads it only by the bindings' places: PlaceMention; n1 is
+  built), a struct base `..b`, a deref's or an index's assignment, or a field's of a type that needs drop (Assignment),
+  while the binding may be uninitialized, a compound assignment of a projection while it may be uninitialized, a binding
+  moved on a path (E0382's), a `let` without an initializer whose pattern is not a by-value binding, and (the fix round's
+  FP3) every body holding inline assembly (its operands are not kept, so an `out(reg) x` assignment is unseen; such a body
+  stays the pipeline's `inline assembly` failure, as at the base). **Controls**
+  (c2r_mutability_controls, beside the mutability check's): b18 (m3's shape), b19 (a read, no assignment: `isn't
+  initialized`), b20 (an assignment on one branch: `is possibly-uninitialized`), b21 (a shared borrow), b22 (a field's read:
+  the binding named), b23 (an assignment later in the use's basic block: `is possibly-uninitialized`), each held to its words
+  and line:column; b24, the shapes initialized on every path (both arms, every match arm, a loop assigning before its break,
+  a labeled block's break, a returning and a diverging branch, a `let`-`else`, a raw borrow and a capture after the
+  assignment), ready and run (status 0). b19-b24 are read from rustc's sources; their answers are asked of main's rustc
+  (.tmp/for-main/rf426). On the base (7c5bcce6f, the VM 2026-12-22) b18-b23 were built (`ready`). The mutants (the VM,
+  2026-12-22): a borrow taken for no use (b18 and b21 fail), no assignment later in the use's block reaching (b23's words), an
+  assignment initializing nothing (b24 refused), only a binding uninitialized on every path judged (b20 ready), an
+  expression of type `!` not ending the path (b24 refused at `n`): each caught; a `return` not ending the path is
+  equivalent (a `return` is of type `!`, so the rule above ends it). **The fix round** (rf-426-1222's review,
+  q/reports/review-rf-426-1222.md; rustc 1.99.1's answers q/data/rv-rf426 and q/data/rf426): (FP4) a destructuring
+  assignment of an array, a struct or a tuple struct is lowered as destructure_assign_mut does (lower.ae: `{ let PAT = rhs;
+  a = lhs; .. }`, a slice, struct or tuple struct pattern, `..` a rest pattern), not only a tuple's, so its places are plain
+  assignments (b31-b33, ready and run; at the base they were refused with E0381); (FP1) an `if` condition's `&&`, `||`, `!`,
+  scopes and uses follow then_else_break_inner (ev-cond: the then and else states apart; b25-b28: `&&`, `||`, `!(..&&..)`, a
+  let chain, ready); (FP2) a call whose type is uninhabited ends the path (LintAndRemoveUninhabited runs in mir_built,
+  before borrowck: b29, ready; b44, an empty match on a Void, ready); (FP3) above; (W1-W4) the words: b34 (an assignment of a
+  Drop type after the use: `isn't initialized on any path leading to this point`, 15:13), b35 (an inner block's Drop value
+  between: the same, 14:13), b36 (a labeled block no break targets: `is possibly-uninitialized`, 12:21), b37
+  (ConditionVisitor's ReferencedStatementsVisitor finds only an `x = ..;` statement, not a match arm's `1 => x = 2`: `is
+  possibly-uninitialized`, 14:13); and three shapes judged now: a compound assignment `x += 1` of a binding that may be
+  uninitialized, a use at the whole (b38, `isn't initialized`, 12:5; data/rf426's n3 at 11:5), a field assignment of one
+  (check_if_assigned_path_is_moved's check_parent_of_field: `partially assigned binding `s` isn't fully initialized`, at the
+  assignment, b39; n7), and a closure's captures, each binding once in capture order at the closure's fn_decl_span (from
+  `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
+  a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
+  shapes in a no_std frame, their places by the same rule).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
 3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
-   `types`), its places' mutability checked (E0596 and E0594: item 312) and built to MIR with no error
-   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check), and each `#[repr(C)]` type's layout by rust-front's
+   `types`), its places' mutability checked (E0596 and E0594: item 312), its bindings' initialization (E0381: item 424) and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check and item 424's initialization check), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
@@ -5234,6 +5317,150 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    covered (findings): a tag or an enumerator a file-scope object's definition declares (`static struct G { int x; }
    gs;`, unit.var's :c.data: the shim prints no object's definition it does not own), and a file-scope declaration whose
    type names such a tag (`struct S { struct R r; };`, printed by the shim with R incomplete, item 354's family).
+### 15.19 K3-S7: a kernel object's unit, the first ten (k3-first10-1222)
+
+K3-S7 (K3-BRIEF §5) takes the ten files of K3-D8 through c2r, the pinned rustc, objtool and the kernel's own link to the boot.
+Its driver is the demo's (`bin/run-k3`, its `plan/K3.md`); Arbace's side is the *object*: a C unit alone as its own Rust
+crate, `bin/core-kernel c2r-objects LIST OUT` (c2r's `objects`, object-unit), the TU shape of §15.12 with no harness, no panic
+handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtins]`. No kernel text is in this repository.
+
+**What the ten needed.** Each rule below was a refusal or a fault met on them; each has a shape in the fixtures
+`test/core/kernel/object-{decls,asm,data}.c` (Arbace's own) and a planted fault (`C2R_FAULT`) that the judge refuses.
+
+1. *Attributes after a pointer's `*`* (`static void * __used p = &x;`): the declaration's, as gcc's grokdeclarator gives them
+   (`ptr-attrs`).
+2. *An array named before the declaration that gives its size*: its definition's type (`array-late`).
+3. *A constant address through an integer of its size* (`(void *)(unsigned long)&x` in a static's initializer): the address's
+   own cast, since rustc's constant evaluation makes no integer of a pointer (`static-iptr`); of a variadic function, or of one
+   of a va_list parameter, the bare address (`static-variadic`).
+4. *A compound literal and a constant conditional in a static's initializer* (`static-literal`, `static-cond`).
+5. *A member GNU's `aligned` places past its type's alignment*: a pad before it (`member-aligned`). *A member of no size where a
+   bit-field's run begins* (a uniprocessor kernel's lock): before the run (`bit-empty-member`). *A pointer to an array of no
+   size* (`ptr-unsized`). *A structure only a member's function pointer names*: defined too (`fnp-struct`). A static `aligned`
+   over its type is refused by name (no Rust static carries it): none of the ten has one.
+6. *`__builtin_isdigit`* folded as gcc folds it always (`isdigit-call`): a kernel defines no isdigit.
+7. *A va_list* handed to a function by its written type (`va-proto`), decayed from the checker's array (`va-decay`), and held by
+   a structure (`va-member`: the VaList read at the tag's address, a copy). The first repairs a regression: since the C line's
+   51e8f35b9 a function type's `:proto` is a flag, and c2r read the parameters' names of types there, so after the merge
+   dbc67951f no prototype's va_list was recognized, hosted programs' included. K3-S7 cured it by reading the declarations as
+   written (va-protos); the merge c2r-line-1222 keeps item 423's cure instead, the parameter told by its adjusted type
+   (`struct __va_list_tag *`, §15.3), which needs no declaration's forms (a function declared through a typedef of its type
+   included); the mutant `va-proto` now plants no va_list parameter in va-proto itself.
+8. *A statement expression whose value is another's* (`({ ..; ({ ..; v; }); })`): the inner value was dropped (rustc's E0605;
+   `nested-stmt-expr`).
+9. *A unit of data alone* (`data-unit`); *an enumerator the reader takes for no symbol* (`false` before C23, cstruct's).
+10. *Inline assembly.* A file-scope `asm` (EXPORT_SYMBOL's, an initcall's entry): K3-D9. A global register variable
+    (`current_stack_pointer`): K3-D10 (`shim-no-regvar`). An operand that is an expression of names (`"+m" (p->count)`,
+    `"0" ((void *)(v))`): the shim evaluates it as written, each name `*c2r_pI`; a call, an assignment or a sizeof in it is
+    refused by name (`asm-expr-names`, `asm-expr-args`). An operand declared by typeof, and one of two locals of a name:
+    K3-D11 (`asm-typeof`, `asm-scope`). A function calling one declared with attribute `error` (the kernel's compile-time
+    assertions) is not held whole by the shim, whose wrapper folds no argument: its statement is outlined
+    (`shim-error-callee`). A switch on a constant (`switch (sizeof(*(p)))`, xchg's and cmpxchg's by size) is, in an object
+    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: gas
+    refuses the shim). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
+    (`assert-fn`). The shim is printed in the unit's C standard (`shim-std`).
+
+**The counts** (the ten, 413 functions reached; the units' types, macros and inline functions included):
+
+| unit | functions | S | V | U | C (the shim's) | statements outlined | file-scope asm | .text, Rust's / gcc's |
+|---|---|---|---|---|---|---|---|---|
+| lib/ctype.c | 0 | | | | | | 1 | data alone |
+| lib/hexdump.c | 7 | 1 | 4 | 2 | 0 | 0 | 7 | 1709 / 1213 |
+| lib/cmdline.c | 7 | 1 | 3 | 3 | 0 | 0 | 4 | 1036 / 863 |
+| lib/sort.c | 15 | 4 | 8 | 2 | 1 | 0 | 4 | 910 / 837 |
+| lib/string.c | 35 | 2 | 29 | 2 | 2 | 1 | 27 | 1859 / 1645 |
+| lib/kstrtox.c | 37 | 4 | 8 | 24 | 1 | 0 | 24 | 2620 / 2365 |
+| lib/bitmap.c | 70 | 8 | 53 | 2 | 7 | 2 | 32 | 2999 / 2836 |
+| kernel/printk/printk_ringbuffer.c | 91 | 10 | 56 | 21 | 4 | 3 | 0 | 5527 / 4116 |
+| init/do_mounts.c | 40 | 15 | 20 | 3 | 2 | 1 | 0 | 1842 / 1870 (.init.text) |
+| kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
+
+Each object defines the reference object's global symbols, none missing; `kernel/panic.c`'s has three more, c2r's
+`__c2r_weak_NAME` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
+(K3-BRIEF's R8): `kmalloc` of a constant size calls `__kmalloc_noprof`, not the cache's; `udelay` calls `__udelay`.
+
+Refused by name: none, of 413. So of the reasons §15.18 waits a count for: an operand of a type a function's definition declares
+(item 361): 0; a file-scope declaration of a type naming such a tag (item 364): 0; an operand declared by typeof of an object:
+xchg's (`kernel/panic.c`), cmpxchg's and the percpu reads', of integer or pointer types every one (K3-D11).
+
+**The judge.** `bin/core-kernel c2r-objects-judge` (the oracle tier: gcc and rustc at their pins): each fixture's unit compiled by
+gcc, and its Rust by rustc with its shim by gcc, each linked with the same hosted harness: equal status and output, equal
+global symbols; then its mutants, each refused.
+
+**Decisions** (each built on its recommended option; not ruled):
+
+- **K3-D9, a file-scope asm statement.** Options: (a) `global_asm!` with C's AT&T text whole, a name of the unit's internal
+  function or object a `sym` operand (its Rust symbol is mangled), one the shim owns its alias, an external one as written;
+  printed in an object alone, a hosted program's refused by name (`c2r-symbol`: ci's lowering of module asm takes an alias
+  alone, so no judge of Arbace's would hold it); (b) the shim's, where gcc assembles it: an internal name is then not visible;
+  (c) refused everywhere: no unit with EXPORT_SYMBOL is whole. *Recommended and taken: (a).* Before, c2r dropped such a
+  statement without a word; a corpus row holding one that is not blank may move to refused (Owed: the census).
+- **K3-D10, GNU's global register variable.** (a) No object of the Rust's (it was printed `static mut`, a symbol gcc's object
+  lacks); the shim declares it as the unit does, so a function the shim holds whole may name it, and an outlined statement
+  whose *output* it is (ASM_CALL_CONSTRAINT's `"+r"`, which asks for a frame) keeps the name, the shim function's own frame
+  answering; a Rust function reading it, or an input naming it, refused by name; (b) every use refused. *Recommended and
+  taken: (a)*: the value of the stack pointer inside a function the compiler may inline is no caller's to rely on.
+- **K3-D11, an outlined operand's declaration as the checker resolved it, in an object alone.** 865-D11 (ruled) refuses an
+  operand whose type names an object and leaves (c), the checker's type printed, "when the kernel scan counts such
+  operands"; 865-D2 refuses a name declared twice in the function. (a) In an object, a typeof'd operand of an integer type, or
+  of a pointer to one or to void, is declared by that type (`int *c2r_p0`), and a name declared twice is the declaration the
+  checker resolved (the entry's :id, which cstruct keeps for an asm's operands); every other type refused as ruled; a hosted
+  program's rows unmoved; (b) the same everywhere, 865's fixtures' pins changed; (c) as ruled, the kernel's xchg refused.
+  *Recommended: (b) once ruled; taken: (a)*, which moves nothing ruled.
+- **K3-D12, a const external object's section.** (a) `static mut` in .data, §15.12's L8, whatever C's const: `_ctype` and
+  `hex_asc` leave .rodata, writable after the boot marks it read-only; (b) a const object of no pointer a plain `static`, in
+  .rodata as C's. *Recommended: (b)*, a next slice's; *taken: (a)*, as it stands: no reader's result changes.
+- **K3-D13, core in the kernel.** (a) One runtime object a rung, joined to its first unit's: the panic handler calling the
+  kernel's `panic()`, and of core the functions the units name (`core::panicking::panic`, `Location::file`), core built from the
+  pinned rust-src with the kernel's flags; (b) a member of its own in vmlinux.a, by a change to the kernel's Makefile; (c) no
+  panicking path in c2r's text (`null_call`'s abort by `ud2`). *Recommended and taken: (a)*; (c) lessens it later.
+
+**The line's sample (item 480, branch c2r-line-1222: k3-first10-1222, main and item 423 merged).** c2r-sample at the merge
+was red on 29 fixtures; each cured by intent:
+
+1. *An asm ci lowers is no candidate's barrier.* Since the C line (`lower-asm`, `asm-goto-lowered`) an x87 `fsqrt`/`fpatan`
+   and an asm goto of a `jmp` alone are `:ci/lowered`, which `build/empty-asm?` counts as the census's `:asm-barrier`, so
+   `c2r-facts` moves them to c2r's `:asm` and the census no longer names `:asm`. The shim's and the outlining's candidates
+   (`cands`) read the census's raw facts, found no `:asm`, and the functions were refused "an empty asm template". Now the
+   candidates read the facts as c2r reads them (`c2r-facts`, as the results already did); a true barrier (`barrier-asms?`) is
+   still no candidate. 16 fixtures translate again (`c2r-asm-shim.c`, `c2r-tu-shim*.c`, `c2r-asm-outline.c`, the asm gotos,
+   the immediates, the held and decl-names fixtures); 13 refusal fixtures name their own reasons again. Two pins K3-S7's
+   rule 10 (an operand an expression of names, the shim's) made stale: `c2r-asm-tls.c` translates (`c2r-run: equal`),
+   `c2r-asm-refusals.c`'s `by_value` is outlined.
+2. *A GNU nested function's definition is no external declaration.* C's checker took item 384's rule (a block's function
+   declaration with no storage class has external linkage, so it may not redeclare a file-scope object) for a nested
+   definition too: `int tick = 5; ... { int tick(void) { .. } }` was "redeclared as different kind of symbol". gcc 15.2's
+   c-decl.cc gives a definition no DECL_EXTERNAL (grokdeclarator) and a nested one no TREE_PUBLIC (start_function), so
+   pushdecl binds it in its block alone: arbace.c.check's `declare-object!` skips the file scope for `:c/nested`.
+   `c2r-nested-var-name.c` is c2r's not-yet again, as pinned. gcc's own answer: owed to the main host.
+3. *A fixture wrong for gcc too.* `c2r-vla-refusals.c`'s `static int a[n]` is gcc's "storage size of 'a' isn't constant"
+   (c-decl.cc, finish_decl; C17 6.7.6.2p2), now the checker's too: the function and its pin removed.
+4. *K3-S7's aligned-bar.* A static `aligned` over its type is not yet (item 5 above): `c2r-hosted-malloc.c`'s pool is an
+   array of `unsigned long long` (8 is all its bump allocator needs); `c2r-tu-shim-aligned.c` (tu_al `aligned(64)`) pins
+   its not-yet.
+
+*Item 482, a refusal recorded.* c2r-sample's `c2r_refusal_pin`: a fixture (a checkout path) that does not translate fails
+unless its refusal is recorded, by its functions' `c2r-expect:` reasons, a `c2r-refused: CLASS` line (the refused class, or
+`not-yet`, `check-error`), or `c2r_refused_list` for a fixture another crop owns (`cgo-ops-builtins.c`, cgo-sample's); a
+fixture pinned refused that translates fails too. Its negative control plants a refusal on the first translated fixture
+with no pin. At the merge it would have named the 17 fixtures refused with no pin (item 1's and `c2r-hosted-malloc.c`), 3
+of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing else and so passed silently.
+
+*The line's review and fix round.*
+- *census-rung's barrier phrase* is appended only while `:asm` is among the causes it names. A function whose `:asm` the
+  shim, the outlining or `barrier-asms?` took is named by its other causes alone, such as `c2r-asm-goto-escape.c`'s `outer`,
+  "census M: unraised" (pinned).
+- *The guard's controls.* Two more plants on the first fixture whose state alone pins its refusal (`c2r_refusal_held`):
+  another class than its pin's, and `ok`. Each must fail, each on its own line.
+- *Fixtures.*
+  - `c2r-tu-shim-attr.c` (the reviewer's) reaches queue 831's M6 again, an attributed external object the shim may not
+    declare, which `c2r-tu-shim-aligned.c` no longer reaches.
+  - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
+    operand.
+  - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
+    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
@@ -18617,6 +18844,89 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
   ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
   first entry taken) fails it.
+### 28.12 As built: Go's remaining refused rows (2026-12-22, branch go-refused-1222)
+
+From 682e39015, the rows §28.11's run left refused (11) and the initializers it left to goi; one commit a class.
+
+- **generic: a generic method's instance as a value** (genmeth2, go1.27: `(&T{}).m[int]()`). The lowering wrote
+  `core.fn-ref {:go :inst}` of no `:fn`, its receiver expression inside the form and not an operand. It now lowers
+  `(inst (.-m x) T ...)` as the method value of a non-generic method is lowered, `obj.closure {:method m :bound true}` of
+  x's value, with the checker's `:targs`; the evaluator gives goi's builder the selection with the unit's `:targs`, never
+  the checked selection's (which would decide the instance by position), and refuses a generic method's value with none
+  (`targs`). Fixture: go_generic_sample's `func (s *Stack[T]) Each[U any](f func(T) U) []U` taken as `st.Each[int]`;
+  control: its `:targs` removed (main refused by name, `targs`); the mutants (the lowering's case removed: main refused,
+  `generic`; the unit's `:targs` not given: Each's build fails, the type parameter U uninstantiated) caught.
+
+- **prim: an index of a type parameter of no core type** (typeparam/index2: `T interface{ []int64 | [5]int64 }`,
+  `T interface{ []byte | string }`). The lowering made `x[i]` a call of goi's runtime `index`; where the checker's node is an
+  index (not a map's), it now writes `obj.array-get {:kind :tparam}`, the evaluator's index node of the element every type
+  of the set shares (§28.11's `tparam-elem`), a value unless its operand is a variable; a write `x[i] = v` was already a
+  place. Fixture: go_more_vars.go's `third[T string | []byte]` and `fourth[T []int64 | [5]int64]` (read and written);
+  control: fourth's read index 2 made 3 (`8 8`); the mutant (the lowering's case removed: third refused, `prim`) caught.
+
+- **absent: a file of `/*line` directives, refused by name** (fixedbugs/issue29504: `main` at goi's line 20001, two
+  initializers at 115005 and 123005). In such a file goi's run makes each form's line a key, line × 1000 + column
+  (arbace.go.run's key-lines; GOI-SPEC.md "Since v1: frames"), so that a frame's line can be the directive's at each
+  position within a line; the unit's locations are the source's lines, so no function or initializer was found
+  (`absent`). The evaluator now finds them (a line of goi absent from the unit, whose key's line is the unit's), and
+  refuses them by name, class `line`: its tree, of the unit's lines, cannot give the frames the directives' lines the
+  test reads (`runtime.Callers` in issue29504's shouldPanic), and a cure would carry the keys through the unit's
+  locations. Fixture: go_refuse_sample's second file go_refuse_lines.go (`pick`, its initializer `picked`), refused.txt's
+  `pick line` and `var 14005 line`; mutants: the refusal disabled (pick on the evaluator), the key's line not looked up
+  (`absent`): both caught.
+
+- **lit-key: an array literal's key spelled as a constant** (typeparam/graph's initializer `zork`, `[10]int{north: 11,
+  ...}`). The unit gives an array's or a slice's keys as their forms (`:keys`, which the printer spells back), and
+  lit-elems took only an integer literal. A key that is a name now takes the package constant's value (the checked
+  package's const declarations by name, the `:pconsts` table), unless the function (or initializer) declares that name
+  itself (its checked tree's objects, `*local-names*`): such a key stays refused, class `lit-key`. Fixtures:
+  go_more_vars.go's `steps` (`[4]int{down: 20, up: 10}`) and an `init`'s `[3]string{down: "d"}`; go_refuse_sample's
+  `shadowKey` (a local `const down = 0`, refused.txt's `shadowKey lit-key`) beside main's `[3]uint8{down: 8}`. Control:
+  steps' key `down` made `up`; mutants: the guard removed (shadowKey on the evaluator, `[0 0 9]`), the lookup removed
+  (`init` refused): both caught.
+
+- **shape: an initializer of several values from one node** (fixedbugs/bug227 `a, aok = m["a"]`, bug244 `var x, y, z =
+  f()` and `var v, ok = m[g()]`, bug264 `var a, b = foo()`, `var _, _ = bal()`, issue53619 `var a, b any =
+  any(nil).(bool)`). The unit's one region yields several values; region-yield took one. goi's var-init tree has one
+  :rhs node a variable (a call's :result nodes, a comma-ok pair, each converted to the variable's type), so with several
+  variables and one region region-yield now gives its values' nodes, when they are one node's: a call's results, every
+  one in order, or a comma-ok pair (seen through a conversion to an interface); else still `shape`. Two `_` of one line
+  whose entries share one region (`var _, _ = bal()`) are no longer `ambiguous` (F2's case is two regions). Fixture:
+  go_more_vars.go's `pa, pb = pair()`, `mv, mok = map[...]...["k"]`, `av, aok any = any(4).(int)`, `_, _ = pair()`;
+  controls: the call made `other()`'s, the map's key "z", the assertion `string`, the blanks' call `other()`; mutants:
+  the call's results, the conversion's unwrapping, the one region's blanks ambiguous again: each caught by its control.
+
+- **type: a function literal's variable of no read in an initializer** (gcgort's `types`, its literals' `var u uint8;
+  u++`). var-type's last resort is the checked declaration's type by name and line (`*decl-types*`, CR11-G18's note),
+  which compile-func binds from the function's tree and compile-init bound to nil; it now binds the initializer's
+  checked :rhs's. Fixture: go_more_vars.go's `counts`; go_sample_run now fails a sample of no refused.txt on a package
+  variable's initializer refused too (a region no tree took, `var-init -`, aside), which is what catches the mutant
+  (the binding nil again: `counts` refused, class `type`).
+
+- **The rows left, none the evaluator's.** not-checked (6): four rows call `syscall.Mmap`, which tamago's library
+  does not define (fixedbugs/issue15002, issue79874, issue8606b, recover4), and two disagree on the forms' `:init-order`
+  annotation with goi's checker (fixedbugs/issue22326, issue58671; issue4162 too in the whole run): goi's checker refuses
+  them before any function runs, so they are goi's checker's rows, and the platform's. no-log (noinit): goi itself
+  refuses its `go:linkname` (status 125, both sides out of scope). type (bigmap): stays refused by name, CR11-G19 (a)
+  (two types of the package spelled `map[T]V`).
+
+- **The review's F1: two variables of one name and line, of different types** (the follow-up, 2026-12-22). decl-types
+  keyed each declared variable by [NAME LINE] with a plain put, the last of a line winning: two function literals of one
+  line each declaring `var a` of no read (`[9]int`, `[2]int`) gave the first the second's type, goi `8 1`, the evaluator
+  "index out of range [8] with length 2". Reachable in functions since 1ddef63e7, in initializers since gcgort's cure.
+  Two of one key and different types are now `::ambiguous`, var-type refusing them, class `type` (CR11-G19 (a)'s rule;
+  keying by column would need goi's locals to record one). Fixture: go_refuse_sample's `inits` and `inFunc`
+  (refused.txt: `var 59 type`, `inFunc type`); the mutant (the plain put) fails it.
+- **The review's O1: an implicit final return's line** (predates the branch). `return f()` at a body's end, lowered
+  :implicit, had no :line, so runtime.Caller inside f reported a stale line of the frame (goi `slash.go:40 slash.go:90`,
+  the evaluator `slash.go:40 slash.go:40`). The return now takes its value's line when it has none of its own. Fixture:
+  go_more_sample's third file go_more_where.go (`T.Where`, `chain`, `slashLine` under //line directives); the mutant
+  (no fallback) fails it. The file's operations renumber nine controls' ids of go-more-controls.txt (their text
+  unchanged).
+- **The review's note: a local constant of a package constant's name.** const-key refuses a key whose name the function
+  declares anywhere (`*local-names*`), even where Go's scope still means the package's constant (a key before the local
+  `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
+  and position, left for now.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
@@ -20826,8 +21136,7 @@ amd64; the host shared with other agents' runs (load about 28 to 45).
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces and the review's fixture, 2000 top-level forms, 1999 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
-namespace through j2g and Go (§33.6).
+namespaces and the review's fixture, 2008 top-level forms, each equal (§33.5). In a build: §33.9 on.
 
 ### 33.1 What the core already decided, and what an emitter still decides
 
@@ -20866,8 +21175,10 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:loc`, a block argument's `name-loc` | the line; the local's name |
 | `:clojure.sigs` | a fn's primitive signatures, a descriptor a clause |
 | `:clojure.at` (the unit's) | each form's line and column |
-| `:clojure.case` | the conversion that begins a `case`'s test |
+| `:clojure.case` | the conversion that begins a `case`'s test, and each arm's own check of the key |
 | `:clojure.const` | a constant the lowering builds by operations: made once |
+| `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
+| `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
@@ -20948,6 +21259,7 @@ About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a con
 | monitors, import, reflective members, reify, deftype | 1907 | 1906 | 1 | 0 |
 | setup forms | 1991 | 1990 | 1 | 0 |
 | the judge in a build's context, its holes closed (§33.4); the emitter fixed; cr9.protoarg's 9 forms | 2000 | 1999 | 1 | 0 |
+| with the calls linked and unboxed (§33.9), the judge told of levels and methods apart; eight forms more of cr9.sample | 2008 | 2008 | 0 | 0 |
 
 The controls make a unit wrong between the lowering and the emitter; each must be found, with the difference recorded for it:
 
@@ -20973,22 +21285,23 @@ And pairs of codes whose meaning differs, given to the judge alone:
 | `mutable-read` | a mutable local read before its `set!`, and after | `get \| set` |
 | `long-of-double` | `(long 1.5)`, and `1.5` | `static java.lang.Long/toString: conv \| lit` |
 | `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
+| `captured-or-own` | a fn's captured first parameter of the fn around it, and its own | `new: param \| param` |
+| `another-methods-cast` | a method's third value and its second, the method before it casting its second | `new: v \| v` |
 
 ### 33.6 Into a build
 
-`(arbace.kernel.cljemit/install! SRCS)` puts the emitter in c2j's own run: for the sources named, `unit-method`'s code comes from
-the core, one unit at a time; what c2j adds to a unit (its line, its namespace's events), its classes' printing, pools and link plan
-stay c2j's. A unit the core refuses is c2j's whole, and counted by its class: never silently. Calls of vars are link sites as c2j's
-are (F5), though not all: with arbace.walk, zip, string and set from the core, a run links 16502 calls where c2j's own links 16729.
-A primitive fn's direct call (F6) is not made. Neither changes what the code does, and the judge, run without links, sees neither.
+The emitter runs in c2j's own run: for the sources named, a unit's code comes from the core, one unit at a time; what c2j adds to a
+unit (its line, its namespace's events), its classes' printing, pools and link plan stay c2j's. A unit the core refuses is c2j's
+whole, and counted by its class: never silently. (As first built, by wrapping `unit-method`, without F6 and with fewer link sites
+than c2j's own; §33.9 replaces that.)
 
 - `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. The census's 33 namespaces of `arbace/`, arbace.core
   among them: 61 sources compiled, 4756 classes, 0 failed; of the 33 sources' 2162 units 2161 from the core, one c2j's, the `ns`
   form that opens arbace/core.ae (`lower constant`, as it is analyzed when arbace.core itself loads; in the census, analyzed after,
   it is equal). The files arbace.core loads (core_print.ae, ...) are sources of their own and stay c2j's there.
 - `clojure-emit --program DIR TEST NS`: a program for `bin/arbace-go --build-program DIR`: the namespace's source as
-  `core-emit.NAME`, compiled through the core, and its upstream test file run by `-main`. Its compiling step was run on stage 0
-  for arbace.walk (15 of 15 units from the core, 0 failed); j2g, Go and the tests' run were not (by day; owed).
+  `core-emit.NAME` and its upstream test file run by `-main`; it prints the command, with `ARBACE_C2J_CORE` naming that one source.
+  Built by night (owed).
 
 ### 33.7 Decisions the emitter adds (CLJE-1 to CLJE-9), not ruled: what is built carries the recommended option
 
@@ -21042,15 +21355,85 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
-With dh1-1220's and dh2-1222's c2j (units kept by their keys) the emitter needs one more step, not built: that c2j writes a unit's
-lines, and the `:line` of its constants, relative to the unit's first line, and adds it back when it assembles the source; this
-emitter writes them absolute. A trial merge with dh2-1222 (6d7a6e962), in scratch: with the judge's `:line` values and Integer
-constants masked, arbace.math, arbace.core.reducers and arbace.core all equal (47, 32, 997); unmasked, 45 of arbace.math's 47 differ.
-Whichever merges second: the emitted code and constants made relative (its `map-lines`, `entry-map-lines`) in `through-core`, and the
-judge comparing under the base.
-
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
-tests (§33.6); arbace.pprint's census after the next seed; F6's direct calls; the two operations in the evaluators (CLJE-2).
+tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
+
+### 33.9 A unit's code from the core in c2j's run (clj-links-1222)
+
+`arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
+the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
+
+- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
+  gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
+  (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
+- **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
+  is called as any value, as c2j calls it, and so is a var called by more than its name (`((do f) x)`, a one-clause `condp`'s test:
+  the fact `:clojure.held`); a call's value is given unboxed only where the place converts it, not where the source does
+  (`:clojure.taken`), and never to a method's return, whose body is a `do` in c2j.
+- **The sites compared.** `bin/core-kernel clojure-emit --links [NS ...]` runs c2j over what the namespaces load, once as c2j's own and
+  once with every source from the core, and compares each site: caller, var, number of arguments, primitive signature or worker's
+  mask, whether its value stays unboxed and its conversion, the frame of its temporaries, arguments, entry's arguments and guard,
+  the other packages' classes its code names, and the code the link plan gives it; one number twice fails. What the arguments
+  compute is the judge's (§33.3). Over arbace.walk, zip, string and set (2026-12-22): 34 sources loaded, all 34 from the core (2,772
+  units, none c2j's), so each of its 18,512 sites is the core's own, set beside c2j's of the same units; the same. (The sentence
+  before said 18,515 sites of the same caller, var, number of arguments, signature or mask, which is all it compared: what this
+  comparison found at first is in the review's fixes, below.) With no namespace it runs over test/core/clojure/linkcycle: 62 sites
+  of every kind, and two namespaces of which one names the other's class in the argument of a primitive call alone.
+- **What the wider comparison found**, each now in linkcycle: a value taken unboxed where the source converts it; a var linked where
+  its root is held; a site numbered before the sites in its arguments were made (a case past its fourth arm), so that two shared a
+  number and one was linked to the other's code, its guard always failing; and `:number`, a conversion defined nowhere (F2).
+- **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
+  which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
+  no edge of the graph, and two packages could import each other (the review's F1).
+- **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
+  every line the source's, and a unit is emitted at each run.
+- **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
+  print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
+  whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
+  leave; the `ns` form that opens arbace/core.ae.
+
+The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
+the conversion of each site. Three controls more here (`line-as-number`, a def's line kept relative, comes with the store):
+
+| control | the unit made wrong | found as |
+|---|---|---|
+| `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
+
+`operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
+
+### 33.10 The switch
+
+`ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
+their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+units are read, so none of its own is compiled in; not there, the run fails and says so.
+
+- The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
+  (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+  on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
+
+### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
+
+**DECISION CLJE-10: the seam.** (a) **A hook of c2j's own `unit-method`, asked a source at a time**: one place that writes a unit's line,
+base, events and temporaries. (b) c2j's vars wrapped from outside, as first built: c2j untouched, and every change of it to follow.
+*Recommended: (a).*
+
+**DECISION CLJE-11: how the emitter knows an object.** (a) **A table beside the unit, by the lowering's names, in a build only**;
+(b) identities written in the unit: they mean nothing to another reader; (c) by value: two equal constants become one, and a fn's
+class is found by no caller. *Recommended: (a).*
+
+**DECISION CLJE-12** is the units' store's (clj-build-1222).
+
+**DECISION CLJE-13: a unit left to c2j.** (a) **Fails the run unless listed by source, name and the refusal's class**; (b) a number that
+may not grow: one unit gained hides another lost. *Recommended: (a).*
+
+**DECISION CLJE-14: the switch.** (a) **An environment variable, off by default, by source**, as `ARBACE_C2J_UNITS`; (b) on once the
+census holds. *Recommended: (a)* until a whole tree built from the core has passed the suites by night.
+
+**DECISION CLJE-15: a primitive local a `case` gives.** (a) **The arms lowered as its class**, as `if` and `let` pass it; (b) boxed, then
+unboxed by the local: what was refused. *Recommended: (a).*
 
 ## 34. The passes over the flat dialect
 
@@ -21776,3 +22159,257 @@ to refuse on their side and stay for a Scheme peer.
   Scheme's message by `scm.WriteValue` (out of memory, status 2), no cut (the long row's text).
 - **Not built**: the kinds §36.2 refuses; `duo` in a gate step (CR8-M20: the step's inputs would gain `go/arbace/{oi,coreocaml,coreworlds}`,
   `libm`, `gomath`, `a64i` and `arbace/repr/ocaml`); a second OCaml unit or Scheme library in such a program; arm64 (not run).
+
+### 36.13 JavaScript, the third managed world (cr8-js-1222): the design
+
+JavaScript joins Scheme, OCaml and C through the same boundary and by the same rules (§36.2-§36.8): strings, bytes, lists and
+tuples copied both ways; functions by reference, a proxy a crossing (CR8-M14); resources by handle; one thread; escapes and
+re-entries refused by name; the depth limit of 10,000 calls in flight; borrows released when the call ends, an error's way
+included. It is one more implementation of `corebound.Managed`, `go/arbace/coreworlds/js.ae`, over jsi's machine
+(`go/arbace/js/rt`): no change to `corebound` and none to the other two worlds. What follows is what JavaScript's values and
+control need on top of §36; each open choice is a decision of §36.14, built as recommended.
+
+**Values** (CR8-J1 to CR8-J7):
+
+| interface type | JavaScript, lift (JS's value to the boundary's) | JavaScript, lower (the boundary's to JS's) |
+|---|---|---|
+| `s8` ... `u32` | a Number that is an integer in the type's range, or a BigInt in range; else the trap | a Number (exact) |
+| `s64` | a Number that is a safe integer (\|n\| ≤ 2^53 − 1), or a BigInt in range; 2^53 and past as a Number the trap (it may be a rounding) | a Number when \|v\| ≤ 2^53 − 1; past it the trap (no Number holds it exactly) |
+| `f64` | a Number | a Number |
+| `bool` | `true` or `false` (no truthiness) | a boolean |
+| `string` | UTF-16 to WTF-8: a pair one code point, a lone surrogate WTF-8's three bytes; never a trap | WTF-8 to UTF-16, the same; malformed WTF-8 the trap |
+| `bytes` | a `Uint8Array` (its elements copied; a detached or out-of-bounds one the trap) | a new `Uint8Array` |
+| `(list T)` | an `Array` (the exotic object; a Proxy, an array-like or an iterable refused), its own data elements read without running code: a hole, an accessor, or an array already being lifted (a cycle) the trap | a new `Array` |
+| `(tuple [T ...])` | an `Array` of exactly the tuple's length, the same rules | a new `Array` |
+| `(fn [...] [...])` | a function: a proxy of another world's function its reference again (checked at its type); any other callable a new reference | the function itself at home; abroad a built-in function, the proxy |
+| `(own R)`, `(borrow R)` | the handle object the world made | a handle object: frozen, of a prototype the world keeps, the handle in its internal slot |
+
+- **Nothing else crosses**: `undefined`, `null`, a Symbol, an ordinary object, a Map, a generator object, a Promise (but as a
+  function's result, below) are no value of a built type: the trap, its text bounded (§36.2's rule, at most 160 bytes, a cycle
+  written `<cycle>`, a hole `<hole>`, an accessor `<accessor>`: the text is read without running code too).
+- **A call into JavaScript** passes exactly the signature's arguments and `this` undefined: a method keeps no receiver (CR8-J7).
+  A no-result signature ignores the function's value. **A call out of JavaScript** (an import, a proxy) takes exactly the
+  signature's count, its `this` ignored; another count is the trap (`bound.import X: called with N arguments, it takes M`): JS's
+  padding with `undefined` would only move the trap to the first lift. A proxy is no constructor: `new` on it is JS's own
+  TypeError.
+
+- **Identity across lowers** (the review's Q2, recorded 2026-12-22, not ruled): only a function at home is itself. Another
+  world's function lowered into JavaScript is a new proxy at each lower, so `ml_same(add5) === add5` is false while
+  `ml_same(js_square) === js_square` is true; a handle is a new frozen object at each lower too, so two lowers of one handle are
+  not `===`. The reference and the handle they carry are the same: calling either proxy calls the one function, and either
+  handle object lifts to the one handle.
+- **-0 at an integer type** (the review's Q3, recorded, not ruled): `-0` is an integer Number and lifts as 0 at `s64` (and at
+  any integer type), so `ml_succ(-0)` is 1; the sign of a zero crosses only at `f64`.
+
+**Errors** (CR8-J8). Any value JavaScript throws out of a call is the call's error: its world `js`, the value itself, its text
+`NAME: message` for an object whose `message` is an own data property (`NAME` the first data property `name` up its prototype
+chain), else the value's bounded text. In JavaScript another world's error is a `ForeignError`: a global built-in function
+whose instances are made by the boundary only (calling it is a TypeError), their prototype inheriting `Error.prototype`, so
+`e instanceof ForeignError` and `e instanceof Error` both hold; `e.world` and `e.message` its world and text. As in Scheme and
+OCaml (§36.5), the very object thrown out of JavaScript again is that error itself, and a JavaScript value that comes home is
+itself: `catch (e) { throw e }` in JavaScript keeps another world's error, and a thrown JS object goes through Scheme and OCaml
+and comes back `===`. A trap of the boundary's is a `ForeignError` of world `bound`.
+
+**Control** (CR8-J9, CR8-J10). JavaScript has no non-local exit of its own: `yield` and `await` suspend their own function's
+frame, lexically, never a caller's, so no JS continuation ever holds another world's frames and the world refuses nothing
+itself; the escapes its frames meet are Scheme's continuations, refused by Scheme's adapter where they would cross (kinds
+`escape` and `reentry`, §36.6), and the program shows both through JavaScript's frames. A Promise as a JavaScript function's
+result (an async function's) is read once, at the call's return: fulfilled, its value; rejected, its reason is the call's
+error (the promise marked handled); pending, the trap, since the rest of the function would run from the job queue after the
+call returned. The job queue runs after the main script, as jsi's host runs it, never inside a call (`RunJobs` wants an empty
+stack): a promise made in a callback settles after the outermost call returns. Anything else that leaves a call into
+JavaScript by a Go panic (the program's end, an OCaml `exit`, an internal failure) crosses JavaScript's frames as jsi's abort
+(no `finally` runs, the agent's frames and depth restored at the crossing) and is raised again as itself beyond it.
+
+**Threads** (CR8-J11). The world's agent is its one thread. An import or a proxy called by another agent (a worker, on its own
+goroutine) is refused before anything is armed, by an `Error` thrown in that agent's own realm: `called from another thread of
+js (agent): the boundary has one thread`. **Depth** (CR8-J12): the boundary's 10,000 calls in flight hold through
+JavaScript; the agent's own call depth (jsi's default 4,000, two of which a crossing takes) is raised by the program's host to
+40,000, so that the boundary's refusal is the one a chain meets, and JS's RangeError stays past it.
+
+**On the core** (CR8-J13). The JS side is lowered ahead as the other two are: its `:dump` is jsi's IR print of its `:side`
+(`ir.Print`, `boundrun trio-dump`), lowered by CR11's JavaScript (`arbace.kernel.js/lower-unit`, the unit's `:key` the side's)
+into the program's last unit, `{:crop :js :unit NAME ...}`; the core run registers it through corejs (`corejs.Register`) and
+jsi's machine attaches it, its functions on corejs's evaluator. A function entered on jsi's machine instead is a fallback,
+counted (`ag.AOTCountsOf`).
+
+**The program** (CR8-J14): `trio`, a new program, `duo` unchanged. Its worlds: C (`trio.c`), Scheme (`trio.scm`, its
+definitions), OCaml (`trio.ml`, its registrations) and JavaScript (`trio.js`, the main program); OCaml's unit runs first, then
+Scheme's, then JavaScript's script and its jobs. Every row prints through Scheme's `scm_show`, one output stream. It shows:
+JavaScript calling Scheme, OCaml and C, and each of them calling JavaScript (C through an export JavaScript answers); an error
+from JavaScript through Scheme into OCaml and back home, itself; a JavaScript callback holding a borrowed handle of Scheme's
+when an error passes, the handle dead after; a continuation of Scheme's escaping through JavaScript's frames, and one
+re-entering them after they returned, each refused by name; a cyclic array at the lift (the trap, not a crash); the depth
+limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes, `this`, async results settled and pending.
+
+### 36.14 Decisions (CR8-J1 to CR8-J15), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J1: `s64` and a Number.**
+- (a) Lift: a safe integer Number or a BigInt in range, 2^53 and past as a Number the trap; lower: a Number up to 2^53 − 1, the
+  trap past it. (b) `s64` always a BigInt in JavaScript: exact, but `n + 1` on it is JS's TypeError, so every callee's
+  arithmetic changes. (c) A Number, rounded past 2^53: a silent change, against §20's rule that a value crosses exactly or not
+  at all. (d) Lower past 2^53 to a BigInt: exact, but a value's JS type would then depend on its size.
+- *Recommended: (a).* The narrower types are exact as Numbers both ways and take a BigInt in range too.
+
+**DECISION CR8-J2: text.**
+- (a) UTF-16 to WTF-8 and back, a lone surrogate kept (WTF-8's three bytes), the trap only where a world of scalar values
+  receives it (Scheme's, §20.6). (b) A lone surrogate replaced by U+FFFD at the lift (`String.GoString`'s way): no trap
+  anywhere, a silent change. (c) The trap at JavaScript's lift: JS's own strings refused for what Scheme cannot hold, though OCaml
+  can.
+- *Recommended: (a)*, §36.10's reading.
+
+**DECISION CR8-J3: an Array at the lift.**
+- (a) The Array exotic object only, its own data elements read without running code; a hole, an accessor element or a cycle
+  (an array already on the lift's path) the trap. (b) JS's iteration (`Array.from`'s way): any iterable, but the lift would run
+  the program's code (getters, iterators, a Proxy's traps) in the middle of an adapter, which could cross the boundary again
+  between a lend and its call. (c) Array-likes (`length` and indices) as well: the same objection for their getters.
+- *Recommended: (a).* The cycle check is the world's own from the start (the review of cr8-managed-1222, F1): a list of lists is
+  where a JS array can hold itself; a list of `s64` that holds itself fails at the element, and its text writes `<cycle>`.
+
+**DECISION CR8-J4: objects.**
+- (a) Refused at the lift: no record type is built between managed worlds (§36.2); an object crosses as a resource, by handle,
+  when a program declares one. (b) A plain object to a `record` by its own enumerable data properties: needs `record` in every
+  world first. (c) An object to a tuple by its values' order: an order the program does not see.
+- *Recommended: (a).*
+
+**DECISION CR8-J5: `undefined` and `null`.**
+- (a) No value of any built type: the trap at a lift; `undefined` is what an import or a proxy of no result returns in
+  JavaScript, and a JS function's value is ignored at a no-result signature. (b) `undefined` and `null` as `option`'s none:
+  `option` is not built (§36.2).
+- *Recommended: (a).*
+
+**DECISION CR8-J6: BigInt.**
+- (a) Lifted at the integer types when in range (exact), never at `f64`; nothing lowers to a BigInt (CR8-J1 (a)). (b) Refused
+  everywhere: JS's one exact 64-bit integer could not cross. (c) A type of its own (`bigint`): no other world has one.
+- *Recommended: (a).*
+
+**DECISION CR8-J7: functions and `this`.**
+- (a) A JS function called by another world with `this` undefined and exactly its signature's arguments; a proxy in JS a
+  built-in function, not a constructor, its `length` the signature's count, `this` ignored, another count the trap. (b) `this`
+  the global object (sloppy JS's default for a plain call): a method would see an unrelated object. (c) Pad and drop arguments
+  as JS does: the trap moves to the first lift of `undefined`, with a worse message.
+- *Recommended: (a).*
+
+**DECISION CR8-J8: an error into and out of JavaScript.**
+- (a) Any thrown value the call's error, itself; another world's error a `ForeignError` (instances made by the boundary only,
+  an `Error` by prototype, `world` and `message`), that very object thrown out again the error itself. (b) A plain `Error` with
+  the other world's text: `instanceof` cannot tell another world's error, and identity is lost through JavaScript. (c) The other
+  world's value itself thrown into JavaScript (a Scheme condition as an opaque JS value): JS's `catch` could not read it.
+- *Recommended: (a)*, as Scheme's `&foreign` and OCaml's registered `Foreign`.
+
+**DECISION CR8-J9: promises and async functions.**
+- (a) A Promise as a function's result read once at the return: fulfilled its value, rejected its reason the call's error,
+  pending the trap; elsewhere a Promise is an object (CR8-J4). (b) Every Promise refused: an async function that never waits
+  could not cross either. (c) The job queue run inside the call until the promise settles: other jobs would run on top of
+  another world's frames, in the middle of its call, and `RunJobs` wants an empty stack.
+- *Recommended: (a).* "Trivially settled" is (a)'s fulfilled and rejected: the async function's body ran to its end within the
+  call.
+
+**DECISION CR8-J10: a Go panic through JavaScript's frames.**
+- (a) Caught where JavaScript called out (an import, a proxy), kept, and carried through JavaScript's frames as jsi's abort (no
+  `finally`, as a program's end should), the agent's state restored by `rt.Protect` at the crossing into JavaScript, then
+  raised again as itself. (b) Let it cross jsi's machine as it is: the agent's frame stack and depth are left wrong for any JS
+  that runs after.
+- *Recommended: (a).* Errors never take this way: the boundary's traps and other worlds' errors are thrown in JavaScript as
+  values (CR8-J8).
+
+**DECISION CR8-J11: another agent calling out.**
+- (a) Refused before anything is armed, an `Error` thrown in the calling agent's realm (the main realm's `ForeignError` is not
+  its to see). (b) No check: jsi's workers have realms of their own and cannot see the main realm's imports. A host can post
+  one to them, though, and `$262.agent` is such a host.
+- *Recommended: (a)*, §36.8's rule.
+
+**DECISION CR8-J12: JavaScript's own depth.**
+- (a) The program's host raises the agent's call depth to 40,000: the boundary's limit is met first, JS's RangeError still
+  past it. (b) jsi's 4,000: a chain through JavaScript ends at JS's RangeError after about 2,000 crossings, an error and not the
+  boundary's refusal.
+- *Recommended: (a).*
+
+**DECISION CR8-J13: the JS side on the core.**
+- (a) Lowered ahead into the program's last unit (jsi's IR print the `:dump`, arbace.kernel.js's lowering), registered through
+  corejs: the same path as Scheme's and OCaml's sides. (b) Lowered at run time by corejs's Go lowering (`rt.AOTRunTime`): no
+  unit in the program's text, nothing for `bound-gen` to keep byte for byte.
+- *Recommended: (a).*
+
+**DECISION CR8-J14: the program.**
+- (a) A new program, `trio`: `duo` and its records unchanged, a baseline. (b) `duo` extended to four worlds: one program less,
+  but its expect file, its controls and its 58 rows all change.
+- *Recommended: (a).*
+
+**DECISION CR8-J15: a handle in JavaScript.**
+- (a) A frozen object of a prototype the world keeps, the handle in its internal slot: JavaScript can keep it and give it back,
+  not forge or change it. (b) The handle's word as a Number or a BigInt: forgeable, and a word past 2^53 would not fit (J1).
+- *Recommended: (a).*
+
+### 36.15 As built (2026-12-22, arm64, stage 0)
+
+- `go/arbace/coreworlds/js.ae`: the world, `corebound.Managed` over one agent and its realm (`NewJS`), with `ForeignError`
+  defined on the realm's global object. `go/arbace/corejs/twin.ae` gained `Register` (a unit registered by a program that is not
+  jsi's command, its line of what it registered to a file of the caller's). `bin/lib/core/bound-build` builds jsi's print first
+  (`jsi_build`, its key in the build's) and links its module into the build (`go/js`). corebound and the other two worlds
+  unchanged.
+- `arbace.kernel.bound`: `trio` in the programs; a JavaScript side lowered from its `:dump` by `arbace.kernel.js/lower-unit`
+  (its `:key` the side's bytes'); `side-defs` of a script (its top level's `js.global-declare`, each function's `:length`); the
+  unit through CR11's JavaScript judge (`judge-ir`, run as a script); two static controls, `trio-no-callee` and `trio-arity`. A
+  program's text is written with each lone surrogate as its escape `\uXXXX` (`arbace.kernel.js/escape-lone`): before it, the
+  lowered unit's `"a\uD800"` was written as `"a?"` by UTF-8 and the core run's row differed from the composed run's (found by the
+  first run of both). The dialect `bound` is unchanged (version 6): no operation and no attribute was added.
+- **The program**: `trio.core`, 40 imports (13 of Scheme's and 16 of OCaml's functions by JavaScript, 7 of JavaScript's by Scheme,
+  1 of OCaml's by Scheme, 1 of Scheme's and 1 of JavaScript's by OCaml, 1 of C's by JavaScript) and one export to C (`js_inc`,
+  JavaScript's). As built, Scheme's side is the main program and JavaScript's script defines functions only: OCaml's unit runs
+  first, then JavaScript's script, then Scheme's side, which calls `js_main` (the rows) and then re-enters a continuation captured
+  under `js_map`'s frames (the program's end, status 255). The design's order (JavaScript's script last, the main program) would
+  have put the re-entry, which needs a continuation, in JavaScript, which has none.
+- `bin/core-kernel bound-sample trio`: both runs `trio.expect`'s (52 lines on the standard output, the refusal that ends it on the
+  standard error, status 255, refused `escape depth error reentry`), 0 fallbacks (corejs's evaluator for every function of the
+  script: `AOTCountsOf` 0), no handle live; four negative controls (`pass-escape`, `pass-reentry`, `depth-20`, `swap-args` on
+  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), six of the runtime:
+  `cycle-collected` (a JavaScript closure and an OCaml one that hold each other), `no-baton-js`, `no-baton-ref`, `other-agent`
+  (CR8-J11), `cycle-lift`, `exit-through-js` (Scheme's `exit` inside a callback under JavaScript's frames: carried as jsi's
+  abort and raised again as itself beyond them, CR8-J10; the agent usable after it).
+- **Different from the design** (§36.13): the job queue runs when the outermost call into JavaScript returns (JavaScript's stack
+  empty then, Go's and Scheme's frames below it), not after the main script, since the script is not the main program; a job's
+  throw is that call's error when it had none. A rejected Promise read at a call's return is not marked handled: jsi's machine
+  tracks no unhandled rejections, so there is nothing to mark. The other agent's error reads `... of js (another agent): the
+  boundary has one thread`. The arity trap of a proxy reads `bound.fn TYPE of WORLD: called with N arguments`, the proxy's own.
+- **A cyclic array needs no check to end**: a lift is directed by the interface type, whose depth is finite, so a cycle through
+  arrays meets an element of the wrong kind within the type's depth. The world's own check (CR8-J3) names the cause (`holds
+  itself (a cycle)`) where the type would name only the element; its mutant is caught by that row's text, not by a crash.
+- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's six controls: no cycle check (the
+  row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
+  turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
+  TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
+- **Fixed after the review** (cr8-js-1222's non-author review, 2026-12-22), each with a row of `trio` or a control that failed
+  first and a mutant:
+  - F1, the job queue drained inside a running job: the drain is itself an entry into JavaScript (`calls` held at 1 around
+    `RunJobs`), and so is a host's script (`JS.Script`, boundrun's evaluation): a call into JavaScript a job makes drains
+    nothing, so each job runs to its end before the next (§9.5). Row: jobs A (which calls Scheme, which calls JavaScript) and B,
+    `job A1`, `job A: ...`, `job A2`, `job B`; before the fix `job B` and the later job ran inside A. Mutant: the guard dropped.
+  - F2, a sparse array at a list's lift was a fatal out-of-memory: `elems` grows its elements as it reads them (capacity at most
+    64 first), so an array of length 2^32 - 1 holding nothing is the hole trap at 0. Row: that array at `ml_sum`; before the fix
+    the run died (`cannot allocate 68719476736-byte block`, status 2). Mutant: a length-sized allocation again.
+  - F3, `bound`'s arity check refused a JavaScript function with default or rest parameters: fixed on cr8-arity-1222 (main's,
+    merged here); `trio`'s row `js_times (x, k = 10)`, `:length` 1 and `:params` 2, imported at `(fn [s64 s64] [s64])` (12),
+    which d5630855a's check refused.
+  - F4, four mutants passed `trio`: rows at the edges, `ml_succ(2**53 - 1)` (the lower's trap of 2^53), `ml_succ(-(2**53 - 1))`,
+    `ml_succ(-(2**53))` (the lift's trap) and OCaml's -2^53 lowered into JavaScript (the trap); `exit-through-js` compares the
+    agent's depth and realm before and after the exit and the depth a recursion reaches before jsi's RangeError (`js_depth`,
+    39999 both times); `other-agent` calls `scm_bump`, an import with an effect, and requires that Scheme's count and the
+    boundary's refusals did not change. The review's four mutants (`no-restore`, `thread-late`, `lift-edge`, `lower-negative`)
+    are caught, with the eight before and three new (`drain-nested`, `length-sized`, `handle-by-proto`): fifteen.
+  - The program now: 42 imports and one export, 65 lines on the standard output.
+  - F5, an object of the handle prototype without a handle was named "a handle" in a trap's text: `isHandle` asks for the
+    handle in its internal slot. Row: such an object at `scm_tally_add`, `js's an object is no (borrow "tally")`.
+- **The review's questions** (cr8-js-1222's non-author review, recorded 2026-12-22, not ruled):
+  - Q1, two halves of a pair: `"\uD83D"` and `"\uDE00"` each cross as WTF-8's three bytes, and joined by OCaml's `^` they are
+    two surrogates in a row, which §36.2's rule makes the trap at OCaml's lift (`malformed WTF-8`), while JavaScript's own
+    concatenation of the two is `"😀"`. Built as the trap: joining the halves at the lift would make a string's value depend on
+    which world concatenated it.
+  - Q2 and Q3 are stated in §36.13 (identity across lowers, -0 at an integer type).
+  - Q4, an async callback at a signature of no result: CR8-J9 holds for it too, so one that awaits is the pending trap, as
+    intended: the rest of its body would run after the call returned.
+  - Q5, calls out of a generator's body or an async body after its await: they run on jsi's `iter.Pull` goroutine (an abort
+    crossing there by iter.Pull's panic propagation). Two rows of `trio`: a generator that calls OCaml and Scheme between its
+    yields (`[2, 10]`), and an async body after its await that calls OCaml, a job.
+- **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
+  is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).

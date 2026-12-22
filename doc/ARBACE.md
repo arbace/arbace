@@ -416,7 +416,11 @@ code. Three kinds of things live here:
   borrowed mutably or assigned, `compiler/rustc_borrowck/src/lib.rs`' check_access_permissions and is_mutable, its E0596 and
   E0594 words from `diagnostics/mutability_errors.rs`, `diagnostics/mod.rs` and `borrowck_errors.rs` (rust-lang/rust at 58cf8f9c3,
   the same sources), by hand, over the same THIR; LICENSE.md names it (MIT OR Apache-2.0); doc/core/SPEC.md §15.5 (E0596 and
-  E0594) its rules.
+  E0594) its rules. Item 424 (2026-12-22) adds its initialization check, E0381: `lib.rs`' check_if_full_path_is_moved and
+  check_if_path_or_child_is_moved over MaybeUninitializedPlaces, `diagnostics/conflict_errors.rs`'
+  report_use_of_moved_or_uninitialized, report_use_of_uninitialized's words, is_init_reachable and ConditionVisitor, the
+  places after `rustc_mir_build/src/builder/` (as_operand, expr_into_pattern, lower_scrutinee, build_binary_op), as a flow
+  over THIR's structured control; doc/core/SPEC.md §15.5 (E0381) its rules.
   `arbace/rust/front/build.ae` (THIR and MIR building after `rustc_mir_build/src/{thir,builder}/`, the region scope tree after
   `rustc_hir_analysis/src/check/region.rs`) and `build_run.ae` (CleanupPostBorrowck's changes, the layouts of scalars and scalar pairs
   after `rustc_abi`) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-08 (RF10's first slice,

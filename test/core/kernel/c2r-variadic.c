@@ -2,9 +2,12 @@
    `unsafe extern "C" fn f(.., c2r_va: ...)`, a va_list a core::ffi::VaList; va_arg of every promoted kind (int, unsigned,
    long, unsigned long, long long, unsigned long long, double, pointers) `ap.next_arg::<T>()`; va_start again for a second
    pass and va_copy (each a clone), va_end nothing; a va_list passed to the program's own function and to musl's vprintf and
-   vsnprintf (its clone, as ci passes its pointer, the caller's list unmoved); the program's own variadic definitions called
+   vsnprintf (its clone; ci passes the tag's address since after-tag 276, and musl's v* functions read a va_copy of it, so the
+   caller's list is unmoved there, item 423); the program's own variadic definitions called
    with arguments C promotes (char, unsigned char, short, unsigned short, _Bool, float: the casts rustc requires, E0617);
-   va_arg in a call's arguments, read in ci's order. Arbace's own, EPL-1.0. */
+   va_arg in a call's arguments, read in ci's order. Arbace's own, EPL-1.0.
+   Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
+   c2r-run: equal */
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -46,7 +49,9 @@ static int twice(int n, ...) {
   return a * 1000 + b;
 }
 
-/* a va_list as a parameter, advanced there: the caller's own list does not move (ci passes the pointer by value) */
+/* a va_list as a parameter, advanced there (c2r passes its clone). Item 423: C's va_list is x86-64's array (after-tag 276), so
+   the callee advances the caller's list, as gcc's and ci's do, and the caller's is indeterminate after the call (C17 7.16p3):
+   the caller restarts it before passing it again (it passed it twice unrestarted while ci's va_list was a pointer copied) */
 static double vsum(int n, va_list ap) {
   double s = 0;
   while (n-- > 0) s += va_arg(ap, double);
@@ -58,6 +63,8 @@ static double sums(int n, ...) {
   double s1, s2;
   va_start(ap, n);
   s1 = vsum(n, ap);
+  va_end(ap);
+  va_start(ap, n);
   s2 = vsum(n, ap);
   va_end(ap);
   return s1 + s2 * 10;
