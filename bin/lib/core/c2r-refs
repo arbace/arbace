@@ -6,6 +6,7 @@
 # - a line `// c2r-ref: F.P WORDS` of a fixture is what c2r must say of the parameter: its shape, or `-` and its cause;
 # - rustc at its pin builds each program, debug and -O, and each run's output and status are ci's of the C; a fixture with
 #   `// c2r-refs: panics` holds a use C gives no meaning: the program must stop there (134, SIGABRT), its output before that ci's;
+# - `// c2r-refs: unbuilt CODE WHY`: a fault of c2r's outside the rungs: rustc must refuse with that code; built, the line is to go;
 # - a parameter that is a reference stands in no `*mut`: checked by rustc's types, and here a function whose every pointer is one
 #   and which reads no other holds no `unsafe` (rung S in c2r's row) where the fixture says so: `// c2r-ref-safe: F ...`.
 # - rust-front (bin/lib/core/c2r's c2r_judge: no rustc, its types and unsafety checks, cirun) takes the same texts, each run ci's; a
@@ -16,7 +17,7 @@
 # named: rustc's code, an output that differs, a program that does not stop, or a pin that no longer holds. Exit 1 on a miss, 2 without rustc or gcc.
 
 . "$root/bin/lib/core/c2r-rustc"
-c2r_refs_fixtures="c2r-refs c2r-refs-str c2r-refs-union c2r-refs-cell c2r-refs-nullable c2r-refs-names c2r-refs-threads c2r-refs-effects c2r-refs-order c2r-refs-libc c2r-refs-chain c2r-refs-vol c2r-refs-oob c2r-refs-null cfacts-ptr-rungs rungs/c/r1_scan rungs/c/r3_out rungs/c/r4_struct rungs/c/r5_swap"
+c2r_refs_fixtures="c2r-refs c2r-refs-str c2r-refs-union c2r-refs-cell c2r-refs-nullable c2r-refs-names c2r-refs-threads c2r-refs-effects c2r-refs-unnamed c2r-refs-order c2r-refs-libc c2r-refs-chain c2r-refs-vol c2r-refs-oob c2r-refs-null cfacts-ptr-rungs rungs/c/r1_scan rungs/c/r3_out rungs/c/r4_struct rungs/c/r5_swap"
 # FAULT FIXTURE REASON
 c2r_refs_faults='ref-shared c2r-refs E0594
 ref-null c2r-refs E0308
@@ -29,6 +30,7 @@ ref-cell c2r-refs-cell E0499
 ref-twice c2r-refs-nullable E0499
 ref-threads c2r-refs-threads pins
 ref-effect c2r-refs-effects differs
+ref-place c2r-refs-unnamed pins
 ref-long c2r-refs-oob runs-on'
 
 # c2r_refs_raise OUT FIXTURE...: raised into OUT/rs/pN.rs, the rows OUT/c2r.tsv
@@ -82,7 +84,8 @@ c2r_refs_front() (
     v=$(awk -F'\t' -v n="p$i" '$1 == n {print $2}' "$o/judge/verdict.tsv" | head -1); d=$(awk -F'\t' -v n="p$i" '$1 == n {print $3}' "$o/judge/verdict.tsv" | head -1)
     if grep -q '^// c2r-refs: panics' "$root/test/core/kernel/$f.c" && [ "$v" = differs ] && [[ $d == 'rust 134 '* ]]; then v=panics; fi
     # core's bodies come from the pack rust-c2r-core; the ones it has not (test/core/k2/c2r-core-keys.txt) are declared alone
-    if [ "$v" = refused ] && [[ $d == *'a local instance not collected'* ]]; then lacks=$((lacks + 1)); echo "c2r-refs: $f rust-front NOT JUDGED, the pack rust-c2r-core lacks bodies of core it calls:${d##*collected}"
+    if [ "$v" != equal ] && grep -q '^// c2r-refs: unbuilt ' "$root/test/core/kernel/$f.c"; then echo "c2r-refs: $f rust-front ${v:-no verdict}, unbuilt as the fixture says"
+    elif [ "$v" = refused ] && [[ $d == *'a local instance not collected'* ]]; then lacks=$((lacks + 1)); echo "c2r-refs: $f rust-front NOT JUDGED, the pack rust-c2r-core lacks bodies of core it calls:${d##*collected}"
     else case $v in equal|panics) echo "c2r-refs: $f rust-front $v" ;; *) echo "c2r-refs: $f rust-front FAIL ${v:-no verdict} $(cut -c1-260 <<< "$d")"; miss=1 ;; esac; fi
     i=$((i + 1))
   done
@@ -109,7 +112,9 @@ run_c2r_refs() {
     if [ "$(cut -f3 <<< "$row")" != ok ]; then echo "c2r-refs: $f FAIL not printed: $(cut -f3,14 <<< "$row" | cut -c1-200)"; bad=1; continue; fi
     v=$(c2r_refs_pins "$row" "$f") || { bad=1; sed "s|^|c2r-refs: $f FAIL |" <<< "$v"; }
     for lab in debug opt; do
-      v=$(c2r_refs_verdict "$w/on" "p$i" "$f" "$lab"); case $v in equal|panics) ;; *) bad=1; v="FAIL $v" ;; esac
+      v=$(c2r_refs_verdict "$w/on" "p$i" "$f" "$lab"); n=$(sed -n 's|^// c2r-refs: unbuilt \([^ ]*\) .*|\1|p' "$root/test/core/kernel/$f.c")
+      case $n:$v in :equal|:panics) ;; ?*:"refused $n "*) v="unbuilt, $n as the fixture says" ;; ?*:equal) bad=1; v="FAIL built and equal: its unbuilt line is to go" ;;
+        *) bad=1; v="FAIL $v" ;; esac
       echo "c2r-refs: $f $lab $v"
     done
   done

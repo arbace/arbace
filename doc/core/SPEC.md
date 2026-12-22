@@ -4844,14 +4844,16 @@ array without a length wins twice as much and is the facts' to cure.
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
 pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given
 twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option; c2r-refs-threads.c, two threads on
-one structure; c2r-refs-effects.c, effects in the places arguments name; c2r-refs-order.c, a read beside a call that writes the same
+one structure; c2r-refs-effects.c, effects in the places arguments name; c2r-refs-unnamed.c, parameters without a name beside a
+pointer; c2r-refs-order.c, a read beside a call that writes the same
 object, and arrays decayed from a member and a row; c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals;
 c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the
 rungs; each
 built by rustc at its pin, debug and -O, and run against ci, and judged by rust-front's route with no rustc (§15.5; a text that calls a
 body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
-dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
+named ones), `ref-long` (a slice of one element too many: the program runs on where it must stop).
 
 ### 15.8 The proof and the sample
 
