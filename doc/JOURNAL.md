@@ -878,3 +878,9 @@ Python calls pyi's exported steps instead of spelling out copies of them). A mod
 status read from its `code`, as CPython 3.14's _Py_HandleSystemExit does (0 and 7 on both probes at the pin). The non-author review found no wrong output and two observations, both
 cured. The merge keeps mc-python-1222's names for the exports both branches made. On the merged tree python-run-sample is ok, its control finding each of the 39 operations left to pyi when the own
 steps are off. Owed: `bin/pyi runtime vet`, the gate's python steps, python --run over the corpus, go-build at the final head.
+
+## 2026-12-22 14:17 UTC: repr/go prints a string of bytes that has a recorded spelling
+
+c1a2b9182 of clj-run-1222 taken onto main (cherry-pick): in the lines and gofmt layouts the printer refused a (byte-string ...) with a recorded spelling
+(119a2d7ee's rule, WF-6-H1 (c); go/arbace/py/builtins_fcntl.ae's ioctlGuard), which stopped `bin/build-go --line-file` over any program that prints go/arbace/py. It is kept as its value now, as
+queue 881 (618ecb402) did for a plain string; its fixture in print_test's string-spelling threw before. Found by the first build of Clojure from the core.
