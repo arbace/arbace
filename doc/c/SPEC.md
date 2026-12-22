@@ -1626,17 +1626,29 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): the `scalar_storage_order` attribute (a refusal moves six `:pass` rows, the
-three torture tests that use it: main's and the user's choice); and a declaration's asm name. Loud since: an undefined weak function's reference (the link names it;
-gcc gives a null address, as an object's) and `__start_SEC` and `__stop_SEC` (the link names them). Refused by name since
+row of §14 (found by the same probes, not ruled): a declaration's asm name. The `scalar_storage_order` attribute was another:
+**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). Loud since: an
+undefined weak function's reference (the link names it; gcc gives a null address, as an object's) and `__start_SEC` and
+`__stop_SEC` (the link names them). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
 `.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
 (\".init_array\") on an object"; the start and exit code does not run what it holds), an object in a section of another name
 built as before; a block's `register` variable bound to the stack pointer (`rsp`, `esp`, `sp`, a leading `%` allowed: "a
 register variable bound to the stack pointer (rsp)"; gcc reads the register there, ci read an unset local), one bound to another
-register built as before. `_Pragma` was another (`_Pragma ("pack (1)")` packed
-nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused by name.
+register built as before. Refused by name since the user's ruling of 2026-12-22 (after-tag 419): GNU's `scalar_storage_order`
+attribute ("the attribute scalar_storage_order"; ci laid the scalars out in the target's order without a word: s227-sso.c,
+data/870/silent1.c's `struct BE` line, gave 8 on ci, gcc 0), on a structure's or union's definition wherever it stands (after
+the keyword, after the `}`, `[[gnu::scalar_storage_order (...)]]`) and after a typedef's declarator when the typedef's type is a
+structure or union (gcc's handler gives a TYPE_DECL's type the order). Not refused where gcc ignores it with a warning, as read
+from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; owed to the
+oracle tier's run): on an object, on a typedef of another type and on a structure's reference without its body. Either order
+is refused, `"little-endian"` too, though on x86-64 it is the target's own (gcc's `reverse` false, no effect): the ruling names
+the attribute and pr86659-2.c, which writes it. The three torture tests that use it (pr86659-1.c, pr86659-2.c, pr87623.c)
+passed only because their checks don't observe the byte order; their six rows (eval and AOT) are the class
+`scalar-storage-order` (test/c/divergences.edn, deferred). Building the order is after the tag. `_Pragma` was another
+(`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
+by name.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
@@ -2289,6 +2301,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
 | `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
