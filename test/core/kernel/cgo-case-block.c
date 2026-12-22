@@ -59,12 +59,14 @@ static int before(int x) {
 }
 
 /* a loop around: its continue leaves the switch; a switch in a clause; a dead branch that holds a case; a range */
+static int ticks;
+static void tick(void) { ticks++; }
 static int around(int n) {
   int s = 0;
   for (int i = 0; i < n; i++) {
     switch (i) {
     case 0: s += 1; continue;
-    case 1 ... 3: if (0) { case 4: s += 7; }
+    case 1 ... 3: if (0) { case 4: tick(); }
       switch (s & 3) { case 1: { s += 2; case 2: s += 20; break; } default: s += 200; }
       break;
     case 9: return s;
@@ -96,7 +98,7 @@ int main(void) {
   }
   for (int x = -5; x < 6; x++) printf("branches %d %d %d\n", x, branches(x, 1), branches(x, 5) + branches(x, 3));
   for (int x = 0; x < 9; x++) printf("before %d %d\n", x, before(x));
-  for (int n = 0; n < 12; n++) printf("around %d\n", around(n));
+  for (int n = 0; n < 12; n++) printf("around %d %d\n", around(n), ticks);
   printf("addressed %ld %ld %ld\n", addressed(1L << 40), addressed(5), addressed(6));
   return 0;
 }

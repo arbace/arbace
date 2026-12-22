@@ -102,6 +102,15 @@ static int table[3] = {5, 6, 7};
 static int grow(void) { table[1] += 10; return 1; }
 static int beside(void) { return table[1] * 100 + grow(); }
 
+/* only the nested function calls through ci (the thread is its parent's too); a VLA's size a file's object */
+static int width = 3;
+static void says(int n) {
+  int row[width];
+  void say(int k) { row[k % width] = n; printf("says %d\n", k * n + row[k % width]); }
+  say(2);
+  say(5);
+}
+
 int main(void) {
   int v[5] = {3, -4, 9, 0, 5};
   printf("counts %d\n", counts(3));
@@ -111,6 +120,7 @@ int main(void) {
   printf("\nactivation %d\n", activation(1, 0));
   printf("mutual %d %d\n", mutual(4), mutual(7));
   printf("jumps %d %d\n", jumps(5), jumps(1));
+  says(7);
   printf("beside %d %d\n", beside(), beside());
   return 0;
 }

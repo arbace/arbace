@@ -145,7 +145,7 @@ int main(void) {
   showd("arithf", arithf(16777217.0f + 3.3fi, 5.1f + 16777219.0fi));
   showd("arithl", arithl(0.1 + 0.3i, 1.7 - 0.9i));
   { ci n = arithi(3 + 4i, 5 - 7i); showi("arithi", __real__ n, __imag__ n); }
-  { ci n = divi(-20 + 31i, 3 - 7i) + divi(9 + 8i, -4 + 1i); showi("divi", __real__ n, __imag__ n); }
+  { ci n = divi(-20 + 31i, 3 - 7i) + divi(9 + 8i, -4 + 1i) * 100 + divi(-20 + 31i, -4 + 9i) * 10000; showi("divi", __real__ n, __imag__ n); }
   { cuc n = narrow(200 + 100i, 3 + 5i); showi("narrow", __real__ n, __imag__ n); }
   { cll n = wide(123456789012 - 5i, 77 + 3i); showi("wide", __real__ n, __imag__ n); }
   { cu n = uns(4000000000u + 7i, 3 + 1i); showi("uns", __real__ n, __imag__ n); }

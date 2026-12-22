@@ -69,7 +69,7 @@
 ;; (cgo-arrows.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). §14.14's:
 ;; cx-go-mul (Go's own complex *), cx-part (a part written clears the other), cx-div-int (integer parts divided by the floating
 ;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); nested-stale, array-read
-;; (cgo-nested.c); vla-room, align-up (cgo-frame-room.c).
+;; (cgo-nested.c); vla-room, vla-exit, align-up (cgo-frame-room.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -849,7 +849,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions and statements of a block
 
-(declare block-stmts value-region effect-region uses-of expr-stmt evaluated-stmts)
+(declare block-stmts value-region effect-region uses-of expr-stmt evaluated-stmts vla-exits)
 
 (def ^:private go-reserved
   #{"break" "case" "chan" "const" "continue" "default" "defer" "else" "fallthrough" "for" "func" "go" "goto" "if" "import"
@@ -1895,6 +1895,19 @@
           (assoc (dissoc v :c) :s [(let [x (symbol (str "nested" id)) st (list 'set! x (:sym nf))]
                                      (if (fault? "nested-stale") (list 'when (list '== x nil) st) st))])))))
 
+(defn- file-object
+  "The place of the unit's file-scope object nm of C type t: its Go variable, or the program's static in crt's memory."
+  [nm t]
+  (if-let [{:keys [sym t]} (get (:gvars *ctx*) nm)]
+    (do (swap! *f* update :statics conj nm)
+        (if (= :array (:k (chk/unq t)))
+          {:place :garr :name sym :ct t :gvar true}
+          {:place :local :name sym :g (value-g t) :ct t :gvar true :sname nm}))
+    (let [idx (or (get (:statics *ctx*) nm) (machine! "a static with no index: " nm))]
+      (swap! *f* update :statics conj nm)
+      (when (contains? (:tls *ctx*) idx) (machine! "a thread-local object"))
+      {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct t :g (place-g t)})))
+
 (defn- nested-of
   "The nested function (CR4b-Q32) entry e names, nil for another: its closure defined where the use stands, else machine."
   [e]
@@ -1994,6 +2007,9 @@
                      (member-of-value (first vs) (:c.res a) ct)
                      (member-place (first vs) (:c.res a) ct))
       place.index (let [[x i] vs
+                        ;; the index first, N[p] (pr22061-1): its value before the pointer's, as written
+                        back? (or (:arrplace i) (and (:ct i) (= :ptr (:k (ctype (:ct i))))))
+                        [x i first-i] (if back? [i x x] [x i nil])
                         ;; an array member of a value (f().s[i]) stands in the frame, not decayed in the unit
                         x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64) x)
                         ct (or ct (when (vec-of x) :lane) (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
@@ -2007,7 +2023,7 @@
                           :garr {:place :gelem :arr (:name p) :idxs [iv] :ct ct :g g :shared (and (shared? p) (not (fault? "array-read")))}
                           :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)
                           :gv (assoc p :path (conj (:path p) [:i iv]) :ct ct :g g :bits nil)))
-                      {:place :mem :addr (binary '+ x (scaled i (csize ct)) 'int64)
+                      {:place :mem :addr (if first-i (binary '+ (scaled first-i (csize ct)) x 'int64) (binary '+ x (scaled i (csize ct)) 'int64))
                        :ct ct :g (place-g ct)})))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
       place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
@@ -2067,17 +2083,7 @@
                             (machine! "__func__ of no string")))
                         ;; a block's extern names the file's object
                         (not (or (:file-scope e) (and (= :e (:linkage e)) (contains? (:statics *ctx*) nm)))) (machine! "a block-scope static or extern")
-                        (contains? (:gvars *ctx*) nm) (let [{:keys [sym t]} (get (:gvars *ctx*) nm)]
-                                                        (swap! *f* update :statics conj nm)
-                                                        (if (= :array (:k (chk/unq t)))
-                                                          {:place :garr :name sym :ct t :gvar true}
-                                                          {:place :local :name sym :g (value-g t) :ct t :gvar true :sname nm}))
-                        (not (contains? (:statics *ctx*) nm)) (machine! "a static with no index: " nm)
-                        :else (let [idx (get (:statics *ctx*) nm)]
-                                (swap! *f* update :statics conj nm)
-                                (when (contains? (:tls *ctx*) idx) (machine! "a thread-local object"))
-                                {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:t e)
-                                 :g (place-g (:t e))})))))
+                        :else (file-object nm (:t e))))))
       flat.load (let [p (first vs)]
                   (when-not (or (:place p) (:zero-part p)) (machine! "a load of no place"))
                   (if (:zero-part p) p
@@ -2134,6 +2140,10 @@
                   (call-value nm (let [vs (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)]
                                    (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
+                   (if (and (= :local (:place p)) (not *used*) (= (:name p) (:e v)) (empty? (:s v)))
+                     ;; x = x (an empty asm's x in and out, lower-asm's): read, not assigned to itself (vet's finding)
+                     {:e nil :g nil :void true :s [(list 'set! '_ (:name p))] :reads #{(:name p)}}
+                   (do
                    (when-not (:place p) (machine! "a store to no place"))
                    (when-not (:g p) (machine! "an aggregate stored whole"))
                    (when (and (:bits p) *used*) (machine! "a bit-field assignment's value used"))
@@ -2151,7 +2161,7 @@
                             {:s s :e (if go-var (:name p) (:e out)) :call? false :g (:g p) :mem? (= :mem (:place p))
                              :writes (into (set (:writes v)) (keep identity [(place-name p)]))
                              :memw? (or (:memw? v) (= :mem (:place p)))
-                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))
+                             :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))))
       flat.update (let [[p v] vs h (:c.head a)]
                     (when-not (:place p) (machine! "an update of no place"))
                     (when-not (:g p) (machine! "an aggregate updated"))
@@ -2610,7 +2620,9 @@
         ev (fn ev [x]
              (cond
                (integer? x) x
-               (symbol? x) (let [p (or (get (:cenv @*f*) (name x)) (machine! "a VLA's size of no object in scope"))
+               (symbol? x) (let [p (or (get (:cenv @*f*) (name x))
+                                           (when-let [t (get (:file-types *ctx*) (name x))] (file-object (name x) t))
+                                           (machine! "a VLA's size of no object in scope"))
                                  v (place-read p)
                                  v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
                              (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
@@ -2657,23 +2669,50 @@
 
 (defn- vla-room
   "A VLA whose address leaves it (CR4b-Q33 (a)): ci's VlaAlloc, its bytes below the function's frame on the thread's C stack,
-  freed when the function returns; an object in crt's memory from then. A VLA of the function's outermost block that no jump
-  passes again: ci frees another block's at its end, and one declared again. Fault (test/core/kernel/cgo-frame-room.c): vla-room, half
-  the bytes."
+  freed when the function returns; an object in crt's memory from then. One a jump may pass again (after a label) is ci's
+  VlaAllocAt, which frees the room of the pass before; one of an inner block (of a function with no goto) is freed at the
+  block's end and at a break or continue out of it (vla-exits), as ci's VlaMark and VlaRestore do. Faults
+  (test/core/kernel/cgo-frame-room.c): vla-room, half the bytes; vla-exit, an inner block's never freed."
   [op]
   (let [a (attrs op) pv (first (op-res op)) ct (:c.type a) u (chk/unq ct) nm (:name (:c.res a))]
-    (when-not (and (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:label-seen @*f*)))
-      (machine! "a VLA of an inner block whose address leaves it (ci frees it at the block's end)"))
     (when (vm-type? (:of u)) (machine! "a VLA of variable elements whose address leaves it"))
     (let [[vs _ vn] (vla-size (:c.res a)) es (csize (:of u)) es (if (fault? "vla-room") (quot (long es) 2) es)
           sym (decl-g! (fresh-name (go-name (str nm))) 'int64)
           n (if (= 1 es) vn (list '* vn es))
           b (when (contains? (:sized @*f*) pv) (decl-g! (fresh-name (str (go-name (str nm)) "Size")) 'int64))
-          p {:place :mem :addr {:e sym :g 'int64 :s [] :reads #{sym}} :ct ct :g nil :bytes b}]
+          p {:place :mem :addr {:e sym :g 'int64 :s [] :reads #{sym}} :ct ct :g nil :bytes b}
+          inner? (not (:outermost @*f*))
+          again? (:label-seen @*f*)
+          slot (fn [x] (fresh-name (str (go-name (str nm)) x)))
+          [md ed] (when again? [(slot "Start") (slot "End")])]
+      (when inner?
+        (when (seq (:goto-targets @*f*)) (machine! "a VLA of an inner block, whose address leaves it, beside a goto"))
+        (when-not (:vla-mark @*f*) (let [m (fresh-name "mark")] (swap! *f* assoc :vla-mark m))))
       (swap! *f* update :vars assoc pv p)
       (swap! *f* assoc-in [:cenv nm] p)
       (-> (vec vs) (into (when b [(list ::decl b (if (integer? n) (list 'conv 'int64 n) n))]))
-          (conj (list ::decl sym (list 'ci/AllocaT 't (or b n))))))))
+          (into (for [x [md ed] :when x] (list ::decl (with-meta x {:tag 'int64 ::noinit true}) (list 'zero 'int64))))
+          (conj (list ::decl sym (if again?
+                                   (list 'ci/VlaAllocAt 't (list 'addr md) (list 'addr ed) (list 'addr ed) (let [n (or b n)] (if (integer? n) (list 'conv 'int64 n) n)))
+                                   (list 'ci/AllocaT 't (or b n)))))))))
+
+(defn- vla-exits
+  "The statements of an inner block that declares a VLA in room of its own: the thread's C stack pointer kept in m at its start
+  and put back at its end and before each break or continue that leaves it."
+  [stmts m]
+  (let [back (list 'set! '(.-SP t) m)
+        walk (fn walk [x brk? cont?]
+               (if-not (seq? x) x
+                 (let [h (first x) loop? (#{'for 'while} h) b (and brk? (not loop?) (not= 'switch h)) c (and cont? (not loop?))
+                       leaves? #(or (and b (= '(break) %)) (and c (= '(continue) %)))]
+                   (with-meta (if (= 'if h)
+                                (apply list (map #(if (leaves? %) (list 'do back %) (walk % b c)) x))
+                                (apply list (mapcat #(if (leaves? %) [back %] [(walk % b c)]) x)))
+                     (meta x)))))
+        body (vec (rest (walk (apply list 'do stmts) true true)))]
+    (if (fault? "vla-exit") stmts
+      (into [(list ::decl m '(.-SP t))]
+            (if (or (terminating? (nest body)) (#{'(break) '(continue)} (last body))) body (conj body back))))))
 
 (defn- block-extern
   "A block's extern declaration of an object (queue 863's find: the raiser gave it a Go variable of its own, zero): the file's
@@ -2729,7 +2768,7 @@
             ;; a VLA of the function's outermost block with no goto's label before it (no jump passes its declaration
             ;; again) lowers the C stack as ci's VlaAlloc does, when the function takes t (plain-fn's ::vla-down): the
             ;; frames below it are then at ci's addresses
-            top? (and vla? (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:label-seen @*f*)))
+            top? (and vla? (:outermost @*f*) (not (:label-seen @*f*)))
             _ (when vla? (swap! *f* update :vla (fnil conj []) top?))
             read? (or (contains? (:will-read @*f*) pv) (and agg? (contains? (:touched @*f*) pv)))
             [is ie] (when init (when vla? (machine! "a VLA initialized")) (init-expr init ct))
@@ -2879,9 +2918,14 @@
   (let [a (attrs op) h (:c.head a) [ri rc rs rb] (regions op)
         init-ops (region-ops ri)
         init (block-stmts init-ops (HashMap.) (uses-of init-ops))
+        ;; the init's names, in scope to the loop's end (a VLA's size names one)
+        env0 (:cenv @*f*)
+        _ (doseq [o init-ops :when (= 'place.local (op-nm o)) :let [nm (:name (:c.res (attrs o))) p (get (:vars @*f*) (first (op-res o)))] :when (and nm p)]
+            (swap! *f* assoc-in [:cenv nm] p))
         [cv] (when (seq (region-ops rc)) (value-region rc))
         step (effect-region rs)
         body (body-of rb)
+        _ (swap! *f* assoc :cenv env0)
         conts (has-break? body #{'continue})
         brk (has-break? body #{'break})]
     (let [csimple (or (nil? cv) (empty? (:s cv)))
@@ -2972,6 +3016,7 @@
                           (machine! "return; in a function returning an aggregate (ci's caller reads it at address 0)")
                           :else [(zero-return)]))
       scf.scope (let [ops (region-ops (first (regions op)))
+                      _ (swap! *f* assoc :enter-let (= 'let (:c.head a)))
                       st (block-stmts ops (HashMap.) (uses-of ops))]
                   ;; a let scope continues its C block (a declaration after statements): hoist-decls splices it back
                   (if (some #(and (seq? %) (= ::decl (first %))) st)
@@ -3059,7 +3104,10 @@
                      [(vec ops) uses])
         env0 (:cenv @*f*) ; the names in scope (a VLA's size names one): the block's own end with it
         scr0 (:scratch @*f*) ; the statement around's, kept
-        _ (swap! *f* update :bdepth (fnil inc 0))]
+        mark0 (:vla-mark @*f*)
+        ;; the function's outermost block: its body, and each let scope that goes on with it (stmt-of's :enter-let)
+        [out0 enter?] ((juxt :outermost :enter-let) @*f*)
+        _ (swap! *f* #(-> % (assoc :outermost (or (nil? out0) (boolean (and out0 enter?)))) (dissoc :vla-mark :enter-let)))]
     (doseq [[i op] (map-indexed vector ops)]
       (let [nm (op-nm op)
             vs (mapv (fn [x] (or (.get vals x) (get (:vars @*f*) x)
@@ -3094,9 +3142,11 @@
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))
         ;; a C statement ended (no value waits for its use): what crossed into ci in it is copied or read
         (when (zero? (.size vals)) (swap! *f* assoc :scratch scr0))))
-    (swap! *f* assoc :cenv env0)
-    (swap! *f* update :bdepth dec)
-    (vec out)))
+    (let [m (:vla-mark @*f*)]
+      ;; its last value's expression would stand after the room is given back
+      (when (and m (pos? (.size vals))) (machine! "a VLA whose address leaves it in a statement expression"))
+      (swap! *f* assoc :cenv env0 :vla-mark mark0 :outermost out0)
+      (if m (vla-exits (vec out) m) (vec out)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; functions
@@ -3619,8 +3669,6 @@
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
-            _ (swap! *f* assoc :bdepth 0
-                     :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1))
             _ (swap! *f* assoc :goto-targets (set (for [o own :when (= 'cf.br (op-nm o))] (label-of o))))
             _ (let [labs (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))]
                 (when (and nf (not-every? labs (:goto-targets @*f*))) (machine! "a goto out of a nested function")))
@@ -3862,7 +3910,16 @@
         :when (and (= 'place.ref (op-nm o)) (empty? (op-args o)) (:file-scope e) (= :obj (:kind e)))]
     [o (:name e)]))
 
-(defn- static-refs [op] (set (map second (file-obj-refs op))))
+(defn- vla-names
+  "The names in the declarators of op's variable arrays (their sizes, for which the unit holds no operation)."
+  [op]
+  (for [[o] (#'census/walk op) :when (and (= 'place.local (op-nm o)) (vm-type? (:c.type (attrs o))))
+        x (tree-seq coll? seq (cs/undatum (:tag (:m (:c.res (attrs o)))))) :when (symbol? x)]
+    (name x)))
+
+(defn- static-refs
+  "The names of the file's objects op's function names, in a VLA's size too: one a machine function reads stays in crt."
+  [op] (into (set (map second (file-obj-refs op))) (vla-names op)))
 
 (defn- gvar-candidates
   "{name {:sym :t :decl}} of the unit's file-scope statics that may be Go variables."
@@ -3952,6 +4009,7 @@
         ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
+             :file-types (into {} (for [e (vals (checker-entries u)) :when (and (:file-scope e) (:name e))] [(:name e) (:t e)]))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
              :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
