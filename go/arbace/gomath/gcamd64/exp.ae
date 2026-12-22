@@ -1,0 +1,153 @@
+;; Copyright 2010 The Go Authors. All rights reserved.
+;; Use of this source code is governed by a BSD-style
+;; license that can be found in the LICENSE file.
+
+(in-ns 'go.arbace.gomath.gcamd64) ^{:go/comments [[1 1 "// Copyright 2010 The Go Authors. All rights reserved."] [2 1 "// Use of this source code is governed by a BSD-style"] [3 1 "// license that can be found in the LICENSE file."] [9 1 "// The method is based on a paper by Naoki Shibata: \"Efficient evaluation"] [10 1 "// methods of elementary functions suitable for SIMD computation\", Proc."] [11 1 "// of International Supercomputing Conference 2010 (ISC'10), pp. 25 -- 32"] [12 1 "// (May 2010). The paper is available at"] [13 1 "// https://link.springer.com/article/10.1007/s00450-010-0108-2"] [14 1 "//"] [15 1 "// The original code and the constants below are from the author's"] [16 1 "// implementation available at http://freshmeat.net/projects/sleef."] [17 1 "// The README file says, \"The software is in public domain."] [18 1 "// You can use the software without any obligation.\""] [19 1 "//"] [20 1 "// This code is a simplified version of the original."] [22 1 "// useFMA is exp_amd64.go's cpu.X86.HasAVX && cpu.X86.HasFMA on the CPU of goi's reference (an amd64 with AVX and FMA):"] [23 1 "// archExp takes its avxfma path."] [26 1 "// Exp returns e**x, the base-e exponential of x, as go1.27.1's linux/amd64 math computes it (its Exp is ·archExp)."] [27 1 "//"] [28 1 "// Special cases are:"] [29 1 "//"] [30 1 "//\tExp(+Inf) = +Inf"] [31 1 "//\tExp(NaN) = NaN"] [32 1 "//"] [33 1 "// Very large values overflow to 0 or +Inf. The assembly's +Inf comes early: from x = 709.436139303104, where the"] [34 1 "// exponent's bias reaches 0x7FF, up to its Overflow, where e**x is still finite."] [39 1 "// archExp is ·archExp of src/math/exp_amd64.s, its instructions one by one: each SSE operation one Go operation rounded"] [40 1 "// on its own (a product converted, which gc never fuses), each VFMADD213SD and VFNMADD231SD of the avxfma path a"] [41 1 "// math.FMA (one rounding), the constants by their bits as the assembler wrote them. fma selects the avxfma path."] [46 33 "// Overflow, 7.09782712893384e+02"] [47 33 "// LOG2E, 1/LN2"] [48 33 "// LN2U, upper half LN2"] [49 33 "// LN2L, lower half LN2"] [51 2 "// exprodata<>"] [52 49 "// 0.5"] [53 49 "// 1.0"] [54 49 "// 2.0"] [55 49 "// 1.6666666666666666667e-1"] [56 49 "// 4.1666666666666666667e-2"] [57 49 "// 8.3333333333333333333e-3"] [58 49 "// 1.3888888888888888889e-3"] [59 49 "// 1.9841269841269841270e-4"] [60 49 "// 2.4801587301587301587e-5"] [62 2 "// test bits for not-finite"] [64 43 "// CMPQ AX, DX; JLE notFinite"] [66 13 "// -Inf, return 0"] [68 12 "// NaN or +Inf, return x"] [70 2 "// check if argument will overflow"] [72 43 "// COMISD X1, X0; JA overflow"] [76 20 "// CVTSD2SL X1, BX: BX = exponent"] [77 20 "// CVTSL2SD BX, X1"] [83 3 "// reduce argument"] [85 3 "// Taylor series evaluation"] [106 11 "// avxfma"] [107 54 "// VFNMADD231SD X2, X1, X0"] [108 54 "// VFNMADD231SD X2, X1, X0"] [109 3 "// reduce argument"] [111 3 "// Taylor series evaluation"] [113 29 "// VFMADD213SD exprodata<>+56(SB), X0, X1"] [122 17 "// VADDSD exprodata<>+16(SB), X0, X1"] [126 29 "// VFMADD213SD exprodata<>+8(SB), X1, X0"] [128 2 "// return fr * 2**exponent"] [129 17 "// ADDL $0x3FF, BX: add bias"] [130 17 "// JLE denormal"] [132 13 "// underflow"] [134 14 "// add bias - 1"] [138 22 "// overflow"] [140 67 "// lastStep"] [143 1 "// cvtsd2sl is CVTSD2SL under MXCSR's default rounding: to nearest, ties to even; NaN or out of int32's range, the"] [144 1 "// integer indefinite 0x80000000."]] :go/pos {:name [5 9] :package [5 1]} :go/semis [[101 13] [101 20] [121 13] [121 20]]} (go/file "exp.go" :imports [
+
+    ^{:go/apos {1 [7 8]} :go/pos {:tok-pos [7 1]}} [math "math"]])
+
+;; The method is based on a paper by Naoki Shibata: "Efficient evaluation
+;; methods of elementary functions suitable for SIMD computation", Proc.
+;; of International Supercomputing Conference 2010 (ISC'10), pp. 25 -- 32
+;; (May 2010). The paper is available at
+;; https://link.springer.com/article/10.1007/s00450-010-0108-2
+;;
+;; The original code and the constants below are from the author's
+;; implementation available at http://freshmeat.net/projects/sleef.
+;; The README file says, "The software is in public domain.
+;; You can use the software without any obligation."
+;;
+;; This code is a simplified version of the original.
+
+
+
+^{:go/apos {2 [24 16]} :go/pos {:doc [22 1] :tok-pos [24 1]}} (go/const ^{:val true :doc "useFMA is exp_amd64.go's cpu.X86.HasAVX && cpu.X86.HasFMA on the CPU of goi's reference (an amd64 with AVX and FMA):\narchExp takes its avxfma path.\n" :go/pos {:name-pos [24 7]}} useFMA true)
+
+
+
+
+
+
+
+
+
+
+^{:go/pos {:doc [26 1] :func [35 1] :lbrace [35 29] :rbrace [37 1] :return [36 2]}} (go/func ^{:go/pos {:name-pos [35 6]}} Exp "Exp returns e**x, the base-e exponential of x, as go1.27.1's linux/amd64 math computes it (its Exp is ·archExp).\n\nSpecial cases are:\n\n\tExp(+Inf) = +Inf\n\tExp(NaN) = NaN\n\nVery large values overflow to 0 or +Inf. The assembly's +Inf comes early: from x = 709.436139303104, where the\nexponent's bias reaches 0x7FF, up to its Overflow, where e**x is still finite.\n" ^{:tag ^{:go/pos {:name-pos [35 21]}} float64 :go/pos {:closing [35 19] :opening [35 9]}} [^{:tag ^{:go/pos {:name-pos [35 12]}} float64 :go/pos {:name-pos [35 10]}} x]
+  ^{:go/pos {:lparen [36 16] :rparen [36 26]}} (^{:go/pos {:name-pos [36 9]}} archExp ^{:go/pos {:name-pos [36 17]}} x ^{:go/pos {:name-pos [36 20]}} useFMA))
+
+
+
+
+
+^{:go/pos {:doc [39 1] :func [42 1] :lbrace [42 43] :rbrace [141 1] :return [140 2]}} (go/func ^{:go/pos {:name-pos [42 6]}} archExp "archExp is ·archExp of src/math/exp_amd64.s, its instructions one by one: each SSE operation one Go operation rounded\non its own (a product converted, which gc never fuses), each VFMADD213SD and VFNMADD231SD of the avxfma path a\nmath.FMA (one rounding), the constants by their bits as the assembler wrote them. fma selects the avxfma path.\n" ^{:tag ^{:go/pos {:name-pos [42 35]}} float64 :go/pos {:closing [42 33] :opening [42 13]}} [^{:tag ^{:go/pos {:name-pos [42 16]}} float64 :go/pos {:name-pos [42 14]}} x ^{:tag ^{:go/pos {:name-pos [42 29]}} bool :go/pos {:name-pos [42 25]}} fma]
+  (let ^{:go/apos {1 [44 14] 3 [45 14] 5 [46 14] 7 [47 14] 9 [48 14] 11 [49 14]} :go/atext {1 "0x7FF0000000000000" 3 "0xFFF0000000000000" 5 "0x40862E42FEFA39EF" 7 "0x3FF71547652B82FE" 9 "0x3FE62E42FEFA3000" 11 "0x3D53DE6AF278ECE6"}} [
+      ^:const ^{:val 9218868437227405312 :go/pos {:lparen [43 8] :name-pos [44 3] :rparen [50 2] :tok-pos [43 2]}} posInf 0x7FF0000000000000
+      ^:const ^:go/grouped ^{:val 18442240474082181120N :go/pos {:name-pos [45 3]}} negInf 0xFFF0000000000000
+      ^:const ^:go/grouped ^{:val 4649454530587146735 :go/pos {:name-pos [46 3]}} overflow 0x40862E42FEFA39EF ; Overflow, 7.09782712893384e+02
+      ^:const ^:go/grouped ^{:val 4609176140021203710 :go/pos {:name-pos [47 3]}} log2e 0x3FF71547652B82FE ; LOG2E, 1/LN2
+      ^:const ^:go/grouped ^{:val 4604418534313439232 :go/pos {:name-pos [48 3]}} ln2u 0x3FE62E42FEFA3000 ; LN2U, upper half LN2
+      ^:const ^:go/grouped ^{:val 4419120210296499430 :go/pos {:name-pos [49 3]}} ln2l 0x3D53DE6AF278ECE6 ; LN2L, lower half LN2
+
+      ;; exprodata<>
+      ^{:go/pos {:name-pos [52 2] :tok-pos [52 5]}} c0 ^{:go/apos {1 [52 29]} :go/atext {1 "0x3FE0000000000000"} :go/pos {:lparen [52 28] :rparen [52 47]}} (^{:go/pos {:dot [52 12] :name-pos [52 13] :x-pos [52 8]}} math/Float64frombits 0x3FE0000000000000) ; 0.5
+      ^{:go/pos {:name-pos [53 2] :tok-pos [53 5]}} c1 ^{:go/apos {1 [53 29]} :go/atext {1 "0x3FF0000000000000"} :go/pos {:lparen [53 28] :rparen [53 47]}} (^{:go/pos {:dot [53 12] :name-pos [53 13] :x-pos [53 8]}} math/Float64frombits 0x3FF0000000000000) ; 1.0
+      ^{:go/pos {:name-pos [54 2] :tok-pos [54 5]}} c2 ^{:go/apos {1 [54 29]} :go/atext {1 "0x4000000000000000"} :go/pos {:lparen [54 28] :rparen [54 47]}} (^{:go/pos {:dot [54 12] :name-pos [54 13] :x-pos [54 8]}} math/Float64frombits 0x4000000000000000) ; 2.0
+      ^{:go/pos {:name-pos [55 2] :tok-pos [55 5]}} c3 ^{:go/apos {1 [55 29]} :go/atext {1 "0x3FC5555555555555"} :go/pos {:lparen [55 28] :rparen [55 47]}} (^{:go/pos {:dot [55 12] :name-pos [55 13] :x-pos [55 8]}} math/Float64frombits 0x3FC5555555555555) ; 1.6666666666666666667e-1
+      ^{:go/pos {:name-pos [56 2] :tok-pos [56 5]}} c4 ^{:go/apos {1 [56 29]} :go/atext {1 "0x3FA5555555555555"} :go/pos {:lparen [56 28] :rparen [56 47]}} (^{:go/pos {:dot [56 12] :name-pos [56 13] :x-pos [56 8]}} math/Float64frombits 0x3FA5555555555555) ; 4.1666666666666666667e-2
+      ^{:go/pos {:name-pos [57 2] :tok-pos [57 5]}} c5 ^{:go/apos {1 [57 29]} :go/atext {1 "0x3F81111111111111"} :go/pos {:lparen [57 28] :rparen [57 47]}} (^{:go/pos {:dot [57 12] :name-pos [57 13] :x-pos [57 8]}} math/Float64frombits 0x3F81111111111111) ; 8.3333333333333333333e-3
+      ^{:go/pos {:name-pos [58 2] :tok-pos [58 5]}} c6 ^{:go/apos {1 [58 29]} :go/atext {1 "0x3F56C16C16C16C17"} :go/pos {:lparen [58 28] :rparen [58 47]}} (^{:go/pos {:dot [58 12] :name-pos [58 13] :x-pos [58 8]}} math/Float64frombits 0x3F56C16C16C16C17) ; 1.3888888888888888889e-3
+      ^{:go/pos {:name-pos [59 2] :tok-pos [59 5]}} c7 ^{:go/apos {1 [59 29]} :go/atext {1 "0x3F2A01A01A01A01A"} :go/pos {:lparen [59 28] :rparen [59 47]}} (^{:go/pos {:dot [59 12] :name-pos [59 13] :x-pos [59 8]}} math/Float64frombits 0x3F2A01A01A01A01A) ; 1.9841269841269841270e-4
+      ^{:go/pos {:name-pos [60 2] :tok-pos [60 5]}} c8 ^{:go/apos {1 [60 29]} :go/atext {1 "0x3EFA01A01A01A01A"} :go/pos {:lparen [60 28] :rparen [60 47]}} (^{:go/pos {:dot [60 12] :name-pos [60 13] :x-pos [60 8]}} math/Float64frombits 0x3EFA01A01A01A01A) ; 2.4801587301587301587e-5
+
+      ;; test bits for not-finite
+      ^{:go/pos {:name-pos [63 2] :tok-pos [63 5]}} bx ^{:go/pos {:lparen [63 24] :rparen [63 26]}} (^{:go/pos {:dot [63 12] :name-pos [63 13] :x-pos [63 8]}} math/Float64bits ^{:go/pos {:name-pos [63 25]}} x)]
+    ^{:go/pos {:if [64 2] :lbrace [64 41] :rbrace [69 2]}} (when ^{:go/pos {:op-pos [64 19]}} (<= ^{:go/pos {:lparen [64 10] :rparen [64 17]}} (conv ^{:go/pos {:name-pos [64 5]}} int64 ^{:go/pos {:name-pos [64 11]}} posInf) ^{:go/pos {:lparen [64 27] :rparen [64 39]}} (conv ^{:go/pos {:name-pos [64 22]}} int64 ^{:go/pos {:op-pos [64 30]}} (bit-and-not ^{:go/pos {:name-pos [64 28]}} bx ^{:go/apos {1 [64 33] 2 [64 36]} :go/parens [[[64 32] [64 38]]] :go/pos {:op-pos [64 34]}} (<< 1 63)))) ; CMPQ AX, DX; JLE notFinite
+      ^{:go/pos {:if [65 3] :lbrace [65 19] :rbrace [67 3]}} (when ^{:go/pos {:op-pos [65 9]}} (== ^{:go/pos {:name-pos [65 6]}} bx ^{:go/pos {:name-pos [65 12]}} negInf)
+        ^{:go/apos {1 [66 11]} :go/pos {:return [66 4]}} (return 0)) ; -Inf, return 0
+
+      ^{:go/pos {:return [68 3]}} (return ^{:go/pos {:name-pos [68 10]}} x)) ; NaN or +Inf, return x
+
+    ;; check if argument will overflow
+    (let [^{:go/pos {:name-pos [71 2] :tok-pos [71 5]}} x0 ^{:go/pos {:name-pos [71 8]}} x]
+      ^{:go/pos {:if [72 2] :lbrace [72 41] :rbrace [74 2]}} (when ^{:go/pos {:op-pos [72 8]}} (> ^{:go/pos {:name-pos [72 5]}} x0 ^{:go/pos {:lparen [72 30] :rparen [72 39]}} (^{:go/pos {:dot [72 14] :name-pos [72 15] :x-pos [72 10]}} math/Float64frombits ^{:go/pos {:name-pos [72 31]}} overflow)) ; COMISD X1, X0; JA overflow
+        ^{:go/pos {:return [73 3]}} (return ^{:go/apos {1 [73 19]} :go/pos {:lparen [73 18] :rparen [73 20]}} (^{:go/pos {:dot [73 14] :name-pos [73 15] :x-pos [73 10]}} math/Inf 1)))
+
+      (let [^{:go/pos {:name-pos [75 2] :tok-pos [75 5]}} x1 ^{:go/pos {:lparen [75 15] :rparen [75 48]}} (conv ^{:go/pos {:name-pos [75 8]}} float64 ^{:go/pos {:op-pos [75 44]}} (* ^{:go/pos {:lparen [75 36] :rparen [75 42]}} (^{:go/pos {:dot [75 20] :name-pos [75 21] :x-pos [75 16]}} math/Float64frombits ^{:go/pos {:name-pos [75 37]}} log2e) ^{:go/pos {:name-pos [75 46]}} x0))
+          ^{:go/pos {:name-pos [76 2] :tok-pos [76 4]}} k ^{:go/pos {:lparen [76 15] :rparen [76 18]}} (^{:go/pos {:name-pos [76 7]}} cvtsd2sl ^{:go/pos {:name-pos [76 16]}} x1)] ; CVTSD2SL X1, BX: BX = exponent
+        ^{:go/pos {:tok-pos [77 5]}} (set! ^{:go/pos {:name-pos [77 2]}} x1 ^{:go/pos {:lparen [77 14] :rparen [77 16]}} (conv ^{:go/pos {:name-pos [77 7]}} float64 ^{:go/pos {:name-pos [77 15]}} k)) ; CVTSL2SD BX, X1
+        ^{:go/pos {:else-lbrace [106 9] :else-rbrace [127 2] :if [78 2] :lbrace [78 10] :rbrace [106 2]}} (if ^{:go/pos {:op-pos [78 5]}} (not ^{:go/pos {:name-pos [78 6]}} fma)
+          (let [^{:go/pos {:name-pos [79 3] :tok-pos [79 6]}} x2 ^{:go/pos {:lparen [79 16] :rparen [79 48]}} (conv ^{:go/pos {:name-pos [79 9]}} float64 ^{:go/pos {:op-pos [79 44]}} (* ^{:go/pos {:lparen [79 37] :rparen [79 42]}} (^{:go/pos {:dot [79 21] :name-pos [79 22] :x-pos [79 17]}} math/Float64frombits ^{:go/pos {:name-pos [79 38]}} ln2u) ^{:go/pos {:name-pos [79 46]}} x1))]
+            ^{:go/pos {:tok-pos [80 6]}} (set! ^{:go/pos {:name-pos [80 3]}} x0 ^{:go/pos {:op-pos [80 11]}} (- ^{:go/pos {:name-pos [80 8]}} x0 ^{:go/pos {:name-pos [80 13]}} x2))
+            ^{:go/pos {:tok-pos [81 6]}} (set! ^{:go/pos {:name-pos [81 3]}} x2 ^{:go/pos {:lparen [81 15] :rparen [81 47]}} (conv ^{:go/pos {:name-pos [81 8]}} float64 ^{:go/pos {:op-pos [81 43]}} (* ^{:go/pos {:lparen [81 36] :rparen [81 41]}} (^{:go/pos {:dot [81 20] :name-pos [81 21] :x-pos [81 16]}} math/Float64frombits ^{:go/pos {:name-pos [81 37]}} ln2l) ^{:go/pos {:name-pos [81 45]}} x1)))
+            ^{:go/pos {:tok-pos [82 6]}} (set! ^{:go/pos {:name-pos [82 3]}} x0 ^{:go/pos {:op-pos [82 11]}} (- ^{:go/pos {:name-pos [82 8]}} x0 ^{:go/pos {:name-pos [82 13]}} x2))
+            ;; reduce argument
+            ^{:go/pos {:tok-pos [84 6]}} (set! ^{:go/pos {:name-pos [84 3]}} x0 ^{:go/pos {:lparen [84 15] :rparen [84 27]}} (conv ^{:go/pos {:name-pos [84 8]}} float64 ^{:go/apos {2 [84 21]} :go/pos {:op-pos [84 19]}} (* ^{:go/pos {:name-pos [84 16]}} x0 0.0625)))
+            ;; Taylor series evaluation
+            ^{:go/pos {:tok-pos [86 6]}} (set! ^{:go/pos {:name-pos [86 3]}} x1 ^{:go/pos {:lparen [86 15] :rparen [86 23]}} (conv ^{:go/pos {:name-pos [86 8]}} float64 ^{:go/pos {:op-pos [86 19]}} (* ^{:go/pos {:name-pos [86 16]}} c8 ^{:go/pos {:name-pos [86 21]}} x0)))
+            ^{:go/pos {:tok-pos [87 6]}} (set! ^{:go/pos {:name-pos [87 3]}} x1 ^{:go/pos {:op-pos [87 11]}} (+ ^{:go/pos {:name-pos [87 8]}} x1 ^{:go/pos {:name-pos [87 13]}} c7))
+            ^{:go/pos {:tok-pos [88 6]}} (set! ^{:go/pos {:name-pos [88 3]}} x1 ^{:go/pos {:lparen [88 15] :rparen [88 23]}} (conv ^{:go/pos {:name-pos [88 8]}} float64 ^{:go/pos {:op-pos [88 19]}} (* ^{:go/pos {:name-pos [88 16]}} x1 ^{:go/pos {:name-pos [88 21]}} x0)))
+            ^{:go/pos {:tok-pos [89 6]}} (set! ^{:go/pos {:name-pos [89 3]}} x1 ^{:go/pos {:op-pos [89 11]}} (+ ^{:go/pos {:name-pos [89 8]}} x1 ^{:go/pos {:name-pos [89 13]}} c6))
+            ^{:go/pos {:tok-pos [90 6]}} (set! ^{:go/pos {:name-pos [90 3]}} x1 ^{:go/pos {:lparen [90 15] :rparen [90 23]}} (conv ^{:go/pos {:name-pos [90 8]}} float64 ^{:go/pos {:op-pos [90 19]}} (* ^{:go/pos {:name-pos [90 16]}} x1 ^{:go/pos {:name-pos [90 21]}} x0)))
+            ^{:go/pos {:tok-pos [91 6]}} (set! ^{:go/pos {:name-pos [91 3]}} x1 ^{:go/pos {:op-pos [91 11]}} (+ ^{:go/pos {:name-pos [91 8]}} x1 ^{:go/pos {:name-pos [91 13]}} c5))
+            ^{:go/pos {:tok-pos [92 6]}} (set! ^{:go/pos {:name-pos [92 3]}} x1 ^{:go/pos {:lparen [92 15] :rparen [92 23]}} (conv ^{:go/pos {:name-pos [92 8]}} float64 ^{:go/pos {:op-pos [92 19]}} (* ^{:go/pos {:name-pos [92 16]}} x1 ^{:go/pos {:name-pos [92 21]}} x0)))
+            ^{:go/pos {:tok-pos [93 6]}} (set! ^{:go/pos {:name-pos [93 3]}} x1 ^{:go/pos {:op-pos [93 11]}} (+ ^{:go/pos {:name-pos [93 8]}} x1 ^{:go/pos {:name-pos [93 13]}} c4))
+            ^{:go/pos {:tok-pos [94 6]}} (set! ^{:go/pos {:name-pos [94 3]}} x1 ^{:go/pos {:lparen [94 15] :rparen [94 23]}} (conv ^{:go/pos {:name-pos [94 8]}} float64 ^{:go/pos {:op-pos [94 19]}} (* ^{:go/pos {:name-pos [94 16]}} x1 ^{:go/pos {:name-pos [94 21]}} x0)))
+            ^{:go/pos {:tok-pos [95 6]}} (set! ^{:go/pos {:name-pos [95 3]}} x1 ^{:go/pos {:op-pos [95 11]}} (+ ^{:go/pos {:name-pos [95 8]}} x1 ^{:go/pos {:name-pos [95 13]}} c3))
+            ^{:go/pos {:tok-pos [96 6]}} (set! ^{:go/pos {:name-pos [96 3]}} x1 ^{:go/pos {:lparen [96 15] :rparen [96 23]}} (conv ^{:go/pos {:name-pos [96 8]}} float64 ^{:go/pos {:op-pos [96 19]}} (* ^{:go/pos {:name-pos [96 16]}} x1 ^{:go/pos {:name-pos [96 21]}} x0)))
+            ^{:go/pos {:tok-pos [97 6]}} (set! ^{:go/pos {:name-pos [97 3]}} x1 ^{:go/pos {:op-pos [97 11]}} (+ ^{:go/pos {:name-pos [97 8]}} x1 ^{:go/pos {:name-pos [97 13]}} c0))
+            ^{:go/pos {:tok-pos [98 6]}} (set! ^{:go/pos {:name-pos [98 3]}} x1 ^{:go/pos {:lparen [98 15] :rparen [98 23]}} (conv ^{:go/pos {:name-pos [98 8]}} float64 ^{:go/pos {:op-pos [98 19]}} (* ^{:go/pos {:name-pos [98 16]}} x1 ^{:go/pos {:name-pos [98 21]}} x0)))
+            ^{:go/pos {:tok-pos [99 6]}} (set! ^{:go/pos {:name-pos [99 3]}} x1 ^{:go/pos {:op-pos [99 11]}} (+ ^{:go/pos {:name-pos [99 8]}} x1 ^{:go/pos {:name-pos [99 13]}} c1))
+            ^{:go/pos {:tok-pos [100 6]}} (set! ^{:go/pos {:name-pos [100 3]}} x0 ^{:go/pos {:lparen [100 15] :rparen [100 23]}} (conv ^{:go/pos {:name-pos [100 8]}} float64 ^{:go/pos {:op-pos [100 19]}} (* ^{:go/pos {:name-pos [100 16]}} x0 ^{:go/pos {:name-pos [100 21]}} x1)))
+            ^{:go/pos {:for [101 3] :lbrace [101 26] :rbrace [104 3]}} (for ^{:go/apos {1 [101 12]}} [^{:go/pos {:name-pos [101 7] :tok-pos [101 9]}} i 0] ^{:go/apos {2 [101 19]} :go/pos {:op-pos [101 17]}} (< ^{:go/pos {:name-pos [101 15]}} i 4) ^{:go/pos {:tok-pos [101 23]}} (inc! ^{:go/pos {:name-pos [101 22]}} i)
+              ^{:go/pos {:tok-pos [102 7]}} (set! ^{:go/pos {:name-pos [102 4]}} x1 ^{:go/pos {:op-pos [102 12]}} (+ ^{:go/pos {:name-pos [102 9]}} c2 ^{:go/pos {:name-pos [102 14]}} x0))
+              ^{:go/pos {:tok-pos [103 7]}} (set! ^{:go/pos {:name-pos [103 4]}} x0 ^{:go/pos {:lparen [103 16] :rparen [103 24]}} (conv ^{:go/pos {:name-pos [103 9]}} float64 ^{:go/pos {:op-pos [103 20]}} (* ^{:go/pos {:name-pos [103 17]}} x0 ^{:go/pos {:name-pos [103 22]}} x1))))
+
+            ^{:go/pos {:tok-pos [105 6]}} (set! ^{:go/pos {:name-pos [105 3]}} x0 ^{:go/pos {:op-pos [105 11]}} (+ ^{:go/pos {:name-pos [105 8]}} x0 ^{:go/pos {:name-pos [105 13]}} c1)))
+          ^{:go/pos {:lbrace [106 9] :rbrace [127 2]}} (do ; avxfma
+            ^{:go/pos {:tok-pos [107 6]}} (set! ^{:go/pos {:name-pos [107 3]}} x0 ^{:go/pos {:lparen [107 16] :rparen [107 52]}} (^{:go/pos {:dot [107 12] :name-pos [107 13] :x-pos [107 8]}} math/FMA ^{:go/pos {:op-pos [107 17]}} (- ^{:go/pos {:name-pos [107 18]}} x1) ^{:go/pos {:lparen [107 42] :rparen [107 47]}} (^{:go/pos {:dot [107 26] :name-pos [107 27] :x-pos [107 22]}} math/Float64frombits ^{:go/pos {:name-pos [107 43]}} ln2u) ^{:go/pos {:name-pos [107 50]}} x0)) ; VFNMADD231SD X2, X1, X0
+            ^{:go/pos {:tok-pos [108 6]}} (set! ^{:go/pos {:name-pos [108 3]}} x0 ^{:go/pos {:lparen [108 16] :rparen [108 52]}} (^{:go/pos {:dot [108 12] :name-pos [108 13] :x-pos [108 8]}} math/FMA ^{:go/pos {:op-pos [108 17]}} (- ^{:go/pos {:name-pos [108 18]}} x1) ^{:go/pos {:lparen [108 42] :rparen [108 47]}} (^{:go/pos {:dot [108 26] :name-pos [108 27] :x-pos [108 22]}} math/Float64frombits ^{:go/pos {:name-pos [108 43]}} ln2l) ^{:go/pos {:name-pos [108 50]}} x0)) ; VFNMADD231SD X2, X1, X0
+            ;; reduce argument
+            ^{:go/pos {:tok-pos [110 6]}} (set! ^{:go/pos {:name-pos [110 3]}} x0 ^{:go/pos {:lparen [110 15] :rparen [110 27]}} (conv ^{:go/pos {:name-pos [110 8]}} float64 ^{:go/apos {2 [110 21]} :go/pos {:op-pos [110 19]}} (* ^{:go/pos {:name-pos [110 16]}} x0 0.0625)))
+            ;; Taylor series evaluation
+            ^{:go/pos {:tok-pos [112 6]}} (set! ^{:go/pos {:name-pos [112 3]}} x1 ^{:go/pos {:name-pos [112 8]}} c8)
+            ^{:go/pos {:tok-pos [113 6]}} (set! ^{:go/pos {:name-pos [113 3]}} x1 ^{:go/pos {:lparen [113 16] :rparen [113 27]}} (^{:go/pos {:dot [113 12] :name-pos [113 13] :x-pos [113 8]}} math/FMA ^{:go/pos {:name-pos [113 17]}} x1 ^{:go/pos {:name-pos [113 21]}} x0 ^{:go/pos {:name-pos [113 25]}} c7)) ; VFMADD213SD exprodata<>+56(SB), X0, X1
+            ^{:go/pos {:tok-pos [114 6]}} (set! ^{:go/pos {:name-pos [114 3]}} x1 ^{:go/pos {:lparen [114 16] :rparen [114 27]}} (^{:go/pos {:dot [114 12] :name-pos [114 13] :x-pos [114 8]}} math/FMA ^{:go/pos {:name-pos [114 17]}} x1 ^{:go/pos {:name-pos [114 21]}} x0 ^{:go/pos {:name-pos [114 25]}} c6))
+            ^{:go/pos {:tok-pos [115 6]}} (set! ^{:go/pos {:name-pos [115 3]}} x1 ^{:go/pos {:lparen [115 16] :rparen [115 27]}} (^{:go/pos {:dot [115 12] :name-pos [115 13] :x-pos [115 8]}} math/FMA ^{:go/pos {:name-pos [115 17]}} x1 ^{:go/pos {:name-pos [115 21]}} x0 ^{:go/pos {:name-pos [115 25]}} c5))
+            ^{:go/pos {:tok-pos [116 6]}} (set! ^{:go/pos {:name-pos [116 3]}} x1 ^{:go/pos {:lparen [116 16] :rparen [116 27]}} (^{:go/pos {:dot [116 12] :name-pos [116 13] :x-pos [116 8]}} math/FMA ^{:go/pos {:name-pos [116 17]}} x1 ^{:go/pos {:name-pos [116 21]}} x0 ^{:go/pos {:name-pos [116 25]}} c4))
+            ^{:go/pos {:tok-pos [117 6]}} (set! ^{:go/pos {:name-pos [117 3]}} x1 ^{:go/pos {:lparen [117 16] :rparen [117 27]}} (^{:go/pos {:dot [117 12] :name-pos [117 13] :x-pos [117 8]}} math/FMA ^{:go/pos {:name-pos [117 17]}} x1 ^{:go/pos {:name-pos [117 21]}} x0 ^{:go/pos {:name-pos [117 25]}} c3))
+            ^{:go/pos {:tok-pos [118 6]}} (set! ^{:go/pos {:name-pos [118 3]}} x1 ^{:go/pos {:lparen [118 16] :rparen [118 27]}} (^{:go/pos {:dot [118 12] :name-pos [118 13] :x-pos [118 8]}} math/FMA ^{:go/pos {:name-pos [118 17]}} x1 ^{:go/pos {:name-pos [118 21]}} x0 ^{:go/pos {:name-pos [118 25]}} c0))
+            ^{:go/pos {:tok-pos [119 6]}} (set! ^{:go/pos {:name-pos [119 3]}} x1 ^{:go/pos {:lparen [119 16] :rparen [119 27]}} (^{:go/pos {:dot [119 12] :name-pos [119 13] :x-pos [119 8]}} math/FMA ^{:go/pos {:name-pos [119 17]}} x1 ^{:go/pos {:name-pos [119 21]}} x0 ^{:go/pos {:name-pos [119 25]}} c1))
+            ^{:go/pos {:tok-pos [120 6]}} (set! ^{:go/pos {:name-pos [120 3]}} x0 ^{:go/pos {:lparen [120 15] :rparen [120 23]}} (conv ^{:go/pos {:name-pos [120 8]}} float64 ^{:go/pos {:op-pos [120 19]}} (* ^{:go/pos {:name-pos [120 16]}} x0 ^{:go/pos {:name-pos [120 21]}} x1)))
+            ^{:go/pos {:for [121 3] :lbrace [121 26] :rbrace [124 3]}} (for ^{:go/apos {1 [121 12]}} [^{:go/pos {:name-pos [121 7] :tok-pos [121 9]}} i 0] ^{:go/apos {2 [121 19]} :go/pos {:op-pos [121 17]}} (< ^{:go/pos {:name-pos [121 15]}} i 3) ^{:go/pos {:tok-pos [121 23]}} (inc! ^{:go/pos {:name-pos [121 22]}} i)
+              ^{:go/pos {:tok-pos [122 7]}} (set! ^{:go/pos {:name-pos [122 4]}} x1 ^{:go/pos {:op-pos [122 12]}} (+ ^{:go/pos {:name-pos [122 9]}} x0 ^{:go/pos {:name-pos [122 14]}} c2)) ; VADDSD exprodata<>+16(SB), X0, X1
+              ^{:go/pos {:tok-pos [123 7]}} (set! ^{:go/pos {:name-pos [123 4]}} x0 ^{:go/pos {:lparen [123 16] :rparen [123 24]}} (conv ^{:go/pos {:name-pos [123 9]}} float64 ^{:go/pos {:op-pos [123 20]}} (* ^{:go/pos {:name-pos [123 17]}} x0 ^{:go/pos {:name-pos [123 22]}} x1))))
+
+            ^{:go/pos {:tok-pos [125 6]}} (set! ^{:go/pos {:name-pos [125 3]}} x1 ^{:go/pos {:op-pos [125 11]}} (+ ^{:go/pos {:name-pos [125 8]}} x0 ^{:go/pos {:name-pos [125 13]}} c2))
+            ^{:go/pos {:tok-pos [126 6]}} (set! ^{:go/pos {:name-pos [126 3]}} x0 ^{:go/pos {:lparen [126 16] :rparen [126 27]}} (^{:go/pos {:dot [126 12] :name-pos [126 13] :x-pos [126 8]}} math/FMA ^{:go/pos {:name-pos [126 17]}} x1 ^{:go/pos {:name-pos [126 21]}} x0 ^{:go/pos {:name-pos [126 25]}} c1)))) ; VFMADD213SD exprodata<>+8(SB), X1, X0
+
+        ;; return fr * 2**exponent
+        (let [^{:go/pos {:name-pos [129 2] :tok-pos [129 4]}} b ^{:go/apos {2 [129 11]} :go/atext {2 "0x3FF"} :go/pos {:op-pos [129 9]}} (+ ^{:go/pos {:name-pos [129 7]}} k 0x3FF)] ; ADDL $0x3FF, BX: add bias
+          ^{:go/cond [[[130 2] [130 12] [137 2]] [[137 9] [137 23] [139 2]]] :go/pos {:if [130 2]}} (cond ^{:go/apos {2 [130 10]} :go/pos {:op-pos [130 7]}} (<= ^{:go/pos {:name-pos [130 5]}} b 0) ^{:go/pos {:lbrace [130 12] :rbrace [137 2]}} (do ; JLE denormal
+              ^{:go/pos {:if [131 3] :lbrace [131 14] :rbrace [133 3]}} (when ^{:go/apos {2 [131 10]} :go/pos {:op-pos [131 8]}} (< ^{:go/pos {:name-pos [131 6]}} b -52)
+                ^{:go/apos {1 [132 11]} :go/pos {:return [132 4]}} (return 0)) ; underflow
+
+              ^{:go/apos {3 [134 8]} :go/atext {3 "0x3FE"} :go/pos {:tok-pos [134 5]}} (set! ^{:go/pos {:name-pos [134 3]}} b + 0x3FE) ; add bias - 1
+              ^{:go/pos {:tok-pos [135 6]}} (set! ^{:go/pos {:name-pos [135 3]}} x0 ^{:go/pos {:lparen [135 15] :rparen [135 64]}} (conv ^{:go/pos {:name-pos [135 8]}} float64 ^{:go/pos {:op-pos [135 19]}} (* ^{:go/pos {:name-pos [135 16]}} x0 ^{:go/pos {:lparen [135 41] :rparen [135 63]}} (^{:go/pos {:dot [135 25] :name-pos [135 26] :x-pos [135 21]}} math/Float64frombits ^{:go/apos {2 [135 61]} :go/pos {:op-pos [135 59]}} (<< ^{:go/pos {:lparen [135 48] :rparen [135 58]}} (conv ^{:go/pos {:name-pos [135 42]}} uint64 ^{:go/pos {:lparen [135 55] :rparen [135 57]}} (conv ^{:go/pos {:name-pos [135 49]}} uint32 ^{:go/pos {:name-pos [135 56]}} b)) 52)))))
+              ^{:go/apos {2 [136 7]} :go/pos {:tok-pos [136 5]}} (set! ^{:go/pos {:name-pos [136 3]}} b 1))
+            ^{:go/apos {2 [137 17]} :go/atext {2 "0x7FF"} :go/pos {:op-pos [137 14]}} (>= ^{:go/pos {:name-pos [137 12]}} b 0x7FF)
+            ^{:go/pos {:return [138 3]}} (return ^{:go/apos {1 [138 19]} :go/pos {:lparen [138 18] :rparen [138 20]}} (^{:go/pos {:dot [138 14] :name-pos [138 15] :x-pos [138 10]}} math/Inf 1))) ; overflow
+
+          ^{:go/pos {:lparen [140 16] :rparen [140 65]}} (conv ^{:go/pos {:name-pos [140 9]}} float64 ^{:go/pos {:op-pos [140 20]}} (* ^{:go/pos {:name-pos [140 17]}} x0 ^{:go/pos {:lparen [140 42] :rparen [140 64]}} (^{:go/pos {:dot [140 26] :name-pos [140 27] :x-pos [140 22]}} math/Float64frombits ^{:go/apos {2 [140 62]} :go/pos {:op-pos [140 60]}} (<< ^{:go/pos {:lparen [140 49] :rparen [140 59]}} (conv ^{:go/pos {:name-pos [140 43]}} uint64 ^{:go/pos {:lparen [140 56] :rparen [140 58]}} (conv ^{:go/pos {:name-pos [140 50]}} uint32 ^{:go/pos {:name-pos [140 57]}} b)) 52))))))))) ; lastStep
+
+
+
+
+^{:go/pos {:doc [143 1] :func [145 1] :lbrace [145 32] :rbrace [154 1] :return [153 2]}} (go/func ^{:go/pos {:name-pos [145 6]}} cvtsd2sl "cvtsd2sl is CVTSD2SL under MXCSR's default rounding: to nearest, ties to even; NaN or out of int32's range, the\ninteger indefinite 0x80000000.\n" ^{:tag ^{:go/pos {:name-pos [145 26]}} int32 :go/pos {:closing [145 24] :opening [145 14]}} [^{:tag ^{:go/pos {:name-pos [145 17]}} float64 :go/pos {:name-pos [145 15]}} v]
+  ^{:go/pos {:if [146 2] :lbrace [146 12] :rbrace [148 2]}} (when ^{:go/pos {:op-pos [146 7]}} (!= ^{:go/pos {:name-pos [146 5]}} v ^{:go/pos {:name-pos [146 10]}} v)
+    ^{:go/pos {:return [147 3]}} (return ^{:go/apos {1 [147 10] 2 [147 16]} :go/pos {:op-pos [147 13]}} (<< -1 31)))
+
+  (let [^{:go/pos {:name-pos [149 2] :tok-pos [149 4]}} r ^{:go/pos {:lparen [149 23] :rparen [149 25]}} (^{:go/pos {:dot [149 11] :name-pos [149 12] :x-pos [149 7]}} math/RoundToEven ^{:go/pos {:name-pos [149 24]}} v)]
+    ^{:go/pos {:if [150 2] :lbrace [150 39] :rbrace [152 2]}} (when ^{:go/pos {:op-pos [150 21]}} (or ^{:go/apos {2 [150 9]} :go/pos {:op-pos [150 7]}} (< ^{:go/pos {:name-pos [150 5]}} r -2147483648) ^{:go/apos {2 [150 28]} :go/pos {:op-pos [150 26]}} (> ^{:go/pos {:name-pos [150 24]}} r 2147483647))
+      ^{:go/pos {:return [151 3]}} (return ^{:go/apos {1 [151 10] 2 [151 16]} :go/pos {:op-pos [151 13]}} (<< -1 31)))
+
+    ^{:go/pos {:lparen [153 14] :rparen [153 16]}} (conv ^{:go/pos {:name-pos [153 9]}} int32 ^{:go/pos {:name-pos [153 15]}} r)))
