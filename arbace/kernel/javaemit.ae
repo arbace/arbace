@@ -37,6 +37,8 @@
 ;; - :direct-cast: a method reference's argument is cast to the interface's instantiated type, then to the method's; j2g casts it
 ;;   to the method's alone
 ;; - :empty-guard: a static method without a body needs no initialization of its class where that cannot be observed; j2g writes it
+;; - :new-init: new C(args) initializes C before its arguments run (JLS 15.9.4, 12.4.1; the JVM's new precedes them); j2g leaves
+;;   it to C_New_, which has them already
 ;; - :label-equals: a pattern switch's constant label is asked equals of the selector (SwitchBootstraps); j2g asks the selector
 (def ^:dynamic *as-j2g* "What of j2g's to write in place of the unit's: a set of the names above (the judge's alone)." #{})
 
@@ -520,9 +522,14 @@
   (let [x (if (map? v) v (val-of v))]
     (or (:node x) {:op ::c/go :x (:x x) :t (:t x) :nn (:nn x) :type (:t x)})))
 
-(defn- as [v to] (let [x (if (map? v) v (val-of v))] (c/coerce (:x x) (:t x) to (:nn x))))
+(defn- as [v to] (let [x (if (map? v) v (val-of v))] (c/coerce (:x x) (:t x) to (or (ctl? "as-nn") (:nn x)))))
 
 (defn- as-type [v to] (let [x (if (map? v) v (val-of v))] (if (or (= (:t x) to) (nil? to)) x {:x (as x to) :t to :nn (:nn x)})))
+
+(defn- typed
+  "Value v as an operand a member of a class of descriptor to is taken of: the constant null with that type, which Go needs."
+  [v to]
+  (if (and (= :null (:t (val-of v))) (not (ctl? "typed-null"))) {:x (list 'conv (c/gotype to) nil) :t to} v))
 
 (defn- lined
   "Go form x with the Java line of the operation being emitted (its :loc's; c/*line*), where forms can carry one."
@@ -690,9 +697,9 @@
               (and (= 1 (used r)) (contains? (:handles *e*) r) (get (:handles (:vh m/*w*)) [(or (:declarer f) (:owner f)) nm]) (not (ctl? "varhandle")))
               (set-val! r {:x nil :node nd :t desc})
               :else
-              ;; an enum's $VALUES: set by its <clinit> before any other code reads it
-              (set-val! r (temp! (cond-> x (= nm "$VALUES") (assoc :nn true)))))))
-        desc (bind! r (c/expr {:op :get-field :field (field-of ow nm desc) :type desc :target (go (first in))}))
+              ;; an enum's $VALUES: set by its <clinit> before any other code reads it; its constants, before $values makes that
+              (set-val! r (temp! (cond-> x (or (= nm "$VALUES") (= "$values" (:method-name c/*f*))) (assoc :nn true)))))))
+        desc (bind! r (c/expr {:op :get-field :field (field-of ow nm desc) :type desc :target (go (typed (first in) (t/internal->desc ow)))}))
         ;; a synthetic field: the outer instance, a captured value
         :else
         (let [tv (first in) ty (field-type ow nm nil) ci (:ctor *e*)]
@@ -711,7 +718,7 @@
         (:static at) (c/stmt! {:op :set-static :field (field-of ow nm desc) :owner ow :type desc :val (go v)})
         (:new (get @(:vals *e*) (first in))) (swap! (:new (val-of (first in))) assoc [ow nm] v)
         (and (nil? desc) (this? (first in)) (:ctor *e*)) (swap! (:sets (:ctor *e*)) assoc [ow nm] v)
-        desc (c/stmt! {:op :set-field :field (field-of ow nm desc) :owner ow :type desc :target (go (first in)) :val (go v)})
+        desc (c/stmt! {:op :set-field :field (field-of ow nm desc) :owner ow :type desc :target (go (typed (first in) (t/internal->desc ow))) :val (go v)})
         :else (refuse :field "a store of " ow "." nm))
       (set-val! r (val-of v))
       ;; a serializable lambda's object is made once its last captured value is set
@@ -722,8 +729,13 @@
       (if (str/includes? cn "$$Lambda/")
           (let [n (count (:fields (get (:lambdas *e*) cn))) o {:new (atom {}) :serial cn :of r :left (atom n) :t OBJ}]
             (if (zero? n) (serial! o) (set-val! r o)))
-          ;; its implicit fields, then its constructor's call, make one C_New_ (call!)
-          (set-val! r {:new (atom {}) :class (iname cn) :t (t/internal->desc (iname cn))}))
+          ;; its implicit fields, then its constructor's call, make one C_New_ (call!); the class initialized here, before its
+          ;; arguments, when they could tell
+          (let [n (iname cn)]
+            (when (and (contains? (:early *e*) r) (#'c/guarded-static? {:op :get-static :field {:owner n}})
+                       (not (:new-init *as-j2g*)) (not (ctl? "new-init")))
+              (c/emit! (c/class-init-call n)))
+            (set-val! r {:new (atom {}) :class n :t (t/internal->desc n)})))
       (let [[cn _] (split-member (:member at))
             [ps _] (t/parse-method-desc (:desc at))
             outer? (:outer-instance? (env/info cn))]
@@ -839,8 +851,8 @@
                  (do (set-val! (second in) (assoc (val-of (second in)) :nn true)) (reverse in))
                  in)
             kind (if (and (= disp :special) mm (m/private? mm)) (if (env/interface? ow) :interface :virtual) disp)
-            tv (when-not static? (val-of (first in)))
             od (t/internal->desc ow)
+            tv (when-not static? (let [v (typed (first in) od)] (if (map? v) v (val-of v))))
             ;; the receiver as its member's class: the unit has no declared type of a local (N5)
             tv (when tv (if (and (not (:node tv)) (not= ow "java/lang/Object") (not= (:t tv) od) (m/in-world? ow)
                                  (not (t/array? (:t tv))) (or (m/iface-desc? od) (= :null (:t tv)) (= OBJ (:t tv))))
@@ -1197,8 +1209,22 @@
   [f r]
   (set (mapcat (fn [o] (concat (f o) (mapcat #(operands-of f %) (:rg o)))) (:ops r))))
 
+(defn- early-new
+  "The objects of region r made of a class whose arguments could tell when it was initialized: between obj.new and its
+  constructor's call stands more than constants and its implicit fields' stores."
+  [r]
+  (set ((fn w [ops]
+          (concat (keep (fn [[o & more]]
+                          (when (and (= 'obj.new (:op o)) (:class (:at o)) (not (str/includes? (:class (:at o)) "$$Lambda/")))
+                            (let [mine? #(= (:r o) (first (:in %)))
+                                  args (take-while #(not (and (= 'obj.call (:op %)) (mine? %))) more)]
+                              (when-not (every? #(or (= 'core.const (:op %)) (and (= 'obj.set (:op %)) (mine? %))) args) (:r o)))))
+                        (take-while seq (iterate rest ops)))
+                  (mapcat #(mapcat (comp w :ops) (:rg %)) ops)))
+        (:ops r))))
+
 (defn- emitter [r arg-types lambdas this]
-  {:region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) 
+  {:early (early-new r) :region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) 
    ;; the values called; the elements of arrays
    :callees (operands-of #(when (= 'core.call-indirect (:op %)) (take 1 (:in %))) r)
    :handles (operands-of #(when (and (= 'obj.call (:op %)) (str/starts-with? (str (:member (:at %))) "java.lang.invoke.VarHandle/")) (take 1 (:in %))) r)

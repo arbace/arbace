@@ -183,6 +183,12 @@
     (letfn [(sub [f] (let [o @out b (atom [])] (reset! out b) (f) (reset! out o) @b))
             (stmts [fs] (let [nn @nonnull ss (sub #(block fs))] (reset! nonnull nn) ss))
             (nn! [v] (swap! nonnull conj v) v)
+            ;; a pointer as an interface, null kept null (j2g's Up_, .Ref): a step of its own unless the pointer is not null
+            ;; here, where the bare conversion is the same; bare, a null would be an interface that holds one
+            (up [v] (if (or (nil? v) (not-null? v)) v [:up v]))
+            (not-null? [v] (or (contains? @nonnull v) (and (vector? v) (contains? #{:str :lit :array-class} (first v)))))
+            ;; a dereference done: not null from here
+            (deref! [v x] (nn! v) x)
             (label [l] l)
             (sym [s]
               (let [k (name s)]
@@ -229,10 +235,13 @@
                 (= h 'conv) (let [[ty y] as v (expr y)]
                               (cond (= ty 'any) v
                                     (and (number? v) (numeric ty)) (wrap ty v)
+                                    ;; null of a type, a variable of it never set
+                                    (nil? v) nil
                                     :else [:conv (pr-str ty) v]))
                 (= h 'not) (nots (expr (first as)))
                 (= h '!=) (nots (form (list* '== as)))
-                (= h '==) (let [[a b] (exprs as) [a b] (if (nil? a) [b a] [a b])] (if (and (nil? b) (contains? @nonnull a)) false [:== a b]))
+                (= h '==) (let [[a b] (exprs as) [a b] (if (nil? a) [b a] [a b])
+                                a (if (and (nil? b) (vector? a) (= :up (first a))) (second a) a)] (if (and (nil? b) (contains? @nonnull a)) false [:== a b]))
                 ('#{and or} h) (logic (keyword h) as)
                 ('#{< > <= >= + - * << >> bit-and bit-or bit-xor bit-not bit-and-not} h)
                 (let [[a b :as v] (exprs as)]
@@ -256,12 +265,14 @@
                 (= h 'assert) (step! (into [:assert (pr-str (first as))] (exprs (rest as))))
                 (= h 'zero) nil
                 (= h 'values) (into [:values] (exprs as))
-                (= h '.Ref) (expr (first as))
+                (= h '.Ref) (up (expr (first as)))
                 (= h '.-A) [:array-of (expr (first as))]
                 (= h '.Load) (step! [:load (place (first as))])
                 (and (= h '.Store) (= 2 (count as))) (let [p (place (first as)) v (expr (second as))] (step! [:store p v]))
                 :else
                 (let [s (nm h)]
+                  ;; Go's nil has no type to take a member of, or to check
+                  (when (and (seq as) (nil? (first as)) (or (= s "NN") (str/starts-with? s "."))) (step! [:untyped-nil s]))
                   (cond
                     ;; a synthetic field of an object there is, set once before its methods run: a value, in its constructor the one set
                     (re-matches synthetic s) (let [o (expr (first as))]
@@ -270,10 +281,10 @@
                                                      :else (step! [:get-field s o])))
                     ;; a final field's read under :final-read: a value
                     (and (:final-read as?) (contains? (finals) s)) [:final s (expr (first as))]
-                    (str/starts-with? s ".-F_") (step! [:get-field s (expr (first as))])
+                    (str/starts-with? s ".-F_") (let [v (expr (first as))] (deref! v (step! [:get-field s v])))
                     (str/starts-with? s ".-") (let [v (expr (first as))] (if (= v [:this]) v [:embedded s v]))
                     (str/starts-with? s ".Self_") (let [v (expr (first as))] (if (= v [:this]) v [:self v]))
-                    (str/starts-with? s "Up_") (expr (first as))
+                    (str/starts-with? s "Up_") (up (expr (first as)))
                     (= s ".Done") [:done (expr (first as))]
                     (#{"NN" "J2g_RequireNonNullP"} s) (check s (expr (first as)))
                     (= s ".ArrayClass") (nn! [:array-class (expr (first as))])
@@ -288,8 +299,11 @@
                     (= s "StrOfObj") (let [v (expr (first as))] (cond (nil? v) nil (:string-order as?) [:str-of v] :else (step! [:call s v])))
                     ;; a literal is interned where its package starts (J2G-SPEC §7.5)
                     (= s ".Intern__String") (let [v (expr (first as))] (if (and (vector? v) (= :str (first v))) v (step! [:call s v])))
-                    (= s "Box") (nn! (step! [:call "Box" (expr (first as))]))
-                    (re-matches #"(Integer|Long|Short|Byte|Character)_ValueOf_.__.*" s) (nn! (step! [:call "Box" (expr (first as))]))
+                    ;; jrt.Box takes its class from its operand's Go type
+                    (and (= s "Box") (seq? (first as)) (= 'conv (ffirst as)) ('{int8 "Byte" int16 "Short" int32 "Integer" int64 "Long" uint16 "Character"} (second (first as))))
+                    (nn! (step! [:call "Box" ('{int8 "Byte" int16 "Short" int32 "Integer" int64 "Long" uint16 "Character"} (second (first as))) (expr (first as))]))
+                    (re-matches #"(Integer|Long|Short|Byte|Character)_ValueOf_.__.*" s)
+                    (nn! (step! [:call "Box" (subs s 0 (str/index-of s "_")) (expr (first as))]))
                     :else (let [v (step! (into [:call s] (call-args s as)))]
                             (if (re-matches new-re s) (nn! v) v))))))
             (call-args [s [rc & more :as as]]
@@ -318,10 +332,11 @@
                             :else (var! s v)))))
             (assign [p v]
               (cond (= '_ p) nil
-                    (symbol? p) (cond (contains? @vars p) (step! [:set (@vars p) v])
+                    (symbol? p) (do (cond (contains? @vars p) (step! [:set (@vars p) v])
                                       (let [e (get @env p)] (and (vector? e) (= ::later (first e))))
                                       (if (identical? @out (second (get @env p))) (swap! env assoc p v) (vreset! again p))
                                       :else (step! [:put-static (name p) v]))
+                                    (when (and (contains? @vars p) (not-null? v)) (nn! (sym p))))
                     (seq? p) (let [f (nm (first p))] (step! (into [:put f] (conj (exprs (rest p)) v))))
                     :else (step! [:put (pr-str p) v])))
             (block [fs]
@@ -529,7 +544,7 @@
 
 (def ^:private orders
   "What the judge may forgive by name: arbace.kernel.javaemit/*as-j2g*'s, and the normal form's (normal's as?)."
-  [:check-order :string-order :pattern-flag :label-equals :direct-cast :ref-check :receiver-type :empty-guard :final-read])
+  [:new-init :check-order :string-order :pattern-flag :label-equals :direct-cast :ref-check :receiver-type :empty-guard :final-read])
 
 (defn- subsets
   "The sets of fs, the smaller first."
@@ -574,6 +589,8 @@
                   (let [[p a b u v :as df] (difference (:steps (theirs all)) (:steps (ours all)))]
                     (say :different (str (when (:derived mm) (str (name (:derived mm)) " ")) (why-of df)) " at " (pr-str p) "\n    j2g:  " (show u) "\n    core: " (show v)
                          "\n    in:   " (show a) "\n    and:  " (show b)))
+                  (not= (:types (theirs as?)) (:types (ours as?)))
+                  (say :different "local-type " (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types (theirs as?)) (:types (ours as?)))))))
                   (seq as?) (say :ordered (str/join " " (sort (map name as?))))
                   :else
                   (do (swap! verdicts assoc (str n "." key) :equal)
@@ -587,8 +604,6 @@
                                            (:steps y))]
                         (swap! census update :lines #(merge-with + % (dissoc l :bad)))
                         (doseq [b (:bad l)] (swap! lines conj (str "line " n "." key ": " (pr-str b)))))
-                      (when (not= (:types x) (:types y))
-                        (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0)))
                       (when (some #(and (vector? %) (= "J2g_Missing" (second %))) (tree-seq coll? seq (:steps x))) (swap! census update-in [:why [:missing "equal, with a part j2g's world lacks"]] (fnil inc 0)))
                       (swap! census update-in [:body :equal] (fnil inc 0)) :equal)))))
           (catch Throwable e
@@ -614,10 +629,11 @@
 
 (defn- known!
   "The verdicts against the recorded table (test/core/kernel/java-emit.edn: {BODY [VERDICT REASON]}): a body different or refused
-  that is not in it, or in it with another verdict, is new; one in it that is equal is stale. True when there is none."
+  that is not in it, or in it with another verdict, is new; one in it that is equal is stale. An ordered one need not be in it, but
+  one in it as ordered must be. True when there is none."
   [root]
   (let [table (read-string (slurp (str root "/test/core/kernel/java-emit.edn")))
-        bad (for [[b v] (sort @verdicts) :let [w (first (table b))] :when (not= w (when (#{:different :refused :j2g :failed} v) v))] [b v w])]
+        bad (for [[b v] (sort @verdicts) :let [w (first (table b))] :when (not= w (when (or (#{:different :refused :j2g :failed} v) (= [:ordered :ordered] [v w])) v))] [b v w])]
     (doseq [[b v w] bad] (println (str (if (nil? w) "NEW " "STALE ") b ": " (name v) (when w (str ", recorded " (name w))))))
     (empty? bad)))
 
