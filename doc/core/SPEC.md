@@ -4737,7 +4737,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 | lib/string.c | 35 | 2 | 29 | 2 | 2 | 1 | 27 | 1859 / 1645 |
 | lib/kstrtox.c | 37 | 4 | 8 | 24 | 1 | 0 | 24 | 2620 / 2365 |
 | lib/bitmap.c | 70 | 8 | 53 | 2 | 7 | 2 | 32 | 2999 / 2836 |
-| kernel/printk/printk_ringbuffer.c | 91 | 10 | 54 | 21 | 6 | 1 | 0 | 5095 / 4116 |
+| kernel/printk/printk_ringbuffer.c | 91 | 10 | 56 | 21 | 4 | 3 | 0 | 5527 / 4116 |
 | init/do_mounts.c | 40 | 15 | 20 | 3 | 2 | 1 | 0 | 1842 / 1870 (.init.text) |
 | kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
 
