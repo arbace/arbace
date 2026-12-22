@@ -1447,6 +1447,8 @@ Every converted file begins with its unit form (queue 871, item 324, ruled by th
 for every file): a package's `(in-ns 'p)`, a module's `(defmodule m)`, and for a file of the unnamed package, an empty or
 comment-only one included, `(in-ns '_)`, which the printer reads back as the unnamed package. The shape `_` is a
 recommendation, for the user (doc/classes/PRINTER-NOTES.md, "Item 324"): it names no Java package, where `user` would.
+`_` is the forms' marker only: arbace.classes gives the namespace `_` the package `""` (§4.1; item 335, ruled by the user
+2026-12-21).
 
 ### 9.2 Declarations before code, and cycles
 

@@ -195,9 +195,14 @@ its test's package, JCS4 (a)), so the change writes their forms byte for byte as
 *The shape `(in-ns '_)` is a recommendation, for the user* (the ruling names a unit form, not its shape): `_` names no
 Java package (a keyword since Java 9, and Java's own word for "unnamed", as the unnamed variable is `_`, SPEC §5.3), so the
 forms say which files are of the unnamed package. The alternative, Clojure's `user`, the namespace of code written outside
-any, is a legal Java package name: `package user;` would read to the same form. Loading such forms with `arbace.classes`
-gives their classes the namespace `_` and so the package `_` (SPEC §9.1), where before they took the loading namespace's;
-no record loads a file of the unnamed package, and `:package ""` (SPEC §4.1) stays the way to name the unnamed package.
+any, is a legal Java package name: `package user;` would read to the same form.
+
+**Item 335, ruled by the user (2026-12-21, "`""` as SPEC §4.1"):** `_` is the forms' marker of the unnamed package only,
+never a package. Loading such forms with `arbace.classes` gives their classes the package `""`, the unnamed package, as
+Java's `Class.getPackageName()` answers for them (SPEC §4.1, `:package ""`): `D` and `D$E`, not `_.D`, and j2g's world
+names them alike (`arbace.classes.analyze/ns-class-name`). Before item 335 they had the package `_`, and before item 324
+the loading namespace's. No record loads a file of the unnamed package. Fixture: `test/j2g/unit.ae`'s
+`test-unnamed-package-marker`.
 
 ### Results (2026-10-17)
 
