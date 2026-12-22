@@ -26264,7 +26264,8 @@ reads no accessor, CR8-T8), which the count shows function by function.
   expectation does not hold: the handles live, the calls in flight and the lock at the end, and the runtime controls' verdicts
   (ok or FAIL a control). Two runs agreeing judge nothing alone (§36.9, CR8-C6 (b)), and stdout, stderr, status and refused kinds
   are held to the expectation in both runs already, so comparing those again would find nothing more (the review of
-  mc-bound-js, L2); the compiled run is held to `locks-held false` too.
+  mc-bound-js, L2). The lock at the end is the baton that main's thread holds (`locks-held [managed/baton]` in both runs): a lock
+  more or less, or another one, differs from the core run's.
 - (b) The expectation alone, as before.
 - *Recommended: (a)*, one run more a program.
 
