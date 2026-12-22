@@ -19,6 +19,7 @@
 (c/declare fprintf ^int [^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} fmt &])
 (c/declare fputs ^int [^{:tag (* (const char))} s ^{:tag (* (struct _IO_FILE))} f])
 (c/declare exit ^void [^int st])
+(c/declare fflush ^int [^{:tag (* (struct _IO_FILE))} f])
 (c/declare fopen ^{:tag (* (struct _IO_FILE))} [^{:tag (* (const char))} nm ^{:tag (* (const char))} mode])
 (c/declare fclose ^int [^{:tag (* (struct _IO_FILE))} f])
 (c/declare fgets ^{:tag (* char)} [^{:tag (* char)} b ^int n ^{:tag (* (struct _IO_FILE))} f])
@@ -46,7 +47,7 @@
               ^long nb ^long batches ^{:tag (* unsigned-long)} posb ^{:tag (* unsigned-long)} crdb ^unsigned-long valb])
 
 (c/declare mlirflat_sp_seal ^void [^{:tag (* (struct sp))} s])
-(c/defn ^:static fail ^void [^{:tag (* (const char))} s] (fputs s stderr) (fputs "\n" stderr) (abort))
+(c/defn ^:static fail ^void [^{:tag (* (const char))} s] (fflush nil) (fputs s stderr) (fputs "\n" stderr) (abort))
 (c/defn ^:static zalloc ^{:tag (* void)} [^unsigned-long n]
   (let [^{:tag (* void)} p (calloc (? (== n 0) 1 n) 1)] (when (== p nil) (abort)) (return p)))
 (c/defn ^:static push ^void [^{:tag (* (struct vec))} v ^unsigned-long x]
@@ -165,7 +166,15 @@
             :else (do (set! lo (* p (conv unsigned-long (aget v 4)))) (set! hi (+ lo (conv unsigned-long (aget v 4))))
                       (let [^unsigned-long m (? (== (-> s nb) 0) (-> (+ (-> s crd) l) n) (aget (-> s crdb) l))] (when (> hi m) (set! hi m)))))
       (for [^unsigned-long q lo] (< q hi) (pre-inc! q) (set! (aget lc l) (aget cs q)) (walk s (+ l 1) q lc b)))))
+;; a position or a coordinate past the width its encoding gives it: Storage.h's checkOverflowCast asserts there (a build without
+;; assertions cuts it, and the tensor is another)
+(c/defn ^:static in_width ^void [^{:tag (* (const (struct vec)))} v ^long w ^{:tag (* (const char))} what]
+  (when (or (== w 0) (== w 64)) (return))
+  (for [^unsigned-long i 0] (< i (-> v n)) (pre-inc! i)
+    (when (!= (>> (aget (-> v a) i) w) 0) (fflush nil) (fprintf stderr "sparse_tensor: a %s of %lu, past its width of %ld bits\n" what (aget (-> v a) i) w) (abort))))
 (c/defn ^:static index_entries ^void [^{:tag (* (struct sp))} s]
+  (for [^long l 0] (< l (aget (-> s enc) 1)) (pre-inc! l)
+    (in_width (+ (-> s pos) l) (aget (-> s enc) 2) "position") (in_width (+ (-> s crd) l) (aget (-> s enc) 3) "coordinate"))
   (let [(c/var ^{:tag (array 16 unsigned-long)} lc)]
     (set! (-> (addr (-> s ents)) n) 0)
     (for [^long b 0] (< b (-> s batches)) (pre-inc! b)
@@ -231,7 +240,13 @@
 (c/defn mlirflat_sp_at ^{:tag (* char)} [^{:tag (* (struct sp))} s ^long k ^{:tag (* unsigned-long)} dc]
   (to_dim (-> s enc) (+ (-> (addr (-> s ents)) a) (* k (aget (-> s enc) 1))) dc)
   (return (+ (-> (addr (-> s vals)) a) (* k (-> s es)))))
-;; the address of the value stored at the dimension coordinates DC, or 0: the last of equal ones
+;; whether the K-th stored value repeats the one before it at a last level that is not unique: MLIR's loops stand at the first of a
+;; segment of equal coordinates and step over the others (SparseTensorIterator.cpp: makeSimpleIterator gives every level that is not
+;; unique a DedupIterator), `foreach`'s and the conversions' as the kernels'
+(c/defn mlirflat_sp_dup ^long [^{:tag (* (struct sp))} s ^long k]
+  (let [^long n (aget (-> s enc) 1) ^{:tag (* unsigned-long)} e (-> (addr (-> s ents)) a)]
+    (return (and (> k 0) (not (aget (lv (-> s enc) (- n 1)) 1)) (== (cmp_l (+ e (* k n)) (+ e (* (- k 1) n)) n) 0)))))
+;; the address of the value stored at the dimension coordinates DC, or 0: the first of equal ones
 (c/defn mlirflat_sp_find ^{:tag (* char)} [^{:tag (* (struct sp))} s ^{:tag (* (const unsigned-long))} dc]
   (mlirflat_sp_seal s)
   (let [(c/var ^{:tag (array 16 unsigned-long)} lc)
@@ -240,9 +255,9 @@
     (for [^long l 0] (< l n) (pre-inc! l) (when (not (aget (lv (-> s enc) l) 2)) (set! ordered 0)))
     (if ordered
       (let [^long lo 0 ^long hi m]
-        (while (< lo hi) (let [^long mid (/ (+ lo hi) 2)] (if (<= (cmp_l (+ e (* mid n)) lc n) 0) (set! lo (+ mid 1)) (set! hi mid))))
-        (when (and (> lo 0) (== (cmp_l (+ e (* (- lo 1) n)) lc n) 0)) (return (+ (-> (addr (-> s vals)) a) (* (- lo 1) (-> s es))))))
-      (for [^long i (- m 1)] (>= i 0) (pre-dec! i) (when (== (cmp_l (+ e (* i n)) lc n) 0) (return (+ (-> (addr (-> s vals)) a) (* i (-> s es)))))))
+        (while (< lo hi) (let [^long mid (/ (+ lo hi) 2)] (if (< (cmp_l (+ e (* mid n)) lc n) 0) (set! lo (+ mid 1)) (set! hi mid))))
+        (when (and (< lo m) (== (cmp_l (+ e (* lo n)) lc n) 0)) (return (+ (-> (addr (-> s vals)) a) (* lo (-> s es))))))
+      (for [^long i 0] (< i m) (pre-inc! i) (when (== (cmp_l (+ e (* i n)) lc n) 0) (return (+ (-> (addr (-> s vals)) a) (* i (-> s es)))))))
     (return nil)))
 ;; the elements of a level's positions (WHAT 0) or coordinates (1), or of the values (2); copied into D, W bytes each
 (c/defn mlirflat_sp_len ^long [^{:tag (* (struct sp))} s ^int what ^long l]
@@ -346,7 +361,9 @@
     (set! (-> w s) s) (set! (-> w cap) 64) (set! (-> w h) (zalloc (* 8 64)))
     (when (not (-> s fresh))
       (let [^long n (mlirflat_sp_count s)]
-        (for [^long k 0] (< k n) (pre-inc! k) (let [^{:tag (* char)} v (mlirflat_sp_at s k dc)] (memcpy (enter w dc 1) v (-> s es))))))
+        (for [^long k 0] (< k n) (pre-inc! k)
+          (when (mlirflat_sp_dup s k) (fail "sparse_tensor: a kernel's output that stores a coordinate twice"))
+          (let [^{:tag (* char)} v (mlirflat_sp_at s k dc)] (memcpy (enter w dc 1) v (-> s es))))))
     (return w)))
 ;; the flags of the entry at DC, its value's address in OUT: 0 when there is none
 (c/defn mlirflat_ws_find ^unsigned-long [^{:tag (* (struct ws))} w ^{:tag (* (const unsigned-long))} dc ^{:tag (* (* char))} out]
