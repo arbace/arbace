@@ -680,7 +680,7 @@
 
 (def ^:private key-order
   "The order of a main action's keys in the reference."
-  (let [ks [:main :args :timeout :exit :out :out-len :out-masked :err :det :det-masked]]
+  (let [ks [:main :args :timeout :exit :out :out-len :out-masked :out-vary :err :det :det-masked :det-vary]]
     (fn [k] (let [i (.indexOf ^java.util.List ks k)] (if (neg? i) 99 i)))))
 
 (defn- edn-map
@@ -697,11 +697,16 @@
   "A main action's record with the digests the check does not compare given as \"-\" (JCS80 (a)): a
   run the JDK's two runs did not agree on is judged on its status alone, or on stdout with identity
   hash codes masked when only those runs agreed (:det-masked), so its plain digest (and, when the
-  masked runs did not agree either, its length and masked digest) would only move at each recording."
+  masked runs did not agree either, its length and masked digest) would only move at each recording. The
+  judges census's P4 (2026-12-21): a run agreed on only with its varying parts masked too (bin/java-check's
+  mask_vary, :det-vary) keeps that digest, :out-vary, and one that disagreed under every mask has :out-vary
+  \"-\" too."
   [r]
   (cond (:det r) r
         (:det-masked r) (assoc r :out "-")
-        :else (cond-> (assoc r :out "-" :out-len "-") (:out-masked r) (assoc :out-masked "-"))))
+        :else (cond-> (assoc r :out "-" :out-len "-")
+                (:out-masked r) (assoc :out-masked "-")
+                (and (:out-vary r) (not (:det-vary r))) (assoc :out-vary "-"))))
 
 (defn- ref-lines
   "REF's test lines by id, as written (without the line's leading space)."
@@ -727,8 +732,13 @@
                                         :let [r #(slurp1 (str d "/run" i "." %))
                                               e1 (r "exit") e2 (r "exit2") o1 (r "out") o2 (r "out2")
                                               m1 (r "masked") m2 (r "masked2")
+                                              ;; the judges census's P4: the digests with the varying parts masked too
+                                              ;; (mask_vary; none in a record made before it)
+                                              v1 (r "vary") v2 (r "vary2")
                                               ;; masking changed stdout (JCS17 (b))
-                                              masked? (and m1 o1 (not= (subs m1 0 16) (subs o1 0 16)))]]
+                                              masked? (and m1 o1 (not= (subs m1 0 16) (subs o1 0 16)))
+                                              ;; P4: the runs disagreed plain and with hash codes masked
+                                              vary? (and v1 (not (and (= e1 e2) (= o1 o2))) (not (and masked? (= e1 e2) (= m1 m2))))]]
                                     (non-det
                                      (cond-> {:main cls :args (vec args) :timeout (Long/parseLong tmo)
                                               :exit (some-> e1 Long/parseLong) :out (some-> o1 (subs 0 16))
@@ -737,6 +747,7 @@
                                               :det (and (= e1 e2) (= o1 o2))}
                                        masked? (assoc :out-masked (subs m1 0 16)
                                                       :det-masked (and (= e1 e2) (= m1 m2)))
+                                       vary? (assoc :out-vary (subs v1 0 16) :det-vary (and (= e1 e2) (= v1 v2)))
                                        (seq (props i)) (assoc :props (props i))))))
                           status* (cond (g "skip") [:skip (g "skip")]
                                        (empty? (lines (str d "/sources.txt"))) [:skip (str "the source set: " (or (slurp1 (str d "/sources.err")) "javac failed"))]
@@ -936,6 +947,15 @@
       :else
       (println (str "   " what ": not judged, its subject " (if sub (name (nth sub 2)) "not run") " at " (name lv))))))
 
+(defn vary-digest
+  "The judges census's P4: a main action's stdout digest with its varying parts masked (:out-vary), when the
+  JDK's two runs agreed only under that mask (:det-vary, neither :det nor :det-masked); else nil, and the
+  plan has no vary line for it (bin/java-check's judge then judges its status alone, as before P4)."
+  [r]
+  (let [v (:out-vary r)]
+    (when (and (:det-vary r) (not (:det r)) (not (:det-masked r)) (string? v) (re-matches #"[0-9a-f]{16}" v))
+      v)))
+
 (defn plan [ref work & opts]
   (let [o (apply hash-map opts)
         only (some-> (o "--only") re-pattern)
@@ -974,11 +994,18 @@
                            ;; JCS335 (a): run I's system properties
                            (for [[i r] (map-indexed vector (:runs t)) :when (seq (:props r))]
                              (str/join "\t" (concat ["props" i] (:props r))))
+                           ;; the judges census's P4: run I's stdout digest with its varying parts masked (vary I
+                           ;; DIGEST), where the JDK's two runs agreed only so; bin/java-check's judge compares it
+                           (for [[i r] (map-indexed vector (:runs t)) :when (vary-digest r)]
+                             (str "vary\t" i "\t" (vary-digest r)))
                            ;; GTS81 (a): the controls whose subject the test is: their reference's first
                            ;; action's expected status and stdout, its class files' digest
                            (for [[c r r0] cs]
-                             (str/join "\t" ["control" (:id c) (:exit r0) (:out r0) (:out-len r0) (if (:det r0) "1" "0")
-                                             (or (:out-masked r0) "-") (if (:det-masked r0) "1" "0")]))
+                             (str/join "\t" (cond-> ["control" (:id c) (:exit r0) (:out r0) (:out-len r0) (if (:det r0) "1" "0")
+                                                      (or (:out-masked r0) "-") (if (:det-masked r0) "1" "0")]
+                                               ;; P4: a ninth column, the reference's digest with its varying parts
+                                               ;; masked, when it has one (none: the line as before)
+                                               (vary-digest r0) (conj (vary-digest r0)))))
                            (for [[c r] cs] (str "control-classes\t" (:id c) "\t" (:classes r)))
                            ;; JCV1: the own verdict's controls (:inverted): the subject's run judged by its own
                            ;; verdict inverted (it must fail, as jtreg's main/fail and @compile/fail)

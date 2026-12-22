@@ -231,6 +231,8 @@
         cl (read-lines-file cand-lines)]
     (cond
       (nil? ot) {:level :tree :status :no-original}
+      ;; the judges census (doc/JUDGES-CENSUS.md, item 212): an empty tree is no original (two empty trees were equal)
+      (every? str/blank? ot) {:level :tree :status :no-original :detail "the original's tree is empty"}
       (nil? ct) {:level :tree :status :not-printed}
       (str/starts-with? (first ct) "hsdump/error") {:level :tree :status :printed-fails-to-parse :detail (first ct)}
       (not= ot ct) (let [[i a b] (first-line-diff ot ct)]
@@ -239,6 +241,8 @@
                          n (count (filter (fn [[x y]] (not= x y)) (map vector ol cl)))]
                      {:level :lines :status :differs :at i :orig a :cand b :count n})
       :else {:status :ok})))
+
+(declare empty-control!)
 
 (defn- cmd-compare [args]
   (let [{:keys [opts]} (parse-args args #{"--corpus" "--orig" "--cand" "--known" "--report" "--forms-report" "--only" "--times" "--label"})
@@ -282,7 +286,9 @@
                         :by-level by-level :unexpected (mapv first unexpected) :fixed (mapv first fixed)
                         :times (get opts "--times")
                         :results (into (sorted-map) (for [[k r] results] [k (dissoc r :detail :cand)]))}))))
-    (if (and (empty? unexpected) (empty? fixed)) 0 1)))
+    (if (and (empty? unexpected) (empty? fixed)
+             (not (empty-control! "trees" (fn [a b] (compare-module a b a b)))))
+      0 1)))
 
 ;;; The round trip's text level (SPEC §9.1, mode :full; R3)
 
@@ -427,12 +433,31 @@
   (let [a (forms-of orig-report k) b (forms-of cand-report k)]
     (cond
       (nil? a) {:level :reread :status :no-original}
+      ;; the judges census (doc/JUDGES-CENSUS.md): an original of no form is no original (two empty reads were equal)
+      (empty? a) {:level :reread :status :no-original :detail "the original's read has no form"}
       (nil? b) {:level :reread :status (if (get-in cand-report [:modules k]) :printed-fails-to-convert :printed-fails-to-read)
                 :detail (get-in cand-report [:modules k :error])}
       (not= a b) (let [i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector a b)))
                        i (or i (min (count a) (count b)))]
                    {:level :reread :status :differs :at i :detail (pr-str (get a i)) :cand (pr-str (get b i))})
       :else {:status :ok})))
+
+(defn- empty-pair-passes?
+  "The judges census's planted fault (doc/JUDGES-CENSUS.md): JUDGE, a fn of two file paths, given two empty files (both sides
+  read or dumped nothing) must not call them equal; true when it does (the control failed)"
+  [judge]
+  (let [a (File/createTempFile "hs-empty" ".x") b (File/createTempFile "hs-empty" ".x")]
+    (try (= :ok (:status (judge (.getPath a) (.getPath b))))
+         (finally (.delete a) (.delete b)))))
+
+(defn- empty-control!
+  "empty-pair-passes? on JUDGE, said; true when the control failed"
+  [level judge]
+  (let [bad (empty-pair-passes? judge)]
+    (println (if bad
+               (str "control FAILED: two empty " level " are equal: the judge passes a read that gave nothing")
+               (str "control: two empty " level " are no pass, as they must not be")))
+    bad))
 
 (defn- run-controls
   "The negative controls (GTS81 (a)): a subject's result judged against another module's reference by the level's own
@@ -478,7 +503,8 @@
         [njudged passed] (run-controls (get opts "--controls") :tree okeys
                                        (fn [s r] (let [a (forms-of orig-report (fk-of r)) b (forms-of cand-report (fk-of s))]
                                                    (when (and a b) (= a b)))))
-        ctl-bad (or (seq passed) (and (zero? njudged) (>= (count okeys) 2)))]
+        ctl-bad (or (seq passed) (and (zero? njudged) (>= (count okeys) 2))
+                    (empty-control! "reads" (fn [a b] (compare-forms-module {:modules {"e" {:out a}}} {:modules {"e" {:out b}}} "e"))))]
     (doseq [[k r] unexpected]
       (println "DIFFERS" k (pr-str (dissoc r :detail :cand)))
       (when (:detail r) (println "  original:\n" (:detail r)))
@@ -651,6 +677,8 @@
         c (when (.exists (File. ^String cand-iface)) (slurp cand-iface))]
     (cond
       (nil? o) {:level :iface :status :no-original}
+      ;; the judges census (doc/JUDGES-CENSUS.md, item 212): an empty interface is no original (two empty ones were equal)
+      (str/blank? o) {:level :iface :status :no-original :detail "the original's interface is empty"}
       (not (.exists (File. ^String printed))) {:level :iface :status :not-printed}
       (nil? c) {:level :iface :status :printed-fails-to-compile :detail (build-error log file)}
       :else (let [a (iface-units (normalize-iface o mode) mode)
@@ -696,7 +724,8 @@
                              (when (.exists f) (iface-units (normalize-iface (slurp f) mode) mode))))
         [njudged passed] (run-controls (get opts "--controls") :iface (mapv first ok)
                                        (fn [s r] (let [a (units "--orig" r) b (units "--cand" s)] (when (and a b) (= a b)))))
-        ctl-bad (or (seq passed) (and (zero? njudged) (>= (count ok) 2)))]
+        ctl-bad (or (seq passed) (and (zero? njudged) (>= (count ok) 2))
+                    (empty-control! "interfaces" (fn [a b] (compare-iface-module a b a nil "e" mode))))]
     (doseq [[s r _] passed] (println "control FAILED:" s "'s printed interface equals" r "'s original: the judge does not tell modules apart"))
     (when-not ctl-bad (println (format "control: %d pairs (a module's printed interface against another's original) differ, as they must" njudged)))
     (when (get opts "--prune")

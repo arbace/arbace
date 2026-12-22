@@ -110,10 +110,14 @@
                  {:ae :missing :forms :missing :why "not in F2 (no Java file printed, or not read)"}
                  (let [ta (slurp a) tb (slurp b)
                        text? (= (body-text ta) (body-text tb))
+                       ;; the judges census (doc/JUDGES-CENSUS.md, item 215): F1's file with no form is no original (a read
+                       ;; that gave nothing, twice, was equal)
+                       none? (str/blank? (body-text ta))
                        d (when-not text?
                            (try (diff (pr/read-all ta) (pr/read-all tb))
                                 (catch Throwable t [[] (str "unreadable: " (.getMessage t)) nil])))]
-                   (cond-> {:ae (if text? :pass :fail) :forms (if (and (not text?) d) :fail :pass)}
+                   (cond-> {:ae (if text? :pass :fail) :forms (if (or none? (and (not text?) d)) :fail :pass)}
+                     (and none? (not d)) (assoc :why "no form in F1: the read of the original gave nothing")
                      d (assoc :why (str "at " (pr-str (first d)) ": " (shorten (second d)) " | " (shorten (nth d 2))))
                      ;; the same forms, another text: the only spellings the converter keeps are
                      ;; integers' radixes (the layout follows from the forms and their lengths)
@@ -341,6 +345,17 @@
                         {})) p)]))
               (ae-files full-dir))))
 
+(defn empty-control
+  "The judges census's planted fault (doc/JUDGES-CENSUS.md): two converted files of no form (both reads gave nothing) must
+  not pass compare-forms; true when the control holds"
+  []
+  (let [d (java.nio.file.Files/createTempDirectory "rt-empty" (make-array java.nio.file.attribute.FileAttribute 0))
+        f1 (io/file (str d) "f1") f2 (io/file (str d) "f2")]
+    (try
+      (doseq [x [f1 f2]] (.mkdirs x) (spit (io/file x "E.ae") ";; Converted from E.java\n"))
+      (not= :pass (:forms (get (compare-forms (str f1) (str f2)) "E.ae")))
+      (finally (doseq [x [(io/file f1 "E.ae") (io/file f2 "E.ae") f1 f2 (io/file (str d))]] (.delete ^File x))))))
+
 (defn -main [cmd & args]
   (let [opts (into {} (for [[k v] (partition 2 args)] [(keyword (subs k 2)) v]))
         {:keys [f1 f2 c1 c2 corpus out known reference record known-out javac-logs]} opts
@@ -380,5 +395,9 @@
     (doseq [[p l v why] (take 40 problems)]
       (println "  UNEXPECTED" (name l) (name v) p (or why "")))
     (when (> (count problems) 40) (println "  ..." (- (count problems) 40) "more"))
-    (shutdown-agents)
-    (System/exit (if (seq problems) 1 0))))))
+    (let [ctl (or text? (empty-control))]
+      (when-not text?
+        (println (if ctl "  control: two converted files of no form are no pass, as they must not be"
+                     "  control FAILED: two converted files of no form pass compare-forms")))
+      (shutdown-agents)
+      (System/exit (if (or (seq problems) (not ctl)) 1 0)))))))
