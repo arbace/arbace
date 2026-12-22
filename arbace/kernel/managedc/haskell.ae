@@ -202,11 +202,11 @@
 
 (defn- go-to "The statements that run function NM on ES: on Go's stack while the machine allows, else by its trampoline." [nm es]
   (let [[ss es] (in-vars es)]
-    (conj ss (list 'when '(.MCGo m) (list 'return (list* nm 'm es)))
+    (conj ss (list 'when (if (mutant? "no-depth") true '(.MCGo m)) (list 'return (list* nm 'm es)))
           (if (empty? es) (list 'return (sym+ nm "n") nil) (in-slots 'env2 (slots (count es)) es [(list 'return (sym+ nm "n") 'env2)])))))
 
-(defn- update-flag [{:keys [op attrs]}]
-  (cond (:single attrs) (list 'conv 'byte (int \s)) (and (= 'lazy.thunk op) (:update attrs) (not (mutant? "no-update"))) (list 'conv 'byte (int \u)) :else (list 'conv 'byte (int \r))))
+(defn- update-flag [{:keys [op attrs]} free]
+  (cond (:single attrs) (list 'conv 'byte (int \s)) (and (= 'lazy.thunk op) (:update attrs) (not (mutant? "no-update")) (not (and (mutant? "update-few") (next free)))) (list 'conv 'byte (int \u)) :else (list 'conv 'byte (int \r))))
 
 (defn- function! [{:keys [name op free]} fs ps body]
   (func! name (concat fs ps) (if (and (mutant? "no-blackhole") (= 'lazy.thunk (:op op))) (cons '(.MCNoBlackhole m) body) body))
@@ -214,7 +214,7 @@
   (when-not (:top op)
     (decl! (list 'go/var (tagged (sym+ name "l") '(* hs/Lambda))))
     (note! :lambdas (list 'set! (sym+ name "l")
-                          (list '.Lambda 'C (or (first (:bind (:attrs op))) *top*) (update-flag op) (count fs) (count ps) (sym+ name "n"))))))
+                          (list '.Lambda 'C (or (first (:bind (:attrs op))) *top*) (update-flag op fs) (count fs) (count ps) (sym+ name "n"))))))
 
 (defn- close [{:keys [name op]} es]
   (let [l (sym+ name "l") n (count es)]
@@ -549,12 +549,12 @@
         (if (every? (fn [n] (= (count (sets n)) (count (more n)))) order) more (recur more))))))
 
 (defn- check-refs
-  "The finished declarations FORMS, or a refusal: every global (GS) the code of an entry reaches is one the entry gives the collector. Read
-  from the forms alone, not from all-refs' sets: each entry's code is walked through what it names, as far as the next function of an entry,
+  "The finished declarations FORMS, or a refusal: every global the code of an entry reaches is one the entry gives the collector. Read
+  from the forms alone, not from all-refs' sets nor its globals: each entry's code is walked through what it names, as far as the next function of an entry,
   whose own references must be among this one's (a path of calls is covered a call at a time). A package variable with no definition is
   refused: what it holds is not known."
-  [forms gs tops]
-  (let [defs (definitions forms) vars (into {} (keep (fn [x] (when (and (seq? x) (= 'go/var (first x))) [(second x) (:tag (meta (second x)))]))) forms)
+  [forms tops]
+  (let [defs (definitions forms) gs (set (keep (fn [[n [v]]] (when (and (seq? v) (= '.Global (first v))) n)) defs)) vars (into {} (keep (fn [x] (when (and (seq? x) (= 'go/var (first x))) [(second x) (:tag (meta (second x)))]))) forms)
         entry? (fn [[v]] (and (seq? v) (contains? '#{hs/MCEntry hs/MCCont} (first v))))
         ;; of an entry, its code: what it gives is what is checked
         named (memoize (fn [n] (names-in (let [d (defs n)] (if (entry? d) (second (first d)) d)) #(or (contains? defs %) (contains? vars %)))))
@@ -581,7 +581,7 @@
   "Unit operation RAW (a unit.haskell) of module MK as its package's declarations: the closures SHAPES names ({NAME SHAPE}), each
   registered with hsi's AOT registry; ONLY-CENSUS a function of (NAME WHY) for one refused, instead of the end."
   [defs raw mk shapes census]
-  (binding [mc/*t* target em/*u* (em/new-unit)]
+  (binding [mc/*t* (cond-> target (mutant? "no-turn") (assoc :turn true)) em/*u* (em/new-unit)]
     (mc/analysed defs
       (fn []
         (let [o (mc/parse-op raw nil)
@@ -601,19 +601,19 @@
               _ (doseq [c (:conts @em/*u*)] ((:cont target) c (get-in @em/*u* [:cont-uses (:name c)])))
               tg (into {} (map (fn [[nm f]] [f (global nm)]) done))
               {:keys [decls inits setups entries lambdas statics memo]} @em/*u*
-              gs (set (keep (fn [[key s]] (when (and (vector? key) (= :global (first key))) s)) memo))
+              gs (set (keep (fn [[key s]] (when (and (vector? key) (= :global (first key)) (not (and (mutant? "lose-global") (= "main:Main/gate" (second key))))) s)) memo))
               made (concat inits setups lambdas statics)
               ;; the controls' old rule: only the functions' own names followed (checked: refused; not checked: a wrong answer)
               old? (or (mutant? "name-refs") (mutant? "lose-refs"))
               defs (definitions (concat decls (if old? (remove #(re-find #"^F" (name (second %))) made) made) (map (fn [[_ s form]] (list 'set! s form)) entries)))
               globals (all-refs defs gs tg)
               entry (fn [[nm s form]] (list 'set! s (concat form (sort-by str (globals nm)))))]
-          (when-not (mutant? "lose-refs") (check-refs (concat decls made (map entry entries)) gs tg))
+          (when-not (mutant? "lose-refs") (check-refs (concat decls made (map entry entries)) tg))
           (concat ['(go/var ^{:tag (* hs/MCScope)} C) '(go/var ^bool ready)] decls
                   [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] inits setups (map entry entries) lambdas statics))
                    (list* 'go/func 'init []
                           (for [[nm f] done]
-                            (list 'hs/AOTRegister (str mk " " nm) (shapes nm) (list 'hs/MCTop '(addr ready) 'setup (sym+ f "e")))))]))))))
+                            (list 'hs/AOTRegister (str mk " " nm) (shapes nm) (list 'hs/MCTop (str mk " " nm) '(addr ready) 'setup (sym+ f "e")))))]))))))
 
 (defn- mangle [mk] (let [s (str/replace mk #"[^A-Za-z0-9]" "_")] (str "m_" s)))
 
