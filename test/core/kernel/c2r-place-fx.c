@@ -58,6 +58,7 @@ int main(void) {
   pp = m + 2; (*--pp)[0] += 7; show("pointer before", (int) (pp - m));
   pp = m; pp++[0][1]--; show("pointer, indexed", (int) (pp - m));
   m[nx()][1]; (void) g3[nx()][1][0]; show("unused", 0);
+  int l[3][2] = {{1, 2}, {3, 4}, {5, 6}}; l[nx()][0]; (void) l[nx()][1]; show("unused, a local's", 0);
   r = (m[nx()][2], mk(3).v[1]); mk(1).v[1]; (void) mk(2).v[0]; show("unused, returned", r);
   struct s s = {{{{1, 2}}, {{3, 4}}, {{5, 6}}}, 7}, *q = &s;
   s.in[nx()].v[1]++; s.in[nx()].v[0] -= 9; q->in[nx()].v[1] *= 2; (q++)->in[1].v[1]--;
