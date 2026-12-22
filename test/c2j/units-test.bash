@@ -2,7 +2,7 @@
 # needs: exe
 # DH2 (doc/go/BUILD.md, "c2j's units kept by their keys"; arbace.c2j.units): c2j over small namespaces alone (the fixtures
 # test/c2j/units/ and test/c2j/line-shift/, arbace.walk, arbace.zip) without the store and with one of its own. On ARBACE_HOST_EXE
-# (stage 0), about two minutes, at most two processes at once (cap them as the caller's: GOMEMLIMIT, ulimit -v).
+# (stage 0), three to four minutes, at most two processes at once (cap them as the caller's: GOMEMLIMIT, ulimit -v).
 #   (1) cold    two runs at once into one empty store: each tree the storeless run's byte for byte, one of them with the nodes
 #               holding the fields the key lists alone (ARBACE_C2J_KEYED_FIELDS: a field the emission reads and the key does not
 #               list shows); no unfinished file left; no unit that cannot be kept

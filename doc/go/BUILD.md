@@ -307,16 +307,20 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
 
 - **Use.** `ARBACE_C2J_UNITS` unset, empty or 0: no store (the default until the whole tree's proof). 1: the main checkout's
   `.tmp/c2j-units`, shared by its worktrees (a clean run's clone is a checkout of its own: cold). A path: that directory.
-  `ARBACE_C2J_UNITS_CHECK` emits every kept unit again and fails on a difference; `ARBACE_C2J_UNITS_REPORT=FILE` says of each unit
-  (source, index, name) kept, emitted or never and why, and its key. The run's log says the counts and the times (`aot: units:`).
+  `ARBACE_C2J_UNITS_CHECK` restores every kept unit in a copy of the run's state, emits it too, compares the two (the method and
+  the classes' members as the assembly reads them, the constants by identity, the names, the link sites), names every unit that
+  differs and in what, and fails; `ARBACE_C2J_UNITS_REPORT=FILE` says of each unit (source, index, name) kept, emitted, never and why
+  or refused, and its key. The run's log says the counts and the times (`aot: units:`).
 - **The key** is the SHA-256 of
   - the code key: the format, the host's runtime (`:runtime`), the architecture, the sources of the back end's closure
     (arbace.c2j.main's and arbace.core's, as `compiled-back-end` finds them) and jrt's files (what `jrt-lacks?` reads);
+    without `ARBACE_PATH_FIRST` the program's embedded copy too where it is not `ARBACE_PATH`'s, as the runtime's namespaces then run from it;
   - the unit's text (`unit-text`): the analysed tree in one walk of the fields the emission reads, which `keyed-fields` lists by
     node kind (`ARBACE_C2J_KEYED_FIELDS` leaves the emission no other field: the same tree, or the list lacks one); lines less the
     unit's base; each constant by its value without its positions and by its identity (an object met before is its number); each
     class and member with what the emission asks of it (whether the classes being compiled hold it, its access, a run-time class's
-    supertypes); a def's metadata that code makes (it holds a fn) with its positions in full;
+    supertypes); a constant that code makes (it holds a fn), a def's metadata among them, twice: as any constant, with the fn's
+    tree, then with its positions in full;
   - each call that may be linked: whether it may, and its link interface, the callee's primitive signature or its worker's mask;
   - what the units before left it: the names its classes find taken, the fns of its tree whose classes are made. Nothing for nearly
     every unit, so the keys are made and their entries read in parallel before the emission starts.
@@ -329,26 +333,34 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   an id of the runtime's in a name (`fn__1869000009`, by its order of appearance), the base lines, the unit's index, the link
   sites' ids. So a definition inserted above others, with constants and fns of its own, is the one unit emitted.
 - **Never kept**, each counted by its reason in the log: a method as a value (its thunk is analysed at its emission and draws ids
-  there), a deftype of a name defined before, a unit whose output holds a constant, a class, an id or a line its text does not name.
+  there), a deftype of a name defined before, a unit whose output holds a constant, a class, an id or a line its text does not name. An entry that names a class of which this
+  run has none, or two of the name (a `definterface` evaluated twice), is a miss.
 - **The store**: a file an entry, `KK/KEY`, its first two lines the format with the key and the payload's SHA-256; written beside
   and renamed into place, read whole, so two builds at once need no lock; an entry that does not match its digest is said, and its
   unit emitted and written again. At most 2 GiB by last use (an entry's time, refreshed by a use to the hour): `c2j_units_trim`
   after each build that uses it, and the row of test/gate/caches.edn.
 - **An epoch, once**: the emission's temporaries (`root-3`, `fncls__7`) are numbered per unit, no longer across a holder class, so
   that a unit's text does not depend on those before it; c2j's tree changes in those numbers alone, with the store or without.
-- **Proof**: `test/c2j/units-test.bash` (by hand, about two and a half minutes on stage 0; not a gate step): small namespaces and the fixtures
-  `test/c2j/units/`, 281 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
-  used through another, an inserted definition and shifted lines edited together, exactly the 21 units the text names (test/c2j/units/oracle.ae)
-  are emitted, the tree a storeless run's; both edges cut from the key (a mutant), the users stay stale and the tree
-  differs in those two namespaces' files alone (and in aot.edn's count of call sites), and the check refuses it; a changed byte refused by the digest.
+- **Proof**: `test/c2j/units-test.bash` (by hand, three to four minutes on stage 0; not a gate step): small namespaces and the fixtures
+  `test/c2j/units/`, 298 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
+  used through another, an inserted definition, fns held in constant collections, an interface defined again and shifted lines edited
+  together, exactly the 25 units the text names (test/c2j/units/oracle.ae)
+  are emitted, the tree a storeless run's; both edges cut from the key and the review's two faults put back (a mutant), the users stay stale and the tree
+  differs in those namespaces' files alone (and in aot.edn's count of call sites), and the check refuses exactly those units; a changed byte refused by the digest.
   It found one real loss while this was built: the keys, moved before the emission, were read outside the binding `site-key`
   asks, so no call's mask was in them (`calls-speculated` stale); prepare now refuses to run there.
+  Its review found two more, both fixed with their fixtures: a fn held in a constant collection had its tree cut from the text
+  (the collection's second text replaced the first, which alone held it), so an edit of its body alone kept the unit; and an entry's
+  class constant was restored as the store's own marker when two classes had the name, which the check, comparing entries, did not see.
 - **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
   top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart.
 - **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
   34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
   the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
   and 29.2 s. What stays whole, now the most of a warm run: the classes and the links 6 s, the files' text 15 to 17 s. The store: 14 MB on disk.
+- **Known limit**: the code key reads the back end's sources when the store opens, not when they were loaded; an edit of them
+  between the two, in a running build, keys that run's entries as the new code's. Do not edit `arbace/c2j/` or arbace.core under
+  a build that uses the store.
 - Not yet: the whole tree's cold and warm runs and the build's share saved (owed, by night), after which the default may turn on.
 - **Decisions (not ruled)**, each built as recommended:
   - **DH2-D1 Ids and constants' numbers.** (a) holes, renamed at the assembly: no change of the runtime's id allocation or of the
