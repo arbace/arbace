@@ -214,6 +214,12 @@
   [n]
   (if-let [s (when-not (= :novalue (:mode n)) (tstr (:type n)))] {:type s} {}))
 
+(defn- targs-attrs
+  "A generic function's or method's instance as attributes (SPEC §28.9, CR11-G26 (b)): :targs its type arguments' Go
+  spellings, the checker's (inferred or written), or none."
+  [n]
+  (if-let [ts (seq (:targs n))] {:targs (mapv tstr ts)} {}))
+
 (def ^:private dbz ["go" "runtime.Error" "integer divide by zero"])
 (def ^:private oob ["go" "runtime.boundsError" "index out of range"])
 (def ^:private nilp ["go" "runtime.Error" "invalid memory address or nil pointer dereference"])
@@ -421,12 +427,14 @@
          :op (if iface 'obj.call 'core.call)
          :attrs (cond-> (if iface {:dispatch :interface :member m} {:method m :recv (tstr (:recv-type cn))})
                   (and (not iface) (:recv-adjust cn)) (assoc :recv-adjust (:recv-adjust cn))
+                  (not iface) (merge (targs-attrs cn))
                   spread (assoc :spread true))
          :node n})
       (and (symbol? callee) (not (local env callee)) (= :func (:op (vnode callee))))
       (let [[o vs] (lower-values env args)]
-        {:ops o :vs vs :xs args :op 'core.call :attrs (cond-> {:callee (str callee)} spread (assoc :spread true)) :node n
-         :callee-form callee})
+        {:ops o :vs vs :xs args :op 'core.call
+         :attrs (cond-> (merge {:callee (str callee)} (targs-attrs (or (when (seq (:targs cn)) cn) (vnode callee)))) spread (assoc :spread true))
+         :node n :callee-form callee})
       :else
       (let [[oc vc] (lower-value env callee) [o vs] (lower-values env args)]
         {:ops (into oc o) :vs (into [vc] vs) :xs (vec (cons callee args)) :op 'core.call-indirect
@@ -627,7 +635,7 @@
     (let [n (vnode f) r (fresh) at (merge (tattrs n) {:form (enc f)})]
       (case (:op n)
         (:global :place-global) [[(mk-op [r] 'unit.global-get [] (assoc at :name (str f)))] [r]]
-        :func [[(mk-op [r] 'core.fn-ref [] (assoc at :fn (str f)))] [r]]
+        :func [[(mk-op [r] 'core.fn-ref [] (merge (assoc at :fn (str f)) (targs-attrs n)))] [r]]
         :const [[(mk-op [r] 'core.const [] (assoc at :const (str f)))] [r]]
         :nil [[(mk-op [r] 'core.const [] at)] [r]]
         (refuse :typed "a name the checker resolved to no value: " f " " (pr-str (:op n)))))))
@@ -670,7 +678,11 @@
       (= "<!" h) (let [[o v] (lower-value env (second f))
                        [o2 rs] (emit 'conc.chan [v] (if (= 2 want) 2 1) (merge {:op :recv} (when (= 2 want) {:ok true}) (tattrs n)) f [(second f)])]
                    [(into o o2) rs])
-      (#{"method-expr" "inst"} h) (let [r (fresh)] [[(mk-op [r] 'core.fn-ref [] (merge {:go (keyword h) :form (enc f)} (tattrs n)))] [r]])
+      (#{"method-expr" "inst"} h) (let [r (fresh)]
+                                    [[(mk-op [r] 'core.fn-ref [] (merge {:go (keyword h) :form (enc f)} (tattrs n)
+                                                                        ;; an instance: its function by name and its type arguments
+                                                                        (when (and (= "inst" h) (= :func (:op n)) (symbol? (second f)))
+                                                                          (merge {:fn (str (second f))} (targs-attrs n)))))] [r]])
       (= "zero" h) (let [rs (freshes (if (number? want) want 1))] [[(mk-op rs 'core.const [] (merge {:zero true :form (enc f)} (tattrs n)))] rs])
       (and (#{"make" "new"} h) (builtin-node? n)) (make-or-new env f n)
       (#{"values" "spread" "go/id"} (str (head f))) (refuse :shape "(" (head f) " ...) here")
@@ -697,6 +709,12 @@
           dbl (fn [x] (enc (double (cc/to-double x))))]
       (cond
         (or (string? v) (boolean? v)) v
+        ;; an untyped constant at a type parameter's type (a generic body's: SPEC §28.9): by its value's kind, each
+        ;; instance's representation goi's (inst-tree)
+        (t/tparam? ty) (cond (integer? v) (int* v)
+                             (cc/complex? v) (let [z (cc/complex-val v)] [:c (dbl (nth z 1)) (dbl (nth z 2))])
+                             (number? v) (dbl v)
+                             :else nil)
         (nil? b) nil
         (t/integer-type? b) (int* v)
         (t/float-type? b) (if (cc/complex? v) (dbl (cc/re-part v)) (dbl v))
