@@ -1173,6 +1173,8 @@ class's kinds: wld 78, wbin 38, i2w 35, wst 32, w2i 19, wsh 17, wcmp 11, w 5, wn
 
 ### 17.3 The check on amd64 (check_x86.go)
 
+(`check_a64.ae` and `check_x86.ae` are the package `go/arbace/corecheck` since core-imports-1222: SPEC.md §20.13.)
+
 At a function's first entry (as a64i's on arm64) and, without mapping, by `flatrun --native-check IMAGE` on any host:
 
 1. **The sweep**: x86i's `Decode` at each recorded offset, from 0, each instruction where the previous ended; its length and
