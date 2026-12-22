@@ -19,6 +19,7 @@
   spacing; a delimiter's spacing is its DelimSpacing half) and the index of each delimiter's partner;
   (raw-tokens src edition comments-only expr) the helper's rsdump/tokens (or rsdump/comments)."
   (:require [arbace.string :as str]
+            [arbace.repr.rust.stack :as stk]
             [arbace.repr.rust.unicode :as uc]))
 
 (set! *warn-on-reflection* true)
@@ -860,6 +861,13 @@
         start (long (if (= strip :nothing) 0 (or (strip-shebang cps n) 0)))]
     (Lx. src ed (long-array [start (if (= strip :nothing) 0 1)]) (not= strip :nothing))))
 
+(defn- delims-nest!
+  "The bound on open delimiters (after-tag 72): one more open than stk/*max-nest* refused by name, a
+  lexer's error (its :diag the native reader reports)"
+  [^long open ^Tok t]
+  (when (>= open (long stk/*max-nest*))
+    (lex-error (str "the delimiters nest beyond MAX-NEST (" stk/*max-nest* ")") (.-lo t) (.-hi t))))
+
 (defn- tree-error
   "The token trees' errors as rustc reports them (lexer/tokentrees.rs, with its recovery: a mismatched
   closing delimiter closes the innermost open one, and is kept for an outer one it matches): the
@@ -894,7 +902,10 @@
                             {:msg "this file contains an unclosed delimiter" :lo (.-lo t) :hi (.-hi t)}))
                         :else (do (bump!) (recur))))))
             (open-delim [k]
+              ;; open-delim and trees recurse once per open delimiter (up to MAX-NEST): the red zone (845's fix round)
+              (stk/ensure-sufficient-stack
               (let [^Tok o (aget cur 0)]
+                (delims-nest! (.size opens) o)
                 (.add opens [(open-delims k) (.-lo o) (.-hi o)])
                 (or (trees true)
                     (let [^Tok t (aget cur 0) ck (.-kind t)]
@@ -908,7 +919,7 @@
                                   (.add unmatched {:found ck :lo (.-lo t) :hi (.-hi t) :text (txt t) :unclosed [ulo uhi]}))
                                 (.remove opens (dec (.size opens))))
                               (when-not (some #(= cd (first %)) opens) (bump!)))))
-                      nil))))]
+                      nil)))))]
       (let [err (trees false)
             errs (concat (for [u unmatched]
                            {:msg (str "mismatched closing delimiter: `" (:text u) "`") :lo (:lo u) :hi (:hi u)})
@@ -933,6 +944,7 @@
         (cond
           (contains? open-delims k)
           (let [[nt ws] (next-token lx)]
+            (delims-nest! (.size stack) cur)
             (.add stack (Long/valueOf (.size out)))
             (.add out (with-sp cur (spacing-for nt ws)))
             (recur [nt]))
@@ -975,19 +987,19 @@
 
 (def ^:private punct1-kinds (conj (set (vals punct1)) :Slash))
 
-(defn raw-tokens
+(defn each-raw-token
   "The helper's lex (tools/rsdump/rsdump.rs): rustc_lexer's tokens of the file but white space, each
   [KIND L C L2 C2] (KIND :c a plain comment, :doc a doc comment, :id an identifier, :lt a lifetime,
   :lit a literal, :p one punctuation character, :shebang, :fm a front matter, :x anything else), or
   with comments-only the plain comments alone, [L C L2 C2]; before edition 2024 a guarded string's
-  prefix #\" is a # and the rest lexed again; for an expression file (expr) nothing stripped"
-  [^Src src ^long ed comments-only expr]
+  prefix #\" is a # and the rest lexed again; for an expression file (expr) nothing stripped. Each is
+  given to f as it is lexed"
+  [^Src src ^long ed comments-only expr f]
   (let [^ints cps (.-cps src) n (.-n src)
-        out (java.util.ArrayList.)
         sb (when-not expr (strip-shebang cps n))
         lc (fn [p] (let [l (line-of src p)] [l (col-of src p l)]))]
     (when (and sb (not comments-only))
-      (.add out [:shebang 1 1 1 (inc (long sb))]))
+      (f [:shebang 1 1 1 (inc (long sb))]))
     (loop [p (long (or sb 0)) fm (not expr)]
       (let [[q k a] (advance-token cps n p fm)
             q (long q)
@@ -1008,8 +1020,15 @@
                            :else :x)]
             (when (and kind (not (and comments-only guarded)))
               (let [[l1 c1] (lc p) [l2 c2] (lc q)]
-                (.add out (if comments-only [l1 c1 l2 c2] [kind l1 c1 l2 c2]))))
+                (f (if comments-only [l1 c1 l2 c2] [kind l1 c1 l2 c2]))))
             ;; a guarded prefix: lexed again after the #, front matter no longer allowed
             (recur q (if guarded false fm))))))
+    nil))
+
+(defn raw-tokens
+  "each-raw-token's tokens, a vector"
+  [^Src src ^long ed comments-only expr]
+  (let [out (java.util.ArrayList.)]
+    (each-raw-token src ed comments-only expr (fn [t] (.add out t)))
     (vec out)))
 

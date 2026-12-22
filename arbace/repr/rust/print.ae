@@ -160,7 +160,24 @@
 
 (defn- mk-printer [line]
   {:sb (StringBuilder.) :line (volatile! line) :depth (volatile! 0) :ga (volatile! true)
-   :start (volatile! true) :nl (volatile! false)})
+   :start (volatile! true) :nl (volatile! false)
+   ;; (queue 851: shape's three walks down an operand chain, each form's answer kept: see *memo*)
+   :memo {:ext (java.util.IdentityHashMap.) :labeled (java.util.IdentityHashMap.) :trailing (java.util.IdentityHashMap.)}})
+
+(def ^:dynamic *memo*
+  "queue 851: the printer's answers of exterior-struct-lit?, leading-labeled-loop? and trailing-brace?, each form's (by
+  identity) kept while shape runs (print-expr* binds it): each walks down an operand chain, and shape asks at every
+  level, so 9,990 nested unary operators were 50 million calls. nil: each answer walked again"
+  nil)
+
+(defn- memoized
+  "f's value for x, kept in *memo*'s map k when *memo* is bound"
+  [k x f]
+  (if-let [^java.util.IdentityHashMap m (get *memo* k)]
+    (if (.containsKey m x)
+      (.get m x)
+      (let [r (f)] (.put m x r) r))
+    (f)))
 
 (defn- cur [p] @(:line p))
 
@@ -237,6 +254,11 @@
 
 (defn- fx-leftmost-op [fx begin?]
   (bit-or (fx-leftmost fx) (if begin? F-BEGIN 0)))
+
+(defn- fx-leftmost-op-n
+  "fx-leftmost-op applied n times (queue 851: once when n >= 1, the function idempotent)"
+  [fx begin? n]
+  (if (pos? (long n)) (fx-leftmost-op fx begin?) fx))
 
 (defn- fx-rightmost [fx]
   (bit-and fx (bit-not (bit-or F-STMT F-LSTMT F-ARM F-LARM))))
@@ -362,6 +384,7 @@
 (defn- unparen [x] (let [v (lv x)] (if (list-head? v :noparen) (recur (second v)) (strip-attrs v))))
 
 (defn- exterior-struct-lit? [x]
+  (memoized :ext x #(stk/ensure-sufficient-stack
   (let [v (unparen x) k (expr-kind v)
         ;; the operands, their attribute forms aside (transparent, SPEC S19)
         xs (when (seq? v) (remove attr-form? (rest v)))]
@@ -371,9 +394,10 @@
       (:await :unary :cast :field :index) (exterior-struct-lit? (if (and (number? v) (neg? v)) 0 (first xs)))
       :match (if (= '.match (lv (first v))) (exterior-struct-lit? (first xs)) false)
       :method (exterior-struct-lit? (first xs))
-      false)))
+      false)))))
 
 (defn- leading-labeled? [x]
+  (stk/ensure-sufficient-stack
   (let [v (unparen x) k (expr-kind v)]
     (case k
       (:block :loop :while :for) (and (= 'do (lv (first v))) (has-label? (vec v)))
@@ -381,29 +405,32 @@
       :match (if (= '.match (lv (first v))) (leading-labeled? (second v)) false)
       :range (leading-labeled? (second v))
       :method (leading-labeled? (second v))
-      false)))
+      false))))
 
 (defn- leading-labeled-loop? [x]
   ;; labels on loops: (loop 'a ...), (while 'a ...), (for 'a ...), (do 'a ...)
+  (memoized :labeled x #(stk/ensure-sufficient-stack
   (let [v (unparen x) k (expr-kind v)]
     (case k
       (:block :loop :while :for) (has-label? (vec v))
       (:assign :await :binary :cast :field :index :try :move :range :method) (leading-labeled-loop? (second v))
       :call (leading-labeled-loop? (first v))
       :match (if (= '.match (lv (first v))) (leading-labeled-loop? (second v)) false)
-      false)))
+      false)))))
 
 (declare trailing-brace? closure-body)
 
 (defn- ty-trailing-brace-mac? [t]
+  (stk/ensure-sufficient-stack
   (let [v (lv t)]
     (cond
       (macro-call? v) (= :brace (mac-delim v))
       (and (seq? v) (contains? #{'& '&mut '*const '*mut} (lv (first v)))) (ty-trailing-brace-mac? (last v))
       (and (seq? v) (contains? #{'dyn 'impl} (lv (first v)))) false
-      :else false)))
+      :else false))))
 
 (defn- trailing-brace? [x]
+  (memoized :trailing x #(stk/ensure-sufficient-stack
   (let [v (unparen x) k (expr-kind v)]
     (case k
       (:addr :unary :assign :binary) (if (and (number? v) (neg? v)) false (trailing-brace? (last v)))
@@ -417,7 +444,7 @@
       (:gen :block :for :if :loop :match :struct :try-block :while :const-block) true
       :cast (ty-trailing-brace-mac? (last v))
       :mac (= :brace (mac-delim v))
-      false)))
+      false)))))
 
 (defn- closure-has-ret? [v]
   (let [xs (vec v) i (quals-then-fn xs)] (= '-> (lv (nth xs (+ i 2) nil)))))
@@ -435,6 +462,7 @@
 (defn- prec-of
   "Expr::precedence of a form; attrs?: it has outer attributes"
   [x attrs?]
+  (stk/ensure-sufficient-stack
   (let [v (lv x) k (expr-kind v)
         pa (if attrs? P-PREFIX P-UNAMBIGUOUS)]
     (case k
@@ -448,11 +476,12 @@
       :assign P-ASSIGN
       (:addr :let :move :unary) P-PREFIX
       :noparen (prec-of (second v) attrs?)
-      pa)))
+      pa))))
 
 (defn- shape
   "rust-lisp's Shape of an expression form"
   [x attrs?]
+  (stk/ensure-sufficient-stack
   (let [v (strip-attrs (lv x)) k (expr-kind v)]
     (if (= :noparen k)
       (shape (second v) attrs?)
@@ -471,7 +500,7 @@
        :ext-struct (exterior-struct-lit? v)
        :labeled (leading-labeled-loop? v)
        :trailing-brace (trailing-brace? v)
-       :attr-paren (and attrs? (contains? #{:binary :cast :assign :range :range-no-start} k))})))
+       :attr-paren (and attrs? (contains? #{:binary :cast :assign :range :range-no-start} k))}))))
 
 (defn- yieldish? [s] (contains? #{:jump :yield} (:kind s)))
 
@@ -548,6 +577,7 @@
   "A path form in context ctx (:expr, :type, :pat, :mod): a symbol, (:global p), (:path seg...),
   (:qself T Tr rest), (:turbofish p args...), (:name \"t\")"
   [p x ctx]
+  (stk/ensure-sufficient-stack
   (let [v (lv x) l (line-of x)]
     (goto! p (line-of x))
     (cond
@@ -592,7 +622,7 @@
       ;; a generic application (Vec T) in a type or mod context
       (do (print-path p (first v) ctx)
           (print-generic-args p (rest v) false (mget x :rs/close) (mget x :rs/open)))
-      :else (fail! "a path" v))))
+      :else (fail! "a path" v)))))
 
 (defn- const-arg? [x]
   (let [v (lv x)]
@@ -606,6 +636,7 @@
   (:has Name B...), :of before a single slice), or parenthesized ([A B] -> C); close: the line of
   the closing delimiter, or nil; open: the line of < (the form's :rs/open), or nil"
   [p args turbofish? & [close open]]
+  (stk/ensure-sufficient-stack
   (let [args (vec args)
         a0 (first args)]
     (cond
@@ -650,7 +681,7 @@
                 (print-bounds p bs))
               (const-arg? v) (print-expr p a fx-default nil nil)
               :else (print-ty p a :plain))))
-        (emit! p ">" close true false)))))
+        (emit! p ">" close true false))))))
 
 ;;; Token trees, attributes, literals
 
@@ -673,6 +704,7 @@
       (emit! p (or (sx/lit-form-text v) (fail! "a literal" v)) l gb false))))
 
 (defn- print-meta [p x]
+  (stk/ensure-sufficient-stack
   (let [v (lv x)]
     (goto! p (line-of x))
     (cond
@@ -686,7 +718,7 @@
                      (when (pos? i) (emit! p "," nil true false))
                      (print-meta p m))
                    (emit! p ")" (mget x :rs/close) true false))
-      :else (fail! "a meta item" v))))
+      :else (fail! "a meta item" v)))))
 
 (defn- print-attr-args
   "An attribute's path and arguments: the elements after its head"
@@ -800,12 +832,14 @@
   "An expression in a position: fixup fx, its outer attributes printed already (attrs?), the
   paren rule rule (fn [shape fx] -> bool) or nil, at parent's index idx ([parent idx]) for the
   paren decisions' log"
-  ([p x fx attrs? at] (print-expr p x fx attrs? at nil))
+  ([p x fx attrs? at] (stk/ensure-sufficient-stack
+  (print-expr p x fx attrs? at nil)))
   ([p x fx attrs? at rule]
-   (if-let [as (::pre-attrs (meta x))]
+   (stk/ensure-sufficient-stack
+  (if-let [as (::pre-attrs (meta x))]
      (do (doseq [a as] (print-attr p a))
          (print-expr p (vary-meta x dissoc ::pre-attrs) fx true at rule))
-     (print-expr* p x fx attrs? at rule))))
+     (print-expr* p x fx attrs? at rule)))))
 
 (defn- print-expr*
   ([p x fx attrs? at rule]
@@ -813,13 +847,13 @@
          [parent idx] at]
      (if (and (list-head? v :paren) (= 2 (count v)))
        (let [inner (second v)
-             s (shape inner attrs?)]
+             s (binding [*memo* (:memo p)] (shape inner attrs?))]
          (when (or (and rule (rule s fx)) (self-needs-par? fx s))
            (log-decision! parent idx :implicit))
          (emit! p "(" (line-of x) false true)
          (print-expr p inner fx-default false [v 1])
          (emit! p ")" nil true false))
-       (let [s (if (list-head? v :noparen) nil (shape x attrs?))]
+       (let [s (if (list-head? v :noparen) nil (binding [*memo* (:memo p)] (shape x attrs?)))]
          (if (and s (or (and rule (rule s fx)) (self-needs-par? fx s)))
            (do (log-decision! parent idx :noparen)
                (emit! p "(" (mget x :rs/paren) false true)
@@ -856,17 +890,20 @@
 (defn print-block
   "{ body } of a form's body elements (at index offset of owner; by default its last elements);
   brace: the line of { (:rs/brace), or nil"
-  ([p owner elems brace] (print-block p owner elems brace (- (count owner) (count elems))))
+  ([p owner elems brace] (stk/ensure-sufficient-stack
+  (print-block p owner elems brace (- (count owner) (count elems)))))
   ([p owner elems brace offset]
-   (emit! p "{" brace false false)
+   (stk/ensure-sufficient-stack
+  (emit! p "{" brace false false)
    (indented p (print-body p owner elems offset))
    (when (seq elems) (brk! p))
-   (emit! p "}" nil false false)))
+   (emit! p "}" nil false false))))
 
 (defn- leading-attrs
   "[attrs e2]: the attribute forms of expression form e before its leftmost operand (an
   operator's, a method's receiver's, a call's callee's) and e without them; [nil e] when none"
   [e]
+  (stk/ensure-sufficient-stack
   (let [v (lv e)]
     (cond
       (and (list-head? v :noparen) (= 2 (count v)))
@@ -881,7 +918,7 @@
           (let [xs (vec v) as (vec (take-while attr-form? (subvec xs i)))]
             [as (with-meta (apply list (concat (subvec xs 0 i) (subvec xs (+ i (count as))))) (meta v))])
           [nil e]))
-      :else [nil e])))
+      :else [nil e]))))
 
 (defn print-body
   "A block's statements (SPEC §5.6): inner attributes, items, (let ...), (:semi e), (:semi),
@@ -1155,10 +1192,13 @@
                         (emit! p (binop-text op))))))
               (doseq [a as] (print-attr p a))
               (let [idx (inc j)]
+                ;; (queue 851: fx-leftmost-op applied k times is applied once, for k >= 1 (it keeps F-STRUCT, maps the
+                ;; statement and arm bits to their leftmost ones, sets F-CONT and F-BEGIN as can-begin says: idempotent),
+                ;; so a chain of n operands costs n, not n^2 /2 applications)
                 (if (zero? i)
                   ;; the leftmost operand: in n-1 left positions; the innermost's fixup
-                  (print-expr p e (reduce (fn [f _] (fx-leftmost-op f can-begin)) fx (range (dec (count grouped)))) (seq as) [v idx] lhs-rule)
-                  (print-expr p e (if (= i (dec (count grouped))) (fx-rightmost fx) (fx-rightmost (reduce (fn [f _] (fx-leftmost-op f can-begin)) fx (range (- (count grouped) i 1))))) (seq as) [v idx] rhs-rule))))))
+                  (print-expr p e (fx-leftmost-op-n fx can-begin (dec (count grouped))) (seq as) [v idx] lhs-rule)
+                  (print-expr p e (if (= i (dec (count grouped))) (fx-rightmost fx) (fx-rightmost (fx-leftmost-op-n fx can-begin (- (count grouped) i 1)))) (seq as) [v idx] rhs-rule))))))
         :unary
         (if (number? v)
           (emit-lit! p x false)
@@ -1349,9 +1389,11 @@
 
 (defn print-pat
   "A pattern in position pos (:top :nested :param :at :or :ref)"
-  ([p x pos] (print-pat p x pos nil))
+  ([p x pos] (stk/ensure-sufficient-stack
+  (print-pat p x pos nil)))
   ([p x pos at]
-   (let [v (lv x) [parent idx] at]
+   (stk/ensure-sufficient-stack
+  (let [v (lv x) [parent idx] at]
      (if (list-head? v :paren)
        (do (when (pat-needs-par? pos (second v)) (log-decision! parent idx :implicit))
            (emit! p "(" (line-of x) false true)
@@ -1362,7 +1404,7 @@
              (emit! p "(" (mget x :rs/paren) false true)
              (print-pat-raw p x)
              (emit! p ")" nil true false))
-         (print-pat-raw p (if (list-head? v :noparen) (second v) x)))))))
+         (print-pat-raw p (if (list-head? v :noparen) (second v) x))))))))
 
 (defn- print-pat-seq [p parent xs i0 pos]
   (doseq [[i [as x j]] (map-indexed vector (group-attrs-idx xs))]
@@ -1480,6 +1522,7 @@
     (and (seq? v) (contains? #{'dyn 'impl :bare} (lv (first v))) (> (count v) 2))))
 
 (defn print-bounds [p bs]
+  (stk/ensure-sufficient-stack
   (doseq [[i [as b]] (map-indexed vector (group-attrs bs))]
     (when (pos? i) (emit! p "+"))
     (when (some? b)
@@ -1503,7 +1546,7 @@
                                     (when (pos? k) (emit! p "," nil true false))
                                     (if (lifetime? a) (print-lifetime p a) (print-path p a :mod)))
                                   (emit! p ">" nil true false))
-          :else (print-path p b :type))))))
+          :else (print-path p b :type)))))))
 
 (defn- ty-needs-par? [pos x] (and (not= pos :plain) (multi-bound? x)))
 
@@ -1511,9 +1554,11 @@
 
 (defn print-ty
   "A type in position pos (:plain :ref :fnret :cast)"
-  ([p x pos] (print-ty p x pos nil))
+  ([p x pos] (stk/ensure-sufficient-stack
+  (print-ty p x pos nil)))
   ([p x pos at]
-   (let [v (lv x) [parent idx] at]
+   (stk/ensure-sufficient-stack
+  (let [v (lv x) [parent idx] at]
      (if (list-head? v :paren)
        (do (when (ty-needs-par? pos (second v)) (log-decision! parent idx :implicit))
            (emit! p "(" (line-of x) false true)
@@ -1524,7 +1569,7 @@
              (emit! p "(" (mget x :rs/paren) false true)
              (print-ty-raw p x)
              (emit! p ")" nil true false))
-         (print-ty-raw p (if (list-head? v :noparen) (second v) x)))))))
+         (print-ty-raw p (if (list-head? v :noparen) (second v) x))))))))
 
 (defn- print-fn-ptr-params [p params]
   (emit! p "(" (line-of params) true true)
@@ -1631,6 +1676,7 @@
 ;;; Generics (SPEC §4.4)
 
 (defn print-generic-param [p x]
+  (stk/ensure-sufficient-stack
   (let [v (lv x) l (line-of x)]
     (goto! p (line-of x))
     (cond
@@ -1653,7 +1699,7 @@
                               (emit! p ":" nil true false)
                               (print-ty p t :plain)
                               (when (> (count v) 3) (emit! p "=") (print-expr p d fx-default false nil)))
-      :else (fail! "a generic parameter" v))))
+      :else (fail! "a generic parameter" v)))))
 
 (defn print-generic-params [p ps & [close]]
   (emit! p "<" nil true true)
@@ -1857,6 +1903,7 @@
     (emit! p "}")))
 
 (defn- print-variant [p x]
+  (stk/ensure-sufficient-stack
   (let [v (lv x) l (line-of x)]
     (when-not (list-head? v '=) (brk! p))
     (goto! p (line-of x))
@@ -1879,9 +1926,10 @@
             (and (= 1 (count more)) (list-head? (lv (first more)) :braces)) (print-named-fields p (first more))
             (and (empty? more) (= (count xs) (inc i)) (seq? v) (pos? i)) nil
             :else (print-tuple-fields p (with-meta (vec more) (meta x))))))
-      :else (fail! "a variant" v))))
+      :else (fail! "a variant" v)))))
 
 (defn- print-use-tree [p x]
+  (stk/ensure-sufficient-stack
   (let [v (lv x) l (line-of x)]
     (goto! p (line-of x))
     (cond
@@ -1902,7 +1950,7 @@
                      (when (pos? i) (emit! p "," nil true false))
                      (print-use-tree p t))
                    (emit! p "}" nil true false))
-      :else (fail! "a use tree" v))))
+      :else (fail! "a use tree" v)))))
 
 (defn- self-form?
   "A self parameter: self, &self, (mut self), (& 'a? self), (&mut 'a? self), (&pin 'a? mut|const
@@ -2276,6 +2324,7 @@
   its elements (split at its commas) on a line of its own one level deeper, its close delimiter
   beginning the line after, each new line broken again"
   [indent toks]
+  (stk/ensure-sufficient-stack
   (let [toks (vec toks)
         line (render indent toks)]
     (if (<= (count line) max-width)
@@ -2314,7 +2363,7 @@
                               (recur (rest xs) d (conj cur x) acc)))))]
             (vec (concat (break-line indent (subvec toks 0 (inc o)))
                          (mapcat #(break-line (inc indent) %) elems)
-                         (when c (break-line indent (subvec toks c)))))))))))
+                         (when c (break-line indent (subvec toks c))))))))))))
 
 (defn- break-lines
   "The pretty layout's text with its lines over 100 columns broken (break-line), from the
@@ -2367,8 +2416,8 @@
                   (doseq [[p t] (:rs/text m)] (.put spell p t))))
               (cond
                 (sx/lit? x) nil
-                (seq? x) (doseq [y x] (walk y))
-                (vector? x) (doseq [y x] (walk y))
+                (seq? x) (stk/ensure-sufficient-stack (doseq [y x] (walk y)))
+                (vector? x) (stk/ensure-sufficient-stack (doseq [y x] (walk y)))
                 :else nil))]
       (doseq [f forms] (walk f)))
     (doseq [[l c _ _ t] (:rs/comments (file-opts forms))] (.add acc [(k [l c] 1) :text [l c t]]))
@@ -2469,6 +2518,7 @@
   :rs/paren, the line of its (, when the converter marked one), a form the rules would
   parenthesize without a Paren node becomes (:noparen e)"
   [^java.util.IdentityHashMap log x]
+  (stk/ensure-sufficient-stack
   (let [d (.get log x)
         fix (fn [i y]
               (let [y2 (rewrite log y)]
@@ -2488,7 +2538,7 @@
       (sx/lit? x) x
       (seq? x) (with-meta (apply list (map-indexed fix x)) (meta x))
       (vector? x) (with-meta (vec (map-indexed fix x)) (meta x))
-      :else x)))
+      :else x))))
 
 (defn- requalify [f orig]
   (with-meta (apply list (first (lv orig)) (rest f)) (meta orig)))

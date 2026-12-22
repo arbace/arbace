@@ -1,0 +1,2 @@
+#include <stddef.h>
+int main(void) { typeof(L'a') v = -1; return (_Generic(L'a', wchar_t: 1, default: 2) == 1 ? 0 : 1) + ((v > 0) == ((wchar_t)-1 > 0) ? 0 : 2) + (sizeof(L'\x80000001') == sizeof(wchar_t) ? 0 : 4) + (_Generic(u'a', unsigned short: 1, default: 2) == 1 ? 0 : 8) + (_Generic(U'a', unsigned: 1, default: 2) == 1 ? 0 : 16) + (_Generic(u8'a', unsigned char: 1, default: 2) == 1 ? 0 : 32); }

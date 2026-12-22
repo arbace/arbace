@@ -2185,6 +2185,10 @@
                  (cond (= p "Inline(Never)") "inline(never)" (= p "Inline(Always)") "inline(always)" (= p "Inline(Hint)") "inline"
                        (= p "NoMangle") "no_mangle" (= p "Cold") "cold"
                        (and p (str/starts-with? p "Lang(")) (str "lang:" (subs p 5 (dec (count p))))
+                       ;; queue 831 (K3-S5): `#[unsafe(link_section = "S")]` and `export_name`'s `link_section=S`,
+                       ;; `export_name=S` (the literal lower keeps, :eq-str)
+                       (and u (:eq-str a) (#{"link_section" "export_name"} (first (str/split u #"[ (=]"))))
+                       (str (first (str/split u #"[ (=]")) "=" (:eq-str a))
                        u (first (str/split u #"[ (=]"))
                        :else nil)))
              (:attrs (:node (c/def-of id))))))
@@ -2390,6 +2394,8 @@
           ;; internal mangling above: std's __rust_panic_cleanup)
           (and (not shim) (foreign-link-name def)) (foreign-link-name def)
           (names "no_mangle") (item-name-of def)
+          ;; queue 831 (828's review, L4): an `export_name` item's symbol the name it gives, as rustc's symbol_name
+          (some #(str/starts-with? % "export_name=") names) (some #(when (str/starts-with? % "export_name=") (subs % 12)) names)
           ;; (queue 600: a constructor too, DefKind::Ctor among is_globally_shared_function's kinds: std's
           ;; `FnOnce::call_once` of `Metadata` calls `_RNc...8Metadata0B5_`, a dependency's gimli `DwUt0` with std's crate)
           :else (v0-mangle def args (or (non-erasable? args) (and (or (#{"Fn" "AssocFn" "Closure"} (def-kind def))
@@ -2412,6 +2418,118 @@
   (if (number? d)
     (loop [d d acc ()] (let [{:keys [parent]} (def-key d)] (if (vector? parent) (str/join "::" (cons (str (:name *local*) "[" (crate-short (:id *local*)) "]") (cons (disamb-seg d) acc))) (recur parent (cons (disamb-seg d) acc)))))
     nil))
+
+(defn- rs-tokens
+  "queue 831's fix round (M5): a Rust source's tokens for global-asm-lines, comments dropped (`//`, nested `/* */`): [KIND
+  TEXT] with KIND :ident, :str (a string literal's value, cooked or raw, its escapes read), :char, :lifetime, :num, :punct (one
+  character)"
+  [^String src]
+  (let [n (count src)
+        ch (fn [i] (if (< -1 i n) (.charAt src (int i)) \u0000))
+        ident-start? (fn [c] (or (Character/isLetter (char c)) (= c \_)))
+        ident-part? (fn [c] (or (Character/isLetterOrDigit (char c)) (= c \_)))
+        hex (fn [^String h] (Long/parseLong h 16))
+        bad (fn [m] (throw (ex-info (str "mono: global_asm!: " m) {:fact :global-asm})))
+        ;; a cooked literal's body from I (past its quote) to its closing quote Q: [value next-index]
+        cooked (fn [i q]
+                 (let [sb (StringBuilder.)]
+                   (loop [i i]
+                     (let [c (ch i)]
+                       (cond
+                         (>= i n) (bad "an unterminated literal")
+                         (= c q) [(str sb) (inc i)]
+                         (= c \\)
+                         (let [e (ch (inc i))]
+                           (cond
+                             (= e \n) (do (.append sb \newline) (recur (+ i 2)))
+                             (= e \r) (do (.append sb \return) (recur (+ i 2)))
+                             (= e \t) (do (.append sb \tab) (recur (+ i 2)))
+                             (= e \0) (do (.append sb (char 0)) (recur (+ i 2)))
+                             (#{\\ \' \"} e) (do (.append sb e) (recur (+ i 2)))
+                             (= e \x) (do (.append sb (char (hex (subs src (+ i 2) (+ i 4))))) (recur (+ i 4)))
+                             (= e \u) (let [j (.indexOf src "}" (int i))]
+                                        (.appendCodePoint sb (int (hex (subs src (+ i 3) j)))) (recur (inc j)))
+                             (= e \newline) (recur (loop [j (+ i 2)] (if (#{\space \tab \newline \return} (ch j)) (recur (inc j)) j)))
+                             :else (bad (str "the escape \\" e))))
+                         :else (do (.append sb c) (recur (inc i))))))))
+        word-end (fn [i] (loop [j (inc i)] (if (ident-part? (ch j)) (recur (inc j)) j)))]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [c (ch i)
+              ;; a raw string's `r` (r"..", r#".."#, br"..", cr".."): the index past it, else nil
+              rk (let [k (cond (= c \r) (inc i) (and (#{\b \c} c) (= (ch (inc i)) \r)) (+ i 2))]
+                   (when (and k (= \" (ch (loop [j k] (if (= (ch j) \#) (recur (inc j)) j))))) k))]
+          (cond
+            (Character/isWhitespace (char c)) (recur (inc i) out)
+            (and (= c \/) (= (ch (inc i)) \/)) (recur (let [j (.indexOf src "\n" (int i))] (if (neg? j) n j)) out)
+            (and (= c \/) (= (ch (inc i)) \*))
+            (recur (loop [j (+ i 2) d 1]
+                     (cond (>= j n) n
+                           (and (= (ch j) \*) (= (ch (inc j)) \/)) (if (= d 1) (+ j 2) (recur (+ j 2) (dec d)))
+                           (and (= (ch j) \/) (= (ch (inc j)) \*)) (recur (+ j 2) (inc d))
+                           :else (recur (inc j) d)))
+                   out)
+            rk (let [h (loop [j rk] (if (= (ch j) \#) (recur (inc j)) j))
+                     close (str "\"" (subs src rk h))
+                     e (.indexOf src close (int (inc h)))]
+                 (when (neg? e) (bad "an unterminated raw string"))
+                 (recur (+ e (count close)) (conj out [:str (subs src (inc h) e)])))
+            (or (= c \") (and (#{\b \c} c) (= (ch (inc i)) \")))
+            (let [[v j] (cooked (if (= c \") (inc i) (+ i 2)) \")] (recur j (conj out [:str v])))
+            (and (= c \') (or (= (ch (inc i)) \\) (= (ch (+ i 2)) \')))
+            (let [[v j] (cooked (inc i) \')] (recur j (conj out [:char v])))
+            (= c \') (let [j (word-end i)] (recur j (conj out [:lifetime (subs src i j)])))
+            (ident-start? c) (let [j (word-end i)] (recur j (conj out [:ident (subs src i j)])))
+            (Character/isDigit (char c)) (let [j (word-end i)] (recur j (conj out [:num (subs src i j)])))
+            :else (recur (inc i) (conj out [:punct (str c)]))))))))
+
+(defn- global-asm-lines
+  "queue 831's fix round (M5): the root file's global_asm! calls' template lines, in order, as rustc_codegen_ssa's
+  codegen_global_asm appends them to the module (`module asm`): the source read as tokens (rs-tokens: no comment, every
+  literal's escapes read), each call `global_asm!(..)`, `[..]` or `{..}` (a path before it, `core::arch::`), its string
+  arguments joined by newlines (asm!'s rule), `{{` and `}}` one brace. Refused by name, never misread: a call inside a
+  macro_rules! (its expansions not read), a call under an attribute (#[cfg(..)] not evaluated here), an operand (`sym`,
+  `const`) or options(..), a template placeholder `{..}`"
+  [^String src]
+  (let [ts (rs-tokens src)
+        n (count ts)
+        tok (fn [i] (when (< -1 i n) (nth ts i)))
+        p? (fn [i s] (= [:punct s] (tok i)))
+        open? (fn [i] (and (= :punct (first (tok i))) (contains? #{"(" "[" "{"} (second (tok i)))))
+        refuse (fn [& m] (throw (ex-info (apply str "mono: global_asm!: " m) {:fact :global-asm})))
+        ;; the index of the token closing the group opened at I
+        group-end (fn [i] (loop [j (inc i) d 1]
+                            (cond (>= j n) (refuse "an unclosed group")
+                                  (open? j) (recur (inc j) (inc d))
+                                  (and (= :punct (first (tok j))) (contains? #{")" "]" "}"} (second (tok j))))
+                                  (if (= d 1) j (recur (inc j) (dec d)))
+                                  :else (recur (inc j) d))))
+        ;; macro_rules! bodies, [from to]
+        mbodies (vec (for [i (range n) :when (and (= [:ident "macro_rules"] (tok i)) (p? (inc i) "!") (open? (+ i 3)))]
+                       [(+ i 3) (group-end (+ i 3))]))]
+    (vec (for [i (range n) :when (and (= [:ident "global_asm"] (tok i)) (p? (inc i) "!"))
+               :let [_ (when (some (fn [[a b]] (< a i b)) mbodies) (refuse "a call inside a macro_rules!, not yet"))
+                     ;; the path's start (`core::arch::global_asm!`), and an attribute before it
+                     st (loop [j i] (if (and (p? (- j 1) ":") (p? (- j 2) ":") (= :ident (first (tok (- j 3))))) (recur (- j 3)) j))
+                     _ (when (p? (dec st) "]") (refuse "a call under an attribute (#[cfg] not evaluated here), not yet"))
+                     o (+ i 2)
+                     _ (when-not (open? o) (refuse "no delimited arguments"))
+                     e (group-end o)
+                     args (loop [j (inc o) cur [] out []]
+                            (cond (>= j e) (if (seq cur) (conj out cur) out)
+                                  (p? j ",") (recur (inc j) [] (conj out cur))
+                                  (open? j) (let [k (group-end j)] (recur (inc k) (into cur (subvec ts j (inc k))) out))
+                                  :else (recur (inc j) (conj cur (tok j)) out)))
+                     pieces (vec (for [a args]
+                                   (cond (and (= 1 (count a)) (= :str (first (first a)))) (second (first a))
+                                         (= [:ident "options"] (first a)) (refuse "options(..), not yet")
+                                         :else (refuse "the operand `" (str/join " " (map second a)) "`, not yet"))))
+                     t (str/join "\n" pieces)
+                     _ (when (re-find #"\{[^{}]*\}" (-> t (str/replace "{{" "") (str/replace "}}" "")))
+                         (refuse "a template placeholder, not yet"))]
+               line (str/split (-> t (str/replace "{{" "{") (str/replace "}}" "}")) #"\n")]
+           line))))
 
 (defn- root-source
   "The root file's text: build/*root-file* as bound (a sample's or synthetic program's path), else, for a UI program of rsi's plan
@@ -3744,7 +3862,11 @@
                                        :let [rv (nth st 2 nil)]
                                        :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
                                        :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
-                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
+                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))
+                                       ;; (queue 828, H1: an extern block's function is no mono item, as the walk below drops it
+                                       ;; (should_codegen_locally is false for a foreign item): its pointer is a function
+                                       ;; allocation by its link symbol, never a root without a body, `:order`'s nil name)
+                                       :when (not (:foreign (:node (c/def-of (second ft)))))]
                                    (second ft)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
           items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
@@ -3856,9 +3978,17 @@
                                  (for [[_ vs] vtables [_ v] vs :when (and (map? v) (not (error? v)) (:glue v)) g (drop-glues (:glue v))] g)))
           ext-items (concat ext-items (for [t glue] {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}))
           item-fact (fn [k] (let [[d args] (if (vector? k) k [k []]) nm (:names (attrs-of d))]
-                              (try-fact #(cond-> {:def (print-path d) :def-id (def-id-text d) :instance (str "Item(" (def-id-text d) ")")
+                              (try-fact (fn [] (cond-> {:def (print-path d) :def-id (def-id-text d) :instance (str "Item(" (def-id-text d) ")")
                                                   :symbol (instance-symbol {:def d :args args}) :name (by-def k) :kind :fn}
-                                           (nm "track_caller") (assoc :track-caller true)))))
+                                           (nm "track_caller") (assoc :track-caller true)
+                                           ;; queue 831 (K3-S5): #[link_section] the function's section, #[inline(never)],
+                                           ;; #[inline(always)] and #[cold] its LLVM attributes, as rustc_codegen_llvm's
+                                           ;; from_fn_attrs (noinline, alwaysinline, cold)
+                                           (some #(str/starts-with? % "link_section=") nm)
+                                           (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) nm))
+                                           (some #{"inline(never)" "inline(always)" "cold"} nm)
+                                           (assoc :fn-attrs (vec (concat (cond (nm "inline(always)") [:alwaysinline] (nm "inline(never)") [:noinline])
+                                                                         (when (nm "cold") [:cold])))))))))
           callees (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft]
                              [(second (second t)) (try-fact #(callee-fact ft))]))
           fsyms (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft
@@ -3882,6 +4012,26 @@
           statics (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")]
                              [(str (second (:data d))) (try-fact #(hash-map :symbol (instance-symbol {:def (:id d) :args []})
                                                                             :def (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")))]))
+          ;; queue 828 (after-tags 51, 52): every static of the crate by its def path (`tu::tu_x`; :statics keys by name alone,
+          ;; the last of a name kept), each marked :extern-block for an extern block's (no initializer) and :export when an
+          ;; extern indicator names it (no_mangle: rustc's codegen gives it external linkage, static_visibility) or #[used]
+          ;; (828's fix round, M3: reachable.rs' has_custom_linkage makes it reachable, so never internalized; 831's `used`)
+          static-defs (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")
+                                     :let [e (try (let [dt (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")]
+                                                    ;; (the path as build-run reads it from :def, the crate's segment dropped)
+                                                    [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
+                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
+                                                       ;; (queue 831, K3-S5: its #[link_section], codegen's global's section)
+                                                       (some #(str/starts-with? % "link_section=") (:names (attrs-of (:id d))))
+                                                       (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) (:names (attrs-of (:id d)))))
+                                                       (nil? (:expr (:node d))) (assoc :extern-block true)
+                                                       ;; (queue 831's fix round, M3: #[used], rustc's USED_LINKER, @llvm.used)
+                                                       (and (:expr (:node d)) ((:names (attrs-of (:id d))) "used")) (assoc :used true)
+                                                       (and (:expr (:node d)) (let [nm (:names (attrs-of (:id d)))] (or (extern-indicator? nm) (nm "used"))))
+                                                       (assoc :export true))])
+                                                  (catch Throwable _ nil))]
+                                     :when (first e)]
+                                 e))
           eh (some #(when ((:names (attrs-of (:id %))) "lang:EhPersonality") (:id %)) fn-defs)
           langsyms (into {} (for [ln lang-names
                                   :let [d (if (= ln "eh_personality") (or eh (when-not no-std? (c/lang ln))) (c/lang ln))]
@@ -3905,7 +4055,10 @@
        :instances (into {} (for [k items :when (and (vector? k) (item-body k))] [(by-def k) [(get by-def* (first k)) (second k)]]))
        :ext-items (vec (for [x ext-items] (assoc x :symbol (try-fact #(instance-symbol x)))))
        :rec-items rec-items
-       :callees callees :fsyms fsyms :statics statics :langsyms langsyms :vtables vtables :entry entry
+       :callees callees :fsyms fsyms :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
+       ;; queue 831 (K3-S5): the root file's global_asm! templates' lines (expand leaves no item of them), the module's
+       ;; `module asm`, in order (codegen_global_asm's); its fix round (M5): read as tokens, global-asm-lines
+       :global-asm (global-asm-lines (root-source))
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
        :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts

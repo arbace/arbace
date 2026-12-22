@@ -868,8 +868,9 @@ options stay below as they were put.
   parameter forms (their names and lines), so one type declared twice gives two unequal maps. Types are compared with `:proto`
   as a boolean at every depth: the raising emits no implicit conversion between two such types, and judge 5 holds them equal.
 - **The lowering's judge** compares the node programs with the names of statics that have no name made equal
-  (`Object@[0-9a-f]+` to `Object@`). Those names print an identity's hash (`build/static-idx`), and a rebuilt identity prints
-  another one. `arbace.c.runtime`'s `normalize` makes them equal for the same reason. musl's units, which have no `main`, are
+  (`Object@[0-9a-f]+` to `Object@`). Those names printed an identity's hash (`build/static-idx`), and a rebuilt identity printed
+  another one; since queue 885 (after-tag 288) the builder names them by their item's count (doc/c/SPEC.md §4.5), the same in
+  every run, and `arbace.c.runtime`'s link check compares the texts as they are. musl's units, which have no `main`, are
   judged by their fragments (`build/unit-fragment`, printed).
 - **Implicit conversions are raised for:**
   - lvalue conversion and decay;
@@ -1248,9 +1249,11 @@ The linked runs of all three are the main host's.
 ### 13.5 The fragment unit and the link (Q2)
 
 A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
-`{:fns :sts :objs :fcands}`, symbols by name, internal keys `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
+`{:fns :sts :objs :fcands}`, and `:cdtors` when the unit has constructors or destructors, symbols by name, internal keys
+`[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
 `fragment-raise`, `fragment-lower`, `fragment-judge`):
-- `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, in their order;
+- `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, `unit.cdtor` `{:spec}` an entry
+  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), in their order;
 - `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
   `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
   command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
@@ -1689,12 +1692,13 @@ non-empty inline asm, refused `:inline-asm` before and after) invokes an intrins
 **47. The direct emission's link refuses a function nothing defines.** C's link gives an undefined function an id that faults
 only when called, so CR2's judge held such a program. `direct-side` now asks, for a module that does not unwind, which of its
 functions neither it, its layer, musl nor ci's natives define (ci's natives: the lowering's `builtin-externals`,
-`__atomic_is_lock_free`), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
+`__atomic_is_lock_free`; since queue 837 the builder's `ci-natives`, §13.12), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
 module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds keeps §13.10's rule (`unit` or a `fail`, 820-eh-3
 (c)).
 - **Functions only.** An undefined external object still links as a zero static of its type's size (833's review, L2: a load of
   it reads 0, where lli refuses the module). No module of llvmi's 562 has one. That is after-tag 76, not fixed here.
-- **The record,** test/core/kernel/llvm-direct-unresolved.edn, `[ID NAME CLASS EVIDENCE]`, read strictly: a row of another shape,
+- **The record,** test/core/kernel/llvm-direct-unresolved.edn (test/c/link-unresolved.edn since queue 837, §13.12),
+  `[ID NAME CLASS EVIDENCE]`, read strictly: a row of another shape,
   a blank evidence or two rows of one ID and NAME stop the run (833's review, L1).
   - A row of class `:refused` expects the refusal. A module is refused only when its unresolved functions are exactly its
     `:refused` rows' names; any other set is a `fail` of the step, `direct/unresolved, not as ... records`, naming the
@@ -1746,7 +1750,250 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
   addr47.ll and obj47.ll ("Symbols not found" for not_defined_anywhere, only_addr and ext_obj, none for weak_absent); `llvm-as`
   or `opt -passes=verify` on the three new fixtures.
 
-### 13.12 As built: the direct emission's last refusals (queue 867, 2026-12-20, branch cr5-refusals-867-1220)
+### 13.12 As built: C's link refuses a function nothing defines (queue 837, 2026-12-20, branch c-link-undef-837-1219; after-tag 82)
+
+C's `link-text` gave an undefined function an id, and ci resolved it by name at its first call: a native, else the fault
+`undefined function NAME`. So a program that names a function nothing defines linked, and failed only if it made the call. 833
+refused such a module on LLVM's direct path (§13.11, 47). C's link now refuses it too, by the same rule, the same natives and
+the same table, so the two paths agree.
+
+**What "called" means on each path** (the investigation asked first):
+- **The direct emission** (`direct-side`): the names in the module's fragment's function references (`:fns`). These are a call by
+  name (call, invoke), an address taken (a `ptr @f` operand, or one in an initializer), and an extern_weak function's address test
+  and call. A declaration no instruction uses names nothing. A call through a pointer names nothing. Only the module's own
+  references are asked: not the layer's, not musl's.
+- **C's link** (the composed path, `bin/ci check`, llvmi's check, the kernel's C runs: a program linked under its id): the
+  names in the function references of what gcc -O0 keeps of the program's own units (`arbace.c.build/kept-refs`, 837's review,
+  M2; queue 869): each unit's functions of external linkage, its static functions, called or not, its objects' initializers,
+  and what those reach of the functions gcc emits only when reached (below). The references are the builder's `fn-id`s: a
+  call by name, an address taken, a weak declaration's reference, an alias's target. A declaration nothing
+  uses names nothing; a call through a pointer names nothing. musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
+  handlers), and only paths these programs never take call them.
+- **The static functions gcc -O0 emits** (queue 869, read in gcc 15.2's source and seen in its output, test/c/static-kept/README.md:
+  s01, a plain static function nothing calls, is in the object, and the link fails on its undefined `roundeven`; s02, the same
+  function `static inline`, is not, and the program links). Without optimization, `finalize_function` (gcc/cgraphunit.cc:488-501)
+  forces out every function but one that is `inline`, `always_inline`, nested, comdat or external. So:
+  - a plain static function is kept, called or not, `unused` or not;
+  - a static function declared `inline` or `always_inline` is kept only when something kept reaches it, by a call or an address.
+    Either word counts on a declaration up to the definition, not after it (`merge_decls`, gcc/c/c-decl.cc:2975-3000);
+  - a constructor, a destructor and a `used` function are kept though `inline` (`needed_p`, gcc/cgraphunit.cc:240-275), whichever
+    declaration says so;
+  - a nested function is kept only when its enclosing function, kept, reaches it. Its calls stand in its parent's item, so the
+    candidate lists those that only unreached nested functions make (`:unreached`), and kept-refs leaves them out.
+  - but a nested constructor or destructor of the default priority (none given, or 65535) is emitted with its enclosing
+    function, called or not (869's review; gcc 15.2's runs on the main host, 2026-12-20: inside an uncalled plain static
+    function too, not inside an uncalled inline one; with another priority gcc emits none of it), and so is a `used` one
+    (gcc/cgraphunit.cc:840, read, not run): `nested-kept`;
+  - a static function declared, reached and never defined is an undefined symbol (gcc/c/c-decl.cc:13586: "used but never
+    defined" is a pedwarn, and the object calls it), so the link names it (869's review).
+
+  The builder marks the second kind `:inline true` in the fragment (`static-lazy`), and the kernel's fragment unit carries the
+  mark (it refuses a function with nested functions, its item several commands). A `__builtin_roundeven` (and its f and l) that nothing defines is a reference to `roundeven`, as gcc calls it
+  (`builtin-calls`); no other unimplemented builtin is named by this link (§14 of doc/c/SPEC.md).
+- **Where they differ:**
+  - **What each path folds.** Each path names what its own code still calls. C's builder folds some constant conditions: of the
+    nine torture programs gcc links that name `link_error`, ci's builder keeps the call in two. clang -O0 folds others. The rule
+    is the same; the code it reads is each path's. Inside a kept function, C's link still counts a call gcc -O0 drops as dead
+    code: `if (0) nowhere();` and a call after `return` are refused (837's review, M2, the probes dead-if0.c and
+    dead-after-return.c, which the base linked). gcc's verdicts on them are owed to the oracle tier. Folding them is 837-2 (c).
+    Since queue 880 (decision 86, the user 2026-12-20: drop what gcc 15.2 drops at -O0, and only that) C's link counts no
+    reference of code gcc -O0 drops, by gcc's table of 92 programs (doc/c/SPEC.md §7.8, "Dead code and the link"): both probes,
+    medce-1.c and 20030330-1.c link again; the direct path is unchanged.
+  - **The unreached inline function** (837's review, M2; queue 869): the direct path counts every function of the module's
+    fragment; C's link leaves out a static inline function nothing kept reaches. A module's IR has no `inline` for it to read
+    (the lowered C declares an internal function plain static), so the two agree on every internal function a module holds.
+  - **An inline definition of external linkage** that gcc emits no body of (C99's without `extern`, `gnu_inline`'s) still counts
+    here as any external function does; queue 854's `inline-only` is that rule (the merge note below).
+  - **"Defined".** The direct path asks musl's index by name (`:by-name`). C's link asks the linked program's text: a `code`,
+    `native` or `mcode` command for the name's id, or a `fnalias` whose chain of targets ends at one (837's review, L1: an
+    alias of an undefined function linked and faulted with 139, where gcc refuses it at compile time). This is the same set,
+    since musl's closure links each name the index holds.
+  - **The lowered C** may name what the IR does not: the lowering's helpers, libm's functions for intrinsics. The layer or musl
+    defines each of them.
+  - **The exceptions.** The direct path reads the module's rows itself: the `:refused` rows exactly, the others taken. C's link
+    takes only the rows whose class is not `:refused`, and only under the program's id (`arbace.c.runtime/*link-id*`). It
+    refuses every other name. Its refusals show in the crops' records, not in the table. A row is stale when its program does
+    not leave its function unresolved: C's link refuses the program naming the row, and llvm-direct fails naming it (`STALE`;
+    837's review, L2), so each judge that links a row's program catches it.
+  - **A module that unwinds.** On the direct path, §13.10 still applies. On the composed side, the module is linked with musl
+    alone only when its direct side passed (the fixtures), with the protocol's layer (arbace/cpp/rt/eh.c.ae) as a unit of its
+    own. To C's link that unit is a library's (`:link-layer`): its references to C++'s runtime, which no fixture's run reaches,
+    are not asked, as the direct path asks only the module's. Without that mark the eight eh fixtures and llvm-donothing.ll
+    were refused on the composed side (`_ZSt10unexpectedv`, `__cxa_throw`, ...). llvmi's check links such modules through C++'s link
+    (`arbace.cpp.run`), which does not ask yet; nor does Rust's (proposed as an after-tag item).
+
+**The one rule, table and natives:**
+- **The rule:** `arbace.c.build/unresolved-fns`. Of the names a program's own units reference, it keeps those that are not
+  defined, not ci's natives, not spelled `__builtin_` nor the X of a `__builtin_X` referenced, and not among the program's
+  exceptions; sorted. LLVM's direct emission (`unresolved`) calls it with no exceptions, its `defined?` the module, the layer and
+  musl's index.
+- **The natives:** `arbace.c.build/ci-natives`, the 51 names go/arbace/ci's natives table holds that are not spelled
+  `__builtin_`: setjmp's and longjmp's names, the syscalls, `__atomic_is_lock_free`, musl's arch helpers and the others. They
+  replace 833-4's `builtin-externals` (a program that calls `setjmp` would have been refused). `bin/core-kernel llvm-sample`'s
+  row `ci-natives` requires the set to equal the names ci's sources register: `(aset Natives "X" ...)`, `(aset S "X" ...)` for
+  each S a file binds to the table (`[S Natives]`), and the `(range [_ n (lit (slice string) ...)])` lists. Every other mention of
+  `Natives` must be a read (`(aget Natives ...)`), the table's definition or its doc, else the row fails naming the file (837's
+  review, L3). Its controls: `setjmp` dropped; a native registered through `(let [tbl Natives] (aset tbl ...))`; the table
+  passed to a function. Each must fail.
+- **The table:** test/c/link-unresolved.edn, moved from test/core/kernel/llvm-direct-unresolved.edn. It is in `:c` now (`test/c/`),
+  so every C step keys on it. `arbace.c.runtime/unresolved-table` reads it strictly (moved from the emitter): a row's class
+  must be one of `link-classes`, `:refused` or `:compiler-rt-uncalled` (837's review, L2: a misspelt `:refuse` exempted). C's
+  link reads it once a process, by its id.
+- **C's link:** `arbace.c.runtime/check-unresolved` runs on the node program's text after `link-text` (both builders: the
+  fragments' link and CI_PREBUILT=0's direct build, so CI_LINK_CHECK=1 compares equal refusals) and after `link-traced` (AOT,
+  cf2g's compile-list), on the references of the program's own units (a unit marked `:link-layer` excepted). A refusal reads `:link-unresolved`, `the link: N functions that neither the program, musl nor ci's natives
+  define (NAMES)`. `*link-id*` is bound by arbace.c.run's nodes-list, cf2g's compile-list, arbace.kernel.c's run-list and controls,
+  arbace.kernel.flat's units, and the emitter's composed side. **Unbound, C's link applies no rule** (837's review, H1; 837-1):
+  `bin/ci nodes`, and the other crops' C that `link-text` links, whose functions their own Go registers in ci's natives table
+  at run time: OCaml's stubs (test/ocaml/capi/cnodes.ae: `__oi_*`, `caml_raise`, ...), Haskell's C (test/haskell/eval/cnodes.ae:
+  `hs_init`, `hs_exit`, the program's foreign exports), pyi's C libraries (bin/pyi-clib: `pysqlite_func`, ...), Bun's
+  (bin/lib/jsi/ccomp.bash) and the MLIR runner's (bin/lib/repr-mlir/runner.bash), the last three through `bin/ci nodes`.
+- **Objects** (queue 885, after-tag 296; gcc's answer r19, `extern int ug; ... return ug;`: "undefined reference to `ug'"):
+  C's link asks for an object as for a function. `arbace.c.build/kept-obj-refs` names the objects of external linkage that what
+  gcc -O0 keeps of a unit references (kept-refs's walk; a reference in code gcc drops, `::dead`'s, is the candidate's
+  `:unreached` `[:o L]`, beside the functions' L). Of those, the ones the linked text leaves at address 0 (`(at IDX 0)` with no
+  `alias`: `text-undefined-objects`) refuse the link, but one a declaration of its unit makes weak (`weak-names`: gcc's link
+  leaves it at 0 too) and the table's rows as for a function: `the link: N objects that neither the program nor musl defines
+  (NAMES)`, after the functions' clause (`; `) when both. The direct path is unchanged.
+
+**The controls** (each failing at the base, e7ee0d0b3):
+- llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
+  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names: llvm-sample's row `llvm-undef.ll C's link`.
+- test/core/kernel/llvm-uncalled.ll (new): main calls `__muldc3` only with more than 100 arguments. Its row is class
+  `:compiler-rt-uncalled`. Both links take it under its id, and C's link refuses it with no id: llvm-sample's row `llvm-uncalled.ll
+  both links`. llvm-direct runs it on ci, on the evaluator and by the composed path, printing its header's line.
+- Torture's `link_error` programs. Fifteen files of gcc 9.1's torture tree name it. builtins/lib/main.c is a helper, and the
+  four builtins/ tests gcc cannot link (no main), so the corpus does not run them. Nine gcc links at -O0, and C's builder already
+  folds seven of their calls. Refused by C's link: ieee/fp-cmp-7.c (gcc: "undefined reference to `link_error'", not in C's
+  records), 20030330-1.c (its call is in a plain static function, which gcc emits; gcc folds the constant-false `if` around
+  it, queue 869) and medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
+- The mutant: `check-unresolved` returning the text unchecked (the id kept for an unresolved name). llvm-sample's `llvm-undef.ll
+  C's link` row and its `llvm-uncalled.ll both links` row catch it.
+
+**837's review, the fix round** (each control failing at 3f35a4251, each mutant an overlay of arbace/c/runtime.ae, caught by
+llvm-sample, 30 rows then, 31 since queue 869):
+- H1, the scope: `llvm-uncalled.ll both links` now requires C's link with no id to link it, and refuses it under an id with no
+  row. The probes (837's review's): OCaml's one-line stub as `bin/oi` links stubs, GHC's ffi002_c.c as `bin/hsi cnodes` links
+  it, and a C file taking `pysqlite_func`'s address through `bin/ci nodes` with the checkout's builder: each refused at
+  3f35a4251 (16, 3 and 1 names), each linked now as at the base. Mutant: the check unscoped.
+- M1: `llvm-undef.ll C's AOT link`, link-traced refusing as link-text does (mutant: link-traced unchecked). And C's judge
+  (`arbace.c.run/compare-record`): a row recorded refused `link-unresolved: ...` that now passes is a regression, no longer an
+  improvement (after-tag 132's rule, scoped to the link's refusals).
+- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target
+  plain_static_only`: two address-only functions (code and an initializer), an alias of an undefined function, what an
+  unreferenced plain static function calls (since queue 869), and not `inline_static_only`, which only an unreferenced static
+  inline function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
+  Mutants: every fragment reference counted; a fnalias counted as defined; calls alone counted.
+- L2: `link-unresolved.edn's classes` (a `:refuse` row refused by the reader; mutant: the class unchecked) and
+  `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
+  mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
+- L3: the controls `ci-natives-other-local` and `ci-natives-unknown-form`.
+- The C probes moved (837's review's p/c, by nodes-list under their ids): an uncalled plain static function's linked again
+  there (refused since queue 869, as gcc's link refuses its shape, test/c/static-kept/s01-static-dead.c); alias.c and alias2.c
+  are refused (`f g`), at the base linked, alias2.c then faulting with 139. The others as at 3f35a4251.
+- The caches the review found (H1): OCaml's cstubs key (bin/oi's cstubs_nodes) takes arbace/c, and Haskell's C node program
+  (bin/lib/hsi/check's c.ok) holds arbace/c's hash. Before, a reused checkout's warm caches served node programs an older C link
+  made.
+
+**The rows that moved** (each from `:pass` to the link's refusal, at eval and AOT alike: C's rows `:refused "link-unresolved:
+the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
+- C (test/c/check-linux-amd64.edn and check-aot-linux-amd64.edn; the whole run corpora's 2,359 programs built by the tip's link,
+  these three refused; 20030330-1.c, refused at 3f35a4251, linked again by 837-6 and is refused since queue 869, class `:link-test`):
+  - torture-execute/medce-1.c (`link_error`), gcc-c23-run/gcc.dg/c23-unreachable-1.c (`not_defined`, after
+    `unreachable ()`): class `:link-test`, gcc's link tests whose call gcc folds and ci's builder keeps;
+  - benchmarksgame/nbody-4.c, seven `_mm_` functions: class `:intrinsics-declared`. Arbace's <xmmintrin.h> and <emmintrin.h>
+    declare them only, and "a call does not link" (c/include/). Its gcc run and the base's run faulted on `atoi(argv[1])` before
+    any call.
+- llvmi (test/llvm/check-eval-linux-amd64.edn and check-aot-linux-amd64.edn): tx-O0.ieee.fp-cmp-7 (`link_error`). Its new class
+  is `:link-unresolved`; lli refuses it too ("Symbols not found"). Of llvmi's 562 modules, the 549 that do not unwind were lowered
+  and linked by C's link under their ids, and only this one is refused (c-O0.synth.decl-complex taken by its row, the
+  builtin-lockfree pair by `__atomic_is_lock_free`'s native); the 13 that unwind link through C++'s.
+- The essential subsets gain medce-1.c and nbody-4.c (eval) and medce-1.c (AOT): one program of each new class.
+
+**Decisions** (built as recommended, for the user; not ruled):
+- **837-1. Where C's check lives, and for whom.** Where: (a) in arbace.c.runtime, after the link, on the node program's text,
+  both builders; (b) inside arbace.c.build/link-text, given which fragments are the program's: C++'s and Rust's links too, whose
+  records would move, and CI_PREBUILT=0's direct build would need its own. **Recommended and built: (a)**; C++'s and Rust's
+  links are proposed as an after-tag item. For whom: `arbace.c.runtime/link-text` is not C's link alone (837's review, H1): OCaml's
+  stubs, Haskell's C, pyi's and Bun's C libraries and the MLIR runner link through it, and their functions are natives their own
+  Go registers at run time. (i) Every caller, as 3f35a4251 built: it refused every OCaml program with C stubs, GHC's ffi002 and
+  pyi's sqlite. (ii) Only a program linked under its id (`*link-id*` bound: C's lists, llvmi, the kernel's). (iii) Every
+  caller, each passing its crop's natives, read from its sources as `ci-natives` is. **Built: (ii)**, the smaller; main
+  prefers (iii), filed as after-tag 133's addendum. (iii) is larger: five callers' plumbing (two cnodes.ae, and `bin/ci nodes`
+  for pyi-clib, Bun's ccomp and the MLIR runner) and a reader per crop, of forms (ii) does not need: OCaml's table is a Go
+  method's map (go/arbace/oicapi/capi.ae, about 27 names, and hostNatives), pyctypes registers through four computed sites,
+  pysqlite3 11 literal names, Bun's sqlite 7; and Haskell's are open: hsi's RTS table (ffiTable) and each program's foreign
+  exports, known only after its dump, so bin/lib/hsi/check would pass them to cnodes. Each crop's records would be re-run
+  cold.
+- **837-2. A call the reference compiler folds and ci's builder keeps** (gcc's link tests medce-1.c and c23-unreachable-1.c;
+  20030330-1.c until 837-6, and again since queue 869). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
+  as its author meant. Class `:link-test`, two C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
+  passes stay. (c) ci's builder folds what gcc -O0 folds (`__builtin_constant_p` of a parameter, an `if (0)` body entered by a
+  label). **Recommended and built: (a)**; (c) would win them back. **Superseded by decision 86** (queue 880's dead-forms, and
+  item 134's ruling, the user 2026-12-22: (c), C's link counting no reference of what gcc -O0 drops). The three rows pass at eval
+  and AOT, and the class `:link-test` is retired (doc/c/SPEC.md §7.8, "Where gcc 15.2 drops a constant statement's dead code").
+- **837-3. ci's natives.** (a) The builder's table `ci-natives`, kept equal to ci's sources by llvm-sample's row. (b) Read from
+  ci's sources at link time. (c) 833-4's `builtin-externals` alone. **Recommended and built: (a)**, superseding 833-4 (a).
+- **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
+  header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
+- **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
+  Linking it as null on both paths is after-tag 75's.
+- **837-6. A call gcc -O0 does not emit** (837's review, M2; corrected by queue 869). (a) Count what gcc -O0 keeps of each unit;
+  dead code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the
+  static case as a class. **Recommended and built: (a)**, confirmed by the user 2026-12-20 as 837 then built it, with a wrong
+  premise: that gcc emits no static function nothing references. It emits every one that is not `inline`, `always_inline` or
+  nested ("The static functions gcc -O0 emits" above). Queue 869 keeps (a) and corrects what it counts. **Open for the user:**
+  the correction moves one row, eval and AOT, from `:pass` to the link's refusal, class `:link-test`:
+  torture-execute/20030330-1.c, whose `link_error` call is in `usb_hub_port_wait_reset`, a plain static function nothing calls.
+  gcc links that program for another reason: the call stands under `if (__builtin_constant_p (delay))`, which is 0 at -O0, and
+  gcc folds the `if` away. That is 837-2's case, and 837-2 (a) as ruled refuses it; 837-2 (c) would win it back.
+- **837-7. A stale row of test/c/link-unresolved.edn** (837's review, L2). (a) C's link refuses the program under its id naming
+  the row, and llvm-direct fails on it. (b) Printed only, as 833 built. **Recommended and built: (a)**: a table of exceptions
+  that no judge can find stale would let a row outlive its reason.
+
+**Queue 869's merge note, with queue 854** (026465a84, not merged here). Two walks over the same fragments, and both stay:
+- `kept-refs` (here) answers "which undefined functions would gcc's link see?". Its roots are what gcc -O0 emits: every object,
+  every external function and every plain static one, called or not.
+- `unimplemented-builtin` (854) answers "can a run get to a builtin ci lacks?". Its roots are the objects and the external
+  functions; every static function waits until something reaches it. A plain static function nothing calls is a root of the
+  first and not of the second: s01 shape with a builtin gcc expands inline links under gcc, and ci can run it.
+- One rule, one mark. Both read `:inline true` on a candidate as "gcc emits it only when reached". 854 sets it by `inline-only`
+  (external linkage, a set of names), this by `static-lazy` (internal linkage, a set of keys). A name is its own key, so at the
+  merge the set is `(into (inline-only ds std) (static-lazy ds))`, asked with `global-key` as both do.
+- What the merge must do: (1) unite the two sets; kept-refs then leaves 854's unreached external inline definitions out with no
+  change of its own (its controls j1 to j5 under a program's id link, as gcc's do); (2) the candidate's keys keep the
+  order `[:k :weak :inline :item]` (arbace/kernel/llvm.ae's `fcand-keys`; 854 writes `:inline` last, and the fragment
+  unit refuses that); (3) 854's `[:b NAME]` events pass kept-refs, which reads `[:f L]` alone; (4) 854 counts a nested function's
+  calls as its parent's, called or not, and may read `:unreached` later.
+- Tried in scratch on the merge of the two branches' build.ae, its three conflicts resolved so: both judge tests' link and refusal
+  rows hold, an unreached C99 `inline` definition calling an undefined function links under an id, an `extern inline` one is refused,
+  and where both walks refuse a program 854's speaks first (it is inside `link-text`'s link, before check-unresolved).
+
+**Queue 869's census** (2026-12-20, each program linked under its id by the new rule, none run; against 837's same scan): of the C
+run corpora's 2,359 programs 2,355 link and 4 are refused, 837's three and torture-execute/20030330-1.c; of llvmi's 548 modules
+that are not C++'s the answers are the same (2 unwind, 545 link, tx-O0.ieee.fp-cmp-7 refused). No corpus program calls `__builtin_roundeven`.
+
+**Queue 869's controls** (each failing at 150bf2058 but s02's, which links at both): `c.judge-test/static-functions-kept` (gcc's two
+answers, 24 small programs, the mark through the fragment unit), llvm-sample's `static-kept's s01 and s02 C's link` and
+`c-unresolved.c C's link`, and ci-run's static-inline-dead.c, run at eval and AOT. Mutants, overlays of arbace/c/build.ae, each
+caught by the judge test: a plain static function dropped (837's rule), an inline one always kept, a nested one's calls always
+its parent's, a constructor and a destructor dropped, `used` dropped, `inline` counted after the definition, `always_inline`
+not counted, `builtin-calls` empty.
+
+**For the main host:**
+- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the rows above, 20030330-1.c and ci-run's
+  static-inline-dead.c among them);
+- `bin/llvmi check` and `bin/llvmi check --aot` whole (only tx-O0.ieee.fp-cmp-7 moves), and `bin/llvmi check --essential`;
+- `bin/core-kernel llvm-direct` whole (llvm-uncalled.ll among its fixtures), `bin/core-kernel llvm`, `bin/core-kernel c` and the
+  flat steps (they bind `*link-id*` now);
+- `bin/reap` and `bin/crops-score` after the records (C's eval and AOT cells, LLVM's);
+- the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it; gcc -O0 on 837's review's
+  probes dead-if0.c and dead-after-return.c (the review expects each to link and exit 0), on
+  test/c/run/static-inline-dead.c (expected to link and exit 0), and on alias.c and alias2.c (expected refused at compile time) and weak.c (expected to link and exit 0);
+- with cold caches: `bin/oi check`'s rows with C stubs and `bin/hsi check`'s FFI programs (ffi002, T5402), and `bin/pyi-clib
+  verify sqlite`, which the keys now rebuild.
+
+### 13.13 As built: the direct emission's last refusals (queue 867, 2026-12-20, branch cr5-refusals-867-1220)
 
 After 800, 820 and 833 the direct emission still refused 26 of llvmi's 562 modules (`emit-module` over all of them, base
 e7ee0d0b3): §13.9's 25, and cpp.runtime.library, refused `direct/intrinsic` since 820 (820-eh-7). Every one of the 26 passes
@@ -2777,7 +3024,10 @@ check time.
 - **One crate a program, a module a translation unit** (§11.1's one unit a program). The crate is `#![no_std]` and `#![no_main]`
   (**K2-Q7, taken**), edition 2024; C's `main` is `#[unsafe(no_mangle)] pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut
   c_char) -> c_int`, started by musl's crt as a C program is; a `#[panic_handler]` calls musl's `abort` (a Rust panic is
-  C's abort: status 134). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
+  C's abort: status 134; where the program's `abort` is not `noreturn void abort(void)` - declared without noreturn, its own
+  function, an object's or a local's name - c2r's own calls, the handler's and `__builtin_abort`'s, go through `c2r_rt::stop`,
+  whose extern block is its own: queue 875, after-tag 225; a program defining `abort` with external linkage is refused by
+  name, `c2r-reserved`: queue 883, §15.3). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
   private; a C name that is a Rust keyword is a raw identifier (`r#match`; `self`, `super`, `crate`, `Self` take a suffix).
 - **Nothing of ci beneath it.** CR4b keeps ci's loader, crt's address space and ci's call path under its Go because cf2g's Go
   runs on them. c2r's Rust must also run natively (rustc in the oracle tier, the kernel demo's objects linked beside C's), so
@@ -2786,6 +3036,16 @@ check time.
 - **A runtime module printed into the crate, `c2r_rt`**, in Rust source, no crate dependency: the few helpers where C as ci
   runs it and Rust differ (§15.3): integer division and remainder, float to integer, the null function pointer call, a
   bit-field's store. It grows only by rule, each helper with its probe (§15.5's harness).
+- **The TU shape (K3-S1, K3-D1 (a), queue 817)**, the second program shape beside the hosted one: a translation unit as the
+  kernel holds it, no `main` needed. Its roots are its definitions of external linkage (and `main` when it has one), each
+  printed under its C name, `#[unsafe(no_mangle)] pub` (`unsafe extern "C" fn`, or `extern "C" fn` when safe); its external
+  objects are `#[unsafe(no_mangle)] pub static mut` (another unit may write one); the names it declares and does not define
+  are its `unsafe extern "C"` block (an object `static mut`, an array of no size `[T; 0]`, indexed through its address as a
+  flexible member is). Its `c2r_rt` is the **kernel profile**: no libc, so what C as ci runs it signals (SIGFPE, SIGSEGV) and
+  `__builtin_trap`/`__builtin_abort` are `panic!()`, the crate's handler (the demo's, which calls the kernel's `panic()`); an
+  `alloca` or a variable length array needs a heap the profile has not (refused `c2r-vla` in the function using one, its
+  reason naming the construct, 817's review M3; the kernel builds with `-Wvla`; a one-dimensional VLA parameter needs none).
+  A TU is printed as a module (`mod tu`) of its crate's root, which holds the crate's attributes and panic handler.
 
 ### 15.2 The tiers and the ladder
 
@@ -2812,11 +3072,41 @@ unchanged. The rungs, top down:
   `core.label-addr` (a label's address is its state number, cast to a pointer where C stores it), a return or jump leaving an
   `scf.stmt-expr`, and labels whose regions cross (below). Measured: a dispatch loop runs on rust-front (§15.5, p16); printed
   since round 9 (§15.3, the dispatch tier).
-- **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named):
-  `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
-  refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
-  (`__builtin_alloca`, `__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`), a VLA (until `c2r_rt` has a
-  scoped allocator), and the wide types Rust lacks (§15.3). **K2-Q4, taken.**
+- **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named; of a
+  function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
+  builtin, a wide type, a VLA, va, a nested function's frame or name, an escape (c2r-escape, §15.3), an object's symbol made in
+  module asm (c2r-symbol, §15.16), never by the causes' or the functions' names, 768b's L1):
+  `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto in `main` or in a function K3-S6's C shim
+  cannot take (§15.12: naming another of the unit's functions or a file-scope object; an empty one, an optimization barrier, prints as
+  nothing since queue 767: the refinement §14.6 names; ci's builder's lower-asm makes one with an output, `"=` or `"+`, its
+  operands' C statements within a small grammar (each input's and output place's effect once, a tied output its input's
+  value), the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
+  effect once; one lower-asm leaves, input-only or outside its grammar, ci builds as nothing, its operands unevaluated, so one
+  with an operand of an effect, a call, `++`, `--` or an assignment, is refused on both sides since 777's M2, ci's
+  `asm-effects?` reading the statement's tokens, c2r's `c-effect?` its operands' forms, a superset. **Fixed (review 803)**
+  (queue 803's review, M1 and M2: ci and cgo dropped a call gcc makes, their runs agreeing): `asm-effects?` took only an
+  identifier before `(` for a call and an operand `asm-operands` could not parse for none; now any call expression is an
+  effect, its callee an identifier (sizeof's kin aside), a `]` (`fa[0]()`), a member's name (`s.fp()`, `p->fp()`) or a `)`
+  (`(*fp)()`, `((fn_t) p)()`, `f()()`), a `)` closing a cast to a type of keywords alone (`(unsigned long)(x)`) excepted,
+  and operands `asm-operands` cannot parse (a statement expression, printed over lines) are an effect: the asm no barrier,
+  refused, the safe side. A cast to a typedef's name, `(T)(x)`, counts as a call: a harmless asm refused, never an effect
+  dropped. Control: ci's judge test `asm-effects` (test/c/judge_test.ae, test/c/judge/asm-effects.c, one spelling a
+  function: `(*fp)()`, `fa[0]()`, `((fn_t) vp)()` and `({ next(); })` were barriers before; an identifier's call, `s.fp()`,
+  `p->fp()` and `f()()` were refused already; a pure input, a keyword cast and no operand stay barriers). **Narrowed, ruled by
+  the user (2026-12-21, the C line's review F1: "inputs as gcc, outputs refused")**: ci's `asm-effects?` asks the outputs
+  only, so an input's effect makes no refusal: the C line's `asm-refs!` (queue 885, item 295) evaluates an empty asm's inputs
+  in order, as gcc 15.2 does; an output with an effect outside lower-asm's grammar stays refused (fixture's `o_call`, the
+  review's s2); c2r's `c-effect?` stays as it is, a superset. This rule holds as written once the C line is merged: on this
+  line alone an input's effect is built as nothing, as before 777's M2, so the two lines merge together. With no optimizer, the
+  check-time judge sees nothing of a barrier: a `memory` clobber or a `"+r"` operand constrains an optimizing compiler's
+  reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51,
+  confirmed by the user, 2026-12-18);
+  rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
+  `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
+  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one of more than one variable length, or in a
+  struct, a typedef's or a static: §15.3's variable length arrays, printed since queue 799), the wide types Rust lacks
+  (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
+  to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
 - **Rungs to come, by call graph** (§14.4's, unchanged in their rules, now with Rust's types): a pointer parameter only indexed
   is `&[T]` or `&mut [T]`, one only dereferenced `&T`, `&mut T` or a result, one only used by `->` a reference to the struct.
   Rust adds a condition Go does not need: **the borrow rules**. A reference argument must be made at the call (`&mut x`), used
@@ -2874,6 +3164,16 @@ no hoisting into statements as Go needs.
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
   accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
+- **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
+  order, past every name C can write for a member of the record, its anonymous members' members' too) of the anonymous type's
+  own `#[repr(C)]` struct or union, named by its container and field (`outer__anon_0`, nested `outer__anon_0__anon_1`: from
+  the C definition alone, the same in every unit; an untagged record a named member holds `dev__pos`, one no member holds its
+  typedef's name, else `anon_` and its content's hash: §15.12's L6); a member of it is reached by its path, `s.__anon_0.__anon_1.y`, found from the
+  checker's resolution of the name; a union on the way, the record the path starts in included, makes the access unsafe, and
+  c2r checks that against the C records (`c-union-member`: a safe fn touching a union's member is c2r's error, Rust's E0133,
+  which rust-front does not check); a bit-field inside is its struct's run with its accessors. In an initializer the anonymous member is the
+  subobject in its place (braced or elided as any member), and a designator naming a member inside goes through it
+  (`.y = 1` is `.__anon_0.__anon_1.y = 1`); a positional element after such a designator is not yet.
 - **Statics**: a file-scope or block-scope static is a Rust `static` when nothing writes it and no address of it is stored where
   it could be written through and its type holds no raw pointer (a Rust `static` must be `Sync`), else `static mut`; a static's
   address is always `&raw mut S` or `&raw const S` (edition 2024 denies a reference to a `static mut`, `static_mut_refs`). An
@@ -2884,6 +3184,12 @@ no hoisting into statements as Go needs.
   pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
   `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
   constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
+- **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same name, repr/c's
+  macros for it): the function's C name as a string
+  literal's static, `STR_n`, so `&raw const STR_n as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
+  checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
+  so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
+  `&__func__` (the array's address) is not yet ("an address of no place").
 - **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
   object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
@@ -2913,9 +3219,18 @@ no hoisting into statements as Go needs.
   `fn printf(fmt: *const c_char, ...) -> c_int` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
   "C" fn f(n: c_int, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
   passed on is `VaList`; `va_copy` is `.clone()`.
-- **Wide types.** `__int128` and `_BitInt(N)` up to 128 bits are `i128`/`u128` (an N-bit one masked on every store, as CR4b's);
-  `long double` (x87's 80 bits), `_Float128`, the decimal types, `_Complex` and `_BitInt` over 128 bits have no Rust type:
-  classed (`c2r-wide`) in K2, then a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung.
+- **Wide types.** `__int128` and `unsigned __int128` are `i128`/`u128`, their arithmetic C's as any integer's (`wrapping_*`,
+  `c2r_rt`'s division), passed through `...` as words (the variadics below); gcc's `__builtin_add_overflow`, `_sub_` and `_mul_`
+  storing into one (queue 799, pr84169) compute the exact result of operands of 64 bits or less in `i128` (`u128` for two
+  unsigned 64-bit factors), its overflow a negative value into `u128` or a value above `i128::MAX` into `i128`, none in the
+  result's own type; a 128-bit operand of theirs is not yet. `long double` (and `_Float64x`) is x87's 80 bits in a `u128`, its
+  arithmetic `c2r_rt`'s `f80_*`, a port of crt's (queue 818, 818-D1), and `_Complex` a `#[repr(C)]` struct of its two parts,
+  its operators ci's builder's (818-D2); both refused `c2r-wide` by name where no Rust type passes them (§15.13).
+  `_BitInt(N)` of any N, `_Float128` and the decimal types are classed `c2r-wide`: a `_BitInt(N)` of N up to 128 needs its N
+  bits kept on every store and operation (masked as CR4b's, its overflow at N bits, its conversions from N bits), not printed
+  yet (queue 799 left it: the corpus holding them, gcc-bitint-run, is outside te10, the mirror and c2r-sample, and most of its
+  programs hold wider ones too); `_Float128` a second format of the same port (binary128). Fixtures:
+  test/core/kernel/c2r-int128.c, c2r-ldouble.c, c2r-ldouble-refusals.c, c2r-complex.c.
 - **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
   type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
@@ -2940,6 +3255,26 @@ no hoisting into statements as Go needs.
   lane all ones (`f64::from_bits(u64::MAX)`) or `0.0`, and `movmskpd`/`movmskps` the lanes' sign bits by `to_bits`, lane 0
   the lowest. `__builtin_convertvector` is not printed: repr/c's reader refuses its type argument under gnu23 (a fixture's line, round 8) and no program of the corpora uses it. No SIMD intrinsic, no
   `core::simd`: the route runs the helpers as it runs any loop. Fixture: test/core/kernel/c2r-vectors.c.
+- **`__builtin_constant_p` and `__builtin_object_size`** (K3-S4, K3-D4 (a), queue 817): the checker's fold, the constant
+  printed and the operand never evaluated. `__builtin_constant_p` is gcc 15.2's `fold_builtin_constant_p` at `-O0`
+  (gcc/builtins.cc:9145-9187; **decision 51, ruled (the user, 2026-12-19): "Refine as gcc folds"**, refining K3-D4 (a)): 1
+  when its operand has the checker's constant value (an integer, floating or null-pointer constant, the folds gcc's front end
+  makes too, `1 ? 2 : x`; lines 9152-9155), and 1 for a string literal's address after STRIP_NOPS (`"abc"`, `&"abc"[0]`,
+  either converted to a pointer type, or outermost to an integer of a pointer's width: lines 9156-9163; arbace.c.check's
+  `string-address?`); else 0 (a pointer expression past it, `"abc" + 1` and `&"abc"[1]`, another object's address, a side
+  effect, an aggregate: lines 9172-9178; what gcc leaves for later is 0 at `-O0`). ci's builder takes the checker's value,
+  so ci and c2r answer alike; the kernel's trace_puts and trace_printk choose their arm by a string literal this way. ci's
+  test test/c/run/constant-p-string.c checks itself. Wide strings and a string's offset or conversion to an integer inside
+  another conversion are 0 here (gcc: 1 for a wide string), outside the kernel's use. **R8, a class for the oracle tier, for
+  what only gcc's optimizer folds** (817's review, L7): at `-O1` and above gcc folds every operand inlining or constant
+  propagation proves constant (an inlined argument, `static inline int f(int n) { return __builtin_constant_p(n) ? .. : ..;
+  }` called with 3; a local whose value is known, a `static const` object, `x + 1` of a known x), where ci and c2r answer 0;
+  the kernel's two arms agree by contract, so only code size differs, and a program whose output shows it is classed so
+  against gcc's run, never against ci's. For c2r-constant-p.c gcc at `-O2`/`-Os` is expected (worked out by the review,
+  not run) to print `not 1 1 1`, `ilog2 12 3 12 calls 0`, `pick 103 105` and the objsize line of FORTIFY's class. `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
+  0 for 2 and 3, `__builtin_dynamic_object_size` -1 (gcc at `-O2` computes the size of a known object: that difference is
+  ci's, the same class's). Fixture test/core/kernel/c2r-constant-p.c; the control constant-p-zero (always 0, D4 (b): the
+  run).
 - **Builtins**: `__builtin_expect` dropped; `clz`, `ctz`, `popcount`, `bswap`, `ffs` the integer methods (`leading_zeros`, ...);
   `memcpy`, `memset`, `memmove`, `memcmp`, `strlen` calls of musl's, as C calls them; `__builtin_unreachable` and `__builtin_trap`
   musl's `abort`; NaN and infinity constants by their bits (`f64::from_bits`); atomics through `AtomicT::from_ptr` (stable
@@ -2960,7 +3295,9 @@ no hoisting into statements as Go needs.
     default: to the end), each case starting its state wherever it stands; a block is its statements.
   - *The states.* State 0 is the entry. The C labels jumped to are 1 to K in the text's order, so a label's address is never
     null; the flattened statements' states follow, in the stream's order. The arms stand in the stream's order, the last one
-    `_` (the match exhaustive without a panic). A statement after a jump or a return and before the next state is never
+    `_` (the match exhaustive without a panic). A function with a computed goto names every state's arm and adds `_ =>
+    c2r_rt::null_call()`: a state number its labels never gave (another function's label address, undefined in GNU C) faults
+    as a jump to no code, never landing at the last state (768b's L2). A statement after a jump or a return and before the next state is never
     reached and not printed.
   - *Declarations.* Every local the states declare is hoisted to the function's head as `let mut x: T = ZERO;` (§15.3's zero)
     and set where C initializes it. A local of an inner C block so lives across states, and keeps its value where a goto
@@ -2977,7 +3314,8 @@ no hoisting into statements as Go needs.
     structured first, since Rust's `return`, `break 'l` and `continue 'l` (and tier 1's `break 'go_L`) stand in a block
     expression as C's do. It is printed on D only when that fails, and its row gives the rung it is printed on.
   - *Not printed.* A goto to a label of an enclosing function (GNU's nonlocal goto from a nested function, pr51447's `bar`: a
-    jump out of a frame, as longjmp's) and a case inside a statement expression are not yet. A nested function's labels and
+    jump out of a frame, as longjmp's) is refused, `c2r-nested` (queue 753); a case inside a statement expression is not yet
+    (ci's checker refuses it since queue 680, as gcc). A nested function's labels and
     gotos are its own, not its enclosing function's states.
   - *ci and jumps out of statement expressions.* Until queue 680 ci's run, the judge's reference, dropped a jump out of a
     statement expression: `return`, `continue` and `goto` there went on with the statement expression's slot, its stale value
@@ -3000,7 +3338,13 @@ no hoisting into statements as Go needs.
     unused place value: 20000703-1); each of the four fixes undone, it fails.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
     device, a computed goto through a static table and a local compared, jumps out of a statement expression taken and not,
-    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
+    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run,
+    and `dispatch-addr` (queue 753: a label's address `&&L` the next state's, so a computed goto's state is corrupted;
+    c2r-controls.c's `cgoto`, a static table of three label addresses) by the run too.
+    The controls of 768b's and 777's reviews raise a fixture refused unfaulted, the refusal skipped (bin/lib/core/c2r's
+    NAME:JUDGE:PATH): `nested-reenter` (c2r-nested-reentered.c's owner lowered with one static: walk 0 against walk 60) and
+    `escape` (c2r-nested-escape.c's escaping nested function printed: the last activation's value against ci's dead frame's),
+    each caught by the run.
 - **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
   passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
   whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
@@ -3017,13 +3361,157 @@ no hoisting into statements as Go needs.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
-    after the promotions), an aggregate, a function pointer, a va_list behind a pointer, in a struct or in a static, a va_list
+    after the promotions) is read as ci reads it since queue 864 (864-D1: the promoted slot narrowed); a function pointer, a
+    va_list in a struct or in a static (behind a pointer: 818-D5, and 864-D2's va_start and va_copy through one), a va_list
     converted, compared, passed to a `...` or to a parameter of another type, and the address of a function with a va_list
     parameter are refused, classed `c2r-va`.
+  - *Words* (queue 799). A value `next_arg` cannot read (a struct, a union, a GNU vector, `__int128`, `unsigned __int128`)
+    passed to the program's own variadic function goes as its bytes in u64 words, ceil(size / 8) of them, each
+    `c2r_rt::va_word(p, n)` over the value bound once (its argument bound as `bound-args` binds an order-sensitive one, ci's
+    right-to-left order kept); `va_arg(ap, T)` of such a T reads as many `next_arg::<u64>()` in order into a zeroed T's bytes
+    (`c2r_rt::va_put`). Both ends are the crate's: within the program the words agree by construction, on rust-front's route
+    and natively; an outside C caller passing such a value to a printed variadic function would pass it by the ABI's
+    classification instead (a struct of one INTEGER eightbyte agrees, x86-64's SysV; a wider one, a float's or a 128-bit
+    integer does not), which a whole program never has. Such a value passed to a function not the unit's (`printf`) stays
+    not yet. A constant such argument is bound with its type's suffix (`129127208515966861312i128`), never as a bare
+    literal, Rust's i32 (799's review, H3). Fixture: test/core/kernel/c2r-va-words.c (its `lit` line: 128-bit constants, large,
+    small and negative); control `va-words` (the words read back in reverse).
   - The callers' arguments past the fixed ones are the unit's promoted values (`num.conv`, as for printf): `c as i32`, `f as
     f64`, a constant suffixed (`2.5f64`); rustc refuses a missing cast (E0617, G15), as the front does, the control
     `va-promote`. A struct passed to `...` stays not yet (VaList cannot read it back).
   - Fixture: test/core/kernel/c2r-variadic.c.
+- **GNU's nested functions** (queue 753; c2r's `nested-frames`). gcc reaches an enclosing function's frame from a nested one
+  through the static chain, and a nested function's address is a trampoline built on the stack per activation. Rust has
+  neither (a fn pointer carries no environment, a closure that captures is no `extern "C" fn`), so:
+  - *The function.* A nested function is a function of the module under its C name, printed as any other (a nested
+    definition in its enclosing function's body prints nothing there); calls by name and its address (`Some(f2)`, an `unsafe
+    extern "C" fn`) are as for any function. Its labels and states are its own (§15.3's dispatch tier).
+  - *The objects it names.* A local or parameter of an enclosing function that a nested function names (a value of the
+    enclosing tree used inside the nested function, by the unit's operands) is a `static mut` of the module, named
+    `OWNER_NAME` (unique, `_` suffixed), zero at first and set where C initializes it (`(&raw mut S).write(v)`, a local of a loop
+    body on every pass); every use, the owner's included, is the static's (§15.3's static mut spelling). A parameter keeps its
+    Rust parameter, the static set from it at the function's head.
+  - *The rule.* One static stands for the owner's one live frame, which holds when the owner is never active twice: no path
+    of the call graph leads from the owner back to it. The graph is census's callees (an enclosing function's include its
+    nested ones'), a call through a pointer and a call of a function not the unit's (musl's qsort calls its comparator) each
+    reaching every function of the unit whose address is taken, in a function or in a file-scope initializer (`static int
+    (*fp)(int) = walk;`, a table of function pointers: 768b's H1). The check is the unit's alone. A signal raised by a fault
+    (SIGFPE, SIGSEGV) or arriving asynchronously, whose handler re-enters an owner that calls no external function, is outside
+    it (768b's L5): `raise`, `kill`, `alarm`, `signal` and `sigaction` are external, so a handler the program installs and
+    raises itself is seen.
+  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), and a goto to
+    an enclosing function's label (a jump out of a frame). *Refused* (`c2r-escape`, 777's M5, L2): a capturing nested
+    function whose address is returned by a function enclosing it (a sibling's return is inside the owner's activation:
+    defined, printed), stored into any place but a local of the unit (a global, a member reached through a pointer), or given
+    to `atexit`, `at_quick_exit` or `on_exit` (768b's M1): called after the frames it names ended it reads them, undefined in GNU
+    C, where one static would read the last activation's. The address is followed (c2r's `escapes`) through conversions,
+    loads, casts, arithmetic, an `scf.if`'s yields (a conditional) and a local's initializer or store and its loads back (an
+    element or member of a local aggregate too); not through a call's argument (a callee storing it) or a call's result. A
+    defined program storing one into a global and calling it while the owner is active (768b's n14) is refused too: the rule's
+    price. *Not yet:* a block-scope static or an over-aligned object
+    (`:talign`, `:dalign`) named by a nested function, a value other than a local or parameter, and a nested function's name
+    defined twice in the unit or another file-scope name's: a file-scope object's (two Rust items of one name, rustc's E0428;
+    768b's H2), a declared function's or a builtin's a call names (`abs`: GNU C's scope makes the call the nested function's,
+    ci's builder and c2r take the builtin; 768b's M3).
+  - *Names.* A local or parameter named as a module static (a file-scope object's, a captured object's `OWNER_NAME`, a block
+    static's, every block static named before any function is translated: 777's M4) is printed `c2r_l_NAME`, `_` suffixed
+    until free: a let binding shadowing a static is rustc's E0530, which rust-front does not model (768b's M2; the oracle tier's
+    rustc sees it). A nested function named as a local or parameter of its top-level function's tree is not yet (the local
+    hides it in GNU C, the Rust local hides the module's function: rustc's E0618, 777's M6). Every name c2r makes is in the
+    prefix `c2r_` (a temporary `c2r_a1`, `c2r_mark`, `c2r_r`, `c2r_l_NAME`, `c2r_va`), and a C name in it is printed
+    `c2r_c_NAME` (§15.1, 777's M1).
+  - Fixtures of 768b's review: c2r-nested-global-fp.c and c2r-nested-global-table.c (H1, refused), c2r-nested-var-name.c
+    (H2, not yet), c2r-nested-escape.c (M1, refused), c2r-nested-libc-name.c (M3, not yet), c2r-nested-clash.c (M2, printed).
+  - Fixtures: test/core/kernel/c2r-nested.c (every shape: a captured local written through a pointer to a nested function
+    called back, a loop body's local, a parameter, a struct and an array, two levels, qsort's comparator, no capture, a nested
+    function's block static, a computed goto through the owner's label pointer) and c2r-nested-reentered.c (refused).
+- **A block-scope extern object** (777's H1). `extern int g;` in a block declares no object of the block's: its uses are the
+  file-scope object's static (or the extern's, an object not the unit's), no `let` printed, a nested function naming it no
+  capture. Fixture: test/core/kernel/c2r-block-extern.c.
+- **Reachable functions** (777's M3). The functions printed are those main reaches through calls, addresses and the
+  file-scope objects a reached function names, an object's initializer naming functions and objects (a command table's,
+  `static int (*cb)(int) = leaf;`). An address under sizeof's or alignof's unevaluated operand (`sizeof(&walk)`, a
+  `core.query`) counts neither there nor among the taken functions of the nested functions' rule (777's L1). Fixture:
+  test/core/kernel/c2r-table-fn.c.
+- **alloca** (queue 767; `c2r_rt::alloca`). `__builtin_alloca(n)` is `c2r_rt::alloca(n)`: a block of musl's `malloc(n + 16)`,
+  its first word the link of a list whose head is `c2r_rt`'s static, the caller given the block 16 bytes in (malloc's 16-byte
+  alignment kept, gcc's BIGGEST_ALIGNMENT on amd64). A function that calls it marks the head at its entry (`let c2r_mark =
+  c2r_rt::alloca_mark();`) and frees the blocks above the mark at every exit (`c2r_rt::alloca_release(c2r_mark)`): a return's
+  value is computed first (`return { let c2r_r = e; release; c2r_r }`), the tail's too, and a function falling off its end
+  releases there. A block lives until its function returns, as C's, in a loop too; a recursive activation's blocks are its
+  own. A function left by longjmp is refused anyway (setjmp), and by `exit` needs no release. alloca's other spellings
+  (`alloca`, `__builtin_alloca_with_align`) stay `c2r-frame`. Fixture: test/core/kernel/c2r-alloca.c (a block read back,
+  blocks in a loop, the alignment, a size of 0, a void function's end, an early return, recursion, a dispatch-tier function, a
+  struct in a block).
+  A block returned by its function or stored outside its locals (a global, through a pointer not into a block of its own)
+  is refused, `c2r-escape` (used after the return it reads a dead frame, undefined in C; 777's L6). The controls
+  alloca-release-first (a 1 MiB block, which musl's malloc maps and free unmaps, read in a return's value) and alloca-leak
+  (2000 calls' 32-byte blocks noted by address: released, musl's malloc hands out 138 again and again, never released 2000)
+  each make the run differ (bin/lib/core/c2r's c2r_faults, 777's test gaps).
+- **Variable length arrays** (queue 799; cstruct's place.local regions, c2r's `vla-decl`). cstruct raises a VLA's sizes as its
+  `place.local`'s regions (`vla-sizes`), outermost first, each the size's operations and its value yielded: evaluated where the
+  declaration stands, as C evaluates them, once (`char b[k++ + 3]`); the declarator's form keeps them as written, so the lowering
+  back to C forms is unchanged (test/core/cstruct.edn's place.local: `:regions [[:rest :value]]`). c2r prints the array as its
+  first element's pointer, `let a: *mut T = c2r_rt::vla(&raw mut c2r_vbN, LEN, SIZE) as *mut T`: `c2r_rt::vla` frees the block
+  the declaration took when it last ran (a jump back before the declaration, a loop's next pass: the earlier array's lifetime
+  over, gcc's deallocation, PR 19771), takes LEN elements of SIZE bytes from musl's malloc after a 16-byte header holding their
+  size, and records the block in `c2r_vbN`, a local of the function's head (null), freed at every exit with alloca's release
+  (the same return wrapping). Its decay is the pointer, its `sizeof` the header's size (`c2r_rt::vla_size`: the bytes fixed at
+  the declaration, the length's variable changed after or not); the sizeof's operand is the `core.query`'s region, a
+  reference to the array, read by c2r (no operation added). A recursive activation's arrays are its own (`c2r_vbN` a local),
+  the dispatch tier hoists the pointer as any declaration (vla-dealloc-1, 20040811-1: a goto back before it). Not yet (refused
+  `c2r-vla`): more than one variable length, or a fixed length of a variable element (`int a[2][n]`: pr22061-4); a VLA in a
+  struct (GNU's), a VLA a nested function names, a typedef's VLA (its length evaluated at the typedef: no region), a static
+  VLA, a pointer to a VLA type (pr22061-1's parameter), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
+  its header give 16, 799's review, M1). A VLA's pointer returned by its function is refused
+  `c2r-escape`; its address stored (vla-dealloc-1's `p = x`) stays printed, defined while it is not read after the array's
+  scope. Fixture: test/core/kernel/c2r-vla.c; control `vla-leak` (every block kept: 2000 passes at 2000 addresses).
+- **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
+  `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
+  requires and rustc's E0617 demands.
+- **A program defining `abort` (queue 883, 875's review, finding 4; (b) ruled by the user, 2026-12-21 (decision 98)).** c2r_rt's stops
+  call musl's `abort` by its symbol as `fn abort() -> !`: `stop` (the panic handler's and `__builtin_abort`'s where the
+  program's `abort` is not `noreturn void abort(void)`, queue 875), `null_call` and `sdiv`, `srem`, `udiv`, `urem` after their
+  `raise`, a failed `malloc` of alloca's or a VLA's; and the panic handler itself where it calls the extern block's `abort`.
+  A program defining `abort` with external linkage, as a function or an object, is undefined in C (C17 7.1.3: the library's
+  identifiers of external linkage are reserved), and C's link gives that definition every call of `abort`, libc's own among
+  them. In the TU shape c2r prints an external definition under its C symbol (`#[unsafe(no_mangle)]`), so a returning `abort`
+  would make each stop return from a `-> !` function, undefined in the Rust too (test/core/kernel/c2r-abort-null.c, its TU's
+  `abort`, and c2r-abort-sdiv.c, its harness's: the stop reached once the signal is handled or ignored). In the hosted shape
+  the program's `abort` is a private Rust item under a Rust symbol (or not printed, main not reaching it), so the stops reach
+  musl's, and the run differs from ci's, which calls the program's (c2r-abort-def.c, the review's program: ci prints `x` and
+  exits 0, the Rust 134).
+  The review's two cures: (a) reach the process's own abort, not the symbol, or (b) refuse a program that defines an external
+  `abort` by name. **Built: (b), ruled by the user, 2026-12-21 (decision 98)**, class `c2r-reserved` (test/core/c2r-divergences.edn), the program refused
+  before any function's class (`reserved-abort` in arbace/kernel/c2r.ae; the reason names a function or an object). Why: a
+  census of the run corpora (the 15 of `c2r_all`, gcc 15.2's gcc.dg and c-c++-common read whole for its runs) and of the
+  sample (test/core/kernel, test/c/run) found no definition of `abort` with external linkage, of a function or an object, and
+  one static one (c2r-abort-own.c, which stays printed: internal, a Rust symbol of its own), so (b) refuses no program that
+  passes; the refusal is honest (the C is undefined); and (a) has no plain spelling that keeps ci's and gcc's status 134
+  (SIGABRT): musl exports its abort under no other name, a trap instruction ends by SIGILL or SIGTRAP, and a `raise(SIGABRT)`
+  of c2r_rt's own returns where the program handles or ignores the signal, so it would need musl's whole sequence (unblock,
+  reset to SIG_DFL, raise again) in c2r_rt. A kernel's own crate (no harness, no libc) may define `abort` legitimately (a
+  freestanding program's names are not the library's); its c2r_rt, the kernel profile, calls no `abort`, so the rule would
+  not be needed there, but every program c2r prints today is hosted (a TU with its harness), and the rule refuses in every
+  shape. Fixtures: c2r-abort-def.c, c2r-abort-null.c, c2r-abort-sdiv.c and c2r-abort-obj.c (an object), each refused with its
+  reason pinned (`c2r-expect:`); control `abort-reserved` (the rule off: c2r-abort-def.c refused by the run judge).
+- **A program defining `raise`, `malloc` or `free` (queue 887, after-tag 294, 883's finding C; 887-D2, ruled by the user, 2026-12-21 (decision 98), with the
+  narrowing to the TU shape; it extends the rule above, 883's (b)).** c2r_rt calls `raise` (`null_call`, `sdiv`, `srem`,
+  `udiv`, `urem`) and `malloc` and `free` (alloca's and a VLA's blocks) by their symbols as it calls `abort`, so in the TU shape
+  a definition of the program's is reached: a TU's `raise` returning 0 has `null_call` abort (134) where ci's run faults (139);
+  a TU's `malloc` gives c2r_rt's alloca its block (its count 1, ci's 0), which musl's `free` then meets at the release (139 in
+  musl's get_meta, where ci's run exits 0); a TU's `free` is called by alloca's release (its count 1, ci's 0) (the runs of
+  2add1a163's raiser, queue 887). Refused likewise, by name (`reserved-lib`, class `c2r-reserved`), a function's or an
+  object's, **in the TU shape, where the definition is printed under its C symbol** (narrowed after the non-author review's
+  finding 1 and so ruled by the user, 2026-12-21: 887 refused it in every shape). In the hosted shape a whole program's `raise`, `malloc` and `free` are
+  private Rust items under Rust symbols (ext-fns empty, 883's finding B), so c2r_rt's calls by symbol reach musl's, and ci's
+  run never calls the program's implicitly either: a whole program replacing malloc and free (glibc's and musl's manuals allow
+  it) or defining its own raise translates and runs as ci runs it (the review's probes h1 and h2: c2r-hosted-malloc.c and
+  c2r-hosted-raise.c, each pinned `c2r-run: equal`). `abort` differs, and reserved-abort keeps every shape: in the hosted shape
+  `__builtin_abort` reaches the program's abort in ci and musl's in the Rust (c2r-abort-def.c). A census of the same corpora as
+  883's found no such definition (§15.17). Fixtures: c2r-reserved-raise.c, c2r-reserved-malloc.c and c2r-reserved-free.c (each
+  with its .main.c), each refused with its reason pinned; control `lib-reserved` (the rule off: c2r-reserved-raise.c refused by
+  the run judge).
 
 ### 15.4 The runtime and the memory
 
@@ -3033,8 +3521,10 @@ no hoisting into statements as Go needs.
   is musl's in both, so a run compares with ci's run of the C program byte for byte.
 - **Memory is Rust's (K2-Q5, taken).** Locals are Rust locals, statics Rust statics, the heap musl's `malloc`. CR4b keeps ci's
   addresses because its Go runs on ci; c2r's cannot, so a program whose output depends on an address (a printed `%p`, the order
-  of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address`. The frames' offsets (CR4b-Q10's
-  `arbace.c.build/fn-frames`) are not needed.
+  of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address` (built in queue 799 for
+  printed addresses, 799-D10: an output ci's once every address printed in cirun's heap, mmap or stack is one token; an order
+  or a hash still differs). The
+  frames' offsets (CR4b-Q10's `arbace.c.build/fn-frames`) are not needed.
 
 ### 15.5 The judge, measured
 
@@ -3208,20 +3698,193 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   P: *mut i32 = (&raw mut A as *mut i32).wrapping_add(2);`, a const fn's call, which rustc accepts since 1.61) faults at
   0x0 in both modes. c2r prints no such initializer today (numbers, `&raw` of a static, a function's `Some`, a label's
   state number), so no c2r row depends on it. A run whose static the CTFE refused judges nothing: as G10's E0425, the
-  refusal should refuse the program.
+  refusal should refuse the program. (Queue 828's fix round, §15.14 item 7's H2: it does now, by name, "no value for static
+  P", in the record-less mode; s17's line is that refusal. The CTFE of the const fn's call stays open.)
+
+- **E0133, the unsafety check, closed** (queue 827, after-tag 43; found by 816's review, H1 and P4: c2r printed safe functions
+  reading a union's member through an anonymous member, and every Arbace judge passed them, rustc alone refusing; 827's review's
+  fixes, the same day). A front that accepts an unsafe operation outside `unsafe` judges nothing of c2r's placement of `unsafe`.
+  The pass, arbace.rust.front.unsafety, ports rustc 1.99.1's THIR unsafety check (rust-lang/rust at
+  58cf8f9c35b355199727627d07ae34a4e2846d67, compiler/rustc_mir_build/src/check_unsafety.rs, its words from diagnostics.rs) over
+  the THIR build's mirror makes, after name resolution and typeck and before MIR is built, as rustc runs it before mir_built.
+  **Its rules:** E0133 for a call of an `unsafe fn` (a function item whose signature is unsafe: an `unsafe fn`, an extern
+  block's function not marked `safe`, std's unsafe functions by the interface) or through an `unsafe fn` pointer; a raw
+  pointer's dereference (`&raw const *p` is safe); a union field's read (an assignment to one is safe, `&raw const u.f` too; a
+  compound assignment reads; a pattern destructuring a union reads, a parameter's too); a use of a `static mut` or of an extern
+  block's static not marked `safe` (`&raw mut S` is no use); and `asm!` (rust-front builds no inline assembly: MIR building
+  refuses it next). Each outside an `unsafe` block or an `unsafe fn`'s body is refused with rustc's words and the operation's
+  place (`E0133: access to union field is unsafe and requires unsafe block --> FILE:L:C`, the program refused as G10's E0425
+  is); a block a macro made unsafe (`UnsafeSource::CompilerGenerated`) is a builtin unsafe context; a closure's and an inline
+  const's body take their owner's context at their expression (visit_inner_body); a const's and a static's initializer are a
+  safe context. The place is the operation's expression's; an operation a macro made with no place of its own takes the nearest
+  placed expression's, and `asm!`'s is its call's (`core::arch::asm!(..)`'s first token, as rustc's InlineAsm expression has the
+  call's span); a `macro_rules!` operation's is in the macro's definition (the review's n50: 8:34, the definition's `*`, where
+  rustc's primary span is expected, its run owed with the oracle tier's below). Rust 2024's rules where the edition says so: an
+  `unsafe extern` block's items marked `safe` are safe to call and read; **unsafe_op_in_unsafe_fn** is warn-by-default from 2024
+  (allow before, where the words say "requires unsafe function or block"): an unsafe operation in an `unsafe fn`'s body outside
+  a block is no error by default, a warning (the report below lists it), and an error with RF_DENY_LINTS=unsafe_op_in_unsafe_fn,
+  rustc's `-D unsafe_op_in_unsafe_fn`; and a **deprecated-safe** function (std's `#[rustc_deprecated_safe_2024]`:
+  std::env::set_var, std::env::remove_var, CommandExt::before_exec, rust-src's library/std) is `unsafe fn` in 2024 and before
+  2024 a call of it is the lint deprecated_safe_2024's (allow-by-default), no error (emit_deprecated_safe_fn_call; u26 and u27).
+  **Left out:** `unsafe` attributes (2024's `#[no_mangle]` without `unsafe(..)`, an error of rustc's attribute parsing, not
+  E0133: the expansion refuses it since queue 831, §15.15), `unsafe impl` and `unsafe trait` (E0199/E0200, coherence's), extern blocks without `unsafe` (2024's error is the
+  parser's), unsafe fields (unstable), `#[target_feature]` calls, explicit `Drop::drop` calls, unsafe binders,
+  layout-constrained fields, the unused_unsafe lint, lint attributes (`#[allow(unsafe_op_in_unsafe_fn)]`: the level is the
+  edition's or RF_DENY_LINTS's), and an `asm!`'s operands (the expansion keeps none, so an unsafe operation in one is not seen).
+  A callee whose signature collect cannot give is taken as safe: no false refusal, a missed one possible. **Where it runs:** it
+  refuses only in a run with no record (build's `*refuse-unresolved*`, as G10 and G15): a record's run takes rustc's MIR for
+  programs rustc built, and its bodies' refusals would change classes outside K2. **The report** (the review's M1, for decision
+  (c)'s survey): with RF_UNSAFETY_REPORT=FILE it runs over every program's own bodies (build-check's build-program: build-check,
+  run-built and mono-check, a record's run too, never the library's bodies a run builds after them) and appends to FILE a line
+  an operation found, tab-separated: the program, FILE:L:C, the kind (union, deref, call, static-mut, extern-static, asm), the
+  level (error: E0133; warn: unsafe_op_in_unsafe_fn) and the words; in a record's run it refuses nothing. Its control
+  (c2r_unsafety_report_control): a6.rs's record run with an unblocked operation planted (RF_UNSAFETY_FAULT=block: a6's one
+  `unsafe` block no context) reports one line and builds as many bodies as without, rustc's status. **Controls:** probes u01-u27
+  (test/core/k2/probes, `// expect:` lines: `refused WORDS`, `ready`, `failed WORDS`, `line WORDS`; a `// rf: edition N` line a
+  probe's edition): each rule refused outside `unsafe` and ready inside, the 2024 `safe` items, a closure in and out of a block,
+  unsafe_op_in_unsafe_fn warn-only by default, `asm!` passed by the check and refused by MIR building, and u13's place; u18-u25
+  (827's review's n02, n05, n08, n17, n21, p08, n22, n45) the sub-rules the review's four code mutants passed every earlier
+  probe with (a union destructured by a `let` and by a parameter, `+=` on a union's field, an `unsafe fn` pointer's call, an
+  inline const in a safe fn and in a block, a const's and a static's initializer; u23, the inline const in a block, is refused
+  by codegen after the check passes it: rust-front evaluates no inline const in a record-less run, a gap of its own); u26 and
+  u27 deprecated-safe by edition; h1 (816's H1 input), h2 (its fixed output) and h3 (c2r-tu-initcall.c's shape below), run by
+  c2r-controls (c2r_unsafety_controls: the u probes at rustc's defaults, the h probes as c2r's judge runs them, std-linked with
+  the lint denied; a batch judging fewer probes than it was given fails, the review's L1); on the base (2b335ef89) every
+  negative one was `ready` but u13, whose `asm!` failed MIR building unchecked ("an expression :err"), and h1 ran equal to ci.
+  The mutants, RF_UNSAFETY_FAULT=KIND[,KIND..], are each caught by a probe: a rule's kind (call, deref, union, static-mut,
+  extern-static, asm: `union` leaves u01 and h1 ready), union-pat (u18, u19), fnptr (u21), const-init (u24, u25), inline-const
+  (u22), deprecated-safe (u26), report-refuses (the report's control: a6 builds one body fewer). **In c2r's judge** the front
+  runs with unsafe_op_in_unsafe_fn denied (c2r_batch, in the batch's subshell alone): §15.2's V rung promises each unsafe
+  operation a block of its own, so its absence is c2r's fault even where rustc only warns. A program the front refuses with
+  E0133 is the verdict `unsafety` (`run=unsafety`, the class `c2r-unsafety`, a failure), never a gap nor a plain refusal;
+  c2r-controls' fault unsafe-bare (an unsafe place's read printed outside its block) is refused by it, and 816's H1 input (a9.c
+  printed by 0d4424a8b's c2r: `fn lo_of` safe, `w.__anon_0.lo` bare), which ran equal, is refused by it. **Its first finding**
+  (c2r-sample's first run with it, 2026-12-19): c2r-tu-initcall.c run=unsafety, `match late { .. }` in `unsafe extern "C" fn
+  tu_late`: a static never written but holding a pointer is printed `static mut` (static-form: a Rust static must be Sync) and
+  was read bare, as a never-written one (place-of read it as `static mut` only when written or external). rustc warns there
+  (2024) and refuses the same read in a safe fn (827's review's sm1.c: a safe `only_read` refused with 3b15545b1's front and
+  2b335ef89's c2r); c2r now reads it as any `static mut`, `(&raw const late).read()` in its block (probe h3 keeps the shape).
+  c2r-sample's 75 programs: 58 equal to ci before (818's, §15.13) and after, the unsafety judge failing 0 (1 before c2r's fix).
+  **Decisions for the user (built on the recommendation, not ruled):** (a) the pass is THIR-level, a port of rustc's own check
+  over build's mirror, before MIR building; the alternatives were a walk of typeck's HIR (the adjustments re-derived by hand,
+  which the mirror already applies) or a MIR-level check over source scopes' safety (rustc's pre-1.78 check_unsafety in
+  rustc_mir_transform, removed upstream; MIR loses the places' THIR shapes, `&raw const *p`'s rule among them). (b) c2r's judge
+  denies unsafe_op_in_unsafe_fn (the alternative: rustc's 2024 default, a warning, which would let a V function's unblocked
+  operation pass every judge). (c) Record runs keep the refusal off until the main host's whole rust-front suites, run with
+  RF_UNSAFETY_REPORT, have reported no error line (proposed as an after-tag item). **The oracle tier's check** (the main host,
+  rustc at its pin: bin/lib/repr-rust/rustc-pin.bash's `rustc_pin_path` exports ARBACE_RUSTC): `"$ARBACE_RUSTC" --edition E
+  --crate-type bin -C panic=abort --emit=metadata -o /dev/null FILE` over u01-u27 (E the probe's `// rf: edition`, else 2024),
+  E0133 exactly where the front refuses and at its place (u13's 9:14 among them), u15 a warning only, u26 clean; the same with
+  `-D unsafe_op_in_unsafe_fn` over h1-h3, h1 and h3 refused, h2 clean.
+- **The types check** (queue 875, after-tag 225). rust-front's typeck infers and never refuses: a coercion that fails leaves
+  the expression its own type, and the program is built and run. rustc refused 6 of c2r-sample's 74 printed programs (E0308)
+  that every Arbace judge had passed. arbace.rust.front.types is Arbace's own pass, no port, over the THIR the unsafety
+  check reads: typeck's types, its coercions nodes of their own, compared where Rust wants them equal. **Its sites and
+  rustc's codes:** E0308 for an argument, a `let`'s initializer, an assignment, a built-in operator's two sides (a compound
+  assignment's too), a `return`, a body's, a block's, a constant's and a static's value, a condition, an `if`'s and a
+  `match`'s arms, an expression statement without `;`, a struct's field, an array's element, a literal pattern; E0061 (E0060
+  for a C-variadic) a call's number of arguments; E0063 a missing field; E0069 a bare `return`; E0317 an `if` without
+  `else`; E0277 an operator between two scalars that no impl gives, an index that is no usize; E0369 and E0600 an operator
+  its operand does not have; E0618 a scalar called; E0054, E0604, E0605 and E0606 a cast Rust has not. The refusal carries
+  the code, the site, the two types and the place. **Where it stays silent** (a miss is better than a false refusal): a type
+  typeck left open or does not resolve (an inference variable, a projection, an opaque type, a generic parameter, the
+  unknown type), a closure's, a function item's or a trait object's type; two different types named by another crate's path
+  (a re-export); an array length that is no number; a value of type `!` anywhere; every coercion typeck applied (a reborrow,
+  `&mut T` to `*mut T`, `*mut T` to `*const T`, a function item to a function pointer, unsizing: the coerced type is the one
+  compared), and a `*mut` right side of a `*const` comparison; a `break`'s or a `yield`'s value, a coroutine's and an inline
+  const's, a closure call's arguments, patterns other than literals and ranges against a scalar, an enum's and a std type's
+  fields, operators on references, a function pointer's ABI and safety, a C-variadic's further arguments (E0617's, G15), and
+  the casts not listed. Lifetimes, mutability and moves are the borrow checker's (E0381 below). **Where it runs:** off by
+  default; RF_CHECK_TYPES=1 turns it on in a run with no record, c2r's judge alone (c2r_batch), whose verdict is `types`
+  (`run=types`, the class `c2r-types`, a failure); RF_TYPES_REPORT=FILE writes each finding as a line (UNIT, FILE:L:C, CODE,
+  the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
+  false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
+  site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
+  the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
+  ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
+  task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
+  bodies with every comparison made false, so the bodies are reached).
+- **E0596 and E0594, the mutability check** (item 312; found by queue 865's author, 2026-12-21: q/data/865/rustc/
+  raw_static_mut.rs, `let p = &raw mut K;` of an immutable `static K`, which rust-front's route ran, printing `4`, and rustc
+  1.99.1 refuses, `error[E0596]: cannot borrow immutable static item `K` as mutable`, main's rustc 2026-12-21 08:49 UTC; c2r
+  printed that shape before 865 and no judge saw it). arbace.rust.front.mutability ports the part of rustc's borrow checker
+  that needs no dataflow: check_access_permissions for a mutable borrow and a mutation, is_mutable over the place, and
+  report_mutability_error's words (rustc_borrowck's lib.rs, diagnostics/mutability_errors.rs, diagnostics/mod.rs's
+  describe_place_with_options, borrowck_errors.rs; rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67), over the THIR
+  the unsafety check reads, after it and the types check, before MIR is built. **Its rules:** a mutable borrow (`&mut`,
+  `&raw mut`, `core::ptr::addr_of_mut!`'s, a mutable autoref: a method's `&mut self`, an overloaded index's, deref's or compound
+  assignment's) of a place of field and array-element projections over an immutable static of the crate (an extern block's
+  too, its StaticRef a `*const T`) is E0596 (`cannot
+  borrow immutable static item `K` as mutable`; with a projection `cannot borrow `S.b` as mutable, as `S` is an immutable
+  static item`, an element `T[_]`: MIR's index is a temporary, as_temp in lower_index_expression); the same over a binding not
+  declared `mut` and initialized where it is bound (a parameter, a `let` with an initializer, a match arm's or an `if let`'s
+  pattern) is E0596 (`cannot borrow `x` as mutable, as it is not declared as mutable`, `cannot borrow `s.a` as mutable, as `s`
+  is not declared as mutable`); an assignment or a compound assignment to such a place over an immutable static is E0594
+  (`cannot assign to immutable static item `K``, `cannot assign to `S.a`, as `S` is an immutable static item`). The static's
+  StaticRef is a `&T` (static_ptr_ty; an extern block's a `*const T`), whose deref is never mutable, interior mutability or
+  not. The refusal carries the code,
+  the words and the borrow's or the assignment's place (`E0596: WORDS --> FILE:L:C`), the program refused as G10's E0425 is.
+  **Left alone** (a miss is better than a false refusal): a place through any other deref (a reference's, a raw pointer's, a
+  Box's: `&mut *r`, `&raw mut *p`); a closure's captured variables and its capture borrows (limit_capture_mutability makes a
+  mutable capture of an immutable binding `&uniq`, and rustc's error is then the closure body's); a match guard (its bindings
+  reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
+  place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
+  `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
+  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
+  bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
+  (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
+  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
+  std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
+  an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
+  autoref (`a.as_mut_ptr()`), b13 a static's initializer (m1) and b14 an extern block's static (m2), each refused with rustc's
+  code and words; b11, the places left alone, ready and run (status 0).
+  On the base (3c020f741, the VM 2026-12-22) the route built the negative probes b01-b12 (`ready`), and b13 and b14 before
+  their rule (e7886312f); with the check each is refused as written and b11 runs, status 0. The mutants: a `static mut` taken
+  for an immutable static (static-name without its mutability test) refuses b11 (`&raw mut M`), caught; no static's
+  initializer checked leaves b13 ready, caught (only a `static mut`'s initializer checked passes every probe: an immutable
+  static's initializer borrowing mutably wants a Sync type holding a mutable pointer, a shape rustc's answer is not known for).
+  The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
+  (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
+  answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
+  (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
+  mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
+- **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
+  (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
+  queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
-3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked and built to MIR with no error
-   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2), and each `#[repr(C)]` type's layout by rust-front's
+3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
+   unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
+   `types`), its places' mutability checked (E0596 and E0594: item 312) and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
-   fault by its class;
+   fault by its class (since queue 887, after-tag 292: a run ended by a signal on both sides judged by its status and its
+   standard output, a runner's fault line on ci's side alone left out, §15.17 887-D1);
 5. the idiom measured on the Rust forms (§15.6), per program and per corpus;
-6. **the oracle tier** (by hand at its pin, never in the gate's other tiers): rustc 1.99.1 builds the crate at debug (overflow
-   checks on) and at release for the pinned musl target, both runs equal to ci's; rustfmt and clippy at the same pin counted.
+6. **the oracle tier**: the gate's step `c2r-rustc` (queue 875; `bin/core-kernel c2r-rustc`, bin/lib/core/c2r-rustc; with
+   `bin/gate --oracle` alone): rustc at its pin, 1.99.1, builds every program of c2r-sample's at debug and at -O, overflow
+   checks on in both, for x86_64-alpine-linux-musl (the pinned tree has no other target's core), with no RUSTC_BOOTSTRAP, linked
+   by gcc at its pin with test/core/kernel/rustc-eh.s (a debug build names rust_eh_personality, which no std defines here);
+   each run's status and standard output ci's; a TU's own crate compiled alone; a refusal a failure, counted by its code; a
+   planted E0133 and a planted E0308 each refused with that code and no other. Since queue 883 (875's review, finding 2) each
+   program rust-front's own checks refused before its run (c2r-sample's verdicts `types` and `unsafety`) is built too, once
+   (rustc's checks are the same at -O): rustc must refuse it with the code of the front's line among its own (queue 883's choice,
+   ruled by the user, 2026-12-21 (decision 98); the front stops at
+   its first error); rustc building it, or failing only at its link, is the front's false refusal, a failure of the step and
+   rust-front's, not c2r's; a refusal without the front's code is a failure too. The stub test
+   (test/core/kernel/c2r-rustc-test.bash) holds the three cases. rustfmt and clippy at the same pin counted by
+   hand. Its first pass by hand (the main host, 2026-12-20, 74 programs at 3f7ec28fd): 6 refused, E0308; with the six
+   repaired all 74 compile and 73 equal ci's run, cgo-frames but for the addresses it prints.
 
 Until G1-G7 land, judges 1-3 and 5 run on every program and judge 4 on those whose Rust needs nothing missing; every other
 program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its evidence, counted per corpus, never passed.
@@ -3307,6 +3970,14 @@ Ruled by the user, 2026-12-16: K2-Q1 (a), rust-front judges, rustc 1.99.1 in the
 run classed `c2r-judge-gap` with its gap and never passed; K2-Q2 to Q12 each as recommended, as taken at 30739e161. The options
 stay below as they were put.
 
+Queue 753's and 767's decisions, 670-D46 to D54, each taken on its recommended option, confirmed by the user, 2026-12-18: D46 a
+nested function's address counted taken anywhere in the unit, a capturing one whose address leaves by return or atexit refused
+(since 777's M5 `c2r-escape`); D47 a nested name clashing with a file-scope name not yet; D48 a local named as a module static
+printed `c2r_l_NAME`; D49 one fixed precedence of the refusal causes; D50 a `null_call` arm in the computed goto's dispatch; D51
+an empty-template asm printed as nothing, no `compiler_fence`; D52 alloca as `c2r_rt`'s scoped allocator, released at every
+exit; D53 c2r applying the default argument promotions; D54 the classes left out (VLA, the wide types, setjmp, the other frame
+builtins) staying refused.
+
 1. **K2-Q1, the judge.** (a) rust-front's route (Arbace's own Rust: front, MIR, codegen, rsi's lowering, ci with musl) with no
    record, std-linked, overflow checks on, as §15.5's judges 3 and 4, widened by G1-G7 (rust-front's work, not c2r's); rustc
    1.99.1 the oracle tier's second check; (b) rustc at check time (refused by CLAUDE.md unless the user rules otherwise); (c) no
@@ -3352,6 +4023,1217 @@ stay below as they were put.
     `bin/core-kernel` (`c2r-sample`, `c2r`) and its records under `test/core/`; (b) KDS10 (a)'s `arbace/c2r/` and `bin/c2r`.
     *Recommended and taken: (a)*: D2 made c2r a core pass after KDS10; a `bin/c2r` for the kernel demo can be a thin alias later.
 
+### 15.11 Round 13's decisions (queue 799)
+
+Each taken on its recommended option, for the user to confirm; the classes left keep their reasons (§15.3,
+test/core/c2r-divergences.edn).
+
+1. **799-D1, a VLA's length.** (a) cstruct raises each variable size as a region of the declaration's `place.local`, its value
+   yielded, the declarator's form unchanged (no operation or attribute added; the lowering back to C forms unchanged);
+   (b) a new value operation before the `place.local` holding the length, its operand; (c) c2r reads the declarator's C form
+   itself, as cgo's `vla-size` does (names, constants, + - * / %). *Recommended and taken: (a)*: the length is any C expression
+   (an effect, a call), evaluated once where C evaluates it, and every pass after cstruct reads it as operations; (b) adds an
+   operation to the dialect for what a region holds; (c) is C again after the raising.
+2. **799-D2, a VLA's storage.** (a) `c2r_rt::vla`, one block a declaration, freed when the declaration runs again and at every
+   exit of the function; (b) alloca's list with a mark taken at each declaration and released when it runs again: a mark goes
+   stale when an earlier declaration's release frees past it (pr43220's two blocks in turn); (c) the blocks freed at the
+   function's exit only: vla-dealloc-1's million passes hold 2 GB; (d) a Rust array of a bound: no bound is known.
+   *Recommended and taken: (a)*: C's lifetime (an array dead when its declaration runs again, gcc's PR 19771) with no list.
+3. **799-D3, a VLA's sizeof.** (a) The block's header holds the bytes taken at the declaration, `c2r_rt::vla_size`, the
+   operand read from the `core.query`'s region; (b) a length local beside the pointer (two names a declaration, both hoisted
+   by the dispatch tier); (c) cstruct raising sizeof into arithmetic over the length's value: the value is the region's, out
+   of scope where a later sizeof stands. *Recommended and taken: (a).*
+4. **799-D4, a VLA's escape.** (a) Its pointer returned by its function refused `c2r-escape`, its address stored printed
+   (vla-dealloc-1, 20040811-1 and pr43220 store it into a volatile global and never read it after the scope); (b) both
+   refused, as an alloca block's (777's L6): three defined programs lost. *Recommended and taken: (a).*
+5. **799-D5, values VaList cannot read.** (a) A struct, a union, a vector or a 128-bit integer passed to the program's own
+   variadic function as its bytes in u64 words, read back word by word: both ends the crate's, they agree on rust-front's
+   route and natively; (b) x86-64 SysV's classification (an INTEGER eightbyte as u64, an SSE one as f64, MEMORY on the stack):
+   `next_arg` cannot follow it where registers run out midway (a two-eightbyte struct goes whole to the stack, later scalars
+   still take the registers left); (c) refused as before. *Recommended and taken: (a)*; an outside C caller of a printed
+   variadic function passing such a value is the only case it does not cover, which a whole program never has.
+6. **799-D6, 128-bit results of the overflow builtins.** (a) Operands of 64 bits or less computed exactly in `i128` or `u128`,
+   the overflow by the result's sign or range; a 128-bit operand not yet (no program of the corpora); (b) every 128-bit case
+   through `overflowing_*` pairs (a 129-bit sum's carry, a 256-bit product's high half): not built for want of a program.
+   *Recommended and taken: (a).*
+7. **799-D7, `_BitInt(N)` of N up to 128.** (a) Left `c2r-wide` with its reason (its N bits kept on every store and operation,
+   its overflow at N bits, its conversions from N bits); (b) printed as `i128`/`u128` masked after every operation, as CR4b's.
+   *Recommended: (a) this round*, (b) the next: its corpus (gcc-bitint-run, 90 programs, all refused) is outside te10, the
+   mirror and c2r-sample, and most of its programs hold wider ones too (11 hold no literal width above 128).
+8. **799-D8, a va_list that is no own object.** (a) Left `c2r-va` (pr64979's `va_list *` parameter, va-arg-13's struct member,
+   va-arg-14's static, va-arg-21's malloc'd lists, va-arg-trap-1's static); (b) a pointer to a VaList for a `va_list *`
+   parameter (pr64979 alone; a member or a static needs VaList's lifetime in a struct or a static, which Rust's VaList does not
+   allow). *Recommended: (a)*, (b) when a corpus asks for more than one program.
+9. **799-D9, the controls.** `vla-leak` (every block kept: c2r-vla.c's 2000 passes at 2000 addresses against ci's two) and
+   `va-words` (the words read back in reverse: c2r-va-words.c's two-word values swapped), each caught by the run.
+10. **799-D10, a run differing only in printed addresses.** cgo-frames.c (CR4b's sample, in c2r-sample's list) was refused
+    `c2r-vla` until this round; printed now, its run is ci's but for the `%p` lines of leaf and addr_param (Rust's frames are
+    not ci's, §15.4). (a) The class §15.4 names, `c2r-address`, built: the run's status and fault line ci's, neither a fault
+    nor a timeout, and its whole standard output ci's once every address printed in cirun's memory is one token (as fixed by
+    the review, below), a verdict `address` of its own, counted apart and never a pass of itself (a test whose own verdict
+    passes the run keeps its pass), its evidence the differing lines' count and the first pair; (b) cgo-frames.c out of c2r's
+    list (the list is cgo-sample's, shared; its other checks lost); (c) the row left differing, c2r-sample failing; (d) refused
+    at the raise when a format prints `%p` (a format is not always a constant). *Recommended and taken: (a)*; its price,
+    bounded by the review's fix: a number printed in lowercase hex that falls in cirun's heap or above it, [2^32, 2^33) as
+    `0x1` and 8 digits or [0x7f0000000000, 2^47) as `0x7f` and 10, is taken for an address; a 64-bit hash's `%#lx` (a chance of
+    about 2^-24 to fall there), a 32-bit `%#x` and a static's address (cirun's Data, 7 digits) stay `differs`.
+
+**Fixed (review).** The review of 00d2379c7 (reports/799-review.md) found three faults and one gap, each shown failing at
+00d2379c7 and passing after by its fixture or control:
+
+- *H1, the address rule hid real differences.* The kept outputs were cut to their first MiB and compared through `$(...)`,
+  which drops trailing newlines and NULs, and the token (`0x` and 8 or more hex digits) took any 64-bit value for an address:
+  bigout.c under C2R_FAULT=post-pre (its difference past the first MiB) and hash.c (an FNV-1a `%#lx`) were `address`. Now
+  `c2r_run_keep` keeps the sha256 of the whole output through `c2r_unaddr` beside the first MiB, `c2r_addr_only` compares the
+  two digests byte for byte and refuses a timeout's run, and `c2r_unaddr`'s token is an address of cirun's heap, mmap or stack
+  (crt's regions, go/arbace/crt/mem.ae) as a whole token. The runs differ as they are (cgo_same), so a differing address is
+  required. The controls hold eight planted pairs through the same functions (`control address`): a stack's and a heap's
+  address `address`; extra trailing newlines, a NUL, a 64-bit hash, a 32-bit `%#x`, a difference past the first MiB and two
+  timeouts `differs` (six of the eight fail under 00d2379c7's rule).
+- *H2, address overrode a test's own verdict.* torture-execute-mirror's return-addr.c (its reference `:o2 :differ`, the status
+  alone compared) passed before the rule and was `c2r-address` after: the mirror 90/100 at 00d2379c7, not the 91 reported.
+  test/core/c2r.ae's outcome asks arbace.c.run/result first and classes `c2r-address` only a run it does not pass.
+- *H3, a constant 128-bit argument through `...` lost its type.* arg-for's word branch passed the bare literal, bound as Rust's
+  i32 (`f(1, (__int128) 7 << 64, 5)`: "big 5" against ci's "big 7005"; `(__int128) 9` read 16 bytes from 4): it passes
+  `typed-lit`'s form now. rust-front took the out-of-range literal where rustc refuses it (overflowing_literals): a judge gap,
+  left open, for the oracle tier's rustc to catch.
+- *M1, a VLA's element aligned above 16.* `c2r_rt::vla`'s data is malloc's plus 16; valign.c's `_Alignas(32)` element is
+  refused `c2r-vla` now (ci's own VlaAlloc is 16-aligned too, so ci's "align 129" is not gcc's either).
+
+The counts after (each corpus's rows the fixes can reach rerun with `--only`: a differing or address row, a 128-bit argument
+through `...`, an aligned type): c2r-controls' 17 faults each refused by its judge, the base passing, the 8 planted pairs right;
+c2r-sample's 58 programs 46 equal, 2 both faulting, 1 c2r-address (cgo-frames.c), none differing; the mirror's return-addr.c,
+pr92904.c and pr91597.c pass, the mirror 91/100 again; te10's 931004-6.c, align-1.c and strct-pack-2.c pass, te10 148 as
+reported (it has no differing row for the rule to take).
+
+Left, the review's L's: vla-leak's fixture sees the blocks kept on re-entry, not the frees at the exits (the review's vxnest.c
+shows them freed); `sizeof(int[k++])` is not yet as a query of no constant, and `int (*p)[n]` and `&a` have the bare reason;
+va_word reads a struct's padding bytes (uninitialized to Rust, harmless here).
+
+### 15.12 K3: the brief (queue 804)
+
+K3 (doc/KERNEL-DEMO-SURVEY.md §8: the ladder, the first ten TUs in Rust booting to the same transcript) on c2r's core passes:
+doc/core/K3-BRIEF.md. It holds the boot path in Linux 7.3.8's pinned tree, the raise-only measurement of 22 TUs on that path
+under an approximate configuration (2026-12-18), and the slices with their sizes (K3-S0 to S7). It also holds the decisions
+K3-D1 to D8 (nothing taken) and the coordinator's answers to its questions K3-Q1 to Q11, read from the demo's tree the same
+night. They correct the configuration: the demo's resolved `.config` is kept on its host, so the measurement is to be repeated on
+it, with the `-E` texts regenerated and checked by their recorded digests. Nothing is built.
+
+The measurement found four gaps in Arbace's general GNU C:
+
+- three in repr/c's preprocessor: GNU's comma paste with a named variadic parameter, `,##` with no space before it, and
+  `_Pragma` of a macro-expanded operand;
+- one in the checker: a packed enum's size is 4, not gcc's 1. This is a layout bug that c2r's layout lines would carry.
+
+The note's §3.1 has their places.
+
+**The user's ruling (2026-12-19, about 07:25 UTC, relayed by main for queue 816):** "K3-D1..D8 all as recommended": D1 to D8 (a),
+with D3 (b) as K4's first slice. So: D1 a second program shape in c2r, the TU; D2 each TU-shaped fixture judged hosted by a
+harness against ci; D3 asm in C shims printed by repr/c for K3, K4 opening with `asm!` for register-operand asm; D4
+`__builtin_constant_p` by the checker's integer-constant-expression rule, classed where gcc's inlining folds otherwise; D5 the
+checker's packed enum fixed as general GNU C; D6 K3's reads from gcc's `-E` on the demo's host, regenerated and checked by
+digest; D7 `__func__` and anonymous members in c2r's core rules; D8 the brief's §5 ten, reordered by the executed set.
+
+**D5, as built (queue 816):** arbace.c.check gives a packed enumeration without a fixed underlying type gcc's narrowest type
+(doc/c/SPEC.md §12.3; gcc 15.2's c-decl.cc `finish_enum`), for the attribute after `enum` and after `}`, which repr/c's forms
+keep as the declaration's `:c/type-attrs`; packed after `}` stays off the member. The fixture is test/c/run/packed-enum.c (self-
+checking, in the essential check and AOT lists; gcc's run owed to the oracle tier). c2r's layout lines read the checker's
+`:under`, so they follow.
+
+**D7, as built (queue 816):** K3-S2's `__func__` and K3-S3's anonymous members are c2r's core rules (§15.3's bullets), each with
+a fixture in c2r-sample (test/core/kernel/c2r-func.c, c2r-anon.c: run equal to ci's) and a control in c2r-controls (func-name,
+anon-path: refused by the run judge). c2r-sample went from 58 programs (46 equal, 2 both-fault, 1 c2r-address) to 60 (48 equal,
+the same others), no other row moving. The review's fixes (reports/816-review.md): a union the path starts in makes the access
+unsafe (H1), checked by c2r against the C records; generated names past every name reachable (M1); anonymous types named by
+their container (L6); c2r-anon.c's rows for each, and the control anon-union-sibling (a member of a union's later anonymous
+struct resolved through the first: refused by the run judge).
+
+**D1, D2 and L6's rest, as built (queue 817; built as recommended, not ruled beyond K3-D1..D8):**
+- **L6's rest:** an untagged record takes the name of the typedef naming it (`typedef struct {..} T` is `T`, its anonymous
+  members' types `T__anon_0`); one a named member holds its container's and the member's (`struct {..} pos;` in `dev`:
+  `dev__pos`); one no typedef or member holds (`struct {..} x;`, a cast's) takes `anon_` and 8 hex digits of the sha-256 of
+  its C content (kind, members' names, qualifiers, types and widths, a member's record by its own name, its packing and
+  alignment; 817's review L2: no longer Java's 32-bit hash): mechanical, the same in every unit, never the checker's key.
+  Chosen over the declarator's name, which a record of several declarators (or none, a cast's) does not have once. A C tag
+  keeps its name: a generated name never takes another record's tag (L1); two records of one generated name still take `_`
+  by the order c2r registers them (the names judge refuses a cross-unit mismatch, never silent).
+- **D1 (a):** the TU shape, §15.1's bullet.
+- **D2 (a), the judge of the shape:** a TU fixture `X.c` with a hosted harness `X.main.c` beside it (main, the objects and
+  functions the TU declares and does not define, its calls of the TU's functions through their declarations). ci runs the two
+  units linked (`link-text` of both); c2r prints each in the TU shape, the harness the crate's root and the TU its module `tu`,
+  and §15.5's route runs the crate against ci's run. **The judge's crate linked the units by path, not by symbol (decision
+  49, ruled (the user, 2026-12-19): "Confirm"):** a name one
+  unit declares and the other defines was the other's item by `use` (`use tu::tu_sum;`, `use super::table;`), and a type both
+  define (the same C content: the names judge below) is the root's, because rust-front's codegen neither joined a foreign
+  declaration to the crate's own definition of its symbol (the first one met was kept: a `static mut` the harness defines
+  under `no_mangle` was declared external and read as address 0) nor emitted a `no_mangle` static reached only through another
+  unit's declaration (rustc's collector roots it). **Queue 828 retires that workaround (§15.14; awaiting the user's word,
+  decision 49 stays the user's ruling until then):** rust-front's codegen now does both (after-tags 51 and 52), so each unit's
+  undefined names are in its own extern block and link by symbol to the other's `#[unsafe(no_mangle)] pub` items, as ci and
+  the kernel link them; the shared types alone stay the root's by `use`. What the retirement cost: at 828's first commit,
+  one shape the `use` paths ran equal was refused, a TU static initialized with a pointer to a function the harness defines
+  (`int (*tu_fp)(int) = h_fn;`, an ops table naming another unit's function: "no body for", mono rooting the extern block's
+  function as an item of the crate); 828's fix round lays that pointer out as a function allocation by its link symbol
+  (§15.14 item 7, H1; c2r-tu-fnptr.c), after which no shape is known that the `use` paths ran and the symbol linking does not. The TU as the kernel holds it, its
+  extern block whole and its types its own, is printed beside (`pN.tu.rs`), round-tripped by repr/rust, and compiled only by
+  rustc in the oracle tier.
+- **The names judge:** a record both units define with the same C content (c-sig: tag, or kind and members, nested records by
+  their content, packing and alignment) is printed under the same Rust name in both, else the row's print judge refuses it
+  (`det=names ...`).
+- **The symbol judge (817's review, M4):** path linking hides the TU's external interface, so the TU as the kernel holds it
+  (`pN.tu.rs`'s forms) is compared with its C unit's external definitions: its top-level `#[unsafe(no_mangle)] pub` statics
+  and functions, with the external functions its C shim holds, against the unit's definitions of external linkage, by name
+  and kind (object or function); a difference refuses the row in the print judge (`det=symbols [:missing [:fn tu_mean]]`).
+  Control tu-nomangle (the TU's external items without `no_mangle`). The summary counts the names or symbols judge failing.
+- **Two alternatives not taken (L8):** a `const` external object is `static mut` (sound: another unit may declare it without
+  `const`), not `pub static` (read only, as gcc's .rodata; writing one is undefined in C); `__builtin_unreachable` is
+  `panic!()` in the kernel profile (§15.3 musl's abort hosted), not `core::hint::unreachable_unchecked()` (gcc's meaning:
+  undefined if reached), the checked choice while K3 runs.
+- **Fixtures** (test/core/kernel, each with its `.main.c`): c2r-tu-array.c (an extern array of no size, an extern object, a
+  typedef'd struct the harness shares after a struct of its own, so the checker's keys differ), c2r-tu-initcall.c (an
+  external array of function pointers the harness walks to its null, static functions reached only through it, a static of a
+  function pointer), c2r-tu-object.c (an extern struct object read and written, the TU's external object the harness writes,
+  a division through the kernel profile). **Controls:** tu-roots (its external objects no roots: the TU's table of
+  function pointers unprinted; the symbol judge refuses it first since 817's review, the front the harness's use after) and tu-key-name (the checker's key's name, L6's before:
+  the print judge's names). The `[T; 0]` of an extern array is in the TU's extern block, linked by symbol to the harness's
+  definition since queue 828 (c2r-tu-array.c's run reaches it; before, the judge's crate replaced it by the definition's path).
+- **S4 (K3-D4 (a)):** §15.3's `__builtin_constant_p` bullet; R8 there.
+- **S6 (K3-D3 (a)), asm on the ladder:** a function holding an asm statement that runs an instruction (census's `:asm`, not
+  every one a barrier) is C's: printed by repr/c into a C shim TU beside the Rust, one a unit (`pN/shim.c`, a pair's TU's
+  `pN/shim.tu.c`; arbace.kernel.c2r's `shim-text`), and called from the Rust through its wrapper `c2r_asm_U_NAME`, U 8 hex
+  digits of the sha-256 of the unit's path (817's review, H1: two units' static functions of one name, and a header's inline
+  one shimmed in every TU that reaches it, never one symbol), of external linkage (`T c2r_asm_U_NAME(PARAMS) { return
+  NAME(ARGS); }`), declared in the Rust's `unsafe extern "C"` block; an external function its own C symbol, no wrapper, the
+  shim keeping it external and the other unit linking it by symbol, never by path (M1). Its rung **C** (the functions'
+  column `NAME:C`, the `rust=` column S/V/U/D/C/refused and the summary's "C N", L3), its class `c2r-asm` counted as the C
+  share, never a refusal. The shim holds the unit's directives and declarations (a
+  system header's include kept, a local header's forms spliced in its include's place, so the shim reads alone), no function
+  and no object of the unit's but the shimmed ones as written (a header's inline one too) and their wrappers. **Built as
+  recommended, not ruled:** a function is shimmed when its body calls none of the unit's functions but another shimmed one
+  (in C, within the shim), names no function by address and no file-scope object, is not variadic, takes no aggregate by
+  value (the route's extern ABI lowers such a call SysV's way while ci passes the struct: 817's review M6, the ABI main's)
+  and is not `main`, and no function or object initializer of the unit takes its address (a Rust pointer would name no
+  Rust function: M2); any other stays refused `c2r-asm`, its reason naming the condition (`asm, no C shim: it calls plain,
+  the unit's, not shimmed`; L5, fixture c2r-asm-refusals.c) (its objects would need the Rust's statics exported to C: K4's,
+  or S6's next step). The
+  wrapper, not a rename, keeps the C text as written (a static inline function of a header stays one). **The judge:** the
+  shim is linked beside the Rust's lowered program in ci's batch (bin/lib/core/c2r's `ci.list`), its run judged against
+  ci's run of the C as §15.5's route; ci runs only the asm lower-asm makes C (an empty template, x87's `fsqrt` and
+  `fpatan`), so a fixture's asm is those, the kernel's (cr reads, `native_save_fl`) the oracle tier's: gcc on the shim,
+  rustc on the Rust, linked. Fixture test/core/kernel/c2r-asm-shim.c with its header c2r-asm-shim.h (an own asm, a header's
+  inline asm, a shimmed function calling another, callers in Rust) and c2r-tu-shim.c with its .main.c (each unit's static
+  `sq`, ci's `104.000 6.000 5.000`; the TU's external `tu_sq` called from the harness); controls asm-shim-args (the
+  wrapper's arguments reversed: the run) and asm-unqualified (the wrapper named by the function alone: the run).
+- **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
+  crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).
+
+### 15.13 Round 14's decisions (queue 818)
+
+Each taken on its recommended option, for the user to confirm (none is ruled); the classes left keep their reasons (§15.3,
+test/core/c2r-divergences.edn).
+
+1. **818-D1, `long double`.** ci's is x87's 80-bit extended in software (crt's `Wide` of N 80, wty `q80`, queue 522's CR3 (a)),
+   16 bytes aligned 16 as the psABI lays it out. (a) A `u128` holding its bits (the 64-bit significand with its integer bit in
+   bits 0-63, the sign and exponent in 64-79, the rest 0: x87's bytes in memory), its arithmetic `c2r_rt`'s `f80_*`, a port of
+   crt's exact paths (fpack, qun, qAddSub, qMul, qDiv, qCmp, qtrunc, fbits, WFromFloat64): each result the exact one rounded
+   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet), the integers' conversions exact up to 64 bits
+   and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
+   integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
+   constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
+   folded the same way where no special value takes part and its result is no zero (a static's initializer: complex-7's `1.1L +
+   2.2iL`), gcc's classification builtins of a long double inline as ci's builder's wide case (`__builtin_isnanl`, `isinfl`,
+   `finitel`, `signbitl`, `fabsl`), musl's `fabsl` and `copysignl` as their bit operations on the sign; (b) `f64` (CS35's old
+   rule, which ci left at queue 522: every line printing more than 53 bits differs from ci); (c) a `#[repr(C, align(16))]`
+   struct of `[u8; 16]` with the same functions (the same layout, a name instead of `u128`, and a derive on every program); (d)
+   C shims (rung C, ci's own arithmetic: no Rust in the program's arithmetic at all); (e) Rust's `f128` (binary128: not x87's
+   format, and rust-front's back end stubs it). *Recommended and taken: (a).* What it does not cover is refused `c2r-wide` by
+   its construct: a long double through a C function's `...` (printf's `%Lf`: x87's class passes it in memory, no Rust type's
+   does), a C function's long double parameter or result (musl's `sqrtl`), a conversion to a 128-bit integer, `_Float128`
+   (binary128: a second format of the same port, not built: no program of te10, the mirror or c2r-sample holds one alone). The
+   `...` case is the one the sample meets (mir/lacc's long-double-load.c and cgo-ops-builtins.c print through `%Lf`): (f) a call
+   of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with x's bits
+   copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
+   test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
+   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
+   `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
+   operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
+   ((ac + bd) + (bc - ad)i) / (cc + dd), gcc -O0's formulas without __muldc3's and __divdc3's care for infinities, SPEC §13's
+   complex-edge class on ci's side), each part's arithmetic its type's (float's in f32, an integer part's wrapping), == and !=
+   by parts, `~` the conjugate, GNU's `__real__` and `__imag__` the struct's fields (lvalues too), a conversion by parts (a real
+   value the real part, the imaginary 0; to a real type the real part; to _Bool either part nonzero), musl's creal, cimag and
+   conj (and their f, l and `__builtin_` spellings) inline as the part, the part and the negated imaginary part, its operands
+   bound once in order; (b) `[T; 2]` (no field names, the same layout, `__real__` an index); (c) rung C shims for every
+   operator. *Recommended and taken: (a).* Refused `c2r-wide` by name: a complex value through a C function's `...` or to or
+   from a C function (their SSE and x87 classes are no struct's in every case), a division of complex integers (gcc's wide
+   method, an integer division with a zero test of its own: not built), a part type wider than 64 bits other than
+   long double's. Fixture: test/core/kernel/c2r-complex.c.
+3. **818-D3, a constant expression of long double.** ci's builder emits the checker's value for any expression the checker
+   folds (build.ae's `const-node` of `:v`, build.ae:1574-1575), and the checker keeps an exact value (`:ld`) for a literal, a
+   sign and a conversion to long double only: an operation of long double constants, a comparison of them (check.ae:1702-1717)
+   and a conversion of one to another type (check.ae:2470) are folded through double. `static long double third = 1.0L / 3;`
+   holds the double 1/3 widened, where gcc folds in x87's precision (`third * 3 == 1.0L` is 1 under gcc, 0 under ci), and
+   `(long long) 1e30L` is the double's conversion. (a) c2r follows ci: the operation's `:value` as the constant, as the
+   builder takes it, for an arithmetic operation, a comparison, a conversion and `!` whose operand is a long double (the
+   review's H1: the comparisons and conversions first used the exact value); the run equal to ci's; (b) c2r computes it at
+   run time, exact to 64 bits, gcc's answer, ci's run differing; (c) the checker keeps exact values through the operations of
+   long double, ci and c2r both gcc's (a checker change, out of this round). *Recommended and taken: (a)*, with (c) owed to ci:
+   the oracle tier's gcc will show it, and the fix belongs to the checker. When after-tag 58 moves ci's constants to f80, c2r
+   moves with it: it takes the checker's value wherever ci's builder does, so the exact value is read where `:value` is now
+   (f80-folded and num.arith's fold, as a literal's exact decimal is). Controls
+   `f80-fold` (an arithmetic operation at run time: c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's) and
+   `f80-fold-cmp` (a comparison, a conversion or `!` at run time: its `c cmp` and `c int` lines differ).
+4. **818-D4, the classes left this round.** `_BitInt` stays `c2r-wide` (799-D7); `_Float128` and the decimal types stay
+   `c2r-wide` with their reasons (torture-execute's only one left besides 990413-2's shimmed `sqrtl` is pr80692's `_Decimal64`).
+   c2r-vla's rest and c2r-va's rest but 818-D5's are round 15's, each refusal naming its construct (fixtures
+   test/core/kernel/c2r-vla-refusals.c and c2r-va-refusals.c, refused by their reasons):
+   - *c2r-vla* (the hosted profile; the kernel profile refuses every VLA and alloca, 817's rule, unchanged): a VLA member of a
+     structure (GNU's: 20020412-1, 20040308-1, 20070919-1, align-nest, pr82210; its members' offsets computed where the
+     definition stands, ci's dynamic members, which a `#[repr(C)]` struct cannot hold: the options are a byte buffer with
+     offsets computed at run time, or no Rust struct at all), a pointer to a VLA and a VLA parameter (pr22061-1, -3, -4: its
+     stride the VLA's size, a value computed at the function's entry; cstruct keeps its length only in the declaration's tag,
+     not as a region c2r could print: a cstruct change first), a typedef's VLA (its length evaluated at the typedef, no region
+     either), and a static VLA, now refused as the program's error (a constraint of C23 6.7.7.3p2, C11 6.7.6.2p2, which ci's
+     checker accepts: owed to ci, not to c2r). The refusal of a VLA as a type names its constructs (a structure's member, a
+     pointer to one, a parameter's, a cast's). A VLA a GNU nested function names refuses its function's tree (921017-1, an
+     error before: the nested functions' statics typed it outside any function's refusal).
+   - *c2r-va:* a va_list in a struct (va-arg-13), in a static (va-arg-14, stdarg-1's `gap`, va-arg-trap-1), in the heap
+     (va-arg-21), a static `va_list *` (stdarg-1's `pap`). ci's va_list is a `void *` (8 bytes, doc/c/SPEC.md §7.9) and
+     Rust's `VaList` is no such object (a lifetime, and its size the target's `va_list`'s): the options are (a) the VaList's
+     bytes kept in the object (a struct's, a static's) and read back through a pointer, which needs VaList's layout pinned,
+     or (b) a struct's va_list member a VaList member (the struct no longer ci's layout, its layout line refused). Round 15's,
+     *(a) recommended* once the layout is known. The promotions-undefined types (`va_arg (ap, char)`, `short`, `float`)
+     appear in no program of te10, the mirror or c2r-sample: ci reads the slot's low bytes (build.ae's va-arg: a place of the
+     type at the slot), gcc's build of the same call traps when reached (gcc/gimplify.cc's gimplify_va_arg_expr), so a rule
+     would follow ci against gcc; left
+     refused until a program asks.
+5. **818-D5, a va_list behind a pointer.** A `va_list *` parameter or local (by its declared type as written, `(* va_list)`,
+   as 799's va_list objects) is a `*mut core::ffi::VaList`; a va_list's address `&raw mut ap`; va_arg through it the
+   pointee's `next_arg` (the caller's list advanced by its callee's reads, as C shares it: pr64979); a read through it the
+   pointee's clone; another pointer given to a `va_list *` parameter cast to it, as C converts it (pr64979's
+   `(va_list *) (void *) &ap`, a null pointer tested). Refused c2r-va: va_start and va_copy through the pointer (an
+   assignment through a raw pointer drops the VaList there, which may hold none; va_copy is parse.ae's `dst = src`, so the
+   refusal is the store's: a VaList stored into a place that is no own va_list object, the review's M1, and one stored into
+   an object holding no VaList, an array of va_list's element, L6), a function with a `va_list *` parameter
+   taken as a value (its pointer type would not be the definition's). Options: (a) this; (b) the va_list object's bytes
+   behind a `*mut *mut c_void`, the callee rebuilding a VaList from them, which needs VaList's layout pinned (D4's (a));
+   (c) leave it refused. *Recommended and taken: (a).* Fixture test/core/kernel/c2r-va-pointer.c (refused c2r-va at
+   6646f82b4, equal to ci now); control `va-ptr-copy` (va_arg through the pointer a clone's, the caller's list never
+   advanced: the run differs).
+6. **818-D6, `__builtin_classify_type`.** The three programs long double freed (20040709-1, -2, -3) ask gcc's type class of
+   an operand. (a) The operand's C type, from the operation producing it (a literal's its `:c.lit-type`, the review's H2; an
+   operand of no C type refused by name), classed as ci's builder classes it (build.ae's `__builtin_classify_type`: the type
+   decayed, an enum its underlying integer's class 1, `_Bool` 4, a floating type 8, a complex 9, a pointer 5, a structure 12,
+   a union 13, anything else -1), the operand never evaluated (one with an effect refused, not dropped); (b) the class from
+   the operand's Rust type, which cannot tell `_Bool` from `unsigned char` (both `u8`) nor an enum from its integer; (c) leave
+   it not yet. *Recommended and taken: (a).* gcc promotes an expression operand as an argument of `...` (its manual, Other
+   Builtins): an enum and `_Bool` are int, class 1. So `_Bool`'s 4 is ci's difference from gcc (build.ae:2037), owed to ci's
+   builder and shown by the oracle tier's gcc (c2r-classify.c's first line reads `1 1 1 1 8` under gcc, `4 1 1 1 8` under
+   ci); an enum agrees. Fixture test/core/kernel/c2r-classify.c (not yet at 2b7922ce3, equal to ci now); control
+   `classify-bool` (`_Bool` an integer's 1: gcc's answer, which the run judge against ci refuses).
+7. **Left for the oracle tier and later rounds (the review's L1, L2).** A refusal's reason is keyed by the function's C name:
+   two trees' nested functions of one name (p3/vla-nest4.c's `size`) share one row, and such a program is not translated
+   before 818 either (the name defined twice, not yet). A va_list's address taken where va_start does not dominate it
+   (`va_list *p = &ap; va_start (ap, n);`) prints `&raw mut` of an unassigned VaList: rust-front runs it, rustc refuses it
+   (E0381); refusing it needs a dominance test c2r does not have, so it is owed to the oracle tier's rustc. The refusal
+   fixtures pin each refused function's reason (`c2r-expect:` lines c2r-sample checks, with a planted negative control: the
+   review's M2).
+8. **The runs owed to the main host** (the oracle tier, at its pins), at this round's tip:
+   - rustc: the step `c2r-rustc` (§15.5's judge 6, queue 875) runs it over c2r-sample's programs, c2r-ldouble.c, c2r-complex.c,
+     c2r-va-pointer.c and c2r-classify.c among them; `bin/core-kernel c2r-rustc --only LIST` over LIST, the 58 programs that moved
+     (the counts below). No `RUSTC_BOOTSTRAP` (c_variadic is stable since 1.99.0, §15.3) and Alpine's target triple, not
+     x86_64-unknown-linux-musl, as this item first had it. Still by hand: the review's p2/va-uninit.c, expected E0381.
+   - gcc (the oracle tier's x86-64 gcc), `gcc -std=gnu23 -O0 F.c -lm` and the same at `-O2`, each run compared with ci's:
+     c2r-ldouble.c (the `third`, `t*3==1`, `c cmp`, `c int`, `c dbl`, tie and `fabs nz` lines: D3), c2r-complex.c (the
+     `1/0` line, libgcc's `__divdc3`), c2r-classify.c (`_Bool`'s 1: D6), c2r-vla-refusals.c (an error at `static int a[n]`),
+     and the torture rows complex-6, complex-7, conversion, ieee/inf-1, inf-2, pr39228, 20030914-1, ieee/copysign1, -2 and
+     ieee/fp-cmp-8l.
+
+Round 14's counts (queue 818, from 720bd68e3): torture-execute's te10 148 → 150 of 154 (complex-6 and 20030914-1; left
+20020412-1 `c2r-vla`, bitfld-5 not yet, frame-address and va-arg-pack-1 `c2r-frame`); the mirror 91 → 96 of 100 (complex-6,
+conversion, ieee/inf-1, inf-2 and pr39228; left 20031003-1 both faulting, an out-of-range conversion, pr51447 `c2r-unraised`,
+pr64242 and pr84521 `c2r-setjmp`); c2r-sample 68 programs, 54 equal to ci → 75, 58 equal (the seven fixtures, three refused
+by their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1434, `c2r-wide` 60 → 2 (pr80692's `_Decimal64`,
+990413-2's shimmed `sqrtl`), not yet 61 → 61, `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), `c2r-vla` 8
+→ 9, error 2 → 0 (ieee/fp-cmp-8l translated, 921017-1 refused `c2r-vla`), each of the 58 programs that moved to translated
+judged equal to ci's run.
+
+### 15.14 rust-front's statics across units (queue 828, after-tags 51 and 52)
+
+Each taken on its recommended option, for the user to confirm (none is ruled). rust-front's codegen (arbace/rust/back/codegen.ae's
+`alloc-sym!`) kept the first static it met for a symbol, gave every static `internal` linkage, emitted only the statics a body
+named, and build-run found a static by its name alone (`fix-static`; mono's `:statics` keyed by name, the last of a name
+kept). So a crate of two units linked by symbol read address 0: the harness's extern `tu_total` declared and never joined to
+the TU's definition (c2r-tu-object.c), a static named only in another's initializer `external global [0 x i8]` (817's review
+t4, `int *tu_px = &tu_x;`, and s1b), the kernel's `LIST_HEAD` self-reference and ops tables likewise; and two modules'
+`STR_0` became one symbol holding the first one's bytes.
+
+1. **828-D1, a symbol's definition wins over its declarations.** A static of the crate's extern block (`unsafe extern "C" {
+   static mut X: T; }`) is a declaration (`@X = external global [0 x i8]`), never defined from another static's value found by
+   its name; the crate's definition of the same symbol replaces that declaration whenever codegen meets it (rustc predefines
+   every static of the unit before any body, and a foreign item's `get_static` finds that global by its symbol). Options: (a)
+   this, in codegen, by symbol; (b) build-run resolving a foreign item to the crate's definition of its link name before
+   codegen (one place, but a second resolution beside codegen's, which meets the same symbol from std's bodies too); (c) keep
+   the first static met and keep linking by path (decision 49). *Recommended and taken: (a).* Control `rf-static-first` (the
+   first one kept: c2r-tu-object.c's `tu_total` declared, the run faults at address 0).
+2. **828-D2, every static a root.** rustc's collector roots every static of the crate, whatever its visibility or attributes
+   (rust-src 1.99.1, compiler/rustc_monomorphize/src/collector.rs:1650-1654, RootCollector::process_item: each
+   `DefKind::Static` a `MonoItem::Static`); a static with an extern indicator or `#[used]` is reachable
+   (compiler/rustc_passes/src/reachable.rs:433-456, has_custom_linkage), so static_visibility never internalizes it
+   (compiler/rustc_monomorphize/src/partitioning.rs:779-800). (828's first commit rooted only the statics an extern indicator
+   names and said that was the collector's rule; it was narrower, and a `#[used]` static nothing names was dropped: the
+   review's M3.) With no record (c2r's route, build-run's record-less run), every static of the crate but an extern block's
+   is laid out from its own value (the run's CTFE of its body, `:static-value`) into the allocations of the crate's last body
+   (`*root-statics*`, marked `:root`), and codegen defines each after that body, so after every body has named what it names
+   (a foreign declaration of a root's symbol met first, D1's case); a root neither exported nor `#[used]` whose value the CTFE
+   cannot give is left out (internal and named by nothing, it is unobservable; rustc would evaluate it, and its E0080 is
+   not Arbace's to invent), an exported one so is refused by name (item 7, H2). Options: (a) rustc's whole rule, as now; (b)
+   828's first rule, extern indicators alone (smaller, but 831's `#[used]` and `#[link_section]` statics, which only a section
+   names, would be dropped); (c) a module-level form of roots (`mir/roots`) codegen reads apart from the bodies, so that the
+   roots do not ride the last body of `:order` (the review's L9: if that body ever dropped out of the module the roots would go
+   with it; with no record a refused body refuses the module, so it cannot happen today, but a record's run would meet it);
+   (d) roots in a run with a record too (the record's statics carry no value for a static no body names: no CTFE there, and
+   build-run's `:static-value` is the record-less run's; large, proposed for filing). *Recommended and taken: (a)*, with no
+   record only, the carrier the last body (c) left for when a record's run roots.
+3. **828-D3, external linkage.** A static `no_mangle` names, or `#[used]`, is emitted `@X = global`, not `internal`, as
+   rustc's static_visibility leaves a reachable static uninternalized (partitioning.rs:779-800; reachable.rs:433-456); the
+   crate's other statics stay `internal` (rustc's Visibility::Hidden, then internalized). Mono's `:static-defs` carry
+   `:export`, in both modes since the fix round (item 7, main's (b)). Not as rustc: an immutable static is `global`, never
+   `constant` (rustc's codegen_static marks a non-mut Freeze static constant; build-run's record-less values carry no
+   mutability, which predates 828, and c2r prints every external object `static mut`: the review's L3, for main);
+   `dso_local` is not printed (rustc's should_assume_dso_local for an executable's own statics, mono_item.rs; check.ae's
+   comparison drops linkage); `export_name` gives no external name (the symbol stays the mangled one, which predates 828; c2r
+   never prints `export_name`: the review's L4, for main). Options: (a) this, exported or `#[used]` external and every other
+   static internal; (b) every crate static external and hidden (simpler, a C unit could then bind a symbol rustc keeps
+   internal, which hides a missing `no_mangle`); (c) rustc's whole rule, `constant`, `dso_local` and `export_name`'s name
+   included (L3 and L4: the values' mutability and the symbol's name, beyond this round). *Recommended and taken: (a)*, (c)'s
+   parts proposed for filing. Control `rf-export-internal` (every no_mangle static internal: the run equal, the link judge
+   refuses it).
+4. **828-D4, a static by its def path.** A built body carries each static allocation's def path (`:alloc-statics`, as
+   def_path_str writes it: `tu::tu_x`), a static's value's relocation carries it (`:path`), and build-run finds the static by
+   it before its name (mono's `:static-defs`: every static by its path, marked `:export` or `:extern-block`); an allocation's
+   text keeps its name as before (rustc's dump prints `static: tu::tu_x`: changing the text, which the rust crop's records
+   would see, is left to a round that reruns them). Options: (a) this side map; (b) the text's name the def path (closer to
+   rustc's dump, but every record's MIR text judged again); (c) names kept, a crate with two statics of one name refused.
+   *Recommended and taken: (a).*
+5. **828-D5, the link judge.** One module's run cannot see a symbol's linkage, so a new judge reads rust-front's module: each
+   `#[unsafe(no_mangle)]` static of the printed crate is a definition of external linkage in `pN.ours.ll` (bin/lib/core/c2r's
+   `c2r_link_bad`), checked after a run that passes or is classed (equal, both-fault, address); a failure is the row's
+   `run=link` (the summary's "differing or refused", the corpus judge's `c2r-front`), its evidence the statics (`tu_x internal
+   global`, `tu_seen declared only`, `tu_ops absent`). Options: (a) this; (b) a C shim of the fixture reading the Rust's static
+   by symbol, the run then seeing it (S6 refuses a shim naming an object today); (c) the symbol judge's (M4), which reads the
+   printed text only and cannot see codegen. *Recommended and taken: (a).*
+6. **The judge's crate links by symbol** (§15.12's D2): translate-pair's `use`-path imports removed; decision 49's workaround
+   retired, awaiting the user's word. Fixtures (test/core/kernel, each with its `.main.c`): c2r-tu-addr.c (817's review t4, its
+   run2/judge/p3/p3.ours.ll:19-20 shape: a static reached only through another's initializer), c2r-tu-hidden.c (s1b: a const
+   external object, an internal static whose address an external one holds, written through it), c2r-tu-listhead.c
+   (`LIST_HEAD`'s self-reference, an ops table of static functions behind an external pointer, a `no_mangle` static only the
+   harness names, the harness's counter the TU declares). Each faults at address 0 at 0376489d1 (c2r-tu-object.c too, linked
+   by symbol) and runs equal to ci at queue 828. The controls `rf-static-first` and `rf-export-internal` are rust-front's: the
+   fixture raised unfaulted, the fault planted in codegen for that program alone (`RF_FAULTS=pK=NAME`, read by
+   arbace.rust.back.check's `emit-mono`, and since the fix round by build-run's `batch-main` too).
+7. **828's fix round (its review: ready with fixes).** None of these is ruled either.
+   - **H1, a foreign function's pointer in a static's value.** Mono rooted every function a static's initializer reifies,
+     an extern block's function too, which has no body: its name nil in `:order`, build-run's "no body for " with nothing
+     after it (arbace/rust/front/build_run.ae's `body-form`). The extern block's function is no mono item (rustc's
+     should_codegen_locally is false for a foreign item, collector.rs:1075-1080), as mono's walk of the bodies already drops
+     it; its pointer in a static's value is CTFE's function allocation by its link symbol (`fn-ptr-symbol`), which codegen's
+     `:fn` allocation declares when the module lacks it. Fixture c2r-tu-fnptr.c (the review's q3: `110 5 5 5`, `112 102`),
+     refused at 828's first commit; the review's r8m, r8a and r8b at rust-front's base too.
+   - **H2, a crate static with no value.** With every local static in mono's `:static-defs`, build-run found one whose value
+     the CTFE could not give and codegen declared it `external global [0 x i8]`: a read of address 0, where the base refused
+     by name ("no static a::D in the record"; the review's r5b, `&dyn T` statics, and r9). Now a static of the crate (its
+     allocation's `:crate-static`, its path) that no body's allocation defines by the module's end is refused, "no value for
+     static a::D" (codegen's `static-refusal`, emit-mono's), never declared as another unit's: rustc's CTFE evaluates every
+     static and never declares one of its own crate. Options: (a) this, at the module's end (a static declared by one body and
+     defined by another stays right); (b) build-run throwing in `fix-static` when a static has no bytes and no CTFE value
+     (earlier, but a record's run whose body lacks a static's bytes another body defines would be refused wrongly); (c)
+     codegen refusing each `:static` allocation of the crate without bytes (the same as (b)). *Recommended and taken: (a).*
+     Control `rf-static-novalue` (build-run losing every crate static's value: refused by the front by name; without the
+     rule, the run's address-0 fault).
+   - **M1 and L5, two definitions of one symbol.** Codegen kept the first definition and dropped a second silently (two
+     modules' `#[no_mangle] static G`: both read the first's value; a TU's `int g = 1;` and the harness's `int g = 2;`). Now a
+     static's definition meeting another static's definition of its symbol (another `:def`), or a function the module
+     defines of that symbol, is refused, "symbol G already defined", as rustc's predefine_static fails define_global
+     (rustc_codegen_llvm/src/mono_item.rs:27-45, SymbolAlreadyDefined); the same static met again stays one. Control
+     `is-dup-def` (c2r-tu-dupdef.c, the review's q1, as it is: refused by the front; merged, the run would differ). ci's
+     side, which links the two units' `g` (after-tag 87), is not this rule's.
+   - **M2, D4's control.** c2r-tu-samename.c (the review's q2 and q8: internal objects and string literals whose names the
+     harness's share, and a root whose initializer names one of them) runs equal; control `rf-static-name` (the def path
+     ignored when a name is known, the review's mutant MC: the run differs).
+   - **Main's (b) and (d), one rule for both modes.** With a record, build-run's statics were the record's by their last
+     segment and mono's `:statics` by name, the last of a name kept: two modules' statics of one name became one, and a
+     `no_mangle` static was `internal`. Now mono's `:static-defs` by def path join the statics in both modes, so a record's run
+     finds a static by its path first and gives an exported one external linkage, as the record-less run does. Roots stay the
+     record-less run's (item 2's (d), large: proposed for filing).
+   - **The link judge** (item 5) finds a `no_mangle` static past other attributes (`#[used]`) and of any visibility
+     (`pub(crate)`) (M4), reads `@"NAME"` and `dso_local` as LLVM writes them (L2) and prints its findings with no trailing
+     comma (L1); c2r-controls plants its inputs (c2r_link_controls: each of those found or passed).
+   - **D1 and D2 depend on each other (L6).** A declaration met after the crate's definition of its symbol would replace it
+     (the review's mutant MA) were the roots not defined after the last body: a root defines over the declaration again, so
+     codegen's guard against a declaration replacing a definition is untested and redundant today, kept for a module whose
+     roots do not come last (item 2's (c)).
+
+### 15.15 K3-S5: the attributes and the unit as its own crate (queue 831)
+
+None of these is ruled: each is taken on its recommended option, for the user to confirm. Before 831 c2r printed no GNU
+attribute: c2r-attrs.c's Rust at 828's tip carries no section, no `#[used]` (keep_me and tu_initcall, which no function reads,
+were not printed at all), no inline hint, no `-> !` (tu_stop), and nothing for `weak` or `alias` (hook_alias absent).
+rust-front's expander refused `global_asm!` ("expand: no macro global_asm"), its codegen gave no section and no function
+attribute, and `export_name` kept the mangled symbol (828's review, L4).
+
+1. **The attributes, as c2r prints them** (K3-BRIEF §4, KDS §4.6-§4.7). c2r reads every place the checker keeps a declaration's
+   GNU attributes (`:c/attrs`, `:c/decl-attrs`, `:c/after-attrs`, ... as arbace.c.check's attr-items), each name's
+   declarations merged (gcc's duplicate_decls): `section("S")` `#[unsafe(link_section = "S")]` on a static or a function;
+   `used` on an object `#[used]`, and the object a root as an external one is (gcc keeps it though nothing names it);
+   `noinline` `#[inline(never)]`, `always_inline` `#[inline(always)]`, `cold` `#[cold]`; `noreturn` (or C11's `_Noreturn`) on
+   a void definition `-> !`, but for one whose end c2r finds reachable, with a return statement, or printed as §15.2's
+   dispatch (C: undefined, gcc warns), printed as before without it (831-D6 below); `weak` and `alias`
+   through one `global_asm!` item of the unit (item 2). External definitions keep `#[unsafe(no_mangle)]` (K3-S1).
+   `export_name` is never printed: c2r prints an external item under its C name, and an asm label (`int x asm("y")`) is not
+   in the checker's entries c2r reads (left for filing). A function's `used` (rust has `#[used]` for statics only) is not
+   printed.
+2. **831-D1, weak and alias through `global_asm!`.** A weak definition is `.weak NAME`, an alias's declaration `.globl A` and
+   `.set A, T`, all in one `core::arch::global_asm!(...)` at the unit's end, each NAME and T a symbol the unit defines under
+   its C name (no_mangle); one of internal linkage (a mangled symbol) is not yet, the program's `(attributes)` cause. A hosted
+   program (one unit) prints no `.weak` (its weak definition is its symbol's only one) and no alias that none of its
+   functions calls. Options: (a) this; (b) `#[linkage = "weak"]` (unstable, feature `linkage`; the kernel's Rust does not use
+   it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
+   addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's. **Changed by 831's fix round (H1),
+   item 11:** `.weak NAME` before a no_mangle definition of NAME is an error in rustc's LLVM, so a weak function is now
+   defined under `__c2r_weak_NAME` and NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`.
+3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
+   writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn, and since
+   the fix round (item 11) bind and fnattrs, for unattributed items too; what the
+   printing did not matter, so a fault dropping one is seen), and bin/lib/core/c2r's `c2r_attrs_bad` checks them after a run
+   that passes or is classed: the object's facts in a skeleton of rust-front's module (`c2r_attrs_skeleton`: each definition
+   a label of one byte in its section, `.globl` or `.weak` by its linkage, an alias `.set`, the module's `module asm` lines
+   as they are), assembled by Arbace's assembler (`bin/repr-asm object`) and read back by arbace.asm.elf (`object-dump`):
+   a symbol's section, its binding (STB_WEAK), an alias global at its target's section and value; the function attributes
+   on the module's `define` (no object carries them); `-> !` in the printed text. A failure is the row's `run=attrs` (the
+   corpus judge's `c2r-front`). No host tool. Options: (a) this; (b) an object of the whole module (Arbace has no LLVM code
+   generator to x86 machine code; large); (c) the printed text alone (cannot see codegen: rust-front's faults would pass).
+   *Recommended and taken: (a)*; the main host owes the oracle's view (item 10).
+4. **831-D3, `global_asm!` in rust-front.** The expander leaves no item for it (rustc's `ItemKind::GlobalAsm`, which the
+   MIR does not hold); mono reads the root file's `global_asm!` string templates in order (`:global-asm`; since the fix
+   round (M5) as tokens, item 11), build-run passes them (`mir/module-asm`) and codegen writes them
+   as `module asm` (rustc_codegen_ssa's codegen_global_asm). ci's lowering (arbace.cpp.lower's `module-asm-symbols`)
+   applies the symbol directives an assembler would: `.weak X` X's definition weak, `.globl A` with `.set A, T` an alias of
+   the function T (an `llvm/alias`, lowered to C's alias attribute); any other line is refused as before ("module asm").
+   Options: (a) this; (b) the template parsed into an item carried through lowering and HIR (rustc's own path; the front's
+   HIR records would then hold GlobalAsm items). *Recommended and taken: (a)*, (b) proposed for filing.
+5. **831-D4, rust-front's attributes.** `#[unsafe(link_section = "S")]` and `#[unsafe(export_name = "S")]` keep their
+   string (mono's local-attrs, `link_section=S`, `export_name=S`, from the literal lowering keeps); a static's and a
+   function's section is codegen's `section "S"`; `#[inline(never)]`, `#[inline(always)]` and `#[cold]` codegen's
+   `noinline`, `alwaysinline` and `cold` (rustc_codegen_llvm's from_fn_attrs); an `export_name` item's symbol is its name
+   (rustc's symbol_name; 828's review L4). Not as rustc: no `noreturn` on a `-> !` definition, `inlinehint` for `#[inline]`
+   never emitted (rustc's at opt-level 0 too), and a `#[used]` static stays external as 828-D3 made it (rustc: reachable,
+   hidden visibility). Options: (a) this; (b) also the attributes rustc derives (noreturn, inlinehint, nounwind; codegen's
+   comparisons with rustc's IR drop attributes today). *Recommended and taken: (a).* Since the fix round: a `#[used]`
+   static is in the module's `@llvm.used` (rustc's USED_LINKER, rustc_codegen_llvm's add_used_global; M3), and from edition
+   2024 `no_mangle`, `export_name` and `link_section` without `unsafe(...)` are refused as rustc refuses them (L6; rustc's
+   rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, `unsafe_since: Some(Edition2024)`): expand's "unsafe attribute
+   used without unsafe".
+6. **831-D5, the unit as its own crate.** A pair's `pN.tu.rs` (`:tu-forms`, K3-S1's "the TU as the kernel's crate holds
+   it") is now a crate, not a module: a library `#![no_std]`, the TU's items at its root with the kernel profile of c2r_rt,
+   no panic handler (KDS §6.1: one hand-written demo object holds it for every TU). The judge's crate (the harness's root
+   with `mod tu`) selects its handler by the TU shape: when its units name `panic` (the kernel's panic(), defined as the
+   harness's stand-in or declared), the handler is the demo's, `panic(b"c2r: a Rust panic\0".as_ptr() as *const _)`; else
+   musl's abort as before. Options: (a) this; (b) each TU's crate its own handler (one crate links, two do not: rustc's
+   duplicate lang item, and vmlinux would hold several); (c) the handler in the TU crate behind a cfg. *Recommended and
+   taken: (a).* The handler judge (since the fix round, after-tag 128, `c2r_handler_bad`): a crate with the demo's handler
+   (pN/handler.txt, its argument, which the stand-in writes to its standard error) whose Rust run ends abnormally, by a
+   signal's status (128 and above, a timeout) or by a status ci's run does not have, holds that text in its standard error
+   (c2r_run_keep keeps it), else `run=handler`: whatever the status, not 134 alone (a handler exiting 1 is caught). The
+   handler is chosen only for a function named panic (L1: an object `panic` leaves musl's abort). Its limit (L2): a harness
+   that aborts by itself, both runs 134 and no panic, is taken for a handler not reached (no such harness in the sample). Fixture
+   c2r-tu-panic.c with its harness's stand-in writing its argument to standard error: ci's run aborts in the TU, the Rust's
+   in the stand-in, both alike (c2r-both-fault); 828's handler (musl's abort, what the control tu-panic-abort prints)
+   never reaches the stand-in, the run's status the same.
+7. **831-D6, a noreturn function that may return.** Options: (a) printed without `-> !` and no fact (the corpus's programs
+   whose noreturn function c2r cannot prove diverging stay translated); (b) not yet, the function's cause (stricter, but a
+   hosted program's run would no longer judge it); (c) `-> !` with an `unreachable_unchecked()` at the end (C's undefined
+   behavior made Rust's). *Recommended and taken: (a).* The same holds for a noreturn function that is not void
+   (`__attribute__((noreturn)) int f(void)`; gcc warns): no `-> !` and no fact, a Rust function returning its type (the
+   review's L4).
+8. **831-D7, a shim naming an external object** (K3-S6, main's note on 828's (e)). A function held in C (an asm statement
+   that runs an instruction) was refused when it named any file-scope object ("it names the file-scope object X"). Since
+   828 a TU-shaped unit's external object is the Rust's `#[unsafe(no_mangle)] pub static mut`, so the shim declares it
+   `extern` (its definition's form, no initializer; shim-text's OBJS) and links it by symbol: one object for the shim's
+   asm, the Rust and the harness. An internal object, or any object of a hosted program (its statics mangled), is still
+   refused. Options: (a) this; (b) the object passed to the shim's wrapper by address (no symbol needed, internal objects
+   too, but the function's C text changed); (c) keep the refusal. *Recommended and taken: (a)*, (b) for internal objects
+   later. Fixture c2r-tu-shim-obj.c (refused at 831's first commit, `3.000 7.000 49.000 4.000` now); control
+   shim-obj-static (the shim's object a static of its own: the run differs).
+9. **Fixtures and controls.** c2r-attrs.c (with c2r-attrs.main.c: `4 40 9 12`, the alias called by its own symbol) and
+   c2r-tu-panic.c join c2r-sample's list (and item 8's c2r-tu-shim-obj.c). Controls, each the fixture faulted and caught: attr-section, attr-used,
+   attr-noinline, attr-always-inline, attr-cold, attr-weak and attr-noreturn (c2r's, the attributes judge), attr-alias (the
+   run: the harness's hook_alias defined nowhere, cirun's "undefined function hook_alias"), rf-section and rf-fn-attrs
+   (rust-front's codegen, the attributes judge), rf-module-asm (rust-front's, the run likewise), tu-panic-abort (the handler
+   judge).
+10. **Owed by the main host (the oracle tier), as commands.** That rustc accepts these programs, links them with their shims and
+   runs them as ci does is the step `c2r-rustc`'s since queue 875 (§15.5's judge 6); the facts of the objects below stay by
+   hand. From the checkout's root, after GT7, with c2r-sample's work of the
+   fixtures (`bin/core-kernel c2r-sample --only L`, L listing c2r-attrs.c, c2r-tu-panic.c, c2r-tu-shim-obj.c and
+   c2r-tu-once.c), each fixture's id `N=$(awk -F'\t' -v f=test/core/kernel/c2r-attrs.c '$1 == f {print $2}' $cw/c2r.tsv)`:
+
+   ```
+   root=$PWD; . bin/lib/tmpdir.bash; . bin/lib/repr-rust/rustc-pin.bash; rustc_pin_path   # exports ARBACE_RUSTC
+   $ARBACE_RUSTC -vV          # expected: release 1.99.1 and its "LLVM version:" line, to be recorded as the pin's LLVM
+   cw=$root/.tmp/core-kernel/c2r; o=$root/.tmp/c2r-owed; mkdir -p $o
+   F="--edition 2024 -Copt-level=0 -Ccodegen-units=1 -Cpanic=abort"
+   # (a) the unit as its own crate (D5), then the judge's crate beside it
+   $ARBACE_RUSTC $F --crate-type lib --crate-name tu --emit obj,llvm-ir,link -o $o/libtu.rlib $cw/rs/$N.tu.rs
+   readelf -sSW $o/tu.o        # expected: .init.text, .init.data, .initcall6.init; tu_initcall and keep_me present;
+                               # hook STB_WEAK at __c2r_weak_hook's value; hook_alias STB_GLOBAL at the same value;
+                               # keep_me's and tu_initcall's sections SHF_GNU_RETAIN ("R", #[used]: llvm.used)
+   grep -E '^define .*@(slow_add|rare|_R.*quick|init_fn)\(' $o/tu.ll   # expected: noinline, cold, alwaysinline, section
+   $ARBACE_RUSTC $F --crate-type bin --extern tu=$o/libtu.rlib --emit obj,llvm-ir -o $o/$N.o $cw/rs/$N.rs
+   # (b) H1: 01176e23f's printing (git show 01176e23f's c2r, its pN.rs: `#[unsafe(no_mangle)] pub fn hook` and
+   # global_asm!(".weak hook")): expected an error naming "hook changed binding to STB_GLOBAL" (MCELFStreamer.cpp:168-177);
+   # this tree's printing (export_name __c2r_weak_hook, `.weak hook`, `.set hook, __c2r_weak_hook`): accepted, (a)'s readelf
+   # (c) the shim's object (K3-S6, D7): the C shim compiled and linked with the Rust object, one tu_scale
+   gcc -c -O0 -o $o/shim.tu.o $cw/$N/shim.tu.c && readelf -sW $o/shim.tu.o | grep tu_scale   # expected: UND (extern)
+   # (d) export_name's ui tests, the rows that may move (rust-front-essential, rsi-check):
+   #   tests/ui/attributes/mixed_export_name_and_no_mangle.rs and mixed_export_name_and_no_mangle-2.rs
+   ```
+
+   And the review's: `rustc --edition 2024 --crate-type lib -Copt-level=0 -Ccodegen-units=1 --emit obj,llvm-ir pN.tu.rs`,
+   then `readelf -sSW pN.tu.o`, for each TU fixture (c2r-tu-once.c's two flags in .data.once, local, each its own).
+11. **831's fix round.** The review (ready with fixes, one High) moved no recorded row; each finding has a control that
+   fails at 01176e23f and a mutant that is caught (c2r_faults; c2r_attrs_controls and c2r_handler_controls' planted runs).
+   - **H1, the weak route.** LLVM's AsmPrinter (llvm-project 23.1.5, llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp) emits the
+     module asm first (doInitialization, :529, the module's inline asm :612-627), then each function (emitFunctionHeader
+     :1016 calls emitLinkage :1041), then the global variables (doFinalization :2912-2914, emitGlobalVariable then
+     emitLinkage); emitLinkage gives an external symbol MCSA_Global (:749-750), and MCELFStreamer (llvm/lib/MC/
+     MCELFStreamer.cpp:168-177) refuses MCSA_Global on a symbol whose binding is set and not STB_GLOBAL ("NAME changed
+     binding to STB_GLOBAL", .local included). So item 2's `.weak hook` before a no_mangle `hook` is refused by rustc's LLVM.
+     The skeleton now has LLVM's order (asm, functions, globals, aliases); Arbace's assembler refuses `.globl` of a symbol
+     bound weak or local, as MC does (arbace/asm/obj.ae; test/asm/obj-err/weak-globl.s and local-globl.s, their
+     diagnostics hand-derived); a weak function is defined under `__c2r_weak_NAME` (`#[unsafe(export_name = ...)]`) and
+     NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`; an alias of a weak function `.set`s to its definition, as gcc's
+     alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
+     unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
+     calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
+     attr-weak-nomangle (01176e23f's printing: the skeleton not assembled). ci's lowering (module-asm-symbols) follows ELF's
+     rules (L3): `.globl` after `.weak` refused, `.globl` or `.weak` of an internal definition not yet, `.set` of a symbol
+     neither `.globl` nor `.weak` (a local symbol) not yet, `.weak A` with `.set A, T` a weak alias.
+   - **M1, after-tag 127: a symbol by its path.** A fact `~P` is the Rust item whose v0 symbol's path (c2r_v0_path: the
+     crate's name and each nested identifier) is the program's crate's `N::P`; exactly one row, else "ambiguous" or "no
+     symbol". Fixtures c2r-attrs-sfx.c, c2r-attrs-sfx2.c, c2r-tu-attrs-sfx.c (the review's hb.c, hb2.c, tb2.c); control
+     attr-section-count (count's section dropped beside xyzw5count's); planted: count beside xyzw5count and a5count,
+     tu::count beside tu::zz2tu5count, two symbols of one path.
+   - **After-tag 128: the judges after the run** (`c2r_post_judges`): the link, handler and attributes judges each run
+     whatever the run's verdict and the others'; a run that passes takes the first failing judge's word, any other keeps
+     its own, and the detail names every finding. The handler judge as item 6 says. Planted: a handler exiting 1 (caught,
+     though the run differs), a run failing the link and the handler judges (both named), a harness's own abort (passes).
+   - **M2: a block-scope static's attributes** are printed on its module static as a file-scope object's (section, `used`),
+     with facts. Fixture c2r-tu-once.c (a do-once flag in .data.once at two call sites; the shape's source linux-7.3.8,
+     include/linux/once_lite.h, written fresh); control attr-section-bs.
+   - **M3: facts for every item of an attributed unit**, compared as equality: each printed function's section (`-` a
+     default) and inline hints (`fnattrs`, a set), each printed object's section and `used` (yes or no: @llvm.used), each
+     external definition's binding (`bind global`, or `weak`). A unit with no judged attribute writes no facts (its
+     skeleton not assembled: the sample's time). Controls attr-section-leak (C3), rf-noinline-all (C2), attr-used-keep
+     (U1), rf-used; planted: an alias's target by value (J1), its own target refused (W1, and control attr-alias-self), an
+     external definition global (J2), the noreturn function's own `-> !` (N1). `-> !` stays judged from the printed text:
+     rust-front's module carries no `noreturn` attribute (rustc's does); judging it from the module is proposed with it.
+   - **M4: an alias of an object** is not yet, by name ("the alias A of the object T, not yet"; c2r-tu-alias-obj.c), never
+     left undefined.
+   - **M5: global_asm! read as tokens** (mono's rs-tokens and global-asm-lines): comments dropped, strings cooked or raw,
+     the forms `()`, `[]`, `{}`; refused by name: a call inside macro_rules!, a call under an attribute (#[cfg] not
+     evaluated), an operand (`sym`, `const`), options(..), a placeholder. HIR's GlobalAsm stays after-tag 129 (b). The
+     review's probes are test/core/k2/probes/m5_*.rs and l6_*.rs, outside run.bash's default glob, run as
+     `K2_STD=1 test/core/k2/probes/run.bash test/core/k2/probes/m5_*.rs test/core/k2/probes/l6_*.rs`: g1, g2 and g10 (a
+     comment, a string) run with no module asm, g6 to g9 (braces, a tab, a raw string, a module) with `.weak target`, g3, g4
+     and g5 stop at the front with "mono: global_asm!: ..." by name, l6's two with "expand: unsafe attribute used without
+     unsafe" (the front's "the pipeline failed" line, not run.bash's `refused (` form: no `// expect:` line, proposed).
+   - **M6: a shim's object with an attribute the Rust static does not carry** (`aligned`): the shim refused by name
+     (c2r-tu-shim-aligned.c). Carrying the alignment (`#[repr(align)]` on a wrapper) is proposed.
+   - **L1, L4, L5, L6** as items 6, 7, the gate's MEASURED line and item 5 say.
+
+### 15.16 Round 15's decisions (queue 864, part 2)
+
+Each built on its recommended option and **ruled by the user, 2026-12-21: 864-D1 to D6 as built** (864-D6: (h), left
+refused, the proposal (f) not built; 864-D5 with the change of item 5). The base is
+fe9457190 (864 part 1's merge 3f7ec28fd, then 875 and 883). Its census (c2r-sample's default list, te10 and the mirror, each
+program's verdict and class before any change) is the round's order: te10 150 of 154 equal to ci (left 20020412-1 `c2r-vla`, a
+VLA member, bitfld-5 not yet, an N-bit field's arithmetic, frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
+refusals pr51447 `c2r-unraised`, pr64242 and pr84521 `c2r-setjmp`, none of this round's list; c2r-sample's three programs
+not yet translated (864-D5) and its fixtures refused `c2r-va`, `c2r-vla` and `c2r-wide` are this round's. So the order is
+the task's, and each construct has its fixture, refused at the base and equal to ci at the tip.
+
+1. **864-D1, va_arg of a type the default promotions make undefined** (`char`, `signed char`, `unsigned char`, `short`,
+   `unsigned short`, `_Bool`, `float`: C17 7.16.1.1p2; gcc's build of one traps where it is reached, gimplify.cc's
+   gimplify_va_arg_expr). ci reads a place of the type at the next 8-byte slot (build.ae's va-arg), the slot's low bytes.
+   (a) c2r reads as ci: `ap.next_arg::<i32>() as T` (the promoted int's narrowed value), a float
+   `f32::from_bits(ap.next_arg::<f64>().to_bits() as u32)` (the low 32 bits of the promoted double); (b) gcc's trap (`panic!`
+   where reached): every such run differs from ci's; (c) left refused (818-D4's "until a program asks": none of te10, the
+   mirror or c2r-sample holds one). *Recommended and taken: (a)*, the run judged against ci's; gcc's run of the fixture
+   traps (the oracle tier shows it). Fixture test/core/kernel/c2r-va-narrow.c (refused c2r-va at fe9457190); control
+   `va-narrow` (a float read as the double's value rounded, not its bits).
+2. **864-D2, va_start and va_copy through a `va_list *`** (818-D5 refused them: an assignment through the pointer drops the
+   VaList there, which may hold none). (a) In a variadic definition the pointee is written with no drop, `p.write(v)` (C's
+   va_start and va_copy end no list), and each va_list local whose address the function takes is declared holding
+   `c2r_va.clone()`, so rustc's borrowck sees every such pointee initialized (818's L2, E0381, cured there too); outside a
+   variadic definition (no c2r_va to declare the pointee with) the store is refused c2r-va by name, as is one used as a
+   value; (b) `*p = v` with the declaration's clone (a drop of a VaList the pointee holds: right only when it holds one);
+   (c) `MaybeUninit<VaList>` locals, every use `assume_init_mut` (every va_list local printed heavier). *Recommended and
+   taken: (a).* The declaration's clone is leaked when written over: VaList's drop is va_end, nothing on x86-64's and
+   aarch64's ABIs. A va_list local of a variadic definition whose address is taken prints `= c2r_va.clone()` now
+   (c2r-va-pointer.c's `ap` among them: its print moved, its run ci's). Fixture c2r-va-ptr-start.c (a list restarted
+   through the pointer after its arguments were read, copied twice through one); control `va-ptr-store` (the write
+   dropped); c2r-va-refusals.c keeps a va_copy into `*q` outside a variadic definition.
+3. **864-D3, a long double to `__int128` or `unsigned __int128`.** ci's builder converts it by w2w, crt's Conv of q80 to
+   s128 or u128 (go/arbace/crt/wide.ae): qtrunc (toward zero), then saturated to the type's range, an infinity or a NaN its
+   sign's end (x87's default NaN is negative: the minimum), where a conversion to 64 bits or less keeps W2I's low bits.
+   (a) c2r_rt's `f80_to_u128(x, signed)`, crt's rule; (b) the low 128 bits (W2I's rule widened): differs from ci out of
+   range. *Recommended and taken: (a).* C leaves an out-of-range conversion undefined; gcc (libgcc's __fixxfti) agrees with
+   both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
+   value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
+   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+   *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
+   in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
+   and the unsigned conversion giving the same 128 bits:
+
+   | value | crt (ci, c2r) signed | crt unsigned | libgcc (gcc), both |
+   |---|---|---|---|
+   | 2^127 | 7fff...f | 8000...0 | 8000...0 |
+   | the largest below 2^128 | 7fff...f | ffffffffffffffff0000000000000000 | ffffffffffffffff0000000000000000 |
+   | 2^128, 1e40 (huge), -1e40, inf, -inf | 7fff...f or 8000...0 by the sign | ffff...f or 0 by the sign | 0 in both halves |
+   | the default NaN | 8000...0 | 0 | 80000000000000008000000000000000 |
+
+   D3 stands (the run judged against ci's, crt's rule; the values are C's undefined ones), the difference recorded here for
+   the user: following libgcc instead would be (c), crt's Conv changed for ci and c2r_rt's beside it.
+4. **864-D4, a division of complex integers.** ci's builder's icarith: gcc's wide method (tree-complex.cc's
+   expand_complex_div_wide) with integer division, every intermediate in 64 bits wrapped to the part type: |c| < |d|
+   (since queue 886 ABS_EXPR in the part type, compared in its signedness) ratio = c/d, div = c*ratio + d,
+   re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio = d/c, div = d*ratio + c, re = (b*ratio + a)/div,
+   im = (b - a*ratio)/div. (a) Printed the same (cplx-idiv): the parts bound once in
+   i64 (u64 for an unsigned part), the branch's values `if lt {..} else {..}` (only the taken branch divides), the
+   divisions c2r_rt's sdiv_i64 or udiv_u64 (SIGFPE as ci's), the real part first; (b) the floating parts' formula
+   ((ac + bd) + (bc - ad)i)/(cc + dd) in integers: neither ci's nor gcc's. *Recommended and taken: (a).* Fixture
+   c2r-complex-idiv.c (both branches, a ratio of 1 and -1, a zero part, unsigned and narrow parts, compound assignments);
+   control `cplx-idiv` (the branches swapped).
+   *gcc 15.2's run of the fixture* (data/864p2, -O0 and -O2 the same) wraps every step to the part type, and ten of its
+   twelve lines were ci's; two were not, `uchar` (250+13i)/(3+200i) (gcc 0 0, ci 0 255) and `short`
+   (-30000+29999i)/(7-7i) (gcc 395 0, ci -4285 0): **queue 886** found the cause in the operation's type, not in the wraps.
+   icarith wrapped each step to the part type of the type it was given, and ci's checker gave `_Complex int`: its usual
+   arithmetic conversions promoted the parts (6.3.1.8's integer promotions), where gcc's c_common_type forms the type from
+   the parts unpromoted (default_conversion promotes integer types only, a complex one not: `_Complex unsigned char /
+   _Complex unsigned char` is `_Complex unsigned char`, so im = (13*0 - 250) is 6 in unsigned char, and 6/200 is 0; in int
+   it was -250/200, -1, stored as 255). Cured at that level, `chk/usual` (arbace/c/check.ae's complex-int-part), which ci's
+   builder, cstruct and so c2r all take: of two complex operands' narrow parts (char, short) the wider, of one width the
+   unsigned one; a real operand still promoted (`_Complex unsigned char + 6` is `_Complex int`, as gcc's); any part of
+   int's rank or more as before. **886-D1** (ruled by the user, 2026-12-21 (decision 98): (a)): (a) this, the operation's type gcc's (its value, sizeof,
+   _Generic and a sum, difference or product used unnarrowed all gcc's: `__real__ (u + w)` of unsigned char parts 250 and 10
+   is 4, it was 260); (b) a local change in icarith alone, the parts' arithmetic in the narrow type and the result widened to
+   the checker's `_Complex int` (the values gcc's, the type and sizeof still not, c2r's cplx-idiv likewise); (c) `cv`'s
+   meaning changed everywhere: not the cause (`cv` to a narrow type does wrap, ci.Norm). *Recommended and taken: (a)*: the
+   wraps were right; the type was not, and (b) would leave the checker and the builder disagreeing about one expression.
+   Also queue 886, **886-D2** (ruled by the user, 2026-12-21 (decision 98): (a)): gcc's |c| < |d| is ABS_EXPR in the part type, whose minimum is its own
+   absolute value (negative), compared in the part type's signedness; ci and c2r took i64's magnitude compared unsigned, so a
+   divisor part at the minimum (INT_MIN, SHRT_MIN, LLONG_MIN) took the other branch: (7+5i)/(INT_MIN+3i) gave 0 0, gcc's
+   rule -238609291 238609293. (a) ABS_EXPR's wrap and the signed comparison, as gcc -O0 computes them (taken); (b) left.
+   The rows are the fixture's `min` lines, sent to main for gcc (.tmp/for-main/886/), gcc's -O2 to confirm (ABS_EXPR's
+   overflow is undefined inside gcc's lowering). Fixtures: c2r-complex-idiv.c's uchar and short lines now gcc's, with
+   schar, ushort and the min lines; test/c/judge/complex-int-wrap-run.c (`bin/ci judge-test`'s complex-int-wrap-run, ci
+   alone: 31 checks of + - * /, negation, conjugation, sizeof, _Generic, mixed parts, a real operand, the min divisors).
+   Controls `cplx-idiv-wrap` (no step wrapped) and `cplx-idiv-abs` (the magnitudes as before 886), each refused by the run
+   judge.
+5. **864-D5, the programs not yet translated at the base** (three, the task's item): each refused in a named class, its
+   reason pinned by a `c2r-expect:` line. c2r-nested-var-name.c's `tick` and c2r-nested-libc-name.c's `abs`: a nested
+   function named as another nested function or a file-scope name, a library function's among them, is `c2r-nested` by
+   name (not yet before): two Rust items of one name (rustc's E0428), and for a library function's name GNU C's scope calls
+   the nested one where ci's builder calls the library's (768b's n18), so no print is both ci's and C's.
+   **Ruled by the user (2026-12-21), after the non-author review's finding 3: "keep them 'not yet'".** `c2r-nested` means a
+   shape that cannot be translated: the library-name case alone (a declared function's or a builtin's name, c2r-nested-libc-
+   name.c's `abs`). A nested function whose name is only another's (defined twice in different owners, c2r-nested-twice.c; a
+   file-scope object's, c2r-nested-var-name.c's `tick`; hidden by its owner's local, c2r-nested-hidden.c) fails only Rust's
+   one item a name (rustc's E0428, E0618) and goes back to `not yet` (`:kind :rung`, work owed) until c2r renames it
+   (`ndup` in arbace/kernel/c2r.ae, :lib or :name; queue 887's fix round). Each pinned by `c2r-expect: F not-yet ...`
+   (c2r_expect's class `not-yet`, the function's rung's "not yet"); with every clash classed as 864 did, the three not-yet
+   lines fail and the library one holds (887's fix round, a hand mutant, 06:39:56-06:40:03 UTC). c2r-tu-alias-obj.c:
+   an object's symbol made in module asm (an alias of an object; a weak object likewise) is the new class `c2r-symbol`
+   (test/core/c2r-divergences.edn), last in refusal-order: ci's lowering of module asm (module-asm-symbols, §15.15)
+   takes a `.set` for a function alone, so a print would leave the harness's write undefined. Options: (a) this; (b) the
+   nested function renamed (`tick` translated, ci's answer; `abs` would print C's answer against ci's, owed to ci's
+   builder), and an object's alias printed with ci's module-asm-symbols extended to objects (a change of ci's, outside
+   c2r). *Recommended and taken: (a)*; (b) proposed for a later round.
+6. **864-D6, D1's option (f): a long double or complex value through a C function's `...`** (printf's `%Lf`, `%La`).
+   **Not built** (the user ruled (h), below). What it would be: each call of a C variadic function whose `...` holds a long
+   double or complex value made a call of a per-unit C shim (K3-S6's machinery, rung C), the shim's parameters the call's
+   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const CplxLd`, ...), the shim copying them
+   into a `long double` (x87's 10 bytes of the u128, memcpy: exact) and calling the function, e.g.
+   `int c2r_shim_3(const char *f, const unsigned char *x) { long double v; memcpy(&v, x, 10); return printf(f, v); }`.
+   Its cost: a shim a call site's signature (the census's programs: test/core/kernel/cgo-ops-builtins.c, 19 calls with `%La`
+   in five functions and main, and mir/lacc/long-double-load.c, 6 with `%Lf` in three functions; none in te10, the mirror or
+   torture-execute's `%L` calls), each linked beside the Rust as K3-S6's are (ci builds them at check time, the oracle tier's
+   gcc beside rustc), so the C share of those programs grows by a function per call site's signature (crops-score's
+   independence counts it), and the Rust of those programs is no longer Rust alone; a complex value needs the same per part
+   type. Alternatives: (g) musl's fmt_fp for long double ported into c2r_rt over the f80 bits (printf's `%L` conversions in
+   Rust: no C, but a port of some 300 lines covering printf alone, every other C function's `...` still refused); (h) left
+   refused, the two sample programs refused c2r-wide by name. *Recommended: (f)* when those programs are wanted translated,
+   since it carries any C variadic function and its exactness is the shim's memcpy; until then (h), as built. **Ruled by the
+   user, 2026-12-21: (h) as built.**
+7. **Two type errors the base's mirror showed** (not decisions: bugs of c2r's print that rust-front's types judge, queue 875,
+   finds since; ieee/inf-2, loop-2f and loop-2g were equal at 818 and are `c2r-types` at fe9457190, the mirror 93 of 100):
+   `__builtin_inf ()` and `__builtin_huge_val ()` printed as f32 (any builtin's name ending in f taken for float's), E0308
+   beside an f64; and a negative integer constant converted to a pointer printed bare, `-1 as usize`, which the cast types as
+   a usize literal, E0600. Cured: only `__builtin_nanf`, `__builtin_inff` and `__builtin_huge_valf` are float, and such a
+   constant carries its type's suffix (`-1i32 as usize`). Fixtures c2r-builtin-inf.c and c2r-int-ptr-neg.c (`c2r-types` at
+   fe9457190), controls `inf-f32` and `ptr-neg-lit`, each refused by the types judge.
+8. **Left for round 16**, each refusal naming its construct:
+   - *c2r-vla:* a VLA parameter or a pointer to a VLA (pr22061-1, -3, -4: the stride a length evaluated at the function's
+     entry; cstruct's place.param keeps the length only in the declarator's tag, so cstruct must raise it as place.local's
+     regions first, a change of its own commit whose judges are cstruct's (the lowered node programs byte for byte), cgo's
+     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round); a typedef's VLA (its length
+     evaluated at the typedef: type.typedef's region, cstruct's likewise); a VLA member of a structure (20020412-1).
+   - *c2r-va:* a va_list in a structure, a static or the heap (stdarg-1, va-arg-13, -14, -21, va-arg-trap-1): 818-D4's (a),
+     the VaList's bytes kept in the object, needs VaList's layout pinned.
+   - *c2r-wide:* `_Float128`. ci's checker types it and ci runs it (crt's q128, binary128), so what is missing is c2r_rt's:
+     a binary128 port of qAddSub, qMul and qDiv (a 113-bit significand, a 226-bit product), not built: no program of te10,
+     the mirror or c2r-sample holds one but the refusal fixture.
+   - 864-D6's shim, as the user rules.
+   - *not yet:* te10's bitfld-5, the one program of the census not yet translated outside c2r-sample (not among the task's
+     three): `s.b - 8` of a 40-bit `unsigned long long` field is gcc's N-bit arithmetic (it wraps at 40 bits; ci's builder
+     types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
+     not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
+
+### 15.17 The K2 line's small items (queue 887; 887-D1 and D2 ruled by the user, 2026-12-21 (decision 98), each with the narrowing of 887's fix round)
+
+1. **The attributes judge's message and the work path** (after-tag 297; not a decision). c2r_attrs_bad cut the assembler's
+   first line at 160 characters, and that line names the skeleton `$d/skel.s` by its absolute path: under a work directory of
+   about 60 characters the words the attrs-order control expects ("hook changed binding to STB_GLOBAL") were cut away, and the
+   control failed though the refusal was right. The path is dropped before the cut, which also keeps work paths out of the
+   rows; the order control is judged under a directory of 100 characters whatever c2r-controls' own, so it always holds the
+   long path (the cut without the strip fails it).
+2. **887-D1, the run judge and a fault's line** (after-tag 292; 883's finding A). Judge 4 compared ci's fault line ("cirun:
+   fault: call of a non-function at 0x0 in ...", the runner's diagnostic on standard error) with the Rust's, and the Rust's
+   `null_call`, `sdiv`, `srem`, `udiv` and `urem` end by `raise`, which crt ends as an exit of 128 + N with no line: a null call
+   or a division by zero of the same status and output was `differs` (c2r-abort-null.c 139/139 and c2r-abort-sdiv.c 136/136 at
+   883's base). **Built: (a), ruled by the user, 2026-12-21 (decision 98), with the narrowing below (ci's side alone)**: the comparison `c2r_same` (bin/lib/core/c2r): cgo_same's, or the same status of a signal's
+   (129 and above), the same standard output (its SHA-256 and size) and a runner's fault line (`cirun: fault: ...`,
+   `ciaot: fault: ...`) on ci's side alone; such a run is `both-fault` (the user's rule of 2026-12-16: never a pass, never
+   failing), its row's evidence naming ci's line and that one side's line alone was left out. **Only the Rust's side may lack
+   the line** (887's fix round, the non-author review's finding 2): the other direction has no cause, since the Rust's
+   `raise` is libc's as the C's is, so a Rust with a fault line where ci's C raised the signal itself faulted where it should
+   not (c2r-fault-raise.c under C2R_FAULT static-write: the static's store dropped, the Rust's load of it faults; 887's first
+   rule took the pair as the same, both-fault, where cgo_same said differs). Two fault lines are still
+   compared (the Rust's own faults, a null load in its code, are cirun's as ci's are), and any other line (`cirun: internal`,
+   a Go runtime's fatal error or panic) is never left out. (b) Leave every fault line out once the status is a signal's: it
+   would also pass two faults of the same signal at different places that both print a line, which today's rule still
+   tells apart. (c) Make c2r_rt's stops print ci's words: they would have to name ci's place and trace, which the Rust does
+   not know.
+   **What the rule cannot see:** a Rust that raises the signal at another place than ci's fault, after the same output (a
+   `null_call` where ci faulted on a load, a `sdiv` before or after ci's): its row is both-fault, not differs. What still
+   sees it: nothing compares the place. The standard output before the fault is compared byte for byte; the row is never a
+   pass, and ci's line stays in its evidence; the oracle tier's c2r-rustc compares rustc's runs by status and output alone
+   (it never read the fault line). Fixtures: test/core/kernel/c2r-fault-null.c and c2r-fault-sdiv.c (no `abort` defined),
+   each `differs` at 2add1a163 and both-fault since (each pinned `c2r-run: both-fault`), and c2r-fault-raise.c (the C raises
+   SIGSEGV itself: both-fault, pinned); control `null-call-sig` (c2r_rt's null_call raising SIGFPE: 136 against ci's 139,
+   refused by the run judge) and `static-write@raise` (static-write in c2r-fault-raise.c: the Rust's line alone, refused by
+   the run judge); the planted pairs of `c2r_faultline_controls` (ci's line left out at 139 and 136; the Rust's line alone,
+   another signal's status, another output, two lines of other words, a panic's line, a status that is no signal's, each
+   still differing).
+3. **887-D2, raise, malloc and free defined by the program** (after-tag 294; 883's finding C). It extends 883's reserved rule
+   (§15.3, (b) of 875's review, ruled by the user, 2026-12-21 (decision 98)).
+   **The census first** (queue 883's census.py extended to the four names, .tmp/887/census.py on the VM): the 15 run corpora
+   of `c2r_all` (ccorpus2 v1.6.0's trees, gcc 15.2's gcc.dg and c-c++-common whole, test/c/run) and test/core/kernel, then the
+   whole of ccorpus2 v1.6.0's assets and the checkout's test/. No program of any run corpus defines `raise`, `malloc` or
+   `free` with external linkage, as a function or an object. gcc 15.2's gcc.dg holds five definitions, none in any corpus of
+   test/c/corpora.edn: `malloc` in Winfinite-recursion.c and Winfinite-recursion-2.c (dg-do compile), in
+   tree-prof/indir-call-prof-malloc.c and tree-prof/pr97461.c (profile tests), `free` in tree-prof/pr97461.c and
+   torture/pr59330.c (dg-do run). The "object" rows the scan prints are `__attribute__((malloc))` and
+   `__attribute__((malloc (free)))` uses, no object of the name. **Built: (a)** refuse them by name (`reserved-lib` in
+   arbace/kernel/c2r.ae, class `c2r-reserved`, C2R_FAULT `lib-reserved`), **in the TU shape, where the definition is printed
+   under its C symbol** (ruled by the user, 2026-12-21 (decision 98), with this narrowing; 887 had built it in every shape): the non-author review's finding 1 showed that in the hosted shape nothing reaches the program's definitions
+   but its own calls (c2r-hosted-malloc.c and c2r-hosted-raise.c translate and run equal to ci; at e0f4434bd both were refused
+   c2r-reserved). (b) Reach libc's own: musl exports `raise`,
+   `malloc` and `free` under no other name (`__libc_malloc` is internal to musl's build, not in its ABI), so c2r_rt would need
+   a syscall-level raise (tkill of SIGSEGV with the handler reset, as musl's abort does for SIGABRT) and an allocator of its
+   own, and the C would still give the program's definition every other call (musl's own `free` in fclose). (c) Print a
+   program's external `raise`, `malloc` and `free` under a Rust symbol in the TU shape: the harness, C, would then not reach
+   them, as C's link does.
+4. **++ and -- of a complex value** (887's fix round, the non-author review's finding 4; not a decision: a crash, earlier than
+   these queues). update-place* took ++ and -- of any non-pointer, non-vector place as a scalar's, and a complex place has no
+   `:c.op-type` there, so `(int-info rt)` of its struct type was nil and the raiser threw (not raised, class c2r-raise).
+   Printed now as ci's builder's incdec computes it: the value plus a complex delta (1 or -1, and 0i) at its own type, each
+   part wrapping (cplx-bin), which is gcc's build_unary_op (the real part's ++ or --, the imaginary part kept) but for an
+   imaginary -0.0, which ci's sum makes +0.0 (c2r follows ci, the judge). Fixture c2r-complex-incdec.c (the review's r6 and
+   r7 and more: unsigned char and signed char wrapping, int's prefix and postfix and their values, unsigned long long through a
+   pointer, double), pinned `c2r-run: equal`: not raised at e0f4434bd (06:35:30-06:36:36 UTC); control `cplx-incdec` (the
+   delta on the imaginary part, refused by the run judge). A postfix's value: ci's builder gave a complex postfix's value
+   as the new one (arbace/c/build.ae's incdec saved the place's address, a complex value's node kind :m, and read it after
+   the store), C and gcc the old, as the Rust has it; the fixture's `a = i++` and `c = i--` ran `differs` (ci "int 1 2 2 1
+   1" and "int 1 0 0 1", the Rust C's "int 0 2 2 1 1" and "int 2 0 0 1"; 887's fix round's proof at 6bb867610, 06:41:35-
+   07:06:38 UTC), so 4cd1f442a left them out. ci copies the old value since item 310 (887's third round; doc/c/SPEC.md
+   §11, test/c/judge/complex-postfix-run.c), and the fixture holds them again, its eight lines gcc 15.2's at -O0 and -O2
+   (the main host, 2026-12-21).
+
+### 15.18 K3-S6's harder shims (queue 865)
+
+865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
+865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14), 865-D10
+(item 354, item 15) and 865-D11 (item 355, item 16; items 356 and 361 too, and item 17) are **ruled by the user,
+2026-12-21**: 865-D6
+(a), refuse by name; D7 as built; D8 (a), names read as written, (c) once the C line's checker reads every operand; D9,
+D10 and D11 (with item 17) confirmed as built; item 361's finding n1 (item 364's scope) waits for te10's count. Before 865 a function
+holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
+the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
+taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
+a TU's external one (831-D7).
+The kernel's own asm functions are of that kind (`start_kernel`, `vprintk_emit`, `console_trylock_spinning`, `strlcat`:
+K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm goto` (refused by design, "inline assembly").
+
+1. **865-D1, an asm statement outlined.** A function the shim cannot hold whole keeps its Rust; each of its own asm
+   statements that runs an instruction (a nested function's are its own) is outlined into the program's C shim (`shim.c`,
+   a TU's `shim.tu.c`) as a function of its own, `void c2r_stmt_U_F_K(T0 *c2r_p0, ...)` (U the unit's 8 hex digits, as the
+   wrappers'; F the function's C name; K the statement's index among its own, in order), its body the statement as written
+   with each operand `*c2r_pI`; the Rust calls it in an unsafe block with each operand's address, `&raw mut x`, declared in
+   its extern block (arbace/kernel/c2r.ae's outline-stmt; translate-program's :outline and :outlined; shim-text). The
+   Rust keeps every object: a local or a parameter (`mut`), a block-scope static, a file-scope object (made `static mut`,
+   `&raw mut` of a `static` being rustc's E0596, which rust-front does not refuse: its gap, for its own queue). ci's lowering of the statement (its `do`, arbace.c.build's lower-asm) is
+   ci's meaning of the asm and is not printed: the shim runs the asm. The function's rung is then its own (S, V, U, D), the
+   asm no longer its cause. Options: (a) outline only where the shim cannot hold the function whole; (b) outline every asm
+   statement, the whole-function shim retired (more Rust, but K3-D3 (a), as ruled, holds the shimmed functions in C); (c)
+   keep the refusals. *Recommended and taken: (a).* **Ruled by the user, 2026-12-21: as built.**
+2. **865-D2, the operands by address, each a name.** An operand is outlined when its expression is a name of an object:
+   one declaration of the name in the function before the statement (c2r reads the name, not the checker's resolution, which
+   cstruct does not keep for an asm's operands: two declarations of the name in the function, or a local's and a file-scope
+   object's, are not yet), its type the one its declaration writes (the shim's parameter `T *`; one declared by typeof, the
+   kernel's percpu locals' `typeof(var) pfo_val__`, is not yet: the shim may not declare what it names; c2r-asm-refusals.c's
+   typed, pinned). An expression (`v * g`,
+   `p->counter`, `*addr`) is not outlined: the function stays refused `c2r-asm`, its reason naming both (`asm, no C shim: ...;
+   not outlined: the asm operand (* v g) not a name`). Options: (a) this; (b) an lvalue expression's address and an input's
+   value computed by the Rust (cstruct holds an asm statement as data, its operands unraised: they would need raising first);
+   (c) every operand by value and every output copied back (two copies; an `"m"` operand's address would differ from the
+   object's). *Recommended and taken: (a)*, (b) for later, when the kernel scan shows which expressions matter. **Ruled by
+   the user, 2026-12-21: as built.**
+3. **865-D3, asm goto: the label taken returned.** An outlined asm goto's function returns `int`: 0 when the statement falls
+   through, I when it jumps to its I-th label (its body the statement, `return 0;`, then each label with `return I;`); the
+   Rust binds the value and branches, `if g == 1 { goto L1 } else if g == 2 { goto L2 }`, each goto resolved by goto's tiers
+   (§15.2: a labelled block it breaks out of, a loop it continues). A label that is not the function's own (GNU C's
+   nested function naming its enclosing function's `__label__`: a frame left, as c2r-nested's nonlocal goto) is refused by
+   name (`not outlined: the asm goto's label L not the function's own (it escapes the function)`; fixture
+   c2r-asm-goto-escape.c, pinned). Options: (a) this; (b) the shim jumping by longjmp to a jmp_buf the Rust set (no
+   setjmp in Rust); (c) refuse every asm goto. *Recommended and taken: (a).* **Ruled by the user, 2026-12-21: as built.**
+4. **865-D4, ci runs an asm goto that only jumps.** arbace.c.build's lower-asm (asm-goto-lowered) now lowers an asm goto
+   of an empty template (no instruction: it falls through; the kernel's arch_static_branch before its patching) or of one
+   x86 `jmp` to one of its labels (`jmp %l[NAME]`, or `jmp %lN` with N counting the operands then the labels: gcc's
+   numbering; arch_static_branch_jump) into `(do (c/asm ...) (goto :L))`, the asm marked :ci/lowered as the empty template's
+   barrier is; no output, each input a name, a constant or operators of no effect over them. Any other template stays the
+   refusal it was ("inline assembly", by design). No run corpus of ci's holds an asm goto (torture-compile's asmgoto-*.c are
+   read and printed only), so no recorded row of ci's is expected to move: the C crop's checks are owed by main at the merged
+   head. Options: (a) this; (b) no change to ci, asm goto judged only in the oracle tier (rustc and gcc, by hand); (c) a
+   general x86 interpreter of templates (ci's SPEC §14 refuses it by design). *Recommended and taken: (a)*: the outlined
+   statement's protocol is then judged at check time. **Ruled by the user, 2026-12-21: as built.**
+5. **Fixtures and controls.** c2r-asm-outline.c (a local written and read, two parameters read by fpatan, a block-scope
+   static and a file-scope object, main's own statement, a function whose address main takes; `c2r-run: equal`; refused at
+   3ffb56fff, `asm, no C shim: it names the file-scope object gain`, `its address taken`, `main holds it`),
+   c2r-asm-goto.c (a `jmp %l[l_yes]`, an empty template's fall-through, a list of two labels by `%l3`, main's in a loop;
+   `c2r-run: equal`; at 3ffb56fff ci refused an asm goto, "inline assembly", and c2r refused the functions, `it calls count,
+   the unit's, not shimmed`, `main holds it`), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
+   that only call or are called now outline (calls_plain, taken, names_fn, vararg, main). Controls: asm-outline-args (the
+   call's addresses reversed: the run) and asm-goto-swap (the labels branched to in reverse order: the run).
+6. **865-D5, an internal object the shim owns** (831-D7 (b), as the task names it; main's note on 828's (e)). An object the
+   unit defines that a function the shim holds whole names, and that the Rust does not own by symbol (an internal one; any
+   object of a hosted program, whose statics are mangled), is the shim's: its definitions and declarations as written (its
+   initializer, its attributes, `aligned` too: the C declares and defines it), and at the shim's end its alias, `extern T
+   c2r_obj_U_NAME __attribute__((alias("NAME")));` (U the unit's, as the wrappers'), an external symbol for the internal
+   object (gcc takes an alias of a static object in its unit: gcc.c-torture/execute/alias-3.c, which ci runs equal, its
+   linker's `(alias ...)`). The Rust prints no static for it and names it by the alias, a `static mut` of its extern block,
+   so the shim's asm, its C and the Rust's functions share one object (place-of; shim-text's OWN); its attributes are the
+   C's as written, so the attributes judge writes no fact for it. An object whose
+   initializer names a function or an object (the Rust's, internal: no C symbol) stays refused, the reason naming it (`it
+   names the file-scope object X, whose initializer names Y`). Options: (a) this; (b) the Rust owns it under
+   `export_name = "c2r_obj_U_NAME"` and the shim declares it with an asm label `extern T NAME __asm__("c2r_obj_U_NAME")`
+   (ci's linker reads no asm label: arbace.c.build links by the C name); (c) the object passed to the wrapper by address
+   (831-D7 (b)'s first wording: every call site's arguments changed, the C text no longer as written); (d) the object renamed
+   in the shim's text (a local of its name hides it: the rename by resolution, not by name). *Recommended and taken: (a).*
+   **Ruled by the user, 2026-12-21: as built.**
+7. **An object the unit only declares** (`extern T x;`, another unit's or libc's) named by a function the shim holds is
+   the shim's extern declaration as written, linked by symbol to the unit defining it (the harness's Rust under its C name,
+   828), as 831-D7's external object is: no longer refused. Not a decision: D7 (a)'s rule for objects defined elsewhere.
+8. **M6 and the outlined route.** 831's fix round refused a shim naming an external object whose attribute the Rust static
+   does not carry (`aligned`). The shim cannot hold such a function whole still; since 865-D1 its asm statement is outlined,
+   the object passed by its address, so the shim declares nothing of it and promises no alignment (c2r-tu-shim-aligned.c
+   now translates, `c2r-run: equal`). The Rust static's alignment (`aligned` not printed on statics) is the older gap the
+   review named, not the shim's.
+9. **Fixture and control (865-D5).** c2r-tu-shim-static.c with its harness (an internal scalar the shimmed function reads
+   and a Rust function writes, an internal counter the shimmed function writes and a Rust function reads, an internal
+   `aligned(16)` array an external shimmed function indexes, an object the TU only declares and the harness defines; ci's
+   `3.000 7.000 9.000 7.000 3`, `c2r-run: equal`; refused at 3ffb56fff, `it names the file-scope object h_bias` and
+   `... tu_table`); in
+   c2r-asm-refusals.c names_obj (its object g internal) is now held whole. Control shim-static-dup (the Rust's own static
+   besides the shim's: tu_set_cal writes one, the asm reads the other; the run).
+10. **What the kernel scan should count, per shape** (K3-BRIEF §3 gives no count by shape: its 22 own and 145 (51 distinct)
+   header functions holding asm are counted by function). For each function holding a non-empty asm statement: whether the
+   shim holds it whole (§15.12's conditions) or not, and then (a) its asm statements' operands: each a name (outlined) or an
+   expression (`"m"(var)` of a percpu variable is a name; `"+m"(v->counter)`, `"m"(*addr)` are expressions: not yet, 865-D2);
+   (b) asm goto statements, their templates (empty, one `jmp`, other: ci runs the first two only) and whether a label is
+   another function's (refused); (c) the file-scope objects a held function names: external (831-D7 (a)), internal with a
+   constant initializer (865-D5), internal with an initializer naming a function or object (refused), declared only (item 7).
+11. **865's fix round** (the non-author review of 3ffb56fff..37575845e: F1-F5, F9, F11, F12). The outlining path took a few
+   shapes 3ffb56fff refused and printed them wrong; each is now refused by name, class `c2r-asm` (outline-stmt, `not yet
+   outlined`), its fixture pinned by `c2r-expect:` and failing at 37575845e:
+   - **F1:** a nested function's operand named as an object another function of its tree declares (nested-frames'
+     :fenames): outline-stmt reads an operand's name in the function's own declarations, then the unit's objects, so an
+     enclosing function's local hiding a file-scope object gave the file-scope one (c2r-asm-nested-shadow.c; ci `9.000
+     4.000 1`, the Rust's `2.000`).
+   - **F2:** a register variable (`register int k asm("eax")`, the kernel's file-scope `current_stack_pointer asm("rsp")`):
+     the asm's operand is its register, which no address passes (c2r-asm-regvar.c). The shim owns no register variable
+     either (no symbol to alias: own-bar).
+   - **F3:** a parameter written as an array or a function, or a typedef of either (`int a[4]`; the kernel's cpumask_var_t
+     without CPUMASK_OFFSTACK): C adjusts it to a pointer, and the shim's `T *` of the type as written made `*c2r_pI` the
+     address of the Rust's pointer variable (c2r-asm-array-param.c).
+   - **F4:** the shim owns no thread-local object (own-bar): gcc makes the alias TLS too and ld refuses the Rust's plain
+     `static mut` reference of it ("TLS definition ... mismatches non-TLS reference", main's gcc answer to the review's
+     r12). A function naming one is outlined, the object the Rust's as any thread-local object is today (c2r prints no
+     `#[thread_local]`, an older gap); c2r-asm-tls.c's operand is an expression, so it is refused, both reasons named.
+   - **F9:** a file-scope object declared by typeof, and a local of a type its function declares (a block-scope typedef,
+     struct, union or enum, or an untagged one written in place): the shim's file scope is the unit's and declares none of
+     them (c2r-asm-decl-types.c; at 37575845e the shim was refused by ci, `run=refused`, no class).
+   - **F5:** a translated program whose C ci's node program refuses for an asm statement ("inline assembly": a template ci
+     does not run, `pause`, an asm goto with an output, a `"+t"`), an outlined statement's or a function the shim holds
+     whole, is classed `c2r-asm` with ci's reason (`ci runs no such asm statement, its run no verdict: ...`), as 3ffb56fff
+     refused such a function, not an error row ("not raised"; c2r-asm-ci-refused.c, c2r-asm-ci-refused-whole.c).
+   - **F11:** C2R_FAULT asm-no-outline (no statement outlined, the function refused as before 865) is c2r-controls' 78th
+     fault, judged by its fixture's pins (`asm-no-outline:pin:test/core/kernel/c2r-asm-outline.c`: refused, `run=n/a`,
+     not the pinned equal).
+   - **F12:** c2r-asm-effects.c's refusal is pinned (`c2r-expect: main c2r-asm ...`), as 37575845e's message said it was.
+
+   **865-D6, a refusal where a resolution was open** (F1, F3). Options: (a) refuse by name; (b) resolve: F1's operand
+   through the nested function's captures (a captured object's frame static, :fcaps; an operand ci's lowering does not
+   reference is no capture today), F3's parameter by its adjusted type (`int *`, the shim's `int **`: no printer of a
+   checker's type as a C type name exists in c2r, and a typedef of an array needs one). *Recommended and taken: (a)*, **ruled
+   by the user, 2026-12-21: refuse by name**: the kernel has no nested function, and an array parameter as an asm operand is
+   rare; (b) when the kernel scan counts one.
+
+12. **Item 328, an immediate's constant folded into the shim** (865's fix round; the review's F7; the user's ruling,
+   2026-12-21, "Fold into the shim"). An outlined statement's input whose constraint admits an immediate (`i`, `n`, as in
+   `ir`) is evaluated by ci's checker at translation time (arbace.c.check's asm-operands!: the result recorded as any
+   expression's, cstruct's `:c.sub` of the asm, its annotations not written and its diagnostics not the unit's: an
+   impossible constraint is gcc's to diagnose), and the shim's statement keeps it as a literal, as gcc does, no address
+   passed: an integer constant (an enumerator, a file-scope one or one its function declares, sizeof and _Alignof of a type
+   the shim may not declare, an expression over them, the preprocessed `__LINE__`), its value as gcc's CONST_INT holds it
+   in the operand's mode (sign-extended from its width: `(unsigned)-1` is `-1`, gcc's `$-1`); a string literal (the
+   preprocessed `__FILE__`) or a number as written. Under an immediate constraint alone (`i`, `n`), an address constant
+   (an object's address, a function: the Rust's, which the shim does not name) and a value ci does not evaluate (a
+   parameter: gcc's "impossible constraint in 'asm'") are refused by name, `c2r-asm`, `the asm operand X of constraint
+   i, an address constant ...` and `..., not a constant ci evaluates ...` (at 37575845e a parameter was passed by address,
+   `"i" (*c2r_pI)`). ci's asm goto of a jump (865-D4) now also runs one whose inputs are such constants
+   (arbace.c.build's asm-goto-lowered: a type's size or alignment with no variable length array's size expression, a
+   cast, the bitwise and shift operators are of no effect too). Fixtures c2r-asm-imm-int.c, c2r-asm-imm-enum.c,
+   c2r-asm-imm-sizeof.c and c2r-asm-imm-string.c (`c2r-run: equal`; at 37575845e refused, `not a name` or `not an object
+   of the function or the unit`, the sizeof one not run by ci) and c2r-asm-imm-refused.c (three reasons pinned). No
+   template ci runs shows an immediate's value: the shim's text shows it, gcc's run is the oracle tier's.
+
+   **865-D7, the fold's edges** (the ruling names `i` and `n`; the rest left open). Options: (a) as above: a constraint
+   admitting an immediate among others (`ir`) folded when its value is a constant and passed by address otherwise, an
+   address constant refused by name, the integer literal sign-extended in its type's width, ci's asm goto lowering
+   widened to the constant expressions it now folds; (b) only `i` and `n` alone folded, the rest as before; (c) an
+   address constant kept as the shim's extern declaration of the object or function (the Rust's symbol under its C name:
+   a unit's static has none today). *Recommended and taken: (a)*, **ruled by the user, 2026-12-21: as built**.
+
+13. **Item 340, what a held function's text names where no operation does** (865's fix round's finding n1). The shim
+   prints a function it holds whole as written, so every file-scope object and function its text names must be the shim's
+   or declared there; c2r read them from the raised operations (obj-refs, fn-refs: a place.ref), which hold none of: an
+   asm goto's operands (ci's lowering of its lone `jmp` or empty template, 865-D4, references none), a barrier's (an empty
+   template built as nothing, a read-write `"+r"` one too), an empty template's untied input beside a tied pair, an operand
+   under sizeof (`"i" (sizeof(g))`), and sizeof's or alignof's operand in the body (a core.query's, left out of obj-refs as
+   no use that reaches). At 0f5d524ec the shim named such an object undeclared (n1, `"r" (gobj)`: gcc's "'gobj'
+   undeclared", main's answer) while ci's checker, which reads no asm operand, ran it equal. Now held-refs reads them too:
+   every asm statement's operands in the function's tree (c-names: an expression's names, a member's, a label's and a
+   type's not, a typeof's operand yes) and the place.refs under an unevaluated operand, at each of the shim's decisions
+   (shim-why's object and function reasons, shim-own, the extern declarations of :shim-objs). An object so named is the
+   shim's as 865-D5 and item 7 rule (an internal one owned with its alias, the Rust naming it by the alias; a declared one
+   or a TU's external one declared extern), or, when the shim may not own it (a thread-local object, a register variable,
+   an initializer naming a function or an object), the function is not held and its statements outline, the object passed
+   by address; a function an asm operand names keeps the function from the shim as a function by address does, and the
+   outline path refuses the operand by name (`the asm operand helper not an object of the function or the unit`). An
+   outlined statement's operands miss nothing: each is a name outline-stmt resolves, a literal (item 12) or refused.
+   Fixtures c2r-asm-held-operands.c (`c2r-run: equal`, and `c2r-shim:` lines, each a text the program's shim must hold,
+   c2r_shim_pin with a planted control: no run shows an asm operand's value and ci's checker does not yet refuse the
+   undeclared name, the C line's side of item 340) and c2r-asm-held-fn.c (pinned), both failing at 0f5d524ec.
+
+   **865-D8, the names read as written** (**ruled by the user, 2026-12-21**: (a), and (c) once the C line's checker reads
+   every operand). Options: (a) every name an operand writes that is one of the unit's
+   file-scope objects or functions counts, a local of the same name too (an object then owned, or the function outlined,
+   though gcc would read the local: harmless, never a wrong shim); (b) a name the function declares as a local left out
+   (a local declared after the statement, or in another block, would leave the file-scope one undeclared again); (c) the
+   checker's resolution of each operand recorded by cstruct (ci's checker evaluates no asm operand but an immediate, the C
+   line's to change). *Recommended and taken: (a)*, (c) when the C line's checker reads every operand.
+
+14. **Item 350, what a held function's types name** (item 340's finding). A type is a declaration's data, no place.ref: a
+   local's `__typeof__(gt) w`, `sizeof(__typeof__(gs))` (the kernel's percpu `typeof(var) pfo_val__` when no asm operand
+   also names var), so held-refs (item 13) read none of them, and at 02d8cd7e4 the shim printed such a function as written,
+   the object undeclared (ci's checker: "'gt' undeclared", the run refused; main's gcc answer to item 340's f1: "'gt'
+   undeclared", "'gs' undeclared"). Now held-refs also reads the names the types of the function's tree write, as the
+   checker resolved them (it computes each type): cstruct's :c.sub, each operation's results under its data, a call's
+   callee aside (the census's). That is a local's type, a parameter's and the return type, a cast's, sizeof's and alignof's
+   type operand, a compound literal's, a typedef or a tag the function declares, a typeof at any depth (in a pointer, an
+   array or a function type; of an expression calling a function) and an array's size (`sizeof(char[sizeof g])`). An
+   object of file scope (or a block-scope extern one) so named is the shim's as item 13 rules: an internal one owned with
+   its alias (865-D5), a declared one or a TU's external one declared extern (item 7); one the shim may not own (a
+   thread-local object, a register variable, an initializer naming a function or an object) keeps the function from the
+   shim, its statements outlined. A function so named is the shim's as a callee is: one the shim holds, or one the unit
+   only declares (libc's `abs`), leaves the function held; one the Rust holds keeps it from the shim (`it names the
+   function calc in a type, the unit's, not shimmed`), its statements outlined. c-names (item 13's, an asm operand's
+   names) now reads repr/c's own heads, `typeof` and `typeof-unqual` (GNU's spellings are their :c/gnu mark): an asm
+   operand's `(__typeof_unqual__(g))v` was missed. Fixture c2r-asm-held-types.c (`c2r-run: equal`, 17 `c2r-shim:` lines:
+   twelve objects' definitions, the two held functions' wrappers, the three outlined statements), failing at 02d8cd7e4
+   (run=refused, ci's checker "'gu' undeclared", "'gt' undeclared"; 15 texts missing). Not covered: a file-scope
+   declaration the shim prints whatever it holds (a typedef, a tag, a prototype; an owned or extern object's own declared
+   type, `static __typeof__(g) h;`) naming an object, which item 350's report gives as a finding. The same misreading
+   left 865-D2's refusal of an outlined operand declared by typeof (typeof-tag?) blind to typeof_unqual: such an operand
+   was outlined, the shim's parameter `__typeof_unqual__(g) *` naming g undeclared (ci's checker: "'g' undeclared",
+   run=refused); it is refused by name now, `the asm operand r declared by typeof: not yet outlined`
+   (c2r-asm-typeof-unqual.c, pinned, failing at f9bda4c54). Item 357 (item 354's finding n2): the definition's own types,
+   its parameters' and the return type, are the data of the unit.defn itself (its :c.sub at the declarator's paths), and
+   census/walk leaves its root out, so at 1e484edbb held-refs read none of them: `static __typeof__(gq) held(__typeof__(gz)
+   v, int a[sizeof gr])` was printed with gz, gr and gq undeclared, and a function whose parameter's type names the
+   Rust's function (`__typeof__(calc(1)) v`, calc with no prototype) was held whole, calc undeclared (ci's checker
+   refuses that shim: run=refused); c2r-asm-held-types.c's held_param passed only because held_types names gu too. Now
+   held-refs reads the definition with its tree. No other walk of c2r.ae reading :c.sub leaves its root out: item 354's
+   tsub reads each operation itself, and type-names reads a declaration's own :c.sub (a local's place.local, the
+   definition at a parameter's path, a unit.var). Fixture c2r-asm-held-own-types.c (`c2r-run: equal`, 4 `c2r-shim:`
+   lines: gz, gr and gq owned, names_calc's statement outlined), failing at 1e484edbb.
+
+   **865-D9, a type's names declared, not refused** (**ruled by the user, 2026-12-21: as built**). Options: (a) declared:
+   each object the shim's under 865-D5
+   and item 7, the function not held when the shim may not own it, a function as a callee is (the rule item 13 states:
+   what a held function's text names is the shim's or declared there; a type's name is unevaluated, as item 13's sizeof
+   operand is, and the same rule takes both); (b) a held function whose type names one of the unit's objects or functions
+   refused by name (its statements outlined: the kernel's percpu accessors would all leave the shim, and an outlined
+   operand declared by typeof is refused, 865-D2); (c) for a name only types write, the shim's own copy of the
+   declaration: the object's type without its initializer (no access through a type, so no second object is read; but a
+   thread-local or an initializer-naming one would need its own rules), the Rust's function as a prototype (gcc's
+   pop_maybe_used: an internal function named only unevaluated is not used). The names are the checker's resolution, not
+   read as written as 865-D8 (a) reads an asm operand's: ci's checker resolves every type's names, so a local hiding a
+   file-scope object counts as the local. *Recommended and taken: (a)*: the rules item 13 implies, no new refusal; (c)
+   if the kernel scan finds owned objects the Rust's own functions need under their own symbols.
+
+15. **Item 354, what the shim's file-scope declarations name in their types** (item 350's finding). The shim prints every
+   file-scope declaration of the unit but a function's definition and an object's (a typedef, a tag: a member's type, an
+   enumerator's value; a prototype: a parameter's type; any other) whatever it holds, a statement outlined or a function
+   held, and an object it owns or declares as its declarations write it (`static __typeof__(gt) gw`): their types name
+   objects and functions no held function's text names (`typedef __typeof__(gt) T;`, `struct S { int n[sizeof gk /
+   sizeof gk[0]]; };`, `enum { NM = sizeof gm };`, `static int proto(int a[sizeof gp]);`), and at 84d998efa the shim
+   declared none of them (main's gcc answer to item 350's f2: "'gt' undeclared here (not in a function)"; ci's checker
+   refuses that shim, run=refused). Now translate-program reads the names those types write as the checker resolved them
+   (cstruct's :c.sub, item 14's reading; fd-es over the unit.tu's operations but unit.defn and unit.var, tclose over an
+   object's own declarations, transitively), per kind of declaration:
+   - **an object a typedef's, a tag's, a prototype's or another file-scope declaration's type names** is the shim's as a
+     held function's is (items 13 and 14): an internal one owned with its alias (865-D5), the Rust naming it by the alias,
+     a declared one or a TU's external one declared extern (item 7), each printed at its own declaration's place in the
+     unit's order, so before any declaration naming it (as the C's). One the shim may not own (a thread-local object, a
+     register variable, an initializer naming a function or an object) keeps every function from the shim and refuses
+     every outlined statement by name (`a file-scope declaration's type names the file-scope object gtl, thread-local,
+     ...`): those declarations are the shim's whatever it holds, so nothing narrower than the shim answers for them.
+   - **an object an owned or declared object's own type names** (`static __typeof__(gu) gw`, gw named by a held
+     function) is the shim's too, transitively; one the shim may not own keeps the function naming the first from the
+     shim (`it names the file-scope object gw, whose type names gu, thread-local, ...`), its statements outlined.
+   - **a function a file-scope declaration's type names** (`typedef __typeof__(calc(1)) R;`, unevaluated) needs only a
+     declaration: one the unit only declares, one with a prototype (printed as written, the shim's whatever it holds) or
+     one the shim holds leaves the shim as it is; one the Rust holds with no prototype keeps every function from the shim
+     and refuses every outline by name (`... names the function calc2, the unit's, not shimmed and no prototype`).
+   - **the shim printed for an owned object alone**: shim-text now prints the shim when it owns an object even if no
+     function is held and no outlined statement printed, since the Rust names the object by its alias.
+   Fixture c2r-asm-decl-names.c (`c2r-run: equal`, 10 `c2r-shim:` lines: gt, gk, gm and gu owned, gd declared extern, T's
+   and gw's declarations, the held function's wrapper, two aliases), failing at 84d998efa. Not covered: a function an
+   owned object's own type names (`static __typeof__(calc(1)) gw`; tclose follows objects only).
+
+   **865-D10, the file-scope declarations' names declared, not the declarations dropped** (**ruled by the user, 2026-12-21:
+   as built**). Options: (a)
+   declared: each object the shim's as items 13 and 14 rule, a function needing only a declaration, one the shim may not
+   have keeping the whole shim from the program (every function refused or outlined statement refused by name); (b)
+   dropped: print only the file-scope declarations the shim's text uses (a closure over the names of typedefs, tags and
+   prototypes the held functions, the outlined statements and the printed objects write), the rest left out: those it
+   uses still need (a), so (b) adds a closure to (a) and spares only an unused declaration's objects (a typedef no held
+   function uses); (c) for a name only types write, the shim's own declaration of the object, `extern T x;` without its
+   initializer (unevaluated, no symbol referenced; no change to the Rust's ownership, a thread-local's and an
+   initializer-naming one's too, 865-D9 (c)). *Recommended and taken: (a)*: the rule 865-D9 (a) takes for a held
+   function's types, no new mechanism; (b) or (c) if the kernel scan finds whole shims refused for an unused declaration.
+
+16. **Item 355, an outlined operand's type read as the checker resolved it** (item 350's finding). The shim's function of
+   an outlined statement takes each operand by its address, its parameter `T *` of the type as the operand's declaration
+   writes it (865-D2), so its type must name nothing the shim's file scope lacks. 865-D2's refusal of an operand declared
+   by typeof (typeof-tag?) read typeof's head only: `int arr[sizeof gk / sizeof gk[0]]`, a local's or a file-scope
+   object's, was outlined as `int (*c2r_p0)[sizeof gk / sizeof gk[0]]`, gk the Rust's and undeclared in the shim (main's
+   gcc answer to item 350's f3: "'gk' undeclared here (not in a function)"). Now outline-stmt reads the declaration's
+   type as the checker resolved it (type-names: cstruct's :c.sub of a local's place.local, of the function's definition
+   at a parameter's path, of a file-scope object's unit.var ops): an operand whose type names an object or a function,
+   a local or a parameter included (`__typeof__(v) t`, `int n, __typeof__(n) m`), is refused by name, `the asm operand arr
+   of a type naming the object gk: not yet outlined` (`... naming a parameter` for one named in its prototype's scope,
+   whose resolution has no name). That covers what typeof-tag? covered (typeof and typeof_unqual of an object: their
+   fixtures' pins now read `of a type naming the object g`); a typeof of a type (`__typeof__(int) t`) names nothing and
+   is outlined now. Why a refusal and not item 354's declaration: the outlined statement's objects are the Rust's
+   (865-D1: the Rust keeps every object, each passed by address), and 865-D2 (ruled) refuses what the shim may not
+   declare; owning or declaring an object only because a parameter's type names it would move it from the Rust (865-D9
+   (a) declares what a function the shim holds whole names, a text the shim prints as written, which the outlined
+   statement is not), and a local or a parameter named in a type has no file-scope declaration at all. Fixture
+   c2r-asm-outline-type-names.c (four functions' reasons pinned, `c2r-expect:`), failing at 84d998efa (sized and names_fs
+   outlined, the other two refused as `declared by typeof`). Item 356 (item 354's finding n1): an enumerator a function
+   declares has no :entry in the checker's resolution (it resolves to its value), and F9's block-type-tag reads tags and
+   typedefs only, so `enum { LK = 3 }; int al[LK];` was outlined as `int (*c2r_p0)[LK]`, LK undeclared at the shim's
+   file scope (gcc's "'LK' undeclared here (not in a function)" on the finding's shim). Now such an operand is refused by
+   name, `the asm operand al of a type naming the enumerator LK its function declares: not yet outlined` (block-enum over
+   translate-program's :benums: the constants of each enum a function's tree defines, in a block-scope declaration, a
+   local's type, sizeof's operand or a typedef, and of each enum its definition's own data defines, a parameter's type
+   or the return type: one of file scope, but the shim prints no definition it does not hold). :benums is the whole
+   program's, as F9's :btypes is, so a file-scope enumerator spelled as one a function declares is refused too (never a
+   wrong shim). An enumerator of a file-scope declaration is the shim's, which prints the unit's file-scope declarations,
+   and stays outlined. A function the shim holds whole prints the enum's definition with it, so nothing is refused there
+   (c2r-asm-held-block-enum.c, `c2r-run: equal`, its `enum { HK = 3 };` pinned). Refused, not folded: the checker gives
+   the array size's value (`{:v 3}` at the tag's path), so `int (*c2r_p0)[3]` could be printed as item 328 keeps an
+   immediate, but that is a type other than the declaration writes, 865-D11 (c)'s printer in part (an enumerator under
+   a cast or a typeof in the type would need the rest of it), while 865-D11 (a) refuses by name an operand whose type
+   names what the shim's file scope lacks, as F9 refuses a type its function declares; item 328's fold is of a value the
+   asm reads, not of a type. Fixture c2r-asm-outline-block-enum.c (five functions' reasons pinned, `c2r-expect:`; the
+   file-scope enumerator's file_enum outlined), failing at 1e484edbb (all six outlined).
+
+   **865-D11, an outlined operand's type names refused, not declared** (**ruled by the user, 2026-12-21: as built**).
+   Options: (a) refused by name, as
+   above; (b) declared as item 354 declares a file-scope declaration's names (an internal object owned with its alias, a
+   declared one extern), a local's or a parameter's still refused; (c) the shim's parameter typed by the checker's type
+   (no printer of a checker's type as a C type name exists in c2r, 865-D6 (b)'s gap). *Recommended and taken: (a)*: it
+   keeps 865-D1's rule that the outlined statement's objects are the Rust's and 865-D2's ruled refusal; (b) or (c) when
+   the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones). Item 356 takes (a) for an
+   enumerator a function declares too (ruled with 865-D11, the user, 2026-12-21); its alternative, the enumerator's value
+   folded into the type as the
+   checker resolved it, is (c) in part.
+
+17. **Item 361, a tag a function's definition declares in its own data, as an outlined operand's type** (items 356-357's
+   finding n2). F9's :btypes read the type.tag and type.typedef operations inside a function's tree, not its
+   definition's own data (cstruct's :c.data of the unit.defn: each parameter's type, the return type), which item 356's
+   :benums reads. So `static struct R { int x; } mk(int v)`'s operand `struct R r` was outlined as `struct R *c2r_p0`:
+   the shim prints no definition it does not hold, so its `struct R` is declared in the shim function's parameter list,
+   another type and incomplete. gcc only warns ("'struct R' declared inside parameter list will not be visible outside
+   of this definition or declaration", main's gcc answer to data/357's k5-ret-struct-shim, status 0), and the run prints
+   ci's `5`: a silent type mismatch, which no run of these shims can show, since the shim's statement passes the operand
+   by address only (a member read through the shim's incomplete `*c2r_p0` would not compile; none is printed). Now
+   translate-program's :dtags holds the tag of each struct, union and enum a definition's :c.data defines (its members
+   or constants written: `(struct R [x])`, not `(struct R)`, which only names one; a member's type within read too), and
+   each file-scope typedef naming one, transitively (`typedef struct R RT;`, which the shim prints, its `struct R`
+   incomplete there), and outline-stmt refuses an operand whose written type names one, `the asm operand r of a type a
+   function's definition declares, struct R: not yet outlined` (`..., struct R (by RT): ...` through the typedef). Like
+   :btypes and :benums it is the whole program's: the return type's tag is of file scope, so another function's operand
+   of `struct R` is refused too (the shim lacks it there as well), and one spelled as such a tag elsewhere would be
+   refused (never a wrong shim). A parameter's tag (`struct P { int x; } *pp`, of the definition's block scope, C11
+   6.2.1p4) is read the same way: an operand `struct P *lp = pp;` is refused; ci's checker gives such a tag the
+   prototype's scope only (a body's `struct P q` is incomplete to it, "invalid use of incomplete type 'struct P'"), the
+   C line's, as items 356-357's finding n1 for an enumerator; the parameter itself as an operand was already refused by
+   F9 (its type defines the tag in place). A file-scope declaration's tag is the shim's and stays outlined; a function
+   the shim holds whole prints its definition, tag and all. This is 865-D11 (a) for a tag (ruled with 865-D11, the user,
+   2026-12-21: confirmed as built); its alternative
+   for a tag, the definition's tag printed at the shim's file scope (`struct R { int x; };`: a tag names no object, so
+   865-D1's rule would hold, but its members' types may name what the shim lacks, item 354's closure), is (b) in part,
+   when the kernel scan counts one. Fixture c2r-asm-outline-def-tags.c (six reasons pinned, `c2r-expect:`: a struct, a
+   union and an enum tag of the return type, a parameter's struct tag, the return type's tag in another function, and a
+   file-scope typedef of it; file_struct's file-scope tag outlined), failing at 9d3a52efb (all seven outlined). Not
+   covered (findings): a tag or an enumerator a file-scope object's definition declares (`static struct G { int x; }
+   gs;`, unit.var's :c.data: the shim prints no object's definition it does not own), and a file-scope declaration whose
+   type names such a tag (`struct S { struct R r; };`, printed by the shim with R incomplete, item 354's family).
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
