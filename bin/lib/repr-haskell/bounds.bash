@@ -3,6 +3,8 @@
 # 8 times it, 600 flat elements read, 1,000,000 refused, 900 read with the same tree, REPR_HASKELL_MAX_NEST validated, the bound
 # lifted the controls), then the variable through the environment: abc and 0 refused by name at the namespace's load, 20 taken;
 # then the real tool (bin/repr-haskell read --reader native) on 999-deep lambdas and forall types, and on 1,000 lambdas;
+# a job of two modules, a head of 3,900 arrows refused with GHC's message and a plain module read (after-tag 207), and
+# read-files over a module whose read overflows the stack, that module's failure by name and the next one read;
 # then the walks after the parse, each on a tree 12,000 levels deep made by the test (queue 859, test/haskell/walks_test.ae);
 # then the real tool in mode :full at the bound of 1,000 (the user's ruling), four modules read and printed back byte for byte:
 # lambdas with a LINE pragma, the -haddock forall chain and arrows, constructor patterns. Under a minute; run by
