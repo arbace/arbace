@@ -1,6 +1,6 @@
 /* The units' store's own program (doc/core/SPEC.md §39.8; test/core/unit_stores.ae): functions that read facts of others, a callee's type
-   (use, twice), a record's layout (area, fill), a file-scope object's type (tick), with strings, a wide literal and a block-scope
-   static, so that an edit of one is seen by those that read it and by no other. The judge edits the marked lines. No library
+   (use, twice), a record's layout (area, fill), a file-scope object's type (tick), with strings, a wide literal, an initializer list
+   (pick: cgo's hooks for one are functions among its facts) and a block-scope static, so that an edit of one is seen by those that read it and by no other. The judge edits the marked lines. No library
    function is called, so that no musl is linked. */
 struct box { int w, h; /* MEMBER */ };
 
@@ -26,12 +26,14 @@ unsigned long long wide(unsigned long long x) { return x ^ 0x9e3779b97f4a7c15ull
 
 int kept(int x) { static int last = 7; int r = last; last = x; return r; }
 
+int pick(int i) { int a[3] = { i, i + 1, 3 }; return a[i & 1]; }
+
 const char *name(int i) { return i ? "one" : "none"; }
 
 int main(void) {
   struct box b;
   fill(&b, 3, 4);
   tick();
-  int s = first(1) + use(2) + twice(3) + area(&b) + tick() + tick() + alone(9);
+  int s = first(1) + use(2) + twice(3) + area(&b) + tick() + tick() + alone(9) + pick(2);
   return (s + (int)(wide(12345) >> 60) + kept(1) + kept(2) + name((int)sizeof b > 8)[0]) & 127;
 }

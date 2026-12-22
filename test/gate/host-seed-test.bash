@@ -85,4 +85,55 @@ mkdir -p "$r/seed"; echo "abc  arbace-seed-go.tar.xz" > "$r/seed/arbace-seed-go.
 got=$(env -u ARBACE_HOST_EXE -u ARBACE_SEED_GO root=$r bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
 [ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: the pin alone names the seed (no archive in the tree)" || bad "host.bash with the pin alone gave: $got"
 
+# 13. (small-cures-1222) the writers of a provenance that names javac's tool refuse an absent or stale tool before anything is
+# written, by name, with a non-zero status (bin/clojure-tests --java-fixtures update wrote :host "" and exited 0): a fabricated
+# checkout, the committed provenance planted
+w=$TMPDIR/host-seed-test-javac
+rm -rf "$w"; git init -q "$w" || { echo "FAIL git init $w"; exit 1; }
+mkdir -p "$w/bin/lib/repr-java" "$w/test/java-fixtures" "$w/jdk/javac"
+cp "$here/bin/clojure-tests" "$here/bin/jrt-convert" "$w/bin/"; cp "$here"/bin/lib/*.bash "$w/bin/lib/"
+cp "$here"/bin/lib/repr-java/*.bash "$w/bin/lib/repr-java/"
+echo committed > "$w/test/java-fixtures/provenance.edn"; echo committed > "$w/jdk/provenance.edn"
+printf '#!/bin/sh\n' > "$w/stale-javac"; chmod +x "$w/stale-javac"; echo old-key > "$w/stale-javac.key"
+refused() { # refused NAME EXE WHY PROVENANCE CMD...
+  local name=$1 exe=$2 why=$3 prov=$4 st=0; shift 4
+  (cd "$w" && env -u CLOJURE_SRC -u REPR_JAVA_STALE_OK REPR_JAVA_EXE="$exe" GATE_JAVAC_KEY=new-key \
+     GATE_JAVAC_KEY_ROOT="$(cd "$w" && pwd -P)" "$@") > "$w/out" 2>&1 || st=$?
+  if [ $st != 0 ] && grep -q "$why" "$w/out" && grep -q 'update: refused' "$w/out" && [ "$(cat "$w/$prov")" = committed ]; then
+    ok "$name: refused by name (status $st), $prov left"
+  else bad "$name: status $st, $prov $(head -1 "$w/$prov"): $(tail -3 "$w/out" | tr '\n' ' ')"; fi
+}
+for t in "bin/clojure-tests test/java-fixtures/provenance.edn --java-fixtures update" "bin/jrt-convert jdk/provenance.edn update"; do
+  set -- $t; cmd=$1 prov=$2; shift 2
+  refused "$cmd update, no javac tool" "$w/none" 'no javac tool executable' "$prov" "$cmd" "$@"
+  refused "$cmd update, a stale javac tool" "$w/stale-javac" "not built from the checkout" "$prov" "$cmd" "$@"
+done
+
+# 14. (small-cures-1222) a linked worktree with no stage 0 and no ARBACE_HOST_EXE: host.bash says what to export before
+# anything runs (bin/jrt overlay goes through it), and the two helpers that name a stage 0 of their own say it too
+m=$TMPDIR/host-seed-test-wt
+rm -rf "$m"; mkdir -p "$m/main/bin/lib/oi" "$m/main/seed" && git init -q "$m/main" || { echo "FAIL git init $m/main"; exit 1; }
+cp "$here"/bin/lib/*.bash "$m/main/bin/lib/"; cp "$here/bin/jrt" "$m/main/bin/"; cp "$here/bin/lib/oi/phrase-native" "$here/bin/lib/oi/ocamlrun" "$m/main/bin/lib/oi/"
+printf '#!/bin/sh\necho "bin/seed: fake: not this seed" >&2\nexit 1\n' > "$m/main/bin/seed"; chmod +x "$m/main/bin/seed"
+git -C "$m/main" add -A && git -C "$m/main" -c user.name=t -c user.email=t@t.invalid commit -qm t && git -C "$m/main" worktree add -q "$m/wt" 2> "$m/wt.err" \
+  || { echo "FAIL the fabricated worktree: $(cat "$m/wt.err")"; exit 1; }
+nohost() { (cd "$m/wt" && env -u ARBACE_HOST_EXE -u REPR_GO_EXE -u ARBACE_SEED_BUILD -u ARBACE_SEED_GO -u ARBACE_SEED_PIN -u JRT_WORK "$@") > "$m/o" 2>&1; echo $?; }
+st=$(nohost bin/jrt overlay)
+[ "$st" != 0 ] && grep -q 'linked worktree with no stage 0' "$m/o" && grep -q 'set ARBACE_HOST_EXE=/path/to/arbace' "$m/o" && [ ! -e "$m/wt/.tmp/jrt/overlay/overlay.json" ] \
+  && ok "bin/jrt overlay in a worktree with no stage 0: what to set, before anything is printed" || bad "jrt overlay: status $st, $(tail -4 "$m/o" | tr '\n' ' ')"
+for h in "phrase-native $m 1" "ocamlrun ocamlc -warn-help"; do
+  set -- $h; n=$1; shift
+  st=$(echo | nohost "bin/lib/oi/$n" "$@")
+  [ "$st" = 2 ] && grep -q "^$n: no executable .*export ARBACE_HOST_EXE=/path/to/arbace" "$m/o" \
+    && ok "$n with no stage 0: what to export" || bad "$n: status $st, $(head -c 300 "$m/o")"
+done
+
+# 15. a package of bin/jrt's overlay that does not print leaves no overlay.json and no key (the function itself, its callers' $(...) without
+# set -e, and a bin/repr-go that fails): until small-cures-1222's landing the broken overlay was written, keyed and used from then on
+o=$m/ovl; mkdir -p "$o/bin"; printf '#!/bin/sh\necho "no such form" >&2\nexit 1\n' > "$o/bin/repr-go"; chmod +x "$o/bin/repr-go"
+sed -n '/^make_overlay()/,/^}/p' "$here/bin/jrt" > "$o/fn"
+st=0; (cd "$o" && bash -c 'set -euo pipefail; . ./fn; overlay_key() { echo k; }; work=$PWD/w overlay_pkgs="runtime reflect" goroot=/g; ovl=$(make_overlay); echo "went on with $ovl"') > "$o/out" 2>&1 || st=$?
+[ -s "$o/fn" ] && [ "$st" != 0 ] && grep -q 'runtime does not print' "$o/out" && [ ! -e "$o/w/overlay/overlay.json" ] && [ ! -e "$o/w/overlay/overlay.key" ] \
+  && ok "bin/jrt: a package that does not print keeps no overlay" || bad "bin/jrt's failed overlay: status $st, $(tail -3 "$o/out" | tr '\n' ' '), $(ls "$o/w/overlay" 2>&1 | tr '\n' ' ')"
+
 exit $fail
