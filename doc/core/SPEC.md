@@ -16014,6 +16014,13 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   controls: the call made `other()`'s, the map's key "z", the assertion `string`, the blanks' call `other()`; mutants:
   the call's results, the conversion's unwrapping, the one region's blanks ambiguous again: each caught by its control.
 
+- **type: a function literal's variable of no read in an initializer** (gcgort's `types`, its literals' `var u uint8;
+  u++`). var-type's last resort is the checked declaration's type by name and line (`*decl-types*`, CR11-G18's note),
+  which compile-func binds from the function's tree and compile-init bound to nil; it now binds the initializer's
+  checked :rhs's. Fixture: go_more_vars.go's `counts`; go_sample_run now fails a sample of no refused.txt on a package
+  variable's initializer refused too (a region no tree took, `var-init -`, aside), which is what catches the mutant
+  (the binding nil again: `counts` refused, class `type`).
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

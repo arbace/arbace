@@ -58,18 +58,18 @@ var _, _ = pair()
 
 func init() { _, o := other(); fmt.Println(pa, pb, mv, mok, av, aok, o) }
 
+// a function literal's variable of no read in an initializer, its type the checked tree's (gcgort's var u uint8)
+var counts = []func() int{func() int {
+	var u uint8
+	for i := 0; i < 3; i++ {
+		u++
+	}
+	return 7
+}}
+
+func init() { fmt.Println(counts[0]()) }
+
 // (lines kept so that the blank variable below is at the first file's last line)
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
 //
 //
 //
