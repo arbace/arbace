@@ -26422,10 +26422,11 @@ own command (its `-main`'s `emit`, Scheme's `program`) with ARBACE_UNIT_STORE in
 - **Controls**, one for each part: the part left out of the key, the input it holds changed; the store then gives the stale package (the
   wrong hit is real), the check (ARBACE_UNIT_STORE_CHECK) refuses it or, where the change makes the compiler fail, makes it again and
   fails as the storeless run; with the part, the storeless files. The changes: a constant; another mutant; another root whose
-  `managed.edn` makes core.undef an effect (managed-oneshot.core's compile then fails: 39.12.6); a program that links psyntax
+  no table names scf.if (Scheme's library compiled alone, past the checker, as the store's emit compiles it: the
+  compiler refuses it; no change of a mark moves the samples' forms, 39.12.6); a program that links psyntax
   (Scheme's library then installs itself); another unit name (OCaml), function name (Python), source name (JavaScript), module name
   (Haskell); the compilers' files another text (the digest); js.get-local without its `:throws`; one closure's shape; every primop a transition.
-  Entries torn three ways are made again; the mutant `:trust` (a unit kept by its own numbers whatever they give, on a stage that
+  Entries torn three ways are made again; table-op's row (39.12.6): managed-oneshot.core with core.undef an effect compiles; the mutant `:trust` (a unit kept by its own numbers whatever they give, on a stage that
   writes an operation's id) gives the own numbers' text.
 - **A lone surrogate** (the review of unit-stores-1222, F4, reachable here: Python's, JavaScript's and Java's strings are UTF-16's): a
   Python code object whose name is `bu\ud800p` after one of `bu?p` was kept, and a JavaScript constant `"\ud800"`. Each must give the
@@ -26446,7 +26447,21 @@ and output (the slice's proof, not a row of the judge: it needs the base's files
 
 #### 39.12.5 Measured
 
-MEASURED-TABLE
+The judge's sample rows, in one warm process on stage 0 (each crop's samples compiled storeless, then cold and warm through a store of
+their own; ms, the merged tree's run of 2026-12-22 20:01Z, and in brackets the branch's of 19:41Z):
+
+| crop | units | storeless | cold | warm |
+|---|---|---|---|---|
+| Scheme | 4 | 245 (239) | 663 (410) | 276 (232) |
+| OCaml | 3 | 323 (175) | 368 (229) | 108 (69) |
+| Python | 34 | 474 (718) | 1750 (1837) | 577 (783) |
+| JavaScript | 4 | 529 (971) | 666 (909) | 213 (198) |
+| Haskell | 4 | 259 (303) | 550 (463) | 141 (160) |
+
+The samples are small and the times move by half between runs (the JIT of a warm process, the host's other jobs): warm is about the
+storeless time or less; cold costs a compile and the writing, and twice the compile for Scheme's and Python's units (own numbers and
+as they stand), so Python's cold is about three times its storeless. What the store saves grows with a unit's compile, which these
+samples keep short; an edit of one unit of a program makes that one again (39.12.4). The whole judge: 2 min, 1.1 GB.
 
 #### 39.12.6 Decisions (none ruled by the user) and a finding
 
@@ -26460,15 +26475,17 @@ MEASURED-TABLE
   psyntax by its files (`mc_psyntax`); a change of the compiler makes all again there, as in the store. Left as they are: the store is
   beneath them, and pays off on an edit of one unit of a library, which today rebuilds the library whole. Recommended when a default
   place is ruled (CR6-S4): the store on in `managed-compile`'s steps, and `mo_lib`'s whole-library key dropped for it.
-- **Finding, cured here (main's ruling):** `arbace.kernel.managedc/table-op` read `(first (second (:body r)))` of a row whose body is
-  no call (a symbol) when the operation is not pure by the tables: with core.undef an effect, managed-oneshot.core's compile ended in an
-  IllegalArgumentException, not a refusal. It now refuses by name ("core.undef (id N) is not pure by the core's tables, and its row's
-  body ... is no call"); a body that is a call with no `lit` second is `:call`, as the rule meant. The judge's row "table-op" (failing
-  on the base: `failed`); the tables control of 39.12.4 uses the same change.
+- **Finding, cured here.** `arbace.kernel.managedc/table-op` read `(first (second (:body r)))` to tell an allocation (`(F (lit ...))`)
+  from a call when the operation is not pure by the tables; core.undef's row is `($rt undef)`, whose second is a symbol, so with
+  core.undef an effect managed-oneshot.core's compile ended in an IllegalArgumentException. Main ruled a refusal by name, on the
+  slice's first account of it (a body that is a symbol); the row is a call, so the cure is what the rule meant: `:alloc` only for a
+  `lit` operand, else `:call` (managed-oneshot.core compiles, its packages those of core.undef pure), and a body that is no call at all
+  (no row of today's tables) refused by name. **CR6-S31, recorded, not ruled:** (a) `:call`, built; (b) a refusal of every such row.
+  The judge's row "table-op" (on the base: failed).
 - **What a table change costs (main's ruling: the tables stay in the key).** On the crops' samples the compiled forms do not depend on
   the tables' marks: 47 operations of scheme-sample.core, managed-oneshot.core and managed-global.core made impure, suspending,
-  capturing, unwinding or recursive one at a time gave the same Scheme and OCaml packages (core.undef apart, above); what the forms depend on is an operation's
-  existence (the tables without it: a refusal) and, through table-op, its purity where its row's body is no call (above). So a change of
+  capturing, unwinding or recursive one at a time gave the same Scheme and OCaml packages (core.undef, which crashed, apart: above); what
+  the forms depend on is an operation's existence (the tables without it: a refusal). So a change of
   `test/core/*.edn` remakes every unit of every managed stage (the tables are a part of Scheme's key and in OCaml's and Haskell's
   digest; JavaScript's dialect file is its own), though on these samples it would change none: the price of a key that does not
   follow what the compiler reads row by row.

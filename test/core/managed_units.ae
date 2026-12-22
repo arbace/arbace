@@ -206,7 +206,8 @@
 
 (defn- moved-root
   "A copy of ROOT's files the compilers read by ROOT, KIND's moved: :tables, core.undef an effect, no value (arbace.kernel.control/defs: on
-  managed-oneshot.core the compiler then fails, which a store keyed without the tables hides);
+  managed-oneshot.core table-op crashed on the base); :no-if, no table names scf.if (the compiler refuses a unit that has one, which a
+  store keyed without the tables hides);
   :dialect, JavaScript's js.get-local no longer throwing; :digest, OCaml's and Haskell's compilers' files another text, as an edit of one
   moves the digest that names a package's key (§32.7)."
   [root work kind]
@@ -221,6 +222,8 @@
                     ((replaced "{:name core.undef :candidates [core/undef] :family :value :speculatable true :control #{}"
                                "{:name core.undef :candidates [core/undef] :family :effect :speculatable true :control #{}")
                      (slurp (io/file r "test/core/managed.edn"))))
+      :no-if (doseq [t ["test/core/cstruct.edn" "test/core/flat.edn" "test/core/managed.edn"]]
+               (spit (io/file r t) ((replaced "{:name scf.if " "{:name scf.if-moved ") (slurp (io/file r t)))))
       :dialect (spit (io/file r "test/js/dialect.edn")
                      ((replaced "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits [:throws]"
                                 "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits []")
@@ -254,13 +257,12 @@
 
 (defn- controls [root work only]
   (let [want? (fn [c] (or (empty? only) (some #{c} only)))
-        roots (into {} (for [k [:tables :dialect :digest]] [k (moved-root root work k)]))
+        roots (into {} (for [k [:no-if :dialect :digest]] [k (moved-root root work k)]))
         cd (str work "/in/moved")
         scheme-const (replaced "{:datum \"#\\\\a\" :k 33}" "{:datum \"#\\\\a\" :k 32}")]
     (doseq [[crop part change]
             [["scheme" "unit" {:files (edit-file cd 0 scheme-const)}]
              ["scheme" "mutant" {:bind {#'em/*mutant* "drop-live"}}]
-             ["scheme" "tables" {:root (:tables roots)}]
              ["ocaml" "unit" {:files (edit-file cd 0 (replaced "(immstring \"n\")" "(immstring \"m\")"))}]
              ["ocaml" "name" {:files (edit-file cd 0 identity "other_sample.core")}]
              ["ocaml" "digest" {:root (:digest roots)}]
@@ -288,7 +290,17 @@
             run (fn [eval? dir opts] (binding [ms/*st* (when opts (ms/open "scheme" (merge {:why true :dir dir} opts)))]
                                        [(str/join "\n" (map @#'em/pf (@#'scm/stored-decls root defs ["lib"] o eval?))) ms/*st*]))
             ]
-        (judged "control scheme cut eval" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-eval") "eval")))
+        (judged "control scheme cut eval" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-eval") "eval")
+        ;; the tables: no change of a mark moves the samples' forms (SPEC §39.12.6); scf.if no longer in them does, past
+        ;; the checker (the library compiled alone, as the store's emit compiles it): the compiler refuses it
+        (let [r2 (:no-if roots)
+              run (fn [moved? dir opts]
+                    (let [rt (if moved? r2 root) defs (ctl/defs rt)]
+                      (binding [ms/*st* (when opts (ms/open "scheme" (merge {:why true :dir dir} opts)))]
+                        [(try (str/join "\n" (map @#'em/pf (@#'scm/stored-decls rt defs ["lib"] o false)))
+                              (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) {:refused (.getMessage e)} (throw e))))
+                         ms/*st*])))]
+          (judged "control scheme cut tables" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-tables") "tables"))))
     (when (want? "python")
       (let [core (str root "/test/core/kernel/python_sample.core") o (first (@#'py/codes (:forms (k/read-unit (slurp core)))))
             run (fn [nm dir opts] (binding [ms/*st* (when opts (ms/open "python" (merge {:why true :dir dir} opts)))]
@@ -303,13 +315,13 @@
             a (do (run o1 d) (run o1 d)) b (binding [ms/*mutant* :trust] (run o1 (str d "-trust")) (run o1 (str d "-trust")))]
         (say! (and (= a (reads-id o1)) (not= b (reads-id o1))) "mutant own trust"
               (str "a unit whose package names an id: kept as it stands, " (pr-str a) "; kept by its own numbers whatever they give, " (pr-str b)))))
-    ;; table-op over a row whose body is no call, its operation impure by the tables (core.undef an effect): a refusal by name, not the
-    ;; IllegalArgumentException of (first (second BODY)) (managed-units-1222's finding, cured in managedc.ae)
+    ;; table-op over core.undef's row, ($rt undef), its operation impure by the tables (core.undef an effect): compiled as a call, not the
+    ;; IllegalArgumentException of (first (second BODY)) on the symbol undef (managed-units-1222's finding, cured in managedc.ae)
     (when (want? "scheme")
       (let [[t] (run-emit (moved-root root work :tables) "scheme" [(str root "/test/core/kernel/managed-oneshot.core")] (str work "/table-op") nil)
             r (str (:refused t))]
-        (say! (and (:refused t) (str/includes? r "core.undef") (str/includes? r "is not pure by the core's tables")) "table-op, an impure row whose body is no call"
-              (cond (:refused t) (str "refused: " r) (:failed t) (str "failed: " (:failed t)) :else "compiled"))))
+        (say! (and (seq t) (not (contains? t :refused)) (not (contains? t :failed))) "table-op, an impure row whose body's operand is a hole"
+              (cond (:refused t) (str "refused: " r) (:failed t) (str "failed: " (:failed t)) :else (str "compiled, " (count t) " files")))))
     ;; a lone surrogate (UTF-16's half, which UTF-8 writes as ?): in a Python code object's text, the key (a unit of "bu?p" kept, then one of
     ;; "bu\ud800p" asked); in a JavaScript constant, the value kept. Each the storeless value, cold and warm, its unit never kept and said
     (when (want? "python")
