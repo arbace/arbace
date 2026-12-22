@@ -26705,7 +26705,7 @@ arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.ker
 record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
 fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
 logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
-each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and five pinned words decoded to their record and
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and eight pinned words decoded to their record and
 operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
@@ -26742,6 +26742,14 @@ function, an immediate beyond its field, a broken tie, a register and a record t
 a jump back), whose edits are: a nop before the end that adr, the literal load and cbz name comes back as itself once the bare adrp is
 gone; the same with it kept, and a nop at the front, are refused by adrp's name.
 
+**Measured** (2026-12-22, stage 0, one process): musl 1.2.6's aarch64 libc.a (Alpine's musl-dev-1.2.6-r7, the host's, sha256 5fcac2cb...
+86c1; 1,350 members, read as bytes), 3,190 code sections, 2,126 functions and 84,192 instructions, every section equal, none refused, no
+byte undecoded: 2 min 7 s, 1.0 GiB. Its 10,052 relocations: CALL26 5,028, ADR_PREL_PG_HI21 2,056, ADD_ABS_LO12_NC 1,435, LDST64 752,
+JUMP26 486, LDST32 110, ADR_GOT_PAGE and LD64_GOT_LO12_NC 64 each, LDST128 40, LDST8 15, CONDBR19 2; and 570 of other sections on the
+code. The edits: a nop before the first instruction of each section came back as itself in 1,853 of 1,853 (the other 1,337 have none):
+1 min 35 s. The round trip found the decoder's one fault there: a 32-bit integer's fixed point scale (scvtf d0, w0, #2, fcvtzs w0, d31, #2;
+bit 15 fixed in the W records) was refused; it is two of the pinned words now.
+
 ### 42.3 Decisions, built as recommended, not ruled
 
 - **CRS23-A3-B1, the operands: what LLVM's MCInst holds** (main's rule, 2026-12-22). In the record's order (its outs, then its
@@ -26753,8 +26761,8 @@ gone; the same with it kept, and a nop at the front, are refused by adrp's name.
   to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp, the PAuth returns' offset) and the simm types
   (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); the bits an operand's value has from its record's
   fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX, tbz_imm32_63's b5 of TBZX and TBNZX); the
-  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, refused under 32 in the W
-  records; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
+  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, its bit 5 fixed in the W
+  records, so a scale of 32 or fewer; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
   msl as 264 + 8 field, LLVM's MSL above the amount); a tied operand its tie's value again; an
   operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two, the register first (a shifted one of
   Rn's class, an extended one GPR32).
