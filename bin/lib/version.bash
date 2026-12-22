@@ -84,6 +84,9 @@ arbace_crop_paths=(
   go/arbace/hscompiled.ae 'go/arbace/hscompiled/*'
   # the managed worlds at the core's boundary (doc/core/SPEC.md §36): built into tools/boundrun alone
   go/arbace/coreworlds.ae 'go/arbace/coreworlds/*'
+  # the boundary programs with a machine's side (§20, §36) and the native images' checks by the ISAs' decoders (BACKEND-PILOT.md
+  # §9, §17): built into tools/boundrun and tools/flatrun alone, apart from corebound and coreflat, which pyi's _bz2 embeds
+  go/arbace/coreunits.ae 'go/arbace/coreunits/*' go/arbace/corecheck.ae 'go/arbace/corecheck/*'
   # pyi's lazy modules (queue 208, 209, 215: _bz2's, _lzma's, _zstd's, _ssl's and _sqlite3's glue; W-P6 (a)). Queue 521
   # (DECISION 521-2 (b)): the C library host go/arbace/clib (its worlds and their compiled packages) and _ctypes's package
   # go/arbace/pyctypes are listed in goi's table, so they leave the list (out of the runtime key by arbace_runtime_not);
