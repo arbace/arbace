@@ -1165,3 +1165,9 @@ The non-author review had found that no defrecord compiled at all (a method's va
 The merge was clean in text and not in meaning: beside clj-class-1222 the evaluated constructors of a deftype went through Reflector, 1,539 of 5,279 probes of cr9.classes different. The merged tree's light check found it; `by-reflection-class?` asks c2j's own test in a build alone, with a control of three cases (evaluated, compiled by the build, only made by the build).
 
 On the merged tree (08ed060e0's main, by the author): cr9.classes 5,279 of 5,279 and cr9.final 455 of 455 probes; clojure-emit of cr9.records 42, cr9.forms 181, cr9.classes 34 of 34, cr9.final 4 of 5 with one refused by name. Named, not cured (§33.3): an Integer or a Float inside a constant, whose class the unit's text loses. Owed: the large namespaces of the C, C++ and LLVM crops under the stricter judge, the whole tree with ARBACE_C2J_CORE=1, `--run` from an empty Go cache.
+
+## 2026-12-22 20:16 UTC: goi-table-1222 lands: main builds again
+
+goi-table-1222 (b249d4d6a): a full build of main had stopped in its first step, goi's table, "no forms of arbace/cix86 for linux_amd64", since queue 766's commit 36f794579 had put arbace/cix86 on go/arbace/gotable.edn's list without `program-path?` (arbace/go/table.ae), which says which packages are read from go/. No build had been made since; j2g-order-1222's found it, 22 minutes in. `program-path?` names arbace/cix86 and the two packages it imports, arbace/x86i and arbace/emu.
+
+test/gate/go-packages-test.bash holds the whole list now, in seconds and without a build: each listed package and each it imports is one that program-path? names, a listed one has forms in every configuration or its reason to be left out; three controls. The generator was run on a short list (ci, cix86, crt) for linux/amd64, linux/arm64 and tamago/amd64; the whole list runs first in j2g-order-1222's build.
