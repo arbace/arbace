@@ -1181,3 +1181,33 @@ llvm-red-1222 (0701395aa; the report in this host's .tmp/gg3/burst-1222/reports/
 - **Records made again:** core-wasm, core-js, core-js-run, core-js-run-hosts. core-js has one unit more and, over the units it had, 335 operations fewer than on 2026-12-18: not attributed; every unit is still printed back to jsi's own bytes.
 
 llvm-sample: 33 rows, 0 failed. Owed once at the final head: passes-sample, and the four records' check runs. Not decided: whether core-kernel check, cstruct-sample and llvm-sample join the essential gate, so that this is seen within a day (the user's).
+
+## 2026-12-22 20:43 UTC: cr8-types-1222 lands: the rest of the types that cross between the languages of one program
+
+cr8-types-1222 (c72e4db9a, the Mac; doc/core/SPEC.md §36.19 to §36.21, decisions CR8-T1 to CR8-T20 built as recommended, not ruled). A mixed program's boundary takes u64, f32, chars, options, results, enums, records, several results, and owned or lent handles inside lists, tuples, options and records, both ways, between Scheme, OCaml, JavaScript, Python and C, each side with its own idiom for the type. On a trap in the middle of a conversion what was already taken is dropped; no handle is live at the end of any program. Haskell's edge takes none of them yet and refuses each by name (cr8-hstypes-1222 is on it). The bound dialect is at version 8.
+
+The author's proof, after the review's findings were fixed (arm64): the check 117 judged, 0 failed; duo, trio, quartet, quintet and cross on the evaluator and composed; 61 mutants caught. At the landing, amd64: the check again; the executable built; and the same programs with their Scheme, OCaml and Python sides compiled: stdout, stderr, status and refusals as expected in all three, every control and mutant found. The record of functions compiled is raised for trio and quartet: the functions never entered are as many as before, so every new one runs compiled.
+
+## 2026-12-22 20:58 UTC: mlir-native-1222 lands: a lowered MLIR program runs as native code
+
+mlir-native-1222 (4d4757bd2, the Mac; doc/core/SPEC.md §35.11). MLIR's programs, lowered to the core's flat form, are emitted as machine code for arm64 and amd64 with nothing refused; before, the emitter refused what they need and C's programs do not: temporaries held across && and || with long double arguments nested in them, and float slots past the reach of one instruction. The census by emission at the branch's start had refusals in 112 of 570 programs; after it, none.
+
+Reviewed (F1 to F6, all cured): the temporaries' and the far slots' rows judge values and faults on both instruction sets in the allocator's three modes, each with mutants; the step core-mlir-native (:full, 3 GiB, about 100 s) emits a sample of 528 functions for both and runs the host's.
+
+At the landing, amd64: temporaries 11 judged, far slots 11 judged, the step's sample, the review's own program in three modes (and refused 15 times under its control), gcc 15.2 -O0 and -O2 on both C sources: all as expected. Sixty programs run natively whole at 6645149e8: 59 equal to the evaluator in output and status, as on arm64; the sixtieth prints a time it measured.
+
+## 2026-12-22 21:32 UTC: the user's rulings of 21:28 and 21:29; mixed-ref-cure-1222, spec-text-1222 and the design of CRS23 land
+
+**Ruled by the user** (AskUserQuestion, eight questions, on "ask decidables"):
+
+- **CRS23, assembly and class files on the core: the design approved (D1 to D5 as recommended) and made part of the present goal.** doc/core/CRS23-DESIGN.md (crs23-design-1222, ed8ef48c6) lands here: a lossless machine dialect whose units print the same bytes back, and each instruction's meaning as a table of data that lowers to the flat dialect; RISC-V first, class files beside it; ten slices, 32 to 53 author hours by its estimate. A1 (the dialect, RISC-V) and A4 (class files) have started.
+- Seven light checks of the core join the essential gate (core-kernel, cstruct-sample, cstruct-units-sample, flat-sample, flat-compile-sample, llvm-sample, units-managed): ten full steps had been red for days and nobody had seen it (llvm-red-1222). On its way: gate-left-1222.
+- C's plain scalar operands follow gcc's order: `g + f()` reads g after the call. C leaves the order open; gcc 15.2 is the reference everywhere else in the crop. On its way: c-order-1222.
+- CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on coroutines in the evaluator, since oi's machine keeps no frames on the heap (SPEC §23.14).
+- The core's passes and the Java bodies made by the core go on by default after the final proofs, each by its own measured run.
+- The choices built as recommended since 19:44 are confirmed (cfacts H5's strict rule, own numbers ranked, refs-rust RR1 to RR6, CR8-H13 to H18, CR8-T1 to T20, rust-dup's SPEC 15.5, the mixed reference's end mark, the C stages' ordering cure, managed-units' F4). The batch of 19:44 named "FL12 to FL16": there are FL12 to FL14 only.
+- /.tmp at the root of the file system, left at 07:59 by a tool run with an empty root (one empty file), is deleted.
+
+**mixed-ref-cure-1222** (0d238f5c3, the Mac). An audit of the plan's finished rows found three pieces on main that no non-author had reviewed; two of the three reviews found what to cure. Nothing in the tree held test/core/bound/cross.ref.* (gcc's and Chez's run of the mixed program) to the sources it was made from: a form inserted in cross.scm left the check green and the reference stale. `bin/core-kernel bound` compares the seven digests now, with a control; the judge accounts for every line of standard output and for standard error exactly, so a fault of the glue is no longer recorded as the reference's own error. On this host with the pinned Chez: the reference made again equals its record, both controls refused, bound 119 judged, 0 failed.
+
+**spec-text-1222** (71c34b6ca, the Mac): the review of spec-fix-1222 found 19 of its 23 places right and four not; those, five smaller ones and 18 of SPEC's 64 "not ruled" lines that a recorded ruling had settled are corrected, each citing it.

@@ -228,7 +228,8 @@ mliri's `runner-substitutions` takes as the pin's mlir/test/Integration/lit.loca
 `mlir-runner`, an emulator before it only when the build names one). Their pipelines (`-transform-interpreter` with
 scalable `vector_sizes`, `-arm-sve-legalize-vector-storage`, `-convert-vector-to-llvm="enable-arm-sve"`) are skipped as
 every pipeline is; the programs themselves hold no scalable vector type, only `vector.vscale`, which the driver gives a fixed
-value: 1 at the start (`--vscale N` another; SVE's minimum, 128-bit vectors), changed by `setArmVLBits` as
+value: 4 at the start since N12 (512-bit vectors, 633-N9 (b), §15; 1 before, SVE's minimum, 128-bit vectors; `--vscale N`
+another), changed by `setArmVLBits` as
 ArmRunnerUtils.cpp's setArmVectorLength does at the pin (a power of two from 128 to 2048 bits, else its message and abort;
 vscale = bits / 128): pack-scalable-inner-tile.mlir and pack-unpack-scalable-inner-tile.mlir set 256 bits and print tiles
 of 2 x 8 rows. The negative control `break-vscale` breaks `vector.vscale` on the first and must fail. Two driver bugs the
@@ -243,7 +244,7 @@ reads a tensor.empty's undefined contents (the class `:undefined-contents`, by d
 vector types themselves (`vector<[2]xi64>`, `vector<[4]x8xi8>`, `vector<[32]xi8>`), masks of them and SVE's masked arithmetic.
 
 **DECISION 633-N4 (a): a scalable dimension `[N]` holds N × vscale elements, vscale the run's (633-N3 (a): 1 at the start,
-`--vscale N` another, `setArmVLBits` changes it during the run).** The shape is taken at each use of the type (`vshape`,
+4 since N12 by 633-N9 (b), §15; `--vscale N` another, `setArmVLBits` changes it during the run).** The shape is taken at each use of the type (`vshape`,
 `numElems`: vector.print, broadcast, constants, masks, loads and stores), so a program that calls `setArmVLBits(256)` then
 works on vectors twice as long, as on the hardware; a value made before the change keeps its lanes (SVE leaves such a value
 undefined; no test holds one across a change). The positions that are scalable scale with it: `vector.scalable.extract` and
@@ -556,8 +557,8 @@ operand is a memref): the rule for such ops above came from it.
 - `vector.contract` and `vector.fma`-free contractions multiply then add, each rounded (no fused multiply-add: the JIT may fuse
   `llvm.fmuladd` on a host with FMA). `vector.fma` and `math.fma` are fused (rounded once) for every type since N3, as an
   aarch64 or x86-64-with-FMA host runs `llvm.intr.fmuladd` and `llvm.intr.fma`; a host without FMA unfuses `fmuladd`.
-- `vector.vscale` is 1 unless the program calls `setArmVLBits` (§4); a program whose output depends on the vector length
-  prints SVE's minimum's (the pin leaves the length to the hardware or the emulator; no verdict depends on it, 633-N9 (b), §12). In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
+- `vector.vscale` is 4 (512 bits, since N12, §15) unless the program calls `setArmVLBits` (§4); a program whose output depends on
+  the vector length prints the emulator's default's (the pin leaves the length to the hardware or the emulator; no verdict depends on it, 633-N9 (b), §12). In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
   (b)) unless the program calls `setArmSVLBits`. A scalable value made before `setArmVLBits` keeps its lanes (SVE leaves it undefined).
 - The complex ops' math functions are the C library's (libm's ports), as `-convert-math-to-libm` makes them: a pipeline whose
   `-convert-math-to-llvm` runs first gives `math.expm1` as exp(x) - 1 and `math.log1p` as log(1 + x), less accurate near 0
