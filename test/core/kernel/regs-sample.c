@@ -270,6 +270,9 @@ static int bywide(int n) {
   return fold(a ^ b ^ c);
 }
 
+/* q: a value read again after it is stored in a variable: made in the variable's register alone, it would be lost */
+static int again(int n) { int i, a = 1, b = 2, s = 0; for (i = 0; i < n; i++) { a = b * 5 + i; b = a; s += a ^ i; b ^= s >> 3; } return fold(a ^ b ^ s); }
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -294,6 +297,7 @@ int main(int argc, char **argv) {
   if (!c || c == 'f') s += joined(c ? 4000 : 80);
   if (!c || c == 'm' || c == 'u') s += maps(c ? 6000 : 200, c == 'u');
   if (!c || c == 'd') s += byvalue(1000) + bywide(1000);
+  if (!c || c == 'q') s += again(100);
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }

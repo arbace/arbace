@@ -4207,6 +4207,9 @@ now refuse an access past the context's 35 words, which nothing checked before.
 
 Copies and fills (`host-range!`) do not test the spare windows: they step, and the step gives the slab a window in turn.
 
+**The limit**: four writable slabs besides the stack. A program that reads a fifth in turn with them steps at each access again, about as `off` does (the review:
+six mappings read in turn, 7,200 load steps). The result is right; only the time is lost.
+
 ### 32.5 A fault found on the way
 
 With the slow path moved, an indirect call whose last candidate did not match fell into whatever came next instead of its step. Every program linked
@@ -4272,6 +4275,10 @@ from there reads before it is written is a fault. `lostReg` (check_regs.ae) is t
 each instruction's registers as the decoder reads them (amd64) or as the checked form gives them (arm64). A call's results may be read where it comes back.
 
 - It refuses `no-reload`, `no-freload`, `no-load` and `edge` on both ISAs, so these controls are now the check's and no longer run.
+- **The leaf register** (r12, x27) is not free there: it is the arena's top, and a variable only in a loop without calls. `lostLeaf` follows what it holds from
+  those places on. A read as a value where it may be the top is refused, and any read where it may be either. Controls: `no-leaf` (after a step), `no-leaf-edge`
+  (after a yield), and `jump`, whose letter `b` leaves such a loop without giving the register back. None of 787 images is refused for it:
+  84 of 21 fixtures, both ISAs, and 703 kept from earlier rounds. Not seen: its use as an address before the two ways meet, since the arena's records are addressed the same way.
 - It refuses nothing else: 593 images of both ISAs, 23,772 functions, `off` and allocated, but for the enumeration's own controls; and none of
   native-sample.core under each of the 75 older control flags, whose rows need their broken code to run.
 - **What it does not see**: a register never stored, or stored too late, two slots in one register, a jump past a transition's moves, a copy read after its
@@ -4311,3 +4318,12 @@ and the enumeration took them for templates of the loader's images. It refused t
 - `bin/core-kernel native-sample --only templates [--isa ISA]` runs these rows alone, and `--decode-only` with its others.
 - Not covered: the forms of exe.ae and exe_arm64.ae (the runtime, atomics, the start), in no enumeration. A finished executable's check compares bytes with
   the emitted ones (§27.5) and decodes nothing.
+
+### 32.12 After part two's review (review-cr12-regs2-1222: 239 new random programs, 948 native runs, 0 wrong)
+
+- **The leaf register** was outside the registers' check: §32.9 has it now.
+- **`retarget!`** had no test that sees it broken. Letter `q` does (the reviewer's program), with the mutant `retarget-any`.
+- **`fused`** had none either. Neither C nor the passes put an operation between a compare and its branch (the passes sink the compare), so regs-far.core has
+  a second compare moved there by hand, and the mutant `fuse-far` takes that one's flags: 40 for 13.
+- **Slabs beyond four**: §32.4's limit.
+- The gate decodes only the other ISA's images (`core-native-decode`), so the whole native-sample now has §32.11's rows for the host's own.

@@ -96,7 +96,10 @@
                           --regs-no-freload the float ones not, --regs-no-step not stored before an operation that is always its step,
                           --regs-no-lend a call given no register of its loop's (it is refused: too few temporaries),
                           --regs-share two slots in one register, --regs-edge a yield resuming past its loads, --regs-jump a goto
-                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register;
+                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register,
+                          --regs-no-leaf and --regs-no-leaf-edge the register only a loop without calls has (it is the arena's top elsewhere)
+                          not loaded after a step and after a yield, --regs-retarget-any a value still read made in the variable's register
+                          alone, --regs-fuse-far a compare joined to a branch another operation stands before;
                           --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
                           --bits-smear (CR12-P57's) a leading-zero count's last step left out, --bits-step (a path's control)
                           ci's bit natives called as before;
@@ -504,11 +507,16 @@
        (doseq [[s r] (in-order (:i m)) :when (keep? :i s)] (slot-ld! r s))
        (when-let [xs (seq (for [[s x] (in-order (:f m)) :when (keep? :f s)] [x s]))] ((isa :fslots!) :ld xs))))))
 
+(defn- but-leaf "The slots of the mapping m to load but the one in the leaf register, for the controls." [m]
+  (let [leaf (set (:leaf (isa :regs)))] (fn [cls s] (not (and (= :i cls) (leaf (get (:i m) s)))))))
+
 (defn- reload-regs!
   "After a step: the slots into their registers again, but for the controls."
   []
   (when-not (:no-reload *regs-mutants*)
-    (load-regs! *rmap* (if (:no-freload *regs-mutants*) (fn [cls _] (= :i cls)) (constantly true)))))
+    (load-regs! *rmap* (cond (:no-freload *regs-mutants*) (fn [cls _] (= :i cls))
+                             (:no-leaf *regs-mutants*) (but-leaf *rmap*)
+                             :else (constantly true)))))
 
 (defn- transition!
   "From the mapping a to the mapping b: what moves is stored, then loaded; a slot in the same register in both stays there."
@@ -551,7 +559,7 @@
     (let [stub (label!)]
       (b! l)
       (deflabel! stub)
-      (load-regs!)
+      (if (:no-leaf-edge *regs-mutants*) (load-regs! *rmap* (but-leaf *rmap*)) (load-regs!))
       (swap! *rentries* assoc l stub))))
 
 (defn room?
@@ -1630,7 +1638,7 @@
   (let [us (regs/uses rs)
         held (regs/held rs us held-op? (fn [o] (= :i (second (op-sig (k/op-opts o))))))
         dead (set (for [o (walk-ops rs) :let [[v] (nth o 1)] :when (and v (not (us v)))] v))]
-    [held dead (if (:no-fuse *regs-mutants*) #{} (regs/fused rs held fuse-op?))
+    [held dead (if (:no-fuse *regs-mutants*) #{} (regs/fused rs held fuse-op? (:fuse-far *regs-mutants*)))
      (regs/steady rs held
                   (fn [o] (let [{:keys [reads]} (slots-of o held dead) as (:attrs (k/op-opts o))]
                             (when (and (:slot as) (empty? (nth o 3)) (= 1 (count reads))) (first reads))))
@@ -2053,7 +2061,8 @@
    "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc
    ;; a path's control, not a mutant: no compare joined to its branch
    "--regs-no-fuse" :no-fuse "--regs-no-lend" :no-lend
-   "--regs-no-freload" :no-freload "--regs-no-step" :no-step})
+   "--regs-no-freload" :no-freload "--regs-no-step" :no-step
+   "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 
