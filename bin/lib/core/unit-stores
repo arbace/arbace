@@ -1,12 +1,24 @@
-# The units' store judged (doc/core/SPEC.md §39.8), sourced by bin/core-kernel (its $root, $work) for `bin/core-kernel unit-stores [STAGE...]`:
-# test/core/unit_stores.ae's rows (the stages flatc, native, cgo and c2r over three programs each, their edits and controls), then the rows
+# The units' store judged (doc/core/SPEC.md §39.8, §39.12), sourced by bin/core-kernel (its $root, $work) for `bin/core-kernel unit-stores [STAGE...]`,
+# STAGE flatc, native, cgo, c2r or managedc-CROP (CROP scheme, ocaml, python, js or haskell); none: every one.
+# The C stages: test/core/unit_stores.ae's rows (the stages flatc, native, cgo and c2r over three programs each, their edits and controls), then the rows
 # only a new program can show, by flatc's own driver over c-sample.core, against its text without a store:
 #   driver      cold, then warm: the storeless text, every unit kept
 #   namespace   a namespace of the stage written otherwise (a copy before the checkout's on the path): every unit made again, the source named
 #   switch      a variable of the tools' environment: every unit made again, the variable named
 #   moved       a source written between the stamp and the program's start: no store used, said, the storeless text
 #   unstamped   no stamp: no store used, said, the storeless text
+# The managed compilers' (run_unit_stores_managed): test/core/managed_units.ae's rows, then each crop's own command (its -main's emit, or
+# Scheme's program) over a sample, ARBACE_UNIT_STORE in its environment: cold, then warm, the storeless files, every unit kept.
 run_unit_stores() {
+  local s rc=0 cs=() mcs=()
+  for s; do case $s in managedc-*) mcs+=("${s#managedc-}") ;; *) cs+=("$s") ;; esac; done
+  [ $# != 0 ] || mcs=(scheme ocaml python js haskell)
+  if [ $# = 0 ] || [ ${#cs[@]} != 0 ]; then run_unit_stores_c ${cs[@]+"${cs[@]}"} || rc=1; fi
+  if [ ${#mcs[@]} != 0 ]; then run_unit_stores_managed "${mcs[@]}" || rc=1; fi
+  return $rc
+}
+
+run_unit_stores_c() {
   local w=$work/unit-stores core=$root/test/core/kernel/c-sample.core n=0 bad=0 r why rc=0 mut
   rm -rf "$w"; mkdir -p "$w/mut/arbace/kernel"
   . "$root/bin/lib/code-stamp.bash"
@@ -42,5 +54,42 @@ run_unit_stores() {
   us_say "control unstamped: $(cut -c1-160 <<< "$r")"
   echo "core.kernel unit stores, by the driver: $n judged, $bad failed"
   (cd "$root" && ARBACE_CODE_STAMP=$(arbace_code_stamp "$root:$root/test" "$root/test/core") && export ARBACE_CODE_STAMP && arbace_tool -p "$root/test" -m core.unit-stores check "$root" "$w" "$@") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  [ $rc = 0 ] && [ $bad = 0 ]
+}
+
+run_unit_stores_managed() {
+  local w=$work/unit-stores-managed k=$root/test/core/kernel n=0 bad=0 rc=0 c r why f
+  rm -rf "$w"; mkdir -p "$w"
+  . "$root/bin/lib/code-stamp.bash"
+  (cd "$root" && ARBACE_CODE_STAMP=$(arbace_code_stamp "$root:$root/test" "$root/test/core") && export ARBACE_CODE_STAMP && arbace_tool -p "$root/test" -m core.managed-units check "$root" "$w" "$@") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  printf 'Ocaml_sample\t%s\n' "$k/ocaml_sample.core" > "$w/ocaml.list"
+  printf '%s\t%s\n' "$k/python_sample.ir" "$k/python_sample.core" > "$w/python.list"
+  for f in js_sample js_sample_module js_sample_strict js_sample_wind; do printf '%s.js\tscript\t%s\n' "$f" "$k/$f.core"; done > "$w/js.list"
+  # (the judge's selection of closures and kinds, which core.managed-units wrote)
+  printf 'main:Main\t%s\t%s\n' "$k/haskell_steps.stg.ae" "$w/in/hs/haskell_steps.sel" > "$w/haskell.list"
+  # um_cmd CROP SRC: the crop's own command over its sample, its packages under SRC
+  um_cmd() {
+    case $1 in
+      scheme) arbace_tool -m arbace.kernel.managedc.scheme program "$root" "$k/scheme-sample.core" "$2" m_s scheme-sample.core ;;
+      ocaml) arbace_tool -m arbace.kernel.managedc.ocaml emit "$root" "$2" arbace/mcprog/p "$w/ocaml.list" ;;
+      python) arbace_tool -m arbace.kernel.managedc.python emit "$root" "$2" "$w/python.list" ;;
+      js) arbace_tool -m arbace.kernel.managedc.js emit "$root" "$2" "$w/js.list" ;;
+      haskell) arbace_tool -m arbace.kernel.managedc.haskell emit "$root" "$2" arbace/hsmcp/p "$w/in/hs/kinds.tsv" "$w/haskell.list" ;;
+    esac
+  }
+  # um_run CROP RUN STORE: RUN's stdout and the store's line; STORE 0 for none
+  um_run() { (export ARBACE_UNIT_STORE=$3; um_cmd "$1" "$w/$1-$2/src" > "$w/$1-$2.out" 2> "$w/$1-$2.err") || echo "status $? $(tail -1 "$w/$1-$2.err")"; grep "^units' store" "$w/$1-$2.err" | tr '\n' ' '; }
+  um_same() { [ -d "$w/$c-off/src" ] && diff -r "$w/$c-off/src" "$w/$c-$1/src" > /dev/null 2>&1 && cmp -s "$w/$c-off.out" "$w/$c-$1.out"; }
+  : > "$w/file"
+  for c; do
+    why=; r="$(um_run "$c" off 0)| $(um_run "$c" cold "$w/s-$c") | $(um_run "$c" warm "$w/s-$c")"
+    [[ "$r" != *status* && "$r" = *"managedc-$c: 0 kept, "*" | "*"managedc-$c: "*" 0 made"* ]] && um_same cold && um_same warm || why="not the storeless files, or not kept"
+    n=$((n + 1)); if [ -z "$why" ]; then echo "   ok   driver managedc-$c: $r"; else echo "   FAIL driver managedc-$c: $why: $r" | cut -c1-600; bad=$((bad + 1)); fi
+    # a store that cannot be written (its directory under a file): the run goes on without it (the review of unit-stores-1222, F2)
+    why=; r=$(um_run "$c" unwritable "$w/file/s")
+    [[ "$r" != *status* ]] && um_same unwritable || why="the run stopped, or not the storeless files"
+    n=$((n + 1)); if [ -z "$why" ]; then echo "   ok   driver managedc-$c unwritable: ${r:-no store line}"; else echo "   FAIL driver managedc-$c unwritable: $why: $r" | cut -c1-600; bad=$((bad + 1)); fi
+  done
+  echo "core.kernel managed units' stores, by the crops' own commands: $n judged, $bad failed"
   [ $rc = 0 ] && [ $bad = 0 ]
 }

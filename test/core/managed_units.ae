@@ -1,0 +1,362 @@
+(ns core.managed-units
+  "The managed compilers' units through the store judged (doc/core/SPEC.md §39.12), for bin/core-kernel unit-stores managedc-CROP ...:
+  check ROOT WORK [CROP ...], CROP scheme, ocaml, python, js or haskell.
+
+  Each crop over the samples its managed-compile step compiles (test/core/kernel's: Scheme's three units' files, OCaml's units of its
+  fixtures, Python's module of 34 code objects, JavaScript's four scripts and modules, Haskell's four fixtures), by the crop's own emit,
+  through one store of its own: every package's file the same with the store off, cold and warm, and the second time every unit kept.
+  Each edit: the files a run without a store gives of the edited program, and the units made again exactly those named here (one
+  function's constant; the numbers of the next unit moved).
+  The controls: each part of the key left out (a cut) and its input changed give a stale package, which the check that makes each kept unit
+  again refuses, and the full key the storeless files; a torn entry is made again; the mutant :trust (a unit kept by its own numbers
+  whatever they give) is seen."
+  (:require [arbace.java.io :as io]
+            [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em]
+            [arbace.kernel.managedc.haskell :as hs]
+            [arbace.kernel.managedc.js :as js]
+            [arbace.kernel.managedc.ocaml :as oc]
+            [arbace.kernel.managedc.python :as py]
+            [arbace.kernel.managedc.scheme :as scm]
+            [arbace.kernel.managedstore :as ms]
+            [arbace.kernel.ocaml :as okl]
+            [arbace.kernel.store :as store]
+            [arbace.js.dialect :as jd]
+            [arbace.string :as str]))
+
+(def rows (atom []))
+(defn- say! [ok n d] (swap! rows conj ok) (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)) (flush))
+(defn- timed [f] (let [t (System/nanoTime) r (f)] [r (quot (- (System/nanoTime) t) 1000000)]))
+
+(defn- unown "A unit's name as the judge names it: without through-own's side." [n] (if (and (vector? n) (= 2 (count n)) (#{:own :as-it-stands} (peek n))) (first n) n))
+(defn- made [st] (into (sorted-set-by #(compare (pr-str %1) (pr-str %2))) (keep (fn [[n why]] (when-not (some #(str/starts-with? % "never kept") why) (unown n)))) (some-> st :made deref)))
+(defn- never "The units never kept, each with its reason." [st]
+  (into (sorted-set-by #(compare (pr-str %1) (pr-str %2))) (keep (fn [[n why]] (when-let [r (first (filter #(str/starts-with? % "never kept") why))] [(unown n) r]))) (some-> st :made deref)))
+
+(defn- tree "Every file under DIR: {RELATIVE-PATH TEXT}." [dir]
+  (let [d (io/file dir) n (inc (count (.getPath d)))]
+    (into {} (for [^java.io.File f (file-seq d) :when (.isFile f)] [(subs (.getPath f) n) (slurp f)]))))
+
+(defn- rm-rf [dir] (doseq [^java.io.File f (reverse (file-seq (io/file dir)))] (.delete f)))
+(defn- base [^String f] (let [n (subs f (inc (.lastIndexOf f "/")))] (subs n 0 (let [i (.lastIndexOf n ".")] (if (pos? i) i (count n))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the crops: {:emit (fn [ROOT FILES SRC]) the program's packages written under SRC, by the crop's own functions}
+
+(defn- scheme-emit [root files src]
+  (let [defs (ctl/defs root)]
+    (doseq [f files]
+      (let [{:keys [packages]} (@#'scm/program-packages root defs (@#'scm/checked-file defs f) (str "m_" (str/replace (base f) #"[^A-Za-z0-9]" "_")) (base f) nil)]
+        (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))))))
+
+(defn- ocaml-name [f] (let [b (base f)] (str (str/upper-case (subs b 0 1)) (subs b 1))))
+(defn- ocaml-emit [root files src]
+  (let [defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/ocaml.ae"])]
+    (doseq [f files] (@#'oc/emit-unit defs dig src "arbace/mcprog/p" (ocaml-name f) f))))
+
+(defn- python-emit [root files src]
+  (let [dig (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"])]
+    (binding [em/*u* (em/new-unit)]
+      (doseq [[ir core] (partition 2 files)]
+        (with-out-str (@#'py/emit dig src [ir core] (@#'py/funcs (@#'py/unit-of core))))))))
+
+(defn- js-emit [root files src]
+  (let [dig (mc/digest root @#'js/files) dialect (ms/file-part "dialect" (str root "/test/js/dialect.edn"))]
+    (binding [js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)]
+      (let [out (with-out-str (doseq [f files] (@#'js/emit dig dialect src [(str (base f) ".js") "script" f])))]
+        (when (str/includes? out "refused") (throw (ex-info (str "js: " out) {})))))))
+
+(def ^:private hs-kinds
+  "The primops' kinds, the judge's own (hsi prints them only once built: bin/core-kernel managed-compile haskell lib): every primop of the
+  fixtures a value, catch# a transition."
+  (atom nil))
+(def ^:dynamic ^:private *hs-mk* "The fixtures' module's name." "main:Main")
+(def ^:dynamic ^:private *kinds-moved* "A control's: :all-ctl, every primop a transition." nil)
+(defn- haskell-emit [root files src]
+  (let [defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/haskell.ae" "arbace/kernel/haskell.ae"])]
+    (binding [hs/*kinds* (if (= :all-ctl *kinds-moved*) (into {} (for [[n _] (:kinds @hs-kinds)] [n "ctl"])) (:kinds @hs-kinds))]
+      (let [kp ["kinds" (store/text (vec (sort hs/*kinds*)))]]
+        (doseq [[dump sel] (partition 2 files)]
+          (with-out-str (@#'hs/emit-module defs dig kp src (str "arbace/hsmcp/" (str/replace (base dump) #"[^A-Za-z0-9]" "_")) [*hs-mk* dump sel])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the inputs, made in WORK/in once: Haskell's selection of closures, OCaml's units lowered from their fixtures' dumps
+
+(defn- haskell-inputs [root work]
+  (let [d (io/file work "in" "hs") kinds (atom {}) _ (.mkdirs d)
+        files (vec (mapcat (fn [n]
+                             (let [dump (str root "/test/core/kernel/" n ".stg.ae") text (slurp dump) sel (str d "/" n ".sel")]
+                               (spit sel (apply str (for [[_ nm] (re-seq #"(?m)^\(bind \[\"([^\"]*)\"" text)]
+                                                      (str "fn\tmain:Main " nm "\t0x" (Integer/toHexString (bit-and 0xffffff (hash nm))) "\n"))))
+                               (doseq [[_ p] (re-seq #"\(primop \"([^\"]*)\"" text)] (swap! kinds assoc p (if (= p "catch#") "ctl" "val")))
+                               [dump sel]))
+                           ["haskell_run_joins" "haskell_managed" "haskell_globals" "haskell_steps"]))]
+    (reset! hs-kinds {:from "the judge's" :kinds @kinds})
+    ;; (for the driver's row of bin/lib/core/unit-stores: the kinds as hsi prints them)
+    (spit (io/file d "kinds.tsv") (apply str (for [[n kd] (sort (:kinds @hs-kinds))] (str kd "\t" n "\n"))))
+    files))
+
+(defn- ocaml-inputs [root work]
+  (let [d (io/file work "in" "ml")]
+    (.mkdirs d)
+    (into [(str root "/test/core/kernel/ocaml_sample.core")]
+          (for [n ["ocaml_sample_fx" "managed_ocaml_exits"]]
+            (let [out (str d "/" n ".core") u (@#'okl/lower-dump (first (k/read-forms (slurp (str root "/test/core/kernel/" n ".ae")))) (ocaml-name n))]
+              (spit out (k/print-unit u))
+              out)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the edits: [LABEL FILE-INDEX F {MADE}], F the file's text to the edited text
+
+(defn- replaced [from to]
+  (fn [^String text]
+    (let [i (.indexOf text ^String from)]
+      (when (or (neg? i) (not= i (.lastIndexOf text ^String from))) (throw (ex-info (str "an edit's text is not in the program once: " from) {})))
+      (str (subs text 0 i) to (subs text (+ i (count from)))))))
+
+(defn- re-seq-pos [re ^String s] (let [m (re-matcher re s)] (loop [out []] (if (.find m) (recur (conj out [(.start m)])) out))))
+
+(defn- shifted
+  "The numbers (values, ids) of the units from the N-th top-level operation on moved by 1000, as an edit of an earlier one that adds one
+  moves them."
+  [n]
+  (fn [^String text]
+    (let [i (nth (map first (re-seq-pos #"(?m)^\(op " text)) n)
+          tail (-> (subs text i) (str/replace #"%(\d+)" (fn [[_ d]] (str "%" (+ 1000 (Long/parseLong d))))) (str/replace #":id (\d+)" (fn [[_ d]] (str ":id " (+ 1000 (Long/parseLong d))))))]
+      (str (subs text 0 i) tail))))
+
+
+(defn- crops [root work]
+  {"scheme" {:emit scheme-emit
+             :files (fn [] (mapv #(str root "/test/core/kernel/" %) ["scheme-sample.core" "managed-oneshot.core" "managed-global.core"]))
+             :edits [["a library's constant" 0 (replaced "(op [%11] core.const [] :attrs {:datum \"#f\" :k 2} :id 22)" "(op [%11] core.const [] :attrs {:datum \"#f\" :k 3} :id 22)") #{["m_scheme_sample" "cr7_gen"]}]
+                     ["the program's constant" 0 (replaced "{:datum \"#\\\\a\" :k 33}" "{:datum \"#\\\\a\" :k 32}") #{["m_scheme_sample" "prog"]}]
+                     ["the next unit's numbers moved" 0 (shifted 2) #{}]]}
+   "ocaml" {:emit ocaml-emit :files #(ocaml-inputs root work)
+            :edits [["a constant" 0 (replaced "(immstring \"n\")" "(immstring \"m\")") #{["ocaml" "Ocaml_sample"]}]]}
+   "python" {:emit python-emit :files (fn [] (mapv #(str root "/test/core/kernel/" %) ["python_sample.ir" "python_sample.core"]))
+             :edits [["a constant" 1 (replaced "(op [%722] core.const [] :attrs {:k 10}" "(op [%722] core.const [] :attrs {:k 11}") #{["python_sample" 19]}]
+                     ["the next code objects' numbers moved" 1 (shifted 20) #{}]]}
+   "js" {:emit js-emit :files (fn [] (mapv #(str root "/test/core/kernel/" % ".core") ["js_sample" "js_sample_module" "js_sample_strict" "js_sample_wind"]))
+         :edits [["a constant" 3 (replaced "{:js :const :value \"closed\"}" "{:js :const :value \"opened\"}") :one]]}
+   "haskell" {:emit haskell-emit :files #(haskell-inputs root work)
+              :edits [["a constant" 6 (replaced "(int 1003)" "(int 1004)") :one]]}})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- run-emit "The crop's files under DIR/src through the store OPTS gives (nil: off): [TREE STORE]." [root crop files dir opts]
+  (let [src (str dir "/src")]
+    (rm-rf src)
+    (binding [ms/*st* (when opts (ms/open crop (merge {:why true} opts)))]
+      [(try ((:emit (get (crops root dir) crop)) root files src) (tree src)
+            (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) {:refused (.getMessage e)} (throw e)))
+            ;; (a compiler's failure, the text of a control: what a run without a store gives)
+            (catch Exception e {:failed (str e)}))
+       ms/*st*])))
+
+(defn- copy-in "FILES copied to DIR, FILE-INDEX's text by F: the copies' paths." [files dir i f]
+  (.mkdirs (io/file dir))
+  (vec (map-indexed (fn [j ^String p] (let [q (str dir "/" (subs p (inc (.lastIndexOf p "/"))))] (spit q (cond-> (slurp p) (= i j) f)) q)) files)))
+
+(defn- judge-crop [root work crop]
+  (let [{:keys [files edits]} (get (crops root work) crop)
+        fs (copy-in (files) (str work "/in/" crop "-base") -1 identity)
+        sdir (str work "/store/" crop)
+        [t0 ms0] (timed #(first (run-emit root crop fs (str work "/off/" crop) nil)))
+        [[t1 st1] ms1] (timed #(run-emit root crop fs (str work "/cold/" crop) {:dir sdir}))
+        [[t2 st2] ms2] (timed #(run-emit root crop fs (str work "/warm/" crop) {:dir sdir}))
+        again (made st2)]
+    (say! (and (= t0 t1) (= t0 t2) (empty? again) (empty? (never st1)) (seq t0) (not (contains? t0 :refused)) (not (contains? t0 :failed))) (str crop " samples")
+          (str (count t0) " files; " (if (= t0 t1) "cold" "cold DIFFERS") " " (store/report st1) ", " (if (= t0 t2) "warm" "warm DIFFERS") " " (store/report st2)
+               (when (seq again) (str " (made again: " (str/join " " (map pr-str again)) ")")) (when-let [n (seq (never st1))] (str " (never kept: " (str/join "; " (map (fn [[u r]] (str (pr-str u) ", " r)) n)) ")"))
+               "; storeless " ms0 " ms, cold " ms1 ", warm " ms2))
+    (doseq [[en i f want] edits]
+      (let [fs2 (copy-in fs (str work "/in/" crop "-" (str/replace en #"[^a-z]" "_")) i f)
+            [t0' ms0] (timed #(first (run-emit root crop fs2 (str work "/off/" crop) nil)))
+            [[t st] ms] (timed #(run-emit root crop fs2 (str work "/edit/" crop) {:dir sdir}))
+            m (made st) n-units (+ (long (:kept @(:n st1))) (long (:made @(:n st1))))
+            moves? (not (and (set? want) (empty? want)))
+            ok-made (if (= :one want) (= 1 (count m)) (= m want))]
+        (say! (and (= t t0') (or (not moves?) (not= t0 t0')) ok-made) (str crop ", " en)
+              (str (cond (not= t t0') "NOT the storeless files" (and moves? (= t0 t0')) "the edit changes nothing" :else "the storeless files")
+                   ", made again: " (str/join " " (map pr-str m)) " of " (:made @(:n st1)) " units"
+                   (when-not ok-made (str " (to be: " (if (set? want) (str/join " " (map pr-str want)) "one") ")"))
+                   "; storeless " ms0 " ms, through the store " ms))))))
+
+(defn- variant
+  "A run of the crop's samples, the input a part holds moved or not (MOVED?): {:files F (FILES to FILES), :bind {VAR VALUE}, :root ROOT}."
+  [root work crop {:keys [files bind] :as change}]
+  (let [fs (copy-in ((:files (get (crops root work) crop))) (str work "/in/" crop "-control") -1 identity)
+        fs2 (if files (files fs) fs)]
+    (fn [moved? dir opts]
+      (with-bindings (if moved? (or bind {}) {})
+        (run-emit (if moved? (or (:root change) root) root) crop (if moved? fs2 fs) dir opts)))))
+
+(defn- edit-file "FILES with the I-th's text by F, as copies in DIR; RENAME a new name for its copy." [dir i f & [rename]]
+  (fn [fs]
+    (.mkdirs (io/file dir))
+    (vec (map-indexed (fn [j ^String p]
+                        (if (= i j)
+                          (let [q (str dir "/" (or rename (subs p (inc (.lastIndexOf p "/")))))] (spit q (f (slurp p))) q)
+                          p))
+                      fs))))
+
+(defn- moved-root
+  "A copy of ROOT's files the compilers read by ROOT, KIND's moved: :tables, core.undef an effect, no value (arbace.kernel.control/defs: on
+  managed-oneshot.core the compiler then fails, which a store keyed without the tables hides);
+  :dialect, JavaScript's js.get-local no longer throwing; :digest, OCaml's and Haskell's compilers' files another text, as an edit of one
+  moves the digest that names a package's key (§32.7)."
+  [root work kind]
+  (let [r (str work "/root-" (name kind))]
+    (doseq [f (concat ctl/tables ["arbace/kernel/managedc.ae" "arbace/kernel/managedc/emit.ae" "arbace/kernel/managedc/table.ae" "arbace/kernel/managedc/graph.ae"
+                                  "arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae" "arbace/kernel/managedc/ocaml.ae" "arbace/kernel/managedc/python.ae"
+                                  "arbace/kernel/python.ae" "arbace/kernel/managedc/js.ae" "arbace/kernel/js.ae" "arbace/kernel/managedc/haskell.ae"
+                                  "arbace/kernel/haskell.ae" "test/js/dialect.edn"])]
+      (io/make-parents (io/file r f)) (spit (io/file r f) (slurp (str root "/" f))))
+    (case kind
+      :tables (spit (io/file r "test/core/managed.edn")
+                    ((replaced "{:name core.undef :candidates [core/undef] :family :value :speculatable true :control #{}"
+                               "{:name core.undef :candidates [core/undef] :family :effect :speculatable true :control #{}")
+                     (slurp (io/file r "test/core/managed.edn"))))
+      :dialect (spit (io/file r "test/js/dialect.edn")
+                     ((replaced "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits [:throws]"
+                                "{:name js.get-local :operands 0 :results 1 :attrs [[:slot :slot true] [:tdz :bool false]] :regions [] :traits []")
+                      (slurp (io/file r "test/js/dialect.edn"))))
+      :digest (doseq [f ["arbace/kernel/managedc/ocaml.ae" "arbace/kernel/managedc/haskell.ae"]] (spit (io/file r f) (str (slurp (io/file r f)) "\n;; another text\n"))))
+    r))
+
+(defn- judged
+  "A control's row: RUN (fn [MOVED? DIR OPTS]) [TEXT STORE] of the samples, the input the part holds moved or not. The change moves the
+  storeless text; with the part cut the store gives the stale text (the wrong hit is real), and the check refuses it or makes the
+  storeless text (a compiler's failure); with the part, the storeless text."
+  [nm run dir part]
+  (let [t0 (first (run false (str dir "-off") nil)) t1 (first (run true (str dir "-off") nil))
+        [_ st0] (run false dir {:dir (str dir "/s") :cut part})
+        [stale st] (run true dir {:dir (str dir "/s") :cut part})
+        checked (try (first (run true dir {:dir (str dir "/s") :cut part :check true}))
+                     (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :refused (throw e))))
+        _ (run false (str dir "-whole") {:dir (str dir "-whole/s")})
+        t3 (first (run true (str dir "-whole") {:dir (str dir "-whole/s")}))
+        failed (fn [t] (when (map? t) (or (get t :refused) (get t :failed))))]
+    (say! (and (not= t0 t1) (not= stale t1) (or (= checked :refused) (= checked t1)) (= t1 t3)) nm
+          (str (cond (= t0 t1) "the change moves nothing: no control"
+                     (= stale t1) (str "the cut key gives the storeless text: no wrong hit (" (some-> st0 store/report) "; " (some-> st store/report) ")")
+                     (= checked :refused) "the stale unit refused by the check"
+                     (= checked t1) (str "the stale unit made again by the check" (when-let [r (failed t1)] (str ", which fails as without a store: " (subs r 0 (min 100 (count r))))))
+                     :else "the check takes the stale unit")
+               "; with the part, " (if (= t1 t3) "the storeless text" "NOT the storeless text")))))
+
+(defn- control-row [root work crop part change]
+  (judged (str "control " crop " cut " part) (variant root work crop change) (str work "/cut/" crop "-" part) part))
+
+(defn- controls [root work only]
+  (let [want? (fn [c] (or (empty? only) (some #{c} only)))
+        roots (into {} (for [k [:tables :dialect :digest]] [k (moved-root root work k)]))
+        cd (str work "/in/moved")
+        scheme-const (replaced "{:datum \"#\\\\a\" :k 33}" "{:datum \"#\\\\a\" :k 32}")]
+    (doseq [[crop part change]
+            [["scheme" "unit" {:files (edit-file cd 0 scheme-const)}]
+             ["scheme" "mutant" {:bind {#'em/*mutant* "drop-live"}}]
+             ["scheme" "tables" {:root (:tables roots)}]
+             ["ocaml" "unit" {:files (edit-file cd 0 (replaced "(immstring \"n\")" "(immstring \"m\")"))}]
+             ["ocaml" "name" {:files (edit-file cd 0 identity "other_sample.core")}]
+             ["ocaml" "digest" {:root (:digest roots)}]
+             ["ocaml" "mutant" {:bind {#'em/*mutant* "plain-tail"}}]
+             ["python" "unit" {:files (edit-file cd 1 (replaced "(op [%722] core.const [] :attrs {:k 10}" "(op [%722] core.const [] :attrs {:k 11}"))}]
+             ["python" "mutant" {:bind {#'em/*mutant* "no-test-line"}}]
+             ["js" "unit" {:files (edit-file cd 3 (replaced "{:js :const :value \"closed\"}" "{:js :const :value \"opened\"}"))}]
+             ["js" "source" {:files (edit-file cd 3 identity "js_sample_other.core")}]
+             ["js" "dialect" {:root (:dialect roots)}]
+             ["js" "mutant" {:bind {#'em/*mutant* "drop-edge"}}]
+             ["haskell" "module" {:files (edit-file cd 6 (replaced "(int 1003)" "(int 1004)"))}]
+             ["haskell" "name" {:bind {#'*hs-mk* "main:Other"}
+                                :files (fn [fs] (reduce (fn [fs i] ((edit-file cd i #(str/replace % "main:Main " "main:Other ")) fs)) fs [1 3 5 7]))}]
+             ["haskell" "shapes" {:files (edit-file cd 7 #(str/replace-first % #"\t0x[0-9a-f]+" "\t0x7"))}]
+             ["haskell" "kinds" {:bind {#'*kinds-moved* :all-ctl}}]
+             ["haskell" "digest" {:root (:digest roots)}]
+             ["haskell" "mutant" {:bind {#'em/*mutant* "no-turn"}}]]
+            :when (want? crop)]
+      (try (control-row root work crop part change)
+           (catch Throwable e (say! false (str "control " crop " cut " part) (str "THROWN " e)) (.printStackTrace e))))
+    ;; the parts a crop's emit does not reach as a whole program: Scheme's eval (a library a program with eval links), Python's
+    ;; code object's name; and the own numbers' mutant
+    (when (want? "scheme")
+      (let [f (str root "/test/core/kernel/scheme-sample.core") defs (ctl/defs root) o (first (@#'scm/unit-ops (k/read-unit (slurp f))))
+            run (fn [eval? dir opts] (binding [ms/*st* (when opts (ms/open "scheme" (merge {:why true :dir dir} opts)))]
+                                       [(str/join "\n" (map @#'em/pf (@#'scm/stored-decls root defs ["lib"] o eval?))) ms/*st*]))
+            ]
+        (judged "control scheme cut eval" (fn [m dir opts] (run m (:dir opts) opts)) (str work "/cut/scheme-eval") "eval")))
+    (when (want? "python")
+      (let [core (str root "/test/core/kernel/python_sample.core") o (first (@#'py/codes (:forms (k/read-unit (slurp core)))))
+            run (fn [nm dir opts] (binding [ms/*st* (when opts (ms/open "python" (merge {:why true :dir dir} opts)))]
+                                    [(@#'em/pf (ms/through-own ["python_sample" 0] o [["name" (str nm)] (ms/mutant-part)] #(@#'py/code-func % nm))) ms/*st*]))
+            ]
+        (judged "control python cut name" (fn [m dir opts] (run (if m 'code1 'code0) (:dir opts) opts)) (str work "/cut/python-name") "name"))
+      ;; a stage that reads an operation's id: kept by the unit as it stands; the mutant :trust keeps it by its own numbers
+      (let [core (str root "/test/core/kernel/python_sample.core") [o1 o2] (@#'py/codes (:forms (k/read-unit (slurp core))))
+            reads-id (fn [o] [(:id (k/op-opts (first (k/block-ops (second (first (:regions (k/op-opts o))))))))])
+            run (fn [o dir] (binding [ms/*st* (ms/open "python" {:why true :dir dir})] (ms/through-own ["ids"] o [] #(reads-id %))))
+            d (str work "/mutant-own")
+            a (do (run o1 d) (run o1 d)) b (binding [ms/*mutant* :trust] (run o1 (str d "-trust")) (run o1 (str d "-trust")))]
+        (say! (and (= a (reads-id o1)) (not= b (reads-id o1))) "mutant own trust"
+              (str "a unit whose package names an id: kept as it stands, " (pr-str a) "; kept by its own numbers whatever they give, " (pr-str b)))))
+    ;; table-op over a row whose body is no call, its operation impure by the tables (core.undef an effect): a refusal by name, not the
+    ;; IllegalArgumentException of (first (second BODY)) (managed-units-1222's finding, cured in managedc.ae)
+    (when (want? "scheme")
+      (let [[t] (run-emit (moved-root root work :tables) "scheme" [(str root "/test/core/kernel/managed-oneshot.core")] (str work "/table-op") nil)
+            r (str (:refused t))]
+        (say! (and (:refused t) (str/includes? r "core.undef") (str/includes? r "is not pure by the core's tables")) "table-op, an impure row whose body is no call"
+              (cond (:refused t) (str "refused: " r) (:failed t) (str "failed: " (:failed t)) :else "compiled"))))
+    ;; a lone surrogate (UTF-16's half, which UTF-8 writes as ?): in a Python code object's text, the key (a unit of "bu?p" kept, then one of
+    ;; "bu\ud800p" asked); in a JavaScript constant, the value kept. Each the storeless value, cold and warm, its unit never kept and said
+    (when (want? "python")
+      (let [core (str root "/test/core/kernel/python_sample.core") text (slurp core)
+            code (fn [t] (let [os (@#'py/codes (:forms (k/read-unit t)))] (first (filter #(str/starts-with? (str (:qualname (@#'py/attrs %))) "bu") os))))
+            a (code ((replaced ":qualname \"bump\"" ":qualname \"bu?p\"") text)) b (code ((replaced ":qualname \"bump\"" ":qualname \"bu\\ud800p\"") text))
+            f #(@#'py/code-func % 'code1) d (str work "/surrogate/python")
+            run (fn [o] (binding [ms/*st* (ms/open "python" {:why true :dir d})] [(ms/through-own ["python_sample" 1] o [["name" "code1"] (ms/mutant-part)] f) ms/*st*]))
+            _ (run a) [b1 st1] (run b) [b2 st2] (run b) want (f b)]
+        (say! (and (= want b1) (= want b2) (seq (never st2))) "control python surrogate"
+              (str (if (= want b1) "the storeless function" "the function of \"bu?p\", NOT the storeless one") ", then "
+                   (if (= want b2) "the storeless function" "NOT the storeless function") "; " (store/report st2)
+                   (when-let [n (seq (never st2))] (str " (" (second (first n)) ")"))))))
+    (when (want? "js")
+      (let [core (str root "/test/core/kernel/js_sample_wind.core") d (str work "/surrogate/js") f (str d "/js_sample_wind.core")
+            _ (.mkdirs (io/file d)) _ (spit f ((replaced "{:js :const :value \"closed\"}" "{:js :const :value \"\\ud800\"}") (slurp core)))
+            u (k/read-unit (slurp f)) dialect (ms/file-part "dialect" (str root "/test/js/dialect.edn"))
+            pkg #(@#'js/package-of u (get-in u [:header :source :key] "") "js_sample_wind.js")
+            run (fn [] (binding [ms/*st* (ms/open "js" {:why true :dir (str d "/s")}) js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)]
+                         [(ms/through ["js" "surrogate"] [(ms/file-part "unit" f) ["source" "js_sample_wind.js"] dialect (ms/mutant-part)] pkg) ms/*st*]))
+            want (binding [js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)] (pkg))
+            [v1] (run) [v2 st2] (run)]
+        ;; a JavaScript package holds no constant's text (constant reads it from the unit at run time) and its key the file's bytes: the
+        ;; surrogate reaches neither, so the row asks the storeless package, kept or said as never kept
+        (say! (and (= (pr-str want) (pr-str v1)) (= (pr-str want) (pr-str v2)) (or (seq (never st2)) (pos? (long (:kept @(:n st2)))))) "control js surrogate"
+              (str (if (= (pr-str want) (pr-str v2)) "warm, the storeless package" "warm, NOT the storeless package (the constant kept as ?)") "; " (store/report st2)
+                   (when-let [n (seq (never st2))] (str " (" (second (first n)) ")"))))))
+    ;; torn entries: made again, counted
+    (doseq [crop ["scheme" "js"] :when (want? crop)]
+      (let [fs (copy-in ((:files (get (crops root work) crop))) (str work "/in/" crop "-torn") -1 identity)
+            dir (str work "/torn/" crop) s (str dir "/s")
+            t (first (run-emit root crop fs dir nil)) _ (run-emit root crop fs dir {:dir s})
+            es (vec (sort (for [^java.io.File f (file-seq (io/file s)) :when (and (.isFile f) (re-matches #"[0-9a-f]{64}(\.\d)?" (.getName f)) (= 2 (count (.getName (.getParentFile f)))))] (str f))))
+            [a b c] es
+            _ (do (spit a (subs (slurp a) 0 (quot (count (slurp a)) 2))) (spit b "") (spit c (str/replace-first (slurp c) #"(?s)(.)\z" "~")))
+            [t2 st] (run-emit root crop fs dir {:dir s}) [t3 st3] (run-emit root crop fs dir {:dir s})]
+        (say! (and (= t t2 t3) (= 3 (:broken @(:n st))) (zero? (:broken @(:n st3)))) (str "control " crop " torn")
+              (str "an entry cut short, an empty one and one of a last byte changed: " (store/report st) ", then " (store/report st3) "; "
+                   (if (= t t2 t3) "the storeless files" "NOT the storeless files")))))))
+
+(defn -main [& [cmd root work & only]]
+  (when-not (= cmd "check") (println "core.managed-units: check ROOT WORK [CROP ...]") (System/exit 2))
+  (doseq [c (or (seq only) ["scheme" "ocaml" "python" "js" "haskell"])]
+    (try (judge-crop root work c)
+         (catch Throwable e (say! false (str c " samples") (str "THROWN " e)) (.printStackTrace e))))
+  (controls root work only)
+  (println (str "core.kernel managed units' stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
+  (flush)
+  (shutdown-agents)
+  (System/exit (if (every? identity @rows) 0 1)))

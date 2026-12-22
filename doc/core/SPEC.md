@@ -26011,3 +26011,133 @@ their caller's time), on the amd64 host with the store off:
 
 A program that calls printf has more of musl to link and print: this section's own fixture took 28.7 s with one printf and 6.0 s
 without (two runs, the host loaded). The parts of that were not timed. The largest above is no analysis but a repeated walk (uses-sym?), which one set of names would end without any store.
+
+### 39.12 The managed compilers' units (managed-units-1222)
+
+CRS21 (b)'s last stage: the managed compilers of §32 (`arbace.kernel.managedc` and its targets for Scheme, OCaml, Python, JavaScript
+and Haskell) go through §39.1's store, a stage each, `managedc-CROP` (`arbace.kernel.managedstore`). Off unless ARBACE_UNIT_STORE
+names a directory, as every stage of §39; off, each target does what it did, byte for byte. The drivers of `bin/core-kernel
+managed-compile` run the targets through `arbace_tool`, which stamps the code when a store is named (§39.2), so a store in the
+environment of `managed-compile`'s steps is used with no change to them.
+
+#### 39.12.1 The unit and its entry
+
+| crop | the unit (what one entry holds) | where | made of it outside the store, every run |
+|---|---|---|---|
+| Scheme | a `unit.scheme` operation (a library, the program, psyntax's): its package's declarations (`unit-decls`) | `managedc/scheme.ae`, `stored-decls` | the package's path and name, its imports, its header's key (§32.7), the program's `main` |
+| OCaml | a compilation unit (one `.core` file): its declarations, its header's key and the units it names (its `.unit` line) | `managedc/ocaml.ae`, `emit-unit` | the package and `.unit` files written |
+| Python | a code object: its Go function (`code-func`) | `managedc/python.ae`, `funcs` | the module's package: its name (by the IR, the unit and the digest), the IR's registration |
+| JavaScript | a script or a module (one `.core` file): its declarations, its count of functions and those left to jsi (`package-of`) | `managedc/js.ae`, `emit` | the package's name (by the unit, the source and the digest), its lines |
+| Haskell | a module: its lowering of the closures selected (`module-unit`, not done on a hit) and its declarations, with its header's key | `managedc/haskell.ae`, `emit-module` | the closures' selection (`shapes-of`), the package written |
+
+The entry is the compiled forms (§39.1's value: the reader gives them back with their metadata). Go's printing (`bin/build-go
+--print-only`) and building stay after it, keyed as before (Go's own cache keys the build). A refusal is never kept: the unit is
+compiled again, and refused again, at each run. A symbol the reader would give back as another thing (a Haskell closure's shape,
+`0x1f`, is read as a number) is kept as the form `(arbace.kernel.managedstore/symbol "0x1f")` and given back as the symbol.
+
+The grain is the compiler's own: each of the five already compiles one unit without reading another's code. What a unit names of
+others it names by name: OCaml's globals and the units it requires (its `.unit` line, the program's closure walked over those lines,
+§39.11's CR6-S18), Scheme's libraries by their packages' names, Python's code objects by index, JavaScript's and Haskell's not at all.
+So no unit's key holds a fact of another unit but one: Scheme's whether the program links psyntax (`eval`), which decides whether a
+library's package installs itself.
+
+#### 39.12.2 The key
+
+The code and the switches as §39.2 (every namespace loaded, the environment, the dynamic vars of the compiler's namespaces but those
+the parts hold or a unit's compiling binds), then the parts:
+
+| crop | parts | what each holds |
+|---|---|---|
+| Scheme | unit, eval, tables, mutant | the operation in its own numbers (39.12.3); whether psyntax is linked; the core's tables as `arbace.kernel.control/defs` reads them (`control/tables`' bytes); `MANAGEDC_MUTANT` |
+| OCaml | unit, name, digest, mutant | the file's bytes; the unit's name (its global, `unitName`); §32.7's digest of the compiler's files and the tables (the header's key holds it; the tables are in it) |
+| Python | unit, name, mutant | the code object in its own numbers; its function's name (`codeN`) |
+| JavaScript | unit, source, dialect, mutant | the file's bytes; the source's name (its registration); `test/js/dialect.edn`'s bytes (`*table*`) |
+| Haskell | module, name, shapes, kinds, digest, mutant | the dump's bytes; the module's name; the selected closures and their shapes; the primops' kinds (hsi's); the digest as OCaml's |
+
+The digest of a file is the SHA-256 of its bytes; of a value, of §39.1's text. "Never from the commit": nothing in a key names a commit or
+a path of the checkout. `dig` (§32.7) reads the compiler's files from the root it is given; they are in the key twice, as the loaded code
+and in the digest, where a target's value holds what is made of it (OCaml's and Haskell's header keys).
+
+#### 39.12.3 Own numbers
+
+A Scheme program's units and a Python module's code objects are operations of one file, numbered through it (values `%N`, operations'
+and blocks' ids): an edit of one moves every later one's numbers. The compiler reads the ids (a control point's memo, an event's place,
+a refusal's text), so §32.7's key, which strips them, is not a store's key. As cgo's (§39.6, CR6-S2 (c)), such a unit is compiled in
+its own numbers (values and ids from a base above any program's, in the order the unit names them) and as it stands; the first is kept
+by the own-numbered text only when the two give the same forms, else the unit is kept by its text as it stands (and its own key holds
+a mark that says so). A refusal is always the unit's as it stands. OCaml's, JavaScript's and Haskell's units are files of their own,
+numbered from their own start, and are keyed by their bytes.
+
+#### 39.12.4 The judge
+
+`bin/core-kernel unit-stores managedc-CROP ...` (no stage: every stage of §39.8 and these): test/core/managed_units.ae, then each crop's
+own command (its `-main`'s `emit`, Scheme's `program`) with ARBACE_UNIT_STORE in its environment (bin/lib/core/unit-stores).
+
+- **The samples** each crop's `managed-compile` step compiles, from test/core/kernel, by the crop's own functions: Scheme's
+  scheme-sample.core (a library and the program), managed-oneshot.core and managed-global.core; OCaml's ocaml_sample.core and the
+  units lowered from ocaml_sample_fx.ae and managed_ocaml_exits.ae; Python's python_sample (34 code objects); JavaScript's four
+  scripts and modules (js_sample*.core); Haskell's four fixtures (haskell_run_joins, haskell_managed, haskell_globals, haskell_steps),
+  their top-level closures selected with a shape each and the kinds hsi prints when `.tmp/core-mchs/kinds.tsv` is there (else the
+  judge's: every primop a value, `catch#` a transition). Off, cold and warm the same files byte for byte, and warm every unit kept.
+- **Edits**: one function's constant in each crop makes exactly that unit again (Scheme's library, then its program; OCaml's unit;
+  Python's code object 19; JavaScript's js_sample_wind; Haskell's haskell_steps), the files the storeless ones; the numbers of every
+  unit after one moved by 1000 (as an edit that adds an operation moves them) make nothing again (Scheme, Python).
+- **Controls**, one for each part: the part left out of the key, the input it holds changed; the store then gives the stale package (the
+  wrong hit is real), the check (ARBACE_UNIT_STORE_CHECK) refuses it or, where the change makes the compiler fail, makes it again and
+  fails as the storeless run; with the part, the storeless files. The changes: a constant; another mutant; another root whose
+  `managed.edn` makes core.undef an effect (managed-oneshot.core's compile then fails: 39.12.6); a program that links psyntax
+  (Scheme's library then installs itself); another unit name (OCaml), function name (Python), source name (JavaScript), module name
+  (Haskell); the compilers' files another text (the digest); js.get-local without its `:throws`; one closure's shape; every primop a transition.
+  Entries torn three ways are made again; the mutant `:trust` (a unit kept by its own numbers whatever they give, on a stage that
+  writes an operation's id) gives the own numbers' text.
+- **A lone surrogate** (the review of unit-stores-1222, F4, reachable here: Python's, JavaScript's and Java's strings are UTF-16's): a
+  Python code object whose name is `bu\ud800p` after one of `bu?p` was kept, and a JavaScript constant `"\ud800"`. Each must give the
+  storeless value, cold and warm, its unit never kept and said so. On a store that writes the surrogate as UTF-8's `?` both fail (the
+  first is a wrong hit, the second gives `?` back warm): they pass with the store's cure, which refuses such a text (never); a refusal
+  at the key is caught in `managedstore` (`keyed`): the unit made without the store, counted and said as never kept.
+- **The crops' commands** (the driver rows): each crop's `-main` over one sample, off, cold and warm, the packages and the output byte
+  for byte, cold all made and warm all kept; then with a store it cannot write (its directory under a file: the review's F2), the
+  storeless files and no stop.
+- **Said**: each unit never kept is said on stderr with its reason, always (`managedstore/report!`, the review's F1); with
+  ARBACE_UNIT_STORE_WHY=1 every unit made, with what moved.
+
+The gate's row: `core-unit-stores-managed` (`:phase :full`, stage 0, no Go build), `bin/core-kernel unit-stores managedc-scheme
+managedc-ocaml managedc-python managedc-js managedc-haskell`.
+
+Off = today: each crop's command over its sample by the base's compilers and by the branch's with no store gives the same packages
+and output (the slice's proof, not a row of the judge: it needs the base's files).
+
+#### 39.12.5 Measured
+
+MEASURED-TABLE
+
+#### 39.12.6 Decisions (none ruled by the user) and a finding
+
+- **CR6-S27, the grain.** (a) the compiler's unit, as listed; (b) a function. Built (a): no target compiles a function alone (a
+  JavaScript script's functions share its package's tables of operations and constants; a Scheme unit's closures one package).
+- **CR6-S28, what is kept.** (a) the compiled forms; (b) the printed Go. Built (a), as the slice's brief asks: the printer is repr/go's,
+  with a store of its own to come (§39.4's goprint).
+- **CR6-S29, refusals.** (a) made again each run; (b) kept as values. Built (a): a refusal is cheap and its text names the unit's
+  numbers as they stand.
+- **CR6-S30, the drivers' own caches.** `managed-ocaml`'s library is kept whole by the closure of the compiler (`mo_lib`'s key), Scheme's
+  psyntax by its files (`mc_psyntax`); a change of the compiler makes all again there, as in the store. Left as they are: the store is
+  beneath them, and pays off on an edit of one unit of a library, which today rebuilds the library whole. Recommended when a default
+  place is ruled (CR6-S4): the store on in `managed-compile`'s steps, and `mo_lib`'s whole-library key dropped for it.
+- **Finding, cured here (main's ruling):** `arbace.kernel.managedc/table-op` read `(first (second (:body r)))` of a row whose body is
+  no call (a symbol) when the operation is not pure by the tables: with core.undef an effect, managed-oneshot.core's compile ended in an
+  IllegalArgumentException, not a refusal. It now refuses by name ("core.undef (id N) is not pure by the core's tables, and its row's
+  body ... is no call"); a body that is a call with no `lit` second is `:call`, as the rule meant. The judge's row "table-op" (failing
+  on the base: `failed`); the tables control of 39.12.4 uses the same change.
+- **What a table change costs (main's ruling: the tables stay in the key).** On the crops' samples the compiled forms do not depend on
+  the tables' marks: 47 operations of scheme-sample.core, managed-oneshot.core and managed-global.core made impure, suspending,
+  capturing, unwinding or recursive one at a time gave the same Scheme and OCaml packages (core.undef apart, above); what the forms depend on is an operation's
+  existence (the tables without it: a refusal) and, through table-op, its purity where its row's body is no call (above). So a change of
+  `test/core/*.edn` remakes every unit of every managed stage (the tables are a part of Scheme's key and in OCaml's and Haskell's
+  digest; JavaScript's dialect file is its own), though on these samples it would change none: the price of a key that does not
+  follow what the compiler reads row by row.
+- **The review of unit-stores-1222.** F1, F2 and F4 have rows here (39.12.4); F2's and F4's fail on a store without the review's
+  cure (its `open` writes outside a try; its text writes a lone surrogate as `?`), and pass with it. F3 does not apply: no managed
+  stage asks questions (`:answers`), and the result it compares with (Scheme's and Python's as they stand) is `(f op)`, with no
+  recorder. F4 is reachable through Python's key and value (a code object's names are in its function); JavaScript's package holds
+  no constant's text (it reads it from the unit at run time) and its key is the file's bytes, so its row asks only the storeless
+  package.
