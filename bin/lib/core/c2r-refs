@@ -1,0 +1,83 @@
+# c2r's reference rungs (K2-Q8 (a), doc/core/SPEC.md §15.7.2), sourced by bin/core-kernel after $root, $work and the tools are set:
+#
+#   bin/core-kernel c2r-refs [--faults F,...|none]
+#
+# test/core/kernel/c2r-refs*.c and the rungs' own C (c2r_refs_fixtures), raised by arbace.kernel.c2r with C2R_REFS=1:
+# - a line `// c2r-ref: F.P WORDS` of a fixture is what c2r must say of the parameter: its shape, or `-` and its cause;
+# - rustc at its pin builds each program, debug and -O, and each run's output and status are ci's of the C; a fixture with
+#   `// c2r-refs: panics` holds a use C gives no meaning: the program must stop there (134, SIGABRT), its output before that ci's;
+# - a parameter that is a reference stands in no `*mut`: checked by rustc's types, and here a function whose every pointer is one
+#   and which reads no other holds no `unsafe` (rung S in c2r's row) where the fixture says so: `// c2r-ref-safe: F ...`.
+# Then the mutants (C2R_FAULT, arbace.kernel.c2r.refs), each raised into the fixture named beside it and refused by the reason
+# named: rustc's code, an output that differs, or a program that does not stop. Exit 1 on a miss, 2 without rustc or gcc.
+
+. "$root/bin/lib/core/c2r-rustc"
+c2r_refs_fixtures="c2r-refs c2r-refs-str c2r-refs-oob c2r-refs-null cfacts-ptr-rungs rungs/c/r1_scan rungs/c/r3_out rungs/c/r4_struct"
+# FAULT FIXTURE REASON
+c2r_refs_faults='ref-shared c2r-refs E0594
+ref-null c2r-refs E0308
+ref-order c2r-refs E0503
+ref-offset c2r-refs differs
+ref-long c2r-refs-oob runs-on'
+
+# c2r_refs_raise OUT FIXTURE...: raised into OUT/rs/pN.rs, the rows OUT/c2r.tsv
+c2r_refs_raise() {
+  local o=$1 f; shift; rm -rf "${o:?}"; mkdir -p "$o"
+  for f in "$@"; do printf '%s\t%s\tgnu23\t\t%s\n' "$f" "$root" "test/core/kernel/$f.c"; done > "$o/list.tsv"
+  C2R_REFS=1 arbace_tool -m arbace.kernel.c2r sample "$root" "$o" "$o/list.tsv" 1 > "$o/raise.log" 2>&1 || { tail -5 "$o/raise.log" >&2; return 1; }
+}
+
+# c2r_refs_verdict OUT N FIXTURE LAB: program pN built and run: `equal`, `panics`, or what is wrong
+c2r_refs_verdict() {
+  local o=$1 n=$2 src=$root/test/core/kernel/$3.c lab=$4 ci=$work/c2r-refs/ci/${3//\//_} opt=() st
+  [ "$lab" = opt ] && opt=(-O)
+  c2r_rustc_bin "$o/rs/$n.rs" "$o/$n.$lab.exe" "$o/$n.$lab.err" -C "link-arg=$work/c2r-refs/eh.o" "${opt[@]}" || { c2r_rustc_refusal "$o/$n.$lab.err"; return; }
+  (ulimit -c 0; exec timeout 20 "$o/$n.$lab.exe" < /dev/null > "$o/$n.$lab.out" 2> "$o/$n.$lab.stderr") 2> /dev/null; st=$?
+  rm -f "${o:?}/$n.$lab.exe"
+  if grep -q '^// c2r-refs: panics' "$src"; then
+    if [ "$st" != 134 ]; then echo "runs-on (status $st)"
+    elif [ -s "$o/$n.$lab.out" ] && [ "$(head -c "$(stat -c %s "$o/$n.$lab.out")" "$ci.out" | sha256sum)" = "$(sha256sum < "$o/$n.$lab.out")" ]; then echo panics
+    else echo "differs (before its stop)"; fi
+  elif [ "$st" = "$(cat "$ci.st")" ] && cmp -s "$o/$n.$lab.out" "$ci.out"; then echo equal
+  else echo "differs (status $st, ci $(cat "$ci.st"))"; fi
+}
+
+run_c2r_refs() {
+  local w=$work/c2r-refs faults=all bad=0 fx f i n row said want lab v fault reason st
+  while [ $# -gt 0 ]; do case $1 in --faults) faults=$2; shift 2 ;; *) echo "core-kernel c2r-refs: [--faults F,...|none]" >&2; return 2 ;; esac; done
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path || return 2
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env || return 2
+  read -r -a fx <<< "$c2r_refs_fixtures"
+  mkdir -p "$w/ci"; "$ARBACE_GCC" -c "$root/test/core/kernel/rustc-eh.s" -o "$w/eh.o" || return 2
+  for f in "${fx[@]}"; do
+    n=$w/ci/${f//\//_}; st=0; "$root/bin/ci" run "$root/test/core/kernel/$f.c" > "$n.out" 2> "$n.err" || st=$?; echo "$st" > "$n.st"
+  done
+  c2r_refs_raise "$w/on" "${fx[@]}" || return 1
+  for i in "${!fx[@]}"; do
+    f=${fx[$i]}; row=$(awk -F'\t' -v n="p$i" '$2 == n' "$w/on/c2r.tsv")
+    if [ "$(cut -f3 <<< "$row")" != ok ]; then echo "c2r-refs: $f FAIL not printed: $(cut -f3,14 <<< "$row" | cut -c1-200)"; bad=1; continue; fi
+    said=$(cut -f14 <<< "$row" | sed 's/.*; pointer parameters: //' | sed 's/, /\n/g')
+    while read -r want; do
+      [ -n "$want" ] || continue
+      grep -qE "^$(sed 's/\./\\./g' <<< "$want")( |\$)" <<< "$said" || { echo "c2r-refs: $f FAIL wants [$want], said [$(grep "^${want%% *} " <<< "$said")]"; bad=1; }
+      case $want in *' ref'|*' ref-mut'|*' slice'|*' slice-mut') ! grep -qxF "$want null" <<< "$said" || { echo "c2r-refs: $f FAIL wants [$want], said null too"; bad=1; } ;; esac
+    done <<< "$(sed -n 's|^// c2r-ref: ||p' "$root/test/core/kernel/$f.c")"
+    for v in $(sed -n 's|^// c2r-ref-safe: ||p' "$root/test/core/kernel/$f.c"); do
+      grep -qE "[ :]$v:S( |;|\$)" <<< "$(cut -f14 <<< "$row")" || { echo "c2r-refs: $f FAIL $v is not on rung S"; bad=1; }
+    done
+    for lab in debug opt; do
+      v=$(c2r_refs_verdict "$w/on" "p$i" "$f" "$lab"); case $v in equal|panics) ;; *) bad=1; v="FAIL $v" ;; esac
+      echo "c2r-refs: $f $lab $v"
+    done
+  done
+  while read -r fault f reason; do
+    case ,$faults, in *,all,*|*,"$fault",*) ;; *) continue ;; esac
+    (export C2R_FAULT=$fault; c2r_refs_raise "$w/$fault" "$f") || { bad=1; continue; }
+    v=$(c2r_refs_verdict "$w/$fault" p0 "$f" debug)
+    case $v in *"$reason"*) echo "c2r-refs: mutant $fault refused: $v" ;; *) echo "c2r-refs: mutant $fault FAIL: wants $reason, $v"; bad=1 ;; esac
+  done <<< "$c2r_refs_faults"
+  [ "$bad" = 0 ] && echo "c2r-refs: passed" || { echo "c2r-refs: FAILED"; return 1; }
+}

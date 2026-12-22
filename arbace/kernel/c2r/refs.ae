@@ -34,8 +34,8 @@
 (def ^:private mut-shape? #{:ref-mut :out :slice-mut})
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
-;; ref-offset a slice's offset dropped at its call, ref-null a null given as a reference to nothing's zero, ref-order an argument
-;; that names a borrowed object left in its place
+;; ref-offset a slice's offset dropped at its call, ref-null a null-able parameter printed as one that is not, ref-order an argument
+;; that names a borrowed object left in its place, ref-long a slice of one element more than its object has
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -103,7 +103,7 @@
     (let [refs (into {} (for [[i o] (map-indexed vector params) :let [p (get (:params plan) [nm i])] :when p
                               :let [pv (first (results o)) s (:shape p)]]
                           [pv {:p p :pv pv :sym (get names pv) :slice (boolean (slice-shape? s))
-                               :mut (boolean (and (mut-shape? s) (not (and (fault? "ref-shared") (= [nm i] (:id p)))))) :nul (boolean (:null p))}]))
+                               :mut (boolean (and (mut-shape? s) (not (fault? "ref-shared")))) :nul (boolean (and (:null p) (not (fault? "ref-null"))))}]))
           as (for [o ops [i p] (get (:args plan) (op-id o)) :let [a (address-op prod (nth (operands o) i nil))] :when a] a)]
       {:refs refs :refvals (set (map (comp first results) as))
        :reflits (set (for [a as :let [v (first (operands a)) o (get prod v)] :when (and o (= "place.compound-lit" (oname o)))] v))})))
@@ -245,6 +245,11 @@
   (let [r (when (and (:p p) (not (:local p)) (not (:static p)) (not (:sstatic p)) (not (:sbase p))) (root (:p p)))]
     (boolean (and r (some #(= r (:sym %)) (vals (:refs @(:f env))))))))
 
+(defn stored
+  "Place p as a store writes it: a union's member under a reference is written without unsafe (Rust asks it of a read alone)."
+  [env p]
+  (if (and (:unsafe p) (not (:bit p)) (ref-rooted? env p)) (dissoc p :unsafe) p))
+
 (defn- address
   "The address of place p as a reference value: kind :one, or :elems of an array's first element."
   [env kind op p]
@@ -354,7 +359,9 @@
         (when (and mut (:rv v) (= :str (:rv v))) (no "a string literal written"))
         (when (and mut (:static v) (not (:smut v))) (no "a static not known written"))
         (when (and mut (:local v)) (swap! (:f env) update :mut conj (:local v)))
-        (let [f (cond (and slice e) (if (= {:c 0} ix0) (cond (not (:reft e)) (amp (:form e)) nul (amp (list '* (:form e))) :else (:form e))
+        (let [long1 (fn [f] (if (and (fault? "ref-long") slice (not mut) (not (:reft e)))
+                              ((:in-unsafe env) (list 'core.slice/from_raw_parts (list '.as_ptr (list :paren f)) (list '+ (list '.len (list :paren f)) 1))) f))
+              f (cond (and slice e) (if (= {:c 0} ix0) (cond (not (:reft e)) (long1 (amp (:form e))) nul (amp (list '* (:form e))) :else (:form e))
                                       (amp (list :index (lent (:form e)) (from-form ix0))))
                       slice (list (if mut 'core.slice/from_mut 'core.slice/from_ref) (amp (:form v)))
                       e (amp (list :index (:form e) (ix-form (:ix e))))
