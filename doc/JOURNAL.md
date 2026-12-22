@@ -814,3 +814,13 @@ number. All fixed, with fixtures (test/core/clojure/linkcycle, links.ae) that fa
 for c2j.emit's and c2j.main's own. Census: 2,008 of 2,008 forms in 36 namespaces, 20 controls. CLJE-1 to CLJE-15 are built as recommended, not ruled.
 Owed: a whole go-build, the fixpoint and j2g-edge at the final head (c2j's source changed). Next: the first namespaces from the core run as
 compiled Go (clj-run-1222).
+
+## 2026-12-22 13:31 UTC: cpp-items-444-1222 lands
+
+cpp-items-444-1222 (0a2cf9943; doc/cpp/SPEC.md, doc/c/SPEC.md), written on the Mac: the operand of C++'s `__has_*` operators as libcpp reads it. Over several
+lines outside a directive (444), its name's halves apart and macro-expanded (443), and `__has_extension` with an answer of its own (446): 61 more
+names with g++ 15.2.0's and clang 23.1.5's answers at their pins. The non-author review found two mediums (F1, a name's two halves joined; F2, a
+macro's parenthesised value marked with a function, which the .ae text cannot hold), both cured with mutants. 2,413 round trips of
+the recorded lists, 0 regressions; on the merged tree pp-check --essential rc 0, target verify 37 files, the three fixtures 0 failing. Left open: `omp::` under
+-fopenmp, `__has_feature` at other standards. Owed: `bin/cppi lower-essential` at the final head. The three failures of the enum-header fixture on
+main are not this branch's (872 with 855); their cure is enum-header-1222.
