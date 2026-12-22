@@ -24433,3 +24433,8 @@ Not judged: arm64 executables' faults, and images' tables beyond their bytes.
   that the callee's operation is superseded while it is still live, which §6 refuses. Recommendation: (a).
 - **CRS13-P5: a call through a pointer to no code.** (a) Left as it is, not placed (**built**); (b) the template keeps the call's address first.
   (b) changes the code of every indirect call. Recommendation: (a) until someone needs it.
+- **CRS13-P6: a fault inside one of Arbace's own routines.** (a) The address table says how each routine's call is found, from its own
+  instructions (**built**, amd64); (b) every routine keeps its caller at a fixed place. (b) costs an instruction or more in every copy and division.
+  Recommendation: (a).
+- **CRS13-P7: a core file with no code in it**, Linux's default. (a) Taken when its headers are the executable's, and `where` says that only they
+  were compared (**built**); (b) refused, so that every use needs coredump_filter set beforehand. Recommendation: (a).
