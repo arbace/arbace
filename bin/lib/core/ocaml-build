@@ -1,0 +1,55 @@
+#!/bin/bash
+# The core's evaluator over oi's machine (doc/core/SPEC.md §23.7; CR11-4 (a)) built into oi's driver as bin/oi build builds it:
+# oi's driver's module (bin/oi build's .tmp/oi/mod: go/arbace/oi with its twin surface go/arbace/oi/twin.ae, oicapi, ci, crt and
+# the driver test/ocaml/oi/cmd.ae) copied, the Go forms of go/arbace/coreocaml printed by repr/go beside them, the package
+# imported by the driver's package main, built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-ocaml/oicore: oi's
+# driver, whose units listed in CORE_OCAML_UNITS are evaluated from their units of the core (go/arbace/coreocaml/twin.ae), the
+# others by oi's compiler; with CORE_OCAML_UNITS unset it is oi's driver alone. Keyed: .tmp/core-ocaml/key holds the digest of
+# what the build is made from; --ensure keeps the build when the key is the checkout's.
+# The packages are printed afresh here (oi's, the driver's and the packages bin/oi build prints beside them), so the build needs no
+# bin/oi build and keeps its GOMAXPROCS; its module's other directories are .tmp/oi/mod's (bin/oi build's).
+# Usage: bin/lib/core/ocaml-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-ocaml
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+[ -d "$root/.tmp/oi/mod" ] || { echo "ocaml-build: $root/.tmp/oi/mod missing (bin/oi build)" >&2; exit 1; }
+key() {
+  (cd "$root" && {
+     find go/arbace/coreocaml.ae go/arbace/coreocaml go/arbace/oi.ae go/arbace/oi go/arbace/oicapi.ae go/arbace/oicapi go/arbace/ci.ae \
+       go/arbace/ci go/arbace/crt.ae go/arbace/crt go/arbace/libm.ae go/arbace/libm test/ocaml/oi/cmd.ae test/ocaml/oi/cmd bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae \
+       arbace/repr/go bin/lib/core/ocaml-build -type f 2>"$TMPDIR/ocaml-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/ocaml-key.err")"; } | sha256sum | cut -c1-64)
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/oicore" ] && [ "$(cat "$out/key" 2>"$TMPDIR/ocaml-key.err")" = "$(key)" ]; then
+    echo "kept $out/oicore (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/ocaml-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+rm -rf "$out/mod"
+cp -R "$root/.tmp/oi/mod" "$out/mod"
+rm -rf "$out/mod/oi/testdata"
+mkdir -p "$out/mod/coreocaml"
+: > "$out/print.log"
+for p in oi oicapi ci crt libm cmd; do
+  d=$out/mod/$p; src=$root/go/arbace/$p.ae
+  [ $p = cmd ] && { d=$out/mod/oi/cmd/oi; src=$root/test/ocaml/oi/cmd.ae; }
+  [ -d "$d" ] || continue
+  find "$d" -maxdepth 1 -name '*.go' -delete
+  "$root/bin/repr-go" print "$src" "$d" >> "$out/print.log" 2>&1 || { cat "$out/print.log" >&2; exit 1; }
+  rm -f "$d"/*_test.go
+done
+"$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/coreocaml.ae" "$out/mod/coreocaml" >> "$out/print.log" 2>&1 \
+  || { cat "$out/print.log" >&2; exit 1; }
+printf 'package main\n\nimport _ "arbace/coreocaml"\n' > "$out/mod/oi/cmd/oi/zz_coreocaml.go"
+(cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+   GOCACHE="${OI_GOCACHE:-$root/.tmp/oi/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$go" build -p 2 -trimpath -o "$out/oicore" ./oi/cmd/oi)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/oicore" >&2

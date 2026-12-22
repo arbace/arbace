@@ -367,7 +367,7 @@ Direction:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
     `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's

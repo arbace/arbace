@@ -1,0 +1,293 @@
+# CR11's Haskell slice 2 (queue task 724; doc/core/SPEC.md §27.9), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel haskell --run [--own] [--step N] [--from K] [--reps R] [--only LIST]` and `haskell-run-sample`.
+#
+# The evaluator is corehs (go/arbace/corehs) in hsi's own driver, bin/lib/core/haskell-build's hscore: `hscore run --lib LIBS
+# --image IMAGES --prog STG --name NAME -- ARGS` runs a program as bin/hsi check runs it, each top-level closure of a module whose
+# unit CORE_HASKELL_UNITS's index lists run by the evaluator from its unit (registered with hsi's AOT registry at the shape hsi's
+# own generator, `hscore aot`, gives its tree), every other closure on hsi's interpreter. Each program is run by both sides of the
+# same driver, interleaved R times (--reps, default 1; the order of the sides alternating): the core (its units given) and hsi
+# (none given), as bin/lib/hsi/check's `one` runs a program (a fresh copy of its directory, env -i with PATH, LANG=C.UTF-8,
+# TZ=UTC and HOME, its stdin or an empty one, its arguments, ulimit -t at CORE_HASKELL_TIMEOUT seconds (default 60) and a wall
+# cap at three times it), the libraries the pinned -O2 pack haskell-stg-libs (bin/hsi check's default) and their images
+# (.tmp/hsi/image, `hscore image`), the program's STG the pack haskell-stg-progs' (its modules at -O0, as the record's).
+# The programs: the run corpora whose directories the tree holds, samples and synthetic (63, each judged by its own reviewed
+# golden files: test/haskell/own-verdicts.tsv), every one by default; --own the same list as check-hsi-own.edn's :libs :own ids
+# of those corpora (the testsuite's and nofib's need their pinned trees: bin/hsi pins --fetch, the main host's). --step N --from
+# K: every Nth from the Kth; --only LIST: LIST's ids. Each module is lowered once into a unit (arbace.kernel.haskell units), kept
+# by its digest and the lowering's sources in .tmp/core-haskell/units; a program's shapes by `hscore aot` there too.
+#
+# Judged: a program by its own verdict (its golden status, stdout and stderr; a stderr starting "hsi: " hsi's refusal, :hsi;
+# on an arm64 host the arm64 reference first, as bin/hsi check), each side's: equal (the verdicts equal and the outputs byte for
+# byte), different, or timeout (a side killed at the limits or out of memory at its cap, counted apart); the core's verdict beside hsi's record (test/haskell/check-hsi.edn's :result). The closures each run put on
+# the evaluator and the refusals by class (the evaluator's log, CORE_HASKELL_LOG) are counted. Rows in $work/haskell-run/rows.tsv,
+# the speed (the least of the R runs of each side, the run's seconds) in time.tsv.
+
+hs_store=$root/.tmp/core-haskell
+
+# hs_env: the driver built, the packs unpacked, the images made
+hs_env() {
+  "$root/bin/lib/core/haskell-build" --ensure >&2 || return 1
+  HS_EXE=$hs_store/hscore
+  local pins
+  pins=$("$root/bin/oracle-records" unpack "$root/test/haskell/records/haskell-stg-libs.sha256" \
+           "$root/test/haskell/records/haskell-stg-progs.sha256") ||
+    { echo "core-kernel haskell --run: the STG packs (bin/oracle-records fetch haskell-stg-libs haskell-stg-progs)" >&2; return 1; }
+  HS_LIBS=$(echo "$pins" | sed -n 1p)/haskell-stg-libs
+  HS_PROGS=$(echo "$pins" | sed -n 2p)/haskell-stg-progs
+  HS_IMAGE=${CORE_HASKELL_IMAGE:-$root/.tmp/hsi/image}
+  [ -d "$HS_LIBS" ] && [ -d "$HS_PROGS" ] || { echo "core-kernel haskell --run: no $HS_LIBS or $HS_PROGS" >&2; return 1; }
+  GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-2GiB} "$HS_EXE" image --out "$HS_IMAGE" --lib "$HS_LIBS" > "$hs_store/image.log" 2>&1 ||
+    { cat "$hs_store/image.log" >&2; echo "core-kernel haskell --run: hscore image failed" >&2; return 1; }
+}
+
+# hs_lkey: the lowering's key (its sources and the kernel's)
+hs_lkey() {
+  (cd "$root" && cat arbace/kernel/haskell.ae arbace/kernel/core.ae 2>/dev/null; ls arbace/kernel/*.ae | LC_ALL=C sort | xargs cat) | sha256sum | cut -c1-16
+}
+
+# hs_units W FAULT < LIST (ID TAB STGDIR): each program's modules lowered (one process for all) into the store, keyed by the
+# module's digest, the lowering's key and FAULT; each program's shapes (hscore aot); W/map.tsv (ID TAB INDEX), W/units.tsv
+# (ID MODULE unit|refused CLASS: WHY)
+hs_units() {
+  local w=$1 fault=${2:-} lk st id dir f h u mk
+  lk=$(hs_lkey)${fault:+-$fault}
+  st=$hs_store/units; mkdir -p "$st" "$w"
+  : > "$w/map.tsv"; : > "$w/todo.tsv"; : > "$w/units.tsv"; : > "$w/progs.tsv"
+  while IFS=$'\t' read -r id dir; do
+    printf '%s\t%s\n' "$id" "$dir" >> "$w/progs.tsv"
+    for f in "$dir"/*.stg.ae; do
+      h=$( { printf '%s\0' "$lk"; cat "$f"; } | sha256sum | cut -c1-32)
+      [ -f "$st/$h.idx" ] || printf '%s\t%s\t%s\n' "$id/$(basename "$f" .stg.ae)" "$f" "$h" >> "$w/todo.tsv"
+    done
+  done
+  if [ -s "$w/todo.tsv" ]; then
+    local tmp=$w/lower; rm -rf "$tmp"; mkdir -p "$tmp"
+    cut -f1,2 "$w/todo.tsv" > "$tmp/list.tsv"
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.haskell units "$tmp" "$tmp/list.tsv" $fault) > "$tmp/out.tsv" 2> "$tmp/err.log" ||
+      { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$tmp/err.log" >&2; return 1; }
+    paste "$w/todo.tsv" "$tmp/out.tsv" | while IFS=$'\t' read -r id f h _ kind rest; do
+      if [ "$kind" = unit ]; then mv "$rest" "$st/$h.core"; printf 'unit\n' > "$st/$h.idx"
+      else printf 'refused\t%s\n' "$rest" > "$st/$h.idx"; fi
+    done
+    rm -rf "$tmp"
+  fi
+  while IFS=$'\t' read -r id dir; do
+    local x=$w/idx/${id//\//_}; mkdir -p "$(dirname "$x")"; : > "$x.tsv"
+    # the shapes: hsi's own generator on the program's STG
+    local ao=$w/aot/${id//\//_}; rm -rf "$ao"; mkdir -p "$ao"
+    if ! GOMAXPROCS=${GOMAXPROCS:-2} "$HS_EXE" aot --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$dir" --out "$ao" > "$ao.log" 2>&1; then
+      printf '%s\t-\tnoaot\t%s\n' "$id" "$(tail -1 "$ao.log")" >> "$w/units.tsv"; continue
+    fi
+    for f in "$dir"/*.stg.ae; do
+      h=$( { printf '%s\0' "$lk"; cat "$f"; } | sha256sum | cut -c1-32)
+      mk=$(sed -n '1s/^(stg\/module {:unit "\([^"]*\)" :module "\([^"]*\)".*/\1:\2/p' "$f")
+      u=$(cat "$st/$h.idx")
+      printf '%s\t%s\t%s\n' "$id" "$mk" "$u" >> "$w/units.tsv"
+      [ "$u" = unit ] || continue
+      printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$x.tsv"
+    done
+    grep -h 'hs.AOTRegister("' "$ao"/*/*.go "$ao"/*.go 2>/dev/null |
+      sed 's/.*hs.AOTRegister("\([^"]*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\2/' >> "$x.tsv"
+    rm -rf "$ao"
+    printf '%s\t%s\n' "$id" "$x.tsv" >> "$w/map.tsv"
+  done < "$w/progs.tsv"
+}
+
+# hs_plan W ID...: W/plan.tsv (ID DIR NAME ARGS STDIN EXIT STDOUT-SHA STDERR-SHA), the corpus' own verdicts
+hs_plan() {
+  local w=$1 id c n d a s ex so se e; shift
+  e=$(printf '' | sha256sum | cut -c1-64)
+  : > "$w/plan.tsv"
+  for id in "$@"; do
+    c=${id%%/*} n=${id#*/} d=$root/test/haskell/eval/$c
+    a=-; [ -f "$d/$n.args" ] && a=$(cat "$d/$n.args")
+    s=-; [ -f "$d/$n.stdin" ] && s=$n.stdin
+    IFS=$'\t' read -r _ ex so se < <(awk -F'\t' -v i="$id" '$1 == i' "$root/test/haskell/own-verdicts.tsv")
+    [ -n "${ex:-}" ] || { echo "core-kernel haskell --run: $id has no own verdict" >&2; return 1; }
+    so=$(if [ "$so" = - ]; then echo "$e"; else sha256sum < "$d/$so" | cut -c1-64; fi)
+    se=$(if [ "$se" = - ]; then echo "$e"; else sha256sum < "$d/$se" | cut -c1-64; fi)
+    # on an arm64 host the arm64 reference first, as bin/hsi check judges (queue 325g, DECISION 5 (a): a NaN's sign)
+    local al=""
+    case ${HSI_REF_ARCH:-$(uname -m)} in aarch64|arm64) al=$(grep -F "{:id \"$id\" " "$root/test/haskell/ref-ghc914-arm64.edn" || true) ;; esac
+    if [ -n "$al" ]; then
+      ex=$(sed -n 's/.* :status \([^ ]*\) .*/\1/p' <<< "$al"); so=$(sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p' <<< "$al")
+      se=$(sed -n 's/.* :stderr "\([0-9a-f]*\)".*/\1/p' <<< "$al")
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$d" "$n" "$a" "$s" "$ex" "$so" "$se" >> "$w/plan.tsv"
+  done
+}
+
+# hs_one W SIDE ID DIR NAME ARGS STDIN UNITS: one run (SIDE core: UNITS given, its log W/SIDE.log), W/out/ID.SIDE.{stdout,stderr},
+# prints STATUS SECONDS
+hs_one() {
+  local w=$1 side=$2 id=$3 dir=$4 name=$5 args=$6 sin=$7 units=$8
+  local r=$w/run/${id//\//_}.$side o=$w/out/${id//\//_}.$side st=0 t0 t1 tl=${CORE_HASKELL_TIMEOUT:-60} cmd
+  # (a program's directory is one of the run corpora's: never another)
+  case $dir in "$root"/test/haskell/eval/?*) ;; *) echo "core-kernel haskell --run: $id: no program directory ($dir)" >&2; echo "125 0"; return ;; esac
+  [ -n "$id" ] && [ -d "$dir" ] || { echo "core-kernel haskell --run: $id: no program directory ($dir)" >&2; echo "125 0"; return; }
+  rm -rf "$r"; mkdir -p "$r" "$w/out"; cp -r "$dir"/. "$r"/ 2>/dev/null || true; : > "$r/.empty"
+  local stdin=.empty; [ "$sin" = - ] || stdin=$sin
+  local ro=""; [ "$args" = - ] || ro=$args
+  cmd="exec $(printf '%q ' "$HS_EXE" run --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$HS_PROGS/$id/stg" --name "$name" --) $ro"
+  local ev=(); [ "$side" = core ] && ev=(CORE_HASKELL_UNITS="$units" CORE_HASKELL_LOG="$w/log/${id//\//_}")
+  mkdir -p "$w/log"; [ "$side" = core ] && : > "$w/log/${id//\//_}"
+  t0=$(date +%s.%N)
+  (cd "$r" && env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC HOME="$r" GOMAXPROCS=2 GOMEMLIMIT=${CORE_HASKELL_MEM:-2GiB} ${ev[@]+"${ev[@]}"} \
+     timeout -s KILL $((tl * 3)) sh -c "ulimit -t $tl; $cmd" < "$r/$stdin" > "$o.stdout" 2> "$o.stderr") || st=$?
+  t1=$(date +%s.%N)
+  rm -rf "$r"
+  echo "$st $(printf '%.2f' "$(echo "$t1 - $t0" | bc)")"
+}
+
+# hs_verdict W ID SIDE STATUS EX SO SE: the side's verdict by the program's own (pass, fail, hsi, timeout)
+hs_verdict() {
+  local w=$1 id=$2 side=$3 st=$4 ex=$5 so=$6 se=$7 o
+  o=$w/out/${id//\//_}.$side
+  case $st in 137|152) echo timeout; return ;; esac
+  # Go's runtime out of memory at the run's cap (ulimit -v): the limit, as a kill (counted apart with the timeouts)
+  if grep -q '^fatal error: out of memory' "$o.stderr"; then echo timeout; return; fi
+  if grep -q '^hsi: ' "$o.stderr"; then echo hsi; return; fi
+  if [ "$st" = "$ex" ] && [ "$(sha256sum < "$o.stdout" | cut -c1-64)" = "$so" ] && [ "$(sha256sum < "$o.stderr" | cut -c1-64)" = "$se" ]; then
+    echo pass
+  else echo fail; fi
+}
+
+# hs_judge W REPS: each program of W/plan.tsv on both sides, interleaved; W/rows.tsv (ID RESULT CORE HSI RECORD CLOSURES
+# REFUSED DETAIL), W/time.tsv (ID CORE-SECONDS HSI-SECONDS)
+hs_judge() {
+  local w=$1 reps=${2:-1} id dir name args sin ex so se i k sd cst csec hst hsec
+  : > "$w/rows.tsv"; : > "$w/time.tsv"; k=0
+  while IFS=$'\t' read -r id dir name args sin ex so se; do
+    local units=$w
+    local cbest="" hbest="" cs hs out
+    for ((i = 0; i < reps; i++)); do
+      for sd in $(if [ $(( (k + i) % 2 )) = 0 ]; then echo hsi core; else echo core hsi; fi); do
+        out=$(hs_one "$w" "$sd" "$id" "$dir" "$name" "$args" "$sin" "$units" < /dev/null)
+        if [ "$sd" = core ]; then cst=${out% *}; cs=${out#* }; { [ -z "$cbest" ] || [ "$(echo "$cs < $cbest" | bc)" = 1 ]; } && cbest=$cs
+        else hst=${out% *}; hs=${out#* }; { [ -z "$hbest" ] || [ "$(echo "$hs < $hbest" | bc)" = 1 ]; } && hbest=$hs; fi
+      done
+    done
+    k=$((k + 1))
+    local cv hv rec res det="" o=$w/out/${id//\//_} lg=$w/log/${id//\//_} nc nr
+    cv=$(hs_verdict "$w" "$id" core "$cst" "$ex" "$so" "$se")
+    hv=$(hs_verdict "$w" "$id" hsi "$hst" "$ex" "$so" "$se")
+    rec=$(grep -F "{:id \"$id\" " "$root/test/haskell/check-hsi.edn" | sed -n 's/.* :result :\([a-z-]*\).*/\1/p' | head -1)
+    nc=$(grep -c '^core ' "$lg" || true); nr=$(grep -c '^hsi ' "$lg" || true)
+    if [ "$cv" = timeout ] || [ "$hv" = timeout ]; then res=timeout
+    elif [ "$cv" = "$hv" ] && [ "$cst" = "$hst" ] && cmp -s "$o.core.stdout" "$o.hsi.stdout" && cmp -s "$o.core.stderr" "$o.hsi.stderr"; then res=equal
+    else res=different; det="status $cst/$hst; $(diff "$o.core.stdout" "$o.hsi.stdout" | head -3 | tr '\n\t' '  ' | cut -c1-120) $(head -c 160 "$o.core.stderr" | tr '\n\t' '  ')"; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$res" "$cv" "$hv" "${rec:--}" "$nc" "$nr" "$det" >> "$w/rows.tsv"
+    printf '%s\t%s\t%s\n' "$id" "$cbest" "$hbest" >> "$w/time.tsv"
+    echo "   $res $id: core $cv, hsi $hv, record ${rec:--}; $nc closures on the core, $nr refused; ${cbest}s / ${hbest}s"
+  done < "$w/plan.tsv"
+}
+
+# hs_summary W: the counts
+hs_summary() {
+  local w=$1
+  echo "core.haskell --run: $(wc -l < "$w/rows.tsv") programs: $(awk -F'\t' '$2 == "equal"' "$w/rows.tsv" | wc -l) equal," \
+       "$(awk -F'\t' '$2 == "different"' "$w/rows.tsv" | wc -l) different, $(awk -F'\t' '$2 == "timeout"' "$w/rows.tsv" | wc -l) timeout;" \
+       "core verdicts vs the record: $(awk -F'\t' '$3 == $5' "$w/rows.tsv" | wc -l) equal;" \
+       "closures on the core $(awk -F'\t' '{s += $6} END {print s + 0}' "$w/rows.tsv"), refused $(awk -F'\t' '{s += $7} END {print s + 0}' "$w/rows.tsv")"
+  awk -F'\t' '{print $3}' "$w/rows.tsv" | sort | uniq -c | sed 's/^ */   core verdict: /'
+  cat "$w"/log/* 2>/dev/null | awk '$1 == "hsi" {print $3}' | sort | uniq -c | sort -rn | sed 's/^ */   refused: /'
+  awk -F'\t' '$2 != "" && $3 != "" {c += $2; h += $3} END {if (h > 0) printf "   speed: core %.2fs, hsi %.2fs, ratio %.2f\n", c, h, c / h}' "$w/time.tsv"
+}
+
+run_haskell_run() {
+  local step=1 from=0 own= only= reps=1 w=$work/haskell-run ids
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --own) own=1; shift ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --only) only=$2; shift 2 ;;
+      --reps) reps=$2; shift 2 ;;
+      *) echo "core-kernel haskell --run: [--own] [--step N] [--from K] [--reps R] [--only LIST]" >&2; return 2 ;;
+    esac
+  done
+  hs_env || return 1
+  rm -rf "${w:?}"; mkdir -p "$w"
+  ids=$(for c in samples synthetic; do for f in "$root/test/haskell/eval/$c"/*.hs; do echo "$c/$(basename "$f" .hs)"; done; done | LC_ALL=C sort)
+  if [ -n "$own" ]; then
+    ids=$(grep ':libs :own' "$root/test/haskell/check-hsi-own.edn" | sed 's/^{:id "\([^"]*\)".*/\1/' | grep '^samples/\|^synthetic/' | LC_ALL=C sort -u)
+  fi
+  ids=$(echo "$ids" | awk -v s="$step" -v f="$from" '(NR - 1 - f) % s == 0 && NR - 1 >= f')
+  [ -z "$only" ] || ids=$(echo "$ids" | grep -Fxf "$only")
+  hs_plan "$w" $ids || return 1
+  cut -f1 "$w/plan.tsv" | while read -r id; do printf '%s\t%s\n' "$id" "$HS_PROGS/$id/stg"; done | hs_units "$w" || return 1
+  hs_judge "$w" "$reps"
+  hs_summary "$w"
+  awk -F'\t' '$3 == "refused"' "$w/units.tsv" | cut -f4 | sed 's/:.*//' | sort | uniq -c | sed 's/^ */   module refused: /'
+  ! awk -F'\t' '$2 == "different"' "$w/rows.tsv" | grep -q .
+}
+
+# haskell-run-sample: slice 2's light proof. The sample programs of test/core/kernel/haskell-run-controls.txt's first line
+# (# programs: ...) on both sides (every verdict equal), the controls (each a faulty unit: the run must differ, or the closure be
+# refused by name), the speed program (CR11-16's factor 3)
+run_haskell_run_sample() {
+  local w=$work/haskell-run-sample cf=$root/test/core/kernel/haskell-run-controls.txt progs sp bad=0
+  hs_env || return 1
+  rm -rf "${w:?}"; mkdir -p "$w"
+  progs=$(sed -n 's/^;; programs: //p' "$cf"); sp=$(sed -n 's/^;; speed: //p' "$cf")
+  hs_plan "$w" $progs $sp || return 1
+  # the controls' programs planned too (a control's program the sample does not judge: its own plan)
+  mkdir -p "$w/cplan"
+  hs_plan "$w/cplan" $(grep -v '^;' "$cf" | cut -f2 | LC_ALL=C sort -u) || return 1
+  cut -f1 "$w/plan.tsv" | while read -r id; do printf '%s\t%s\n' "$id" "$HS_PROGS/$id/stg"; done | hs_units "$w" || return 1
+  hs_judge "$w" 1
+  hs_summary "$w"
+  awk -F'\t' '$2 != "equal"' "$w/rows.tsv" | grep -q . && bad=1
+  local nc; nc=$(awk -F'\t' '{s += $6} END {print s + 0}' "$w/rows.tsv")
+  [ "$nc" -gt 0 ] || { echo "   FAIL no closure ran on the evaluator"; bad=1; }
+  # the controls: NAME TAB PROGRAM TAB FIND TAB REPLACE TAB WHAT
+  local name prog find repl what c n=0 nf=0
+  while IFS=$'\t' read -r name prog find repl what; do
+    case $name in ''|';'*) continue ;; esac
+    n=$((n + 1)); c=$w/controls/$name; mkdir -p "$c"
+    awk -F'\t' -v i="$prog" '$1 == i' "$w/cplan/plan.tsv" > "$c/plan.tsv"
+    [ -s "$c/plan.tsv" ] || { echo "   FAIL control $name: no program $prog"; nf=$((nf + 1)); continue; }
+    printf '%s\t%s\n' "$prog" "$HS_PROGS/$prog/stg" > "$c/list.tsv"
+    if [[ $find == fault:* ]]; then hs_units "$c" "${find#fault:}" < "$c/list.tsv" || return 1
+    else
+      hs_units "$c" < "$c/list.tsv" || return 1
+      if [ "$find" = - ]; then : > "$c/map.tsv"
+      else
+        # the unit edited: FIND's first occurrence in the program's units (a copy of the store's)
+        local x f g hit=""; x=$(cut -f2 "$c/map.tsv")
+        while IFS=$'\t' read -r k a b; do
+          [ "$k" = mod ] || continue
+          g=$c/$(basename "$b"); cp "$b" "$g"
+          if [ -z "$hit" ] && grep -qF -- "$find" "$g"; then
+            FIND=$find REPL=$repl perl -0pi -e 's/\Q$ENV{FIND}\E/$ENV{REPL}/' "$g"; hit=1
+          fi
+          sed -i "s|$b|$g|" "$x"
+        done < "$x"
+        [ -n "$hit" ] || { echo "   FAIL control $name: no $find in $prog's units"; bad=1; continue; }
+      fi
+    fi
+    local id dir nm args sin ex so se out cst hst cv hv lg r
+    IFS=$'\t' read -r id dir nm args sin ex so se < "$c/plan.tsv"
+    out=$(hs_one "$c" core "$id" "$dir" "$nm" "$args" "$sin" "$c" < /dev/null); cst=${out% *}
+    out=$(hs_one "$c" hsi "$id" "$dir" "$nm" "$args" "$sin" "$c" < /dev/null); hst=${out% *}
+    cv=$(hs_verdict "$c" "$id" core "$cst" "$ex" "$so" "$se"); hv=$(hs_verdict "$c" "$id" hsi "$hst" "$ex" "$so" "$se")
+    lg=$c/log/${id//\//_}; local o=$c/out/${id//\//_}
+    if [ "$find" = - ]; then
+      if [ "$cv" = "$hv" ] && cmp -s "$o.core.stdout" "$o.hsi.stdout" && [ "$(grep -c '^core ' "$lg")" = 0 ]; then r="ok   (equal, no closure on the evaluator)"
+      else r="FAIL (the run differs or a closure ran)"; nf=$((nf + 1)); fi
+    elif [ "$cv" != "$hv" ] || [ "$cst" != "$hst" ] || ! cmp -s "$o.core.stdout" "$o.hsi.stdout" || ! cmp -s "$o.core.stderr" "$o.hsi.stderr"; then
+      r="ok   (core $cv status $cst, hsi $hv status $hst)"
+    elif grep -q '^hsi ' "$lg"; then r="ok   (refused: $(grep -m1 '^hsi ' "$lg" | cut -d' ' -f2- | cut -c1-120))"
+    else r="FAIL (the run equal, nothing refused)"; nf=$((nf + 1)); fi
+    echo "   control $name: $r: $what"
+  done < "$cf"
+  echo "core.haskell run sample: $(wc -l < "$w/rows.tsv") programs, $n controls, $nf failed"
+  [ "$nf" = 0 ] || bad=1
+  # the speed: CR11-16's factor 3
+  if [ -n "$sp" ]; then
+    local ct ht; read -r _ ct ht < <(awk -F'\t' -v i="$sp" '$1 == i' "$w/time.tsv")
+    echo "   speed $sp: core ${ct}s, hsi ${ht}s, ratio $(echo "scale=2; $ct / $ht" | bc) (CR11-16: at most 3)"
+    [ "$(echo "$ct <= 3 * $ht" | bc)" = 1 ] || bad=1
+  fi
+  [ "$bad" = 0 ]
+}

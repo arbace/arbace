@@ -1,0 +1,330 @@
+# CR11's Python slice 2 (queue task 717; doc/core/SPEC.md §26.9), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST]` and
+# `python-run-sample`.
+#
+# The evaluator is corepy (go/arbace/corepy) in one driver with pyi's runtime, bin/lib/core/python-build's pycore: `pycore IR FILE
+# [ARGS...]` runs FILE's module from its IR text as pyi's AOT runs a compiled program (py.AotMain), each code object of an IR text
+# CORE_PYTHON_UNITS's index lists run by the evaluator from its unit, every other one on pyi's loop. Each program is run by both
+# sides of the same driver, interleaved R times (--reps, default 1): the core (its units given) and pyi's loop (none given), as
+# bin/pyi check --aot runs a program (run_one: a fresh directory, stdin /dev/null, HOME and TMPDIR in pyi's WORK, the fixed
+# environment, CORE_PYTHON_TIMEOUT seconds, default 120), sys.path the program's directory and the pinned tarball's Lib, source
+# compiled at run time by the host's compiler (arbace.python.aot compile-server, its IR cache in .tmp/repr-python/pyi/ir-cache).
+# The programs: --essential pyi-aot-essential's (test/python/essential-aot.txt, 21), --aot (the default) the AOT corpus
+# (test/python/synth's MANIFEST and test/python/samples, 151), both with the program's own module on the evaluator; --stdlib the
+# AOT corpus with every module the run compiled (the IR cache's texts: the stdlib's modules the programs import) on the evaluator
+# too; --lib-test Lib/test's modules (the modules of test/python/check-lib-test-linux-amd64.edn) each run by Lib/test's driver
+# (test/python/libtest_run.py MODULE) with the module and every module it compiled on the evaluator. --step N --from K: every Nth
+# from the Kth; --only LIST: LIST's ids. Each IR text is lowered once into a unit (arbace.kernel.python units), kept by its
+# digest in .tmp/core-python/units (keyed by the lowering's sources).
+#
+# Judged: a program by its own verdict (its golden text's, else CPython's record, test/python/ref-cpython314.edn: status, stdout's
+# SHA-256, stderr's last line), each side's (arbace.kernel.python run-judge): equal (the verdicts and the outcomes equal),
+# different, or timeout (counted apart); the core's verdict beside pyi's record (test/python/check-aot-linux-amd64.edn, the main
+# host's AOT). A Lib/test module test by test (its CASE lines: each test's outcome on each side): equal, different, or missing
+# (a test one side reported and the other not). The code objects each run put on the evaluator and the refusals by class (the
+# evaluator's log, CORE_PYTHON_LOG) are counted. Rows in $work/python-run/rows.tsv, the speed (the least of the R runs of each
+# side) in time.tsv.
+
+py_store=$root/.tmp/core-python
+
+# py_env: the driver built, the host's compiler script (bin/pyi's aot_compiler_sh, no ir-bin line), WORK and Lib
+py_env() {
+  "$root/bin/lib/core/python-build" --ensure || return 1
+  . "$root/bin/lib/host.bash"; PY_EXE=$(arbace_host_exe) || return 1
+  PYW=$root/.tmp/repr-python/pyi; mkdir -p "$PYW/ir-cache" "$PYW/home" "$PYW/tmp"
+  PY_LIB=
+  local d f dg
+  for d in "${CORE_PYTHON_SRC:-}" "$root/.tmp/repr-python/Python-3.14.10" "$main/.tmp/repr-python/Python-3.14.10"; do
+    [ -n "$d" ] && [ -d "$d/Lib" ] && { PY_LIB=$d/Lib; break; }
+  done
+  [ -n "$PY_LIB" ] || { echo "core-kernel python --run: no extracted Lib/ (bin/repr-python pins --fetch, or CORE_PYTHON_SRC)" >&2; return 1; }
+  dg=$( { for f in arbace/python/compile.ae arbace/python/ir.ae arbace/python/scope.ae arbace/python/run.ae arbace/python/libpatch.ae \
+                   $(cd "$root" && ls arbace/repr/python/*.ae | LC_ALL=C sort); do
+            [ -f "$root/$f" ] || continue; printf '%s\0' "$f"; cat "$root/$f"; printf '\0'; done; } | sha256sum | cut -c1-64)
+  cat > "$py_store/compiler.sh" <<SH
+#!/bin/sh
+# ir-cache: $PYW/ir-cache $dg
+for f in /proc/\$\$/fdinfo/*; do n=\${f##*/}; [ "\$n" -gt 2 ] 2>/dev/null && [ -e "\$f" ] || continue; fl=0
+  { while read -r k v; do [ "\$k" = flags: ] && fl=\$v; done; } 2>/dev/null < "\$f"
+  case \$fl in *[2367]??????) ;; *) eval "exec \$n>&-" ;; esac; done
+exec env ARBACE_PATH="$root" PYI_ROOT="$root" PYI_WORK="$PYW" PYI_RUN_ID="aot\$\$" GOMEMLIMIT=\${PYI_GOMEMLIMIT:-3GiB} \
+  GOMAXPROCS=\${PYI_THREADS:-2} "$PY_EXE" -m arbace.python.aot compile-server
+SH
+  chmod +x "$py_store/compiler.sh"
+}
+
+# py_ir W < LIST (ID TAB SOURCE): each source's IR text (arbace.kernel.python ir, one process), kept by the source's and the
+# compiler's digest in .tmp/core-python/ir; W/ir.tsv (ID TAB IR), W/noir.tsv the sources the reader or the compiler refused
+py_ir() {
+  local w=$1 c=$py_store/ir id src h
+  mkdir -p "$c"; : > "$w/ir.tsv"; : > "$w/ir.todo"
+  local dg; dg=$(sed -n 's/^# ir-cache: [^ ]* //p' "$py_store/compiler.sh")
+  while IFS=$'\t' read -r id src; do
+    h=$( { printf '%s\0' "$dg"; cat "$src"; } | sha256sum | cut -c1-32)
+    [ -s "$c/$h.ir" ] || [ -s "$c/$h.noir" ] || printf '%s\t%s\t%s\n' "$id" "$src" "$c/$h.ir" >> "$w/ir.todo"
+    printf '%s\t%s\n' "$id" "$c/$h.ir" >> "$w/ir.tsv"
+  done
+  if [ -s "$w/ir.todo" ]; then
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.python ir "$w/ir.todo" "$w/ir.raw") > "$w/ir.log" 2>&1 ||
+      { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/ir.log" >&2; return 1; }
+    awk -F'\t' '$3 != "ok"' "$w/ir.raw" | while IFS=$'\t' read -r id _ _ why; do
+      f=$(awk -F'\t' -v i="$id" '$1 == i { print $3; exit }' "$w/ir.todo")
+      case $f in "$c"/?*.ir) printf '%s\n' "$why" > "${f%.ir}.noir" ;; *) echo "core-kernel python: $id: no IR path in the todo" >&2 ;; esac; done
+  fi
+  : > "$w/noir.tsv"
+  awk -F'\t' '{ print $1 "\t" $2 }' "$w/ir.tsv" | while IFS=$'\t' read -r id f; do
+    [ -s "$f" ] || printf '%s\t%s\n' "$id" "$(cat "${f%.ir}.noir" 2>/dev/null)" >> "$w/noir.tsv"; done
+}
+
+# py_units STORE INDEX [FAULT] < LIST (ID TAB IR): each IR text lowered once into STORE (HASH.ir, HASH.core or HASH.core.refused,
+# HASH.idx: HASH COUNT unit|CLASS:WHY), STORE keyed by the lowering's sources and FAULT (a control's faulty lowering); INDEX the
+# index of LIST's texts (beside STORE's files: CORE_PYTHON_UNITS)
+py_units() {
+  local s=$1 idx=$2 fault=${3:-} key id f h u
+  key=$(cat "$root/arbace/kernel/python.ae" "$root/arbace/kernel.ae" "$root/arbace/python/ir.ae" | sha256sum | cut -c1-64)${fault:+-$fault}
+  if [ "$(cat "$s/key" 2>/dev/null)" != "$key" ]; then rm -rf "${s:?}"; mkdir -p "$s"; printf '%s\n' "$key" > "$s/key"; fi
+  : > "$s/todo"; : > "$idx.tmp"
+  while IFS=$'\t' read -r id f; do
+    [ -s "$f" ] || continue
+    h=$(sha256sum < "$f" | cut -c1-32)
+    if [ ! -f "$s/$h.idx" ] && ! grep -q "^$s/$h.ir	" "$s/todo"; then
+      cp "$f" "$s/$h.ir"; printf '%s\t%s\t%s\n' "$s/$h.ir" "$s/$h.core" "$id" >> "$s/todo"
+    fi
+    printf '%s\n' "$h" >> "$idx.tmp"
+  done
+  if [ -s "$s/todo" ]; then
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.python units "$s/todo" $fault) > "$s/units.log" 2>&1 ||
+      { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$s/units.log" >&2; return 1; }
+    while IFS=$'\t' read -r f u id; do
+      h=$(basename "$f" .ir)
+      if [ -f "$u" ]; then printf '%s\t%s\tunit\n' "$h" "$(grep -c '^(op \[\] unit\.python ' "$u")" > "$s/$h.idx"
+      else printf '%s\t0\t%s\n' "$h" "$(head -1 "$u.refused" | tr '\t' ':')" > "$s/$h.idx"; fi
+    done < "$s/todo"
+  fi
+  LC_ALL=C sort -u "$idx.tmp" | while read -r h; do cat "$s/$h.idx"; done > "$idx"; rm -f "$idx.tmp"
+}
+
+# py_store_index NAME INDEX: a copy of INDEX beside its store's files (corepy reads the files beside the index), its path
+py_store_index() { cp "$2" "$py_store/units/index-$$-$1.tsv" && echo "$py_store/units/index-$$-$1.tsv"; }
+
+# py_side D NAME UNITS IR FILE [ARGS...]: one run (UNITS an index, or "" for pyi's loop): D/NAME.out .err .rc .time .log
+py_side() {
+  local d=$1 nm=$2 units=$3 ir=$4; shift 4
+  local cwd=$d/$nm.cwd t0 t1 rc=0
+  rm -rf "$cwd"; mkdir -p "$cwd"; rm -f "$d/$nm.log"
+  t0=$(date +%s%N)
+  (cd "$cwd" && timeout "${CORE_PYTHON_TIMEOUT:-120}" env -i PATH=/usr/bin:/bin HOME="$PYW/home" TMPDIR="$PYW/tmp" PYTHONHASHSEED=0 \
+     LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 ARBACE_HOST_EXE="$PY_EXE" \
+     PYI_AOT_COMPILER="$py_store/compiler.sh" CORE_PYTHON_PATH="$PY_LIB" GOMAXPROCS="${CORE_PYTHON_THREADS:-2}" \
+     GOMEMLIMIT="${CORE_PYTHON_GOMEMLIMIT:-2GiB}" ${units:+CORE_PYTHON_UNITS="$units" CORE_PYTHON_LOG="$d/$nm.log"} \
+     ${CORE_PYTHON_P4:+CORE_PYTHON_P4="$CORE_PYTHON_P4"} \
+     taskset -c "${CORE_PYTHON_CPUS:-0-3}" "$py_store/pycore" "$ir" "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
+  t1=$(date +%s%N)
+  [ $rc = 124 ] && rc=timeout
+  printf '%s\n' "$rc" > "$d/$nm.rc"; printf '%s\n' $(( (t1 - t0) / 1000000 )) > "$d/$nm.time"
+  rm -rf "$cwd"
+}
+
+# py_outcome D NAME: STATUS TAB STDOUT-SHA256 TAB STDERR-LAST (check --aot's outcome)
+py_outcome() {
+  printf '%s\t%s\t%s' "$(cat "$1/$2.rc")" "$(sha256sum < "$1/$2.out" | cut -c1-64)" "$(grep -v '^[[:space:]]*$' "$1/$2.err" | tail -1)"
+}
+
+# py_logs D NAME: CORE-N TAB PYI-N TAB the refusals' classes (CLASS*COUNT, comma separated)
+py_logs() {
+  local l=$1/$2.log
+  [ -f "$l" ] || { printf '0\t0\t'; return; }
+  printf '%s\t%s\t%s' "$(grep -c '^core ' "$l")" "$(grep -c '^pyi ' "$l")" \
+    "$(awk '$1 == "pyi" { n = split($0, f, " "); c[f[3]]++ } END { s = ""; for (k in c) s = s (s ? "," : "") k "*" c[k]; print s }' "$l")"
+}
+
+# py_pair D ID UNITS REPS IR FILE [ARGS...]: the program run by pyi's loop and the core, interleaved REPS times; the least time of
+# each side in D/ID.{loop,core}.best
+py_pair() {
+  local d=$1 id=$2 units=$3 reps=$4 ir=$5; shift 5
+  local r bl= bc= t
+  for r in $(seq 1 "$reps"); do
+    py_side "$d" "$id.loop" "" "$ir" "$@"; t=$(cat "$d/$id.loop.time"); [ -z "$bl" ] || [ "$t" -lt "$bl" ] && bl=$t
+    [ -n "${PY_AFTER_LOOP:-}" ] && [ "$r" = 1 ] && "$PY_AFTER_LOOP" "$d" "$id"
+    py_side "$d" "$id.core" "${PY_UNITS_OF:-$units}" "$ir" "$@"; t=$(cat "$d/$id.core.time"); [ -z "$bc" ] || [ "$t" -lt "$bc" ] && bc=$t
+  done
+  echo "$bl" > "$d/$id.loop.best"; echo "$bc" > "$d/$id.core.best"
+}
+
+# py_cache_units W: every IR text of the IR cache (the modules the runs compiled) lowered; W/cache.idx their index
+py_cache_units() {
+  local w=$1
+  # the cache's IR texts (a code object's map; the cache keeps the host's other answers too: an AST, a SyntaxError)
+  find "$PYW/ir-cache" -type f ! -name '*.b' ! -name '*.tmp*' | LC_ALL=C sort | while read -r f; do
+    [ "$(head -c 1 "$f")" = "{" ] && printf 'cache\t%s\n' "$f"; done > "$w/cache.list"
+  py_units "$py_store/units" "$w/cache.idx" < "$w/cache.list"
+}
+
+# py_after_loop D ID (--stdlib, --lib-test): after pyi's loop ran ID, the modules it compiled lowered, the program's index made of
+# its own and the cache's
+py_after_loop() {
+  py_cache_units "$PY_W"
+  LC_ALL=C sort -u "$PY_W/cache.idx" "$PY_W/own/$2.idx" > "$PY_W/own/$2.all.idx"
+  cp "$PY_W/own/$2.all.idx" "$py_store/units/index-$$-$2.tsv"
+  PY_UNITS_OF=$py_store/units/index-$$-$2.tsv
+}
+
+run_python_run() {
+  local which=aot step=1 from=0 reps=1 only= w ids id f nm n=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --essential) which=essential; shift ;;
+      --aot) which=aot; shift ;;
+      --stdlib) which=stdlib; shift ;;
+      --lib-test) which=lib-test; shift ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --reps) reps=$2; shift 2 ;;
+      --only) only=$2; shift 2 ;;
+      *) echo "core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST]" >&2; return 2 ;;
+    esac
+  done
+  py_env || return 1
+  w=$work/python-run; rm -rf "${w:?}"; mkdir -p "$w/runs" "$w/own"; PY_W=$w
+  case $which in
+    essential) grep -v '^#' "$root/test/python/essential-aot.txt" | grep . | while read -r id; do
+                 case $id in synth/*) f=$root/test/python/synth/${id#synth/} ;; *) f=$root/test/python/$id ;; esac; printf '%s\t%s\n' "$id" "$f"; done ;;
+    aot|stdlib) { sed 's|^|synth/|' "$root/test/python/synth/MANIFEST"; (cd "$root/test/python/samples" && ls *.py | sed 's|^|samples/|'); } |
+                  while read -r id; do case $id in synth/*) f=$root/test/python/synth/${id#synth/} ;; *) f=$root/test/python/$id ;; esac
+                    printf '%s\t%s\n' "$id" "$f"; done ;;
+    lib-test) grep -o '^\["[^/"]*' "$root/test/python/check-lib-test-linux-amd64.edn" | sed 's/^\["//' | LC_ALL=C sort -u |
+                awk -v l="$PY_LIB" '{ print $0 "\t" l }' ;;
+  esac | if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { if ($0 !~ /^#/) want[$1] = 1; next } $1 in want' "$only" -; else cat; fi |
+    awk -v s="$step" -v k="$from" 'NR - 1 >= k && (NR - 1 - k) % s == 0' > "$w/programs.tsv"
+  if [ "$which" = lib-test ]; then
+    printf 'libtest_run\t%s\n' "$root/test/python/libtest_run.py" | py_ir "$w" || return 1
+  else
+    py_ir "$w" < "$w/programs.tsv" || return 1
+  fi
+  : > "$w/runs.tsv"; : > "$w/lt.tsv"
+  while IFS=$'\t' read -r id f; do
+    nm=$(echo "$id" | tr '/' '_'); n=$((n + 1))
+    local ir args=() units
+    if [ "$which" = lib-test ]; then ir=$(cut -f2 "$w/ir.tsv"); args=("$root/test/python/libtest_run.py" "$id")
+    else ir=$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$w/ir.tsv"); args=("$f"); fi
+    if [ ! -s "$ir" ]; then printf '%s\tno-ir\n' "$id" >> "$w/noir-runs.tsv"; continue; fi
+    printf '%s\t%s\n' "$id" "$ir" | py_units "$py_store/units" "$w/own/$nm.idx" || return 1
+    units=$py_store/units/index-$$-$nm.tsv; cp "$w/own/$nm.idx" "$units"
+    PY_UNITS_OF=
+    if [ "$which" = stdlib ] || [ "$which" = lib-test ]; then PY_AFTER_LOOP=py_after_loop; else PY_AFTER_LOOP=; fi
+    py_pair "$w/runs" "$nm" "$units" "$reps" "$ir" "${args[@]}"
+    PY_AFTER_LOOP=; PY_UNITS_OF=
+    if [ "$which" = lib-test ]; then
+      py_lt_rows "$w/runs" "$nm" "$id" >> "$w/lt.tsv"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(py_outcome "$w/runs" "$nm.core")" "$(py_outcome "$w/runs" "$nm.loop")" \
+      "$(cat "$w/runs/$nm.core.best")" "$(cat "$w/runs/$nm.loop.best")" "$(py_logs "$w/runs" "$nm.core")" >> "$w/runs.tsv"
+    rm -f "$py_store/units/index-$$-"*
+  done < "$w/programs.tsv"
+  echo "core.python run: $n programs ($which, step $step from $from, reps $reps)"
+  py_report "$w" "$which"
+}
+
+# py_lt_rows D NAME MODULE: a Lib/test module's tests, each its outcome on each side (CASE lines) and pyi's record's
+# (test/python/check-lib-test-linux-amd64.edn): MODULE/TEST ROW CORE LOOP RECORDED
+py_lt_rows() {
+  grep -F "[\"$3/" "$root/test/python/check-lib-test-linux-amd64.edn" | sed 's/^\["\([^"]*\)" :\([a-z-]*\).*/\1\t\2/' > "$1/$2.rec"
+  awk -F'\t' -v m="$3" -v cf="$1/$2.core.out" -v rf="$1/$2.rec" 'FILENAME == rf { rec[$1] = $2; next }
+    { side = (FILENAME == cf) ? 1 : 2 } $1 == "CASE" { o[side, $2] = $3; ids[$2] = 1 } $1 == "IMPORT" { o[side, "<import>"] = "import"; ids["<import>"] = 1 }
+    END { for (t in ids) { c = o[1, t]; l = o[2, t]; r = (c == "" || l == "") ? "missing" : (c == l ? "equal" : "different")
+                           x = rec[m "/" t]; print m "/" t "\t" r "\t" (c == "" ? "-" : c) "\t" (l == "" ? "-" : l) "\t" (x == "" ? "-" : x) } }' \
+    "$1/$2.rec" "$1/$2.core.out" "$1/$2.loop.out" | LC_ALL=C sort
+}
+
+# py_report W WHICH: the rows judged, the counts, the speed
+py_report() {
+  local w=$1 which=$2 rc=0
+  if [ "$which" != lib-test ]; then
+    (cd "$root" && arbace_tool -m arbace.kernel.python run-judge "$w/runs.tsv" "$root/test/python/ref-cpython314.edn" "$root/test/python/golden" \
+       "$root/test/python/check-aot-linux-amd64.edn" "$w/rows.tsv") 2> "$w/judge.err" | grep -v '^   equal ' || rc=1
+  else
+    awk -F'\t' '{ n++; c[$2]++; if (($3 == "ok" && $5 == "pass") || $3 == $5) a++; if ($5 != "-") r++ }
+      END { printf "core.python run --lib-test: %d tests: %d equal, %d different, %d missing; the core'"'"'s outcome as pyi'"'"'s record'"'"'s for %d of the %d recorded\n", n, c["equal"], c["different"], c["missing"], a, r }' "$w/lt.tsv"
+    awk -F'\t' '$2 == "timeout" || $5 == "timeout" { t++; s = s " " $1 } END { printf "   modules timed out (either side, counted apart): %d%s\n", t, s }' "$w/runs.tsv"
+    awk -F'\t' '$2 != "equal" { print "   " $2 " " $1 ": core " $3 ", pyi'"'"'s loop " $4 }' "$w/lt.tsv" | head -40
+    awk -F'\t' '$2 == "different"' "$w/lt.tsv" | grep -q . && rc=1
+  fi
+  awk -F'\t' '{ c += $10; p += $11; n = split($12, r, ","); for (i = 1; i <= n; i++) { split(r[i], kv, "*"); k[kv[1]] += kv[2] } }
+    END { printf "   code objects: %d on the evaluator, %d on pyi'"'"'s loop", c, p; s = ""; for (x in k) s = s " " x " " k[x]; if (s) printf " (refused:%s)", s; print "" }' "$w/runs.tsv"
+  awk -F'\t' '$8 > 0 && $9 > 0 { r = $8 / $9; print $1 "\t" $8 "\t" $9 "\t" sprintf("%.3f", r) }' "$w/runs.tsv" > "$w/time.tsv"
+  awk -F'\t' '{ n++; s += log($4); if ($4 > m) { m = $4; mi = $1 } }
+    END { if (n) printf "   speed: the core / pyi'"'"'s loop, the least of each side'"'"'s runs: geometric mean %.3f over %d programs, the most %.3f (%s)\n", exp(s / n), n, m, mi }' "$w/time.tsv"
+  return $rc
+}
+
+# python-run-sample: slice 2's light proof. test/core/kernel/python_run_sample.py on the evaluator and on pyi's loop (outputs,
+# statuses and every code object on the evaluator), then the controls of test/core/kernel/python-run-controls.txt (each a FIND
+# replaced in the sample's unit, or a faulty lowering: the evaluator's run must differ from pyi's, or the unit be refused), the
+# CR11-P13 probe (test/core/kernel/python_p4.ir: an instruction that changes the stack below a handler's depth, then raises: the
+# evaluator refuses its code object by name, handler-stack, and the run is pyi's), and the speed program
+# (test/core/kernel/python_run_speed.py, interleaved, the least of 5 runs each).
+run_python_run_sample() {
+  local w=$work/python-run-sample d idx sample=$root/test/core/kernel/python_run_sample.py rc=0 name find repl what ir h st
+  py_env || return 1
+  rm -rf "${w:?}"; mkdir -p "$w/runs"
+  printf 'sample\t%s\nspeed\t%s\n' "$sample" "$root/test/core/kernel/python_run_speed.py" | py_ir "$w" || return 1
+  ir=$(awk -F'\t' '$1 == "sample" { print $2 }' "$w/ir.tsv")
+  [ -s "$ir" ] || { echo "   FAIL the sample: no IR text (${ir:-none}): $(cut -f2- "$w/noir.tsv" | head -1)"; return 1; }
+  printf 'sample\t%s\n' "$ir" | py_units "$py_store/units" "$w/sample.idx" || return 1
+  h=$(cut -f1 "$w/sample.idx")
+  py_pair "$w/runs" sample "$(py_store_index sample "$w/sample.idx")" 1 "$ir" "$sample"
+  if [ "$(py_outcome "$w/runs" sample.core)" = "$(py_outcome "$w/runs" sample.loop)" ] && cmp -s "$w/runs/sample.core.err" "$w/runs/sample.loop.err" &&
+     [ "$(grep -c '^core ' "$w/runs/sample.core.log")" = "$(cut -f2 "$w/sample.idx")" ]; then
+    echo "   ok   the sample: the evaluator's run is pyi's loop's (status $(cat "$w/runs/sample.core.rc"), $(wc -l < "$w/runs/sample.core.out") lines), its $(cut -f2 "$w/sample.idx") code objects all on the evaluator"
+  else
+    echo "   FAIL the sample: the evaluator's run is not pyi's loop's, or a code object was not on the evaluator"; rc=1
+  fi
+  # the controls
+  local cs=$w/controls; mkdir -p "$cs"
+  while IFS=$'\t' read -r name find repl what; do
+    case $name in ''|';;'*) continue ;; esac
+    d=$cs/$name; mkdir -p "$d"; cp "$ir" "$d/$h.ir"
+    case $find in
+      -) printf '%s\t0\tcontrol:withheld\n' "$h" > "$d/index.tsv" ;;
+      fault:*) printf 'sample\t%s\n' "$ir" | py_units "$d/store" "$d/store/index.tsv" "${find#fault:}" || return 1 ;;
+      *) awk -v f="$find" -v r="$repl" 'BEGIN { done = 0 } { if (!done && (i = index($0, f))) { $0 = substr($0, 1, i - 1) r substr($0, i + length(f)); done = 1 } print }
+           END { if (!done) exit 3 }' "$py_store/units/$h.core" > "$d/$h.core" || { echo "   FAIL control $name: no $find in the unit"; rc=1; continue; }
+         cp "$w/sample.idx" "$d/index.tsv" ;;
+    esac
+    if [ -f "$d/store/index.tsv" ]; then idx=$d/store/index.tsv; else idx=$d/index.tsv; fi
+    py_side "$d" core "$idx" "$ir" "$sample"
+    st=caught
+    if [ "$(py_outcome "$d" core)" = "$(py_outcome "$w/runs" sample.loop)" ] && cmp -s "$d/core.out" "$w/runs/sample.loop.out"; then
+      if [ "$find" = - ] && ! grep -q '^core ' "$d/core.log" 2>/dev/null; then st="caught (the unit withheld: every code object on pyi's loop, the run equal)"
+      elif grep -q '^pyi ' "$d/core.log" 2>/dev/null; then st="caught (refused: $(grep -m1 '^pyi ' "$d/core.log" | cut -d' ' -f2-4))"
+      else st=missed; fi
+    fi
+    if [ "$st" = missed ]; then echo "   FAIL control $name: the evaluator's run is pyi's loop's ($what)"; rc=1
+    else echo "   ok   control $name: $st: $what"; fi
+  done < "$root/test/core/kernel/python-run-controls.txt"
+  # the P4 probe (CR11-P13)
+  local p4=$root/test/core/kernel/python_p4.ir pd=$w/p4
+  mkdir -p "$pd"; printf 'p4\t%s\n' "$p4" | py_units "$py_store/units" "$pd/index.tsv" || return 1
+  idx=$(py_store_index p4 "$pd/index.tsv")
+  py_pair "$pd" p4 "$idx" 1 "$p4" "$root/test/core/kernel/python_p4.py"
+  if [ "$(py_outcome "$pd" p4.core)" = "$(py_outcome "$pd" p4.loop)" ] && grep -q '^pyi g handler-stack ' "$pd/p4.core.log"; then
+    echo "   ok   P4 probe: g refused by name (handler-stack), the run pyi's: status $(cat "$pd/p4.loop.rc"), $(tr '\n' ' ' < "$pd/p4.loop.out")"
+  else
+    echo "   FAIL P4 probe: $(cat "$pd/p4.core.log" 2>/dev/null | tr '\n' ';') core $(py_outcome "$pd" p4.core | cut -f1,3) loop $(py_outcome "$pd" p4.loop | cut -f1,3)"; rc=1
+  fi
+  # the same with the refusal left out (CORE_PYTHON_P4=run): the evaluator runs g and finds its handler's stack short
+  CORE_PYTHON_P4=run py_side "$pd" p4run "$idx" "$p4" "$root/test/core/kernel/python_p4.py"
+  echo "   ..   P4 probe, the refusal left out: $(py_outcome "$pd" p4run | cut -f1,3; cat "$pd/p4run.out" | tr '\n' ' ')"
+  # the speed program
+  ir=$(awk -F'\t' '$1 == "speed" { print $2 }' "$w/ir.tsv")
+  printf 'speed\t%s\n' "$ir" | py_units "$py_store/units" "$w/speed.idx" || return 1
+  py_pair "$w/runs" speed "$(py_store_index speed "$w/speed.idx")" "${CORE_PYTHON_SPEED_REPS:-5}" "$ir" "$root/test/core/kernel/python_run_speed.py"
+  if [ "$(py_outcome "$w/runs" speed.core)" = "$(py_outcome "$w/runs" speed.loop)" ]; then
+    echo "   ok   speed: the evaluator $(cat "$w/runs/speed.core.best") ms, pyi's loop $(cat "$w/runs/speed.loop.best") ms (the least of ${CORE_PYTHON_SPEED_REPS:-5}, interleaved): $(awk -v c="$(cat "$w/runs/speed.core.best")" -v l="$(cat "$w/runs/speed.loop.best")" 'BEGIN { printf "%.2f", c / l }')x"
+  else
+    echo "   FAIL speed: the outputs differ"; rc=1
+  fi
+  rm -f "$py_store/units/index-$$-"*
+  echo "core.python run-sample: $([ $rc = 0 ] && echo ok || echo FAILED)"
+  return $rc
+}

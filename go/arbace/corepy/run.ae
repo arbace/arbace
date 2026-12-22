@@ -1,0 +1,237 @@
+;; corepy: a compiled unit run on pyi's frame (doc/core/SPEC.md §26.9). The frame's PC names the instruction it goes on at (0 at its
+;; start, the next one after a call that pushed a frame or a yield, a handler's after the loop's unwinding, a yield's own when a
+;; generator is thrown into); the step there runs on, each instruction pyi's (its AOT's helpers, AotExec for the rest), the
+;; branches the unit's. A frame entered at a PC no instruction of the unit starts, or with another depth than the unit's there,
+;; raises SystemError. While a tracing or monitoring tool is set the frame goes on on pyi's loop (AotToLoop), at an instruction's
+;; start, as pyi's AOT hands its frames over.
+(in-ns 'go.arbace.corepy) (go/file "run.go" :imports [
+    [py "arbace/py"]])
+
+(go/func moves "moves sets the destination slots of mv from its source slots, as one parallel assignment.\n" [^{:tag (* py/Frame)} f ^{:tag (slice int32)} mv]
+  (let [^{:tag (slice py/Object)} vals (make (slice py/Object) 0 (/ (len mv) 2))]
+    (for [k 0] (< k (len mv)) (set! k + 2)
+      (set! vals (append vals (aget (.-Stack f) (aget mv k)))))
+    (for [k 1] (< k (len mv)) (set! k + 2)
+      (while (>= (conv int (aget mv k)) (len (.-Stack f)))
+        (set! (.-Stack f) (append (.-Stack f) nil)))
+      (aset (.-Stack f) (aget mv k) (aget vals (/ k 2))))))
+
+(go/method enter "enter is the step frame f goes on at (-1 and a SystemError: none).\n" [^{:tag (* prog)} p ^{:tag (* py/Frame)} f] :results [int error]
+  (let [pc (.-PC f)]
+    (when (or (< pc 0) (>= pc (len (.-entry p))) (< (aget (.-entry p) pc) 0))
+      (return -1 (py/Raisef py/SystemErrorType "corepy: %s entered at %d, no instruction of its unit's" (.-qual p) pc)))
+    (let [s (conv int (aget (.-entry p) pc))]
+      (when (!= (.-SP f) (.-d (aget (.-steps p) s)))
+        (return -1 (py/Raisef py/SystemErrorType "corepy: %s entered at %d with %d values, the unit's %d" (.-qual p) pc (.-SP f) (.-d (aget (.-steps p) s)))))
+      (return s nil))))
+
+(go/method run "run runs frame f from its PC (py.NativeFunc's contract).\n" [^{:tag (* prog)} p ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
+  (let [(values s err) (.enter p f)]
+    (when (!= err nil)
+      (return nil err))
+    (let [steps (.-steps p)]
+      (while true
+        (let [st (addr (aget steps s))]
+          (when (>= (.-i st) 0)
+            (when (and (.-first st) (py/AotTracing))
+              (set! (.-PC f) (.-i st))
+              (return nil py/AotToLoop))
+            (set! (.-Lasti f) (.-i st))
+            (set! (.-PC f) (+ (.-i st) 1)))
+          (when (!= (.-mv st) nil)
+            (moves f (.-mv st)))
+          (inc! s)
+          (switch (.-x st)
+            (case [xNop])
+            (case [xPop]
+              (py/AotPop f))
+            (case [xCopy]
+              (py/AotCopy f (.-a st)))
+            (case [xSwap]
+              (py/AotSwap f (.-a st)))
+            (case [xConst]
+              (py/AotConst f (.-a st)))
+            (case [xLoadFast]
+              (when [err (py/AotLoadFast f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xStoreFast]
+              (py/AotStoreFast f (.-a st)))
+            (case [xDeleteFast]
+              (when [err (py/AotDeleteFast f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xLoadFastAndClear]
+              (py/AotLoadFastAndClear f (.-a st)))
+            (case [xLoadCellAndClear]
+              (py/AotLoadCellAndClear f (.-a st)))
+            (case [xStoreCell]
+              (py/AotStoreCell f (.-a st)))
+            (case [xLoadDeref]
+              (when [err (py/AotLoadDeref t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xStoreDeref]
+              (py/AotStoreDeref f (.-a st)))
+            (case [xDeleteDeref]
+              (when [err (py/AotDeleteDeref t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xLoadClosure]
+              (py/AotLoadClosure f (.-a st)))
+            (case [xLoadLocals]
+              (py/AotLoadLocals f))
+            (case [xLoadGlobal]
+              (when [err (py/AotLoadGlobal t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xStoreGlobal]
+              (when [err (py/AotStoreGlobal f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xDeleteGlobal]
+              (when [err (py/AotDeleteGlobal f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xLoadName]
+              (when [err (py/AotLoadName t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xStoreName]
+              (when [err (py/AotStoreName f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xDeleteName]
+              (when [err (py/AotDeleteName f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xBinary]
+              (when [err (py/AotBinary f (conv py/BinOp (.-a st)))] (!= err nil)
+                (return nil err)))
+            (case [xInplace]
+              (when [err (py/AotInplace f (conv py/BinOp (.-a st)))] (!= err nil)
+                (return nil err)))
+            (case [xUnary]
+              (when [err (py/AotUnary f (conv py/UnOp (.-a st)))] (!= err nil)
+                (return nil err)))
+            (case [xNot]
+              (when [err (py/AotToBool f true)] (!= err nil)
+                (return nil err)))
+            (case [xToBool]
+              (when [err (py/AotToBool f false)] (!= err nil)
+                (return nil err)))
+            (case [xCompare]
+              (when [err (py/AotCompare f (conv py/CompareOp (.-a st)))] (!= err nil)
+                (return nil err)))
+            (case [xIs]
+              (py/AotIs f (!= (.-a st) 0)))
+            (case [xContains]
+              (when [err (py/AotContains f (!= (.-a st) 0))] (!= err nil)
+                (return nil err)))
+            (case [xBuildTuple]
+              (py/AotBuildTuple f (.-a st)))
+            (case [xBuildList]
+              (py/AotBuildList f (.-a st)))
+            (case [xBuildSet]
+              (when [err (py/AotBuildSet f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xBuildMap]
+              (when [err (py/AotBuildMap f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xBuildSlice]
+              (py/AotBuildSlice f (.-a st)))
+            (case [xListAppend]
+              (py/AotListAppend f (.-a st)))
+            (case [xSetAdd]
+              (when [err (py/AotSetAdd f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xMapAdd]
+              (when [err (py/AotMapAdd f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xListToTuple]
+              (py/AotListToTuple f))
+            (case [xUnpackSequence]
+              (when [err (py/AotUnpackSequence f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xLoadAttr]
+              (when [err (py/AotLoadAttr f (.-i st) (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xStoreAttr]
+              (when [err (py/AotStoreAttr f (.-i st) (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xSubscr]
+              (when [err (py/AotSubscr f)] (!= err nil)
+                (return nil err)))
+            (case [xStoreSubscr]
+              (when [err (py/AotStoreSubscr f)] (!= err nil)
+                (return nil err)))
+            (case [xDeleteSubscr]
+              (when [err (py/AotDeleteSubscr f)] (!= err nil)
+                (return nil err)))
+            (case [xGetIter]
+              (when [err (py/AotGetIter f)] (!= err nil)
+                (return nil err)))
+            (case [xCall]
+              ;; a Python function's frame pushed comes back as an error the loop runs: the frame goes on at PC, the next instruction
+              (when [err (py/AotCall t f (.-a st) (.-b st))] (!= err nil)
+                (return nil err)))
+            (case [xMakeFunction]
+              (py/AotMakeFunction f (.-a st) (.-b st)))
+            (case [xPushExcInfo]
+              (py/AotPushExcInfo t f))
+            (case [xPopExcept]
+              (py/AotPopExcept t f))
+            (case [xCheckExcMatch]
+              (when [err (py/AotCheckExcMatch f)] (!= err nil)
+                (return nil err)))
+            (case [xExec]
+              ;; the loop's own instruction (yields among them: a value returned, the frame suspended); one that jumps goes on at
+              ;; the instruction it sets
+              (let [(values r err) (py/AotExec t f (.-i st))]
+                (when (or (!= err nil) (!= r nil))
+                  (return r err))
+                (when (!= (.-PC f) (+ (.-i st) 1))
+                  (let [(values e err2) (.enter p f)]
+                    (when (!= err2 nil)
+                      (return nil err2))
+                    (set! s e)))))
+            (case [xReturn]
+              (return (py/AotReturn f)))
+            (case [xRaise]
+              (return (py/AotRaise t f (.-a st))))
+            (case [xReraise]
+              (return (py/AotReraise f (.-i st))))
+            (case [xBr]
+              (when (and (aget (.-back st) 0) (py/AotBreaking))
+                (when [err (py/AotBreak t)] (!= err nil)
+                  (return nil err)))
+              (when (!= (aget (.-bm st) 0) nil)
+                (moves f (aget (.-bm st) 0)))
+              (set! (.-SP f) (aget (.-sp st) 0))
+              (set! s (aget (.-t st) 0)))
+            (case [xCond]
+              (let [v (aget (.-Stack f) (.-slot st))
+                    k 1]
+                (when (== (.-slot st) (- (.-SP f) 1))
+                  (dec! (.-SP f)))
+                (switch (.-on st)
+                  (case [0 1]
+                    (let [(values b err) (py/Truthy v)]
+                      (when (!= err nil)
+                        (return nil err))
+                      (when (== b (== (.-on st) 1))
+                        (set! k 0))))
+                  (case [2]
+                    (when (== v py/None)
+                      (set! k 0)))
+                  (default
+                    (when (!= v py/None)
+                      (set! k 0))))
+                (when (!= (aget (.-bm st) k) nil)
+                  (moves f (aget (.-bm st) k)))
+                (set! (.-SP f) (aget (.-sp st) k))
+                (set! s (aget (.-t st) k))))
+            (case [xForIter]
+              (let [(values done err) (py/AotForIter f)
+                    k 1]
+                (when (!= err nil)
+                  (return nil err))
+                (when done
+                  (set! k 0))
+                (when (!= (aget (.-bm st) k) nil)
+                  (moves f (aget (.-bm st) k)))
+                (set! (.-SP f) (aget (.-sp st) k))
+                (set! s (aget (.-t st) k))))
+            (default
+              (return nil (py/Raisef py/SystemErrorType "corepy: %s: a block of its unit ends with no branch" (.-qual p))))))))
+    (return nil nil)))

@@ -1,0 +1,354 @@
+;; coreocaml: a unit loaded into oi's nodes (doc/core/SPEC.md §23.7). A function's variables (its parameters, a let's value, a cell,
+;; a handler's or a loop's argument, a static exit's values) are slots of its frame, as oi's compiler makes them; the variables of
+;; enclosing functions it uses are captured by value into its closure's environment when the closure is made. Every other value
+;; is pending (§23.4's lift: defined in its region and taken once by a later operation of the same region, none across a
+;; statement), so an operation's node evaluates its pending operands itself, in the order the unit defines them: the region's
+;; operations become oi's node trees again, whose evaluation order is the unit's (ocamlc's right to left, as the lowering wrote it).
+(in-ns 'go.arbace.coreocaml) (go/file "load.go" :imports [
+    [math "math"]
+    [strings "strings"]
+    [oi "arbace/oi"]])
+
+(go/type exitTok "exitTok is a static exit in flight (an scf.break's value): its scf.block's own, returned up to it.\n" (struct ^int n))
+
+(go/type abortTok "abortTok is an abort to a prompt of another tag than OCaml's (a Go panic, its prompt the only one to recover it).\n" (struct
+    ^string tag
+    ^Value v))
+
+(go/type ^:alias Value "Value is oi's value.\n" oi/Value)
+
+(go/type exit "exit is an scf.block as its breaks see it: its number, its token and its handler's slots.\n" (struct
+    ^int n
+    ^{:tag (* exitTok)} tok
+    ^{:tag (slice int)} slots))
+
+(go/type fnc "fnc is a function being loaded (a closure's body, or the unit's initialisation): its variables' slots, the variables it\ncaptures, its static exits, and the outermost exit a break loaded since a mark leaves to (esc).\n" (struct
+    ^{:tag (* fnc)} parent
+    ^{:tag (map string int)} vars
+    ^{:tag (slice string)} free
+    ^{:tag (map string int)} freeIdx
+    ^int nslots
+    ^string name
+    ^{:tag (slice (* exit))} exits
+    ^int minTgt))
+
+(go/type pend "pend is a pending value: its name, its node, whether the node may leave by a static exit, and the fnref's name of a\ncore.fn-ref.\n" (struct
+    ^string name
+    ^{:tag oi/Node} n
+    ^bool esc
+    ^string prim
+    ^int start))
+
+(go/type ld "ld is the loader's state over one unit.\n" (struct
+    ^{:tag (* oi/Program)} p
+    ^string unit
+    ^bool debug
+    ^{:tag (map string (* op))} defs
+    ^{:tag (map string string)} recName
+    ^{:tag (* fnc)} f
+    ^{:tag (slice pend)} pst
+    ^int lastStart))
+
+(go/func newFnc ^{:tag (* fnc)} [^{:tag (* fnc)} parent ^string name]
+  (addr (lit fnc :parent parent :vars (lit (map string int)) :freeIdx (lit (map string int)) :name name :minTgt math/MaxInt)))
+
+(go/method newVar "newVar binds name to a new slot.\n" ^int [^{:tag (* fnc)} f ^string name]
+  (let [i (.-nslots f)]
+    (inc! (.-nslots f))
+    (aset (.-vars f) name i)
+    i))
+
+(go/method lookup "lookup is where a variable is: a slot (env false) or an entry of the closure's environment.\n" [^{:tag (* fnc)} f ^string name] :results [^int i ^bool env]
+  (when [(values s ok) (aget (.-vars f) name)] ok
+    (return s false))
+  (when [(values e ok) (aget (.-freeIdx f) name)] ok
+    (return e true))
+  (when (== (.-parent f) nil)
+    (refuse "operand" "%s is defined nowhere before its use (no variable in scope, no pending value)" name))
+  (.lookup (.-parent f) name)
+  (let [k (len (.-free f))]
+    (set! (.-free f) (append (.-free f) name))
+    (aset (.-freeIdx f) name k)
+    (return k true)))
+
+(go/func reader "reader is the node reading a variable.\n" ^{:tag oi/Node} [^int i ^bool env]
+  (when env
+    (return (fn ^Value [^{:tag (* oi/Frame)} fr] (aget (.-Env fr) i))))
+  (fn ^Value [^{:tag (* oi/Frame)} fr] (aget (.-S fr) i)))
+
+(go/func isExit "isExit tells whether v is a static exit in flight.\n" ^bool [^Value v]
+  (let [(values _ ok) (assert (* exitTok) v)]
+    ok))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the operands
+
+(go/type operands "operands are an operation's operands loaded: their nodes, which may leave by an exit, and the order they are\nevaluated in (the pending ones as the unit defines them, then the variables).\n" (struct
+    ^{:tag (slice oi/Node)} ns
+    ^{:tag (slice bool)} esc
+    ^{:tag (slice int)} ord
+    ^bool anyEsc
+    ^{:tag (slice string)} prims))
+
+(go/method take "take loads an operation's operands: the pending values it names, taken (each once), the others the variables in
+scope. The pending ones are evaluated in the order their computations start in the unit (a boxed primitive's operands are taken out
+of their boxes after all of them are computed: an unbox starts where its operand does).
+" ^operands [^{:tag (* ld)} c ^{:tag (slice string)} args]
+  (let [k (len args)
+        r (lit operands :ns (make (slice oi/Node) k) :esc (make (slice bool) k) :prims (make (slice string) k))
+        starts (make (slice int) k)
+        taken (make (slice bool) (len (.-pst c)))]
+    (range [i a args]
+      (aset starts i -1)
+      (let [j -1]
+        (for [q (- (len (.-pst c)) 1)] (>= q 0) (dec! q)
+          (when (and (== (.-name (aget (.-pst c) q)) a) (not (aget taken q)))
+            (set! j q)
+            (break)))
+        (if (>= j 0)
+          (let [pd (aget (.-pst c) j)]
+            (aset taken j true)
+            (aset (.-ns r) i (.-n pd))
+            (aset (.-esc r) i (.-esc pd))
+            (aset (.-prims r) i (.-prim pd))
+            (aset starts i (.-start pd))
+            (when (< (.-start pd) (.-lastStart c))
+              (set! (.-lastStart c) (.-start pd)))
+            (when (.-esc pd)
+              (set! (.-anyEsc r) true)))
+          (let [(values s env) (.lookup (.-f c) a)]
+            (aset (.-ns r) i (reader s env))))))
+    ;; the order: the pending ones by where their computations start, then the variables
+    (let [rest (lit (slice pend))]
+      (range [q pd (.-pst c)]
+        (when (not (aget taken q))
+          (set! rest (append rest pd))))
+      (set! (.-pst c) rest))
+    (for [done 0] (< done k) (inc! done)
+      (let [best -1]
+        (range [i st starts]
+          (when (and (>= st 0) (or (< best 0) (< st (aget starts best))))
+            (set! best i)))
+        (when (< best 0)
+          (break))
+        (set! (.-ord r) (append (.-ord r) best))
+        (aset starts best -2)))
+    (range [i a args]
+      (set! _ a)
+      (when (== (aget starts i) -1)
+        (set! (.-ord r) (append (.-ord r) i))))
+    r))
+
+(go/method rightToLeft "rightToLeft tells whether the operands are evaluated last to first (oi's fast primitives' order).\n" ^bool [^operands r]
+  (range [k i (.-ord r)]
+    (when (!= i (- (len (.-ord r)) 1 k))
+      (return false)))
+  true)
+
+(go/func evalAll "evalAll evaluates the operands in their order into a new slice; x a static exit in flight when one left.\n" [^operands r ^{:tag (* oi/Frame)} fr] :results [^{:tag (slice Value)} vs ^Value x]
+  (set! vs (make (slice Value) (len (.-ns r))))
+  (range [_ i (.-ord r)]
+    (let [v ((aget (.-ns r) i) fr)]
+      (when (and (aget (.-esc r) i) (isExit v))
+        (return nil v))
+      (aset vs i v)))
+  (return vs nil))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the unit
+
+(go/func Load "Load reads a unit's text (arbace.kernel.ocaml's lowering of u's Lambda) and loads its initialisation into oi's code.\n" [^{:tag (* oi/Program)} p ^{:tag (* oi/CompUnit)} u ^{:tag (slice byte)} text] :results [^{:tag (* oi/Code)} code ^error err]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values rf ok) (assert (* refusal) r)] ok
+                (set! (values code err) (values nil rf))
+                (return))
+              (when [(values ie ok) (assert (* oi/InternalError) r)] ok
+                (set! (values code err) (values nil (addr (lit refusal "load" (.-Msg ie)))))
+                (return))
+              (panic r)))))
+  (let [(values forms rerr) (oi/ReadForms text)]
+    (when (!= rerr nil)
+      (refuse "read" "%v" rerr))
+    (let [^{:tag (* op)} top nil]
+      (range [_ x forms]
+        (when [(values l ok) (assert oi/SList x)] (and ok (> (len l) 0) (== (aget l 0) (conv any (conv oi/Sym "op"))))
+          (when (!= top nil)
+            (refuse "read" "a unit of more than one operation"))
+          (set! top (parseOp x))))
+      (when (or (== top nil) (!= (.-name top) "unit.ocaml") (!= (len (.-regions top)) 1))
+        (refuse "read" "a unit of no unit.ocaml"))
+      (when [(values m _) (assert string (aget (.-attrs top) "module"))] (!= m (.-Module u))
+        (refuse "stale" "the unit's :module %q, the dump's %q" m (.-Module u)))
+      (when [(values s _) (attrInt top "size")] (!= s (.-Size u))
+        (refuse "stale" "the unit's :size %d, the dump's %d" s (.-Size u)))
+      (let [c (addr (lit ld :p p :unit (.-Name u) :defs (lit (map string (* op))) :recName (lit (map string string))))]
+        (.prepare c (aget (.-regions top) 0))
+        (set! (.-f c) (newFnc nil "init"))
+        (let [(values body _) (.block c (aget (.-regions top) 0) false)]
+          (return (addr (lit oi/Code :NSlots (.-nslots (.-f c)) :Body body :Name (+ (.-Name u) ".init"))) nil))))))
+
+(go/method prepare "prepare marks the unit's operations before the load: the definitions by name, the letrec's functions' names, the
+events of raises' operands (the slot of the raise's pc), a boxed primitive's event moved from its box to the primitive (oi's primEv),
+and whether the unit holds the native typer's debugging events (compiled with -g: a call without one is a frame of unknown location).
+" [^{:tag (* ld)} c ^{:tag (* region)} r]
+  (range [_ o (.-ops r)]
+    (when (!= (.-res o) "")
+      (aset (.-defs c) (.-res o) o))
+    (when (!= (.-info o) nil)
+      (set! (.-debug c) true))
+    (range [_ g (.-regions o)]
+      (.prepare c g)))
+  (range [_ o (.-ops r)]
+    (switch (.-name o)
+      (case ["place.cell-set"]
+        (when (and (has o "init") (== (len (.-args o)) 2))
+          (when [d (aget (.-defs c) (aget (.-args o) 0))] (and (!= d nil) (isTrue d "rec"))
+            (let [(values nm _ _) (strings/Cut (attrStr d "name") "_")]
+              (aset (.-recName c) (aget (.-args o) 1) nm)))))
+      (case ["obj.box"]
+        (when (and (has o "box") (!= (.-info o) nil) (== (len (.-args o)) 1))
+          (when [d (aget (.-defs c) (aget (.-args o) 0))] (and (!= d nil) (== (.-info d) nil))
+            (set! (.-info d) (.-info o))
+            (set! (.-info o) nil))))
+      (case ["dc.abort"]
+        (when (== (len (.-args o)) 1)
+          (when [d (aget (.-defs c) (aget (.-args o) 0))] (and (!= d nil) (!= (.-info d) nil))
+            (set! (.-raise d) true)
+            (when (and (!= (.-name d) "core.call-indirect") (not (primKind d)))
+              (set! (.-dropLoc d) true))))))))
+
+(go/func primKind "primKind tells whether an operation is one of Lambda's primitives (oi's primEv takes its event).\n" ^bool [^{:tag (* op)} o]
+  (switch (.-name o)
+    (case ["obj.new" "obj.field" "obj.get" "obj.set" "obj.tag" "obj.is" "obj.eq" "num.int" "num.cmp" "num.float" "num.conv"
+           "obj.array-get" "obj.array-set" "obj.array-len" "lazy.thunk"]
+      (return true)))
+  false)
+
+(go/method slotOf "slotOf is an operation's event's slot, made once.\n" ^{:tag (* oi/BtSlot)} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (and (== (.-slot o) nil) (!= (.-info o) nil))
+    (set! (.-slot o) (oi/EventSlot (.-info o) (.-raise o) (primKind o))))
+  (.-slot o))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; regions
+
+(go/func terminator ^bool [^string name]
+  (switch name
+    (case ["scf.yield" "core.return" "scf.break" "dc.abort"]
+      (return true)))
+  false)
+
+(go/func binding "binding tells whether an operation binds a variable (its result a slot, never pending).\n" ^bool [^{:tag (* op)} o]
+  (or (and (== (.-name o) "scf.scope") (has o "let") (== (len (.-regions o)) 0)) (== (.-name o) "place.cell")))
+
+(go/method block "block loads a region's operations into a node: its statements run in order (a static exit leaves at once), then its
+terminator's value; tail when the region's value is its function's (the last operation in tail position). A region not in tail
+position clears its lets' slots when it ends, as oi's let does. esc: a break in it leaves it.
+" [^{:tag (* ld)} c ^{:tag (* region)} r ^bool tail] :results [^{:tag oi/Node} node ^bool esc]
+  (let [ops (.-ops r)
+        n (len ops)]
+    (when (or (== n 0) (not (terminator (.-name (aget ops (- n 1))))))
+      (refuse "shape" "a region that ends in no terminator"))
+    (let [term (aget ops (- n 1))
+          saved (.-pst c)
+          savedStart (.-lastStart c)
+          f (.-f c)
+          d0 (len (.-exits f))
+          m0 (.-minTgt f)
+          ^{:tag (slice oi/Node)} stmts nil
+          ^{:tag (slice int)} lets nil]
+      (set! (.-pst c) nil)
+      (set! (.-minTgt f) math/MaxInt)
+      (for [i 0] (< i (- n 1)) (inc! i)
+        (let [o (aget ops i)
+              t (and tail (== i (- n 2)) (!= (.-res o) "") (or (== (.-name term) "scf.yield") (== (.-name term) "core.return"))
+                     (== (len (.-args term)) 1) (== (aget (.-args term) 0) (.-res o)))
+              m1 (.-minTgt f)]
+          (when (terminator (.-name o))
+            (refuse "shape" "%s before its region's end" (.-name o)))
+          (set! (.-minTgt f) math/MaxInt)
+          (set! (.-lastStart c) math/MaxInt)
+          (let [(values nd prim) (.op c o t)
+                e (< (.-minTgt f) d0)
+                st (min i (.-lastStart c))]
+            (set! (.-minTgt f) (min m1 (.-minTgt f)))
+            (switch
+              (case [(binding o)]
+                (when (> (len (.-pst c)) 0)
+                  (refuse "order" "a value pending across %s" (.-name o)))
+                (set! stmts (append stmts nd))
+                (when (and (== (.-name o) "scf.scope") (not tail))
+                  (set! lets (append lets (aget (.-vars f) (.-res o))))))
+              (case [(and (!= (.-res o) "") (!= (.-name o) "place.cell-set"))]
+                (set! (.-pst c) (append (.-pst c) (lit pend :name (.-res o) :n nd :esc e :prim prim :start st))))
+              (case [(!= (.-res o) "")]
+                ;; an assign's unit: pending when a later operation takes it, else a statement
+                (if (used (.-res o) ops i)
+                  (set! (.-pst c) (append (.-pst c) (lit pend :name (.-res o) :n nd :esc e :prim prim :start st)))
+                  (do
+                    (when (> (len (.-pst c)) 0)
+                      (refuse "order" "a value pending across %s" (.-name o)))
+                    (set! stmts (append stmts (stmt nd e))))))
+              (default
+                (when (> (len (.-pst c)) 0)
+                  (refuse "order" "a value pending across %s" (.-name o)))
+                (set! stmts (append stmts (stmt nd e))))))))
+      (let [fin (.term c term)]
+        (when (> (len (.-pst c)) 0)
+          (refuse "order" "a value pending at its region's end"))
+        (set! esc (< (.-minTgt f) d0))
+        (set! (.-minTgt f) (min m0 (.-minTgt f)))
+        (set! (.-pst c) saved)
+        (set! (.-lastStart c) savedStart)
+        (return (seqNode stmts fin lets) esc)))))
+
+(go/func used "used tells whether a later operation of the region names v.\n" ^bool [^string v ^{:tag (slice (* op))} ops ^int i]
+  (for [j (+ i 1)] (< j (len ops)) (inc! j)
+    (range [_ a (.-args (aget ops j))]
+      (when (== a v)
+        (return true))))
+  false)
+
+(go/func stmt "stmt is a statement of a value's node: run for its effect, nil, or the static exit in flight.\n" ^{:tag oi/Node} [^{:tag oi/Node} n ^bool esc]
+  (when esc
+    (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+              (let [v (n fr)]
+                (when (isExit v)
+                  (return v))
+                nil))))
+  (fn ^Value [^{:tag (* oi/Frame)} fr]
+    (n fr)
+    nil))
+
+(go/func seqNode "seqNode runs the statements, then the terminator; lets' slots cleared at the end.\n" ^{:tag oi/Node} [^{:tag (slice oi/Node)} stmts ^{:tag oi/Node} fin ^{:tag (slice int)} lets]
+  (when (> (len lets) 0)
+    (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+              (range [_ s stmts]
+                (when [v (s fr)] (!= v nil)
+                  (range [_ i lets]
+                    (aset (.-S fr) i nil))
+                  (return v)))
+              (let [v (fin fr)]
+                (range [_ i lets]
+                  (aset (.-S fr) i nil))
+                v))))
+  (switch (len stmts)
+    (case [0]
+      (return fin))
+    (case [1]
+      (let [s0 (aget stmts 0)]
+        (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                  (when [v (s0 fr)] (!= v nil)
+                    (return v))
+                  (fin fr))))))
+  (fn ^Value [^{:tag (* oi/Frame)} fr]
+    (range [_ s stmts]
+      (when [v (s fr)] (!= v nil)
+        (return v)))
+    (fin fr)))
+
+(go/method region "region loads a nested region whose arguments are new variables (slots).\n" [^{:tag (* ld)} c ^{:tag (* region)} r ^bool tail] :results [^{:tag oi/Node} node ^bool esc]
+  (range [_ a (.-args r)]
+    (.newVar (.-f c) a))
+  (.block c r tail))

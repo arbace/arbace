@@ -1,0 +1,562 @@
+;; coreocaml: each operation's node (doc/core/SPEC.md §23.7). The control, the variables, closures, calls and exceptions are the
+;; evaluator's own, built as oi's compiler builds the same Lambda's (compile.go): a call in tail position leaves its callee and
+;; arguments in the frame's registers (oi.TailCall), a try is oi's (oi.RunTry), a raise oi's exception with its event's slot,
+;; and a debugging event is entered and left around what oi enters it around (OC217 (a)). The primitives the evaluator leaves to
+;; oi (CR11-O15) are oi's implementations over the operands it evaluated, by the primitive's name the operation names back.
+(in-ns 'go.arbace.coreocaml) (go/file "node.go" :imports [
+    [strconv "strconv"]
+    [oi "arbace/oi"]])
+
+(go/method op "op loads one operation: its node (a binding's: a statement that sets its slot), and a core.fn-ref's primitive name.\n" [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail] :results [oi/Node string]
+  (let [f (.-f c)]
+    (switch (.-name o)
+      (case ["core.const"]
+        (let [^Value v nil]
+          (if [(values d ok) (aget (.-attrs o) "datum")] ok
+            (set! v (oi/Constant d))
+            (let [(values n ok) (attrInt o "value")]
+              (when (not ok)
+                (refuse "attr" "core.const of no :value or :datum"))
+              (set! v (oi/BoxInt n))))
+          (return (.event c o (fn ^Value [(* oi/Frame)] v) tail) "")))
+      (case ["core.fn-ref"]
+        (let [(values pv _) (assert oi/SVec (aget (.-attrs o) "prim"))]
+          (when (or (!= (len pv) 2) (!= (aget pv 0) (conv any "ocaml")))
+            (refuse "attr" "core.fn-ref to no primitive of oi's table: %v" (aget (.-attrs o) "prim")))
+          (return nil (assert string (aget pv 1)))))
+      (case ["core.call-indirect"]
+        (return (.call c o tail) ""))
+      (case ["obj.closure"]
+        (return (.event c o (.closure c o) tail) ""))
+      (case ["scf.scope"]
+        (when (binding o)
+          (let [a (.take c (.-args o))
+                n (aget (.-ns a) 0)
+                e (aget (.-esc a) 0)
+                i (.newVar f (.-res o))]
+            (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                      (let [v (n fr)]
+                        (when (and e (isExit v))
+                          (return v))
+                        (aset (.-S fr) i v)
+                        nil))
+                    "")))
+        (when (!= (len (.-regions o)) 1)
+          (refuse "shape" "scf.scope of %d regions" (len (.-regions o))))
+        (return (.scopeNode c o tail) ""))
+      (case ["place.cell"]
+        (if (== (len (.-args o)) 1)
+          (let [a (.take c (.-args o))
+                n (aget (.-ns a) 0)
+                e (aget (.-esc a) 0)
+                i (.newVar f (.-res o))]
+            (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                      (let [v (n fr)]
+                        (when (and e (isExit v))
+                          (return v))
+                        (aset (.-S fr) i (addr (lit oi/Cell :V v)))
+                        nil))
+                    ""))
+          (let [i (.newVar f (.-res o))]
+            (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                      (aset (.-S fr) i (addr (lit oi/Cell)))
+                      nil)
+                    ""))))
+      (case ["place.cell-get"]
+        (let [a (.take c (.-args o))
+              n (aget (.-ns a) 0)]
+          (return (.event c o (fn ^Value [^{:tag (* oi/Frame)} fr] (.-V (assert (* oi/Cell) (n fr)))) tail) "")))
+      (case ["place.cell-set"]
+        (let [a (.take c (.-args o))]
+          (when (and (not (.-anyEsc a)) (== (len (.-ns a)) 2))
+            (let [(values n0 n1) (values (aget (.-ns a) 0) (aget (.-ns a) 1))]
+              (when (== (aget (.-ord a) 0) 1)
+                (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                          (let [v (n1 fr)]
+                            (set! (.-V (assert (* oi/Cell) (n0 fr))) v)
+                            oi/Unit))
+                        ""))
+              (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                        (let [cl (assert (* oi/Cell) (n0 fr))]
+                          (set! (.-V cl) (n1 fr))
+                          oi/Unit))
+                      "")))
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [(values vs x) (evalAll a fr)]
+                      (when (!= x nil)
+                        (return x))
+                      (set! (.-V (assert (* oi/Cell) (aget vs 0))) (aget vs 1))
+                      oi/Unit))
+                  "")))
+      (case ["core.nop"]
+        (let [a (.take c (.-args o))]
+          ;; a statement's value is dropped by the block (stmt): one operand is its node
+          (when (== (len (.-ns a)) 1)
+            (return (aget (.-ns a) 0) ""))
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [(values _ x) (evalAll a fr)]
+                      x))
+                  "")))
+      (case ["unit.global-get"]
+        (return (.GlobalGet (.-p c) (oi/GlobalName (attrStr o "name"))) ""))
+      (case ["unit.global-set"]
+        (let [a (.take c (.-args o))
+              n (aget (.-ns a) 0)
+              set (.GlobalSet (.-p c) (oi/GlobalName (attrStr o "name")))]
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (set (n fr))
+                    oi/Unit)
+                  "")))
+      (case ["obj.box"]
+        (let [a (.take c (.-args o))]
+          (when (and (not (has o "box")) (not (has o "unbox")))
+            (refuse "attr" "obj.box of no :box or :unbox"))
+          ;; a box on oi's machine is the value itself (CR11-8: the representation stays the machine's)
+          (return (aget (.-ns a) 0) "")))
+      (case ["obj.tag"]
+        (return (.native1 c o (fn ^Value [^Value v] (oi/BoxInt (oi/Tag v)))) ""))
+      (case ["obj.is"]
+        (when (not (isTrue o "immediate"))
+          (refuse "attr" "obj.is of no :immediate"))
+        (return (.native1 c o (fn ^Value [^Value v] (let [(values _ ok) (assert int v)] (oi/Bool ok)))) ""))
+      (case ["obj.eq"]
+        (let [neg (isTrue o "not")]
+          (return (.native2 c o (fn ^Value [^Value x ^Value y] (oi/Bool (!= (oi/PhysEqual x y) neg)))) "")))
+      (case ["num.int"]
+        (return (.numInt c o) ""))
+      (case ["num.cmp"]
+        (return (.numCmp c o) ""))
+      (case ["num.float"]
+        (let [nm (aget (lit (map string string) ["add" "+."] ["sub" "-."] ["mul" "*."] ["div" "/."] ["neg" "~."] ["abs" "abs."]) (attrKw o "op"))]
+          (when (== nm "")
+            (refuse "attr" "num.float :op %s" (attrKw o "op")))
+          (return (.leaf c o nm) "")))
+      (case ["num.conv"]
+        (when (or (!= (aget (.-attrs o) "from") (conv any (conv oi/Sym "i63"))) (!= (aget (.-attrs o) "ty") (conv any (conv oi/Sym "f64"))))
+          (refuse "attr" "num.conv other than i63 to f64"))
+        (return (.leaf c o "float_of_int") ""))
+      (case ["obj.new"]
+        (let [(values t ok) (attrInt o "tag")]
+          (when (not ok)
+            (refuse "attr" "obj.new of no :tag"))
+          (if (has o "mutable")
+            (return (.leaf c o (+ "makemutable " (strconv/Itoa t))) "")
+            (return (.leaf c o (+ "makeblock " (strconv/Itoa t))) ""))))
+      (case ["obj.field"]
+        (let [(values n _) (attrInt o "field")]
+          (return (.leaf c o (+ "field_imm " (strconv/Itoa n))) "")))
+      (case ["obj.get"]
+        (let [(values n _) (attrInt o "field")]
+          (switch
+            (case [(isTrue o "computed")]
+              (return (.leaf c o "field_computed") ""))
+            (case [(isTrue o "float")]
+              (return (.leaf c o (+ "floatfield " (strconv/Itoa n))) ""))
+            (case [(isTrue o "imm")]
+              (return (.leaf c o (+ "field_int " (strconv/Itoa n))) "")))
+          (return (.leaf c o (+ "field_mut " (strconv/Itoa n))) "")))
+      (case ["obj.set"]
+        (let [(values n _) (attrInt o "field")]
+          (when (isTrue o "float")
+            (return (.leaf c o (+ "setfloatfield " (strconv/Itoa n))) ""))
+          (let [nm (+ "setfield_" (attrKw o "value"))]
+            (when (has o "init")
+              (set! nm (+ nm "(" (attrStr o "init") ")")))
+            (if (isTrue o "computed")
+              (set! nm (+ nm "_computed"))
+              (set! nm (+ nm " " (strconv/Itoa n))))
+            (return (.leaf c o nm) ""))))
+      (case ["obj.array-get" "obj.array-set" "obj.array-len"]
+        (return (.array c o) ""))
+      (case ["scf.if" "scf.switch" "scf.and" "scf.or" "scf.block" "scf.loop" "dc.prompt"]
+        (return (.event c o (.control c o tail) tail) ""))
+      (case ["lazy.thunk"]
+        (return (.lazyThunk c o) ""))
+      (case ["lazy.force"]
+        (return (.lazyForce c o tail) ""))
+      (case ["obj.send"]
+        (return (.event c o (.send c o tail) tail) "")))
+    (refuse "op" "%s is no operation the evaluator over oi takes" (.-name o))
+    (return nil "")))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; events (OC217 (a)): around an operation that is no call nor primitive, its slot entered while it runs (oi's event); in tail
+;; position, or standing for a raise alone, none
+
+(go/method event ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^{:tag oi/Node} n ^bool tail]
+  (when (or tail (.-dropLoc o) (== (.-info o) nil))
+    (return n))
+  (let [sl (.slotOf c o)]
+    (fn ^Value [^{:tag (* oi/Frame)} fr]
+      (let [th (.-Th fr)]
+        (.BtPush th sl)
+        (let [v (n fr)]
+          (.BtPop th)
+          v)))))
+
+(go/method scopeNode "scopeNode is an scf.scope with a region (a value-position binding, an ifused, an event's): its region; an event's
+slot as oi's event takes it (none around a let, a mutlet or a letrec; the inner one of nested events).
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^bool tail]
+  (let [r (aget (.-regions o) 0)
+        (values n _) (.block c r tail)]
+    (when (or tail (.-dropLoc o) (== (.-info o) nil) (letLike r) (innerEvent r))
+      (return n))
+    (.event c o n false)))
+
+(go/func letLike "letLike tells whether a region is a let's, a mutlet's or a letrec's lowered in value position (its first statement
+binds).
+" ^bool [^{:tag (* region)} r]
+  (range [_ x (.-ops r)]
+    (switch
+      (case [(binding x)]
+        (return true))
+      (case [(or (== (.-name x) "core.nop") (== (.-name x) "place.cell-set") (terminator (.-name x)))]
+        (return false))))
+  false)
+
+(go/func innerEvent "innerEvent tells whether the operation a region yields holds its own event.\n" ^bool [^{:tag (* region)} r]
+  (let [n (len (.-ops r))]
+    (when (< n 2)
+      (return false))
+    (let [t (aget (.-ops r) (- n 1))
+          l (aget (.-ops r) (- n 2))]
+      (and (== (len (.-args t)) 1) (== (aget (.-args t) 0) (.-res l)) (!= (.-info l) nil)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; terminators
+
+(go/method term ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (switch (.-name o)
+    (case ["scf.yield" "core.return"]
+      (when (!= (len (.-args o)) 1)
+        (refuse "shape" "%s of %d values" (.-name o) (len (.-args o))))
+      (let [a (.take c (.-args o))]
+        (return (aget (.-ns a) 0))))
+    (case ["scf.break"]
+      (return (.breakNode c o)))
+    (case ["dc.abort"]
+      (return (.abort c o))))
+  (refuse "shape" "no terminator %s" (.-name o))
+  nil)
+
+(go/method breakNode "breakNode is a static exit: its values to its handler's slots, its scf.block's token returned up to it.\n" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (let [f (.-f c)
+        (values n _) (attrInt o "label")
+        k -1]
+    (for [i (- (len (.-exits f)) 1)] (>= i 0) (dec! i)
+      (when (== (.-n (aget (.-exits f) i)) n)
+        (set! k i)
+        (break)))
+    (when (< k 0)
+      (refuse "exit" "scf.break to exit %d outside its scf.block" n))
+    (let [ex (aget (.-exits f) k)
+          a (.take c (.-args o))
+          tok (.-tok ex)
+          slots (.-slots ex)]
+      (when (!= (len slots) (len (.-args o)))
+        (refuse "exit" "scf.break of %d values to exit %d of %d" (len (.-args o)) n (len slots)))
+      (set! (.-minTgt f) (min (.-minTgt f) k))
+      (fn ^Value [^{:tag (* oi/Frame)} fr]
+        (let [(values vs x) (evalAll a fr)]
+          (when (!= x nil)
+            (return x))
+          (range [i s slots]
+            (aset (.-S fr) s (aget vs i)))
+          tok)))))
+
+(go/method abort "abort is a raise (CR11-11): the OCaml exception carried, its slot its operand's event (marked a raise's), else a pc
+without one; to another prompt tag than OCaml's, that prompt's abort.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (!= (len (.-args o)) 1)
+    (refuse "shape" "dc.abort of %d values" (len (.-args o))))
+  (let [tag (attrStr o "tag")
+        ^{:tag (* oi/BtSlot)} at nil]
+    (when [d (aget (.-defs c) (aget (.-args o) 0))] (and (!= d nil) (!= (.-info d) nil))
+      (set! at (.slotOf c d)))
+    (when (== at nil)
+      (set! at (oi/BtUnknown true)))
+    (let [a (.take c (.-args o))
+          n (aget (.-ns a) 0)
+          e (aget (.-esc a) 0)]
+      (when (!= tag "ocaml")
+        (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                  (let [v (n fr)]
+                    (when (and e (isExit v))
+                      (return v))
+                    (panic (addr (lit abortTok tag v)))))))
+      (let [kind (attrKw o "raise")
+            re (== kind "reraise")
+            nt (== kind "raise_notrace")]
+        (when (and (!= kind "raise") (not re) (not nt))
+          (refuse "attr" "dc.abort :raise %s" kind))
+        (fn ^Value [^{:tag (* oi/Frame)} fr]
+          (let [v (n fr)]
+            (when (and e (isExit v))
+              (return v))
+            (panic (addr (lit oi/Exn :V v :At at :Re re :NoTrace nt)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the traps' exceptions (CR11-11 (a)): an operation's :raise ["ocaml" NAME] or ["ocaml" NAME MESSAGE], one of the predefined
+
+(go/func trapOf "trapOf is the function raising an operation's :raise; nil without one.\n" ^{:tag (func [])} [^{:tag (* op)} o]
+  (let [(values rv ok) (assert oi/SVec (aget (.-attrs o) "raise"))]
+    (when (not ok)
+      (return nil))
+    (when (or (< (len rv) 2) (> (len rv) 3) (!= (aget rv 0) (conv any "ocaml")))
+      (refuse "attr" "a :raise of no OCaml exception: %v" rv))
+    (let [(values nm _) (assert string (aget rv 1))
+          (values b ok) (aget oi/Predefs nm)]
+      (when (not ok)
+        (refuse "attr" "a :raise of no predefined exception: %s" nm))
+      (when (== (len rv) 2)
+        (return (fn [] (panic (addr (lit oi/Exn :V b))))))
+      (let [(values msg _) (assert string (aget rv 2))]
+        (fn [] (panic (addr (lit oi/Exn :V (addr (lit oi/Block :Tag 0 :F (lit (slice Value) b (oi/Str msg))))))))))))
+
+(go/func noTrap "noTrap is a trapping operation's trap when it names no exception: the core's fatal trap.\n" [^string what]
+  (oi/Internalf "core: %s traps, and its operation names no exception (:raise)" what))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the evaluator's own primitives
+
+(go/method primSlot "primSlot is a primitive's event's slot (oi's primEv: entered around the operation, once its operands are
+evaluated), nil without one.
+" ^{:tag (* oi/BtSlot)} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (or (.-dropLoc o) (== (.-info o) nil))
+    (return nil))
+  (.slotOf c o))
+
+(go/method native1 ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^{:tag (func [Value] [Value])} g]
+  (when (!= (len (.-args o)) 1)
+    (refuse "shape" "%s of %d operands" (.-name o) (len (.-args o))))
+  (let [a (.take c (.-args o))
+        n (aget (.-ns a) 0)
+        e (aget (.-esc a) 0)
+        sl (.primSlot c o)]
+    (when (!= sl nil)
+      (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                (let [v (n fr)]
+                  (when (and e (isExit v))
+                    (return v))
+                  (let [th (.-Th fr)]
+                    (.BtPush th sl)
+                    (let [r (g v)]
+                      (.BtPop th)
+                      r))))))
+    (when e
+      (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                (let [v (n fr)]
+                  (when (isExit v)
+                    (return v))
+                  (g v)))))
+    (fn ^Value [^{:tag (* oi/Frame)} fr] (g (n fr)))))
+
+(go/method native2 ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^{:tag (func [Value Value] [Value])} g]
+  (when (!= (len (.-args o)) 2)
+    (refuse "shape" "%s of %d operands" (.-name o) (len (.-args o))))
+  (let [a (.take c (.-args o))
+        (values n0 n1) (values (aget (.-ns a) 0) (aget (.-ns a) 1))
+        sl (.primSlot c o)]
+    (when (or (.-anyEsc a) (not (.rightToLeft a)) (!= sl nil))
+      (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                (let [(values vs x) (evalAll a fr)]
+                  (when (!= x nil)
+                    (return x))
+                  (when (== sl nil)
+                    (return (g (aget vs 0) (aget vs 1))))
+                  (let [th (.-Th fr)]
+                    (.BtPush th sl)
+                    (let [r (g (aget vs 0) (aget vs 1))]
+                      (.BtPop th)
+                      r))))))
+    (fn ^Value [^{:tag (* oi/Frame)} fr]
+      (let [v1 (n1 fr)
+            v0 (n0 fr)]
+        (g v0 v1)))))
+
+(go/method numInt "numInt is num.int: on 63 bits the evaluator's own (oi's intOp's arithmetic), a division's divisor 0 its :raise; on
+a boxed integer (its operands taken out of their boxes) oi's primitive Int32/Int64/Nativeint.OP, the divisor checked first.
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (let [opn (attrKw o "op")
+        ty (aget (.-attrs o) "ty")
+        trap (trapOf o)]
+    (when (!= ty (conv any (conv oi/Sym "i63")))
+      (let [bx (.boxOf c o)
+            nm (aget (lit (map string string) ["add" "add"] ["sub" "sub"] ["mul" "mul"] ["div" "div"] ["rem" "mod"] ["and" "and"]
+                          ["or" "or"] ["xor" "xor"] ["shl" "lsl"] ["ushr" "lsr"] ["shr" "asr"] ["neg" "neg"]) opn)]
+        (when (== nm "")
+          (refuse "attr" "num.int :op %s" opn))
+        (when (and (or (== opn "div") (== opn "rem")) (== trap nil))
+          (set! trap (fn [] (noTrap "a division by zero"))))
+        (return (.leafTrap c o (+ bx "." nm) trap))))
+    (when [(values k ok) (attrInt o "imm")] ok
+      (return (.native1 c o (fn ^Value [^Value v]
+                              (when [(values i ok) (assert int v)] ok
+                                (return (oi/BoxInt (oi/Int (+ i k)))))
+                              v))))
+    (when (== opn "neg")
+      (return (.native1 c o (fn ^Value [^Value v] (oi/BoxInt (oi/Int (- (assert int v))))))))
+    (let [^{:tag (func [int int] [int])} g nil]
+      (switch opn
+        (case ["add"]
+          (set! g (fn ^int [^int x ^int y] (oi/Int (+ x y)))))
+        (case ["sub"]
+          (set! g (fn ^int [^int x ^int y] (oi/Int (- x y)))))
+        (case ["mul"]
+          (set! g (fn ^int [^int x ^int y] (oi/Int (* x y)))))
+        (case ["div" "rem"]
+          (when (== trap nil)
+            (set! trap (fn [] (noTrap "a division by zero"))))
+          (let [isDiv (== opn "div")]
+            (set! g (fn ^int [^int x ^int y]
+                      (when (== y 0)
+                        (trap))
+                      (when isDiv
+                        (return (oi/Int (/ x y))))
+                      (oi/Int (% x y))))))
+        (case ["and"]
+          (set! g (fn ^int [^int x ^int y] (bit-and x y))))
+        (case ["or"]
+          (set! g (fn ^int [^int x ^int y] (bit-or x y))))
+        (case ["xor"]
+          (set! g (fn ^int [^int x ^int y] (bit-xor x y))))
+        (case ["shl"]
+          (set! g (fn ^int [^int x ^int y] (oi/Int (conv int (<< (conv uint x) (bit-and (conv uint y) 63)))))))
+        (case ["ushr"]
+          (set! g (fn ^int [^int x ^int y]
+                    (let [u (bit-and (conv uint64 x) (- (<< (conv uint64 1) 63) 1))]
+                      (oi/Int (conv int (>> u (bit-and (conv uint y) 63))))))))
+        (case ["shr"]
+          (set! g (fn ^int [^int x ^int y]
+                    (let [s (conv uint y)]
+                      (when (> s 62)
+                        (set! s 62))
+                      (>> x s)))))
+        (default
+          (refuse "attr" "num.int :op %s" opn)))
+      (.native2 c o (fn ^Value [^Value x ^Value y] (oi/BoxInt (g (assert int x) (assert int y))))))))
+
+(go/method boxOf "boxOf is the box a boxed primitive's first operand was taken out of (its obj.box :unbox): its module's name.\n" ^string [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (when (== (len (.-args o)) 0)
+    (refuse "shape" "%s of no operand" (.-name o)))
+  (let [d (aget (.-defs c) (aget (.-args o) 0))]
+    (when (or (== d nil) (!= (.-name d) "obj.box") (not (has d "unbox")))
+      (refuse "shape" "%s on %s, no boxed number" (.-name o) (aget (.-args o) 0)))
+    (let [nm (aget (lit (map string string) ["int32" "Int32"] ["int64" "Int64"] ["nativeint" "Nativeint"] ["float" "float"]) (attrKw d "unbox"))]
+      (when (== nm "")
+        (refuse "attr" "obj.box :unbox %s" (attrKw d "unbox")))
+      nm)))
+
+(go/method numCmp ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (let [opn (attrKw o "op")
+        ty (aget (.-attrs o) "ty")
+        sym (aget (lit (map string string) ["lt" "<"] ["le" "<="] ["gt" ">"] ["ge" ">="] ["eq" "=="] ["ne" "!="]) opn)]
+    (when (== sym "")
+      (refuse "attr" "num.cmp :op %s" opn))
+    (when (== ty (conv any (conv oi/Sym "f64")))
+      (return (.leaf c o (+ sym "."))))
+    (when (!= ty (conv any (conv oi/Sym "i63")))
+      (return (.leaf c o (+ (.boxOf c o) "." sym))))
+    (let [^{:tag (func [int int] [bool])} g nil]
+      (switch opn
+        (case ["lt"]
+          (set! g (fn ^bool [^int x ^int y] (< x y))))
+        (case ["le"]
+          (set! g (fn ^bool [^int x ^int y] (<= x y))))
+        (case ["gt"]
+          (set! g (fn ^bool [^int x ^int y] (> x y))))
+        (case ["ge"]
+          (set! g (fn ^bool [^int x ^int y] (>= x y))))
+        (case ["eq"]
+          (set! g (fn ^bool [^int x ^int y] (== x y))))
+        (default
+          (set! g (fn ^bool [^int x ^int y] (!= x y)))))
+      (.native2 c o (fn ^Value [^Value x ^Value y] (oi/Bool (g (assert int x) (assert int y))))))))
+
+(go/method array "array is an array's element read or written, its index checked (its :raise) unless :unsafe, or its length.\n" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o]
+  (let [unsafe (isTrue o "unsafe")
+        trap (trapOf o)]
+    (when (and (not unsafe) (== trap nil))
+      (set! trap (fn [] (noTrap "an index out of bounds"))))
+    (switch (.-name o)
+      (case ["obj.array-len"]
+        (return (.native1 c o (fn ^Value [^Value v] (oi/BoxInt (oi/ArrayLength v))))))
+      (case ["obj.array-get"]
+        (return (.native2 c o (fn ^Value [^Value a ^Value iv]
+                                (let [i (assert int iv)]
+                                  (when (and (not unsafe) (or (< i 0) (>= i (oi/ArrayLength a))))
+                                    (trap))
+                                  (oi/ArrayGet a i)))))))
+    (let [a (.take c (.-args o))]
+      (when (!= (len (.-args o)) 3)
+        (refuse "shape" "obj.array-set of %d operands" (len (.-args o))))
+      (let [sl (.primSlot c o)]
+        (fn ^Value [^{:tag (* oi/Frame)} fr]
+          (let [(values vs x) (evalAll a fr)]
+            (when (!= x nil)
+              (return x))
+            (when (!= sl nil)
+              (.BtPush (.-Th fr) sl))
+            (let [i (assert int (aget vs 1))]
+              (when (and (not unsafe) (or (< i 0) (>= i (oi/ArrayLength (aget vs 0)))))
+                (trap))
+              (oi/ArraySet (aget vs 0) i (aget vs 2))
+              (when (!= sl nil)
+                (.BtPop (.-Th fr)))
+              oi/Unit)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; oi's primitives (CR11-O15): the operation's primitive name, oi's implementation over the operands
+
+(go/method leaf ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^string name]
+  (.leafTrap c o name nil))
+
+(go/method leafTrap "leafTrap is oi's primitive name over the operation's operands; trap, when set, raised first on a divisor 0 (the
+operation's :raise).
+" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^string name ^{:tag (func [])} trap]
+  (.leafWith c o name (.take c (.-args o)) trap))
+
+(go/method leafWith "leafWith is leafTrap over operands already taken.\n" ^{:tag oi/Node} [^{:tag (* ld)} c ^{:tag (* op)} o ^string name ^operands a ^{:tag (func [])} trap]
+  (let [k (len (.-ns a))]
+    (when (and (== trap nil) (not (.-anyEsc a)) (.rightToLeft a) (or (== (.-info o) nil) (.-dropLoc o)))
+      (when [n (oi/FastPrim name (.-ns a))] (!= n nil)
+        (return n)))
+    (let [opf (.PrimOp (.-p c) (.-unit c) name k)
+          ^{:tag (* oi/BtSlot)} sl nil]
+      (when (and (!= (.-info o) nil) (not (.-dropLoc o)))
+        (set! sl (.slotOf c o)))
+      (when (and (== k 1) (not (.-anyEsc a)) (== sl nil))
+        (let [n0 (aget (.-ns a) 0)]
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr] (opf (.-Th fr) (lit (slice Value) (n0 fr)))))))
+      (when (and (== k 2) (not (.-anyEsc a)) (== sl nil) (== trap nil) (.rightToLeft a))
+        (let [(values n0 n1) (values (aget (.-ns a) 0) (aget (.-ns a) 1))]
+          (return (fn ^Value [^{:tag (* oi/Frame)} fr]
+                    (let [v1 (n1 fr)
+                          v0 (n0 fr)]
+                      (opf (.-Th fr) (lit (slice Value) v0 v1)))))))
+      (fn ^Value [^{:tag (* oi/Frame)} fr]
+        (let [(values vs x) (evalAll a fr)]
+          (when (!= x nil)
+            (return x))
+          (when (!= trap nil)
+            (when (zeroBint (aget vs 1))
+              (trap)))
+          (let [th (.-Th fr)]
+            (when (!= sl nil)
+              (.BtPush th sl))
+            (let [v (opf th vs)]
+              (when (!= sl nil)
+                (.BtPop th))
+              v)))))))
+
+(go/func zeroBint "zeroBint tells whether a boxed integer (or an int) is 0.\n" ^bool [^Value v]
+  (type-switch [x v]
+    (case [int32]
+      (return (== x 0)))
+    (case [int64]
+      (return (== x 0)))
+    (case [oi/Nativeint]
+      (return (== x 0)))
+    (case [int]
+      (return (== x 0))))
+  false)

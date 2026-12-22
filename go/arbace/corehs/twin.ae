@@ -1,0 +1,162 @@
+;; corehs: the evaluator taken by hsi (doc/core/SPEC.md §27.9). CORE_HASKELL_UNITS names a directory whose map.tsv gives, for a
+;; program's id (its STG directory, hsi run's --prog, holding /ID/), its index: a line a module ("mod" TAB UNIT:MODULE TAB its unit's file) and a line a
+;; top-level closure ("fn" TAB "UNIT:MODULE NAME" TAB its tree's shape, hsi aot's). Each closure is registered with hsi's AOT
+;; registry (hs.AOTRegister) at its shape: when hsi compiles it, the installer reads the module's unit (once), lifts the closure's
+;; region and makes it code over the tree hsi compiled, which then runs in its place; a refusal leaves hsi's tree. CORE_HASKELL_LOG,
+;; when set, gets a line a closure: "core KEY" (the evaluator's) or "hsi KEY CLASS WHY" (hsi's interpreter: the refusal).
+;; CORE_HASKELL_DEBUG=1: a panic's stack in its line.
+(in-ns 'go.arbace.corehs) (go/file "twin.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+    [filepath "path/filepath"]
+    [debug "runtime/debug"]
+    [strings "strings"]
+    [hs "arbace/hs"]])
+
+(go/var
+  [^{:tag (* os/File)} logf]
+  [^bool verbose])
+
+(go/func logLine [^string format & ^{:tag (slice any)} a]
+  (when (!= logf nil)
+    (fmt/Fprintf logf (+ format "\n") (spread a))))
+
+(go/type module "module is a program's module: its unit's file, read at its first closure's compilation.\n" (struct
+    ^string path
+    ^bool read
+    ^string err
+    ^{:tag (map string (* uop))} tops))
+
+(go/method load "load reads the module's unit: its top-level closures' operations by name.\n" [^{:tag (* module)} md]
+  (set! (.-read md) true)
+  (set! (.-tops md) (lit (map string (* uop))))
+  (let [(values b err) (os/ReadFile (.-path md))]
+    (when (!= err nil)
+      (set! (.-err md) (.Error err))
+      (return))
+    (let [(values fs rerr) (readForms b)]
+      (when (!= rerr nil)
+        (set! (.-err md) (.Error rerr))
+        (return))
+      (defer ((fn []
+                (when [r (recover)] (!= r nil)
+                  (set! (.-err md) (fmt/Sprint r))))))
+      (range [_ f fs]
+        (when [(values l ok) (assert lst f)] (and ok (> (len l) 0) (== (aget l 0) (conv any (conv sym "op"))))
+          (let [u (parseOp f)]
+            (when (or (!= (.-name u) "unit.haskell") (!= (len (.-regions u)) 1))
+              (set! (.-err md) "no unit.haskell of one region")
+              (return))
+            (let [ops (.-ops (aget (.-regions u) 0))
+                  byRes (lit (map string (* uop)))]
+              (range [_ o ops]
+                (if (== (.-name o) "unit.global-set")
+                  (when (== (len (.-args o)) 1)
+                    (when [(values d ok) (aget byRes (aget (.-args o) 0))] ok
+                      (when (or (== (.-name d) "obj.closure") (== (.-name d) "lazy.thunk"))
+                        (aset (.-tops md) (.attrStr o "name") d))))
+                  (when (== (len (.-res o)) 1)
+                    (aset byRes (aget (.-res o) 0) o)))))))))))
+
+(go/type closure "closure is a registered top-level closure: its module and name.\n" (struct
+    ^{:tag (* module)} md
+    ^string key
+    ^string name))
+
+(go/method install "install is the closure's installer (hs.AOTRegister's): the evaluator's code in place of hsi's tree nd[0], or the\ntree itself on a refusal.\n" ^hs/Expr [^{:tag (* closure)} cl ^{:tag (slice hs/Expr)} nd ^{:tag (slice (* hs/Atom))} at]
+  (let [(values e rf) (compileSafe cl nd at)]
+    (when (!= rf nil)
+      (logLine "hsi %s %s %s" (.-key cl) (.-class rf) (strings/ReplaceAll (.-why rf) "\n" " "))
+      (return (aget nd 0)))
+    (logLine "core %s" (.-key cl))
+    (return e)))
+
+(go/func compileSafe "compileSafe is the closure's code, its refusal returned.\n" [^{:tag (* closure)} cl ^{:tag (slice hs/Expr)} nd ^{:tag (slice (* hs/Atom))} at] :results [^hs/Expr e ^{:tag (* refusal)} rf]
+  (defer ((fn []
+           (when [r (recover)] (!= r nil)
+             (if [(values x ok) (assert (* refusal) r)] ok
+               (set! rf x)
+               (do
+                 (set! rf (addr (lit refusal :class "panic" :why (fmt/Sprint r))))
+                 (when verbose
+                   (set! (.-why rf) (+ (.-why rf) " " (conv string (debug/Stack)))))))))))
+  (let [md (.-md cl)]
+    (when (not (.-read md))
+      (.load md))
+    (when (!= (.-err md) "")
+      (return nil (addr (lit refusal :class "read" :why (.-err md)))))
+    (let [(values o ok) (aget (.-tops md) (.-name cl))]
+      (when (not ok)
+        (return nil (addr (lit refusal :class "unit" :why "no closure of that name in the unit"))))
+      (let [lf (addr (lit lifter :env (lit (map string envEnt))))
+            b (.liftRhs lf (lit (map string (* pendEnt))) o)
+            c (addr (lit gctx :globals (lit (map string (* hs/Global))) :dcs (lit (map string (* hs/DataCon)))))
+            sc (addr (lit gscope :slots (lit (map string int)) :joins (lit (map string (* gjoin)))))]
+        (when (!= (len (.-free b)) 0)
+          (return nil (addr (lit refusal :class "unit" :why "a top-level closure with free variables"))))
+        (range [_ a at]
+          (when [g (.G a)] (!= g nil)
+            (.noteG c g)))
+        (range [k p (.-params b)]
+          (aset (.-slots sc) p k))
+        (let [body (.gen c (.-body b) (aget nd 0) sc)]
+          (range [_ h (.-hooks c)]
+            (h))
+          (return (hs/NewGoCode body (aget nd 0)) nil))))))
+
+(go/func progArg "progArg is the value of hsi run's --prog, \"\" without one.\n" ^string []
+  (for [i 1] (< (+ i 1) (len os/Args)) (inc! i)
+    (when (== (aget os/Args i) "--")
+      (break))
+    (when (== (aget os/Args i) "--prog")
+      (return (aget os/Args (+ i 1)))))
+  (return ""))
+
+(go/func register "register registers the closures of the program's index (map.tsv's line for its --prog).\n" [^string dir ^string prog]
+  (let [(values b err) (os/ReadFile (filepath/Join dir "map.tsv"))
+        index ""]
+    (when (!= err nil)
+      (fmt/Fprintf os/Stderr "corehs: %v\n" err)
+      (os/Exit 125))
+    ;; a line ID TAB INDEX: the program whose --prog holds /ID/ (bin/hsi check's copy .tmp/hsi/progs/ID/KEY/stg, or the pack's
+    ;; ID/stg), the longest such ID
+    (let [p (+ (filepath/Clean prog) "/")
+          best 0]
+      (range [_ l (strings/Split (conv string b) "\n")]
+        (let [fs (strings/SplitN l "\t" 2)]
+          (when (and (== (len fs) 2) (strings/Contains p (+ "/" (aget fs 0) "/")) (> (len (aget fs 0)) best))
+            (set! best (len (aget fs 0)))
+            (set! index (aget fs 1))))))
+    (when (== index "")
+      (logLine "nounits %s" prog)
+      (return))
+    (let [(values ib ierr) (os/ReadFile index)
+          mods (lit (map string (* module)))]
+      (when (!= ierr nil)
+        (fmt/Fprintf os/Stderr "corehs: %v\n" ierr)
+        (os/Exit 125))
+      (range [_ l (strings/Split (conv string ib) "\n")]
+        (let [fs (strings/Split l "\t")]
+          (when (and (== (len fs) 3) (== (aget fs 0) "mod"))
+            (aset mods (aget fs 1) (addr (lit module :path (aget fs 2)))))))
+      (range [_ l (strings/Split (conv string ib) "\n")]
+        (let [fs (strings/Split l "\t")]
+          (when (and (== (len fs) 3) (== (aget fs 0) "fn"))
+            (let [(values mk nm _) (strings/Cut (aget fs 1) " ")
+                  ^uint64 shape 0]
+              (when [(values _ serr) (fmt/Sscanf (aget fs 2) "0x%x" (addr shape))] (!= serr nil)
+                (fmt/Fprintf os/Stderr "corehs: index line %q\n" l)
+                (os/Exit 125))
+              (when [(values md ok) (aget mods mk)] ok
+                (let [cl (addr (lit closure :md md :key (aget fs 1) :name nm))]
+                  (hs/AOTRegister (aget fs 1) shape (.-install cl)))))))))))
+
+(go/func init []
+  (set! verbose (== (os/Getenv "CORE_HASKELL_DEBUG") "1"))
+  (when [lp (os/Getenv "CORE_HASKELL_LOG")] (!= lp "")
+    (let [(values lf lerr) (os/OpenFile lp (bit-or os/O_WRONLY os/O_CREATE os/O_APPEND) 0644)]
+      (when (== lerr nil)
+        (set! logf lf))))
+  (when [dir (os/Getenv "CORE_HASKELL_UNITS")] (!= dir "")
+    (when [p (progArg)] (!= p "")
+      (register dir p))))

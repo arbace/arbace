@@ -1,0 +1,79 @@
+#!/bin/bash
+# bin/core-kernel clojure-sample [NS ...]: CR9 (queues 693, 697; doc/core/SPEC.md §21; the brief's CR9-1 to CR9-13, ruled by the
+# user 2026-12-17): each namespace named (by default arbace.math, arbace.string, arbace.set, arbace.walk, cr9.sample)
+# lowered onto the core by arbace.kernel.clojure (its Expr trees, as c2j reads them, into one unit.clojure of the managed and
+# control dialects, judged: printed, read back, printed again, the control checker), run by the evaluator over jrt's machine
+# (arbace.kernel.corejrt, its globals private) in the tools' host beside c2j's compiled namespace, and diffchecked per form by
+# arbace.kernel.clojure-check: every def's value, and every fn over a grid of arguments and every call upstream's test file
+# makes (test/core/clojure/NAME-test.pin, fetched by pin), each outcome's canonical text the same; then the test file run per
+# test on c2j's vars and on the core's, each verdict the same and the sums as the pin's record; then the namespace's controls,
+# units lowered wrongly, each found by the probes and moving a test's verdict. cr9.sample (test/core/clojure/cr9/sample.ae,
+# also by default) holds what the four do not (try, catch, finally, a fn's own name, arities); its reference the evaluator's
+# run of its source, no test file. The twin (queue 700, SPEC §21.6): corejrt.ae's Go forms, go/arbace/corejrt, in its executable
+# (bin/core-kernel corejrt-build --ensure, .tmp/core-corejrt/corejrtrun: stage 0 with the twin), which runs the check
+# (ARBACE_HOST_EXE) with --twin: every probe, test and control also on the twin; --no-twin: corejrt.ae alone, on the tools'
+# host. --bench: the probes' speed on each evaluator (the least of 3 interleaved rounds, NS/speed.edn). Work in
+# .tmp/core-clojure/NS. Exit 1 on a failure.
+# Phase 3 (queue 705, SPEC §21.9): the namespaces arbace.core loads (arbace.core.protocols, arbace.instant, arbace.uuid,
+# arbace.java.io) and arbace.test with what it loads (arbace.template, arbace.stacktrace), in load order; a namespace's test
+# files (none, one or more pins) are judged together, and the check runs in .tmp/core-clojure/NS/cwd, the files its probes make
+# there emptied before each side's run.
+# Queue 712 (SPEC §21.12): in each namespace, closures made in loops (loop/recur, a fn's recur, doseq, for, a letfn, a shadowed
+# let, a nested fn), each over one of the namespace's targets, judged against the closure compiler's forms over c2j's target,
+# and the control live-frame (the old capture, a closure over the live frame) found by them, on corejrt.ae and on the twin.
+# Usage: bin/core-kernel clojure-sample [--no-twin] [--bench] [NS ...]
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+twin=1 flags=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --no-twin) twin=0; shift ;;
+    --bench) flags+=(--bench); shift ;;
+    --*) echo "usage: bin/core-kernel clojure-sample [--no-twin] [--bench] [NS ...]" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || set -- arbace.math arbace.string arbace.set arbace.walk cr9.sample arbace.core.protocols arbace.instant arbace.uuid arbace.java.io arbace.template arbace.stacktrace arbace.test
+if [ $twin = 1 ]; then
+  "$root/bin/lib/core/corejrt-build" --ensure || exit 1
+  export ARBACE_HOST_EXE=$root/.tmp/core-corejrt/corejrtrun
+  flags+=(--twin)
+fi
+export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
+# c2j's tests of a member it calls by reflection read go/arbace/jrt here (arbace.c2j.emit's jrt-lacks?, CR9-36)
+export ARBACE_AOT_ROOT=$root
+d=$root/test/core/clojure
+st=0
+for ns in "$@"; do
+  # the namespace's upstream test files, by pin (none: its grid and its controls alone)
+  case $ns in
+    arbace.math|arbace.string|arbace.set|arbace.walk) pins=$d/${ns#arbace.}-test.pin ;;
+    arbace.java.io) pins="$d/test-helper.pin $d/java-io-test.pin" ;;
+    arbace.test) pins="$d/test-test.pin $d/test-fixtures-test.pin" ;;
+    cr9.sample|arbace.core.protocols|arbace.instant|arbace.uuid|arbace.template|arbace.stacktrace) pins= ;;
+    *) echo "clojure-sample: $ns is not one of the namespaces lowered (arbace.math arbace.string arbace.set arbace.walk cr9.sample arbace.core.protocols arbace.instant arbace.uuid arbace.java.io arbace.template arbace.stacktrace arbace.test)" >&2; exit 2 ;;
+  esac
+  w=$root/.tmp/core-clojure/$ns
+  rm -rf "$w"; mkdir -p "$w/cwd"
+  ts= ps=
+  for pin in $pins; do
+    pinv() { sed -n "s/^ *:\{0,1\}{\{0,1\}:$1 \"\([^\"]*\)\".*/\1/p" "$pin" | head -1; }
+    url=$(pinv url) sha=$(pinv sha256)
+    t=$root/.tmp/core-clojure/upstream/$sha.clj
+    if [ "$(sha256sum "$t" 2> "$TMPDIR/clojure-sample.err" | cut -c1-64)" != "$sha" ]; then
+      mkdir -p "${t%/*}"
+      curl -fsSL --max-time 60 -o "$t.part" "$url" || { echo "clojure-sample: the test file not fetched ($url)" >&2; exit 1; }
+      [ "$(sha256sum "$t.part" | cut -c1-64)" = "$sha" ] || { echo "clojure-sample: the test file's sha256 is not its pin's" >&2; exit 1; }
+      mv "$t.part" "$t"
+    fi
+    # a copy in the namespace's own directory: the store's file is never a path the run can write
+    mkdir -p "$w/tests"; cp "$t" "$w/tests/${pin##*/}.clj"; t=$w/tests/${pin##*/}.clj
+    ts=${ts:+$ts,}$t ps=${ps:+$ps,}$pin
+  done
+  path=()
+  [ "$ns" = cr9.sample ] && path=(-p "$d")
+  (cd "$w/cwd" && arbace_tool "${path[@]}" -m arbace.kernel.clojure-check check "$root" "$ns" "${ts:--}" "$w" "${ps:--}" "${flags[@]}") || st=1
+done
+exit $st

@@ -15,16 +15,16 @@
   - the unit is a top-level form per dialect (D7 (a)): a kernel unit (a `(core/unit H)` header and its forms) in a .core file,
     a top-level form in a crop's forms file.
 
-  -main check ROOT          the samples and the edges, the dialects' versions against their definitions, and the negative
-                            controls (each refused with its own message, and not refused with its check stubbed); exit 1 on a
-                            failure
+  -main check ROOT          the samples and the edges, the dialects' versions against their definitions, the tables' entries
+                            against the keys their headers document (SPEC.md §7), and the negative controls (each refused
+                            with its own message, and not refused with its check stubbed); exit 1 on a failure
   -main roundtrip FILE...   each file (or @LIST, a file of paths): text -> bytes -> forms the reader's, bytes -> text the
                             text byte for byte, forms -> bytes the same bytes; a line of sizes and times; exit 1 on a failure
   -main encode FILE OUT     the file's .aeb
   -main print FILE.aeb      the text, byte for byte the encoded file's
   -main verify FILE.aeb...  each decoded (every key and the digest checked) and encoded again to the same bytes
   -main index FILE.aeb      the index: one line a unit (its name, base line, length, by-name key, content key)
-  -main dialects ROOT       the dialects' versions against their definitions (test/core/dialects.edn)"
+  -main dialects ROOT       the dialects' versions against their definitions (test/core/dialects.edn), and the tables' entries"
   (:require [arbace.kernel :as k]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap IdentityHashMap)))
@@ -358,7 +358,7 @@
 
 (def ^:dynamic *stub*
   "The checks a negative control's stubbed run turns off (§8's practice): a set of :unit-key, :digest, :dialect-version,
-  :dialect-known, :order."
+  :dialect-known, :order, :table-keys."
   #{})
 
 (defn- stubbed? [k] (contains? *stub* k))
@@ -406,8 +406,8 @@
 
 (def def-tables-own
   "Tables a dialect's definitions take in only when it has operations there (CR8's boundary dialect, SPEC.md §20), so that a table
-  added later moves no other dialect's SHA-256."
-  ["test/core/bound.edn"])
+  added later moves no other dialect's SHA-256; CR11's operations, SPEC.md §22)."
+  ["test/core/bound.edn" "test/core/cr11.edn"])
 
 (defn read-edn [^String path] (first (k/read-forms (slurp path))))
 
@@ -461,6 +461,62 @@
                   :else [n false (str "its definitions changed with its version " v " unchanged: their SHA-256 is " sha
                                       " (recorded " rec "); raise its version, [" (inc (long v)) " \"" sha "\"]")])))
             (for [c (sort core) :when (not (contains? reg c))] [c false "a core dialect of the tables, not in test/core/dialects.edn"]))))))
+
+;; the tables' entries (queue 721, SPEC.md §7): a :doc with a bare double quote is cut short by the reader, its rest entering
+;; the entry as stray keys and, through dialect-defs, the dialects' SHA-256s
+
+(defn header-keys
+  "The keys a table's header documents for its entries: each line `;;   :KEY ...` (three spaces: under `;; :ops`) of the
+  comment the table's text begins with."
+  [^String text]
+  (set (for [l (take-while #(str/starts-with? % ";;") (str/split-lines text))
+             :let [m (re-find #"^;;   :([a-z][a-z0-9-]*)\s" l)] :when m]
+         (keyword (second m)))))
+
+(defn known-keys
+  "The keys of the core's tables' entries (CR-T1 (a)): the union of the keys every table's header documents, each table read
+  by enc (def-tables, def-tables-own)."
+  [root]
+  (into #{} (mapcat #(header-keys (slurp (str root "/" %)))) (concat def-tables def-tables-own)))
+
+(def string-keys
+  "The keys whose value may be a string, by the headers: :doc (one line) and cstruct.edn's :forms (a description in a string).
+  The rest of a :doc cut short by a bare quote is a string, under a stray key or a known one."
+  #{:doc :forms})
+
+(defn table-problems
+  "A table's entries against the known keys: each entry a map, its keys known keywords, its :doc one string, no other value a
+  string but :forms's. [MESSAGE ...], each naming the table, the entry and the key; the table's text unreadable one message."
+  [^String t ^String text known]
+  (if (stubbed? :table-keys)
+    []
+    (let [m (try (first (k/read-forms text)) (catch Exception e {::unreadable (.getMessage e)}))
+          cut " (a :doc cut short by a bare double quote?)"]
+      (if-let [e (::unreadable m)]
+        [(str t ": not read: " e)]
+        (vec (for [o (:ops m)
+                   p (if-not (map? o)
+                       [(str t ": an entry not a map: " (k/pr-data o))]
+                       (let [nm (k/pr-data (:name o)) ks (sort-by k/pr-data (keys o))]
+                         (concat
+                           (for [kk ks :when (not (contains? known kk))]
+                             (str t ": " nm " has the key " (k/pr-data kk) ", not one the tables' headers document"
+                                  (when-not (keyword? kk) cut)))
+                           (when-not (string? (:doc o)) [(str t ": " nm "'s :doc is not one string: " (k/pr-data (:doc o)))])
+                           (for [kk ks :when (and (contains? known kk) (not (string-keys kk)) (string? (get o kk)))]
+                             (str t ": " nm "'s " (k/pr-data kk) " is a string" cut)))))]
+               p))))))
+
+(defn tables-problems
+  "Every table enc reads (def-tables, def-tables-own) against the known keys: [[TABLE OK DETAIL] ...]."
+  [root]
+  (let [known (known-keys root)]
+    (vec (for [t (concat def-tables def-tables-own)]
+           (let [text (slurp (str root "/" t)) ps (table-problems t text known)]
+             (if (seq ps)
+               [t false (str (first ps) (when (next ps) (str "; and " (dec (count ps)) " more")))]
+               [t true (str (count (:ops (first (k/read-forms text)))) " entries, their keys of the " (count known)
+                            " the headers document, each :doc one string")]))))))
 
 (defn unit-dialects
   "A unit's dialects, [[NAME VERSION] ...] in name order: a kernel unit (a header) the kernel and its operations' prefixes, a
@@ -1300,6 +1356,7 @@
                   [:sample (str/replace f (str root "/") "") (:ok r)
                    (str (:note r) "; " (:units r) " unit(s), " (:layers r) " with a layer; " (:text-bytes r) " bytes of text, " (:enc-bytes r) " encoded")]))
           dps (for [[n ok d] (dialects-problems root)] [:dialect n ok d])
+          tps (for [[t ok d] (tables-problems root)] [:table t ok d])
           dctl (let [ps (dialects-problems root #(if (= % "num") (str (dialect-defs root %) " ") (dialect-defs root %)))
                      hit (some (fn [[n ok d]] (when (and (= n "num") (not ok)) d)) ps)]
                  [:control "dialect-table-changed" (boolean (and hit (str/includes? hit "unchanged")))
@@ -1355,8 +1412,15 @@
               (control "trailing" #(dcd (one (raw-section 0 0 1 0 0))) "trailing bytes in a unit's section" nil)
               (control "unknown-section" #(dcd (let [e (baos)] (put-bytes! e sb) (emit-section! e 3 (byte-array 0)) (.toByteArray e))) "unknown section 3" nil)
               (control "container-version" #(dcd (let [c (aclone sb)] (aset-byte c 4 (unchecked-byte (bit-or (bit-shift-left 2 1) 1))) c))
-                       "container version 2" nil)]]
-      (vec (concat rts dps [dctl tr br pp] (varint-edges) cs)))))
+                       "container version 2" nil)]
+          ;; the tables' controls (queue 721): a bare quote put back in dc.prompt's doc, an unknown key on obj.new
+          known (known-keys root)
+          tjudge (fn [t edit] #(when-let [p (first (table-problems t (edit (slurp (str root "/" t))) known))] (throw (ex-info p {}))))
+          tcs [(control "table-bare-quote" (tjudge "test/core/control.edn" #(str/replace-first % ":tag \\\"python\\\"" ":tag \"python\""))
+                        "test/core/control.edn: dc.prompt has the key python" :table-keys)
+               (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
+                        "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
+      (vec (concat rts dps tps [dctl tr br pp] (varint-edges) cs tcs)))))
 
 (defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
 
@@ -1397,7 +1461,7 @@
                 (println (str "dialects " (k/pr-data (:dialects idx))))
                 (doseq [{:keys [name base-line length key content]} (:entries idx)]
                   (println (str (k/pr-data name) "\t" base-line "\t" length "\t" (hex key) "\t" (if content (hex content) "-")))))
-      "dialects" (let [ps (dialects-problems (second args))]
+      "dialects" (let [ps (concat (dialects-problems (second args)) (tables-problems (second args)))]
                    (doseq [[n ok d] ps] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
                    (when (some #(not (second %)) ps) (System/exit 1)))
       "check" (let [rs (check (second args)) bad (remove #(nth % 2) rs)]
