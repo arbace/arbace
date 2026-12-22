@@ -54,3 +54,18 @@ decidables asked, each ruled as recommended (the questions and answers in .tmp/g
   then deleted from `mac` each with `--force-with-lease` at its bundled tip, and the local ones removed.
 Left for the user: the parts of the nine modules that make no sense on Arbace, as they are measured; the MLIR oracle bundle (data/218)
 on the host Mac when they choose.
+
+## 2026-12-22 05:32 UTC: the rulings pushed; four more decidables ruled
+
+2743cfee3 pushed to GitHub's origin on the user's word ("Yes, then ask decidables"). The four still open, three of them noted on
+2026-12-20 and not asked before, each ruled as recommended (.tmp/gg3/decisions-for-user-1218.md, "RULED 05:32 UTC 2026-12-22"):
+- **C SPEC §10.3, 406's recommendation** (noted by the Mac as not covered by the morning's question, which named only the forms' raw
+  line and 416's gcc's words): a main-file diagnostic stays `LINE: message`, the presumed line with no file name, when `#line` names
+  another file, where gcc writes `FILE:LINE:`: every judge of ci's reads that form as the main file's (dg's `error-line`,
+  `main-file?`); not gcc's `FILE:LINE`.
+- **86** (869, c-static-kept-869-1220 e1c9ea11c): ci folds after the tag what gcc -O0 folds in constant statements, so an undefined
+  call behind `if (0)` and its kin drops and the program links (torture's 20030330-1.c, medce-1.c, c23-unreachable-1.c pass again);
+  until then their rows stay recorded as refused (837's rule); not (a), refusing for good.
+- **82** (J-S4-D10, 866, doc/core/SPEC.md §29.17): the 42 test262 tests with no unit on the core accepted as "refused, no unit" only
+  when the test expects that SyntaxError, as built (ff9ffc288); not (b), counting them equal, or (c), a cause row each.
+- **83** (J-S4-D11): the Wasm shim's js/hello on the core as built, and the shim's whole 45-row corpus on the core as the next step.
