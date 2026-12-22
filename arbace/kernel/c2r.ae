@@ -807,25 +807,185 @@
               (list (:name r) (list :braces :re (:e (conv (v re) P)) :im (:e (conv (v im) P)))))
      :t r :fx false}))
 
+(defn- cx-ops
+  "The part arithmetic of Annex G's products and quotients at the floating part type P (f32, f64, f80), over values: c2r's own
+  operators (binary, negate, f80-rel), each step rounded to P; constants; the tests nan?, inf?, fin?, box (an infinity's sign
+  as 1 or -1, else 0) and neg? (the sign bit, of a zero too), as ci's builder's part-ops and cx-logic (c-complex-1222)."
+  [P]
+  (let [k (fn [d] (if (f80-t? P) (f80-of d nil) (lit d P)))
+        rel (fn [h x y] (if (f80-t? P) (f80-rel h x y) {:e (list h (:e x) (:e y)) :t 'bool}))
+        inf (k Double/POSITIVE_INFINITY) -inf (k Double/NEGATIVE_INFINITY) zero (k 0.0)
+        pick (fn [c x y] {:e (list 'if (:e c) (:e x) (list 'else (:e y))) :t P})
+        inf? (fn [x] {:e (list '|| (:e (rel '== x inf)) (:e (rel '== x -inf))) :t 'bool})]
+    {:k k :rel rel :inf inf :zero zero :pick pick
+     :bin (fn [o x y] (binary o x y P))
+     :neg (fn [x] (negate x P))
+     :abs (fn [x] (pick (rel '< x zero) (negate x P) x))
+     ;; |x| against a constant m, as two comparisons (no if-expression an operand; a NaN false as |NaN|'s)
+     :abs< (fn [x m] {:e (list '&& (:e (rel '< x m)) (:e (rel '> x (negate m P)))) :t 'bool})
+     :abs>= (fn [x m] {:e (list '|| (:e (rel '>= x m)) (:e (rel '<= x (negate m P)))) :t 'bool})
+     :abs> (fn [x m] {:e (list '|| (:e (rel '> x m)) (:e (rel '< x (negate m P)))) :t 'bool})
+     :nan? (fn [x] (rel '!= x x)) :inf? inf?
+     :fin? (fn [x] {:e (list '&& (:e (rel '> x -inf)) (:e (rel '< x inf))) :t 'bool})
+     :box (fn [x] (pick (rel '== x inf) (k 1.0) (pick (rel '== x -inf) (k -1.0) zero)))
+     :neg? (fn [x] {:e (case P
+                         f80 (list (rt! "f80_sgn") (:e x))
+                         f64 (list '< (list 'as (list '.to_bits (:e x)) 'i64) 0)
+                         f32 (list '< (list 'as (list '.to_bits (:e x)) 'i32) 0))
+                    :t 'bool})}))
+
+(defn- cx-annexg
+  "The product or the quotient (h * or /) of a + bi and c + di (values of the part type P, bound) at the complex Rust type r as
+  gcc 15.2 computes them (doc/c/SPEC.md §11.2's rule, written out for cgo and c2r; ci's cx-mul and cx-div; item 481), a block
+  of its own mutable copies of the parts: a product's four products and two sums in P, then C23 G.5.2.1's recovery where both
+  parts are NaN (an operand with an infinite part boxed, every NaN left 0, the sums again times infinity, where an operand or a
+  product is infinite); a float's quotient in double by the textbook formula, rounded once; a double's and a long double's by
+  R. L. Smith's method with M. Baudin and R. L. Smith's scaling (the larger divisor part h past max / 2: every part halved;
+  below epsilon, or a dividend part below the least normal with the other and h below max / 2 * epsilon: every part times 1 /
+  epsilon; the ratio below the least normal: the products reordered); then G.5.2.2's recovery (a divisor 0, an infinite
+  dividend, an infinite divisor). C2R_FAULT cplx-mul: a product's real part ac + bd; cx-recover: no recovery; cx-div-textbook:
+  every quotient by the textbook formula in P, no scaling."
+  [h A B C D r]
+  (let [P (:cplx r)
+        {:keys [k rel inf zero pick bin abs abs< abs>= abs> nan? inf? fin? box neg?]} (cx-ops P)
+        [a b c d x y] (mapv fresh! ["ca" "cb" "cc" "cd" "cx" "cy"])
+        v (fn [sym] {:e sym :t P})
+        [Av Bv Cv Dv X Y] (map v [a b c d x y])
+        m* (fn [p q] (bin '* p q)) p* (fn [p q] (bin '+ p q)) s* (fn [p q] (bin '- p q)) d* (fn [p q] (bin '/ p q))
+        tf (fn [& cs] (reduce (fn [p q] {:e (list '|| (:e p) (:e q)) :t 'bool}) cs))
+        ta (fn [& cs] (reduce (fn [p q] {:e (list '&& (:e p) (:e q)) :t 'bool}) cs))
+        nt (fn [p] {:e (list '! (:e p)) :t 'bool})
+        mut (fn [sym val] (list 'let (list :has (list 'mut sym) (ty-form P)) (:e val)))
+        set (fn [sym val] (list '= sym (:e val)))
+        when* (fn [cnd then & [els]] (apply list (concat (list 'if (:e cnd)) then (when (seq els) [(apply list 'else els)]))))
+        recover? (not (fault? "cx-recover"))
+        body
+        (if (= h '*)
+          (let [[ac bd ad bc] (mapv fresh! ["ac" "bd" "ad" "bc"])
+                [ACv BDv ADv BCv] (map v [ac bd ad bc])
+                rc (fresh! "re")
+                again [(set x (m* inf (s* (m* Av Cv) (m* Bv Dv)))) (set y (m* inf (p* (m* Av Dv) (m* Bv Cv))))]
+                zero-nan (fn [s] (set s (pick (nan? (v s)) zero (v s))))]
+            (concat
+             [(list 'let ac (:e (m* Av Cv))) (list 'let bd (:e (m* Bv Dv))) (list 'let ad (:e (m* Av Dv))) (list 'let bc (:e (m* Bv Cv)))
+              (mut x (if (fault? "cplx-mul") (p* ACv BDv) (s* ACv BDv))) (mut y (p* ADv BCv))]
+             (when recover?
+               [(when* (ta (nan? X) (nan? Y))
+                       [(list 'let rc (:e (tf (inf? Av) (inf? Bv) (inf? Cv) (inf? Dv) (inf? ACv) (inf? BDv) (inf? ADv) (inf? BCv))))
+                        (when* (tf (inf? Av) (inf? Bv)) [(set a (box Av)) (set b (box Bv))])
+                        (when* (tf (inf? Cv) (inf? Dv)) [(set c (box Cv)) (set d (box Dv))])
+                        (when* {:e rc :t 'bool} (concat (map zero-nan [a b c d]) again))])])))
+          (let [quot
+                (cond
+                  (= 'f32 P)
+                  (let [w (fn [p] (conv p 'f64))
+                        db (fn [o p q] (binary o p q 'f64))
+                        den (fresh! "den") DEN {:e den :t 'f64}]
+                    [(list 'let den (:e (db '+ (db '* (w Cv) (w Cv)) (db '* (w Dv) (w Dv)))))
+                     (set x (conv (db '/ (db '+ (db '* (w Av) (w Cv)) (db '* (w Bv) (w Dv))) DEN) 'f32))
+                     (set y (conv (db '/ (db '- (db '* (w Bv) (w Cv)) (db '* (w Av) (w Dv))) DEN) 'f32))])
+                  (fault? "cx-div-textbook")
+                  (let [den (fresh! "den") DEN (v den)]
+                    [(list 'let den (:e (p* (m* Cv Cv) (m* Dv Dv))))
+                     (set x (d* (p* (m* Av Cv) (m* Bv Dv)) DEN))
+                     (set y (d* (s* (m* Bv Cv) (m* Av Dv)) DEN))])
+                  :else
+                  (let [[ma mb] (mapv fresh! ["ma" "mb"])
+                        [rmin eps big inveps big-eps]
+                        (if (f80-t? P)
+                          (map #(f80-lit (BigInteger. ^String % 16))
+                               ["18000000000000000" "3fc08000000000000000" "7ffdffffffffffffffff" "403e8000000000000000" "7fbeffffffffffffffff"])
+                          [(k Double/MIN_NORMAL) (k (Math/ulp 1.0)) (k (/ Double/MAX_VALUE 2)) (k (/ 1.0 (Math/ulp 1.0)))
+                           (k (* (/ Double/MAX_VALUE 2) (Math/ulp 1.0)))])
+                        scale (fn [f] (map #(set % (m* (v %) f)) [a b c d]))
+                        half (fn [lo hi num-x num-y alt-x alt-y]
+                               (let [q (fresh! "q") t (fresh! "t") R (v q) T (v t) H (v hi) L (v lo)
+                                     small? (fn [p o] (ta (abs< p rmin) (abs< o big-eps) (abs< H big-eps)))]
+                                 [(when* (abs>= H big) (scale (k 0.5)))
+                                  (when* (abs< H eps) (scale inveps)
+                                         [(when* (tf (small? Av Bv) (small? Bv Av)) (scale inveps))])
+                                  (list 'let q (:e (d* L H)))
+                                  (list 'let t (:e (p* (m* L R) H)))
+                                  (when* (abs> R rmin)
+                                         [(set x (d* (num-x R) T)) (set y (d* (num-y R) T))]
+                                         [(set x (d* (alt-x L H) T)) (set y (d* (alt-y L H) T))])]))]
+                    [(list 'let ma (:e (abs Cv))) (list 'let mb (:e (abs Dv)))
+                     (when* (rel '< (v ma) (v mb))
+                            (half c d
+                                  (fn [R] (p* (m* Av R) Bv)) (fn [R] (s* (m* Bv R) Av))
+                                  (fn [L H] (p* (m* L (d* Av H)) Bv)) (fn [L H] (s* (m* L (d* Bv H)) Av)))
+                            (half d c
+                                  (fn [R] (p* (m* Bv R) Av)) (fn [R] (s* Bv (m* Av R)))
+                                  (fn [L H] (p* (m* L (d* Bv H)) Av)) (fn [L H] (s* Bv (m* L (d* Av H))))))]))
+                nx (fn [] (p* (m* Av Cv) (m* Bv Dv))) ny (fn [] (s* (m* Bv Cv) (m* Av Dv)))
+                signed-box (fn [s] (set s (pick (inf? (v s)) (box (v s)) (pick (neg? (v s)) (k -0.0) zero))))]
+            (concat
+             [(mut x zero) (mut y zero)]
+             quot
+             (when recover?
+               [(when* (ta (nan? X) (nan? Y))
+                       [(when* (ta (rel '== Cv zero) (rel '== Dv zero) (tf (nt (nan? Av)) (nt (nan? Bv))))
+                               ;; a divisor 0: the infinity of its real part's sign (1 / c)
+                               [(set x (m* (d* (k 1.0) Cv) Av)) (set y (m* (d* (k 1.0) Cv) Bv))]
+                               [(when* (ta (tf (inf? Av) (inf? Bv)) (fin? Cv) (fin? Dv))
+                                       [(set a (box Av)) (set b (box Bv)) (set x (m* inf (nx))) (set y (m* inf (ny)))]
+                                       [(when* (ta (tf (inf? Cv) (inf? Dv)) (fin? Av) (fin? Bv))
+                                               [(signed-box c) (signed-box d) (set x (m* zero (nx))) (set y (m* zero (ny)))])])])])]))))]
+    {:e (apply list 'do (concat [(mut a A) (mut b B) (mut c C) (mut d D)] body [(list (:name r) (list :braces :re x :im y))]))
+     :t r :fx false}))
+
 (defn- cplx-bin
-  "A complex operator h over x and y at the complex Rust type r (ci's carith): + and - by parts; * as (ac - bd) + (ad + bc)i;
-  / of floating parts as ((ac + bd) + (bc - ad)i) / (cc + dd), of integer parts gcc's wide method (cplx-idiv)."
+  "A complex operator h over x and y at the complex Rust type r, as ci's carith (c-complex-1222; item 481). Integer parts: +
+  and - by parts, * as (ac - bd) + (ad + bc)i, / gcc's wide method (cplx-idiv), a real operand converted to r (its 0 changes
+  nothing there). Floating parts: a real operand stays real (c-typeck.cc's build_binary_op), converted to the part type: + and
+  - its real part alone (r - z's imaginary part negated), * each part, z / r each part, r / z the quotient of r + 0i; two
+  complex operands + and - by parts, * and / Annex G's (cx-annexg). C2R_FAULT cx-real-complex: a real operand converted to r,
+  its imaginary part 0 (818-D2's rule before item 481)."
   [h x y r]
   (let [P (:cplx r)
         bn (fn [o p q] (binary o p q P))]
-    (cplx-bound [(conv x r) (conv y r)]
-      (fn [A B C D]
-        (if (and (= h '/) (int-t? P))
-          (cplx-idiv A B C D r)
-        (let [[re im] (case h
-                        + [(bn '+ A C) (bn '+ B D)]
-                        - [(bn '- A C) (bn '- B D)]
-                        ;; C2R_FAULT cplx-mul: the real part ac + bd
-                        * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
-                        / (let [den (bn '+ (bn '* C C) (bn '* D D))]
-                            [(bn '/ (bn '+ (bn '* A C) (bn '* B D)) den) (bn '/ (bn '- (bn '* B C) (bn '* A D)) den)])
-                        (machine! :wide (str "the operator " h " on complex operands")))]
-          (cplx-lit r re im)))))))
+    (if (or (int-t? P) (fault? "cx-real-complex"))
+      (cplx-bound [(conv x r) (conv y r)]
+        (fn [A B C D]
+          (cond
+            (and (= h '/) (int-t? P)) (cplx-idiv A B C D r)
+            (and (#{'* '/} h) (not (int-t? P))) (cx-annexg h A B C D r)
+            :else
+            (let [[re im] (case h
+                            + [(bn '+ A C) (bn '+ B D)]
+                            - [(bn '- A C) (bn '- B D)]
+                            ;; C2R_FAULT cplx-mul: the real part ac + bd
+                            * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
+                            (machine! :wide (str "the operator " h " on complex operands")))]
+              (cplx-lit r re im)))))
+      (let [real (fn [v] (if (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v) v))
+            x (real x) y (real y)
+            ca (cplx-t? (:t x)) cb (cplx-t? (:t y))
+            ;; each operand bound once, in order (a constant's parts as they are), a real one converted to the part type
+            bind (fn [v c?]
+                   (let [v (if c? (conv v r) (conv v P))]
+                     (cond (and c? (:cconst v)) [nil (:parts v)]
+                           c? (let [z (fresh! "z")] [(list 'let z (:e v)) (cplx-parts z r) (:fx v)])
+                           (or (some? (:c v)) (:c80 v)) [nil [v nil]]
+                           :else (let [z (fresh! "r")] [(list 'let z (:e v)) [{:e z :t P} nil] (:fx v)]))))
+            [la [A B] fa] (bind x ca)
+            [lb [C D] fb] (bind y cb)
+            res (case h
+                  (+ -) (cplx-lit r (bn h A C) (cond (nil? D) B
+                                                     (nil? B) (if (= h '+) D (negate D P))
+                                                     :else (bn h B D)))
+                  * (cond (nil? D) (cplx-lit r (bn '* A C) (bn '* B C))
+                          (nil? B) (cplx-lit r (bn '* A C) (bn '* A D))
+                          :else (cx-annexg '* A B C D r))
+                  / (cond (nil? D) (cplx-lit r (bn '/ A C) (bn '/ B C))
+                          (nil? B) (cx-annexg '/ A (if (f80-t? P) f80-zero (lit 0.0 P)) C D r)
+                          :else (cx-annexg '/ A B C D r))
+                  (machine! :wide (str "the operator " h " on complex operands")))
+            lets (remove nil? [la lb])]
+        (if (empty? lets)
+          res
+          (-> (assoc res :e (apply list 'do (concat lets [(:e res)])) :fx (boolean (or (:fx res) fa fb)))
+              (dissoc :cconst :parts)))))))
 
 (defn- cplx-unary
   "- (both parts negated), ~ (GNU's conjugate: the imaginary part negated) or + of the complex x of Rust type r."
@@ -1774,12 +1934,14 @@
               ;; a vector's compound assignment (v op= x): lane by lane, a scalar broadcast (vec-binary)
               (vec-t? rt) (vec-binary oh cur (or v (lit 1 'i32)) rt)
               ;; ++ and -- of a complex value (queue 887's fix round, the review's finding 4: no :c.op-type there): ci's
-              ;; builder's incdec, the value plus a complex delta (1 or -1, 0i) at its own type, each part wrapping (cplx-bin);
-              ;; gcc's build_unary_op steps the real part alone, the same but for an imaginary -0.0 (+0.0 in ci's sum).
+              ;; builder's incdec, the value plus a delta (1 or -1) at its own type, each part wrapping (cplx-bin); gcc's
+              ;; build_unary_op steps the real part alone (an imaginary -0.0 kept, as ci's since c-complex-1222).
               ;; C2R_FAULT cplx-incdec: the delta on the imaginary part
               (and (cplx-t? rt) (nil? v) (#{'inc! 'dec! 'pre-inc! 'pre-dec!} h))
               (let [P (:cplx rt) d (conv (lit (if (#{'inc! 'pre-inc!} h) 1 -1) 'i32) P) z (conv (lit 0 'i32) P)]
-                (binary '+ (conv cur rt) (if (fault? "cplx-incdec") (cplx-lit rt z d) (cplx-lit rt d z)) rt))
+                ;; item 481: the delta real (ci's carith since c-complex-1222: an imaginary -0 kept), complex where the parts are
+                ;; integers (icarith's, the 0 changing nothing)
+                (binary '+ (conv cur rt) (cond (fault? "cplx-incdec") (cplx-lit rt z d) (int-t? P) (cplx-lit rt d z) :else d) rt))
               :else
               (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (or (float-t? rt) (f80-t? rt)) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
                     one (if (f80-t? ot) (f80-of 1 nil) (lit (if (float-t? ot) 1.0 1) ot))
@@ -2539,6 +2701,21 @@
               (and (int-t? t) (integer? v)) (lit (wrap-n v t) t)
               :else nil)))))
 
+(defn- cplx-folded
+  "c-complex-1222 (item 481): a product or a quotient of complex constants with floating parts as the checker folds it (:cv,
+  complex-arith-cv: each part correctly rounded, MPC's; a long double part's exact :ld), as ci's builder takes it: both parts,
+  no effect; nil else (one that overflows or divides by 0 has none: computed at run time). C2R_FAULT cx-fold-run: computed
+  at run time."
+  [a r fx]
+  (let [cv (cs/undatum (:cv (cs/undatum (:c.res a)))) P (:cplx r)
+        num (fn [p] (cs/undatum (:v (cs/undatum p))))]
+    (when (and (not fx) (not (fault? "cx-fold-run")) (not (int-t? P)) (sequential? cv) (= 2 (count cv)) (every? #(number? (num %)) cv))
+      (let [part (fn [p] (let [v (num p) ld (cs/undatum (:ld (cs/undatum p)))]
+                           (if (f80-t? P)
+                             (f80-of v (when (instance? java.math.BigDecimal ld) ld))
+                             (lit (if (= 'f32 P) (double (unchecked-float (double v))) (double v)) P))))]
+        (cplx-lit r (part (first cv)) (part (second cv)))))))
+
 (defn- cmp-value [h x y a]
   (let [ot (scalar-t (or (:c.op-type a) (:c.type a)))
         x (to-int x ot) y (to-int y ot)]
@@ -2661,6 +2838,11 @@
                      ;; item 423: a cast to `va_list *` as written (pr64979's `(va_list *) (void *) &ap`) a *mut VaList (818-D5),
                      ;; not a pointer to `struct __va_list_tag[1]` (after-tag 276's type)
                      (va-ptr-tag? (get (:c.data a) 1)) (conv v va-ptr-t)
+                     ;; item 481: a real operand made complex by the usual conversions keeps its real value beside (:real-op,
+                     ;; valid while the form is this one's: :real-e), which a complex operator of floating parts takes instead
+                     ;; (cplx-bin: a real operand stays real, ci's carith)
+                     (and (:implicit a) (cplx-t? (scalar-t (:c.type a))) (not (cplx-t? (:t v))) (not (int-t? (:cplx (scalar-t (:c.type a))))))
+                     (let [r (conv v (scalar-t (:c.type a)))] (assoc r :real-op v :real-e (:e r)))
                      :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
       "num.arith" (let [[x y] args
                         h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
@@ -2671,6 +2853,7 @@
                           ;; 836; item 481), else its double (res-ld)
                           ;; C2R_FAULT f80-fold: computed at run time (each step rounded once to 64 bits)
                           (and (f80-t? t) (number? (cs/undatum (:value a))) (not (fault? "f80-fold"))) (f80-of (cs/undatum (:value a)) (res-ld a))
+                          (and (cplx-t? t) (#{'* '/} h) (cplx-folded a t (fx x y))) (cplx-folded a t (fx x y))
                           :else (binary h x y t)))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)

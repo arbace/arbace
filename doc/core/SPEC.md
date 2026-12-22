@@ -5418,7 +5418,22 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    `f80_to_u128`); 864's `f80-i128-wrap` is retired with the saturation it mutated.
 4. **fabs and signbit of a long double** are bit operations on the sign (queue 840 in ci: IEEE 754's abs), `-0`'s and a
    NaN's too. Control `f80-fabs-cmp` (818-D1's comparisons: `fabs nz` keeps its sign).
-5. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
+5. **`_Complex` of floating parts** (818-D2 amended, doc/c/SPEC.md §11.2's rule for another back end, ci's `carith`, `cx-mul`,
+   `cx-div`): a real operand stays real (converted to the part type: + and - its real part alone, r - z's imaginary part
+   negated, * and z / r each part, r / z the quotient of r + 0i); ++ and -- a real delta; a product and a quotient of two
+   complex operands Annex G's (`cx-annexg`, an inline block of mutable copies): the product's recovery (G.5.2.1), a float's
+   quotient in double rounded once, a double's and a long double's by Smith's method with Baudin and Smith's scaling
+   (thresholds max / 2, the least normal, epsilon, max / 2 * epsilon: f64's and x87's bits), the quotient's recovery
+   (G.5.2.2); a product or a quotient of constants the checker's MPC-rounded parts (`:cv`, `cplx-folded`) where it has both
+   and no operand has an effect. Integer parts keep icarith's formulas and `cplx-idiv`. Fixtures: c2r-complex.c (its `1/0`
+   now `inf -nan`; new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
+   c2r-sample's list (52 rows of gcc's bits, status 0 when all hold). Controls `cx-real-complex` (a real operand complex with
+   0i), `cx-recover` (no recovery), `cx-div-textbook` (no Smith, no scaling: complex-bits-run.c) and `cx-fold-run` (constants
+   at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r): the
+   operands' order exception (gcc's `tree_swap_operands_p`: a left operand naming a variable of the operation's type read
+   after the right one), `_Complex _Float16` (refused `c2r-wide` as before), and `__builtin_complex` (complex-mixed-run.c:
+   not yet, `builtin: __builtin_complex`).
+6. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
    run), -O2's and ci's 1; C asks only for a nonzero value.
 
 ## 16. CR6: the binary encoding and keys per unit

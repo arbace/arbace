@@ -1,5 +1,7 @@
 /* c2r's _Complex (queue 818, 818-D2): a complex value a #[repr(C)] struct of its two parts, its operators ci's builder's
-   (gcc -O0's formulas, the parts in their type: float's rounded to float, long double's x87, an integer part wrapping),
+   (gcc 15.2's since c-complex-1222 and item 481: a real operand stays real, products and quotients Annex G's, a product or a
+   quotient of constants folded, each part correctly rounded; the parts in their type: float's rounded to float, long
+   double's x87, an integer part wrapping),
    GNU's __real__, __imag__ (lvalues too) and ~ (the conjugate), GNU's complex integer types, musl's creal, cimag and conj
    inline, a struct's and an array's member, a static's constant, the program's own functions and its own `...`. Each part
    prints through double or long long: printf's `...` takes no complex value (refused c2r-wide by name). */
@@ -38,7 +40,7 @@ int main(void) {
   show("~z", ~z);
   show("conj", conj(w));
   show("unit", unit);
-  show("1/0", 1.0 / (0.0 + 0.0i));          /* ci's naive formula: NaN parts, not __divdc3's infinity */
+  show("1/0", 1.0 / (0.0 + 0.0i));          /* Annex G's (gcc's __divdc3): a divisor 0 gives inf, inf * 0 x86's NaN */
 
   float _Complex f = (float _Complex)w / 3;
   show("f", f);
@@ -75,5 +77,18 @@ int main(void) {
   show("p.w0", p.w[0]);
   show("p.w1", p.w[1]);
   show("sum", sum(3, z, w, (double _Complex)2.5));
+
+  /* item 481: a real operand stays real (gcc's c-typeck.cc build_binary_op): no imaginary 0 beside an infinity or a -0; a
+     product and a quotient of constants folded as gcc folds them (MPC's, each part correctly rounded) */
+  volatile double vinf = __builtin_inf(), vnz = -0.0;
+  double _Complex zi = vinf + 1.0i, zn = 3.0;
+  __imag__ zn = vnz;
+  show("zi*2", zi * 2);
+  show("2*zi", 2 * zi);
+  show("zi/2", zi / 2);
+  show("zn+1", zn + 1.0);
+  show("zn-1", zn - 1.0);
+  show("cfold", (1.1 + 2.2i) * (3.3 + 4.7i));
+  show("cquo", (1.1 + 2.2i) / (3.3 + 4.7i));
   return 0;
 }
