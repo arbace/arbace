@@ -2827,6 +2827,8 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
     (crt's fixxfti, fixunsxfti, fistu64f): a < 0 ? -fixuns(-a) : fixuns(a); fixuns: the high word (UDItype)(a / 2^64), the
     rest's low word added. An unsupported encoding (an unordered compare) gives 8000000000000000 in both words, +infinity 0,
     0, each with FE_INVALID; 1.0 raises FE_INEXACT (its high word's conversion of 2^-64).
+    From 2^128 on (c-byval-1222, its merge's review), the low word's x - 2^63 is rounded by the x87: FE_INEXACT beside
+    FE_INVALID (`fistu64f` subtracts by qAddSub for its flag); 2^128 and -LDBL_MAX are the fixture's values 8 and 9.
   - `(_Float128)x` and `(_Float16)x`: __extendxftf2 and __truncxfhf2 read x87's bits as they stand, the integer bit unread
     (crt's qunraw): a pseudo-infinity an infinity, a pseudo-NaN a NaN of its fraction (FE_INVALID when its quiet bit is
     clear), an unnormal or a pseudo-zero the normal value of its exponent, a pseudo-denormal zero. x87 to double and float
@@ -2836,7 +2838,7 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
     bytes do not cover it.
   - The fixture test/core/kernel/native-x87u2.{c,nodes,core,out}: x87u2.c, its .out gcc's lines less lflag and ulflag (the
     flags of the conversions to long and unsigned long, item 476's, printed for gcc alone). At 32b898e53 crt differed on 35
-    of its 160 lines.
+    of its 160 lines (200 since c-byval-1222).
 
 **Item 453: the stress at yields and wide copies.** `--native-stack-move` (§23.8) moved Go's stack after each step only. A
 yield returned to the code after its Gosched, and a wide copy after its copy back, with no move, so an area on the stack

@@ -20646,7 +20646,7 @@ A known call of another number of arguments needs no mutant: Go's own compiler r
 
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
 `any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
-`test/core/kernel/managed-refused.edn`: seventeen units, one a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+`test/core/kernel/managed-refused.edn`: a unit a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
 way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
 (`coremanaged.Traps`); it was a Go panic.
 
@@ -20691,6 +20691,137 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
   to be integers held as Go's `int` (the unit's `num.*` operations say which) are the next step for speed, **not built**.
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
+
+### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+
+Written before the code; 32.23 says what was built.
+
+**What is different.** Scheme's and OCaml's units are structured (`scf.*`), so the walk splits a tree. Python's unit (§26) is already a
+graph: a region of blocks ended by `cf.br` and `cf.cond-br`, an exception table's rows as `dc.prompt`s whose `:succ` is a handler's block, and values
+that wait across blocks on what was the bytecode's stack. Nothing is left to split by continuation functions: a block is a Go label. So the
+third crop does not go through `arbace.kernel.managedc`'s walk but through a second one beside it, **`arbace.kernel.managedc.graph`: the walk of
+a region of blocks**, over the same emitter, mutants, keys, refusals and package writer. It names no crop: any unit read from a machine
+with a stack and an exception table has this shape (`.class` files' too). A target gives it an operation at a time.
+
+**The strategy is `:frames`, and the frame is pyi's.** A code object becomes one Go function of pyi's `NativeFunc` type, `func(t, f) (value, error)`,
+entered by the machine at `f.PC`, as its own AOT's functions and the evaluator's are.
+
+| where | what is there |
+|---|---|
+| the frame, always | the locals (`f.Fast`), the cells, `f.Lasti` (the instruction running: the line). `sys._getframe`, `f_locals`, tracebacks and closures read them at any moment |
+| the frame, only while it waits | the values waiting on the stack, laid out as pyi's loop has them, and `f.PC`: written when the function is left at a point where it will be entered again |
+| Go variables | the waiting values otherwise, across blocks: the value at depth K is the variable `sK`, so a branch moves nothing when both sides agree on the layout; the test's answer, the error |
+
+The function is left and entered again at four kinds of points, each an entry of the switch on `f.PC`: a call that goes the stack's way, a
+yield, a handler that pyi's loop unwound to, a frame handed over while tracing. At each the frame is exactly what pyi's loop would have, so a
+frame may change hands there in both directions. That is what keeps tracing's class pyi's: at a block's start and after a call the
+function looks at `AotTracing` and gives the frame to the loop.
+
+- **`:unwind :result`.** An operation that may raise gives `(value, error)`, and an error is a jump. With a handler (the prompt the operation's block is in) it
+  goes to a stub that asks pyi for the exception (`AotHandle`: the context chained, the traceback's entry added, what the loop does before a
+  handler), puts it and the row's lasti above the prompt's depth, and jumps to the handler's block: a `try` costs nothing until it raises and
+  raising to a handler of the same function never leaves it. Without a handler, or with a tool watching, the values are written back and the
+  error is returned; the loop then unwinds as for any frame. A **tried handler is a block**, no function.
+- **A test that is a control point.** `__bool__`, `__eq__` and `__lt__` may run Python, but pyi runs a slot's method as a nested call of Go
+  (`cdepth` counts it, as CPython's C recursion does), so a frame never has to wait inside a test. The entry is therefore `:test`, statements
+  and a condition with an error's edge, and not a split. A `:bool` or `:not` whose one use is the branch after it is the branch's test: no bool object.
+- **Calls.** `core.call-indirect {:apply :python}` takes the callable and its arguments from Go variables to `AotCallV`; `:kw K` is the index of the keywords' names, which
+  the runtime binds. It runs a compiled callee inside this Go call, up to a bound of nested ones, and answers `AotStackCall` otherwise: then the
+  values are written back, the callee's frame is pushed and the function left, entered again after the call. A method taken and called in
+  one block (`getattr`, used once, as the callee) is `AotLoadMethodV` and `AotCallMethodV`: no bound method unless the frame is given away in between, when
+  one is made. A call with a star (`:spread`) always writes the frame first: its callee is known only after the arguments are unpacked.
+- **Generators and coroutines: a split, not a goroutine.** A yield writes the waiting values back, sets the PC after it and returns the value;
+  the next entry goes on there. pyi's generator is a frame already: `gi_frame`, `throw`, `close`, `gi_yieldfrom` and the finalizer read it while it waits,
+  which a goroutine's Go stack would hide, and a goroutine costs two switches a value and leaks when a generator is dropped half way.
+  An exception thrown in enters at the yield itself.
+- **The line** is `f.Lasti`, stored before each instruction that may raise, call or be seen: an event as `:slot` was for OCaml, but one store and no leave. A
+  traceback's entry and a caller's `f_lineno` are read from it. An instruction that can do neither (a constant, a move) stores nothing; an unbound local stores it on its error's way.
+  Two cannot raise and store it all the same, since they may run Python that looks at its caller: `pop`, which closes the generator of a loop that is left (its
+  `finally`), and `make-function` (a watcher of new functions). The rest without a store were looked through one by one: none calls back.
+- **Tracing** is looked at at a block's start and after a call. A tool set *inside an operator, a test or an attribute* (an `__add__` that calls
+  `sys.settrace`) is therefore seen at the next of the two, and the `line` events between are lost; pyi's loop has them. pyi's own AOT loses
+  more: it looks after a call and at a jump's target, not at the block a test falls into. A look after every operator would be a load and a branch each for a program that no one writes: a difference, stated here.
+- **`finally` and `with`** need nothing: the bytecode has the body of a `finally` twice, on the way through and in a handler that raises again, and `with`'s exit is
+  two operations. What they rest on is that no exception's edge is lost.
+
+**The instructions.** One table, unit's operation to runtime call, in the target (`arbace.kernel.managedc.python`): the instruction is decoded from the
+operation by §26.2's table read backwards, so an attribute no entry has is refused by name. The runtime calls are those pyi exports by
+value (CR11-P-D9). The instructions §31.8 gave the evaluator are not written again: their functions (`go/arbace/corepy/own.ae`) become exported, and the
+compiled code puts their operands on the frame's stack, calls, and takes the results.
+
+**The judge.** 32.9's: the essential list's 21 programs, compiled, against CPython's records; the run sample; the speed program. As in the
+evaluator's runs a program's own module is what is compiled, the stdlib's modules stay on pyi's loop; every code object of the module must
+have its compiled function (pyi's own count at the load), and those that ran compiled are counted as they first run (`corepy.Logged`, the log's `ran`
+lines): the difference is what the program never calls, or calls only while a tool watches.
+
+### 32.21 Decisions (Python; not ruled, what is built carries the recommendation)
+
+**DECISION MC-15: the walk for a graph.** (a) **A second walk, `managedc.graph`, beside the structured one, sharing the emitter and the interface's
+ideas**; (b) the graph made structured first (a loop over a switch, or a relooper), then 32.4's walk: every `sK` a cell or a frame's slot, and handlers
+that enter loops from the side need copies of blocks; (c) cf's blocks as continuation functions of the walk: a call a branch. *Recommended: (a).*
+
+**DECISION MC-16: a handler in the same function.** (a) **Jumped to, after `AotHandle` does what pyi's loop does at a handler**; (b) always
+returned to the loop, which enters the function again at the handler: no line written twice (about ten are), and a `try` in a loop costs a write-back, a
+return and an entry each time. *Recommended: (a).*
+
+**DECISION MC-17: generators.** (a) **A split at each yield over pyi's frame**; (b) a goroutine, as Scheme's `dc.*` prompts. *Recommended: (a).*
+
+**DECISION MC-18: locals.** (a) **In the frame, always**; (b) in Go variables, written back at calls: any call may reach `sys._getframe`,
+`locals()` or a debugger, so nearly every instruction would write them back. *Recommended: (a)*, (b) for a local a proof shows no call can see.
+
+### 32.22 The controls (Python)
+
+`bin/lib/core/managed-python sample`: the refusals (`managed-refused.edn`'s `:python` units, eight); `python_run_sample`, `python_run_own`,
+`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs with its
+compiled function and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `drop-edge` | an error inside a `try` is not looked at | an `except` that is not entered |
+| `skip-handler` | an exception leaves the frame past its handlers | a `finally` that does not run |
+| `lose-value` | a yield writes None for the lowest waiting value | a generator's list whose parts waited over a yield |
+| `swap-args` | a call's first two arguments in the wrong order | the first call of two |
+| `swap-keywords` | a call's keywords' names in the wrong order | `f(1, c=3, b=4)` |
+| `no-poll` | the breaker not looked at at a loop's turn | a signal in `while True: pass`: the loop never ends |
+| `no-test-line` | a test stores no line | a `__bool__` that reads its caller's line |
+| `no-drop-line` | a dropped value stores no line | a generator closed by `break` and by `return`, its `finally` reading its caller's line |
+| `no-call-look` | tracing not looked at after a call | a tool set by a call in a function without a branch: its lines' events |
+| `no-block-look` | tracing not looked at at a block's start | a tool set inside `a + 1`, then a branch: the lines after it |
+
+The last five are the non-author review's: each fault was one no program of the first list showed, and `no-drop-line` was the compiler as it stood.
+`managed_python` is also run by **pyi's own AOT** (`managed-python`'s `mp_aot`: in pycore's module, without the C libraries' packages) against pyi's loop, which found two
+faults of `arbace.python.aot`, mended with it: the same missing line, and a method's pair left as two values in a frame that goes to pyi's loop
+(`x.m(enable_trace())`: "object is not callable"). The pair is now one value there, `AotBindMethod`'s, and no pair waits over an instruction of `AotExec`'s.
+
+`bin/lib/core/managed-python essential` judges the essential list by CPython's records.
+
+### 32.23 As built (Python)
+
+amd64; the host shared with other agents' runs (load about 28 to 45).
+
+- **Whole**: the walk of blocks (`managedc.graph`, 298 lines), the target (335), ten lines of the machine's steps beside pyi's (`py/aot_unit.go`), §31.8's 32 instructions
+  called where they are. `bin/core-kernel managed-compile python [run|essential|sample|speed]`.
+- **Compiled, nothing run**: of the 29 units py-own-1222 left in its store, 28; the other is §26's probe of a stack changed below its
+  prompt's depth, refused by name as it must be.
+- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status; of their own 278 code objects 277 ran compiled,
+  counted at each one's first run (the other is never called), no fallback to pyi. The four fixtures as pyi's loop: 23 of 23 code
+  objects ran, 85 of 90, 50 of 55 and 1 of 1; in `managed_python` 23 frames go to the loop, counted: the ones a tool set by
+  `sys.settrace` watches. The ten mutants are found. `managed_python` by pyi's own AOT is pyi's loop's output too, but for the row
+  32.20 names.
+- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds, load 25:
+
+| | compiled | the evaluator | pyi's loop | pyi's own AOT |
+|---|---:|---:|---:|---:|
+| the program | 429 | 697 | 515 | 427 |
+| an empty program (the start) | 93 | 80 | 93 | 102 |
+
+  Without the start: 0.54 of the evaluator's time, 0.80 of the loop's, 1.03 of pyi's own AOT's. The essential list's programs are
+  nearly all start and measure nothing.
+- **No specialisation** (int, float, a list's index): the essential list asks for none. Every operation is pyi's generic function, so
+  that is where a next step for speed would look; no profile was taken.
+- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with a code object
+  the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
+- **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
@@ -21237,6 +21368,137 @@ dialect's to change, not the pass's: there is no wide slot, and no operation fro
 
 Not built: a wide slot, a bit cast, a parameter in memory made a slot, a copy or clearing of a struct split into its fields (each of
 these keeps functions out of `promote`), values shared between a loop's turns, stores dropped from memory.
+
+## 35. MLIR's standard dialects on the flat dialect
+
+The kernel borrows MLIR's shape (CRS1 (c), CRS2 (b)), and §1's units hold MLIR's forms, but no MLIR program ran on the core:
+mliri evaluates the standard dialects on its own and m2g compiles them on its own. C, C++, LLVM IR and Rust share §10's flat
+hub. `arbace.kernel.mlirflat` lowers an MLIR module's standard dialects to that hub: a unit in (the module's operations, §1), a
+flat unit out (§13's fragment unit, each function one `flat` region), linked with musl's fragments as C's are and run on CR3's
+evaluator (§12), then by the native back ends, with no driver of its own for either. mliri's recorded verdict is the judge.
+
+### 35.1 The path
+
+The lowering writes ci's node commands (§10's table, the C builder's own), one `code` command a function, and CR2 raises them:
+the path of LLVM IR's direct emission (§13.6), whose scalar, wide and memory helpers it uses, so one table (§10) says what each
+operation means and one judge (CR2's) holds the result. A structured operation stays structured: `scf.for` and `scf.while` are
+the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit become labels and jumps.
+
+### 35.2 The dialects
+
+| dialect | on the core |
+|---|---|
+| `func` | a `func.func` with a body a static function, one without a body an external name (the runner's library, musl); `call`, `call_indirect`, `constant`, `return` |
+| `cf` | blocks as labels; `br`, `cond_br`, `switch` as jumps, block arguments as copies made in parallel; `assert` the message and `abort` |
+| `scf` | `for`, `while`, `if`, `parallel` (the points in order, one after another) with `reduce`, `execute_region`, `index_switch` |
+| `affine` | `for`, `load`, `store`, `apply`, `min`, `max`: their maps as index arithmetic |
+| `arith`, `index`, `math` | §10's integer, float and conversion operations; `math`'s functions musl's |
+| `memref` | the descriptor's parts as scalars (§35.4) |
+| `vector` | a vector value as its lanes in row-major order in frame memory, each operation one scalar operation a lane |
+| `tensor`, `bufferization` | a tensor of a dense layout as an immutable buffer of the identity layout, each operation giving a new one (§35.4, MLF-4): `empty`, `extract`, `insert`, `from_elements`, `splat`, `generate`, the slices, the reshapes, `pad`, `concat`, `cast`, `dim`; `alloc_tensor`, `to_tensor`, `to_buffer`, `materialize_in_destination`, `clone` |
+| `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`: a nest of loops, the payload's region inline |
+| `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
+| `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused): a function of LLVM's own features is LLVM IR, whose path is §13's |
+| `sparse_tensor` | refused: its storage, its inputs and the sparsifier's kernels are a runtime of their own (doc/mlir/MLIRI.md §4, SP1 to SP3) |
+| `async`, `gpu`, `tosa` | refused by the dialect's name |
+| `transform` | a schedule beside the payload is skipped (MLF-6) |
+| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by the dialect's name: an ISA's operations, not the flat dialect's |
+
+A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a named construct; the module is not lowered in part.
+
+### 35.3 Values
+
+- `index` is 64 bits (amd64 and arm64, and mliri's). An `iN` of at most 64 bits is an I value held zero-extended; a wider one is
+  refused (`wide`: two runs). `f32` and `f64` are F values; a narrower float is an F value holding its double, rounded to
+  its format after each operation (mliri's computation), its bits in memory.
+- A block argument, a loop's carried value and a structured operation's result are frame slots, assigned on the edge; a set of
+  edge copies whose sources read a destination goes through temporaries.
+- Poison and overflow, under CRS9 (b): mliri's answer is the reference. `ub.poison` is zero; `nsw`, `nuw`, `exact`, `nneg` and
+  `fastmath` are dropped (the operation wraps, the float operation is IEEE's); a shift by the width or more gives 0, an arithmetic
+  one the sign; a float out of an integer's range saturates, a NaN gives 0. The core adds no poison value of its own. A division
+  by zero, or of the least value by -1, at any width, is immediate UB and stops the program as mliri does: SIGFPE, status 136.
+
+- An operation's rounding mode is its own: `arith.truncf`, and `addf`, `subf`, `mulf`, `divf` of f32 or narrower, are computed in a
+  double, moved to its odd neighbour when it is not exact and rounded once at the mode (`mlirflat_farith`); an f64's is refused, no
+  format holding its error. linalg's payloads convert their operands as `convertScalarToDtype` does, the `cast` attribute read.
+
+The attributes. An operation is lowered by reading some of its attributes, and one that is not read is a program changed without a
+word (the review of 2026-12-22 found four: the rounding modes of `addf` and its three, linalg's `cast`, a global's alignment,
+`llvm.load`'s `volatile`). So one table, `arbace/kernel/mlirflat/attrs.ae`, holds every attribute and property that the pinned .td
+files (mlir/ods.edn) give each operation lowered, with what is done with it: read; taken at given values alone; refused; or dropped,
+for one of six reasons it names (fast-math leave, a promise about poison, a hint, a name, implied by the others, the streaming
+mode). The hold is double. At run time (`guard!`) each attribute an operation carries is looked up after the operation is lowered:
+one the table does not have (a discardable one too) or has as refused is refused by name (`attr`), and one it has as read that no
+code read is refused as well. Statically, `mlir-flat attrs` compares the table with mlir/ods.edn and with the operations the
+lowering registers, both ways, so that a new operation, or a new attribute at a new pin, fails until it has its row.
+
+### 35.4 memref
+
+A ranked memref's value is its descriptor taken apart: the allocated pointer, the aligned pointer, the offset, the sizes and the
+strides, each a slot or, where the operation or the type fixes it, a constant. An element's address is
+`aligned + (offset + sum(index * stride)) * size`. The layouts taken are the identity and `strided<...>`; an affine map layout
+is refused (`layout`). The parts are written as MLIR's C descriptor (`{T*, T*, intptr_t, intptr_t[N], intptr_t[N]}`) only where
+C sees them: the argument of a function with `llvm.emit_c_interface`, and an unranked memref, whose value is its rank and the
+address of such a descriptor.
+
+An allocation is musl's (`calloc`, its address rounded up when the operation gives an alignment past 16), so a memory read before
+it is written is zero, as mliri's (MLF-2); `memref.dealloc` is `free`. A `memref.alloca` of constant size is the frame's when it runs
+once a call, else `flat/alloc`. A `memref.global` is an object with its initializer, aligned to 64 bytes or its own `alignment` past it.
+
+### 35.5 The judge
+
+A test's run is judged as mliri's is (`arbace.mlir.mliri/judge-run`: the test's own CHECK lines on the run's output, and its exit
+status), and the verdict must be the recorded one (test/mlir/eval-results.edn, runner-results.edn, synth-results.edn), a recorded
+failure's reason too, to the CHECK line. Every line of a list is accounted for: a run judged, or a refusal of the class the line
+names, else the judge fails (a refused run, one not run, a line that names no run). This section's own programs
+(test/core/kernel/mlir-flat/, the corpus `own`) must pass their CHECK lines, and its `refused-*.mlir` be refused. The census (`census`) is static: each file of the three corpora lowered
+and not run, `lowered` or refused by class and operation.
+
+The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CHECK lines must reject, one or more a family: a
+signed compare made unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`), a
+narrow float cut instead of rounded (`:float-round`), linalg's cast taken the other way (`:cast`), a vector's lane order lost
+(`:lane`), a tensor's insert into its operand (`:tensor-alias`), a contraction's accumulator forgotten (`:linalg-out`), a switch's
+case turned (`:switch`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
+program's own output before it accepted). `:attr` leaves the attribute table's hold out: the refused programs are lowered, and the
+judge must say so. The table's static check has four of its own.
+
+`-generate-runtime-verification` is lowered: the operations mliri's side table names (`arbace.mlir.mliri/rv-table`: each one's text
+and location as the pass prints them) get the pass's checks before them, a failed one reported as a `cf.assert`. An operation that
+reads or writes memory after its failed check is left out and its results are zeros; what it does is undefined in MLIR.
+
+### 35.6 As built
+
+`bin/core-kernel mlir-flat` (bin/lib/core/mlir-flat): `census`, the three corpora lowered, held to
+test/core/kernel/mlir-flat-census.edn; `attrs`, the attribute table's check; `run LIST`, the runs of a list on the evaluator (`ci`: its node program on ci; `native`: then
+as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (thirty of the corpora, eight of this section's own) and the
+controls of mlir-flat-controls.list. The runtime the lowered code calls (`arbace/kernel/mlirflat/rt.c.ae`: the narrow floats, the
+saturating conversions, the memref printers and verifiers, the complex kernels) is C forms, compiled by the C crop and linked as
+musl is. CR2 judges the module's own unit; the linked program is judged only with `MLIRFLAT_JUDGE=1`, since the rest of it is C
+units whose own judges hold them.
+
+The census of 2026-12-22, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 782 lowered (203, 20, 559), 458
+refused: `sparse_tensor` 380; `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1);
+`scalable` 14; `arm_sme` 11; `entry` 9 (the runner's own checks of its entry); `float` 7 (f8E8M0FNU); `async` 5; `complex` 3; the
+other 13 one or two each. Lowered is not run: what has run is the sample and 28 runs beside it, each as
+mliri's record; the whole corpora on the evaluator are owed. As machine code (amd64, arbace.kernel.native as it stands): three runs
+of the sample, every function native, the output and the status the evaluator's.
+
+### 35.7 Decisions, none ruled
+
+Each is built as the first option, the recommendation.
+
+- **MLF-1, the path.** (a) The standard dialects straight to §10's flat operations by ci's node commands; (b) through MLIR's own
+  conversions to the `llvm` dialect, then §13's lowering of LLVM IR. (a) keeps loops and conditions structured and needs none of
+  the conversion passes; (b) would share one lowering of memory and add the passes' own faults to the judge.
+- **MLF-2, allocation.** (a) `memref.alloc` is musl's `calloc` through the runtime; (b) a new `flat/alloc` for the heap; (c)
+  `malloc`, memory unwritten. (a) adds no operation and gives mliri's zeros; `flat/alloc` stays the stack's.
+- **MLF-3, poison.** (a) Zero, and the flags dropped, as mliri; (b) a poison value tracked beside each value, or a trap. CRS9 (b)
+  makes the recorded verdicts the reference, and they were taken with (a).
+- **MLF-4, tensors.** (a) An immutable buffer an operation, never freed, no copy avoided; (b) refused until one-shot bufferization
+  exists as a pass; (c) that pass now. (a) is mliri's own semantics; its cost is memory, a fresh buffer an `insert`.
+- **MLF-5, scalable vectors.** (a) `vscale` is 1 for the whole run and a program that changes it (`setArmVLBits`,
+  `setArmSVLBits`) is refused (`scalable`); (b) shapes that depend on a run-time `vscale`, every lane loop's bound read then.
+- **MLF-6, transform.** (a) A schedule beside the payload is skipped, the payload run as it stands, as mliri does; (b) refused.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
