@@ -14134,8 +14134,8 @@ sizes `ocaml_o24.out`): `CASE N` runs one case, no argument every case at the sa
 evaluator, CR11-O24 (a) as built), **(b)** (the same units, `CORE_OCAML_FIBERS=core`: the prototype below). Each the least
 of 5 wall times, interleaved (run r of every case and configuration before run r+1 of any), 11:38:50Z-11:42:31Z, the host's
 1-minute load 7.9-10.2, GOMAXPROCS 4, an 8 GiB address-space limit, GOMEMLIMIT 6GiB; CPU the user and system time of that
-run; RSS the least of the 5 maximum resident sets; allocation Go's TotalAlloc at exit (a measurement build's hook,
-`.tmp/o24/build-stats.sh`, not committed). A case's time a operation is its best less `gen 0`'s (each configuration's
+run; RSS the least of the 5 maximum resident sets; allocation Go's TotalAlloc at exit (a measurement build's hook:
+`tools/oneshot/o24.sh build a` at 710c62691, `build b` at the switch's commit, then `units`, `measure` and `summary`). A case's time a operation is its best less `gen 0`'s (each configuration's
 start: oi 0.04 s, (a) and (b) 0.09 s, the 71 units loaded) over N. Every run's output was the same in the three
 configurations, status 0, no unit left to oi.
 
