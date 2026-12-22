@@ -4121,8 +4121,8 @@ The weak compare and exchange is the strong one. The loader's image (`--native`)
 - `test/core/exe/atomlv.c`: every way C writes and reads an `_Atomic` object; each run builds it again and counts its atomic nodes against a count
   made by hand from the source. The review found a store by subscript plain: on arm64 hardware the forbidden outcome 80589 times in 10^6 rounds.
 - `test/core/exe/atomloop.c`: atomic operations inside loops with the register allocator (§30), built with `--regs loop`. An atomic operation takes no
-  register the allocator maps: r8 on x86-64, x5 and x6 on arm64. The mutant `atom-clobber` takes r15, x3 and x4: its loop never ends, and the row asks for a
-  timeout by `timeout -v`'s own line, not by the status 124.
+  register the allocator maps: r8 on x86-64, x5 and x6 on arm64. The mutant `atom-clobber` takes r15, x3 and x4: x86-64's ends with wrong
+  sums (a status under 42), arm64's never ends, a timeout by `timeout -v`'s own line, not by the status 124.
 - Mutants, rows of `native-exe-sample`: `atom-nolock` (the counters), `atom-store` (a plain `seq_cst` store: both threads read 0),
   `atom-nofence` (the same with fences).
 - `test/core/kernel/atomic-sample.c` and the passes' mutant `atomic-weak`; `test/core/kernel/llvm-atomics.ll` for LLVM IR.
