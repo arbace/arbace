@@ -1,7 +1,7 @@
 /* c-atomics-1222 (doc/core/BACKEND-PILOT.md §31): C's atomic accesses where they matter, each part a line that holds whatever the
    schedule: counters eight threads share, the same in four forked children's MAP_SHARED page, a timer's handler beside the code it
    interrupts, a lock-free queue of several producers and consumers, a seqlock, and the two orders a store then a load of another
-   place needs (sequentially consistent accesses; relaxed ones with a fence). An argument: only the parts of its letters. */
+   place needs (sequentially consistent accesses, by name and by subscript; plain ones with a fence). An argument: only the parts of its letters. */
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -83,27 +83,32 @@ static void *seqlock(void *a) {
   stop = 1; return 0;
 }
 
-/* o, f: each thread stores its own place then loads the other's; both reading 0 is what no order of the four accesses gives. The
+/* o, a, f: each thread stores its own place then loads the other's (o by name, a by subscript, f plain volatile ones with a fence
+   between, since a relaxed atomic is stronger than plain on arm64); both reading 0 is what no order of the four accesses gives. The
    stores before, to lines both write, keep the processor's store buffer full */
-static _Alignas(64) atomic_int X; static _Alignas(64) atomic_int Y; static _Alignas(64) atomic_int round_[2]; static _Alignas(64) atomic_int crowd[8 * 16]; static int got[2], fenced; static long both;
+static _Alignas(64) atomic_int X; static _Alignas(64) atomic_int Y; static _Alignas(64) atomic_int round_[2]; static _Alignas(64) atomic_int crowd[8 * 16]; static _Alignas(64) volatile int plain[2][16], spill[8 * 16]; static int got[2]; static char how; static long both; static _Alignas(64) atomic_int row[2 * 16];
 static void meet(long me, int r) { atomic_store(&round_[me], r); for (int n = 0; atomic_load(&round_[!me]) < r; n++) if (n > 4000) sched_yield(); }
 static void *dekker(void *a) {
   long me = (long) a; atomic_int *x = me ? &X : &Y, *y = me ? &Y : &X; int r = 0;
   for (int i = 0; i < 4 * N; i++) {
     meet(me, ++r);
-    for (int k = 0; k < 8; k++) atomic_store_explicit(&crowd[16 * k], r, memory_order_relaxed);
-    if (fenced) { atomic_store_explicit(x, 1, memory_order_relaxed); atomic_thread_fence(memory_order_seq_cst); got[me] = atomic_load_explicit(y, memory_order_relaxed); }
-    else { *x = 1; got[me] = *y; }
+    if (how == 'f') {
+      for (int k = 0; k < 8; k++) spill[16 * k] = r;
+      plain[me][0] = 1; atomic_thread_fence(memory_order_seq_cst); got[me] = plain[!me][0];
+    } else {
+      for (int k = 0; k < 8; k++) atomic_store_explicit(&crowd[16 * k], r, memory_order_relaxed);
+      if (how == 'a') { row[16 * me] = 1; got[me] = row[16 * !me]; } else { *x = 1; got[me] = *y; }
+    }
     meet(me, ++r);
-    if (!me) { both += !got[0] && !got[1]; X = 0; Y = 0; }
+    if (!me) { both += !got[0] && !got[1]; X = 0; Y = 0; row[0] = row[16] = 0; plain[0][0] = plain[1][0] = 0; }
   }
   meet(me, ++r);
   return 0;
 }
-static void order(const char *what, int f) { fenced = f; both = 0; round_[0] = round_[1] = 0; run(2, dekker); printf("%s: %ld\n", what, both); }
+static void order(const char *what, char h) { how = h; both = 0; round_[0] = round_[1] = 0; run(2, dekker); printf("%s: %ld\n", what, both); }
 
 int main(int ac, char **av) {
-  const char *p = ac > 1 ? av[1] : "cphqsof";
+  const char *p = ac > 1 ? av[1] : "cphqsoaf";
   if (strchr(p, 'c')) { c.mul = 1; run(T, counter); show("threads", &c); }
   if (strchr(p, 'p')) {
     fflush(stdout); sh = mmap(0, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); sh->mul = 1;
@@ -119,7 +124,8 @@ int main(int ac, char **av) {
   }
   if (strchr(p, 'q')) { for (int i = 0; i < Q; i++) cell[i].turn = i; run(T, queue); printf("queue: %ld %ld\n", sum, taken); }
   if (strchr(p, 's')) { run(4, seqlock); printf("seqlock: %d\n", torn); }
-  if (strchr(p, 'o')) order("stores", 0);
-  if (strchr(p, 'f')) order("fences", 1);
+  if (strchr(p, 'o')) order("stores", 'o');
+  if (strchr(p, 'a')) order("subscripts", 'a');
+  if (strchr(p, 'f')) order("fences", 'f');
   return 0;
 }

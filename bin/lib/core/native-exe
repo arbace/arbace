@@ -1,7 +1,7 @@
 #!/bin/bash
 # The static linux/amd64 executable Arbace compiles alone (cr12-exe-1222, doc/core/BACKEND-PILOT.md §27; arbace.kernel.native.exe):
 # the flat dialect through Arbace's own templates, encoder and linker, with no Go runtime, no cgo and no host toolchain.
-# Usage: bin/core-kernel native-exe build UNIT OUT [--isa amd64|arm64] [--without NATIVE,...] [--mutant NAME]
+# Usage: bin/core-kernel native-exe build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME]
 #                                                             UNIT a unit's text (.core) or a node program (.nodes)
 #        bin/core-kernel native-exe census UNIT ID            what the program reaches that has no template, a row an operation
 #        bin/core-kernel native-exe census-list FILE          the same for FILE's rows ID UNIT
@@ -17,7 +17,7 @@ cd "$root" || exit 1
 export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 exe_tool() { arbace_tool -m arbace.kernel.native.exe "$@" 2>&1 | { grep -v '^recur arg\|^Reflection warning\|Auto-boxing' || true; }; }
 if [ "${1:-}" != --sample ]; then
-  case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--without NATIVE,...] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
+  case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--regs MODE] [--without NATIVE,...] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
   exe_tool "$@"; exit
 fi
 # an arm64 host runs arm64's programs alone, itself; x86-64's runs all, arm64's under a64i
@@ -59,6 +59,7 @@ exe/atomops.nodes exe/atomops.out 0
 exe/atom.nodes exe/atom.out 0
 exe/stacks.nodes exe/stacks.out 0
 exe/atomlv.nodes exe/atomlv.out 0
+exe/atomloop.nodes exe/atomloop.out 42 --regs loop
 ROWS
 # atomlv.c built again: each way C writes and reads an _Atomic object is an atomic node (atomlv.ops, counted by hand from the source)
 atom_ops() {
@@ -147,6 +148,8 @@ stacks map-keep - mapped:
 ROWS
 exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
 if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
+exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; exe_run "$w/atom-clobber" "$w/atom-clobber.out"; st=$?
+if [ -e "$w/atom-clobber" ] && [ "$st" != 42 ]; then row ok "mutant atom-clobber: caught, status $st"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
@@ -185,6 +188,11 @@ exe/atomops.nodes exe/atomops.out 0 -
 exe/atom.nodes exe/atom.out 0 -
 exe/stacks.nodes exe/stacks.out 0 -
 exe/atomlv.nodes exe/atomlv.out 0 -
+exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
 ROWS
+b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
+# shellcheck disable=SC2086
+( ulimit -c 0; timeout 60 $a64 "$b" < /dev/null > /dev/null 2>&1 ) 2> /dev/null; st=$?
+if [ -e "$b" ] && [ "$st" != 42 ]; then row ok "arm64 mutant atom-clobber: caught, status $st"; else row bad "arm64 mutant atom-clobber: status $st"; fi
 echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

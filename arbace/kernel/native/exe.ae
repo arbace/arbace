@@ -6,7 +6,7 @@
   statics (go/arbace/crt/mem.ae's Static and Rodata), the start, ci's natives (go/arbace/ci/{natives,builtins}.ae) as templates,
   what the program reaches, the object and the checks of the finished file.
 
-  -main build UNIT OUT [--isa amd64|arm64] [--without NATIVE,...] [--mutant NAME]
+  -main build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME]
                           the executable of the unit UNIT (arbace.kernel.flat's text, or a node program, .nodes) into OUT, for
                           linux/amd64, or linux/arm64 (§29.5); refused, by function and operation, when what the program reaches
                           holds an operation without a template (no OUT then). The
@@ -18,7 +18,7 @@
                           flags, its rounding), de-segv (a division's fault); §29's: no-sse3, vdso, jump-any, arena-once, no-red-zone, sig-keep,
                           stub-skew (the finished file's check), sj-mask, tls-shared, pack-skew, soft-env; the finished
                           file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store;
-                          tls-64, stack-any, arena-fixed, map-keep, no-reserve
+                          tls-64, stack-any, arena-fixed, map-keep, no-reserve; atom-clobber (with --regs loop)
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED
   -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY"
   (:require [arbace.asm.elf :as elf]
@@ -880,7 +880,8 @@
   after a store of another place: a sequentially consistent store is xchg, whose lock is implicit, the fence mfence; the
   read-modify-writes are full barriers."
   [nm {:keys [op order]} [w signed] ss]
-  (let [reg (fn [r] (list 'reg (get (case (long w) 1 '{rax al rcx cl r8 r8b} 2 '{rax ax rcx cx r8 r8w} 4 '{rax eax rcx ecx r8 r8d} 8 {}) r r)))
+  (let [t (if (:atom-clobber *mutants*) 'r15 'r8) ; none of the register allocator's (§30)
+        reg (fn [r] (list 'reg (get (case (long w) 1 '{rax al rcx cl r8 r8b r15 r15b} 2 '{rax ax rcx cx r8 r8w r15 r15w} 4 '{rax eax rcx ecx r8 r8d r15 r15d} 8 {}) r r)))
         mn (fn [s] (symbol (str s (case (long w) 1 "b" 2 "w" 4 "l" 8 "q"))))
         mem (M 'rdx)
         lock (fn [f] (if (:atom-nolock *mutants*) f (lk f)))
@@ -907,14 +908,14 @@
           (args! 'rdx 'rcx)
           (i! (list (mn "mov") (reg 'rax) mem))
           (deflabel! l)
-          (i! (list 'movq (R 'r8) (R 'rax)))
+          (i! (list 'movq (R t) (R 'rax)))
           (case op
             ("max" "min") (do (i! (list (mn "cmp") (reg 'rax) (reg 'rcx)))
                               (jcc! (if (= op "max") (if signed "ge" "ae") (if signed "le" "be")) keep)
-                              (i! (list 'movq (R 'r8) (R 'rcx)))
+                              (i! (list 'movq (R t) (R 'rcx)))
                               (deflabel! keep))
-            (do (i! (list (case op "or" 'orq "xor" 'xorq 'andq) (R 'r8) (R 'rcx))) (when (= op "nand") (i! '(notq (reg r8))))))
-          (i! (lock (list (mn "cmpxchg") mem (reg 'r8))))
+            (do (i! (list (case op "or" 'orq "xor" 'xorq 'andq) (R t) (R 'rcx))) (when (= op "nand") (i! (list 'notq (R t))))))
+          (i! (lock (list (mn "cmpxchg") mem (reg t))))
           (jcc! "ne" l)
           (canon!))
         (refuse nm nil "no atomic operation " op)))
@@ -1235,19 +1236,20 @@
         clean #(str/replace (str %) #"[\t\n]" " ")]
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :soft-env
-                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :tls-64 :stack-any :arena-fixed :map-keep :no-reserve}
+                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
-    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant"} %))) more))]
+    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs"} %))) more))]
       (println (str "arbace.kernel.native.exe: no option " o))
       (System/exit 2))
     (when-not (#{"build" "census" "census-list"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--mutant NAME] | census UNIT ID | census-list FILE")
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--regs off|block|loop] [--mutant NAME] | census UNIT ID | census-list FILE")
       (System/exit 2))
     (binding [*target* (case (or (second (drop-while #(not= "--isa" %) args)) "amd64")
                          "amd64" amd64 "arm64" @(requiring-resolve 'arbace.kernel.native.exe-arm64/arm64)
                          (do (println "arbace.kernel.native.exe: --isa amd64|arm64") (System/exit 2)))
+              n/*regs-mode* (if-let [m (second (drop-while #(not= "--regs" %) more))] (n/regs-of m) n/*regs-mode*)
               *without* (or without #{})
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))
               n/*abi-mutants* (set (for [[a b] (partition 2 1 more) :when (and (= "--mutant" a) (#{"pack-skew"} b))] (keyword b)))]
