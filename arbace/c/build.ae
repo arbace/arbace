@@ -3854,8 +3854,9 @@
 (def ^:dynamic *dead-trace*
   "Item 433's instrumentation: bound to an atom (a vector), each of item 433's folds conj's its name when it decides: :switch-index
   (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return),
-  :goto-known (a function whose computed gotos all name its own labels, a label's address taken) and :label-addr-only (q17: a
-  function with no computed goto, a label's address taken). Unbound (nil), nothing."
+  :goto-known (a function whose computed gotos all name its own labels, a label's address taken), :label-addr-only (q17: a
+  function with no computed goto, a label's address taken) and item 442's :case-outside (a reached switch's case label outside
+  its index's own type). Unbound (nil), nothing."
   nil)
 
 (defn- trace! [k] (when *dead-trace* (swap! *dead-trace* conj k)))
@@ -4234,6 +4235,28 @@
                   (when i (trace! :switch-index))
                   i))))
 
+(defn- switch-range
+  "Item 442 (decision 86, gcc 15.2's answers data/c442 q01 to q03): [min max pt] of a switch's controlling expression's own type,
+  before promotion (the SWITCH_EXPR's type, SWITCH_STMT_TYPE: gimplify.cc:2970-2972), when it is narrower than int: _Bool, char,
+  signed or unsigned char, short or unsigned short, neither a bit-field nor an enumeration (their own types gcc reads otherwise:
+  no answer); pt the promoted type, the case values' (c_add_case_label converts them to it). Else nil."
+  [e]
+  (let [r (ex-res e) t (when (:t r) (unq (:t r)))]
+    (when (and t (nil? (:bits r)) (#{:bool :char :schar :uchar :short :ushort} (:k t)))
+      (let [[bits signed] (if (= :bool (:k t)) [1 false] (with-types (chk/int-bits t)))
+            bits (long bits)]
+        [(if signed (- (bit-shift-left 1 (dec bits))) 0)
+         (if signed (dec (bit-shift-left 1 (dec bits))) (dec (bit-shift-left 1 bits)))
+         (promoted r)]))))
+
+(defn- case-outside?
+  "Item 442: whether the case lo ... hi (hi lo for one value), its values converted to the promoted type pt, lies wholly outside
+  [mn mx]: gimple.cc:3314-3380, preprocess_case_label_vec_for_gimple, removes such a label (a value or a range below min_value
+  or above max_value) and clips a range that overlaps the type (`case 250 ... 300` of an unsigned char is 250 ... 255)."
+  [[mn mx pt] lo hi]
+  (let [lo (with-types (chk/wrap lo pt)) hi (with-types (chk/wrap hi pt))]
+    (boolean (and (number? lo) (number? hi) (or (< hi mn) (> lo mx))))))
+
 (defn- dead-run
   "One pass of dead-forms over a function's body, the labels `labels` taken as reached: {:dead :live (IdentityHashMaps) :gotos}."
   [body labels]
@@ -4340,12 +4363,15 @@
                                  cv (when (every? (fn [[lo hi]] (and lo hi)) cs) (switch-index e))
                                  matched (boolean (and cv (some (fn [[lo hi]] (<= lo cv hi)) cs)))
                                  ob @brk os @sw b (volatile! false)]
-                             (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched})
+                             (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched :rng (switch-range e)})
                              (let [bo (blk body false)]
                                (vreset! brk ob) (vreset! sw os)
                                (or bo @b (and l (not dflt) (or (nil? cv) (not matched))))))
                     case (let [w @sw [a b] args lo (int-value a) hi (if b (int-value b) lo)
-                               l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (and lo hi (<= lo (:cv w) hi))))))]
+                               ;; item 442: a label outside the index's own type is no case, reached only as code is
+                               out (and w (:rng w) lo hi (case-outside? (:rng w) lo hi))
+                               _ (when (and out (:live w)) (trace! :case-outside))
+                               l (or l (boolean (and w (:live w) (not out) (or (nil? (:cv w)) (and lo hi (<= lo (:cv w) hi))))))]
                            (mark s l) l)
                     default (let [w @sw l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (not (:matched w))))))]
                               (mark s l) l)

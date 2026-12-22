@@ -1053,7 +1053,7 @@ decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds de
 what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
 `dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
 inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
-unit carries). gcc's table is test/c/judge/dead-code/ (142 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+unit carries). gcc's table is test/c/judge/dead-code/ (145 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1431,6 +1431,22 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
   and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's answers (data/c433) put it in the table
   too: q15, and q16 under a folded index, kept.
+  **Item 442** (decision 86, gcc 15.2's answers data/c442, main's run of 2026-12-22: q01 to q03 dropped at -O0 and -O2, q04 to
+  q07 kept at -O0; clang 23 keeps all seven at -O0, never followed). **A case label outside the range of the controlling
+  expression's own type is no case.** The C front end keeps the switch's type before promotion (SWITCH_STMT_TYPE, the
+  SWITCH_EXPR's type), and c_add_case_label converts each case's value to the promoted type. gimplify_switch_expr reads that
+  type as the index type (gimplify.cc:2970-2972) and preprocess_case_label_vec_for_gimple (gimple.cc:3314-3400; gimplify.cc:3022)
+  removes a value below its minimum or above its maximum, and a range wholly outside it, and clips a range that overlaps it
+  (`case 250 ... 300` of an `unsigned char` is 250 ... 255). The label stays in the body, so its code is still reached by
+  fall-through or a goto; only the switch's edge to it is gone. dead-forms reads it so (`switch-range`, `case-outside?`): for
+  an index of type `_Bool`, `char`, `signed char`, `unsigned char`, `short` or `unsigned short` (narrower than its promoted
+  type; neither a bit-field, whose own type gcc gives its width, nor an enumeration: no answer), a case whose values, converted to
+  the promoted type, lie wholly outside the type's range does not take the switch's edge. Dead-code's q20 to q22 (data/c442's q01
+  to q03: `case 2` of a `_Bool`, `case 300` of an `unsigned char`, `case -1` of `(unsigned char) n`); `link-134` holds the live
+  controls: the other case of the same switch (data/c442's q07), the clipped range, fall-through and a goto to the label's
+  code, and an `int` or `unsigned` index (the case's value converted to it, in range). data/c442's q04 confirms ci's
+  `*cfv-off*` reading at -O0 (gcc -O2 drops it); convert_single_case_switch (tree-cfgcleanup.cc:84-123) adds no drop at -O0
+  (q05, q06 kept). `*dead-trace*`'s `:case-outside` records each label where it decides.
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
