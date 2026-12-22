@@ -29,7 +29,8 @@
   out), :trap-zero (a division by zero gives 0), :nan-moved (abs, neg and copysign canonicalise a NaN), :nan-raw (arithmetic's
   NaN left the machine's), :own-growth (a call of an imported function taken to grow only a memory that is shared), :own-depth (a
   cycle of calls through an import not counted), :tail-as-call (a tail call an ordinary call), :tail-params (a tail call to the
-  function itself assigning its parameters one after another), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
+  function itself assigning its parameters one after another), :tail-locals (such a call keeping the other locals), :no-leave (a
+  tail call's frame still counted), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
   64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call)."
   nil)
 
@@ -63,7 +64,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types
 
-(def ^:dynamic *func-types* "The module's types that are function types, by index: a reference to one is a function's." #{})
+(def ^:dynamic *func-types* "The module's types that are function types, [PARAMETERS RESULTS] by index: a reference to one is a function's." {})
 (defn- func-heap? [t] (or (= 'func (last t)) (contains? *func-types* (last t))))
 
 (defn val-type
@@ -79,29 +80,28 @@
 
 (defn- cls [vt] (if (= vt :f64) :f :i))
 
-(defn- type-code [t]
+(declare sig-codes)
+(defn- type-code
+  "A type in a signature's key: a digit, or for a reference to a type of the module a digit and that type's own signature in
+  brackets. Such types have no recursion groups and no supertypes here (gc), so the text is the type's identity in every module."
+  [t]
   (case (val-type t) :i32 1 :i64 2 :f32 3 :f64 4
     :ref (let [nullable (or (symbol? t) (if (vector? t) (second t) (= 'null (second t))))
-               func? (or (= t 'funcref) (and (coll? t) (= 'func (last t))))
-               ;; a typed function reference in a signature that is compared: its type's own identity, not built
-               _ (when (and (coll? t) (integer? (last t))) (no :gc "a signature of the type " (pr-str t)))]
-           (cond (and func? nullable) 5 nullable 6 func? 7 :else (no :gc "a signature of the type " (pr-str t))))))
+               h (if (symbol? t) (if (= t 'funcref) 'func 'extern) (last t))]
+           (if (integer? h)
+             (str (if nullable 8 9) "(" (apply str (apply sig-codes (get *func-types* h))) ")")
+             (case h func (if nullable 5 7) extern (if nullable 6 "6n"))))))
+(defn- sig-codes [ps rs] (concat (mapv type-code ps) [0] (mapv type-code rs)))
 
 (defn sig-key
-  "A signature's key (CR11-W28): three bits a type, the parameters, a 0, the results; past 18 types 62 bits of the SHA-256 of
-  the same text, bit 62 set."
+  "A signature's key (CR11-W28): three bits a type, the parameters, a 0, the results; past 18 types, or with a reference that has
+  no such digit, 62 bits of the SHA-256 of the same text, bit 62 set."
   [ps rs]
-  (let [cs (concat (mapv type-code ps) [0] (mapv type-code rs))]
-    (if (<= (count cs) 19)
+  (let [cs (sig-codes ps rs)]
+    (if (and (<= (count cs) 19) (every? number? cs))
       (reduce (fn [a c] (+ (* 8 (long a)) (long c))) 1 cs)
       (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String (apply str cs) "UTF-8"))]
         (bit-or (bit-shift-left 1 62) (bit-and (.longValue (BigInteger. 1 d)) (dec (bit-shift-left 1 62))))))))
-
-(defn- record-key
-  "A function's record's key: its signature's, or -1, which no signature has, for one with a typed reference: a call through a
-  table of that type is refused where it stands (gc), and one of any other type is a mismatch."
-  [ps rs]
-  (if (some #(and (coll? %) (integer? (last %))) (concat ps rs)) -1 (sig-key ps rs)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module and the function being lowered
@@ -430,9 +430,9 @@
 (defn- new-label! [slots ts] (let [n (:nlabels *s*) c @n] (vreset! n (inc (long c))) {:code c :slots slots :ts ts :used (volatile! false)}))
 
 (defn- leave!
-  "The nested calls' count less this one, before the function is left."
-  []
-  (when (:counted *s*)
+  "The nested calls' count less this one, before the function is left, by a tail call or a return."
+  [tail]
+  (when (and (:counted *s*) (or (not tail) (not= *mutant* :no-leave)))
     (stmt! (list 'x (list 'ei (list 'st "i64" (obj "wf$depth") (list 'bin "sub" "i64" (word "wf$depth" 0) '(i 1))))))))
 
 (defn- return! [es]
@@ -443,7 +443,7 @@
     (doseq [[i e] (map-indexed vector (rest es))]
       (stmt! (let [p (off (list 'il (:results *s*)) (* 8 (long i)))]
                (list 'x (if (= :f (:c e)) (list 'ef (list 'fst "f64" p (:n e))) (list 'ei (list 'st "u64" p (:n e))))))))
-    (leave!)
+    (leave! false)
     (stmt! (cond (nil? e1) '(ret) (= :f (:c e1)) (list 'ret (list 'retf (:n e1))) :else (list 'ret (list 'reti (:n e1)))))))
 
 (defn- copies!
@@ -479,7 +479,7 @@
   (let [rs (:rts *s*)
         nodes (cond-> (mapv (fn [e] (if (= :f64 (:t e)) (list 'af (:n e)) (list 'ai (as-bits e)))) es)
                 (next rs) (conj (list 'ai (list 'il (:results *s*)))))]
-    (leave!)
+    (leave! true)
     (case (when (seq rs) (cls (first rs)))
       nil (do (stmt! (list 'x (list 'ecall callee nodes))) (stmt! '(ret)))
       :i (stmt! (list 'ret (list 'reti (list 'call callee nodes))))
@@ -489,7 +489,7 @@
   "The tail entry the node names next, its parameters es; what this function returns is not read."
   [entry es]
   (arg-stores! es)
-  (leave!)
+  (leave! true)
   (stmt! (list 'x (list 'ei (list 'st "p" (obj "wf$tail") entry))))
   (stmt! (case (when (seq (:rts *s*)) (cls (first (:rts *s*)))) nil '(ret) :i '(ret (reti (i 0))) :f '(ret (retf (f 0))))))
 
@@ -771,8 +771,10 @@
                       (fn [slots]
                         (let [locals (into (mapv (fn [t s] {:t t :slot s}) ps slots) (mapv (fn [t] {:t t :slot [(cls t) (new-slot! (cls t))]}) ls))]
                           ;; a parameter is its class's 64 bits: an i32's and an f32's upper half cleared
-                          (let [body (captured (fn []
-                                                 (doseq [{:keys [t slot]} (drop (count ps) locals)] (stmt! (set-stmt slot (if (= t :f64) '(f 0) '(i 0)))))
+                          (let [clear (captured #(doseq [{:keys [t slot]} (drop (count ps) locals)] (stmt! (set-stmt slot (if (= t :f64) '(f 0) '(i 0))))))
+                                kept (= *mutant* :tail-locals) _ (when kept (stmt! clear))
+                                body (captured (fn []
+                                                 (when-not kept (stmt! clear))
                                                  (set! *s* (assoc *s* :locals locals))
                                                  (region! r [] return!)))]
                             (when @(:used (:start *s*)) (stmt! (list 'lab (:code (:start *s*)))))
@@ -850,7 +852,8 @@
   "The layer's spectest (rt.c.ae), as a module's exports."
   (into {"global_i32" {:kind 'global :sym "wf$spectest$global_i32" :t :i32} "global_i64" {:kind 'global :sym "wf$spectest$global_i64" :t :i64}
          "global_f32" {:kind 'global :sym "wf$spectest$global_f32" :t :f32} "global_f64" {:kind 'global :sym "wf$spectest$global_f64" :t :f64}
-         "memory" {:kind 'memory :sym "wf$spectest$memory"} "table" {:kind 'table :sym "wf$spectest$table"}}
+         "memory" {:kind 'memory :sym "wf$spectest$memory"} "table" {:kind 'table :sym "wf$spectest$table"}
+         "table64" {:kind 'table :sym "wf$spectest$table64" :i64 true}}
         (for [[n ps] {"print" [] "print_i32" '[i32] "print_i64" '[i64] "print_f32" '[f32] "print_f64" '[f64] "print_i32_f32" '[i32 f32] "print_f64_f64" '[f64 f64]}]
           [n {:kind 'func :sym (str "wf$spectest$" n) :type [ps []]}])))
 
@@ -995,7 +998,7 @@
                           (stores (str prefix "d" data) 16
                                   #(vector [0 "p" (if (zero? n) '(i 0) (list 'g (str-ph bytes)))] [8 "i64" (list 'i n)])))))
             recs (vec (for [i @(:records m) :let [{:keys [sym type tail]} (funcs i)]]
-                        (stores (str prefix "r" i) 24 #(vector [0 "u64" (list 'i (apply record-key type))] [8 "p" (list 'fa (fn-ph sym sym))]
+                        (stores (str prefix "r" i) 24 #(vector [0 "u64" (list 'i (apply sig-key type))] [8 "p" (list 'fa (fn-ph sym sym))]
                                                                    [16 "p" (if tail (list 'fa (fn-ph tail tail)) '(i 0))]))))]
         {:fragment {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into objs recs) :fcands (vec (concat fns (map #(nth % 2) thunks) [ini]))}
          :exports exports :init init :functions (count (by "core.func"))
@@ -1007,5 +1010,6 @@
   wanted: a function of an export's name, true when the harness calls it (a thunk PREFIX x NAME made)."
   [u prefix imports wanted]
   (let [items (:items (kw/lift-unit u))
-        fts (set (for [it items :when (and (seq? it) (= 'wasm/type (first it)) (seq? (nth it 2)) (= 'func (first (nth it 2))))] (nth it 1)))]
+        fts (into {} (for [it items :when (and (seq? it) (= 'wasm/type (first it)) (seq? (nth it 2)) (= 'func (first (nth it 2))))]
+                       [(nth it 1) [(nth (nth it 2) 1) (nth (nth it 2) 2)]]))]
     (binding [*func-types* fts] (lower-items u items prefix imports wanted))))

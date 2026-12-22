@@ -2,7 +2,7 @@
 ;; The runtime layer of Wasm on the flat dialect (doc/core/SPEC.md §22.10; arbace.kernel.wasmflat): the traps' one exit, the
 ;; memories' and tables' instances with their growth and bulk instructions, the testsuite's host module (spectest), and the
 ;; harness that runs a script's commands. C forms written by hand, linked as arbace/llvm/rt/none.c.ae is.
-;; An instance is five words: a memory's base, length in bytes, largest page count, whether the base is the allocator's, and the
+;; An instance is five words: a memory's base, length in bytes, largest page count, whether the base is a mapping to free, and the
 ;; bytes there are at the base, zero past the length (CR11-W36); a table's elements' address, count, largest count, the same two. The first storage may be a static object the module gives (CR11-W33). A segment is two: its address and its length, 0 once dropped.
 
 (c/declare calloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long size])
@@ -73,12 +73,31 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; memories
 
+;; Zeroed storage. Blocks up to a quarter of a chunk are cut from one mapping of 64 MiB, so that a program's grown memories and
+;; tables lie together: the native code has two windows for the program's mappings, its static data's among them (CR12-P53), and an
+;; access outside them is a step of the evaluator (CR11-W36). Such a block is never freed: what a growth leaves behind is at most
+;; what it doubled to. wf$kind is the block's: 1 a mapping of its own, freed when it moves, 0 none to free.
+(c/var ^long wf$chunk 0)
+(c/var ^long wf$left 0)
+(c/var ^long wf$kind 0)
 (c/defn wf$alloc ^long [^unsigned-long n]
-  (let [^{:tag (* void)} p (calloc 1 (? (== n 0) 8 n))]
-    (return (conv long p))))
+  (let [^long need (* (conv long (/ (+ n 63) 64)) 64)
+        ^long p 0]
+    (when (<= need 16777216)
+      (when (> need wf$left)
+        (set! p (conv long (calloc 1 67108864)))
+        (when (!= p 0) (set! wf$chunk p) (set! wf$left 67108864)))
+      (when (<= need wf$left)
+        (set! p wf$chunk)
+        (set! wf$chunk (+ wf$chunk need))
+        (set! wf$left (- wf$left need))
+        (set! wf$kind 0)
+        (return p)))
+    (set! wf$kind 1)
+    (return (conv long (calloc 1 (? (== n 0) 8 n))))))
 (c/defn wf$mem_new ^void [^{:tag (* long)} m ^long first ^long min ^long max]
   (set! (aget m 0) (? (!= first 0) first (wf$alloc (<< (conv unsigned-long min) 16))))
-  (set! (aget m 3) (== first 0))
+  (set! (aget m 3) (? (== first 0) wf$kind 0))
   (set! (aget m 4) (<< min 16))
   (when (== (aget m 0) 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
   (set! (aget m 1) (<< min 16))
@@ -104,7 +123,7 @@
           (memcpy (conv (* void) p) (conv (* void) (aget m 0)) (conv unsigned-long (aget m 1)))
           (when (aget m 3) (free (conv (* void) (aget m 0))))
           (set! (aget m 0) p)
-          (set! (aget m 3) 1)
+          (set! (aget m 3) wf$kind)
           (set! (aget m 4) room)))
       (set! (aget m 1) need))
     (return old)))
@@ -128,7 +147,7 @@
     (set! (aget t 0) (conv long p))
     (set! (aget t 1) min)
     (set! (aget t 2) max)
-    (set! (aget t 3) (== first 0))
+    (set! (aget t 3) (? (== first 0) wf$kind 0))
     (set! (aget t 4) min)))
 (c/defn wf$tab_grow ^long [^{:tag (* long)} t ^long ref ^unsigned-long n]
   (let [^long old (aget t 1)
@@ -142,7 +161,7 @@
           (memcpy p (conv (* void) (aget t 0)) (* 8 (conv unsigned-long old)))
           (when (aget t 3) (free (conv (* void) (aget t 0))))
           (set! (aget t 0) (conv long p))
-          (set! (aget t 3) 1)
+          (set! (aget t 3) wf$kind)
           (set! (aget t 4) room)))
       (for [^long i old] (< i need) (set! i (+ i 1)) (set! (aget p i) ref))
       (set! (aget t 1) need))
@@ -174,7 +193,10 @@
 (c/var ^long wf$spectest$global_f32 0x4426a666)
 (c/var ^double wf$spectest$global_f64 666.6)
 (c/var ^{:tag (array 5 long)} wf$spectest$memory)
+(c/var ^{:tag (array 8192 long)} wf$spectest$page)
+(c/var ^{:tag (array 40 long)} wf$spectest$elements)
 (c/var ^{:tag (array 5 long)} wf$spectest$table)
+(c/var ^{:tag (array 5 long)} wf$spectest$table64)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the harness: wf$words the commands one after another, THUNK NARGS NRESULTS ARG... (THUNK an index into wf$thunks, -1 the
@@ -194,8 +216,9 @@
   (return 0))
 
 (c/defn main ^int [void]
-  (wf$mem_new wf$spectest$memory 0 1 2)
-  (wf$tab_new wf$spectest$table 0 10 20 0)
+  (wf$mem_new wf$spectest$memory (conv long wf$spectest$page) 1 2)
+  (wf$tab_new wf$spectest$table (conv long wf$spectest$elements) 10 20 0)
+  (wf$tab_new wf$spectest$table64 (conv long (+ wf$spectest$elements 20)) 10 20 0)
   (let [^{:tag (* long)} p wf$words]
     (while (>= (aget p 0) 0)
       (for [^long j 0] (< j (aget p 1)) (set! j (+ j 1)) (set! (aget wf$buf j) (aget p (+ 3 j))))
