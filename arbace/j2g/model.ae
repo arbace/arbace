@@ -7,6 +7,7 @@
             [arbace.classes.env :as env]
             [arbace.classes.analyze :as a]
             [arbace.classes.suid :as suid]
+            [arbace.j2g.door :as door]
             [arbace.j2g.names :as nm]
             [arbace.j2g.jrt :as jrt]
             [arbace.j2g.start :as start]
@@ -88,9 +89,21 @@
 
 (defn has? [flags f] (not (zero? (bit-and (or flags 0) f))))
 
+;; ---------------------------------------------------------------------------------------
+;; the facts of the world (doc/DEFINITION-HASH-SURVEY.md §14): each function below that reads it is a question
+;; (door/defask), as those of code, decls, access and reach; a class's translation asks no other way. Its answer holds
+;; what these shapes keep of a declaration, and a class reads no more of another's than that.
+
+(defn member-facts
+  "What a question's answer holds of a method or field m: nothing of its body, line, annotations or constant."
+  [m]
+  (when m (select-keys m [:name :desc :flags :owner :declarer])))
+
+(defn members-facts [ms] (mapv member-facts ms))
+
 (defn T [] (let [x (:T *w*)] (if (instance? arbace.lang.IDeref x) @x x)))
 
-(defn translated? [n] (contains? (T) n))
+(door/defask translated? [n] (contains? (T) n))
 
 (def serial-accessors
   "JCS167: SharedSecrets' serialization accessors (jdk26u's jdk.internal.access.SharedSecrets): the
@@ -133,7 +146,7 @@
   (let [s (subs i (inc (.lastIndexOf ^String i "/")))]
     [(str "Get" s "__" s) (str "Set" s "_" s "__V")]))
 
-(defn j2g-static?
+(door/defask j2g-static?
   "A static method of jrt's hand-written class cls (Go base name base) that j2g writes itself,
   in the program's support code, because its type is a translated class jrt cannot name:
   System.getProperties(), a Properties (out.ae; JRT-NOTES.md, \"Text and locales\":
@@ -165,20 +178,20 @@
   [n]
   (get (:jrt-classes *w*) n))
 
-(defn hand-written?
+(door/defask hand-written?
   "Is n a class jrt provides and j2g does not translate in this world?"
   [n]
   (and (jrt-class n) (not (translated? n))))
 
-(defn in-world? [n]
+(door/defask in-world? [n]
   (or (= n "java/lang/Object") (translated? n) (boolean (jrt-class n))))
 
-(defn translatable?
+(door/defask translatable?
   "Is n in the class environment as Java forms (j2g can translate it)?"
   [n]
   (boolean (a/decl n)))
 
-(defn reflectable-interface?
+(door/defask reflectable-interface?
   "Is n a JDK interface j2g knows only by reflection (no Java forms: outside the converted
   closure), which it may declare: its methods, no code (J2G-NOTES.md, \"Reflected
   interfaces\")?"
@@ -196,13 +209,13 @@
        (empty? (:methods (env/info n)))
        (every? #(or (in-world? %) (reflectable-interface? %)) (:interfaces (env/info n)))))
 
-(defn reflected?
+(door/defask reflected?
   "Is n a translated class declared from reflection (no Java forms)?"
   [n]
   (and (translated? n) (not (a/decl n))))
 
-(defn info [n] (env/info n))
-(defn interface? [n] (env/interface? n))
+(defn info "Class n's info whole: the questions' own; a class's translation asks one of its facts." [n] (env/info n))
+(door/defask interface? [n] (env/interface? n))
 
 (defn desc-classes
   "The classes a descriptor mentions (array element classes included)."
@@ -224,7 +237,7 @@
         (when (string? desc) (.put mdesc-classes desc v))
         v)))
 
-(defn erased-desc?
+(door/defask erased-desc?
   "Is d a class outside the world in a package a variant erases (j2g/erase), or an array of
   one? Values of such types exist only to feed what the Go build cuts (the bytecode back end):
   an operation producing one is the zero value (proposed amendment B2)."
@@ -239,11 +252,16 @@
 (defn desc-in-world? [d] (every? in-world? (desc-classes d)))
 (defn mdesc-in-world? [desc] (every? in-world? (method-desc-classes desc)))
 
-(defn outside?
-  "Is n a class declared outside the world (arbace.j2g.outside: a class file's declarations, j2g's
-  --outside-platform and --outside-classes; A8, A8b)? Never in-world?; its values are Go's any."
+(door/defask declared-from
+  "Where class n, not of the world, is declared from (arbace.j2g.outside: a class file's declarations, j2g's
+  --outside-platform and --outside-classes; A8, A8b), or nil."
   [n]
-  (and (not (in-world? n)) (some? (:outside (get env/*declared* n)))))
+  (:outside (get env/*declared* n)))
+
+(defn outside?
+  "Is n a class declared outside the world (declared-from)? Never in-world?; its values are Go's any."
+  [n]
+  (and (not (in-world? n)) (some? (declared-from n))))
 
 (defn- member-class?
   "May a member of class owner name class n? n in the world, or declared outside it; one of java.base
@@ -253,7 +271,7 @@
   [owner n]
   (or (in-world? n)
       (and (outside? n)
-           (or (not= "java.base (the platform)" (:outside (get env/*declared* n)))
+           (or (not= "java.base (the platform)" (declared-from n))
                (boolean (and owner (nm/own-class? owner)))))))
 
 (defn member-desc?
@@ -271,7 +289,7 @@
 ;; ---------------------------------------------------------------------------------------
 ;; classes
 
-(defn go-name
+(door/defask go-name
   "The Go type name of class n: jrt's own name for a class jrt provides and j2g does not
   translate (a jrt class may register a JDK name under another Go name: ReentrantLock's
   condition is AbstractQueuedSynchronizer$ConditionObject), else the name derived from n."
@@ -304,10 +322,10 @@
                                                     (:vars (:jrt w))))))))
 (defn pkg [n] (nm/pkg-of n))
 
-(defn abstract? [n] (has? (:flags (info n)) Opcodes/ACC_ABSTRACT))
-(defn final? [n] (has? (:flags (info n)) Opcodes/ACC_FINAL))
+(door/defask abstract? [n] (has? (:flags (info n)) Opcodes/ACC_ABSTRACT))
+(door/defask final? [n] (has? (:flags (info n)) Opcodes/ACC_FINAL))
 
-(defn subclasses
+(door/defask subclasses
   "Direct subclasses of class n in the world (memoized per world)."
   [n]
   (get ((:subclass-index *w*)) n))
@@ -541,7 +559,7 @@
 
 (def ^:private proxy-super? (set (concat proxy-supers class-supers)))
 
-(defn leaf?
+(door/defask leaf?
   "Is class n a leaf (§5.3): its values are *C pointers. Interfaces are not; jrt's classes are
   leaves when jrt gives them no class interface C_I; a translated class of proxy-supers or
   class-supers is not (its DynSub_C extends it)."
@@ -629,10 +647,10 @@
 (defn private? [m] (has? (:flags m) Opcodes/ACC_PRIVATE))
 (defn abstract-m? [m] (has? (:flags m) Opcodes/ACC_ABSTRACT))
 
-(defn methods-of [n] (:methods (info n)))
-(defn fields-of [n] (:fields (info n)))
+(door/defask ^{:shape members-facts} methods-of [n] (:methods (info n)))
+(door/defask ^{:shape members-facts} fields-of [n] (:fields (info n)))
 
-(defn find-method [n name desc]
+(door/defask ^{:shape member-facts} find-method [n name desc]
   (some #(when (and (= name (:name %)) (= desc (:desc %))) %) (methods-of n)))
 
 (defn virtual-member?
@@ -645,15 +663,15 @@
   #{["toString" "()Ljava/lang/String;"] ["hashCode" "()I"] ["equals" "(Ljava/lang/Object;)Z"]
     ["clone" "()Ljava/lang/Object;"] ["getClass" "()Ljava/lang/Class;"]})
 
-(defn supertypes [n]
+(door/defask supertypes [n]
   (let [i (info n)] (remove nil? (cons (:super i) (:interfaces i)))))
 
-(defn world-supertypes
+(door/defask world-supertypes
   "n's supertypes that exist in the world (interfaces that do not are left out, §4.1)."
   [n]
   (filter in-world? (supertypes n)))
 
-(defn all-supertypes
+(door/defask all-supertypes
   "n and its supertypes that exist in the world, superclass chain first then interfaces
   (Java's supertypes: an interface in the world counts also when it is reached only through
   one that is not)."
@@ -662,14 +680,14 @@
 
 (declare j2g-method?)
 
-(defn hw-method-exists?
-  "Does jrt's hand-written class or interface n have method m (name desc) in Go?"
-  [n m]
+(door/defask hw-method?
+  "hw-method-exists? of a method's name, desc and flags."
+  [n name desc flags]
   (let [scan (:jrt *w*)
         g (go-name n)
-        base (nm/method-base (:name m) (:desc m))]
+        base (nm/method-base name desc)]
     (cond
-      (= n "java/lang/Object") (contains? object-keys [(:name m) (:desc m)])
+      (= n "java/lang/Object") (contains? object-keys [name desc])
       (interface? n) (or (contains? (jrt/iface-methods scan g) base)
                          ;; a default method is a package function J_m
                          (contains? (:funcs scan) (str g "_" base)))
@@ -680,9 +698,14 @@
                   ;; exec, getRawResult and setRawResult): no struct method, a subclass's, yet a virtual method (vmethods),
                   ;; so that a subclass's proxy DynSub_C dispatches it to the interpreted override, else AbstractMethodError
                   ;; (impl-of nil, dyn/class-fallback), as a translated abstract class's; DynSub_C is a C_I then
-                  (and (abstract-m? m) (contains? (jrt/iface-methods scan (str g "_I")) base)))))))
+                  (and (has? flags Opcodes/ACC_ABSTRACT) (contains? (jrt/iface-methods scan (str g "_I")) base)))))))
 
-(defn j2g-method?
+(defn hw-method-exists?
+  "Does jrt's hand-written class or interface n have method m (name desc) in Go?"
+  [n m]
+  (hw-method? n (:name m) (:desc m) (:flags m)))
+
+(door/defask j2g-method?
   "An instance method of jrt's hand-written class n (Go base name base) that the program's
   support code has, though jrt does not: String's chars() and codePoints(), the default methods
   of CharSequence (translated), which j2g forwards to on the classes jrt writes that implement
@@ -710,7 +733,12 @@
         :when (member-in-world? n m)]
     (assoc m :owner n)))
 
-(defn vmethods
+(defn- vmethods-facts
+  "vmethods' answer, its order kept."
+  [ms]
+  (reduce-kv (fn [acc k m] (assoc acc k (member-facts m))) ms ms))
+
+(door/defask ^{:shape vmethods-facts :record vec} vmethods
   "Every virtual method of n (declared and inherited, abstract or not), in the world, Object's
   excluded: an ordered map [name desc] -> method (the most specific declaration: classes first)."
   [n]
@@ -746,10 +774,12 @@
          "'abstract " (java-type-name r) " " name "(" (str/join ", " (map java-type-name ps)) ")'"
          (when owner (str " of " (if (interface? owner) "interface " "abstract class ") (str/replace owner "/" "."))) ".")))
 
-(defn superclass-chain [n]
+(door/defask superclass-chain [n]
   (take-while some? (iterate #(:super (info %)) n)))
 
-(defn impl-of
+(defn- impl-facts [x] (when x (update x :method member-facts)))
+
+(door/defask ^{:shape impl-facts} impl-of
   "The implementation of virtual method k = [name desc] for class n: {:kind :class :owner c
   :method m} for a method with a body in n or a superclass (a jrt class's: :jrt-impl when jrt
   has Impl_, :promoted when the method itself is on its struct), {:kind :default :owner j
@@ -792,14 +822,14 @@
             cands (remove (fn [x] (some #(and (not= (:owner %) (:owner x)) (env/subclass? (:owner %) (:owner x))) cands)) cands)]
         (first cands))))
 
-(defn serialization?
+(door/defask serialization?
   "JCS167: is Java serialization in the world (java.io.ObjectStreamClass has Java forms)? Then the
   Serializable classes' serialization members are in their member tables (out/member-tables), their
   hooks reached (reach/serial-reach!) and their allocation written (serial-super)."
   []
   (boolean (a/decl "java/io/ObjectStreamClass")))
 
-(defn serializable?
+(door/defask serializable?
   "Is class n Serializable (java.io.Serializable among its supertypes)?"
   [n]
   (boolean (some #{"java/io/Serializable"} (env/all-supertypes n))))
@@ -858,7 +888,7 @@
   {internal-name #{field-name ...} or :all}; the Ghidra demo's G2 job 7, 2026-12-05), bound by main.ae for the output."
   {})
 
-(defn reflection-root-field?
+(door/defask reflection-root-field?
   "Is field f of class n in reflection-roots, or registered for reflection by the program's metadata
   (*metadata-fields*)?"
   [n f]
@@ -1026,7 +1056,7 @@
                         (::pp (swap! cache update ::pp #(or % (delay (compute-pp-families (T)))))))]
               @d))))
 
-(defn go-mname
+(door/defask go-mname
   "The name of method name desc that class c declares in j2g's Go names and dispatch keys: name,
   or its family's (pp-families: a package-private method that a subclass in another Java package
   redeclares, and the methods that override it)."
@@ -1034,7 +1064,7 @@
   (let [r (:renames (pp-families))]
     (if (empty? r) name (get r [c name desc] name))))
 
-(defn find-vmethod
+(door/defask ^{:shape member-facts} find-vmethod
   "find-method of a dispatch key's name (go-mname's): a renamed family's name finds its own
   declarations alone, a Java name the others."
   [c name desc]
@@ -1044,7 +1074,7 @@
       (let [jn (get (:keys f) name name)]
         (some #(when (and (= jn (:name %)) (= desc (:desc %)) (= name (go-mname c jn desc))) %) (methods-of c))))))
 
-(defn vbase
+(door/defask vbase
   "The Go method name (nm/method-base) of instance method name desc called on (or referred to
   through) class o: its declaration's, the first in o's superclass chain (a private one too, as
   method resolution finds it: a private redeclaration's own name), renamed when in a family
@@ -1101,7 +1131,9 @@
           (when (and ok (or (not sd) (not (:outer-instance? sd))))
             [s k]))))))
 
-(defn serial-super
+(defn- serial-super-facts [x] (when x (update x 1 member-facts)))
+
+(door/defask ^{:shape serial-super-facts} serial-super
   "CDR10, JCS167 (doc/go/JRT-NOTES.md, \"Serialization\"; doc/classes/JAVA-DEFERRED-TRIAGE.md,
   \"As built: JCS167 (write-ahead)\"): when class n's objects are made for deserialization by
   jrt's allocation (jdk.internal.jrt.SerialAlloc), [S ctor] for its first superclass S that is
@@ -1123,7 +1155,7 @@
                  (not (#{:local :anon} (:nesting d))))
         (serial-chain-super n)))))
 
-(defn alloc-new?
+(door/defask alloc-new?
   "G4's A35 (doc/go/JRT-NOTES.md, \"As built: G4's A35\"): is class n given C_Alloc, the zero object
   jrt's Unsafe.allocateInstance makes (gson's UnsafeAllocator, Objenesis: an object without a constructor
   run)? Only when the program reaches sun.misc.Unsafe.allocateInstance (main/run's :alloc?), for a
@@ -1144,7 +1176,7 @@
   []
   (= "1" (System/getenv "J2G_DEFAULT_SUID")))
 
-(defn serial-uid
+(door/defask serial-uid
   "JCS168: the default serialVersionUID of translated class n (arbace.classes.suid, computeDefaultSUID's
   rule over the class as javac compiles it), when the switch is on (default-suid?), serialization in the
   world, n Serializable without a static serialVersionUID field, neither an enum nor a record
@@ -1162,7 +1194,7 @@
               (spit out (str (str/replace n "/" ".") " " v "\n") :append true)))
           v)))))
 
-(defn foreign-super-accessible?
+(door/defask foreign-super-accessible?
   "superHasAccessibleConstructor's answer for a subclass of n in another package (an interpreted
   class extending n, JCS167's cfSerialFor): n public or protected, with a public or protected
   constructor."
@@ -1170,7 +1202,7 @@
   (let [pp (bit-or Opcodes/ACC_PUBLIC Opcodes/ACC_PROTECTED)]
     (and (has? (class-access n) pp) (boolean (some #(has? (:flags %) pp) (ctors-of n))))))
 
-(defn code-class?
+(door/defask code-class?
   "Is class n a compiled fn's code (standalone S6, :c2j/code; SA156)? Not a Java object in Go:
   it implements its arities' interfaces (code-iface?) and nothing of Object's protocol, which
   its fn (Compiler$AOTFn) answers; its struct starts with a header word that stays zero (so
@@ -1180,7 +1212,7 @@
   [n]
   (boolean (:c2j/code (:meta (a/decl n)))))
 
-(defn gen-class?
+(door/defask gen-class?
   "Is class n one gen-class made (:arbace/gen-class on its name, arbace/genclass.ae's
   generate-class; queue 399)? Its member table lists every member with its modifiers, as a
   program's own class's (out/member-tables), as the JVM's reflection does."
@@ -1200,7 +1232,7 @@
 
 (declare trivial-init?)
 
-(defn init-superinterfaces
+(door/defask init-superinterfaces
   "The superinterfaces of class n initialized with it (JLS 12.4.2 step 7: those that declare a
   default method, each direct superinterface's superinterfaces before it, in the order of the
   declaration's lists), translated with non-trivial initialization; none for an interface (JC4b)."
@@ -1219,7 +1251,7 @@
                              :when (not (trivial-init? j))]
                          j)))))))
 
-(defn trivial-init?
+(door/defask trivial-init?
   "Does class n have trivial initialization (§6.2): no static initializer code, no
   non-constant static field initializer, a superclass with trivial initialization? jrt's
   classes count as trivial (jrt initializes them itself)."
@@ -1254,7 +1286,7 @@
   "The Go names of arbace.j2g.start/classes, as a set."
   (set start/classes))
 
-(defn start-class?
+(door/defask start-class?
   "Is n one of the classes initialized at start (arbace.j2g.start/classes) in this world:
   translated, with non-trivial initialization?"
   [n]
@@ -1324,7 +1356,7 @@
     :arith (and (not (#{:div :rem} (:o node))) (not= :exact (:family node)) (every? #(pure-node? n % seen) (:args node)))
     false))
 
-(defn benign-init?
+(door/defask benign-init?
   "Is class n's initialization unobservable but through n's own static fields: trivial, or a
   static initializer that only stores pure values (constants, arrays, n's own objects built by
   pure constructors) into n's statics, over a superclass whose initialization is benign too?
@@ -1380,7 +1412,7 @@
     [(str "system" (subs nme (count "getSystem"))) desc]
     [nme (str "(Ljava/lang/ClassLoader;" (subs desc 1))]))
 
-(defn class-loader-resource-ready?
+(door/defask class-loader-resource-ready?
   "Has the world's ClassPathResources the static a ClassLoader resource helper calls (jrt's own Java as
   converted: the helpers came with A5)?"
   [nme desc]
@@ -1527,7 +1559,7 @@ super.m() does not call itself (jrt-gaps-1202)."
    ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModuleSuper"
    ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResourcesSuper"})
 
-(defn throwable-print-helper
+(door/defask throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
   (owner, the method's declaring class), when the class it needs (or each of a vector) has Java forms (main.ae then
   roots what the function calls); nil otherwise."
@@ -1554,3 +1586,103 @@ throwable-print-helper's, or for a super call of a dispatching one its support-s
   (when-let [f (throwable-print-helper owner name desc)]
     (or (when (= kind :special) (get support-super-helpers [owner name desc])) f)))
 
+;; ---------------------------------------------------------------------------------------
+;; the questions a class's translation asks of another class's declaration, of the class environment and of jrt's Go
+;; (code, decls; the door, doc/DEFINITION-HASH-SURVEY.md §14)
+
+(door/defask class-facts
+  "The place of class n, one with Java forms (nil without): its outer class, its nesting, whether it has an outer
+  instance, its superclass."
+  [n]
+  (when-let [d (a/decl n)] (select-keys d [:outer :nesting :outer-instance? :super])))
+
+(door/defask superclass-of "Class n's superclass, or nil." [n] (:super (info n)))
+
+(door/defask outer-instance-of
+  "The class of the outer instance a constructor of class n takes first, or nil."
+  [n]
+  (let [i (info n)] (when (:outer-instance? i) (:outer i))))
+
+(defn- captures-text
+  "captures as an entry holds them: without the bindings' ids, which count the run's bindings."
+  [bs]
+  (mapv (juxt :sym :type :mutable) bs))
+
+(door/defask ^{:record captures-text} captures
+  "The captured locals of class n, in their constructors' order: bindings; none unless n is local or anonymous."
+  [n]
+  (let [d (a/decl n)]
+    (if (and d (#{:local :anon} (:nesting d)))
+      (mapv #(select-keys % [:id :sym :type :mutable]) (:captures @(:state d)))
+      [])))
+
+(door/defask analysis-failure
+  "Why j2g refused class n (its analysis failed), or nil."
+  [n]
+  (some-> (a/decl n) :state deref :analysis-failed str))
+
+(door/defask declared-interface?
+  "Is class n, in the world or not, one j2g knows as an interface?"
+  [n]
+  (boolean (and (some? (env/info n)) (env/interface? n))))
+
+(door/defask assignable? "env/assignable?." [from to] (boolean (env/assignable? from to)))
+(door/defask subclass? "env/subclass?." [a b] (boolean (env/subclass? a b)))
+(door/defask this0-name "The name of class n's outer instance field (a/this0-name)." [n] (a/this0-name n))
+
+(door/defask ctor-real-desc
+  "The descriptor of class n's constructor of declared descriptor desc with its implicit parameters (a/ctor-real-desc)."
+  [n desc]
+  (a/ctor-real-desc n {:desc desc}))
+
+(door/defask ^{:shape member-facts} find-sam "The functional interface fi's method (a/find-sam)." [fi] (a/find-sam fi))
+
+(door/defask declared-below-object?
+  "Does class o, or a class of its superclass chain, below Object declare method name desc?"
+  [o name desc]
+  (boolean (some (fn [c] (and (not= "java/lang/Object" c)
+                              (some #(and (= name (:name %)) (= desc (:desc %))) (:methods (env/info c)))))
+                 (env/superclass-chain o))))
+
+(door/defask derived-accessor?
+  "Is method name desc of class o a record accessor the analyzer derived?"
+  [o name desc]
+  (boolean (when-let [d (and (translated? o) (a/decl o))]
+             (some #(and (= name (:name %)) (= desc (:desc %)) (= :record-accessor (:derived %))) (:methods d)))))
+
+(door/defask enum-ordinal
+  "The ordinal of constant c of enum e; nil when e's Java forms have none."
+  [e c]
+  (if-let [d (a/decl e)]
+    (first (keep-indexed (fn [i k] (when (= c (:name k)) i)) (:constants d)))
+    (or (first (keep-indexed (fn [i k] (when (= c k) i))
+                             (env/reflected e :enum-constants
+                                            (fn [^Class cl] (mapv #(.name ^Enum %) (.getEnumConstants cl))))))
+        (throw (ex-info (str "j2g: no constant " c " in enum " e) {})))))
+
+(door/defask jrt-func? "Has jrt's Go a function of this name?" [g] (contains? (:funcs (:jrt *w*)) g))
+(door/defask jrt-var? "Has jrt's Go a variable of this name?" [g] (contains? (:vars (:jrt *w*)) g))
+(door/defask jrt-const? "Has jrt's Go a constant of this name?" [g] (contains? (:consts (:jrt *w*)) g))
+(door/defask jrt-type? "Has jrt's Go a type of this name?" [g] (contains? (:types (:jrt *w*)) g))
+
+(door/defask struct-method?
+  "Has jrt's struct g (a Go type name) method mname, its embedded ancestors' included?"
+  [g mname]
+  (contains? (jrt/struct-methods (:jrt *w*) g) mname))
+
+(door/defask ^{:record (comp vec sort)} hw-markers
+  "The Is_ markers jrt's hand-written struct of class n (and its ancestors) has."
+  [n]
+  (set (for [mn (jrt/struct-methods (:jrt *w*) (go-name n)) :when (str/starts-with? mn "Is_")] (subs mn 3))))
+
+(defn- handle-facts [h] (when h (cond-> h (:field h) (update :field member-facts))))
+
+(door/defask ^{:shape handle-facts} vh-handle
+  "The constant VarHandle in static field fname of class o (arbace.j2g.vh), or nil."
+  [o fname]
+  (get (:handles (:vh *w*)) [o fname]))
+
+(door/defask vh-field-named?
+  "Does a constant VarHandle of the world name field fname of class o (J2G-SPEC §8.5)?"
+  [o fname]
+  (contains? (:fields (:vh *w*)) [o fname]))

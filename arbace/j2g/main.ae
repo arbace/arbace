@@ -141,6 +141,7 @@
             [arbace.classes.analyze :as a]
             [arbace.j2g.world :as w]
             [arbace.j2g.jrt :as jrt]
+            [arbace.j2g.door :as door]
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.reach :as r]
@@ -848,6 +849,69 @@
                 (swap! done conj [pkg fname stem])
                 (swap! names into nms)))))))))
 
+(defn- unrealized
+  "How many lazy sequences of x were not computed: each would be outside the door."
+  [x]
+  (cond (instance? arbace.lang.LazySeq x) (if (realized? x) (reduce + 0 (map unrealized x)) 1)
+        (or (sequential? x) (set? x)) (reduce + 0 (map unrealized x))
+        (map? x) (reduce + 0 (map unrealized (mapcat identity x)))
+        :else 0))
+
+(defn- entry-text
+  "Forms x as an entry of j2g's cache would hold them: read back by the reader with their metadata, always a map (pr writes a
+  :tag alone as ^TAG, which no reader takes when the tag is a list, a Go type's)."
+  [x]
+  (let [sb (StringBuilder.)
+        w (fn w [x]
+            (when-let [mt (and (instance? arbace.lang.IObj x) (not-empty (meta x)))]
+              (.append sb "^")
+              (w mt)
+              (.append sb " "))
+            (let [all (fn [open xs close]
+                        (.append sb ^String open)
+                        (doseq [y xs] (w y) (.append sb " "))
+                        (.append sb ^String close))]
+              (cond (map? x) (all "{" (mapcat identity x) "}")
+                    (vector? x) (all "[" x "]")
+                    (set? x) (all "#{" x "}")
+                    (sequential? x) (all "(" x ")")
+                    (symbol? x) (.append sb (str x))
+                    :else (.append sb (pr-str x)))))]
+    (w x)
+    (str sb)))
+
+(defn- count-asked
+  "J2G_ASKED's facts of class n: door/asked-facts of its questions, and of result r, its translation: :secs its time,
+  :forms the size of its forms' text (entry-text), :read-ns the time to read that text back, :same whether it reads back
+  the same, :questions the size of its questions' text, :unrealized."
+  [n asked r]
+  (let [u (unrealized (:forms r))
+        facts (door/asked-facts asked)
+        text (entry-text (:forms r))
+        t0 (System/nanoTime)
+        back (read-string text)
+        t1 (System/nanoTime)]
+    (assoc (dissoc facts :text) :class n :secs (:secs r) :error (:error r) :unrealized u
+           :forms (count text) :read-ns (- t1 t0) :same (= text (entry-text back)) :questions (count (:text facts)))))
+
+(defn- behind-door
+  "(apart ... f) of class n, the world closed but to its questions (arbace.j2g.door): the tables a translation reads,
+  each a gate. count?: with J2G_ASKED, the result's :asked count-asked's."
+  [i n count? f]
+  (let [asked (when count? (java.util.LinkedHashMap.))
+        r (door/with-class n {#'m/*w* (door/gate "m/*w*" m/*w*)
+                              #'env/*compile-set* (door/class-gate "env/*compile-set*" env/*compile-set* n)
+                              #'env/*declared* (door/gate "env/*declared*" env/*declared*)
+                              #'m/*metadata-fields* (door/gate "m/*metadata-fields*" m/*metadata-fields*)
+                              #'d/*reached* (door/gate "d/*reached*" d/*reached*)}
+            asked #(apart "" i n f true))]
+    (if asked (assoc r :asked (count-asked n asked r)) r)))
+
+(defn- write-asked!
+  "Appends classes' facts (count-asked) to file, a map a line."
+  [file facts]
+  (spit file (str (str/join "\n" (map pr-str facts)) "\n") :append true))
+
 (defn translate-classes
   "Translates the classes ns (in order) in parallel (jobs threads), each apart, and merges what
   each did, in their order, as the sequential translation would have done it class after
@@ -863,6 +927,9 @@
         cnt (count ns)
         window (max 1 (long (or window cnt)))
         times (when (System/getenv "J2G_CLASS_TIMES") (atom []))
+        ;; J2G_ASKED=FILE: each class's questions counted, a map a line (count-asked)
+        asked-file (not-empty (System/getenv "J2G_ASKED"))
+        _ (when asked-file (spit asked-file ""))
         merge-one (fn [renames [n r]]
                     (let [[pkg fname] (file-of n)
                           renames (merge-apart! r (get pkgstates pkg) renames)]
@@ -877,11 +944,12 @@
                           ;; each class keeps its place i in the whole order (its literals' names apart)
                           results (m/par-mapv (m/jobs)
                                               (fn [i] (let [n (nth ns i)]
-                                                        (apart "" i n #(if (m/reflected? n) (d/reflected-forms n) (d/class-forms n)) true)))
+                                                        (behind-door i n (some? asked-file) #(if (m/reflected? n) (d/reflected-forms n) (d/class-forms n)))))
                                               (range start end)
                                               ;; the costliest first, so that none is left to the end alone
                                               (sort-by #(- (cost-of (nth ns (+ start %)))) (range (- end start))))
                           _ (when times (swap! times into (map (fn [i r] [(nth ns i) (:secs r)]) (range start end) results)))
+                          _ (when asked-file (write-asked! asked-file (map :asked results)))
                           renames (reduce merge-one renames (map vector (subvec ns start end) results))]
                       (when on-merged (on-merged end renames))
                       (recur end renames))))]
