@@ -19631,6 +19631,77 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
 
+### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+
+Written before the code; 32.23 says what was built.
+
+**What is different.** Scheme's and OCaml's units are structured (`scf.*`), so the walk splits a tree. Python's unit (§26) is already a
+graph: a region of blocks ended by `cf.br` and `cf.cond-br`, an exception table's rows as `dc.prompt`s whose `:succ` is a handler's block, and values
+that wait across blocks on what was the bytecode's stack. Nothing is left to split by continuation functions: a block is a Go label. So the
+third crop does not go through `arbace.kernel.managedc`'s walk but through a second one beside it, **`arbace.kernel.managedc.graph`: the walk of
+a region of blocks**, over the same emitter, mutants, keys, refusals and package writer. It names no crop: any unit read from a machine
+with a stack and an exception table has this shape (`.class` files' too). A target gives it an operation at a time.
+
+**The strategy is `:frames`, and the frame is pyi's.** A code object becomes one Go function of pyi's `NativeFunc` type, `func(t, f) (value, error)`,
+entered by the machine at `f.PC`, as its own AOT's functions and the evaluator's are.
+
+| where | what is there |
+|---|---|
+| the frame, always | the locals (`f.Fast`), the cells, `f.Lasti` (the instruction running: the line). `sys._getframe`, `f_locals`, tracebacks and closures read them at any moment |
+| the frame, only while it waits | the values waiting on the stack, laid out as pyi's loop has them, and `f.PC`: written when the function is left at a point where it will be entered again |
+| Go variables | the waiting values otherwise, across blocks: the value at depth K is the variable `sK`, so a branch moves nothing when both sides agree on the layout; the test's answer, the error |
+
+The function is left and entered again at four kinds of points, each an entry of the switch on `f.PC`: a call that goes the stack's way, a
+yield, a handler that pyi's loop unwound to, a frame handed over while tracing. At each the frame is exactly what pyi's loop would have, so a
+frame may change hands there in both directions. That is what keeps tracing's class pyi's: at a block's start and after a call the
+function looks at `AotTracing` and gives the frame to the loop.
+
+- **`:unwind :result`.** An operation that may raise gives `(value, error)`, and an error is a jump. With a handler (the prompt the operation's block is in) it
+  goes to a stub that asks pyi for the exception (`AotHandle`: the context chained, the traceback's entry added, what the loop does before a
+  handler), puts it and the row's lasti above the prompt's depth, and jumps to the handler's block: a `try` costs nothing until it raises and
+  raising to a handler of the same function never leaves it. Without a handler, or with a tool watching, the values are written back and the
+  error is returned; the loop then unwinds as for any frame. A **tried handler is a block**, no function.
+- **A test that is a control point.** `__bool__`, `__eq__` and `__lt__` may run Python, but pyi runs a slot's method as a nested call of Go
+  (`cdepth` counts it, as CPython's C recursion does), so a frame never has to wait inside a test. The entry is therefore `:test`, statements
+  and a condition with an error's edge, and not a split. A `:bool` or `:not` whose one use is the branch after it is the branch's test: no bool object.
+- **Calls.** `core.call-indirect {:apply :python}` takes the callable and its arguments from Go variables to `AotCallV`; `:kw K` is the index of the keywords' names, which
+  the runtime binds. It runs a compiled callee inside this Go call, up to a bound of nested ones, and answers `AotStackCall` otherwise: then the
+  values are written back, the callee's frame is pushed and the function left, entered again after the call. A method taken and called in
+  one block (`getattr`, used once, as the callee) is `AotLoadMethodV` and `AotCallMethodV`: no bound method unless the frame is given away in between, when
+  one is made. A call with a star (`:spread`) always writes the frame first: its callee is known only after the arguments are unpacked.
+- **Generators and coroutines: a split, not a goroutine.** A yield writes the waiting values back, sets the PC after it and returns the value;
+  the next entry goes on there. pyi's generator is a frame already: `gi_frame`, `throw`, `close`, `gi_yieldfrom` and the finalizer read it while it waits,
+  which a goroutine's Go stack would hide, and a goroutine costs two switches a value and leaks when a generator is dropped half way.
+  An exception thrown in enters at the yield itself.
+- **The line** is `f.Lasti`, stored before each instruction that may raise, call or be seen: an event as `:slot` was for OCaml, but one store and no leave. A
+  traceback's entry and a caller's `f_lineno` are read from it. An instruction that can do neither (a constant, a move) stores nothing; an unbound local stores it on its error's way.
+- **`finally` and `with`** need nothing: the bytecode has the body of a `finally` twice, on the way through and in a handler that raises again, and `with`'s exit is
+  two operations. What they rest on is that no exception's edge is lost.
+
+**The instructions.** One table, unit's operation to runtime call, in the target (`arbace.kernel.managedc.python`): the instruction is decoded from the
+operation by §26.2's table read backwards, so an attribute no entry has is refused by name. The runtime calls are those pyi exports by
+value (CR11-P-D9). The instructions §31.8 gave the evaluator are not written again: their functions (`go/arbace/corepy/own.ae`) become exported, and the
+compiled code puts their operands on the frame's stack, calls, and takes the results.
+
+**The judge.** 32.9's: the essential list's 21 programs, compiled, against CPython's records; the run sample; the speed program. As in the
+evaluator's runs a program's own module is what is compiled, the stdlib's modules stay on pyi's loop; every code object of the module must
+have run compiled (pyi's own count).
+
+### 32.21 Decisions (Python; not ruled, what is built carries the recommendation)
+
+**DECISION MC-15: the walk for a graph.** (a) **A second walk, `managedc.graph`, beside the structured one, sharing the emitter and the interface's
+ideas**; (b) the graph made structured first (a loop over a switch, or a relooper), then 32.4's walk: every `sK` a cell or a frame's slot, and handlers
+that enter loops from the side need copies of blocks; (c) cf's blocks as continuation functions of the walk: a call a branch. *Recommended: (a).*
+
+**DECISION MC-16: a handler in the same function.** (a) **Jumped to, after `AotHandle` does what pyi's loop does at a handler**; (b) always
+returned to the loop, which enters the function again at the handler: no line written twice (about ten are), and a `try` in a loop costs a write-back, a
+return and an entry each time. *Recommended: (a).*
+
+**DECISION MC-17: generators.** (a) **A split at each yield over pyi's frame**; (b) a goroutine, as Scheme's `dc.*` prompts. *Recommended: (a).*
+
+**DECISION MC-18: locals.** (a) **In the frame, always**; (b) in Go variables, written back at calls: any call may reach `sys._getframe`,
+`locals()` or a debugger, so nearly every instruction would write them back. *Recommended: (a)*, (b) for a local a proof shows no call can see.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
