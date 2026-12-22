@@ -44,7 +44,8 @@
             [arbace.c.check :as chk]
             [arbace.c.cf2g :as cf2g]
             [arbace.repr.c.print :as cprint]
-            [arbace.kernel.cgo.census :as census]
+            [arbace.kernel.cfacts :as facts :refer [attrs regions results operands un op-nm region-ops ops-of evaluated-ops-of
+                                                    own-ops-of]]
             [arbace.repr.go.convert :as gconvert]
             [arbace.go.check :as gck]
             [arbace.go.check.env]
@@ -83,28 +84,6 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's operations
-
-(defn- op-res [op] (nth op 1))
-(defn- op-nm [op] (nth op 2))
-(defn- op-args [op] (nth op 3))
-(defn- attrs [op] (:attrs (k/op-opts op)))
-(defn- regions [op] (:regions (k/op-opts op)))
-(defn- region-ops [r] (if-let [b (second r)] (vec (k/block-ops b)) []))
-(defn- ops-of
-  "Every operation of ops and their regions, in order."
-  [ops]
-  (mapcat (fn [op] (cons op (mapcat #(ops-of (region-ops %)) (regions op)))) ops))
-
-(defn- evaluated-ops-of
-  "ops-of without the operand of a query whose value is a constant (sizeof i): C does not evaluate it."
-  [ops]
-  (mapcat (fn [op] (cons op (when-not (and (= 'core.query (op-nm op)) (some? (:value (attrs op))))
-                              (mapcat #(evaluated-ops-of (region-ops %)) (regions op))))) ops))
-
-(defn- own-ops-of
-  "ops-of without a nested function's operations (its labels and cases are its own code command's)."
-  [ops]
-  (mapcat (fn [op] (cons op (when-not (= 'unit.defn (op-nm op)) (mapcat #(own-ops-of (region-ops %)) (regions op))))) ops))
 
 (defn- lab-codes
   "A code command's body's (lab N) codes in order (build.ae's label, case and default; label-code! and fresh-code!)."
@@ -531,26 +510,26 @@
   of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
   value is an operand of arithmetic at its own width (bitfld-3)."
   [walk]
-  (let [prod (into {} (for [[o] walk r (op-res o)] [r o]))
+  (let [prod (into {} (for [[o] walk r (results o)] [r o]))
         nbit-place? (fn [o] (and o (= 'place.member (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
-        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (op-args o))))))
+        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (operands o))))))
         own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
                              (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
         upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
-        us (#'census/uses walk)
+        us (facts/uses walk)
         bad! #(machine! "a bit-field of gcc's N-bit type " %)]
     (doseq [[o] walk]
-      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (op-args o)))))
+      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (operands o)))))
         (when-not (contains? (conj ring-heads '<<) (upd-op o)) (bad! "updated by an operation that does not wrap alike")))
       (when (nbit-load? o)
-        (doseq [[u i] (.get ^java.util.HashMap us (first (op-res o)))]
+        (doseq [[u i] (.get ^java.util.HashMap us (first (results o)))]
           (case (op-nm u)
             num.conv nil
             (num.arith num.cmp)
             (let [h (:c.head (attrs u))]
               (cond
                 ('#{<< >>} h) (when-not (= 1 i) (bad! "shifted"))
-                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (op-args u) (- 1 (long i))))))  nil
+                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (operands u) (- 1 (long i))))))  nil
                 :else (bad! "an operand at its own width")))
             flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
             scf.yield (bad! "a branch's value")
@@ -906,8 +885,6 @@
   (if (and (contains? gconvert/reserved-heads g) (not (and (fault? "reserved-head") (= 'fn g))))
     (apply list 'go/call g args)
     (apply list g args)))
-
-(defn- unmeta [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
 
 (defn- entry-name [a] (:name (:entry (get (:c.sub a) [0]))))
 
@@ -1488,7 +1465,7 @@
           local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (= :local (:place p)) (not (:gvar p)) (not (:param p)))))
           cases (:case-labels @*f*)
           bad (when d (some (fn [o] (or (= 'cf.label (op-nm o)) (contains? cases (:id (k/op-opts o)))
-                                        (and (= 'place.ref (op-nm o)) (seq (op-args o)) (local? (first (op-args o))))))
+                                        (and (= 'place.ref (op-nm o)) (seq (operands o)) (local? (first (operands o))))))
                             (ops-of (region-ops d))))]
       (when-not bad
         (swap! *f* update :folds (fnil inc 0))
@@ -1701,7 +1678,7 @@
   [a]
   (or (get-in a [:c.sub [0] :builtin])
       (get-in a [:c.sub [0] :entry :name])
-      (let [h (unmeta (cs/undatum (:c.head a)))] (when (symbol? h) (name h)))))
+      (let [h (un (cs/undatum (:c.head a)))] (when (symbol? h) (name h)))))
 
 (defn- bound-in-order
   "Values evaluated in order, each into a temporary (a constant kept): [stmts values], the values' statements emptied (the
@@ -2232,7 +2209,7 @@
   (let [nm (op-nm op) a (attrs op) ct (:c.type a)
         ;; a compound literal read whole is its value; any other use makes its object
         vs (if (and (some #(= :clit (:place %)) vs) (not (and (= 'flat.load nm) (or (agg-g ct) (scalar? ct) (vec-info ct))))) (mapv solid vs) vs)
-        a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (op-res op))) (machine! "a fold step of no head"))) a)]
+        a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (results op))) (machine! "a fold step of no head"))) a)]
     (case nm
       core.lit (lit-of a)
       core.enum-ref (lit-of a)
@@ -2255,9 +2232,9 @@
                    (= 'sizeof (:c.head a))
                    (let [ops (region-ops (first (regions op)))
                          r (first ops)
-                         p (when (and r (= 'place.ref (op-nm r)) (seq (op-args r))
+                         p (when (and r (= 'place.ref (op-nm r)) (seq (operands r))
                                       (every? #(#{'flat.decay 'scf.yield} (op-nm %)) (rest ops)))
-                             (get (:vars @*f*) (first (op-args r))))
+                             (get (:vars @*f*) (first (operands r))))
                          u (when p (chk/unq (:ct p)))]
                      (if (and (= :garr (:place p)) (:vla u) (not (:vla (chk/unq (:of u)))))
                        (let [es (csize (:of u)) n (list 'conv (gtype ct) (list 'len (:name p)))]
@@ -2365,14 +2342,14 @@
                                                           :else (list (cmp-sym h) ex ey))
                                                 :g :bool :s s})))))))
       num.part (cx-part (:c.head a) (first vs) ct)
-      place.ref (let [p (first (op-args op))]
+      place.ref (let [p (first (operands op))]
                   (if p
                     (or (get (:vars @*f*) p) (machine! "a place out of reach"))
                     (let [e (:entry (:c.res a)) nm (:name e)]
                       (cond
                         (= :fn (:kind e)) (assoc {:fn nm} :nested (nested-of e))
                         ;; the function's name, the program's string (queue 863)
-                        (and (nil? e) (= '__func__ (unmeta (cs/undatum (:c.form a)))))
+                        (and (nil? e) (= '__func__ (un (cs/undatum (:c.form a)))))
                         (let [units (mapv #(bit-and 255 (long %)) (.getBytes ^String (or (:cname @*f*) (:fname @*f*)) "UTF-8"))]
                           (if-let [i (get (:strings *ctx*) [1 (build/hex-of (build/units->bytes units 1))])]
                             {:string i :str [units 1]}
@@ -2413,11 +2390,11 @@
                            (or (library-builtin bn vs) (machine! "a builtin " bn))
                            (or (entry-name a)
                                ;; a library function called undeclared (abort, exit): the builder calls it by name
-                               (let [h (unmeta (:c.head a))]
+                               (let [h (un (:c.head a))]
                                  (when (and (symbol? h) (not (str/starts-with? (name h) "__"))) (name h)))
                                (machine! "a call of no name")))
                       ;; a second return of it would need the function run again from the call, as ci.SjRun runs cf2g's
-                      _ (when (#'census/setjmp-names nm) (machine! "a call of " nm))
+                      _ (when (facts/setjmp-names nm) (machine! "a call of " nm))
                       nf (nested-of (:entry (get (:c.sub a) [0])))
                       ft (or (:t nf) (get (:ftypes *ctx*) nm) (:t (:entry (get (:c.sub a) [0]))) (:t (get (:c.sub a) [0])))
                       ret (if ft (:ret ft) (or ct {:k :void}))
@@ -2573,8 +2550,8 @@
       ;; GNU's statement expression: its block's statements, then its last expression statement's value (a void one: the
       ;; statements alone). A jump out of it (or a label in it) stays machine: Go would leave the enclosing expression half done.
       scf.stmt-expr
-      (let [ws (#'census/walk op)
-            _ (when (#'census/jump-out-of-stmt-expr? ws) (machine! "a jump out of a statement expression"))
+      (let [ws (facts/walk op)
+            _ (when (facts/jump-out-of-stmt-expr? ws) (machine! "a jump out of a statement expression"))
             _ (when (some (fn [[o]] (#{'cf.label 'cf.br} (op-nm o))) ws) (machine! "a goto or a label in a statement expression"))
             ops (region-ops (first (regions op)))
             ops (if (and (= 1 (count ops)) (= 'scf.scope (op-nm (first ops)))) (region-ops (first (regions (first ops)))) ops)
@@ -2586,9 +2563,9 @@
             env0 (:cenv @*f*)
             lst (last ops)
             ;; a block of one list yields its value; one opened by a declaration leaves it to its last operation
-            yv (when (and lst (= 'scf.yield (op-nm lst))) (first (op-args lst)))
+            yv (when (and lst (= 'scf.yield (op-nm lst))) (first (operands lst)))
             ops (if yv (vec (butlast ops)) ops)
-            r (when (and lst (not (= :void (:k (chk/unq ct))))) (or yv (first (op-res lst))))
+            r (when (and lst (not (= :void (:k (chk/unq ct))))) (or yv (first (results lst))))
             vals (HashMap.)
             st (block-stmts ops vals (cond-> (uses-of ops) r (update r (fnil inc 0))))
             _ (swap! *f* assoc :cenv env0)]
@@ -2604,7 +2581,7 @@
 (defn- uses-of
   "How many times each value is an operand in ops (their regions too)."
   [ops]
-  (frequencies (mapcat op-args (ops-of ops))))
+  (frequencies (mapcat operands (ops-of ops))))
 
 (defn- value-region
   "A region that yields a value: [value stmts-before] where the value carries the region's statements."
@@ -2614,7 +2591,7 @@
     (when-not (and y (= 'scf.yield (op-nm y))) (machine! "a value region without yield"))
     (let [vals (HashMap.)
           stmts (block-stmts (butlast ops) vals (uses-of ops))
-          v (.get vals (first (op-args y)))]
+          v (.get vals (first (operands y)))]
       (when-not v (machine! "a yield of no value"))
       [(cond-> (assoc v :s (vec (concat stmts (:s v)))) (seq stmts) (assoc ::pre true)) []])))
 
@@ -3041,8 +3018,8 @@
       (machine! "a query of no constant"))
     (let [vals (HashMap.)
           p (last (for [o ops]
-                    (let [v (op-value o (mapv #(or (.get vals %) (get (:vars @*f*) %) (machine! "a query of a value out of reach")) (op-args o)))]
-                      (.put vals (first (op-res o)) v) v)))
+                    (let [v (op-value o (mapv #(or (.get vals %) (get (:vars @*f*) %) (machine! "a query of a value out of reach")) (operands o)))]
+                      (.put vals (first (results o)) v) v)))
           n (dsize (or (:ct p) (:c.type (attrs (last ops))) (machine! "a query of no type")) (:vd p))]
       (conv (if (integer? n) (lit-val n 'int64) (var-val n)) g))))
 
@@ -3063,7 +3040,7 @@
   "A place.local's declaration: (::decl ...) statements; the variable registered. A block-scope static is a package variable;
   an object in the C frame (P1) a place at its offset."
   [op init]
-  (let [a (attrs op) pv (first (op-res op))
+  (let [a (attrs op) pv (first (results op))
         ct (:c.type a)
         static? (:static (:m (:c.res a))) extern? (:extern (:m (:c.res a)))
         off (when-not (or static? extern?) (get (:frame @*f*) pv))
@@ -3096,7 +3073,7 @@
   and VlaRestore do. Faults (test/core/kernel/cgo-frame-room.c): vla-room, half the bytes; vla-exit, an inner block's never
   freed."
   [op init]
-  (let [a (attrs op) pv (first (op-res op)) ct (:c.type a) u (chk/unq ct) nm (:name (:c.res a))
+  (let [a (attrs op) pv (first (results op)) ct (:c.type a) u (chk/unq ct) nm (:name (:c.res a))
         plain? (and (:vla u) (not (dyn-type? (:of u))))]
     (let [[vs n vd] (if plain?
                       (let [[vs _ vn] (vla-size (:c.res a)) es (csize (:of u)) es (if (fault? "vla-room") (quot (long es) 2) es)]
@@ -3164,12 +3141,12 @@
   of addresses; queue 863, CR4b-Q27 (a)): the program's static in crt's memory, as a file-scope one, its initializer the
   loader's. Fault (test/core/kernel/cgo-block-statics.c): block-static, the static before it."
   [op why]
-  (let [pv (first (op-res op)) ct (:c.type (attrs op)) i (or (get (:static-idx @*f*) pv) (machine! why))]
+  (let [pv (first (results op)) ct (:c.type (attrs op)) i (or (get (:static-idx @*f*) pv) (machine! why))]
     (when (contains? (:tls *ctx*) i) (machine! "a thread-local object"))
     {:place :mem :addr {:e (list 'aget 'G (if (fault? "block-static") (dec (long i)) i)) :g 'int64 :s []} :ct ct :g (place-g ct)}))
 
 (defn- declare-go-local [op init]
-  (let [a (attrs op) pv (first (op-res op))
+  (let [a (attrs op) pv (first (results op))
         ct (:c.type a)
         u (chk/unq ct)
         k (:k u)
@@ -3355,7 +3332,7 @@
         init (block-stmts init-ops (HashMap.) (uses-of init-ops))
         ;; the init's names, in scope to the loop's end (a VLA's size names one)
         env0 (:cenv @*f*)
-        _ (doseq [o init-ops :when (= 'place.local (op-nm o)) :let [nm (:name (:c.res (attrs o))) p (get (:vars @*f*) (first (op-res o)))] :when (and nm p)]
+        _ (doseq [o init-ops :when (= 'place.local (op-nm o)) :let [nm (:name (:c.res (attrs o))) p (get (:vars @*f*) (first (results o)))] :when (and nm p)]
             (swap! *f* assoc-in [:cenv nm] p))
         [cv] (when (seq (region-ops rc)) (value-region rc))
         step (effect-region rs)
@@ -3422,7 +3399,7 @@
   (keyword (str (go-name l))))
 
 (defn- local-labels? "A __label__ declaration, held as its C form." [op]
-  (and (= 'core.form (op-nm op)) (= 'c/local-labels (census/form-head op))))
+  (and (= 'core.form (op-nm op)) (= 'c/local-labels (facts/form-head op))))
 
 (declare nested-fn nested-declare)
 
@@ -3511,7 +3488,7 @@
       ;; what cstruct leaves as C's form (§11.2's core.form): __label__'s declaration emits nothing (queue 863, CR4b-Q28 (a)),
       ;; its labels the function's own (two blocks labelling one: goto-pass's "a label twice")
       ;; Fault (test/core/kernel/cgo-local-labels.c): label-decl, the declaration taken as a statement that leaves the function
-      core.form (if (local-labels? op) (if (fault? "label-decl") [(zero-return)] []) (machine! "a statement cstruct leaves as its C form (" (pr-str (census/form-head op)) ")"))
+      core.form (if (local-labels? op) (if (fault? "label-decl") [(zero-return)] []) (machine! "a statement cstruct leaves as its C form (" (pr-str (facts/form-head op)) ")"))
       unit.defn (nested-fn op)
       (core.call core.call-indirect flat.store flat.update core.builtin num.conv) (expr-stmt (op-value op vs))
       (machine! "a statement " nm))))
@@ -3548,28 +3525,28 @@
         ;; the function's outermost block: its body, and each let scope that goes on with it (stmt-of's :enter-let)
         [out0 enter?] ((juxt :outermost :enter-let) @*f*)
         jumps0 (:block-jumps @*f*)
-        jumps (delay (boolean (some (fn [[o]] (#{'cf.br 'cf.label 'cf.indirect-br} (op-nm o))) (mapcat #'census/walk ops))))
+        jumps (delay (boolean (some (fn [[o]] (#{'cf.br 'cf.label 'cf.indirect-br} (op-nm o))) (mapcat facts/walk ops))))
         _ (swap! *f* #(-> % (assoc :outermost (or (nil? out0) (boolean (and out0 enter?))) :block-jumps jumps) (dissoc :vla-mark :enter-let)))]
     (doseq [[i op] (map-indexed vector ops)]
       (let [nm (op-nm op)
             vs (mapv (fn [x] (or (.get vals x) (get (:vars @*f*) x)
                                  (when (get (:pending-decl @*f*) x) {:pending x})
                                  (machine! "a value out of reach: " x)))
-                     (op-args op))
-            _ (doseq [x (op-args op)] (.remove vals x))
-            r (first (op-res op))]
+                     (operands op))
+            _ (doseq [x (operands op)] (.remove vals x))
+            r (first (results op))]
         (cond
           ;; its objects follow it: the types it defines
           (= nm 'unit.group) (doseq [s (type-defs op)] (.add out s))
           (= nm 'place.local)
-          (let [init-op (first (filter #(and (= 'place.init (op-nm %)) (= r (first (op-args %)))) (subvec ops (inc i))))]
+          (let [init-op (first (filter #(and (= 'place.init (op-nm %)) (= r (first (operands %)))) (subvec ops (inc i))))]
             (if init-op
               (do (swap! *f* update :pending-decl assoc r op)
                   ;; an object its own initializer names (struct s x = {&x}): its place in the C frame
                   (when-let [off (get (:frame @*f*) r)] (swap! *f* update :vars assoc r (frame-place off (:c.type (attrs op))))))
               (doseq [s (declare-local op nil)] (.add out s))))
           (= nm 'place.init)
-          (let [[p] (op-args op)
+          (let [[p] (operands op)
                 v (second vs)
                 lop (get (:pending-decl @*f*) p)]
             (when-not lop (machine! "an initializer of no pending declaration"))
@@ -3667,8 +3644,8 @@
         fs (get (:frame-sizes *ctx*) nm)
         _ (when (and fr fs (not= (long (:frame fr)) (long fs)))
             (throw (ex-info (str "cgo: the builder's frame of " nm " is " (:frame fr) " bytes, its code's " fs) {})))
-        objs (vec (for [[o ps] (#'census/walk op) :when (and (#{'place.param 'place.local} (op-nm o)) (not (some #(= 'unit.defn (op-nm %)) (rest ps))))]
-                    [(first (op-res o)) (if (= 'place.param (op-nm o)) {:name (str (:c.name (attrs o))) :param true} (:c.res (attrs o)))
+        objs (vec (for [[o ps] (facts/walk op) :when (and (#{'place.param 'place.local} (op-nm o)) (not (some #(= 'unit.defn (op-nm %)) (rest ps))))]
+                    [(first (results o)) (if (= 'place.param (op-nm o)) {:name (str (:c.name (attrs o))) :param true} (:c.res (attrs o)))
                      (:c.type (attrs o))]))
         locs (if fr (builder-locs objs (:locals fr)) {})
         fates (:fates @*f*)
@@ -4003,7 +3980,7 @@
   "census's walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
   _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
   [op]
-  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (#'census/walk op)))
+  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (facts/walk op)))
 
 (defn- vla-downs
   "Statements with each (::vla-down BYTES) made vlaDown's call when the function takes t (a VLA of its outermost block lowers
@@ -4114,31 +4091,31 @@
         labels (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))
         left (vec (sort (filter labels (distinct (mapcat #(out-labels (region-ops (first (regions %)))) (filter #(= 'unit.defn (op-nm %)) own))))))
         _ (when (and (seq nested) (not (apply distinct? nested))) (machine! "two nested functions of one name"))
-        _ (nbit-uses! (#'census/walk op))
-        refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
+        _ (nbit-uses! (facts/walk op))
+        refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (operands o)))] [(first (results o)) (first (operands o))]))
         ;; a complex object's part is the object read (z = complex(1, imag(z)))
-        refs (into refs (for [o all :when (and (= 'num.part (op-nm o)) (refs (first (op-args o))))] [(first (op-res o)) (refs (first (op-args o)))]))
-        parted (set (for [o all :when (= 'num.part (op-nm o)) :let [p (refs (first (op-args o)))] :when p] p))
+        refs (into refs (for [o all :when (and (= 'num.part (op-nm o)) (refs (first (operands o))))] [(first (results o)) (refs (first (operands o)))]))
+        parted (set (for [o all :when (= 'num.part (op-nm o)) :let [p (refs (first (operands o)))] :when p] p))
         ;; a va_list loaded only for va_start or va_end is written there, not read (queue 803: Go's declared and not used)
         va-set (set (for [o all :when (and (= 'core.builtin (op-nm o))
                                            (#{"__builtin_va_start" "__builtin_c23_va_start" "__builtin_va_end"} (builtin-name (attrs o))))]
-                      (first (op-args o))))
+                      (first (operands o))))
         ;; nor is what a builtin does not evaluate (queue 863): the loads of its operand's tree
-        made (into {} (for [o all r (op-res o)] [r o]))
-        unread (set (mapcat (fn tree [v] (when-let [o (get made v)] (cons v (mapcat tree (op-args o)))))
+        made (into {} (for [o all r (results o)] [r o]))
+        unread (set (mapcat (fn tree [v] (when-let [o (get made v)] (cons v (mapcat tree (operands o)))))
                             (for [o all :when (and (= 'core.builtin (op-nm o)) (#{"__builtin_classify_type" "__builtin_constant_p"} (builtin-name (attrs o))))
-                                  v (op-args o)] v)))
+                                  v (operands o)] v)))
         ;; nor what only a sizeof's operand names (a `_ = x` too many is Go still)
         sized-in (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))
         _ (doseq [o all :when (= 'core.query (op-nm o)) r (regions o)] (.addAll sized-in (ops-of (region-ops r))))
         evald (remove #(.contains sized-in %) all)
         will-read (set (for [o evald :when (#{'flat.load 'flat.update} (op-nm o))
-                             :when (not (and (= 'flat.load (op-nm o)) (or (va-set (first (op-res o))) (unread (first (op-res o))))))
-                             :let [p (get refs (first (op-args o)))] :when p] p))
+                             :when (not (and (= 'flat.load (op-nm o)) (or (va-set (first (results o))) (unread (first (results o))))))
+                             :let [p (get refs (first (operands o)))] :when p] p))
         will-read (into will-read parted)
         ;; an aggregate's parts reached (an array decayed, a member): it is used; one only declared is not (Go refuses it)
         touched (set (for [o evald :when (#{'flat.decay 'place.member 'place.index} (op-nm o))
-                           :let [p (get refs (first (op-args o)))] :when p] p))]
+                           :let [p (get refs (first (operands o)))] :when p] p))]
     (binding [*f* (atom {:n (:n outer 0) :vars (:vars outer {}) :read #{} :calls #{} :names (into (set (keys (:gname *ctx*))) (:names outer)) :ret-g ret-g
                          :nested-names (into (set nested) (:nested-names outer)) :nested (:nested outer {}) :depth (:depth outer 0)
                          ;; the names the function's own nested functions are used by, each but within itself; the places they name
@@ -4146,10 +4123,10 @@
                                                    :when (and (= nm (:name e)) (= :fn (:kind e)) (not (:file-scope e)))] nm))
                          ;; the objects a sizeof evaluated at run time names
                          :sized (set (for [o (ops-of ops) :when (and (= 'core.query (op-nm o)) (nil? (:value (attrs o))))
-                                           x (mapcat #(ops-of (region-ops %)) (regions o)) :when (= 'place.ref (op-nm x)) v (op-args x)] v))
+                                           x (mapcat #(ops-of (region-ops %)) (regions o)) :when (= 'place.ref (op-nm x)) v (operands x)] v))
                          :captured (set (for [d (ops-of ops) :when (= 'unit.defn (op-nm d))
                                               o (mapcat #(ops-of (region-ops %)) (regions d)) :when (= 'place.ref (op-nm o))
-                                              p (op-args o)] p))
+                                              p (operands o)] p))
                          ;; the nested functions a use other than a call names (their address), or varargs (called by it)
                          :addressed (into (set (:addressed outer))
                                           (for [o (ops-of ops) :let [e (:entry (if (= 'core.call (op-nm o)) (get (:c.sub (attrs o)) [0]) (:c.res (attrs o))))]
@@ -4161,20 +4138,20 @@
                          :variadic (boolean (:variadic t))
                          :will-read will-read :touched touched :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
                          :cenv (:cenv outer {})
-                         :fold-heads (let [ws (#'census/walk op)
-                                           prod (into {} (for [[o] ws r (op-res o)] [r o]))]
+                         :fold-heads (let [ws (facts/walk op)
+                                           prod (into {} (for [[o] ws r (results o)] [r o]))]
                                        (into {} (for [[o] ws :let [h (:c.head (attrs o))]
                                                       :when (and h (not (:c.fold (attrs o))) (#{'num.arith 'flat.offset} (op-nm o)))
                                                       ;; a fold step's operand may be converted first (the usual arithmetic
                                                       ;; conversions between the steps of i + u + f + d)
                                                       x (filter #(:c.fold (attrs %))
                                                                 (take-while #(and % (or (:c.fold (attrs %)) (= 'num.conv (op-nm %))))
-                                                                            (iterate #(get prod (first (op-args %))) (get prod (first (op-args o))))))]
-                                                  [(first (op-res x)) h])))
-                         :fates (let [ws (evaluated-walk op) us (#'census/uses ws)]
+                                                                            (iterate #(get prod (first (operands %))) (get prod (first (operands o))))))]
+                                                  [(first (results x)) h])))
+                         :fates (let [ws (evaluated-walk op) us (facts/uses ws)]
                                   (into {} (for [[o] ws :when (#{'place.local 'place.param} (op-nm o))
-                                                 :let [r (first (op-res o))]]
-                                             [r (#'census/place-fate us r)])))})]
+                                                 :let [r (first (results o))]]
+                                             [r (facts/place-fate us r)])))})]
       (swap! *f* update :names into (vals (:gname *ctx*)))
       (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
       (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
@@ -4187,7 +4164,7 @@
                      (swap! *f* #(-> % (update :outs into (map-indexed (fn [i l] [l [x (inc (long i))]]) left)) (assoc :uses-t true)))
                      x))
             params (vec (for [o ops :when (= 'place.param (op-nm o))]
-                          (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (op-res o))
+                          (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (results o))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
                               (let [p (frame-place off ct)]
@@ -4455,14 +4432,14 @@
 ;; initializer constants, the type a scalar or a fixed array of scalars, not thread-local
 
 (defn- file-obj-refs [op]
-  (for [[o] (#'census/walk op) :let [e (get-in (attrs o) [:c.res :entry])]
-        :when (and (= 'place.ref (op-nm o)) (empty? (op-args o)) (:file-scope e) (= :obj (:kind e)))]
+  (for [[o] (facts/walk op) :let [e (get-in (attrs o) [:c.res :entry])]
+        :when (and (= 'place.ref (op-nm o)) (empty? (operands o)) (:file-scope e) (= :obj (:kind e)))]
     [o (:name e)]))
 
 (defn- vla-names
   "The names in the declarators of op's variable arrays (their sizes, for which the unit holds no operation)."
   [op]
-  (for [[o] (#'census/walk op) :when (and (= 'place.local (op-nm o)) (vm-type? (:c.type (attrs o))))
+  (for [[o] (facts/walk op) :when (and (= 'place.local (op-nm o)) (vm-type? (:c.type (attrs o))))
         x (tree-seq coll? seq (cs/undatum (:tag (:m (:c.res (attrs o)))))) :when (symbol? x)]
     (name x)))
 
@@ -4474,18 +4451,18 @@
   "{name {:sym :t :decl}} of the unit's file-scope statics that may be Go variables."
   [unit own]
   (let [tops (filter #(and (k/op? %) (= 'unit.tu (op-nm %))) (:forms unit))
-        all (vec (for [t tops [o] (#'census/walk t) :when (#{'unit.defn 'unit.var} (op-nm o))] o))
+        all (vec (for [t tops [o] (facts/walk t) :when (#{'unit.defn 'unit.var} (op-nm o))] o))
         ;; an object a block declares extern: its references there are the block's name, its address in crt (block-extern)
-        externs (set (for [o all [x] (#'census/walk o) :let [e (:c.res (attrs x))] :when (and (= 'place.local (op-nm x)) (:extern (:m e)))] (:name e)))
-        escapes (set (for [o all :let [ws (evaluated-walk o) us (#'census/uses ws)]
+        externs (set (for [o all [x] (facts/walk o) :let [e (:c.res (attrs x))] :when (and (= 'place.local (op-nm x)) (:extern (:m e)))] (:name e)))
+        escapes (set (for [o all :let [ws (evaluated-walk o) us (facts/uses ws)]
                            [x nm] (file-obj-refs o)
-                           :when (not= :ok (#'census/place-fate us (first (op-res x))))]
+                           :when (not= :ok (facts/place-fate us (first (results x))))]
                        nm))
         vars (group-by #(get-in (attrs %) [:c.sub [1] :name]) (filter #(= 'unit.var (op-nm %)) all))]
     (into {}
           (for [[nm vs] vars
                 :when (and (own nm) (not (escapes nm)) (not (externs nm))
-                           (not (some (fn [x] (some (fn [[o]] (#{'flat.addr 'flat.decay 'flat.string} (op-nm o))) (#'census/walk x))) vs)))
+                           (not (some (fn [x] (some (fn [[o]] (#{'flat.addr 'flat.decay 'flat.string} (op-nm o))) (facts/walk x))) vs)))
                 :let [withi (filter #(seq (regions %)) vs)
                       v (or (first withi) (first vs))
                       t (get-in (attrs v) [:c.sub [1] :t])
@@ -4571,7 +4548,7 @@
              :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
              :file-types (into {} (for [e (vals (checker-entries u)) :when (and (:file-scope e) (:name e))] [(:name e) (:t e)]))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
-             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
+             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u) :aggs (atom {}) :asm-volatile (facts/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
                                      [(long (second c)) (lab-codes (nth c 8))]))
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
@@ -4654,7 +4631,7 @@
                                                 (concat (when (or (seq fns) (.contains named (:name x))) (filter type? fs)) fns)))
                                       (filter :cx infos)))))
         used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
-        crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))
+        crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))
         forms (into forms (wide-decls forms (:wide ctx)))
         forms (mapv #(if (marked? %) (unmark-wide %) %) forms)]
@@ -4679,14 +4656,14 @@
         ctx {:recs recs :unsigned-char (boolean (:unsigned-char (:unit tu))) :fn-ids (zipmap (distinct (concat names (keys fn-frames))) (range))
              :statics {} :strings {} :compiled #{} :tls #{} :gname gname
              :ftypes (into {} (for [d defns] [(:name d) (:t d)])) :plain (set names) :needs-t #{}
-             :fn-frames fn-frames :cdtor-tops (cdtor-tops (:unit tu)) :centries (checker-entries (:unit tu)) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
+             :fn-frames fn-frames :cdtor-tops (cdtor-tops (:unit tu)) :centries (checker-entries (:unit tu)) :aggs (atom {}) :asm-volatile (facts/asm-volatile-ops unit)
              :snames (agg-names recs (vals gname)) :wide (atom {:consts {}})}
         r (binding [*ctx* ctx]
             (into {} (for [d defns] [(:name d) (raise-fn d false)])))]
     {:plain (vec (remove #(:machine (r %)) names)) :total (count names)
-     :rungs (let [crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))]
+     :rungs (let [crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))]
               (into {} (for [n names] [n (if (:machine (r n)) :M (get crung n :P1))])))
-     :census (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))
+     :census (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))
      :machine (into (sorted-map) (for [n names :when (:machine (r n))] [n (:machine (r n))]))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
