@@ -23355,40 +23355,43 @@ the branch's `.tmp/for-main/csteps/verbs.tsv`.
 Times are MEASURED, naming the queue report (q/reports/NAME.md), or ESTIMATED from what is named. The first gate run
 replaces them. None of these steps was run for this section: only `bin/gate --plan`, `--why` and the gate's data tests.
 
-| step | command | tier (recommended) | time | memory |
-|---|---|---|---|---|
-| core-control | `control` | :full (:essential recommended) | MEASURED: seconds; it ran with scheme-sample, check, enc and managed-sample within 16:36-16:37 UTC (684-cr7-managed-control) | ESTIMATED under 1.5 GiB |
-| core-scheme-sample | `scheme-sample` | :full (:essential recommended) | MEASURED: the same minute (684) | ESTIMATED under 1.5 GiB |
-| core-wasm-sample | `wasm-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with wasm --step 3 (16 s) within 19:25-19:26 UTC (701-cr11-wasm-slice1) | 1.08 GB (wasm --step 3, 701) |
-| core-ocaml-sample | `ocaml-sample` | :full (:essential recommended) | MEASURED: under 93 s; it ran with ocaml --step 10 (87 s) within 20:23-20:25 UTC (703-cr11-ocaml-slice1) | under 1.06 GB (703) |
-| core-go-sample | `go-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with check and enc within 22:35-22:36 UTC (708-cr11-go-slice1) | not measured |
-| core-python-sample | `python-sample` | :full (:essential recommended) | MEASURED: under 98 s; it ran with check, enc, python --essential (2.5 s) and python (19 s) within 22:32-22:33 UTC (710-cr11-python-slice1) | not measured |
-| core-js-sample | `js-sample` (jsi built at its key) | :full (:essential recommended) | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold |
-| core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured |
-| core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) |
-| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured |
-| core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured |
-| core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured |
-| core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured |
-| core-native-exe-sample | `native-exe-sample` | :full, on the host :amd64 alone | MEASURED: 157 s (cr12-merge-1222); about 4 min (cr12-exe-1222) | GOMEMLIMIT 3 GiB |
-| core-kernel-cgo-census | `cgo-census --jobs 3` | :full | MEASURED: 155-171 s (822-cr4b-census-rungs), 161 s (822-review) | ESTIMATED 4 GiB (822) |
-| core-java-klass | `java-klass judge`, `controls`, `units` | :full | MEASURED: judge 19 s, controls 2 min, judge and units 45 s together (cr9b-klass-1222) | not measured |
-| core-clojure-emit | `clojure-emit` | :full | MEASURED: about 100 s (clj-emit-1222) | 6 GiB (clj-emit-1222's row) |
-| core-managed-compile-sample | `si light`, `managed-compile sample` | :full | MEASURED: 1.5-2 min (mc-scheme-1222); over 5 min on the loaded host (mc-python-1222) | under GOMEMLIMIT 6 GiB, peak not measured |
-| core-managed-compile-ocaml | `oi stdlib`, `managed-compile ocaml sample` | :full | MEASURED: over 5 min on the loaded host (mc-python-1222) | not measured |
-| core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) |
-| core-managed-compile-haskell | `managed-compile haskell sample` | :full | ESTIMATED: minutes, 6 programs against the judge's 20 min for 50 at load 26-32 (§32.32) | ESTIMATED under 3 GiB: the library's build 1.3 GB (§32.32), the runs at GOMEMLIMIT 2 GiB |
-| core-managed-compile-haskell-judge | `managed-compile haskell judge`, 50 programs | :full heavy | MEASURED: 20 min at load 26-32 on amd64 (§32.32) | as the sample |
-| core-wasm-flat | `wasm-flat`, `wasm-flat --controls` | :full | MEASURED: about 2.5 min, controls about 4 min (wasm-flat-1222); controls 12:32:05-12:44:55 UTC (review-wasm-flat2-1222); about 14 min loaded (wasm-flat2-1222) | GOMEMLIMIT 4 GiB |
-| core-mlir-flat | `mlir-flat attrs`, `sample`, `census` | :full | MEASURED: census about 4 min, sample about 7 min, over 30 min loaded (mlir-core-1222, before mlir-core2-1222 made it 57 runs and 20 controls: not measured since); attrs not measured | under 4 GiB (mlir-core2-1222) |
-| core-kernel-llvm-native | `llvm-native` | :full heavy | MEASURED: 565 s (cr12-llvm-1222); 20 min at load 25-30 (cr12-merge-1222) | under 12 GiB (cr12-llvm-1222) |
-| core-js-run | `js-run --essential --jobs 3` | :full | MEASURED: 53 s (797-cr11-js-s2), 74 s (821-review) | not measured |
-| core-js-run-sample | `js-run-sample` | :full | not measured alone | not measured |
-| core-js-run-hosts | `js-run-hosts` | :full | MEASURED: 63 s, failing first (js-shim-881-1222) | the Bun check's own 8 GiB ulimit (866-review) |
-| core-js-run-shim | `js-run-shim` | :full | MEASURED: 30 s with --record (js-shim-881-1222) | not measured |
-| core-kernel-flat | `flat` | :weekly heavy | ESTIMATED: hours, from about 50 s a musl-linked program (core-passes-1222) | GOMEMLIMIT 3 GiB a worker |
-| core-bound (widened) | `bound`, `bound-sample bzip2 mixed sources` and every world | :full (as before) | MEASURED: duo 8 s, trio 7 s with the build kept (cr8-js-1222); cross not measured alone | ESTIMATED 4 GiB |
+| step | command | tier (recommended) | time | memory | :mem-gib |
+|---|---|---|---|---|---|
+| core-control | `control` | :full (:essential recommended) | MEASURED: seconds; it ran with scheme-sample, check, enc and managed-sample within 16:36-16:37 UTC (684-cr7-managed-control) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-scheme-sample | `scheme-sample` | :full (:essential recommended) | MEASURED: the same minute (684) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-wasm-sample | `wasm-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with wasm --step 3 (16 s) within 19:25-19:26 UTC (701-cr11-wasm-slice1) | 1.08 GB (wasm --step 3, 701) | 1.5 |
+| core-ocaml-sample | `ocaml-sample` | :full (:essential recommended) | MEASURED: under 93 s; it ran with ocaml --step 10 (87 s) within 20:23-20:25 UTC (703-cr11-ocaml-slice1) | under 1.06 GB (703) | 1.5 |
+| core-go-sample | `go-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with check and enc within 22:35-22:36 UTC (708-cr11-go-slice1) | not measured | 2 |
+| core-python-sample | `python-sample` | :full (:essential recommended) | MEASURED: under 98 s; it ran with check, enc, python --essential (2.5 s) and python (19 s) within 22:32-22:33 UTC (710-cr11-python-slice1) | not measured | 1.5 |
+| core-js-sample | `js-sample` (jsi built at its key) | :full (:essential recommended) | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
+| core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
+| core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
+| core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured | 4 |
+| core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured | 3 |
+| core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured | 3 |
+| core-native-exe-sample | `native-exe-sample` | :full, on the host :amd64 alone | MEASURED: 157 s (cr12-merge-1222); about 4 min (cr12-exe-1222) | GOMEMLIMIT 3 GiB | 3 |
+| core-kernel-cgo-census | `cgo-census --jobs 3` | :full | MEASURED: 155-171 s (822-cr4b-census-rungs), 161 s (822-review) | ESTIMATED 4 GiB (822) | 4 |
+| core-java-klass | `java-klass judge`, `controls`, `units` | :full | MEASURED: judge 19 s, controls 2 min, judge and units 45 s together (cr9b-klass-1222) | not measured | 2 |
+| core-clojure-emit | `clojure-emit` | :full | MEASURED: about 100 s (clj-emit-1222) | 6 GiB (clj-emit-1222's row) | 6 |
+| core-managed-compile-sample | `si light`, `managed-compile sample` | :full | MEASURED: 1.5-2 min (mc-scheme-1222); over 5 min on the loaded host (mc-python-1222) | under GOMEMLIMIT 6 GiB, peak not measured | 3 |
+| core-managed-compile-ocaml | `oi stdlib`, `managed-compile ocaml sample` | :full | MEASURED: over 5 min on the loaded host (mc-python-1222) | not measured | 3 |
+| core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |
+| core-managed-compile-haskell | `managed-compile haskell sample` | :full | ESTIMATED: minutes, 6 programs against the judge's 20 min for 50 at load 26-32 (§32.32) | ESTIMATED under 3 GiB: the library's build 1.3 GB (§32.32), the runs at GOMEMLIMIT 2 GiB | 3 |
+| core-managed-compile-haskell-judge | `managed-compile haskell judge`, 50 programs | :full heavy | MEASURED: 20 min at load 26-32 on amd64 (§32.32) | as the sample | 3 |
+| core-wasm-flat | `wasm-flat`, `wasm-flat --controls` | :full | MEASURED: about 2.5 min, controls about 4 min (wasm-flat-1222); controls 12:32:05-12:44:55 UTC (review-wasm-flat2-1222); about 14 min loaded (wasm-flat2-1222) | GOMEMLIMIT 4 GiB | 4 |
+| core-mlir-flat | `mlir-flat attrs`, `sample`, `census` | :full | MEASURED: census about 4 min, sample about 7 min, over 30 min loaded (mlir-core-1222, before mlir-core2-1222 made it 57 runs and 20 controls: not measured since); attrs not measured | under 4 GiB (mlir-core2-1222) | 4 |
+| core-kernel-llvm-native | `llvm-native` | :full heavy | MEASURED: 565 s (cr12-llvm-1222); 20 min at load 25-30 (cr12-merge-1222) | under 12 GiB (cr12-llvm-1222) | 12 |
+| core-js-run | `js-run --essential --jobs 3` | :full | MEASURED: 53 s (797-cr11-js-s2), 74 s (821-review) | not measured | 3 |
+| core-js-run-sample | `js-run-sample` | :full | not measured alone | not measured | 3 |
+| core-js-run-hosts | `js-run-hosts` | :full | MEASURED: 63 s, failing first (js-shim-881-1222) | the Bun check's own 8 GiB ulimit (866-review) | 4 |
+| core-js-run-shim | `js-run-shim` | :full | MEASURED: 30 s with --record (js-shim-881-1222) | not measured | 3 |
+| core-kernel-flat | `flat` | :weekly heavy | ESTIMATED: hours, from about 50 s a musl-linked program (core-passes-1222) | GOMEMLIMIT 3 GiB a worker | 6 |
+| core-bound (widened) | `bound`, `bound-sample bzip2 mixed sources` and every world | :full (as before) | MEASURED: duo 8 s, trio 7 s with the build kept (cr8-js-1222); cross not measured alone | ESTIMATED 4 GiB | 4 |
 
+- **:mem-gib**: the last column is the data's figure, the memory lanes' reservation and the cap `bin/gate-policy mem` gives a
+  verb's own GOMEMLIMIT default (java-klass's, core-steps-1222's fix round). It is at or above every figure measured in the
+  memory column. Where only a GOMEMLIMIT or a ulimit of the verb is named there, that is a ceiling, not a peak.
 - **Inputs**: each step names the verb's script and libraries, its fixtures and records, and the core's tables (the group
   :core-tables). Steps that build CR3's evaluator name what flat-build's key hashes (the group :core-flatrun). They also name
   the crops' groups for the crop namespaces that :tools leaves out (:python for python-sample, :wasm, :jsi, :mlir, ...), with
@@ -23467,3 +23470,24 @@ These are the runs owed once at a final head on the main host, as main lists the
   CS3.
 - core-flat-sample, core-kernel-llvm and core-kernel-llvm-direct build tools/flatrun, whose key hashes go/arbace/a64i
   (queue 682), but declared none of it. They now do.
+
+### 37.5 The review's fix round
+
+The review of the first build (main's sweep, its rulings) found steps that could pass while their verb had judged nothing,
+and inputs that missed what a verb reads. Each cure has its commit and a control in test/gate/core-cures-test.bash, run
+small on stubs:
+
+- **Nothing judged is a failure.** flat holds its counts to test/core/kernel/flat-results.edn and fails on 0 programs or
+  without the record (P1). wasm holds the whole testsuite to wasm-results.edn, refused counts included (P2).
+  managed-python's essential clears its rows before the judge and fails on a throw, no rows or none (P3), and so does
+  managed-haskell's judge.
+- **A skip under the gate is a failure** unless the step's data lists it with its reason, as core-java-klass's
+  `CORE_KERNEL_SKIPS=klass:permits` does (P4).
+- **core-bound names its worlds** (P5, CS3).
+- **A managed compiler makes the other crop's build it uses and holds its lock** (F5): `bin/si aot-module` under si.lock;
+  oi's stdlib and driver under oi's locks, shared; pycore's and hscore's modules under their build locks, shared. The core's
+  Haskell images are its own, .tmp/core-haskell/image, no longer hsi's .tmp/hsi/image.
+- **Inputs** (F1-F4): a driver that takes files of test/core/kernel/ through a variable makes its step declare the
+  directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
+  (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
+  test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
