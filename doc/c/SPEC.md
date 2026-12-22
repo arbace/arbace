@@ -1641,8 +1641,9 @@ attribute ("the attribute scalar_storage_order"; ci laid the scalars out in the 
 data/870/silent1.c's `struct BE` line, gave 8 on ci, gcc 0), on a structure's or union's definition wherever it stands (after
 the keyword, after the `}`, `[[gnu::scalar_storage_order (...)]]`) and after a typedef's declarator when the typedef's type is a
 structure or union (gcc's handler gives a TYPE_DECL's type the order). Not refused where gcc ignores it with a warning, as read
-from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; owed to the
-oracle tier's run): on an object, on a typedef of another type and on a structure's reference without its body. Either order
+from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; confirmed by
+the oracle tier: gcc 15.2 on data/c419's nine programs, 2026-12-22, each 0, the ignored ones with "'scalar_storage_order' attribute
+ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Either order
 is refused, `"little-endian"` too, though on x86-64 it is the target's own (gcc's `reverse` false, no effect): the ruling names
 the attribute and pr86659-2.c, which writes it. The three torture tests that use it (pr86659-1.c, pr86659-2.c, pr87623.c)
 passed only because their checks don't observe the byte order; their six rows (eval and AOT) are the class
