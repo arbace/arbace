@@ -26,7 +26,9 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *st* "The store the units of this run go through: open's, or nil (off)." nil)
-(def ^:dynamic *mutant* "A control's fault: :trust, a unit compiled in its own numbers kept whatever it gives." nil)
+(def ^:dynamic *mutant* "A control's fault: :trust, a unit compiled in its own numbers kept whatever it gives; :appearance, the own
+  numbers given in the order the unit names its values (before the non-author review's F1); :appearance-unguarded, that and the guard
+  (out-of-order) not asked." nil)
 
 (def ^:private compiler-nss
   '[arbace.kernel.managedc arbace.kernel.managedc.emit arbace.kernel.managedc.table arbace.kernel.managedc.graph arbace.kernel.managedstore])
@@ -79,24 +81,50 @@
   (when (and (symbol? x) (nil? (namespace x)))
     (when-let [[_ n r] (re-matches #"%(\d+)(.*)" (name x))] [n r])))
 
+(declare own-numbers*)
+
 (defn own-numbers
-  "Operation OP with its values (%N) and its operations' and blocks' ids (:id, :from) numbered from own-base in the order it names them."
+  "Operation OP with its values (%N) and its operations' and blocks' ids (:id, :from) numbered from own-base in the order of their numbers:
+  the compiler orders a closure's values by number (managedc/value-order), so the own text orders them as the unit does, whatever their
+  digits. (By the order OP names them, as before the non-author review's F1, a unit whose values appear out of their numbers' order, as
+  most do, would be ordered otherwise: the store's mutant :appearance.)"
   [op]
-  (let [vals (HashMap.) ids (HashMap.)
+  (first (own-numbers* op)))
+
+(defn out-of-order
+  "How many of OP's numbered values the own numbers put out of their numbers' order (the guard: none, unless own-numbers is wrong)."
+  [op]
+  (let [^HashMap vals (second (own-numbers* op))
+        by-own (sort-by val (into {} vals))]
+    (first (reduce (fn [[n ^BigInteger top] [d _]] (let [x (BigInteger. ^String d)] (if (and top (neg? (.compareTo x top))) [(inc (long n)) top] [n x])))
+                   [0 nil] by-own))))
+
+(defn- own-numbers*
+  "own-numbers' walk: [OP' VALUES], VALUES the map of each value's digits to its own number."
+  [op]
+  (let [seen-vals (HashMap.) seen-ids (HashMap.)
         num (fn [^HashMap m x] (or (.get m x) (let [n (+ (long own-base) (.size m))] (.put m x n) n)))
-        id (fn [x] (if (integer? x) (num ids x) x))
-        keep-meta (fn [x y] (if-let [m (meta x)] (with-meta y m) y))]
-    (letfn [(w [x]
-              (cond (symbol? x) (if-let [[n r] (value-name x)] (keep-meta x (symbol (str "%" (num vals n) r))) x)
-                    (seq? x) (keep-meta x (case (first x) op (o x) block (b x) (apply list (map w x))))
-                    (vector? x) (keep-meta x (mapv w x))
-                    (map? x) (keep-meta x (into (empty x) (map (fn [[a v]] [(w a) (w v)])) x))
-                    (set? x) (keep-meta x (into (empty x) (map w) x))
-                    :else x))
-            (pair [[a v]] [a (case a :id (id v) :from (if (vector? v) (mapv id v) (w v)) (w v))])
-            (o [x] (apply list (concat (mapv w (take 4 x)) (mapcat pair (k/op-pairs x)))))
-            (b [x] (apply list (concat (mapv w (take 3 x)) (mapcat pair (k/block-pairs x)) (map w (k/block-ops x)))))]
-      (w op))))
+        keep-meta (fn [x y] (if-let [m (meta x)] (with-meta y m) y))
+        walk (fn [fv fid]
+               (letfn [(w [x]
+                         (cond (symbol? x) (if-let [[n r] (value-name x)] (keep-meta x (symbol (str "%" (fv n) r))) x)
+                               (seq? x) (keep-meta x (case (first x) op (o x) block (b x) (apply list (map w x))))
+                               (vector? x) (keep-meta x (mapv w x))
+                               (map? x) (keep-meta x (into (empty x) (map (fn [[a v]] [(w a) (w v)])) x))
+                               (set? x) (keep-meta x (into (empty x) (map w) x))
+                               :else x))
+                       (id [x] (if (integer? x) (fid x) x))
+                       (pair [[a v]] [a (case a :id (id v) :from (if (vector? v) (mapv id v) (w v)) (w v))])
+                       (o [x] (apply list (concat (mapv w (take 4 x)) (mapcat pair (k/op-pairs x)))))
+                       (b [x] (apply list (concat (mapv w (take 3 x)) (mapcat pair (k/block-pairs x)) (map w (k/block-ops x)))))]
+                 (w op)))
+        by-appearance (walk #(num seen-vals %) #(num seen-ids %))]
+    (if (#{:appearance :appearance-unguarded} *mutant*)
+      [by-appearance seen-vals]
+      (let [ranked (fn [ks sort-key] (let [m (HashMap.)] (doseq [[i x] (map-indexed vector (sort-by sort-key ks))] (.put m x (+ (long own-base) (long i)))) m))
+            ^HashMap vals (ranked (vec (.keySet seen-vals)) (fn [^String d] [(BigInteger. d) d]))
+            ^HashMap ids (ranked (vec (.keySet seen-ids)) identity)]
+        [(walk #(.get vals %) #(.get ids %)) vals]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a value as the store keeps it
@@ -154,7 +182,10 @@
   [nm op parts f]
   (if-let [st *st*]
     (keyed st nm #(f op)
-      (let [own (own-numbers op)
+      (let [disorder (out-of-order op)
+            _ (when (and (pos? (long disorder)) (not= *mutant* :appearance-unguarded))
+                (store/never disorder " of its values given own numbers out of their numbers' order"))
+            own (own-numbers op)
             truth (delay (f op))
             v (store/through st [nm :own] (into [["unit" (store/text own)]] parts)
                              (fn []

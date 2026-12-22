@@ -128,17 +128,36 @@
       (str (subs text 0 i) tail))))
 
 
+(defn- crossing
+  "The values of the units from the N-th top-level operation on numbered again in their order, densely from below 10^D on, so that they
+  cross a count of digits (9 to 10, 99 to 100, 999 to 1000) where the compiler, ordering by number, must not see a change: an edit that
+  adds operations to an earlier unit moves a later one's numbers so."
+  [n d]
+  (fn [^String text]
+    (let [i (nth (map first (re-seq-pos #"(?m)^\(op " text)) n)
+          tail (subs text i)
+          ds (sort (distinct (map #(Long/parseLong (second %)) (re-seq #"%(\d+)\b" tail))))
+          b (long (Math/pow 10 d)) start (max 1 (- b (quot (count ds) 2)))
+          to (zipmap ds (range start Long/MAX_VALUE))]
+      (str (subs text 0 i) (str/replace tail #"%(\d+)\b" (fn [[_ x]] (str "%" (to (Long/parseLong x)))))))))
+
 (defn- crops [root work]
   {"scheme" {:emit scheme-emit
              :files (fn [] (mapv #(str root "/test/core/kernel/" %) ["scheme-sample.core" "managed-oneshot.core" "managed-global.core"]))
              :edits [["a library's constant" 0 (replaced "(op [%11] core.const [] :attrs {:datum \"#f\" :k 2} :id 22)" "(op [%11] core.const [] :attrs {:datum \"#f\" :k 3} :id 22)") #{["m_scheme_sample" "cr7_gen"]}]
                      ["the program's constant" 0 (replaced "{:datum \"#\\\\a\" :k 33}" "{:datum \"#\\\\a\" :k 32}") #{["m_scheme_sample" "prog"]}]
-                     ["the next unit's numbers moved" 0 (shifted 2) #{}]]}
+                     ["the next unit's numbers moved" 0 (shifted 2) #{}]
+                     ["the next unit's numbers across 9 and 10" 0 (crossing 2 1) #{}]
+                     ["the next unit's numbers across 99 and 100" 0 (crossing 2 2) #{}]
+                     ["the next unit's numbers across 999 and 1000" 0 (crossing 2 3) #{}]]}
    "ocaml" {:emit ocaml-emit :files #(ocaml-inputs root work)
             :edits [["a constant" 0 (replaced "(immstring \"n\")" "(immstring \"m\")") #{["ocaml" "Ocaml_sample"]}]]}
    "python" {:emit python-emit :files (fn [] (mapv #(str root "/test/core/kernel/" %) ["python_sample.ir" "python_sample.core"]))
              :edits [["a constant" 1 (replaced "(op [%722] core.const [] :attrs {:k 10}" "(op [%722] core.const [] :attrs {:k 11}") #{["python_sample" 19]}]
-                     ["the next code objects' numbers moved" 1 (shifted 20) #{}]]}
+                     ["the next code objects' numbers moved" 1 (shifted 20) #{}]
+                     ["the next code objects' numbers across 9 and 10" 1 (crossing 20 1) #{}]
+                     ["the next code objects' numbers across 99 and 100" 1 (crossing 20 2) #{}]
+                     ["the next code objects' numbers across 999 and 1000" 1 (crossing 20 3) #{}]]}
    "js" {:emit js-emit :files (fn [] (mapv #(str root "/test/core/kernel/" % ".core") ["js_sample" "js_sample_module" "js_sample_strict" "js_sample_wind"]))
          :edits [["a constant" 3 (replaced "{:js :const :value \"closed\"}" "{:js :const :value \"opened\"}") :one]]}
    "haskell" {:emit haskell-emit :files #(haskell-inputs root work)
@@ -315,6 +334,50 @@
             a (do (run o1 d) (run o1 d)) b (binding [ms/*mutant* :trust] (run o1 (str d "-trust")) (run o1 (str d "-trust")))]
         (say! (and (= a (reads-id o1)) (not= b (reads-id o1))) "mutant own trust"
               (str "a unit whose package names an id: kept as it stands, " (pr-str a) "; kept by its own numbers whatever they give, " (pr-str b)))))
+    ;; a closure's free values whose numbers have one digit and two (%9, %10) and two each (%33, %34): one program but its numbers (the
+    ;; non-author review's F1). Made by the second, then asked by the first: the first's storeless package. The mutant free-by-text (the
+    ;; compiler's order before the cure, by text) must make that a wrong hit; values numbered out of the order they first appear in (%10
+    ;; made before %9) are kept by own numbers in their numbers' order; the store's mutant :appearance (own numbers by first appearance)
+    ;; must be refused by the guard, said with its count, and :appearance-unguarded says nothing
+    (when (want? "scheme")
+      (let [defs (ctl/defs root)
+            free-text (fn [x y & [swap?]]
+                        (let [mk-x (str "      (op [%" x "] core.call-indirect [%plus %one %one] :id 6)\n")
+                              mk-y (str "      (op [%" y "] core.call-indirect [%plus %" x " %one] :id 7)\n")
+                              mk-y' (str "      (op [%" y "] core.call-indirect [%plus %one %one] :id 7)\n")
+                              mk-x' (str "      (op [%" x "] core.call-indirect [%plus %" y " %one] :id 6)\n")]
+                          (str "(core/unit {:next-id 60 :source {:crop :core :sample \"free\"}})\n(op [] unit.scheme [] :regions [\n  (region\n    (block nil [] :id 2\n"
+                               "      (op [%display] core.fn-ref [] :attrs {:prim [\"pp\" \"display\" 1 2 \"n\"]} :id 3)\n"
+                               "      (op [%plus] core.fn-ref [] :attrs {:prim [\"pp\" \"+\" 0 -1 \"2n\"]} :id 4)\n"
+                               "      (op [%one] core.const [] :attrs {:datum \"1\" :k 0} :id 5)\n"
+                               (if swap? (str mk-y' mk-x') (str mk-x mk-y))
+                               "      (op [%f] obj.closure [] :regions [\n        (region\n          (block nil [] :id 9\n"
+                               "            (op [%a] core.call-indirect [%display %" x "] :id 10)\n"
+                               "            (op [%b] core.call-indirect [%display %" y "] :id 11)\n"
+                               "            (op [] core.return [%b] :id 12)\n          )\n        )\n      ] :attrs {:clauses [[0 false]]} :id 8)\n"
+                               "      (op [%v] core.call-indirect [%display %f] :id 13)\n      (op [] scf.yield [%v] :id 14)\n    )\n  )\n"
+                               "] :attrs {:consts [\"1\"] :forms 1 :kind :program :name \"\"} :id 1)\n")))
+            unit (fn [t] (first (@#'scm/unit-ops (k/read-unit t))))
+            off (fn [o] (str/join "\n" (map @#'em/pf (@#'scm/unit-decls defs o false))))
+            run (fn [o dir] (binding [ms/*st* (ms/open "scheme" {:why true :dir dir})]
+                              [(str/join "\n" (map @#'em/pf (@#'scm/stored-decls root defs ["free"] o false))) ms/*st*]))
+            a (unit (free-text 9 10)) b (unit (free-text 33 34)) c (unit (free-text 9 10 true))
+            pair (fn [dir] (let [_ (run b dir) [v st] (run a dir)] [v st (off a)]))
+            [v st want] (pair (str work "/free/s"))
+            [mv _ mwant] (binding [em/*mutant* "free-by-text"] (pair (str work "/free/s-mutant")))
+            guard (fn [dir] (let [_ (run c dir) [v st] (run c dir)] [v st (never st)]))
+            [gv gst gn] (guard (str work "/free/s-guard"))
+            [_ _ an] (binding [ms/*mutant* :appearance] (guard (str work "/free/s-appearance")))
+            [_ _ un] (binding [ms/*mutant* :appearance-unguarded] (guard (str work "/free/s-unguarded")))]
+        (say! (= v want) "free values %9 %10 after %33 %34"
+              (str (if (= v want) "the storeless package" "NOT the storeless package: the other's (a wrong hit)") "; " (store/report st)
+                   "; the storeless packages of the two " (if (= (off a) (off b)) "the same" "differ")))
+        (say! (not= mv mwant) "mutant free-by-text" (if (not= mv mwant) "the wrong hit made (the row above catches the old order)" "no wrong hit: the row above would not catch the old order"))
+        (say! (and (= gv (off c)) (empty? gn) (pos? (long (:kept @(:n gst))))) "free values named out of their numbers' order"
+              (str (if (= gv (off c)) "the storeless package" "NOT the storeless package") "; " (store/report gst)))
+        (say! (and (seq an) (str/includes? (second (first an)) "1 of its values given own numbers out of their numbers' order") (empty? un))
+              "mutant own numbers by appearance"
+              (str "the guard: " (if (seq an) (second (first an)) "nothing said") "; without it " (if (empty? un) "nothing said (the guard needed)" "said all the same")))))
     ;; table-op over core.undef's row, ($rt undef), its operation impure by the tables (core.undef an effect): compiled as a call, not the
     ;; IllegalArgumentException of (first (second BODY)) on the symbol undef (managed-units-1222's finding, cured in managedc.ae)
     (when (want? "scheme")
@@ -364,9 +427,11 @@
 
 (defn -main [& [cmd root work & only]]
   (when-not (= cmd "check") (println "core.managed-units: check ROOT WORK [CROP ...]") (System/exit 2))
-  (doseq [c (or (seq only) ["scheme" "ocaml" "python" "js" "haskell"])]
-    (try (judge-crop root work c)
-         (catch Throwable e (say! false (str c " samples") (str "THROWN " e)) (.printStackTrace e))))
+  ;; MANAGED_UNITS_MUTANT: the samples' rows under a compiler's mutant (that the rows catch it: free-by-text and the numbers' crossings)
+  (binding [em/*mutant* (not-empty (System/getenv "MANAGED_UNITS_MUTANT"))]
+    (doseq [c (or (seq only) ["scheme" "ocaml" "python" "js" "haskell"])]
+      (try (judge-crop root work c)
+           (catch Throwable e (say! false (str c " samples") (str "THROWN " e)) (.printStackTrace e)))))
   (controls root work only)
   (println (str "core.kernel managed units' stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
   (flush)
