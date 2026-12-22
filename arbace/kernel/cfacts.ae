@@ -4,18 +4,31 @@
   (arbace.kernel.cgo.census), and by K2's to Rust (arbace.kernel.c2r):
 
   - the unit's accessors: an operation's results, operands, attributes and regions, the walk over them, uses and producers;
-  - the types of the checker's maps: the wide ones, records, unions, volatile parts;
+  - the types of the checker's maps: the wide ones, records, unions, volatile parts; sizes, alignments and members' layout, a
+    bit-field's unit, gcc's N-bit bit-fields (over the program's records, *ctx*);
   - the ladder (§14.4): an object's fate (the escape rule), a pointer parameter's shape, the gotos and cases no structured
     target takes, each function's facts and causes, the statics' classes, the rungs' fixpoint over the calls (`census`).
 
-  Moved from arbace.kernel.cgo.census (2026-12-22), unchanged."
+  A raiser binds *ctx* to its program's map; machine! refuses what has no answer. Moved from arbace.kernel.cgo.census and
+  arbace.kernel.cgo (2026-12-22), unchanged."
   (:require [arbace.kernel :as k]
             [arbace.kernel.cstruct :as cs]
             [arbace.c.build :as build]
+            [arbace.c.check :as chk]
             [arbace.string :as str])
   (:import (java.util HashMap ArrayList)))
 
 (set! *warn-on-reflection* true)
+
+(def ^:dynamic *ctx*
+  "The program's facts a type is read by: :recs {N RECORD} (recs-of), :unsigned-char whether plain char is; a raiser's own keys
+  beside them (arbace.kernel.cgo's)."
+  nil)
+
+(defn machine!
+  "Refuses: the unit's shape has no such fact, or a raiser no form for it (ex-data's :cgo/machine, CR4b's key: its machine tier)."
+  [& msg]
+  (throw (ex-info (apply str msg) {:cgo/machine true})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's shape
@@ -79,7 +92,10 @@
 (def wide-kinds #{:int128 :uint128 :ldouble :float64x :float128 :float128x :dec32 :dec64 :dec128 :dec64x})
 (def int-kinds #{:int :uint :long :ulong :llong :ullong :short :ushort :char :schar :uchar})
 (defn wide? [t] (let [t (un t)] (boolean (or (wide-kinds (:k t)) (and (#{:bitint :ubitint} (:k t)) (> (long (or (:n t) 0)) 64))))))
-(defn rec-of [recs t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) (get recs (second r)))))
+(defn rec-of
+  "A struct's, union's or enumeration's record: of the records recs, or of the program's (*ctx*)."
+  ([t] (rec-of (:recs *ctx*) t))
+  ([recs t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) (get recs (second r))))))
 (defn has-union? [recs t]
   (let [t (un t)]
     (case (:k t)
@@ -497,3 +513,161 @@
                             {} (mapcat :local-objects rungs))
      :undefined-callees (frequencies (for [f rungs c (:callees f) :when (not (defined c))] c))
      :unit-ops (count (k/all-ops forms))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sizes and layouts, the checker's (over *ctx*'s records)
+
+(defn recs-of "A unit's records, {N RECORD}: its type.layout operations' (*ctx*'s :recs)." [unit]
+  (into {} (for [op (ops-of (:forms unit)) :when (= 'type.layout (op-nm op))
+                 :let [a (attrs op)]]
+             [(:c.key a) (into {} (for [[x y] (:c.rec a)] [x (if (map? y) y y)]))])))
+
+(defn defns-of "The unit's function definitions, a nested function its parent's (CR4b-Q32)." [unit]
+  (vec (for [op (own-ops-of (:forms unit)) :when (= 'unit.defn (op-nm op))] op)))
+
+(defn defn-info
+  "A unit.defn's name, type and body."
+  [op]
+  (let [a (attrs op) sub (get (:c.sub a) [1])]
+    {:name (:name sub) :t (:t sub) :op op}))
+
+(defn vm-type? "Whether type t is variably modified (6.7.7: an array's length, or one within it, evaluated)." [t]
+  (let [u (chk/unq t)]
+    (case (:k u)
+      :array (boolean (or (:vla u) (vm-type? (:of u)))) :ptr (vm-type? (:to u))
+      (:struct :union) (boolean (:var-size (rec-of u)))
+      false)))
+
+(defn ctype
+  "A C type map without its qualifiers, an enumeration as its compatible type."
+  [t]
+  (let [t (chk/unq t)]
+    (if (= :enum (:k t))
+      (let [r (rec-of t) u (:under r)]
+        (if (map? u) (ctype u) (machine! "an enumeration without its compatible type")))
+      t)))
+
+(defn dyn-type?
+  "Whether an object of type t has a size of the run time's: a VLA, GNU's structure or union holding one, an array of either
+  (a pointer to one, variably modified too, has a pointer's)."
+  [t]
+  (let [u (chk/unq t)]
+    (case (:k u)
+      :array (boolean (or (:vla u) (dyn-type? (:of u))))
+      (:struct :union) (boolean (:var-size (rec-of u)))
+      false)))
+
+(defn csize
+  "A C type's size in bytes (the checker's layout for a tag)."
+  ^long [t]
+  (let [t (ctype t)]
+    (case (:k t)
+      (:bool :char :schar :uchar :void) 1
+      (:short :ushort) 2
+      (:int :uint :float) 4
+      (:long :ulong :llong :ullong :double :ptr :nullptr) 8
+      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
+      :dec32 4 :dec64 8
+      :vector (long (:n t))
+      :complex (* 2 (csize (:of t)))
+      (:struct :union) (let [r (rec-of t)]
+                         ;; the checker's size of one holding a VLA counts none of it (dsize has the run time's)
+                         (when (:var-size r) (machine! "the size of a structure of variable size"))
+                         (or (:size r) (machine! "a tag of no size")))
+      :array (if (integer? (:n t)) (* (long (:n t)) (csize (:of t))) (machine! "an array of no length"))
+      (machine! "the size of " (pr-str (:k t))))))
+
+(defn calign
+  "A C type's alignment."
+  ^long [t]
+  (let [t (ctype t)]
+    (case (:k t)
+      (:struct :union) (let [r (rec-of t)] (or (:align r) (machine! "a tag of no alignment")))
+      (:array :complex) (calign (:of t))
+      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
+      (csize t))))
+
+(defn obj-align
+  "An object's alignment, its entry e and type t (the builder's obj-align): its type's, raised by its specifiers and attributes."
+  ^long [e t]
+  (max (long (calign t)) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1))))
+
+(defn scalar?
+  "Whether t is a scalar's type: arithmetic (complex too), an enumeration's or a pointer's."
+  [t] (#{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double :ptr :nullptr :enum
+                      :ldouble :float64x :int128 :uint128 :float128 :dec32 :dec64 :dec128 :dec64x :complex}
+                    (:k (chk/unq t))))
+
+(defn rec-key "The key of a record type's record in :recs." [t] (let [r (:rec (chk/unq t))] (when (and (seq? r) (= 'd/rec (first r))) (second r))))
+
+(defn unnamed-bits? "Whether member m is an unnamed bit-field (padding)." [m] (and (:bits m) (nil? (:name m))))
+
+(defn subs-of "A struct's or union's members an initializer fills, in order: all but the unnamed bit-fields." [u]
+  (let [r (or (rec-of u) (machine! "an aggregate of no layout initialized"))]
+    (when-not (:complete r) (machine! "an incomplete aggregate initialized"))
+    (vec (remove unnamed-bits? (:members r)))))
+
+(defn sub-named? "Whether member m is named nm, or an anonymous one holding nm." [m nm]
+  (or (= nm (:name m))
+      (and (nil? (:name m)) (#{:struct :union} (:k (chk/unq (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (chk/unq (:t m))))))))
+
+(defn sub-index "The position among subs-of u of the member named nm, or of the anonymous one holding it." [u nm]
+  (let [ms (subs-of u) at (fn [p] (first (keep-indexed (fn [j m] (when (p m) j)) ms)))]
+    (or (at #(= nm (:name %))) (at #(sub-named? % nm)) (machine! "no member " nm " to designate"))))
+
+(defn char-array? "An array a string literal may initialize." [u]
+  (and (= :array (:k u)) (contains? #{:char :schar :uchar :short :ushort :int :uint :long :ulong :bool} (:k (ctype (:of u))))))
+
+(defn nbit-field?
+  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
+  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type)."
+  [m]
+  (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+
+(defn wide-nbit-field? "An N-bit bit-field of a 128-bit type: no Go value." [m]
+  (and (nbit-field? m) (#{:int128 :uint128} (:k (chk/unq (:t m))))))
+
+(defn bit-unit
+  "A bit-field member's storage unit, bit position, width and signedness (signed?: its type's), as the builder's member-place
+  gives them."
+  [m signed?]
+  (let [usize (max 1 (csize (:t m))) pos (long (or (:bitoff m) 0)) n (long (:bits m))]
+    {:unit (case (long (if (> (+ pos n) (* 8 usize)) 8 usize)) 1 "u8" 2 "u16" 4 "u32" "u64") :pos pos :n n :signed signed?}))
+
+(def ring-heads
+  "The integer operators whose low N bits are those of the operands' low N bits."
+  '#{+ - * bit-and bit-or bit-xor})
+
+(defn nbit-uses!
+  "CR4b: a bit-field of gcc's N-bit type (nbit-field?) is read and written as its declared 64-bit type, sound wherever its
+  N-bit arithmetic cannot show: its value converted, stored, passed, returned or tested; an operand of + - * & | ^ or a
+  comparison beside an operand of 64 bits of its own (the operation is then 64-bit in gcc too); a shift's count; the value
+  of a compound assignment of + - * & | ^ << >> (the result converted to the target's type); a compound assignment to it
+  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
+  value is an operand of arithmetic at its own width (bitfld-3)."
+  [walk]
+  (let [prod (into {} (for [[o] walk r (results o)] [r o]))
+        nbit-place? (fn [o] (and o (= 'place.member (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
+        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (operands o))))))
+        own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
+                             (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
+        upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
+        us (uses walk)
+        bad! #(machine! "a bit-field of gcc's N-bit type " %)]
+    (doseq [[o] walk]
+      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (operands o)))))
+        (when-not (contains? (conj ring-heads '<<) (upd-op o)) (bad! "updated by an operation that does not wrap alike")))
+      (when (nbit-load? o)
+        (doseq [[u i] (.get ^java.util.HashMap us (first (results o)))]
+          (case (op-nm u)
+            num.conv nil
+            (num.arith num.cmp)
+            (let [h (:c.head (attrs u))]
+              (cond
+                ('#{<< >>} h) (when-not (= 1 i) (bad! "shifted"))
+                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (operands u) (- 1 (long i))))))  nil
+                :else (bad! "an operand at its own width")))
+            flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
+            scf.yield (bad! "a branch's value")
+            (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
+              (bad! "an operand at its own width"))))))))
