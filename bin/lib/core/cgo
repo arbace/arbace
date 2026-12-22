@@ -258,7 +258,7 @@ run_cgo_sample() {
          echo test/core/kernel/cgo-inits.c; echo test/core/kernel/cgo-agg-whole.c; echo test/core/kernel/cgo-overflow.c
          echo test/core/kernel/cgo-vectors.c; echo test/core/kernel/cgo-block-statics.c; echo test/core/kernel/cgo-names.c
          echo test/core/kernel/cgo-loops.c; echo test/core/kernel/cgo-local-labels.c; echo test/core/kernel/cgo-builtins.c
-         echo test/core/kernel/cgo-arrows.c; echo test/core/kernel/cgo-c-names.c; echo test/core/kernel/c2r-names-chars.c; echo test/core/kernel/c-param-size.c; echo test/core/kernel/c-unnamed-params.c; echo test/core/kernel/cgo-complex.c
+         echo test/core/kernel/cgo-arrows.c; echo test/core/kernel/cgo-c-names.c; echo test/core/kernel/cgo-own-names.c; echo test/core/kernel/c2r-names-chars.c; echo test/core/kernel/c-param-size.c; echo test/core/kernel/c-unnamed-params.c; echo test/core/kernel/cgo-complex.c
          echo test/core/kernel/cgo-case-block.c; echo test/core/kernel/cgo-nested.c; echo test/core/kernel/cgo-frame-room.c
          echo test/core/kernel/cgo-nested-live.c; echo test/core/kernel/cgo-nested-out.c; echo test/core/kernel/cgo-var-struct.c; echo test/core/kernel/cgo-effects.c
          printf 'test/c/judge/complex-%s-run.c\n' mixed annexg bits const order elvis
@@ -390,7 +390,7 @@ run_cgo_controls() {
   run_cgo_faults "$cc/faults" || cbad=$((cbad + 1))
   k=$(grep -c '^   ok   control fault ' "$cc/faults/rows.txt" 2>/dev/null); cbad=$((cbad + ${#cgo_faults[@]} - ${k:-0}))
   rm -f "$cc"/*/prog.exe
-  echo "core.kernel cgo-controls: 9 controls (gofmt, type, const, unreach, vet, plain-finding, admit, asm-effect, asm-volatile), ${#cgo_faults[@]} raiser faults and their bases, ${#cgo_guards[@]} of the guard; $cbad not refused or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel cgo-controls: 9 controls (gofmt, type, const, unreach, vet, plain-finding, admit, asm-effect, asm-volatile), ${#cgo_faults[@]} raiser faults and their bases, ${#cgo_guards[@]} of the guard, ${#cgo_names_faults[@]} of the names; $cbad not refused or failing; $(( $(date +%s) - t0 )) s"
   [ "$cbad" = 0 ]
 }
 
@@ -426,6 +426,9 @@ cgo_faults=(and-or-last:test/core/kernel/cgo-ops-control.c ptr-step:test/core/ke
             cx-late:test/c/judge/complex-order-run.c param-size:test/core/kernel/c-param-size.c)
 # the guard's faults, each in its fixture making one function's form one repr/go's printer refuses (FAULT:FILE:FUNCTION)
 cgo_guards=(raise-throw:test/core/kernel/cgo-return-struct.c:fall reserved-head:test/core/kernel/cgo-names.c:fn)
+# the names' faults, each in its fixture refused before a run (Go's checker, or a function fewer plain): FAULT:FILE:WORDS, WORDS in the row
+cgo_names_faults=("static-join:test/core/kernel/cgo-own-names.c:redeclared" "static-raw:test/core/kernel/cgo-own-names.c:invalid character U+0024"
+                  "own-labels:test/core/kernel/cgo-own-names.c:\"loops\" \"a label twice\"")
 
 # cgo_fault_pkg DIR FAULT FILE...: FILE... (checkout paths) raised by arbace.kernel.cgo with CGO_FAULT=FAULT (- none) into DIR
 # (DIR/pN, DIR/cgo.tsv); then each package measured, built and run against ci's run of its node program: DIR/judged.tsv,
@@ -469,7 +472,7 @@ cgo_fault_one() {
 run_cgo_faults() {
   local d=$1 fx x id gerr gofmt vet base pf build same gr cr bad=0
   mkdir -p "$d"
-  fx=$(printf '%s\n' "${cgo_faults[@]}" "${cgo_guards[@]}" | cut -d: -f2 | sort -u)
+  fx=$(printf '%s\n' "${cgo_faults[@]}" "${cgo_guards[@]}" "${cgo_names_faults[@]}" | cut -d: -f2 | sort -u)
   # shellcheck disable=SC2086
   cgo_fault_pkg "$d/base" - $fx || { echo "   FAIL control fault-base: $(cat "$d/base/error")"; return 1; }
   while IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr; do
@@ -483,7 +486,22 @@ run_cgo_faults() {
   # in the table's order
   for x in "${cgo_faults[@]}"; do grep -F " control fault ${x%%:*} (" "$d/rows.txt"; done
   for x in "${cgo_guards[@]}"; do cgo_guard_one "$d" "$x" || bad=1; done
+  for x in "${cgo_names_faults[@]}"; do cgo_names_one "$d" "$x" || bad=1; done
   return $bad
+}
+
+# cgo_names_one DIR FAULT:FILE:WORDS: the fault's program refused, by goi's checker, by the build or by a function fewer plain than
+# unfaulted (DIR/base's row), its row or the build's log holding WORDS
+cgo_names_one() {
+  local d=$1 f=${2%%:*} x=${2#*:} w bp fp row id gerr gofmt vet base pf build same gr cr
+  w=${x#*:}; x=${x%%:*}
+  bp=$(awk -F'\t' -v x="$x" '$1 == x { print $4 }' "$d/base/cgo.tsv")
+  if ! cgo_fault_pkg "$d/names-$f" "$f" "$x"; then echo "   FAIL control names $f: $(cat "$d/names-$f/error")"; return 1; fi
+  row=$(cat "$d/names-$f/cgo.tsv" "$d/names-$f"/p*/build.log 2>/dev/null); fp=$(head -1 <<< "$row" | cut -f4)
+  IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr < "$d/names-$f/judged.tsv"
+  if { [ "$gerr" != 0 ] || [ "$build" != ok ] || [ "$fp" -lt "$bp" ]; } && grep -qF -- "$w" <<< "$row"; then
+    echo "   ok   control names $f (${x##*/}): refused (goi $gerr, build $build, $fp of $bp plain): $w"
+  else echo "   FAIL control names $f (${x##*/}): goi $gerr, build $build, plain $fp of $bp, same run $same, without: $w"; return 1; fi
 }
 
 # cgo_guard_one DIR FAULT:FILE:FUNCTION: the raiser's guard (raise-fn, queue 822's review): the fault makes FUNCTION's form (or

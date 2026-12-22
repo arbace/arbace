@@ -6245,7 +6245,9 @@ hold for the whole text:
    `c2r_bf_N` and `c2r_pad_N`, a record without its C name `c2r_tag_..` (untagged; a second one of a tag; `struct i32`, a type the
    text writes). Each part goes through `part-name` in own-name itself, and one that begins or ends with `_` or holds `__`, the
    separator, has its length before it (`4q__bf0`), so a made name is one-to-one of its parts, whatever the order a unit meets them in;
-   where the parts are one (two block statics `n` of one function) the second takes `2x`. Names are compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
+   where the parts are one (two block statics `n` of one function) the second takes `2x`. No two of these meet: read from the left, a piece that begins with a letter is a
+   name (no C name begins with a digit), and one that begins with digits is told by what follows them, `q_` a length and exactly so many
+   characters, `x` a repeat, nothing a number; an anonymous record's 8 hex digits stand first after `c2r_anon_` alone. Names are compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
 
 What is not a declared name of the text, and why it meets none of C's: labels are a namespace of their own, C's `'go_NAME`, c2r's
 `'l1`, `'c2`, `'d`; the dispatch tier's own states are keywords where C's labels are strings (`$1` was both, and a state never
@@ -6265,7 +6267,20 @@ objects had it). cgo's `go-name` had the same map at package level and among mem
 func_, refused by Go, so never silent; its locals are made unique a function); it takes the family rule, and `$`, U+A7A9 its escape
 and that letter itself are three names.
 
-Proof: test/core/c2r_names.ae, every pair of about 17,700 names for Rust and 12,000 for Go (the escaped words, their images and
+**cgo's own names**, the same two rules. *Package level*: a block's static is `own-name`'s `cgo_static_F__NAME`, each part by `go-chars`,
+in the prefix `cgo_`, a C name of which is `cgo_c_NAME`; f's `a_b` and f_a's `b` were both `f_a_b`, and a static `x$` was printed raw
+(Go refused both). A record's type and its helpers (`S`, `S_load`, `S_store`, `anonN`) are chosen by one set that holds every function,
+object and other record of the package, so none is another's (a C function `S_load` keeps its name). `cfN`, `CCN`, `inN`, `DN`, `WT..`,
+`vecNx..` and `cplx_..` are shapes `go-taken?` reserves: a C name of one gets `_`. *In a function*: every local, parameter, temporary
+(`t1`, `i`, `j`, `mark`, `va`, `exit`, `first`, `result`), closure and size goes through `fresh-name`, one set a function that begins
+with the package's functions, objects and records; the package's own words are `go-reserved`. *Labels* made by cgo (`done`, `top`,
+`case0`) go through the same set, which now holds C's labels too: a C label `done` beside one left the function machine, "a label
+twice". *Members* are C's alone, by go-name; `re` and `im` stand in cgo's own type. The builder's key of a nested function,
+`PARENT$NAME$N`, can be a C name with `$`: two of them, and the function is refused by name.
+Fixture cgo-own-names.c; controls `static-join`, `static-raw`, `own-labels` (cgo_names_faults: refused before a run).
+
+Proof: test/core/c2r_names.ae, the made names of every one to three parts of a list that imitates the marks (`_2x`, `q_a`, `a__2x`), first
+and repeated, in both raisers (static-join and part-raw fail it), and every pair of about 22,500 names for Rust and 21,200 for Go (the escaped words, their images and
 images of images, with prefixes, suffixes and C23's characters): no two of one image, none an invalid name, none of the
 printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-names-own.c, c2r-names-chars.c, c2r-tu-names.c, cgo-c-names.c,
 c2r-names-labels.c;

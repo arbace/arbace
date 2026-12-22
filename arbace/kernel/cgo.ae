@@ -74,7 +74,8 @@
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
 ;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c), arrow-step
-;; (cgo-arrows.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). §14.14's:
+;; (cgo-arrows.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). static-join,
+;; static-raw, own-labels (cgo-own-names.c, refused before a run). §14.14's:
 ;; cx-go-mul (Go's own complex *), cx-part (a part written clears the other), cx-div-int (integer parts divided by the floating
 ;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); array-read (cgo-nested.c);
 ;; vla-room, vla-exit, align-up (cgo-frame-room.c). §14.15's: nested-stale (an address dropped at once, the next activation's
@@ -738,10 +739,26 @@
   were both func_), and one of other characters is go-chars'. Fault names-suffix (cgo-controls, cgo-c-names.c): the reserved name
   alone gets it."
   [^String s]
-  (cond (re-find #"[^A-Za-z0-9_]" s) (if (fault? "names-suffix") (str/replace s "$" "\uA7A9") (go-chars s))
+  (cond (str/starts-with? s "cgo_") (str "cgo_c_" (go-chars s)) ; cgo's own prefix (own-name), a `$` within or not
+        (re-find #"[^A-Za-z0-9_]" s) (if (fault? "names-suffix") (str/replace s "$" "\uA7A9") (go-chars s))
         (go-taken? s) (str s "_")
         (and (not (fault? "names-suffix")) (let [w (str/replace s #"_+$" "")] (go-taken? (if (= "" w) "_" w)))) (str s "_")
         :else s))
+
+(defn- own-name
+  "The one maker of a package variable's name of cgo's own, a block's static's: cgo_KIND_PART__PART, in the prefix no C name is
+  printed with but as cgo_c_NAME (go-name). Each part a C name by go-chars; one that begins or ends with `_` or holds `__`, the
+  separator, with its length before it, `NNq_PART`, so the name is one-to-one of its parts: f's a_b and f_a's b were both f_a_b. Two of
+  the same parts, two `n` of a function: the second takes `2x`. Faults (cgo-controls, cgo-own-names.c): static-join, the parts joined
+  by `_` and no length; static-raw, a part as C writes it."
+  [kind parts]
+  (let [part (fn [p] (let [s (if (fault? "static-raw") (str p) (go-chars (str p)))]
+                       (if (or (fault? "static-join") (not (re-find #"^_|_$|__" s))) s (str (count s) "q_" s))))
+        mk (fn [ps] (str "cgo_" kind "_" (str/join (if (fault? "static-join") "_" "__") ps)))
+        names (:names @*f*)]
+    (loop [i 2 ps (mapv part parts)]
+      (if (contains? names (mk ps)) (recur (inc i) (conj ps (str i "x")))
+          (do (swap! *f* update :names conj (mk ps)) (symbol (mk ps)))))))
 
 (defn- call-of
   "A call of package function g: its name the head, or under go/call when the Go forms read that name as a head of their own
@@ -2838,7 +2855,7 @@
     (if static?
       (do (when vla? (machine! "a static VLA"))
           (when (and init (not (const-init? init ct))) (machine! "a block-scope static of no constant initializer"))
-          (let [sym (fresh-name (str (go-name (or (:sbase @*f*) (:fname @*f*))) "_" nm))
+          (let [sym (own-name "static" (conj (or (:sbase @*f*) [(:fname @*f*)]) nm))
                 [_ ie] (when (and init (not (zero-init? init ct))) (init-expr init ct true))
                 p (if arr? {:place :garr :name sym :ct ct :gvar true} {:place :local :name sym :g g :pv pv :ct ct :gvar true})]
             (swap! *f* update :globals conj (cond (wide-in? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
@@ -3781,6 +3798,8 @@
                                              [r (facts/place-fate us r)])))})]
       (swap! *f* update :names into (vals (:gname *ctx*)))
       (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
+      ;; C's labels: one cgo makes (done, top, skip: fresh-name's) is none of them. Fault own-labels: they are not looked at
+      (when-not (fault? "own-labels") (swap! *f* update :names into (map go-name labels)))
       (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
       (frame-layout! op)
       ;; a varargs definition (queue 803): its arguments past its parameters a Go ...ci.Arg, given to ci.Enter, whose frame
@@ -3908,7 +3927,7 @@
         ;; its address's variable, its parent's
         addr (when (contains? (:addressed outer) name)
                (or (:addr auto) (let [a (fresh-name (str (go-name name) "Addr"))] (swap! *f* update :closure-vars conj a) a)))
-        nf {:sym sym :addr addr :t t :uname uname :top (or (:top outer) (:fname outer)) :base (symbol (str "base" depth)) :sbase (str (or (:sbase outer) (:fname outer)) "_" name)}
+        nf {:sym sym :addr addr :t t :uname uname :top (or (:top outer) (:fname outer)) :base (symbol (str "base" depth)) :sbase (conj (or (:sbase outer) [(:fname outer)]) name)}
         _ (swap! *f* assoc-in [:nested name] nf)
         x (binding [*used* false] (plain-fn op (assoc @*f* :depth depth) nf))
         st (:state x)
