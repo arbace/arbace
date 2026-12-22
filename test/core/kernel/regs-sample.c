@@ -1,0 +1,178 @@
+/* cr12-regs-1222 (doc/core/BACKEND-PILOT.md §30.4): the register allocator's judge. Each letter of the first argument is one
+   function, each with loops whose variables are worth registers and one thing that goes wrong when a rule is broken; the status
+   is a number computed from its result. No argument runs them all. */
+
+typedef unsigned long long U;
+typedef double D;
+static int fold(U x) { x ^= x >> 32; x ^= x >> 16; return (int)((x & 0xffff) % 241) + 1; }
+static int foldd(D x) { union { D d; U u; } v; v.d = x; return fold(v.u * 0x9e3779b97f4a7c15ull); }
+
+/* s: a slow path (a NaN's) in a loop: every register stored before the step and loaded after it, integers and floats */
+static int slow(int n) {
+  D zero = 0, nan, s = 1, t = 0;
+  int i, a = 1, b = 7;
+  volatile D q = 0;
+  nan = q / zero;
+  for (i = 0; i < n; i++) {
+    D m = i % 3 ? s * 1.25 : nan * s;
+    if (m == m) t += m;
+    s = s * 0.5 + i;
+    a = a * 3 + b; b ^= a >> 2;
+  }
+  return (foldd(t + s) + fold(a) + fold(b)) % 250;
+}
+
+/* c: a call in a loop: the callee's registers are the caller's */
+static int callee(int x) { int i, r = x, k = 3, m = 5; for (i = 0; i < 3; i++) { r = r * k + m; k += r & 1; m ^= r; } return r; }
+static D fcallee(D x) { D a = 1, b = x; int i; for (i = 0; i < 2; i++) { a = a * 0.5 + b; b = b * 0.75 - a; } return a; }
+static int calls(int n) {
+  int i, a = 1, b = 2, c = 3; D x = 1, y = 2;
+  for (i = 0; i < n; i++) {
+    a = a * 5 + b; a ^= c; a += i; a = a * 3 - b; a ^= a >> 3; a += c;
+    x = x * 0.5 + y; x = x + a % 7; x = x * 0.25 - y; x = x + 1; x = x * 1.5;
+    b += callee(a);
+    y = fcallee(x);
+    a += b; a ^= i; a = a * 7 + c; a += b;
+    x = x + y; x = x * 0.5; x = x - y; x = x + 2;
+    c ^= a;
+  }
+  return (fold(a) + fold(b) + fold(c) + foldd(x + y)) % 250;
+}
+
+/* y: a loop past the poll's countdown: the yield's resume loads what the loop's top expects */
+static int yields(int n) {
+  int i; U a = 1, b = 3; D x = 0.5;
+  for (i = 0; i < n; i++) { a = a * 6364136223846793005ull + b; b ^= a >> 7; x = x * 0.999 + (int)(a & 15); }
+  return (fold(a) + fold(b) + foldd(x)) % 250;
+}
+
+/* g: gotos: out of two loops, back to a label in a loop, a label the outside jumps into, continue and break in a switch */
+static int gotos(int n) {
+  int i, j, a = 1, b = 0, c = 5, turns = 0;
+again:
+  for (i = 0; i < n; i++) {
+    for (j = 0; j < 9; j++) {
+      a = a * 3 + j; b += a & 7; c ^= b;
+      if ((a & 63) == 21) goto out;
+      switch (a & 3) { case 0: b++; continue; case 1: c += 2; break; case 2: b ^= c; default: c--; }
+      b += c & 1;
+    }
+    c += i;
+  }
+out:
+  a = a * 7 + c; b ^= i + j;
+  if (++turns < 6) goto again;
+  j = 0;
+  for (i = 0; i < 40; i++) {
+    int k = 0;
+back:
+    k++; a += k * i; b = b * 5 + a;
+    if (k < (i & 7)) goto back;
+    j += k;
+  }
+  i = a & 7;
+  switch (i & 3) { /* Duff's device: the loop entered in its middle */
+    case 0: do { a = a * 3 + 1; b += a;
+    case 3: a ^= b; c++;
+    case 2: b = b * 3 + c;
+    case 1: c ^= a; } while (++i < 30);
+  }
+  return (fold(a) + fold(b) + fold(c) + j) % 250;
+}
+
+/* a: a copy of a variable read before the variable is written, used after */
+static int copies(int n) {
+  int i, x = 3, y = 4, z = 0; D p = 1, q = 2, r = 0;
+  for (i = 0; i < n; i++) {
+    z += x - (x = y + i);
+    z ^= y + (y = x ^ z);
+    { int t = x; x = y; y = t; }
+    r += p - (p = q + 0.25);
+    { D t = p; p = q * 0.5; q = t * 0.75; }
+    z += i++ * i;
+  }
+  return (fold(x) + fold(y) + fold(z) + foldd(p + q + r)) % 250;
+}
+
+/* v: more variables than registers, in nested loops, and expressions deeper than the temporaries */
+static int vars(int n) {
+  int i, j, k, a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7; U s = 0;
+  D p = 1, q = 2, r = 3, t = 4, u = 5, v = 6, w = 7, x = 8, y = 9;
+  for (i = 1; i < n; i++) {
+    a += b * i; b ^= c; c = c * 3 + d;
+    for (j = 1; j < 6; j++) {
+      d = d + e * j; e ^= f; f = f * 5 + a;
+      for (k = 1; k < 5; k++) {
+        g = g * 3 + k; s += g ^ (U)(a + (b ^ (c + (d ^ (e + (f ^ (g + (a * (b + (c * (d + e / (k + (i / j)))))))))))));
+        s ^= (U)((a / k) % (i + j) + (b / (k + i)) * ((c % (j + k)) + d / (i * j + k)));
+        p = p * 0.5 + q; q = q * 0.25 + r; r = (r + p) * 0.5; x = x * 0.5 + (p * q - r * (t + u * (v - w * (p + q * (r - 1)))) * 0.0001);
+      }
+      t = t * 0.5 + x; u = u * 0.5 + t; v = v * 0.25 + p;
+    }
+    w = w * 0.5 + v; y = y * 0.5 + w;
+  }
+  return (fold(s) + fold(a ^ b ^ c) + fold(d + e + f + g) + foldd(p + q + r + t) + foldd(u + v + w + x + y)) % 250;
+}
+
+/* p: a variable written through a pointer in a loop that also reads it by its name */
+static int ptr(int n) {
+  int i, x = 1, s = 0, *p = &x; D z = 1, w = 0, *q = &z;
+  for (i = 0; i < n; i++) { *p = *p * 3 + i; s += x; x ^= s; s ^= *p; *q = *q * 0.5 + i; w += z; z = z + 1; w = w * 0.5 + *q; }
+  return (fold(x) + fold(s) + foldd(w + z)) % 250;
+}
+
+/* l: values through control: conditions, && and ||, ?: of both classes, a statement's value */
+static int logic(int n) {
+  int i, a = 5, b = 9, c = 0; D x = 0.5, y = 1.5;
+  for (i = 0; i < n; i++) {
+    c += (a > b && (b & 1)) || (i & a) == 3;
+    a = (a & 1 ? a * 3 + 1 : a >> 1) + (b ?: 7);
+    x = (x > 3 ? x * 0.25 : x + y) + (i & 1 ? 0.5 : 0.25);
+    b ^= ({ int t = a + i; while (t > 60) t = t / 3 - 5; t; });
+    y = i % 5 ? y * 0.5 + x : y;
+    if (a > 9000 || !(b & 31)) { a -= 8000; b++; }
+    c ^= x < y ? 1 : 1 && a;
+  }
+  return (fold(a) + fold(b) + fold(c) + foldd(x + y)) % 250;
+}
+
+/* r: a return from inside a loop, of a variable, and recursion from one */
+static int ret(int n) {
+  int i, a = n, b = 1;
+  for (i = 0;; i++) {
+    a = a * 5 + i; b += a & 15; b ^= i;
+    if ((a & 1023) == 77 || i > 300) return b + (n > 0 ? ret(n - 1) : 0);
+    if (i % 100 == 99 && n > 2) b += ret(n - 3) & 7;
+  }
+}
+static D retd(int n) { D a = n, b = 1; int i; for (i = 0;; i++) { a = a * 0.5 + b; b = b + 0.125; if (i > n) return a; } }
+
+/* i: a computed goto's function: no loop of it has registers */
+static int computed(int n) {
+  static void *t[] = {&&one, &&two, &&end}; int i, a = 1, b = 0;
+  for (i = 0; i < n; i++) { a = a * 3 + b; goto *t[a % 7 == 0 ? 2 : a & 1]; one: b += a; continue; two: b ^= i; continue; end: b += 3; }
+  return (fold(a) + fold(b)) % 250;
+}
+
+/* w: wide values in a loop beside narrow ones */
+static int wide(int n) {
+  int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
+  for (i = 0; i < n; i++) { a = a * 3 + i; s = s * 1000003 + a; l = l * 0.5L + a % 5; x = x * 0.5 + (D)l; a ^= (int)(s >> 70); }
+  return (fold(a) + fold((U)s) + fold((U)(s >> 64)) + foldd(x)) % 250;
+}
+
+int main(int argc, char **argv) {
+  char c = argc > 1 ? argv[1][0] : 0; int s = 0;
+  if (!c || c == 's') s += slow(50);
+  if (!c || c == 'c') s += calls(60);
+  if (!c || c == 'y') s += yields(c ? 400000 : 1000);
+  if (!c || c == 'g') s += gotos(50);
+  if (!c || c == 'a') s += copies(60);
+  if (!c || c == 'v') s += vars(12);
+  if (!c || c == 'p') s += ptr(40);
+  if (!c || c == 'l') s += logic(90);
+  if (!c || c == 'r') s += fold(ret(6)) + foldd(retd(20));
+  if (!c || c == 'i') s += computed(80);
+  if (!c || c == 'w') s += wide(50);
+  return s % 251;
+}
