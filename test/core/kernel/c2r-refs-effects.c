@@ -2,7 +2,7 @@
 // (SPEC.md §15.7.2). From the review of refs-rust-1222.
 // c2r-ref: ignore.p unused
 // c2r-ref: skip.v unused
-// c2r-ref: two.a - declined an object given twice at an index with an effect (a Cell)
+// c2r-ref: two.a - declined an object given twice at an index with an effect
 // c2r-ref: pair.a cell
 // c2r-ref: beside.a ref-mut
 // c2r-ref: sum.v - row-of-array main
