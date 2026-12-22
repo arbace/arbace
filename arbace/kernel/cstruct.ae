@@ -1108,16 +1108,24 @@
 (defn- linked-judge
   "Judge 4's second half (SPEC.md §11.4, slice 3): the lowered units linked with musl as ci runs them, the node program the
   original's (so CR2's raising of it is the original's flat unit), and CR2's judge on it (raised, printed, read back,
-  lowered to the same text) passing."
+  lowered to the same text) passing. The metadata's :link, a function of the units giving the node program's text (or a
+  refusal's map), links in place of musl alone (CR5: C++'s lowered runtime, arbace.kernel.llvm.cpp/link-fn)."
   [tus ^String pname lowered lib text]
-  (let [w (linked-text lib (mapv :unit tus))]
+  (let [link (or (:link (meta tus)) #(linked-text lib %))
+        w (link (mapv :unit tus))]
     (if (map? w)
       [:refused (str (name (:class w)) ": " (:message w)) text]
-      (let [g (linked-text lib (mapv #(dissoc % :read) lowered))]
+      (let [g (link (mapv #(dissoc % :read) lowered))]
         (cond
           (map? g) [:fail (str "lower: linked with musl, refused: " (:message g)) text]
           (not= w g) [:fail (str "lower: linked with musl, the node program differs at line "
                                  (count (take-while true? (map = (str/split-lines w) (str/split-lines g))))) text]
+          ;; the metadata's :cr2-max (CR5's linked runs: a program linked with C++'s or Rust's lowered runtime): past it, CR2's
+          ;; judge on the whole linked program (its flat unit about ten times the node text) is not run; the node program is
+          ;; still the original's byte for byte, the verdict :equal
+          (when-let [cap (:cr2-max (meta tus))] (> (count g) (long cap)))
+          [:equal (str "the linked node program, " (count g) " characters, the original's byte for byte; CR2's judge not run (past "
+                       (:cr2-max (meta tus)) ")") text]
           :else
           ;; the two texts are one: CR2's raising of the lowered program is the original's flat unit. CR2's judge raises it,
           ;; prints it, reads it back and lowers it to the same text
@@ -1233,7 +1241,7 @@
                     (not (and (= again (:forms back)) (= n (:next-id (:header back)))))
                     [:fail "ids: not in the kernel's creation order (k/assign-ids over the stripped forms gives others)" text]
                     (seq sp) [:fail (str "ids: the unit read back is no later version of the raised one: " (first sp)) text]
-                    (:musl (meta tus)) (linked-judge tus pname lowered (:musl (meta tus)) text)
+                    (or (:musl (meta tus)) (:link (meta tus))) (linked-judge tus pname lowered (:musl (meta tus)) text)
                     :else [:pass "" text {:nodes got}])))))))))))
 
 (defn judge
@@ -1287,24 +1295,36 @@
                                      [v why] (try
                                                (let [t (read-fn)]
                                                  (if (= :ok (:status t))
-                                                   (let [[v why] (judge (with-meta [t] (if (map? lib?) lib? {:library lib?})) id cen)] [v why])
+                                                   (let [m (if (map? lib?) lib? {:library lib?})
+                                                         [v why _ extra] (judge (with-meta [t] m) id cen)]
+                                                     ;; --units (CR5's composed path, SPEC.md §13.4): the program's node program as the
+                                                     ;; core lowered and linked it, and CR2's raising of it, for CR3's evaluator
+                                                     (when (and (= v :pass) (:units m) (:nodes extra))
+                                                       (spit (str (:units m) "/" id ".nodes") (:nodes extra))
+                                                       (spit (str (:units m) "/" id ".core") (flat-text (:nodes extra) id)))
+                                                     [v why])
                                                    [(:status t) (str (:message t))]))
                                                (catch arbace.lang.ExceptionInfo e
                                                  (if (:ci/refused (ex-data e))
                                                    [:refused (str (name (:ci/refused (ex-data e))) ": " (.getMessage e))]
                                                    [:throw (str "ExceptionInfo: " (.getMessage e))]))
                                                (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e))]))]
-                                 (.put out idx [id v why (into {} cen) (- (System/currentTimeMillis) t0)]))
+                                 (.put out idx [id v why (into {} cen) (- (System/currentTimeMillis) t0)])
+                                 ;; CSTRUCT_PROGRESS: a line a job as it ends, so a run that dies says where it was
+                                 (when (System/getenv "CSTRUCT_PROGRESS")
+                                   (binding [*out* *err*]
+                                     (println (str "cstruct: " id " " (name v) " " (- (System/currentTimeMillis) t0) " ms")) (flush))))
                                (recur))))))]
     (doseq [w workers] @w)
     (mapv #(.get out %) (range (count jobs)))))
 
 (defn summary
-  "The rows' results by kind, and the passing ones' census: the operations by name (core.form apart: what is still raised as
-  data, by why), the implicit ones (loads, decays, conversions) inside their names' counts."
+  "The rows' results by kind, and the passing ones' census (:equal's too: raised, judged and lowered, only CR2's judge of the
+  whole linked program not run): the operations by name (core.form apart: what is still raised as data, by why), the
+  implicit ones (loads, decays, conversions) inside their names' counts."
   [rows]
   (let [tot (HashMap.)]
-    (doseq [r rows :when (= :pass (second r))] (add-census! tot (nth r 3)))
+    (doseq [r rows :when (#{:pass :equal} (second r))] (add-census! tot (nth r 3)))
     {:programs (count rows)
      :results (into (sorted-map) (frequencies (map second rows)))
      :operations (reduce + 0 (for [[kk v] tot :when (re-find #"\." kk)] v))
@@ -1360,14 +1380,19 @@
     "sample" (let [rows (check-sample (second args))]
                (doseq [[nm ok detail] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " detail)))
                (System/exit (if (every? second rows) 0 1)))
-    ;; c ROOT WORK LIST THREADS: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS FILE)
-    "c" (let [[_ root work list threads] args
+    ;; c ROOT WORK LIST THREADS [--units] [--library]: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS
+    ;; FILE); --units: each passing program's node program and flat unit written as WORK/units/ID.nodes and ID.core (SPEC.md
+    ;; §13.4); --library: each judged by its fragment (arbace.c.build/unit-fragment, as musl's sources), no musl linked (a
+    ;; program whose runtime is not here: C++'s and Rust's lowered C, §13.4)
+    "c" (let [[_ root work list threads & flags] args
+              units (when (some #{"--units"} flags) (let [d (str work "/units")] (.mkdirs (java.io.File. d)) d))
+              library? (boolean (some #{"--library"} flags))
               h (host/load-host (str root "/test/c/host"))
-              lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
+              lib (when-not (or library? (System/getenv "CI_NO_MUSL")) ((requiring-resolve 'arbace.c.runtime/library) h root))
               lines (vec (remove str/blank? (str/split-lines (slurp list))))
               jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
                                             opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
-                          [id #(read-tu h opts base rdn) {:musl lib}]))
+                          [id #(read-tu h opts base rdn) (if library? {:library true} (cond-> {:musl lib} units (assoc :units units)))]))
               t0 (System/currentTimeMillis)
               rows (run-jobs jobs (Long/parseLong threads))
               m (report! "cstruct" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct.tsv"))
@@ -1394,4 +1419,4 @@
               (if bad
                 (do (binding [*out* *err*] (println (name (:status bad)) (:message bad))) (System/exit 1))
                 (print (k/print-unit (raise tus (str/replace (str (last (str/split (last (rest args)) #"/"))) #"\.c$" ""))))))
-    (do (println "cstruct: sample ROOT | c ROOT WORK LIST THREADS | musl ROOT WORK THREADS [STEP] | raise FILE...") (System/exit 2))))
+    (do (println "cstruct: sample ROOT | c ROOT WORK LIST THREADS [--units] [--library] | musl ROOT WORK THREADS [STEP] | raise FILE...") (System/exit 2))))

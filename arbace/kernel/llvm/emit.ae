@@ -1,0 +1,1211 @@
+(ns arbace.kernel.llvm.emit
+  "LLVM IR on the core, the direct emission (CR5 slice 3; doc/core/SPEC.md §13.6): a module's LLVM forms (repr/llvm's, as llvmi
+  reads them: arbace.llvm.run/normalize) emitted as its fragment, the C builder's fragment shape (arbace.c.build/unit-fragment:
+  {:fns :sts :objs :fcands}, holes ?fN ?sN), with no C in between, and raised into its fragment unit (arbace.kernel.llvm's
+  fragment-raise: each item's command raised by CR2 into §10's operations).
+  - each define a function candidate: its `code` command, each SSA value a frame slot (I or F class) set where it is made and
+    read where it is used, each block a label, `br` and `switch` jumps (a `when` chain), a phi copies on the edges through a
+    temporary slot, an alloca of the entry block bytes of the frame, getelementptr byte offsets from the data layout;
+  - each global an object candidate whose `init` command stores its bytes (its relocations as addresses);
+  - a call a `call` of a function resolved at link, by name (an intrinsic by the lowering's table: libc's functions, ci's
+    natives).
+  The semantics are the lowering's (arbace.cpp.lower, llvmi's *ci*): an iN value is held zero-extended to its width, every
+  operation wraps, the signed ones on the sign-extended value; undef and poison are zero; the licences are dropped. `main` is
+  cx$main under a main that calls it and asks cx$pending, as the lowering writes it; llvm.global_ctors and _dtors as its
+  cx$ctor$N and cx$dtor$N. The layer (arbace/llvm/rt/none.c.ae) and musl are C's fragments, linked unchanged (Q5).
+  A construct not taken refuses the module: (ex-info ... {:direct/class CLASS}); the module stays on the composed path."
+  (:require [arbace.string :as str]
+            [arbace.kernel :as k]
+            [arbace.kernel.llvm :as kl]
+            [arbace.cpp.lower :as lower])
+  (:import (java.util ArrayList HashMap HashSet)))
+
+(set! *warn-on-reflection* true)
+
+(defn- no [cls & msg] (throw (ex-info (apply str msg) {:direct/class cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the fragment being built (the C builder's shape: arbace.c.build's new-frag, item-ref!, fn-id, frag-static!)
+
+(def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList}
+(def ^:dynamic *item* nil)   ; {:ev ArrayList :seen HashSet}: the item's references in the order first made
+
+(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.)})
+
+(defn- ref! [seen-key entry]
+  (when-let [{:keys [^ArrayList ev ^HashSet seen]} *item*]
+    (when (.add seen seen-key) (.add ev entry))))
+
+(defn- fn-ph
+  "The placeholder ?fL of the function key (its name nm), recorded in the item."
+  [key ^String nm]
+  (let [^HashMap ks (:fkeys *fr*) ^ArrayList fs (:fns *fr*)
+        l (or (.get ks key) (let [l (.size fs)] (.add fs [key nm]) (.put ks key l) l))]
+    (ref! [:f l] [:f l])
+    (symbol (str "?f" l))))
+
+(defn- obj-ph
+  "The placeholder ?sL of the object key, recorded: [:o L SIZE ALIGN], or [:o L nil nil \"no definition\"] (an object's own
+  initializer, as the builder records it)."
+  [key size align]
+  (let [^HashMap ks (:skeys *fr*) ^ArrayList ss (:sts *fr*)
+        l (or (.get ks [:obj key]) (let [l (.size ss)] (.add ss [:obj key]) (.put ks [:obj key] l) l))]
+    (ref! [:s l] (if size [:o l size align] [:o l nil nil "no definition"]))
+    (symbol (str "?s" l))))
+
+(defn- item
+  "An item built by (thunk), its command printed: {:ev [...] :text TEXT}."
+  [thunk]
+  (binding [*item* {:ev (ArrayList.) :seen (HashSet.)}]
+    (let [cmd (thunk)]
+      {:ev (vec (:ev *item*)) :text (binding [*print-length* nil *print-level* nil] (pr-str cmd))})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types and layout (the lowering's: lower/size-align over the module's named types)
+
+(def ^:dynamic *types* nil)
+(def ^:dynamic *globals* nil) ; LLVM name -> {:kind :fn|:var :key :name :size :align :type}
+
+(defn- int-bits [t] (when (symbol? t) (when-let [[_ n] (re-matches #"i([0-9]+)" (name t))] (Long/parseLong n))))
+(defn- named-t? [t] (or (and (symbol? t) (str/starts-with? (name t) "%")) (and (seq? t) (= (first t) '%))))
+(defn- resolve-t [t] (if (named-t? t) (let [d (get *types* t)] (if (or (nil? d) (= d 'opaque)) (no :type "an opaque type " (pr-str t)) d)) t))
+(defn- ptr-t? [t] (or (= t 'ptr) (and (seq? t) (= (first t) 'ptr))))
+(defn- size-align [t] (binding [lower/*types* *types*] (lower/size-align t)))
+
+(defn- cls
+  "The node class of an LLVM value type: :i (an integer of at most 64 bits, a pointer), :f (float, double); else refused."
+  [t]
+  (let [w (int-bits t)]
+    (cond
+      w (if (<= w 64) :i (no :wide "an integer of " w " bits"))
+      (ptr-t? t) :i
+      (#{'float 'double} t) :f
+      (#{'x86_fp80 'fp128 'half 'bfloat} t) (no :wide "the type " t)
+      :else (let [r (resolve-t t)]
+              (cond (and (seq? r) (= 'vector (first r))) (no :vector "a vector value " (pr-str t))
+                    (and (seq? r) ('#{struct packed array} (first r))) (no :aggregate "an aggregate value " (pr-str t))
+                    :else (no :type "a value of type " (pr-str t)))))))
+
+(defn- agg? [t] (let [r (resolve-t t)] (and (seq? r) (contains? '#{struct packed array} (first r)))))
+(defn- kind "A value's class: :m (an aggregate, held in frame memory), else cls's." [t] (if (agg? t) :m (cls t)))
+
+(defn- struct-offs
+  "The offsets of a struct's fields (the lowering's struct-layout)."
+  [ts packed]
+  (loop [ts (seq ts) off 0 offs []]
+    (if-not ts
+      offs
+      (let [[s a] (size-align (first ts)) a (if packed 1 a) off (* a (quot (+ off a -1) a))]
+        (recur (next ts) (+ off s) (conj offs off))))))
+
+(def ^:private two64 (.shiftLeft BigInteger/ONE 64))
+
+(defn- s64
+  "An integer's low 64 bits as a signed long (a node's constant)."
+  [n]
+  (let [u (.mod (biginteger n) two64)]
+    (.longValue (if (.testBit u 63) (.subtract u two64) u))))
+
+(defn- wrap-int
+  "The w-bit constant n's unsigned value, as a long's bits."
+  [n ^long w]
+  (s64 (.mod (biginteger (cond (true? n) 1 (false? n) 0 :else n)) (.shiftLeft BigInteger/ONE (int w)))))
+
+;; the node types of an iN held zero-extended: its unsigned type, its container's, its signed type
+(defn- ut [^long w] (case w 8 "u8" 16 "u16" 32 "u32" 64 "u64" nil))
+(defn- ct [^long w] (cond (<= w 8) "u8" (<= w 16) "u16" (<= w 32) "u32" :else "u64"))
+(defn- st [^long w] (case w 8 "i8" 16 "i16" 32 "i32" 64 "i64" nil))
+
+(defn- norm
+  "e (an I node) wrapped to w bits, zero-extended."
+  [^long w e]
+  (cond (= w 64) e
+        (ut w) (list 'cv (ut w) e)
+        :else (list 'bin "and" "u64" e (list 'i (s64 (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE))))))
+
+(defn- sx
+  "The w-bit value e (held zero-extended) sign-extended to 64 bits."
+  [^long w e]
+  (cond (= w 64) e
+        (st w) (list 'cv (st w) e)
+        :else (list 'bin "shr" "i64" (list 'bin "shl" "u64" e (list 'i (- 64 w))) (list 'i (- 64 w)))))
+
+(defn- sty "The signed type a w-bit operation computes in: its own, or i64 for an odd width." [^long w] (or (st w) "i64"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; names (the lowering's: c-global-name, runtime-renames)
+
+(def ^:private c-keywords
+  #{"auto" "break" "case" "char" "const" "continue" "default" "do" "double" "else" "enum" "extern" "float" "for" "goto" "if"
+    "inline" "int" "long" "register" "restrict" "return" "short" "signed" "sizeof" "static" "struct" "switch" "typedef"
+    "union" "unsigned" "void" "volatile" "while" "bool" "true" "false" "nullptr" "typeof" "typeof_unqual" "constexpr"
+    "static_assert" "thread_local" "alignas" "alignof" "asm" "main" "nil"})
+
+(def ^:private renames
+  {"main" "cx$main" "pthread_create" "cx$pthread_create" "atexit" "cx$atexit" "at_quick_exit" "cx$at_quick_exit"
+   "__cxa_atexit" "cx$cxa_atexit"})
+
+(defn- c-name
+  "[C-NAME ASM-NAME-or-nil] of an LLVM global's name, as the lowering names it."
+  [^String s]
+  (if-let [r (renames s)]
+    [r nil]
+    (if (and (re-matches #"[A-Za-z_][A-Za-z0-9_]*" s) (not (c-keywords s)) (not (str/starts-with? s "cx"))
+             (not (str/starts-with? s "__atomic_")) (not (str/starts-with? s "__sync_")) (not (str/starts-with? s "__builtin_")))
+      [s nil]
+      [(str "g$" (lower/esc s)) s])))
+
+(defn- gname [g] (lower/gname-str g))
+(defn- global-ref? [v] (or (and (symbol? v) (= "g" (namespace v))) (and (seq? v) (= 'g (first v)))))
+(defn- local? [v] (or (and (symbol? v) (nil? (namespace v)) (str/starts-with? (name v) "%")) (and (seq? v) (= '% (first v)))))
+
+(defn- opts-of
+  "A global's or a function's options after its positional parts."
+  [xs]
+  (apply hash-map (drop-while #(not (keyword? %)) xs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; constants
+
+(defn- fp-bits
+  "A floating constant's double bits (a float's value as a double, as ci holds it)."
+  ^long [^String text t]
+  (when-not (#{'float 'double} t) (no :wide "a constant of type " t))
+  (cond
+    (re-matches #"[-+]?inf" text) (Double/doubleToRawLongBits (if (str/starts-with? text "-") Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY))
+    (re-matches #"[-+]?(qnan|nan)" text) (bit-or (Double/doubleToRawLongBits Double/NaN) (if (str/starts-with? text "-") Long/MIN_VALUE 0))
+    (and (str/starts-with? text "f0x") (= 8 (- (count text) 3)))
+    (Double/doubleToRawLongBits (double (Float/intBitsToFloat (unchecked-int (Long/parseLong (subs text 3) 16)))))
+    (and (str/starts-with? text "f0x") (= 16 (- (count text) 3))) (.longValue (BigInteger. (subs text 3) 16))
+    (re-matches #"0x[0-9A-Fa-f]{16}" text) (.longValue (BigInteger. (subs text 2) 16))
+    (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
+    :else (no :float "the constant " text)))
+
+(defn- zero-sym? [v] (and (symbol? v) (nil? (namespace v)) (#{"null" "undef" "poison" "zeroinitializer" "none"} (name v))))
+
+(declare gep-parts cl-replace fill! byte-stores)
+
+(defn- fold
+  "A scalar constant folded: [:int BigInteger], [:float bits], [:obj NAME OFF] (a global's address plus OFF), [:fn NAME]; or
+  refused."
+  [v t]
+  (cond
+    (zero-sym? v) (if (#{'float 'double} t) [:float 0] [:int BigInteger/ZERO])
+    (or (integer? v) (true? v) (false? v)) [:int (biginteger (cond (true? v) 1 (false? v) 0 :else v))]
+    (and (seq? v) (= 'fp (first v))) [:float (fp-bits (second v) t)]
+    (global-ref? v) (let [s (gname v) info (get *globals* s)]
+                      (cond (nil? info) (no :name "an unknown global " s)
+                            (= :fn (:kind info)) [:fn s]
+                            :else [:obj s 0]))
+    (seq? v)
+    (let [h (first v)
+          [_ args] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest v))]
+      (case h
+        getelementptr (let [[sty base & idxs] args
+                            b (fold (peek base) (first base))
+                            [c terms] (gep-parts sty (take-while vector? idxs) true)]
+                        (when (seq terms) (no :const "a variable index in a constant getelementptr"))
+                        (case (first b)
+                          :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
+                          :int [:int (.add ^BigInteger (second b) (biginteger c))]
+                          (no :const "a getelementptr of " (pr-str b))))
+        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1)]
+                                                    (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
+                                                      (no :const "an address truncated: " (pr-str v)))
+                                                    r)
+        (trunc zext sext) (let [[t1 x t2] args r (fold x t1) w1 (int-bits t1) w2 (int-bits t2)]
+                            (when-not (= :int (first r)) (no :const "a cast of an address: " (pr-str v)))
+                            (let [n (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w1)))
+                                  n (if (and (= h 'sext) (.testBit n (int (dec w1)))) (.subtract n (.shiftLeft BigInteger/ONE (int w1))) n)]
+                              [:int (.mod n (.shiftLeft BigInteger/ONE (int w2)))]))
+        (add sub) (let [[t1 a b] args fa (fold a t1) fb (fold b t1)]
+                    (cond
+                      (and (= :int (first fa)) (= :int (first fb)))
+                      [:int (if (= h 'add) (.add ^BigInteger (second fa) (second fb)) (.subtract ^BigInteger (second fa) (second fb)))]
+                      (and (= :obj (first fa)) (= :int (first fb)))
+                      [:obj (second fa) (+ (long (nth fa 2)) (* (if (= h 'add) 1 -1) (.longValue ^BigInteger (second fb))))]
+                      :else (no :const "the constant " (pr-str v))))
+        (dso_local_equivalent no_cfi) (fold (second v) t)
+        blockaddress (no :indirectbr "a blockaddress")
+        asm (no :asm "inline assembly")
+        (no :const "the constant " (pr-str v))))
+    :else (no :const "the constant " (pr-str v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; references
+
+(defn- obj-node
+  "The node of a global object's address plus off."
+  [^String s ^long off]
+  (let [{:keys [key size align]} (get *globals* s)
+        g (list 'g (obj-ph key size align))]
+    (if (zero? off) g (list 'adds g (list 'i off) 1))))
+
+(defn- fn-ref [^String s] (let [{:keys [key name]} (get *globals* s)] (fn-ph key name)))
+
+(defn- lib-ref
+  "A function of the library or ci's natives, by its link name (a builtin's, as the builder names it)."
+  [^String nm]
+  (fn-ph nm nm))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the function being emitted
+
+(def ^:dynamic *fn* nil) ; atom: {:ni :nf :slots {local [cls k]} :frame :scratch :phis {label [[res t ins] ...]} :labels {label code} :tmps {res k}}
+
+(defn- new-slot! [c]
+  (let [kk (if (= c :f) :nf :ni) n (get @*fn* kk)] (swap! *fn* assoc kk (inc (long n))) n))
+
+(defn- slot [v] (or (get-in @*fn* [:slots v]) (no :value "a value not defined before its use: " (pr-str v))))
+
+(declare frame-alloc!)
+
+(defn- new-place!
+  "A new place of a value of type t: [:i K], [:f K] or [:m OFFSET SIZE] (an aggregate's bytes in the frame)."
+  [t]
+  (let [c (kind t)]
+    (if (= c :m)
+      (let [[n a] (size-align t)] [:m (frame-alloc! n (min 16 (long a))) n])
+      [c (new-slot! c)])))
+
+(defn- read-place [[c kk]] (case c :f (list 'fl kk) :i (list 'il kk) :m (list 'fp kk)))
+
+(defn- set-place
+  "The statement giving the place sl the value e (an aggregate's: e its source's address)."
+  [[c kk n] e]
+  (case c
+    :f (list 'x (list 'ef (list 'fs kk e)))
+    :i (list 'x (list 'ei (list 'is kk e)))
+    :m (list 'x (list 'ei (list 'copy (list 'fp kk) e n)))))
+
+(defn- frame-alloc! [^long size ^long align]
+  (when (> align 4096) (no :align "a frame object aligned at " align))
+  (let [off (* align (quot (+ (long (:frame @*fn*)) align -1) align))]
+    (swap! *fn* assoc :frame (+ off (max size 1)))
+    off))
+
+(defn- scratch! [] (or (:scratch @*fn*) (let [o (frame-alloc! 8 8)] (swap! *fn* assoc :scratch o) o)))
+
+(defn- opnd
+  "The node of an operand v of type t: a slot's read, a constant, an address."
+  [v t]
+  (cond
+    (local? v) (read-place (slot v))
+    (agg? t)
+    ;; an aggregate constant: its bytes stored in a frame place of its own, whose address is the operand
+    (let [[n] (size-align t) off (frame-alloc! n 16) b (byte-array n) relocs (HashMap.)]
+      (fill! b relocs 0 v t)
+      (list 'seq (vec (cons (list 'ei (list 'zero (list 'fp off) n))
+                            (byte-stores b relocs n (fn [^long o] (if (zero? o) (list 'fp off) (list 'adds (list 'fp off) (list 'i o) 1))))))
+            (list 'fp off)))
+    :else
+    (let [r (fold v t)]
+      (case (first r)
+        :int (if-let [w (int-bits t)] (list 'i (wrap-int (second r) w)) (list 'i (s64 (second r))))
+        :float (do (when-not (#{'float 'double} t) (no :type "a floating constant of type " t)) (list 'f (second r)))
+        :obj (obj-node (second r) (nth r 2))
+        :fn (list 'fa (fn-ref (second r)))))))
+
+(defn- ival [v t] (when-not (= :i (cls t)) (no :type "an integer operand of type " t)) (opnd v t))
+(defn- tval [[t & more]] (opnd (last more) t))
+
+;; getelementptr: [CONSTANT [[INDEX-NODE SCALE] ...]] of the indices over the source type
+(defn- gep-parts [src idxs const-only]
+  (let [c (atom 0) terms (atom [])
+        add! (fn [[t v] ^long scale]
+               (let [w (or (int-bits t) (no :vector "an index of type " (pr-str t)))]
+                 (if (or (integer? v) (zero-sym? v))
+                   (let [n (.mod (biginteger (if (zero-sym? v) 0 v)) (.shiftLeft BigInteger/ONE (int w)))
+                         n (if (.testBit n (int (dec w))) (.subtract n (.shiftLeft BigInteger/ONE (int w))) n)]
+                     (swap! c + (* (.longValue n) scale)))
+                   (do (when const-only (no :const "a variable index"))
+                       (swap! terms conj [(sx w (ival v t)) scale])))))]
+    (when-let [i0 (first idxs)] (add! i0 (first (size-align src))))
+    (loop [t src is (rest idxs)]
+      (when (seq is)
+        (let [rt (resolve-t t) [it iv] (first is)]
+          (cond
+            (and (seq? rt) ('#{struct packed} (first rt)))
+            (let [offs (struct-offs (rest rt) (= 'packed (first rt)))
+                  i (if (integer? iv) (long iv) (no :gep "a variable struct index"))]
+              (swap! c + (nth offs i))
+              (recur (nth (rest rt) i) (rest is)))
+            (and (seq? rt) (= 'array (first rt))) (do (add! (first is) (first (size-align (nth rt 2)))) (recur (nth rt 2) (rest is)))
+            (and (seq? rt) (= 'vector (first rt))) (no :vector "an index into a vector")
+            :else (no :gep "an index into " (pr-str rt))))))
+    [@c @terms]))
+
+(defn- gep-node [base c terms]
+  (let [e (reduce (fn [e [ix scale]] (list 'adds e ix scale)) base terms)]
+    (if (zero? (long c)) e (list 'adds e (list 'i c) 1))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memory
+
+(defn- mem-type
+  "The node type of a load or store of t, and the width to mask a loaded integer to (nil: none)."
+  [t]
+  (let [w (int-bits t)]
+    (cond
+      w (do (when (> w 64) (no :wide "an integer of " w " bits in memory"))
+            (when (not= (quot (+ w 7) 8) (case (ct w) "u8" 1 "u16" 2 "u32" 4 8))
+              (no :odd-int-mem "an i" w " in memory (its store size is not its container's)"))
+            [(ct w) (when-not (ut w) w)])
+      (ptr-t? t) ["p" nil]
+      (= t 'float) ["f32" nil]
+      (= t 'double) ["f64" nil]
+      :else (do (cls t) (no :type "a load or store of " (pr-str t))))))
+
+(defn- load-node [t a]
+  (let [[mt w] (mem-type t)]
+    (if (#{"f32" "f64"} mt) (list 'fld mt a) (cond->> (list 'ld mt a) w (norm w)))))
+
+(defn- store-stmt [t a v]
+  (let [[mt] (mem-type t)]
+    (if (#{"f32" "f64"} mt) (list 'x (list 'ef (list 'fst mt a v))) (list 'x (list 'ei (list 'st mt a v))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; instructions
+
+(defn- split-flags [xs] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) xs))
+
+(defn- int-binop [op ^long w a b]
+  (let [u (ut w) wrap #(if u (list 'bin % u a b) (norm w (list 'bin % "u64" a b)))
+        sdo #(if (= w 64) (list 'bin % "i64" a b) (norm w (list 'bin % (sty w) (sx w a) (sx w b))))]
+    (case op
+      add (wrap "add") sub (wrap "sub") mul (wrap "mul") and (wrap "and") or (wrap "or") xor (wrap "xor") shl (wrap "shl")
+      lshr (list 'bin "shr" (ct w) a b)
+      udiv (list 'bin "div" (ct w) a b) urem (list 'bin "rem" (ct w) a b)
+      sdiv (sdo "div") srem (sdo "rem")
+      ashr (if (= w 64) (list 'bin "shr" "i64" a b) (norm w (list 'bin "shr" (sty w) (sx w a) b)))
+      (no :op "the integer operator " op))))
+
+(defn- float-binop [op t a b]
+  (let [f32 (if (= t 'float) 1 0)]
+    (case op
+      fadd (list 'fbin "add" f32 a b) fsub (list 'fbin "sub" f32 a b) fmul (list 'fbin "mul" f32 a b) fdiv (list 'fbin "div" f32 a b)
+      frem (list 'fcall (list 'fnref (lib-ref (if (= t 'float) "fmodf" "fmod"))) [(list 'af a) (list 'af b)])
+      (no :op "the floating operator " op))))
+
+(defn- icmp-node [pr t a b]
+  (let [w (int-bits t)
+        op ({:eq "eq" :ne "ne" :ugt "gt" :uge "ge" :ult "lt" :ule "le" :sgt "gt" :sge "ge" :slt "lt" :sle "le"} pr)]
+    (when-not op (no :op "the predicate " pr))
+    (cond
+      (ptr-t? t) (list 'cmp op "p" a b)
+      (#{:sgt :sge :slt :sle} pr) (list 'cmp op (sty w) (sx w a) (sx w b))
+      :else (list 'cmp op (ct w) a b))))
+
+(defn- fcmp-node [pr a b]
+  (let [c (fn [op] (list 'fcmp op a b))]
+    (case pr
+      :false '(i 0) :true '(i 1)
+      :oeq (c "eq") :ogt (c "gt") :oge (c "ge") :olt (c "lt") :ole (c "le") :une (c "ne")
+      :one (list 'or (c "lt") (c "gt"))
+      :ord (list 'and (list 'fcmp "eq" a a) (list 'fcmp "eq" b b))
+      :uno (list 'or (list 'fcmp "ne" a a) (list 'fcmp "ne" b b))
+      :ueq (list 'lnot (list 'or (c "lt") (c "gt")))
+      :ugt (list 'lnot (c "le")) :uge (list 'lnot (c "lt")) :ult (list 'lnot (c "ge")) :ule (list 'lnot (c "gt"))
+      (no :op "the predicate " pr))))
+
+(defn- cast-node [op t1 e t2]
+  (let [w1 (int-bits t1) w2 (int-bits t2)]
+    (case op
+      trunc (norm w2 e)
+      zext e
+      sext (norm w2 (sx w1 e))
+      fptrunc (if (and (= t1 'double) (= t2 'float)) (list 'r32 e) (no :wide "fptrunc " t1 " to " t2))
+      fpext (if (and (= t1 'float) (= t2 'double)) e (no :wide "fpext " t1 " to " t2))
+      fptoui (do (cls t1) (norm w2 (list 'f2i (ct w2) e)))
+      fptosi (do (cls t1) (norm w2 (list 'f2i (if (<= w2 32) "i32" "i64") e)))
+      uitofp (do (cls t2) (list 'i2f "u64" (if (= t2 'float) 1 0) e))
+      sitofp (do (cls t2) (list 'i2f "i64" (if (= t2 'float) 1 0) (sx w1 e)))
+      ptrtoint (norm w2 e)
+      inttoptr e
+      addrspacecast e
+      bitcast (cond
+                (and (ptr-t? t1) (ptr-t? t2)) e
+                (= t1 t2) e
+                (and (= w1 32) (= t2 'float)) (list 'fld "f32" (list 'seq [(list 'ei (list 'st "u32" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
+                (and (= w1 64) (= t2 'double)) (list 'fld "f64" (list 'seq [(list 'ei (list 'st "u64" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
+                (and (= t1 'float) (= w2 32)) (list 'ld "u32" (list 'seq [(list 'ef (list 'fst "f32" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
+                (and (= t1 'double) (= w2 64)) (list 'ld "u64" (list 'seq [(list 'ef (list 'fst "f64" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
+                :else (do (cls t1) (cls t2) (no :type "a bitcast of " (pr-str t1) " to " (pr-str t2))))
+      (no :op "the cast " op))))
+
+(def ^:private math-fns
+  {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
+   "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
+
+(defn- arg-node [[t & more]]
+  (let [v (last more)]
+    (when (some #(and (seq? %) (= :byval (first %))) more) (no :byval "a byval argument"))
+    (case (kind t)
+      :f (list 'af (opnd v t))
+      :m (list 'am (opnd v t) (first (size-align t)))
+      (list 'ai (opnd v t)))))
+
+(defn- call-of
+  "A call node of the result type rt: call (I), fcall (F), ecall (void)."
+  [rt callee args]
+  (cond (= rt 'void) (list 'ecall callee args)
+        (= :f (cls rt)) (list 'fcall callee args)
+        :else (let [w (int-bits rt) c (list 'call callee args)] (if w (norm w c) c))))
+
+(defn- intrinsic
+  "An intrinsic call: [:value NODE] (its result), [:stmts [STMT ...]] or refused."
+  [^String nm args rt]
+  (let [a (fn [i] (tval (nth args i)))
+        w (fn [i] (int-bits (first (nth args i))))
+        parts (str/split nm #"\.")
+        lib (fn [n rt as] (call-of rt (list 'fnref (lib-ref n)) as))]
+    (cond
+      (re-matches #"llvm\.memcpy(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memcpy" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
+      (re-matches #"llvm\.memmove\..*" nm) [:stmts [(list 'x (list 'ei (lib "memmove" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
+      (re-matches #"llvm\.memset(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memset" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
+      (re-matches #"llvm\.(lifetime|dbg|assume|experimental\.noalias|sideeffect|donothing|prefetch|var\.annotation|invariant\.end|codeview|x86\.sse2\.pause)\b.*" nm) [:stmts []]
+      (re-matches #"llvm\.(expect|expect\.with\.probability)\..*" nm) [:value (a 0)]
+      (re-matches #"llvm\.(threadlocal\.address|launder\.invariant\.group|strip\.invariant\.group)\..*" nm) [:value (a 0)]
+      (re-matches #"llvm\.is\.constant\..*" nm) [:value '(i 0)]
+      (re-matches #"llvm\.objectsize\..*" nm) [:value (list 'i (if (true? (peek (nth args 1))) 0 (wrap-int -1 (int-bits rt))))]
+      (#{"llvm.trap" "llvm.ubsantrap" "llvm.debugtrap"} nm) [:stmts [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]]
+      (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
+      (let [op (subs (nth parts 1) 1) sg (str/starts-with? (nth parts 1) "s") wd (w 0) t (first (nth args 0))]
+        (when (= :f (cls t)) (no :intrinsic nm))
+        [:value (list 'if (if sg (list 'cmp (if (= op "max") "gt" "lt") (sty wd) (sx wd (a 0)) (sx wd (a 1)))
+                              (list 'cmp (if (= op "max") "gt" "lt") (ct wd) (a 0) (a 1)))
+                      (a 0) (a 1))])
+      (re-matches #"llvm\.abs\..*" nm)
+      (let [wd (w 0)] [:value (norm wd (list 'if (list 'cmp "lt" (sty wd) (sx wd (a 0)) '(i 0)) (list 'bin "sub" "u64" '(i 0) (a 0)) (a 0)))])
+      (re-matches #"llvm\.ctpop\.i[0-9]+" nm)
+      [:value (norm (int-bits rt) (list 'call (list 'fnref (lib-ref "__builtin_popcountll")) [(list 'ai (a 0))]))]
+      (re-matches #"llvm\.ctlz\.i[0-9]+" nm)
+      (let [wd (w 0)]
+        [:value (norm (int-bits rt) (list 'if (list 'cmp "eq" "u64" (a 0) '(i 0)) (list 'i wd)
+                                          (list 'bin "sub" "i64" (list 'call (list 'fnref (lib-ref "__builtin_clzll")) [(list 'ai (a 0))]) (list 'i (- 64 wd)))))])
+      (re-matches #"llvm\.cttz\.i[0-9]+" nm)
+      (let [wd (w 0)]
+        [:value (norm (int-bits rt) (list 'if (list 'cmp "eq" "u64" (a 0) '(i 0)) (list 'i wd)
+                                          (list 'call (list 'fnref (lib-ref "__builtin_ctzll")) [(list 'ai (a 0))])))])
+      (re-matches #"llvm\.bswap\.i(16|32|64)" nm)
+      [:value (norm (w 0) (list 'call (list 'fnref (lib-ref (str "__builtin_bswap" (w 0)))) [(list 'ai (a 0))]))]
+      (re-matches #"llvm\.fsh[lr]\.i[0-9]+" nm)
+      (let [wd (w 0) l (= "fshl" (nth parts 1)) x (a 0) y (a 1) c (list 'bin "rem" "u64" (a 2) (list 'i wd))]
+        [:value (list 'if (list 'cmp "eq" "u64" c '(i 0)) (if l x y)
+                      (norm wd (if l
+                                 (list 'bin "or" "u64" (list 'bin "shl" "u64" x c) (list 'bin "shr" "u64" y (list 'bin "sub" "u64" (list 'i wd) c)))
+                                 (list 'bin "or" "u64" (list 'bin "shl" "u64" x (list 'bin "sub" "u64" (list 'i wd) c)) (list 'bin "shr" "u64" y c)))))])
+      (re-matches #"llvm\.([su])cmp\..*" nm)
+      (let [wd (w 0) sg (= "s" (subs nm 5 6))
+            c (fn [op] (if sg (list 'cmp op (sty wd) (sx wd (a 0)) (sx wd (a 1))) (list 'cmp op (ct wd) (a 0) (a 1))))]
+        [:value (norm (int-bits rt) (list 'bin "sub" "u64" (c "gt") (c "lt")))])
+      (re-matches #"llvm\.fmuladd\.(f32|f64)" nm)
+      (let [f32 (if (= "f32" (nth parts 2)) 1 0)] [:value (list 'fbin "add" f32 (list 'fbin "mul" f32 (a 0) (a 1)) (a 2))])
+      (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64)" nm)
+      (let [[_ l op _ ft] (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64)" nm)]
+        [:value (lib (str l op (if (= ft "f32") "f" "")) rt [(list 'af (a 0))])])
+      (and (re-matches #"llvm\.([a-z0-9]+)\.(f32|f64)" nm) (math-fns (nth parts 1)))
+      [:value (lib (str (math-fns (nth parts 1)) (if (= "f32" (nth parts 2)) "f" "")) rt (mapv arg-node args))]
+      ;; the lowering's for ci: in a function that restores, the save the chain's head (cx$dyn, a frame place), the restore
+      ;; cx$dyn_restore's (the layer's) back to it; elsewhere nothing
+      (re-matches #"llvm\.stacksave.*" nm)
+      [:value (if-let [d (:dyn @*fn*)] (list 'ld "p" (list 'fp d)) '(i 0))]
+      (re-matches #"llvm\.stackrestore.*" nm)
+      [:stmts (if-let [d (:dyn @*fn*)]
+                [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) (list 'ai (a 0))]))]
+                [])]
+      (re-matches #"llvm\.va_.*" nm) (no :va nm)
+      (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
+            r (int-binop (symbol op) wd x y)
+            neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
+            ovf (case (str sg op)
+                  "uadd" (list 'cmp "lt" (ct wd) r x)
+                  "usub" (list 'cmp "lt" (ct wd) x y)
+                  "umul" (cond (<= wd 32) (list 'cmp "gt" "u64" (list 'bin "mul" "u64" x y) (list 'i (dec (bit-shift-left 1 wd))))
+                               (= wd 64) (list 'and (list 'cmp "ne" "u64" x '(i 0)) (list 'cmp "ne" "u64" (list 'bin "div" "u64" r x) y))
+                               :else (no :intrinsic nm))
+                  "sadd" (neg? (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r))))
+                  "ssub" (neg? (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r))))
+                  "smul" (cond (<= wd 32) (let [pr (list 'bin "mul" "i64" (sx wd x) (sx wd y))] (list 'cmp "ne" "i64" pr (sx wd (norm wd pr))))
+                               (= wd 64) (list 'and (list 'cmp "ne" "i64" x '(i 0))
+                                               (list 'or (list 'and (list 'cmp "eq" "i64" x '(i -1)) (list 'cmp "eq" "i64" y (list 'i Long/MIN_VALUE)))
+                                                     (list 'and (list 'cmp "ne" "i64" x '(i -1)) (list 'cmp "ne" "i64" (list 'bin "div" "i64" r x) y))))
+                               :else (no :intrinsic nm)))]
+        [:fields [r ovf]])
+      (re-matches #"llvm\..*\.v[0-9]+.*|llvm\.vector\..*|llvm\.experimental\.cttz\.elts.*" nm) (no :vector nm)
+      :else (no :intrinsic nm))))
+
+(defn- set-stmt [res e] (set-place (slot res) e))
+
+(defn- value-stmt
+  "An instruction's value node e: set in its result's slot, or as an effect when it has none."
+  [res e f?]
+  (if res (set-stmt res e) (list 'x (list (if f? 'ef 'ei) e))))
+
+(defn- call-stmts [x res]
+  (let [[_ ty callee args] x
+        rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
+        gn (when (global-ref? callee) (gname callee))]
+    (when (and (seq? callee) (= 'asm (first callee)))
+      (if (and (= "" (second callee)) (= rt 'void)) nil (no :asm "inline assembly")))
+    (cond
+      (and (seq? callee) (= 'asm (first callee))) []
+      (and gn (str/starts-with? gn "llvm."))
+      (let [[kind r] (intrinsic gn args rt)]
+        (case kind
+          :fields (let [[_ off] (if res (slot res) (new-place! rt)) [ft] (rest (resolve-t rt)) [_ o1] (struct-offs (rest (resolve-t rt)) false)]
+                    [(store-stmt ft (list 'fp off) (first r)) (list 'x (list 'ei (list 'st "u8" (list 'fp (+ (long off) (long o1))) (second r))))])
+          :stmts r
+          :value [(value-stmt res r (and (not= rt 'void) (= :f (cls rt))))]))
+      :else
+      (let [cn (cond gn (let [info (get *globals* gn)]
+                          (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
+                          (list 'fnref (fn-ref gn)))
+                     (local? callee) (ival callee 'ptr)
+                     :else (let [r (fold callee 'ptr)]
+                             (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
+            as (mapv arg-node args)]
+        (cond
+          (and (not= rt 'void) (agg? rt))
+          ;; an aggregate result: the callee copies it to the caller's place (ci's sret, its frame offset)
+          (let [[_ off] (if res (slot res) (new-place! rt))] [(list 'x (list 'ei (list 'call cn as 1 off)))])
+          :else
+          (let [node (call-of rt cn as)]
+            (if (= rt 'void) [(list 'x node)] [(value-stmt res node (= :f (cls rt)))])))))))
+
+
+(defn- field-at
+  "[OFFSET TYPE] of the member an extractvalue's or insertvalue's indices name in t."
+  [t is]
+  (loop [t t is (seq is) off 0]
+    (if-not is
+      [off t]
+      (let [rt (resolve-t t) i (long (first is))]
+        (case (first rt)
+          (struct packed) (recur (nth (rest rt) i) (next is) (+ off (long (nth (struct-offs (rest rt) (= 'packed (first rt))) i))))
+          array (recur (nth rt 2) (next is) (+ off (* i (long (first (size-align (nth rt 2)))))))
+          (no :vector "a member of " (pr-str rt)))))))
+
+(defn- inst-stmts
+  "An instruction's statements (not a terminator, not a phi)."
+  [x]
+  (let [[res x] (if (= (first x) '=) [(nth x 1) (nth x 2)] [nil x])
+        h (first x)
+        [fl args] (split-flags (rest x))
+        o (apply hash-map (drop-while #(not (and (keyword? %) (#{:count :align :addrspace :atomic :syncscope :volatile :md :to :unwind
+                                                                        :fmf :cconv :ret-attrs :attrs :bundles :tail :weak} %)))
+                                      (rest x)))
+        setv (fn [e] [(set-stmt res e)])]
+    (case h
+      (add sub mul udiv sdiv urem srem shl lshr ashr and or xor)
+      (let [[t a b] args w (int-bits t)]
+        (when-not (and w (<= w 64)) (do (cls t) (no :type "an operator on " (pr-str t))))
+        (setv (int-binop h w (ival a t) (ival b t))))
+      (fadd fsub fmul fdiv frem) (let [[t a b] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (float-binop h t (opnd a t) (opnd b t))))
+      fneg (let [[t a] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (list 'fneg (opnd a t))))
+      icmp (let [[t a b] args] (cls t) (setv (icmp-node (last fl) t (opnd a t) (opnd b t))))
+      fcmp (let [[t a b] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (fcmp-node (last fl) (opnd a t) (opnd b t))))
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
+      (let [[t1 v t2] args] (cls t1) (cls t2) (setv (cast-node h t1 (opnd v t1) t2)))
+      alloca (let [[t] args [s a] (size-align t) cnt (:count o) al (max (long a) (long (or (:align o) 1)))]
+               (if (or (not (:entry @*fn*)) (and cnt (not (integer? (peek cnt)))))
+                 ;; a dynamic alloca (the lowering's): from the chain of cx$dyn_alloc (the layer's) in a function that
+                 ;; restores, else on ci's C stack (the builder's __builtin_alloca_with_align)
+                 (let [n (if (and cnt (not (integer? (peek cnt))))
+                           (list 'bin "mul" "u64" (norm (int-bits (first cnt)) (ival (peek cnt) (first cnt))) (list 'i s))
+                           (list 'i (* (long s) (long (if cnt (peek cnt) 1)))))]
+                   (if-let [d (:dyn @*fn*)]
+                     (setv (list 'call (list 'fnref (lib-ref "cx$dyn_alloc")) [(list 'ai n) (list 'ai (list 'i al)) (list 'ai (list 'fp d))]))
+                     ;; the builder's alloca is 16-aligned whatever the alignment asked
+                     (setv (list 'alloca n))))
+               (let [n (* (long s) (long (if cnt (peek cnt) 1)))]
+                 (if (<= al 16)
+                   (setv (list 'fp (frame-alloc! n al)))
+                   ;; the frame's base is aligned at 16: a wider alignment by the address rounded up within al more bytes
+                   (setv (list 'bin "and" "u64" (list 'bin "add" "u64" (list 'fp (frame-alloc! (+ n al) 16)) (list 'i (dec al))) (list 'i (- al))))))))
+      load (let [t (second x) pv (nth x 2)] (setv (if (agg? t) (tval pv) (load-node t (tval pv)))))
+      store (let [[t & more] (second x) pv (nth x 2)]
+              (if (agg? t)
+                [(list 'x (list 'ei (list 'copy (tval pv) (opnd (last more) t) (first (size-align t)))))]
+                [(store-stmt t (tval pv) (opnd (last more) t))]))
+      getelementptr (let [[sty base & idxs] args
+                          is (take-while vector? idxs)
+                          [c terms] (gep-parts sty is false)]
+                      (when-not (ptr-t? (first base)) (no :vector "a getelementptr over " (pr-str (first base))))
+                      (setv (gep-node (tval base) c terms)))
+      select (let [[c a b] args]
+               (cls (first c))
+               (if (= :f (kind (first a)))
+                 (setv (list 'fif (tval c) (tval a) (tval b)))
+                 (setv (list 'if (tval c) (tval a) (tval b)))))
+      freeze (setv (opnd (nth x 2) (second x)))
+      call (call-stmts x res)
+      atomicrmw (let [[op pv [vt v]] (rest x) w (int-bits vt) p (tval pv)]
+                  (when-not (and w (<= w 64)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
+                  (let [[mt] (mem-type vt) old (list 'ld mt p) nv (opnd v vt)
+                        new (case op
+                              :xchg nv :add (int-binop 'add w old nv) :sub (int-binop 'sub w old nv) :and (int-binop 'and w old nv)
+                              :or (int-binop 'or w old nv) :xor (int-binop 'xor w old nv)
+                              :nand (norm w (list 'bnot "u64" (int-binop 'and w old nv)))
+                              :max (list 'if (list 'cmp "gt" (sty w) (sx w old) (sx w nv)) old nv)
+                              :min (list 'if (list 'cmp "lt" (sty w) (sx w old) (sx w nv)) old nv)
+                              :umax (list 'if (list 'cmp "gt" (ct w) old nv) old nv)
+                              :umin (list 'if (list 'cmp "lt" (ct w) old nv) old nv)
+                              (no :atomic "atomicrmw " op))]
+                    ;; ci's threads switch at calls only: the read, the operation and the write are one step
+                    (if res
+                      [(set-stmt res old) (list 'x (list 'ei (list 'st mt p (cl-replace new old (list 'il (second (slot res)))))))]
+                      [(list 'x (list 'ei (list 'st mt p new)))])))
+      fence []
+      extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
+                         addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
+                     (setv (if (agg? ft) addr (load-node ft addr))))
+      insertvalue (let [[[t a] [vt v] & is] (rest x) [off] (field-at t is) [_ roff n] (slot res)
+                        dst (if (zero? (long off)) (list 'fp roff) (list 'fp (+ (long roff) (long off))))]
+                    [(if (zero-sym? a) (list 'x (list 'ei (list 'zero (list 'fp roff) n))) (set-stmt res (opnd a t)))
+                     (if (agg? vt)
+                       (list 'x (list 'ei (list 'copy dst (opnd v vt) (first (size-align vt)))))
+                       (store-stmt vt dst (opnd v vt)))])
+      ;; ci's threads switch at calls only: the compare and the exchange are one step
+      cmpxchg (let [[pv [vt c] [_ nv]] (rest x) w (int-bits vt) p (tval pv) [_ roff] (slot res)]
+                (when-not (or (ptr-t? vt) (and w (<= w 64))) (no :atomic "cmpxchg of " (pr-str vt)))
+                (let [[mt] (mem-type vt) [_ o1] (struct-offs [vt 'i1] false)
+                      old (list 'ld mt (list 'fp roff))]
+                  [(list 'x (list 'ei (list 'st mt (list 'fp roff) (load-node vt p))))
+                   (list 'x (list 'ei (list 'st "u8" (list 'fp (+ (long roff) (long o1)))
+                                            (list 'cmp "eq" (if (ptr-t? vt) "p" (ct w)) old (opnd c vt)))))
+                   (list 'when (list 'ld "u8" (list 'fp (+ (long roff) (long o1))))
+                         (list 'do [(list 'x (list 'ei (list 'st mt p (opnd nv vt))))]))]))
+      landingpad (no :unwind "landingpad")
+      (extractelement insertelement shufflevector) (no :vector (str h))
+      va_arg (no :va "va_arg")
+      (invoke resume) (no :unwind (str h))
+      (no :instruction "the instruction " h))))
+
+(defn- cl-replace
+  "x with each occurrence of the form a replaced by b."
+  [x a b]
+  (cond (= x a) b
+        (seq? x) (apply list (map #(cl-replace % a b) x))
+        (vector? x) (mapv #(cl-replace % a b) x)
+        :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; blocks and terminators
+
+(defn- label-code [l] (or (get-in @*fn* [:labels l]) (no :label "a jump to an unknown block " (pr-str l))))
+
+(defn- edge
+  "A jump from the current block to `to`: its phis' temporaries set from the incoming values, then the jump."
+  [to]
+  (let [from (:block @*fn*)
+        phis (get-in @*fn* [:phis to])]
+    (conj (vec (for [[r t ins] phis]
+                 (let [vv (some (fn [[v b]] (when (= b from) [v])) ins)
+                       _ (when (nil? vv) (no :phi "a phi without the edge from " (pr-str from)))
+                       tp (get-in @*fn* [:tmps r])]
+                   (set-place tp (opnd (first vv) t)))))
+          (list 'jmp (label-code to)))))
+
+(defn- term-stmts [x]
+  (let [h (first x)]
+    (case h
+      ret (into (if-let [d (:dyn @*fn*)]
+                  [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))]
+                  [])
+                (if (= (second x) 'void) ['(ret)]
+                    (let [t (second x) v (opnd (nth x 2) t)]
+                      (case (kind t)
+                        :m [(list 'ret (list 'retm v 0 (first (size-align t))))]
+                        :f [(list 'ret (list 'retf v))]
+                        [(list 'ret (list 'reti v))]))))
+      br (if (= 2 (count x))
+           (edge (second x))
+           (let [[_ _ c a b] x] [(list 'when (ival c 'i1) (list 'do (edge a)) (list 'do (edge b)))]))
+      switch (let [[_ t v d cs] x w (int-bits t)]
+               (when-not (and w (<= w 64)) (no :wide "a switch on " (pr-str t)))
+               (let [e (ival v t)]
+                 (conj (vec (for [[_ cv b] cs] (list 'when (list 'cmp "eq" (ct w) e (list 'i (wrap-int cv w))) (list 'do (edge b)))))
+                       (list 'do (edge d)))))
+      unreachable [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]
+      indirectbr (no :indirectbr "indirectbr")
+      (invoke resume) (no :unwind (str h))
+      callbr (no :asm "callbr")
+      nil)))
+
+(defn- result-type [x]
+  (let [h (first x) [_ args] (split-flags (rest x))]
+    (case h
+      (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
+      (icmp fcmp) (if (and (seq? (first args)) (= 'vector (first (resolve-t (first args))))) (no :vector "a vector compare") 'i1)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
+      (alloca getelementptr) 'ptr
+      load (second x)
+      phi (first args)
+      select (first (nth args 1))
+      call (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
+      freeze (second x)
+      atomicrmw (first (nth x 3))
+      extractvalue (let [[[t] & is] (rest x)] (second (field-at t is)))
+      insertvalue (first (second x))
+      cmpxchg (list 'struct (first (nth x 2)) 'i1)
+      landingpad (no :unwind "landingpad")
+      (extractelement insertelement shufflevector) (no :vector (str h))
+      va_arg (no :va "va_arg")
+      invoke (no :unwind "invoke")
+      (no :instruction "the result of " h))))
+
+(defn- dbg-free
+  "A block without its debug records and its instructions without their metadata attachments (the lowering's)."
+  [b]
+  (let [strip (fn [x] (let [[a m] (split-with #(not= % :md) x)] (if (seq m) (apply list (concat a (drop 2 m))) x)))]
+    (apply list (concat (take 2 b)
+                        (for [x (nnext b) :when (not (str/starts-with? (name (first x)) "dbg_"))]
+                          (if (= (first x) '=) (list '= (second x) (strip (nth x 2))) (strip x)))))))
+
+(defn- code-cmd
+  "A define's code command."
+  [f fid]
+  (let [[_ _ rt ps & more] f
+        o (opts-of more)
+        ;; the entry block's label, when it has none, the number after the parameters' (the lowering's: a phi names it)
+        nnum (count (filter #(and (vector? %) (> (count %) 1) (symbol? (peek %)) (re-matches #"%[0-9]+" (name (peek %)))) ps))
+        blocks (vec (map-indexed (fn [i b] (if (and (zero? (long i)) (nil? (second b))) (apply list 'block (symbol (str "%" nnum)) (nnext b)) b))
+                                 (map dbg-free (:body o))))
+        variadic (boolean (some #{'&} ps))
+        params (vec (remove #{'&} ps))]
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true})]
+      ;; a function that restores the stack: its chain's head, a frame place set to none at entry (the lowering's cx$dyn)
+      (when (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (nnext b))) blocks)
+        (swap! *fn* assoc :dyn (frame-alloc! 8 8)))
+      ;; an aggregate result: the caller's place's address, the first parameter (I slot 0, the builder's convention)
+      (let [sret (when (and (not= rt 'void) (= :m (kind rt))) (list 'pi (new-slot! :i)))
+            pnodes (vec (for [[i p] (map-indexed vector params)]
+                          (let [t (first p) nm (peek p)
+                                _ (when (some #(and (seq? %) (= :byval (first %))) p) (no :byval "a byval parameter"))
+                                [c kk n :as pl] (new-place! t)]
+                            (when (local? nm) (swap! *fn* assoc-in [:slots nm] pl))
+                            (case c :f (list 'pf kk (if (= t 'float) 1 0)) :m (list 'pm kk "" n) (list 'pi kk)))))
+            pinit (vec (for [[p pn] (map vector params pnodes)
+                             :let [w (int-bits (first p))] :when (and w (< (long w) 64))]
+                         (list 'x (list 'ei (list 'is (second pn) (norm w (list 'il (second pn))))))))
+            pnodes (if sret (vec (cons sret pnodes)) pnodes)]
+        ;; labels, phis, slots
+        (doseq [[i b] (map-indexed vector blocks)]
+          (when (pos? (long i)) (swap! *fn* assoc-in [:labels (second b)] (+ 16 (long i))))
+          (doseq [x (nnext b) :when (= (first x) '=)]
+            (let [r (nth x 1) inst (nth x 2) t (result-type inst)]
+              (swap! *fn* assoc-in [:slots r] (new-place! t))
+              (when (= (first inst) 'phi)
+                (let [[_ [pt & ins]] (split-flags (rest inst))]
+                  (swap! *fn* update-in [:phis (second b)] (fnil conj []) [r pt (vec (take-while vector? ins))])
+                  (swap! *fn* assoc-in [:tmps r] (new-place! pt)))))))
+        (let [body (vec (concat
+                         (when-let [d (:dyn @*fn*)] [(list 'x (list 'ei (list 'st "p" (list 'fp d) '(i 0))))])
+                         pinit
+                         (apply concat
+                                (for [[i b] (map-indexed vector blocks)]
+                                  (let [[_ l & is] b]
+                                    (swap! *fn* assoc :block l :entry (zero? (long i)))
+                                    (vec (concat
+                                          (when (pos? (long i)) [(list 'lab (label-code l))])
+                                          (for [[r _ _] (get-in @*fn* [:phis l])]
+                                            (set-stmt r (read-place (get-in @*fn* [:tmps r]))))
+                                          (mapcat (fn [x]
+                                                    (let [inst (if (= (first x) '=) (nth x 2) x)]
+                                                      (if (= 'phi (first inst)) [] (or (term-stmts inst) (inst-stmts x)))))
+                                                  is))))))))
+              st @*fn*
+              frame (* 8 (quot (+ (long (:frame st)) 7) 8))]
+          (list 'code fid (:ni st) (:nf st) frame (if variadic 1 0) (if (= rt 'float) 1 0) pnodes (list 'do body)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; globals: their bytes
+
+(defn- put-le! [^bytes b ^long off ^BigInteger n ^long nbytes]
+  (when (> (+ off nbytes) (alength b)) (no :init "an initializer past its object"))
+  (dotimes [i nbytes] (aset b (+ off i) (unchecked-byte (.longValue (.and (.shiftRight n (int (* 8 i))) (biginteger 255)))))))
+
+(defn- fill!
+  "The initializer v of type t written at off: its bytes in b, its addresses in relocs (off -> [:obj NAME ADD] | [:fn NAME])."
+  [^bytes b ^HashMap relocs ^long off v t]
+  (let [rt (resolve-t t)]
+    (cond
+      (zero-sym? v) nil
+      (and (seq? v) (= 'c-string (first v)))
+      (let [^String s (second v)] (dotimes [i (count s)] (aset b (+ off i) (unchecked-byte (int (.charAt s i))))))
+      (and (seq? v) ('#{array vector} (first v)))
+      (let [et (nth rt 2) [es] (size-align et)]
+        (when (and (= 'vector (first v)) (int-bits et) (not (#{8 16 32 64} (int-bits et)))) (no :vector "a bit-packed vector constant"))
+        (doseq [[i [t1 v1]] (map-indexed vector (rest v))] (fill! b relocs (+ off (* (long i) (long es))) v1 t1)))
+      (and (seq? v) ('#{struct packed} (first v)))
+      (let [offs (struct-offs (map first (rest v)) (= 'packed (first v)))]
+        (doseq [[o1 [t1 v1]] (map vector offs (rest v))] (fill! b relocs (+ off (long o1)) v1 t1)))
+      (and (seq? rt) ('#{array vector struct packed} (first rt))) (no :init "an aggregate initializer " (pr-str v))
+      :else
+      (let [r (fold v t) w (int-bits t)]
+        (case (first r)
+          :int (if w (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ w 7) 8))
+                   (put-le! b off (.mod ^BigInteger (second r) two64) 8))
+          :float (if (= t 'float)
+                   (put-le! b off (biginteger (Float/floatToRawIntBits (float (Double/longBitsToDouble (second r))))) 4)
+                   (put-le! b off (.mod (biginteger (second r)) two64) 8))
+          :obj (do (when-not (or (ptr-t? t) (= 64 w)) (no :const "an address in an i" w)) (.put relocs off [:obj (second r) (nth r 2)]))
+          :fn (do (when-not (or (ptr-t? t) (= 64 w)) (no :const "an address in an i" w)) (.put relocs off [:fn (second r)])))))))
+
+(defn- byte-stores
+  "The stores of an image's bytes (b) and addresses (relocs) at (at OFFSET): by 8, 4, 2 and 1 bytes where they are not zero,
+  each address a pointer."
+  [^bytes b ^HashMap relocs ^long size at]
+  (let [reloc-at? (fn [^long o ^long n] (some (fn [r] (and (< (long r) (+ o n)) (> (+ (long r) 8) o))) (keys relocs)))]
+    (loop [o 0 out []]
+      (if (>= o size)
+        out
+        (if-let [r (.get relocs o)]
+          (recur (+ o 8) (conj out (list 'ei (list 'st "p" (at o) (case (first r)
+                                                                   :obj (obj-node (second r) (nth r 2))
+                                                                   :fn (list 'fa (fn-ref (second r))))))))
+          (let [n (first (filter #(and (<= (+ o (long %)) size) (not (reloc-at? o %))) [8 4 2 1]))
+                n (or n (no :init "an initializer's bytes between its addresses"))
+                x (reduce (fn [^BigInteger acc i] (.or acc (.shiftLeft (biginteger (bit-and 255 (aget b (+ o (long i))))) (int (* 8 (long i))))))
+                          BigInteger/ZERO (range n))]
+            (recur (+ o (long n))
+                   (if (zero? (.signum ^BigInteger x)) out
+                       (conj out (list 'ei (list 'st ({8 "u64" 4 "u32" 2 "u16" 1 "u8"} n) (at o) (list 'i (s64 x)))))))))))))
+
+(defn- init-cmd
+  "An object's init command: its bytes and addresses stored (byte-stores)."
+  [^String s t v ^long size]
+  (let [b (byte-array size) relocs (HashMap.)
+        self (obj-ph (:key (get *globals* s)) nil nil)
+        _ (fill! b relocs 0 v t)
+        at (fn [^long o] (if (zero? o) (list 'g self) (list 'adds (list 'g self) (list 'i o) 1)))
+        stores (byte-stores b relocs size at)
+        stores (if (empty? stores) [(list 'ei (list 'st "u8" (at 0) '(i 0)))] stores)]
+    (list 'init 0 0 (list 'x (list 'ei (list 'seq stores '(i 0)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module
+
+(def expected-layout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+
+(def ^:private special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"})
+
+(defn- global-parts
+  "A llvm/global's [type init-or-nil opts]."
+  [f]
+  (let [[_ _ t & more] f
+        [init os] (if (and (seq more) (not (keyword? (first more)))) [(first more) (rest more)] [nil more])]
+    [t init (apply hash-map os)]))
+
+(defn- xtors [forms nm]
+  (when-let [f (some #(when (and (= (first %) 'llvm/global) (= (gname (second %)) nm)) %) forms)]
+    (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth f 3))] [(gname fv) prio]))))
+
+(defn emit-module
+  "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands}, the builder's shape. Refuses with
+  {:direct/class CLASS}."
+  [forms]
+  (let [dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        _ (when (and dl (not= dl expected-layout)) (no :datalayout "the data layout " dl))
+        _ (when (some #(= (first %) 'llvm/module-asm) forms) (no :asm "module asm"))
+        _ (when (some #(= (first %) 'llvm/alias) forms) (no :alias "an alias"))
+        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))
+        types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))]
+    (binding [*types* types *fr* (new-frag)]
+      (let [globals (into {}
+                          (for [f forms
+                                :when (#{'llvm/global 'llvm/declare 'llvm/define} (first f))
+                                :let [s (gname (second f))] :when (not (special s))]
+                            (let [var? (= (first f) 'llvm/global)
+                                  o (if var? (nth (global-parts f) 2) (opts-of (drop 4 f)))
+                                  static (#{:internal :private} (:linkage o))
+                                  [c asm] (c-name s)
+                                  key (if static [:self c] (or asm c))]
+                              [s (if var?
+                                   (let [[t] (global-parts f) [sz al] (size-align t)]
+                                     {:kind :var :key key :name c :type t :size (max 1 (long sz))
+                                      :align (max (long al) (long (or (:align o) 1))) :tls (boolean (:thread-local o)) :form f})
+                                   {:kind :fn :key key :name (if static c key) :form f
+                                    :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
+            pending {:kind :var :key "cx$pending" :size 4 :align 4}
+            uncaught {:kind :fn :key "cx$uncaught" :name "cx$uncaught"}
+            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})]
+        (binding [*globals* globals]
+          (let [objs (vec (for [f forms
+                                :when (= (first f) 'llvm/global)
+                                :let [s (gname (second f)) [t init o] (global-parts f)]
+                                :when (and (not (special s)) (some? init) (not= :available_externally (:linkage o)))]
+                            (let [{:keys [key size align tls]} (get globals s)]
+                              {:size size :align align :ro (if tls :tls false) :k key :init true :def true
+                               :item (item #(init-cmd s t init size))})))
+                defs (vec (for [f forms
+                                :when (and (= (first f) 'llvm/define) (not (str/starts-with? (gname (second f)) "llvm.")))
+                                :let [o (opts-of (drop 4 f))]
+                                :when (not= :available_externally (:linkage o))]
+                            (let [s (gname (second f)) {:keys [key weak]} (get globals s)]
+                              (when (:personality o) (no :unwind "a personality"))
+                              {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
+                pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
+                                        (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
+                wrapper (fn [kind i s]
+                          (let [nm (str "cx$" kind "$" i)]
+                            {:k [:self nm] :weak false
+                             :item (item #(let [id (fn-ph [:self nm] nm)]
+                                            (list 'code id 0 0 0 0 0 []
+                                                  (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref s)) [])) (pend-check)]))))}))
+                ctors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_ctors")))
+                dtors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_dtors")))
+                ctor-defs (vec (map-indexed (fn [i [s]] (wrapper "ctor" i s)) ctors))
+                dtor-defs (vec (map-indexed (fn [i [s]] (wrapper "dtor" i s)) dtors))
+                main (get globals "main")
+                ;; arbace.llvm.run's run-inits: main calls the constructors' wrappers by priority, then registers the
+                ;; destructors' by priority with atexit
+                main-def (when (and main (= :fn (:kind main)) (= 'llvm/define (first (:form main))))
+                           (let [[_ _ rt ps] (:form main) n (count (remove #{'&} ps))]
+                             (when (= rt 'void) (no :main "a main of no result"))
+                             {:k "main" :weak false
+                              :item (item #(let [id (fn-ph "main" "main")
+                                                 wid (fn [kind i] (let [nm (str "cx$" kind "$" i)] (fn-ph [:self nm] nm)))
+                                                 calls (concat
+                                                        (for [[i] (sort-by (comp second second) (map-indexed vector ctors))]
+                                                          (list 'x (list 'ecall (list 'fnref (wid "ctor" i)) [])))
+                                                        (for [[i] (sort-by (comp second second) (map-indexed vector dtors))]
+                                                          (list 'x (list 'ei (list 'call (list 'fnref (fn-ref " atexit")) [(list 'ai (list 'fa (wid "dtor" i)))])))))
+                                                 args (vec (take n ['(ai (cv "u32" (il 0))) '(ai (il 1)) '(ai (il 2))]))]
+                                             (list 'code id 4 0 0 0 0 '[(pi 0) (pi 1) (pi 2)]
+                                                   (list 'do (vec (concat calls
+                                                                          [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
+                                                                           (pend-check)
+                                                                           '(ret (reti (il 3)))]))))))}))]
+            {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+             :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}))))))
+
+(defn unwinds?
+  "Whether the module uses the exception machinery (arbace.llvm.run's test)."
+  [forms]
+  (some (fn [x] (or (= x :personality) (and (seq? x) ('#{invoke landingpad resume} (first x))))) (tree-seq coll? seq forms)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the bar (SPEC.md §13.6, Q6): byte for byte with the composed path's fragment, what is LLVM's own
+
+(defn- read1 [^String s] (read-string (first (str/split-lines s))))
+
+(defn- image
+  "An object's initializer as data: {OFFSET BYTE-or-[:reloc TARGET ADDEND]} from its init command's stores, or {:unknown NODE}.
+  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder."
+  [cmd sts fns]
+  (let [m (java.util.TreeMap.) bad (atom nil)
+        target (fn [x]
+                 (let [x (str x)]
+                   (if (str/starts-with? x "?s")
+                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (second sp)] sp))
+                     [:fn (first (nth fns (Long/parseLong (subs x 2))))])))
+        addr (fn addr [a]
+               (cond (and (seq? a) (= 'g (first a))) [(target (second a)) 0]
+                     (and (seq? a) (= 'adds (first a)) (seq? (nth a 2)) (= 'i (first (nth a 2))))
+                     (let [[t o] (addr (second a))] (when t [t (+ (long o) (* (long (second (nth a 2))) (long (nth a 3))))]))
+                     :else nil))
+        cval (fn cval [v] (cond (and (seq? v) (= 'i (first v))) (second v)
+                                (and (seq? v) (= 'cv (first v))) (cval (nth v 2))
+                                (and (seq? v) (= 'neg (first v)) (cval (nth v 2))) (- (long (cval (nth v 2))))
+                                :else nil))
+        put! (fn [^long off ^long n ^long v] (dotimes [i n] (.put m (+ off i) (bit-and 255 (bit-shift-right v (* 8 i))))))
+        walk (fn walk [x]
+               (when (seq? x)
+                 (case (first x)
+                   (st fst) (let [[h ty a v] x [_ off] (addr a)]
+                              (cond
+                                (nil? off) (reset! bad x)
+                                (= h 'fst) (if (and (seq? v) (= 'f (first v)))
+                                             (if (= ty "f32") (put! off 4 (Float/floatToRawIntBits (float (Double/longBitsToDouble (second v)))))
+                                                 (put! off 8 (second v)))
+                                             (reset! bad x))
+                                (cval v) (put! off ({"u8" 1 "i8" 1 "b" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4} ty 8) (cval v))
+                                (and (= ty "p") (addr v)) (let [[t o] (addr v)] (.put m off [:reloc t o]))
+                                (and (= ty "p") (seq? v) (= 'fa (first v))) (.put m off [:reloc (target (second v)) 0])
+                                :else (reset! bad x)))
+                   (zero) (let [[_ a n] x [_ off] (addr a)] (if off (put! off (long n) 0) (reset! bad x)))
+                   (copy wst wld bst wbst) (reset! bad x)
+                   (doseq [y (rest x)] (cond (seq? y) (walk y) (vector? y) (run! walk y))))))]
+    (walk cmd)
+    (if @bad {:unknown @bad} (into {} (for [[o v] m :when (not= v 0)] [o v])))))
+
+(defn- code-shape
+  "A function candidate's code command's arity and variadic flag."
+  [text]
+  (let [c (read1 text)] (when (and (seq? c) (= 'code (first c))) {:arity (count (nth c 7)) :variadic (nth c 5)})))
+
+(defn bar
+  "The bar's comparison of the direct fragment `df` with the composed path's `cf`, the layer's keys (`layer-keys`, the composed
+  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]."
+  [df cf layer-keys]
+  (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
+                                 [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
+                                                :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr))))])))
+        fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
+                                [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
+        od (objs df) oc (objs cf) fd (fns df) fc (fns cf)
+        probs (concat
+               (for [kk (sort-by pr-str (distinct (concat (keys od) (keys oc))))
+                     :let [a (get od kk) b (get oc kk)] :when (not= a b)]
+                 (str "object " (pr-str kk) ": "
+                      (cond (nil? a) "only the composed path's" (nil? b) "only the direct emission's"
+                            :else (str/join ", " (for [f [:size :align :ro :init :def :bytes] :when (not= (get a f) (get b f))]
+                                                   (if (= f :bytes) (str "bytes " (if (:unknown (:bytes b)) (str "unread " (pr-str (:unknown (:bytes b)))) (pr-str (first (remove (fn [[o v]] (= v (get (:bytes b) o))) (sort (:bytes a)))))))
+                                                       (str (name f) " " (pr-str (get a f)) " / " (pr-str (get b f)))))))))
+               (for [kk (sort-by pr-str (distinct (concat (keys fd) (keys fc))))
+                     :let [a (get fd kk) b (get fc kk)] :when (not= a b)]
+                 (str "function " (pr-str kk) ": " (cond (nil? a) "only the composed path's" (nil? b) "only the direct emission's"
+                                                         :else (str (pr-str a) " / " (pr-str b))))))]
+    [(vec probs) {:objects (count od) :functions (count fd)}]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verb: each module emitted, its unit judged, linked with the layer's and musl's fragments, and set beside the composed path
+
+(defn- frag-names
+  "A fragment's external definitions and references (names), as arbace.c.runtime/link-text gathers a program's for musl's
+  closure (a builtin's name less its __builtin_ too)."
+  [fr]
+  (let [ext #(when (string? %) %)
+        defs (keep ext (map :k (concat (:objs fr) (:fcands fr))))
+        refs (concat (keep (comp ext first) (:fns fr)) (keep #(when (= :obj (first %)) (ext (second %))) (:sts fr)))]
+    [(set defs) (into (set refs) (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) refs))]))
+
+(defn- norm-objs ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
+
+(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn- direct-side
+  "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
+  read back, for the bar)."
+  [ctx ^String id fr]
+  (let [{:keys [work lib layer-frag layer-defs layer-refs]} ctx
+        [v why text] (kl/fragment-judge fr id)]
+    (spit (str work "/units/" id ".frag.core") text)
+    (if (not= v :pass)
+      [:fail (str "unit: " why) 0 nil]
+      (let [back (kl/fragment-lower (k/read-unit text))
+            n (count (re-seq #"\(op " text))
+            [pd pr] (frag-names back)
+            srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
+            lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+            nodes (try (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
+                                   (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))
+                       (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))]
+        (cond
+          (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
+          ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
+          ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
+          (> (count nodes) (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000)))
+          [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+          :else
+          (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
+            (spit (str work "/nodes/" id ".nodes") nodes)
+            (if (not= cv :pass)
+              [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
+              (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
+                  [:pass "" n back]))))))))
+
+(defn- composed-side
+  "The composed path (llvmi's lowering, its C read and checked, its fragment and its linked program, WORK/composed/ID.nodes):
+  the bar's problems against the direct fragment back."
+  [ctx ^String id ^String path back]
+  (let [{:keys [work lib layer layer-keys h]} ctx
+        lc ((requiring-resolve 'arbace.llvm.run/lower-one) path (str id ".c") layer)
+        cdir (str work "/c")
+        _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str cdir "/" id ".c") (:c lc)))
+        tu (when (:c lc) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] cdir (str id ".c")))
+        cf (when (= :ok (:status tu)) ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))
+        [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
+                   back (bar back cf layer-keys)
+                   :else [nil])
+        cn (when cf ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib [(:unit tu)]))]
+    (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
+    bp))
+
+(defn run-module
+  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :eh (it unwinds: not taken), :refused (REASON its class and
+  message), :fail (the unit's judge, the link, CR2's judge), :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core
+  written; the composed path's node program WORK/composed/ID.nodes). The direct side runs first and its program is let go
+  before the composed side's is linked."
+  [ctx ^String id ^String path]
+  (let [fr (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))]
+             (if (unwinds? forms)
+               {:eh true}
+               (try (emit-module forms)
+                    (catch arbace.lang.ExceptionInfo e
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))))]
+    (cond
+      (:eh fr) [:eh "the module unwinds (C++'s runtime: bin/llvmi)" nil 0]
+      (:refused fr) [:refused (:refused fr) nil 0]
+      :else (let [[v why n back] (direct-side ctx id fr)]
+              [v why (composed-side ctx id path back) n]))))
+
+(defn context
+  "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
+  definitions and references for musl's closure; WORK's directories made (units, nodes, composed, c)."
+  [^String root ^String work]
+  (doseq [d ["units" "nodes" "composed" "c"]] (.mkdirs (java.io.File. (str work "/" d))))
+  (let [h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        layer ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/llvm/rt/none.c.ae")
+        _ (spit (str work "/c/layer.c") layer)
+        lt ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") "layer.c")
+        _ (when-not (= :ok (:status lt)) (throw (ex-info (str "the layer: " (:message lt)) {})))
+        lf ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit lt))
+        unit-defs (requiring-resolve 'arbace.c.musl/unit-defs)
+        mrefs (requiring-resolve 'arbace.c.musl/refs)
+        lforms (:forms (:rd (:unit lt)))
+        lrefs (set (mrefs (concat lforms (mapcat :forms (vals (:units (:rd (:unit lt))))))))]
+    {:work work :lib lib :layer layer :layer-frag lf :h h
+     :layer-defs (set (keys (unit-defs lforms)))
+     :layer-refs (into lrefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) lrefs))
+     :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))}))
+
+(defn direct
+  "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
+  (BAR: ok, or the first of the bar's problems and their count)."
+  [^String root ^String work lines threads]
+  (let [ctx (context root work)
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        ws (doall (for [_ (range threads)]
+                    (future
+                      (loop []
+                        (when-let [[i ^String l] (.poll q)]
+                          (let [[id path] (str/split l #"\t")
+                                t0 (System/currentTimeMillis)
+                                [v why bp n] (try (run-module ctx id path)
+                                                  (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e)) nil 0]))]
+                            (.put out i [id v why bp n (- (System/currentTimeMillis) t0)])
+                            (when (System/getenv "DIRECT_PROGRESS")
+                              (binding [*out* *err*] (println (str "direct: " id " " (name v) " " (- (System/currentTimeMillis) t0) " ms")) (flush))))
+                          (recur))))))]
+    (doseq [w ws] @w)
+    (mapv #(.get out %) (range (count lines)))))
+
+(defn -main [& args]
+  (case (first args)
+    ;; direct ROOT WORK LIST THREADS: WORK/direct.tsv, a line a module
+    "direct" (let [[_ root work list threads] args
+                   lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                   t0 (System/currentTimeMillis)
+                   rows (direct root work lines (Long/parseLong threads))]
+               (spit (str work "/direct.tsv")
+                     (apply str (for [[id v why bp n ms] rows]
+                                  (str id "\t" (name v) "\t" (tsv-esc why) "\t"
+                                       (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
+                                       "\t" n "\t" ms "\n"))))
+               (doseq [[id v why] rows :when (#{:fail :throw :heavy} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
+               (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
+               (println (str "core.kernel llvm-direct: " (count rows) " modules, "
+                             (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
+                             "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
+                             (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+               (println (str "   refused by class: "
+                             (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
+               (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))
+    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS") (System/exit 2))))

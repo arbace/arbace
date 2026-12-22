@@ -1120,3 +1120,226 @@ cf2g's byte for byte expected. ESTIMATED from the eight: about 10-13 thread-s a 
 about 32,000-39,000 thread-s: **about 2 to 2.7 h on 4 threads (CORE_KERNEL_THREADS=4, GOMEMLIMIT=4GiB), peak about 4.5 GiB**; the units' step is `flat`'s, so a run beside `flat` could reuse its nodes (FL10). A
 program whose forms differ is a fault of the compiler or of a body, fixed or classified; an unexpected refusal
 (`flatc-unit`, `flatc-node`) the same.
+
+## 13. LLVM IR, C++ and Rust on the core (CR5)
+
+CR5 of doc/core/PLAN.md §5: the three crops that end in `arbace.cpp.lower` (llvmi, cppi, rsi) move onto the core, the plan's
+proof "llvmi's, cppi's and rsi's records per test unchanged". This section is the design (queue 668, slice 1); what was built
+follows in §13.8.
+
+### 13.1 The three paths today (read: bin/llvmi, bin/cppi, bin/rsi, arbace/llvm/run.ae, arbace/rust/lower.ae)
+
+All three end in one function, `arbace.cpp.lower/lower-module`: LLVM forms (repr/llvm's) to C forms, printed as C text, read
+again by repr/c, typed by C's checker and built by C's builder into ci's node program, linked with musl's fragments.
+
+- **llvmi** (doc/llvm/LLVM-CROP-SURVEY.md): an IR module lowered with `*ci*` (the IR's SysV va_list kept, dynamic allocas on a
+  heap chain: LL6), the personality-free layer `arbace/llvm/rt/none.c.ae` appended (`arbace.llvm.run/lower-one`), built by
+  `arbace.c.run nodes-list` (`-std=gnu23`) and run by ci. A module that unwinds (C++'s personality) is lowered without the layer
+  and linked with C++'s lowered runtime (`arbace.cpp.run`). The record `test/llvm/check-eval-linux-amd64.edn`: 562 modules, all
+  pass (ee 82, c-O0 81, c-O2 81, tx-O0 152, tx-O2 152, cpp 14), each by its own verdict (lit's RUN and CHECK lines, the torture
+  harness's exit 0), else lli's recorded run.
+- **cppi** (doc/cpp/CPP-SURVEY.md): C++ to LLVM forms by clang's recorded IR (the pack `cpp-ir-samples`) or by Arbace's own
+  parser, `arbace.cpp.sema` and `arbace.cpp.codegen`; the same lowering; linked with the lowered runtime (libsupc++, libstdc++
+  and the pending-flag layer `arbace/cpp/rt/eh.c.ae`: `bin/cppi runtime-ci`, built from the pack `cpp-runtime-ir`) and musl.
+  Records: `test/cpp/check-linux-amd64.edn` (15 programs, all pass), `check-every-25-linux-amd64.edn` (67: 66 pass, 1 fail).
+- **rsi** (doc/rust/EVAL.md): rustc's IR (the packs `test/rust/ir/samples`, `synthetic`, `ui` by its pin) through
+  `arbace.rust.lower` (the lowering, std's pre-pass, catch_unwind's `__rust_try`), linked with Rust's lowered std (`bin/rsi
+  runtime-ci`, 95 units) and musl. Records: `test/rust/check-linux-amd64.edn` (the samples, 6, all pass), the synthetic and UI
+  corpora's.
+
+The runtimes are the costly part: cppi's is 10 to 20 minutes and 11 GiB when its key moves, rsi's 2.5 to 3 hours and 8 GiB
+(test/gate/steps.edn, `cpp-runtime`, `rsi-runtime`). A program's own unit is seconds.
+
+### 13.2 What the lowering's C carries for LLVM (arbace/cpp/lower.ae, read)
+
+C is the lowering's target because C's semantics, as ci defines them, can say what the IR says. Each of these is a C
+construct today; a unit that replaces the C must say it itself:
+
+- **Integers.** `iN` is C's unsigned type of its container (8 to 128 bits; `_BitInt(N)` past 128), so every operation wraps;
+  the signed operations (`sdiv`, `srem`, `ashr`, the signed comparisons, `sext`) convert to the signed type explicitly. The
+  licences (`nsw`, `nuw`, `exact`, `disjoint`, `nneg`, `inbounds`, the fast-math flags) are dropped: wrapping arithmetic is the
+  IR's without them, a refinement LangRef allows.
+- **`undef` and `poison`** are the type's zero (a null pointer, 0, a zeroed aggregate), and `freeze` a copy: zero is a value
+  `undef` may take, and a program's run may not depend on a poison.
+- **Layout.** The data layout must be clang's x86-64 (`expected-layout`, else refused). An aggregate is a struct of bytes of its
+  size (`lt$HASH`), with a static assertion of that size; `getelementptr` is byte offsets the lowering computes from the
+  data layout; an `alloca` is an aligned byte array; `x86_fp80` is C's `long double` (ci's CS35 class).
+- **Control.** A function's blocks are labels and gotos in one body, a `phi` is copies on the edges, `switch` is C's, and
+  `indirectbr` is a switch over `blockaddress` tokens (small integers a function's block).
+- **Intrinsics** go by a table: `memcpy`, `memset` and `memmove` as libc's; the `with.overflow` family as gcc's
+  `__builtin_*_overflow`; the saturating ones as statement expressions; the bit counts as builtins; `va_start`, `va_end`
+  and `va_copy` over the IR's SysV `va_list` kept in memory; `stacksave` and `stackrestore` as a heap chain (`cx$dyn_alloc`,
+  `cx$dyn_restore`).
+- **Exceptions** (C++'s and Rust's) use a pending flag, the thread-local `cx$pending`. A call that may unwind is tested after
+  it; an invoke's unwind edge is taken while the flag is set; a landing pad's clauses are matched by the runtime
+  (`cx$exception`, `cx$catches`); `resume` is `cx$resume`. `main` is renamed `cx$main` under a C `main` that calls
+  `cx$uncaught`, and `pthread_create` and the exit handlers go through the layer.
+- **Rust's panics and overflow checks** are rustc's IR (the `with.overflow` intrinsics, branches to core's panic functions)
+  and unwind as C++'s do. rsi's own part is std's pre-pass (cpuid answered, `f16` and `f128` made stubs) and `__rust_try`.
+
+### 13.3 The dialects, and why the target is the flat one (Q1)
+
+- **The structured dialect** (§11) is C's semantics made explicit: the lowering's C raises into it today (13.4), so it is the
+  judge's reference. A direct emission into it would have to compute C's types, promotions and conversions of the C the
+  lowering itself writes, a second C checker for a subset, and it would still reach the node program through C's builder.
+- **The flat dialect** (§10) is ci's machine: typed integer operations that wrap, loads and stores of bytes, offsets, frame
+  slots, labels and jumps, calls. LLVM's instructions are already that machine's, so an emitter maps them one to one, with no C
+  between. CR3's evaluator runs it, and CR2's lowering gives ci's node program.
+- **An `llvm` dialect** (the IR's instructions as operations, one to one with repr/llvm's forms, lowered by core passes) is
+  the core's long-term shape, the place for the licences and for MLIR's `llvm` dialect (CR1's) to meet. It is more than CR5.
+
+The target is the flat dialect (Q1 (a)). Its unit today is a linked program; a translation unit has no flat form. So CR5 adds
+one (Q2).
+
+### 13.4 The composed path (slice 2): the judge
+
+Each test's lowered C goes through the core:
+1. It is raised into the structured dialect (§11; `arbace.kernel.cstruct`, the C path's own reading of it), printed back byte
+   for byte, typed by judge 5, and lowered to the node program. That program must equal the C path's, byte for byte, with
+   musl's fragments and the layer linked: ci's run, and so the record's verdict, follow.
+2. The flat unit (CR2's raising of that program) is run by CR3's evaluator, and the run goes through the tool's own judge
+   against its record.
+
+On the VM: llvmi's modules that do not unwind (the C pack `test/llvm/ir/c.tar.xz`, 165 of its 176, the 11 that unwind
+being C++'s samples; ee from the pinned LLVM tarball; the torture pack `tx.tar.xz`). For cppi and rsi, without their
+runtimes, each program's own unit is judged by its fragment (the C path's `unit-fragment`, as musl's sources are in §11).
+The linked runs of all three are the main host's.
+
+### 13.5 The fragment unit and the link (Q2)
+
+A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
+`{:fns :sts :objs :fcands}`, symbols by name, internal keys `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
+`fragment-raise`, `fragment-lower`, `fragment-judge`):
+- `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, in their order;
+- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
+  `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
+  command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
+  line 1. An object of no initializer has no region (its `:item` absent).
+- Lowered, each candidate's map is rebuilt in the builder's key order and its command lowered by CR2 and printed as the
+  builder prints it: the fragment's `pr-str` is the builder's, byte for byte, and the unit's printing is a fixpoint.
+- The link stays C's builder's: fragment units are lowered to fragments and linked by `link-text`, as musl's are. The node
+  program it gives is CR2's to raise.
+- The first proof is C's own: the composed path's fragments of llvmi's lowered C (and musl's 1,330, the main host's), raised
+  and lowered byte for byte.
+
+### 13.6 The direct emission (slice 3)
+
+`arbace.kernel.llvm` emits a module's fragment unit from its LLVM forms, with no C: each define a function, each SSA value a
+frame slot (`place.set` where it is made, `place.get` where it is used: §10.3's rule that values are block-local and used
+once holds by construction), each block a `cf.label`, a `br` a `cf.br`, a `phi` slot copies on the edges, an `alloca` bytes
+of the frame, `getelementptr` byte offsets from the data layout, a global a static with its bytes, a call `core.call` of a
+named function resolved at link. The fragment is linked with the layer's and musl's fragments (C's, unchanged: Q5).
+The bar (Q6):
+- **byte for byte**, with the composed path's fragment, what is LLVM's own: each static's size, alignment, read-only bit and
+  bytes, and the functions' names, linkage and arities;
+- **by runs**, the code: the slot numbers and the expression trees are the C builder's incidental choices, so the program is
+  run by ci (CR2's lowering of the linked unit) and by CR3's evaluator, each run through llvmi's judge against the record and
+  against the composed path's run.
+A construct the emitter does not take refuses the module with a class (`:direct/CLASS`), counted; the module stays on the
+composed path.
+
+### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
+
+- **CR5-Q1. The target dialect.** (a) the flat dialect (the plan's row: LLVM's instructions are its machine; the composed
+  path through the structured one is its judge); (b) the structured dialect (the lowering's C raises into it, but a direct
+  emission must recompute C's semantics of that C); (c) an `llvm` dialect first, lowered by core passes. Recommended: (a);
+  (c) when a second consumer of LLVM's operations comes (MLIR's `llvm` dialect, CR1's).
+- **CR5-Q2. The translation unit and the link.** (a) a fragment unit (13.5), lowered to the C builder's fragment and linked by
+  `link-text`; (b) the kernel's own linker now, its program equal to `link-text`'s; (c) no fragment: the module's part spliced
+  into the composed path's linked unit, its numbering taken from it. Recommended: (a); (b) with CR12, which links machine
+  code.
+- **CR5-Q3. The licences, `undef` and `poison`.** (a) dropped as the C path drops them (wrapping arithmetic, zero), and counted
+  per module; carried as attributes with CR3's checked mode (FL5 (a)'s condition: CR2's table and the evaluator taught them
+  together); (b) carried now as attributes, which CR2's lowering refuses today (`attrs!`: a kind's exact keys). Recommended:
+  (a).
+- **CR5-Q4. Exceptions.** (a) the pending-flag protocol emitted as the lowering writes it (runtime calls, the flag tested
+  after a call that may unwind); (b) core operations for `invoke`, `landingpad` and `resume`, lowered to the protocol by a
+  pass. Recommended: (a); (b) when the core's calls have frames of their own (CR3's compiler).
+- **CR5-Q5. The runtimes** (the layers `none.c.ae` and `eh.c.ae`, libsupc++, libstdc++, Rust's std, musl). (a) they stay the
+  C path's fragments, linked as musl's are; (b) their IR through the direct emission too (cppi's and rsi's runtimes are hours:
+  the main host's). Recommended: (a) now, (b) once the programs hold.
+- **CR5-Q6. The direct emission's bar.** (a) 13.6's: byte for byte for what is LLVM's own, runs for the code; (b) byte for
+  byte for everything (the C builder's slot numbers and trees imitated); (c) runs only. Recommended: (a).
+- **CR5-Q7. The order and the scope.** (a) the composed path for all three; the direct emission for llvmi's modules that do
+  not unwind; C++ and Rust after it, with their runtimes; (b) all three at once. Recommended: (a).
+- **CR5-Q8. Where it lives.** (a) `arbace.kernel.llvm`, beside the lowering. The C path stays as the oracle (as ci is CR3's)
+  until the records hold on the direct path and the user retires it; (b) the lowering changed in place. Recommended: (a).
+
+### 13.8 As built (slices 2 to 4, 2026-12-16, branch core-cr5-1216)
+
+The verbs (`bin/core-kernel`; their logic in `arbace.kernel.llvm`, `arbace.kernel.llvm.emit`, `arbace.kernel.llvm.cpp`,
+`arbace.kernel.rust` and `bin/lib/core/llvm-*`), each with its numbers on the VM (stage 0, arm64; the x86_64 runs are the main
+host's):
+- **`llvm`, the composed path for llvmi** (§13.4): llvmi's modules lowered by `arbace.llvm.run lower-list` (the layer
+  appended), the lowered C judged by cstruct linked with musl (`cstruct c --units` writes each passing program's node program
+  and CR2's flat unit of it), the unit run by CR3's evaluator (`flatrun UNIT.core`, 40 s) and the node program by ci (`flatrun
+  --nodes`, 10 s), each run through llvmi's own judge (`arbace.llvm.check judge`) against
+  `test/llvm/check-eval-linux-amd64.edn` with llvmi's controls, and the two runs compared. On the VM, all of llvmi's corpora
+  (ee 82, c-O0 81, c-O2 81, cpp 14, tx-O0 and tx-O2 152 each, the sample): 562 modules, 13 that unwind left to bin/llvmi
+  (C++'s runtime linked); cstruct 549 of 549 linked with musl, the node program llvmi's byte for byte (708,121 operations;
+  c-O0.run.builtin-stdc alone, 128,950 of them, at one thread, 192 s); the evaluator's run ci's for 549 of 549; llvmi's judge
+  544 of 549 on each side, llvmi's controls rejected (8). The 5 (c-O0.synth.decl-type-specifiers, tx-O0.20080502-1,
+  tx-O0.960513-1, tx-O0 and tx-O2 ieee.copysign2) fail llvmi's own check on the same host the same way, byte for byte: the
+  record is x86_64's and the VM arm64, its run of the same node program another (long double and NaN-sign tests, the O0 builds
+  computing at run time what O2's fold; the cause is llvmi's crop's to class). About 2.5 hours at 2 threads, peak 4.3 GB.
+- **The fragment unit** (§13.5; `fragment-raise`, `fragment-lower`, `fragment-judge`; the verb `arbace.kernel.llvm fragments`):
+  all 175 of llvmi's lowered C modules byte for byte (C++'s 14 included; 273 s). Its judge holds the ids' creation order
+  (`k/assign-ids` over the stripped forms, as §11's judge), a rule slice 4's control found missing.
+- **`llvm-cpp`, cppi's programs at the fragment level**: cppi's 15 recorded programs and check-every-25's 67, clang's IR from
+  the pinned packs cpp-ir-samples and cpp-ir-gxx-dg-run (6 that clang rejected counted no-ir), lowered by
+  `arbace.cpp.run/lower-ll` and read as cppi's ci build reads them; cstruct by the fragment 76 of 76 (423,029 operations), the
+  fragment unit 76 of 76 (an alias's function candidate, `[:k :weak :alias :fn :e :te]`, taken); about 18 minutes at 2 threads.
+  `--linked RUNTIME-DIR` (the main host's): linked with the lowered runtime and musl as `arbace.cpp.run`'s build links them,
+  the libraries loaded once a run (`link-libs`). In both linked modes CR2's judge on the whole linked program (its flat unit
+  about ten times the node text) runs below `CSTRUCT_CR2_MAX` characters of node text (default 2,000,000); past it the
+  verdict is `:equal`, the node program the C path's byte for byte (§13.4's claim) and its size in the reason. The linked run
+  on the main host (x86_64, 63f215bbd, 6 GiB, 2 threads, 56 min): lowered 76 of 76; cstruct linked with the lowered runtime
+  and musl 76 of 76, 73 `:pass` and 3 `:equal` (samples/io.cpp 7,755,713 characters, runtime/hello.cpp 8,032,250,
+  runtime/library.cpp 12,137,797), 423,029 operations, 3,138 s; the fragment units 76 of 76, 309,614 operations, 231 s.
+- **`llvm-rust`, rsi's programs at the fragment level**: samples 6 and synthetic 67, the packs' `x.ll` with Arbace's own
+  allocator shims, lowered by `arbace.rust.run/lower-ll`, read as rsi's read-program reads them, x and the shim one unit;
+  cstruct and the fragment unit 73 of 73: 68 on the VM (6 GiB), and the 5 programs of 3.4 to 7 MB of IR on the main host
+  (x86_64, 12 GiB, one a process, 52392dba1: 1,708,758 operations, 5,052 s judging). `--linked RTLIB` links with
+  `arbace.rust.run/libs` as rsi's ci route does.
+- **`llvm-direct`, the direct emission** (§13.6; `arbace.kernel.llvm.emit`): each item written as ci's node command and
+  raised by CR2 into §10's operations (valid by construction, judged by the fragment unit's judge anyway); the semantics the
+  lowering's (`*ci*`: an iN held zero-extended, undef and poison zero, the licences dropped; `main` as `cx$main` under the
+  pending check; the constructors' wrappers). On the C pack's 162 modules that do not unwind (c-O0, c-O2): 154 pass, 8
+  refused. Each passing module is emitted, linked with the layer's and musl's fragments, judged by CR2, run by ci and by
+  CR3's evaluator, each run passing llvmi's judge and equal to the composed path's run (status, output, error output); the
+  bar byte for byte on all 154 (each static's size, alignment, read-only bit and bytes; each function's name, linkage and
+  arity), no difference. 152 of them on the VM, about 16 s a module, one thread; the 2 of musl's tables (a linked program of
+  6.3 MB, past the VM's `DIRECT_MAX_NODES`) on the main host (x86_64, f5912c770, `DIRECT_MAX_NODES` 10M, 10 GiB: 1,096
+  operations, 1,363 s). Refused 8 by class: `direct/wide` 6 (x86_fp80, i128, i256), `direct/const` 1 (a vector constant),
+  `direct/vector` 1.
+- **`llvm-sample`** (slice 4; seconds, no Go build, no run): c-sample.c's fragment and c-O0.synth.decl-auto's composed fragment
+  (the module taken from the C pack by its pin) through the fragment unit; the module emitted with no C, judged, linked,
+  judged by CR2 and by the bar (17 objects, 2 functions). Its controls, each refused by the judge it names: a static's bytes
+  changed in the unit (the lowering's byte for byte), an object's `:align` dropped (the lowering's refusal), two operations'
+  ids swapped (the creation order), a hole renamed `?f0` to `?f1` (byte for byte), a static's byte changed in the emitted
+  fragment and main's arity changed (the bar). An add emitted as sub is a row, not a control: every static judge holds it, as
+  §13.6's bar intends (code is judged by runs: llvm-direct's, and CR3's add-sub mutation). MEASURED: 26 s, 1.8 GB.
+- **The gate** (`test/gate/steps.edn`, the `core-kernel-llvm` chain, `:full`): `core-kernel-llvm-sample`, then the heavy
+  `core-kernel-llvm`, `-llvm-direct`, `-llvm-cpp` and `-llvm-rust` (one process at a time, 12 GiB). The cstruct steps (§11)
+  share one chain, `core-kernel-cstruct`, so their needs are waited on (chain-needs-test).
+
+Left for later slices: x86_fp80, integers past 64 bits and vectors in the direct emission; C++ and Rust in the direct emission
+(unwinding, their runtimes); Arbace's own front ends' IR (cppi's own route for the 6 programs clang rejects, rsi's `--front
+own`); cstruct's peak on units of megabytes.
+
+**Decisions (ruled as recommended, the user, 2026-12-16).**
+- **668-cpp-1:** C++'s IR is clang's, from the pinned packs; the 6 programs clang rejects are counted no-ir (Arbace's own
+  front end's route for them a follow-up).
+- **668-rust-1:** Rust's IR is the packs' `x.ll` with Arbace's own allocator shims (`--front own` a follow-up).
+- **668-rust-2:** the 5 programs past the VM's 6 GiB are left to the main host's memory; cstruct's peak is not reduced now.
+- **668-direct-1:** the direct emission writes each item as ci's node command and CR2 raises it into §10's operations (no
+  second raise by hand).
+- **668-direct-2:** no pending check after calls (no unwinding in its scope); the main wrapper's and the constructors'
+  wrappers' kept.
+- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls).
+- **668-direct-4:** a linked program past `DIRECT_MAX_NODES` is `:heavy`, counted with its bar checked, not judged.
+- **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice.
+- **668-ctl-1:** an add emitted as sub is a sample row proved held by every static judge, not a refused control.
+- **668-ctl-2:** `core-kernel-llvm-rust` runs one process at a time at 12 GiB.
+- **The linked modes' cap:** CR2's judge of a whole linked program runs below `CSTRUCT_CR2_MAX`; past it the verdict is
+  `:equal`, kept apart from `:pass` in every record and summary line, with the program's size.

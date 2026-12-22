@@ -1,0 +1,88 @@
+#!/bin/bash
+# LLVM IR on the core, the direct emission (CR5 slice 3, doc/core/SPEC.md §13.6): llvmi's modules (bin/llvmi modules) emitted by
+# arbace.kernel.llvm.emit as fragment units with no C between, each unit judged (raised, printed, read back, lowered to its
+# fragment byte for byte), linked with the layer's fragment (arbace/llvm/rt/none.c.ae, C's) and musl's, the linked program
+# judged by CR2 and raised into its flat unit; beside it the composed path (llvmi's lowering, C's builder) for the bar: each
+# object's size, alignment, read-only bit and bytes and each function's name, linkage and arity, byte for byte with the composed
+# path's fragment. Then the runs: the direct program on ci (flatrun --nodes) and its flat unit on CR3's evaluator, each judged by
+# llvmi's judge (arbace.llvm.check judge) against test/llvm/check-eval-linux-amd64.edn, and both against the composed program's
+# run on ci. A module the emitter refuses (a class :direct/CLASS) is counted and stays on the composed path; one that unwinds is
+# left to bin/llvmi.
+# Usage: bin/core-kernel llvm-direct [--corpus C,...] [--only LIST]   (default: the corpora c-O0,c-O2; LIST a file of ids)
+# Environment: CORE_KERNEL_THREADS (default 1: the emission and the composed path), CORE_KERNEL_JOBS (default 4: the runs),
+# GOMEMLIMIT (default 3GiB). Writes .tmp/core-kernel/llvm-direct/.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+corpora=c-O0,c-O2 only= lw=$root/.tmp/core-kernel/llvm-direct th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-4} rc=0
+flat_exe=$root/.tmp/core-flat/flatrun
+while [ $# -gt 0 ]; do
+  case $1 in
+    --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --corpus) corpora=$2; shift 2 ;;
+    *) echo "core-kernel llvm-direct: [--corpus C,...] [--only LIST]" >&2; exit 2 ;;
+  esac
+done
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+"$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+rm -rf "${lw:?}"; mkdir -p "$lw"
+"$root/bin/llvmi" modules --corpus "$corpora" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
+if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$only" "$lw/mods/modules.tsv"
+else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
+t0=$(date +%s)
+(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
+t1=$(date +%s)
+
+# llvm_run1 ID BUDGET EXE MODE... : bin/core-kernel's run of one program as bin/llvmi's run1 does it (LLVM_FILE the program,
+# LLVM_OUT the output kept, LLVM_ARGS the modules' own arguments and environment)
+llvm_run1() {
+  local id=$1 b=$2 exe=$3 rd st pre=() env=() a; shift 3
+  rd=$(mktemp -d "$TMPDIR/llvm-run.XXXXXX"); : > "$rd/in"
+  a=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$LLVM_ARGS")
+  if [ "$(awk -F'\t' -v i="$id" '$1 == i { print $3; exit }' "$LLVM_ARGS")" = env ]; then pre=(env -i $LLVM_ENV); env=(--env); fi
+  # shellcheck disable=SC2086 # the arguments are plain words (arbace.llvm.check run-args)
+  (cd "$rd" && /usr/bin/time -f '%e' -o "$rd/time" timeout "$b" "${pre[@]}" "$exe" "$@" "${env[@]}" "$LLVM_FILE" $a < in > out 2> err); st=$?
+  [ $st = 124 ] && st=timeout
+  head -c 65536 "$rd/out" > "$LLVM_OUT/$id.out"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
+    "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(wc -c < "$rd/err")" "$(head -1 "$rd/err" | cut -c1-200 | tr '\t' ' ')" "$(tail -1 "$rd/time")"
+  rm -rf "$rd"
+}
+
+# the judge's inputs for the modules emitted and linked (a module the emitter refused or that unwinds is not judged here)
+awk -F'\t' '$2 == "pass" { print $1 }' "$lw/direct.tsv" > "$lw/passed.txt"
+awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/passed.txt" "$lw/modules.tsv" > "$lw/taken.tsv"
+(cd "$root" && arbace_tool -m arbace.llvm.check run-args "$lw/taken.tsv") > "$lw/args.tsv" || exit 1
+export LLVM_ARGS=$lw/args.tsv LLVM_ENV="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=1500MiB"
+export -f llvm_run1; export TMPDIR
+for side in eval ci composed; do
+  mkdir -p "$lw/$side/out" "$lw/$side/c"; cp "$lw/taken.tsv" "$lw/$side/modules.tsv"; : > "$lw/$side/subset"
+  awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/taken.tsv" > "$lw/$side/c/lower.tsv"
+  awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/taken.tsv" > "$lw/$side/build.tsv"
+done
+# the evaluator 4 times ci's 10 s (bin/core-kernel llvm's budgets)
+xargs -d '\n' -P "$jobs" -I{} bash -c 'LLVM_OUT=$2/eval/out LLVM_FILE=$2/nodes/$1.core llvm_run1 "$1" 40 "$3"' _ {} "$lw" "$flat_exe" \
+  < "$lw/passed.txt" > "$lw/eval/run.tsv"
+xargs -d '\n' -P "$jobs" -I{} bash -c 'LLVM_OUT=$2/ci/out LLVM_FILE=$2/nodes/$1.nodes llvm_run1 "$1" 10 "$3" --nodes' _ {} "$lw" "$flat_exe" \
+  < "$lw/passed.txt" > "$lw/ci/run.tsv"
+xargs -d '\n' -P "$jobs" -I{} bash -c 'LLVM_OUT=$2/composed/out LLVM_FILE=$2/composed/$1.nodes llvm_run1 "$1" 10 "$3" --nodes' _ {} "$lw" "$flat_exe" \
+  < "$lw/passed.txt" > "$lw/composed/run.tsv"
+for side in eval ci; do
+  echo "core.kernel llvm-direct: $side ($( [ $side = eval ] && echo "CR3's evaluator, the flat unit" || echo "ci, the node program"))"
+  (cd "$root" && arbace_tool -m arbace.llvm.check judge "$lw/$side" eval test/llvm/ref-lli23.edn test/llvm/check-eval-linux-amd64.edn \
+     test/llvm/controls.edn) > "$lw/$side/judge.out" 2>&1 || rc=1
+  sed 's/^/   /' "$lw/$side/judge.out"
+done
+# each side's run against the composed path's: equal status, output and error output
+for side in eval ci; do
+  awk -F'\t' -v s=$side 'FILENAME == ARGV[1] { r[$1] = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; next }
+       { n++; k = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; if (r[$1] == k) e++; else { d++; print "   DIFFERS " $1 ": " s " " k " | composed " r[$1] } }
+       END { printf "core.kernel llvm-direct: %s'"'"'s run is the composed path'"'"'s for %d of %d modules\n", s, e, n; exit d > 0 }' \
+    "$lw/composed/run.tsv" "$lw/$side/run.tsv" || rc=1
+done
+echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs $(( $(date +%s) - t1 )) s"
+exit $rc
