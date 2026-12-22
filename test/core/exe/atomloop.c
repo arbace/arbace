@@ -1,5 +1,5 @@
 /* Atomic operations inside loops whose variables the register allocator keeps in registers (the review of cr12-regs-1222;
-   doc/core/BACKEND-PILOT.md §31.4): built with --regs loop, status 42 as gcc's. The mutant atom-clobber takes temporaries that the
+   doc/core/BACKEND-PILOT.md §31.3): built with --regs loop, status 42 as gcc's. The mutant atom-clobber takes temporaries that the
    allocator maps, and a loop's variables are lost. */
 static _Atomic long n;
 static _Atomic unsigned short h[4];
