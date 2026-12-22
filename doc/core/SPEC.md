@@ -15982,6 +15982,17 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   place. Fixture: go_more_vars.go's `third[T string | []byte]` and `fourth[T []int64 | [5]int64]` (read and written);
   control: fourth's read index 2 made 3 (`8 8`); the mutant (the lowering's case removed: third refused, `prim`) caught.
 
+- **absent: a file of `/*line` directives, refused by name** (fixedbugs/issue29504: `main` at goi's line 20001, two
+  initializers at 115005 and 123005). In such a file goi's run makes each form's line a key, line × 1000 + column
+  (arbace.go.run's key-lines; GOI-SPEC.md "Since v1: frames"), so that a frame's line can be the directive's at each
+  position within a line; the unit's locations are the source's lines, so no function or initializer was found
+  (`absent`). The evaluator now finds them (a line of goi absent from the unit, whose key's line is the unit's), and
+  refuses them by name, class `line`: its tree, of the unit's lines, cannot give the frames the directives' lines the
+  test reads (`runtime.Callers` in issue29504's shouldPanic), and a cure would carry the keys through the unit's
+  locations. Fixture: go_refuse_sample's second file go_refuse_lines.go (`pick`, its initializer `picked`), refused.txt's
+  `pick line` and `var 14005 line`; mutants: the refusal disabled (pick on the evaluator), the key's line not looked up
+  (`absent`): both caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

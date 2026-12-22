@@ -362,6 +362,11 @@
 
 (def ^:dynamic *decl-types* "The function's declared variables' types by [NAME LINE] (its checked tree's: CR11-G19)." nil)
 
+(defn- key-line
+  "A line of goi's run: in a Go file of /*line directives, a key, line × 1000 + column (arbace.go.run's key-lines,
+  GOI-SPEC.md \"Since v1: frames\"); the source's line, which the unit's locations say: (quot key 1000)."
+  [line] (let [l (long line)] (if (>= l 1000) (quot l 1000) l)))
+
 (defn- decl-types
   "The types of the variables checked tree's body declares, by [NAME LINE]."
   [tree]
@@ -1189,10 +1194,19 @@
   (when-let [^java.io.Writer w (:log @state)]
     (locking w (.write w (str (str/join " " xs) "\n")) (.flush w))))
 
+(defn- unit-line
+  "goi's line of function nm as the unit's: itself, or the line its key names when only that is the unit's (issue29504;
+  SPEC §28.12)."
+  [u nm line]
+  (cond (nil? line) line
+        (contains? (:funcs u) [nm line]) line
+        (contains? (:funcs u) [nm (key-line line)]) (key-line line)
+        :else line))
+
 (defn- core-build
   "The code of function tree from its core.func, or nil (goi's: logged with the class)."
   [orig tree]
-  (let [o (:obj tree) nm (when (e/obj? o) (e/o o :name)) line (:line tree)
+  (let [o (:obj tree) nm (when (e/obj? o) (e/o o :name)) line (unit-line (:unit @state) nm (:line tree))
         fs (get (:funcs (:unit @state)) [nm line])]
     (cond
       (nil? (:unit @state)) (orig tree)
@@ -1200,6 +1214,9 @@
       (not= (e/o o :pkg) (:path (:unit @state))) (orig tree)
       (nil? fs) (do (log! "goi" nm line "absent" "-") (orig tree))
       (> (count fs) 1) (do (swap! state update :built conj [nm line]) (log! "goi" nm line "ambiguous" (count fs)) (orig tree))
+      ;; goi's line a key (issue29504): its frames' lines the directives' at each position, which the evaluator's tree, of
+      ;; the unit's lines, cannot give (SPEC §28.12)
+      (not= line (:line tree)) (do (swap! state update :built conj [nm line]) (log! "goi" nm line "line" "a file of /*line directives: goi's lines are keys of positions within a line, the unit's locations the source's lines") (orig tree))
       :else
       ;; (queue 743, L1) the function asked of the evaluator, whatever its answer: the RunProgram hook's "generic" names only
       ;; those goi's builder never asked for (a refused one was logged a second time, as generic)
@@ -1262,12 +1279,13 @@
   evaluator's tree of the generic body, instantiated by goi's inst-tree (its type parameters substituted, the selections on
   them resolved for the type arguments), built by goi's builder; else goi's own instance, logged with the class."
   [orig x targs nm]
-  (let [d (e/o x :decl) tree (when d (:tree @d)) fnm (e/o x :name) line (:line tree) u (:unit @state)
+  (let [d (e/o x :decl) tree (when d (:tree @d)) fnm (e/o x :name) u (:unit @state) line (unit-line u fnm (:line tree))
         fs (get (:funcs u) [fnm line])]
     (cond
       (or (nil? u) (nil? tree) (not= (e/o x :pkg) (:path u))) (orig x targs nm)
       (nil? fs) (do (log-once! "goi" fnm line "absent" "-") (orig x targs nm))
       (> (count fs) 1) (do (swap! state update :built conj [fnm line]) (log-once! "goi" fnm line "ambiguous" (count fs)) (orig x targs nm))
+      (not= line (:line tree)) (do (swap! state update :built conj [fnm line]) (log-once! "goi" fnm line "line" "a file of /*line directives: goi's lines are keys of positions within a line, the unit's locations the source's lines") (orig x targs nm))
       :else
       (let [_ (swap! state update :built conj [fnm line])
             g (generic-body tree (first fs))]
@@ -1356,7 +1374,10 @@
                     :let [sp (var-specs v)
                           ;; each variable's entries of its name at its line: two (var _, _ = ... on one line) are ambiguous, goi's
                           ;; tree saying no column
-                          hits (mapv (fn [x] (let [es (filter #(and (= (:name %) (e/o x :name)) (= (:line %) (e/o x :line))) sp)]
+                          hits (mapv (fn [x] (let [xl (e/o x :line)
+                                                   es (filter #(and (= (:name %) (e/o x :name)) (= (:line %) xl)) sp)
+                                                   ;; a /*line directives' file: goi's line a key (unit-line), the initializer goi's
+                                                   es (if (and (empty? es) xl) (map #(assoc % :keyed true) (filter #(and (= (:name %) (e/o x :name)) (= (:line %) (key-line xl))) sp)) es)]
                                                (if (next es) ::ambiguous (first es))))
                                      xs)]
                     :when (every? some? hits)]
@@ -1365,6 +1386,7 @@
       (empty? cands) :absent
       (next cands) :ambiguous
       (some #(= ::ambiguous %) (second (first cands))) :ambiguous
+      (some :keyed (second (first cands))) :line
       :else
       (let [[v hits] (first cands) rgs (regions v) is (distinct (map :region hits))]
         (if (some nil? is)
@@ -1422,7 +1444,7 @@
                                                ;; SPEC §28.9; one goi never builds, a blank method: its body checked at RunProgram)
                                                (doseq [t (:trees r) :let [o (:obj t)]
                                                        :when (and (map? t) (e/obj? o) (contains? t :body) (= :func (e/o o :kind)))]
-                                                 (swap! state assoc-in [:decl-trees [(e/o o :name) (:line t)]] t))
+                                                 (swap! state assoc-in [:decl-trees [(e/o o :name) (unit-line u (e/o o :name) (:line t))]] t))
                                                (doseq [t (:trees r) :let [o (:obj t)]
                                                        :when (and (map? t) (e/obj? o) (or (seq (e/o o :tparams)) (seq (e/o o :rtparams))))]
                                                  ;; a generic function named only in an instantiation (Map[int, string]) by its declaration
