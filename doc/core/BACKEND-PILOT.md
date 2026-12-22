@@ -4401,3 +4401,82 @@ with the limit raised.
 before ci's own bound of 1<<20, and has no name. The user's ruling (12-22, via main): (a), ci's `MaxDepth` goes to 1<<18 for
 every program after the goal; not in this slice. The small run is this probe's (`.tmp/depth/probe.tsv` and `bisect.tsv` of the
 worktree, CR3's evaluator before §33: Go's fatal error past 440,687 frames).
+
+## 34. C++'s and Rust's runtimes linked in (native-runtime-1222), as built
+
+§26 refused a program that names C++'s or Rust's lowered runtime, by that name (CR12-P59 (a)); (b), the runtimes linked in, was next. Here a
+runtime is not lowered to C and read again: its units' LLVM IR, in the pinned packs, is emitted directly (CR5-Q5 (b)), as the program is.
+All numbers are of 2026-12-22 on the loaded amd64 host unless said.
+
+### 34.1 What was refused
+
+The recorded programs with IR, and the names of a runtime their modules leave undefined:
+
+| list | programs | name a runtime | names |
+|---|---|---|---|
+| C++: cppi's samples and runtime | 17 | 14 | exceptions and RTTI (`__cxa_throw`, `__cxa_begin_catch`, `_ZTIi`, `__class_type_info`'s vtable, ...) in 32 of the 37 |
+| C++: gxx-dg-run's every 25th | 61 | 23 | programs, `new` and `delete` in 22, the library's throw helpers in 5, iostream and threads in 3 each, a static's guard in 1; 144 names in all |
+| Rust: rsi's samples and synthetic | 73 | 73 | the allocator's five, `lang_start_internal`, `_print`, `rust_eh_personality` in each; 264 names in all |
+
+### 34.2 A runtime, emitted once
+
+`arbace.kernel.llvm.rtlib`: each unit of `cpp-runtime-ir` (198: libsupc++ and libstdc++) or `rust-std-ir` (120: core, alloc, std and its
+crates, compiler_builtins) read, normalized (Rust's first by `arbace.rust.lower/runtime-forms`, the pre-pass the composed path has) and
+emitted as its **fragment**, the relocatable form the linker takes: kept in `.tmp/ci-runtime/direct-KIND-KEY/` with an index of what each
+unit defines and names. The key: the pack's pin, the emission's sources, the host's executable. Beside them, read in each process, the C units:
+the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
+
+What a runtime's units have that a program's did not:
+
+| construct | as built |
+|---|---|
+| a function the emission refuses | its body becomes one that writes `arbace: NAME was not emitted (CLASS: WHY)` and aborts (`emit/*absent*`): the unit is not refused, and a program that calls it says which |
+| `extern_weak` names nothing defines (`_ITM_*`, `_ZGTt*`, `pidfd_spawnp`, ...) | null, as ld leaves them (`emit/*null-weak*`: neither the units, the C units, musl nor ci's natives define them). A program that defines one is refused by name |
+| constructors and destructors (`ios_base::Init`, the emergency pool, locale's) | entries of the link's `.init_array` and `.fini_array` at their priorities (`:cdtors`) |
+| a stack restored in a module that unwinds (4 functions of `floating_to_chars.cc`) | none.c.ae's chain of dynamic allocas beside the unwinding layer, its spare blocks a thread's own, given back on an exception's way out too |
+| `__dso_handle` | an object of dyn.c.ae's (crtstuff's) |
+| module asm | one unit, compiler_builtins' `__rust_probestack`: left out, as rsi leaves it out |
+| f16, f128 and inline asm in compiler_builtins | the pre-pass's stubs, by name (346 and 10 functions); of core, alloc and std none |
+| weak and comdat functions, aliases, thread-local objects, 16-byte atomics, landing pads, `long double` | taken before this |
+
+C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
+
+A program's own refusal found on the way: `atomicrmw fadd`, `fsub` and `xchg` of a float or a double (cppi's runtime/deferred): on the
+bits, the exchange tried again (fixture llvm-atomic-float). And a fault: the direct emission gave libc's v* functions the va_list's
+overflow area, ci's va_list before after-tag 276 and not since (fixture llvm-va fails without the repair).
+
+### 34.3 The link: the reached part, with fixed numbers
+
+The units a program's names ask for are chosen by `arbace.cpp.run/closure` (the runtime, then musl, then compiler_builtins), and the link
+keeps what the program reaches (`link-text`'s `:prune`), of musl too: its inline functions are a copy a unit, half the functions of a
+small program.
+
+**An image of the whole, or the reached part?** Measured:
+
+| | functions | native image (text) |
+|---|---|---|
+| C++'s runtime and the part of musl it can ask for, whole | 15,143 | about 1.2 GB by the reached parts' rate |
+| Rust's, whole | 36,904 | about 3 GB |
+| a small C++ program (classes, uncaught, coroutine) | 540 to 570 | 45 MB |
+@BIG@
+
+So the reached part. What makes it emitted **once** is the store of functions (§28.4, CR12-P76), which gave little there because a function's
+code holds its own, its callees' and its statics' indices, and they moved with the program. A runtime's are now **fixed**
+(`arbace.c.build/*numbers*`, `rtlib/numbers`): every function and static of the runtime and of its part of musl has one number a key, the
+program's own come after. With them the second program keeps what the first emitted:
+
+| program, in this order | functions | kept | emitted |
+|---|---|---|---|
+| fixture:llvm-rt-eh (the store empty) | 596 | 0 | 596 |
+| fixture:llvm-rt-dyn | 543 | 509 | 34 |
+| cpp:samples/classes | 549 | 508 | 41 |
+| cpp:runtime/uncaught | 540 | 499 | 41 |
+| cpp:runtime/atomics | 806 | 528 | 278 |
+| cpp:runtime/threads | 720 | 573 | 147 |
+
+(§28.4's second program kept 1 of 145.) What is not kept is new, or calls through a pointer: its candidates are the unit's (CR12-P39), so it
+is keyed by every function whose address the program takes. The raising to the flat unit and its reading are still a program's own work.
+
+A name the *program* leaves undefined refuses it, as before; one only the runtime names (`dl_iterate_phdr`, reached from std's backtraces) is told,
+and a call of it faults by its name, as in C's link.
+@RUNS@
