@@ -76,7 +76,16 @@
      dc.prompt dc.capture dc.abort dc.resume dc.wind lazy.thunk lazy.force unit.scheme unit.scheme-dump})
 
 (defn row-of "The row of operation NM with attributes AT, or nil." [nm at]
-  (first (filter (fn [r] (and (= nm (:op r)) (or (nil? (:when r)) (contains? at (:when r))) )) *rows*)))
+  (first (filter (fn [r] (and (= nm (:op r)) (or (nil? (:when r)) (get at (:when r))))) *rows*)))
+
+(def hand-attrs
+  "The attributes each operation by hand takes, and those that say only what the source called a value or where it stood (a cell's
+  :param and :init, a capture's :prim, a promise's :idempotent): the evaluator's, and a target's that has no list of its own (:attrs)."
+  '{core.const #{:k :datum} core.fn-ref #{:prim} core.call-indirect #{:tail} obj.closure #{:clauses :continuation}
+    scf.if #{:truth} scf.elvis #{:truth} scf.scope #{:letrec}
+    dc.prompt #{:tag} dc.capture #{:tag :shots :prim} dc.abort #{:tag} dc.resume #{:spread :tail} dc.wind #{:prim}
+    lazy.force #{:non-thunk :idempotent} place.cell #{:param} place.cell-set #{:init}
+    unit.scheme #{:kind :name :info :late :refused :consts :forms} unit.scheme-dump #{:r7rs :exp-sign}})
 
 (defn hole? [x] (and (seq? x) (contains? '#{$ $place $a $k $loc $rt $t} (first x))))
 
@@ -90,6 +99,21 @@
   (let [out (atom [])]
     (fill (fn [h] (when-not (some #{h} @out) (swap! out conj h)) h) (list (:set r) (:body r) (:do r)))
     @out))
+
+(def attrs
+  "OP -> the attributes its rows read (their holes', their :when) and hand-attrs'."
+  (memoize (fn [rows]
+             (reduce (fn [m r] (update m (:op r) (fnil into #{})
+                                       (concat (when (:when r) [(:when r)])
+                                               (mapcat (fn [[h x]] (case h ($a $k) [x] $loc [:name :uid] nil)) (holes r)))))
+                     hand-attrs rows))))
+
+(defn untaken
+  "The first attribute of AT that no rule of operation NM takes, by the target's own lists OWN (OP -> attributes, a set, or a map
+  whose values are what the attribute may be, :any all), else the table's, or nil."
+  [own nm at]
+  (let [t (or (get own nm) (get (attrs *rows*) nm) #{})]
+    (first (sort (remove (fn [k] (and (contains? t k) (or (set? t) (= :any (t k)) (contains? (t k) (at k))))) (keys at))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the evaluator's half: a Go function a row, its parameters the row's holes: the operands, then the rest
@@ -140,6 +164,10 @@
   (str ";; coremanaged: the table's bodies (doc/core/SPEC.md §32.2), a function a row, generated from arbace/kernel/managedc/table.ae by\n"
        ";; `bin/core-kernel managed-compile gen`; do not edit.\n"
        "(in-ns 'go.arbace.coremanaged)\n\n(go/file \"table.go\"\n  :imports [[scm \"arbace/scm\"]])\n"
+       "\n(go/var \"opAttrs is the attributes each operation takes; the loader refuses another.\\n\" [opAttrs (lit (map string (slice string))"
+       (apply str (for [[op as] (sort-by (comp str key) (attrs *rows*))]
+                    (str "\n  " (pr-str (str op)) " (lit (slice string)" (apply str (map #(str " " (pr-str (name %))) (sort as))) ")")))
+       ")])\n"
        (apply str (map #(str "\n" (pf (go-fn rt %)) "\n") *rows*))))
 
 (defn problems

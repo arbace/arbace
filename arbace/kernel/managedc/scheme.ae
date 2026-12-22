@@ -13,7 +13,6 @@
             [arbace.kernel.managedc :as mc]
             [arbace.kernel.managedc.emit :as em :refer [decl! fresh init! memo! mutant? refuse setup! tagged]]
             [arbace.kernel.managedc.table :as tb]
-            [arbace.kernel.munits :as mu]
             [arbace.scheme.aot :as aot]
             [arbace.string :as str]))
 
@@ -45,7 +44,7 @@
 (defn- prim
   "Plain primitive AT applied to the expressions ES, or nil: a control primitive, or operands it does not take (the machine raises
   si's error)."
-  [{[kind nm mn mx impl] :prim} es single?]
+  [{[kind nm mn mx impl] :prim} es single? & _]
   (let [n (count es)]
     (when (and (= "pp" kind) (>= n (long mn)) (or (neg? (long mx)) (<= n (long mx))))
       (let [[h with-prim?] (get @#'aot/fast-prims [nm n])
@@ -156,7 +155,7 @@
    :ret (fn [e] [(list 'return e true)])
    ;; no :truth is the machine's own, as the evaluator takes it (managed-oneshot.core)
    :truth (fn [kind e] (when-not (contains? #{:scheme nil} kind) (refuse "no rule for the truth " (pr-str kind))) (list 'scm/Truthy e))
-   :const (fn [at] (list 'aget 'K (:k at)))
+   :const (fn [at] (list 'aget 'K (or (:k at) (refuse "a core.const of no :k"))))
    :fn-ref fn-ref :lazy-ref? (fn [at] (contains? #{"pp" "pc"} (first (:prim at)))) :prim prim :loc loc
    :env-slot (fn [e i] (list 'aget (list '.-V e) i)) :env-up (fn [e] (list '.-Up e))
    :env-new env-new :env-cells (fn [up n] (list 'scm/NewEnv n up))
@@ -168,7 +167,8 @@
    :capture capture-idiom
    :wind wind
    :thunk (fn [_ f] (list 'addr (list 'lit 'scm/Promise :V f)))
-   :force (fn [at e] (list 'return (list 'cm/Force 'm e (not (contains? at :non-thunk)))))
+   :force (fn [at e] (when-not (contains? #{nil :trap} (:non-thunk at)) (refuse "no rule for lazy.force :non-thunk " (:non-thunk at)))
+            (list 'return (list 'cm/Force 'm e (not (contains? at :non-thunk)))))
    :prompt (fn [at] (list 'cm/PushPrompt 'm (:tag at)))
    :capture-k (fn [at] (list 'cm/Capture 'm (tag! at) (= :one (:shots at))))
    :abort (fn [at] (list 'return (list 'cm/AbortTop 'm (tag! at))))
@@ -209,17 +209,8 @@
          (list 'go/func 'Install "Install installs the library in psyntax (SCS30), after Run.\n" [m-param]
                (list 'scm/InstallAOTLibrary 'm (list 'aget 'K info) (if (pos? (long (or visit 0))) 'Visit nil)))]))))
 
-(defn- digest "The compiler's namespaces and the tables they read, as a digest." [root]
-  (mu/forms-key {:forms (map #(slurp (str root "/" %))
-                             (into ["arbace/kernel/managedc.ae" "arbace/kernel/managedc/emit.ae" "arbace/kernel/managedc/table.ae"
-                                    "arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae"] ctl/tables))}))
-
-(defn unit-key
-  "What unit operation O's package is made from (§32.7): the operation without its ids, its values numbered from its own least, the
-  target, the compiler's digest."
-  [dig o]
-  (let [f (k/strip-ids [o])]
-    (mu/forms-key {:forms [(mu/shift-values f (- (mu/value-base f))) (:name target) dig (or em/*mutant* "")]})))
+(defn- digest [root] (mc/digest root ["arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae"]))
+(defn- unit-key [dig o] (mc/unit-key target dig o))
 
 (def ^:private mangle @#'aot/mangle)
 
@@ -254,13 +245,14 @@
   [root defs u pkg file libpath]
   (let [ops (unit-ops u) dig (digest root)
         dump (attrs-of (first (filter #(= 'unit.scheme-dump (k/op-name %)) (:forms u))))
+        _ (when (empty? ops) (refuse "no unit.scheme"))
+        _ (when-let [a (tb/untaken nil 'unit.scheme-dump dump)] (refuse "no rule for unit.scheme-dump of the attribute " a))
         psyntax? (boolean (some #(or (:late (attrs-of %)) (contains? (ref-kinds %) "pl")) ops))
         names (reduce (fn [out o] (let [b (mangle (:name (attrs-of o)))] (conj out (if (some #{b} out) (str b "_" (count out)) b)))) [] (butlast ops))
         path-of #(str "arbace/scmaot/" pkg "/lib/" %)
         libs (vec (for [[o nm] (map vector (butlast ops) names)]
                     (let [ds (unit-decls defs o psyntax?)] [(path-of nm) nm (imports-of ds) (head-of dig o) ds])))
         ds (unit-decls defs (last ops) false)]
-    (when (empty? ops) (refuse "no unit.scheme"))
     {:psyntax psyntax?
      :packages (conj libs [(str "arbace/scmaot/" pkg "/prog") "main"
                            (-> '[[os "os"] [pprof "runtime/pprof"]] (into (imports-of ds))

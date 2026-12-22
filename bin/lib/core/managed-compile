@@ -7,7 +7,7 @@
 #                                             built; FILE (command-line)'s; MANAGEDC_MUTANT=NAME a control's fault
 #   managed-compile sample                    the table's check, the fixtures compiled and run against their recorded outputs, the
 #                                             mutants of §32.9 each found in managed-compile.sps's
-#   managed-compile ocaml UNIT.core SRC PATH  an OCaml unit (arbace.kernel.ocaml's lowering) as the package PATH's Go forms under SRC
+#   managed-compile ocaml ...                 OCaml's programs: bin/lib/core/managed-ocaml
 #   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -15,7 +15,6 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 mcw=$root/.tmp/core-managedc light_dir=$root/.tmp/si aot_mod=$root/.tmp/si/aot/mod
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
-mc_ocaml() { arbace_tool -m arbace.kernel.managedc.ocaml emit "$root" "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
 mc_tool() { arbace_tool -m arbace.kernel.managedc.scheme "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
 
 # mc_module: arbace/coremanaged's Go in the module, by the digest of its forms; the module itself is bin/si aot's
@@ -34,7 +33,8 @@ mc_module() {
 # links; made once for its input and the compiler
 mc_psyntax() {
   local w=$mcw/psyntax k d=$aot_mod/scmaot/mpsyntax
-  k=$(cd "$root" && cat .tmp/si/aot/psyntax.ir arbace/kernel/managedc.ae arbace/kernel/managedc/*.ae arbace/kernel/scheme.ae | sha256sum | cut -c1-64)
+  k=$(cd "$root" && cat .tmp/si/aot/psyntax.ir arbace/kernel/managedc.ae arbace/kernel/managedc/*.ae arbace/kernel/scheme.ae arbace/kernel/control.ae \
+          arbace/kernel.ae arbace/kernel/munits.ae arbace/scheme/aot.ae test/core/*.edn | { cat; echo "mutant ${MANAGEDC_MUTANT:-}"; } | sha256sum | cut -c1-64)
   [ -f "$d/key" ] && [ "$(cat "$d/key")" = "$k" ] && return 0
   rm -rf "$w" "$d"; mkdir -p "$w"
   { echo "{:r7rs false :exp-sign false :units ["; cat "$root/.tmp/si/aot/psyntax.ir"; echo "]}"; } > "$w/dump"
@@ -70,18 +70,27 @@ mc_sample() {
     else echo "   ok   mutant $m found: status $st, $( { diff "$mcw/run/$m.out" "$d/managed-compile.out" || true; } | grep '^[<>]' | head -1) $(grep -m1 memory "$mcw/run/$m.out.err" || true)"; fi
   done
   rm -f "$mcw/bin/s_mutant"
-  # the interface's test: OCaml's sample to Go forms, not built (§32.6)
-  rm -rf "$mcw/ocaml"
-  if mc_ocaml "$d/ocaml_sample.core" "$mcw/ocaml" arbace/mcocaml/sample > "$mcw/run/ocaml.log" 2>&1; then echo "   ok   ocaml_sample: $(tail -1 "$mcw/run/ocaml.log")"
-  else bad=1; echo "   FAIL ocaml_sample: $(tail -1 "$mcw/run/ocaml.log")"; fi
+  # an attribute no rule takes (§32.8): refused by the compiler and by the evaluator, compiled by the mutant
+  sed 's/obj\.eq \[%pt %pt2\]/& :attrs {:not true}/' "$d/managed-oneshot.core" > "$mcw/run/attr.core"
+  for m in "" any-attr; do
+    st=0; MANAGEDC_MUTANT=$m "$0" -o "$mcw/bin/s_mutant" "$mcw/run/attr.core" > "$mcw/run/attr.log" 2>&1 || st=$?
+    if [ -z "$m" ] && [ "$st" = 3 ] && grep -q "of the attribute :not" "$mcw/run/attr.log"; then echo "   ok   compiler: $(tail -1 "$mcw/run/attr.log")"
+    elif [ -n "$m" ] && [ "$st" = 0 ]; then echo "   ok   mutant $m found: the unit is compiled"
+    else bad=1; echo "   FAIL an attribute no rule takes${m:+, mutant $m}: status $st, $(tail -1 "$mcw/run/attr.log")"; fi
+  done
+  st=0; "$root/bin/lib/core/managed-build" --ensure > "$mcw/run/attr.log" 2>&1 || st=$?
+  [ "$st" != 0 ] || "$root/.tmp/core-managed/managedrun" "$mcw/run/attr.core" > "$mcw/run/attr.log" 2>&1 || st=$?
+  if [ "$st" != 0 ] && grep -q "obj.eq: no rule of the attribute :not" "$mcw/run/attr.log"; then echo "   ok   evaluator: $(tail -1 "$mcw/run/attr.log")"
+  else bad=1; echo "   FAIL the evaluator takes the attribute: status $st, $(tail -1 "$mcw/run/attr.log")"; fi
+  rm -f "$mcw/bin/s_mutant"
   [ "$bad" = 0 ] || { echo "managed-compile sample: failed"; return 1; }
-  echo "managed-compile sample: the table, 4 fixtures, 6 mutants, OCaml's unit"
+  echo "managed-compile sample: the table, 4 fixtures, 7 mutants, an attribute refused by both"
 }
 
 case ${1:-} in
   gen|check) mc_tool "$1" "$root"; exit ;;
   sample) shift; mc_sample; exit ;;
-  ocaml) shift; mc_ocaml "$@"; exit ;;
+  ocaml) shift; exec "$root/bin/lib/core/managed-ocaml" "$@" ;;
   census) shift; mc_tool census "$root" "$@"; exit ;;
 esac
 keep="" out="" name="" libs=()

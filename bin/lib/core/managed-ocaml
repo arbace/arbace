@@ -1,0 +1,103 @@
+#!/bin/bash
+# OCaml programs compiled ahead of time through the core (doc/core/SPEC.md §32.12; arbace.kernel.managedc.ocaml, go/arbace/coreocaml's
+# compiled.ae): FILE.ml typed and translated by Arbace's typer (or its Lambda dump UNIT.ae as it is), lowered (arbace.kernel.ocaml),
+# each unit to a Go package, the stdlib's units it needs too, printed by repr/go and built by TamaGo's go (CGO_ENABLED=0) over oi's
+# machine into .tmp/core-mcocaml/bin/NAME. Nothing runs on oi's compiler or the core's evaluator: a unit not compiled ends the build.
+# The library: .tmp/oi/lib (bin/oi stdlib), its units compiled once for their text and the compiler.
+#   managed-ocaml [-o OUT] FILE.ml|UNIT.ae [FILE...]   built, the files' units in that order; MANAGEDC_MUTANT=NAME a control's fault
+#   managed-ocaml lib                                   the library's packages alone
+#   managed-ocaml census                                each unit of the library: compiled, or refused by name (nothing built)
+#   managed-ocaml sample                                the fixtures against their recorded outputs, the mutants of §32.12 each found
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/ocaml-run"
+mow=$root/.tmp/core-mcocaml oi=${OI_DIR:-$root/.tmp/oi}; mod=$mow/mod
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+mo_tool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
+mo_key() { (cd "$root" && find "$@" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64); }
+mo_die() { echo "managed-ocaml: $1" >&2; [ -z "${2:-}" ] || tail -20 "$2" >&2; exit 1; }
+
+# mo_runtime: oi, what it imports and go/arbace/coreocaml as Go in the module, each by the digest of its forms
+mo_runtime() {
+  local p k
+  mkdir -p "$mod" "$mow/log" "$mow/bin"; printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+  for p in libm gomath gomath/cmplx oi coreocaml; do
+    k=$(mo_key "go/arbace/$p.ae" "go/arbace/$p")
+    [ "$(cat "$mod/$p/key" 2>&1)" = "$k" ] && continue
+    mkdir -p "$mod/$p"; find "$mod/$p" -maxdepth 1 -type f -delete
+    "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$mod/$p" > "$mow/log/print-${p//\//-}" 2>&1 \
+      || mo_die "go/arbace/$p does not print" "$mow/log/print-${p//\//-}"
+    rm -f "$mod/$p"/*_test.go; printf '%s\n' "$k" > "$mod/$p/key"
+  done
+}
+
+# mo_emit W PREFIX: W/list's units (NAME CORE) as Go packages of the module, their .unit files in W/src
+mo_emit() {
+  local w=$1 prefix=$2 st=0
+  mo_tool arbace.kernel.managedc.ocaml emit "$root" "$w/src" "$prefix" "$w/list" > "$w/emit.log" 2>&1 || st=$?
+  [ "$st" = 0 ] || { tail -5 "$w/emit.log" >&2; exit "$st"; }
+}
+mo_print() {
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$1/print" "$1/src" > "$1/print.log" 2>&1 || mo_die "the Go forms do not print" "$1/print.log"
+}
+
+# mo_lib: the library's units lowered (bin/lib/core/ocaml-run's ocaml_lib) and compiled, once for their text and the compiler
+mo_lib() {
+  local w=$mow/lib k
+  mkdir -p "$w"; ocaml_lib "$w" || exit 1
+  awk -F'\t' '$2 == "-"' "$w/lib.list" | grep . && mo_die "units of the library the lowering refuses"
+  k=$(mo_key arbace/kernel/managedc.ae arbace/kernel/managedc arbace/kernel/control.ae .tmp/core-ocaml/lib/key)${MANAGEDC_MUTANT:-}
+  [ "$(cat "$w/key" 2>&1)" = "$k" ] && return 0
+  rm -rf "$w/key" "$w/src" "$w/print" "$mod/mcocaml"
+  cut -f1,2 "$w/lib.list" > "$w/list"
+  mo_emit "$w" arbace/mcocaml; mo_print "$w"
+  mkdir -p "$mod/mcocaml"; cp -r "$w/print/mod/mcocaml/." "$mod/mcocaml/"; rm -rf "$w/print"
+  printf '%s\n' "$k" > "$w/key"
+}
+
+mo_go() { (cd "$mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
+             GOCACHE="${OI_GOCACHE:-$oi/gocache}" GOMAXPROCS="${GOMAXPROCS:-4}" "$goroot/bin/go" build -p 2 -trimpath "$@"); }
+
+# mo_program OUT FILE...
+mo_program() {
+  local out=$1 f u b n w progs= st=0; shift
+  n=p_$(basename "$out" | tr -c 'A-Za-z0-9\n' '_'); w=$mow/work/$n
+  rm -rf "$w" "$out" "${mod:?}/mcprog/$n"; mkdir -p "$w"
+  for f; do
+    b=$(basename "${f%.*}"); u=$(echo "${b:0:1}" | tr a-z A-Z)${b:1}
+    if [ "${f##*.}" = ml ]; then
+      cp "$f" "$w/$b.ml"
+      (cd "$w" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify \
+         --stdlib "$oi/stdlib-native-build" --file "$b.ml" "$b.ml" > "$u.ae" 2> typer.err) || mo_die "$f is not typed" "$w/typer.err"
+    else cp "$f" "$w/$u.ae"; fi
+    printf '%s\t%s\t%s\n' "$u" "$w/$u.ae" "$w/$u.core" >> "$w/lower.in"
+    printf '%s\t%s\n' "$u" "$w/$u.core" >> "$w/list"
+    progs=$progs${progs:+,}$u
+  done
+  mo_tool arbace.kernel.ocaml lower-list "$w/lower.in" "$w/units.raw" > "$w/lower.log" 2>&1 || mo_die "not lowered" "$w/lower.log"
+  awk -F'\t' '$2 == "-"' "$w/units.raw" | grep . >&2 && exit 3
+  mkdir -p "$w/src"; mo_emit "$w" "arbace/mcprog/$n"
+  cp "$mow/lib/src/"*.unit "$w/src/"
+  mo_tool arbace.kernel.managedc.ocaml program "$root" "$w/src" arbace/mcocaml "arbace/mcprog/$n" "$oi/lib/order.txt" "$w/src" "$progs" > "$w/program.log" 2>&1 \
+    || mo_die "no program" "$w/program.log"
+  mo_print "$w"
+  mkdir -p "$mod/mcprog"; cp -r "$w/print/mod/mcprog/$n" "$mod/mcprog/"
+  mo_go -o "$out" "./mcprog/$n/prog" > "$w/build.log" 2>&1 || st=$?
+  [ "$st" = 0 ] || mo_die "go build" "$w/build.log"
+  echo "built $out ($(tail -1 "$w/program.log"))"
+}
+
+[ -s "$oi/lib/order.txt" ] && [ -d "$oi/stdlib-native-build" ] || mo_die "$oi/lib missing (bin/oi stdlib)"
+case ${1:-} in
+  lib) mo_runtime; mo_lib; mo_go ./mcocaml/...; echo "managed-ocaml: $(wc -l < "$mow/lib/list") units of the library compiled"; exit ;;
+  census) mkdir -p "$mow/lib"; ocaml_lib "$mow/lib"; cut -f1,2 "$mow/lib/lib.list" > "$mow/lib/list"
+          mo_tool arbace.kernel.managedc.ocaml census "$root" "$mow/lib/list"; exit ;;
+esac
+out=
+[ "${1:-}" = -o ] && { out=$2; shift 2; }
+[ $# -ge 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
+b=$(basename "${!#}"); out=${out:-$mow/bin/${b%.*}}
+mo_runtime; mo_lib
+mo_program "$out" "$@"
