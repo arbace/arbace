@@ -23803,3 +23803,138 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   dropped; `bound` in a subinterpreter.
 - **Not established**: a finalizer that crosses on another thread; arm64.
 - **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.
+
+### 36.19 Haskell, the fifth managed world (cr8-hs-1222): the design
+
+Haskell joins through the same boundary and by the same rules (§36.2-§36.8), over hsi's machine (`go/arbace/hs`) and, on the
+core, corehs's evaluator (`go/arbace/corehs`, §32): one more `corebound.Managed`, `go/arbace/coreworlds/haskell.ae`, no change to
+the other worlds. What is Haskell's alone: a value may be a computation not yet run; a function has types, and the boundary
+sees none at run time (a `newtype` is gone, a `Char` and an `Int` are one Go type); many threads on one goroutine; a collector
+that raises exceptions in what it finds unreachable. Each choice below is a decision of §36.20.
+
+**The edge is typed in Haskell** (CR8-H1, CR8-H2). The side imports a module `Bound` (`test/core/bound/quintet-hs/Bound.hs`),
+whose class `Edge a` gives a type's interface type as text and the two conversions, to a *settled* carrier and back. An import is
+declared `foreign import prim "bound.NAME" name# :: Prim` and used as `name = imported name# :: Int -> Int -> IO Int`; what Haskell
+gives out is `hs_name = exported (...)`. GHC's checker holds each function to its Haskell type; the world compares that type's
+text with the signature's at every crossing, so no word is ever read at another type. No instance (GHC's "No instance for
+(Edge ...)", the refusal by name) for `Word` and `Word64` (`u64`), `Float`, a lone `Char`, `Maybe`, `Either`, a record or
+an enum (cr8-types-1222's).
+
+| interface type | Haskell types | lift | lower |
+|---|---|---|---|
+| `s8` ... `u32`, `s64` | `Int8` ... `Word32`, `Int`, `Int64`; `Integer` at `s64` | forced; an `Integer` past `s64` the trap, never wrapped | exact: a 64-bit `Int` holds all of `s64` |
+| `bool`, `f64` | `Bool`, `Double` | forced | itself |
+| `string` | `String`, `Text` | forced whole; a surrogate pair of two `Char`s the trap (CR8-P2) | a lone surrogate a `Char` of a `String`; the trap at `Text`, which holds scalar values only |
+| `bytes` | `ByteArray` | copied | copied |
+| `(list T)`, `(tuple [...])` | `[a]`, tuples of 2 to 4 | forced whole, element by element; a cyclic list the trap, one longer than 2^20 elements the trap | a new list, a tuple |
+| `(fn [...] [...])` | `a -> ... -> IO r` | a reference; another world's function its reference again | itself at home; else an `IO` function that calls out |
+| `(own R)`, `(borrow R)` | `Own R`, `Borrow R` (opaque); a resource of Haskell's own `Give R`, `Lend R` over the type `Obj R` | the handle, the object | the same |
+
+**Laziness** (CR8-H3). A value going out is forced to what its type says, **by the Haskell thread that sends it, before the
+crossing**: a scalar, a string, a list to its last element; a function, a handle or a resource to weak head normal form. So the lift
+runs no Haskell code (CR8-J3's rule), and an exception while forcing is an ordinary exception: an argument's is raised in
+Haskell at the call, which never happens; a result's is the call's error, and the caller sees no half value. A computation that
+does not end does not end in its own world. A value coming in is a value already.
+
+**Purity and IO** (CR8-H4). An import is an `IO` function: another world may do anything. A function declared pure is Haskell's
+own `unsafePerformIO` around the call, written by the program: run at most once a thunk, by the thread that forces it. What is
+given out runs in `IO`, on a new Haskell thread of the call. A call out inside `atomically` is refused by name (a transaction may
+run again, a call cannot be taken back); one inside `unsafePerformIO` or under `mask` is a call like another.
+
+**Threads** (CR8-H5). hsi's threads are all on one goroutine, so any of them may call out, and the call stops them all until it
+returns (as GHC's non-threaded runtime under a `safe` call). Each call in runs hsi's scheduler until its own thread ends: other
+Haskell threads run then, and only then, and may call out too, always nested on the one Go stack. An asynchronous exception
+sent to a thread that is out waits for its return (GHC's rule for a foreign call); a call in starts unmasked. A deadlock found
+inside a call in raises first in what the collector finds unreachable, else `NonTermination` in the call's own thread, its error.
+
+**The collector** (CR8-H6). What another world holds of Haskell's (a function, an exception, a resource) is a root of hsi's
+collector for as long as Go's collector finds that world holding it: a Go object `Held`, registered in the machine by a weak
+pointer, marked while alive, never a strong table (§36.4: a cycle across worlds is still collected). So a thread blocked on an
+`MVar` whose only other end is in another world's closure is not `BlockedIndefinitelyOnMVar`; a CAF, a `StableName` or a weak
+pointer it reaches stays. hsi's collector asks Go's first, so its answer is one run's as the next's. A resource is given back once,
+by its drop; a second drop is the boundary's trap (§36.3).
+
+**Exceptions** (CR8-H7, CR8-H8). A Haskell exception that leaves a call, asynchronous ones too, is the call's error: world `hs`,
+the exception itself, its text `TYPE: displayException`, computed by the machine under a handler, cut at 160 bytes: `show` may
+itself throw (the text says so in its place). Another world's error is a `ForeignError world text` in Haskell, an instance of
+`Exception`; raised out again it is that error itself, and a Haskell exception home again is itself. `ExitCode` leaving a call
+ends the program, as `SystemExit` does (CR8-P9): `finally` and `bracket` have run in Haskell's frames, the status is Haskell's, its
+`stdout` is flushed at the end. Another world's end passing through Haskell is a `ForeignExit` exception, kept by the world and
+raised again as itself when the call returns, however it returns (CR8-P10).
+
+**Control**: Haskell's control operators (`prompt#`, `control0#`) reach no further than their thread, and a call in is a thread
+of its own: no continuation of Haskell's holds another world's frames. Scheme's escapes and re-entries through Haskell's
+frames are refused by Scheme's adapter, as elsewhere.
+
+**One machine a process** (CR8-H9). hsi's state is its package's, so a program has one Haskell world; two Haskell units are two
+modules of it, calling each other directly, not across the boundary. **Compiled units** are not taken by the boundary for any
+world (§36.12's machines are the interpreter and the core's evaluator); Haskell's libraries run on hsi in both runs, counted
+apart from the side's own closures.
+
+**The static check**: `side-defs` of a Haskell side reads its STG: the names it defines, from its export table `bound`; the imports
+it uses, from its `primcall "bound.NAME"`s, each of which the program must import for it. Types are compared at the world's start,
+not by the check: they are Haskell's, and STG has none.
+
+**The program**: `quintet`, a new file set beside `quartet`: Haskell calls and is called by each of C, Scheme, OCaml, JavaScript
+and Python, at each class of type, then the hard cases above, each a row.
+
+### 36.20 Decisions (CR8-H1 to CR8-H12), not ruled: what is built carries the recommended option
+
+**DECISION CR8-H1: who knows a Haskell value's type.**
+- (a) Haskell: a class `Edge a` in a module the side imports, the type's text compared with the signature's at each crossing. (b)
+  The boundary, from the signature alone: an `Int` where a `Char` is meant is one Go type, a one-field `Con` could be any; a wrong
+  signature is a wrong answer, not a trap. (c) GHC's `foreign export`: C's types only, no list, string or function.
+- *Recommended: (a).* One comparison of texts, and GHC's checker does the rest.
+
+**DECISION CR8-H2: how an import is written.**
+- (a) `foreign import prim "bound.NAME"` at one type, wrapped by `imported`: hsi resolves a primcall by its label, the STG names
+  it for the static check. (b) `foreign import ccall`: hsi's C imports are its own C runtime's names, scalars only. (c) One
+  primitive that takes the name as a string: the check could not see what a side uses.
+- *Recommended: (a).*
+
+**DECISION CR8-H3: when a value is forced.**
+- (a) By the sending Haskell thread, before the crossing, as far as its type says. (b) By the adapter's lift: Haskell code in the
+  middle of an adapter, after a lend (CR8-J3 (b)'s objection), and an argument's exception raised as the boundary's. (c) Not at
+  all, a thunk crossing as an opaque value: other worlds have no operation on one.
+- *Recommended: (a).* **An endless list** (`[1 ..]`): (i) a limit of 2^20 elements, the trap past it; (ii) none, the memory ends the
+  program. Built: (i); the number is a constant of the world's.
+
+**DECISION CR8-H4: purity.**
+- (a) Imports are `IO`; pure is the program's `unsafePerformIO`; refused inside `atomically`. (b) A `:pure` attribute of the
+  import that drops the `IO`: the boundary cannot check it, and the program can already say it. (c) A call out in `atomically`
+  allowed: run again with the transaction.
+- *Recommended: (a).*
+
+**DECISION CR8-H5: threads.**
+- (a) Any Haskell thread calls out; the call stops them all; a call in is a new thread, run by a nested scheduler. (b) The main
+  thread only, as Python's (CR8-P12): hsi has one goroutine, so there is nothing to protect. (c) A call out on another goroutine
+  while Haskell runs on (GHC's threaded runtime): the other worlds are one thread's (CR8-M18).
+- *Recommended: (a).*
+
+**DECISION CR8-H6: what another world holds.**
+- (a) Weak registration: a root while Go's collector finds the holder alive. (b) A table of `StablePtr`s, freed by a finalizer or by
+  hand: a cycle across worlds is never freed. (c) Nothing: a blocked thread another world could wake gets
+  `BlockedIndefinitelyOnMVar`.
+- *Recommended: (a).* Its cost: one Go collection before each of hsi's own that decides a deadlock or runs finalizers. Its limit: a
+  cycle across worlds through a *blocked Haskell thread* is kept.
+
+**DECISION CR8-H7: exceptions.**
+- (a) Any exception the call's error, itself; another world's a `ForeignError`; the text by `displayException`, a throw inside it
+  named. (b) The type's name alone: runs no code, says little. Unlike Python's and JavaScript's, the text of a Haskell exception
+  exists only as code; it runs under a handler, with calls out refused. *Not bounded: a `displayException` that never ends.*
+- *Recommended: (a).*
+
+**DECISION CR8-H8: `ExitCode` leaving a call.** (a) The program's end (CR8-P9 (a)). (b) An error like another. *Recommended: (a).*
+
+**DECISION CR8-H9: two Haskell units.** (a) One world, its units modules of one machine. (b) hsi's state made an instance: the
+whole of `go/arbace/hs` moves. *Recommended: (a).*
+
+**DECISION CR8-H10: integers.** (a) `Int` and `Int64` at `s64`, `Integer` at `s64` with the trap past it, the narrow types at
+theirs; no `Edge` for `Word64`. (b) `Integer` a type of its own, a big integer: no other world's signature has one yet.
+*Recommended: (a).*
+
+**DECISION CR8-H11: text.** (a) `String` keeps a lone surrogate, `Text` traps on one coming in. (b) `Text`'s own replacement by
+U+FFFD (`T.pack`): a silent change. *Recommended: (a).*
+
+**DECISION CR8-H12: the side's STG.** (a) Dumped ahead by the pinned GHC (the oracle tier), committed, its sources' digests
+beside it, compared by the check. (b) Dumped at check time: a host toolchain in a gate step. *Recommended: (a).*
