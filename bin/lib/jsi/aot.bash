@@ -62,6 +62,8 @@ jsi_aot_module_locked() {
   local pm=$1 m=$2 f
   [ "$(cat "$m/go.mod" 2>/dev/null)" = "$(printf 'module arbace\n\ngo 1.27')" ] || printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod" || return 1
   if ! [ -L "$m/js" ] || [ "$(readlink "$m/js")" != "$pm/js" ]; then rm -rf "$m/js" && ln -s "$pm/js" "$m/js" || return 1; fi
+  # queue 675: musl's libm port, whose pow arbace/js/jsmath calls
+  if ! [ -L "$m/libm" ] || [ "$(readlink "$m/libm")" != "$pm/libm" ]; then rm -rf "$m/libm" && ln -s "$pm/libm" "$m/libm" || return 1; fi
   rm -rf "$m/aotjsi.new"; mkdir -p "$m/aotjsi.new" || return 1
   for f in "$pm"/jsi/*.go; do
     sed -e '0,/^package main$/s//package aotjsi/' -e 's/^func main() {$/func Main() {/' "$f" > "$m/aotjsi.new/$(basename "$f")" || return 1

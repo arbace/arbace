@@ -30,12 +30,12 @@ shim_exe() { echo "${JSI_SHIM_EXE:-$shim_dir/shim}"; }
 
 shim_usage() { sed -n '7,20p' "$root/bin/lib/jsi/shim.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-# shim_key: the SHA-256 of the driver's forms, js's (the page world and WebAssembly's API among them), wai's and Go's VERSION
+# shim_key: the SHA-256 of the driver's forms, js's (the page world and WebAssembly's API among them), wai's, libm's (queue 675) and Go's VERSION
 # (the Bun host, go/arbace/js/bun, left out: JS10.1, bin/lib/jsi/bun.bash)
 # (the WHATWG classes, go/arbace/js/whatwg, left out too: JS10.6, installed by the Bun host alone so far)
 shim_key() {
   local goroot; goroot=$(jscorp_goroot)
-  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/shim.ae go/arbace/jsi/shim go/arbace/wai.ae go/arbace/wai \
+  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/shim.ae go/arbace/jsi/shim go/arbace/wai.ae go/arbace/wai go/arbace/libm.ae go/arbace/libm \
        -type f -not -path "go/arbace/js/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
     head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
@@ -60,6 +60,7 @@ shim_build_locked() {
   goroot=$(jscorp_goroot)
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
+  ln -s "$root/go/arbace/libm.ae" "$root/go/arbace/libm" "$src/go/arbace/" # queue 675: arbace/js/jsmath's pow
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
   rm -rf "$src/go/arbace/js/bun" "$src/go/arbace/js/bun.ae"
   rm -rf "$src/go/arbace/js/whatwg" "$src/go/arbace/js/whatwg.ae"

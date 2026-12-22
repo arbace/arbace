@@ -1461,6 +1461,14 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   Copyright © WHATWG (Apple, Google, Mozilla, Microsoft) (text below, "The WHATWG Encoding Standard"). The decoders and encoder of
   `go/arbace/js/whatwg/encoding.ae` are Arbace's own, written from the standard's algorithms; to the extent they incorporate
   portions of the standard, those portions are under the BSD 3-Clause License, as the standard's `LICENSE` states (same section).
+- Math's functions as V8 computes them (queue 675): `go/arbace/js/jsmath.ae` and `go/arbace/js/jsmath/` (the package
+  `arbace/js/jsmath`). Its `atan.ae` ports llvm-libc's double `atan` and `atan2` (llvm-project's `libc` at `885e2a900ba0`, the pin
+  of Chromium 159.0.8154.58's DEPS: `src/__support/math/atan.h`, `atan2.h`, `atan_utils.h` with its table `ATAN_I`, and
+  `src/__support/FPUtil/double_double.h`, `multiply_add.h`, `nearest_integer.h`): Apache License 2.0 with LLVM Exceptions (text
+  below, "LLVM (clang)"). Its `jsmath.ae`'s `Acosh`, `Asinh` and `Atanh` port V8's `src/base/ieee754.cc` (v8 at
+  `f2f87d7723b08e31fde6cca9148937ce907309cf`, 15.9.128.52, the same DEPS' pin), which adapts fdlibm (fdlibm's notice kept in the
+  file's header), and its `Hypot` and `Pow` follow V8's `src/builtins/math.tq` and `src/numbers/ieee754.cc`: V8's BSD 3-Clause
+  License and fdlibm's notice (text below, "V8"). Its `cr.ae` (the correctly rounded functions, in math/big) is Arbace's own.
 
 ### Unicode Character Database 16.0.0 data (Unicode License V3)
 
@@ -2048,6 +2056,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+## V8: BSD 3-Clause License
+Covers the parts of `go/arbace/js/jsmath/` ported from V8 (https://chromium.googlesource.com/v8/v8 at
+`f2f87d7723b08e31fde6cca9148937ce907309cf`); the text of its `LICENSE`'s own terms, then its `LICENSE.fdlibm`, follow.
+
+Copyright 2014, the V8 project authors. All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of Google Inc. nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
 
 ## Node.js: MIT License
 The notice of Node's `lib/url.js` (https://github.com/nodejs/node), as Bun's `src/js/node/url.ts` carries it at the pinned bun
