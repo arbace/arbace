@@ -1,0 +1,36 @@
+;; review 495's F2: a macro whose body parenthesises a value the whole of an expression node (`#define P (2)` used as `(P)`,
+;; `g(P)`, `(P) + (P)`; after-tag 443's `#define CL unused) + (2` as an operand) in the native C++ reader
+;; (arbace.repr.cpp.convert/macro-form): CP73 (c)'s (cpp/macro "P" value) wrap is built with `mk`, which takes the paren mark off
+;; the value and records it in the wrap's :c/aparen, so no arbace.repr.cpp.convert.PMark reaches the forms. Each program of DIR (the
+;; first argument) is read in both modes; checked: no `#object[` in the .ae text, the text reads back (rc/read-unit-text), and the
+;; C++ print of the forms and of the forms read back is `want` in mode :lines (the print as it was before the cure, which wrote
+;; the macro's text), the file's own text in mode :full. Read with the Clojure reader.
+(ns cpp-selftest-macro-paren
+  (:require [arbace.repr.cpp :as rc] [arbace.string :as str]))
+
+(def want
+  {"paren.cpp" (str "#define P (2)\nint g(int);\nint c = (P);\nint d = P + 1;\nint e = g(P);\n#line 9 /*arbace*/\nint f = -P;\n"
+                    "int h = (P) + (P);\n#define Z ((0))\nint k[Z + 1];\n")
+   ;; nil: the print not judged here. The operand's `)` and `+ (2` come from CL's expansion; the print writes `int a = 1 + CL);`
+   ;; (as before the cure), which expands to `1 + unused) + (2);`, not g++'s `1 + (2)`: a print of its own, left to the queue
+   "close-in-macro.cpp" nil})
+
+(let [dir (first *command-line-args*) bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm msg))
+      files (sort (filter #(str/ends-with? % ".cpp") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))))]
+  (check (= files (sort (keys want))) "programs" (str (count files)))
+  (doseq [nm files full [false true]]
+    (let [w (if full (slurp (str dir "/" nm)) (want nm)) ; mode :full prints the original's bytes
+          r (try (rc/read-cpp-native (str dir "/" nm) nm "gnu++20" [] full) (catch Throwable x {:crash (str x)}))
+          tag (str nm (when full " :full"))]
+      (if (or (:crash r) (:refused r))
+        (check false tag (str "read: " (or (:crash r) (:message r) (:refused r))))
+        (let [t (rc/unit-text r)
+              pr (try (rc/print-cpp (:file-form r) (:forms r)) (catch Throwable x (str "print throws: " x)))
+              back (try (let [[ff fs] (rc/read-unit-text t)] (rc/print-cpp ff fs)) (catch Throwable x (str "read back throws: " x)))]
+          (check (not (str/includes? t "#object[")) (str tag " text") (if (str/includes? t "#object[") "a paren mark in the forms" "no mark"))
+          (when w (check (= pr w) (str tag " print") (pr-str pr)))
+          (check (= back pr) (str tag " read back") (pr-str back))))))
+  (println "macro-paren:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))

@@ -4,7 +4,9 @@
    double's halves, a 24-byte one, a union, a 16-byte vector, both 128-bit integers beside ints and doubles in one call, a
    struct argument with an effect among others in ci's order, a va_list passed on to the program's v-function that reads
    a struct, and 128-bit constants, large, small and negative, passed as such (799's review, H3: a constant's word bound
-   with its type, never Rust's i32). Arbace's own, EPL-1.0. */
+   with its type, never Rust's i32). Arbace's own, EPL-1.0.
+   Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
+   c2r-run: equal */
 #include <stdarg.h>
 #include <stdio.h>
 

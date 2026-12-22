@@ -1,6 +1,8 @@
 /* A va_list behind a pointer (queue 818, 818-D5): a `va_list *` parameter or local is a *mut core::ffi::VaList, the address
    of a va_list object its &raw mut, va_arg through it the pointee's next_arg (the caller's list advanced, as C shares it), a
-   null pointer tested, another pointer converted to it as C converts (pr64979's `(va_list *) (void *) &ap`). */
+   null pointer tested, another pointer converted to it as C converts (pr64979's `(va_list *) (void *) &ap`).
+   Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
+   c2r-run: equal */
 #include <stdarg.h>
 #include <stdio.h>
 

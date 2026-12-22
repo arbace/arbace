@@ -1108,14 +1108,14 @@
 
 (defn- consumer-conv
   "The conversion conv (emit-link-site) of a consumer's class c, a fn of the boxed value's form:
-  :number, a method's return (number-value); :unbox and :unbox-unchecked, an argument's (unbox-arg,
-  as *unchecked-math* was); nil, none. Data, so that a site can be kept (DH2)."
+  :unbox and :unbox-unchecked, an argument's (unbox-arg, as *unchecked-math* was); nil, none. Data,
+  as a site of the core's emitter gives it. (A method's return converts no site's value: a method's
+  body is a `do`, never the call itself.)"
   [conv c]
   (case conv
-    :number #(number-value % c)
     :unbox #(unbox-arg nil % c)
     :unbox-unchecked #(unbox-arg {:unchecked-math true} % c)
-    identity))
+    nil identity))
 
 (defn site-sig
   "The primitive signature of link marker m's site (:psig), its classes named (a kept unit's: DH2) or
@@ -1514,6 +1514,28 @@
     "unchecked_multiply" "inc" "incP" "dec" "decP" "unchecked_inc" "unchecked_dec" "quotient"
     "remainder"})
 
+(defn- spec-op
+  "The call of Numbers' operation m, its operands' kinds sig, as an argument of a worker's call (spec-intrinsic): specs, the
+  calling worker's longs its Object operands are ({:l :b}, else nil), longs a delay of its other operands' forms as longs, by
+  place. nil when an Object operand is no such long."
+  [ctx ^java.lang.reflect.Method m sig specs longs t]
+  (when (and (contains? long-valued-ops (.getName m)) (not (.isPrimitive (.getReturnType m)))
+             (every? identity (map (fn [s sp] (or (= s :j) sp)) sig specs)))
+    (let [ps (vec (.getParameterTypes m))
+          op (.getName m)
+          tl (symbol (str t "_l"))
+          xs (mapv (fn [k] (gsym ctx (str "n" k "-"))) (range (count ps)))
+          xbinds (vec (mapcat (fn [x sp a] [(tagged x Long/TYPE) (if sp (:l sp) a)]) xs specs @longs))
+          boxes (mapv (fn [x sp] (if sp (list 'if (list 'nil? (:b sp)) (list 'set! (:b sp) (long-box* (:l sp))) (:b sp)) x)) xs specs)
+          slow (list 'do (list 'set! t (list* (with-meta (symbol "arbace.lang.Numbers" op) (param-tags ps)) boxes)) 0)
+          fast (binding [*lbox* identity]
+                 (if (= 1 (count ps)) (long-op1 op (xs 0) slow) (long-op2 op (xs 0) (xs 1) slow (gsym ctx "nr-"))))]
+      {:binds [(vary-meta (tagged t Object) assoc :mutable true) nil
+               (tagged tl Long/TYPE) (list 'let xbinds fast)]
+       :gen (list 'if (list 'nil? t) (long-box* tl) t)
+       :guard (list 'or (list 'nil? t) (list 'instance? 'java.lang.Long t))
+       :pass [(list 'if (list 'nil? t) tl (list '.longValue (list 'cast 'java.lang.Long t))) t]})))
+
 (defn- spec-intrinsic
   "Argument e of a worker's call for a parameter it takes as a long (F6, spec-arg), when e is an
   operation of Numbers with fast paths whose Object operands are all the calling worker's long
@@ -1523,29 +1545,14 @@
   result, or nil."
   [ctx e t]
   (let [n (node e)
-        ^java.lang.reflect.Method m (:method n)
+        m (:method n)
         sig (when (and (= "static-method" (:op n)) m) (intrinsic-probe m))]
-    (when (and sig (contains? long-valued-ops (.getName m)) (not (.isPrimitive (.getReturnType m))))
-      (let [args (:args n)
-            specs (mapv (fn [s a] (when (= s :o) (let [an (node a)] (when (= "local" (:op an)) (spec-local ctx (:b an))))))
-                        sig args)]
-        (when (every? identity (map (fn [s sp] (or (= s :j) sp)) sig specs))
-          (let [ps (vec (.getParameterTypes m))
-                op (.getName m)
-                tl (symbol (str t "_l"))
-                xs (mapv (fn [k] (gsym ctx (str "n" k "-"))) (range (count ps)))
-                xbinds (vec (mapcat (fn [x s sp a] [(tagged x Long/TYPE) (if sp (:l sp) (first (typed-args ctx [Long/TYPE] [a])))])
-                                    xs sig specs args))
-                boxes (mapv (fn [x s sp] (if sp (list 'if (list 'nil? (:b sp)) (list 'set! (:b sp) (long-box* (:l sp))) (:b sp)) x))
-                            xs sig specs)
-                slow (list 'do (list 'set! t (list* (with-meta (symbol "arbace.lang.Numbers" op) (param-tags ps)) boxes)) 0)
-                fast (binding [*lbox* identity]
-                       (if (= 1 (count ps)) (long-op1 op (xs 0) slow) (long-op2 op (xs 0) (xs 1) slow (gsym ctx "nr-"))))]
-            {:binds [(vary-meta (tagged t Object) assoc :mutable true) nil
-                     (tagged tl Long/TYPE) (list 'let xbinds fast)]
-             :gen (list 'if (list 'nil? t) (long-box* tl) t)
-             :guard (list 'or (list 'nil? t) (list 'instance? 'java.lang.Long t))
-             :pass [(list 'if (list 'nil? t) tl (list '.longValue (list 'cast 'java.lang.Long t))) t]}))))))
+    (when sig
+      (spec-op ctx m sig
+               (mapv (fn [s a] (when (= s :o) (let [an (node a)] (when (= "local" (:op an)) (spec-local ctx (:b an))))))
+                     sig (:args n))
+               (delay (mapv (fn [s a] (when (= s :j) (first (typed-args ctx [Long/TYPE] [a])))) sig (:args n)))
+               t))))
 
 (defn- direct-static?
   "Does the emitted code call the method of static-method node n directly (the static-call
@@ -2173,9 +2180,6 @@
         (and (= ret Float/TYPE) (= bc Double/TYPE)) (list 'unchecked-float (emit-unboxed ctx body))
         :else (fail (str "mismatched primitive return, expected " ret ", had " bc)))
       (let [num (fn [f] (number-value f ret))]
-       (or
-        ;; a call of a primitive fn returning ret: its unboxed value (F6)
-        (and (#{Long/TYPE Double/TYPE} ret) (prim-call ctx body ret :number))
         (let [f (emit ctx body)
               ;; nil as an Object: unboxed, a nil literal cast to Number would lose its type
               ;; in Go (nil.LongValue__J); the JVM's unboxing of nil throws, as this does
@@ -2191,7 +2195,7 @@
           (= ret Character/TYPE) (with-line-of (list '.charValue (list 'cast 'java.lang.Character f)) f)
           (.isPrimitive ret) (num f)
           (or (runtime-class? ret ctx) (not (public? ret))) f
-          :else (list 'cast (type-sym ret) f))))))))
+          :else (list 'cast (type-sym ret) f)))))))
 
 (defn- method-body
   "The body of FnMethod or NewInstanceMethod m (its node), in the method's context: wrapped in
@@ -2583,9 +2587,21 @@
         l (if (coll-unit? u) lb line)]
     (when (and (int-line? l) (pos? (long l)) (not absolute-lines)) (long l))))
 
+(def ^:dynamic *unit-code*
+  "nil, or where the code of some sources' units comes from (the core's: arbace.kernel.cljemit/unit-code, which
+  arbace.c2j.main's compile-all binds by its switch; doc/core/SPEC.md §33.9):
+  {:takes? (a fn of a source's path) :code (a fn of [ctx x k line], x the analyzed form unit k is, its fn's body when of
+  kind 1)}, its answer [CODE], the classes, constants and sites put in ctx's as emit puts them, or nil: c2j's own."
+  nil)
+
+(defn core-source?
+  "Does the code of source src's units come from *unit-code*?"
+  [src]
+  (boolean (when *unit-code* ((:takes? *unit-code*) src))))
+
 (defn unit-method
   "The static method unitK of a source's loader class: unit u's events made again, then its
-  code."
+  code (c2j's, or *unit-code*'s)."
   [ctx k [kind line column _ _ expr events]]
   (let [ctx (assoc ctx :unit-proxies (atom #{}) :temps (atom 0))
         ns-events (keep identity (for [ev events
@@ -2613,12 +2629,16 @@
                                                 (list 'new 'java.lang.Object/1 (mapv #(constant ctx %) (seq (nth ev 3)))))))
                       (fail (str "an event of kind " (first ev))))))
         n (node expr)
-        code (if (= kind 1)
+        m (when (= kind 1) (node (first (:methods n))))
+        _ (when (and m (seq (:closes n))) (fail "a top-level fn closing over locals"))
+        other (when (core-source? (:src ctx))
+                (dorun ns-events)
+                ((:code *unit-code*) (assoc ctx :in-fn (some? m)) (if m (:body m) expr) k line))
+        code (cond
+               other (first other)
                ;; (fn* [] form): its one method's body, inline
-               (let [m (node (first (:methods n)))
-                     ctx' (assoc ctx :objx n :once false :closed nil)]
-                 (when (seq (:closes n)) (fail "a top-level fn closing over locals"))
-                 (emit ctx' (:body m)))
+               m (emit (assoc ctx :objx n :once false :closed nil) (:body m))
+               :else
                (if (= "def" (:op n))
                  (emit-def ctx n true)
                  (emit ctx expr)))
@@ -2791,7 +2811,7 @@
         ;; the source's file name, its classes' source file in stack traces (:c2j/source)
         file (subs src (inc (.lastIndexOf ^String src "/")))
         ctx {:classes classes :runtime-classes runtime-classes :fn-names fn-names :pools pools
-             :source file}
+             :source file :src src}
         ;; a unit's span in its source (unit-dump): from the reader's line before its form to
         ;; the next form's (the units of a top-level do share theirs)
         unit-lb (fn [u] (let [l (nth u 3 nil)] (when (int-line? l) (long l))))

@@ -8,6 +8,7 @@
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
             [arbace.classes.analyze :as a]
+            [arbace.j2g.door :as door]
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.access :as acc]
@@ -256,7 +257,7 @@
     ;; to a PoolEntry; the analyzer types it `to` since F26, arbace.classes.analyze/converted-type, which a host
     ;; older than the change lacks): an unchecked conversion, as Go's interface of the class is not `to`'s
     (and (m/iface-desc? from) (m/iface-desc? to) (t/class-desc? from) (t/class-desc? to)
-         (not (env/assignable? from to)))
+         (not (m/assignable? from to)))
     (list (list 'inst (jsym "As") (gotype to)) x)
     (and (m/iface-desc? from) (m/iface-desc? to)) x
     ;; interface to pointer: a static type the analyzer knows is a subtype (a tag on a
@@ -301,7 +302,7 @@
       (and (m/translated? o) (not (m/trivial-init? o))
            ;; (not a superinterface's: a class's initialization does not initialize its
            ;; superinterfaces, JLS 12.4.1; JN7's NamespaceSupport reading NamespaceContext's XML_URI)
-           (not (and (:class *f*) (env/subclass? (:class *f*) o)
+           (not (and (:class *f*) (m/subclass? (:class *f*) o)
                      (or (= (:class *f*) o) (not (m/interface? o)))))
            ;; compiled code reads the statics of a class initialized at start unguarded
            ;; (Futamura F4, arbace.j2g.start)
@@ -538,9 +539,9 @@
   (when-not (m/in-world? n)
     ;; a class j2g refused (its analysis failed): its cause, so that the stub's exception names it
     ;; (GH6 (iv); J2G-SPEC §4.1, "Refusals at the unresolved class")
-    (if-let [why (some-> (a/decl n) :state deref :analysis-failed)]
-      (str "class " (str/replace n "/" ".") " was refused by j2g: " (str/replace (str why) #"\s+" " "))
-      (if-let [o (:outside (get env/*declared* n))]
+    (if-let [why (m/analysis-failure n)]
+      (str "class " (str/replace n "/" ".") " was refused by j2g: " (str/replace why #"\s+" " "))
+      (if-let [o (m/declared-from n)]
         ;; declared from a class file outside the world (A8, A8b: arbace.j2g.outside)
         (str "class " (str/replace n "/" ".") " is outside the closed world: declarations only, from " o)
         (str "class " (str/replace n "/" ".") " is not in the closed world")))))
@@ -551,7 +552,7 @@
   [d]
   (and (string? d) (str/starts-with? d "L")
        (let [n (t/desc->internal d)]
-         (and (not (m/in-world? n)) (some? (env/info n)) (env/interface? n)))))
+         (and (not (m/in-world? n)) (m/declared-interface? n)))))
 
 (defn outside-interface-array?
   "Is descriptor d an array whose element type, all dimensions stripped, is an interface outside the closed world
@@ -570,7 +571,7 @@
 (defn- mdesc-missing [owner d] (some #(member-class-missing owner %) (m/method-desc-classes d)))
 
 (defn- hw-static-exists? [cls base]
-  (or (contains? (:funcs (:jrt m/*w*)) (str (m/go-name cls) "_" base))
+  (or (m/jrt-func? (str (m/go-name cls) "_" base))
       (m/j2g-static? cls base)))
 
 (defn lookup-call?
@@ -593,7 +594,15 @@
 (defn vh-op
   "The constant VarHandle and access mode of a VarHandle call (J2G-SPEC §8.5), or nil."
   [node]
-  (vh/op-handle (:handles (:vh m/*w*)) node))
+  (vh/op-handle m/vh-handle node))
+
+(defn- vh-runtime-access
+  "a/vh-runtime-access, a question of jdk.internal.jrt.VarHandles' method and of the conversions of node's operands,
+  which its types name; the answer holds node's own operands, an entry the call alone."
+  [node]
+  (door/ask `vh-runtime-access [(:name node) (:desc node) (:type (:target node)) (mapv :type (:args node))]
+            #(a/vh-runtime-access node)
+            (fn [x] (let [c (if (= :cast (:op x)) (:expr x) x)] [(:op x) (:type x) (:owner c) (:name c) (:desc c)]))))
 
 (defn- vh-missing
   "For a VarHandle call or MethodHandles.lookup(): ::vh-ok when j2g translates it, else why
@@ -650,23 +659,22 @@
                ;; instance of a class not in the world (refused: the Ghidra demo's ThemeColorTree, a JPanel, creating its
                ;; ColorValueNode; sleighcompile, 2026-12-01), a captured local's class
                (when (m/translated? (:class node))
-                 (mdesc-missing (:class node) (a/ctor-real-desc (:class node) (:ctor node))))
+                 (mdesc-missing (:class node) (m/ctor-real-desc (:class node) (:desc (:ctor node)))))
                (when (and (m/hand-written? (:class node)) (not= "java/lang/Object" (:class node)))
                  (let [n (nm/new-name (m/go-name (:class node)) (:desc (:ctor node)))]
-                   (when-not (contains? (:funcs (:jrt m/*w*)) n)
+                   (when-not (m/jrt-func? n)
                      (str "jrt lacks constructor " (str/replace (:class node) "/" ".") (:desc (:ctor node)))))))
       (:get-static :set-static :get-field :set-field)
       (let [f (:field node) o (or (:declarer f) (:owner f))]
         (or (class-missing o) (fdesc-missing o (:desc f))
             (when (and (m/hand-written? o) (m/static? f))
-              (let [s (nm/static-field-name (m/go-name o) (:name f))
-                    scan (:jrt m/*w*)]
-                (when-not (or (contains? (:vars scan) s) (contains? (:consts scan) s))
+              (let [s (nm/static-field-name (m/go-name o) (:name f))]
+                (when-not (or (m/jrt-var? s) (m/jrt-const? s))
                   (str "jrt lacks " (str/replace o "/" ".") "." (:name f)))))))
       ;; an enclosing instance read through this$0 of a class whose outer class is not in the world (refused or cut):
       ;; the class has no this$0 field (decls/extra-fields) and no constructor (decls/class-methods), so no instance
       (:this-path :outer-param-path)
-      (some (fn [c] (let [o (:outer (a/decl c))] (when (and o (not (m/in-world? o))) (class-missing o)))) (:path node))
+      (some (fn [c] (let [o (:outer (m/class-facts c))] (when (and o (not (m/in-world? o))) (class-missing o)))) (:path node))
       ;; a captured local read through a field its class does not have (decls/captured-fields' :missing: a java.base
       ;; class declared outside the world, the type of a JDK class's member nowhere, A8c): the class's constructor is
       ;; not kept either (decls/class-methods, its real descriptor), so no instance reads it
@@ -696,7 +704,7 @@
 (defn outer-field [x cls]
   ;; the outer instance field this$N of class cls, on x of cls's Go type (a class interface's
   ;; struct through Self_ for a non-leaf class)
-  (let [fname (symbol (str ".-" (nm/field-name (a/this0-name cls))))]
+  (let [fname (symbol (str ".-" (nm/field-name (m/this0-name cls))))]
     (if (m/leaf? cls)
       (list fname x)
       (list fname (list (symbol (str ".Self_" (m/go-name cls))) x)))))
@@ -709,9 +717,9 @@
              x nil
              first? true]
         (let [x (if first?
-                  (if-let [o (:outer-param *f*)] o (list (symbol (str ".-" (nm/field-name (a/this0-name c)))) (:t *f*)))
+                  (if-let [o (:outer-param *f*)] o (list (symbol (str ".-" (nm/field-name (m/this0-name c)))) (:t *f*)))
                   (outer-field x c))
-              od (:outer (a/decl c))]
+              od (:outer (m/class-facts c))]
           (if (seq more)
             (recur more x false)
             (v x (str "L" od ";"))))))))
@@ -743,7 +751,7 @@
   "Does a constant VarHandle of the world name field f (J2G-SPEC §8.5)? It then has the
   volatile representation."
   [f]
-  (contains? (:fields (:vh m/*w*)) [(or (:declarer f) (:owner f)) (:name f)]))
+  (m/vh-field-named? (or (:declarer f) (:owner f)) (:name f)))
 
 (defn volatile-field? [f] (or (m/has? (:flags f) volatile-flag) (vh-field? f)))
 
@@ -800,7 +808,7 @@
               ;; a class outside the closed world, or one jrt declares without a Class object:
               ;; a Class object of its name only (a \"cut\" class, J2G-SPEC §4.1)
               (or (not (m/in-world? n))
-                  (and (m/hand-written? n) (not (contains? (:vars (:jrt m/*w*)) (str (m/go-name n) "_class")))))
+                  (and (m/hand-written? n) (not (m/jrt-var? (str (m/go-name n) "_class")))))
               (do (when-let [cuts (:cuts *pkgstate*)] (swap! cuts conj n))
                   (csym n "_class"))
               :else (csym n "_class")))))
@@ -1091,7 +1099,7 @@
     (cond
       (= :none (:t x)) x
       (= :null (:t x)) (v nil d)
-      (env/assignable? (:t x) d) (v (coerce (:x x) (:t x) d (:nn x)) d :nn (:nn x))
+      (m/assignable? (:t x) d) (v (coerce (:x x) (:t x) d (:nn x)) d :nn (:nn x))
       (t/array? d) (v (m/array-test (pkg) :cast (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x)) d
                                     (when-not (t/prim? (t/elem-type d)) (class-val (t/elem-type d))))
                       d)
@@ -1114,7 +1122,7 @@
       ;; a class jrt writes by hand without a C_Cast (ForkJoinPool): Go's assertion (jrt.As);
       ;; compiled Clojure casts to the declaring class of every member it calls (S6)
       (let [n (t/desc->internal d)]
-        (and (m/hand-written? n) (not (contains? (:funcs (:jrt m/*w*)) (str (m/go-name n) "_Cast")))))
+        (and (m/hand-written? n) (not (m/jrt-func? (str (m/go-name n) "_Cast")))))
       (v (list (list 'inst (jsym "As") (gotype d)) (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))) d)
       :else (let [n (t/desc->internal d)]
               (v (list (csym n "_Cast") (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))) d)))))
@@ -1137,7 +1145,7 @@
          (m/array-test (pkg) :instance o d (when-not (t/prim? (t/elem-type d)) (class-val (t/elem-type d))))
          :else
          (let [n (t/desc->internal d)]
-           (if (and (m/hand-written? n) (not (contains? (:funcs (:jrt m/*w*)) (str (m/go-name n) "_InstanceOf"))))
+           (if (and (m/hand-written? n) (not (m/jrt-func? (str (m/go-name n) "_InstanceOf"))))
              (list '.IsInstance_O__Z (class-val d) o)
              (list (csym n "_InstanceOf") o))))
        "Z")))
@@ -1172,7 +1180,7 @@
   checked cast unless its static type is assignable."
   [node d]
   (let [t0 (vt node)]
-    (if (or (t/prim? d) (object-like? d) (= t0 :null) (= t0 :none) (keyword? t0) (env/assignable? t0 d))
+    (if (or (t/prim? d) (object-like? d) (= t0 :null) (= t0 :none) (keyword? t0) (m/assignable? t0 d))
       node
       {:op :cast :class d :expr node :type d})))
 
@@ -1289,9 +1297,7 @@
        (= ["finalize" "()V"] [(:name node) (:desc node)])
        (let [o (or (:owner (:method node)) (:owner node))]
          (and (string? o) (not (str/starts-with? o "["))
-              (not-any? (fn [c] (and (not= "java/lang/Object" c)
-                                     (some #(and (= "finalize" (:name %)) (= "()V" (:desc %))) (:methods (env/info c)))))
-                        (env/superclass-chain o))))))
+              (not (m/declared-below-object? o "finalize" "()V"))))))
 
 (defn- object-own?
   "Is Object's method NAME DESC the one class O's instances have: no class of O's superclass chain below Object
@@ -1299,9 +1305,7 @@
   the analysis gives as the outer class's superclass, base.Base, which inherits Object's toString)?"
   [o name desc]
   (and (string? o) (not (str/starts-with? o "[")) (not (m/interface? o))
-       (not-any? (fn [c] (and (not= "java/lang/Object" c)
-                              (some #(and (= name (:name %)) (= desc (:desc %))) (:methods (env/info c)))))
-                 (env/superclass-chain o))))
+       (not (m/declared-below-object? o name desc))))
 
 (defn receiver-null-check
   "The null check of value tv, a call Go takes as a statement: jrt.NN, typed *T, when tv's Go type is a pointer
@@ -1329,7 +1333,7 @@
       ;; var binding's alone)
       (lookup-call? node) (v (list 'conv (gotype r) nil) r)
       ;; JB4: an access mode on a run-time handle, jdk.internal.jrt.VarHandles' call (r/vh-runtime?)
-      (r/vh-runtime? node) (expr-op (a/vh-runtime-access node))
+      (r/vh-runtime? node) (expr-op (vh-runtime-access node))
       (vh-op node) (vh-val node (vh-op node))
 
       ;; Object.finalize() itself: no class from the receiver's type up declares finalize (the analysis resolved it
@@ -1388,7 +1392,7 @@
             oc (t/desc->internal (:t tv))
             ox (if (:nn tv) (:x tv) (list (jsym "NN") (:x tv)))
             ostruct (if (m/leaf? oc) ox (list (symbol (str ".Self_" (m/go-name oc))) ox))
-            sstruct (list (symbol (str ".-" (m/go-name (:super (a/decl oc))))) ostruct)]
+            sstruct (list (symbol (str ".-" (m/go-name (:super (m/class-facts oc))))) ostruct)]
         (cond
           (m/interface? mowner)
           (rv (apply list (m/class-sym (pkg) mowner (str "_" base)) ox (map :x args)))
@@ -1399,10 +1403,9 @@
             "equals" (rv (list '== (coerce ox (:t tv) "Ljava/lang/Object;" true) (:x (first args))))
             (fail (str "an outer class's super call of Object." name)))
           (m/hand-written? mowner)
-          (let [ms (arbace.j2g.jrt/struct-methods (:jrt m/*w*) (m/go-name mowner))]
-            (if (contains? ms (nm/impl-name base))
-              (rv (apply list (symbol (str ".Impl_" base)) sstruct ox (map :x args)))
-              (rv (apply list (symbol (str "." base)) sstruct (map :x args)))))
+          (if (m/struct-method? (m/go-name mowner) (nm/impl-name base))
+            (rv (apply list (symbol (str ".Impl_" base)) sstruct ox (map :x args)))
+            (rv (apply list (symbol (str "." base)) sstruct (map :x args))))
           :else
           (rv (apply list (symbol (str ".Impl_" base)) sstruct ox (map :x args)))))
 
@@ -1422,10 +1425,9 @@
             "getClass" (rv (list (jsym "GetClass") thisx))
             (fail (str "super call of Object." name)))
           (m/hand-written? mowner)
-          (let [ms (arbace.j2g.jrt/struct-methods (:jrt m/*w*) (m/go-name mowner))]
-            (if (contains? ms (nm/impl-name base))
-              (rv (apply list (symbol (str ".Impl_" base)) (super-struct) thisx (map :x args)))
-              (rv (apply list (symbol (str "." base)) (super-struct) (map :x args)))))
+          (if (m/struct-method? (m/go-name mowner) (nm/impl-name base))
+            (rv (apply list (symbol (str ".Impl_" base)) (super-struct) thisx (map :x args)))
+            (rv (apply list (symbol (str "." base)) (super-struct) (map :x args))))
           :else
           (rv (apply list (symbol (str ".Impl_" base)) (super-struct) thisx (map :x args)))))
 
@@ -1483,26 +1485,23 @@
   instance, the superclass's outer instance, the enum constant's name and ordinal, the
   declared arguments, the captured locals."
   [node cn]
-  (let [d (a/decl cn)
-        info (m/info cn)
+  (let [outer (m/outer-instance-of cn)
         [ps _] (t/parse-method-desc (:desc (:ctor node)))
-        lead (concat (when (:outer-instance? info) [[(:outer node) (str "L" (:outer info) ";")]])
+        lead (concat (when outer [[(:outer node) (str "L" outer ";")]])
                      (when-let [so (:super-outer node)] [[so (:type so)]]))
         vals (operands (concat (map first lead) (:args node))
                        (concat (map second lead) ps))
         [lead-v arg-v] (split-at (count lead) vals)
         enum (when-let [ec (:enum-const node)]
                [(use-sym! (string-lit (:name ec))) (:ordinal ec)])
-        caps (when (and d (#{:local :anon} (:nesting d)))
-               (for [b (:captures @(:state d))]
-                 (:x (local-val {:op :local :b b}))))]
+        caps (for [b (m/captures cn)] (:x (local-val {:op :local :b b})))]
     (concat (map :x lead-v) enum (map :x arg-v) caps)))
 
 (defn new-val [node]
   (let [cn (:class node)]
     (if (= cn "java/lang/Object")
       (v (list (jsym "Object_New")) "Ljava/lang/Object;" :nn true)
-      (let [real (a/ctor-real-desc cn (:ctor node))]
+      (let [real (m/ctor-real-desc cn (:desc (:ctor node)))]
         (v (apply list (symbol (str (if (= (m/pkg cn) (pkg)) "" (str (nm/pkg-name (m/pkg cn)) "/"))
                                     (nm/new-name (m/go-name cn) real)))
                   (ctor-args node cn))
@@ -1743,7 +1742,7 @@
         (:invoke :new :var-invoke)
         (let [;; JB4: a run-time handle's access as a statement, VarHandles' call without its result's cast
               n (if (r/vh-runtime? node)
-                  (let [x (a/vh-runtime-access node)] (if (= :cast (:op x)) (:expr x) x))
+                  (let [x (vh-runtime-access node)] (if (= :cast (:op x)) (:expr x) x))
                   node)
               x (expr-op n)]
           (emit! (:x x)))
@@ -2046,12 +2045,10 @@
 (defn- record-pattern? [p] (= :record (:kind p)))
 
 (defn- derived-accessor
-  "The record component field an accessor reads when the record does not declare the accessor
-  itself (the analyzer derived it: it cannot throw), else nil."
+  "Does an accessor read its record's component field, the record not declaring the accessor
+  itself (the analyzer derived it: it cannot throw)?"
   [{:keys [owner name desc]}]
-  (when-let [d (and (m/translated? owner) (a/decl owner))]
-    (some #(when (and (= name (:name %)) (= desc (:desc %)) (= :record-accessor (:derived %))) %)
-          (:methods d))))
+  (m/derived-accessor? owner name desc))
 
 (defn- accessor-call!
   "Assigns record r's component (accessor `accessor`) to Go variable c. A derived accessor is
@@ -2064,7 +2061,7 @@
     (let [call (:x (invoke-val {:op :invoke :kind :virtual :owner (:owner accessor)
                                 :name (:name accessor) :desc (:desc accessor)
                                 :target {:op ::go :x r :t rd :nn true} :args []}))]
-      (if-not (contains? (:funcs (:jrt m/*w*)) "MatchException_New_String_Throwable")
+      (if-not (m/jrt-func? "MatchException_New_String_Throwable")
         (emit! (list 'set! c call))
         (let [exc (tmp)]
           (swap! *block* conj [:let exc (list (list 'fn [] :results [(tag 'exc (jsym "Throwable_I"))]
@@ -2169,14 +2166,6 @@
         else (with-block #(translate-ctx (:else node) ctx))]
     (emit! (list 'if test (cons 'do then) (cons 'do else))))))
 
-(defn- enum-ordinal [e c]
-  (if-let [d (a/decl e)]
-    (first (keep-indexed (fn [i k] (when (= c (:name k)) i)) (:constants d)))
-    (or (first (keep-indexed (fn [i k] (when (= c k) i))
-                             (env/reflected e :enum-constants
-                                            (fn [^Class cl] (mapv #(.name ^Enum %) (.getEnumConstants cl))))))
-        (throw (ex-info (str "j2g: no constant " c " in enum " e) {})))))
-
 (defn translate-switch [node ctx]
   (let [kind (:kind node)
         cases (:cases node)
@@ -2233,7 +2222,7 @@
         (emit! (apply list 'switch ord
                       (concat
                         (for [c cases :let [ls (remove :default (:labels c))] :when (seq ls)]
-                          (apply list 'case (vec (map #(enum-ordinal e (:enum %)) ls)) (arm (:body c))))
+                          (apply list 'case (vec (map #(m/enum-ordinal e (:enum %)) ls)) (arm (:body c))))
                         [(apply list 'default default-forms)]))))
       :pattern
       ;; an if chain in a labeled block: each arm whose pattern (and guard) matches runs its
@@ -2470,7 +2459,7 @@
 ;; lambdas and method references (§7.11)
 
 (defn sam-sig [fi]
-  (let [sam (a/find-sam fi)
+  (let [sam (m/find-sam fi)
         [ps r] (t/parse-method-desc (:desc sam))]
     {:sam sam :ps ps :r r}))
 
@@ -2481,7 +2470,7 @@
   world that the interface does not already extend, sorted."
   [node]
   (vec (sort (distinct (filter #(and (m/in-world? %)
-                                     (not (env/assignable? (str "L" (:fi node) ";") (str "L" % ";"))))
+                                     (not (m/assignable? (str "L" (:fi node) ";") (str "L" % ";"))))
                                (concat (when (:serializable node) ["java/io/Serializable"])
                                        (:markers node)))))))
 
@@ -2508,13 +2497,13 @@
     ;; from a type that is not a wrapper (a generic T): the value's own wrapper unboxed and
     ;; widened, LambdaMetafactory's return conversion (a Short as an int: the interpreter's
     ;; value-convert; MethodReferenceGenericTarget, JCS118 (a), "As built: JC4c")
-    (and (t/prim? to) (not= "Z" to) (nil? (t/unbox-of from)) (not (env/assignable? from (str "L" (t/box-of to) ";"))))
+    (and (t/prim? to) (not= "Z" to) (nil? (t/unbox-of from)) (not (m/assignable? from (str "L" (t/box-of to) ";"))))
     (list (list 'inst (jsym "J2g_UnboxWiden") (gotype to)) (jsym (str "Prim_" (t/prim-desc->name to)))
           (class-val (str "L" (t/box-of to) ";")) (coerce x from "Ljava/lang/Object;" false))
     (t/prim? to) (let [w (str "L" (t/box-of to) ";")
-                       cx (if (env/assignable? from w) x (list (csym (t/box-of to) "_Cast") (coerce x from "Ljava/lang/Object;" false)))]
+                       cx (if (m/assignable? from w) x (list (csym (t/box-of to) "_Cast") (coerce x from "Ljava/lang/Object;" false)))]
                    (:x (convert-val {:from w :to to :expr {:op ::go :x cx :t w}})))
-    (env/assignable? from to) (coerce x from to false)
+    (m/assignable? from to) (coerce x from to false)
     :else (:x (cast-val {:class to :expr {:op ::go :x (coerce x from "Ljava/lang/Object;" false) :t "Ljava/lang/Object;"}}))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -2550,7 +2539,7 @@
       [(case (:kind node)
          :static 6
          :new 8
-         (if (env/interface? owner) 9 5))
+         (if (m/interface? owner) 9 5))
        owner (:name node) (:desc node)])))
 
 (defn serial-lambda-val
@@ -2696,7 +2685,7 @@
                              (map (fn [p sp md] (convert-ref-or-prim p sp md)) psyms ps mps))]
                   (case kind
                     :static (apply list (m/class-sym (pkg) owner (str "_" base)) args)
-                    :new (let [real (a/ctor-real-desc owner {:desc (:desc node)})]
+                    :new (let [real (m/ctor-real-desc owner (:desc node))]
                            (apply list (symbol (str (if (= (m/pkg owner) (pkg)) "" (str (nm/pkg-name (m/pkg owner)) "/"))
                                                     (nm/new-name (m/go-name owner) real)))
                                   args))

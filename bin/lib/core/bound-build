@@ -1,7 +1,8 @@
 #!/bin/bash
 # The core's boundary (doc/core/SPEC.md §20) built outside Arbace's executable, as bin/lib/core/flat-build builds tools/flatrun: the
-# Go forms of go/arbace/{crt,ci,emu,x86i,cix86,a64i,coreflat,corebound,clib,clib/bzip2,libm,gomath,scm} printed by repr/go (lines layout) into the
-# module .tmp/core-bound/go (module arbace), tools/boundrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a private
+# Go forms of go/arbace/{crt,ci,emu,x86i,cix86,a64i,coreflat,corebound,clib,clib/bzip2,libm,gomath,scm,coremanaged,oi,coreocaml,coreworlds,corejs} printed by repr/go (lines layout) into the
+# module .tmp/core-bound/go (module arbace), jsi's packages (arbace/js/..., bin/lib/repr-js/build.bash's jsi_build, linked from its
+# print: §36.13's JavaScript world) and tools/boundrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a private
 # GOCACHE) into .tmp/core-bound/boundrun: one executable holding CR3's evaluator, ci (the oracle and today's bridge, clib), si's
 # runtime (arbace/scm) and the boundary between them. Keyed: .tmp/core-bound/key holds the digest of what the build is made from;
 # --ensure keeps the build when the key is the checkout's.
@@ -9,18 +10,22 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-js/corpora.bash"
+. "$root/bin/lib/repr-js/build.bash"
 out=$root/.tmp/core-bound
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 go=$goroot/bin/go
-# coreflat links a64i (queue 682); scm the libm port and the vendored math (queue 675)
-pkgs="crt ci emu x86i cix86 a64i coreflat corebound clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged"
+# coreflat links a64i (queue 682); scm the libm port and the vendored math (queue 675); coreworlds oi's machine and its evaluator (§36)
+# coreworlds and corejs jsi's machine (§36.13): its packages printed once by jsi_build, its key in this one
+pkgs="crt ci emu x86i cix86 a64i coreflat corebound clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi coreocaml coreworlds corejs"
 mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
 key() {
   (cd "$root" && {
      { for p in $pkgs; do find "go/arbace/$p.ae" -type f; find "go/arbace/$p" -maxdepth 1 -type f; done
        find tools/boundrun bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go bin/lib/core/bound-build -type f; } \
        2>"$TMPDIR/bound-key.err" | LC_ALL=C sort -u | xargs -d '\n' sha256sum
-     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/bound-key.err")"; } | sha256sum | cut -c1-64)
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/bound-key.err")"
+     printf 'jsi %s\n' "$(jsi_key)"; } | sha256sum | cut -c1-64)
 }
 if [ "${1:-}" = --ensure ]; then
   if [ -x "$out/boundrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/bound-key.err")" = "$(key)" ]; then
@@ -31,6 +36,8 @@ fi
 k=$(key)
 rm -f "$out/key"
 rm -rf "$out/go"; mkdir -p "$out/go/boundrun"
+( unset JSI_EXE; jsi_build )
+[ -d "$jsi_dir/print/mod/js" ] || { echo "bound-build: no print of jsi's module at $jsi_dir/print/mod" >&2; exit 1; }
 printf 'module arbace\n\ngo 1.27\n' > "$out/go/go.mod"
 for p in $pkgs; do
   mkdir -p "$out/go/$p"
@@ -38,7 +45,9 @@ for p in $pkgs; do
     || { cat "$out/print-${p//\//-}.log" >&2; exit 1; }
 done
 rm -f "$out"/go/*/*_test.go
-cp "$root/tools/boundrun/main.go" "$out/go/boundrun/"
+# after the tests' removal: the link is jsi's print, never changed here
+ln -s "$jsi_dir/print/mod/js" "$out/go/js"
+cp "$root"/tools/boundrun/*.go "$out/go/boundrun/"
 (cd "$out/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$out/boundrun" ./boundrun)
 printf '%s\n' "$k" > "$out/key"
 echo "built $out/boundrun"

@@ -10,7 +10,7 @@
 # and hsi (none given), as bin/lib/hsi/check's `one` runs a program (a fresh copy of its directory, env -i with PATH, LANG=C.UTF-8,
 # TZ=UTC and HOME, ulimit -t at its CPU limit, cpu_limit's: CORE_HASKELL_TIMEOUT seconds (default 60) or its cap in
 # test/haskell/cpu-caps.tsv, its wall cap wall_cap's), the libraries the pinned -O2 pack haskell-stg-libs (bin/hsi check's
-# default) and their images (.tmp/hsi/image, `hscore image`), the program's STG the pack haskell-stg-progs' (its modules at -O0,
+# default) and their images (.tmp/core-haskell/image, `hscore image`), the program's STG the pack haskell-stg-progs' (its modules at -O0,
 # as the record's).
 # The plan (queue 732, CR11-H21 (a)): bin/hsi check's own, by its own code (bin/lib/hsi/plan.bash): the programs of the run corpora
 # (--corpus, default samples,synthetic; testsuite-core and nofib need their pinned trees, bin/hsi pins --fetch testsuite nofib, the
@@ -68,9 +68,13 @@ hs_env() {
     { echo "core-kernel haskell --run: the STG packs (bin/oracle-records fetch haskell-stg-libs haskell-stg-progs)" >&2; return 1; }
   HS_LIBS=$(echo "$pins" | sed -n 1p)/haskell-stg-libs
   HS_PROGS=$(echo "$pins" | sed -n 2p)/haskell-stg-progs
-  HS_IMAGE=${CORE_HASKELL_IMAGE:-$root/.tmp/hsi/image}
+  # the core's own images, made by hscore (core-steps-1222's F5): not hsi's .tmp/hsi/image, which bin/hsi's check and aot remake
+  # with hsi's driver, so neither crop rewrites the other's while it reads them
+  HS_IMAGE=${CORE_HASKELL_IMAGE:-$hs_store/image}
   # the CPU limits as check's (cpu_limit: HSI_TIMEOUT, or a program's cap, test/haskell/cpu-caps.tsv)
   HSI_TIMEOUT=${CORE_HASKELL_TIMEOUT:-60}; HSI_CPU_CAPS=${HSI_CPU_CAPS-$(hsi_cpu_caps)}; HS_RTSINC=""
+  # (H42's fix round, F1) C's builder's hash, as check's: hsi_run_native builds a program's C node program when c.ok is not it
+  c_hash=$(hsi_c_hash) || return 1
   [ -d "$HS_LIBS" ] && [ -d "$HS_PROGS" ] || { echo "core-kernel haskell --run: no $HS_LIBS or $HS_PROGS" >&2; return 1; }
   GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-2GiB} "$HS_EXE" image --out "$HS_IMAGE" --lib "$HS_LIBS" > "$hs_store/image.log" 2>&1 ||
     { cat "$hs_store/image.log" >&2; echo "core-kernel haskell --run: hscore image failed" >&2; return 1; }
@@ -163,6 +167,77 @@ hs_cix() {
   mv "$t" "$x"
 }
 
+# hs_regdump EXE DIR INDEX OUT [sscanf]: what EXE's corehs registers from INDEX (CR11-H43): DIR/map.tsv made naming it, the registered
+# map dumped to OUT (CORE_HASKELL_REGDUMP: KEY TAB SHAPE TAB NAME TAB UNIT TAB INDEX a key, sorted) by its parser, or by the
+# reference (fmt/Sscanf's, CORE_HASKELL_REGISTER=sscanf) with a fifth argument; prints corehs's status
+hs_regdump() {
+  mkdir -p "$2"; printf 'regdump\t%s\n' "$3" > "$2/map.tsv"; rm -f "$4"
+  ( ulimit -v 8388608; env -i PATH=/usr/bin:/bin GOMAXPROCS=2 GOMEMLIMIT=2GiB CORE_HASKELL_UNITS="$2" CORE_HASKELL_REGDUMP="$4" \
+      ${5:+CORE_HASKELL_REGISTER=$5} "$1" run --prog "/regdump/stg" < /dev/null > "$4.out" 2>&1 ); echo $?
+}
+
+# hs_index_register C INDEX EXE: haskell-run-sample's index-register (CR11-H43, SPEC §27.22): EXE's parser and the reference
+# (register as it was, strings/Split and fmt/Sscanf) must register the same map from INDEX (the program's whole index, its own
+# closures and the libraries'), as many keys as INDEX's fn lines of a listed module name (awk's count, never none), and the same
+# from a crafted index of the lines the format allows (an fn line before its mod line, a module listed twice, a key twice, upper case
+# hex with leading zeros, a key with no name, lines of other field counts, an empty line, no final newline: 6 keys); a shape
+# other than 0x and hex digits is refused by EXE's parser (status 125, its line named), where the reference takes "0x1fz" as 0x1f
+# (checked: the reference engaged, L1).
+# Prints one line, ok or FAIL, and returns 1 on FAIL
+hs_index_register() {
+  local c=$1 x=$2 exe=$3 n a b e r=""
+  n=$(LC_ALL=C awk -F'\t' '$1 == "mod" && (NF == 3 || NF == 4) {m[$2] = 1} $1 == "fn" && NF == 3 {split($2, k, " "); f[$2] = k[1]}
+        END {for (i in f) if (f[i] in m) c++; print c + 0}' "$x")
+  a=$(hs_regdump "$exe" "$c/reg" "$x" "$c/reg/new"); b=$(hs_regdump "$exe" "$c/reg" "$x" "$c/reg/old" sscanf)
+  if [ "$a $b" != "0 0" ] || [ ! -s "$c/reg/new" ]; then r="the dumps' status $a and $b ($(head -c 200 "$c/reg/new.out"))"
+  elif ! cmp -s "$c/reg/new" "$c/reg/old"; then r="the registered maps differ: $(diff "$c/reg/old" "$c/reg/new" | grep -c '^[<>]') lines, first $(diff "$c/reg/old" "$c/reg/new" | grep -m1 '^[<>]' | cut -c1-140)"
+  elif [ "$n" = 0 ] || [ "$(wc -l < "$c/reg/new")" != "$n" ]; then r="$(wc -l < "$c/reg/new") keys registered where the index's fn lines name $n"
+  # (H42's fix round, O2) the `\\` operator of Data.OldList, when its module is listed, registered as hsi's aotKey asks for it
+  # (one backslash pair), not in Go's quoted spelling
+  elif awk -F'\t' '$1 == "mod" && $2 == "ghc-internal:GHC.Internal.Data.OldList" {f = 1} END {exit !f}' "$x" &&
+       ! grep -qxF "$(printf 'ghc-internal:GHC.Internal.Data.OldList ghc-internal:GHC.Internal.Data.OldList/%s' '\\')" <(cut -f1 "$c/reg/new"); then
+    r="Data.OldList's \\\\ not registered as hsi spells it: $(grep -F 'GHC.Internal.Data.OldList/\\' "$c/reg/new" | cut -f1 | head -1)"; fi
+  local ed=$c/reg/edge.tsv
+  printf 'fn\tm:A early\t0x1\nmod\tm:A\t/u/a.core\t/u/a.cix\nmod\tm:B\t/u/b.core\nmod\tm:B\t/u/b2.core\t/u/b2.cix\nmod\tm:C\t/u/c.core\t/u/c.cix\tx\n' > "$ed"
+  printf 'fn\tm:A f\t0x2a\nfn\tm:A f\t0x2b\nfn\tm:B g\t0x00AbC\nfn\tm:C h\t0x3\nfn\tm:A extra\t0x4\tx\nfn\tm:A short\n\nmod\tm:D\t/u/d.core\t\n' >> "$ed"
+  printf 'fn\tm:D d\t0x5\nfn\tm:A\t0x6\nfn\tm:A last\t0xffffffffffffffff' >> "$ed"
+  if [ -z "$r" ]; then
+    a=$(hs_regdump "$exe" "$c/reg" "$ed" "$c/reg/edge.new"); b=$(hs_regdump "$exe" "$c/reg" "$ed" "$c/reg/edge.old" sscanf)
+    if [ "$a $b" != "0 0" ] || ! cmp -s "$c/reg/edge.new" "$c/reg/edge.old" || [ "$(wc -l < "$c/reg/edge.new")" != 6 ]; then
+      r="the crafted index: status $a and $b, $(wc -l < "$c/reg/edge.new" 2>/dev/null) keys where 6, $(diff "$c/reg/edge.old" "$c/reg/edge.new" 2>&1 | grep -m1 '^[<>]' | cut -c1-120)"
+    fi
+  fi
+  if [ -z "$r" ]; then
+    printf 'mod\tm:A\t/u/a.core\nfn\tm:A f\t0x1fz\n' > "$c/reg/bad.tsv"; a=$(hs_regdump "$exe" "$c/reg" "$c/reg/bad.tsv" "$c/reg/bad.new")
+    [ "$a" = 125 ] && grep -q '^corehs: index line "fn\\tm:A f\\t0x1fz"$' "$c/reg/bad.new.out" || r="the shape 0x1fz: status $a, $(head -c 160 "$c/reg/bad.new.out")"
+    # (H42's fix round, L1) the reference engaged: fmt/Sscanf takes 0x1fz as 0x1f, so a reference that were parseIndex in disguise
+    # (CORE_HASKELL_REGISTER=sscanf not heard) would make the two maps above equal vacuously
+    if [ -z "$r" ]; then
+      b=$(hs_regdump "$exe" "$c/reg" "$c/reg/bad.tsv" "$c/reg/bad.old" sscanf)
+      [ "$b" = 0 ] && [ "$(cat "$c/reg/bad.old")" = "$(printf 'm:A f\t0x1f\tf\t/u/a.core\t')" ] ||
+        r="the reference not engaged: 0x1fz by CORE_HASKELL_REGISTER=sscanf gave status $b, [$(head -c 120 "$c/reg/bad.old" 2>/dev/null)] where [m:A f 0x1f f /u/a.core]"
+    fi
+  fi
+  if [ -z "$r" ]; then echo "ok   ($n keys registered alike by both parsers from $(wc -l < "$x") lines; the crafted index's 6 alike; 0x1fz refused, the reference's 0x1f)"
+  else echo "FAIL ($r)"; return 1; fi
+}
+
+# hs_aot_fn < GO: hsi aot's registrations in its Go (`hs.AOTRegister(%q, %#x, ...)`) as the index's fn lines, FN TAB KEY TAB SHAPE,
+# the key unquoted from Go's %q as hsi's aotKey spells it (H42's fix round, O2: the `\\` operators of Data.OldList, Set, Map,
+# IntSet and IntMap were copied as `\\\\`, which no lookup asks for): \\ and \" unescaped; a key holding any other escape (a
+# control character, \x, \u) is left out, named on stderr, its closure then counted absent/noshape by its run
+hs_aot_fn() {
+  LC_ALL=C awk '
+    { i = index($0, "hs.AOTRegister(\""); if (!i) next
+      q = substr($0, i + 16)
+      if (!match(q, /^([^"\\]|\\.)*", 0x[0-9a-f]+,/)) next
+      k = substr(q, 1, RLENGTH); sh = k; sub(/", 0x[0-9a-f]+,$/, "", k); sub(/^.*", /, "", sh); sub(/,$/, "", sh)
+      t = k; gsub(/\\\\/, "", t); gsub(/\\"/, "", t)
+      if (t ~ /\\/) { print "core-kernel haskell: hsi aot key with an escape other than \\\\ and \\\" left out: " k > "/dev/stderr"; next }
+      gsub(/\\\\/, "\001", k); gsub(/\\"/, "\"", k); gsub(/\001/, "\\", k)
+      print "fn\t" k "\t" sh }'
+}
+
 # hs_lower OUT LIST FAULT: LIST's modules (ID TAB PATH) lowered by one process into OUT (arbace.kernel.haskell units), its lines
 # (ID TAB unit TAB FILE | ID TAB refused TAB WHY) in OUT/out.tsv. Fails (queue 796c) when the run loaded a namespace the key does not
 # cover (ns_closure_extra on its CORE_HASKELL_LOADED) or wrote another count of lines than LIST's, or other ids or another order
@@ -198,8 +273,9 @@ hs_libidx() {
   pk=$(printf '%s\n' $pk | LC_ALL=C sort -u | tr '\n' ' '); pk=${pk% }
   hs_unit_store || return 1; lk=$HS_LKEY; st=$hs_ust; d=$hs_ust/lib
   # (the shapes made by hscore itself, HS_EXE, never HS_AOT_EXE, a control's generator for the program's: its digest the key's)
-  # (review 810, M2: the closure indexes' maker, hs_cix's text, keys the index that lists them)
-  key=$(printf '%s\n' libidx-3 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" "$(hs_cix_maker)" | sha256sum | cut -c1-32)
+  # (review 810, M2: the closure indexes' maker, hs_cix's text, keys the index that lists them; libidx-4: H42's fix round, O2, the
+  # keys unquoted by hs_aot_fn)
+  key=$(printf '%s\n' libidx-4 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" "$(hs_cix_maker)" | sha256sum | cut -c1-32)
   if [ ! -f "$d/$key.idx" ] || [ ! -f "$d/$key.mods" ]; then
     local tmp=$w/lib; rm -rf "$tmp"; mkdir -p "$tmp/lower"; : > "$tmp/todo.tsv"; : > "$tmp/all.tsv"
     for p in $pk; do
@@ -233,8 +309,7 @@ hs_libidx() {
       echo "core-kernel haskell --run: hscore aot failed on the libraries: $(tail -1 "$tmp/aot.log")" >&2; return 1
     fi
     # (the libraries' closures alone: the generator compiles the program's entry, :Main.main, too)
-    find "$tmp/aot" -name '*.go' -exec grep -h 'hs.AOTRegister("' {} + |
-      sed 's/.*hs.AOTRegister("\([^"]*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\2/' |
+    find "$tmp/aot" -name '*.go' -exec grep -h 'hs.AOTRegister("' {} + | hs_aot_fn |
       awk -F'\t' -v ms="$tmp/modules" 'FILENAME == ms { m[$1] = 1; next } { split($2, k, " ") } k[1] in m' "$tmp/modules" - >> "$tmp/idx"
     # (queue 796c, L4) a generator that succeeded and made no shape is no index: never kept
     n=$(grep -c '^fn' "$tmp/idx")
@@ -287,8 +362,7 @@ hs_units() {
       [ "$u" = unit ] || continue
       printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$x.tsv"
     done
-    grep -h 'hs.AOTRegister("' "$ao"/*/*.go "$ao"/*.go 2>/dev/null |
-      sed 's/.*hs.AOTRegister("\([^"]*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\2/' >> "$x.tsv"
+    grep -h 'hs.AOTRegister("' "$ao"/*/*.go "$ao"/*.go 2>/dev/null | hs_aot_fn >> "$x.tsv"
     rm -rf "$ao"
     # (queue 796) the libraries' modules and shapes after the program's own
     cat "$w/lib.idx" >> "$x.tsv"
@@ -748,6 +822,10 @@ run_haskell_run_sample() {
     else
       hs_units "$c" < "$c/list.tsv" || return 1
       if [ "$find" = - ]; then : > "$c/map.tsv"
+      # (CR11-H43) the program's whole index registered alike by corehs's parser and the reference (hs_index_register): no run
+      elif [ "$find" = index:register ]; then
+        r=$(hs_index_register "$c" "$(cut -f2 "$c/map.tsv")" "$HS_EXE") || nf=$((nf + 1))
+        echo "   control $name: $r: $what"; continue
       # (queue 743) hscore aot failing: the program's shapes not made, nothing registered (units.tsv's noaot)
       elif [ "$find" = cover:noaot ]; then
         printf '#!/bin/sh\necho "hscore aot: the control'"'"'s generator failed" >&2\nexit 1\n' > "$c/aot-fails"; chmod +x "$c/aot-fails"

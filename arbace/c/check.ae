@@ -264,9 +264,11 @@
 (declare align-of*)
 
 (defn align-of
-  "A type's alignment (a typedef's aligned attribute's when it has one)."
+  "A type's alignment (a typedef's aligned attribute's when it has one); an _Atomic one's at least its size when that is 1, 2, 4,
+  8 or 16 (gcc's find_atomic_core_type)."
   [t]
-  (if-let [a (:talign t)] (long a) (align-of* t)))
+  (let [a (if-let [a (:talign t)] (long a) (long (align-of* t)))]
+    (if (and (contains? (or (:q t) #{}) :atomic) (contains? #{1 2 4 8 16} (size-of t))) (max a (long (size-of t))) a)))
 
 (defn- align-of*
   [t]
@@ -2209,12 +2211,16 @@
 (defn- imaginary-cv
   "Item 327: an imaginary constant's :cv (complex-cv), x its number (`(imaginary 2.0)`, `(lit (complex float) (imaginary 2.0))`)
   or a lit of it (`(imaginary (lit float 2.0))`), ct its complex type: the real part 0, the imaginary part x (a BigDecimal its
-  exact value)."
+  exact value; a double of a wider format's constant the decimal it prints as, as lit-form takes `0.1L`: c-complex-1222, 0.1Li
+  was 0.1's double)."
   [ct x]
   (let [x (if (and (seq? x) (= 'lit (first x))) (nth x 2 nil) x)]
     (when (number? x)
       (complex-cv (lit-type 0)
-                  (if (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :ld x} (lit-type x))
+                  (cond (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :ld x}
+                        (and (instance? Double x) (wide-formats (:k (unq (:of (unq ct))))) (not (Double/isNaN x)) (not (Double/isInfinite x)))
+                        {:t t-double :v x :ld (java.math.BigDecimal. (Double/toString x))}
+                        :else (lit-type x))
                   (:of (unq ct))))))
 
 (defn- with-cv
@@ -2299,6 +2305,14 @@
                                 (wide-kinds (:k (unq (:t r)))) nil
                                 (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
                                 :else nil)))
+          ;; a part of a product or a quotient, its exact value m with s its sign's rule: a 0 is negative when both of the products
+          ;; it is the sum of are (x1 y1 + x2 y2, a - its second factor's sign turned; IEEE's sum rounded to nearest, which
+          ;; MPC's results have: c-complex-1222, `-1.0i * 1.0i` is 1 - 0i in gcc)
+          part (fn [^java.math.BigDecimal m [x1 y1 x2 y2 turned]]
+                 (let [neg (and (zero? (.signum m)) (not= (res-neg? x1) (res-neg? y1))
+                                (not= (res-neg? x2) (not= (boolean turned) (res-neg? y2))))
+                       d (exact-double m neg)]
+                   (if (wide-formats k) (res pt :v d :ld m) (res pt :v (if neg d (.doubleValue m))))))
           ps (when (and pa pb (not (#{:float16 :bf16} k)))
                (cond
                  (and cb (= op '/) (float-type? pt)) (when (float-type? pt)
@@ -2311,9 +2325,8 @@
                                                 den (.add (.multiply c c) (.multiply d d))]
                                             (when-not (zero? (.signum den))
                                               (let [mx (mpc-quot-part (.add (.multiply a c) (.multiply b d)) den k)
-                                                    my (mpc-quot-part (.subtract (.multiply b c) (.multiply a d)) den k)
-                                                    part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
-                                                (when (and mx my) [(part mx) (part my)])))))))
+                                                    my (mpc-quot-part (.subtract (.multiply b c) (.multiply a d)) den k)]
+                                                (when (and mx my) [(part mx [re1 re2 im1 im2]) (part my [im1 re2 re1 im2 true])])))))))
                  ;; item 359's round A (decision 86, gcc 15.2's answer data/885q p10, 140): integer parts' quotient by
                  ;; const_binop's wide algorithm (C's flag_complex_method 2, c-opts.cc), each step a TRUNC_DIV_EXPR,
                  ;; MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio c / d, div d + c ratio,
@@ -2339,9 +2352,8 @@
                                      (when (and a b c d)
                                        (let [x (.subtract (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal c) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal d))
                                              y (.add (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal d) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal c))
-                                             mx (mpc-part x k) my (mpc-part y k)
-                                             part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
-                                         (when (and mx my) [(part mx) (part my)]))))
+                                             mx (mpc-part x k) my (mpc-part y k)]
+                                         (when (and mx my) [(part mx [re1 re2 im1 im2 true]) (part my [re1 im2 im1 re2])]))))
                                    [(bin '- (bin '* re1 re2) (bin '* im1 im2)) (bin '+ (bin '* re1 im2) (bin '* im1 re2))])
                                nil)
                  ca (case op
@@ -2731,7 +2743,8 @@
       (and (= :nullptr (:k ta)) (ptr-type? tb)) tb
       (and (= :nullptr (:k tb)) (ptr-type? ta)) ta
       (and (ptr-type? ta) (ptr-type? tb))
-      (let [ea (:to ta) eb (:to tb) q (disj (into (quals ea) (quals eb)) :atomic)
+      ;; _Atomic is no qualifier here: a pointer to an _Atomic type when both are
+      (let [ea (:to ta) eb (:to tb) q (cond-> (into (quals ea) (quals eb)) (not (and (:atomic (quals ea)) (:atomic (quals eb)))) (disj :atomic))
             ua (unq-elem ea) ub (unq-elem eb)]
         (cond
           (or (= :invalid (:k ua)) (= :invalid (:k ub))) ta
@@ -4253,10 +4266,10 @@
                           dal (when (and (:entry r) (or (symbol? (first args)) (and (seq? (first args)) (= 'c/id (first (first args))))))
                                 (:dalign (:entry r)))]
                       (when (bit-field? r) (err! "'_Alignof' applied to a bit-field"))
-                      (emit! (res t-ulong :v (or (:malign r) (if dal (max (long dal) (long (align-of (unq (:t r))))) (align-of (unq (:t r))))))))
+                      (emit! (res t-ulong :v (or (:malign r) (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
             alignof-type (let [t (parse-type (first args))]
                            (when (incomplete-type? t) (err! "invalid application of 'alignof' to incomplete type"))
-                           (emit! (res t-ulong :v (align-of (unq t)))))
+                           (emit! (res t-ulong :v (align-of t))))
             generic (emit! (generic-select f))
             compound-lit (let [[tf & els] args
                                cx? (:constexpr (meta f))
@@ -4305,7 +4318,11 @@
                           ;; the complex type of the constant's part (GNU's 2i is _Complex int, 2.0fi _Complex float, CS105)
                           (let [ct {:k :complex :of (let [a (first args)]
                                                       (cond
-                                                        (integer? a) (if (<= -2147483648 a 2147483647) t-int t-long)
+                                                        (integer? a) (cond (<= -2147483648 a 2147483647) t-int
+                                                                           (instance? Long a) t-long
+                                                                           ;; past long, _Complex __int128, gcc's (sizeof 32), refused by the
+                                                                           ;; builder by name (a long part's -1 before: c-complex-1222)
+                                                                           :else {:k :int128})
                                                         (and (seq? a) (= 'lit (first a))) (unq (parse-type (second a)))
                                                         :else t-double))}]
                             ;; its parts (item 327), cfold's
@@ -4479,11 +4496,14 @@
         ;; g (); int x (void);`, which ci took), and a block's extern against the file scope's declaration (`int x;`, then
         ;; `extern int x (void);` in a function, where ci said "conflicting types"); item 384 (decision 86, gcc 15.2's answer
         ;; data/885w k61, line 2): a block's function declaration with no storage class has the linkage an extern one has
-        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it)
+        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it); a GNU nested function's
+        ;; definition has none (item 480: gcc 15.2's grokdeclarator makes a definition no external reference, DECL_EXTERNAL
+        ;; !initialized, and start_function's nested one not public, so pushdecl binds it in its block alone, c-decl.cc), so
+        ;; `int tick;`, then `int tick (void) { .. }` in a function, hides the object (c2r-nested-var-name.c)
         pk (or prev
                (when-not (or (file-scope?) param) (block-entry n))
                (when (and (not (file-scope?)) (not param)
-                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)))))
+                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)) (not (:c/nested m)))))
                  (.get ^HashMap (:ord (.get ^ArrayList (cx :scopes) 1)) n)))
         dk (and pk (not param) (#{:obj :fn} (:kind pk)) (#{:obj :fn} kind) (not= (:kind pk) kind) (not (:param pk)))
         _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))
@@ -5533,7 +5553,9 @@
   "#pragma pack's state from a c/pragma form's text; a pragma with an effect ci doesn't implement noted (unsupported!)."
   [f]
   (let [t (str/join " " (map str (rest f)))]
-    (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+default))\b" t)]
+    ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): scalar_storage_order's little-endian is x86-64's own order, no effect in
+    ;; gcc, so built as the attribute's (429); default too (queue 870); big-endian, or anything else, refused
+    (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b" t)]
       (unsupported! (str "#pragma " p)))
     (when (re-find #"\bpack\b" t)
       (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]

@@ -409,8 +409,12 @@ index's everywhere; a conjunction (mulf, muli, andi, divisions by an invariant, 
 are; a disjunction (addf, addi, subf, subi, ori, xori, complex.add, complex.sub) where one is, a one-sided point computing that
 side alone (subtraction's right side negated); a comparison where one is, the other read as zero; `sparse_tensor.unary`,
 `binary`, `reduce` and `select` by their regions (an empty region: absent; `left_identity`, `right_identity`). A point whose
-yield is absent, or only the output's own read, is not visited: a dense output keeps its value, a sparse output stores
-nothing. A sparse output that materializes in the kernel (`tensor.empty`, `alloc_tensor` without `copy`) reads as zero, a
+yield is absent, or only the output's own read, is not visited: a dense output keeps its value if the payload uses the
+output's argument and is zero otherwise (Sparsification.cpp's `genBuffers` fills it; before 2026-12-22 mliri kept it always), a
+sparse output stores nothing, and from inputs none of which is encoded, without a reduction loop, what is not zero alone
+(`genInsertionStore`). Of equal coordinates at a last level that is not unique a kernel, `foreach` and a conversion see the first
+(SparseTensorIterator.cpp's `DedupIterator`); a position or a coordinate past its width stops the run (`checkOverflowCast`), as
+`foreach`'s `order` on a tensor that is not a sparse constant does (`ForeachRewriter`, unreachable there). A sparse output that materializes in the kernel (`tensor.empty`, `alloc_tensor` without `copy`) reads as zero, a
 custom reduction's identity, until written; another keeps its stored set. Before it, the pre-sparsification rewrites mliri
 applies as the pass does: FoldInvariantYield (a zero yielded into a materializing sparse output stores nothing),
 GenSemiRingSelect (an `arith.select` of two block arguments on a dense or invariant condition: present where either side is,

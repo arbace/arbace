@@ -516,7 +516,8 @@
             [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
             [(emit! 'core.lit [] (cond-> (leaf-attrs f) (nil? (res-of f)) (assoc :c.lit-type (enc t))) t) :value t])))
 
-      (symbol? f)
+      ;; (c/id "false"): an identifier whose name the reader takes for no symbol (SPEC §15.19: an enumerator `false` of gnu11)
+      (or (symbol? f) (and (seq? f) (= 'c/id (first f))))
       (let [e (:entry r)]
         (cond
           ;; an enumerator: the checker's result carries its value (:v, the key always there) and type, and no :entry
@@ -534,7 +535,6 @@
       :else
       (let [h (first f) n (count f)]
         (case h
-          c/id [(emit! 'place.ref [] (leaf-attrs f) :place) :place t]
           init (let [[kids vals] (init-els! f 1)]
                  [(emit! 'core.init-list vals (form-attrs f kids) (or t {:k :struct})) :value t])
           (+ -) (if (= 2 n)
@@ -667,10 +667,13 @@
 (defn- local!
   "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it. A
   variable length array's sizes are its regions (vla-sizes, queue 799), each its operations and its value yielded, evaluated
-  where the declaration stands, as C evaluates them; the declarator's form keeps them as written."
+  where the declaration stands, as C evaluates them; the declarator's form keeps them as written. A cleanup attribute's handler
+  (the checker's :cleanup, its call with the object's address): scf.cleanup after the initializer, the call its region, run on
+  every way out of the rest of the block (K3, SPEC §15.20: no operation held it before, so every reader dropped it unsaid)."
   [sym init has-init wrapper]
   (let [r (res-of sym) e r
         attrs (cond-> (leaf-attrs sym)
+                (:cleanup r) (update :c.res dissoc :cleanup)
                 wrapper (assoc :c.var (form-attrs wrapper (if has-init [1 2] [1])))
                 (not wrapper) (assoc :c.pair true))
         sizes (when (and r (:t r) (:vla (chk/unq (:t r)))) (vla-sizes sym (:t r)))
@@ -678,6 +681,8 @@
     (when (and e (:id e)) (.put *env* (:id e) p))
     (when has-init
       (emit! 'place.init [p (first (init-value (:t r) init))] {} nil))
+    (when-let [c (:cleanup r)]
+      (emit! 'scf.cleanup [] {} nil #(vector (region (fn [] (raise-e c))))))
     p))
 
 (defn raise-def
@@ -970,6 +975,10 @@
                         (.add items [:decl d]))
           place.init (do (.add consumed (nth operands 1))
                          (vswap! (.get vals (nth operands 0)) assoc :init (.get vals (nth operands 1)) :has-init true))
+          ;; the handler of the declaration before it, back in its record as the checker kept it (local!)
+          scf.cleanup (let [d (second (last (filter #(= :decl (first %)) items))) sym (:sym @d) ^IdentityHashMap rs *rs*]
+                        (.put rs sym (assoc (.get rs sym) :cleanup (first (ritems 0))))
+                        (.put rs chk/cleanups-key true))
           scf.yield (when (seq operands) (.add consumed (first operands)) (.add items [:form (arg 0)]))
           (do
             (when-not (= 'place.ref nm) (doseq [o operands] (.add consumed o)))

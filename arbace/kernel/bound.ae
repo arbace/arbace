@@ -11,7 +11,8 @@
   adapter keyed by the declaration's unit, CRS5 (b): a stale key refused), its code's parameters the classes its signature
   lowers to; each export's name declared by the flat world without code; each operation's locks balanced and taken in order
   (CRS11 (a)); the program's text, its adapter unit and adapters.ae the generator's, byte for byte; the program's text CR6's
-  encoding round-trips (CRS4 (b)); a managed side's dump through CR7's judge (§20.12). Then the static negative controls.
+  encoding round-trips (CRS4 (b)); a managed side's dump through CR7's, CR11's OCaml or CR11's JavaScript judge (§20.12,
+  §36.13). Then the static negative controls.
 
   -main gen ROOT                 test/core/bound/NAME.core (keys refreshed, a committed flat unit raised again, a managed
                                  side lowered again from its dump, §20.12),
@@ -21,6 +22,9 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as kc]
             [arbace.kernel.enc :as enc]
+            [arbace.kernel.ocaml :as ocaml]
+            [arbace.kernel.js :as kjs]
+            [arbace.js.dialect :as jd]
             [arbace.kernel.scheme :as scheme]
             [arbace.kernel.units :as units]
             [arbace.string :as str]))
@@ -30,7 +34,9 @@
   and its managed world's side)."
   [{:name "bzip2" :file "test/core/bound/bzip2.core"}
    {:name "mixed" :file "test/core/bound/mixed.core"}
-   {:name "cross" :file "test/core/bound/cross.core"}])
+   {:name "cross" :file "test/core/bound/cross.core"}
+   {:name "duo" :file "test/core/bound/duo.core"}
+   {:name "trio" :file "test/core/bound/trio.core"}])
 
 (def adapters-file "go/arbace/corebound/adapters.ae")
 
@@ -138,6 +144,66 @@
                    (str (k/pr-data t) " as an export's result: not lowered at this stage")))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; signatures between managed worlds (§36.2)
+
+(defn managed-kind
+  "The kind of interface type t between managed worlds: itype-kind's, an aggregate its own (:list, :tuple), a function :fn."
+  [t]
+  (cond (and (seq? t) (= 3 (count t)) (= 'fn (first t)) (vector? (second t)) (vector? (nth t 2))) :fn
+        (and (seq? t) (= 2 (count t)) (= 'list (first t))) :list
+        (and (seq? t) (= 2 (count t)) (= 'tuple (first t)) (vector? (second t))) :tuple
+        :else (itype-kind t)))
+
+(def ^:private managed-ints '#{s8 s16 s32 s64 u8 u16 u32})
+
+(defn- type-problems "Interface type t's problems between managed worlds; inner? inside another type." [t inner?]
+  (case (managed-kind t)
+    :int (when-not (contains? managed-ints t) [(str (k/pr-data t) ": not built between managed worlds")])
+    (:bool :string :bytes) nil
+    :float (when (= t 'f32) ["f32: not built between managed worlds"])
+    :list (type-problems (second t) true)
+    :tuple (mapcat #(type-problems % true) (second t))
+    :fn (concat (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
+                (when (> (count (nth t 2)) 1) [(str "more than one result: " (k/pr-data t))]))
+    :handle (when inner? [(str (k/pr-data t) ": a handle inside another type, not built between managed worlds")])
+    nil [(str (k/pr-data t) " is not an interface type")]
+    [(str (k/pr-data t) ": not built between managed worlds")]))
+
+(defn managed-sig-problems
+  "The problems of the signature of an import of the managed world to by the managed world from; home gives a resource's world."
+  [sig from to home]
+  (if-not (= :fn (managed-kind sig))
+    [(str "its :sig " (k/pr-data sig) " is not (fn [PARAMS] [RESULTS])")]
+    (let [[_ ps rs] sig
+          handles (fn [ts] (filter #(= :handle (managed-kind %)) ts))]
+      (vec (concat
+             (mapcat #(type-problems % false) (concat ps rs))
+             (when (> (count rs) 1) [(str "more than one result: " (k/pr-data rs))])
+             (for [t (handles (concat ps rs)) :when (nil? (home (second t)))] (str (k/pr-data t) " names no resource of the boundary"))
+             (for [t (handles ps) :when (= 'own (first t))] (str (k/pr-data t) ": an own handle as a parameter, not built between managed worlds"))
+             (for [t (handles ps) :let [h (home (second t))] :when (and h (not (contains? #{from to} h)))]
+               (str (k/pr-data t) ": a resource of " h ", neither the caller's nor the callee's"))
+             (for [t (handles rs) :when (= 'borrow (first t))]
+               (str (k/pr-data t) " as a result: a borrow lives for the call that lent it, which has returned"))
+             (for [t (handles rs) :let [h (home (second t))] :when (and (= 'own (first t)) h (not= h to))]
+               (str (k/pr-data t) " as a result: " (second t) " is a resource of " h ", which " to " cannot hand out")))))))
+
+(defn- mangle "An interface type between managed worlds as part of a name; an aggregate's counts written, so no two read alike." [t]
+  (case (managed-kind t)
+    :list (str "L_" (mangle (second t)))
+    :tuple (str "T" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))))
+    :fn (str "F" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))) "_" (if-let [r (first (nth t 2))] (mangle r) "v"))
+    (mangle1 t)))
+
+(defn managed-adapter-name
+  "The adapter of signature sig between managed worlds: a function of the signature, and of the worlds when it has a handle (whose
+  side each handle's resource lives on is the worlds')."
+  [sig from to]
+  (let [[_ ps rs] sig]
+    (str "man_" (when (some #(= :handle (managed-kind %)) (concat ps rs)) (str from "_" to "_"))
+         (str/join "_" (map mangle ps)) "__" (str/join "_" (map mangle rs)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; locks (§20.7, CRS11 (a))
 
 (defn lock-problems
@@ -208,16 +274,54 @@
 ;; the checker
 
 (defn defs-by-name [root]
-  (into {} (for [t ["test/core/bound.edn" "test/core/flat.edn" "test/core/managed.edn" "test/core/control.edn"]
+  (into {} (for [t ["test/core/bound.edn" "test/core/flat.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn"]
                  o (:ops (enc/read-edn (str root "/" t)))]
              [(str (:name o)) o])))
 
 (defn decl-key "The by-name key (hex) of the flat world's unit nm, or nil when it has none." [reg wus nm]
   (when-let [u (get wus nm)] (units/unit-key reg u)))
 
+(defn- managed-import? "Whether import im is a call between two managed worlds (§36)." [worlds im]
+  (let [w (get worlds (:world im))] (and w (not (flat-world? w)))))
+
+(defn- curried-counts
+  "The parameters an OCaml function of signature sig may take at once: the signature's (unit for none), and, its result a
+  function's type, those with the result's (a partial application is the function it gives, ml_adder's)."
+  [[_ ps rs]]
+  (let [n (max 1 (count ps)) r (first rs)]
+    (into #{n} (when (= :fn (managed-kind r)) (map #(+ n %) (curried-counts r))))))
+
+(defn- managed-import-problems
+  "The problems of the import im of a managed world: its worlds, its signature, its adapter, the function it names against what its
+  world's side defines (defs: {WORLD {NAME ARITY}}, an arity nil when the side does not say, {:min :max :required} when it is a range
+  of counts and the keywords a call must give; nil: not read), its locks."
+  [worlds res orders defs im]
+  (let [{:keys [world from sig sym_name adapter locks]} im
+        sp (managed-sig-problems sig from world #(:world (get res %)))
+        ds (get defs world)]
+    (concat
+      (when (= world from) [(str "its world and its :from are both " world)])
+      (when (or (nil? (get worlds from)) (flat-world? (get worlds from))) [(str "its :from " from " is no managed world")])
+      sp
+      (when (and (empty? sp) (not= adapter (managed-adapter-name sig from world)))
+        [(str "its :adapter is " adapter ", its signature's " (managed-adapter-name sig from world))])
+      (when ds
+        (let [n (count (second sig)) a (get ds sym_name)]
+          (cond (not (contains? ds sym_name)) [(str "the world " world " defines no " sym_name)]
+                (map? a)
+                (concat (when-not (<= (:min a) n (:max a))
+                          [(str "its signature has " n " parameters, " world "'s " sym_name " takes "
+                                (cond (= (:min a) (:max a)) (:max a) (= Long/MAX_VALUE (:max a)) (str (:min a) " or more") :else (str (:min a) " to " (:max a))))])
+                        (for [k (:required a)] (str world "'s " sym_name " requires the keyword " k ", and a call passes its arguments by position")))
+                (and a (if (= :ocaml (:crop (get worlds world))) (not (contains? (curried-counts sig) a)) (not= a n)))
+                [(str "its signature has " n " parameters, " world "'s " sym_name " takes " a)])))
+      (lock-problems orders locks))))
+
 (defn boundary-problems
-  "A boundary unit's problems (parse's declarations b) against its flat world's units wus (by name): [STRING ...]."
-  [reg b wus]
+  "A boundary unit's problems (parse's declarations b) against its flat world's units wus (by name) and what its managed worlds'
+  sides define (defs, side-defs'): [STRING ...]."
+  ([reg b wus] (boundary-problems reg b wus nil))
+  ([reg b wus defs]
   (let [worlds (by-name (:worlds b))
         res (by-name (:resources b))
         flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
@@ -234,6 +338,8 @@
                        [(str "bound.resource " (:sym_name r) ": a flat resource's drop enters its world: it needs :locks, as an import's")]
                        (one "bound.resource" r (lock-problems orders (:locks r)))))
                    (filter #(flat-world? (get worlds (:world %))) (:resources b)))
+           (mapcat (fn [im] (one "bound.import" im (managed-import-problems worlds res orders defs im)))
+                   (filter #(managed-import? worlds %) (:imports b)))
            (mapcat (fn [im]
                      (let [w (get worlds (:world im))
                            sp (sig-problems :import (:sig im) res flat-res?)
@@ -259,7 +365,7 @@
                                 [(str "its signature lowers to " (count want) " flat values " (k/pr-data want) ", the code takes "
                                       (count (code-classes code)) " " (k/pr-data (code-classes code)))])
                               (lock-problems orders (:locks im))))))
-                   (:imports b))
+                   (remove #(managed-import? worlds %) (:imports b)))
            (mapcat (fn [ex]
                      (let [w (get worlds (:world ex))
                            sp (sig-problems :export (:sig ex) res flat-res?)
@@ -274,12 +380,12 @@
                                 (concat (when-not (get wus [:fn fname]) [(str "the flat world declares no " fname)])
                                         (when (get wus [:code fname]) [(str "the flat world defines " fname ": an export answers a declaration")])))
                               (lock-problems orders (:locks ex))))))
-                   (:exports b))))))
+                   (:exports b)))))))
 
 (defn defs-problems "Every operation of the units defined." [defs us]
   (vec (distinct (for [u us [_ op] (k/all-ops (filter k/op? (:forms u)))
                        :let [nm (str (k/op-name op))] :when (not (contains? defs nm))]
-                   (str "the operation " nm " is defined by none of test/core/{bound,flat,managed,control}.edn")))))
+                   (str "the operation " nm " is defined by none of test/core/{bound,flat,managed,control,cr11}.edn")))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the adapter units (§20.4)
@@ -355,14 +461,74 @@
         (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
                   :attrs {:dir dir :sig sig :sym_name (adapter-name dir sig)})))))
 
+(defn managed-adapter-op
+  "The adapter of signature sig between managed worlds, the caller from and the callee to (§36.2; named only where a handle needs
+  its resource's home, res), an operation without ids: each parameter lifted from the caller's value and lowered to the callee's,
+  a handle's object taken from the table or lent, the call, the result the other way, core.return."
+  [sig from to res]
+  (let [[_ ps rs] sig
+        n (volatile! -1)
+        fresh (fn [] (symbol (str "%" (vswap! n inc))))
+        ops (java.util.ArrayList.)
+        add (fn [r nm operands at ty] (.add ops (kc/mk-op r nm operands :attrs at :type ty)))
+        ity (fn [t] (case (managed-kind t) :int 'i64 :bool 'i1 :float 'f64 :handle (htype (first t) (second t)) (rtype {:itype t})))
+        obj (fn [t] (if (= :handle (managed-kind t)) (rtype {:resource (second t)}) (rtype {:itype t})))
+        home (fn [t] (:world (get res (second t))))
+        cross (fn [x t src dst]
+                (let [v (fresh)]
+                  (add [v] 'bound.lift [x] {:itype t :side src} (list 'fn [(obj t)] [(ity t)]))
+                  (let [l (fresh)] (add [l] 'bound.lower [v] {:itype t :side dst} (list 'fn [(ity t)] [(obj t)])) l)))
+        args (vec (map-indexed (fn [i t] [(symbol (str "%a" i)) (obj t)]) ps))
+        lowered (vec (for [[[a ty] t] (map vector args ps)]
+                       (cond
+                         (not= :handle (managed-kind t)) (cross a t :from :to)
+                         ;; the callee's own resource: the handle back to its object
+                         (= to (home t)) (let [h (fresh) v (fresh)]
+                                           (add [h] 'bound.lift [a] {:itype t :side :from} (list 'fn [ty] [(ity t)]))
+                                           (add [v] 'bound.handle [h] {:op :get :kind (first t) :resource (second t)} (list 'fn [(ity t)] [ty]))
+                                           v)
+                         ;; the caller's: its object lent
+                         :else (let [h (fresh) v (fresh)]
+                                 (add [h] 'bound.handle [a] {:op :lend :kind (first t) :resource (second t)} (list 'fn [ty] [(ity t)]))
+                                 (add [v] 'bound.lower [h] {:itype t :side :to} (list 'fn [(ity t)] [ty]))
+                                 v))))
+        rt (first rs)
+        r (when rt (fresh))
+        _ (add (if r [r] []) 'bound.foreign-call lowered {:callee :managed} (list 'fn (mapv obj ps) (if rt [(obj rt)] [])))
+        l (when rt
+            (if (= :handle (managed-kind rt))
+              (let [h (fresh) v (fresh)]
+                (add [h] 'bound.handle [r] {:op :new :kind 'own :resource (second rt)} (list 'fn [(obj rt)] [(ity rt)]))
+                (add [v] 'bound.lower [h] {:itype rt :side :from} (list 'fn [(ity rt)] [(obj rt)]))
+                v)
+              (cross r rt :to :from)))]
+    (add [] 'core.return (if l [l] []) nil (when l (list 'fn [(obj rt)] [])))
+    (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
+              :attrs {:dir :managed :sig sig :sym_name (managed-adapter-name sig from to)})))
+
+(defn- subtypes "Interface type t's parts, then t (a function type's parts before it)." [t]
+  (concat (mapcat subtypes (case (managed-kind t) :list [(second t)] :tuple (second t) :fn (concat (second t) (nth t 2)) nil)) [t]))
+
+(defn- managed-signatures
+  "The [SIG FROM TO] of boundary b's calls between managed worlds, each adapter's once in the unit's order: its managed imports',
+  after the function types' that cross in them (their calls take an adapter of their own, §36.2)."
+  [b]
+  (let [worlds (by-name (:worlds b))
+        ims (filter #(managed-import? worlds %) (:imports b))]
+    (vals (reduce (fn [m [sig from to :as x]] (let [nm (managed-adapter-name sig from to)] (if (contains? m nm) m (assoc m nm x))))
+                  (array-map)
+                  (concat (for [im ims t (concat (second (:sig im)) (nth (:sig im) 2)) f (subtypes t) :when (= :fn (managed-kind f))] [f nil nil])
+                          (for [im ims] [(:sig im) (:from im) (:world im)]))))))
+
 (defn- signatures "A boundary's [DIR SIG] in the unit's order, each once." [b]
-  (distinct (concat (for [im (:imports b)] [:import (:sig im)]) (for [ex (:exports b)] [:export (:sig ex)]))))
+  (distinct (concat (for [im (:imports b) :when (not (managed-import? (by-name (:worlds b)) im))] [:import (:sig im)]) (for [ex (:exports b)] [:export (:sig ex)]))))
 
 (defn adapter-unit "The boundary b's adapter unit: one bound.adapter a signature." [b]
   (let [worlds (by-name (:worlds b))
         res (by-name (:resources b))
         flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
-        [forms nid] (k/assign-ids (vec (for [[dir sig] (signatures b)] (adapter-op dir sig flat-res?))) 1)]
+        [forms nid] (k/assign-ids (vec (concat (for [[dir sig] (signatures b)] (adapter-op dir sig flat-res?))
+                                               (for [[sig from to] (managed-signatures b)] (managed-adapter-op sig from to res)))) 1)]
     {:header {:next-id nid :source {:crop :bound :adapters (:name b)}} :forms (vec forms)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -480,6 +646,107 @@
           (.setLength sb (dec (.length sb))) (line ")))")))
     (.toString sb)))
 
+(defn- itype-var "The Go variable that holds interface type t (§36.2)." [t]
+  (str "ty_" (if (= :handle (managed-kind t)) (str (first t) "_" (second t)) (mangle t))))
+
+(defn- go-itype "Interface type t's variable, its definition." ^String [t]
+  (let [vars (fn [ts] (str "(lit (slice (* Itype))" (apply str (map #(str " " (itype-var %)) ts)) ")"))
+        kd (managed-kind t)]
+    (str "(go/var ^{:tag (* Itype) :doc " (gq (str (itype-var t) " is " (k/pr-data t) ".\n")) "} " (itype-var t) " (addr (lit Itype :K "
+         (gq (if (= kd :handle) (name (first t)) (name kd))) " :Text " (gq (k/pr-data t))
+         (case kd
+           :int (let [[bits signed] (int-bits t)] (str " :Bits " bits " :Signed " signed))
+           :list (str " :A " (vars [(second t)]))
+           :tuple (str " :A " (vars (second t)))
+           :fn (str " :A " (vars (second t)) " :R " (vars (nth t 2)) " :Ad " (managed-adapter-name t nil nil))
+           :handle (str " :Res " (gq (second t)))
+           "")
+         ")))\n")))
+
+(defn go-managed-adapter
+  "An adapter between managed worlds as Go forms: its block's operations read one by one (go-adapter's way)."
+  ^String [op]
+  (let [{:keys [sig sym_name]} (attrs op)
+        ops (k/block-ops (block-of op))
+        x' (fn [v] (let [g (gv v)] (if (str/starts-with? g "a") (str "(aget a " (subs g 1) ")") g)))
+        side (fn [at] (name (:side at)))
+        line (fn [o]
+               (let [at (attrs o) v (when-let [r (first (nth o 1))] (gv r)) xs (nth o 3) t (:itype at)]
+                 (case (k/op-name o)
+                   bound.lift (str v " (.Lift " (side at) " op " (itype-var t) " " (x' (first xs)) ")")
+                   bound.lower (str v " (.Lower " (side at) " op " (itype-var t) " " (x' (first xs)) ")")
+                   bound.handle (case (:op at)
+                                  :get (str v " (.Obj (.-B j) op (assert Handle " (x' (first xs)) ") " (gq (:resource at)) ")")
+                                  :lend (str v " (.Lend (.-B j) op " (gq (:resource at)) " " (x' (first xs)) " 0 0)")
+                                  :new (str v " (.New (.-B j) " (gq (:resource at)) " " (x' (first xs)) " 0 0)"))
+                   bound.foreign-call (str (when v (str v " ")) "(.Apply j e to f (lit (slice any)" (apply str (map #(str " " (x' %)) xs)) "))")
+                   core.return nil)))
+        ret (first (nth (last ops) 3))
+        ;; without a result the call is the last operation, a statement
+        ls (vec (keep line (if ret ops (butlast (butlast ops)))))
+        stmt (when-not ret (line (last (butlast ops))))
+        sb (StringBuilder.)]
+    (.append sb (str "(go/func " sym_name " "
+                     (gq (str sym_name " is the adapter of " (k/pr-data sig) " between managed worlds; its operations the adapter units': "
+                              (str/join ", " (map #(let [at (attrs %)] (str (k/op-name %) (when (:itype at) (str " " (k/pr-data (:itype at)) " " (:side at)))
+                                                                           (when (:op at) (str " " (k/pr-data (:op at)) " " (:resource at)))))
+                                                  (butlast ops))) ".\n")) "\n"
+                     "  ^any [^{:tag (* Join)} j ^string op ^Managed from ^Managed to ^any f ^{:tag (slice any)} a]\n"
+                     "  (let [e (.Enter j op from to)]\n    (defer (.Leave j e))\n"))
+    (doseq [[i l] (map-indexed vector ls)]
+      (.append sb (str (if (zero? i) "    (let [" "          ") l (if (= i (dec (count ls))) "]\n" "\n"))))
+    (.append sb (str (when stmt (str "      " stmt "\n")) "      (return " (if ret (gv ret) "nil") (if (seq ls) "))))\n" ")))\n")))
+    (.toString sb)))
+
+(defn- go-join
+  "A boundary unit's calls between managed worlds as Go forms: its Join (the locks each holds, the managed resources' homes), the
+  table of its managed worlds' imports, the flat world's among them (Imports' and Invoke's), and of its exports (§36)."
+  ^String [b tn]
+  (let [worlds (by-name (:worlds b))
+        res (by-name (:resources b))
+        managed? (fn [w] (not (flat-world? (get worlds w))))
+        sb (StringBuilder.)
+        line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        vars (fn [ts] (str "(lit (slice (* Itype))" (apply str (map #(str " " (itype-var %)) ts)) ")"))
+        ims (:imports b)
+        mims (filter #(managed-import? worlds %) ims)
+        ;; a managed resource's drop, in each world an import hands its own handle to
+        drops (distinct (for [im mims t (nth (:sig im) 2) :when (= 'own (when (seq? t) (first t)))]
+                          {:r (second t) :from (:from im) :held (:held (:locks im)) :home (:world im)}))
+        held (fn [ls op] (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") ls)))]
+    (line "(go/method Join " (gq (str "Join joins the managed worlds ws at the unit's boundary (§36): the managed resources' homes, the managed worlds' imports "
+                                      "from each other and from the flat world, the flat world's exports.\n")))
+    (line "  ^{:tag (* Join)} [^{:tag (* " tn ")} x & ^{:tag (slice Managed)} ws]")
+    (line "  (let [j (NewJoin (.-B (.-W x)) (lit (slice string)" (apply str (map #(str " " (gq %)) (distinct (mapcat #(:held (:locks %)) mims)))) ") ws)]")
+    (doseq [r (:resources b) :when (managed? (:world r))] (line "    (.Declare j " (gq (:sym_name r)) " " (gq (:world r)) ")"))
+    (line "    (.Install j")
+    (line "      (lit (slice (* Import))")
+    (doseq [im ims :let [[_ ps rs] (:sig im) nm (:sym_name im) op (gq (str "bound.import " nm))]]
+      (line "        (addr (lit Import :Name " (gq nm) " :From " (gq (:from im)) " :World " (gq (:world im)) " :P " (vars ps) " :R " (vars rs)
+            (if (managed-import? worlds im) "" " :Flat true"))
+      (if (managed-import? worlds im)
+        (line "                :Call (fn [^{:tag (slice any)} a] :results [any] " (held (:held (:locks im)) op)
+              "(let [to (.World j " (gq (:world im)) ")] (return (" (:adapter im) " j " op " (.World j " (gq (:from im)) ") to (.Named to " op " " (gq nm) ") a))))))")
+        (line "                :Call (fn [^{:tag (slice any)} a] :results [any] (return (.Invoke x " (gq nm) " a)))))")))
+    (doseq [{:keys [r from held home]} drops :let [op (gq (str "bound.handle :drop " r)) t (list 'own r)]]
+      (line "        (addr (lit Import :Name " (gq (str "drop_" r)) " :From " (gq from) " :World " (gq home) " :P " (vars [t]))
+      (line "                :Call (fn [^{:tag (slice any)} a] :results [any] " (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") held))
+            "(let [w (.World j " (gq from) ")] (.DropManaged j " op " w (.World j " (gq home) ") (assert Handle (.Lift w " op " " (itype-var t) " (aget a 0))) "
+            (gq r) " " (gq (or (:drop (get res r)) "")) ")) (return nil))))"))
+    (.setLength sb (dec (.length sb))) (line ")")
+    (line "      (lit (slice (* Export))")
+    (doseq [ex (:exports b) :let [[_ ps rs] (:sig ex)]]
+      (line "        (addr (lit Export :Name " (gq (:sym_name ex)) " :World " (gq (:world ex)) " :P " (vars ps) " :R " (vars rs) " :Install (.-X_" (:sym_name ex) " x)))"))
+    (.setLength sb (dec (.length sb))) (line "))")
+    (line "    j))")
+    (.toString sb)))
+
+(defn- joined? "Whether boundary b joins managed worlds (§36)." [b] (boolean (some #(managed-import? (by-name (:worlds b)) %) (:imports b))))
+
+(defn- itypes "The interface types boundary b's joined calls name, each once, a type's parts before it." [b]
+  (when (joined? b)
+    (distinct (concat (mapcat (fn [x] (mapcat subtypes (concat (second (:sig x)) (nth (:sig x) 2)))) (concat (:imports b) (:exports b)))))))
+
 (defn- go-type-name "A boundary unit's Go type: its name capitalized." [nm] (str (str/upper-case (subs nm 0 1)) (subs nm 1)))
 
 (defn- method-param [t flat-res?]
@@ -499,7 +766,7 @@
         worlds (by-name (:worlds b))
         res (by-name (:resources b))
         flat-res? (fn [r] (flat-world? (get worlds (:world (get res r)))))
-        ims (:imports b)
+        ims (vec (remove #(managed-import? worlds %) (:imports b)))
         sb (StringBuilder.)
         line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
         bx "(.-B (.-W x))"]
@@ -512,8 +779,8 @@
     (line "  (let [x (addr (lit " tn " :W w :f (make (slice (* ci/Func)) " (count ims) ")))]")
     (doseq [l (:locks b)] (line "    (.DeclareLock (.-B w) " (gq (:sym_name l)) " " (:order l) ")"))
     (doseq [r (:resources b) :when (flat-res? (:sym_name r))] (line "    (.FlatResource w " (gq (:sym_name r)) " " (:size r) " " (gq (:drop r)) ")"))
-    ;; a managed world's recognizers of its panics (§20.12): si's, for a Scheme world
-    (when (some #(= :scheme (:crop %)) (:worlds b))
+    ;; a managed world's recognizers of its panics (§20.12): si's, for a Scheme world; joined worlds' are Join's (§36)
+    (when (and (not (joined? b)) (some #(= :scheme (:crop %)) (:worlds b)))
       (line "    (set! (.-Ends (.-B w)) scm/EndsProgram)")
       (line "    (set! (.-Escapes (.-B w)) scm/IsEscape)"))
     (doseq [[i im] (map-indexed vector ims)]
@@ -613,6 +880,9 @@
     (.setLength sb (dec (.length sb))) (line ")")
     (line "  (trap \"bound.import\" \"the boundary unit %s has no import %s\" " (gq (:name b)) " name)")
     (line "  (return nil))")
+    (when (joined? b)
+      (line "")
+      (.append sb (go-join b tn)))
     (.toString sb)))
 
 (defn adapters-text
@@ -632,7 +902,10 @@
     (line "  :imports [[ci \"arbace/ci\"]" (if (some (fn [b] (some #(= :scheme (:crop %)) (:worlds b))) bs) " [scm \"arbace/scm\"]" "") "])")
     (doseq [au aus op (:forms au) :let [nm (:sym_name (attrs op))] :when (.add seen nm)]
       (line "")
-      (.append sb (go-adapter op)))
+      (.append sb (if (= :managed (:dir (attrs op))) (go-managed-adapter op) (go-adapter op))))
+    (doseq [t (distinct (mapcat itypes bs))]
+      (line "")
+      (.append sb (go-itype t)))
     (doseq [b bs]
       (line "")
       (.append sb (go-unit b)))
@@ -641,16 +914,59 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a program: its units, its flat world, its generated texts
 
+(defn- side-dump "World w's :dump's text, nil without one." [root w]
+  (when (and (:dump w) (.exists (java.io.File. (str root "/" (:dump w))))) (slurp (str root "/" (:dump w)))))
+
+(defn- js-forms "A JavaScript side's dump (jsi's IR print of its :side) read: [HEADER JS.FUNC ...]." [text] (read-string (str "[" text "\n]")))
+
+(defn- side-bytes "World w's :side's bytes." ^bytes [root w] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str root "/" (:side w))))))
+
 (defn lower-side
-  "A managed world's side lowered onto the core (§20.12): its :dump (si's dumper's text of its :side) lowered by CR7
-  (arbace.kernel.scheme), its unit's :source {:crop :scheme :dump NAME}, NAME the program's; nil for a world without :dump."
+  "A managed world's side lowered onto the core (§20.12, §36.9): its :dump, si's dumper's text of its :side, lowered by CR7
+  (arbace.kernel.scheme; its unit's :source {:crop :scheme :dump NAME}, NAME the program's), or the native OCaml typer's Lambda of
+  it, by CR11 (arbace.kernel.ocaml; {:crop :ocaml :unit NAME}), or jsi's IR print of it, by CR11's JavaScript (arbace.kernel.js;
+  {:crop :js :unit NAME ...}, its :key the side's, §36.13 CR8-J13); nil for a world without :dump."
   [root nm w]
-  (when (and (= :scheme (:crop w)) (:dump w) (.exists (java.io.File. (str root "/" (:dump w)))))
-    (scheme/lower-dump (scheme/read-dump (slurp (str root "/" (:dump w)))) nm)))
+  (when-let [text (side-dump root w)]
+    (case (:crop w)
+      :scheme (scheme/lower-dump (scheme/read-dump text) nm)
+      :ocaml (ocaml/lower-dump (first (k/read-forms text)) nm)
+      :js (let [forms (js-forms text)]
+            (kjs/lower-unit (first forms) (jd/verify-unit (jd/read-table (str root "/test/js/dialect.edn")) forms) nm (side-bytes root w)))
+      nil)))
+
+(defn side-defs
+  "What managed world w's side defines for the boundary to find by name (§36.5): {NAME ARITY}, an arity nil when the definition is
+  no literal function: a Scheme program's globals (its dump's setg), the names an OCaml unit registers (caml_register_named_value
+  of a constant), a JavaScript script's function declarations (its top level's js.global-declare, each from its js.func's
+  :length, which stops at the first default or rest parameter, to its :params; no bound with a rest parameter or a use of arguments);
+  nil for a world without :dump."
+  [root w]
+  (when-let [text (side-dump root w)]
+    (let [is? (fn [x h] (and (seq? x) (= h (first x))))
+          nodes (tree-seq coll? seq (case (:crop w) :scheme (:units (scheme/read-dump text)) :js nil (k/read-forms text)))]
+      (case (:crop w)
+        :scheme (into {} (for [x nodes :when (and (is? x 'setg) (is? (second x) 'g))
+                               :let [f (nth x 2) c (when (and (is? f 'lam) (= 2 (count f))) (second f))]]
+                           [(second (second x)) (when (and c (false? (second c))) (first c))]))
+        :ocaml (into {} (for [x nodes :when (and (is? x 'prim) (= "caml_register_named_value" (second x)))
+                              :let [[c f] (nth x 2)] :when (and (is? c 'const) (is? (second c) 'immstring))]
+                          [(second (second c)) (when (is? f 'function) (count (nth f 2)))]))
+        ;; the script's function f0: its closures by result, its declaration's functions in its operands' order
+        :js (let [forms (js-forms text)
+                  attrs-of (fn [x] (second (drop-while #(not= :attrs %) x)))
+                  counts (fn [x] (let [{:keys [length params arguments]} (attrs-of x)]
+                                   {:min (or length 0) :max (if (or arguments (some #(is? % 'js.rest) (tree-seq coll? seq x))) Long/MAX_VALUE (or params 0))}))
+                  fns (into {} (for [x (rest forms)] [(:sym (attrs-of x)) (counts x)]))
+                  top (tree-seq coll? seq (second forms))
+                  clos (into {} (for [x top :when (is? x 'js.closure)] [(first (second x)) (:func (attrs-of x))]))
+                  gd (first (filter #(is? % 'js.global-declare) top))]
+              (into {} (map (fn [nm v] [nm (get fns (get clos v))]) (:functions (attrs-of gd)) (nth gd 2))))
+        nil))))
 
 (defn load-program
-  "Program p's units read, its boundary unit parsed, its flat world raised and split, its managed world's side lowered: {:us :b
-  :raised :wus :lowered :problems}."
+  "Program p's units read, its boundary unit parsed, its flat world raised and split, its managed worlds' sides lowered (by
+  crop) and what they define: {:us :b :raised :wus :lowered :defs :problems}."
   [root reg p]
   (let [text (slurp (str root "/" (:file p)))
         us (k/read-units text)
@@ -658,32 +974,35 @@
         b (when bu (parse bu))
         fw (first (filter flat-world? (:worlds b)))
         raised (when (:nodes fw) (raise-world root fw))
-        lowered (some #(lower-side root (:name p) %) (:worlds b))]
-    {:text text :us us :b b :raised raised :wus (when raised (world-units root raised)) :lowered lowered
+        lowered (into {} (for [w (:worlds b) :let [u (lower-side root (:name p) w)] :when u] [(:crop w) u]))
+        defs (into {} (for [w (:worlds b) :let [d (side-defs root w)] :when d] [(:sym_name w) d]))]
+    {:defs defs :text text :us us :b b :raised raised :wus (when raised (world-units root raised)) :lowered lowered
      :problems (vec (concat (for [u us pr (:problems u)] (str "a unit: " pr))
                             (when-not bu ["no boundary unit (a unit of :source {:crop :bound ...})"])
                             (when (and bu (not (:nodes fw))) ["its flat world names no :nodes"])))}))
 
 (defn regen-text
   "Program p's text as bound-gen writes it: every import's :decl-key its declaration's by-name key now; a flat world's unit the
-  text holds (:source {:crop :c :nodes NAME}) its program raised again; a managed world's side lowered again from its dump, the
-  program's last unit (:source {:crop :scheme :dump NAME})."
+  text holds (:source {:crop :c :nodes NAME}) its program raised again; the managed worlds' sides lowered again from their dumps, the
+  program's last units (:source {:crop :scheme :dump NAME}, {:crop :ocaml :unit NAME}, {:crop :js :unit NAME ...}). Each lone
+  surrogate (a JavaScript string's) written as its escape \\uXXXX, which UTF-8 cannot carry (arbace.kernel.js/escape-lone)."
   ^String [reg {:keys [us b raised wus lowered]}]
   (let [fix (fn [op] (if (= 'bound.import (k/op-name op))
                        (let [at (attrs op) dk (decl-key reg wus [:fn (:sym_name at)])]
                          (apply list (map (fn [x] (if (and (map? x) (contains? x :sym_name)) (cond-> x dk (assoc :decl-key dk)) x)) op)))
                        op))]
-    (apply str (concat
-                 (when (and raised (:keep (first (filter flat-world? (:worlds b)))) (not-any? #(= :c (:crop (src %))) us))
-                   [(k/print-unit raised)])
-                 (for [u us]
-                   (cond
-                     (and raised (= :c (:crop (src u)))) (k/print-unit raised)
-                     (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
-                     (and lowered (= :scheme (:crop (src u)))) (k/print-unit lowered)
-                     :else (k/print-unit u)))
-                 (when (and lowered (not-any? #(= :scheme (:crop (src %))) us))
-                   [(k/print-unit lowered)])))))
+    (kjs/escape-lone
+      (apply str (concat
+                   (when (and raised (:keep (first (filter flat-world? (:worlds b)))) (not-any? #(= :c (:crop (src %))) us))
+                     [(k/print-unit raised)])
+                   (for [u us]
+                     (cond
+                       (and raised (= :c (:crop (src u)))) (k/print-unit raised)
+                       (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
+                       (get lowered (:crop (src u))) (k/print-unit (get lowered (:crop (src u))))
+                       :else (k/print-unit u)))
+                   (for [c [:scheme :ocaml :js] :when (and (get lowered c) (not-any? #(= c (:crop (src %))) us))]
+                     (k/print-unit (get lowered c))))))))
 
 (defn gen-all "Every program loaded; the texts bound-gen writes: {PATH TEXT}." [root]
   (let [reg (enc/registry root)
@@ -712,23 +1031,23 @@
   round trip; then the static controls."
   [root]
   (let [reg (enc/registry root)
-        defs (defs-by-name root)
+        ops (defs-by-name root)
         gen (try (gen-all root) (catch Exception e {:error (.getMessage e)}))
         rows (java.util.ArrayList.)
         row (fn [nm ok d] (.add rows [nm (boolean ok) d]))
         loaded (atom {})]
     (doseq [p programs]
-      (let [{:keys [us b wus problems text] :as l} (load-program root reg p)
+      (let [{:keys [us b wus defs problems text] :as l} (load-program root reg p)
             _ (swap! loaded assoc (:name p) l)
-            bp (when b (boundary-problems reg b wus))
-            dp (defs-problems defs us)
-            ap (when b (defs-problems defs [(adapter-unit b)]))
+            bp (when b (boundary-problems reg b wus defs))
+            dp (defs-problems ops us)
+            ap (when b (defs-problems ops [(adapter-unit b)]))
             rt (enc/file-roundtrip reg (:file p) text)]
         (row (:file p) (and (empty? problems) (empty? bp) (empty? dp) (empty? ap))
              (if (seq (concat problems bp dp ap))
                (str/join "; " (take 4 (concat problems bp dp ap)))
                (str (count us) " unit(s); " (count (:imports b)) " import(s), " (count (:exports b)) " export(s), "
-                    (count (signatures b)) " signature(s); every declaration's key current, every lock balanced and in order")))
+                    (+ (count (signatures b)) (count (managed-signatures b))) " signature(s); every declaration's key current, every lock balanced and in order")))
         (row (str (:file p) " (CR6)") (:ok rt) (str (:note rt) "; " (:text-bytes rt) " bytes of text, " (:enc-bytes rt) " encoded"))
         ;; the adapter unit too: it alone holds bound.handle :adopt and a flat resource's :lend (review 798 L3)
         (let [af (adapters-core (:name p))
@@ -753,9 +1072,27 @@
             :when sw]
       (let [[v why st] (scheme/judge root (slurp (str root "/" (:dump sw))) (:name p))]
         (row (str (:dump sw) " (CR7)") (= v :pass) (str (name v) ": " why (when st (str " " (k/pr-data st)))))))
+    ;; an OCaml side's Lambda through CR11's judge (§23.5): lowered, printed, read back, lifted, the dump's form
+    (doseq [p programs
+            :let [{:keys [b]} (get @loaded (:name p))
+                  ow (first (filter #(and (= :ocaml (:crop %)) (:dump %)) (:worlds b)))]
+            :when ow]
+      (let [[v c d] (ocaml/judge-dump (ocaml/defs root) (:name p) (slurp (str root "/" (:dump ow))))]
+        (row (str (:dump ow) " (CR11)") (= v :pass) (str (name v) (when c (str " " (k/pr-data c))) (when d (str ": " d))))))
+    ;; a JavaScript side's IR through CR11's JavaScript judge (§29.4, §36.13): lowered, printed, read back, lifted to the IR's
+    ;; bytes, its key the side's; run as a script (sloppy, strict by its own directive when it has one)
+    (doseq [p programs
+            :let [{:keys [b]} (get @loaded (:name p))
+                  jw (first (filter #(and (= :js (:crop %)) (:dump %)) (:worlds b)))]
+            :when jw]
+      (let [src (side-bytes root jw)
+            [v c d] (kjs/judge-ir (jd/read-table (str root "/test/js/dialect.edn")) (kjs/defs root) (:name p) (slurp (str root "/" (:dump jw))) src "sloppy")]
+        (row (str (:dump jw) " (CR11's JavaScript)") (= v :pass) (str (name v) (when c (str " " (k/pr-data c))) (when d (str ": " d))))))
     (let [{bz-us :us bz-wus :wus} (get @loaded "bzip2")
           {mx-us :us mx-wus :wus} (get @loaded "mixed")
           {cx-us :us cx-wus :wus} (get @loaded "cross")
+          {du-us :us du-wus :wus du-defs :defs} (get @loaded "duo")
+          {tr-us :us tr-wus :wus tr-defs :defs} (get @loaded "trio")
           probs (fn [us wus] (boundary-problems reg (parse (boundary-unit us)) wus))
           control (fn [nm ps expect]
                     (row (str "control " nm) (boolean (some #(str/includes? % expect) ps))
@@ -802,6 +1139,36 @@
       (control "cross-own-export-param"
                (probs (swap-op cx-us 'bound.export "scm_report" #(assoc % :sig '(fn [(own "acc")] [s64]) :adapter "exp_oacc__s64")) cx-wus)
                "(own \"acc\") as an export's parameter: not lowered at this stage")
+      ;; duo (§36.9): between managed worlds, a callee neither world has, one of another arity, a type not built, handles the
+      ;; wrong way, another signature's adapter, a lock not held to
+      (doseq [[nm im f expect]
+              [["duo-no-callee" "ml_kept" #(assoc % :sym_name "ml_lost") "bound.import ml_lost: the world ocaml defines no ml_lost"]
+               ["duo-arity" "scm_tally_add" #(assoc % :sig '(fn [(borrow "tally")] [s64]) :adapter "man_ocaml_scheme_btally__s64")
+                "its signature has 1 parameters, scheme's scm_tally_add takes 2"]
+               ["duo-arity-curried" "ml_div" #(assoc % :sig '(fn [s64] [s64]) :adapter "man_s64__s64")
+                "its signature has 1 parameters, ocaml's ml_div takes 2"]
+               ["duo-not-built" "ml_raw" #(assoc % :sig '(fn [s64] [(option string)])) "(option string): not built between managed worlds"]
+               ["duo-u64" "ml_kept" #(assoc % :sig '(fn [u64] [s64])) "u64: not built between managed worlds"]
+               ["duo-inner-handle" "ml_counter" #(assoc % :sig '(fn [s64] [(list (own "counter"))])) "(own \"counter\"): a handle inside another type"]
+               ["duo-borrow-result" "ml_counter" #(assoc % :sig '(fn [s64] [(borrow "counter")])) "(borrow \"counter\") as a result: a borrow lives for the call that lent it"]
+               ["duo-foreign-own" "ml_counter" #(assoc % :sig '(fn [s64] [(own "tally")])) "tally is a resource of scheme, which ocaml cannot hand out"]
+               ["duo-wrong-adapter" "ml_div" #(assoc % :adapter "man_s64__s64") "bound.import ml_div: its :adapter is man_s64__s64, its signature's man_s64_s64__s64"]
+               ["duo-lock" "ml_div" #(assoc-in % [:locks :enter] [[:acquire "managed/baton"]]) "acquires lock managed/baton, already held"]]]
+        (control nm (boundary-problems reg (parse (boundary-unit (swap-op du-us 'bound.import im f))) du-wus du-defs) expect))
+      ;; trio (§36.13): a function JavaScript's script does not declare, one of another length
+      (doseq [[nm im f expect]
+              [["trio-no-callee" "js_square" #(assoc % :sym_name "js_lost") "bound.import js_lost: the world js defines no js_lost"]
+               ["trio-arity" "js_apply" #(assoc % :sig '(fn [(fn [s64] [s64])] [s64]) :adapter "man_F1_s64_s64__s64")
+                "its signature has 1 parameters, js's js_apply takes 2"]]]
+        (control nm (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im f))) tr-wus tr-defs) expect))
+      ;; the counts a function takes that is no program's (arity.js): a default parameter given and left, a rest parameter; too many, too few
+      (let [defs (update tr-defs "js" merge (side-defs root {:crop :js :dump "test/core/bound/arity.jsir"}))
+            probs (fn [im nm] (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im #(assoc % :sym_name nm)))) tr-wus defs))]
+        (doseq [[im nm] [["js_rethrow" "js_default"] ["js_apply" "js_default"] ["js_rethrow" "js_rest"] ["js_apply" "js_rest"]]]
+          (let [ps (probs im nm)] (row (str "trio " nm " at " im "'s signature") (empty? ps) (or (first ps) "taken"))))
+        (control "trio-too-many" (probs "js_apply" "js_optional") "its signature has 2 parameters, js's js_optional takes 0 to 1")
+        (control "trio-default-few" (probs "js_main" "js_default") "its signature has 0 parameters, js's js_default takes 1 to 2")
+        (control "trio-rest-few" (probs "js_main" "js_rest") "its signature has 0 parameters, js's js_rest takes 1 or more"))
       (let [sw (first (filter #(= :scheme (:crop %)) (:worlds (parse (boundary-unit cx-us)))))
             dump (slurp (str root "/" (:dump sw)))
             dump' (str/replace dump "\"41\"" "\"40\"")

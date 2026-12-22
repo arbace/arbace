@@ -21,9 +21,22 @@
 #           an internal failure, status 70, never the refusal), a side left to its reference machine (fallback-c,
 #           fallback-scheme: counted), and the runtime's controls (a handle crossing the wrong way, the locks misused, a
 #           longjmp to a returned frame, adoptions refused, a drop outside its locks, the leak check)
+#   duo     test/core/bound/duo.core (§36), Scheme and OCaml calling each other, C the third world, as one core program: its
+#           sources (duo.scm's dump, duo.c's nodes, duo.ml's Lambda by the native typer against duo-stdlib) byte for byte; the
+#           core run (CR7's, CR11's and CR3's evaluators) and the composed one (si, oi's compiler, ci), each the hand-written
+#           test/core/bound/duo.expect's (stdout, stderr, status, refused kinds), 0 fallbacks, no handle live; the negative
+#           controls, each found: an escape and a re-entry let through, another depth limit, an adapter's arguments swapped, a
+#           side left to its reference machine (counted); the runtime's (cycles collected and held, the lock, the threads)
+#   trio    test/core/bound/trio.core (§36.13), duo's worlds and JavaScript's, which calls Scheme, OCaml and C, each calling it
+#           back: its sources (trio.scm's dump and trio.js's IR by boundrun trio-dump, trio.c's nodes, trio.ml's Lambda) byte for
+#           byte; the core run (CR7's, CR11's and CR3's evaluators, JavaScript's lowered unit attached by corejs) and the
+#           composed one (si, oi's compiler, ci, jsi's machine), each the hand-written test/core/bound/trio.expect's, 0
+#           fallbacks, no handle live; duo's negative controls and fallback-js; the runtime's (a cycle through JavaScript
+#           collected, the lock, another agent, a cyclic array lifted, an exit carried through JavaScript's frames)
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
-# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross]...   (default bzip2, mixed and sources: cross's run is a
-# step designed, not added, doc/core/SPEC.md §20.12)
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio]...   (default bzip2, mixed and sources; the gate's
+# core-bound names every part, the worlds included, doc/core/SPEC.md §37.2 CS3). Whatever the parts, the worlds ($bound_worlds)
+# and test/core/bound/*.expect are held to each other first: a world without its .expect, or an .expect without its part, fails.
 # Exit status: 0 when every case holds and every control is refused with its message.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -36,6 +49,20 @@ run=$out/boundrun
 # the caller's CORE_BOUND_* never reaches a run of the sample's (review 798): each run's env drops them all
 clean=(); for v in $(compgen -e | grep '^CORE_BOUND_' || true); do clean+=(-u "$v"); done
 parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(bzip2 mixed sources)
+# the worlds: the parts judged against a hand-written expectation test/core/bound/NAME.expect (core-steps-1222's P5)
+bound_worlds="cross duo trio"
+# bound_worlds_whole DIR WORLDS: every world of WORLDS has its DIR/NAME.expect and every DIR/*.expect is a world's; 1 naming each
+# that is not (a world without its expectation is not judged, an expectation without its part is never run)
+bound_worlds_whole() {
+  local d=$1 w f bad=0
+  for w in $2; do [ -f "$d/$w.expect" ] || { echo "   FAIL bound-sample: the world $w has no ${d#$root/}/$w.expect"; bad=1; }; done
+  for f in "$d"/*.expect; do
+    [ -e "$f" ] || continue; w=${f##*/}; w=${w%.expect}
+    [[ " $2 " == *" $w "* ]] || { echo "   FAIL bound-sample: ${d#$root/}/$w.expect has no part $w"; bad=1; }
+  done
+  return $bad
+}
+bound_worlds_whole "$root/test/core/bound" "$bound_worlds" || exit 1
 rc=0
 for p in "${parts[@]}"; do
   case $p in
@@ -127,7 +154,83 @@ for p in "${parts[@]}"; do
       env "${clean[@]}" "$run" cross "$b/cross.core" core --controls < /dev/null 2> /dev/null | grep '^   ' > "$cw/controls.out"
       cat "$cw/controls.out"
       [ "$(grep -c '^   ok' "$cw/controls.out")" = 9 ] && ! grep -q '^   FAIL' "$cw/controls.out" || rc=1 ;;
-    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross)" >&2; exit 2 ;;
+    duo)
+      echo "bound-sample duo: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound dw=$out/duo; rm -rf "$dw"; mkdir -p "$dw"
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      # NAME CMD: a source's committed text made again
+      same() { cmp -s "$dw/$1" "$b/$1" && ok "$1 made again from its source: byte for byte" || bad "$1 is not its source's ($dw/$1, $dw/$1.log)"; }
+      env "${clean[@]}" "$run" duo-dump "$b/duo.core" "$dw/duo.dump" > "$dw/duo.dump.log" 2>&1; same duo.dump
+      (cd "$b" && CI_NO_MUSL=1 "$root/bin/ci" nodes duo.c -o "$dw/duo.nodes") > "$dw/duo.nodes.log" 2>&1; same duo.nodes
+      (. "$root/bin/lib/tools.bash"; cd "$b" && arbace_tool -m arbace.repr.ocaml.typer lambda --simplify --stdlib duo-stdlib --file duo.ml duo.ml) \
+        > "$dw/duo.ae" 2> "$dw/duo.ae.log"; same duo.ae
+      env "${clean[@]}" "$run" expect "$b/duo.expect" "$dw" || bad "duo.expect unread"
+      # one run: NAME MODE [VAR=VALUE]
+      drun() { local nm=$1 mode=$2; shift 2
+        env "${clean[@]}" "$@" "$run" duo "$b/duo.core" "$mode" --facts "$dw/$nm.facts" > "$dw/$nm.out" 2> "$dw/$nm.err" < /dev/null
+        echo $? > "$dw/$nm.status"; }
+      dfact() { sed -n "s/^$2 //p" "$dw/$1.facts" 2> /dev/null; }
+      dexpected() { cmp -s "$dw/$1.out" "$dw/expect.out" && cmp -s "$dw/$1.err" "$dw/expect.err" \
+                    && [ "$(cat "$dw/$1.status")" = "$(cat "$dw/expect.status")" ] && [ "$(dfact "$1" refused)" = "$(cat "$dw/expect.refused")" ]; }
+      for m in core composed; do
+        drun $m $m
+        if dexpected $m && [ "$(dfact $m fallbacks)" = 0 ] && [ "$(dfact $m handles-live)" = 0 ]; then
+          ok "duo $m ($(dfact $m scheme); $(dfact $m ocaml); $(dfact $m c)): duo.expect's stdout ($(wc -l < "$dw/$m.out") lines), stderr, status $(cat "$dw/$m.status") and refused kinds ($(dfact $m refused)); 0 fallbacks, no handle live"
+        else bad "duo $m: status $(cat "$dw/$m.status"), fallbacks $(dfact $m fallbacks), handles live $(dfact $m handles-live), refused $(dfact $m refused): $(diff "$dw/expect.out" "$dw/$m.out" | grep '^[<>]' | head -1) ($dw)"; fi
+      done
+      for c in pass-escape pass-reentry depth-20 swap-args; do
+        drun "$c" core CORE_BOUND_CONTROL=$c
+        if ! dexpected "$c"; then ok "control $c: found, the run is not duo.expect's (status $(cat "$dw/$c.status"), refused $(dfact "$c" refused)): $(diff "$dw/expect.out" "$dw/$c.out" | grep '^>' | head -1 | cut -c1-160)"
+        else bad "control $c: not found, the run as duo.expect's"; fi
+      done
+      for c in fallback-c fallback-scheme fallback-ocaml; do
+        drun "$c" core CORE_BOUND_CONTROL=$c
+        f=$(dfact "$c" fallbacks)
+        if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$dw/$c.out" "$dw/expect.out" && echo "the same" || echo "other"))"
+        else bad "control $c: not counted"; fi
+      done
+      env "${clean[@]}" "$run" duo "$b/duo.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$dw/controls.out"
+      cat "$dw/controls.out"
+      [ "$(grep -c '^   ok' "$dw/controls.out")" = 8 ] && ! grep -q '^   FAIL' "$dw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$dw/controls.out") of 8 hold"; } ;;
+    trio)
+      echo "bound-sample trio: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound tw=$out/trio; rm -rf "$tw"; mkdir -p "$tw"
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      same() { cmp -s "$tw/$1" "$b/$1" && ok "$1 made again from its source: byte for byte" || bad "$1 is not its source's ($tw/$1, $tw/$1.log)"; }
+      env "${clean[@]}" "$run" trio-dump "$b/trio.core" "$tw/trio.dump" "$tw/trio.jsir" > "$tw/trio.dump.log" 2>&1; same trio.dump; same trio.jsir
+      (cd "$b" && CI_NO_MUSL=1 "$root/bin/ci" nodes trio.c -o "$tw/trio.nodes") > "$tw/trio.nodes.log" 2>&1; same trio.nodes
+      (. "$root/bin/lib/tools.bash"; cd "$b" && arbace_tool -m arbace.repr.ocaml.typer lambda --simplify --stdlib duo-stdlib --file trio.ml trio.ml) \
+        > "$tw/trio.ae" 2> "$tw/trio.ae.log"; same trio.ae
+      env "${clean[@]}" "$run" expect "$b/trio.expect" "$tw" || bad "trio.expect unread"
+      trun() { local nm=$1 mode=$2; shift 2
+        env "${clean[@]}" "$@" "$run" trio "$b/trio.core" "$mode" --facts "$tw/$nm.facts" > "$tw/$nm.out" 2> "$tw/$nm.err" < /dev/null
+        echo $? > "$tw/$nm.status"; }
+      tfact() { sed -n "s/^$2 //p" "$tw/$1.facts" 2> /dev/null; }
+      texpected() { cmp -s "$tw/$1.out" "$tw/expect.out" && cmp -s "$tw/$1.err" "$tw/expect.err" \
+                    && [ "$(cat "$tw/$1.status")" = "$(cat "$tw/expect.status")" ] && [ "$(tfact "$1" refused)" = "$(cat "$tw/expect.refused")" ]; }
+      for m in core composed; do
+        trun $m $m
+        if texpected $m && [ "$(tfact $m fallbacks)" = 0 ] && [ "$(tfact $m handles-live)" = 0 ]; then
+          ok "trio $m ($(tfact $m js); $(tfact $m scheme); $(tfact $m ocaml); $(tfact $m c)): trio.expect's stdout ($(wc -l < "$tw/$m.out") lines), stderr, status $(cat "$tw/$m.status") and refused kinds ($(tfact $m refused)); 0 fallbacks, no handle live"
+        else bad "trio $m: status $(cat "$tw/$m.status"), fallbacks $(tfact $m fallbacks), handles live $(tfact $m handles-live), refused $(tfact $m refused): $(diff "$tw/expect.out" "$tw/$m.out" | grep '^[<>]' | head -1) ($tw)"; fi
+      done
+      for c in pass-escape pass-reentry depth-20 swap-args; do
+        trun "$c" core CORE_BOUND_CONTROL=$c
+        if ! texpected "$c"; then ok "control $c: found, the run is not trio.expect's (status $(cat "$tw/$c.status"), refused $(tfact "$c" refused)): $(diff "$tw/expect.out" "$tw/$c.out" | grep '^>' | head -1 | cut -c1-160)"
+        else bad "control $c: not found, the run as trio.expect's"; fi
+      done
+      for c in fallback-c fallback-scheme fallback-ocaml fallback-js; do
+        trun "$c" core CORE_BOUND_CONTROL=$c
+        f=$(tfact "$c" fallbacks)
+        if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$tw/$c.out" "$tw/expect.out" && echo "the same" || echo "other"))"
+        else bad "control $c: not counted"; fi
+      done
+      env "${clean[@]}" "$run" trio "$b/trio.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$tw/controls.out"
+      cat "$tw/controls.out"
+      [ "$(grep -c '^   ok' "$tw/controls.out")" = 6 ] && ! grep -q '^   FAIL' "$tw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$tw/controls.out") of 6 hold"; } ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio)" >&2; exit 2 ;;
   esac
 done
 [ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"

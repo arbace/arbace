@@ -1,0 +1,171 @@
+(ns arbace.kernel.native.regs
+  "The register allocator's plan (cr12-regs-1222, CR12-P61 (b); doc/core/BACKEND-PILOT.md §30), for both ISAs: which values of a
+  function are held in a register from the operation that makes them to the one that reads them, and which slots each loop keeps
+  in registers. It reads the function's operations and gives data; arbace.kernel.native emits by it, and what a register is
+  called is the ISA's.
+
+  A mapping is {:i {SLOT REG} :f {SLOT REG} :wi #{SLOT} :wf #{SLOT}}: the integer and the float slots in registers, and those of
+  them the region may have written (whose register, not whose slot, has the value). nil is no mapping."
+  (:require [arbace.kernel :as k])
+  (:import (java.util IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(defn- region-ops [r] (when-let [b (second r)] (k/block-ops b)))
+(defn- regions [o] (:regions (k/op-opts o)))
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+
+(defn- walk [rs] (mapcat (fn [r] (mapcat (fn [o] (cons o (walk (regions o)))) (region-ops r))) rs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; step 1: the values held within a block
+
+(def ^:private condition-ops "The control operations whose first operand is a condition or a switch's value." '#{scf.if scf.and scf.or scf.elvis scf.switch})
+(def ^:private yielding-ops "The operations a region's yield gives its value to." '#{scf.if scf.and scf.or scf.elvis scf.seq scf.stmt-expr scf.loop})
+
+(defn uses "The values the regions rs read, each with how often." [rs] (frequencies (mapcat #(nth % 3) (walk rs))))
+
+(defn held
+  "The values of the regions rs that may stay in a register: made by a held-op? operation, read once (uses), in the same block, by
+  such an operation, as a control operation's condition (an integer), or by the yield that ends the block."
+  [rs uses held-op? int?]
+  (let [out (volatile! #{})]
+    (letfn [(visit [rs parent]
+              (doseq [r rs]
+                (let [ops (vec (region-ops r))
+                      user (into {} (for [o ops a (nth o 3)] [a o]))]
+                  (doseq [o ops]
+                    (visit (regions o) o)
+                    (let [[v] (nth o 1) u (when v (user v))]
+                      (when (and u (= 1 (uses v)) (held-op? o)
+                                 (or (held-op? u)
+                                     (and (condition-ops (k/op-name u)) (int? o) (= v (first (nth u 3))))
+                                     (and (= 'scf.yield (k/op-name u)) (identical? u (peek ops)) parent (yielding-ops (k/op-name parent)))))
+                        (vswap! out conj v)))))))]
+      (visit rs nil))
+    @out))
+
+(defn steady
+  "Of the held values, those that copy a variable (reads-of: an operation -> the slot it copies, [CLASS SLOT], or nil) nothing writes
+  (writes-of: an operation -> its [CLASS SLOT]s) before the value's use: the variable's register is the value's too (G7)."
+  [rs held reads-of writes-of]
+  (let [out (volatile! #{})]
+    (letfn [(visit [rs]
+              (doseq [r rs]
+                (let [ops (vec (region-ops r))]
+                  (doseq [[i o] (map-indexed vector ops)]
+                    (visit (regions o))
+                    (let [[v] (nth o 1) s (when (and v (held v)) (reads-of o))]
+                      (when s
+                        (let [between (take-while (fn [u] (not-any? #(= v %) (nth u 3))) (subvec ops (inc (long i))))]
+                          (when-not (some #(= s %) (mapcat writes-of (mapcat (fn [u] (cons u (walk (regions u)))) between)))
+                            (vswap! out conj v)))))))))]
+      (visit rs))
+    @out))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; step 2: a mapping a loop
+
+(def ^:private turns "How many times a loop inside a region is taken to run at a turn of the one around it." 8)
+(def ^:private max-level "The deepest level counted." 6)
+(def ^:private powers (vec (take (inc (long max-level)) (iterate #(* (long turns) (long %)) 1))))
+
+(defn- jumps
+  "The label codes the operation o may jump to: a goto's, a switch's cases' and default's."
+  [o lng]
+  (let [as (attrs o)]
+    (case (str (k/op-name o))
+      "cf.br" (let [c (lng (:label as))] (when (>= c 16) [c]))
+      "scf.switch" (filter #(>= (long %) 16) (cons (lng (:default as 0)) (map #(lng (nth % 2)) (:cases as))))
+      nil)))
+
+(defn- weights
+  "What the region rs's operations do to slots: {:n {[CLASS SLOT] ACCESSES} :w #{[CLASS SLOT]} :calls C}, an access or a call in a
+  loop inside counted turns times for each level, a loop of jumps (depth-of: an operation -> how many are around it in the region)
+  as one of scf's. A call (away?) reads and writes the frame itself: it saves nothing, and costs."
+  [rs slots-of away? depth-of]
+  (let [n (volatile! {}) w (volatile! #{}) calls (volatile! 0)]
+    (letfn [(visit [rs ^long level]
+              (doseq [r rs o (region-ops r)]
+                (let [{:keys [reads writes]} (slots-of o)
+                      f (long (nth powers (min max-level (+ level (long (depth-of o))))))]
+                  (vswap! w into writes)
+                  (if (away? o)
+                    (vswap! calls + f)
+                    (doseq [s (concat reads writes)] (vswap! n update s (fnil + 0) f)))
+                  (visit (regions o) (if (= 'scf.loop (k/op-name o)) (inc level) level)))))]
+      (visit rs 0))
+    {:n @n :w @w :calls @calls}))
+
+(defn- assign
+  "The slots ss (heaviest first) in the registers rs: one the mapping outer has already keeps its register."
+  [ss rs outer]
+  (let [ss (vec ss) allowed (set rs)
+        kept (into {} (for [s ss :let [r (get outer s)] :when (and r (allowed r))] [s r]))
+        left (remove (set (vals kept)) rs)]
+    (into kept (map vector (remove kept ss) left))))
+
+(defn- choose
+  "The mapping of the region rs, taken to run times at each entry (a loop turns, a function's body once), inside the mapping outer. A
+  slot's gain is its accesses, times each, less a load and a store at the region's edges (none for one the outer mapping holds) and
+  around each call."
+  [rs ^long times depth-of outer {:keys [slots-of away? int leaf float share reach]}]
+  (let [{:keys [n w ^long calls]} (weights rs slots-of away? depth-of)
+        pick (fn [cls om]
+               (->> (for [[[c s] ^long a] n :when (and (= c cls) (or (nil? reach) (< (long s) (long reach))))
+                          :let [k (if (w [c s]) 2 1)
+                                g (- (* times a) (* times calls k) (if (get om s) 0 k))]
+                          :when (pos? g)]
+                      [(- g) s])
+                    sort (map second)))
+        ints (if (zero? calls) (into (vec leaf) int) int)
+        im (pick :i (:i outer)) fm (pick :f (:f outer))
+        i (assign (take (count ints) im) ints (:i outer))
+        f (assign (take (count float) fm) float (:f outer))
+        i (if (and share (> (count i) 1)) (assoc i (second (keys i)) (val (first i))) i)
+        ;; written here, or before by the outer region and still only in the register
+        dirty (fn [cls m om wo] (set (filter #(or (w [cls %]) (and (wo %) (= (get m %) (get om %)))) (keys m))))]
+    (when (or (seq i) (seq f))
+      {:i i :f f :wi (dirty :i i (:i outer) (or (:wi outer) #{})) :wf (dirty :f f (:f outer) (or (:wf outer) #{}))})))
+
+(defn plan
+  "The function's mappings: {:body MAPPING :loops IdentityHashMap (a loop's operation -> its mapping) :labels {CODE MAPPING} :back
+  #{CODE}}, :body the whole body's when it has a loop of jumps outside every scf.loop (what LLVM's crops raise), a label's the
+  mapping where it stands, :back the labels a jump goes back to. opts: :slots-of (an operation -> {:reads :writes}, each [CLASS
+  SLOT]), :away? (whether an operation runs with every slot in the frame: a call, a wide one), :lng, the ISA's :int, :leaf (one
+  more integer register where the region has no call) and :float, :share (a control: two slots one register).
+  A loop with a label that something outside it jumps to has the mapping around it, and a function with a computed goto or a
+  setjmp none at all."
+  [rs {:keys [lng] :as opts}]
+  (let [ops (vec (walk rs))
+        at (IdentityHashMap.)
+        _ (doseq [[i o] (map-indexed vector ops)] (.put at o i))
+        end (fn [o] (+ 1 (long (.get at o)) (count (walk (regions o)))))
+        label-at (into {} (for [o ops :when (= 'cf.label (k/op-name o))] [(lng (:label (attrs o))) (.get at o)]))
+        jumped (vec (for [o ops c (jumps o lng)] [(long (.get at o)) c]))
+        closed? (fn [o] (let [a (long (.get at o)) b (long (end o)) in? #(< a (long %) b)]
+                          (every? (fn [[from c]] (or (in? from) (not (in? (label-at c -1))))) jumped)))
+        ;; the loops of jumps, by label: from it to the last jump back to it; how many are around each operation
+        ranges (reduce (fn [m [from c]] (let [lo (long (label-at c Long/MAX_VALUE))] (if (<= lo (long from)) (update m lo #(max (long (or % 0)) (long from))) m)))
+                       {} jumped)
+        depths (let [^longs d (long-array (+ 2 (count ops)))]
+                 (doseq [[lo hi] ranges] (aset d lo (inc (aget d lo))) (aset d (inc (long hi)) (dec (aget d (inc (long hi))))))
+                 (vec (reductions + d)))
+        depth (fn [o] (long (nth depths (long (.get at o)))))
+        in-loop? (fn [p] (some (fn [o] (and (= 'scf.loop (k/op-name o)) (< (long (.get at o)) (long p) (long (end o))))) ops))
+        loops (IdentityHashMap.)
+        body (volatile! nil)
+        labels (volatile! {})]
+    (when-not (some #('#{cf.indirect-br dc.prompt dc.capture} (k/op-name %)) ops)
+      (letfn [(visit [rs m]
+                (doseq [r rs o (region-ops r)]
+                  (case (str (k/op-name o))
+                    "scf.loop" (let [m1 (if (closed? o) (choose (regions o) turns #(max 0 (- (long (depth %)) (long (depth o)))) m opts) m)]
+                                 (.put loops o m1)
+                                 (visit (regions o) m1))
+                    "cf.label" (vswap! labels assoc (lng (:label (attrs o))) m)
+                    (visit (regions o) m))))]
+        (vreset! body (when (some #(not (in-loop? (key %))) ranges) (choose rs 1 depth nil opts)))
+        (visit rs @body)))
+    {:body @body :loops loops :labels @labels
+     :back (set (for [[from c] jumped :when (< (long (label-at c Long/MAX_VALUE)) (long from))] c))}))
