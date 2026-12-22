@@ -59,8 +59,9 @@
 #                                         every program of C's run corpora built and raised (as c's), its unit run on the
 #                                         evaluator and its node program on ci: equal status, output and fault line; ci's run
 #                                         against gcc's record beside it; each difference classed with its evidence in
-#                                         test/core/flat-divergences.edn (an unclassed one fails the run);
-#                                         test/core/kernel/flat-results.edn (--record).
+#                                         test/core/flat-divergences.edn (an unclassed one fails the run); a
+#                                         whole run held to test/core/kernel/flat-results.edn, all of it (--record writes
+#                                         it); no program judged, or a units' run that died, fails.
 #                                         CORE_KERNEL_THREADS (default 2: the raising), CORE_KERNEL_JOBS (default 4: the
 #                                         runs), GOMEMLIMIT (default 3GiB)
 #        bin/core-kernel flat-compile-sample
@@ -386,6 +387,11 @@
 #                                         the core's own Java classes (SPEC.md §24.22 to §24.25, arbace.kernel.javaklass) beside
 #                                         interp's, member by member; their controls; a program from its units alone
 #                                         (bin/lib/core/java-klass)
+#        bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes]]
+#                                         Java compiled from the core (SPEC.md §24.26, §24.27, arbace.kernel.javaemit): each body's Go
+#                                         forms beside arbace.j2g's in a normal form, the differences recorded; its controls; j2g's run
+#                                         over a small world with the core's bodies in place of its own
+#                                         (bin/lib/core/java-emit)
 #        bin/core-kernel wasm-sample      CR11's Wasm round trip (SPEC.md §22, arbace.kernel.wasm): the instruction table (each
 #                                         instruction its own operation and attributes), test/core/kernel/wasm-sample.wast's
 #                                         first module lowered to wasm-sample.core byte for byte, each of its modules judged
@@ -396,8 +402,9 @@
 #                                         every Nth script), each module of their commands judged as wasm-sample judges one; rows
 #                                         in $work/wasm/rows.tsv (ID RESULT CLASS MS DETAIL), the operations' census beside them;
 #                                         every refusal counted and classed; --record (the whole testsuite only) writes
-#                                         test/core/kernel/wasm-results.edn, else the run is judged against it when it exists:
-#                                         no recorded pass may fail. GOMEMLIMIT (default 2GiB)
+#                                         test/core/kernel/wasm-results.edn; the whole testsuite is held to it, all of it,
+#                                         the refused counts included, and fails without it; a part (--only, --step) is judged
+#                                         against it when it exists: no recorded pass may fail. GOMEMLIMIT (default 2GiB)
 #        bin/core-kernel wasm --run [--only LIST] [--step N] [--from K] [--record]
 #                                         CR11's slice 2 (SPEC.md §22.6, bin/lib/core/wasm-run): the scripts (every Nth from the
 #                                         Kth) planned as bin/wai check plans them, every module lowered into a unit, each script
@@ -780,8 +787,22 @@ pass_units() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.passes run-list "$root" "$1/nodes" "$1/passed.list" --passes "$2") > "$1/passes.log" \
     || { echo "core-kernel --passes $2: failed at the unit after $(tail -1 "$1/passes.log")" >&2; return 1; }
 }
+# flat_units_whole FW: the units' run left a row for every program of FW/list.tsv, and the list is not empty; 1 naming which
+# when not (core-steps-1222's P1: a units run that died left no units.tsv, and an empty flat.tsv judged 0 programs as passed).
+# Its status is not asked: it is 1 whenever a program is not built, which the record judges (flat-results.edn's :not-built-ids)
+flat_units_whole() {
+  local fw=$1 n u
+  n=$(grep -c . "$fw/list.tsv" 2> /dev/null); n=${n:-0}
+  [ "$n" -gt 0 ] || { echo "   FAIL core.kernel flat: no program listed ($fw/list.tsv)"; return 1; }
+  [ -f "$fw/units.tsv" ] || { echo "   FAIL core.kernel flat: the units' run left no $fw/units.tsv (it died)"; return 1; }
+  u=$(grep -c . "$fw/units.tsv")
+  [ "$u" = "$n" ] || { echo "   FAIL core.kernel flat: $u units' rows for $n programs listed ($fw/units.tsv)"; return 1; }
+}
+
+flat_corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+
 run_flat() {
-  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local corpora=$flat_corpora
   local record= only= passes= fw t0
   while [ $# -gt 0 ]; do
     case $1 in
@@ -798,6 +819,7 @@ run_flat() {
   fw=$work/flat; c_list "$fw" "$corpora" "$only" || return 1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  flat_units_whole "$fw" || return 1
   [ -z "$passes" ] || pass_units "$fw" "$passes" || return 1
   . "$root/bin/lib/ci/budget.bash"
   awk -F'\t' '$2 != "ok" { printf "%s\tnot-built\t\t\t\t\t\t\t\t%s\n", $1, $2 }' "$fw/units.tsv" > "$fw/rows.tsv"
@@ -806,7 +828,9 @@ run_flat() {
   # the rows in the list's order
   awk -F'\t' 'NR == FNR { row[$1] = $0; next } ($1 in row) { print row[$1] }' "$fw/rows.tsv" "$fw/units.tsv" > "$fw/flat.tsv"
   # the table judged against the classes (test/core/flat-divergences.edn): only an unclassed difference fails
-  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.flat results "$root" "$fw/flat.tsv" $(( $(date +%s) - t0 )) ${record:+--record})
+  # a whole run (the default corpora, no --only, no --passes) held to the record, all of it (core-steps-1222's P1)
+  local hold=; [ -z "$only" ] && [ -z "$passes" ] && [ "$corpora" = "$flat_corpora" ] && hold=--hold
+  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.flat results "$root" "$fw/flat.tsv" $(( $(date +%s) - t0 )) ${record:+--record} $hold)
 }
 
 # run_flat_compile [--only LIST] [--corpus C,...]: C's run corpora's programs built and raised (arbace.kernel.flat units, as
@@ -983,6 +1007,24 @@ run_llvm_sample() {
 }
 
 # run_wasm [--only LIST] [--step N] [--record]: CR11's round trip over the spec testsuite's modules (SPEC.md §22)
+# wasm_record_body ROWS: the record's form of wasm's rows (ID VERDICT CLASS ...): the modules, :pass, :fail, :refused CLASS ->
+# count (the classes sorted), :failing the failures' ids in the rows' order
+wasm_record_body() {
+  awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+    END { printf "{:modules %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+          k = ""; for (x in c) k = k " " x; m = split(substr(k, 2), ks, " ")
+          for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }
+          for (i = 1; i <= m; i++) { printf "%s:%s %d", s, ks[i], c[ks[i]]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$1"
+}
+
+# wasm_record_hold BODY REC: a whole run's record BODY held to REC's (its lines but the comments); 1 naming why when REC is
+# missing or differs
+wasm_record_hold() {
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (its run with --record)"; return 1; }
+  local want; want=$(grep -v '^;;' "$2")
+  [ "$1" = "$want" ] || { echo "   FAIL the run's record is not ${2#$root/}'s: $(printf '%s' "$1" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+}
+
 run_wasm() {
   local only= step=1 record= ww ts top
   while [ $# -gt 0 ]; do
@@ -1007,16 +1049,17 @@ run_wasm() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.wasm judge "$root" "$ww/rows.tsv" "$ww/list.tsv" "$step") 2> "$ww/stderr.log"
   local rc=$? rec=$root/test/core/kernel/wasm-results.edn
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$ww/stderr.log" >&2
-  [ -s "$ww/rows.tsv" ] || return 1
+  [ -s "$ww/rows.tsv" ] || { echo "   FAIL core.kernel wasm: no row judged ($ww/rows.tsv)"; return 1; }
   if [ -n "$record" ]; then
     { echo ';; CR11'"'"'s Wasm round trip over the spec testsuite (doc/core/SPEC.md §22; bin/core-kernel wasm --record): each module of'
       echo ';; each script'"'"'s commands lowered into a unit, printed, read back, checked and lifted back to the input'"'"'s bytes; every'
       echo ';; refusal counted by its class. Generated: :pass the modules equal, :refused CLASS -> count, :failing the failures'"'"' ids.'
-      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
-        END { printf "{:modules %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
-              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$ww/rows.tsv"
+      wasm_record_body "$ww/rows.tsv"
     } > "$rec"
     echo "core.kernel wasm: recorded test/core/kernel/wasm-results.edn"
+  elif [ -z "$only" ] && [ "$step" = 1 ]; then
+    # the whole testsuite held to the record, all of it, the refused counts included (core-steps-1222's P2, as js_record_hold)
+    wasm_record_hold "$(wasm_record_body "$ww/rows.tsv")" "$rec" || rc=1
   elif [ -f "$rec" ]; then
     # a module the record counts as passing must pass: the record's failures are its :failing ids
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$ww/rows.tsv" || rc=1
@@ -2173,6 +2216,7 @@ case ${1:-} in
   clojure-sample) shift; "$root/bin/lib/core/clojure-sample" "$@" ;;
   clojure-emit) shift; "$root/bin/lib/core/clojure-emit" "$@" ;;
   java-klass) shift; "$root/bin/lib/core/java-klass" "$@" ;;
+  java-emit) shift; "$root/bin/lib/core/java-emit" "$@" ;;
   flat-sample) run_flat_sample ;;
   flat-compile-sample) arbace_tool -p "$root/test" -m arbace.kernel.flatc sample "$root" ;;
   flat-compile) shift; run_flat_compile "$@" ;;
@@ -2340,5 +2384,5 @@ case ${1:-} in
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac

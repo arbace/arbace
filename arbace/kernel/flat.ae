@@ -16,10 +16,12 @@
                                   each program of LIST (lines ID BASE STD ARGS READNAME, as bin/ci check's list.tsv) built into
                                   its node program as ci's check builds it (musl's parts linked) and raised into its unit:
                                   WORK/nodes/ID.nodes and WORK/nodes/ID.core; a row ID STATUS MS a program into WORK/units.tsv
-  -main results ROOT FLAT-TSV SECONDS [--record]
+  -main results ROOT FLAT-TSV SECONDS [--record] [--hold]
                                   bin/core-kernel flat's table judged against test/core/flat-divergences.edn (results): each
-                                  difference classed or not, the summary line; --record writes test/core/kernel/flat-results.edn;
-                                  exit 1 on an unclassed difference"
+                                  difference classed or not, the summary line; --record writes test/core/kernel/flat-results.edn
+                                  (a run that passed); --hold holds a whole run's record to it, all of it (a not-built program
+                                  counts unless the record's :not-built-ids lists it); exit 1 on an unclassed difference, on no
+                                  program judged, or on a held record that differs or is missing"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.string :as str]
@@ -601,6 +603,19 @@
              (str "class speed: the evaluator's status " core-st ", ci's " ci-st " (a timeout where ci's run finished)"))
     (str "no such class " (k/pr-data cls))))
 
+(def results-file "test/core/kernel/flat-results.edn")
+
+(defn hold-record
+  "A whole run's record text GOT held to the committed record WANT (nil when there is none): nil when they are the same, else
+  the FAIL line (core-steps-1222's P1, as bin/lib/core/js's js_record_hold)."
+  [^String got want]
+  (cond
+    (nil? want) (str "   FAIL no record " results-file " (its run with --record)")
+    (= got want) nil
+    :else (str "   FAIL the run's record is not " results-file "'s: "
+               (str/join " " (remove str/blank? (map str/trim (remove #(str/starts-with? % ";;") (str/split-lines got)))))
+               " (run with --record when the change is meant)")))
+
 (defn results
   "flat.tsv's rows (bin/core-kernel flat: ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB DETAIL) judged against
   the classes (test/core/flat-divergences.edn's entries): {:lines [TEXT ...] :summary TEXT :record TEXT :ok BOOLEAN}. Each
@@ -638,20 +653,32 @@
                   " :classed " classed " :unclassed " unclassed " ;; the classes: " divergences-file "\n"
                   " :differing ["
                   (apply str (for [{:keys [id class]} judged] (str "\n  {:id " (k/pr-data id) " :class " (k/pr-data class) "}")))
-                  "]}\n")
+                  "]"
+                  (let [nb (for [[id v] rows :when (= "not-built" v)] id)]
+                    (when (seq nb) (apply str "\n :not-built-ids [" (concat (interpose " " (map k/pr-data nb)) ["]"]))))
+                  "}\n")
+     :programs (count rows)
      :ok (zero? unclassed)}))
 
 (defn -main [& args]
   (case (first args)
     "results" (let [[_ root tsv secs & more] args
-                    r (results (slurp tsv) (first (k/read-forms (slurp (str root "/" divergences-file)))) (Long/parseLong secs))]
+                    r (results (slurp tsv) (first (k/read-forms (slurp (str root "/" divergences-file)))) (Long/parseLong secs))
+                    rec (str root "/" results-file)
+                    ;; core-steps-1222's P1: no program judged fails; a whole run (--hold) is held to the record, all of it, so
+                    ;; a program fewer, one not built that the record does not list, or a count moved fails
+                    none (zero? (:programs r))
+                    held (when (and (some #{"--hold"} more) (not (some #{"--record"} more)))
+                           (hold-record (:record r) (let [f (java.io.File. rec)] (when (.isFile f) (slurp f)))))]
                 (doseq [l (:lines r)] (println l))
                 (println (:summary r))
-                (when (some #{"--record"} more)
-                  (spit (str root "/test/core/kernel/flat-results.edn") (:record r))
-                  (println "core.kernel flat: recorded test/core/kernel/flat-results.edn"))
+                (when none (println "   FAIL no program judged (an empty list, or the units' run died)"))
+                (when held (println held))
+                (when (and (some #{"--record"} more) (:ok r) (not none))
+                  (spit rec (:record r))
+                  (println (str "core.kernel flat: recorded " results-file)))
                 (flush)
-                (System/exit (if (:ok r) 0 1)))
+                (System/exit (if (and (:ok r) (not none) (nil? held)) 0 1)))
     "gen" (let [f (str (second args) "/" table-file)]
             (spit f (table-text))
             (println (str "core.kernel flat: wrote " table-file ", " (count c/kinds) " kinds")))

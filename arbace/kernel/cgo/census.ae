@@ -82,19 +82,21 @@
 (defn- aggregate? [t] (boolean (#{:struct :union :array} (:k (un t)))))
 
 (defn- volatile-in?
-  "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified."
-  ([recs t] (volatile-in? recs t #{}))
-  ([recs t seen]
-   (let [t (un t)]
-     (cond (not (map? t)) false
-           (contains? (:q t) :volatile) true
-           :else (case (:k t)
-                   :array (volatile-in? recs (:of t) seen)
-                   :ptr (volatile-in? recs (:to t) seen)
-                   (:struct :union) (let [r (:rec t)]
-                                      (and (not (seen r))
-                                           (boolean (some #(volatile-in? recs (:t %) (conj seen r)) (:members (rec-of recs t))))))
-                   false)))))
+  "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified. Each record is read
+  once: a kernel unit's records point at one another, and the paths through them grow exponentially."
+  [recs t]
+  (loop [todo (list t) seen #{}]
+    (if (empty? todo) false
+        (let [t (un (first todo)) todo (rest todo)]
+          (cond (not (map? t)) (recur todo seen)
+                (contains? (:q t) :volatile) true
+                :else (case (:k t)
+                        :array (recur (cons (:of t) todo) seen)
+                        :ptr (recur (cons (:to t) todo) seen)
+                        (:struct :union) (let [r (:rec t)]
+                                           (if (seen r) (recur todo seen)
+                                               (recur (into todo (map :t (:members (rec-of recs t)))) (conj seen r))))
+                        (recur todo seen)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; where an object's place goes (§14.4's escape rule): :ok when every use reads, writes or selects a member or an element of

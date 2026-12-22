@@ -3,7 +3,7 @@
 Status: survey, 2026-12-18 (06:02-06:23 UTC by `date -u`), at the user's request of 2026-12-13, started before the
 reaps-18 tag by the user's ruling of 2026-12-18 ("start now": a reading and writing task on the host's idle capacity). Design
 work with measurements, not an implementation: no file under `arbace/`, `go/`, `bin/` or `test/` changed; this file and the two
-measurement scripts (`tools/defhash/`) are the branch's. Nothing here is adopted. The decisions are the user's, as proposals DHS1-DHS14 (§10); the stages are DH0-DH6
+measurement scripts (`tools/defhash/`) are the branch's. Nothing was adopted by it. The decisions were the user's (ruled 2026-12-18, §10; DH3 built since, off by default), as proposals DHS1-DHS14 (§10); the stages are DH0-DH6
 (§8).
 
 Base: branch `definition-hash-survey-1218` from `main` `039f5cc05`. The work was reading, light counting and three small
@@ -631,8 +631,8 @@ encoder covers c2j's units; DH1 after the tag.
 
 ## 13. DH2 as built, and what it teaches (2026-12-22, branch `dh2-1222`)
 
-c2j's units are kept by their keys (arbace.c2j.units; doc/go/BUILD.md, "c2j's units kept by their keys", with its numbers, limits
-and the decisions DH2-D1 to D4, not ruled). Off by default until the whole tree's proof. For the next stage:
+c2j's units are kept by their keys on branch `dh2-1222`, not on main yet (arbace.c2j.units; doc/go/BUILD.md, "c2j's units kept by their keys", with its numbers, limits
+and the decisions DH2-D1 to D4, ruled as built, the user, 2026-12-22 09:09 UTC). Off by default until the whole tree's proof. For the next stage:
 
 - **Holes instead of quieter names.** An entry leaves out what does not matter (ids, constants' numbers, base lines) and is
   filled from the live unit, so the tree is today's byte for byte and no numbering had to change first (DHS6 (a) wanted an epoch).
