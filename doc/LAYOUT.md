@@ -737,7 +737,7 @@ Direction:
   doc/GATE-DIET-SURVEY.md, "As built: the crops tier") the essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke,
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
-  caches-table, arm64-host): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  caches-table, arm64-host, repr-go-carry): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
