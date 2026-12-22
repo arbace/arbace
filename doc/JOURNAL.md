@@ -652,3 +652,22 @@ parameter's spelling won over an inner type of the same name, and two blank vari
 refused by name and their function or initializer stays goi's. A new sample, go_refuse_sample, names the functions the evaluator must
 refuse. go-run-sample on the Mac at the tip: 6 programs, 31 controls, 0 failed; run-judging-test at the merged head: ok. CR11-G26 (b) is
 built as recommended, not ruled. Owed: go-run-sample once at the merged head, and the records of `go --run`.
+
+## 2026-12-22 11:41 UTC: the C line lands: items 442, 451, 461, 478, 493 and c-complex-1222
+
+Four branches, landed as one:
+
+- c-items-433-1222 (6f2897b99, item 442), read by a non-author.
+- c-complex-1222 (db815cd46; doc/c/SPEC.md): ci's complex arithmetic as gcc 15.2's: a real operand stays real, products and quotients by
+  Annex G, a complex constant's value folded as gcc folds it (a zero's sign kept), the operands of a complex operation evaluated in gcc's
+  order, and GNU's `a ?: b` of a complex, floating or wide operand. Reviewed, the findings fixed. Open for the user: a plain scalar
+  operation's operand order (gcc's differs from ci's left to right; recommended: follow gcc, a slice of its own).
+- c-items-461-1222 (971488900): `#pragma scalar_storage_order little-endian` built, as the attribute's (429); a NaN of either operand
+  taken for f16-x87-edges.c's sum of two NaNs (451); `bin/ci check --judge --record` with no run to judge refused, nothing written (478).
+- judge-record-493-1222 (420b5a325): the same refusal in C++'s judge.
+
+bin/ci judge-test over the merged head: its 179 tests in five processes. A script of mine for the split left out bin/ci's sysroot, so
+c23-constants read the host's headers and failed; run again with bin/ci's own setup it passes, with the seven new tests and
+anon-statics-reproducible, whose list this landing updates (the folded product has one temporary, not seven): 124 assertions, 0 failed.
+The other tests passed under the host's headers, which is weaker; the whole judge-test runs once more in the gate after the core plan.
+Owed: `bin/cppi check --corpus samples`, then `--judge --record` (the record unchanged), and C's records at the final head.
