@@ -2134,7 +2134,7 @@
     (ins! (list 'subq (R t3) (imm (+ frame va 16))))
     (jcc! "b" slow)
     ;; the caller's pack (§29.4): its bytes, the low half of its own record's word 3
-    (when pack-arg (ins! (list 'movl (R32 'rax) (M 'rsi (- 24 (* 8 record-words))))) (ins! (list 'subq (R t3) (R 'rax))) (jcc! "b" slow))
+    (when (and *exe* pack-arg) (ins! (list 'movl (R32 'rax) (M 'rsi (- 24 (* 8 record-words))))) (ins! (list 'subq (R t3) (R 'rax))) (jcc! "b" slow))
     (ins! (list 'andq (R t3) (imm -16)))
     (ins! (list 'cmpq (R t3) (ctx env-lo)))
     (jcc! "b" slow)
@@ -2176,11 +2176,11 @@
       (n/aliased?) (do (ins! (list 'movq (R 'rax) (ctx env-cur-fn))) (ins! (list 'movq (M 'r12 24) (R 'rax))))
       :else (ins! (list 'movq (M 'r12 24) (imm *fid*))))
     ;; the further arguments' bytes and, above them, their count, for a callee that packs them; the caller's pack after its own
-    (when pack
+    (when (and *exe* pack) ; a pack is an executable's (§29.4)
       (mov-imm! 'rax (bit-or (long va) (bit-shift-left (long (or vn 0)) 32)))
       (when pack-arg (ins! (list 'addq (R 'rax) (M 'rsi (- 24 (* 8 record-words))))))
       (ins! (list 'movq (M 'r12 24) (R 'rax))))
-    (when pack-arg
+    (when (and *exe* pack-arg)
       (ins! (list 'movl (R32 'rcx) (M 'rsi (- 24 (* 8 record-words)))))
       (ins! (list 'movq (R 'rdx) (ctx env-cur-base)))
       (ins! (list 'addq (R 'rdx) (imm (bit-and-not (+ (long *frame*) 15) 15))))
@@ -2461,7 +2461,7 @@
 (defn- tpl-ev
   "amd64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for a head not amd64's."
   [x asg env ev]
-  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form} (first x)))
+  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp} (first x)))
     (let [ev #(ev % asg env)
           reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
                                    (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
@@ -2489,6 +2489,7 @@
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]
+        csp [(binding [*exe* tpl/*as-exe*] (csp))]
         jcc-form (vec (for [c (ev (first as)) c (if (string? c) [c] tpl-ccs) t (ev (second as))] (jcc-form c t)))))))
 
 (defn- tpl-imm-ok?
@@ -2519,19 +2520,20 @@
 
 (def ^:private tpl-spec
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
-  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form}
+  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp}
    :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
    :width-heads '#{st-mn ld-mn wreg ld-dst} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 
 (defn templates
   "The templates' image (queue 745): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...]}], each form of
   the source src its own function (named L<line>, control-L<line> under an emit control), and control-name, an instruction
-  no template emits (pushq), which the whitelist must refuse."
-  [^String src]
-  (let [{:keys [sites forms unresolved]} (tpl/enumerate src tpl-spec)
-        forms (conj forms [[:ins '(pushq (reg r8))] {:name "control-name"}])
+  no template emits (pushq), and control-exe, an executable's own (the C stack's pointer set), which the whitelist must refuse;
+  or (own) the forms an executable's emitter alone has, each a function exe-L<line>."
+  [^String src own]
+  (let [{:keys [sites forms unresolved]} (tpl/enumerate-image src tpl-spec own)
+        forms (if own forms (conj forms [[:ins '(pushq (reg r8))] {:name "control-name"}] [[:ins '(movq (reg rsp) (reg r8))] {:name "control-exe"}]))
         sb (StringBuilder. "arbace-native 4 amd64\n")
-        st (atom {:sites sites :forms (dec (count forms)) :unencodable 0 :functions 0 :unresolved unresolved})]
+        st (atom {:sites sites :forms (- (count forms) (if own 0 2)) :unencodable 0 :functions 0 :unresolved unresolved})]
     (doseq [[[kind f] site] forms]
       (let [items (cond (= :br kind) [[:br :T (fn [t] (tpl/subst f t))] [:label :T] [:ins '(retq)]]
                         (= 'jmpq (first f)) [[:ins '(addq (reg rcx) (reg rdx))] [:ins f] [:ins '(retq)]]
@@ -2540,7 +2542,7 @@
         (if-not code
           (swap! st update :unencodable inc)
           (let [fid (:functions @st)
-                nm (or (:name site) (str (when (:ctl site) "control-") "L" (:line site)))]
+                nm (or (:name site) (str (when own "exe-") (when (:ctl site) "control-") "L" (:line site)))]
             (swap! st update :functions inc)
             (.append sb (str "fn " fid " 0 " (reduce + (map (comp count :bytes) code)) " 0 0 " nm "\n"))
             (code-lines sb code)
