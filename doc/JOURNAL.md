@@ -719,3 +719,15 @@ refused; the compile check of 45 sources, 0 failed; run-judging-test ok. The key
 with this branch's check that a lowering loaded nothing outside it (CR11-O-D-key). MC-10 to MC-14 are built as recommended, not ruled.
 Owed: `scheme --corpus check --run` and `--compiled`, `ocaml --run` (the evaluator now refuses attributes it has no rule for), the gate's
 build. mc-python-1222 and mc-haskell-1222 build on it.
+
+## 2026-12-22 12:29 UTC: mlir-core-1222 lands
+
+mlir-core-1222 (1f3c0465c; doc/core/SPEC.md §35): MLIR's standard dialects (arith, math, index, scf, cf, func, memref, vector, tensor, linalg, affine,
+complex, bufferization, and the llvm dialect's part) lowered to the core's flat dialect (arbace.kernel.mlirflat, `bin/core-kernel mlir-flat`):
+782 of the 1,240 runs, the others refused by name. The non-author review (reports/review-mlir-core-1222.md) found no recorded verdict wrong and four
+faults on inputs the corpora lack: arith's rounding mode dropped, linalg's casts taken as signed or as none, math.clampf of a NaN (in
+mliri too), refused runs lost from the judge's count. All fixed, and their general cause with them: arbace/kernel/mlirflat/attrs.ae says
+for every attribute of the 345 lowered operations whether it is read, dropped (for a named reason) or refused, a check holds the table to
+the pinned .td files, and an attribute no code read is a refusal. The branch's sample: 38 of 38 as recorded or refused as listed, 11 of 11
+controls (the last run apart, after a time limit). MLF-1 to MLF-6 are built as recommended, not ruled. Owed: the sample once whole; mliri's
+eval and AOT records after clampf's change. sparse_tensor and scalable vectors follow on mlir-core2-1222.
