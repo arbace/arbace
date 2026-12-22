@@ -18685,6 +18685,89 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
   ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
   first entry taken) fails it.
+### 28.12 As built: Go's remaining refused rows (2026-12-22, branch go-refused-1222)
+
+From 682e39015, the rows §28.11's run left refused (11) and the initializers it left to goi; one commit a class.
+
+- **generic: a generic method's instance as a value** (genmeth2, go1.27: `(&T{}).m[int]()`). The lowering wrote
+  `core.fn-ref {:go :inst}` of no `:fn`, its receiver expression inside the form and not an operand. It now lowers
+  `(inst (.-m x) T ...)` as the method value of a non-generic method is lowered, `obj.closure {:method m :bound true}` of
+  x's value, with the checker's `:targs`; the evaluator gives goi's builder the selection with the unit's `:targs`, never
+  the checked selection's (which would decide the instance by position), and refuses a generic method's value with none
+  (`targs`). Fixture: go_generic_sample's `func (s *Stack[T]) Each[U any](f func(T) U) []U` taken as `st.Each[int]`;
+  control: its `:targs` removed (main refused by name, `targs`); the mutants (the lowering's case removed: main refused,
+  `generic`; the unit's `:targs` not given: Each's build fails, the type parameter U uninstantiated) caught.
+
+- **prim: an index of a type parameter of no core type** (typeparam/index2: `T interface{ []int64 | [5]int64 }`,
+  `T interface{ []byte | string }`). The lowering made `x[i]` a call of goi's runtime `index`; where the checker's node is an
+  index (not a map's), it now writes `obj.array-get {:kind :tparam}`, the evaluator's index node of the element every type
+  of the set shares (§28.11's `tparam-elem`), a value unless its operand is a variable; a write `x[i] = v` was already a
+  place. Fixture: go_more_vars.go's `third[T string | []byte]` and `fourth[T []int64 | [5]int64]` (read and written);
+  control: fourth's read index 2 made 3 (`8 8`); the mutant (the lowering's case removed: third refused, `prim`) caught.
+
+- **absent: a file of `/*line` directives, refused by name** (fixedbugs/issue29504: `main` at goi's line 20001, two
+  initializers at 115005 and 123005). In such a file goi's run makes each form's line a key, line × 1000 + column
+  (arbace.go.run's key-lines; GOI-SPEC.md "Since v1: frames"), so that a frame's line can be the directive's at each
+  position within a line; the unit's locations are the source's lines, so no function or initializer was found
+  (`absent`). The evaluator now finds them (a line of goi absent from the unit, whose key's line is the unit's), and
+  refuses them by name, class `line`: its tree, of the unit's lines, cannot give the frames the directives' lines the
+  test reads (`runtime.Callers` in issue29504's shouldPanic), and a cure would carry the keys through the unit's
+  locations. Fixture: go_refuse_sample's second file go_refuse_lines.go (`pick`, its initializer `picked`), refused.txt's
+  `pick line` and `var 14005 line`; mutants: the refusal disabled (pick on the evaluator), the key's line not looked up
+  (`absent`): both caught.
+
+- **lit-key: an array literal's key spelled as a constant** (typeparam/graph's initializer `zork`, `[10]int{north: 11,
+  ...}`). The unit gives an array's or a slice's keys as their forms (`:keys`, which the printer spells back), and
+  lit-elems took only an integer literal. A key that is a name now takes the package constant's value (the checked
+  package's const declarations by name, the `:pconsts` table), unless the function (or initializer) declares that name
+  itself (its checked tree's objects, `*local-names*`): such a key stays refused, class `lit-key`. Fixtures:
+  go_more_vars.go's `steps` (`[4]int{down: 20, up: 10}`) and an `init`'s `[3]string{down: "d"}`; go_refuse_sample's
+  `shadowKey` (a local `const down = 0`, refused.txt's `shadowKey lit-key`) beside main's `[3]uint8{down: 8}`. Control:
+  steps' key `down` made `up`; mutants: the guard removed (shadowKey on the evaluator, `[0 0 9]`), the lookup removed
+  (`init` refused): both caught.
+
+- **shape: an initializer of several values from one node** (fixedbugs/bug227 `a, aok = m["a"]`, bug244 `var x, y, z =
+  f()` and `var v, ok = m[g()]`, bug264 `var a, b = foo()`, `var _, _ = bal()`, issue53619 `var a, b any =
+  any(nil).(bool)`). The unit's one region yields several values; region-yield took one. goi's var-init tree has one
+  :rhs node a variable (a call's :result nodes, a comma-ok pair, each converted to the variable's type), so with several
+  variables and one region region-yield now gives its values' nodes, when they are one node's: a call's results, every
+  one in order, or a comma-ok pair (seen through a conversion to an interface); else still `shape`. Two `_` of one line
+  whose entries share one region (`var _, _ = bal()`) are no longer `ambiguous` (F2's case is two regions). Fixture:
+  go_more_vars.go's `pa, pb = pair()`, `mv, mok = map[...]...["k"]`, `av, aok any = any(4).(int)`, `_, _ = pair()`;
+  controls: the call made `other()`'s, the map's key "z", the assertion `string`, the blanks' call `other()`; mutants:
+  the call's results, the conversion's unwrapping, the one region's blanks ambiguous again: each caught by its control.
+
+- **type: a function literal's variable of no read in an initializer** (gcgort's `types`, its literals' `var u uint8;
+  u++`). var-type's last resort is the checked declaration's type by name and line (`*decl-types*`, CR11-G18's note),
+  which compile-func binds from the function's tree and compile-init bound to nil; it now binds the initializer's
+  checked :rhs's. Fixture: go_more_vars.go's `counts`; go_sample_run now fails a sample of no refused.txt on a package
+  variable's initializer refused too (a region no tree took, `var-init -`, aside), which is what catches the mutant
+  (the binding nil again: `counts` refused, class `type`).
+
+- **The rows left, none the evaluator's.** not-checked (6): four rows call `syscall.Mmap`, which tamago's library
+  does not define (fixedbugs/issue15002, issue79874, issue8606b, recover4), and two disagree on the forms' `:init-order`
+  annotation with goi's checker (fixedbugs/issue22326, issue58671; issue4162 too in the whole run): goi's checker refuses
+  them before any function runs, so they are goi's checker's rows, and the platform's. no-log (noinit): goi itself
+  refuses its `go:linkname` (status 125, both sides out of scope). type (bigmap): stays refused by name, CR11-G19 (a)
+  (two types of the package spelled `map[T]V`).
+
+- **The review's F1: two variables of one name and line, of different types** (the follow-up, 2026-12-22). decl-types
+  keyed each declared variable by [NAME LINE] with a plain put, the last of a line winning: two function literals of one
+  line each declaring `var a` of no read (`[9]int`, `[2]int`) gave the first the second's type, goi `8 1`, the evaluator
+  "index out of range [8] with length 2". Reachable in functions since 1ddef63e7, in initializers since gcgort's cure.
+  Two of one key and different types are now `::ambiguous`, var-type refusing them, class `type` (CR11-G19 (a)'s rule;
+  keying by column would need goi's locals to record one). Fixture: go_refuse_sample's `inits` and `inFunc`
+  (refused.txt: `var 59 type`, `inFunc type`); the mutant (the plain put) fails it.
+- **The review's O1: an implicit final return's line** (predates the branch). `return f()` at a body's end, lowered
+  :implicit, had no :line, so runtime.Caller inside f reported a stale line of the frame (goi `slash.go:40 slash.go:90`,
+  the evaluator `slash.go:40 slash.go:40`). The return now takes its value's line when it has none of its own. Fixture:
+  go_more_sample's third file go_more_where.go (`T.Where`, `chain`, `slashLine` under //line directives); the mutant
+  (no fallback) fails it. The file's operations renumber nine controls' ids of go-more-controls.txt (their text
+  unchanged).
+- **The review's note: a local constant of a package constant's name.** const-key refuses a key whose name the function
+  declares anywhere (`*local-names*`), even where Go's scope still means the package's constant (a key before the local
+  `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
+  and position, left for now.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
