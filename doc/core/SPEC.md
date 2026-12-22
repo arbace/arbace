@@ -20362,6 +20362,34 @@ patterns with keys. Owed, as §31.8's: the gate build at the key; bin/pyi's runt
 against CPython's and its records at the new IR; core-python-run-sample and core-run-judging; `python --run --record` for
 `--essential`, `--aot` and `--lib-test`.
 
+**After the review (py-own-f-1222's second round, 2026-12-22).** The review found no wrong output in its scope; main 5e6e15c54
+merged, and two older faults it found on both sides cured, each against CPython 3.14.10's answer run at its pin on the
+main host.
+- The merge: main's 71f2526ff exported corepy's own steps by name (`OwnX`) for the code arbace.kernel.managedc.python compiles
+  from a unit (§32.20); each keeps this branch's body (pyi's export called) under main's name, parameters and results, so the
+  compiled code and the evaluator call the same step and no instruction's work is spelled twice. py's `aot_unit.go`
+  (`AotHandle`, `AotBindMethod`, `AotDiscard`, `AotTake`) is main's, unchanged.
+- O1: `aotInvoke` (aot.go), AotCallEx's call, stamps a generator function's generator with its caller's instruction
+  (`stampGen`), as callStack and AotCallV do: `for x in gen(*args): break` closes it at the break, CPython's answer
+  `[('q5', 'finally'), 'q5 after break']`, where both sides left it suspended.
+- O2: BaseException's `__new__` leaves StopIteration's `value` and SystemExit's `code` None (`clearInitFields`), as
+  BaseException_new leaves them NULL; their `__init__` sets them, so a subclass whose `__init__` skips the base's reads None
+  (`None None (5,)`), where pyi gave the arguments'. `stopIterationValue` (CR11-P-D12) reads None for such a value, as
+  `_PyGen_FetchStopIterationValue` does.
+- The nit: match-mapping's key count is a long, so it and a later 1 are one const (`const!` keys by the value's type);
+  python_sample.ir and its unit made again, no output changed.
+- The fixtures: python_run_own.py's `spread_first` (the review's q5) and `SkipsStop`, `SkipsExit` (q6), each failing first
+  on both sides (status 1) and each fix's mutant, built into the evaluator's printed runtime, failing them again.
+- Left as they are, both sides equal: the review's p4 (a generator held by a local closed when its frame ends) and p7 (one
+  made by another function's frame closed at the break), which reference counting closes and pyi's loop-held rule does not
+  see.
+- Results (this host, light runs): python-sample 29 judged, 0 failed (13:12); the own program, the sample, the review's two
+  programs and its five earlier ones all equal at status 0 (13:12-13:14; the review's drop program still differs from
+  CPython at p4 and p7 alone, its match program is CPython's); the Go tests and `go vet ./py` ok (13:15); python-run-sample
+  ok, the own program at status 0 with 104 of its 110 code objects called, all on the evaluator (13:16-13:21);
+  `python --run --essential` 21 equal, 0 fallbacks, rc 1 for no record (13:21-13:23); c2j over arbace.python.compile 0 failed
+  (13:23-13:24).
+
 ## 32. The managed and control dialects' compiler (queue 868, Scheme first)
 
 Seven crops run on §18's managed dialect and §19's control dialect, each on an evaluator over its own machine; until here none
