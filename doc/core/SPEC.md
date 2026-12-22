@@ -2058,7 +2058,7 @@ the same table, so the two paths agree.
   defined, not ci's natives, not spelled `__builtin_` nor the X of a `__builtin_X` referenced, and not among the program's
   exceptions; sorted. LLVM's direct emission (`unresolved`) calls it with no exceptions, its `defined?` the module, the layer and
   musl's index.
-- **The natives:** `arbace.c.build/ci-natives`, the 51 names go/arbace/ci's natives table holds that are not spelled
+- **The natives:** `arbace.c.build/ci-natives`, the 52 names go/arbace/ci's natives table holds that are not spelled
   `__builtin_`: setjmp's and longjmp's names, the syscalls, `__atomic_is_lock_free`, musl's arch helpers and the others. They
   replace 833-4's `builtin-externals` (a program that calls `setjmp` would have been refused). `bin/core-kernel llvm-sample`'s
   row `ci-natives` requires the set to equal the names ci's sources register: `(aset Natives "X" ...)`, `(aset S "X" ...)` for
@@ -2110,11 +2110,12 @@ llvm-sample, 30 rows then, 31 since queue 869):
 - M1: `llvm-undef.ll C's AOT link`, link-traced refusing as link-text does (mutant: link-traced unchecked). And C's judge
   (`arbace.c.run/compare-record`): a row recorded refused `link-unresolved: ...` that now passes is a regression, no longer an
   improvement (after-tag 132's rule, scoped to the link's refusals).
-- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target
-  plain_static_only`: two address-only functions (code and an initializer), an alias of an undefined function, what an
+- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init plain_static_only`:
+  two address-only functions (code and an initializer), what an
   unreferenced plain static function calls (since queue 869), and not `inline_static_only`, which only an unreferenced static
   inline function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
-  Mutants: every fragment reference counted; a fnalias counted as defined; calls alone counted.
+  L1's alias of an undefined function left the file (llvm-red-1222): the checker refuses it as gcc does since item 281's
+  follow-up (test/c/judge/884-run/alias-undefined-target.c). Mutants: every fragment reference counted; calls alone counted.
 - L2: `link-unresolved.edn's classes` (a `:refuse` row refused by the reader; mutant: the class unchecked) and
   `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
   mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
@@ -8214,7 +8215,9 @@ its printer there.
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
   `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786; Haskell's `:full` reads: queue 787).
-- `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
+- `deep-reply` (M5; the row `scheme deep form` until llvm-red-1222): a reply that holds a list 20000 deep, made by the server's control verb:
+  refused with a message naming the value's depth (below). It was read by repr/scheme, whose reader has a bound of 10,000 since queue 829 and, run
+  from the checkout's source on an older stage 0, overflows between 3000 and 4000: the reply then carried the reader's own exception.
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
 writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
@@ -9741,7 +9744,7 @@ alone):
 - **What it would add:** isolation. A list nested 1,000,000 deep read in process ends the process (Go's `fatal error: stack
   overflow`, exit 2, not an exception; 100,000 deep reads in 243 ms); a server's death would be classed `:died`. That is the
   reader's own robustness, for every caller of `read` (the loader first), not an attachment's: after-tag, a nesting bound in
-  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep form`).
+  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep-reply`).
 - **The tables say so** (`arbace.attach/in-process`, `crop!`): `(attach :clojure)`, `(read :clojure ...)`, `read-local`, the
   key (`arbace.attach key clojure`), `attach corpus clojure`, and a server started as `-m arbace.attach.server clojure` (exit
   1 before any hello) are refused by name, `:attach/class :in-process`, the message naming CR10-CL1; `bin/core-kernel attach
