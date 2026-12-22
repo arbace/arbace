@@ -1,0 +1,918 @@
+(ns arbace.kernel.jvmeval
+  "The class files evaluated, CRS23's slice A10 (doc/core/CRS23-DESIGN.md §A10, D5 (a); doc/core/SPEC.md §49): the unit
+  arbace.kernel.jvm lowers a class file into (§43), the one that prints back to the class file's bytes, lowered once more onto
+  the managed operations corejrt evaluates (obj, num, place, scf, dc, unit), its classes made by arbace.kernel.javaklass from
+  its declarations (arbace.kernel.java's load-units!), no operand stack left at run time:
+
+  - a method's region one loop over a switch on the block's number (scf.loop, scf.switch), the loop's arguments the number and
+    the stack at the block's entry (its block arguments), each checked against its type at the entry (the verifier's: the
+    StackMapTable's frame, else the instructions'; a primitive's box, obj.cast, CRS23-A10-B2);
+  - the locals places (place.local, untyped slots, as the JVM's are): a handler sees them as they were at the throwing
+    operation (§43.7), the stack dropped (CRS23-A10-B1);
+  - a branch a scf.continue with the target's number and its arguments; a conditional one a scf.if; jvm.switch a scf.switch; a
+    jsr its return place's number as the address it pushes, ret a continue to the number the local holds;
+  - the exception table's ranges (dc.prompt {:tag \"jvm\"}) one dc.prompt around each block they cover, its handler trying
+    the rows in their order (obj.is), the stack dropped, else the exception thrown on to the prompt around it;
+  - boolean, byte, char and short one int (Integer) on the stack and in the locals, their own boxes at a call's, a field's and
+    an array's boundary (CRS23-A10-B3);
+  - an object of the world made by obj.new {:member C/<init>} at its <init> call, every copy of the uninitialized value
+    (its copies, and a block argument of type (uninit L)) the object; a class of the program's allocated (obj.new {:class}) and
+    initialized by its <init> (CRS23-A10-B4);
+  - monitors arbace.lang.BytecodeCode's monitorEnter and monitorExit, counted in the frame: a method that ends with a count
+    other than its start's throws IllegalMonitorStateException (JVMS 2.11.10, CRS23-A10-B5);
+  - invokedynamic by its bootstrap: StringConcatFactory's a StringBuilder's appends, LambdaMetafactory's an obj.closure of a
+    lambda class the unit declares (CRS23-A10-B6); another refused by name.
+
+  What has no lowering is refused by name: the method's body then throws UnsupportedOperationException naming it, and the
+  count line says how many of each family were lowered and refused.
+
+  -main run ROOT DIR ROUTE PROGRAM...  each PROGRAM's result by ROUTE: core (this namespace), b2j (arbace.jvm.b2j, the lifted classes on
+                                     the Java forms' interpreter) or jvm (the JVM crop's runner, arbace.lang.Bytecode); DIR the
+                                     class files (test/bytecode/classes)
+  -main unit ROOT FILE.class         the lowered unit's text
+  -main classes ROOT DIR PROGRAM OUT a program's class files written to OUT (a fixture's assembled)
+  -main control ROOT DIR NAME        a control's run (§49.3): its result line
+  -main judge ROOT FILE...           the result lines of FILEs judged (§49.3); exit 1 on a failure"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.jvm :as kj]
+            [arbace.kernel.java :as j]
+            [arbace.kernel.javaklass :as jk]
+            [arbace.kernel.clojure :as kc]
+            [arbace.classes.interp :as interp]
+            [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* false)
+
+(def ^:private control
+  "A negative control (ARBACE_CORE_CONTROL, §49.3): jvm-stack-map (an int block argument checked as a float), jvm-range (a
+  range one block short: its last block outside its prompt), jvm-switch-default (jvm.switch's default dropped), jvm-monitor-exit
+  (monitor-exit skipped on the exceptional edge: in a handler's block)."
+  (System/getenv "ARBACE_CORE_CONTROL"))
+(defn- ctl? [c] (= control c))
+
+(defn- refuse [fam & msg] (throw (ex-info (apply str msg) {:core/jvm-eval fam})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the counts: {[FAMILY :lowered|:refused] N}
+
+(defonce counts (atom {}))
+(defn- count! [fam k] (swap! counts update [(if (keyword? fam) (name fam) (str fam)) k] (fnil inc 0)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; making operations
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *ops* nil)
+(def ^:dynamic *m* nil)
+(def ^:dynamic *vals* nil)
+
+(def ^:private any-t '(type-alias "any"))
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+
+(defn- mk-op [results nm operands attrs regions]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs]))))
+
+(defn- emit [nm operands & {:keys [attrs regions]}]
+  (let [r (fresh)] (vswap! *ops* conj (mk-op [r] nm operands attrs regions)) r))
+(defn- term [nm operands & {:keys [attrs]}]
+  (vswap! *ops* conj (mk-op [] nm operands attrs nil)) nil)
+
+(def ^:private terminators '#{scf.continue scf.yield scf.break core.return dc.abort})
+
+(defn- region
+  "A region of one block of arguments args, its operations f's; a scf.yield at its end when f's last is no terminator."
+  [args f]
+  (binding [*ops* (volatile! [])]
+    (f)
+    (let [ops @*ops* l (last ops)
+          ops (if (and l (terminators (nth l 2))) ops (conj ops (mk-op [] 'scf.yield [] nil nil)))]
+      (list 'region (apply list 'block nil (mapv (fn [a] [a any-t]) args) ops)))))
+
+(defn- iconst [n] (emit 'core.const [] :attrs {:type "java.lang.Integer" :datum (str (long n))}))
+(defn- lconst [n] (emit 'core.const [] :attrs {:datum (str (long n))}))
+(defn- null [] (emit 'core.const [] :attrs {:datum "nil"}))
+(defn- sconst [^String s] (emit 'core.const [] :attrs {:datum (pr-str s)}))
+
+(defn- call
+  "obj.call of member m (C/NAME) of descriptor d with dispatch dsp on values vs (already in their boxes): its value."
+  [vs m d dsp & [more]]
+  (emit 'obj.call (vec vs) :attrs (merge {:member m :desc d :dispatch dsp} more)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; descriptors and the boxes (CRS23-A10-B3)
+
+(def ^:private field-re #"\[*(?:[BCDFIJSZ]|L[^;]*;)")
+(defn- parse-desc "[[PARAM ...] RET] of a method descriptor." [^String d]
+  (let [i (.indexOf d ")")]
+    [(vec (re-seq field-re (subs d 1 i))) (subs d (inc i))]))
+
+(def ^:private i-kinds #{"Z" "B" "C" "S" "I"})
+(def ^:private kind-ty {"I" "i32" "Z" "i32" "B" "i32" "C" "i32" "S" "i32" "J" "i64" "F" "f32" "D" "f64"})
+
+(defn- norm-i "A value of an int's kind (Integer, Boolean, Character, Byte, Short) as an Integer." [v]
+  (emit 'num.conv [v] :attrs {:from "i32" :ty "i32"}))
+
+(defn- to-box
+  "Int v as descriptor d's box at a boundary: Boolean, Character, Byte or Short; another as it is."
+  [v d]
+  (case d
+    "Z" (emit 'num.cmp [v (iconst 0)] :attrs {:op "ne" :ty "i32"})
+    "C" (emit 'num.conv [v] :attrs {:from "i32" :ty "u16"})
+    "B" (emit 'num.conv [v] :attrs {:from "i32" :ty "i8"})
+    "S" (emit 'num.conv [v] :attrs {:from "i32" :ty "i16"})
+    v))
+
+(defn- from-box "A boundary's value of descriptor d on the stack: an int's kind an Integer." [v d]
+  (if (#{"Z" "B" "C" "S"} d) (norm-i v) v))
+
+(def ^:private box-class {"I" "java.lang.Integer" "J" "java.lang.Long" "F" "java.lang.Float" "D" "java.lang.Double"})
+(def ^:private prim-name {"i32" "int" "i64" "long" "f32" "float" "f64" "double" "i8" "byte" "i16" "short" "u16" "char" "i1" "boolean"})
+
+(defn- cname [^String s] (.replace s "/" "."))
+(defn- owner-of [^String m] (subs m 0 (.lastIndexOf m "/")))
+(defn- name-of [^String m] (subs m (inc (.lastIndexOf m "/"))))
+
+(def ^:dynamic *enums*
+  "The names (dotted) of the program's enum classes (their super java.lang.Enum): their constructors declared without the
+  name and the ordinal, which arbace.kernel.javaklass gives an enum's constructor first (CRS23-A10-B7)."
+  #{})
+
+(def ^:private enum-prefix "(Ljava/lang/String;I")
+
+(defn- enum-desc
+  "Constructor descriptor d of class c as the program declares it: an enum's without its first two parameters."
+  [c ^String d]
+  (if (and (*enums* c) (.startsWith d enum-prefix)) (str "(" (subs d (count enum-prefix))) d))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(defn- val-of
+  "The value lowered for the unit's value x: a symbol, or an uninitialized object of the world {:uninit KEY :class C}."
+  [x]
+  (let [v (get @*vals* x ::none)]
+    (when (identical? v ::none) (refuse :lower "the value " x " is defined nowhere before its use"))
+    v))
+(defn- v! [x] (let [v (val-of x)] (if (map? v) (refuse :uninit "an uninitialized object of the world used before its <init>: " x) v)))
+(defn- bind! [x v] (vswap! *vals* assoc x v))
+
+(defn- carrier "A value as a loop argument: an uninitialized object of the world nil (its block argument's type names it)." [x]
+  (let [v (val-of x)] (if (map? v) (null) v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; control: the loop's continue
+
+(defn- pc-of [t] (or (get (:pcs *m*) t) (refuse :lower "no block " t)))
+
+(defn- goto!
+  "A continue to block t with the values vs (lowered) as its arguments."
+  [t vs]
+  (let [n (:nstack *m*) vs (vec vs)]
+    (when (> (count vs) n) (refuse :lower "a jump with " (count vs) " values to " t))
+    (let [pc (iconst (pc-of t)) pad (repeatedly (- n (count vs)) null)]
+      (term 'scf.continue (into [pc] (concat vs pad)) :attrs {:label (:label *m*)}))))
+
+(defn- goto-args! [t xs] (goto! t (mapv carrier xs)))
+
+(defn- if! [c then else]
+  (emit 'scf.if [c] :attrs {:truth :clojure} :regions [(region [] then) (region [] else)]))
+
+(defn- monitor-check!
+  "A method with monitors: IllegalMonitorStateException unless its count is its start's (JVMS 2.11.10)."
+  []
+  (when-let [p (:mon *m*)]
+    (let [c (emit 'num.cmp [(emit 'place.get [p]) (iconst 0)] :attrs {:op "ne" :ty "i32"})]
+      (if! c #(term 'dc.abort [(emit 'obj.new [] :attrs {:member "java.lang.IllegalMonitorStateException/<init>" :desc "()V"})] :attrs {:tag "jvm"})
+           (fn [] nil)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations
+
+(defn- attrs-of [o] (or (:attrs (k/op-opts o)) {}))
+(defn- succ-of [o] (or (:succ (k/op-opts o)) []))
+(defn- regions-of [o] (or (:regions (k/op-opts o)) []))
+(defn- results [o] (nth o 1))
+(defn- operands [o] (nth o 3))
+(defn- local [n] (or (get (:locals *m*) n) (refuse :lower "local " n " past max_locals")))
+
+(defn- cmp3
+  "num.cmp :three-way: -1, 0 or 1 (an Integer); NaN's result nan (fcmpl/dcmpl -1, fcmpg/dcmpg 1)."
+  [a b ty nan]
+  (let [k (fn [op] (emit 'num.cmp [a b] :attrs {:op op :ty ty}))]
+    (emit 'scf.if [(k "gt")] :attrs {:truth :clojure}
+          :regions [(region [] #(term 'scf.yield [(iconst 1)]))
+                    (region [] #(term 'scf.yield [(emit 'scf.if [(k "eq")] :attrs {:truth :clojure}
+                                                       :regions [(region [] (fn [] (term 'scf.yield [(iconst 0)])))
+                                                                 (region [] (fn [] (term 'scf.yield [(if (= ty "i64") (iconst -1)
+                                                                                                          (emit 'scf.if [(k "lt")] :attrs {:truth :clojure}
+                                                                                                                :regions [(region [] (fn [] (term 'scf.yield [(iconst -1)])))
+                                                                                                                          (region [] (fn [] (term 'scf.yield [(iconst (or nan -1))])))]))])))])]))])))
+
+(defn- narrow
+  "i2b, i2c, i2s on an Integer: its value narrowed and widened again (an int on the stack)."
+  [v ty]
+  (case ty
+    "u16" (emit 'num.int [v (iconst 0xFFFF)] :attrs {:op "and" :ty "i32" :overflow "wrap"})
+    ("i8" "i16") (let [s (iconst (if (= ty "i8") 24 16))]
+                   (emit 'num.int [(emit 'num.int [v s] :attrs {:op "shl" :ty "i32" :overflow "wrap" :mask true}) s]
+                         :attrs {:op "shr" :ty "i32" :overflow "wrap" :mask true}))))
+
+(defn- const!
+  "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null): its value; :dynamic, :method-type and :handle
+  refused."
+  [a]
+  (cond
+    (:null a) (null)
+    (contains? a :string) (let [s (:string a)]
+                            (when-not (string? s) (refuse :const "a string no UTF-16 text holds"))
+                            (call [(sconst s)] "java.lang.String/intern" "()Ljava/lang/String;" :virtual))
+    (:class a) (emit 'core.const [] :attrs {:class (:class a)})
+    (= "i32" (:ty a)) (iconst (:value a))
+    (= "i64" (:ty a)) (lconst (:value a))
+    (= "f32" (:ty a)) (let [f (Float/intBitsToFloat (unchecked-int (Long/parseLong (str (:bits a)) 16)))]
+                        (emit 'core.const [] :attrs {:type "java.lang.Float" :datum (str f)}))
+    (= "f64" (:ty a)) (let [d (Double/longBitsToDouble (.longValue (BigInteger. (str (:bits a)) 16)))]
+                        (emit 'core.const [] :attrs {:datum (cond (Double/isNaN d) "##NaN" (Double/isInfinite d) (if (pos? d) "##Inf" "##-Inf") :else (str d))}))
+    (:dynamic a) (refuse :condy "a dynamic constant (ldc of CONSTANT_Dynamic)")
+    (:method-type a) (refuse :ldc-method-type "ldc of a MethodType")
+    (:handle a) (refuse :ldc-handle "ldc of a MethodHandle")
+    :else (refuse :const "a constant " (pr-str a))))
+
+(declare call-site!)
+
+(defn- init!
+  "invokespecial <init> on receiver x (the unit's value) with arguments as (lowered, in their boxes)."
+  [x m d as]
+  (let [v (val-of x)]
+    (if (map? v)
+      ;; an object of the world: made now; every copy of the uninitialized value the object
+      (let [o (emit 'obj.new (vec as) :attrs {:member m :desc d})]
+        (vswap! *vals* (fn [vals] (into {} (map (fn [[kx kv]] [kx (if (= kv v) o kv)])) vals))))
+      (when-not (= m "java.lang.Object/<init>")
+        (call (into [v] as) m d :special)))))
+
+(defn- lower-op!
+  "One operation of a block, not its terminator."
+  [o]
+  (let [nm (k/op-name o) a (attrs-of o) xs (operands o) rs (results o) r (first rs)
+        put! (fn [v] (when r (bind! r v)))]
+    (count! nm :lowered)
+    (case nm
+      core.nop (cond
+                 (:copy a) (let [n (- (count xs) (count rs))] (doseq [[rr x] (map vector rs (drop n xs))] (bind! rr (val-of x))))
+                 :else nil)
+      core.const (put! (const! a))
+      place.get (put! (emit 'place.get [(local (:local a))]))
+      place.set (let [p (local (:local a))]
+                  (if (:add a)
+                    (term 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst (:add a))] :attrs {:op "add" :ty "i32" :overflow "wrap"})])
+                    (emit 'place.set [p (v! (first xs))])))
+      num.int (put! (emit 'num.int (mapv v! xs) :attrs (select-keys a [:op :ty :overflow :div-zero :mask])))
+      num.float (put! (emit 'num.float (mapv v! xs) :attrs (select-keys a [:op :ty])))
+      num.conv (put! (if (and (= "i32" (:from a)) (#{"i8" "i16" "u16"} (:ty a)))
+                       (narrow (v! (first xs)) (:ty a))
+                       (emit 'num.conv [(v! (first xs))] :attrs (select-keys a [:from :ty :sat]))))
+      num.cmp (if (= "three-way" (:op a))
+                (put! (cmp3 (v! (first xs)) (v! (second xs)) (:ty a) (:nan a)))
+                (refuse :num "num.cmp " (pr-str a)))
+      obj.get (let [o (when-not (:static a) (v! (first xs)))]
+                (put! (from-box (emit 'obj.get (if o [o] []) :attrs (select-keys a [:member :desc :static])) (:desc a))))
+      obj.set (let [[o x] (if (:static a) [nil (first xs)] xs)
+                    vx (to-box (v! x) (:desc a))]
+                (emit 'obj.set (if o [(v! o) vx] [vx]) :attrs (select-keys a [:member :desc :static])))
+      obj.call (let [{:keys [member desc dispatch]} a
+                     [ps ret] (parse-desc desc)
+                     static (= dispatch :static)
+                     [recv args] (if static [nil xs] [(first xs) (rest xs)])
+                     as (mapv (fn [x d] (to-box (v! x) d)) args ps)]
+                 (if (= "<init>" (name-of member))
+                   (init! recv member (enum-desc (owner-of member) desc) as)
+                   (let [arr (.startsWith ^String (owner-of member) "[")
+                         v (call (if static as (into [(v! recv)] as)) member desc dispatch (when arr {:array true}))]
+                     (put! (from-box v ret)))))
+      obj.new (let [c (:class a)]
+                (if ((:crop *m*) c)
+                  (put! (emit 'obj.new [] :attrs {:class c}))
+                  (put! {:uninit (or (:label a) (some-> (:loc (k/op-opts o)) second)) :class c})))
+      obj.cast (put! (emit 'obj.cast [(v! (first xs))] :attrs {:class (:class a)}))
+      obj.is (put! (norm-i (emit 'obj.is [(v! (first xs))] :attrs {:class (:class a)})))
+      obj.array-len (put! (emit 'obj.array-len [(v! (first xs))]))
+      obj.array-get (let [v (emit 'obj.array-get (mapv v! xs))]
+                      (put! (if (#{"i8" "i16" "u16" "i1"} (:ty a)) (norm-i v) v)))
+      obj.array-set (let [[ar i x] (mapv v! xs)
+                          x (case (:ty a)
+                              "i16" (to-box x "S")
+                              "u16" (to-box x "C")
+                              "i8" (if! (emit 'obj.is [ar] :attrs {:class "[Z"})
+                                        #(term 'scf.yield [(to-box x "Z")])
+                                        #(term 'scf.yield [(to-box x "B")]))
+                              x)]
+                      (emit 'obj.array-set [ar i x] :attrs (select-keys a [:store-check])))
+      obj.array-new (let [c (or (:class a) (prim-name (:ty a)) (refuse :lower "an array of " (pr-str a)))]
+                      (put! (emit 'obj.array-new (mapv v! xs) :attrs {:class c :dims (:dims a)})))
+      jvm.monitor-enter (let [p (:mon *m*)]
+                          (call [(v! (first xs))] "arbace.lang.BytecodeCode/monitorEnter" "(Ljava/lang/Object;)V" :static)
+                          (emit 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst 1)] :attrs {:op "add" :ty "i32" :overflow "wrap"})]))
+      jvm.monitor-exit (if (and (ctl? "jvm-monitor-exit") ((:handlers *m*) (:block *m*)))
+                         nil
+                         (let [p (:mon *m*)]
+                         (call [(v! (first xs))] "arbace.lang.BytecodeCode/monitorExit" "(Ljava/lang/Object;)V" :static)
+                         (emit 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst 1)] :attrs {:op "sub" :ty "i32" :overflow "wrap"})])))
+      jvm.call-site (put! (call-site! a (mapv v! xs)))
+      (refuse nm "the operation " nm))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; invokedynamic (CRS23-A10-B6)
+
+(defn- bsm
+  "The class file's bootstrap method i: [[:mh KIND [:method OWNER NAME DESC]] [ARG ...]]."
+  [i]
+  (or (get (:bsms *m*) i) (refuse :indy "no bootstrap method " i)))
+
+(defn- const-string
+  "A string concatenation's constant (StringConcatFactory's \\2) as String.valueOf gives it."
+  [[h x]]
+  (case h
+    :string x
+    :int (str (long x))
+    :long (str (long x))
+    :float (str (Float/intBitsToFloat (unchecked-int (Long/parseLong (str x) 16))))
+    :double (str (Double/longBitsToDouble (.longValue (BigInteger. (str x) 16))))
+    (refuse :indy "a string concatenation constant " (pr-str h))))
+
+(def ^:private append-desc
+  {"Z" "(Z)" "C" "(C)" "B" "(I)" "S" "(I)" "I" "(I)" "J" "(J)" "F" "(F)" "D" "(D)" "Ljava/lang/String;" "(Ljava/lang/String;)"})
+
+(defn- concat!
+  "makeConcatWithConstants: a StringBuilder's appends of the recipe's pieces (\\1 an argument, \\2 a constant)."
+  [^String recipe consts ps vs]
+  (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
+        app (fn [v d] (let [ad (str (or (append-desc d) "(Ljava/lang/Object;)") "Ljava/lang/StringBuilder;")]
+                        (call [sb (to-box v d)] "java.lang.StringBuilder/append" ad :virtual)))
+        text (StringBuilder.)
+        flush! (fn [] (when (pos? (.length text)) (app (sconst (str text)) "Ljava/lang/String;") (.setLength text 0)))]
+    (loop [i 0 ai 0 ci 0]
+      (when (< i (count recipe))
+        (let [c (.charAt recipe (int i))]
+          (cond (= c (char 1)) (do (flush!) (app (nth vs ai) (nth ps ai)) (recur (inc i) (inc ai) ci))
+                (= c (char 2)) (do (.append text ^String (const-string (nth consts ci))) (recur (inc i) ai (inc ci)))
+                :else (do (.append text c) (recur (inc i) ai ci))))))
+    (flush!)
+    (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual)))
+
+(defn- adapt
+  "Value v of descriptor from as descriptor to (LambdaMetafactory's adaptations, the stack's ints Integers): a primitive's
+  widening, a box's unboxing; a reference as it is."
+  [v ^String from ^String to]
+  (let [prim? #(contains? kind-ty %)
+        unbox {"Ljava/lang/Integer;" "I" "Ljava/lang/Long;" "J" "Ljava/lang/Float;" "F" "Ljava/lang/Double;" "D"
+               "Ljava/lang/Boolean;" "Z" "Ljava/lang/Character;" "C" "Ljava/lang/Byte;" "B" "Ljava/lang/Short;" "S"}
+        f (if (prim? from) from (unbox from))]
+    (cond
+      (not (prim? to)) v
+      (nil? f) (if (i-kinds to) (norm-i v) v)
+      :else (let [v (if (i-kinds f) (norm-i v) v) ft (kind-ty f) tt (kind-ty to)]
+              (if (= ft tt) v (emit 'num.conv [v] :attrs {:from ft :ty tt}))))))
+
+(defn- lambda!
+  "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
+  implementation with the captured values vs and the SAM's arguments."
+  [sam-name desc bargs vs]
+  (let [[[_ sam-desc] [_ kind [_ owner mname mdesc]] [_ inst-desc]] bargs
+        [cap-ds iface-d] (parse-desc desc)
+        iface (cname (subs iface-d 1 (dec (count iface-d))))
+        [sps sret] (parse-desc sam-desc)
+        [ips iret] (parse-desc inst-desc)
+        [mps mret] (parse-desc mdesc)
+        host (:class *m*)
+        nm (str host "$$Lambda/" (count (swap! (:lambdas *m*) conj nil)))
+        ps (vec (repeatedly (count sps) fresh))
+        rg (region ps
+                   (fn []
+                     (let [actuals (concat (map vector vs cap-ds) (map (fn [p sd id] [(from-box p sd) id]) ps sps ips))
+                           recv? (#{5 7 9} (long kind))
+                           [recv actuals] (if recv? [(first actuals) (rest actuals)] [nil actuals])
+                           _ (when-not (= (count actuals) (count mps)) (refuse :indy "a lambda of arity " (count actuals) " for " mdesc))
+                           as (mapv (fn [[v d] pd] (to-box (adapt v d pd) pd)) actuals mps)
+                           m (str (cname owner) "/" mname)
+                           res (case (long kind)
+                                 6 (call as m mdesc :static)
+                                 (5 9) (call (into [(first recv)] as) m mdesc (if (= kind 9) :interface :virtual))
+                                 7 (call (into [(first recv)] as) m mdesc :special)
+                                 8 (if ((:crop *m*) (cname owner))
+                                     (let [o (emit 'obj.new [] :attrs {:class (cname owner)})] (call (into [o] as) m mdesc :special) o)
+                                     (emit 'obj.new as :attrs {:member m :desc mdesc}))
+                                 (refuse :indy "a lambda's implementation of kind " kind))
+                           rt (if (= 8 (long kind)) (str "L" owner ";") mret)]
+                       (if (= sret "V")
+                         (term 'core.return [])
+                         (term 'core.return [(to-box (adapt (from-box res rt) rt iret) (if (contains? kind-ty iret) iret sret))])))))]
+    (swap! (:lambda-decls *m*) conj {:name nm :host host :iface iface :sam [sam-name sam-desc] :params sps :ret sret})
+    (emit 'obj.closure [] :attrs {:iface iface :lambda nm} :regions [rg])))
+
+(def ^:private hash-desc {"I" "(I)I" "J" "(J)I" "F" "(F)I" "D" "(D)I" "Z" "(Z)I" "C" "(C)I" "B" "(B)I" "S" "(S)I"})
+(def ^:private box-of {"I" "java.lang.Integer" "J" "java.lang.Long" "F" "java.lang.Float" "D" "java.lang.Double"
+                       "Z" "java.lang.Boolean" "C" "java.lang.Character" "B" "java.lang.Byte" "S" "java.lang.Short"})
+
+(defn- and-all
+  "The Integer 1 when every test (each a function giving a Boolean) holds, else 0: scf.if's, in order."
+  [tests]
+  (if (empty? tests)
+    (iconst 1)
+    (if! ((first tests)) #(term 'scf.yield [(and-all (rest tests))]) #(term 'scf.yield [(iconst 0)]))))
+
+(defn- object-method!
+  "ObjectMethods.bootstrap's toString, hashCode or equals of a record (java/lang/runtime/ObjectMethods.java's rules): its
+  components by their getters (field handles)."
+  [nm bargs vs]
+  (let [[[_ rc] [_ names] & getters] bargs
+        rc (cname rc)
+        names (if (= "" names) [] (str/split names #";"))
+        fields (mapv (fn [[_ kind [_ owner fname fdesc]]]
+                       (when-not (= 1 (long kind)) (refuse :indy "ObjectMethods of a getter of kind " kind))
+                       [(str (cname owner) "/" fname) fdesc])
+                     getters)
+        read (fn [o [m d]] (emit 'obj.get [o] :attrs {:member m :desc d}))]
+    (case nm
+      "toString" (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
+                       app (fn [v d] (call [sb v] "java.lang.StringBuilder/append"
+                                           (str (if (box-of d) (str "(Ljava/lang/Object;)") "(Ljava/lang/Object;)") "Ljava/lang/StringBuilder;") :virtual))]
+                   (app (call [(emit 'core.const [] :attrs {:class rc})] "java.lang.Class/getSimpleName" "()Ljava/lang/String;" :virtual) "L")
+                   (app (sconst "[") "L")
+                   (doseq [[i n f] (map vector (range) names fields)]
+                     (app (sconst (str (when (pos? i) ", ") n "=")) "L")
+                     (app (read (first vs) f) (second f)))
+                   (app (sconst "]") "L")
+                   (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual))
+      "hashCode" (reduce (fn [acc [m d :as f]]
+                           (let [v (read (first vs) f)
+                                 h (if (hash-desc d)
+                                     (call [v] (str (box-of d) "/hashCode") (hash-desc d) :static)
+                                     (call [v] "java.util.Objects/hashCode" "(Ljava/lang/Object;)I" :static))]
+                             (emit 'num.int [(emit 'num.int [acc (iconst 31)] :attrs {:op "mul" :ty "i32" :overflow "wrap"}) h]
+                                   :attrs {:op "add" :ty "i32" :overflow "wrap"})))
+                         (iconst 0) fields)
+      "equals" (let [[o x] vs]
+                 (and-all (into [#(emit 'num.cmp [(emit 'obj.eq [x (null)]) (emit 'core.const [] :attrs {:datum "false"})] :attrs {:op "eq" :ty "i1"})
+                                 #(emit 'obj.eq [(call [o] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)
+                                                 (call [x] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)])]
+                                (map (fn [[_ d :as f]]
+                                       (fn []
+                                         (let [a (read o f) b (read (emit 'obj.cast [x] :attrs {:class rc}) f)]
+                                           (case d
+                                             "F" (emit 'num.cmp [(call [a b] "java.lang.Float/compare" "(FF)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"})
+                                             "D" (emit 'num.cmp [(call [a b] "java.lang.Double/compare" "(DD)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"})
+                                             (if (hash-desc d)
+                                               (emit 'num.cmp [(from-box a d) (from-box b d)] :attrs {:op "eq" :ty (if (= d "J") "i64" "i32")})
+                                               (call [a b] "java.util.Objects/equals" "(Ljava/lang/Object;Ljava/lang/Object;)Z" :static))))))
+                                     fields))))
+      (refuse :indy "ObjectMethods' " nm))))
+
+(defn- type-switch!
+  "SwitchBootstraps.typeSwitch on (object, restart): -1 for null, else the first label from restart the object matches (a
+  class's instance, a String or an Integer equal), else the labels' number."
+  [labels [o restart]]
+  (let [n (count labels)
+        test (fn [i [h x]]
+               (let [ge (emit 'num.cmp [(iconst i) restart] :attrs {:op "ge" :ty "i32"})]
+                 (if! ge
+                      #(term 'scf.yield [(case h
+                                           :class (emit 'obj.is [o] :attrs {:class (cname x)})
+                                           :string (call [(sconst x) o] "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)
+                                           :int (call [(call [(iconst x)] "java.lang.Integer/valueOf" "(I)Ljava/lang/Integer;" :static) o]
+                                                      "java.lang.Integer/equals" "(Ljava/lang/Object;)Z" :virtual)
+                                           (refuse :indy "a typeSwitch label " (pr-str h)))])
+                      #(term 'scf.yield [(emit 'core.const [] :attrs {:datum "false"})]))))
+        chain (fn chain [i]
+                (if (= i n)
+                  (iconst n)
+                  (if! (test i (nth labels i)) #(term 'scf.yield [(iconst i)]) #(term 'scf.yield [(chain (inc i))]))))]
+    (if! (emit 'obj.eq [o (null)]) #(term 'scf.yield [(iconst -1)]) #(term 'scf.yield [(chain 0)]))))
+
+(defn- call-site!
+  [a vs]
+  (let [[[_ _ [_ bowner bname]] bargs] (bsm (:bootstrap a))
+        b (str bowner "." bname)
+        [ps _] (parse-desc (:desc a))]
+    (case b
+      "java/lang/invoke/StringConcatFactory.makeConcatWithConstants"
+      (do (count! "jvm.call-site makeConcatWithConstants" :lowered)
+          (concat! (second (first bargs)) (rest bargs) ps vs))
+      "java/lang/invoke/StringConcatFactory.makeConcat"
+      (do (count! "jvm.call-site makeConcat" :lowered)
+          (concat! (apply str (repeat (count ps) (char 1))) [] ps vs))
+      "java/lang/invoke/LambdaMetafactory.metafactory"
+      (do (count! "jvm.call-site metafactory" :lowered)
+          (lambda! (:name a) (:desc a) bargs vs))
+      "java/lang/runtime/ObjectMethods.bootstrap"
+      (do (count! "jvm.call-site ObjectMethods" :lowered)
+          (object-method! (:name a) bargs vs))
+      "java/lang/runtime/SwitchBootstraps.typeSwitch"
+      (do (count! "jvm.call-site typeSwitch" :lowered)
+          (type-switch! bargs vs))
+      (refuse (str "jvm.call-site " (subs b (inc (.lastIndexOf b "/")))) "an invokedynamic of the bootstrap " b))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; terminators
+
+(defn- cond-of
+  "cf.cond-br's condition on values xs: a Boolean."
+  [{:keys [on ty zero]} xs]
+  (let [[x y] (mapv v! xs)]
+    (case on
+      :null (emit 'obj.eq [x (null)])
+      :non-null (emit 'num.cmp [(emit 'obj.eq [x (null)]) (emit 'core.const [] :attrs {:datum "false"})] :attrs {:op "eq" :ty "i1"})
+      (if (= ty "ref")
+        (let [e (emit 'obj.eq [x y])]
+          (if (= on :eq) e (emit 'num.cmp [e (emit 'core.const [] :attrs {:datum "false"})] :attrs {:op "eq" :ty "i1"})))
+        (emit 'num.cmp [x (if zero (iconst 0) y)] :attrs {:op (name on) :ty "i32"})))))
+
+(defn- lower-term!
+  [o]
+  (let [nm (k/op-name o) a (attrs-of o) xs (operands o) ss (succ-of o)]
+    (count! nm :lowered)
+    (case nm
+      cf.br (if (:jsr a)
+              (let [[sub nxt] ss] (goto! sub (conj (mapv carrier xs) (iconst (pc-of nxt)))))
+              (goto-args! (first ss) xs))
+      cf.cond-br (let [nc (if (or (:zero a) (#{:null :non-null} (:on a))) 1 2)
+                       [m1 m2] (:args a)
+                       c (cond-of a (take nc xs))
+                       a1 (take m1 (drop nc xs)) a2 (take m2 (drop (+ nc m1) xs))]
+                   (if! c #(goto-args! (first ss) a1) #(goto-args! (second ss) a2)))
+      cf.indirect-br (let [ad (emit 'place.get [(local (:local a))]) vs (mapv carrier xs) n (:nstack *m*)
+                           pad (repeatedly (- n (count vs)) null)]
+                       (term 'scf.continue (into [ad] (concat vs pad)) :attrs {:label (:label *m*)}))
+      jvm.switch (let [[key & args] xs
+                       [dflt & cs] ss
+                       keys (if (contains? a :low) (map #(+ (long (:low a)) %) (range (count cs))) (:cases a))
+                       by (reduce (fn [m [kk t]] (update m t (fnil conj []) kk)) (array-map) (map vector keys cs))
+                       ts (vec (distinct cs))]
+                   (if (ctl? "jvm-switch-default")
+                     (emit 'scf.switch [(v! key)] :attrs {:cases (mapv by ts)} :regions (mapv (fn [t] (region [] #(goto-args! t args))) ts))
+                     (emit 'scf.switch [(v! key)] :attrs {:cases (mapv by ts) :default true}
+                           :regions (conj (mapv (fn [t] (region [] #(goto-args! t args))) ts)
+                                          (region [] #(goto-args! dflt args))))))
+      core.return (do (monitor-check!)
+                      (if (seq xs)
+                        (term 'core.return [(to-box (v! (first xs)) (:ret *m*))])
+                        (term 'core.return [])))
+      dc.abort (term 'dc.abort [(v! (first xs))] :attrs {:tag "jvm"})
+      (refuse nm "the terminator " nm))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; blocks
+
+(defn- uninit-key [t] (when (and (seq? t) (= 'uninit (first t))) (second t)))
+
+(defn- entry!
+  "Block arguments args ([SYM TYPE] ...) bound to the loop's stack values, each checked against its type (CRS23-A10-B2)."
+  [args]
+  (doseq [[[x t] s] (map vector args (:stack *m*))]
+    (cond
+      (contains? box-class t) (bind! x (emit 'obj.cast [s] :attrs {:class (box-class (if (and (= t "I") (ctl? "jvm-stack-map")) "F" t))}))
+      (= t '(addr)) (bind! x (emit 'obj.cast [s] :attrs {:class "java.lang.Integer"}))
+      (uninit-key t) (let [c (get (:news *m*) (uninit-key t))]
+                       (bind! x (if (and c (not ((:crop *m*) c))) {:uninit (uninit-key t) :class c} s)))
+      :else (bind! x s))))
+
+(defn- lower-block!
+  "Block b's operations: its arguments, its operations, its terminator."
+  [{:keys [name args ops]}]
+  (binding [*vals* (volatile! {}) *m* (assoc *m* :block name)]
+    (entry! args)
+    (doseq [o (butlast ops)] (lower-op! o))
+    (lower-term! (last ops))))
+
+(defn- wrap!
+  "The prompts of chain (outermost first) around f: each catches by its rows, in order, else throws on."
+  [chain f]
+  (if (empty? chain)
+    (f)
+    (let [{:keys [rows catch succ]} (first chain) e (fresh)]
+      (emit 'dc.prompt [] :attrs {:tag "jvm"}
+            :regions [(region [] #(wrap! (rest chain) f))
+                      (region [e] (fn []
+                                    (letfn [(try-rows [rs]
+                                              (if (empty? rs)
+                                                (term 'dc.abort [e] :attrs {:tag "jvm"})
+                                                (let [[c h] (first rs)]
+                                                  (if (nil? c)
+                                                    (goto! h [e])
+                                                    (if! (emit 'obj.is [e] :attrs {:class c})
+                                                         #(goto! h [e]) #(try-rows (rest rs)))))))]
+                                      (try-rows (map vector catch succ)))))]))))
+
+(defn- flatten-blocks
+  "Region rg's blocks, those of its prompts' regions too: [{:name :args :ops :chain} ...], a prompt's block a jump to its
+  region's first block's target, its chain the prompts around it (outermost first)."
+  [rg chain]
+  (mapcat (fn [b]
+            (let [[_ nm args] b ops (k/block-ops b) o (first ops)]
+              (if (and o (= 'dc.prompt (k/op-name o)))
+                (let [a (attrs-of o) [inner] (regions-of o)
+                      [ib & ibs] (rest inner)
+                      jump (last (k/block-ops ib))
+                      p {:rows (:rows a) :catch (:catch a) :succ (succ-of o)}
+                      ;; the prompt's block: its arguments the first block's, which jumps on
+                      renamed (let [m (zipmap (map first (nth ib 2)) (map first args))]
+                                (apply list (concat ['op [] 'cf.br (mapv #(get m % %) (operands jump))] (drop 4 jump))))]
+                  (cons {:name nm :args args :ops [renamed] :chain chain :prompt true}
+                        (if (ctl? "jvm-range")
+                          (concat (flatten-blocks (cons 'region (butlast ibs)) (conj chain p)) (flatten-blocks (list 'region (last ibs)) chain))
+                          (flatten-blocks (cons 'region ibs) (conj chain p)))))
+                [{:name nm :args args :ops ops :chain chain}])))
+          (rest rg)))
+
+(defn- has-op? [x syms] (some #(and (symbol? %) (syms %)) (tree-seq coll? seq x)))
+
+(defn- lower-method
+  "A method's region of the unit as corejrt's: its block arguments the receiver and the parameters (in their boxes)."
+  [rg {:keys [desc flags max-locals class]} cx]
+  (let [[head & blocks] (flatten-blocks rg [])
+        named (vec blocks)
+        pcs (into {} (map-indexed (fn [i b] [(:name b) i])) named)
+        nstack (reduce max 1 (map (comp count :args) named))
+        news (into {} (for [x (tree-seq coll? seq rg)
+                            :when (and (seq? x) (= 'op (first x)) (= 'obj.new (nth x 2 nil)))
+                            :let [a (attrs-of x)]]
+                        [(or (:label a) (some-> (:loc (k/op-opts x)) second)) (:class a)]))
+        mon? (has-op? rg #{'jvm.monitor-enter 'jvm.monitor-exit})
+        handlers (set (for [x (tree-seq coll? seq rg) :when (and (seq? x) (= 'op (first x)) (= 'dc.prompt (nth x 2 nil)))] (succ-of x)))
+        ;; a handler's block: a prompt's block names the block its region's first jumps to
+        hop (into {} (for [b named :when (:prompt b)] [(:name b) (first (succ-of (first (:ops b))))]))
+        handlers (set (map (fn [h] (loop [h h] (if-let [t (hop h)] (recur t) h))) (apply concat handlers)))
+        [ps ret] (parse-desc desc)
+        static (pos? (bit-and (long flags) 8))
+        pargs (vec (repeatedly (count (:args head)) fresh))
+        ptypes (vec (concat (when-not static ["L;"]) ps))
+        label (symbol (str "L" (vswap! *n* inc)))]
+    (region pargs
+            (fn []
+              (let [locals (vec (repeatedly (max (long (or max-locals 0)) 1) #(emit 'place.local [])))
+                    mon (when mon? (emit 'place.local [(iconst 0)]))
+                    pc (fresh) stack (vec (repeatedly nstack fresh))]
+                (binding [*m* (merge cx {:pcs pcs :nstack nstack :locals locals :mon mon :ret ret :news news
+                                         :label label :stack stack :handlers handlers})
+                          *vals* (volatile! (zipmap (map first (:args head)) (map (fn [p t] (from-box p t)) pargs ptypes)))]
+                  ;; the head: the parameters into their locals, then the first block
+                  (doseq [o (butlast (:ops head))]
+                    (let [a (attrs-of o)] (emit 'place.set [(local (:local a)) (v! (first (operands o)))])))
+                  (let [t (first (succ-of (last (:ops head))))
+                        body (fn []
+                               (emit 'scf.loop (into [(iconst (pc-of t))] (repeatedly nstack null)) :attrs {:label label}
+                                     :regions [(region (into [pc] stack)
+                                                       (fn []
+                                                         (emit 'scf.switch [pc] :attrs {:cases (mapv vector (range (count named)))}
+                                                               :regions (mapv (fn [b] (region [] #(wrap! (:chain b) (fn [] (lower-block! b)))))
+                                                                              named))))]))]
+                    (if mon
+                      ;; an exception out of the method: the monitors' count checked first (JVMS 2.11.10)
+                      (let [e (fresh)]
+                        (emit 'dc.prompt [] :attrs {:tag "jvm"}
+                              :regions [(region [] body)
+                                        (region [e] (fn [] (monitor-check!) (term 'dc.abort [e] :attrs {:tag "jvm"})))]))
+                      (body)))))))))
+
+(defn- refused-region
+  "A refused method's region: it throws UnsupportedOperationException naming the refusal."
+  [nargs ^String why]
+  (region (vec (repeatedly nargs fresh))
+          (fn [] (term 'dc.abort [(emit 'obj.new [(sconst why)] :attrs {:member "java.lang.UnsupportedOperationException/<init>"
+                                                                            :desc "(Ljava/lang/String;)V"})]
+                       :attrs {:tag "jvm"}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit
+
+(defn- field-decl [{:keys [name desc flags attrs]}]
+  (let [cv (some #(when (and (seq? %) (= 'ConstantValue (first %))) (second %)) attrs)]
+    (cond-> {:name name :desc desc :flags flags}
+      cv (assoc :const (let [[h x] cv]
+                         (case h
+                           (:int :long) (long x)
+                           :float (str (Float/intBitsToFloat (unchecked-int (Long/parseLong (str x) 16))))
+                           :double (str (Double/longBitsToDouble (.longValue (BigInteger. (str x) 16))))
+                           :string x
+                           (refuse :const "a ConstantValue " (pr-str cv))))))))
+
+(defn lower-unit
+  "Unit u (k/read-unit's, of arbace.kernel.jvm's lower-class) as a unit corejrt loads: {:text T :refused [[KEY WHY] ...]};
+  crop the names (dotted) of the program's classes. A method arbace.kernel.jvm kept as repr/jvm's forms, or a native one, is
+  refused by name: its body throws."
+  [u crop]
+  (let [uop (first (filter #(and (k/op? %) (= 'unit.java (k/op-name %))) (:forms u)))
+        a (attrs-of uop)
+        [d] (:classes a)
+        cn (:name d)
+        bsms (vec (some #(when (and (seq? %) (= 'BootstrapMethods (first %))) (rest %)) (:attrs (:classfile a))))
+        ms (into {} (map (fn [m] [(str (:name m) (:desc m)) m])) (:methods d))
+        lambdas (atom []) decls (atom []) refused (volatile! [])
+        key-of (fn [m] (str (:name m) (if (= "<init>" (:name m)) (enum-desc cn (:desc m)) (:desc m))))
+        nargs (fn [m] (+ (if (pos? (bit-and (long (:flags m)) 8)) 0 1) (count (first (parse-desc (:desc m))))))
+        refuse! (fn [m fam why] (count! fam :refused) (vswap! refused conj [(key-of m) why]) (refused-region (nargs m) why))]
+    (binding [*n* (volatile! 0)]
+      (let [regions (mapv (fn [[_ key] rg]
+                            (let [m (get ms key)
+                                  cx {:class cn :crop crop :bsms bsms :lambdas lambdas :lambda-decls decls}
+                                  minfo (assoc m :max-locals (get-in m [:code :max-locals]))]
+                              (try (lower-method rg minfo cx)
+                                   (catch arbace.lang.ExceptionInfo e
+                                     (if-let [fam (:core/jvm-eval (ex-data e))]
+                                       (refuse! m fam (str "core.jvm-eval refused " (name fam) ": " (.getMessage e)))
+                                       (throw e))))))
+                          (:methods a) (regions-of uop))
+            others (for [m (:methods d)
+                         :when (not (pos? (bit-and (long (:flags m)) 0x400)))
+                         :when (not (contains? (set (map second (:methods a))) (str (:name m) (:desc m))))]
+                     (let [fam (if (get-in m [:code :kept]) "kept" "native")]
+                       [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": " (if (= fam "kept") (pr-str (second (get-in m [:code :kept]))) "a native method")))]))
+            enum (= "java.lang.Enum" (:super d))
+            decl (-> (select-keys d [:name :flags :super :interfaces])
+                     (assoc :kind (if (and (= :enum (:kind d)) (not enum)) :class (:kind d))
+                            :fields (mapv field-decl (:fields d))
+                            :methods (mapv #(assoc (select-keys % [:name :desc :flags]) :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
+                                           (:methods d))))
+            op (mk-op [] 'unit.java [] (cond-> {:name cn :methods (into (mapv (fn [[c k]] [c (key-of (get ms k))]) (:methods a)) (map first others))
+                                                :classes [decl]}
+                                         (seq @decls) (assoc :lambdas @decls))
+                      (into regions (map second others)))
+            [fs nid] (k/assign-ids [kc/any-alias op] 1)]
+        {:text (k/print-unit {:header {:next-id nid :source {:crop :jvm :class cn}} :forms (vec fs)})
+         :refused @refused}))))
+
+(defn class-unit
+  "Class file bytes b lowered (arbace.kernel.jvm's unit, printed and read back) and lowered again: lower-unit's."
+  [^bytes b crop]
+  (let [u (kj/lower-class (full/decode b))
+        t (k/print-unit u)
+        r (k/read-unit t)]
+    (when (seq (:problems r)) (refuse :unit "the unit: " (first (:problems r))))
+    (lower-unit r crop)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the programs and their routes: test/bytecode's (test/bytecode/check.ae's, their results the JDK's, test/bytecode/expected.edn)
+;; and the fixtures' (test/core/kernel/jvm_eval/, assembled; their results stated by the JVMS, expected.edn there)
+
+(def programs
+  {"hello" {:classes ["Hello"] :entry ["Hello" "main2" [(class (into-array String []))] [(into-array String [])]]}
+   "t2" {:classes ["Shape" "Base" "Sq" "Circ" "Point" "Color" "Color$1" "MyEx" "Expr" "Num" "Add" "T2" "T2$Inner" "T2$1"]
+         :entry ["T2" "main2" [] []]}
+   "plain49" {:classes ["Plain49"] :entry ["Plain" "run" [Integer/TYPE] [(int 4)]]}
+   "jsr" {:classes ["J"] :entry ["J" "f" [Integer/TYPE] [(int 5)]]}
+   "mon" {:fixture "mon.ae" :entry ["Mon" "run" [] []]}
+   "locals" {:fixture "mon.ae" :entry ["Mon" "locals" [] []]}})
+
+(def fixtures-dir "test/core/kernel/jvm_eval")
+
+(defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+(defn- this-name [^bytes b] (str (:this (second (jvm/symbolic (full/decode b))))))
+
+(defn program-bytes
+  "Program p's class files: [[INTERNAL-NAME BYTES] ...], in definition order; DIR test/bytecode's classes."
+  [root dir p]
+  (let [{:keys [classes fixture]} (programs p)]
+    (if fixture
+      (mapv (fn [x] (let [b (if (= 'jvm/class-file (first x)) (full/encode x) (jvm/assemble x))] [(this-name b) b]))
+            (k/read-forms (slurp (str root "/" fixtures-dir "/" fixture))))
+      (mapv (fn [n] (let [b (read-bytes (str dir "/" n ".class"))] [(this-name b) b])) classes))))
+
+(def ^:private resolver
+  "Names resolved with no analysis (arbace.kernel.javaklass-check's)."
+  {:klass interp/klass
+   :class interp/desc->class
+   :sig (fn [d] (try (interp/desc->class d)
+                     (catch arbace.lang.ExceptionInfo _
+                       [:pending (-> ^String d (str/replace #"^\[*L" "") (str/replace ";" ""))])))})
+
+(defn- invoke [^Class c mn ps args]
+  (let [m (.getDeclaredMethod c mn (into-array Class ps))]
+    (.setAccessible m true)
+    (try (str (.invoke m nil (object-array args)))
+         (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e))))))
+
+(defn load-classes!
+  "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}."
+  [root bs]
+  (let [crop (set (map (fn [[n _]] (cname n)) bs))
+        enums (set (for [[n b] bs :when (= "java/lang/Enum" (str (:super (second (jvm/symbolic (full/decode b))))))] (cname n)))
+        us (binding [*enums* enums] (mapv (fn [[_ b]] (class-unit b crop)) bs))]
+    (alter-var-root #'j/*root* (constantly root))
+    (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
+    {:units (mapv :text us) :refused (vec (mapcat :refused us))}))
+
+(defn run-core
+  "Program p's result on the core."
+  [root dir p]
+  (let [bs (program-bytes root dir p)
+        _ (load-classes! root bs)
+        [cn mn ps args] (:entry (programs p))]
+    (invoke (Class/forName cn) mn ps args)))
+
+(defn run-b2j
+  "Program p's result by b2j's route (arbace.jvm.b2j: the lifted classes on the Java forms' interpreter), its class files
+  written under their names to a directory of TMPDIR's."
+  [root dir p]
+  (require 'arbace.jvm.b2j)
+  (let [bs (program-bytes root dir p)
+        cp (java.io.File. (or (System/getenv "TMPDIR") (str root "/.tmp/tmp")) (str "jvm-eval-" p "-" (System/nanoTime)))
+        _ (doseq [[n ^bytes b] bs :let [f (java.io.File. cp (str n ".class"))]]
+            (.mkdirs (.getParentFile f))
+            (java.nio.file.Files/write (.toPath f) b (make-array java.nio.file.OpenOption 0)))
+        [cn mn ps args] (:entry (programs p))
+        r ((resolve 'arbace.jvm.b2j/define-path) (str cp) [cn])]
+    (try
+      (if (seq (:refused r))
+        (str "refused: " (pr-str (:refused r)))
+        (invoke (get (:classes r) cn) mn ps args))
+      (finally (doseq [^java.io.File f (reverse (file-seq cp))] (.delete f))))))
+
+(defn run-jvm
+  "Program p's result by the JVM crop's runner (arbace.lang.Bytecode: defined, linked, verified, interpreted)."
+  [root dir p]
+  (let [bs (program-bytes root dir p)
+        bc "arbace.lang.Bytecode"
+        call (fn [m & as] (arbace.lang.Reflector/invokeStaticMethod bc ^String m (object-array as)))
+        l (proxy [ClassLoader] [])
+        cs (into {} (for [[_ ^bytes b] bs :let [c (call "define" l nil b (int 0) (int (alength b)) nil)]]
+                      [(.getName ^Class c) c]))
+        _ (doseq [[_ c] cs] (call "link" (call "ofClass" c)))
+        [cn mn ps args] (:entry (programs p))]
+    (invoke (cs cn) mn ps args)))
+
+(defn count-line []
+  (let [fams (sort (distinct (map first (keys @counts))))]
+    (str "core.jvm-eval counts (lowered/refused): "
+         (str/join ", " (for [f fams] (str f " " (get @counts [f :lowered] 0) "/" (get @counts [f :refused] 0)))))))
+
+(defn expected
+  "{PROGRAM RESULT}: test/bytecode/expected.edn's programs (the JDK's) and the fixtures' stated results."
+  [root]
+  (merge (:programs (first (k/read-forms (slurp (str root "/test/bytecode/expected.edn")))))
+         (first (k/read-forms (slurp (str root "/" fixtures-dir "/expected.edn"))))))
+
+(def controls
+  "The negative controls (ARBACE_CORE_CONTROL), each the program it breaks and what its result must name."
+  {"jvm-stack-map" ["hello" "ClassCastException"]
+   "jvm-range" ["hello" "NullPointerException"]
+   "jvm-switch-default" ["plain49" "no case"]
+   "jvm-monitor-exit" ["mon" "IllegalMonitorStateException"]})
+
+(defn judge
+  "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
+  against b2j's and the JVM crop runner's; each control's (\"control NAME VALUE\") failing for its reason. Lines; true when all
+  pass."
+  [root lines]
+  (let [want (expected root)
+        rs (into {} (keep (fn [^String l] (when-let [[_ p r v] (re-matches #"result (\S+) (\S+): (.*)" l)] [[p r] (read-string v)])) lines))
+        cs (into {} (keep (fn [^String l] (when-let [[_ c v] (re-matches #"control (\S+): (.*)" l)] [c (read-string v)])) lines))
+        out (volatile! []) ok (volatile! true)
+        say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))]
+    (doseq [p (sort (distinct (map first (keys rs))))
+            :let [w (get want p) c (get rs [p "core"])]]
+      (say (and (some? c) (= c w)) (str p " core: " (pr-str c) (when (not= c w) (str ", expected " (pr-str w)))))
+      (doseq [j ["b2j" "jvm"] :let [v (get rs [p j] ::absent)] :when (not= v ::absent)]
+        (vswap! out conj (str "        " p " " j ": " (cond (= v c) "agrees" (= v w) "gives the expected result, the core does not"
+                                                         :else (str "differs (the judge's own failure): " (pr-str v)))))))
+    (doseq [[c [p why]] (sort controls) :let [v (get cs c)] :when v]
+      (say (and (not= v (get want p)) (str/includes? (str v) why))
+           (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (get want p)) " and name " why)))
+    [@ok @out]))
+
+(defn -main [& [cmd root & args]]
+  (case cmd
+    "run" (let [[dir route & ps] args]
+            (doseq [p ps]
+              (let [r (try (case route
+                             "core" (run-core root dir p)
+                             "b2j" (run-b2j root dir p)
+                             "jvm" (run-jvm root dir p))
+                           (catch Throwable e (str "error: " e)))]
+                (println (str "result " p " " route ": " (pr-str r)))))
+            (when (= route "core") (println (count-line)))
+            (flush)
+            (System/exit 0))
+    "control" (let [[dir c] args
+                    p (first (controls c))
+                    r (try (run-core root dir p) (catch Throwable e (str "error: " e)))]
+                (println (str "control " c ": " (pr-str r))) (flush) (System/exit 0))
+    "judge" (let [[ok ls] (judge root (mapcat #(str/split-lines (slurp %)) args))]
+              (doseq [l ls] (println l))
+              (println (str "core.jvm-eval: " (if ok "pass" "FAIL")))
+              (flush)
+              (System/exit (if ok 0 1)))
+    "classes" (let [[dir p out] args]
+                (doseq [[n ^bytes b] (program-bytes root dir p) :let [f (java.io.File. ^String out (str n ".class"))]]
+                  (.mkdirs (.getParentFile f))
+                  (java.nio.file.Files/write (.toPath f) b (make-array java.nio.file.OpenOption 0))
+                  (println (str "wrote " f))))
+    "unit" (let [b (read-bytes (first args)) r (class-unit b #{})]
+             (print (:text r)) (flush)
+             (doseq [[kk w] (:refused r)] (binding [*out* *err*] (println "refused" kk w))))
+    (do (binding [*out* *err*] (println "arbace.kernel.jvmeval: run ROOT DIR ROUTE PROGRAM... | control ROOT DIR NAME | judge ROOT FILE... | classes ROOT DIR PROGRAM OUT | unit ROOT FILE.class"))
+        (System/exit 2))))

@@ -26581,3 +26581,104 @@ bytes, and lowered again to the same unit. The hand-made method's unit is `test/
   methods that nest properly. Recommendation: (a).
 - **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
   every line what the operands say. Recommendation: (a).
+
+## 49. Class files evaluated (CRS23, slice A10)
+
+CRS23's slice A10 (doc/core/CRS23-DESIGN.md §A10, D5 (a)): the unit §43 lowers a class file into, the one that prints back to the class
+file's bytes, is lowered once more onto the managed operations corejrt evaluates, and run. `arbace.kernel.jvmeval`; the judge
+`bin/core-kernel jvm-eval` (bin/lib/core/jvm-eval).
+
+### 49.1 The route
+
+1. The class file is lowered by `arbace.kernel.jvm/lower-class` (§43), printed, read back (`k/read-unit`): the evaluated unit is the printed one.
+2. `lower-unit` makes a `unit.java` of corejrt's (§24.22): each method's region over the operations `core.const`, `core.return`,
+   `place.local`/`get`/`set`, `scf.loop`/`switch`/`if`/`continue`/`yield`, `dc.prompt`/`abort`, `num.*`, `obj.*` and `obj.closure`; its
+   `:classes` the class's declaration (§24.22's keys), its `:lambdas` the lambda classes its call sites make.
+3. The program's units are loaded as one compilation by `arbace.kernel.java/load-units!` (corejrt's `load-java-unit`, its classes made by
+   `arbace.kernel.javaklass` from the declarations alone), and its entry called by reflection.
+
+The shape of a method's region:
+
+| the unit (§43.2) | its lowering |
+|---|---|
+| the blocks | one `scf.loop` over a `scf.switch` on the block's number; the loop's arguments the number and the stack at the block's entry (the widest block's, padded with null) |
+| a block's arguments | the loop's stack values, each of a primitive type checked by `obj.cast` to its box at the block's entry (B2) |
+| `place.get`/`place.set {:local N}` | a `place.local` a slot (B1); `:add` (iinc) a get, an add and a set |
+| `cf.br` | `scf.continue` with the target's number and its arguments |
+| `cf.br {:jsr true}` | `scf.continue` to the subroutine, the return place's number pushed as the address |
+| `cf.indirect-br {:local N}` (ret) | `scf.continue` to the number the local holds |
+| `cf.cond-br` | `scf.if` on `num.cmp` (int), `obj.eq` (ref, null), two continues |
+| `jvm.switch` | `scf.switch` of the keys by target, the default its last region |
+| `dc.prompt` (a range) | a `dc.prompt` around each block it covers, outermost first; the handler tries the rows in order (`obj.is`, nil catches all), continues to the row's handler with the exception, else `dc.abort`s it to the prompt around |
+| `core.nop {:copy}` | the copy is the value; swap, discard and the frame are nothing |
+| `num.conv` to i8, i16, u16 | `num.int` shifts or a mask (the stack's int stays an Integer) |
+| `num.cmp {:op "three-way"}` | `scf.if`s on gt, eq and lt: 1, 0, -1, NaN's `:nan` |
+| `core.const` | `:value`, `:bits` (the float's or double's value), `:string` (interned by `String.intern`), `:class`, `:null` |
+| `obj.call`, `obj.get`, `obj.set`, `obj.array-*` | the same, each value at its descriptor's box (B3); an array's `clone` `:array true` |
+| `obj.new` and its `<init>` | B4 |
+| `jvm.monitor-enter`/`exit` | B5 |
+| `jvm.call-site` | B6 |
+
+### 49.2 What is refused by name
+
+A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
+refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
+families refused: `condy` (`core.const {:dynamic}`), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of
+B6's), `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a
+call site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+
+### 49.3 The judge and its controls
+
+`bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...]`: the programs are test/bytecode's four (Hello, T2,
+Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test/bytecode/expected.edn), and the fixtures of
+test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees), whose results the JVMS
+states (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
+classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
+crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
+one; each judge's line says whether it agrees, and a judge's own failure is named, not counted.
+
+The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its reason:
+
+| control | what it breaks | program | the result must name |
+|---|---|---|---|
+| `jvm-stack-map` | an int block argument checked as a float: a wrong stack-map type | hello | `ClassCastException` |
+| `jvm-range` | a range one block short: its last block outside its prompt | hello | `NullPointerException` |
+| `jvm-switch-default` | `jvm.switch`'s default dropped | plain49 (`switch (4)`, its default) | `no case` |
+| `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge (a handler's block) | mon | `IllegalMonitorStateException` |
+
+### 49.4 The judges on stage 0
+
+On the tools' host (stage 0) b2j's route refuses T2 (`No matching method permits` of its `GoHost`: Expr is sealed) and the JVM crop's runner
+exhausts its memory on T2 (a 2.5 GB array of a `NoSuchMethodException`'s trace snapshot in `BytecodeCode.resolveMethod`): the judge skips the
+runner on t2 (`--skip-judges jvm:t2`) and names b2j's refusal. Both are the judges' own, not the core's; the core gives the JDK's result.
+
+### 49.5 Decisions (built as recommended, not ruled)
+
+- **CRS23-A10-B1: the locals.** (a) A place a slot (`place.local`), the stack the loop's values (**built**); (b) the locals values too,
+  carried by the loop as the stack is. A handler sees the locals as they were at the throwing operation (§43.7): with (b) every operation
+  that may throw inside a range would end its block, to pass them on. Recommendation: (a); the `locals` fixture holds it.
+- **CRS23-A10-B2: the verifier's types at run time.** (a) Each block argument of a primitive type (`I`, `J`, `F`, `D`, `(addr)`) checked
+  by `obj.cast` to its box at the block's entry (**built**); (b) nothing checked. With (b) a wrong stack-map type runs unnoticed (the
+  control `jvm-stack-map`); a reference's type is not checked, the verifier's interfaces being any object. Recommendation: (a).
+- **CRS23-A10-B3: boolean, byte, char and short.** (a) An Integer on the stack and in the locals, as the JVM's int; their own boxes
+  (Boolean, Byte, Character, Short) at a call's arguments and result, a field's and an array's element, and a method's parameters and
+  result (**built**); (b) their boxes everywhere. With (b) every arithmetic operation would convert. Recommendation: (a).
+- **CRS23-A10-B4: new and <init>.** (a) A class of the program's allocated by `obj.new {:class}` and initialized by its `<init>` call; a
+  class of the world's made at its `<init>` by `obj.new {:member C/<init>}`, every copy of the uninitialized value then the object (a
+  block argument of type `(uninit L)` too, by the `new` that L names) (**built**); (b) the world's classes allocated before their
+  constructor. The world (jrt) has no allocation without a constructor for its own classes. Recommendation: (a). `Object.<init>` on a
+  class of the program's is nothing.
+- **CRS23-A10-B5: monitors.** (a) `arbace.lang.BytecodeCode`'s `monitorEnter` and `monitorExit` (the JVM crop runner's), counted in a
+  place of the frame: a method that ends, normally or not, with a count other than 0 throws `IllegalMonitorStateException` (JVMS 2.11.10,
+  as HotSpot) (**built**); (b) `obj.monitor`'s region. §43.7: monitors need not pair, which a region cannot hold. Recommendation: (a).
+- **CRS23-A10-B6: invokedynamic.** (a) By its bootstrap, lowered: StringConcatFactory's two (a StringBuilder's appends, the constants
+  as String.valueOf gives them), LambdaMetafactory's metafactory (an `obj.closure` of a lambda class the unit declares, its region
+  adapting the arguments and the result as LambdaMetafactory does), ObjectMethods' toString, hashCode and equals (the record's fields by
+  their getters), SwitchBootstraps' typeSwitch (class, String and Integer labels); another refused by name (**built**); (b) linked at
+  run time by the bootstrap's method handle. jrt's method handles do not reach the core's classes. Recommendation: (a), a bootstrap at a
+  time, as the corpora ask.
+- **CRS23-A10-B7: an enum's constructors.** (a) Declared without the name and the ordinal, which javaklass gives an enum's constructor
+  first, and called so (**built**); (b) javaklass taught a class file's enum. (a) changes no namespace but this one. An enum constant's
+  class (Color$1: ACC_ENUM, its super the enum) is declared a class. Recommendation: (a).
+- **CRS23-A10-B8: the judges.** (a) The core's result against the expected one, each judge's beside it, in processes of their own
+  (**built**); (b) the core against the judges alone. On stage 0 both judges fail on T2 (§49.4). Recommendation: (a).
