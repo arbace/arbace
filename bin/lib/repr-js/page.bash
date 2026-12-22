@@ -210,7 +210,10 @@ page_check_app() {
   if (cd "$root" && arbace_tool -m arbace.repr.js.page readback "$w/judge-control" "$w/rb") > /dev/null 2>&1; then
     bad "the read-back's control (a perturbed digest) passes"
   else ok "the read-back's control fails as it must"; fi
-  if [ -s "$w/sc.list" ] && (cd "$root" && arbace_tool -m arbace.repr.js.page strip-check "$w/judge-control" "$w/sc") > /dev/null 2>&1; then
+  # fail-open-3-1222: with no TypeScript module (an empty sc.list) the strips' control judged nothing and said it failed as it
+  # must; now it says it was not judged, as the ts mutation's control does for an app with no .ts input
+  if [ ! -s "$w/sc.list" ]; then echo "n/a  $name: the strips' control: the app has no TypeScript module to strip"
+  elif (cd "$root" && arbace_tool -m arbace.repr.js.page strip-check "$w/judge-control" "$w/sc") > /dev/null 2>&1; then
     bad "the strips' control (a perturbed digest) passes"
   else ok "the strips' control fails as it must"; fi
   return $fail
