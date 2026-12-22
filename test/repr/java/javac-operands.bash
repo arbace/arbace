@@ -12,7 +12,9 @@
 #   "unsupported on Arbace", javac's other options (--module) handed to javac with their value;
 # - an option javac does not know (Option.lookup's none) is javac's invalid flag in the command line's order, and an option
 #   javac's API refuses is reported once, as javac's command line reports it, its usage after (java-javac-1220's fix round:
-#   before it, "-foo // T.java" named "//", and "-foo T.java" printed "error: error: invalid flag: -foo" with no usage).
+#   before it, "-foo // T.java" named "//", and "-foo T.java" printed "error: error: invalid flag: -foo" with no usage);
+# - the fix round's lows: -Xstdout FILE served (the diagnostics to FILE), -d, -s or -h naming a file javac's "not a
+#   directory", a missing operand named by its normalized path, --module with no operand handed to javac.
 # Its failing-first control is the tool before the ruling: "//" reached the file manager, whose PathFileObject refused the
 # directory with an uncaught IllegalArgumentException ("directories not supported", status 1), and before the second round
 # -h DIR's DIR was an operand. Run by bin/repr-java check (bin/lib/repr-java/check, step 6); writes only under TMPDIR.
@@ -95,6 +97,33 @@ $usage" -x.java
 # an option javac's API refuses (a bad value: Option.SOURCE's InvalidValueException): the error once, then the usage
 case_ api-refusal 2 "error: invalid source release: 99
 $usage" -source 99 T.java
+# -Xstdout FILE: javac's Log writes to FILE from there on (Option.XSTDOUT), nothing to stderr
+rm -f log.txt
+case_ xstdout 2 "" -Xstdout log.txt //
+[ "$(cat log.txt 2>&1)" = "error: invalid flag: //
+$usage" ] && ok "xstdout: log.txt holds the error and the usage" || no "xstdout: log.txt: $(head -3 log.txt 2>&1 | tr '\n' '|')"
+rm -f log.txt
+case_ xstdout-compiles 0 "" -Xstdout log.txt T.java
+[ -f out/T.class ] && [ -f log.txt ] && ok "xstdout-compiles: out/T.class, log.txt made" || no "xstdout-compiles: $(ls out log.txt 2>&1 | tr '\n' ' ')"
+# a FILE that cannot be opened: javac's error.writing.file and the usage (the IOException's text is the runtime's: the first
+# line's head judged)
+rm -rf out; mkdir out
+"$src/bin/repr-java" javac -d out -Xstdout nodir/log.txt T.java > xstdout-bad.out 2> xstdout-bad.err; st=$?
+if [ "$st" = 2 ] && head -1 xstdout-bad.err | grep -q '^error: error writing nodir/log\.txt; ' && [ "$(tail -2 xstdout-bad.err)" = "$usage" ]
+then ok "xstdout-bad: status 2, error writing nodir/log.txt"; else no "xstdout-bad: status $st, stderr: $(head -3 xstdout-bad.err | tr '\n' '|')"; fi
+# -d, -s or -h naming an existing file that is no directory: javac's checkDirectory, no usage (a later -d replaces case_'s)
+case_ d-file 2 "error: not a directory: T.java" -d T.java T.java
+case_ s-file 2 "error: not a directory: T.java" -s T.java T.java
+case_ h-file 2 "error: not a directory: T.java" -h T.java T.java
+# a missing operand named as javac names it, Paths.get's normalized path
+case_ missing-normalized 2 "error: file not found: sub/Missing.java
+$usage" sub//Missing.java
+# --module with no operand: javac gathers the module's files itself (Arguments.validate's isEmpty allows it), so javac's own
+# -m check speaks, not "no source files" (the first line judged, as module's)
+rm -rf out; mkdir out
+"$src/bin/repr-java" javac -d out --module m > module-alone.out 2> module-alone.err; st=$?
+if [ "$st" != 0 ] && [ "$(head -1 module-alone.err)" = "error: module source path must be specified if -m option is used" ]
+then ok "module-alone: status $st, javac's -m check"; else no "module-alone: status $st, stderr: $(head -3 module-alone.err | tr '\n' '|')"; fi
 
 echo "javac-operands: $((n - bad)) of $n passed"
 [ "$bad" = 0 ]

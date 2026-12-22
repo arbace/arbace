@@ -430,15 +430,17 @@ public class FileManager extends BaseFileManager {
         return l;
     }
 
-    /** The class output file of a location: -d, or a module's directory below it. */
+    /** -s: SOURCE_OUTPUT's directory, or null. */
     public void setSourceOutput(File dir) {
         sourceOutputDir = dir;
     }
 
+    /** -h: NATIVE_HEADER_OUTPUT's directory, or null. */
     public void setHeaderOutput(File dir) {
         headerOutputDir = dir;
     }
 
+    /** The output directory of a location: -d, -s or -h, or a module's directory below -d. */
     File outputDir(Location location) {
         if (location == StandardLocation.CLASS_OUTPUT && classOutput != null && !multiModule) {
             return classOutput;
