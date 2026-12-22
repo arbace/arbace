@@ -93,7 +93,8 @@ There are eighteen crops (`test/crops/crops.edn`); the REAP matrix has eighteen 
 - The essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke, diffcheck, suite-go, oracle-go,
   goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential, programs, generated,
   jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md, caches-table,
-  arm64-host, repr-go-carry) and the crops' essential subsets, each run when its crop's paths changed.
+  arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
+  core-python-sample, core-js-sample) and the crops' essential subsets, each run when its crop's paths changed.
 - Heavy steps run under the host's big-job lock (`bin/heavy-lock`); run a heavy command by hand as `bin/heavy-lock CMD`, or with
   `ARBACE_HEAVY_CMD="$PWD/bin/heavy-lock"`, an absolute path.
 - Who runs which gate, and when, is the user's rule (doc/AGENDA.md, "Standing rules"). The mechanics: doc/GATE-SURVEY.md,

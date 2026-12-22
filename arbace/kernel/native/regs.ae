@@ -45,6 +45,25 @@
       (visit rs nil))
     @out))
 
+(defn fused
+  "Of the held values, those a compare (fuse-op?) makes for the operation right after it to test, and nothing else: a control
+  operation's condition, or the yield of a condition's region (scf.loop's first, scf.and's and scf.or's). The flags the compare
+  leaves are the condition: only moves stand between (the held values' stores), which change none. far (a control): the operation
+  after that one too, whose own code changes the flags."
+  [rs held fuse-op? far]
+  (let [out (volatile! #{})]
+    (letfn [(visit [rs parent]
+              (doseq [[n r] (map-indexed vector rs)]
+                (doseq [[o u u2] (partition-all 3 1 (region-ops r))]
+                  (visit (regions o) o)
+                  (let [[v] (nth o 1) u (if (and far u2 (not= v (first (nth u 3)))) u2 u)]
+                    (when (and u v (held v) (fuse-op? o) (= v (first (nth u 3)))
+                               (or ('#{scf.if scf.and scf.or} (k/op-name u))
+                                   (and (= 'scf.yield (k/op-name u)) parent (zero? (long n)) ('#{scf.loop scf.and scf.or} (k/op-name parent)))))
+                      (vswap! out conj v))))))]
+      (visit rs nil))
+    @out))
+
 (defn steady
   "Of the held values, those that copy a variable (reads-of: an operation -> the slot it copies, [CLASS SLOT], or nil) nothing writes
   (writes-of: an operation -> its [CLASS SLOT]s) before the value's use: the variable's register is the value's too (G7)."
@@ -140,11 +159,26 @@
   (let [ops (vec (walk rs))
         at (IdentityHashMap.)
         _ (doseq [[i o] (map-indexed vector ops)] (.put at o i))
-        end (fn [o] (+ 1 (long (.get at o)) (count (walk (regions o)))))
+        ;; the scf.loops around each operation, by its place: the innermost [PLACE LOOP AROUND] (nil: none), in one walk
+        around (object-array (inc (count ops)))
+        _ (letfn [(mark [rs in]
+                    (doseq [r rs o (region-ops r)]
+                      (let [i (long (.get at o))]
+                        (aset around i in)
+                        (when-let [inner (seq (regions o))]
+                          (mark inner (if (= 'scf.loop (k/op-name o)) [i o in] in))))))]
+            (mark rs nil))
         label-at (into {} (for [o ops :when (= 'cf.label (k/op-name o))] [(lng (:label (attrs o))) (.get at o)]))
         jumped (vec (for [o ops c (jumps o lng)] [(long (.get at o)) c]))
-        closed? (fn [o] (let [a (long (.get at o)) b (long (end o)) in? #(< a (long %) b)]
-                          (every? (fn [[from c]] (or (in? from) (not (in? (label-at c -1))))) jumped)))
+        ;; the loops a jump enters from outside: those around its label and not around it (from each label outwards, up to the
+        ;; first loop that has the jump too: a function of N jumps is read once, not once a loop)
+        entered (let [out (IdentityHashMap.)]
+                  (doseq [[from c] (distinct (map (fn [[from c]] [(aget around (int from)) c]) jumped))]
+                    (let [has (loop [s #{} l from] (if l (recur (conj s (first l)) (nth l 2)) s))]
+                      (loop [l (when-let [t (label-at c)] (aget around (int t)))]
+                        (when (and l (not (has (first l)))) (.put out (second l) true) (recur (nth l 2))))))
+                  out)
+        closed? (fn [o] (not (.get ^IdentityHashMap entered o)))
         ;; the loops of jumps, by label: from it to the last jump back to it; how many are around each operation
         ranges (reduce (fn [m [from c]] (let [lo (long (label-at c Long/MAX_VALUE))] (if (<= lo (long from)) (update m lo #(max (long (or % 0)) (long from))) m)))
                        {} jumped)
@@ -152,7 +186,7 @@
                  (doseq [[lo hi] ranges] (aset d lo (inc (aget d lo))) (aset d (inc (long hi)) (dec (aget d (inc (long hi))))))
                  (vec (reductions + d)))
         depth (fn [o] (long (nth depths (long (.get at o)))))
-        in-loop? (fn [p] (some (fn [o] (and (= 'scf.loop (k/op-name o)) (< (long (.get at o)) (long p) (long (end o))))) ops))
+        in-loop? (fn [p] (some? (aget around (int p))))
         loops (IdentityHashMap.)
         body (volatile! nil)
         labels (volatile! {})]

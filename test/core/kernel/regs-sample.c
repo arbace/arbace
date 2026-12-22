@@ -174,6 +174,105 @@ next:
   return (fold(a) + fold(b) + foldd(x + y)) % 250;
 }
 
+/* h: calls through pointers in a loop: to one of several functions, and to one whose prototype is not the call's (its step, off the
+   candidates' end); quotients and remainders by constants, whose traps need no test; addresses in every window, by a pointer made
+   here, given, and loaded; a condition's compare with stores between it and its branch */
+static int ha(int x) { return x * 3 + 1; }
+static int hb(int x) { return x ^ 0x55; }
+static int hc(int x, int y) { return x - y * 2; }
+static int hd(int x) { return x / 7 - 1; }
+static int (*volatile hs[3])(int) = { ha, hb, hd };
+static int (*volatile ht[2])(int, int) = { hc, (int (*)(int, int))ha }; /* ha with an argument more, as musl calls main */
+static long hq(long x) { return x / 2 + x % 2 * 3 + x / 8 + x % 8 + x / 1 + x % 1 + x / -8 + x % -8 + x / 10 + x % 10 + x / -1 + x % -1; }
+static unsigned long hu(unsigned long x) { return x / 2 + x % 2 + x / 64 + x % 64 + x / 10 + x % 10 + x / 1 + x % 1 + x / -1ul + x % -1ul; }
+static int hw(int x) { return x / 2 + x % 2 * 5 + x / 16 + x % 16 + x / 3 + x % 3 + x / 1073741824 + x % 1073741824; }
+static unsigned hv(unsigned x) { return x / 2 + x % 2 * 5 + x / 16 + x % 16 + x / 3 + x % 3 + x / 0x80000000u + x % 0x80000000u + x / 0xffffffffu; }
+static int hdata[16];
+static const int hro[4] = { 3, 1, 4, 1 };
+static int hsum(const int *p, int n) { int i, s = 0; for (i = 0; i < n; i++) s += p[i]; return s; }
+static int pointers(int n) {
+  int i, a = 1, b = 0, c = 0, here[16], *where, *held[3];
+  long q = 0; unsigned long u = 0;
+  held[0] = here; held[1] = hdata; held[2] = (int *)hro;
+  for (i = 0; i < 16; i++) here[i] = hdata[i] = i;
+  for (i = 0; i < n; i++) {
+    long big = (long)(i - n / 2) * 0x1234567890123L;
+    a = a * 5 + hs[i % 3](i + a) - ht[i & 1](i, a);
+    q += hq(big) ^ hq(i - 7); u += hu((unsigned long)big) + hu(i);
+    c += hw(i - 9) ^ hw((int)big) ^ (int)hv((unsigned)big);
+    where = i & 1 ? here : hdata;
+    where[i & 15] += a & 63; here[(i + 3) & 15] ^= b; hdata[(i + 5) & 15] -= c & 7;
+    b += hsum(where, 16) + hsum(held[i % 3], 4) + held[(i + 1) % 3][i & 3];
+    if ((i & 7) < 3 && a > b || c != (int)q) b ^= a; else a += b;
+  }
+  return (fold(a) + fold(b) + fold(c) + fold((int)(q ^ q >> 32)) + fold((int)(u ^ u >> 32))) % 250;
+}
+
+/* f: a compare tested by the next operation: an if's, both sides of && and ||, a loop's; signed, unsigned, 32 and 64 bits, floats
+   with a NaN on either side (each of < <= > >= false, != true), a truth of a number, a negation; one kept for later is not joined */
+static int joined(int n) {
+  static volatile double fs[5] = { 1.5, -2.25, 0.0, 1.5, 9.0 };
+  static volatile float gs[4] = { 0.5f, -0.5f, 3.0f, 0.5f };
+  int i, s = 0; double z = fs[2], nan = z / z;
+  for (i = 0; i < n; i++) {
+    double x = i % 7 == 3 ? nan : fs[i % 5], y = i % 11 == 5 ? nan : fs[(i + 3) % 5];
+    float g = gs[i & 3], h = i % 13 == 4 ? (float)nan : gs[(i + 1) & 3];
+    long a = (long)(i - n / 2) << 33, b = (long)(i % 9 - 4) << 34; int c = i - 50, d = (i * 7) % 101 - 50, kept;
+    if (x < y) s += 1; if (x <= y) s += 2; if (x > y) s += 4; if (x >= y) s += 8; if (x == y) s += 16; if (x != y) s += 32;
+    if (!(x < y)) s += 3; if (!(x >= y)) s += 5; if (g < h) s += 7; if (g >= h) s += 9; if (!(g <= h)) s += 11;
+    if (a < b) s ^= 1; if (a >= b) s += 13; if ((unsigned long)a < (unsigned long)b) s += 17; if ((unsigned long)a > (unsigned long)b) s += 19;
+    if (c < d) s += 23; if (c <= d) s ^= 2; if ((unsigned)c >= (unsigned)d) s += 29; if ((unsigned)c <= (unsigned)d) s += 31;
+    if (c) s += 1; if (!d) s += 37; if (x) s += 41; if (!z) s += 43;
+    if (c < d && x < y) s += 47; if (a > b || g > h) s += 53; if (!(c < d) && (a == b || x != x)) s += 59;
+    kept = c < d; s += c > 3 ? kept : -kept; if (kept) s ^= 4;
+    while (c < d && s & 3) { c += 5; s++; }
+    do d -= 3; while ((unsigned)d < 40u);
+    s += c ^ d;
+    s %= 1000003;
+  }
+  return fold(s);
+}
+
+/* m: three mappings and the data read and written in turn, two slabs more than the windows that take them in turn (binary-trees
+   has three: the data and two of malloc's groups); u: a load from one after its munmap, when its window was a spare one: the evaluator's fault */
+long __syscall3(long, long, long, long);
+long __syscall6(long, long, long, long, long, long, long);
+static int counts[8];
+static int maps(int n, int gone) {
+  int *m[3], i, s = 0;
+  for (i = 0; i < 3; i++) m[i] = (int *)__syscall6(9, 0, 4096, 3, 0x22, -1, 0);
+  for (i = 0; i < n; i++) {
+    int j = i * 5 % 3;
+    m[j][i & 1023] += i; s ^= m[(j + 1) % 3][i * 3 & 1023] + (counts[i & 7] += j);
+    if (i % 100 == 99) s += m[2][i & 1023] = s & 255;
+  }
+  for (i = 0; i < 3; i++) {
+    if (gone) s += m[i][5];
+    __syscall3(11, (long)m[i], 4096, 0);
+  }
+  if (gone) { for (i = 0; i < 3; i++) s += m[i][7]; }
+  return fold(s);
+}
+
+/* d: a struct and an __int128 passed by value in a loop that keeps its variables in registers: the call needs more temporaries than
+   the loop leaves free, and has the loop's own while it runs */
+typedef struct { int a, b; double d; } Dv;
+static int dg(Dv s, int k) { return s.a * k + s.b + (int)s.d; }
+static int dh(unsigned __int128 x, int k) { return (int)(x >> 60) ^ k; }
+static int byvalue(int n) {
+  int i, a = 1, b = 2, c = 3; Dv s = { 1, 2, 0.5 };
+  for (i = 0; i < n; i++) { a = a * 5 + b; b ^= a >> 3; a += b & 7; b += a; c += dg(s, a) + b; a ^= c; b -= a; s.b = c; }
+  return fold(a ^ b ^ c);
+}
+static int bywide(int n) {
+  int i, a = 1, b = 2, c = 3; unsigned __int128 w = (unsigned __int128)5 << 70;
+  for (i = 0; i < n; i++) { a = a * 5 + b; b ^= a >> 3; a += b & 7; b += a; c += dh(w, a) + b; a ^= c; b -= a; }
+  return fold(a ^ b ^ c);
+}
+
+/* q: a value read again after it is stored in a variable: made in the variable's register alone, it would be lost */
+static int again(int n) { int i, a = 1, b = 2, s = 0; for (i = 0; i < n; i++) { a = b * 5 + i; b = a; s += a ^ i; b ^= s >> 3; } return fold(a ^ b ^ s); }
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -194,6 +293,11 @@ int main(int argc, char **argv) {
   if (!c || c == 'r') s += fold(ret(6)) + foldd(retd(20));
   if (!c || c == 'i') s += computed(80);
   if (!c || c == 'b') s += blocks(3) + blocks(c ? 9000 : 300);
+  if (!c || c == 'h') s += pointers(c ? 3000 : 60);
+  if (!c || c == 'f') s += joined(c ? 4000 : 80);
+  if (!c || c == 'm' || c == 'u') s += maps(c ? 6000 : 200, c == 'u');
+  if (!c || c == 'd') s += byvalue(1000) + bywide(1000);
+  if (!c || c == 'q') s += again(100);
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }

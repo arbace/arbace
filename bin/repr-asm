@@ -768,6 +768,21 @@ members_present() {
 }
 
 # check_pins: every pinned tarball on this host with its pin's SHA-256 (AX10: the crops' pins, bin/gate --pins); no extraction
+# (fail-open-1222) relax_differs OUT: the relax judge's own line, N stated targets (N > 0) of which fewer are equal
+relax_differs() { awk '/ stated targets, [0-9]+ equal/ { for (i = 1; i <= NF; i++) if ($i == "stated" && $(i + 1) == "targets,") { n = $(i - 1); e = $(i + 2); break } } END { exit !(n > 0 && e < n) }' "$1"; }
+# objv_only_whole ONLY SELECTED: every name ONLY lists (# comments dropped) is a row of SELECTED (the corpus's names it took), and
+# SELECTED is not empty; objv_rows_whole SELECTED RESULTS: every selected name has its row mc-riscv-obj/NAME in the run's RESULTS
+objv_only_whole() {
+  local miss
+  miss=$(awk -F'\t' 'NR == FNR { k[$1] = 1; next } { sub(/[ \t]*#.*/, "") } $1 != "" && !($1 in k) { printf " %s", $1 }' "$2" "$1")
+  [ -z "$miss" ] || { echo "FAIL: repr-asm object-verdict: --only lists names the corpus does not hold:$miss" >&2; return 1; }
+  [ -s "$2" ] || { echo "FAIL: repr-asm object-verdict: --only $1 selects no file of the corpus" >&2; return 1; }
+}
+objv_rows_whole() {
+  local miss
+  miss=$(cut -f1 "$1" | while read -r n; do grep -qF "[\"mc-riscv-obj/$n\" " "$2" 2>/dev/null || printf ' %s' "$n"; done)
+  [ -z "$miss" ] || { echo "FAIL: repr-asm object-verdict: selected, with no row in this run:$miss"; return 1; }
+}
 check_pins() {
   local id tar sum top want n=0
   edn '(doseq [[k p] (:pins c) :when (:sha256 p)] (println (name k) (:fetched-into p) (:sha256 p) (:top p)))' > "$asm_tmp/asm-pins.txt"
@@ -1018,14 +1033,17 @@ rv32-relaxation rv32 +c INSTR
 rv64-relaxation rv64 +c INSTR
 RUNS
     # the negative control: the compressed run's stated targets against the layout without C (each must differ)
-    if arbace_tool -m arbace.repr.asm.riscv64.relax "$t/long-conditional-jump.s" rv64 "" CHECK-INST-C > "$asm_tmp/relax-control.txt"; then
+    # (fail-open-1222: by the judge's own line, N stated, fewer equal; a throw of the tool is no verdict)
+    if arbace_tool -m arbace.repr.asm.riscv64.relax "$t/long-conditional-jump.s" rv64 "" CHECK-INST-C > "$asm_tmp/relax-control.txt" 2>&1; then
       echo "FAIL: control _control/relax-no-c: same"; fails=$((fails + 1))
-    else echo "control _control/relax-no-c: fails as it must"; fi
+    elif relax_differs "$asm_tmp/relax-control.txt"; then echo "control _control/relax-no-c: fails as it must"
+    else echo "FAIL: control _control/relax-no-c: no verdict of the judge ($(tail -1 "$asm_tmp/relax-control.txt"))"; fails=$((fails + 1)); fi
     # the judges census's planted fault (doc/JUDGES-CENSUS.md): a file of no stated target must fail, not pass judging nothing
     : > "$asm_tmp/relax-empty.s"
-    if arbace_tool -m arbace.repr.asm.riscv64.relax "$asm_tmp/relax-empty.s" rv64 "" CHECK-INST > "$asm_tmp/relax-empty.txt"; then
+    if arbace_tool -m arbace.repr.asm.riscv64.relax "$asm_tmp/relax-empty.s" rv64 "" CHECK-INST > "$asm_tmp/relax-empty.txt" 2>&1; then
       echo "FAIL: control _control/relax-empty: passes"; fails=$((fails + 1))
-    else echo "control _control/relax-empty: fails as it must"; fi
+    elif grep -q ': 0 stated targets, 0 equal' "$asm_tmp/relax-empty.txt"; then echo "control _control/relax-empty: fails as it must"
+    else echo "FAIL: control _control/relax-empty: no verdict of the judge ($(tail -1 "$asm_tmp/relax-empty.txt"))"; fails=$((fails + 1)); fi
     [ $fails = 0 ] && echo "repr-asm relax-check: ok" ;;
   go-encode-check)
     shift; record=
@@ -1591,10 +1609,16 @@ WRAP
       grep -rl -e 'filetype[= ]obj' -e 'filetype obj' --include='*.s' "$d" | LC_ALL=C sort \
         | awk -v d="$d/" '{ n = substr($0, length(d) + 1); sub(/\.s$/, "", n); gsub(/\//, "__", n); print n "\t" $0 }' > "$vl"
       echo "repr-asm: mc-riscv-obj: $(wc -l < "$vl") files"
-      if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list; fi
+      if [ -n "$only" ]; then
+        awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$vl" > "$asm_tmp/only.list"; vl=$asm_tmp/only.list
+        # (fail-open-1222) a listed name the corpus lacks fails by name, and so does a selection of none (the filter dropped both unsaid)
+        objv_only_whole "$only" "$vl" || exit 1
+      fi
       work=$root/.tmp/repr-asm/objverdict-riscv64; rm -rf "$work"; mkdir -p "$work"
       GOMEMLIMIT=${REPR_ASM_OBJ_MEM:-1800MiB} arbace_tool -m arbace.asm.riscv64.objcheck check "$vl" mc-riscv-obj "$work"
       fails=0
+      # (fail-open-1222) under --only the judge is partial, judged on what it ran: every selected file must have its row
+      if [ -n "$only" ]; then objv_rows_whole "$vl" "$work/objverdict.edn" || fails=$((fails + 1)); fi
       while read -r cid subj ref; do
         case $cid in ''|'#'*) continue ;; esac
         sp=$(awk -F'\t' -v n="${subj#*/}" '$1 == n { print $2 }' "$lists/mc-riscv-obj.list")
