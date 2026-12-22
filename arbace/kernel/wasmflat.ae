@@ -27,7 +27,8 @@
 (def ^:dynamic *mutant*
   "A control's faulty lowering: :no-bounds (an access's bounds check left out), :no-sig (call_indirect's signature check left
   out), :trap-zero (a division by zero gives 0), :nan-moved (abs, neg and copysign canonicalise a NaN), :nan-raw (arithmetic's
-  NaN left the machine's)."
+  NaN left the machine's), :own-growth (a call of an imported function taken to grow only a memory that is shared), :own-depth (a
+  cycle of calls through an import not counted), :keep-reads (a value read from a global or the memory kept over a call)."
   nil)
 
 ;; the shared half with LLVM IR's emission: the fragment's holes, the frame, the integer operators and comparisons
@@ -175,7 +176,7 @@
       (.remove p v)
       (.put vs v (settle! e)))))
 (defn- spill-all! [] (spill! (constantly true)))
-(defn- spill-writes! [] (spill! #(or (:mem %) (:glob %))))
+(defn- spill-writes! [] (when-not (= *mutant* :keep-reads) (spill! #(or (:mem %) (:glob %)))))
 
 (defn- give! [v e] (.put ^HashMap (:vals *s*) v e) (when-not (:k e) (.add ^LinkedHashSet (:pend *s*) v)))
 (defn- take! [v]
@@ -741,9 +742,12 @@
                                                      nil))
       nil)))
 
-(defn- callees "The functions a function calls: indices, :table for a call through one, :grow for memory.grow." [o]
+(defn- callees
+  "The functions a function calls: indices, :table for a call through one, :import for a call of an imported one that is
+  another module's (outside?), and :grow for memory.grow."
+  [o outside?]
   (set (for [x (rest (all-ops o)) :let [nm (k/op-name x) at (:attrs (k/op-opts x))]
-             c [(cond (= nm 'core.call) (:func at) (and (= nm 'core.call-indirect) (= :table (:via at))) :table
+             c [(cond (= nm 'core.call) (if (outside? (:func at)) :import (:func at)) (and (= nm 'core.call-indirect) (= :table (:via at))) :table
                       (and (= nm 'core.fn-ref) (= "memory.grow" (second (:prim at)))) :grow)]
              :when c] c)))
 
@@ -751,9 +755,12 @@
   (loop [s goal] (let [s2 (into s (for [[a bs] graph :when (some s bs)] a))] (if (= (count s) (count s2)) s (recur s2)))))
 
 (defn- cyclic
-  "The strongly connected components' members (Tarjan's, on an explicit stack), a function that calls itself among them."
+  "The strongly connected components' members (Tarjan's, on an explicit stack), a function that calls itself among them. A call
+  through a table or of another module's function reaches every function of this one: the other calls back through a table this
+  module, or its host, wrote into."
   [graph]
-  (let [g (if (some #(contains? (val %) :table) graph) (assoc graph :table (set (keys graph))) graph)
+  (let [all (set (keys graph))
+        g (into graph (for [e (if (= *mutant* :own-depth) [:table] [:table :import]) :when (some #(contains? (val %) e) graph)] [e all]))
         g (into {} (for [[a bs] g] [a (filterv #(contains? g %) bs)]))
         idx (HashMap.) low (HashMap.) on (java.util.HashSet.) st (java.util.ArrayDeque.) out (volatile! #{}) n (volatile! 0)
         enter (fn [v] (.put idx v @n) (.put low v @n) (vreset! n (inc (long @n))) (.push st v) (.add on v))]
@@ -796,13 +803,18 @@
         ftype (fn [x] (let [[ps rs] (v-func-type c x)] [(vec ps) (vec rs)]))
         fimps (imp 'func)
         funcs (into (vec fimps) (for [o (by "core.func")] {:sym (str prefix "f" (:index (ats o))) :type (ftype (:type (:decl (ats o))))}))
-        graph (into {} (for [o (by "core.func")] [(:index (ats o)) (callees o)]))
+        ;; the layer's functions (spectest's) call nothing back
+        outside? (fn [i] (and (< (long i) (count fimps)) (not (str/starts-with? (:sym (fimps i)) "wf$"))))
+        graph (into {} (for [o (by "core.func")] [(:index (ats o)) (callees o outside?)]))
         shared (boolean (or (seq (imp 'memory)) (some #(= 'memory (:kind (ats %))) (by "unit.export"))))
-        may-grow (or (some #(contains? % :grow) (vals graph)) (and shared (or (seq fimps) (some #(contains? % :table) (vals graph)))))
-        growers (when may-grow (reach graph (into #{:grow :table} (when shared (range (count fimps))))))
+        ;; a private memory grows by this module's own memory.grow alone, a shared one by another module's too; whichever, a call
+        ;; that leaves the module may come back into it and reach one (§22.10, F1 of its review)
+        may-grow (or (some #(contains? % :grow) (vals graph)) (and shared (some #(or (contains? % :table) (contains? % :import)) (vals graph))))
+        growers (when may-grow (let [g (reach graph (if (and (= *mutant* :own-growth) (not shared)) #{:grow :table} #{:grow :table :import}))]
+                                 (into g (when (contains? g :import) (filter outside? (range (count fimps)))))))
         m {:c c :prefix prefix :funcs funcs :mems (mapv :sym (syms 'memory "flat.memory" "m")) :tables (mapv :sym (syms 'table "obj.array-new" "t"))
            :globals (mapv (fn [x] (if (:o x) {:sym (:sym x) :t (val-type (:type (:decl (ats (:o x)))))} x)) (syms 'global "place.cell" "g"))
-           :growers (or growers #{}) :shared-growth (boolean may-grow) :cyclic (disj (cyclic graph) :table) :records (atom (sorted-set))}
+           :growers (or growers #{}) :shared-growth (boolean may-grow) :cyclic (disj (cyclic graph) :table :import) :records (atom (sorted-set))}
         exports (into (array-map)
                       (for [o (by "unit.export") :let [{:keys [name kind index]} (ats o)]]
                         [name (merge {:kind kind}

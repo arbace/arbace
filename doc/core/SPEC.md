@@ -13549,7 +13549,11 @@ follows a branch, a return or `unreachable` in its region is not emitted.
 
 **Linear memory** (CR11-W25). An instance is an object of three words: the base, the length in bytes, the largest page count. A
 function that accesses memory holds the base and the length in two slots (the window), read at entry and again after what may
-grow it: `memory.grow`, and a call from which one can be reached. An access of N bytes at address `a` and offset `o` traps unless
+grow it: `memory.grow`, and a call from which one can be reached. A call that leaves the module (an import's but spectest's, or
+one through a table) counts as reaching every function of the module, whether its memory is shared or private: the function
+called can come back through a table the module wrote into. The window is all a function keeps over a call; globals and tables
+are read from their objects at each use, and a value read before the call goes to a slot.
+An access of N bytes at address `a` and offset `o` traps unless
 `a + o + N <= length`, computed in 64 bits (`a` and `o` are 32-bit, so nothing wraps); then it is a `flat.load` or `flat.store` at
 `base + a + o`. `memory.grow` allocates, copies and moves the base; at most 16384 pages, wai's bound. The first storage of a small
 memory or table is a static object (CR11-W33). `memory.fill`, `copy` and
@@ -13567,7 +13571,8 @@ the command that called (the layer's setjmp); with none it writes `wasm trap: ME
 (CR11-W26). The messages are eval.ml's, one table in the layer. The machine's own faults (ci's SIGFPE, SIGSEGV) are never a
 trap's meaning: division by zero, the least value by -1 and a conversion's range are tested before the operation. Exhaustion
 ("call stack exhausted") is a count of nested calls, kept only by functions on a cycle of the call graph (one that calls through
-a table counts as on one), its bound wai's 20000 (CR11-W30).
+a table, or another module's function, counts as on one, so the frames of a cycle across modules are all counted), its bound
+wai's 20000 (CR11-W30).
 
 **Multi-value** (CR11-W29). The first result is the function's; the others are written through a hidden last parameter, the
 address of the caller's frame bytes.
@@ -13659,7 +13664,8 @@ On arm64 FPCR.DN set gives the ruled one with no test, a mode the process would 
 - *Recommended: (a).*
 
 **CR11-W30: exhaustion.**
-- (a) **A counter in the functions on a call-graph cycle.**
+- (a) **A counter in the functions on a call-graph cycle**, a cycle through another module among them. A function on no cycle is
+  not counted, so the depth can pass 20000 by the frames of such calls, a bounded number a round.
 - (b) ci's own limit: a fault, not a trap, and the native path's is another.
 - (c) The frame's address compared with a bound: a function with no frame bytes does not move it.
 - *Recommended: (a).*
@@ -13708,7 +13714,9 @@ process, one run each, on a busy host:
 
 Evaluated, the flat unit is about five times slower than corewasm (why is not measured); native code is what this path is for. A
 script's build is the cost today: 3 s a script to the unit, 30 to 100 s with the native image, nearly all of
-it musl's 250 functions emitted again for each program by the interpreted back end.
+it musl's 250 functions emitted again for each program by the interpreted back end. On arm64 the driver's default for
+REPR_ASM_TABLE (the amd64 assembler's table) is not read: a script's arm64 image was made with the variable naming no file. (Only
+arbace.asm.amd64 reads it; arm64's words are arbace.repr.asm.arm64.enc's.)
 
 **CR11-W32 and W27 measured.** The ruled NaN rule is 32 emitted instructions an operation (the canonical constant's path among
 them): f64.mul's function 120 against 88, f64.div's 322 against 290, f32.add's 363 against 331. An f32 costs more than an f64
@@ -13728,10 +13736,19 @@ exactly the rows wasm-flat-controls.txt names):
 | trap-zero | a division by zero gives 0 | #7 |
 | nan-moved | abs, neg, copysign canonicalise a NaN | #8 #9 |
 | nan-raw | arithmetic's NaN left the machine's | #10 to #12, #15 to #21 (a NaN in the second operand, two different NaNs, an invented one) |
+| own-growth | an imported function's call taken to grow only a shared memory | reenter #4, #12, #17, #18 |
+| own-depth | a cycle through another module not counted | reenter #15 |
+| keep-reads | a value read from a global or the memory kept as a node over a call | reenter #11, #12, #13 |
+
+**The re-entry** (the review's F1; wasm-flat-reenter.wast). As first built, a call of an imported function was taken to grow only a
+shared memory; a function of another module that came back through a table and grew a private one left the suspended caller its
+old window: a wrong trap, or a store into freed memory. The own-growth mutant is that rule. The speed script's program is the
+same text under both rules (it has no import, table or growth); a module pays two loads after each call that leaves it, and only
+when its memory may grow, and a counter in the functions that make such calls.
 
 **Not built:** `return_call` and `return_call_indirect`, memory64, SIMD, GC's types, exceptions, threads, a module instantiated
 twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
-program's and stay wai's. arm64 was not run.
+program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
