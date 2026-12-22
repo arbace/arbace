@@ -23010,8 +23010,11 @@ list of the essential gate's core to the table, and CLAUDE.md must name the seve
 line is in the branch's report. doc/LAYOUT.md's copy of the list follows.
 
 **DECISION CS3: the worlds in core-bound.** CR8-M20 recommends (a): one step for all the worlds, since one build serves
-them. Built so: core-bound runs `bound-sample bzip2 mixed sources` and then every NAME of test/core/bound/NAME.expect. A
-new world joins with its expectation file (cr8-py-1222's quartet). The alternative was a step of its own for the worlds.
+them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
+ruling) replaced the first build's glob over test/core/bound/*.expect, under which a deleted expectation silently dropped
+its world. bound-sample refuses a world without its .expect and an .expect without its part (`bound_worlds_whole`), so a
+new world (cr8-py-1222's quartet) joins by name, with its file and its part. The alternative was a step of its own for the
+worlds.
 
 **DECISION CS4: an :amd64 host.** native-exe-sample's subject is a linux/amd64 executable run on this CPU, and the verb
 exits 2 elsewhere. The new host :amd64 is an :arch item, as :arm64 is. The step is absent off amd64, neither failed nor

@@ -9,6 +9,8 @@
 #  P3 core-managed-compile-python: the essential verb's judge (mp_judged): a throw, no rows.tsv, no program judged fail, an
 #     earlier run's rows never read (cleared before the judge)
 #  P4 core-java-klass: a skip under the gate (GATE_OUT set) fails unless the step's CORE_KERNEL_SKIPS lists it (klass_skip)
+#  P5 core-bound: the step names the worlds; bound-sample's bound_worlds_whole fails a world without its .expect and an .expect
+#     without its part
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -94,6 +96,20 @@ eval "$(fn klass_skip "$here/bin/lib/core/java-klass")"
 (GATE_OUT=$t/out CORE_KERNEL_SKIPS="klass:permits"; klass_skip klass:permits "x") > /dev/null && ok "P4: a skip the step lists passes" || no "P4: a listed skip failed"
 grep -E '^  \{:name core-java-klass ' -A2 "$here/test/gate/steps.edn" | grep -q 'CORE_KERNEL_SKIPS=klass:permits bin/core-kernel java-klass controls' \
   && ok "P4: core-java-klass's command lists klass:permits, its reason in the step's comment" || no "P4: core-java-klass lists no skip"
+
+# ---- P5: core-bound's worlds (bin/lib/core/bound-sample)
+eval "$(fn bound_worlds_whole "$here/bin/lib/core/bound-sample")"
+bw=$(sed -n 's/^bound_worlds="\(.*\)"$/\1/p' "$here/bin/lib/core/bound-sample")
+bd=$t/bound; mkdir -p "$bd"; for w in $bw; do : > "$bd/$w.expect"; done
+bound_worlds_whole "$bd" "$bw" > "$t/o" && ok "P5: every world with its .expect passes ($bw)" || no "P5: $(cat "$t/o")"
+w1=${bw%% *}; mv "$bd/$w1.expect" "$t/kept.expect"
+bound_worlds_whole "$bd" "$bw" > "$t/o" && no "P5: a world without its .expect passed" || ok "P5: a world without its .expect fails ($w1)"
+mv "$t/kept.expect" "$bd/$w1.expect"; : > "$bd/quintet.expect"
+bound_worlds_whole "$bd" "$bw" > "$t/o" && no "P5: an .expect without its part passed" || ok "P5: an .expect without its part fails"
+bound_worlds_whole "$here/test/core/bound" "$bw" > "$t/o" && ok "P5: the checkout's test/core/bound is whole" || no "P5: the checkout: $(cat "$t/o")"
+c=$(grep -E '^   :cmd "bin/core-kernel bound && bin/core-kernel bound-sample ' "$here/test/gate/steps.edn"); miss=
+for w in $bw; do [[ " ${c%\"} " == *" $w "* ]] || miss+=" $w"; done
+[ -n "$c" ] && [ -z "$miss" ] && ok "P5: core-bound's command names every world" || no "P5: core-bound's command lacks:${miss:- its command}"
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
