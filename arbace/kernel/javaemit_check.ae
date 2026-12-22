@@ -54,6 +54,10 @@
 
 (def ^:private new-re #"(?:.*_)?New(?:_.*)?|.*_ValueOf_.*|Concat|Box|RefArrayOf|ConstRefArray|New\w+Array|\w+ArrayOf|NewMultiArray|Str|Object_New")
 
+(def ^:private object-method
+  {".Equals_O__Z" "Equals" ".HashCode__I" "HashCode" ".ToString__String" "ToString" ".GetClass__Class" "GetClass"
+   "Equals" "Equals" "HashCode" "HashCode" "ToString" "ToString" "GetClass" "GetClass"})
+
 (defn- leaves?
   "Does step x end the block it is in?"
   [x]
@@ -76,10 +80,12 @@
               :else (recur more (conj out x)))))))
 
 (defn- read-steps
-  "Steps without the assignments of a variable nothing reads (N4)."
+  "Steps without the assignments of a variable nothing reads, and the reads of a field of this nothing uses (N4)."
   [steps]
-  (let [read? (set (keep #(when (and (vector? %) (= :var (first %))) (second %)) (tree-seq coll? seq steps)))
-        gone? (fn [x] (and (vector? x) (= :set (first x)) (symbol? (second x)) (not (read? (second x)))))]
+  (let [used? (set (filter #(and (vector? %) (= :s (first %))) (tree-seq coll? seq steps)))
+        read? (set (keep #(when (and (vector? %) (= :var (first %))) (second %)) (tree-seq coll? seq steps)))
+        gone? (fn [x] (and (vector? x) (or (and (= :set (first x)) (symbol? (second x)) (not (read? (second x))))
+                                           (and (= :get-field (first x)) (= [:this] (nth x 2)) (:id (meta x)) (not (used? [:s (:id (meta x))]))))))]
     (if (some gone? (tree-seq coll? seq steps))
       (recur (live-steps ((fn w [y] (if (vector? y) (with-meta (into [] (comp (remove gone?) (map w)) y) (meta y)) y)) steps)))
       steps)))
@@ -110,7 +116,9 @@
 (defn normal
   "Function body forms (its parameters' symbols params, lits {SYMBOL STRING}) as {:steps [...] :types [GO-TYPE ...]}: the steps, and
   the Go types of the variables in their order. as?: with :check-order a receiver's null check is its call's (JLS 15.12.4.4), as j2g's
-  nested one, which Go evaluates before the arguments, is not."
+  nested one, which Go evaluates before the arguments, is not; with :ref-check a bound method reference's receiver is checked by
+  Objects.requireNonNull, as javac has it, or by j2g's own test; with :receiver-type a method of Object's is one whatever the
+  receiver's Go type (the unit's value has its class where j2g's local has the declared Object or interface)."
   [params forms lits & [as?]]
   ;; a local that is read before its one assignment, or assigned in an inner block, is a variable: again with it as one
   (loop [real #{}]
@@ -122,7 +130,7 @@
   [params forms lits as? real]
   (let [again (volatile! nil) counts (assigned forms)
         env (atom (into {'t [:this] 'this [:this]} (map-indexed (fn [i p] [p [:p i]]) params)))
-        n (atom -1) vars (atom {}) vtypes (atom {}) at (atom {})
+        n (atom -1) vars (atom {}) vtypes (atom {}) at (atom {}) synth (atom {})
         ^:dynamic out (atom (atom []))
         step! (fn [s & [m]] (let [i (swap! n inc)] (when (#{:set :inc} (first s)) (swap! at assoc (second s) i)) (swap! @out conj (with-meta s (assoc m :id i))) [:s i]))
         ;; the variables fs assign have a new version, its name
@@ -187,7 +195,12 @@
                 (= h '!=) (nots (form (list* '== as)))
                 (= h '==) (let [[a b] (exprs as) [a b] (if (nil? a) [b a] [a b])] (if (and (nil? b) (contains? @nonnull a)) false [:== a b]))
                 ('#{and or} h) (logic (keyword h) as)
-                ('#{< > <= >= + - * << >> bit-and bit-or bit-xor bit-not bit-and-not} h) (into [(keyword h)] (exprs as))
+                ('#{< > <= >= + - * << >> bit-and bit-or bit-xor bit-not bit-and-not} h)
+                (let [[a b :as v] (exprs as)]
+                  ;; an integer constant's value (Go's are exact, a conversion wraps)
+                  (if (and (= 2 (count v)) (every? integer? v) ('#{+ - * >> bit-and bit-or bit-xor} h))
+                    (case h + (+ a b) - (- a b) * (* a b) >> (bit-shift-right a b) bit-and (bit-and a b) bit-or (bit-or a b) bit-xor (bit-xor a b))
+                    (into [(keyword h)] v)))
                 ('#{/ %} h) (let [v (exprs as)] (step! (into [(keyword h)] v)))
                 (= h 'aget) (step! (into [:aget] (exprs as)))
                 (= h 'len) (step! [:len (expr (first as))])
@@ -211,6 +224,7 @@
                 :else
                 (let [s (nm h)]
                   (cond
+                    (and (contains? @synth s) (= [:this] (expr (first as)))) (@synth s)
                     (str/starts-with? s ".-F_") (step! [:get-field s (expr (first as))])
                     (str/starts-with? s ".-") (let [v (expr (first as))] (if (= v [:this]) v [:embedded s v]))
                     (str/starts-with? s ".Self_") (let [v (expr (first as))] (if (= v [:this]) v [:self v]))
@@ -223,14 +237,19 @@
                     (into [:pure s] (exprs as))
                     (and (str/ends-with? s "_Cast") (seq @tested) (nil? (next as)) (contains? @tested [(subs s 0 (- (count s) 5)) (pure-value (first as))]))
                     (expr (first as))
-                    (and (= s "StrOfObj") (:string-order as?)) [:str-of (expr (first as))]
+                    (and (:receiver-type as?) (object-method s)) (step! (into [:call (object-method s)] (call-args s as)))
+                    (= s "StrOfObj") (let [v (expr (first as))] (cond (nil? v) nil (:string-order as?) [:str-of v] :else (step! [:call s v])))
+                    ;; a literal is interned where its package starts (J2G-SPEC §7.5)
+                    (= s ".Intern__String") (let [v (expr (first as))] (if (and (vector? v) (= :str (first v))) v (step! [:call s v])))
                     (= s "Box") (nn! (step! [:call "Box" (expr (first as))]))
                     (re-matches #"(Integer|Long|Short|Byte|Character)_ValueOf_.__.*" s) (nn! (step! [:call "Box" (expr (first as))]))
-                    :else (let [rc (first as)
-                                late? (and (:check-order as?) (str/starts-with? s ".") (seq? rc) (= 'NN (symbol (name (if (symbol? (first rc)) (first rc) 'x)))))
-                                v (step! (into [:call s] (if late? (let [v (expr (second rc))] (into [(if (contains? @nonnull v) v [:nn v])] (exprs (rest as)))) (exprs as))))]
+                    :else (let [v (step! (into [:call s] (call-args s as)))]
                             (if (re-matches new-re s) (nn! v) v))))))
-            (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (= f "NN") "NN" f) v]) v)))
+            (call-args [s [rc & more :as as]]
+              (if (and (:check-order as?) (str/starts-with? s ".") (seq? rc) (symbol? (first rc)) (= "NN" (name (first rc))))
+                (let [v (expr (second rc))] (into [(if (contains? @nonnull v) v [:nn v])] (exprs more)))
+                (exprs as)))
+            (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (:ref-check as?) :check f) v]) v)))
             (literal [[_ _ & more] as]
               (let [[results body] (if (= :results (first more)) [(second more) (nnext more)] [nil more])]
                 (doseq [r results] (swap! env assoc r [:result (name r)]))
@@ -289,7 +308,10 @@
                            (if (and (= '_ p) (symbol? v)) nil (if (and (seq? p) (= 'values (first p)))
                              (let [vs (exprs (rest v))] (doseq [[q w] (map vector (rest p) vs)] (assign q w)))
                              (if (and (seq? p) (not= 'aget (first p)))
-                               (let [f (nm (first p)) o (expr (second p)) w (expr v)] (step! [:put f o w]))
+                               (let [f (nm (first p)) o (expr (second p)) w (expr v)]
+                                 (step! [:put f o w])
+                                 ;; a synthetic field of this (a captured value's, the outer instance's), set once: its value
+                                 (when (and (= [:this] o) (re-matches #"\.-F_(val_.*|this_\d+)" f)) (swap! synth assoc f w)))
                                (assign p (expr v))))))
                     aset (step! (into [:aset] (exprs as)))
                     if (branch (expr (first as)) (body-of (second as)) (if (nnext as) (body-of (nth as 2)) []))
@@ -406,8 +428,13 @@
     (str (h x) " / " (h y))))
 
 (def ^:private orders
-  "The sets of what the judge may forgive by name (arbace.kernel.javaemit/*as-j2g*, and :check-order, the normal form's)."
-  (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] [:check-order :string-order :pattern-flag :label-equals :direct-cast]))
+  "What the judge may forgive by name: arbace.kernel.javaemit/*as-j2g*'s, and the normal form's (normal's as?)."
+  [:check-order :string-order :pattern-flag :label-equals :direct-cast :ref-check :receiver-type])
+
+(defn- subsets
+  "The sets of fs, the smaller first."
+  [fs]
+  (sort-by count (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] fs)))
 
 (defn- body! [unit n mm]
   (let [key (str (:name mm) (:desc mm)) r (get-in unit [:methods [n key]]) pkg (m/pkg n)]
@@ -423,8 +450,11 @@
             (if-let [e (:error x)]
               (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
               ;; equal; equal but for the named orders (the fewest); else the first difference beside them
-              (let [as? (first (filter #(nil? (difference (:steps (theirs %)) (:steps (ours %)))) (for [n (range 6) x orders :when (= n (count x))] x)))
-                    all (last (sort-by count orders))]
+              ;; the orders that change either form, all of them for the difference shown beside them
+              (let [theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
+                    all (if (or (eq? #{}) (:derived mm)) #{}
+                            (set (filter #(or (not= (:steps x) (:steps (theirs #{%}))) (not= (:steps y) (:steps (ours #{%})))) orders)))
+                    as? (first (filter eq? (subsets all)))]
                 (cond
                   (nil? as?)
                   (let [[p a b u v :as df] (difference (:steps (theirs all)) (:steps (ours all)))]

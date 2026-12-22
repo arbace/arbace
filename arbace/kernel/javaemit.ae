@@ -590,6 +590,7 @@
       "J" (list (c/jsym "StrOfLong") x) "C" (list (c/jsym "StrOfChar") x) "Z" (list (c/jsym "StrOfBool") x)
       "F" (list (c/jsym "StrOfFloat") x) "D" (list (c/jsym "StrOfDouble") x)
       "Ljava/lang/String;" x
+      :null nil
       (list (c/jsym "StrOfObj") (as vv OBJ)))))
 
 (defn- this? [v] (and (some? v) (= v (:this *e*))))
@@ -608,7 +609,8 @@
                                :else
                                (if (string? (:val k))
                                  {:x nil :t STR :nn true :str (:val k)}
-                                 (assoc (c/expr {:op :const :type (:type k) :val (:val k)}) :const (:val k))))))
+                                 (cond-> (assoc (c/expr {:op :const :type (:type k) :val (:val k)}) :const (:val k))
+                                 (nil? (:val k)) (assoc :tree {:op :const :val nil :type (:type k)}))))))
     (num.int num.float) (let [ty (ty-desc (:ty at)) kw (keyword (:op at))
                               x (c/expr {:op :arith :family (when (= "trap" (:overflow at)) :exact) :o kw :type ty :args (mapv go in)})]
                           (if (or (:div-zero at) (= "trap" (:overflow at))) (bind! r x) (pure! r x)))
@@ -627,9 +629,15 @@
     obj.array-get (bind! r (c/expr {:op :aget :type (type-of r) :array (go (first in)) :index (go (second in))}))
     obj.array-set (do (c/stmt! {:op :aset :type (type-of r) :array (go (first in)) :index (go (second in)) :val (go (nth in 2))})
                       (set-val! r (val-of (nth in 2))))
-    obj.array-new (bind! r (if-let [n (:dims at)]
-                             (c/expr {:op :new-array :type (str (apply str (repeat n "[")) (cname->desc (:class at))) :dims (mapv go in)})
-                             (c/expr {:op :array-init :type (str "[" (cname->desc (:class at))) :elems (mapv go in)})))
+    obj.array-new
+    (if-let [n (:dims at)]
+      (bind! r (c/expr {:op :new-array :type (str (apply str (repeat n "[")) (cname->desc (:class at))) :dims (mapv go in)}))
+      ;; an array of constants alone is data (c/const-array), an element of another its part
+      (let [trees (map #(:tree (val-of %)) in) all? (every? some? trees) ty (str "[" (cname->desc (:class at)))
+            nd {:op :array-init :type ty :elems (if all? (vec trees) (mapv go in))}]
+        (if (and all? (= 1 (used r)) (contains? (:elements *e*) r))
+          (set-val! r {:x nil :node nd :tree nd :t ty :nn true})
+          (bind! r (c/expr nd)))))
     place.local (let [s (c/tmp) ty (type-of r)]
                   (c/decl! s (c/gotype ty) (when (seq in) (as (first in) ty)))
                   (c/use-sym! s)
@@ -759,7 +767,7 @@
         [_ ret] (t/parse-method-desc desc)]
     (cond
       (and (= nm "intern") (= ow "java/lang/String") (:str (val-of (first in))))
-      (let [s (:str (val-of (first in)))] (set-val! r (assoc (c/expr {:op :const :type STR :val s}) :str s)))
+      (let [s (:str (val-of (first in)))] (set-val! r (assoc (c/expr {:op :const :type STR :val s}) :str s :tree {:op :const :val s :type STR})))
 
       (and (= nm "<init>") (:new (get @(:vals *e*) (first in)))) (do (new! (first in) (rest in) at) (set-val! r {:x nil :t "V"}))
       (= nm "<init>") (if (and (this? (first in)) (:ctor *e*)) (do (ctor-call! (rest in) at) (set-val! r {:x nil :t "V"}))
@@ -1139,13 +1147,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; functions
 
-(defn- callees-of
-  "The values region r calls (core.call-indirect's first operands)."
-  [r]
-  (set (mapcat (fn [o] (concat (when (= 'core.call-indirect (:op o)) [(first (:in o))]) (mapcat callees-of (:rg o)))) (:ops r))))
+(defn- operands-of
+  "The values f picks of region r's operations."
+  [f r]
+  (set (mapcat (fn [o] (concat (f o) (mapcat #(operands-of f %) (:rg o)))) (:ops r))))
 
 (defn- emitter [r arg-types lambdas this]
-  {:region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) :callees (callees-of r) :this this :lambdas lambdas :regions *regions*})
+  {:region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) 
+   ;; the values called; the elements of arrays
+   :callees (operands-of #(when (= 'core.call-indirect (:op %)) (take 1 (:in %))) r)
+   :elements (operands-of #(when (and (= 'obj.array-new (:op %)) (not (:dims (:at %)))) (:in %)) r)
+   :this this :lambdas lambdas :regions *regions*})
 
 (defn- this-value [n] {:x (:this c/*f*) :t (t/internal->desc n) :nn true :node {:op :this-path :path [] :type (t/internal->desc n)}})
 
