@@ -14220,7 +14220,7 @@ instantiation fail for want of resources. (b) Refused by name, as before: the mo
 **CR11-W42: a function type's identity and its supertypes.** Replaces W37's text for every type that is not digits.
 - (a) **A hash of the recursion group, and the supertypes' keys in the function's record.** Modules need no common table of types;
   two different groups are taken for one if 62 bits of SHA-256 agree.
-- (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types at the start.
+- (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types then.
 - *Recommended: (a).*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
