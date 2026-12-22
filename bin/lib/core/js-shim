@@ -1,0 +1,213 @@
+# CR11's JavaScript evaluator on the core with the shim's whole corpus (queue 881, J-S4-D11 (c); doc/core/SPEC.md §29.18),
+# sourced by bin/core-kernel after bin/lib/core/js, bin/lib/core/js-run and bin/lib/core/js-hosts for
+# `bin/core-kernel js-run-shim [--record]`.
+#
+# The rows of `bin/jsi shim --check` (test/wasm/js-run.txt's runs, the 45 IDs of test/js/shim-results.edn: syscall/js's test
+# binary and its 37 tests, Go's own programs test/wasm/js/NAME, the scene) each run twice by the shim's driver: on jsi's
+# (bin/lib/jsi/shim.bash's build, the oracle) and on its twin (bin/lib/core/js-shim-build's shimjs, §29.17), the units of the
+# twin Go's glue (wasm_exec_node.js and the wasm_exec.js it requires, sloppy scripts) and the scene's (wasm/web/arbace.js, its
+# page's module script), lowered by arbace.kernel.js and attached; code made at run time (the programs' eval) lowered then and
+# judged after (js-run's js_run_runtime); wai, WebAssembly's API, Node's part and the page world's bindings leaves in Go.
+# Each run is judged first by the shim's own judge against its own statement (shim_own_judge: want.out, want.status, want.err;
+# shim_test_judge: a test's --- line, the binary's PASS; shim_scene_judge: the frames by test/wasm/frames.ae), on both sides:
+# jsi's verdict must be its record's (test/js/shim-results.edn), else the row is `refused oracle` and fails the run (jsi no
+# oracle for it); the twin's must be jsi's, else `different`. Then the runs themselves (js-hosts' js_hosts_verdict): a program's
+# status, output and errors (less the `jsi aot:` line) jsi's; the scene's frames.edn too; syscall/js's binary its output with
+# each test's time `(N.NNs)` made `(Ns)`; a test of it its own lines (`=== RUN` to its `--- ` line, timed so); and the twin's
+# counts 0 and 0 (a test's the binary's: one process), else refused in a class (CLASS/OP, absent, unattached, run-time,
+# nocount); and the row's glue ran on the evaluator (its `ran` lines in the twin's log), else refused unran. Rows in $work/js-run-shim/rows.tsv (ID RESULT CLASS DETAIL), every ID of the record's exactly once; the record
+# test/core/kernel/js-run-shim-results.edn ({:rows {"ID" "RESULT[ CLASS]"}}): --record writes it after a run with no failure,
+# else the run is held to it. The controls, each failing its row: a WebAssembly memory's buffer not made again at a grow
+# (--stale-buffer) on syscall/js's binary and on the scene, the scene's glue withheld from the index, run on the twin alone;
+# and, judged again from the runs made, a test's lines changed in the twin's output, the twin's hello judged against
+# callback's statement, jsi's hello against callback's (the oracle), and the scene's glue's `ran` line taken out. 1 on a difference, a refusal that fails, a failed
+# control or the record.
+
+js_shim_norm() { # OUT: OUT/out with each test's time made (Ns), into OUT/out.norm; each top-level test's lines (its subtests'
+  # with them) into OUT/t/TEST
+  local o=$1
+  sed -E 's/ \([0-9]+\.[0-9]+s\)$/ (Ns)/' "$o/out" > "$o/out.norm"
+  rm -rf "$o/t"; mkdir -p "$o/t"
+  awk -v D="$o/t" '/^=== RUN   Test/ && cur == "" && $3 !~ /\// { cur = $3 } cur != "" { print > (D "/" cur) }
+    /^--- (PASS|FAIL|SKIP): Test/ && $3 == cur { close(D "/" cur); cur = "" }' "$o/out.norm"
+}
+
+js_shim_side() { # SIDE TAG NAME [EXTRA...]: one run of the corpus' NAME on SIDE (jsi or core: the twin, its units and logs)
+  # in $w/TAG/NAME.w, its rows by the shim's own judge in its rows.tsv; the run's directory's path on stdout; EXTRA the driver's
+  # options (a control's). On the twin: CORE_JS_UNITS ($idx), CORE_JS_LOG and the dump of code made at run time into the run's
+  # directory (units.log, rt)
+  local side=$1 tag=$2 n=$3; shift 3
+  local sw=$w/$tag/$n.w log=$w/$tag/$n.log rt=$w/$tag/$n.rt o
+  rm -rf "$sw" "$log" "$rt"; mkdir -p "$sw" "$rt"
+  ( work=$sw; js_run_clean
+    if [ "$side" = core ]; then
+      export JSI_SHIM_EXE=$shimjs CORE_JS_UNITS=$idx CORE_JS_LOG=$log; shim_aot=1; JS_RUN_DUMP=$rt js_run_dump_env
+    else unset JSI_SHIM_EXE; fi
+    case $n in
+      syscall_js) shim_test "$@" ;;
+      scene) shim_scene input.txt 0 "$root/wasm/web/arbace.js" "$@" ;;
+      *) shim_own "$n" "$n" "$@" ;;
+    esac ) > "$sw/rows.tsv"
+  o=$(find "$sw/runs" -mindepth 1 -maxdepth 1 -type d -not -name '*.rt' | head -1)
+  [ -n "$o" ] || { echo "$sw/none"; return; }
+  [ ! -f "$log" ] || mv "$log" "$o/units.log"
+  mv "$rt" "$o/rt"
+  [ "$n" != syscall_js ] || js_shim_norm "$o"
+  echo "$o"
+}
+
+js_shim_row() { # ID JDIR CDIR JV CV RV: a row's RESULT CLASS DETAIL: jsi's own verdict JV held to the record's RV, the twin's
+  # CV to jsi's, then the runs (js_hosts_verdict over the files the row's kind compares)
+  local id=$1 j=$2 c=$3 jv=$4 cv=$5 rv=$6 files f
+  [ "${jv%%$'\t'*}" = "$rv" ] || { printf 'refused\toracle\tjsi'"'"'s own verdict %s, its record'"'"'s %s\n' "$(echo "$jv" | tr '\t' ' ' | cut -c1-100)" "$rv"; return; }
+  [ "$cv" = "$jv" ] || { printf 'different\t-\tthe twin'"'"'s own verdict: %s\n' "$(echo "${cv:-none}" | tr '\t' ' ' | cut -c1-120)"; return; }
+  case $id in
+    js/syscall_js) files="status out.norm err" ;;
+    js/syscall_js/*) files=block ;;
+    js/scene) files="status out err frames.edn" ;;
+    *) files="status out err" ;;
+  esac
+  local v u miss=
+  v=$(js_hosts_verdict "$j" "$c" "$files")
+  [ "${v%%$'\t'*}" = equal ] || { printf '%s\n' "$v"; return; }
+  # equal only when the row's glue ran on the evaluator (its `ran` lines in the twin's log: Go's two scripts, the scene's arbace.js)
+  case $id in js/scene) u="arbace.js" ;; *) u="wasm_exec_node.js wasm_exec.js" ;; esac
+  for f in $u; do grep -q "^ran .*/$f " "$c/units.log" 2>/dev/null || miss="$miss $f"; done
+  [ -z "$miss" ] || { printf 'refused\tunran\tthe glue not run on the evaluator:%s\n' "$miss"; return; }
+  printf 'equal\t-\t%s ran on the evaluator, %s units made at run time\n' "${u// /, }" "$(grep -c '^run-time ' "$c/units.log")"
+}
+
+js_shim_test_dirs() { # SRC DST TEST: DST, a test's directory: its lines (block), the binary run's counts and log
+  rm -rf "$2"; mkdir -p "$2"
+  cp "$1/t/$3" "$2/block" 2>/dev/null || : > "$2/block"
+  [ ! -f "$1/counts" ] || cp "$1/counts" "$2/counts"
+  [ ! -f "$1/units.log" ] || cp "$1/units.log" "$2/units.log"
+}
+
+js_shim_rows() { # SIDE-ROWS ID: the verdict columns (RESULT<TAB>DETAIL) of ID in the shim judge's rows
+  awk -F'\t' -v i="$2" '$1 == i { print $2 "\t" $3; exit }' "$1"
+}
+
+js_shim_judge_all() { # W: W/rows.tsv from the runs made (W/jsi, W/core, W/dirs.tsv: NAME JSI-DIR CORE-DIR)
+  local w=$1 id name jd cd jv cv rv t
+  : > "$w/rows.tsv"
+  while IFS=$'\t' read -r -u 3 id rv; do
+    case $id in js/syscall_js/*) name=syscall_js; t=${id#js/syscall_js/} ;; *) name=${id#js/}; t= ;; esac
+    IFS=$'\t' read -r _ jd cd < <(awk -F'\t' -v n="$name" '$1 == n' "$w/dirs.tsv")
+    jv=$(js_shim_rows "$w/jsi/rows.tsv" "$id"); cv=$(js_shim_rows "$w/core/rows.tsv" "$id")
+    if [ -n "$t" ]; then
+      js_shim_test_dirs "$jd" "$w/tests/jsi/$t" "$t"; js_shim_test_dirs "$cd" "$w/tests/core/$t" "$t"
+      jd=$w/tests/jsi/$t; cd=$w/tests/core/$t
+    fi
+    printf '%s\t%s\n' "$id" "$(js_shim_row "$id" "$jd" "$cd" "$jv" "$cv" "$rv")" >> "$w/rows.tsv"
+  done 3< "$w/record-rows.tsv"
+}
+
+js_shim_controls() { # W: the controls (above); 1 when one fails
+  local w=$1 rc=0 name n how expect phrase o res jd jv cv id
+  while IFS='|' read -r -u 3 name n how expect phrase; do
+    if [ "$how" = withheld ]; then
+      awk -F'\t' '$1 !~ /\/arbace\.js$/' "$w/index.tsv" > "$w/withheld.idx"
+      o=$(idx=$w/withheld.idx js_shim_side core "ctl-$name" "$n")
+    else o=$(js_shim_side core "ctl-$name" "$n" "$how"); fi
+    jd=$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' "$w/dirs.tsv")
+    id=js/$n
+    jv=$(js_shim_rows "$w/jsi/rows.tsv" "$id"); cv=$(js_shim_rows "$w/ctl-$name/$n.w/rows.tsv" "$id")
+    res=$(js_shim_row "$id" "$jd" "$o" "$jv" "$cv" pass | tr '\t' ' ')
+    js_hosts_control "$name" "$res" "$expect" "$phrase" "$o" || rc=1
+  done 3<<'CONTROLS'
+shim-test-buffer|syscall_js|--stale-buffer|different|RangeError: the length is past the ArrayBuffer's end
+shim-scene-buffer|scene|--stale-buffer|different|RangeError: the length is past the ArrayBuffer's end
+shim-scene-withheld|scene|withheld|refused absent|
+CONTROLS
+  js_shim_controls_judged "$w" || rc=1
+  return $rc
+}
+
+js_shim_controls_judged() { # W: the controls judged again from the runs made (no run of their own): a test's lines changed in the
+  # twin's output (its row and the binary's different), the twin's hello judged against callback's statement (different), jsi's
+  # hello against it (refused oracle), the scene's glue's `ran` line taken out (refused unran); 1 when one fails
+  local w=$1 rc=0 cd hj hc res jv cv
+  cd=$(awk -F'\t' '$1 == "syscall_js" { print $3 }' "$w/dirs.tsv")
+  rm -rf "$w/ctl-block"; cp -r "$cd" "$w/ctl-block"
+  sed -i 's/^\(--- PASS: TestBool\) /\1 changed /' "$w/ctl-block/out"; js_shim_norm "$w/ctl-block"
+  js_shim_test_dirs "$w/ctl-block" "$w/ctl-block-t" TestBool
+  res=$(js_shim_row js/syscall_js/TestBool "$w/tests/jsi/TestBool" "$w/ctl-block-t" pass$'\t' pass$'\t' pass | tr '\t' ' ')
+  js_hosts_control shim-test-lines "$res" "different - block differs" "" "$w/ctl-block" || rc=1
+  res=$(js_shim_row js/syscall_js "$(awk -F'\t' '$1 == "syscall_js" { print $2 }' "$w/dirs.tsv")" "$w/ctl-block" pass$'\t' pass$'\t' pass | tr '\t' ' ')
+  js_hosts_control shim-test-lines-binary "$res" "different - out.norm differs" "" "$w/ctl-block" || rc=1
+  hj=$(awk -F'\t' '$1 == "hello" { print $2 }' "$w/dirs.tsv"); hc=$(awk -F'\t' '$1 == "hello" { print $3 }' "$w/dirs.tsv")
+  cv=$(shim_own_judge hello "$root/test/wasm/js/callback" "$hc" | cut -f2,3)
+  res=$(js_shim_row js/hello "$hj" "$hc" "$(js_shim_rows "$w/jsi/rows.tsv" js/hello)" "$cv" pass | tr '\t' ' ')
+  js_hosts_control shim-twin-vs-callback "$res" "different - the twin's own verdict: fail" "" "$hc" || rc=1
+  jv=$(shim_own_judge hello "$root/test/wasm/js/callback" "$hj" | cut -f2,3)
+  res=$(js_shim_row js/hello "$hj" "$hc" "$jv" "$(js_shim_rows "$w/core/rows.tsv" js/hello)" pass | tr '\t' ' ')
+  js_hosts_control shim-oracle-vs-callback "$res" "refused oracle jsi's own verdict fail" "" "$hj" || rc=1
+  # the scene's glue not run on the evaluator (its `ran` line taken out of a copy of the twin's run): refused unran
+  rm -rf "$w/ctl-unran"; cp -r "$(awk -F'\t' '$1 == "scene" { print $3 }' "$w/dirs.tsv")" "$w/ctl-unran"
+  sed -i '/^ran .*\/arbace\.js /d' "$w/ctl-unran/units.log"
+  res=$(js_shim_row js/scene "$(awk -F'\t' '$1 == "scene" { print $2 }' "$w/dirs.tsv")" "$w/ctl-unran" pass$'\t' pass$'\t' pass | tr '\t' ' ')
+  js_hosts_control shim-scene-unran "$res" "refused unran" "" "$w/ctl-unran" || rc=1
+  return $rc
+}
+
+run_js_run_shim() {
+  local record= w rc=0 rec=$root/test/core/kernel/js-run-shim-results.edn n o jd goroot shimjs idx got
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=1; shift ;;
+      *) echo "core-kernel js-run-shim: [--record]" >&2; return 2 ;;
+    esac
+  done
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  . "$root/bin/lib/jsi/shim.bash"
+  goroot=$(jscorp_goroot)
+  jsi_build || return 1
+  ( unset JSI_SHIM_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; shim_build ) || return 1
+  if [ -n "${CORE_JS_SHIM_EXE:-}" ]; then shimjs=$CORE_JS_SHIM_EXE
+  else "$root/bin/lib/core/js-shim-build" --ensure || return 1; shimjs=$root/.tmp/core-js/shim/shimjs; fi
+  w=$work/js-run-shim; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/jsi" "$w/core"
+  # the record's rows (ID VERDICT): the shim's 45, each run here
+  sed -n 's/^\["\([^"]*\)" :\([a-z]*\) .*/\1\t\2/p' "$root/test/js/shim-results.edn" > "$w/record-rows.tsv"
+  # the units: Go's glue (wasm_exec_node.js, the wasm_exec.js it requires: sloppy scripts) and the scene's (arbace.js, a module)
+  printf 'g1\tsloppy\t%s\ng2\tsloppy\t%s\ng3\tmodule\t%s\n' "$goroot/lib/wasm/wasm_exec_node.js" "$goroot/lib/wasm/wasm_exec.js" \
+    "$root/wasm/web/arbace.js" > "$w/units.tsv"
+  js_shards "$w" 1 "$w/core" || return 1
+  js_run_index "$w"; idx=$w/index.tsv
+  echo "core.js shim: $(wc -l < "$w/units.tsv") units (Go's glue, the scene's): $(grep -c $'\t-\t' "$idx" || true) left to jsi's machine by the lowering"
+  : > "$w/dirs.tsv"
+  while read -r -u 3 n _; do
+    case $n in ''|'#'*) continue ;; esac
+    jd=$(js_shim_side jsi jsi "$n"); o=$(js_shim_side core core "$n")
+    cat "$w/jsi/$n.w/rows.tsv" >> "$w/jsi/rows.tsv"; cat "$w/core/$n.w/rows.tsv" >> "$w/core/rows.tsv"
+    printf '%s\t%s\t%s\n' "$n" "$jd" "$o" >> "$w/dirs.tsv"
+    if [ -d "$o" ]; then
+      js_run_runtime "$o" "$shimjs" > "$o/runtime.txt" || rc=1
+      sed "s|^core\.js run: |core.js shim: js/$n: |" "$o/runtime.txt"
+    else echo "   FAIL js/$n: no run on the twin ($(head -1 "$w/core/$n.w/rows.tsv" | cut -f3 | cut -c1-120))"; rc=1; fi
+  done 3< "$root/test/wasm/js-run.txt"
+  js_shim_judge_all "$w"
+  # every ID of the record exactly once, and no row of either side the record lacks
+  cut -f1 "$w/jsi/rows.tsv" "$w/core/rows.tsv" | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(cut -f1 "$w/record-rows.tsv" | LC_ALL=C sort -u) |
+    while read -r n; do echo "   FAIL $n: a row of the runs the record does not hold"; done | tee "$w/extra.txt"
+  [ -s "$w/extra.txt" ] && rc=1
+  awk -F'\t' '{ printf "   %s %s%s: %s\n", $2, $1, ($3 == "-" ? "" : " (" $3 ")"), $4 }' "$w/rows.tsv"
+  js_shim_controls "$w" || rc=1
+  n=$(wc -l < "$w/rows.tsv")
+  echo "core.js shim: $n rows: $(grep -c $'\tequal\t' "$w/rows.tsv") equal, $(grep -c $'\tdifferent\t' "$w/rows.tsv") different, $(grep -c $'\trefused\t' "$w/rows.tsv") refused$(awk -F'\t' '$2 == "refused" { c[$3]++ } END { for (k in c) printf " %s %d", k, c[k] }' "$w/rows.tsv")"
+  grep -q $'\tdifferent\t' "$w/rows.tsv" && rc=1
+  grep -q $'\trefused\toracle\t' "$w/rows.tsv" && rc=1
+  got=$(awk -F'\t' 'BEGIN { printf "{:rows {" } { printf "\n  \"%s\" \"%s%s\"", $1, $2, ($3 == "-" ? "" : " " $3) } END { print "}}" }' "$w/rows.tsv")
+  if [ -n "$record" ]; then
+    [ $rc = 0 ] || { echo "core.kernel js-run-shim: not recorded: the run failed"; return 1; }
+    { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the shim's whole corpus (doc/core/SPEC.md §29.18; bin/core-kernel" \
+        ";; js-run-shim --record): bin/jsi shim --check's 45 rows, each run by the shim's driver on jsi and on its twin, judged by" \
+        ";; its own statement on both sides and by jsi's run; generated: each row's result, and a refused row's class."
+      echo "$got"; } > "$rec"
+    echo "core.kernel js-run-shim: recorded test/core/kernel/js-run-shim-results.edn"
+  else
+    js_run_record_hold "$got" "$rec" || rc=1
+  fi
+  return $rc
+}

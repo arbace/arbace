@@ -1,4 +1,4 @@
-; The direct emission's other classes of queue 867 (doc/core/SPEC.md §13.12), each as arbace.cpp.lower lowers it for ci: a
+; The direct emission's other classes of queue 867 (doc/core/SPEC.md §13.13), each as arbace.cpp.lower lowers it for ci: a
 ; block's address and indirectbr (a token per block, the jump a choice among the destinations' tokens: torture's 20041214-1),
 ; a function's alias called by its name (ExecutionEngine's Interpreter/alias; its address is not compared: C's link gives
 ; an alias an id of its own, a finding of queue 867's report), an address truncated by ptrtoint in a constant expression, computed

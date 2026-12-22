@@ -6,7 +6,7 @@
 ; and 833-5 for the weak one, its alternative LLVM's null. On the same path main calls functions the link must resolve, so a
 ; rule that refuses too much names them too (833's review, M1): __atomic_is_lock_free (ci's native, the lowering's
 ; builtin-externals) and puts (musl's). bin/core-kernel llvm-sample requires exactly the two names; both are recorded as
-; refused in test/core/kernel/llvm-direct-unresolved.edn. Not run.
+; refused in test/c/link-unresolved.edn. Not run.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
