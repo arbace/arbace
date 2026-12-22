@@ -4243,7 +4243,10 @@ the task's, and each construct has its fixture, refused at the base and equal to
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
 865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14), 865-D10
-(item 354, item 15) and 865-D11 (item 355, item 16; items 356 and 361 too) are not ruled. Before 865 a function
+(item 354, item 15) and 865-D11 (item 355, item 16; items 356 and 361 too, and item 17) are **ruled by the user,
+2026-12-21**: 865-D6
+(a), refuse by name; D7 as built; D8 (a), names read as written, (c) once the C line's checker reads every operand; D9,
+D10 and D11 (with item 17) confirmed as built; item 361's finding n1 (item 364's scope) waits for te10's count. Before 865 a function
 holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
 the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
 taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
@@ -4371,8 +4374,9 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    **865-D6, a refusal where a resolution was open** (F1, F3). Options: (a) refuse by name; (b) resolve: F1's operand
    through the nested function's captures (a captured object's frame static, :fcaps; an operand ci's lowering does not
    reference is no capture today), F3's parameter by its adjusted type (`int *`, the shim's `int **`: no printer of a
-   checker's type as a C type name exists in c2r, and a typedef of an array needs one). *Recommended and taken: (a)*: the
-   kernel has no nested function, and an array parameter as an asm operand is rare; (b) when the kernel scan counts one.
+   checker's type as a C type name exists in c2r, and a typedef of an array needs one). *Recommended and taken: (a)*, **ruled
+   by the user, 2026-12-21: refuse by name**: the kernel has no nested function, and an array parameter as an asm operand is
+   rare; (b) when the kernel scan counts one.
 
 12. **Item 328, an immediate's constant folded into the shim** (865's fix round; the review's F7; the user's ruling,
    2026-12-21, "Fold into the shim"). An outlined statement's input whose constraint admits an immediate (`i`, `n`, as in
@@ -4398,7 +4402,7 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    address constant refused by name, the integer literal sign-extended in its type's width, ci's asm goto lowering
    widened to the constant expressions it now folds; (b) only `i` and `n` alone folded, the rest as before; (c) an
    address constant kept as the shim's extern declaration of the object or function (the Rust's symbol under its C name:
-   a unit's static has none today). *Recommended and taken: (a)*, not ruled.
+   a unit's static has none today). *Recommended and taken: (a)*, **ruled by the user, 2026-12-21: as built**.
 
 13. **Item 340, what a held function's text names where no operation does** (865's fix round's finding n1). The shim
    prints a function it holds whole as written, so every file-scope object and function its text names must be the shim's
@@ -4421,7 +4425,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    c2r_shim_pin with a planted control: no run shows an asm operand's value and ci's checker does not yet refuse the
    undeclared name, the C line's side of item 340) and c2r-asm-held-fn.c (pinned), both failing at 0f5d524ec.
 
-   **865-D8, the names read as written** (not ruled). Options: (a) every name an operand writes that is one of the unit's
+   **865-D8, the names read as written** (**ruled by the user, 2026-12-21**: (a), and (c) once the C line's checker reads
+   every operand). Options: (a) every name an operand writes that is one of the unit's
    file-scope objects or functions counts, a local of the same name too (an object then owned, or the function outlined,
    though gcc would read the local: harmless, never a wrong shim); (b) a name the function declares as a local left out
    (a local declared after the statement, or in another block, would leave the file-scope one undeclared again); (c) the
@@ -4463,7 +4468,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    definition at a parameter's path, a unit.var). Fixture c2r-asm-held-own-types.c (`c2r-run: equal`, 4 `c2r-shim:`
    lines: gz, gr and gq owned, names_calc's statement outlined), failing at 1e484edbb.
 
-   **865-D9, a type's names declared, not refused** (not ruled). Options: (a) declared: each object the shim's under 865-D5
+   **865-D9, a type's names declared, not refused** (**ruled by the user, 2026-12-21: as built**). Options: (a) declared:
+   each object the shim's under 865-D5
    and item 7, the function not held when the shim may not own it, a function as a callee is (the rule item 13 states:
    what a held function's text names is the shim's or declared there; a type's name is unevaluated, as item 13's sizeof
    operand is, and the same rule takes both); (b) a held function whose type names one of the unit's objects or functions
@@ -4506,7 +4512,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    and gw's declarations, the held function's wrapper, two aliases), failing at 84d998efa. Not covered: a function an
    owned object's own type names (`static __typeof__(calc(1)) gw`; tclose follows objects only).
 
-   **865-D10, the file-scope declarations' names declared, not the declarations dropped** (not ruled). Options: (a)
+   **865-D10, the file-scope declarations' names declared, not the declarations dropped** (**ruled by the user, 2026-12-21:
+   as built**). Options: (a)
    declared: each object the shim's as items 13 and 14 rule, a function needing only a declaration, one the shim may not
    have keeping the whole shim from the program (every function refused or outlined statement refused by name); (b)
    dropped: print only the file-scope declarations the shim's text uses (a closure over the names of typedefs, tags and
@@ -4554,13 +4561,15 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    asm reads, not of a type. Fixture c2r-asm-outline-block-enum.c (five functions' reasons pinned, `c2r-expect:`; the
    file-scope enumerator's file_enum outlined), failing at 1e484edbb (all six outlined).
 
-   **865-D11, an outlined operand's type names refused, not declared** (not ruled). Options: (a) refused by name, as
+   **865-D11, an outlined operand's type names refused, not declared** (**ruled by the user, 2026-12-21: as built**).
+   Options: (a) refused by name, as
    above; (b) declared as item 354 declares a file-scope declaration's names (an internal object owned with its alias, a
    declared one extern), a local's or a parameter's still refused; (c) the shim's parameter typed by the checker's type
    (no printer of a checker's type as a C type name exists in c2r, 865-D6 (b)'s gap). *Recommended and taken: (a)*: it
    keeps 865-D1's rule that the outlined statement's objects are the Rust's and 865-D2's ruled refusal; (b) or (c) when
    the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones). Item 356 takes (a) for an
-   enumerator a function declares too (not ruled); its alternative, the enumerator's value folded into the type as the
+   enumerator a function declares too (ruled with 865-D11, the user, 2026-12-21); its alternative, the enumerator's value
+   folded into the type as the
    checker resolved it, is (c) in part.
 
 17. **Item 361, a tag a function's definition declares in its own data, as an outlined operand's type** (items 356-357's
@@ -4584,7 +4593,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    prototype's scope only (a body's `struct P q` is incomplete to it, "invalid use of incomplete type 'struct P'"), the
    C line's, as items 356-357's finding n1 for an enumerator; the parameter itself as an operand was already refused by
    F9 (its type defines the tag in place). A file-scope declaration's tag is the shim's and stays outlined; a function
-   the shim holds whole prints its definition, tag and all. This is 865-D11 (a) for a tag (not ruled); its alternative
+   the shim holds whole prints its definition, tag and all. This is 865-D11 (a) for a tag (ruled with 865-D11, the user,
+   2026-12-21: confirmed as built); its alternative
    for a tag, the definition's tag printed at the shim's file scope (`struct R { int x; };`: a tag names no object, so
    865-D1's rule would hold, but its members' types may name what the shim lacks, item 354's closure), is (b) in part,
    when the kernel scan counts one. Fixture c2r-asm-outline-def-tags.c (six reasons pinned, `c2r-expect:`: a struct, a
