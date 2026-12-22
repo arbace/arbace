@@ -20,6 +20,7 @@
 (c/declare abort ^void [void])
 (c/declare ldexp ^double [^double x ^int e])
 (c/declare fma ^double [^double a ^double b ^double c])
+(c/declare fmaf ^float [^float a ^float b ^float c])
 (c/declare trunc ^double [^double a])
 
 (c/defn ^:static bits_of ^unsigned-long [^double x]
@@ -30,6 +31,14 @@
 (c/defn ^:static sign_of ^int [^double x] (return (conv int (>> (bits_of x) 63))))
 (c/defn ^:static abs_of ^double [^double x] (return (of_bits (bit-and (bits_of x) 9223372036854775807))))
 
+;; NF is what a format does past its largest: 0 IEEE's, 1 and 2 a NaN alone (all ones, minus zero), 3 finite only, 4 f8E8M0FNU: a power
+;; of two in the exponent alone, no sign, no zero (what is below 2^-127 is 2^-127), all ones the NaN, a tie up (APFloat.cpp:88-97,
+;; 1620-1630; a sign has no rule and is dropped)
+(c/defn ^:static put_power ^unsigned-long [^double x]
+  (let [^unsigned-long b (bit-and (bits_of x) 9223372036854775807) ^long e (- (conv long (>> b 52)) 1023)]
+    (when (== e 1024) (return 255))
+    (when (!= (bit-and b 2251799813685248) 0) (set! e + 1))
+    (return (? (< e -127) 0 (? (> e 127) 255 (conv unsigned-long (+ e 127)))))))
 ;; x in a format, rounded once; MODE 0 to nearest, ties to even; 1 downward; 2 upward; 3 toward zero; 4 to nearest, ties away
 (c/defn mlirflat_put ^unsigned-long [^double x ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
   (let [^unsigned-long b (bits_of x)
@@ -42,6 +51,7 @@
         ^unsigned-long largest (- (bit-or (<< (conv unsigned-long (+ (- mx mn) 1)) (- p 1)) mant) (? (== nf 1) 1 0))
         ^unsigned-long m (bit-and b 4503599627370495)
         ^int e (conv int (bit-and (>> b 52) 2047))]
+    (when (== nf 4) (return (put_power x)))
     ;; a NaN keeps its payload's high bits, quiet when none is left
     (when (and (== e 2047) (!= m 0)) (return (? (and (== nf 0) (!= (>> m (- 53 p)) 0)) (bit-or sign expall (>> m (- 53 p))) nan)))
     (when (== e 2047)
@@ -77,6 +87,7 @@
         ^int e (conv int (>> mag (- p 1)))
         ^double r 0.0
         ^double nan (of_bits (bit-or (<< neg 63) 9221120237041090560))]
+    (when (== nf 4) (return (? (== (bit-and b 255) 255) (of_bits 9221120237041090560) (ldexp 1.0 (- (conv int (bit-and b 255)) 127)))))
     (cond (and (== nf 0) (> e (+ (- mx mn) 1))) (do (when (!= mant 0) (return (of_bits (bit-or (<< neg 63) 9218868437227405312 (<< mant (- 53 p)))))) (set! r (of_bits 9218868437227405312)))
           (and (== nf 1) (== mag (- (<< (conv unsigned-long 1) (- bits 1)) 1))) (return nan)
           (and (== nf 2) (== mag 0) (!= neg 0)) (return nan)
@@ -326,3 +337,127 @@
               (set! re (cr s (* 0.0 (cr s (+ (cr s (* a x)) (cr s (* b y)))))))
               (set! im (cr s (* 0.0 (cr s (- (cr s (* b x)) (cr s (* a y))))))))))
     (set! (aget out 0) re) (set! (aget out 1) im)))
+
+;; complex's elementary functions as ComplexToStandard.cpp lowers them (the same revision), by way of mliri's port
+;; (go/arbace/mliri/ops_complex.ae): each arith and math operation of a pattern in its order, on the element type and rounded to it
+;; (S: f32, math's functions musl's float ones). FAST: nnan and ninf are given, the patterns' special cases left out
+(c/declare exp ^double [^double a]) (c/declare expf ^float [^float a])
+(c/declare expm1 ^double [^double a]) (c/declare expm1f ^float [^float a])
+(c/declare log ^double [^double a]) (c/declare logf ^float [^float a])
+(c/declare log1p ^double [^double a]) (c/declare log1pf ^float [^float a])
+(c/declare sin ^double [^double a]) (c/declare sinf ^float [^float a])
+(c/declare cos ^double [^double a]) (c/declare cosf ^float [^float a])
+(c/declare atan2 ^double [^double a ^double b]) (c/declare atan2f ^float [^float a ^float b])
+(c/declare pow ^double [^double a ^double b]) (c/declare powf ^float [^float a ^float b])
+(c/defn ^:static e_exp ^double [^int s ^double x] (return (? s (conv double (expf (conv float x))) (exp x))))
+(c/defn ^:static e_expm1 ^double [^int s ^double x] (return (? s (conv double (expm1f (conv float x))) (expm1 x))))
+(c/defn ^:static e_log ^double [^int s ^double x] (return (? s (conv double (logf (conv float x))) (log x))))
+(c/defn ^:static e_log1p ^double [^int s ^double x] (return (? s (conv double (log1pf (conv float x))) (log1p x))))
+(c/defn ^:static e_sin ^double [^int s ^double x] (return (? s (conv double (sinf (conv float x))) (sin x))))
+(c/defn ^:static e_cos ^double [^int s ^double x] (return (? s (conv double (cosf (conv float x))) (cos x))))
+(c/defn ^:static e_atan2 ^double [^int s ^double y ^double x] (return (? s (conv double (atan2f (conv float y) (conv float x))) (atan2 y x))))
+(c/defn ^:static e_pow ^double [^int s ^double x ^double y] (return (? s (conv double (powf (conv float x) (conv float y))) (pow x y))))
+(c/defn ^:static e_rsqrt ^double [^int s ^double x] (return (cr s (/ 1.0 (cr s (sqrt x))))))
+(c/defn ^:static maxf ^double [^double a ^double b]
+  (return (? (is_nan a) a (? (is_nan b) b (? (> a b) a (? (< a b) b (? (sign_of a) b a)))))))
+(c/defn ^:static minf ^double [^double a ^double b]
+  (return (? (is_nan a) a (? (is_nan b) b (? (< a b) a (? (> a b) b (? (sign_of a) a b)))))))
+;; computeAbs: |z| (FN 0), its square root (1) or its reciprocal square root (2)
+(c/defn ^:static c_abs ^double [^int s ^double re ^double im ^int fn]
+  (let [^double mx (maxf (abs_of re) (abs_of im)) ^double mn (minf (abs_of re) (abs_of im))
+        ^double q (cr s (/ mn mx)) ^double k (cr s (+ (cr s (* q q)) 1.0)) ^double r 0.0]
+    (when (== fn 2) (set! k (e_rsqrt s k)) (set! mn (e_rsqrt s mn)) (set! mx (e_rsqrt s mx)))
+    (set! r (? (== fn 1) (cr s (* (cr s (sqrt mx)) (e_pow s k 0.25))) (cr s (* mx (cr s (sqrt k))))))
+    (return (? (is_nan r) mn r))))
+(c/defn ^:static c_mul ^void [^int s ^double a ^double b ^double c ^double d ^{:tag (* double)} o] (mlirflat_cmul a b c d s o))
+(c/defn ^:static c_exp ^void [^int s ^double x ^double y ^{:tag (* double)} o]
+  (let [^double e (e_exp s x) ^double h (e_exp s (cr s (* x 0.5))) ^double c (e_cos s y) ^double n (e_sin s y) ^int inf (== e (of_bits 9218868437227405312))]
+    (set! (aget o 0) (? inf (cr s (* (cr s (* h c)) h)) (cr s (* e c))))
+    (set! (aget o 1) (? (== y 0.0) 0.0 (? inf (cr s (* (cr s (* h n)) h)) (cr s (* e n)))))))
+(c/defn ^:static c_fma ^double [^int s ^double a ^double b ^double c]
+  (return (? s (conv double (fmaf (conv float a) (conv float b) (conv float c))) (fma a b c))))
+(c/defn ^:static c_expm1 ^void [^int s ^double x ^double y ^{:tag (* double)} o]
+  (let [^double m (e_expm1 s x) ^double e (cr s (+ m 1.0)) ^double n (e_sin s y)
+        ^double a (cr s (* y y)) ^double b (cr s (* a a)) ^double p (cr s 4.7377507964246204691685e-14)]
+    (set! p (c_fma s p a (cr s -1.1470284843425359765671e-11)))
+    (set! p (c_fma s p a (cr s 2.0876754287081521758361e-9)))
+    (set! p (c_fma s p a (cr s -2.7557319214999787979814e-7)))
+    (set! p (c_fma s p a (cr s 2.4801587301570552304991e-5)))
+    (set! p (c_fma s p a (cr s -1.3888888888888872993737e-3)))
+    (set! p (c_fma s p a (cr s 4.1666666666666666609054e-2)))
+    (let [^double w (? (>= a (cr s 0.61685)) (cr s (- (e_cos s y) 1.0)) (cr s (+ (cr s (* b p)) (cr s (* -0.5 a)))))]
+      (set! (aget o 0) (cr s (+ (cr s (* m (cr s (+ w 1.0)))) w)))
+      (set! (aget o 1) (? (== y 0.0) 0.0 (cr s (* e n)))))))
+(c/defn ^:static c_log ^void [^int s ^double re ^double im ^{:tag (* double)} o]
+  (set! (aget o 0) (e_log s (c_abs s re im 0))) (set! (aget o 1) (e_atan2 s im re)))
+(c/defn ^:static c_log1p ^void [^int s ^double re ^double im ^{:tag (* double)} o]
+  (let [^double p (cr s (+ re 1.0)) ^double mx (maxf (abs_of p) (abs_of im)) ^double mn (minf (abs_of p) (abs_of im))
+        ^double m (? (> p (abs_of im)) re (cr s (- mx 1.0))) ^double q (cr s (/ mn mx)) ^double l (e_log1p s m)
+        ^double r (cr s (+ (cr s (* 0.5 (e_log1p s (cr s (* q q))))) l))]
+    (set! (aget o 0) (? (is_nan r) mn r)) (set! (aget o 1) (e_atan2 s im p))))
+(c/defn ^:static c_trig ^void [^int s ^double re ^double im ^int is_sin ^{:tag (* double)} o]
+  (let [^double e (e_exp s im) ^double u (cr s (* 0.5 e)) ^double v (cr s (/ 0.5 e)) ^double n (e_sin s re) ^double c (e_cos s re)]
+    (set! (aget o 0) (? is_sin (cr s (* (cr s (+ u v)) n)) (cr s (* (cr s (+ v u)) c))))
+    (set! (aget o 1) (? is_sin (cr s (* (cr s (- u v)) c)) (cr s (* (cr s (- v u)) n))))))
+(c/defn ^:static c_sqrt ^void [^int s ^int fast ^double re ^double im ^{:tag (* double)} o]
+  (let [^double inf (of_bits 9218868437227405312) ^double nan (of_bits 9221120237041090560)
+        ^double a (c_abs s re im 1) ^double h (cr s (* (e_atan2 s im re) 0.5)) ^double c (e_cos s h) ^double n (e_sin s h)
+        ^double x (cr s (* a c)) ^double y (? (== n 0.0) 0.0 (cr s (* a n))) ^double i (abs_of im)]
+    (when (not fast)
+      (when (and (== re (- inf)) (< i inf)) (set! x 0.0))
+      (when (or (== i inf) (== re inf)) (set! x inf))
+      (when (is_nan a) (set! y nan))
+      (when (or (== i inf) (== re (- inf))) (set! y (with_sign inf im))))
+    (set! (aget o 0) (? (== a 0.0) 0.0 x)) (set! (aget o 1) (? (== a 0.0) 0.0 y))))
+(c/defn ^:static c_rsqrt ^void [^int s ^int fast ^double re ^double im ^{:tag (* double)} o]
+  (let [^double inf (of_bits 9218868437227405312) ^double a (c_abs s re im 2) ^double h (cr s (* (e_atan2 s im re) -0.5))
+        ^double x (cr s (* a (e_cos s h))) ^double y (cr s (* a (e_sin s h))) ^int zero (and (== re 0.0) (== im 0.0))]
+    (when (and (not fast) (or (and (== (abs_of im) inf) (is_nan re)) (== (abs_of re) inf))) (set! x (with_sign 0.0 re)) (set! y (* -1.0 (with_sign 0.0 im))))
+    (set! (aget o 0) (? zero inf x)) (set! (aget o 1) (? zero (of_bits 9221120237041090560) y))))
+(c/defn ^:static c_tanh ^void [^int s ^int fast ^double re ^double im ^{:tag (* double)} o]
+  (let [^double inf (of_bits 9218868437227405312) ^double nan (of_bits 9221120237041090560) ^double t (cr s (+ re re))
+        ^double p (e_expm1 s t) ^double m (e_expm1 s (- t)) ^double c (e_cos s im) ^double n (e_sin s im)
+        ^double num (cr s (* 4.0 (cr s (* c n)))) ^double sum (cr s (+ p m)) ^double den (cr s (+ sum (cr s (* (cr s (* c c)) 4.0))))
+        ^double x (? (== sum inf) (with_sign 1.0 re) (cr s (/ (cr s (- p m)) den))) ^double y (cr s (/ num den)) ^int ri (== (abs_of re) inf)]
+    (when (not fast)
+      (when (and (is_nan num) (not ri)) (set! x nan))
+      (when (or (== im 0.0) (and ri (is_nan num))) (set! y 0.0)))
+    (set! (aget o 0) x) (set! (aget o 1) y)))
+(c/defn ^:static c_pow ^void [^int s ^double a ^double b ^double c ^double d ^{:tag (* double)} o]
+  (let [^double inf (of_bits 9218868437227405312) ^double r (c_abs s a b 0) ^double t (e_atan2 s b a)
+        ^double k (cr s (* (e_pow s r c) (e_exp s (cr s (* (- d) t))))) ^double q (cr s (+ (cr s (* c t)) (cr s (* d (e_log s r)))))
+        ^double x (cr s (* k (e_cos s q))) ^double y (cr s (* k (e_sin s q)))]
+    (when (and (== r 0.0) (== d 0.0) (<= 0.0 c)) (set! x (? (== c 0.0) 1.0 0.0)) (set! y 0.0))
+    (when (and (== c 0.0) (== d 0.0)) (set! x 1.0) (set! y 0.0))
+    (when (and (== a 1.0) (== b 0.0)) (set! x 1.0) (set! y 0.0))
+    (when (and (== a inf) (== b 0.0) (== d 0.0) (!= c 0.0) (not (is_nan c))) (set! x (? (> c 0.0) inf 0.0)) (set! y 0.0))
+    (set! (aget o 0) x) (set! (aget o 1) y)))
+;; -i log((x + i y) / sqrt(x^2 + y^2)), each step a complex operation lowered as above
+(c/defn ^:static c_atan2 ^void [^int s ^int fast ^double a ^double b ^double c ^double d ^{:tag (* double)} o]
+  (let [(c/var ^{:tag (array 2 double)} p) (c/var ^{:tag (array 2 double)} q) (c/var ^{:tag (array 2 double)} r)]
+    (c_mul s c d c d p) (c_mul s a b a b q)
+    (c_sqrt s fast (cr s (+ (aget p 0) (aget q 0))) (cr s (+ (aget p 1) (aget q 1))) r)
+    (c_mul s 0.0 1.0 a b p)
+    (mlirflat_cdiv (cr s (+ c (aget p 0))) (cr s (+ d (aget p 1))) (aget r 0) (aget r 1) s q)
+    (c_log s (aget q 0) (aget q 1) p)
+    (c_mul s 0.0 -1.0 (aget p 0) (aget p 1) o)))
+(c/defn ^:static c_sign ^void [^int s ^double re ^double im ^{:tag (* double)} o]
+  (let [^double r (c_abs s re im 0) ^int z (and (== re 0.0) (== im 0.0))]
+    (set! (aget o 0) (? z re (cr s (/ re r)))) (set! (aget o 1) (? z im (cr s (/ im r))))))
+(c/defn mlirflat_cfn ^void [^int fn ^double a ^double b ^double c ^double d ^int s ^int fast ^{:tag (* double)} o]
+  (cond (== fn 0) (c_exp s a b o)
+        (== fn 1) (c_expm1 s a b o)
+        (== fn 2) (c_log s a b o)
+        (== fn 3) (c_log1p s a b o)
+        (== fn 4) (c_sqrt s fast a b o)
+        (== fn 5) (c_rsqrt s fast a b o)
+        (== fn 6) (c_trig s a b 1 o)
+        (== fn 7) (c_trig s a b 0 o)
+        (== fn 8) (let [^double x 0.0] (c_tanh s fast (* b -1.0) a o) (set! x (aget o 0)) (set! (aget o 0) (aget o 1)) (set! (aget o 1) (* x -1.0)))
+        (== fn 9) (c_tanh s fast a b o)
+        (== fn 10) (c_pow s a b c d o)
+        (== fn 11) (c_atan2 s fast a b c d o)
+        (== fn 12) (c_sign s a b o)
+        (== fn 13) (set! (aget o 0) (e_atan2 s b a))
+        ;; complex.mul under contract: its parts as fmas
+        :else (do (set! (aget o 0) (c_fma s a c (- (cr s (* b d))))) (set! (aget o 1) (c_fma s a d (cr s (* b c)))))))

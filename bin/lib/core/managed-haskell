@@ -1,0 +1,229 @@
+#!/bin/bash
+# Haskell programs compiled ahead of time through the core (doc/core/SPEC.md §32.30, §32.32; arbace.kernel.managedc.haskell,
+# go/arbace/hscompiled): a program's STG (the pack haskell-stg-progs, or a directory holding stg/) lowered (arbace.kernel.haskell), each
+# module to a Go package of the closures compiled, printed by repr/go and built by TamaGo's go (CGO_ENABLED=0) over hsi's machine and
+# driver. The libraries' closures compiled are those the programs asked for enter (MC-33), from hsi's own list of a run on its
+# interpreter (HSI_AOT_MODULES), each program's kept in .tmp/core-mchs/lists. A judged run is equal only when its verdict against the
+# records (test/haskell/own-verdicts.tsv, ref-ghc914.edn: bin/lib/core/haskell-run's hs_verdict) is a pass, or hsi's own verdict with
+# hsi's bytes, and every closure it entered was compiled (MC_INSTALLED's lines as many as HSI_AOT_MODULES's).
+#   managed-haskell [-o OUT] ID|DIR          the program built: hsi's driver over it (OUT run --lib LIBS --image IMAGES --prog DIR/stg)
+#   managed-haskell lib [ID...]              the libraries' packages the programs enter (default: the judged ones)
+#   managed-haskell census                   each library closure: compiled, or refused by name (nothing built)
+#   managed-haskell judge [ID...]            each program built and run once against its records (default: the essential list's samples and
+#                                            synthetic programs, test/haskell/hsi/essential.txt); rows in .tmp/core-mchs/judge/rows.tsv
+#   managed-haskell sample                   the refusals, the fixtures, the mutants of §32.32 each found
+# MH_MUTANT=NAME: a control's fault in the program's own modules.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+work=$root/.tmp main=$root
+. "$root/bin/lib/core/haskell-run"
+. "$root/bin/lib/core/ns-closure"
+mhw=$root/.tmp/core-mchs; mod=$mhw/mod wk=$mhw/judge
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+mkdir -p "$mhw"/{log,bin,lists,p,lib,exe} "$wk"/{installed,out}
+mh_die() { echo "managed-haskell: $1" >&2; [ -z "${2:-}" ] || tail -20 "$2" >&2; exit 1; }
+mh_key() { (cd "$root" && find "$@" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64); }
+mh_tool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|already refers to' >&2); }
+mh_go() { (cd "$mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off GOENV=off CGO_ENABLED=0 \
+             GOCACHE="${CORE_HASKELL_GOCACHE:-$hs_store/gocache}" GOMAXPROCS="${GOMAXPROCS:-4}" "$goroot/bin/go" build -p 2 -trimpath "$@"); }
+
+# mh_runtime: hsi's packages as haskell-build printed them, hscompiled's file beside hsi's, the driver alone (bin/hsi0) and the
+# primops' kinds it prints
+mh_runtime() {
+  local k p
+  hs_env
+  k=$(cat "$hs_store/rt.key")$(mh_key go/arbace/hscompiled.ae go/arbace/hscompiled)
+  [ "$(cat "$mod/key" 2>&1)" = "$k" ] && [ -x "$mhw/bin/hsi0" ] && return 0
+  mkdir -p "$mod"; rm -f "$mod/key"
+  for p in hs libm crt ci x86i emu; do rm -rf "${mod:?}/$p"; cp -r "$hs_store/mod/$p" "$mod/$p"; done
+  rm -f "$mod/hs/cmd/hsi/corehs.go"; cp "$hs_store/mod/go.mod" "$mod/go.mod"
+  rm -rf "$mhw/print"; "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/hscompiled.ae" "$mhw/print" > "$mhw/log/print" 2>&1 ||
+    mh_die "go/arbace/hscompiled does not print" "$mhw/log/print"
+  cp "$mhw/print/zcompiled.go" "$mod/hs/"
+  mh_go -o "$mhw/bin/hsi0" ./hs/cmd/hsi > "$mhw/log/hsi0" 2>&1 || mh_die "go build" "$mhw/log/hsi0"
+  MC_PRIMKINDS=1 "$mhw/bin/hsi0" > "$mhw/kinds.tsv"
+  printf '%s\n' "$k" > "$mod/key"
+}
+
+# mh_shapes FILE DIR...: FILE, a line "fn TAB KEY TAB SHAPE" for each closure hsi's generator registers in DIR
+mh_shapes() { local f=$1; shift
+  grep -rh 'AOTRegister("' "$@" | sed 's/.*hs.AOTRegister("\(\([^"\\]\|\\.\)*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\3/' > "$f"; }
+mh_head() { sed -n '1s/^(stg\/module {:unit "\([^"]*\)" :module "\([^"]*\)".*/\1:\2/p;q' "$1"; }
+mh_name() { echo "${1//[^A-Za-z0-9]/_}"; }
+mh_stg() { if [ -d "$1/stg" ]; then echo "$1/stg"; else echo "$HS_PROGS/$1/stg"; fi; }
+
+# mh_plan ID...: the judge's plan and the programs' run inputs, by bin/lib/core/haskell-run
+mh_plan() {
+  [ -f "$wk/hsi-plan.txt" ] || hs_corpora "$wk" samples,synthetic
+  hs_plan "$wk" "$@"; : > "$wk/map.tsv"
+  local id; for id; do hs_prep "$wk" "$id" || true; done
+}
+
+# mh_lists ID...: lists/ID, the closures of the libraries the program enters: one run on hsi's interpreter each, its output kept
+mh_lists() {
+  local id ob f st
+  for id; do
+    ob=${id//\//_}; [ -s "$mhw/lists/$ob" ] && [ -f "$wk/out/$ob.hsi0.st" ] && continue
+    [ ! -f "$wk/refused/$ob" ] || continue
+    st=$(HS_EXE=$mhw/bin/hsi0 hs_one "$wk" core "$id" "$wk" < /dev/null)
+    mv "$wk/out/$ob.core.stdout" "$wk/out/$ob.hsi.stdout"; mv "$wk/out/$ob.core.stderr" "$wk/out/$ob.hsi.stderr"
+    for f in "$(mh_stg "$id")"/*.stg.ae; do mh_head "$f"; done > "$mhw/lists/$ob.own"
+    awk 'NR == FNR { own[$0] = 1; next } !($1 in own)' "$mhw/lists/$ob.own" "$wk/entered/$ob" | LC_ALL=C sort > "$mhw/lists/$ob"
+    echo "$st" > "$wk/out/$ob.hsi0.st"
+  done
+}
+
+# mh_lib: the packages of the closures every list names, once for the lists, the compiler and the runtime half
+mh_lib() {
+  local w=$mhw/lib k f
+  find "$mhw/lists" -type f ! -name '*.own' | xargs cat | LC_ALL=C sort -u > "$w/want"
+  # the key: the closures wanted, every namespace the compiler and the printer load with the tables they read, never a hand list
+  # (bin/lib/core/ns-closure), hsi's runtime and ours, this script
+  k=$(ns_closure_key "$(arbace_host_exe)" "$root" arbace.kernel.managedc.haskell arbace.repr.go) || mh_die "the compiler's closure"
+  k=$( { cat "$w/want" "$mod/key"; echo "$k"; mh_key test/core/*.edn bin/build-go bin/lib/core/managed-haskell; } | sha256sum | cut -c1-64)
+  [ "$(cat "$w/key" 2>&1)" = "$k" ] && return 0
+  rm -rf "$w/key" "$w/src" "$w/print" "$w/shapes"
+  find "$HS_LIBS" -name '*.stg.ae' | while read -r f; do printf '%s\t%s\n' "$(mh_head "$f")" "$f"; done | LC_ALL=C sort > "$w/modules.tsv"
+  cut -d' ' -f1 "$w/want" | uniq > "$w/modules"
+  "$hs_store/hscore" aot --lib "$HS_LIBS" --image "$HS_IMAGE" --modules "$w/modules" --prog "$(mh_stg samples/Hello)" --out "$w/shapes" > "$w/shapes.log" 2>&1 ||
+    mh_die "hsi aot" "$w/shapes.log"
+  mh_shapes "$w/shapes.tsv" "$w/shapes"; rm -rf "$w/shapes"
+  # the shapes' keys are Go's strings: a backslash before a quote or another
+  awk -F'\t' 'NR == FNR { want[$0] = 1; next } { x = $2; gsub(/\\\\/, "\001", x); gsub(/\\/, "", x); gsub("\001", "\\", x); if (x in want) { print; delete want[x] } }
+    END { for (x in want) { print "managed-haskell: no shape of " x > "/dev/stderr"; bad = 1 }; exit bad }' "$w/want" "$w/shapes.tsv" > "$w/sel.tsv" || mh_die "closures of no shape"
+  awk -F'\t' -v s="$w/sel.tsv" 'NR == FNR { split($2, q, " "); m[q[1]] = 1; next } ($1 in m) { print $1 "\t" $2 "\t" s }' "$w/sel.tsv" "$w/modules.tsv" > "$w/list"
+  [ "${1:-}" != list ] || return 0
+  # two halves at once, by turns of the modules' sizes
+  sort -t$'\t' -k2 "$w/list" | awk -v w="$w/list" '{ print > (w "." NR % 2) }'
+  local h ps=() p st=0
+  for h in 0 1; do
+    MANAGEDC_MUTANT='' mh_tool arbace.kernel.managedc.haskell emit "$root" "$w/src" arbace/hsmclib "$mhw/kinds.tsv" "$w/list.$h" > "$w/emit.log.$h" 2>&1 & ps+=($!)
+  done
+  for p in "${ps[@]}"; do wait "$p" || st=$?; done
+  [ "$st" = 0 ] || { cat "$w"/emit.log.? > "$w/emit.log"; mh_die "the libraries" "$w/emit.log"; }
+  mh_print "$w"
+  rm -rf "$mod/hsmclib"; cp -r "$w/print/mod/hsmclib" "$mod/hsmclib"; rm -rf "$w/print"
+  printf '%s\n' "$k" > "$w/key"
+}
+mh_print() {
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$1/print" "$1/src" > "$1/print.log" 2>&1 || mh_die "the Go forms do not print" "$1/print.log"
+}
+
+# mh_program OUT ID|DIR: the program's modules, the libraries' packages and hsi's driver as one executable
+mh_program() {
+  local out=$1 id=$2 stg n w f d st=0
+  stg=$(mh_stg "$id"); [ -d "$stg" ] || mh_die "$id: no STG ($stg)"
+  n=p_$(mh_name "$id")${MH_MUTANT:+_$(mh_name "$MH_MUTANT")}; w=$mhw/p/$n
+  rm -rf "$w" "$out" "${mod:?}/hsmcp/$n"; mkdir -p "$w" "$mod/hsmcp/$n/prog"
+  "$hs_store/hscore" aot --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$stg" --out "$w/aot" > "$w/aot.log" 2>&1 || mh_die "$id: hsi aot" "$w/aot.log"
+  mh_shapes "$w/sel.tsv" "$w/aot"; rm -rf "$w/aot"
+  for f in "$stg"/*.stg.ae; do printf '%s\t%s\t%s\n' "$(mh_head "$f")" "$f" "$w/sel.tsv"; done > "$w/list"
+  MANAGEDC_MUTANT=${MH_MUTANT:-} mh_tool arbace.kernel.managedc.haskell emit "$root" "$w/src" "arbace/hsmcp/$n" "$mhw/kinds.tsv" "$w/list" > "$w/emit.log" 2>&1 || mh_die "$id" "$w/emit.log"
+  mh_print "$w"
+  cp -r "$w/print/mod/hsmcp/$n/." "$mod/hsmcp/$n/"; cp "$mod"/hs/cmd/hsi/*.go "$mod/hsmcp/$n/prog/"; rm -rf "$w/print"
+  { printf 'package main\n\nimport (\n'
+    for d in "$mod/hsmcp/$n"/m_*/; do printf '\t_ "arbace/hsmcp/%s/%s"\n' "$n" "$(basename "$d")"; done
+    for d in "$mod"/hsmclib/m_*/; do printf '\t_ "arbace/hsmclib/%s"\n' "$(basename "$d")"; done; echo ')'; } > "$mod/hsmcp/$n/prog/zcompiled.go"
+  mh_go -o "$out" "./hsmcp/$n/prog" > "$w/build.log" 2>&1 || st=$?
+  [ "$st" = 0 ] || mh_die "$id: go build" "$w/build.log"
+}
+
+# mh_run EXE ID: one run judged: RESULT TAB SECONDS TAB HSI'S TAB CLOSURES
+mh_run() {
+  local exe=$1 id=$2 ob out st s hst hs src main flags ropts name sin kind ex so se pe ig cv hv ne ni r
+  ob=${id//\//_}
+  IFS=$'\037' read -r _ src main flags ropts name sin kind ex so se pe ig < <(awk -F'\037' -v i="$id" '$1 == i' "$wk/plan.tsv")
+  printf '#!/bin/sh\nMC_INSTALLED=%s exec %s "$@"\n' "$wk/installed/$ob" "$exe" > "$mhw/exe/$ob"; chmod +x "$mhw/exe/$ob"
+  rm -f "$wk/installed/$ob"
+  out=$(HS_EXE=$mhw/exe/$ob hs_one "$wk" core "$id" "$wk" < /dev/null); st=${out% *} s=${out#* }
+  read -r hst hs < "$wk/out/$ob.hsi0.st"
+  cv=$(hs_verdict "$wk" "$id" core "$st" "$ex" "$so" "$se" "$pe" "$ig"); hv=$(hs_verdict "$wk" "$id" hsi "$hst" "$ex" "$so" "$se" "$pe" "$ig")
+  ne=$(wc -l < "$wk/entered/$ob") ni=$(wc -l < "$wk/installed/$ob")
+  if [ "$cv" = timeout ]; then r="timeout (hsi $hv)"
+  elif [ "$cv" != pass ] && ! { [ "$cv" = "$hv" ] && [ "$st" = "$hst" ] && cmp -s "$wk/out/$ob.core.stdout" "$wk/out/$ob.hsi.stdout" && cmp -s "$wk/out/$ob.core.stderr" "$wk/out/$ob.hsi.stderr"; }; then r="different (status $st; its verdict $cv, hsi's $hv)"
+  elif [ "$ne" != "$ni" ] || [ "$ne" = 0 ]; then r="refused fallback ($((ne - ni)) of $ne closures on hsi's interpreter)"
+  elif [ "$cv" = pass ]; then r=equal; else r="equal (hsi's bytes; both verdicts $cv)"; fi
+  printf '%s\t%s\t%s\t%s\n' "$r" "$s" "$hs" "$ne"
+}
+
+# mh_fixture list|run NAME: test/core/kernel/NAME.stg.ae, a program of one module with no record: hsi's interpreter's run is its
+# reference (list: that run, and the library closures it enters); the CAFs' floor is low, so that a run of a second collects them
+mh_fixture() {
+  local n=$2 d=$mhw/fx/$2 st=0 exe=$mhw/bin/hsi0 s=hsi
+  mkdir -p "$d/stg"; cp "$root/test/core/kernel/$n.stg.ae" "$d/stg/Main.stg.ae"
+  # nothing of an earlier run may stand for this one's: a program not built leaves none
+  rm -f "$d/installed" "$d/entered" "$d"/core.*
+  [ "$1" = list ] || { exe=$mhw/bin/$n s=core; mh_program "$exe" "$d"; }
+  (cd "$d" && HSI_CAF_FLOOR_MB=1 HSI_AOT_MODULES=$d/entered MC_INSTALLED=$d/installed GOMAXPROCS=2 GOMEMLIMIT=2GiB timeout 60 "$exe" run --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$d/stg" --name "$n" --) \
+    > "$d/$s.stdout" 2> "$d/$s.stderr" < /dev/null || st=$?
+  echo "$st" > "$d/$s.st"
+  [ "$1" = run ] || { grep -v '^main:Main ' "$d/entered" | LC_ALL=C sort > "$mhw/lists/fx_$n"; return 0; }
+  rm -f "$exe"
+  cmp -s "$d/core.stdout" "$d/hsi.stdout" && cmp -s "$d/core.stderr" "$d/hsi.stderr" && cmp -s "$d/core.st" "$d/hsi.st" && [ "$(wc -l < "$d/entered")" = "$(wc -l < "$d/installed")" ]
+}
+
+mh_essential() { grep -v '^#' "$root/test/haskell/hsi/essential.txt" | grep -E '^(samples|synthetic)/' | cut -f1; }
+
+case ${1:-} in
+  lib) shift; mh_runtime; ids=("$@"); [ $# -gt 0 ] || mapfile -t ids < <(mh_essential)
+       mh_plan "${ids[@]}"; mh_lists "${ids[@]}"; mh_lib; mh_go ./hsmclib/...
+       echo "managed-haskell: $(wc -l < "$mhw/lib/sel.tsv") closures of $(wc -l < "$mhw/lib/list") library modules compiled"; exit ;;
+  census) mh_runtime; rm -f "$mhw/lib/key"; mh_lib list; mh_tool arbace.kernel.managedc.haskell census "$root" "$mhw/kinds.tsv" "$mhw/lib/list"; exit ;;
+  judge)
+    shift; mh_runtime; ids=("$@"); [ $# -gt 0 ] || mapfile -t ids < <(mh_essential)
+    mh_plan "${ids[@]}"; mh_lists "${ids[@]}"; mh_lib; mh_go ./hsmclib/...
+    : > "$wk/rows.tsv"
+    for id in "${ids[@]}"; do
+      ob=${id//\//_}
+      if [ -f "$wk/refused/$ob" ]; then row="refused $(tr '\t' ' ' < "$wk/refused/$ob")"$'\t-\t-\t0'
+      elif ! (mh_program "$mhw/bin/$ob" "$id") 2> "$mhw/log/$ob"; then row="refused $(tail -1 "$mhw/log/$ob")"$'\t-\t-\t0'
+      else row=$(mh_run "$mhw/bin/$ob" "$id"); fi
+      printf '%s\t%s\n' "$id" "$row" >> "$wk/rows.tsv"; printf '   %s\t%s\n' "$id" "$row"
+      [ -n "${MH_KEEP:-}" ] || rm -f "$mhw/bin/$ob"
+    done
+    awk -F'\t' '{ n++; if ($2 ~ /^equal/) e++ } END { print "managed-haskell judge: " e + 0 " of " n " equal"; exit e != n }' "$wk/rows.tsv"; exit ;;
+  sample)
+    bad=0; mh_runtime
+    mh_tool arbace.kernel.managedc.haskell refused "$root" "$root/test/core/kernel/managed-refused.edn" || bad=1
+    fxs=(haskell_run_joins haskell_managed haskell_globals)
+    ids=(synthetic/runtime-laziness samples/Deadlock synthetic/runtime-exceptions)
+    mh_plan "${ids[@]}"; mh_lists "${ids[@]}"; for n in "${fxs[@]}"; do mh_fixture list "$n"; done; mh_lib
+    for n in "${fxs[@]}"; do
+      if (mh_fixture run "$n") 2> "$mhw/log/$n"; then echo "   ok   $n compiled: hsi's output"
+      else bad=1; echo "   FAIL $n compiled: not hsi's output, or a closure not compiled $(tail -1 "$mhw/log/$n")"; fi
+    done
+    while IFS=$'\t' read -r m id why; do
+      n=${id//\//_}${m:+_$m}; m=${m#-}
+      # a fixture of no record: its output, status or closures must differ from hsi's
+      case $id in haskell_*)
+        # WHY: what the compiler says that refuses it, else it is built and run
+        if (MH_MUTANT=$m mh_fixture run "$id") 2> "$mhw/log/$n"; then bad=1; echo "   FAIL mutant $m on $id: hsi's output"
+        elif [ -n "$why" ]; then
+          if grep -q "^refused: managedc: .*$why" "$mhw/log/$n"; then echo "   ok   mutant $m found on $id: $(grep -m1 '^refused:' "$mhw/log/$n" | cut -c1-160)"
+          else bad=1; echo "   FAIL mutant $m on $id: not refused: $(tail -1 "$mhw/log/$n")"; fi
+        elif [ ! -s "$mhw/fx/$id/installed" ]; then bad=1; echo "   FAIL mutant $m on $id: not run: $(tail -1 "$mhw/log/$n")"
+        else echo "   ok   mutant $m found on $id: status $(cat "$mhw/fx/$id/core.st"), $( { diff "$mhw/fx/$id/core.stdout" "$mhw/fx/$id/hsi.stdout" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
+        continue ;;
+      esac
+      (MH_MUTANT=$m mh_program "$mhw/bin/$n" "$id") 2> "$mhw/log/$n" || { bad=1; echo "   FAIL ${m:-$id}: not built: $(tail -1 "$mhw/log/$n")"; continue; }
+      row=$(HSI_TIMEOUT=20 mh_run "$mhw/bin/$n" "$id"); rm -f "$mhw/bin/$n"; r=${row%%$'\t'*}
+      if [ -z "$m" ]; then if [ "$r" = equal ]; then echo "   ok   $id compiled: its record"; else bad=1; echo "   FAIL $id compiled: $r"; fi
+      else case $r in different*|timeout*) echo "   ok   mutant $m found on $id: $r" ;; *) bad=1; echo "   FAIL mutant $m on $id: $r" ;; esac; fi
+    done < <(printf -- '-\t%s\n' "${ids[@]}"
+             printf '%s\t%s\n' no-update synthetic/runtime-laziness strict-lazy haskell_managed no-blackhole samples/Deadlock \
+               catch-twice haskell_managed known-arity haskell_managed lose-refs haskell_globals
+             printf '%s\t%s\t%s\n' name-refs haskell_globals 'the collector is not told of' lose-const haskell_managed 'no value for')
+    [ "$bad" = 0 ] || { echo "managed-haskell sample: failed"; exit 1; }
+    echo "managed-haskell sample: the refusals, $((${#ids[@]} + ${#fxs[@]})) programs, 8 mutants"; exit ;;
+esac
+out=""
+while [ $# -gt 1 ]; do case $1 in -o) out=$2; shift 2 ;; *) break ;; esac; done
+[ $# = 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
+out=${out:-$mhw/bin/$(mh_name "$1")}; case $out in /*) ;; *) out=$PWD/$out ;; esac
+mh_runtime
+if [ ! -d "$1/stg" ]; then mh_plan "$1"; mh_lists "$1"; fi
+[ -n "$(find "$mhw/lists" -type f)" ] || mh_die "no list of the libraries' closures (managed-haskell lib)"
+mh_lib; mh_program "$out" "$1"; echo "built $out"
