@@ -174,6 +174,40 @@ next:
   return (fold(a) + fold(b) + foldd(x + y)) % 250;
 }
 
+/* h: calls through pointers in a loop: to one of several functions, and to one whose prototype is not the call's (its step, off the
+   candidates' end); quotients and remainders by constants, whose traps need no test; addresses in every window, by a pointer made
+   here, given, and loaded; a condition's compare with stores between it and its branch */
+static int ha(int x) { return x * 3 + 1; }
+static int hb(int x) { return x ^ 0x55; }
+static int hc(int x, int y) { return x - y * 2; }
+static int hd(int x) { return x / 7 - 1; }
+static int (*volatile hs[3])(int) = { ha, hb, hd };
+static int (*volatile ht[2])(int, int) = { hc, (int (*)(int, int))ha }; /* ha with an argument more, as musl calls main */
+static long hq(long x) { return x / 2 + x % 2 * 3 + x / 8 + x % 8 + x / 1 + x % 1 + x / -8 + x % -8 + x / 10 + x % 10 + x / -1 + x % -1; }
+static unsigned long hu(unsigned long x) { return x / 2 + x % 2 + x / 64 + x % 64 + x / 10 + x % 10 + x / 1 + x % 1 + x / -1ul + x % -1ul; }
+static int hw(int x) { return x / 2 + x % 2 * 5 + x / 16 + x % 16 + x / 3 + x % 3 + x / 1073741824 + x % 1073741824; }
+static unsigned hv(unsigned x) { return x / 2 + x % 2 * 5 + x / 16 + x % 16 + x / 3 + x % 3 + x / 0x80000000u + x % 0x80000000u + x / 0xffffffffu; }
+static int hdata[16];
+static const int hro[4] = { 3, 1, 4, 1 };
+static int hsum(const int *p, int n) { int i, s = 0; for (i = 0; i < n; i++) s += p[i]; return s; }
+static int pointers(int n) {
+  int i, a = 1, b = 0, c = 0, here[16], *where, *held[3];
+  long q = 0; unsigned long u = 0;
+  held[0] = here; held[1] = hdata; held[2] = (int *)hro;
+  for (i = 0; i < 16; i++) here[i] = hdata[i] = i;
+  for (i = 0; i < n; i++) {
+    long big = (long)(i - n / 2) * 0x1234567890123L;
+    a = a * 5 + hs[i % 3](i + a) - ht[i & 1](i, a);
+    q += hq(big) ^ hq(i - 7); u += hu((unsigned long)big) + hu(i);
+    c += hw(i - 9) ^ hw((int)big) ^ (int)hv((unsigned)big);
+    where = i & 1 ? here : hdata;
+    where[i & 15] += a & 63; here[(i + 3) & 15] ^= b; hdata[(i + 5) & 15] -= c & 7;
+    b += hsum(where, 16) + hsum(held[i % 3], 4) + held[(i + 1) % 3][i & 3];
+    if ((i & 7) < 3 && a > b || c != (int)q) b ^= a; else a += b;
+  }
+  return (fold(a) + fold(b) + fold(c) + fold((int)(q ^ q >> 32)) + fold((int)(u ^ u >> 32))) % 250;
+}
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -194,6 +228,7 @@ int main(int argc, char **argv) {
   if (!c || c == 'r') s += fold(ret(6)) + foldd(retd(20));
   if (!c || c == 'i') s += computed(80);
   if (!c || c == 'b') s += blocks(3) + blocks(c ? 9000 : 300);
+  if (!c || c == 'h') s += pointers(c ? 3000 : 60);
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }
