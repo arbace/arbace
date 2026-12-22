@@ -132,6 +132,9 @@
                     :else x))]
       [(w steps) @order])))
 
+(def ^:private ^:dynamic *finals* "The Go names of the instance fields that are final in every class of the world that has one (a delay)." nil)
+(defn- finals [] (some-> *finals* deref))
+
 (declare normal*)
 
 (defn normal
@@ -139,7 +142,7 @@
   the Go types of the variables in their order. as?: with :check-order a receiver's null check is its call's (JLS 15.12.4.4), as j2g's
   nested one, which Go evaluates before the arguments, is not; with :ref-check a bound method reference's receiver is checked by
   Objects.requireNonNull, as javac has it, or by j2g's own test; with :receiver-type a method of Object's is one whatever the
-  receiver's Go type (the unit's value has its class where j2g's local has the declared Object or interface)."
+  receiver's Go type; with :final-read a final field's read is no step (j2g reads one before the operands to its left) (the unit's value has its class where j2g's local has the declared Object or interface)."
   [params forms lits & [as?]]
   ;; a local that is read before its one assignment, or assigned in an inner block, is a variable: again with it as one
   (loop [real #{}]
@@ -253,6 +256,8 @@
                                                (cond (and (= [:this] o) (contains? @synth s)) (@synth s)
                                                      (contains? @nonnull o) [:fixed s o]
                                                      :else (step! [:get-field s o])))
+                    ;; a final field's read under :final-read: a value
+                    (and (:final-read as?) (contains? (finals) s)) [:final s (expr (first as))]
                     (str/starts-with? s ".-F_") (step! [:get-field s (expr (first as))])
                     (str/starts-with? s ".-") (let [v (expr (first as))] (if (= v [:this]) v [:embedded s v]))
                     (str/starts-with? s ".Self_") (let [v (expr (first as))] (if (= v [:this]) v [:self v]))
@@ -266,6 +271,8 @@
                     (and (str/ends-with? s "_Cast") (seq @tested) (nil? (next as)) (contains? @tested [(subs s 0 (- (count s) 5)) (pure-value (first as))]))
                     (expr (first as))
                     (and (:receiver-type as?) (object-method s)) (step! (into [:call (object-method s)] (call-args s as)))
+                    ;; what jrt.J2g_RequireNonNull calls: the source's own call is that check
+                    (= s "Objects_RequireNonNull_O__O") (check "J2g_RequireNonNull" (expr (first as)))
                     (= s "StrOfObj") (let [v (expr (first as))] (cond (nil? v) nil (:string-order as?) [:str-of v] :else (step! [:call s v])))
                     ;; a literal is interned where its package starts (J2G-SPEC §7.5)
                     (= s ".Intern__String") (let [v (expr (first as))] (if (and (vector? v) (= :str (first v))) v (step! [:call s v])))
@@ -277,7 +284,7 @@
               (if (and (:check-order as?) (str/starts-with? s ".") (seq? rc) (symbol? (first rc)) (= "NN" (name (first rc))))
                 (let [v (expr (second rc))] (into [(if (contains? @nonnull v) v [:nn v])] (exprs more)))
                 (exprs as)))
-            (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (:ref-check as?) :check f) v]) v)))
+            (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (:ref-check as?) :check (str/replace f "NullP" "Null")) v]) v)))
             (literal [[_ _ & more] as]
               (let [[results body] (if (= :results (first more)) [(second more) (nnext more)] [nil more])]
                 (doseq [r results] (swap! env assoc r [:result (name r)]))
@@ -368,9 +375,11 @@
                     defer (step! [:defer (sub #(expr (first as)))])
                     (expr x)))))]
       (let [b (read-steps (live-steps (sub (fn []
-                                             ;; a parameter that is assigned is a variable, set to it where the body starts
-                                             (doseq [[i p] (map-indexed vector params) :when (counts p)] (swap! env dissoc p) (var! p [:p i]))
-                                             (block forms)))))
+                                             ;; a parameter that is assigned is a variable, set to it where the body starts, past the class's guard
+                                             (let [f1 (first forms) guard? (and (seq? f1) (nil? (next f1)) (str/ends-with? (nm (first f1)) "_Init"))]
+                                               (when guard? (stmt f1))
+                                               (doseq [[i p] (map-indexed vector params) :when (counts p)] (swap! env dissoc p) (var! p [:p i]))
+                                               (block (if guard? (rest forms) forms)))))))
             b (if (= [:return] (peek b)) (pop b) b)
             [steps order] (numbered b)]
         (or @again {:steps steps :types (mapv @vtypes (filter symbol? order))})))))
@@ -476,7 +485,7 @@
 
 (def ^:private orders
   "What the judge may forgive by name: arbace.kernel.javaemit/*as-j2g*'s, and the normal form's (normal's as?)."
-  [:check-order :string-order :pattern-flag :label-equals :direct-cast :ref-check :receiver-type :empty-guard])
+  [:check-order :string-order :pattern-flag :label-equals :direct-cast :ref-check :receiver-type :empty-guard :final-read])
 
 (defn- subsets
   "The sets of fs, the smaller first."
@@ -530,6 +539,8 @@
         us (map je/read-java-unit ts) unit {:methods (apply merge (map :methods us)) :lambdas (apply merge (map :lambdas us))}
         own (vec @(:order a/*unit*)) T (named-classes us own)]
     (binding [m/*w* (world T) m/*run* true
+              *finals* (delay (let [fs (for [n T f (:fields (or (a/decl n) (env/info n)))] [(str ".-" (nm/field-name (:name f))) (bit-test (or (:flags f) 0) 4)])]
+                                (reduce disj (set (map first (filter second fs))) (map first (remove second fs)))))
               d/*reached* (set (for [n own mm (cons {:name "<clinit>" :desc "()V"} (:methods (a/decl n)))] [n (:name mm) (:desc mm)]))]
       (doseq [[_ dc _] classes
               :let [n (str/replace (:name dc) "." "/")
