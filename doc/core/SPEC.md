@@ -17194,3 +17194,72 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+## 35. MLIR's standard dialects on the flat dialect
+
+The kernel borrows MLIR's shape (CRS1 (c), CRS2 (b)), and §1's units hold MLIR's forms, but no MLIR program ran on the core:
+mliri evaluates the standard dialects on its own and m2g compiles them on its own. C, C++, LLVM IR and Rust share §10's flat
+hub. `arbace.kernel.mlirflat` lowers an MLIR module's standard dialects to that hub: a unit in (the module's operations, §1), a
+flat unit out (§13's fragment unit, each function one `flat` region), linked with musl's fragments as C's are and run on CR3's
+evaluator (§12), then by the native back ends, with no driver of its own for either. mliri's recorded verdict is the judge.
+
+### 35.1 The path
+
+The lowering writes ci's node commands (§10's table, the C builder's own), one `code` command a function, and CR2 raises them:
+the path of LLVM IR's direct emission (§13.6), whose scalar, wide and memory helpers it uses, so one table (§10) says what each
+operation means and one judge (CR2's) holds the result. A structured operation stays structured: `scf.for` and `scf.while` are
+the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit become labels and jumps.
+
+### 35.2 The dialects
+
+| dialect | on the core |
+|---|---|
+| `func` | a `func.func` with a body a static function, one without a body an external name (the runner's library, musl); `call`, `call_indirect`, `constant`, `return` |
+| `cf` | blocks as labels; `br`, `cond_br`, `switch` as jumps, block arguments as copies made in parallel; `assert` the message and `abort` |
+| `scf` | `for`, `while`, `if`, `parallel` (the points in order, one after another) with `reduce`, `execute_region`, `index_switch` |
+| `affine` | `for`, `if`, `load`, `store`, `apply`, `min`, `max`: their maps as index arithmetic |
+| `arith`, `index`, `math` | §10's integer, float and conversion operations; `math`'s functions musl's |
+| `memref` | the descriptor's parts as scalars (§35.4) |
+| `vector` | a vector value as its lanes in row-major order in frame memory, each operation one scalar operation a lane |
+| `llvm` | the operations the standard dialects' tests mix in: constants, integer and float arithmetic, `load`, `store`, `getelementptr`, `call`, branches |
+| `linalg` on memrefs | `fill`, `copy`, `generic`: a nest of loops, the payload's region inline |
+| `tensor`, `bufferization`, `sparse_tensor`, `linalg` on tensors | refused, `mlirflat/tensor`: a tensor is a managed value; bufferization is a pass of its own, not this lowering's |
+| `async`, `gpu`, `transform`, `tosa` | refused by the dialect's name |
+| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by the dialect's name: an ISA's operations, not the flat dialect's |
+
+A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a named construct; the module is not lowered in part.
+
+### 35.3 Values
+
+- `index` is 64 bits (amd64 and arm64, and mliri's). An `iN` of at most 64 bits is an I value held zero-extended, a wider one
+  crt's Wide in the frame (§13.6). `f32` and `f64` are F values; a narrower float is an F value holding its double, rounded to
+  its format after each operation (mliri's computation), its bits in memory.
+- A block argument, a loop's carried value and a structured operation's result are frame slots, assigned on the edge; a set of
+  edge copies whose sources read a destination goes through temporaries.
+- Poison and overflow, under CRS9 (b): mliri's answer is the reference. `ub.poison` is zero; `nsw`, `nuw`, `exact`, `nneg` and
+  `fastmath` are dropped (the operation wraps, the float operation is IEEE's); a shift by the width or more gives 0, an arithmetic
+  one the sign; a float out of an integer's range saturates, a NaN gives 0. The core adds no poison value of its own. A division
+  by zero, or of the least value by -1, at any width, is immediate UB and stops the program as mliri does: SIGFPE, status 136.
+
+### 35.4 memref
+
+A ranked memref's value is its descriptor taken apart: the allocated pointer, the aligned pointer, the offset, the sizes and the
+strides, each a slot or, where the operation or the type fixes it, a constant. An element's address is
+`aligned + (offset + sum(index * stride)) * size`. The layouts taken are the identity and `strided<...>`; an affine map layout
+is refused (`layout`). The parts are written as MLIR's C descriptor (`{T*, T*, intptr_t, intptr_t[N], intptr_t[N]}`) only where
+C sees them: the argument of a function with `llvm.emit_c_interface`, and an unranked memref, whose value is its rank and the
+address of such a descriptor.
+
+An allocation is musl's (`calloc`, its address rounded up when the operation gives an alignment past 16), so a memory read before
+it is written is zero, as mliri's; `memref.dealloc` is `free`. A `memref.alloca` of constant size is the frame's when it runs
+once a call, else `flat/alloc`. A `memref.global` is an object with its initializer.
+
+### 35.5 The judge
+
+A test's run is judged as mliri's is (`arbace.mlir.mliri/judge-run`: the test's own CHECK lines on the run's output, and its exit
+status), and the verdict must be the recorded one (test/mlir/eval-results.edn, runner-results.edn, synth-results.edn). A run the
+core fails and mliri passes is a failure of this section. The census (`census`) is static: each file of the three corpora lowered
+and not run, `lowered` or refused by class and operation.
+
+The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CHECK lines must reject: a signed compare made
+unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`).
