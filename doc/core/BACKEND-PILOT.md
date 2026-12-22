@@ -4227,7 +4227,7 @@ compares, NaNs on either side), `m` and `u` (mappings; a load after munmap), `d`
 Beyond the fixture, on amd64 with `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J, V), c-sample,
 pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, rv-memparam, native-map (-, u, s), native-entry (-, d), LIST8, llvm-time-matmul,
 llvm-time-sieve, llvm-bits. All their arm64 images pass the check. `off`'s images of regs-sample and native-sample are the base's byte for byte on both ISAs.
-The templates' enumeration (§9, §17.3) refuses its own controls alone (amd64 4, arm64 5) and leaves no site unresolved.
+The templates' enumeration (§9, §17.3) refuses its own controls alone and leaves no site unresolved; an executable's own forms are apart (§32.11).
 
 ### 32.7 Measured (2026-12-22, amd64, a shared host)
 
@@ -4294,3 +4294,20 @@ each instruction's registers as the decoder reads them (amd64) or as the checked
 > image's format larger; (c) sees only what a test reaches.
 
 **Owed, after the goal**: §30's list, unchanged (`CORE_KERNEL_REGS=loop`), and arm64's runs, which are its host's: here its images are decoded only.
+
+### 32.11 The templates' test and an executable's own forms
+
+Since cr12-exe2-1222 the test failed: the emitters' sources hold forms that only an executable's emission makes (rsp set and read, `ldur` of a pack's bytes),
+and the enumeration took them for templates of the loader's images. It refused three of them on each ISA and left 6 sites unresolved on amd64, 2 on arm64.
+
+- The test is there so that the loader's whitelist and the loader's templates cannot drift apart. The loader must never take these forms in a unit's image, so
+  the whitelist stays as it was.
+- The engine reads the tests of `*exe*` and enumerates one emitter at a time. The loader's: no branch of an executable's alone, no `^:exe` function.
+  An executable's: what its emitter has and the loader's has not, 28 forms on amd64 and 96 on arm64 (`templates SOURCE IMAGE --exe`).
+- An own form is judged by the same check, which decodes before it asks the whitelist: it passes, or the whitelist alone refuses it and it is one of
+  the recorded forms, 7 on amd64 and 8 on arm64, registers included.
+- The emitters test `*exe*` where they write a pack (§29.4). No image changes but the control `--vargs-any`'s.
+- Controls: `control-exe`, an own form in the loader's image; `unguarded`, the source with one test of `*exe*` taken away; `own-reg`, an own form of r14 or x28.
+- `bin/core-kernel native-sample --only templates [--isa ISA]` runs these rows alone, and `--decode-only` with its others.
+- Not covered: the forms of exe.ae and exe_arm64.ae (the runtime, atomics, the start), in no enumeration. A finished executable's check compares bytes with
+  the emitted ones (§27.5) and decodes nothing.

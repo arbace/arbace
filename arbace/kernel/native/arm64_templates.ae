@@ -74,7 +74,7 @@
       (and (symbol? x) (env x) (contains? asg (:id (env x))) (map? (asg (:id (env x)))) (:expr (asg (:id (env x)))))
       (let [{e :expr cenv :env} (asg (:id (env x)))] (ev e asg cenv))
       (and (symbol? x) (nil? (env x)) (contains? statics x)) [(statics x)]
-      (and (symbol? x) (nil? (env x)) (number? (a64 x))) [(a64 x)]
+      (and (symbol? x) (nil? (env x)) (or (number? (a64 x)) (= 'SP x))) [(a64 x)] ; a constant; the register sp
       (vector? x) (vec (for [c (tpl/cart (map ev* x))] (vec c)))
       (not (seq? x)) nil
       :else
@@ -156,16 +156,19 @@
    ["control-x18" '(mov (reg x18) (reg x0))]
    ["control-x28" '(movz (reg x28) (imm 0))]
    ["control-x30" '(mov (reg x30) (reg x0))]
-   ["control-sp" '(sub (reg sp) (reg sp) (imm 16))]])
+   ["control-sp" '(sub (reg sp) (reg sp) (imm 16))]
+   ;; an executable's own: the read of its caller's pack (§29.4)
+   ["control-exe" '(ldur (reg x16) (mem (reg x20) (imm -32)))]])
 
 (defn templates
   "arm64's templates' image (queue 756): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...] :names
-  [NAME ...]}], each form of the source src its own function (named L<line>), and the controls."
-  [^String src]
-  (let [{:keys [sites forms unresolved]} (tpl/enumerate src spec)
+  [NAME ...]}], each form of the source src its own function (named L<line>), and the controls; or (own) the forms an executable's
+  emitter alone has, each a function exe-L<line>."
+  [^String src own]
+  (let [{:keys [sites forms unresolved]} (tpl/enumerate-image src spec own)
         assemble @#'arbace.kernel.native.arm64/assemble
         code-lines @#'arbace.kernel.native.arm64/code-lines
-        all (into forms (for [[nm f] controls] [[:ins f] {:name nm}]))
+        all (into forms (for [[nm f] (when-not own controls)] [[:ins f] {:name nm}]))
         sb (StringBuilder. "arbace-native 3 arm64\n")
         st (atom {:sites sites :forms (count forms) :unencodable 0 :functions 0 :unresolved unresolved :names (sorted-set)})]
     (doseq [[[kind f] site] all]
@@ -178,7 +181,7 @@
           (let [fid (:functions @st)]
             (swap! st update :functions inc)
             (when-not (:name site) (swap! st update :names conj (name (first f))))
-            (.append sb (str "fn " fid " 0 " (count code) " 0 0 " (or (:name site) (str "L" (:line site))) "\n"))
+            (.append sb (str "fn " fid " 0 " (count code) " 0 0 " (or (:name site) (str (when own "exe-") "L" (:line site))) "\n"))
             (code-lines sb code)
             (.append sb "end\n")))))
     [(.toString sb) (update @st :names vec)]))
