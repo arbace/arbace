@@ -730,7 +730,8 @@
         st (reduce (fn [{:keys [align offset offsets niche avail] :as st} i]
                      ;; queue 600: repr(packed) (packed(1): Unaligned<T>) caps each field's alignment, so the struct's (the ABI
                      ;; then memory: its alignment no longer the field's, as univariant's `field.align.min(pack)`)
-                     (let [f (nth fields i) fa (if (:packed repr) 1 (long (:align f))) off (align-to offset fa)
+                     ;; K2 (G12): packed(N) caps it at N, `field.align.min(pack)`; :packed is N (1 for `packed` alone)
+                     (let [f (nth fields i) fa (if (:packed repr) (min (long (:packed repr)) (long (:align f))) (long (:align f))) off (align-to offset fa)
                            st (assoc st :align (max align fa) :offsets (assoc offsets i off))
                            st (if-let [nc (:niche f)]
                                 (let [a (niche-available nc)]
@@ -919,11 +920,18 @@
   repr(C), repr(transparent) and repr(int); std's structs' reprs are not in its interface: repr(Rust))"
   [adt]
   (if (number? adt)
-    (let [ws (set (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node (c/def-of adt)))))]
+    (let [ts (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node (c/def-of adt))))
+          ws (set ts)
+          ;; K2 (G8): a local ADT's `repr(align(N))` (lower's `ReprAlign(Align(N bytes))`), as univariant's repr.align
+          al (some (fn [[a b c d n]] (when (and (= "ReprAlign" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))
+          ;; K2 (G12): `repr(packed(N))` (lower's `ReprPacked(Align(N bytes))`): :packed N, `packed` alone 1 (below)
+          pk (some (fn [[a b c d n]] (when (and (= "ReprPacked" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))]
       (cond-> {}
+        al (assoc :align al)
+        pk (assoc :packed pk)
         (ws "ReprC") (assoc :c true)
         (ws "ReprTransparent") (assoc :transparent true)
-        (ws "ReprPacked") (assoc :packed true)
+        (and (ws "ReprPacked") (not pk)) (assoc :packed 1)
         (some #(re-matches #"[iu](?:8|16|32|64|128|size)" %) ws) (assoc :int (some #(re-matches #"[iu](?:8|16|32|64|128|size)" %) ws))))
     (let [r (:repr (get (:adts c/*si*) adt))]
       (cond-> {} (and (string? r) (re-matches #"[iu](8|16|32|64|128|size)" r)) (assoc :int r)
@@ -942,7 +950,7 @@
                  ;; queue 600: and its `repr(packed)` (core::ptr's `#[repr(C, packed)] struct Unaligned<T>`: align 1, in memory)
                  (and (tc/std-adt-known? adt) (#{"Struct" "Union"} (str (:kind (get (:adts c/*si*) adt))))
                       (:packed (:repr (try (src-adt adt) (catch Throwable _ nil)))))
-                 (assoc :packed true)
+                 (assoc :packed (:packed (:repr (src-adt adt))))
                  ;; C6-4 (rust-c6c): an enum the sources declare `#[repr(C)]` without an integer (the interface's :repr, the
                  ;; helper's `repr().int`, is nil for it): its tag c_int as rustc lays it out (backtrace's uw::_Unwind_Reason_Code,
                  ;; trace_fn's `ret i32`), not the smallest integer
@@ -1065,6 +1073,8 @@
   [repr fields]
   (let [aggregate-align 1
         align (reduce max (if (:packed repr) 1 aggregate-align) (map :align fields))
+        ;; K2 (G12): then `align.min(pack)`, as layout_of_union's `if let Some(pack) = repr.pack`
+        align (if (:packed repr) (min (long align) (long (:packed repr))) align)
         to-union (fn [abi] (case (first abi)
                              :scalar [:scalar {:prim (:prim (second abi)) :union true}]
                              :pair (let [[_ a b off] abi] [:pair {:prim (:prim a) :union true} {:prim (:prim b) :union true} off])
@@ -1777,7 +1787,10 @@
                        f (get {"C" :c "transparent" :transparent "packed" :packed} n)
                        al (when (= n "align") (some-> (first (nth m 2 nil)) second parse-long))]
                  :when (or f al)]
-             (if al [:align al] [f true]))))
+             ;; K2 (G12): `packed(N)`'s N (as tid-repr reads it), `packed` alone 1
+             (cond al [:align al]
+                   (= f :packed) [:packed (if-let [k (seq (nth m 2 nil))] (parse-long (str (second (first k)))) 1)]
+                   :else [f true]))))
 
 (defn- repr-int
   "queue 524 (C3): an item's repr(INT) (`#[repr(u8)]`): the integer's name, or nil"
@@ -2784,6 +2797,28 @@
       (throw (ex-info (str "mono: " cd "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
     (if ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args) (instance-symbol {:def cd :args args :shim (when (= cd "core::ptr::drop_glue") :drop-glue)})))))
 
+(def ^:private va-list-intrinsics
+  "K2 (G6): VaList's methods whose bodies are one call of an intrinsic on the same arguments (core/src/ffi/va_list.rs at 1.99.1,
+  each `#[inline]`): next_arg's `va_arg(self)`, Clone::clone's `va_copy(self)`, Drop::drop's `va_end(self)`. No exported body
+  serves them (c2r's vocabulary of core, rust-c2r-core, has none), so a call of one is the call of its intrinsic, its body
+  inlined as rustc's MIR inliner would: codegen's va_arg the LLVM instruction, va_copy and va_end their fallback bodies (a copy
+  of the VaList, nothing), as rustc's backends take them"
+  {"next_arg" "va_arg" "clone" "va_copy" "drop" "va_end"})
+
+(defn va-list-intrinsic
+  "K2 (G6): the intrinsic a VaList method D's body is (va-list-intrinsics), else nil"
+  [d]
+  (when (and (string? d) (str/starts-with? d "core::ffi::va_list::{impl#"))
+    (when-let [i (va-list-intrinsics (c/path-name d))]
+      (when-let [m (get (:impls c/*si*) (c/path-parent d))]
+        (let [st (:self m)]
+          (when (and (seq? st) (= "adt" (str (first st))) (= "core::ffi::va_list::VaList" (second st))) i))))))
+
+(defn va-list-ty?
+  "K2 (G6): whether T is core::ffi::VaList (its drop glue is Drop::drop's va_end, nothing: va-list-intrinsics)"
+  [t]
+  (and (vector? t) (= :adt (first t)) (= "core::ffi::va_list::VaList" (second t))))
+
 (defn callee-fact
   "Instance::try_resolve's callee as the helper writes it: {:kind :symbol :def :can-unwind :track-caller [:intrinsic] [:external]}
   (a virtual call's with its vtable :slot, RFP44 (a); RF14: a trait method's by its impl)"
@@ -2796,6 +2831,9 @@
         {:keys [names]} (attrs-of d)]
     ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
     ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
+    (if-let [vi (va-list-intrinsic d)]
+      ;; K2 (G6): VaList's next_arg, clone and drop, their intrinsic's call (va-list-intrinsics)
+      {:kind "intrinsic" :def (str "core::intrinsics::" vi) :can-unwind false :track-caller false :intrinsic vi :symbol ""}
     (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
       ;; (queue 600g, slice 37g: rotate_left and rotate_right, which rustc_codegen_llvm leaves to their fallback bodies, carry
       ;; the instance's symbol, which codegen's fallback-symbol takes where the dump's bodies have no instance of it: lib-unit's
@@ -2809,10 +2847,11 @@
                  :can-unwind (and (not (names "rustc_nounwind")) (boolean (or (#{"Rust" "rust-call" "rust-cold" ""} abi) (re-find #"unwind" abi))))
                  :track-caller (boolean (names "track_caller"))}
           (and (not shim) (or (not (mir-available? d)) (upstream-symbol d args))) (assoc :external true)
-          ;; queue 542 (C6): a C-variadic foreign function: its fixed parameters' count (the call's type `(i64, ...)`)
-          (and (not shim) (foreign-link-name d))
+          ;; queue 542 (C6): a C-variadic foreign function: its fixed parameters' count (the call's type `(i64, ...)`); K2 (G6): a
+          ;; local C-variadic definition's too
+          (and (not shim) (or (foreign-link-name d) (number? d)))
           (as-> m (let [sig (try (c/fndef-sig d) (catch Throwable _ nil))]
-                    (if (:variadic sig) (assoc m :variadic (count (:inputs sig))) m))))))))))
+                    (if (:variadic sig) (assoc m :variadic (count (:inputs sig))) m)))))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the record's type forms as types (for the layouts of the types core's bodies use), and the types' texts
@@ -3697,13 +3736,25 @@
                                               :when (contains? std-fn-syms sy)]
                                           d)))
                       std-roots)
+          ;; K2 (G2): the local functions the statics' initializers reify (rustc's collector roots every static and walks its
+          ;; allocation's function pointers, collect_alloc: a static table of `Some(f)`), from the statics' built bodies
+          static-roots (distinct (for [b (vals ours) :when (and (map? b) (= :static (:const-kind b)))
+                                       blk (:blocks b) st (:stmts blk)
+                                       :when (and (seq? st) (= 'assign (first st)))
+                                       :let [rv (nth st 2 nil)]
+                                       :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                       :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
+                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
+                                   (second ft)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
-          items (loop [todo (vec (concat roots std-roots)) seen #{} acc []]
+          items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
                   (if-let [d (first todo)]
                     (if (contains? seen d)
                       (recur (subvec todo 1) seen acc)
                       (let [b (mono-reachable (item-body d))
-                            calls (when b (keep #(call-fndef (:term %)) (:blocks b)))
+                            ;; K2 (G9): a call's function item by `func.ty(body)`, as MirUsedCollector's visit_terminator takes
+                            ;; it: a constant's or a local's (`let g = init; g()`, c2r's `match Some(init) { Some(g1) => g1() .. }`)
+                            calls (when b (keep #(call-fndef-in b (:term %)) (:blocks b)))
                             next-local (concat (for [[_ cd args] calls :when (and (number? cd) (empty? (filter type-arg? args)))] cd)
                                                ;; RF15: a local generic function's call at concrete arguments, its instance
                                                (for [[_ cd args] calls :when (and (number? cd) (not (trait-method? cd)))
@@ -3763,7 +3814,8 @@
                                                              next-local))
                                (conj seen d) (conj acc d))))
                     acc))
-          ext-items (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef t)] :when ft
+          ;; (G9: a callee through a local too, call-fndef-in's, as the local items' walk above)
+          ext-items (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef-in b t)] :when ft
                                     :let [[cd args] (let [[_ cd args] ft]
                                                       ;; RF14: a trait method's instance by its impl (the record's when mono refuses it)
                                                       (if (trait-method? cd) (or (try (resolve-instance cd (erase-regions args)) (catch Throwable _ nil)) [cd args]) [cd args]))]
@@ -4082,7 +4134,8 @@
       ;; drop_glue::<PathBuf>; needs_drop of the projection itself was false, the field's drop left out)
       (fn [] (let [t (erase-regions t)
                    t (if (some #(and (vector? %) (= :proj (first %))) (tree-seq coll? seq t)) (erase-regions (try (tc/normalize-deep t) (catch Throwable _ t))) t)]
-               (when (build/needs-drop? t) (instance-symbol {:def (c/lang "drop_glue") :args [t] :shim :drop-glue})))))))
+               ;; K2 (G6): VaList's glue is its Drop::drop, va_end's call, which is nothing (va-list-intrinsics): no glue
+               (when (and (build/needs-drop? t) (not (va-list-ty? t))) (instance-symbol {:def (c/lang "drop_glue") :args [t] :shim :drop-glue})))))))
 
 (defn record-slots
   "RFP44 (a): within build-program's bindings, record-virtual-slot over KEYS [[METHOD-PATH DYN-TEXT] ...]: {key slot-or-nil}"
@@ -4235,7 +4288,8 @@
         (fn []
           (let [[_ d args] ft
                 [d' a' shim] (resolve-instance d (erase-regions (vec args)))]
-            (when (and (string? d') (nil? shim) (not ((:names (attrs-of d')) "track_caller")))
+            ;; (K2, G2: and a local function's, a program static's `Some(f)` in a run with no record)
+            (when (and (or (string? d') (number? d')) (nil? shim) (not ((:names (attrs-of d')) "track_caller")))
               (instance-symbol {:def d' :args (vec a')}))))))
     (catch Throwable _ nil)))
 

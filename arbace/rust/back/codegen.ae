@@ -1819,7 +1819,14 @@
                                             (#{:int :float} (:prim (:scalar fl))) (#{:int :float} (:prim (:scalar tl))))
                                        ;; the same bits in another scalar class
                                        (if (number? (:v v))
-                                         (unsupported "transmute of a constant between int and float")
+                                         ;; an integer constant (K2's G4, probe q13's `transmute::<u64, f64>(0x7ff8_0000_0000_0001)`):
+                                         ;; folded, as LLVM's IRBuilder folds the bitcast of a constant, to the floating constant of
+                                         ;; its bits (a NaN's payload kept, fp-form's text); a float constant is an (fp ..) form,
+                                         ;; the bitcast below
+                                         (let [w (long (:bits (:scalar fl)))]
+                                           (when-not (= :float (:prim (:scalar tl))) (unsupported "transmute of a constant between int and float"))
+                                           {:ty (:imm (:scalar tl))
+                                            :v (fp-form w (.and (java.math.BigInteger. (str (:v v))) (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE)))})
                                          (let [r (fresh!)] (emit! bb (list '= r (list 'bitcast (symbol (:imm (:scalar fl))) (:v v) (symbol (:imm (:scalar tl)))))) {:ty (:imm (:scalar tl)) :v r}))
                                        ;; C4 (2026-11-22): the types and layout kinds named, for the switch run's refusals
                                        :else (unsupported (str "Transmute between these layouts (" (pr-str (ty-of o)) " " (name (:kind fl)) " "
@@ -2071,6 +2078,12 @@
                      (try (statement-inner! bb s)
                           (catch Throwable e (throw (ex-info (str (.getMessage e) " in " (subs (pr-str (stmt-of s)) 0 (min 300 (count (pr-str (stmt-of s)))))) (ex-data e) e)))))
         ret-value! (fn [bb]
+                     ;; K2 (G6): a C-variadic definition's VaList ended at each return (codegen_return_terminator's va_end of the
+                     ;; `...` argument's place, LLVM's llvm.va_end)
+                     (when (:c-variadic body)
+                       (let [nm (symbol "g" "llvm.va_end.p0")]
+                         (declare! gl nm 'void [['ptr]])
+                         (emit! bb (list 'call 'void nm [['ptr (get-in @st [:allocas (:args body)])]]))))
                      (if c-ret
                        (let [r (fresh!)]
                          (emit! bb (list '= r (list 'load c-ret ['ptr (get-in @st [:allocas 0])] :align (:align (first lay)))))
@@ -2809,6 +2822,28 @@
                                                    (memcpy! bb yp tp (:size el)))
                                          (unsupported "typed_swap_nonoverlapping of this layout"))
                                        (when target (br-or-merge bb t target)))
+                                     ;; K2 (G6): va_arg::<T>(ap) as LLVM's `va_arg` instruction on the VaList's place, its value
+                                     ;; the destination's scalar (rustc_codegen_llvm's va_arg.rs expands x86-64's SysV va_arg inline
+                                     ;; over the register save area; LLVM's own instruction is the same read, and the one rsi's
+                                     ;; lowering takes as C's va_arg); va_copy and va_end as rustc's backends take them, their
+                                     ;; fallback bodies: a copy of the VaList's bytes into the destination, nothing
+                                     "va_arg"
+                                     (let [ap (operand! bb (first args))
+                                           dl (layout lt (place-type body dest))
+                                           sc (or (:scalar dl) (unsupported "va_arg of a non-scalar"))
+                                           r (fresh!)]
+                                       (when (:bool sc) (unsupported "va_arg of a bool"))
+                                       (emit! bb (list '= r (list 'va_arg ['ptr (:v ap)] (symbol (:imm sc)))))
+                                       (assign! bb dest {:ty (:imm sc) :v r})
+                                       (when target (br-or-merge bb t target)))
+                                     "va_copy"
+                                     (let [src (operand! bb (first args))
+                                           dl (layout lt (place-type body dest))]
+                                       (when-not (= :memory (:kind dl)) (unsupported "va_copy of a VaList not in memory"))
+                                       (memcpy! bb (place-of! bb dest) {:ptr (:v src) :align (:align dl) :ly dl} (:size dl))
+                                       (when target (br-or-merge bb t target)))
+                                     "va_end"
+                                     (when target (br-or-merge bb t target))
                                      ("volatile_load" "unaligned_volatile_load")
                                      (let [s (operand! bb (first args))
                                            el (layout lt (second (ty-struct (ty-of (first args)))))
@@ -2909,8 +2944,16 @@
                                                        r (fresh!)
                                                        k (case op "xchg" :xchg "xadd" :add "xsub" :sub "and" :and "nand" :nand "or" :or "xor" :xor
                                                                "max" :max "min" :min "umax" :umax "umin" :umin)]
-                                                   (emit! bb (list '= r (list 'atomicrmw k ['ptr (:v p)] [(vty sc) (:v v)] ord :align (:size el))))
-                                                   (assign! bb dest {:ty (:imm sc) :v r})))
+                                                   ;; (K2: the operand by its own type, U of atomic_xadd::<T, U, ORD>, a usize for a pointer's
+                                                   ;; xadd and xsub, AtomicPtr's fetch_byte_add; the result, an integer then, made a pointer
+                                                   ;; again: rustc_codegen_llvm's atomic_rmw, ret_ptr's inttoptr)
+                                                   (let [vt (if (:ty v) (symbol (:ty v)) (vty sc))]
+                                                     (emit! bb (list '= r (list 'atomicrmw k ['ptr (:v p)] [vt (:v v)] ord :align (:size el))))
+                                                     (if (and (= 'ptr (vty sc)) (not= 'ptr vt))
+                                                       (let [q (fresh!)]
+                                                         (emit! bb (list '= q (list 'inttoptr vt r 'ptr)))
+                                                         (assign! bb dest {:ty "ptr" :v q}))
+                                                       (assign! bb dest {:ty (:imm sc) :v r})))))
                                                (when target (br-or-merge bb t target)))
                                              (unsupported (str "intrinsic " intrinsic))))))))
                                  (let [;; RFP44 (a): a virtual call (InstanceKind::Virtual): the receiver's data pointer is the first argument,
@@ -3035,7 +3078,16 @@
                        (fn [a]
                          (when (alloca? a) (alloca! a))
                          (let [ly (nth lay a)]
-                           (if (= a spread)
+                           (cond
+                             ;; K2 (G6): a C-variadic definition's last argument, the VaList of its `...`: no parameter but a
+                             ;; place of its own, started (arg_local_refs: `PlaceRef::alloca` and va_start, LLVM's llvm.va_start)
+                             (and (:c-variadic body) (= a (:args body)))
+                             (let [nm (symbol "g" "llvm.va_start.p0")]
+                               (alloca! a)
+                               (declare! gl nm 'void [['ptr]])
+                               (emit! "start" (list 'call 'void nm [['ptr (get-in @st [:allocas a])]]))
+                               [])
+                             (= a spread)
                              ;; a "rust-call" ABI tuple argument arrives spread over one parameter per field and is rebuilt in
                              ;; a place of its own
                              (let [tys (rest (ty-struct (:ty (nth locs a))))
@@ -3069,6 +3121,7 @@
                                                            [[ci nm]])))
                                            (unsupported "memory aggregate in a spread argument"))))
                                      (range) tys)))
+                             :else
                            (case (:kind ly)
                              :zst []
                              :scalar (let [sc (:scalar ly) nm (symbol (str "%_" a))]
@@ -3119,6 +3172,7 @@
             (llbb! b)
             (emit! nm '(unreachable)))))
       (let [params (if (:track-caller body) (conj params ['ptr (list :align 8) (symbol "%_loc")]) params)
+            params (if (:c-variadic body) (conj params '&) params)
             params (if (indirect? (first lay)) (into [['ptr (list :sret (list 'array (:size (first lay)) 'i8)) (list :align (:align (first lay))) (symbol "%_0")]] params) params)
             s @st
             start-code (into (:start s) (get-in s [:bbs "start"]))

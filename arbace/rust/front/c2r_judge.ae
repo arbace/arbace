@@ -1,0 +1,62 @@
+;; K2 (doc/core/SPEC.md §15.5, K2-Q2 (a)): `bin/rust-front c2r-core check`, the judge record of c2r's vocabulary of core held to
+;; the pack rust-c2r-core at check time, no rustc.
+
+(ns arbace.rust.front.c2r-judge
+  "The pack's export (rust-c2r-core's c2r-core.edn: one `(core/body {:key K .. :equal E ..})` a key) against the judge record
+  (test/core/k2/c2r-core-judge.edn): every body the export built equal to rustc's built MIR (`:equal true`, core-check's verdict
+  at the export) is the class :equal and is listed in no other; every other body (`:equal false`, the pack's `:judge :instance`)
+  is listed under exactly one named class of the record's :classes, which says what judges it and how; a listed key the pack
+  lacks, an unlisted non-equal body, a class the record does not name or an equal body listed as a non-pass fails. A class
+  marked `:no-oracle true` holds only keys with no body in the judge's oracle (ORACLE-INDEX, its index.tsv: FILE TAB NAME, the
+  file `core.KEY.1-1-000.built.after.mir`), any other class only keys with one: a body the oracle gained is judged, not left
+  in the oracle tier's class. Prints one line a class (its count and its :short judge) and the total; exits 1 on any failure.
+
+    -main PACK-EDN JUDGE-EDN ORACLE-INDEX"
+  (:require [arbace.string :as str]))
+
+(defn pack-entries
+  "{key equal?} of the export's entries, read from each entry's head (`(core/body {:key \"K\", :def \"D\", :equal E,`): the
+  bodies themselves are not read"
+  [^String text]
+  (into {} (for [[_ k e] (re-seq #"\(core/body \{:key \"([^\"]+)\", :def \"[^\"]*\", :equal (true|false)," text)]
+             [k (= "true" e)])))
+
+(defn oracle-keys
+  "The keys of an oracle's index (core-oracle's index.tsv: `core.KEY.1-1-000.built.after.mir` TAB NAME)"
+  [^String text]
+  (set (for [l (str/split-lines text)
+             :let [f (first (str/split l #"\t"))]
+             :when (and (str/starts-with? f "core.") (str/ends-with? f ".1-1-000.built.after.mir"))]
+         (subs f 5 (- (count f) (count ".1-1-000.built.after.mir"))))))
+
+(defn verdicts
+  "[failures counts]: FAILURES the lines of every disagreement, COUNTS {class n}"
+  [entries {:keys [classes keys]} oracle]
+  (let [fails (atom [])
+        fail! (fn [s] (swap! fails conj s))
+        counts (atom {})]
+    (doseq [[k cl] keys]
+      (cond (not (contains? classes cl)) (fail! (str "c2r-core check: FAIL: " k " in the class " cl ", which the record does not name"))
+            (not (contains? entries k)) (fail! (str "c2r-core check: FAIL: " k " (" cl ") is in no entry of the pack: stale"))
+            (true? (get entries k)) (fail! (str "c2r-core check: FAIL: " k " is equal to rustc's built MIR in the pack, the record classes it " cl ": stale"))
+            (and (get-in classes [cl :no-oracle]) (contains? oracle k)) (fail! (str "c2r-core check: FAIL: " k " (" cl ") has a body in the judge's oracle: judge it"))
+            (and (not (get-in classes [cl :no-oracle])) (not (contains? oracle k))) (fail! (str "c2r-core check: FAIL: " k " (" cl ") has no body in the judge's oracle"))))
+    (doseq [[k eq] (sort entries)]
+      (if eq
+        (swap! counts update :equal (fnil inc 0))
+        (if-let [cl (get keys k)]
+          (swap! counts update cl (fnil inc 0))
+          (fail! (str "c2r-core check: FAIL: " k " differs from rustc's built MIR or has none, and the record classes it nowhere")))))
+    [@fails @counts]))
+
+(defn -main [pack judge oracle-index]
+  (let [entries (pack-entries (slurp pack))
+        rec (read-string (slurp judge))
+        [fails counts] (verdicts entries rec (oracle-keys (slurp oracle-index)))]
+    (doseq [[cl n] (sort-by (comp str key) counts)]
+      (println (str "c2r-core check: " (name cl) " " n " (" (if (= :equal cl) "equal to rustc's built MIR at the export" (get-in rec [:classes cl :short])) ")")))
+    (doseq [f fails] (println f))
+    (println (str "c2r-core check: " (count entries) " bodies, " (get counts :equal 0) " equal, "
+                  (reduce + (vals (dissoc counts :equal))) " classed non-passes"
+                  (if (seq fails) (str ", " (count fails) " failures") ", the record holds")))
+    (System/exit (if (seq fails) 1 0))))

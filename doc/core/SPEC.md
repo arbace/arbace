@@ -754,7 +754,8 @@ translation unit (Q1), each judged by its fragment, since a library has no `main
 
 ### 11.7 The questions for the user
 
-Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put.
+Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended, and Q9 (b), as recommended and taken at 63ffb2107. The
+options stay below as they were put.
 
 1. **Q1, a unit's scope.**
    - (a) A program's own translation units and their header units. musl stays linked at the node program's level, and
@@ -793,6 +794,17 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
      `i8`.
    - (b) `_Bool` an `i1`.
    - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
+9. **Q9, a void expression returned.** gcc accepts `return f();` in a void function where f returns nothing (C forbids it;
+   torture-execute's `20000314-3.c`: `return attr_rtx (attr_string (name), attr_string (value));`). Its value is none, and
+   `core.return [nil]` is no unit (the read-back refused it: "the operands are a vector of value names").
+   - (a) `core.return` given a region holding the expression's operations: a shape of its own for one case.
+   - (b) The expression raised as a statement, its operations in order before the return, then `core.return` of no operand,
+     marked `:c.return-void-expr` so the lowering rebuilds `(return f ...)` byte for byte. The operation set stays as it is,
+     the semantics are explicit (evaluate, then return), and Go, which CR4b prints, forbids `return f()` where f returns
+     nothing.
+   - (c) A void value as the return's operand: D1's values would hold one of no type.
+
+   *Recommended and taken: (b).*
 
 ### 11.8 As built (slices 1 to 4)
 
@@ -811,7 +823,8 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   order: its operands' forms, then its regions' items. Implicit operations print as their operand. Two kinds of operation have
   no form of their own and print as their operands spliced into their parent's form: a fold's inner steps (`:c.fold`: `(+ a b
   c)` is `num.arith` of a `num.arith`) and `aset`'s `place.index` (`:c.part`). An expression statement's `c/expr` is
-  `:c.wrap` on its expression's operation. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
+  `:c.wrap` on its expression's operation. A void expression returned (Q9) is raised as a statement, and its `core.return`
+  has no operand and `:c.return-void-expr`: the lowering takes the statement before it back as the return's operand. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
   one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
   `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
@@ -1343,3 +1356,970 @@ own`); cstruct's peak on units of megabytes.
 - **668-ctl-2:** `core-kernel-llvm-rust` runs one process at a time at 12 GiB.
 - **The linked modes' cap:** CR2's judge of a whole linked program runs below `CSTRUCT_CR2_MAX`; past it the verdict is
   `:equal`, kept apart from `:pass` in every record and summary line, with the program's size.
+
+## 14. C → Go printed idiomatically from the structured dialect (CR4b)
+
+CR4b of doc/core/PLAN.md §5, the second pair of CRS15 and the route of CRS16 (b): a program's structured unit (§11) raised into
+Go forms, printed by repr/go's printer (byte for byte tested), judged by goi's checker before anything is built. The pair today
+is cf2g (`arbace.c.cf2g`): machine-level Go over ci's node program and `go/arbace/crt`, every function one block of assignments,
+conditional gotos and labels. CR4b keeps cf2g's address space and libc, and prints as plain Go what §14.4's ladder admits.
+The namespaces: `arbace.kernel.cgo` (the raiser, slice 2) and `arbace.kernel.cgo.census` (§14.6, this slice). Until the user
+rules, each question of §14.9 takes its recommendation, marked **(CR4b-Qn, taken)** where it is used.
+
+### 14.1 The program: one Go package, two tiers a function
+
+- **One Go package a program (CR4b-Q1, taken).** The program's data is laid out as cf2g lays it out: the node program's data
+  commands (fn, native, static, data, at, alias, fnalias, start) stay node-program text, loaded by ci's Loader into crt's
+  address space (`ci.AotMain`'s setup, `l.TopText`), so the static addresses, the string literals and musl's memory are ci's.
+  Every function of the program keeps its `Func` and its `Code`.
+- **Two tiers, chosen per function.**
+  - **plain** (P1, P2, P3: §14.4): the function printed from its structured operations as Go under its own Go name (the C name,
+    `Go_` before a Go keyword or a predeclared name it would shadow), with a thin adapter `cfID` of cf2g's signature
+    (`func(t *ci.Thread, args []ci.Arg) ci.Arg`) that reads its arguments from `args`, calls it and writes the result; the
+    adapter is the Func's Native (`l.SetCompiled`), so ci, machine functions and function pointers reach it unchanged.
+  - **machine** (M): cf2g's function, unchanged, from the node program the unit lowers to (§11.4; **CR4b-Q5, taken**).
+- **Calls.** Plain calls plain directly, by its Go name, with Go values. Every other call goes through ci's call path, as cf2g
+  calls: a machine function (`.Call P t (aget F id) argv`), musl's libc (the native or musl's compiled function of its name), a
+  call through a pointer (`.CallAddr`), a variadic callee. A plain function that calls through ci, or has a C frame (below),
+  takes `t *ci.Thread` first; a P3 function takes nothing but its C parameters.
+- **libc is musl (CR4b-Q4, taken)**, linked and run as ci and cf2g run it: printf, malloc, the string and math functions
+  through ci's call path. Go's library is used by no translated program.
+
+### 14.2 What maps to Go directly
+
+What the structured unit holds as structure, and Go has with the same meaning:
+
+- **Control.** `scf.if` is `if`/`else` (a `cond`'s clauses an `else if` chain); `scf.for` is `for`: `while` `for cond {}`,
+  `for` `for init; cond; step {}` when its parts are simple statements, else `for { if !cond { break }; body; step }` with the
+  step reached by a labelled `continue`; `do-while` `for { body; if !cond { break } }`, or with a `continue` in its body
+  `for ok := true; ok; ok = cond {}`. `scf.switch` is Go's `switch` when every `scf.case` and `scf.default` stands in the switch's
+  own block (§14.4): a case falling into the next ends in `fallthrough`, a range `case 3 ... 5` is `case 3, 4, 5` (a tagless
+  `case x >= lo && x <= hi` for a wide range), `break` and `continue` mean what C's mean. `scf.break`, `scf.continue` and
+  `core.return` are Go's. `scf.and`, `scf.or` and `scf.elvis` are `&&`, `||` and an `if`; `?:` an `if` into a temporary
+  unless both arms are pure. `cf.label` and `cf.br` are Go's labels and `goto` when the label stands in a block enclosing the jump (Go
+  enters no block); every local is declared at the top of its function (Go's goto jumps over no declaration), and an unused
+  label is not printed.
+- **Scalars.** C's integer types are Go's fixed-width ones by size and sign (`_Bool` `bool` where only tested, else `uint8`,
+  `char` `int8` or `uint8` by `-funsigned-char`, `long` `int64`), `float` `float32`, `double` `float64`. Every implicit
+  conversion of the unit (§11.2, Q3: promotions, the usual arithmetic conversions, as-if-by-assignment) is a Go conversion where
+  the Go types differ, and nothing where they are the same; a comparison's `int` result is a Go `bool`, converted to
+  an integer only where it is used as a number.
+- **Structs and arrays** that no address leaves (§14.4's escape rule): Go struct types (one a C tag, its members in order, a
+  bit-field a field of its declared type's Go width) and Go arrays `[N]T`, copied by value as C copies them; a VLA that does
+  not escape is a Go slice `make([]T, n)`.
+- **Functions**: Go functions, parameters and results by value (a struct by value a Go struct value).
+- **Statics** that no address leaves and no machine function names: Go package variables, initialized from their initializer's
+  constants (**CR4b-Q3, taken**); a block-scope static the same, under a package-level name.
+- **Expressions** in ci's order of evaluation (**CR4b-Q6, taken**): Go evaluates calls left to right but leaves a variable's
+  read against a call unordered, so an operand is bound to a temporary when a later operand may write what it reads (cf2g's
+  `seqx`, kept only where an effect could interfere: a constant, a Go local no call writes, a P3 call stay inline). An
+  assignment used as a value, `++` inside an expression, the comma operator and a statement expression become statements before
+  the expression (Go has none of them as expressions).
+
+### 14.3 What needs the runtime, and how
+
+- **Memory is crt's.** A pointer is a crt address, cf2g's `int64`, read and written through crt's accessors by width
+  (`M.Load32(uint64(p))`, `M.Store32`, `M.LoadF32` ...): what a plain function names through a pointer, every address-taken
+  local, every static that is not a Go variable, musl's data. Go pointers into crt's memory (cxgo's and ccgo's
+  `unsafe.Pointer`) are not used (**CR4b-Q7, taken**): vet's unsafe checks, the collector and crt's own layout stay out of it.
+- **Pointers into arrays and struct fields.** `flat.decay` is the object's address; `place.index` on a pointer `p + i*size`;
+  `place.member` and `place.arrow` `p + off`, the member's offset from the tag's `type.layout` (§11.8); a Go-value object's
+  member or element is Go's `x.f`, `a[i]` instead. **Pointer arithmetic** (`flat.offset`, `flat.ptr-diff`) is `int64`
+  arithmetic with the scale the unit writes; a comparison of pointers an unsigned comparison of addresses.
+- **Address-taken locals** live in the function's C frame, `ci.Enter` with the lowered node program's frame size and the
+  builder's offsets (§11.4), `ci.Leave` at every return: their addresses are then ci's, so a program printing `%p` of a local
+  prints ci's. A function with a C frame is P1.
+- **Unions** are layout-visible (a member written, another read): every union object lives in crt memory (a local in the C
+  frame), and a union value passed or returned crosses as bytes in crt memory, as cf2g passes an aggregate (`ci.Arg` K `m`).
+- **Bit-fields**: in crt memory, crt's load and store of the storage unit with the field's bit offset and width, as cf2g; in a
+  Go-value struct, a field masked and sign-extended on every store (`x.flag = v & 7`), read as it stands.
+- **Varargs.** A call to a variadic function (printf) is a ci call, its arguments promoted (the unit holds the default argument
+  promotions) and passed as `ci.Arg`s; a variadic definition reads its arguments from ci's frame (`va_list` in the VA area) and
+  is machine (§14.4). `va_copy`, `__builtin_va_arg_pack` likewise.
+- **setjmp and longjmp.** A function that calls setjmp is machine (cf2g's `ci.SjRun`, which re-enters the body at the setjmp's
+  code). longjmp is ci's Go panic, recovered by the SjRun of the frame that set the buffer, which restores the thread's stack
+  pointer, depth and top (`sjTry`): plain Go frames between them unwind as any Go frames, their C frames released with it.
+- **goto into a block** (a label in no block enclosing the jump, Duff's device's cases inside the loop): machine.
+- **C's integer promotions and wrapping.** The promotions are the unit's explicit conversions (§14.2); Go's fixed-width
+  arithmetic wraps as ci's `Norm` does, so `+ - * & | ^` need nothing. Where ci and Go differ, a helper of ci's: integer
+  division and remainder by a non-constant (`ci.SDiv`, `ci.SRem`, `ci.UDiv`, `ci.URem`: SIGFPE on zero and on MIN / -1, which Go
+  answers with a panic and with MIN), a shift by a non-constant count masked as x86 masks it (`x << (uint(n) & 31)`), a float
+  converted to an integer by cvttsd2si's rule (crt's, where Go's conversion of an out-of-range value is the platform's), a float
+  product kept apart from a sum by an explicit conversion (`float64(x*y) + z`: Go's spec allows fusing, arm64's gc fuses, ci
+  does not), a `float` result rounded to float as ci rounds it.
+- **Signed overflow** wraps (**CR4b-Q2, taken**): C leaves it undefined, ci (CS10 (a)) and Go both wrap, and §12.4's flat
+  dialect carries no licence to assume otherwise.
+- **Wide types** (`__int128`, `_BitInt` over 64 bits, `long double` as x87's extended, `_Float128`, the decimal types): crt's
+  `Wide` values and their functions, as cf2g (`crt.WType`, `ci.MustWide`); `_Complex double` and `_Complex float` are Go's
+  `complex128` and `complex64` only for `+ - real imag conj`, crt's multiplication and division otherwise (Annex G's
+  infinities, gcc's `__muldc3`).
+- **Alignment and layout-visible casts.** A cast between pointer types is the same address (nothing to print); a cast between a
+  pointer and an integer `int64`; a read through a cast pointer is crt's load of the pointee's type at that address, which is
+  why memory stays crt's and not Go's: the layout is the checker's (`type.layout`), never Go's.
+
+### 14.4 The idiom ladder
+
+Each function stands on the highest rung whose admission rule its operations meet. Every rule is read off the structured unit
+alone: the operations' names, their operands and uses (values are used once, a declaration's place by its references, §11.2),
+the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
+
+- **The escape rule (an object's fate).** An object's place (`place.local`, `place.param`, a static's `place.ref`) is followed
+  through `place.ref`, `place.member` and `num.part` to its uses. It is a Go value when every use is `flat.load`, `flat.store`,
+  `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
+  its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
+  `core.va-arg` or a builtin (a `va_list`), a region's yield.
+- **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised); `mach.asm`; `cf.indirect-br` or
+  `core.label-addr` (computed goto); a variadic definition (its type's `:variadic`); a call of setjmp (`setjmp`, `_setjmp`,
+  `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_alloca`, `__builtin_frame_address`,
+  `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack*`); an `scf.case` or `scf.default` whose parent is not
+  its `scf.switch` (a case in a nested block); a `cf.br` whose `cf.label` stands in no C block enclosing it (a let
+  scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations); a
+  return, goto, or a break or continue leaving an `scf.stmt-expr`.
+- **P1, structured over crt** (no machine cause): Go's control and Go locals for the objects that do not escape; the escaping
+  ones in the C frame, pointers and crt statics through crt's accessors, calls out of the plain set through ci.
+- **P2, Go values**: P1, and every own object (local and parameter) is a Go value: none escapes, none is or holds a union, no
+  operation's value is a union.
+- **P3, pure Go**: P2, and nothing of crt or ci: no operation whose value is a pointer (but a decay only indexed), no
+  `flat.deref` or `place.arrow`, no static that is not a Go variable (by the static rule below), no string literal, no call
+  through a pointer, no builtin but the pure ones (bits, constants, `__builtin_expect`, ...), and every direct callee P3 (a
+  fixpoint over the call graph; a callee the unit does not define is musl's).
+- **Statics.** A file-scope or block-scope static is a Go variable when no reference to it (in a function or in another
+  static's initializer) lets its address out, its initializer holds no address (`flat.addr`, a pointer-valued operation), its
+  type holds no union, and no machine function names it. Otherwise it stays in crt (cf2g's `G[i]` addresses), and its readers
+  use crt's accessors.
+- **Rungs to come, counted now** (they need the callers' agreement, so they are admitted per call graph, not per function):
+  - **slices**: a pointer parameter only indexed (`place.index` on its loaded value) or dereferenced, never assigned, offset,
+    stored, passed on or compared, is a Go slice `[]T` when every caller passes a Go array or a slice of one;
+  - **out-parameters**: a pointer parameter only dereferenced (`flat.deref` then a store or load) is a Go pointer `*T`, or a
+    result when it is written before it is read on every path, when every caller passes `&x` of a Go-value local;
+  - **struct references**: a pointer parameter only used by `->` is a `*T` to a Go struct, under the same condition;
+  - **address-taken locals passed to such parameters** then stay Go values: today they are most of P1's address-taken cause.
+  The census counts each shape; the raiser takes them after P1 to P3 hold the sample (§14.7).
+
+### 14.5 What the raiser builds on (the provisional architecture, kept with these changes)
+
+The architecture the raiser was started on (one package, plain and machine tiers per function, plain calls plain, the rest
+through ci, statics in crt unless the ladder makes them Go variables, libc musl's) stands. The census refines it:
+
+1. **The plain tier is the bulk, and P2 is its common case**: on the sample's 161 functions 1 is machine, and 125 are P2. The
+   raiser starts at P2 and P1 (Go locals, memory through crt), not at P3: P3 holds 14 functions and 124 of 13,559 operations.
+2. **Pointers are crt addresses in every plain rung** (CR4b-Q7): the provisional "pointers into arrays" through Go slices is
+   the later slices rung, admitted per call graph.
+3. **A P1 function keeps the builder's C frame** (`ci.Enter` with the lowered code's frame size, the builder's offsets), so
+   address-taken locals have ci's addresses; its other locals are Go variables.
+4. **A static's tier is decided after the functions' machine causes** (a static a machine function names stays in crt, since
+   the machine function is cf2g's unchanged), and a function's P3 admission after the statics'.
+5. **An adapter for every plain function**, P3 included: a Func's Native is reached by index from ci, a machine function or a
+   function pointer, and the census cannot see a program's indirect targets.
+6. **The machine tier's forms come from the unit** (CR4b-Q5): the unit lowered to the node program (§11.4, byte for byte the
+   builder's by CR4a's judge), then cf2g on the node program's machine functions; the same node program's data commands are the
+   package's data. FL11 (a) holds: when cf2g's expression cases retire, flatc's forms replace them.
+
+### 14.6 The census (measured, `arbace.kernel.cgo.census`, 2026-12-16)
+
+`arbace.kernel.cgo.census` raises each program with `arbace.kernel.cstruct` (`read-tu` with the list's options, `raise`) and
+places each function on the ladder by §14.4's rules, with the causes that keep it below each rung. `-main files ROOT FILE...` takes
+files, `-main list ROOT LIST THREADS` a list of `bin/core-kernel`'s `c_list` (lines ID BASE STD ARGS FILE); `CGO_CENSUS_FNS=FILE`
+writes a row per function. Run on stage 0, two threads, GOMEMLIMIT 3GiB, under a 6 GiB address-space cap. Operations are counted
+inside each function's `unit.defn`, the definition included.
+
+| list | programs | functions P3 / P2 / P1 / M | operations P3 / P2 / P1 / M | time |
+|---|---|---|---|---|
+| c-sample.c, cstruct-cases.c | 2 | 6 / 3 / 1 / 1 | 46 / 168 / 16 / 37 | 3 s |
+| slice 2's sample (cgo-sample.txt's 23) | 23 | 8 / 122 / 20 / 0 (5.3 / 81.3 / 13.3 / 0 %) | 78 / 10,978 / 2,236 / 0 (0.6 / 82.6 / 16.8 / 0 %) | 8 s |
+| test/c/essential-check.txt (48; one not read: c23-float-7a, a read error, "FLT_SNAN undefined") | 47 | 10 / 153 / 231 / 0 (2.5 / 38.8 / 58.6 / 0 %) | 103 / 13,321 / 11,459 / 0 (0.4 / 53.5 / 46.1 / 0 %) | 19 s |
+| a stratified list of seven run corpora (123: every 40th of torture-execute, every 4th of tcc-tests2, every 20th of mir, every 2nd of compcert, every 3rd of benchmarksgame, all of ci-run and cxgo; one not read: ci-run/builtin-lockfree, no `<stdatomic.h>`) | 122 | 68 / 391 / 64 / 15 (12.6 / 72.7 / 11.9 / 2.8 %) | 1,193 / 48,097 / 41,167 / 593 (1.3 / 52.8 / 45.2 / 0.7 %) | 31 s |
+
+**Machine causes** (the stratified list, a function counted under each of its causes): variadic definition 8 (ci-run's
+va-arg-pack and vla-struct, torture's 20020412-1), of which 4 with a frame builtin (`__builtin_va_arg_pack`); `asm` 5 (torture's
+bitfld-5, pr49390, pr65053-2, pr84524: every template empty, `asm("")` or `"+r"(x)`, an optimization barrier; an
+empty template whose operands only pass through could print as nothing, a later refinement of the rule); setjmp 1
+(ci-run/signal-sync's main);
+goto into a block 1 (torture's 20040704-1). None on slice 2's sample but c-sample's `sum` (variadic). No `core.form`, no case in a
+nested block, no computed goto in these lists (they are in gcc's torture tests at large: the main host's run, §14.7).
+
+**P1's causes** (what keeps a plain function off P2): address-taken locals 11 / 27 (sample / stratified), an array decayed into
+something but an index 1 / 21, a union object 8 / 21, a union value 0 / 2. By operations P1 is a few large functions: ci-run's
+builtin-stdc, builtin-bitg and ms-struct and tcc's 95_bitfields_ms hold 31,135 of the stratified list's 41,167 P1 operations
+(their `main`s take addresses to check layouts). In the essential list gcc-bitint-run's bitint-29 alone has 204 P1 functions
+(each passes a `_BitInt`'s address to a checker).
+
+**P2's causes** (what keeps it off P3; a function under each): a pointer value 50 / 214, a call to libc 66 / 167, a call to a
+plain non-P3 function 64 / 139, a string literal 18 / 88, a crt static 7 / 36, a memory builtin 18 / 20, a call through a pointer
+0 / 4, a call to a machine function 0 / 2.
+
+**Statics** (stratified): 91 Go variables, 23 address-taken, 12 with an address in their initializer, 7 named by a machine
+function, 180 unreferenced (header-defined, or never read); block-scope statics: 10 Go variables, 7 crt. On the sample: 21 Go
+variables, 7 address-taken, 2 address in initializer, 32 unreferenced. Of the referenced statics, 68 % (stratified) and 70 %
+(sample) are Go variables.
+
+**Objects of plain functions** (stratified): 1,285 scalar locals and 59 aggregate locals are Go values, 321 locals are in the C
+frame; 784 scalar and 6 aggregate parameters Go values, 3 in the C frame. **Pointer parameters of plain functions** by shape:
+slice 59, out-parameter 9, struct reference 9, other 136, unused 12 (sample: 14, 5, 1, 42, 2).
+
+**The helpers plain Go needs** (operations in plain functions, stratified / sample): a wide value 3,581 / 344 (crt's `Wide`),
+an assignment used as a value 442 / 9, a comma or statement expression 268 / 60, a fusable float `+ - *` 223 / 75 (the explicit
+conversion), a shift by a variable 163 / 2 (the mask), a bit-field member 48 / 3, an integer division by a non-constant 43 / 8,
+a float converted to an integer 12 / 9, a `float` operation 6 / 0.
+
+What the numbers decide: per function is enough (CR4b-Q1): 0.7 % of the stratified list's operations are in machine functions,
+and the sample's only one is variadic. P2 is where the raiser's work is. Statics as Go variables pay (CR4b-Q3). The idiom rungs to
+come (slices, out-parameters) touch 68 of 225 pointer parameters (stratified), and the address-taken locals they would free are
+P1's largest cause.
+
+### 14.7 The judges and the sample
+
+- **The sample of slice 2** is `test/core/kernel/cgo-sample.txt`: `test/core/kernel/c-sample.c` and `cstruct-cases.c` taken by
+  path (cstruct-cases has no `main`: built and vetted, not run) and 23 programs of the run corpora, each passing ci's record
+  (`test/c/check-linux-amd64.edn`) and cf2g's (`test/c/check-aot-linux-amd64.edn`): mir's 0001-sanity, 0002-global1 and
+  long-double-load; cxgo's main no args; tcc-tests2's 00_assignment; torture-execute's 20021127-1, 20000113-1, 20000112-1;
+  torture-execute-mirror's 20030913-1, 20030125-1, 20101011-1; ci-run's ptr-sub-unsigned, ptr-sub-narrow, pack-in-include,
+  nan-to-unsigned, include-in-body, atomic-gcc; benchmarksgame's fannkuchredux, binary-trees, mandelbrot-3, fasta; compcert's
+  fft and bisect. It is the gate step's list (light, beside `core-kernel-cstruct-sample`).
+- **The judges, a program at a time, in order:**
+  1. the structured unit raised and its judges (§11.5) pass;
+  2. the raiser's Go forms are checked by goi's checker (no error), before any text is printed;
+  3. printed by repr/go's printer, read back, printed again: the same bytes;
+  4. built by gc with the pinned toolchain only (`seed/goroot.sha256`, `ARBACE_GOROOT`, TamaGo's go1.27.1; never a host `go`;
+     `CGO_ENABLED=0`), beside ci, crt and their imports as cf2g's packages are built;
+  5. run with the program's budget on an empty standard input: the status, the standard output (its SHA-256 and size) and the
+     fault line equal ci's run of the same program;
+  6. idiom measured by `bin/lib/core/go-idiom` (the pinned gofmt and vet): `gofmt-changed` (files gofmt would change) and
+     `vet-findings` with their kinds, recorded per program and per corpus, and the fallback share (machine functions and
+     operations, §14.6's columns).
+- **cf2g's baseline** (the harness, `go-idiom` on cf2g's packages of the 23): gofmt changes no file (repr/go's printing is
+  gofmt-clean); vet reports 4 to 16 findings a package, almost all "unreachable code" from cf2g's flattened gotos, and one
+  self-assignment in compcert/fft; every run is ci's. CR4b's bar on the same 23: gofmt 0, vet's findings fewer than cf2g's in
+  every package and no "unreachable code" in a plain function, every run ci's, the machine share recorded.
+- **The run corpora** (slice 3): C's 15 run corpora as `bin/core-kernel flat` lists them; the main host's run.
+
+### 14.8 Prior art
+
+- **ccgo** (modernc.org/ccgo, cznic; the ccorpus2 module our corpora come from, test/c's cxgo and others): C to Go at the
+  machine level, every pointer a `uintptr` into memory its Go libc (modernc.org/libc, a translation of musl) allocates, a `*TLS`
+  first parameter, address-taken locals on a stack of its own (`tls.Alloc`), the others Go locals, varargs as a pointer to a
+  packed area. Complete and exact, unidiomatic. cf2g with ci and crt is the same design; we take its split of locals (P1) and
+  keep its exactness; we leave its libc (ours is musl itself, run as ci runs it).
+- **cxgo** (github.com/gotranspile/cxgo; its tests are the cxgo corpus here): C to readable Go, its own Go libc (`runtime/libc`,
+  `stdio`: printf by its own formatter), C pointers as Go pointers `*T` and `unsafe.Pointer` with `unsafe.Add` for arithmetic,
+  fixed arrays as Go arrays and, by configuration, chosen pointers as slices; gotos kept as Go's, switches with `fallthrough`,
+  variadics as `...interface{}`, signed arithmetic Go's. It aims at code a human finishes porting, not at exact runs, and its
+  rewrites are taken whether or not they hold. We take its target shapes (Go arrays, slices, `*T` for structs, Go's `switch`
+  and `goto`), each only where §14.4's rule proves it; we leave unsafe pointers into Go memory, its libc and its
+  configuration-driven types.
+- **c2go** (github.com/elliotchance/c2go, unmaintained since 2019): C to Go from clang's AST dump, its libc in Go (`noarch`,
+  `linux`), arrays and many pointers as slices, the rest through `unsafe`, many C constructs refused. Taken: nothing beyond
+  cxgo's lessons; left: the dependence on clang's AST and a Go libc.
+- None of the three measures idiom; CR4b counts it per program (§14.6, §14.7) with gofmt and vet.
+
+### 14.9 Questions for the user (CR4b-Q1-Q8 ruled as recommended, the user, 2026-12-16)
+
+1. **CR4b-Q1, the tier boundary.** (a) Per function: a function is plain or machine whole, plain functions differing inside
+   only by where each object lives (a Go value or the C frame); (b) finer: a machine island (cf2g's flattened statements) inside a
+   plain function, around a goto into a block or Duff's switch; (c) per program: plain only when every function is.
+   *Recommended and taken: (a).* §14.6: machine functions hold 0.7 % of the stratified list's operations; (b) would double the
+   printer's control rules for that, (c) would lose the plain share of any program with one variadic function.
+2. **CR4b-Q2, signed overflow.** (a) Wrap, as ci and Go do (CS10 (a)); (b) a checked mode trapping where C's behaviour is
+   undefined (CRS9 (b)), off by default. *Recommended and taken: (a)*; (b) with the first dialect that carries a licence (§12.4,
+   FL5).
+3. **CR4b-Q3, statics.** (a) Always crt memory, read and written through accessors; (b) a Go variable when §14.4's static rule
+   admits it, crt otherwise; (c) always a Go variable, mirrored into crt where an address leaves. *Recommended and taken: (b)*:
+   about 70 % of the referenced statics qualify; (c) would keep two copies coherent across ci's calls.
+4. **CR4b-Q4, libc.** (a) musl through ci's call path, as ci and cf2g run it; (b) Go's library for some calls (printf through
+   `fmt`, the math functions through `math`); (c) a Go libc as cxgo's or ccgo's. *Recommended and taken: (a)*: the runs equal
+   ci's by construction (Go's `fmt` formats floats and `%p` otherwise, Go's `math` rounds otherwise in the last place); (b) is a
+   later idiom rung for calls whose result is proved the same.
+5. **CR4b-Q5, where the machine tier's forms come from.** (a) The structured unit lowered to the node program (§11.4, equal to
+   the builder's by CR4a's judge), then cf2g on it; (b) ci's builder on the C forms, as `bin/ci aot` does today; (c) the flat
+   unit compiled by flatc (§12.5). *Recommended and taken: (a)*: one source, the unit, and the same node program's data;
+   (c) once FL11 (a) retires cf2g's expression cases (flatc's forms are cf2g's byte for byte meanwhile).
+6. **CR4b-Q6, the order of evaluation.** (a) ci's order (the lowering's: a call's arguments right to left), temporaries where two
+   operands' effects could interfere; (b) the form's order, left to right (§11, Q2), leaving C's unspecified orders to Go's
+   left-to-right calls. *Recommended and taken: (a)*: §14.7's fifth judge requires ci's run, and a program whose output depends on
+   the order C leaves open (two calls with output in one printf) would differ under (b); the temporaries are counted.
+7. **CR4b-Q7, pointers in plain code.** (a) crt addresses (`int64`) through crt's accessors, Go pointers and slices only for
+   Go-value objects under the call graph's agreement (§14.4's rungs to come); (b) Go pointers into crt's memory through `unsafe`
+   (cxgo's, ccgo's). *Recommended and taken: (a)*: vet's unsafe-pointer findings, the collector and crt's layout stay out.
+8. **CR4b-Q8, Go's bounds checks.** A C program reading past a Go-value array reads ci's neighbouring memory, where Go panics.
+   (a) Go arrays where §14.4 admits them, a run differing from ci's only in undefined behaviour, then classified (a divergence
+   class of its own, `cgo-bounds`); (b) every array in crt memory. *Recommended and taken: (a)*: the sample's programs pass, and
+   (b) gives up Go arrays, the first idiom of the ladder.
+
+Raised by slice 2 (the raiser, 4835efc2f); CR4b-Q9 (c), Q10 (b) and Q11 (a) ruled as recommended (the user, 2026-12-16):
+
+9. **CR4b-Q9, the vet bar.** Every package carries musl's linked functions as cf2g's code, the same in cf2g's package, and
+   they hold about 4 "unreachable code" findings in both: where cf2g's findings in the program's own functions are none
+   (cxgo's main, 20000112-1, 20101011-1, 20030913-1), the package's count cannot go below cf2g's. (a) The program's own
+   functions' findings fewer than cf2g's, or none, and the package's not above cf2g's; (b) the package's below cf2g's, as
+   §14.7 first said; (c) (a) now, and musl's linked functions raised too, a later rung, after which (b) holds.
+   *Recommended and taken: (c)*: the rows carry both counts.
+10. **CR4b-Q10, the P1 frame's offsets.** A P1 function's address-taken objects and aggregates stand in ci's C frame at the
+    builder's offsets. (a) Recomputed from the unit in `arbace.c.build`'s order (`bind-local!`, `frame-alloc!`), checked
+    against the Func's FrameSize, the function machine on a mismatch; (b) a public function of `arbace.c.build` giving a
+    function's `:locals` offsets, one source. *Recommended and ruled: (b)*, a one-function hook in C's crop, no behaviour
+    change; (a) until the hook lands, guarded by the FrameSize check.
+11. **CR4b-Q11, frame addresses.** `ci.Enter` lowers the thread's stack pointer by the frame and 16 bytes a call; a plain
+    function without a C frame does not, so a P1 frame's addresses equal ci's only when no plain frame stands between it and
+    the last ci frame. (a) Every plain function that takes the thread lowers and restores `t.SP` as `ci.Enter` does, so every
+    address is ci's (a printed `%p`, an address hashed or compared); (b) left as is, a run that differs by an address alone
+    classed. *Recommended and taken: (a)*, as the next change to the raiser: the runs are judged equal to ci's, and the cost is
+    two statements a function.
+
+Raised by slices 3 and 4 (the driver, cdc5d0160); CR4b-Q12 (b) ruled as recommended (the user, 2026-12-16):
+
+12. **CR4b-Q12, findings in machine functions.** Under Q9 (c) a package fails when its own functions' findings are not fewer
+    than cf2g's; where every finding stands in a function left machine (cf2g's code, the same in both packages), they are
+    equal by construction: 36 of the stratified list's 122 packages, and c-sample.c's, whose `sum` is a varargs definition
+    (machine by Q1). (a) "Own" read as the plain functions: none of their findings, the package's not above cf2g's; (b) Q9 (c)
+    as written, a package whose findings all stand in machine functions a classed idiom gap (`cgo-vet-machine`, the functions
+    named as its evidence), counted per corpus, the bar failing only on a finding in a plain function or a package above
+    cf2g's; (c) as written, the step failing until every function holding a finding is raised. *Recommended and taken: (b)*:
+    the bar's words stay, each package short of it is recorded with its evidence, and the count falls as functions are raised.
+
+Raised by round 2 (the value side, b85f83730); CR4b-Q13 (a) ruled as recommended (the user, 2026-12-16):
+
+13. **CR4b-Q13, the builder's private functions.** The raiser does what ci's builder does by the builder's own functions,
+    read through their vars as private ones (`#'build/...`): `hex-of`, `string-units`, `units->bytes`, `q128-hex`,
+    `atomic-name`, `builtin-aliases`, `builtin-natives`. (a) Made public in `arbace.c.build`, no behaviour change (the
+    `^:private` dropped), C's essential check rerun as for Q10; (b) left private, read through their vars (a rename in C's crop
+    breaks the raiser at load, not silently); (c) copied into the raiser (two sources of one rule). *Recommended and ruled:
+    (a)*, in a commit of `arbace/c/build.ae` alone.
+
+### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
+
+**What was built, and where.**
+- `arbace/kernel/cgo.ae` (`arbace.kernel.cgo`, the raiser): a program read and checked as ci's check reads it, raised by
+  cstruct, lowered to its node program and linked with musl; cf2g's package of that node program, with every function §14.4
+  admits replaced by Go printed from the unit, the adapter `cfID` its Native. goi's checker runs on the forms before they are
+  printed.
+- `arbace/kernel/cgo/census.ae` (§14.6): the ladder's rungs read off the unit, and `-main ops` (090ab27c2): each operation of
+  `test/core/cstruct.edn` and each attribute value a translation depends on, counted inside plain functions. Before the
+  fixtures 37 of 46 translated operations and 112 of 548 values were covered; after, 44 of 46 and 548 of 548.
+- `bin/lib/core/cgo` (the driver, sourced by `bin/core-kernel`): `cgo-sample [--only LIST] [--controls]`, `cgo-controls`, and
+  `cgo [--corpus C,...] [--only LIST] [--sample N] [--jobs N] [--resume] [--record]`. `test/core/cgo.ae` is the corpus judge,
+  and `test/core/cgo-divergences.edn` holds the classes: `ci-record`, `ci-unrecorded`, `cgo-bounds` (design, Q8 (a)),
+  `cgo-vet-machine` (an idiom gap, Q12 (b)), `cgo-raise`, `cgo-goi`, `cgo-build`, `cgo-read`, `cgo-internal`, `cgo-timeout` and
+  `cgo-run`.
+- The fixtures in `test/core/kernel/`: `cgo-frames.c`, `cgo-gotos.c` and `cgo-ops-{arith,update,control,builtins}.c`, every
+  plain operation and attribute value with an effect the run checks; `cgo-sample.txt` (31 programs, §14.7's 25 and the
+  fixtures); `cgo-resume-test.bash`.
+- In `arbace/c/build.ae`, C's crop: `fn-frames` (312497513, Q10 (b)) and seven helpers made public (a5e6d7541, Q13 (a)), with no
+  output changed.
+- The gate steps, in `test/gate/steps.edn` beside `core-kernel-cstruct-sample`'s: `core-kernel-cgo-sample` (full tier, 2.5 GiB:
+  `bin/core-kernel cgo-sample --controls`) and `core-kernel-cgo` (full tier, heavy, 6 GiB: `bin/core-kernel cgo --jobs 4`,
+  against `test/core/kernel/cgo-results-ARCH.edn` once recorded).
+
+**Where the build departs from §14.1-14.8, or sharpens it.**
+- **goto is Go's goto** (a4c3b9a33). In a function with a goto, every variable is declared at its start and assigned where C
+  declared it. cstruct's let scopes (a declaration after statements) are spliced back into their block, and a declaration
+  without an initializer assigns nothing, so a backward goto keeps the value, as ci's slot does. A label no goto names is
+  dropped. Machine: a goto into a real C block, a label twice, a statement after a goto. The census reads blocks the same way
+  (4a698d104): a let scope's block is no C block. Case ranges are a Go case list of up to 64 values.
+- **Frames come from `fn-frames`** (Q10 (b), 65b282ac7). Locals are matched by name and line, then by bind order; parameters by
+  name. A FrameSize mismatch is an assertion. A struct crossing into ci takes free bytes inside the builder's frame (first fit);
+  the frame never grows, and the function is machine when nothing fits.
+- **t.SP** (Q11 (a), 65b282ac7). A plain function that takes the thread and has no C frame of its own runs
+  `sp := spDown(t, FS+16)` and `defer spUp(t, sp)`, so every address is ci's. Depth is not incremented.
+- **vet's findings in machine functions** (Q12 (b), f496af2f1). A package whose own-function findings all stand in machine
+  functions is `cgo-vet-machine`, recorded with those functions as evidence. The bar fails on a finding in a plain function, or
+  on a package above cf2g's.
+- **The builder's helpers** (Q13 (a), a47bf9273): `hex-of`, `string-units`, `units->bytes`, `q128-hex`, `atomic-name`,
+  `builtin-aliases` and `builtin-natives` are read as public functions. The raiser copies the builder's semantics where ci's
+  differ from C's: `abs`, `labs`, `llabs` and `imaxabs` expanded, `__builtin_X` aliases, undeclared library calls by name, and a
+  function's address `4194304 + 16*id`, as cf2g computes it.
+- **long double is crt's Wide** (LD1, 7b3f1353f): q80, ci's x87 extended in software since queue 522. This supersedes CS35's
+  "a double"; float64 and big.Float were rejected (neither is ci's rounding).
+  - Wide constants are package variables `WTwty_N = ci.MustWide(WTwty, hex)`, the builder's encoding (LD2).
+  - Every wide type has its own marker (s128, u128, q128, d32, d64, d128, LD6).
+  - Every zero Go would leave nil is spelled out (LD5); over 64 of them in one array is machine.
+  - Atomics are crt's loads and stores in the builder's order (LD3; sync/atomic would need unsafe pointers, against Q7).
+  - Library and native builtins go through ci's call path, and the classifications of a wide value are inline (LD4); math/bits
+    is a later rung.
+  - A constant `scf.if` keeps only its branch (LD8): 114 folds in the sample, no run changed.
+- **Statics** (N3): a Go variable when its type is a scalar or a fixed array of scalars, its initializer constants and no
+  address leaves; a fixpoint over the plain set. A block-scope static is a package variable `FUNC_NAME`, its crt copy left
+  unused.
+- **Struct values** are Go structs of keyed fields, passed and returned between plain functions. They meet crt memory member by
+  member at the C layout (`TAG_load`, `TAG_store`, bit-fields through `ci.BitLoad` and `ci.BitStore`).
+- **Unions** of 1, 2, 4 or 8 bytes whose members are all scalars at offset 0 are one `uintN` word: a member read takes its low
+  bits, a write merges `(w &^ mask) | bits`. Every other union stays in the C frame (§14.3).
+- **VLAs** are `make([]T, n)`. In the outermost block of a function with no label before them, they lower the C stack as ci's
+  VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
+  unsigned name.
+- **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine.
+- **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
+- **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
+  comma, and a void cast's expression. Its yield counts as no use.
+  - The fault it fixes: cstruct holds `(void)E` as `num.conv` with no operand and E in a region, and the raiser had dropped E's
+    effects (`(void)(vn += x)` printed as nothing).
+  - A void comma statement (§11.7 Q9 (b), ruled) is now plain.
+- **The run-corpus gaps** of the stratified list (2ca2bcaab), among them:
+  - a pointer's `++` and `--` step by the pointee's size;
+  - every operand of `scf.and` and `scf.or` is raised (only the first had been);
+  - a do-while's condition statements run once, after the body;
+  - `$` in a C name is U+A7A9.
+
+**The judges and the controls as built.** The corpus judge is ci's own rule, `arbace.c.run/result` against ci's reference; the
+sample's comparison with cirun leaves out the frame a fault line names. goi's errors are judged before the build. Each control
+must be refused by its judge, and the unchanged package and the unfaulted fixtures pass every judge:
+
+| control | planted | refused by |
+|---|---|---|
+| gofmt | a function of another layout appended | gofmt-changed above 0 |
+| type | `twice`'s integer constant a string in the forms | goi's checker |
+| const | `twice`'s constant 2 made 3 in the forms | the run against ci's |
+| unreach | a panic before `twice`'s first statement | vet's unreachable code in a plain function |
+| vet | self-assignments appended past cf2g's count | the package's findings above cf2g's (Q9 (c)) |
+| plain-finding | a self-assignment in `twice` and `args = args` in the first own machine function | a finding in a plain function (Q12 (b)) |
+| admit | cstruct-cases.c's `walk` admitted at P2 by force | the census: P1, address-taken |
+| and-or-last, do-while-twice, call-args, static-crt (CGO_FAULT) | the raiser's fault, alone, into cgo-ops-control.c | the run against ci's |
+| ptr-step (CGO_FAULT) | into cgo-ops-update.c | the run against ci's |
+| conv-narrow (CGO_FAULT) | into cgo-ops-arith.c | the run against ci's |
+
+The verb fails when a fault passes or its row is missing, which a temporary no-op fault proved (805fddab6, f3a5255ab).
+
+**The corpus driver** (slices 3 and 4, from cdc5d0160).
+- **Shards.** C's run corpora, as `c_list` lists them, run in shards of `CGO_SHARD` programs (default 20). Each shard is raised
+  by one process with `--jobs` threads, then measured, built and run `--jobs` at once, and its files deleted.
+- **Rows.** A program's row is written whole into `done/`; `rows.tsv` holds them in the list's order.
+- **--resume** runs only the programs with no row; a program stopped from outside has none.
+- **Crash isolation.**
+  - A raiser's own crash (Go's fatal error or panic, exit 2; an uncaught exception, exit 1) splits its shard: each program is
+    raised alone, and the one whose lone raise crashes gets a `cgo-raise` row with deterministic evidence.
+  - A kill from outside (128+N, "signal: killed", out of memory) gives no verdict: exit 3, the shard left for `--resume`.
+  - `CGO_CRASH=ID` plants a real Go stack overflow. `cgo-resume-test.bash` A-E (an uninterrupted run, a group kill, a shard
+    kill, a planted crash, a crash then a lone kill) each resume equal.
+
+**The numbers** (MEASURED, the VM, arm64, stage 0, e9e47827a).
+- `bin/core-kernel cgo-sample --controls`: exit 0, 618 s, peak 3.2 GB.
+- 31 programs: 282 of 287 functions plain (98.3 %), P3/P2/P1/M 44/203/35/5 against the census's 45/205/35/2.
+- 30 runs equal to ci's; the 31st, cstruct-cases.c, has no `main`.
+- gofmt 0, goi 0, unreachable code 0. vet finds 202 against cf2g's 231: no package above cf2g's, none in own functions (cf2g
+  29), `cgo-vet-machine` 0. 13 controls, all refused.
+- **The 5 machine functions:**
+  - `sum` (c-sample.c) and `shift` (cgo-frames.c): varargs definitions, the ladder's M (Q1);
+  - mandelbrot-3's `worker`: a GNU vector value (LD7);
+  - cstruct-cases.c's `e_call` (a static with no index) and `run` (a string literal with no static): a unit with no `main` has
+    no node program to place them.
+  The census's 2 are the varargs pair; the raiser's other 3 are its own limits, not the ladder's.
+- **The stratified list** (a9b20d4d4, before the gap fixes): 123 tests, 119 pass, 4 `cgo-goi`, each fixed since (2ca2bcaab; pr58277-1's bound untyped constant acfcd0aaf).
+- **The whole corpora are run nowhere yet.** They are the main host's run, heavy:
+  `bin/core-kernel cgo --jobs 4 --record`, resumable with `--resume`, over C's 15 run corpora.
+  - Expected: about 2,280 programs (§12.7's list), each judged against ci's record.
+  - Measured on the VM at `--jobs 2`: the stratified list's 123 tests in 952 s (a9b20d4d4), the sample's 31 programs in
+    478 s; the whole corpora's time is the main host's run to measure. The step declares 6 GiB.
+  - It writes `test/core/kernel/cgo-results-ARCH.edn`, and from then on `core-kernel-cgo` holds it.
+
+**What remains.**
+- Decimal constants that are not integer conversions stay machine: build's `dec-hex` is still private. Making it public under
+  Q13's rule is a commit of `arbace/c/build.ae` alone.
+- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes.
+- Q9 (c)'s later part: musl's linked functions raised too, after which the package's vet count is below cf2g's (§14.7's first
+  bar).
+- The five machine causes: varargs definitions (a Go `...ci.Arg` rung), GNU vectors, and the no-`main` unit's statics and
+  strings.
+- The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
+- The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
+  core-k2-1216).
+- §11.7's Q9 and CR4b-Q1-Q13 are ruled.
+
+## 15. C → Rust from the structured dialect (K2, c2r)
+
+K2 of doc/core/PLAN.md §5 (D2: written over CR4a's structured dialect from its first line, as core passes, CRS14 (c)), the
+first pair of CRS15 and the route of CRS16 (b): a program's structured unit (§11) raised into Rust forms, printed by repr/rust's
+printer, judged by Arbace's own Rust before anything else. It is CR4b's sibling (§14): the same unit, the same ladder's analysis,
+another target. Its scope is doc/KERNEL-DEMO-SURVEY.md §8's K2: types, layout, integers, pointers, unions, bit-fields, statics,
+symbols, calls, goto's tiers 1 and 2, varargs; its proof GCC's torture `execute` on the hosted target. The namespace is
+`arbace.kernel.c2r` (the raiser, slice 2; K2-Q12). Until the user rules, each question of §15.10 takes its recommendation,
+marked **(K2-Qn, taken)** where it is used. §15.5 is the measurement this slice was asked for: which Rust runs c2r's output at
+check time.
+
+### 15.1 The program: one `no_std` crate, musl beneath it, no ci
+
+- **One crate a program, a module a translation unit** (§11.1's one unit a program). The crate is `#![no_std]` and `#![no_main]`
+  (**K2-Q7, taken**), edition 2024; C's `main` is `#[unsafe(no_mangle)] pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut
+  c_char) -> c_int`, started by musl's crt as a C program is; a `#[panic_handler]` calls musl's `abort` (a Rust panic is
+  C's abort: status 134). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
+  private; a C name that is a Rust keyword is a raw identifier (`r#match`; `self`, `super`, `crate`, `Self` take a suffix).
+- **Nothing of ci beneath it.** CR4b keeps ci's loader, crt's address space and ci's call path under its Go because cf2g's Go
+  runs on them. c2r's Rust must also run natively (rustc in the oracle tier, the kernel demo's objects linked beside C's), so
+  it can depend on nothing but core and musl: no machine tier through ci (§15.2), memory Rust's own (**K2-Q5, taken**), libc
+  musl's declared in `unsafe extern "C"` blocks (**K2-Q6, taken**).
+- **A runtime module printed into the crate, `c2r_rt`**, in Rust source, no crate dependency: the few helpers where C as ci
+  runs it and Rust differ (§15.3): integer division and remainder, float to integer, the null function pointer call, a
+  bit-field's store. It grows only by rule, each helper with its probe (§15.5's harness).
+
+### 15.2 The tiers and the ladder
+
+Each function stands on the highest rung whose rule its operations meet; every rule is read off the structured unit alone, as
+§14.4's (operations, operands and uses, `:c.type`, `:c.res`, the tags' layouts). §14.4's escape rule (an object's fate) is used
+unchanged. The rungs, top down:
+
+- **S, safe Rust**: a safe `fn` (`pub extern "C" fn` when external or its address is taken). Admitted when the function holds
+  no unsafe operation: no operation whose value is a pointer (a decay only indexed excepted), no `flat.deref` or `place.arrow`,
+  no read of a union's member, no static that is written anywhere in the program (a `static mut`; a never-written static is a
+  Rust `static`, safe to read), no string literal, no call through a pointer, no call of musl (an extern call is unsafe), no
+  builtin but the pure ones, and every direct callee S (a fixpoint over the call graph, §14.4's P3 fixpoint). Every own object is
+  a Rust value. It is census's P3 with two differences: a union value is admitted (a Rust union is a value; only reading a
+  member is unsafe), and a read-only static is admitted.
+- **V, Rust values**: §14.4's P2 (no own object escapes: no `&raw` of a local) but unsafe operations present; an `unsafe fn`
+  (or `unsafe extern "C" fn`) whose unsafe operations each stand in an `unsafe { }` block of their own statement (edition
+  2024's `unsafe_op_in_unsafe_fn`), so the unsafe share counts operations, not functions. A union object is admitted here too.
+- **U, unsafe structured**: §14.4's P1: an own object escapes; it stays a Rust local (or parameter copied to a local) and its
+  address is `&raw mut x` (never `&mut x`: no reference to a C object is made, so no borrow rule applies to it). Memory reached
+  through pointers is whatever the pointer names: Rust locals, statics, musl's heap.
+- **D, dispatch** (KDS §4.4's tier 3): the function's control as `let mut st: u32; 'd: loop { match st { ... } }` over its
+  blocks, each expression printed as in U. Caused by: a `cf.br` whose label stands in no C block enclosing it (census's goto
+  rule, as §14.4), an `scf.case` or `scf.default` outside its switch's own block (Duff's device), `cf.indirect-br` or
+  `core.label-addr` (a label's address is its state number, cast to a pointer where C stores it), a return or jump leaving an
+  `scf.stmt-expr`, and labels whose regions cross (below). Measured: a dispatch loop runs on rust-front (§15.5, p16).
+- **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named):
+  `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
+  refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
+  (`__builtin_alloca`, `__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`), a VLA (until `c2r_rt` has a
+  scoped allocator), and the wide types Rust lacks (§15.3). **K2-Q4, taken.**
+- **Rungs to come, by call graph** (§14.4's, unchanged in their rules, now with Rust's types): a pointer parameter only indexed
+  is `&[T]` or `&mut [T]`, one only dereferenced `&T`, `&mut T` or a result, one only used by `->` a reference to the struct.
+  Rust adds a condition Go does not need: **the borrow rules**. A reference argument must be made at the call (`&mut x`), used
+  only during the call, not stored, returned or compared, and no two arguments of one call may name one object when either is
+  `&mut` (C's `f(&x, &x)`); the object must be an own Rust value of the caller (no `&raw` of it elsewhere), so no raw pointer
+  aliases the reference (Stacked or Tree Borrows hold by construction). rust-front has no borrow checker (doc/rust/
+  FRONTEND-SURVEY.md, RFS5 (a): regions erased), so these rules must imply acceptance: rustc's acceptance is the oracle tier's
+  check of them.
+
+**goto's tiers 1 and 2** within S, V and U (KDS §4.4): a label all of whose jumps are forward and stand in blocks it encloses is
+a labelled block, `'l: { ...; break 'l; ... }` followed by the label's statements; one whose jumps are all backward is a labelled
+loop, `'l: loop { label's statements ...; continue 'l; ...; break 'l; }`, from the label to the end of the region holding the
+last jump. The regions of a block's labels must nest (an interval check over the block's statements); declarations inside a
+region used after it are hoisted before the region, as CR4b's `hoist-decls` does for Go's goto. Anything else is D.
+
+**Control** otherwise: `scf.if` is `if`; `while` is `while`; `for` is `while cond { 'b: { body } step }` with C's `continue` as
+`break 'b`; `do-while` is `loop { 'b: { body } if !cond { break; } }`. `scf.switch` with no fallthrough is `match` on the integer
+(ranges `lo..=hi`, alternatives `a | b`, measured, p10); with fallthrough, nested labelled blocks entered by a `match` that
+breaks to the case's block (c2rust's shape), C's `break` a `break` to the switch's outer label. Rust's blocks are expressions,
+so the comma operator, a statement expression and an assignment used as a value print as block expressions (`{ x = v; x }`):
+no hoisting into statements as Go needs.
+
+### 15.3 C's semantics in Rust
+
+- **Integer arithmetic (K2-Q3, taken).** Every `+ - *`, unary `-` and shift of the unit's arithmetic types prints as the
+  `wrapping_*` method of the operand's Rust type (signed and unsigned alike: Rust's unsigned `+` also panics on overflow when
+  checks are on); `& | ^ !` and comparisons are Rust's operators. The integer promotions and the usual arithmetic conversions are
+  the unit's explicit `num.conv` (§11.2, Q3) and print as `as` casts, whose integer-to-integer meaning is C's (truncation, sign
+  extension); a comparison's `int` value is `(a < b) as i32` where it is used as a number. Signed overflow wraps (CR4b-Q2's
+  ruling holds for c2r). The judge runs with overflow checks on (§15.5), so a plain operator c2r should have printed as
+  `wrapping_*` is a failing test, not a silent wrap (probe r03: the check fires).
+- **Shifts**: `wrapping_shl`, `wrapping_shr`, whose count is taken modulo the width, as ci masks it (x86's rule for 32 and 64
+  bits; C's narrower operands are promoted first). `>>` of a signed type is arithmetic in both.
+- **Division and remainder** by a non-constant: `c2r_rt::sdiv`, `srem`, `udiv`, `urem`, which raise SIGFPE through musl's
+  `raise` on a zero divisor and on MIN / -1, as ci's `SDiv` (Rust's `/` panics on both, `wrapping_div` panics on zero);
+  **K2-Q9, taken.**
+- **Float to integer**: `c2r_rt::f2i32` and kin, cvttsd2si's rule as crt's (NaN and out of range give the minimum), where Rust's
+  `as` saturates; integer to float and float to float are `as` (round to nearest, as C). rustc never contracts `x*y + z` into a
+  fused multiply-add, so the explicit conversion CR4b needs (§14.3) is not needed.
+- **Pointers and provenance.** A C pointer is a raw pointer of its pointee's Rust type, `*mut T` (`*const T` for a pointer to
+  const). Arithmetic is `wrapping_add`, `wrapping_sub` or `wrapping_offset`, never `add` or `offset` (Rust's in-bounds
+  requirement; C's one-past and the out-of-bounds arithmetic ci tolerates); a difference is integer arithmetic on the addresses
+  divided by the size (`offset_from` requires one object). A pointer to integer is `p as usize` (Rust's exposed provenance),
+  back `a as *mut T`; comparisons compare addresses; a cast between pointer types is `as`. Rust's raw pointers carry no
+  type-based aliasing, which is ci's (and gcc's `-fno-strict-aliasing`) behaviour; no reference is ever made from a raw pointer
+  below the rungs to come. `volatile` accesses are `read_volatile` and `write_volatile`.
+- **Unions** are `#[repr(C)] union`s with every member `Copy`; writing a member and reading another is Rust's defined
+  reinterpretation of the bytes (probe q06: runs). Unlike CR4b, a union object is a Rust value, not crt memory.
+- **Structs and layout.** `#[repr(C)]` structs, `#[repr(C, packed(N))]` and `#[repr(align(N))]` from the checker's layout (packed(N)
+  where the checker aligns the struct under its fields, gcc's packed and aligned members: each field aligned at most N; a
+  union so aligned is not yet); a trailing array of no size (C's flexible member) or of size 0 (gcc's) is a `[T; 0]` field,
+  its value `[]`, indexed and decayed through its address (`(&raw mut s.r as *mut T).wrapping_add(i)`: a Rust index would be
+  out of bounds); each type is followed by `const _: () = assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with
+  the checker's numbers (KDS §4.1). At check time the judge compares rust-front's own layout of each type (mono's layouts are
+  native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
+- **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
+  accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
+- **Statics**: a file-scope or block-scope static is a Rust `static` when nothing writes it and no address of it is stored where
+  it could be written through and its type holds no raw pointer (a Rust `static` must be `Sync`), else `static mut`; a static's
+  address is always `&raw mut S` or `&raw const S` (edition 2024 denies a reference to a `static mut`, `static_mut_refs`). An
+  initializer holding an address is `&raw` in the static's initializer (valid in a Rust static; a whole static's address or a
+  static array's first element, and the statics so named are printed too); one whose value is an address
+  as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
+  runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
+  pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
+  `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
+  constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
+- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
+  list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
+  object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
+  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. A list with both a
+  designator and an effect is not yet (Rust evaluates a literal's fields in the members' order, C in the list's), as is an
+  overwritten initializer with effects (gcc drops its effects).
+- **Compound literals** (C23 6.5.2.5: an unnamed object, initialized each time it is evaluated, living to the end of the
+  enclosing block). Only read (each consumer a load: `return (struct A) {..}`, `a.c = (struct S) {..}`), it is its value, the
+  Rust literal. Otherwise (its address taken, an array decayed, a member written) it is a Rust local of the enclosing C
+  block, declared zero at the block's head, `let mut clN: T = ZERO;`, and the compound literal is the place
+  `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, in C's order, its lifetime the block's (a loop's body a block
+  each iteration). An expression's regions (a condition, `?:`'s arms, a comma's parts) are no block: their compound literals
+  belong to the C block around the expression; a statement expression's body is one. At file scope (a static's initializer)
+  not yet.
+- **Uninitialized locals**: Rust requires a value; c2r prints the type's zero (`0`, `[0; N]`, a struct of zeros, a union by its
+  first member). A program reading an indeterminate value differs only in undefined behaviour, classed.
+- **Calls.** Direct calls by name; a function pointer is `Option<unsafe extern "C" fn(..) -> R>` (the null niche: C's size),
+  called by `match f { Some(g) => g(..), None => c2r_rt::null_call() }` (no core method; probe q11 runs), `null_call` raising
+  SIGSEGV as ci's fault does. A function pointer converted to another prototype, to a pointer or to an integer and back, and
+  two compared, go by its bits: `{ let x: Option<F> = e; unsafe { *(&raw const x as *const T) } }` (Rust has no `as` between
+  them; raw pointers only, no transmute), a function's address a constant a static may hold. A call's arguments are bound to
+  temporaries in ci's order (right to left, CS31 (a)) where two of them have effects that could interfere, as CR4b-Q6 (a);
+  Rust otherwise evaluates operands left to right, and an assignment's right side before its place. An update of a place with
+  effects (`*--p += 1`, `a[i++] *= 2`) binds the place's address once, `let q = &raw mut PLACE;`, and reads and writes `*q`,
+  as ci evaluates the place once.
+- **Varargs.** A call of a variadic function (printf) passes the unit's promoted arguments to musl's declaration
+  `fn printf(fmt: *const c_char, ...) -> c_int` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
+  "C" fn f(n: c_int, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
+  passed on is `VaList`; `va_copy` is `.clone()`.
+- **Wide types.** `__int128` and `_BitInt(N)` up to 128 bits are `i128`/`u128` (an N-bit one masked on every store, as CR4b's);
+  `long double` (x87's 80 bits), `_Float128`, the decimal types, `_Complex` and `_BitInt` over 128 bits have no Rust type:
+  classed (`c2r-wide`) in K2, then a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung.
+- **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
+  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
+  checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
+  align_of == N && offset_of!(VecT, v) == 0`; a vector is a Rust value, passed, returned, copied and held in structs, unions
+  and statics as one. Each operator is a safe helper printed once a program, `fn vec_i32x4_add(a: VecI32x4, b: VecI32x4) ->
+  VecI32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
+  `wrapping_*` (ci computes them in the promoted type and truncates: the same bits); `/` and `%` `c2r_rt`'s `sdiv`, `srem`,
+  `udiv`, `urem` on the promoted lanes (`c2r_rt::sdiv_i32(a.v[i] as i32, b.v[i] as i32) as i8`: SIGFPE on a zero divisor
+  and on MIN / -1 of `int` and wider, none for a narrower lane, as ci); `<<` and `>>` `wrapping_shl`/`wrapping_shr` on the
+  promoted lane by the count as `u32` (modulo the promoted width), truncated; `& | ^` and `~` the operators; unary `-`
+  `wrapping_neg` (a float lane's `-`); float lanes `+ - * /`. A scalar operand is converted to the lane type and broadcast,
+  `VecT { v: [x; L] }` (x evaluated once), as ci's builder takes it (cstruct's implicit conversion of a scalar to the vector
+  type, a `num.conv` with no cast's head, is that broadcast). A comparison gives each lane `-1` where it holds, else `0`, in
+  the signed integer of the lane's size (`VecI64x2` for `VecF64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
+  place (cstruct's `place.index` over the vector's `flat.load`, that load's only use), read, assigned and updated as any
+  array element's; a vector value's lane is read as `(..).v[i]`. A cast between vector types of the same size, or between a
+  vector and a scalar of its size, is the bits (§15.3's `reinterp`, raw pointers only), as ci copies the bytes; a vector's
+  compound assignment is the operator's helper. Initializers fill the lanes as an array's (ci's `vec-as-array`), the elided
+  lanes zero, a vector from a vector expression whole. `__builtin_shuffle (a, [b,] m)` is a helper whose lane i is lane
+  `(m.v[i] as usize) & (2L - 1)` of a then b (masked to their number, as ci); `__builtin_shufflevector (a, b, i...)` a helper
+  of its constant indices modulo the lanes there; SSE2's `__builtin_ia32_cmplepd`, `cmpltpd` and `cmpeqpd` give each double
+  lane all ones (`f64::from_bits(u64::MAX)`) or `0.0`, and `movmskpd`/`movmskps` the lanes' sign bits by `to_bits`, lane 0
+  the lowest. `__builtin_convertvector` is not printed: repr/c's reader refuses its type argument under gnu23 (a fixture's line, round 8) and no program of the corpora uses it. No SIMD intrinsic, no
+  `core::simd`: the route runs the helpers as it runs any loop. Fixture: test/core/kernel/c2r-vectors.c.
+- **Builtins**: `__builtin_expect` dropped; `clz`, `ctz`, `popcount`, `bswap`, `ffs` the integer methods (`leading_zeros`, ...);
+  `memcpy`, `memset`, `memmove`, `memcmp`, `strlen` calls of musl's, as C calls them; `__builtin_unreachable` and `__builtin_trap`
+  musl's `abort`; NaN and infinity constants by their bits (`f64::from_bits`); atomics through `AtomicT::from_ptr` (stable
+  since 1.75). A `__builtin_X` that is the library's X (ci's builder's `builtin-aliases`: `__builtin_memcpy`, `__builtin_strncpy`,
+  `__builtin_strlen`, ...) is a call of musl's X, as ci's builder calls it by name. `__builtin_add_overflow`, `_sub_` and
+  `_mul_` as ci's builder (`overflow-call`, gcc's rule for mixed types): the exact result in `i128` (in `u128` for a product of
+  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`. The
+  classifications (`isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`) and the quiet comparisons (`isunordered`, `isgreater`
+  and kin) as ci's natives: each operand as `f64`, infinity by its bits; `__builtin_prefetch` its arguments' effects alone.
+
+### 15.4 The runtime and the memory
+
+- **libc is musl, declared (K2-Q6, taken).** c2r prints an `unsafe extern "C"` block of the musl functions the unit calls, from
+  the unit's declarations (no `libc` crate, no bindgen). At check time ci links musl's forms (§15.5: musl's puts, printf, exit
+  and abort reached through rust-front's route); in the oracle tier rustc links the pinned toolchain's musl. Output formatting
+  is musl's in both, so a run compares with ci's run of the C program byte for byte.
+- **Memory is Rust's (K2-Q5, taken).** Locals are Rust locals, statics Rust statics, the heap musl's `malloc`. CR4b keeps ci's
+  addresses because its Go runs on ci; c2r's cannot, so a program whose output depends on an address (a printed `%p`, the order
+  of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address`. The frames' offsets (CR4b-Q10's
+  `arbace.c.build/fn-frames`) are not needed.
+
+### 15.5 The judge, measured
+
+CLAUDE.md: no host toolchain at check time. `bin/rsi run` compiles with the pinned rustc to LLVM IR (the oracle tier's route);
+`bin/rust-front run-built` and `rsi-build` run Arbace's own pipeline (the native reader, expansion, resolution, HIR, collection,
+typeck, MIR building, the ported passes, mono's facts, codegen to LLVM forms, rsi's lowering to C forms, ci with musl), but
+take each program's record (rustc's `--mono-mir` dump, made once in the oracle tier and packed): library bodies, statics and
+some facts come from it. 668's Rust used rsi's packed IR (`test/rust/ir/*.tar.xz`, rustc's), `--front own` left as a follow-up.
+A record cannot serve c2r: c2r's output is new on every change of c2r.
+
+**The measurement** (`test/core/k2/probes/run.bash`, 2026-12-16, stage 0, one batch process and one ci session, about 2
+minutes for 30 probes, under an 8 GiB address-space cap): each probe through rust-front's route **with no record** (an empty
+one), rustc, rustdoc, cargo, gcc, cc and clang stubbed on PATH (0 calls). Two module modes: run-built's no_std default, where
+every function the program does not define is a stub calling abort, and the std-linked mode (`build-run batch --std`, K2_STD=1),
+where they are declared and ci links them from musl. The p probes write the Rust c2r would print; the q and r probes write the
+same construct without core's methods, or one construct alone, to tell the construct from the library.
+
+| probe | construct | no_std mode | std-linked mode |
+|---|---|---|---|
+| p01 | `#![no_std]`, `#![no_main]`, `extern "C" fn main` | runs, 0 | runs, 0 |
+| p02 | std's `fn main`, `std::process::exit` | ci: no `main` (std's runtime is rsi's lowered std, the main host's) | same |
+| p03 | `extern "C"` printf (varargs) and puts, `c"..."` literals | codegen's printing fails on the variadic stub | `CStr::as_ptr` not collected (core) |
+| q03 | puts and printf, strings local byte arrays (`&raw const a as *const c_char`) | the same printing failure | **runs: status 0, printf's output** |
+| r04 | `b"..\0" as *const u8` (array reference to pointer) | the pipeline: cast unsupported | same |
+| p04 | raw pointers by core's methods (`add`, `offset`, `wrapping_add`, `read`, `write`, `ptr::null`, `offset_from`) | codegen: `PointerCoercion(MutToConstPointer)` refused | `wrapping_add`: no callee |
+| q04 | `*mut` → `*const` by `as` | codegen: `MutToConstPointer, AsCast` refused | same |
+| r02 | `&raw mut`, deref, address arithmetic on `usize`, pointer ↔ `usize` | **runs, 0** | **runs, 0** |
+| p05 | `wrapping_*`, `as` casts of every width and float | core's methods stubbed: aborts (134) | `wrapping_add`: no callee |
+| q05 | plain operators (checks off), `as` casts incl. float → int | ci faults: `__builtin_ldexpl` undefined (rsi's lowering of `fptosi.sat`) | same |
+| r03 | a plain `+` overflowing, overflow checks on | the check fires: the stub aborts (134) | the check fires: core's panic undefined (139) |
+| p06 | `#[repr(C)]` struct and union, `size_of`, `offset_of!` | codegen: `main::{constant#0}` unevaluated | same |
+| q06 | `#[repr(C)]` struct copied, union punned, no constant | **runs, 0** | **runs, 0** |
+| p07 | `static mut`, `&raw mut` in a static's initializer | the pipeline: a static's value `:addr-of` | same |
+| q07 | `static mut` of scalars and arrays, no address | the pipeline: no static in the record | same |
+| r01 | an immutable `static` array | the pipeline: no static in the record | same |
+| p08 | arrays, 2-D arrays, `&a[2..5]` | the range index is core's: aborts | not collected |
+| q08 | arrays, 2-D arrays, a slice passed whole, `len`, index | **runs, 0** | **runs, 0** |
+| p09 | `for i in 0..n`, while, labelled break and continue, labelled block | `Range`'s iterator is core's: aborts | not collected |
+| q09 | `loop`, `while`, `break 'a`, `continue 'a`, a labelled block with a value | **runs, 0** | **runs, 0** |
+| p10 | `match` on integers with ranges and alternatives | **runs, 0** | **runs, 0** |
+| p11 | `Option<unsafe extern "C" fn>` in a `static` table | the pipeline: a static's value `:call` | same |
+| q11 | function pointers as locals, arguments, `Option` matched | **runs, 0** | **runs, 0** |
+| p12 | `u128`/`i128` with `wrapping_mul` | core's method: aborts | no callee |
+| q12 | `u128`/`i128` by operators: `* / %`, shifts, casts | **runs, 0** | **runs, 0** |
+| p13 | `to_bits`, `from_bits`, `f32::consts::PI` | codegen: a library constant unevaluated | same |
+| q13 | `mem::transmute` f64 ↔ u64, a union | codegen: intrinsic `transmute` refused | same |
+| p14 | a C-variadic definition, `VaList::next_arg` | the pipeline: `next_arg` without its callee | same |
+| p15 | musl's `exit` and `abort` declared and called | stubbed: abort calls itself, stack overflow (139) | **runs, 0** |
+| p16 | goto's tier 3: a dispatch loop (`'d: loop { match st { .. } }`), Duff's device | **runs, 0** | **runs, 0** |
+
+**What rust-front runs today without a record**: the program shape c2r prints (no_std, no_main, C's `main`), musl's functions
+declared and linked by ci including printf's varargs (std-linked mode), plain operators and integer casts, `#[repr(C)]` structs
+and unions, arrays and whole slices, `loop`, `while`, labelled `break` and `continue`, labelled blocks with values, `match` with
+ranges, dispatch loops, function pointers as values, `i128` by operators, raw pointers through `&raw`, deref and `usize`
+arithmetic; overflow checks fire when on. **What is missing** (each a widening of rust-front, none of c2r's):
+
+- **G1, core's bodies.** Every call into core (`wrapping_*`, the pointer methods, `to_bits`/`from_bits`, `Range`, a range index,
+  `CStr`, the panics) is a stub or an undefined function: without a record nothing supplies them. c2r's vocabulary of core is
+  closed and small (the methods §15.3 names, on the ten integer types, two float types and raw pointers): **K2-Q2**.
+- **G2, statics.** Any static, mutable or not, is a record-only fact ("no static X in the record"); a static's value with an
+  address (`:addr-of`) or a call (`Some(f)`) is refused. C programs need statics everywhere: no sample program runs without it.
+- **G3, pointer casts**: `PointerCoercion(MutToConstPointer)`, implicit and by `as`, refused in codegen; an array reference cast
+  to a pointer refused in MIR building.
+- **G4, intrinsics and lowering**: `transmute` refused in codegen; rsi's lowering of the saturating `fptosi.sat` calls
+  `__builtin_ldexpl`, which ci lacks (§15.3's `c2r_rt::f2i*` avoids the saturating cast, but any `as` from float takes it).
+- **G5, constants at codegen**: a library constant (`f32::consts::PI`) and a `size_of`/`offset_of!` constant unevaluated.
+- **G6, C-variadic definitions**: `VaList::next_arg` has no callee.
+- **G7, the module's mode**: run-built's no_std mode stubs musl's functions (abort then calls itself: a stack overflow); the
+  std-linked mode declares them. c2r's judge takes the std-linked mode for its no_std programs (a flag, not a new route); the
+  printing failure on a variadic stub goes with it.
+- **G8, free constants** (found by c2r's round 3, 2026-12-16): a module-level `const _: () = assert!(..)` was not evaluated,
+  so a false assert, which rustc refuses with E0080, ran with status 0. A front that runs what rustc rejects accepts wrong
+  code: c2r's layout lines (`size_of`, `align_of`, `offset_of!` against the checker's numbers) judged nothing.
+
+**Status (2026-12-16):**
+- **Closed:** G1 (6f6469c7a: c2r's vocabulary of core exported once and packed as rust-c2r-core, its keys judged by
+  test/core/k2/c2r-core-judge.edn; 531 keys, then 681 with core::sync::atomic's at 71c9aa0cc), G2 (50b800c3e), G3 (431767fd2)
+  and G5 (1bb7cee10).
+- **G8, closed** at 59daa44a4: every free `const` item without generics is evaluated at front time with mono's layouts, and
+  CTFE's own error (a panic, a failed assert) refuses the program as rustc's E0080 does. Probe s04 (a false assert) is its
+  negative control, s05 its positive one. With it, a local ADT's `repr(align(N))` lost its N in lowering (`align_of` 1):
+  laid out in lower.ae and mono.ae, codegen's layouts included.
+- **G4, closed:**
+  - 7abf07fa6: the saturating cast's bounds 2^k are exact double constants in rsi's lowering, with no `__builtin_ldexpl`;
+  - 0a7cc6f1d: an integer constant's `transmute` to a float is folded to that float's constant, as LLVM's IRBuilder does,
+    and LLVM's `+nan(0x..)` text is lowered;
+  - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
+    equal.
+- **Open:** G7 (taken as the std-linked mode) and G13 (no type with a Drop impl in c2r's text); G6, G9 to G12 and G15
+  closed (below).
+- **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
+  rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
+  Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
+  (`MirUsedCollector::visit_terminator`); rust-front's took only constant callees. mono.ae's walk over the local items and
+  `ext-items` (the upstream instances) now take a local's callee too. Probe s09 calls through a local four ways and runs; perlin
+  runs equal to ci.
+- **G10, closed** at b62752625 (found by c2r's round 6, 2026-12-16, on pr97421-2): a static's initializer naming a value
+  defined nowhere (`static mut f: *mut *mut i32 = &raw mut missing;`) was accepted by rust-front's front and ran (its address
+  0), where rustc refuses it (E0425). c2r had printed a static whose initializer named a static it did not print (its bug,
+  fixed: the statics named by printed statics' initializers to a fixpoint); the front's acceptance was the gap. The cause:
+  build's mirror-path refused the initializer's body (`unsupported a path`, res-def's `[:unresolved ..]`), build-program keeps
+  a failed body as its error, and the run's CTFE of a static without its built body left the static zero. The fix: in a run
+  with no record (build-run's native-run), build's `*refuse-unresolved*` refuses such a path with rustc's words (`E0425:
+  cannot find value `x` in this scope`) and build-run raises the first such body to the program's refusal, as rustc's
+  resolver refuses before any body is built; a record's run keeps its refused bodies' classes. Probe s10 is its negative
+  control, with s11 (a function body, a function pointer's value), s12 (a constant's initializer) and s13 (a static's
+  `Some(missing)`, which ran and faulted at address 0); s11 and s12 failed before without rustc's words. An array length
+  naming nothing (`[i32; missing]`) stays refused by codegen (an unevaluated constant), not with E0425: collect lowers it as
+  a constant expression, not a body.
+- **G11, closed** at 8b13f822b (found by c2r's round 7, 2026-12-17, on 20050613-1): a repeat expression of length 0 (`[0; 0]`,
+  rustc's empty array) was refused by rust-front's pipeline ("no body for main (a zero-length repeat)"). c2r prints a `[T; 0]`
+  field's value as `[]`, which runs, so no program of c2r's needed it. The cause: build.ae's `as-rvalue` refused a repeat whose
+  count is 0. The fix: rustc_mir_build's `build_zero_repeat` (1.99.1): the operand evaluated (a constant's category none, as
+  THIR's Scope wraps every operand), a moved one dropped (`Drop`, unwind continue, its cleanup diverged) and recorded as moved,
+  the value the empty `Aggregate(Array(T), [])`. Probe s14 runs; its `size_of_val(&z)` (core's, outside c2r's vocabulary, G1)
+  became `z` passed by value. A moved operand's drop is built, but record-less drop glue of a local `Drop` type is not linked
+  (rsi's lowering: an unknown `drop_glue` global, as for any local `Drop` value), so only Copy operands run.
+- **G12, closed** at 8b13f822b (found by c2r's round 7, 2026-12-17, on strct-pack-2): `#[repr(C, packed(N))]` with N over 1
+  was laid out with alignment 1, as `packed` alone; rustc's is the least of N and the fields' greatest (2 for strct-pack-2's
+  struct, size 18), so the front refused c2r's true layout line as E0080. The cause: lower.ae wrote `packed(N)` as a bare
+  `ReprPacked` and mono.ae's ReprOptions held `:packed true`, univariant capping every field at 1. The fix: lower writes
+  `ReprPacked(Align(N bytes))`, mono reads it (and a source ADT's `packed(N)`, repr-flags) as `:packed N` (`packed` alone
+  1); univariant caps each field at `field.align.min(pack)`, and layout_of_union takes `align.min(pack)` after its fields'
+  greatest (before, a packed union kept its greatest field's alignment). Probe s15 runs; c2r's `gaps` and bin/lib/core/c2r's
+  `c2r_live_gaps` no longer name G12; c2r's sample runs test/core/kernel/c2r-packed.c equal (30 equal, 0 judge gaps), and
+  torture-execute/strct-pack-2 passes.
+- **G13, open** (found while closing G11, 2026-12-17; numbered at the main host's request, not worked on): a type with a `Drop`
+  impl does not run through rust-front's route. Its drop is built (the `.ll` calls `drop_glue`), but rsi's lowering refuses
+  the unknown `drop_glue` global, even for a plain `{ let _s = S { .. }; }`. c2r never prints a type with a Drop impl, so K2
+  does not need it: rust-front's own crop matter. No probe yet.
+- **G6, closed** at aafd511b9: a C-variadic definition (`unsafe extern "C" fn sum(n: c_int, mut args: ...)`, core::ffi::VaList
+  stable since 1.99.0) did not run: "no body for sum (a method call without its callee: next_arg)". The causes, one a stage:
+  lower.ae lowered the `...` (CVarArgs) as an error type, so typeck had no VaList to resolve `next_arg` on; nothing marked the
+  body C-variadic for codegen; and VaList's methods have no body without a record (c2r's vocabulary of core has none). The fix,
+  as rustc at 1.99.1: the `...` stays a parameter of the body, out of the signature's inputs (FnSig::c_variadic), typed
+  `VaList<'_>` by typeck's check_fn and THIR's explicit_params (collect's body-inputs), the body marked; codegen makes it an
+  alloca started by `llvm.va_start` (arg_local_refs), ends it at each return (codegen_return_terminator's `llvm.va_end`),
+  defines the function `(i32, ...)` and calls it so (mono's callee fact carries a local definition's fixed count). VaList's
+  next_arg, clone and Drop::drop are each `#[inline]` and one call of an intrinsic on the same arguments; mono takes them as
+  that call (va_arg, va_copy, va_end) and VaList's drop glue as none, va_end's fallback body being nothing **(DECISION, taken:
+  the bodies' keys are not added to rust-c2r-core, whose 681 the oracle tier judged; adding them, re-exported and judged, is the
+  faithful alternative for a later pack)**. Codegen writes va_arg as LLVM's `va_arg` instruction (rustc_codegen_llvm expands
+  x86-64's SysV read inline over the register save area; LLVM's own instruction is the same read, and the one rsi's lowering
+  takes as C's `va_arg`, ci's) and va_copy as its fallback, a copy of the VaList's bytes. rsi's lowering, under run-built's
+  `*va-list-storage*`: a VaList passed to libc's v* functions (`vprintf(fmt, ap)`, VaList passed indirectly) is its storage's
+  address, so the call passes the va_list the storage holds, ci's pointer. Probe p14 runs in both modes; s20 (next_arg of c_int,
+  c_uint, c_long, c_ulong, c_longlong, c_double and pointers; the callers' C promotions written as casts, rustc refusing f32 and
+  the integers narrower than c_int with E0617; a VaList by value to a Rust and to an `extern "C"` function; clone as va_copy,
+  the original unmoved) runs in both; s21 (musl's vprintf of the definition's VaList, of a copy, and of one forwarded through a
+  Rust function's parameter) runs std-linked, its output the format's text, and aborts in the no_std mode, where vprintf is the
+  abort stub (G7). c2r still refuses a variadic definition before printing (`:variadic-definition`); its printing is a later
+  round's.
+- **G15, closed** at 9704797e3 (found with G6, 2026-12-17): an argument C's default argument promotions would widen, passed to a
+  C-variadic function without its cast (`first(1, x)` with `x: f32`), which rustc refuses (E0617, rustc_hir_typeck's
+  check_argument_types: f16 and f32 to be cast to c_double; i8, i16 and bool to c_int; u8 and u16 to c_uint; a function item to a
+  pointer), ran on rust-front's route. c2r writes the casts (`promoted`); a front that accepts their absence judges nothing of
+  them. The fix: in a run with no record, build's call of a C-variadic callee (a function item's signature) refuses such an
+  argument past the fixed ones with rustc's words, and build-run raises it to the program's refusal, as G10's E0425. Probe s22 (an
+  f32 to a local variadic definition) is its negative control, s20 and p03 its positive ones.
+
+**The judges, a program at a time, in order (K2-Q1, taken):**
+1. the structured unit raised and its judges (§11.5) pass;
+2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
+3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2), and each `#[repr(C)]` type's layout by rust-front's
+   mono equal to the unit's `type.layout`;
+4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
+   toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
+   fault by its class;
+5. the idiom measured on the Rust forms (§15.6), per program and per corpus;
+6. **the oracle tier** (by hand at its pin, never in the gate's other tiers): rustc 1.99.1 builds the crate at debug (overflow
+   checks on) and at release for the pinned musl target, both runs equal to ci's; rustfmt and clippy at the same pin counted.
+
+Until G1-G7 land, judges 1-3 and 5 run on every program and judge 4 on those whose Rust needs nothing missing; every other
+program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its evidence, counted per corpus, never passed.
+
+### 15.6 The idiom measure
+
+- **At check time, on the Rust forms (exact, Arbace's):** per program and per corpus, the functions by rung (S, V, U, D,
+  refused) and their operations; the **unsafe share** (operations inside `unsafe` blocks over all, and `unsafe fn`s over all
+  functions); the **raw-pointer share** (expressions whose type is a raw pointer, and raw-pointer parameters, locals and statics
+  over all); `static mut`s over statics; `as` casts; labelled blocks and loops made for goto; dispatch loops. These are the
+  measures of c2rust's successors (Laertes, CRustS: the unsafe ratio by functions and by lines) and CRS15's "share of `unsafe`
+  and raw pointers".
+- **rustfmt and clippy are host tools**: the oracle tier only (**K2-Q10, taken**: pin Alpine's rustfmt and clippy 1.99.1 apks
+  beside rustc's in `tools/rsdump/rustc-apks.sha256`, by hand). There is no Arbace rustfmt; repr/rust's printer follows
+  rustfmt's layout where its SPEC says so, and the oracle tier's `rustfmt --check` count is the measure of the rest. An
+  Arbace-side lint census at check time counts a few of rustc's and clippy's rules on the forms (an `unsafe` block with no
+  unsafe operation, a cast to the same type, an unused label, `0 as *const T`, a needless `return`, a reference to a `static
+  mut`), recorded beside clippy's counts and never claimed equal to them.
+
+### 15.7 What c2r shares with CR4b, and the move
+
+Both raisers read the same unit and decide the same facts. What is target-neutral:
+
+- the unit's accessors (census's `attrs`, `regions`, `results`, `operands`, `oname`, `un`, `walk`, `uses`, `producers`; cgo's
+  `op-res`, `op-nm`, `op-args`, `region-ops`, `ops-of`: today two copies);
+- the ladder's analysis: `place-fate` and `fate-cause` (the escape rule), `local-objects`, `ptr-param-shape`, `c-blocks`,
+  `goto-into-block?`, `jump-out-of-stmt-expr?`, `setjmp-names`, `frame-builtins`, `pure-builtin?`, `has-union?`, `wide?`, the
+  statics' classes (census's `sclass`) and the call-graph fixpoint, with the target's causes as data (Go makes a variadic
+  definition machine, Rust does not; Rust admits a union value to S);
+- the C side of the printing: the checker's sizes and layouts (`ctype`, `csize`, `calign`, `rec-of`, the member offsets of
+  `agg-info`), the bit-field arithmetic (`bit-unit`, `bits-mask`), constant folding at a width (`wrap-int`, `fold-int`,
+  `fold-float`, `lit-of`), the default argument promotions (`promoted`), string literals' bytes (`arbace.c.build`'s
+  `string-units`, `units->bytes`, public by CR4b-Q13), the static initializers (`init-expr`, `const-init?`, `zero-init?`), ci's
+  order of evaluation (`seqv`, `stable-past?`, `bound-in-order`, `evaluated-walk`), and the control analyses (`label-of`,
+  `terminating?`, `has-break?`, the switch's case grouping, `goto-pass`, `hoist-decls`).
+
+What is not shared: Go's and Rust's types and names, crt's accessors and wide values, the adapters, the frames (CR4b-Q10's
+`fn-frames`: c2r's memory is Rust's).
+
+**The move (K2-Q11, taken), after CR4b's live slices merge, never under them:**
+1. A namespace `arbace.kernel.cfacts` (`arbace/kernel/cfacts.ae`) takes census's accessors and facts, census requiring it; the
+   judge: census's rows and totals on its four lists unchanged. One commit.
+2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
+   and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
+3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
+   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's.
+
+### 15.8 The proof and the sample
+
+- **The sample of slice 2** is CR4b's `test/core/kernel/cgo-sample.txt` (c-sample.c, cstruct-cases.c by path, and the 23
+  programs), so c2r's and CR4b's rows compare program by program; its torture-execute part (20021127-1, 20000113-1, 20000112-1
+  and the mirror's 20030913-1, 20030125-1, 20101011-1) first. Judges §15.5's 1 to 5.
+- **Slice 3**: torture-execute whole through c2r on the hosted target, each test by its own verdict as `bin/ci check` judges it
+  (abort or exit 0), every non-pass in a class of `test/core/c2r-divergences.edn` (`c2r-judge-gap`, `c2r-wide`, `c2r-setjmp`,
+  `c2r-asm`, `c2r-vla`, `c2r-address`, `c2r-bounds` for a Rust bounds check where C read past an array, each with its evidence);
+  the VM's share light, the whole list the main host's (`bin/core-kernel c2r` over C's `c_list` for torture-execute).
+- **Determinism**: c2r twice on the same unit gives the same Rust forms and the same printed bytes; rust-front's route twice
+  the same module.
+- **The idiom per corpus**: §15.6's counts in the record (`--record`).
+- **Negative controls** (slice 4, as CR4b's `CGO_FAULT`): a `C2R_FAULT` planted in the raiser (a `wrapping_add` printed
+  `wrapping_sub`; a branch inverted; a `wrapping_*` printed as a plain operator, caught by the overflow checks; a struct's
+  member offset changed, caught by the layout judge), each refused by the judge it names.
+
+### 15.9 Prior art
+
+- **c2rust** (Immunant, BSD-3; from memory, unverified here): C to unsafe Rust from clang's AST; every function `unsafe extern
+  "C"`, `#[no_mangle]`, raw pointers with `.offset(n as isize)`, `static mut`, types from the `libc` crate, `wrapping_*` for
+  unsigned arithmetic and plain operators for signed (debug panics where C's behaviour is undefined), a relooper for goto
+  (`current_block` states), a derive crate for bit-fields, `c_variadic` for variadic definitions, and a refactoring tool and
+  `c2rust-analyze` to lift pointers to references afterwards. Taken: the shapes (`extern "C"`, raw pointers, `repr(C)`,
+  labelled blocks and a dispatch loop), the switch as nested labelled blocks. Left: the `libc` crate, `offset` (UB out of bounds),
+  plain signed operators, the derive crate, nightly features.
+- **corrode** (Jamey Sharp, Haskell, 2016-2017, unmaintained; from memory): C to Rust from language-c's AST aiming at readable
+  unsafe Rust; it refused `goto` and much of C's control. Taken: the aim of Rust that a reader can follow; left: the refusals.
+- **Laertes and CRustS** (research on c2rust's output: removing raw pointers with the compiler's feedback, rewriting by rules)
+  define the unsafe ratios §15.6 counts. **DARPA's TRACTOR** is the context (KDS §10.2).
+- None judges each test against the C program's own run with every pin recorded and no host toolchain at check time; that is
+  §15.5's addition, at the cost G1-G7.
+
+### 15.10 Questions for the user
+
+Ruled by the user, 2026-12-16: K2-Q1 (a), rust-front judges, rustc 1.99.1 in the oracle tier only, a program the route cannot
+run classed `c2r-judge-gap` with its gap and never passed; K2-Q2 to Q12 each as recommended, as taken at 30739e161. The options
+stay below as they were put.
+
+1. **K2-Q1, the judge.** (a) rust-front's route (Arbace's own Rust: front, MIR, codegen, rsi's lowering, ci with musl) with no
+   record, std-linked, overflow checks on, as §15.5's judges 3 and 4, widened by G1-G7 (rust-front's work, not c2r's); rustc
+   1.99.1 the oracle tier's second check; (b) rustc at check time (refused by CLAUDE.md unless the user rules otherwise); (c) no
+   run at check time: rust-front's front accepts the text and repr/rust's round trip holds, runs only in the oracle tier;
+   (d) c2r restricted to what rust-front runs today (plain operators under overflow checks off, no statics). *Recommended and
+   taken: (a)*, with (c)'s judges before the run and each program the route cannot run yet classed by its gap. (d) leaves out
+   what C programs use throughout, statics and string literals (G2), and makes the Rust's arithmetic a build flag's meaning.
+2. **K2-Q2, core's bodies at check time (G1).** (a) c2r's closed vocabulary of core exported once from core's sources by
+   rust-front's own pipeline (lib-unit's `export` at a committed key list, `test/core/k2/c2r-core-keys.txt`), each body judged
+   once against rustc's built MIR in the oracle tier and packed, then read at check time with no record; (b) a record per
+   program from rustc (rustc at every change of c2r: (b) of Q1 in disguise); (c) `c2r_rt` re-implementing the vocabulary without
+   core (not possible for `wrapping_*` on 64 and 128 bits without overflow-free operators). *Recommended and taken: (a).*
+3. **K2-Q3, arithmetic.** (a) `wrapping_*` for every C operation that can overflow, `as` for conversions, judged with overflow
+   checks on; (b) plain operators, `-C overflow-checks=off` a build contract of the output; (c) `core::num::Wrapping<T>` values.
+   *Recommended and taken: (a)*: the Rust means C's under any profile, and the judge catches a missed operator (probe r03).
+4. **K2-Q4, the fallback.** (a) The dispatch tier D inside the structured printer, and classed refusals for setjmp, non-empty
+   asm, frame builtins, VLAs and the wide types; (b) a flat-dialect Rust emitter (§12's table with a Rust template set, CRS18's
+   "one more template set"): every refused function printed mechanically over a byte-array frame; (c) a machine tier through
+   ci's call path, as CR4b's: impossible, c2r's Rust runs natively. *Recommended and taken: (a)*; (b) if the classes of slice 3
+   ask for it.
+5. **K2-Q5, memory.** (a) Rust's own: Rust locals and statics, musl's heap, addresses not ci's (`c2r-address` classed); (b) one
+   `static mut` arena holding every C object at ci's offsets, read and written by address, as crt: exact addresses, no Rust
+   objects at all. *Recommended and taken: (a)*: (b) is cf2g in Rust's syntax and no rung above it could exist.
+6. **K2-Q6, libc.** (a) musl, declared in `unsafe extern "C"` blocks from the unit's declarations, linked by ci at check time and
+   natively in the oracle tier; (b) the `libc` crate's declarations (a dependency, the same musl); (c) a Rust libc (printf in
+   Rust, cxgo's way). *Recommended and taken: (a)*: the runs equal ci's by construction (measured: q03's printf).
+7. **K2-Q7, the program's shape.** (a) `#![no_std]`, `#![no_main]`, C's `main` as `extern "C"`, a panic handler calling musl's
+   abort; (b) std's `fn main` and `std::process::exit` (needs rsi's lowered std at check time, the main host's runtime, hours to
+   build). *Recommended and taken: (a)*: measured to run (p01, p15), and the kernel's shape.
+8. **K2-Q8, a safe rung in K2.** (a) S as §15.2 defines it (census's P3 facts, no new analysis: a function with nothing unsafe
+   is printed without `unsafe`), and the reference rungs after slice 3; (b) KDS7 (a) to the letter: every function unsafe until
+   K8. *Recommended and taken: (a)*: it proves no safety beyond what the operations show, which is KDS7's line, and the unsafe
+   share then means what it says.
+9. **K2-Q9, where ci and Rust differ on undefined behaviour.** (a) `c2r_rt` helpers that do what ci does (SIGFPE on division by
+   zero and MIN / -1, cvttsd2si's float to integer, SIGSEGV on a null call); (b) Rust's own (`wrapping_div`'s panic, `as`'s
+   saturation), each difference classed. *Recommended and taken: (a)*: the judge is ci's run, as CR4b's (§14.3).
+10. **K2-Q10, the idiom tools.** (a) rustfmt and clippy 1.99.1 pinned beside rustc for the oracle tier, and the Arbace-side
+    census and lint counts at check time (§15.6); (b) the oracle tier only, nothing at check time. *Recommended and taken: (a).*
+11. **K2-Q11, the factoring.** (a) `arbace.kernel.cfacts` after CR4b's live slices merge, in §15.7's three steps, each judged by
+    census's and cgo's outputs unchanged, c2r reading census's public `census` until then; (b) c2r copies what it needs; (c) c2r
+    reads cgo's private functions through their vars. *Recommended and taken: (a).*
+12. **K2-Q12, c2r's place.** (a) `arbace.kernel.c2r` beside `arbace.kernel.cgo` (D2's core passes), its verbs in
+    `bin/core-kernel` (`c2r-sample`, `c2r`) and its records under `test/core/`; (b) KDS10 (a)'s `arbace/c2r/` and `bin/c2r`.
+    *Recommended and taken: (a)*: D2 made c2r a core pass after KDS10; a `bin/c2r` for the kernel demo can be a thin alias later.

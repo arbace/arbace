@@ -3689,6 +3689,19 @@
   (swap! *facts* (fn [fs] (let [i (last (keep-indexed (fn [i f] (when (and (= (:span f) (:span e)) (= (:kind f) (get kind-names (:kind e)))) i)) fs))]
                             (if (and i (seq (:adj (nth fs i)))) (update-in fs [i :adj] pop) fs)))))
 
+(defn- array-ptr-cast!
+  "K2 (G3): check_ref_cast's array-pointer cast, a reference to an array cast to a raw pointer to its element at the same
+  mutability or less (`b\"hello\\0\" as *const u8`, c2r's string literal), when the cast is no coercion: the operand coerced to
+  a raw pointer to the array at the reference's mutability (Deref, Borrow(RawPtr)), the element and the pointee equated; THIR
+  makes the cast of a reference operand PointerCoercion(ArrayToPointer, AsCast) (build's :cast)"
+  [x from to]
+  (let [f (shallow from) t (shallow to)]
+    (when (and (= :ref (first f)) (= :ptr (first t)) (= :array (first (shallow (nth f 3)))) (or (nth f 2) (not (second t))))
+      (let [arr (shallow (nth f 3)) sn (snapshot)]
+        (if (coerce! x from [:ptr (boolean (nth f 2)) arr])
+          (unify (second arr) (last t))
+          (rollback! sn))))))
+
 (defn- check-casts!
   "check_casts' try_coercion_cast: a reference cast to a raw pointer, a function item or non-capturing closure to a fn
   pointer, `&mut` to `&`: the coercion's adjustments on the operand"
@@ -3724,7 +3737,7 @@
                 ;; the struct's Unsize: `Rc::new(Foo([1u8, 2, 3])) as Rc<Foo<[u8]>>`, arbitrary_self_types_unsized_struct.rs)
                 (and (= :adt (first f)) (= :adt (first t)) (= (second f) (second t)) (#{"alloc::boxed::Box" "alloc::rc::Rc" "alloc::sync::Arc"} (second f))
                      (struct-tail-unsize? (shallow (first (nth f 2))) (shallow (first (nth t 2))))))
-        (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn)))))))
+        (let [sn (snapshot)] (when-not (coerce! x from to) (rollback! sn) (array-ptr-cast! x from to)))))))
 
 (defn- fix-scalar-builtins!
   "writeback's fix_scalar_builtin_expr: an operator both of whose operands ended scalar is builtin, its by-reference
@@ -3782,7 +3795,7 @@
           (let [sig (erase (c/fn-sig (:id d)))
                 env (atom {})
                 _ (doseq [l (ty-consts (concat (map :ty (:params n)) [(:output n)]))] (anon-const! l false))]
-            (doseq [[p t] (map vector (:params n) (:inputs sig))] (check-pat (:pat p) t env :none))
+            (doseq [[p t] (map vector (:params n) (c/body-inputs n sig))] (check-pat (:pat p) t env :none))
             ;; a return-position `impl Trait` defined here: inside its defining body a hidden type variable, its bounds
             ;; obligations on it (replace_opaque_types_with_inference_vars)
             ;; (queue 600, C6: an opaque type inside the output too, each its own variable: addr2line's find_frames'
