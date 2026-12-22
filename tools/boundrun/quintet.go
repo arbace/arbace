@@ -359,6 +359,15 @@ func (q *quintet) controls() bool {
 	r := caught(func() { q.hs.Lift("boundrun", s64, &hs.Thunk{L: &hs.Lambda{Name: "a control's"}}) })
 	_, internal := r.(*corebound.Internal)
 	row("not-forced", internal, fmt.Sprintf("a value not evaluated given to a lift: %v", r))
+	// one object of Haskell's or two (T19): a mutable one is itself in a box made again; the constructors of a scalar, of nothing, are
+	// shared as the compiler likes and are no object
+	c1, _ := q.callHs("hs_new", 1)
+	c2, _ := q.callHs("hs_new", 1)
+	box := hs.Whnf(c1.(*hs.Held).V).(*hs.Con)
+	same := func(x, y hs.Value) bool { return q.hs.Same(&hs.Held{V: x}, &hs.Held{V: y}) }
+	five, none := &hs.Con{DC: box.DC, F: []hs.Value{int64(5)}}, &hs.Con{DC: box.DC}
+	row("one-object", same(box, box) && same(box, &hs.Con{DC: box.DC, F: box.F}) && !same(box, c2.(*hs.Held).V) && !same(five, five) && !same(none, none),
+		"a counter and its box made again one, two counters two, a scalar's or an empty constructor none")
 	// what another world holds and lets go: a resource of Haskell's by its object, a function by its reference
 	q.callHs("hs_new", 1) // the export's own root, before the count
 	live := q.m.HeldLive()

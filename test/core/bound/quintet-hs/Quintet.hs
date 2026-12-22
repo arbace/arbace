@@ -289,7 +289,7 @@ foreign import prim "bound.py_div2" py_div2# :: Prim
 py_div2 :: Int -> Int -> IO (Int, String)
 py_div2 = imported py_div2#
 foreign import prim "bound.ml_swap2" ml_swap2# :: Prim
-ml_swap2 :: (Int -> IO (Int, Int)) -> IO (Int -> IO (Int, Int))
+ml_swap2 :: (Int -> IO (Int, Int), Int) -> IO (Int -> IO (Int, Int))
 ml_swap2 = imported ml_swap2#
 foreign import prim "bound.scm_u64" scm_u64# :: Prim
 scm_u64 :: Word -> IO Word
@@ -468,7 +468,7 @@ rows = do
       v2 = Mix { mN = 0, mX = -1 / 0, mC = '\x1f5ff', mO = Just "", mR = Left "abc", mE = Red, mP = Point 3 9, mL = [] }
   mapM_ (\f -> row (f v1) >> row (f v2)) [ml_mix, scm_mix, js_mix, py_mix]
   row (mapM (\f -> f (-7) 2) [ml_div2, scm_div2, js_div2, py_div2])
-  row (do { g <- ml_swap2 (\x -> pure (x, x + 1)); g 5 })
+  row (do { g <- ml_swap2 (\x -> pure (x, x + 1), 2); g 5 })
   row (mapM ml_opt2 [Nothing, Just Nothing, Just (Just 1)])
   row (mapM ml_unit [Left (), Right Nothing, Right (Just ())])
   -- their edges

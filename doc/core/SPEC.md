@@ -26210,6 +26210,37 @@ everywhere.
   `string` and `(list char)`: a `String` keeps a lone surrogate, a `char` never does, so one type would have two rules.
 - *Recommended: (a)*, until a program needs it.
 
+### 36.30 As built (cr8-hstypes-1222, 2026-12-22, amd64, stage 0)
+
+- **The edge** (`Bound.hs`): `Edge`'s three methods have defaults from `Generic` (`Shape`, `Cases`, `Fields`), and instances for `Word64`,
+  `Word`, `Float`, `Char`, `Maybe`, `Either` and `()`. `leave` masks the call and the reading of its result (`boundary.unmade`).
+- **The world** (`coreworlds/haskell.ae`): the new types' lift and lower; `Same`; `Start` asks every import (`Import.As`). hsi is unchanged,
+  so its key does not move. **corebound**: `Import.As`, `Identity`, a `u64` at a flat world. **OCaml's world**: `(tuple [])` is unit.
+- **The kernel** (`arbace.kernel.bound`): the refusals that remain; a drop known from a handle inside a type; an import inside another
+  value a problem; `:As` in the generated unit. No operation's attribute or trap text changed: the dialect stays at version 8.
+- **The program**: `quintet`, extended from 102 rows to 149: 48 for one (`ml_half_wrong`, an import at a wrong type found at its first use, now a start
+  control). One record, with a `u64`, an `f32`, a `char`, an option, a result, an enum, a record and a list of options in it, goes from
+  Haskell to OCaml, Scheme, JavaScript and Python and from each into Haskell's `hs_mix` and back; the edges of each type; handles inside
+  a record's option, list and result, both ways, with a trap in the middle; C with `u64`. The rows were written before the first run. Two differed
+  from it, in the number of a handle's cell (one also in a String's quotes), and were derived again from the free list's order: the last freed is taken first.
+- **Controls.** Static: `quintet-chars` (in `quintet-option`'s place), `quintet-tuple`, `quintet-results`, `quintet-inner-import`. At the start: `hs-wrong-field` (two
+  fields of an import's record the other way round), `hs-wrong-case` (an enum a case longer), `hs-recursive`. Runtime: `one-object`.
+- `bin/core-kernel bound-sample quintet`: both runs the expectation's, status 3, 0 fallbacks, no handle live, no call in flight, every control found: 115 s, the
+  build kept, a queue's wait included. `bin/core-kernel bound`: 120 judged, 0 failed.
+- **Mutants**: 18 of the worlds in Go, 10 of the edge. Caught: a result's tag, at the lift and the lower; some for none; an enum's case; a record's two fields
+  swapped, at the lift and the lower; two results swapped; a surrogate let through; a signalling NaN let through; a `u64`'s top bit; a `u64` at C not converted; the
+  handles of a failed reading kept; one object twice not seen, or two equal scalars called one; an object of Haskell's own not held; an import not asked at the
+  start; several results' text; OCaml's unit a block. Of the edge: an option's value, or a record's carrier, not settled; `Either`'s tags; fields put, or
+  named, in the other order; a case off by one; the handles kept; no mask; no window for the waiting exception. One is equivalent: a single
+  field not forced, which the forcing of the whole carrier does right after. Three had survived a first round (two equal scalars, the results' text
+  inside a tuple, OCaml's unit), and got `one-object`, `ml_swap2`'s tuple and `ml_unit`'s look at its unit.
+- **Refused by GHC**, tried by hand with the pinned one, no control in the tree: a constructor with a value beside another, a constructor of unnamed fields, a
+  data type of no constructors, each by its name.
+- **Not established**: Haskell's side compiled (`bound-build --compiled` has no quintet: it stays on the evaluator); arm64; the cost of `Generic` a value;
+  an exception between a call's return and the program's own binding of the value (CR8-H17's last line); duo, trio and quartet run again
+  over the changed `managed.ae` and OCaml world.
+- **Not built**: an `f32` or a `char` at C; a variant whose cases hold values (no interface type); (CR8-H18)'s list.
+
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
 A new section number, §37; main renumbers it if another branch takes it. bin/core-kernel had gained verbs that no gate step

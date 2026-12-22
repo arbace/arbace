@@ -99,11 +99,14 @@ let () = register "ml_held" (fun h x -> h.f x)
 (* the types of doc/core/SPEC.md §36.28, each through a function of Haskell's *)
 let () = register "ml_mix" (fun (v : mix) -> let w = hs_mix v in { w with n = w.n + 1 })
 let () = register "ml_div2" (fun a b -> let (q, r) = hs_divmod a b in (10 * q + r, "o"))
-let () = register "ml_swap2" (fun (g : int -> int * int) -> (fun x -> let (a, b) = g x in (b, a)))
+let () = register "ml_swap2" (fun ((g, k) : (int -> int * int) * int) -> (fun x -> let (a, b) = g x in (b, a + k)))
 let () = register "ml_f32" (fun x -> hs_f32 x /. 3.)
 let () = register "ml_char" (fun c -> hs_char c + 1)
 let () = register "ml_opt2" (fun o -> hs_opt2 o)
-let () = register "ml_unit" (fun r -> hs_unit r)
+(* a unit that is one: the constant 0 *)
+let unit_of (u : unit) = match (magic u : int) with 0 -> () | _ -> exit 9
+let () = register "ml_unit" (fun (r : (unit option, unit) result) ->
+  (match r with Error u -> unit_of u | Ok (Some u) -> unit_of u | Ok None -> ()); hs_unit r)
 
 (* a resource whose drops are counted: chips handed out and lent in a record, an option, a list, a result *)
 type chip = { k : int }
