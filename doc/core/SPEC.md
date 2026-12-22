@@ -26636,7 +26636,8 @@ call site's shape B6 does not take: a lambda's implementation of another kind, a
 `bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...]`: the programs are test/bytecode's four (Hello, T2,
 Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test/bytecode/expected.edn), and the fixtures of
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
-the world uninitialized across a branch), whose results the JVMS states (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
+the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites), whose results the JVMS
+states (kw's the sites' own fallback meaning) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
 one; each judge's line says whether it agrees, and a judge's own failure is named, not counted.
@@ -26649,6 +26650,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-range` | a range one block short: its last block outside its prompt | hello | `NullPointerException` |
 | `jvm-switch-default` | `jvm.switch`'s default dropped | plain49 (`switch (4)`, its default) | `no case` |
 | `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge (a handler's block) | mon | `IllegalMonitorStateException` |
+| `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0
 
@@ -26681,7 +26683,9 @@ runner on t2 (`--skip-judges jvm:t2`) and names b2j's refusal. Both are the judg
 - **CRS23-A10-B6: invokedynamic.** (a) By its bootstrap, lowered: StringConcatFactory's two (a StringBuilder's appends, the constants
   as String.valueOf gives them), LambdaMetafactory's metafactory (an `obj.closure` of a lambda class the unit declares, its region
   adapting the arguments and the result as LambdaMetafactory does), ObjectMethods' toString, hashCode and equals (the record's fields by
-  their getters), SwitchBootstraps' typeSwitch (class, String and Integer labels); another refused by name (**built**); (b) linked at
+  their getters), SwitchBootstraps' typeSwitch (class, String and Integer labels), and the frozen Arbace compiler's two (KeywordInvokeSite's `RT.get(target,
+  k)` and ReflectorCallSite's Reflector call by its kind, every path of their fallbacks and links the same meaning, as the JVM crop's
+  runner takes them); another refused by name (**built**); (b) linked at
   run time by the bootstrap's method handle. jrt's method handles do not reach the core's classes. Recommendation: (a), a bootstrap at a
   time, as the corpora ask.
 - **CRS23-A10-B7: an enum's constructors.** (a) Declared without the name and the ordinal, which javaklass gives an enum's constructor
@@ -26700,6 +26704,7 @@ Two measures over the frozen jar (arbace-for-java-26-v4.jar, test/oracle/frozen-
 - **Called** (`--jar-calls JAR`): test/core/kernel/jvm_eval/jar-calls.edn's static methods of plain arguments and results
   (Murmur3's, Util's, Numbers', asm Type's), each at a corner, called on the core: the listed classes with their nested ones renamed
   `a10/NAME` (beside the executable's own classes of those names), lowered, loaded and called by reflection, one line a case. The
-  same cases as a Java program (`--jar-calls-java OUT`, JarCalls.java) run by the JVM with the jar give the answers; committed as
-  jar-calls-jvm.txt there, the run is judged line for line against them. A count of lowered methods says nothing of their meaning;
+  same cases as a Java program (`--jar-calls-java OUT`, JarCalls.java) run by the JVM with the jar give the answers, committed as
+  jar-calls-jvm.txt there (java 26, `-Xverify:all`, on the main host 2026-12-22: byte for byte the core's 102 lines); the run is
+  judged line for line against them, and the control `jvm-jar-calls` must fail by its case. A count of lowered methods says nothing of their meaning;
   this does.

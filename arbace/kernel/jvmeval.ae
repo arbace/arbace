@@ -499,6 +499,46 @@
                   (if! (test i (nth labels i)) #(term 'scf.yield [(iconst i)]) #(term 'scf.yield [(chain (inc i))]))))]
     (if! (emit 'obj.eq [o (null)]) #(term 'scf.yield [(iconst -1)]) #(term 'scf.yield [(chain 0)]))))
 
+(defn- string-arg [[h x]] (if (= h :string) x (refuse :indy "a static argument " (pr-str h) " where a string")))
+
+(defn- keyword-site!
+  "KeywordInvokeSite's (k target): every path of its fallback and its links gives RT.get(target, k), k the keyword of the static
+  arguments (a name, or a namespace and a name)."
+  [bargs vs]
+  (let [[a1 a2 :as ss] (map string-arg bargs)
+        kw (call (if (= 2 (count ss)) [(sconst a1) (sconst a2)] [(null) (sconst a1)])
+                 "arbace.lang.RT/keyword" "(Ljava/lang/String;Ljava/lang/String;)Larbace/lang/Keyword;" :static)]
+    (call [(first vs) kw] "arbace.lang.RT/get" "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" :static)))
+
+(defn- reflector-site!
+  "ReflectorCallSite's reflective call (the static arguments: member, owner, site's kind) by Reflector, its fallback's path
+  (BytecodeCode's reflectorSite): 0 an instance method (of the owner's class when one is named), 1 a no-argument member, 2 a
+  field, 3 a static method, else a constructor; the arguments in their boxes, as Object[]."
+  [desc bargs ps vs]
+  (let [[member owner] (map string-arg (take 2 bargs))
+        [h site] (nth bargs 2)
+        _ (when-not (= h :int) (refuse :indy "ReflectorCallSite's site " (pr-str h)))
+        [_ r] (parse-desc desc)
+        _ (when-not (#{\L \[} (first r)) (refuse :indy "ReflectorCallSite of the result " r))
+        owner (when-not (= "" owner) owner)
+        boxed (mapv (fn [v d] (to-box v d)) vs ps)
+        arr (fn [xs] (let [ar (emit 'obj.array-new [(iconst (count xs))] :attrs {:class "java.lang.Object" :dims 1})]
+                       (doseq [[i x] (map-indexed vector xs)] (emit 'obj.array-set [ar (iconst i) x]))
+                       ar))
+        cls (fn [] (call [(sconst owner)] "arbace.lang.RT/classForName" "(Ljava/lang/String;)Ljava/lang/Class;" :static))
+        flag (fn [b] (emit 'core.const [] :attrs {:datum (str b)}))
+        o "Ljava/lang/Object;" st "Ljava/lang/String;" oa "[Ljava/lang/Object;"]
+    (case (long site)
+      0 (if owner
+          (call [(first boxed) (sconst owner) (sconst member) (arr (rest boxed))] "arbace.lang.Reflector/invokeInstanceMethodOfClass"
+                (str "(" o st st oa ")" o) :static)
+          (call [(first boxed) (sconst member) (arr (rest boxed))] "arbace.lang.Reflector/invokeInstanceMethod"
+                (str "(" o st oa ")" o) :static))
+      1 (call [(first boxed) (sconst member) (flag false)] "arbace.lang.Reflector/invokeNoArgInstanceMember" (str "(" o st "Z)" o) :static)
+      2 (call [(first boxed) (sconst member) (flag true)] "arbace.lang.Reflector/invokeNoArgInstanceMember" (str "(" o st "Z)" o) :static)
+      3 (call [(cls) (sconst member) (arr boxed)] "arbace.lang.Reflector/invokeStaticMethod" (str "(Ljava/lang/Class;" st oa ")" o) :static)
+      (call [(cls) (arr boxed)] "arbace.lang.Reflector/invokeConstructor" (str "(Ljava/lang/Class;" oa ")" o) :static))))
+
 (defn- call-site!
   [a vs]
   (let [[[_ _ [_ bowner bname]] bargs] (bsm (:bootstrap a))
@@ -520,6 +560,14 @@
       "java/lang/runtime/SwitchBootstraps.typeSwitch"
       (do (count! "jvm.call-site typeSwitch" :lowered)
           (type-switch! bargs vs))
+      ;; the frozen Arbace compiler's own sites (arbace-for-java-26-v4's arbace.lang, as the JVM crop's runner takes them:
+      ;; BytecodeCode's kinds 8 and 9); their caches are the JVM's speed alone, every path the meaning below
+      "arbace/lang/KeywordInvokeSite.bootstrap"
+      (do (count! "jvm.call-site KeywordInvokeSite" :lowered)
+          (keyword-site! bargs vs))
+      "arbace/lang/ReflectorCallSite.bootstrap"
+      (do (count! "jvm.call-site ReflectorCallSite" :lowered)
+          (reflector-site! (:desc a) bargs ps vs))
       (refuse (str "jvm.call-site " (subs b (inc (.lastIndexOf b "/")))) "an invokedynamic of the bootstrap " b))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -791,7 +839,8 @@
    "jsr" {:classes ["J"] :entry ["J" "f" [Integer/TYPE] [(int 5)]]}
    "mon" {:fixture "mon.ae" :entry ["Mon" "run" [] []]}
    "locals" {:fixture "mon.ae" :entry ["Mon" "locals" [] []]}
-   "uninit" {:fixture "mon.ae" :entry ["Mon" "uninit" [Integer/TYPE] [(int 1)]]}})
+   "uninit" {:fixture "mon.ae" :entry ["Mon" "uninit" [Integer/TYPE] [(int 1)]]}
+   "kw" {:fixture "kw.ae" :entry ["Kw" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -977,7 +1026,8 @@
                             (let [x (.getCause e)] (str "throws " (.getName (class x)) ": " (.getMessage x))))
                           (catch Throwable x (str "fails " (.getName (class x)) ": " (.getMessage x)
                                                   (when-let [c (.getCause x)] (str " (cause " (.getName (class c)) ": " (.getMessage c) ")")))))]
-               (str i " " c "." m " " d " => " r)))
+               ;; the control jvm-jar-calls: case 37's line changed, which the judge must name
+               (str i " " c "." m " " d " => " r (when (and (= i 37) (ctl? "jvm-jar-calls")) " (control)"))))
            cases))))
 
 (defn- java-lit

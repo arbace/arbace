@@ -10,7 +10,7 @@
 # family of the unit's operations lowered and refused by name.
 #   DIR       test/bytecode's class files (default test/bytecode/classes, made by bin/repr-jvm corpus make bytecode-check when
 #             absent, checked against test/jvm/bytecode-classes.sha256)
-#   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit)
+#   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit,kw)
 #   R:P       a judge not run on a program (default jvm:t2: stage 0's JVM crop runner exhausts its memory on T2, a 2.5 GB
 #             array of a NoSuchMethodException's trace snapshot, SPEC.md §49.4); its line says so
 #   --write-classes PROGRAM OUT   only PROGRAM's class files written to the directory OUT (a fixture's assembled), for the JDK's
@@ -18,7 +18,8 @@
 #   --jar-lower JAR SHARD N OUT   JAR's class files of index SHARD modulo N (their names sorted) lowered, nothing evaluated:
 #             each method lowered or refused, by reason, with the families' counts, to OUT (an edn map; SPEC.md §49.6)
 #   --jar-calls JAR   test/core/kernel/jvm_eval/jar-calls.edn's static methods of JAR (the frozen jar) called on the core,
-#             one line a case; judged line for line against jar-calls-jvm.txt there (the JVM's answers) when it exists
+#             one line a case; judged line for line against jar-calls-jvm.txt there (the JVM's answers, java 26 with the jar),
+#             then the control jvm-jar-calls (case 37's line changed) must fail by that case (not with --no-controls)
 #   --jar-calls-java OUT   the same cases as a Java program, OUT (JarCalls.java), for the JVM on the main host
 # Work in a new directory of TMPDIR, removed at exit when all passed, kept (and named) on a failure. Exit 1 on a failure.
 set -uo pipefail
@@ -26,7 +27,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
-classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit judges=1 ctls=1 skips=jvm:t2
+classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw judges=1 ctls=1 skips=jvm:t2
 while [ $# -gt 0 ]; do
   case $1 in
     --classes) classes=$2; shift 2 ;;
@@ -49,16 +50,33 @@ quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Box
 case ${only[0]:-} in
   jar-lower|jar-calls-java) arbace_tool -m arbace.kernel.jvmeval "${only[0]}" "$root" "${only[@]:1}" 2> >(quiet); exit $? ;;
   jar-calls)
+    # judged line for line against the JVM's answers; then the control jvm-jar-calls (one case's line changed) must fail by
+    # that case
     want=$root/test/core/kernel/jvm_eval/jar-calls-jvm.txt
-    got=$(arbace_tool -m arbace.kernel.jvmeval jar-calls "$root" "${only[1]}" 2> >(quiet)); rc=$?
-    printf '%s\n' "$got"
-    [ $rc = 0 ] || { echo "jvm-eval: jar-calls exited $rc" >&2; exit 1; }
-    if [ -f "$want" ]; then
-      d=$(diff <(cat "$want") <(printf '%s\n' "$got")) && { echo "jvm-eval: jar-calls: $(wc -l < "$want") cases as the JVM answers"; exit 0; }
-      printf '%s\n' "$d" | head -40 >&2
-      echo "jvm-eval: jar-calls: $(printf '%s\n' "$d" | grep -c '^>') cases differ from the JVM's answers" >&2; exit 1
+    judge() {  # judge OUT: 0 when OUT is the JVM's answers; else the differing cases named
+      local d; d=$(diff "$want" "$1") && return 0
+      printf '%s\n' "$d" | grep '^[<>]' | head -20 >&2
+      echo "jvm-eval: jar-calls: cases differ from the JVM's: $(printf '%s\n' "$d" | sed -n 's/^> \([0-9]*\) .*/\1/p' | tr '\n' ' ')" >&2
+      return 1
+    }
+    w=$(mktemp -d "${TMPDIR:-/tmp}/jvm-eval-calls.XXXXXX")
+    arbace_tool -m arbace.kernel.jvmeval jar-calls "$root" "${only[1]}" > "$w/core" 2> >(quiet); rc=$?
+    cat "$w/core"
+    [ $rc = 0 ] || { echo "jvm-eval: jar-calls exited $rc (work kept: $w)" >&2; exit 1; }
+    [ -f "$want" ] || { echo "jvm-eval: jar-calls: no jar-calls-jvm.txt, not judged"; rm -rf "$w"; exit 0; }
+    judge "$w/core" || { echo "jvm-eval: jar-calls: FAIL (work kept: $w)" >&2; exit 1; }
+    echo "jvm-eval: jar-calls: $(wc -l < "$want") cases as the JVM answers them"
+    if [ $ctls = 1 ]; then
+      ARBACE_CORE_CONTROL=jvm-jar-calls arbace_tool -m arbace.kernel.jvmeval jar-calls "$root" "${only[1]}" > "$w/ctl" 2> >(quiet)
+      if judge "$w/ctl" 2> "$w/ctl.err"; then
+        echo "jvm-eval: control jvm-jar-calls: FAIL (the changed line passed; work kept: $w)" >&2; exit 1
+      elif grep -q 'differ from the JVM.s: 37 $' "$w/ctl.err"; then
+        echo "jvm-eval: control jvm-jar-calls: refused by its case (37)"
+      else
+        cat "$w/ctl.err" >&2; echo "jvm-eval: control jvm-jar-calls: FAIL (not by case 37; work kept: $w)" >&2; exit 1
+      fi
     fi
-    echo "jvm-eval: jar-calls: no jar-calls-jvm.txt yet, not judged"; exit 0 ;;
+    rm -rf "$w"; exit 0 ;;
 esac
 if [ -n "${write[*]:-}" ]; then
   arbace_tool -m arbace.kernel.jvmeval classes "$root" "$classes" "${write[0]}" "${write[1]}" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' >&2)
