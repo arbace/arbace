@@ -15939,6 +15939,19 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
   mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
 
+### 28.12 As built: Go's remaining refused rows (2026-12-22, branch go-refused-1222)
+
+From 682e39015, the rows §28.11's run left refused (11) and the initializers it left to goi; one commit a class.
+
+- **generic: a generic method's instance as a value** (genmeth2, go1.27: `(&T{}).m[int]()`). The lowering wrote
+  `core.fn-ref {:go :inst}` of no `:fn`, its receiver expression inside the form and not an operand. It now lowers
+  `(inst (.-m x) T ...)` as the method value of a non-generic method is lowered, `obj.closure {:method m :bound true}` of
+  x's value, with the checker's `:targs`; the evaluator gives goi's builder the selection with the unit's `:targs`, never
+  the checked selection's (which would decide the instance by position), and refuses a generic method's value with none
+  (`targs`). Fixture: go_generic_sample's `func (s *Stack[T]) Each[U any](f func(T) U) []U` taken as `st.Each[int]`;
+  control: its `:targs` removed (main refused by name, `targs`); the mutants (the lowering's case removed: main refused,
+  `generic`; the unit's `:targs` not given: Each's build fails, the type parameter U uninstantiated) caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
