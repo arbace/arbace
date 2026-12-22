@@ -29,7 +29,8 @@
 //	boundrun duo CORE MODE [--facts FILE] [--controls]
 //	                                    the program test/core/bound/duo.core (doc/core/SPEC.md §36.9), Scheme and OCaml calling
 //	                                    each other, C the third world (duo.go), as cross's: MODE core or composed;
-//	                                    CORE_BOUND_CONTROL=pass-escape, pass-reentry, fallback-c, fallback-scheme, fallback-ocaml
+//	                                    CORE_BOUND_CONTROL=pass-escape, pass-reentry, depth-N (the limit of
+//	                                    calls in flight), swap-args, fallback-c, fallback-scheme or fallback-ocaml
 //	boundrun duo-dump CORE OUT          its Scheme side dumped, as dump-side
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,

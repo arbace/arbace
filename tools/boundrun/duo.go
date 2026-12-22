@@ -28,6 +28,18 @@ type duo struct {
 	siForms    int
 }
 
+// swapped is the Scheme world with the first two arguments of its import ml_div in the other order, the negative control of an
+// adapter whose arguments are swapped: of one type, so no check of values can see it.
+type swapped struct{ *coreworlds.Scheme }
+
+func (s swapped) Install(j *corebound.Join, im *corebound.Import) {
+	if im.Name == "ml_div" {
+		call := im.Call
+		im.Call = func(a []any) any { return call([]any{a[1], a[0]}) }
+	}
+	s.Scheme.Install(j, im)
+}
+
 // openDuo opens the program at path, its flat world on CR3's evaluator (coreC) or on ci, and joins its worlds.
 func openDuo(path string, coreC bool) (*duo, error) {
 	raw, err := os.ReadFile(path)
@@ -41,7 +53,11 @@ func openDuo(path string, coreC bool) (*duo, error) {
 	}
 	d.x = corebound.NewDuo(w)
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
-	d.j = d.x.Join(d.s, d.o)
+	var s corebound.Managed = d.s
+	if os.Getenv("CORE_BOUND_CONTROL") == "swap-args" {
+		s = swapped{d.s}
+	}
+	d.j = d.x.Join(s, d.o)
 	return d, nil
 }
 
@@ -219,28 +235,57 @@ func (d *duo) controls() bool {
 	}
 	row("cycle-dropped", watched(func() any { return d.scheme("make_held") }, func(c any) { d.scheme("drop_held", c) }) && d.b.Live("") == 0,
 		"the same, its handle dropped: collected, no handle live")
-	// a call without the managed worlds' lock
+	// calls without the managed worlds' lock: into C, between the managed worlds, of a function crossed by reference
 	d.b.Release("boundrun", "managed/baton")
-	row("no-baton", trapHas(func() { d.x.I_c_fold(nil, 1) }, "called without lock managed/baton held"), "a call into C without the managed worlds' lock: the trap")
+	const noBaton = "called without lock managed/baton held"
+	row("no-baton-c", trapHas(func() { d.x.I_c_fold(nil, 1) }, noBaton), "a call into C without the managed worlds' lock: the trap")
+	for _, f := range [][2]string{{"scm_even", "a call into OCaml"}, {"add5", "a call of OCaml's function by its reference"}} {
+		msg := uncaught(func() { d.scheme(f[0], int64(3)) })
+		row("no-baton-"+f[0], strings.Contains(msg, noBaton), f[1]+" without it: "+msg)
+	}
 	d.b.Acquire("boundrun", "managed/baton")
-	// a call out of another OCaml domain
-	done := make(chan string, 1)
-	oi.SpawnDomain(oi.NativeFn(1, func(th *oi.Thread, a []oi.Value) oi.Value {
-		_, ex := oi.RunTry(func(fr *oi.Frame) oi.Value {
+	// a call into Scheme out of another thread of OCaml's: of another domain, of the same one
+	msg := make(chan string, 1)
+	call := oi.NativeFn(1, func(th *oi.Thread, a []oi.Value) oi.Value {
+		v, ex := oi.RunTry(func(fr *oi.Frame) oi.Value {
 			return oi.Externals["scm_even"](th, []oi.Value{oi.BoxInt(2)})
 		}, &oi.Frame{Th: th})
-		if ex == nil {
-			done <- "no trap"
+		if ex != nil {
+			msg <- oi.FormatException(ex.V)
 		} else {
-			done <- oi.FormatException(ex.V)
+			msg <- "no trap: " + oi.Describe(v)
 		}
 		return oi.Unit
-	}), func(*oi.Thread, oi.Value) {})
-	oi.Release()
-	msg := <-done
-	oi.Acquire()
-	row("other-domain", strings.Contains(msg, "the boundary has one thread"), msg)
+	})
+	for _, t := range []struct {
+		name  string
+		start func()
+	}{
+		{"other-domain", func() { oi.SpawnDomain(call, func(*oi.Thread, oi.Value) {}) }},
+		{"other-thread", func() { oi.Externals["caml_thread_new"](d.o.Th, []oi.Value{call}) }},
+	} {
+		t.start()
+		oi.Release()
+		m := <-msg
+		oi.Acquire()
+		row(t.name, strings.Contains(m, "the boundary has one thread"), m)
+	}
 	return ok
+}
+
+// uncaught is the text of the object f raises in Scheme with no handler for it.
+func uncaught(f func()) (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			u, ok := r.(*scm.Uncaught)
+			if !ok {
+				panic(r)
+			}
+			msg = scm.ConditionMessage(u.Obj)
+		}
+	}()
+	f()
+	return "no error"
 }
 
 func trapHas(f func(), want string) bool {
