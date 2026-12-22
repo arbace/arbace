@@ -2426,6 +2426,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   storage** holds what the stack's memory held (zero on a fresh stack): an uninitialized automatic
   object's value is that memory's (§13.2). **Allocated storage** is musl's `malloc` (16-byte aligned,
   musl's mallocng over `mmap`/`brk` natives), so reuse after `free` is musl's.
+- **Adjacent mappings** are one range of memory to an access: a load, a store, `memcpy` or `memset` across the end of one
+  mapping and the start of the next (`MAP_FIXED` at its end) reads and writes both, as the machine does page by page; a byte
+  of the access no mapping holds, or a read-only one for a store, traps there (the 12-22 sweep's row 21: crt's memory faulted
+  at the access's first byte, mmap-straddle-run).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs

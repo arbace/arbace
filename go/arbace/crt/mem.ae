@@ -145,13 +145,18 @@
 ^{:go/end 126} (go/method Slab "Slab is the slab holding the address a, or nil.\n" ^{:tag (* Slab)} [^{:tag (* Mem)} m ^uint64 a] (.find m a 1))
 
 
-^{:go/end 139} (go/method R "R is the bytes [a, a+n) for reading: a slice of the slab's memory.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+^{:go/end 139} (go/method R "R is the bytes [a, a+n) for reading: a slice of the slab's memory; a copy of them when adjacent slabs hold them\n(span: an access across two mappings, the 12-22 sweep's row 21).\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
   (let [s (.find m a n)]
     (when (== s nil)
       (when (== n 0)
         (return nil))
 
-      (fault a))
+      (let [b (make (slice byte) n)
+            ^int o 0]
+        (range [_ q (.span m a n false)]
+          (copy (subslice b o) q)
+          (set! o (+ o (len q))))
+        (return b)))
 
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
@@ -159,15 +164,43 @@
 
 
 ^{:go/end 152} (go/method W "W is the bytes [a, a+n) for writing.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (let [d (.w m a n)]
+    (when (and (== d nil) (!= n 0))
+      (fault a))
+
+    d))
+
+(go/method w "w is the bytes [a, a+n) for writing, nil when no writable slab holds them all.\n" ^{:tag (slice byte)} [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
   (let [s (.find m a n)]
     (when (or (== s nil) (.-RO s))
-      (when (== n 0)
-        (return nil))
-
-      (fault a))
+      (return nil))
 
     (let [o (- a (.-Base s))]
       (subslice (.-B s) o (+ o n) (+ o n)))))
+
+(go/method span "span is the pieces of [a, a+n) the adjacent slabs that hold them hold, in order (an access across two mappings, which\nthe machine makes byte by byte through its pages: the 12-22 sweep's row 21, an 8-byte store and load at the end of one\nmapping and the start of the next); it faults at the first byte no slab holds, or no writable one when w.\n" ^{:tag (slice (slice byte))} [^{:tag (* Mem)} m ^uint64 a ^uint64 n ^bool w]
+  (let [^{:tag (slice (slice byte))} out (zero (slice (slice byte)))
+        e (+ a n)
+        ^uint64 p a
+        ^uint64 nx a]
+    (when (< e a)
+      (fault a))
+
+    (for [] (< p e) (set! p nx)
+      (let [s (.find m p 1)]
+        (when (or (== s nil) (and w (.-RO s)))
+          (fault p))
+
+        (set! nx (min e (.End s)))
+        (set! out (append out (subslice (.-B s) (- p (.-Base s)) (- nx (.-Base s)))))))
+
+    out))
+
+(go/method put "put stores the bytes b at a, in its slab or across adjacent ones (span).\n" [^{:tag (* Mem)} m ^uint64 a ^{:tag (slice byte)} b]
+  (let [^int o 0]
+    (range [_ q (.span m a (conv uint64 (len b)) true)]
+      (copy q (subslice b o))
+      (set! o (+ o (len q))))))
 
 
 ^{:go/end 154} (go/method Load8 ^uint8 [^{:tag (* Mem)} m ^uint64 a] (aget (.R m a 1) 0))
@@ -181,14 +214,36 @@
   (math/Float64frombits (.Uint64 binary/LittleEndian (.R m a 8))))
 
 ^{:go/end 164} (go/method Store8 [^{:tag (* Mem)} m ^uint64 a ^uint8 v] (aset (.W m a 1) 0 v))
-^{:go/end 165} (go/method Store16 [^{:tag (* Mem)} m ^uint64 a ^uint16 v] (.PutUint16 binary/LittleEndian (.W m a 2) v))
-^{:go/end 166} (go/method Store32 [^{:tag (* Mem)} m ^uint64 a ^uint32 v] (.PutUint32 binary/LittleEndian (.W m a 4) v))
-^{:go/end 167} (go/method Store64 [^{:tag (* Mem)} m ^uint64 a ^uint64 v] (.PutUint64 binary/LittleEndian (.W m a 8) v))
-^{:go/end 170} (go/method StoreF32 [^{:tag (* Mem)} m ^uint64 a ^float32 v]
-  (.PutUint32 binary/LittleEndian (.W m a 4) (math/Float32bits v)))
+^{:go/end 165} (go/method Store16 [^{:tag (* Mem)} m ^uint64 a ^uint16 v]
+  (when [d (.w m a 2)] (!= d nil)
+    (.PutUint16 binary/LittleEndian d v)
+    (return))
 
-^{:go/end 173} (go/method StoreF64 [^{:tag (* Mem)} m ^uint64 a ^float64 v]
-  (.PutUint64 binary/LittleEndian (.W m a 8) (math/Float64bits v)))
+  (let [b (make (slice byte) 2)]
+    (.PutUint16 binary/LittleEndian b v)
+    (.put m a b)))
+
+^{:go/end 166} (go/method Store32 [^{:tag (* Mem)} m ^uint64 a ^uint32 v]
+  (when [d (.w m a 4)] (!= d nil)
+    (.PutUint32 binary/LittleEndian d v)
+    (return))
+
+  (let [b (make (slice byte) 4)]
+    (.PutUint32 binary/LittleEndian b v)
+    (.put m a b)))
+
+^{:go/end 167} (go/method Store64 [^{:tag (* Mem)} m ^uint64 a ^uint64 v]
+  (when [d (.w m a 8)] (!= d nil)
+    (.PutUint64 binary/LittleEndian d v)
+    (return))
+
+  (let [b (make (slice byte) 8)]
+    (.PutUint64 binary/LittleEndian b v)
+    (.put m a b)))
+
+^{:go/end 170} (go/method StoreF32 [^{:tag (* Mem)} m ^uint64 a ^float32 v] (.Store32 m a (math/Float32bits v)))
+
+^{:go/end 173} (go/method StoreF64 [^{:tag (* Mem)} m ^uint64 a ^float64 v] (.Store64 m a (math/Float64bits v)))
 
 
 
@@ -197,7 +252,13 @@
     (return))
 
   (let [s (.R m src n)
-      ^{:line 181} d (.W m dst n)]
+      ^{:line 181} d (.w m dst n)]
+    (when (== d nil) ; across adjacent mappings (span): through a copy, the ranges possibly overlapping
+      (let [c (make (slice byte) n)]
+        (copy c s)
+        (.put m dst c)
+        (return)))
+
     (copy d s)))
 
 
@@ -206,9 +267,16 @@
   (when (== n 0)
     (return))
 
-  (let [d (.W m dst n)]
+  (let [^{:tag (slice byte)} d (.w m dst n)
+        across (== d nil)] ; across adjacent mappings (span)
+    (when across
+      (set! d (make (slice byte) n)))
+
     (range [i d]
-      (aset d i c))))
+      (aset d i c))
+
+    (when across
+      (.put m dst d))))
 
 
 
