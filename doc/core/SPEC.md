@@ -22060,7 +22060,9 @@ has (entries at handlers, the frame's stack, tracing, the poll) may be absent.
 reads a value of the function around it is refused.
 
 **What jsi gained.** Each function that waited in its middle is a step (`waitStep`): the generator's start and `yield`, `yield*`, the async generator's three, `await`, `for await`'s next and close, disposal. jsi's machine
-runs them on its coroutine; a split body's coroutine is entered by calling the body (`coroutine.begin`), so jsi's generator, async and module code is not told which it has. A split body holds no goroutine.
+runs them on its coroutine; a split body's coroutine is entered by calling the body (`coroutine.begin`), so jsi's generator, async and module code is not told which it has. A split body holds no goroutine. Nor does JavaScript need the one-shot
+route of `:direct` (32.5's, designed): a `yield` or an `await` suspends only the function it is written in, so no frame of a callback, a getter or an iterator the engine closes stands between a body and its suspension; a
+wait in a function of the runtime that is no step is a fault by name. `iter.Pull` stays for the bodies jsi's machine and the evaluator run.
 
 **The checks.** `check-kept` reads the finished function: the variables live at each number it can be entered at, against what the wait of that number wrote and what the way in reads back, each from its own place; and
 no value waits at the start. `check-slots` asks every operation of a function whether it names, for a closure or in the frame, a slot kept in a variable. Neither uses what the lowering computed for itself. The faults
