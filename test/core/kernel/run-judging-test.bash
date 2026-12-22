@@ -32,6 +32,7 @@
 #                fails, CR11-P-D6); the record's :fallbacks by row and class (M3), a block with it twice failing, the check
 #                against the run's own slice printing a rise, a new class or a row no longer counted (L3); own-off's control
 #                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
+#   hs-aot-fn    (H42's fix round, O2) haskell-run's hs_aot_fn: hsi aot's keys unquoted from Go's %q (\\ and \")
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -336,6 +337,22 @@ case_hs_cix() {
   [ "$got" = "cix 1 $(wc -c < "$d/n.core")" ] && ok "hs-cix: a unit without a final newline indexed at its size ($got) (L3)" || bad "hs-cix: no final newline: header [$got], the unit $(wc -c < "$d/n.core") bytes"
 }
 
+# hs-aot-fn (H42's fix round, O2): hsi aot's registrations made the index's fn lines with each key unquoted from Go's %q as hsi's
+# aotKey spells it: a `\\` operator's key with two backslashes (the sed before it wrote four, never looked up), \" a quote, UTF-8
+# kept, a key with another escape left out
+case_hs_aot_fn() {
+  local d=$T/aot-fn got
+  mkdir -p "$d"
+  declare -F hs_aot_fn > /dev/null || { bad "hs-aot-fn: no hs_aot_fn in $lib/haskell-run"; return; }
+  { printf '%s\n' 'func init() { hs.AOTRegister("ghc-internal:GHC.Internal.Data.OldList ghc-internal:GHC.Internal.Data.OldList/\\\\", 0x25f65dd882a3d92a, aot_a) }'
+    printf '%s\n' 'func init() { hs.AOTRegister("m:A a\"b", 0x1, aot_b) }' 'func init() { hs.AOTRegister("m:A tab\tx", 0x2, aot_c) }'
+    printf '%s\n' 'func init() { hs.AOTRegister("m:A λ", 0x3, aot_d) }' '// a line of its comment'; } > "$d/in.go"
+  printf 'fn\t%s\t%s\n' 'ghc-internal:GHC.Internal.Data.OldList ghc-internal:GHC.Internal.Data.OldList/\\' 0x25f65dd882a3d92a 'm:A a"b' 0x1 'm:A λ' 0x3 > "$d/want"
+  hs_aot_fn < "$d/in.go" > "$d/got" 2> "$d/err"
+  if cmp -s "$d/got" "$d/want" && grep -q 'left out: m:A tab\\tx$' "$d/err"; then ok "hs-aot-fn: a key unquoted as hsi spells it (\\\\ one backslash, \\\" a quote), another escape left out by name"
+  else bad "hs-aot-fn: [$(tr '\t\n' ' |' < "$d/got")] where [$(tr '\t\n' ' |' < "$d/want")], stderr [$(head -c 160 "$d/err")]"; fi
+}
+
 # hs-judge (queue 796c, L6): CR11-H27 end to end, hs_judge on a fake hscore whose two sides print alike and whose core side left a
 # closure to hsi's interpreter: the row is refused fallback:CLASS, never equal
 case_hs_judge() {
@@ -409,7 +426,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; case_hs_aot_fn; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 # ocaml-fallbacks (queue 794): no fallback to oi silent
