@@ -196,7 +196,7 @@
 #                                         (passes mutants) caught
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -227,6 +227,8 @@
 #                                         control; native-entry and native-map (first entries and the
 #                                         memory windows, §25: --only entry runs their rows alone); the
 #                                         emission's store (§28.4: --only store runs its rows alone); the
+#                                         register allocator (§30: --only regs, its rows run there alone; CORE_KERNEL_REGS
+#                                         off|block|loop is the switch's default for every emission); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -1228,15 +1230,20 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || { echo "core-kernel native-sample: --only entry|store" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || { echo "core-kernel native-sample: --only entry|store|regs" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad
+  . "$root/bin/lib/core/regs"
+  if [ "$only" = regs ]; then
+    nat_regs_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the register allocator alone: $nat_regs_n judged, $nat_regs_bad failed"; [ $nat_regs_bad = 0 ]; return
+  fi
   if [ "$only" = store ]; then
     nat_store_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the store alone: $nat_store_n judged, $nat_store_bad failed"; [ $nat_store_bad = 0 ]; return
@@ -1938,6 +1945,9 @@ EOF9
   # the emission's store (CR12-P76, §28.4)
   nat_store_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_store_n)); bad=$((bad + nat_store_bad))
+  # the register allocator (§30.4) and emit's flags
+  nat_regs_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_regs_n)); bad=$((bad + nat_regs_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
