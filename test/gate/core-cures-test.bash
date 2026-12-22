@@ -14,6 +14,10 @@
 #  F5 the managed compilers: managed-compile makes si's module itself (bin/si aot-module) and builds under si's lock;
 #     managed-ocaml makes oi's library and driver itself and holds their locks shared; managed-python holds pycore's
 #     build lock shared; managed-haskell haskell-build's, its images the core's own; a failed make fails the build
+#  R33 (leftovers-1222 row 33) a program's own status 124 is its status, not a timeout: the core's runners (bin/core-kernel's
+#     flat_one and llvm_run1, llvm-direct's llvm_run1, llvm-native's run1, cgo_run, c2r_run_keep, python-run's py_side) on a
+#     stub that exits 124 report 124; on one that outlives its budget they report timeout, timeout's own line (-v) not left
+#     in the error output the verdict reads (run1's budget is its fixed 40 s: its 124 only)
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -156,6 +160,46 @@ sed -n '/^mh_runtime() {/,/^}/p' "$here/bin/lib/core/managed-haskell" | awk '/^ 
   && ok "F5: managed-haskell holds haskell-build's lock shared after hs_env" || no "F5: managed-haskell takes no lock on haskell-build's module"
 grep -q '^  HS_IMAGE=${CORE_HASKELL_IMAGE:-$hs_store/image}$' "$here/bin/lib/core/haskell-run" \
   && ok "F5: the core's Haskell images its own (.tmp/core-haskell/image), not hsi's" || no "F5: the core's Haskell images are another crop's"
+
+# ---- R33: a program's own status 124 is no timeout (leftovers-1222 row 33)
+r33=$t/r33; mkdir -p "$r33/out" "$r33/py"
+printf '#!/bin/bash\necho own >&2\nexit 124\n' > "$r33/own"; printf '#!/bin/bash\nexec sleep 30\n' > "$r33/slow"; chmod +x "$r33/own" "$r33/slow"
+: > "$r33/args.tsv"; : > "$r33/f"
+# r33_case WHAT STATUS-WANTED STATUS-GOT ERR-FILE: the status, and no timeout line left in the error output
+r33_case() {
+  if [ "$3" = "$2" ] && ! grep -q '^timeout: sending signal' "$4" 2>/dev/null; then ok "R33: $1: $2"
+  else no "R33: $1: status '$3', not $2$(grep -m1 '^timeout:' "$4" 2>/dev/null | sed 's/^/; err keeps: /')"; fi
+}
+# flat_one MODE... FILE BUDGET (bin/core-kernel)
+for p in own:124 slow:timeout; do
+  st=$( eval "$(fn flat_one "$here/bin/core-kernel")"; flat_exe=$r33/${p%%:*}; flat_one --run "$r33/f" 1 | cut -f1,4 )
+  r33_case "core-kernel's flat_one, ${p%%:*}" "${p#*:}" "${st%%$'\t'*}" /dev/null
+  [[ $st == *timeout:* ]] && no "R33: flat_one's fault column keeps timeout's line: $st"
+done
+# llvm_run1 ID BUDGET EXE MODE... (bin/core-kernel and bin/lib/core/llvm-direct): STATUS in column 2, the first error line in 7
+for src in "$here/bin/core-kernel" "$here/bin/lib/core/llvm-direct"; do
+  for p in own:124 slow:timeout; do
+    line=$( eval "$(fn llvm_run1 "$src")"; LLVM_ARGS=$r33/args.tsv LLVM_FILE=$r33/f LLVM_OUT=$r33/out; llvm_run1 x 1 "$r33/${p%%:*}" )
+    printf '%s\n' "$line" | cut -f7 > "$r33/err1"
+    r33_case "${src#$here/}'s llvm_run1, ${p%%:*}" "${p#*:}" "$(cut -f2 <<< "$line")" "$r33/err1"
+  done
+done
+# run1 SIDE ID OUT-DIR (bin/lib/core/llvm-native): its budget is 40 s, so its own 124 only
+line=$( eval "$(fn run1 "$here/bin/lib/core/llvm-native")"; lw=$r33; cp "$r33/args.tsv" "$lw/args.tsv"; flat_exe=$r33/own; run1 native x "$r33/nat" )
+r33_case "llvm-native's run1, own" 124 "$(cut -f2 <<< "$line")" "$r33/nat/out/x.err"
+# cgo_run ID EXE... (bin/lib/core/cgo) and c2r_run_keep ID OUT CMD... (bin/lib/core/c2r), the budget ci_budget's
+for p in own:124 slow:timeout; do
+  st=$( eval "$(fn cgo_run "$here/bin/lib/core/cgo")"; ci_budget() { echo 1; }; cgo_run x "$r33/${p%%:*}" | cut -f1 )
+  r33_case "cgo_run, ${p%%:*}" "${p#*:}" "$st" /dev/null
+  st=$( eval "$(fn c2r_run_keep "$here/bin/lib/core/c2r")"; ci_budget() { echo 1; }; c2r_run_keep x "$r33/keep" "$r33/${p%%:*}" | cut -f1 )
+  r33_case "c2r_run_keep, ${p%%:*}" "${p#*:}" "$st" "$r33/keep.err"
+done
+# py_side D NAME UNITS IR (bin/lib/core/python-run): D/NAME.rc, D/NAME.err
+for p in own:124 slow:timeout; do
+  ( eval "$(fn py_side "$here/bin/lib/core/python-run")"; PYW=$r33/py py_store=$r33/py PY_LIB=$r33/py PY_EXE=$ARBACE_HOST_EXE \
+    PY_DRIVER=$r33/${p%%:*} CORE_PYTHON_TIMEOUT=1; py_side "$r33/py" "${p%%:*}" "" ir )
+  r33_case "python-run's py_side, ${p%%:*}" "${p#*:}" "$(cat "$r33/py/${p%%:*}.rc" 2>&1)" "$r33/py/${p%%:*}.err"
+done
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
