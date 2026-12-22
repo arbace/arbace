@@ -840,3 +840,12 @@ on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm
 mc-python-1222 (5e6e15c54) added the variable AotNoSelf to go/arbace/py without its place in the package's :init-order, so goi's checker refused the package and
 every `bin/pyi run` over the checkout's forms failed on main from 12:57 UTC; the Go builds don't read that list. Found on cr8-py-1222 by its author's new fixture and on the
 Mac by reading. 256469098 of that branch taken onto main (cherry-pick); a program over the checkout's forms runs to its end again.
+
+## 2026-12-22 13:59 UTC: ocaml-fibers-o24-1222 lands
+
+ocaml-fibers-o24-1222 (60d3ebd24; doc/core/SPEC.md §23.13, §23.14), written on the Mac: OCaml's effects on the core's own delimited control instead of oi's fibers, for runs
+wholly on the evaluator, behind a switch (CORE_OCAML_FIBERS=core; oi's stay the default, CR11-O29 (a), built as recommended, not ruled); a run that leaves a unit to oi is
+refused by name. The non-author review found two faults in callstacks taken inside a fiber (F1, F2), a class of the judge's (F3) and a one-shot control that a
+wrong continuation passed (F4), all fixed. Found on the way, on oi's fibers too: an unhandled effect's backtrace named the caller for the primitive (c08e0b4fc). The sample on
+arm64: four programs three ways, 0 failed, every mutant caught. On the merged tree on amd64 the boundary's programs duo and trio pass with every control (40 rows).
+Owed: ocaml-o24-sample, ocaml-run-sample, bin/oi's essential checks and tools/oneshot/o24.sh on amd64, and the OCaml corpus's backtrace rows, which may move toward oi's.
