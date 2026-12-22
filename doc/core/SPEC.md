@@ -21349,10 +21349,21 @@ byte on Scheme's and OCaml's fixtures):
 - `:op`, `:point?`, `:takes`, `:constant?`: a crop's own operations with their own rules, asked before the walk's tables.
 
 **A closure of the program** `f`: the Go function `fN(m, free..., params...)`; `fNe(m, env)`, which reads them from a slice of slots and
-drops the slice's hold on them; the machine's code of it, `fNn`, whose liveness is its slot count and whose globals are those its text
-names, through every function and continuation it can reach, for the collector's walk over constant applicative forms. A
+drops the slice's hold on them; the machine's code of it, `fNn`, whose liveness is its slot count and whose globals are those it
+reaches ("The collector's references", below). A
 continuation has the same three, its slots the live values. What the machine enters (a thunk, an unknown call, a caught exception's
 handler) comes by `fNe`; a known call goes to `fN`.
+
+**The collector's references.** hsi's collector decides two things by the globals a closure's code names: whether a thread is blocked for
+good, and which constant applicative forms may go back to unevaluated when the heap is past its floor. Compiled code gives them with its
+entry or its frame (`MCEntry`, `MCCont`), so one missing is a wrong answer and no crash: a global `MVar` taken for dead, a global
+`IORef` at its first value again. They are read from the graph of the package's definitions, functions and package variables alike
+(`definitions`), joined to a fixpoint (`all-refs`), a top-level function counted by its own global. The first rule followed the
+functions' names only: a closure without free values is a variable `F<n>` made once, its code named by that variable's definition and by
+no function's, and the review of 2026-12-22 found its globals missing in both cases. `check-refs` then reads the finished
+declarations, without `all-refs`' sets: from each entry's code through whatever is named, as far as the next function that has an entry,
+whose references must be among this one's. A global not given is refused with its name and the way to it, and so is a package variable of
+no known definition, so another kind of variable cannot be missed in silence.
 
 **Go's stack.** `m.MCGo` lets a known call run on it when the chain is under 100 deep, the slice has budget and the machine's own
 stack is within its limit; else its slots are filled and the trampoline runs it. So preemption, stack overflow and `<<loop>>` stay hsi's.
@@ -21368,7 +21379,9 @@ literal, not a slot: hsi's compiler puts it second, as GHC's code generator does
 
 **`Char#`.** STG gives it the word's representation and its literals are ints: a case label takes its scrutinee's Go type, and it
 compares as a word (`primops-int` found it: `chr#` of a negative number is above every character). An operator on literals alone puts
-one in a variable: Go refuses a constant expression that overflows (`haskell_managed` found it).
+one in a variable: Go refuses a constant expression that overflows (`haskell_managed` found it). A constant that
+is a case's scrutinee stays one in the case's sides, for the closures made there write it again rather than hold it (a string literal
+bound by a case was refused, "no value for", until the review found it).
 
 **Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
 module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
@@ -21380,7 +21393,7 @@ installed (`MC_INSTALLED`). A run whose counts differ is judged `refused fallbac
 primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
 
 **The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
-`haskell_run_joins` (groups of two and three recursive join points) and `haskell_managed` against hsi's interpreter; then a fault in the
+`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed` and `haskell_globals` against hsi's interpreter; then a fault in the
 compiler, in the program's own modules, each to be found:
 
 | mutant | the fault | found by |
@@ -21390,6 +21403,13 @@ compiler, in the program's own modules, each to be found:
 | `known-arity` | a known callee called with another count of arguments | `haskell_managed`: a call with too few arguments, one with too many |
 | `strict-lazy` | a strict case goes on without its scrutinee's value | `haskell_managed`: a thunk in a strict case |
 | `catch-twice` | the frame under a returning `catch#` is popped with it | `haskell_managed`: a print waiting under a `catch#` |
+| `name-refs` | the collector's references by the functions' names alone | `haskell_globals`: refused by `check-refs`, at the build |
+| `lose-refs` | the same, unchecked | `haskell_globals`: the thread "blocked indefinitely", the `IORef` 0 |
+| `lose-const` | a case's constant scrutinee no longer one | `haskell_managed`: refused, "no value for" |
+
+`haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
+that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
+collection's floor at 1 MB (`HSI_CAF_FLOOR_MB`, 1024 by default).
 
 Two of these were at first found by nothing or by a wrong reason: no program's own module had a strict case of a thunk outside tail
 position, and `known-arity` made Go that did not build, which the harness took for a find because an earlier run's files were still there.
