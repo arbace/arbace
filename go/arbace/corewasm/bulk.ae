@@ -1,0 +1,136 @@
+(in-ns 'go.arbace.corewasm) (go/file "bulk.go" :doc "bulk.go: bulk memory and the tables as the evaluator's own steps (doc/core/SPEC.md §22.8, CR11-W18 (a)): flat.copy\n(memory.fill, memory.copy, memory.init) and obj.array-get, -set, -len and -copy :of :table (table.get, set, size, fill, copy,\ninit) over wai's store, by the Wasm specification's rules (Wasm 3.0, §4.4.6 Table Instructions, §4.4.7 Memory\nInstructions): the whole range checked before any element is written (the trap, nothing changed), a range of length 0\nat the end in bounds, copy as through a buffer (overlapping ranges), a dropped segment of length 0. memory.size,\nmemory.grow, table.grow, data.drop and elem.drop stay wai's primitives (CR11-W3 (a)).\n" :imports [
+
+    [wai "arbace/wai"]])
+
+
+
+(go/method memOp "memOp loads flat.copy: :fill true memory.fill, :from :data memory.init, else memory.copy (:memory the destination's\nindex, :src the source's); its operands the destination, the value or source, the length.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [a (.-attrs o)
+      (values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (let [(values d s n) (values (aget as 0) (aget as 1) (aget as 2))
+        mi (conv int (attrInt a "memory" 0))]
+      (when (attrBool a "fill")
+        (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+            (let [st (.X_stack m)
+                b (.X_at (aget (.-Mems (.-Inst f)) mi) (.-L (aget st (+ fp d))) 0 (.-L (aget st (+ fp n))))
+                v (conv byte (.-L (aget st (+ fp s))))]
+              (range [k b]
+                (aset b k v))
+
+              next))
+          nil))
+
+      (switch (attrKw a "from")
+        (case ["data"]
+          (let [di (conv int (attrInt a "data" 0))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)
+                    mem (aget (.-Mems (.-Inst f)) mi)
+                    seg (aget (.-Datas (.-Inst f)) di)
+                    (values dd ss k) (values (.-L (aget st (+ fp d))) (.-L (aget st (+ fp s))) (.-L (aget st (+ fp n))))]
+                  (when (or (< (+ ss k) ss) (> (+ ss k) (conv uint64 (len seg))) (< (+ dd k) dd) (> (+ dd k) (conv uint64 (len (.-Data mem)))))
+                    (wai/X_trap "out of bounds memory access"))
+
+                  (copy (subslice (.-Data mem) dd (+ dd k)) (subslice seg ss (+ ss k)))
+                  next))
+              nil)))
+        (case [""]
+          (let [si (conv int (attrInt a "src" 0))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)
+                    (values dd ss k) (values (.-L (aget st (+ fp d))) (.-L (aget st (+ fp s))) (.-L (aget st (+ fp n))))
+                    sb (.X_at (aget (.-Mems (.-Inst f)) si) ss 0 k)
+                    db (.X_at (aget (.-Mems (.-Inst f)) mi) dd 0 k)]
+                  (copy db sb)
+                  next))
+              nil))))
+
+      (return nil (refuse "own" "flat.copy %d: from %s" (.-id o) (attrKw a "from"))))))
+
+
+(go/method tableOp "tableOp loads obj.array-get, -set, -len and -copy :of :table (:table its index): table.get, set and size; -copy's\n:fill true table.fill, :from :elem table.init, else table.copy (:src the source table).\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [a (.-attrs o)
+      ti (conv int (attrInt a "table" 0))
+      (values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (switch (.-name o)
+      (case ["obj.array-get"]
+        (let [(values x r) (values (aget as 0) (.slot c (aget (.-res o) 0)))]
+          (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)
+                  t (aget (.-Tables (.-Inst f)) ti)
+                  i (.-L (aget st (+ fp x)))]
+                (when (>= i (conv uint64 (len (.-Elems t))))
+                  (wai/X_trap "out of bounds table access"))
+
+                (aset st (+ fp r) (aget (.-Elems t) i))
+                next))
+            nil)))
+      (case ["obj.array-set"]
+        (let [(values x y) (values (aget as 0) (aget as 1))]
+          (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)
+                  t (aget (.-Tables (.-Inst f)) ti)
+                  i (.-L (aget st (+ fp x)))]
+                (when (>= i (conv uint64 (len (.-Elems t))))
+                  (wai/X_trap "out of bounds table access"))
+
+                (aset (.-Elems t) i (aget st (+ fp y)))
+                next))
+            nil)))
+      (case ["obj.array-len"]
+        (let [r (.slot c (aget (.-res o) 0))]
+          (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (aset (.X_stack m) (+ fp r) (lit wai/V :L (conv uint64 (len (.-Elems (aget (.-Tables (.-Inst f)) ti))))))
+              next)
+            nil))))
+
+    (let [(values d s n) (values (aget as 0) (aget as 1) (aget as 2))]
+      (when (attrBool a "fill")
+        (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+            (let [st (.X_stack m)
+                t (aget (.-Tables (.-Inst f)) ti)
+                (values i v k) (values (.-L (aget st (+ fp d))) (aget st (+ fp s)) (.-L (aget st (+ fp n))))]
+              (when (or (< (+ i k) i) (> (+ i k) (conv uint64 (len (.-Elems t)))))
+                (wai/X_trap "out of bounds table access"))
+
+              (for [j (conv uint64 0)] (< j k) (inc! j)
+                (aset (.-Elems t) (+ i j) v))
+
+              next))
+          nil))
+
+      (switch (attrKw a "from")
+        (case ["elem"]
+          (let [ei (conv int (attrInt a "elem" 0))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)
+                    t (aget (.-Tables (.-Inst f)) ti)
+                    seg (aget (.-Elems (.-Inst f)) ei)
+                    (values dd ss k) (values (.-L (aget st (+ fp d))) (.-L (aget st (+ fp s))) (.-L (aget st (+ fp n))))]
+                  (when (or (< (+ ss k) ss) (> (+ ss k) (conv uint64 (len seg))) (< (+ dd k) dd) (> (+ dd k) (conv uint64 (len (.-Elems t)))))
+                    (wai/X_trap "out of bounds table access"))
+
+                  (copy (subslice (.-Elems t) dd (+ dd k)) (subslice seg ss (+ ss k)))
+                  next))
+              nil)))
+        (case [""]
+          (let [si (conv int (attrInt a "src" 0))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)
+                    dt (aget (.-Tables (.-Inst f)) ti)
+                    sr (aget (.-Tables (.-Inst f)) si)
+                    (values dd ss k) (values (.-L (aget st (+ fp d))) (.-L (aget st (+ fp s))) (.-L (aget st (+ fp n))))]
+                  (when (or (< (+ ss k) ss) (> (+ ss k) (conv uint64 (len (.-Elems sr)))) (< (+ dd k) dd) (> (+ dd k) (conv uint64 (len (.-Elems dt)))))
+                    (wai/X_trap "out of bounds table access"))
+
+                  (copy (subslice (.-Elems dt) dd (+ dd k)) (subslice (.-Elems sr) ss (+ ss k)))
+                  next))
+              nil))))
+
+      (return nil (refuse "own" "%s %d: from %s" (.-name o) (.-id o) (attrKw a "from"))))))

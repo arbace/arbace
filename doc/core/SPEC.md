@@ -13360,6 +13360,396 @@ recorded SHA moves (CR11-5's rule and CR11-W9 untouched).
 - (b) No record of its own: wai's alone, every refusal a failure.
 - *Recommended: (a)*, as slice 1's wasm-results.edn.
 
+### 22.8 The floats, bulk memory and the tables as the evaluator's own steps (CR11 A6, 2026-12-22)
+
+Built on branch core-wasm-floats-1222 from 685f11276, this host (arm64, stage 0, light runs). It moves CR11-W11 (a)'s line
+(§22.7): the operations below were leaves (§22.6), each run by wai's machine as a one-instruction code; they are now steps of
+the evaluator, by the Wasm specification's rules (Wasm 3.0: §4.3.3 Floating-Point Operations, §4.3.4 Conversions, §4.4.6
+Table Instructions, §4.4.7 Memory Instructions), with no call into wai's library but its store and its trap. No operation of
+the core is added and no table of test/core/ changes, so no dialect's version moves.
+
+| operation | instructions | the rule (go/arbace/corewasm) |
+|---|---|---|
+| `num.float` `:ty f32`/`f64` | `add sub mul div` | IEEE 754 binary32/binary64, round to nearest even on each operation; a NaN result the generated NaN, the positive canonical NaN whatever the operands (CR11-W19 (c); float.ae `canon32`, `canon64`, its one definition) |
+| `num.math` | `min max` | a NaN operand: the generated NaN; of two zeros `min` -0, `max` +0 |
+| | `abs neg copysign` | the sign bit alone, a NaN's payload kept (non-arithmetic) |
+| | `ceil floor trunc nearest` | a NaN: the generated NaN; else the integral value (`nearest` to even, -0 kept) |
+| | `sqrt` | as `num.float` (sqrt of a negative or a NaN: the generated NaN; of -0: -0) |
+| `num.cmp` `:ty f32`/`f64` | `eq ne lt gt le ge` | IEEE's: a NaN unordered (only `ne` true), -0 equal to +0 |
+| `num.conv` | `convert` (`:from i32`/`i64`, `:signed`) | rounded once to nearest even (an unsigned i64 past int64's range halved with its low bit sticky) |
+| | `demote`, `promote` | rounded to nearest even; a NaN: the generated NaN |
+| | `reinterpret` | the bits |
+| | `trunc-sat` | NaN 0, out of range the bound, else truncated |
+| | `sext` (`:width 8 16 32`) | sign extension (integers, but `num.conv`'s) |
+| `flat.copy` | `memory.fill` (`:fill true`), `memory.init` (`:from :data`), `memory.copy` (`:src`) | the whole range checked before a byte is written (else "out of bounds memory access", nothing changed); length 0 at the end in bounds; copy as through a buffer; a dropped segment of length 0 |
+| `obj.array-get/-set/-len/-copy` `:of :table` | `table.get set size`, `table.fill` (`:fill true`), `table.init` (`:from :elem`), `table.copy` (`:src`) | as memory's, "out of bounds table access" |
+
+The trapping `num.conv` `trunc` and wrap and extend were the evaluator's already (§22.6). `memory.size`, `memory.grow`,
+`table.grow`, `data.drop` and `elem.drop` stay calls of wai's primitives (CR11-W3 (a)); SIMD (`num.vector`), the GC
+dialect's operations, `obj.is`/`obj.cast`, `dc.abort`'s `throw` and the atomics stay leaves.
+
+**The rule made strict.** An operation the evaluator owns (own.ae's `own`) with operands or results other than its
+instruction's, or with attributes it has no step for, is refused (class `own`), and the leaf refuses one too: the unit is
+not registered and its commands count as refused (CR11-W15 (a)), never run by wai in silence. Unreachable code (after a
+terminal operation, where the validator's stack may hold fewer operands) is never loaded (load.ae's `terminal`), so it
+needs no rule of its own.
+
+**The census.** Each module's log line (CORE_WASM_LOG) carries its leaves by wai's instruction name, `ok N
+INSTR:K,...` (`-` for none). `bin/core-kernel wasm-run-sample` fails when a loaded module's line has no census or when a
+float, bulk-memory or table instruction is among the leaves.
+
+**The generated NaN** (CR11-W19 (c), the user 2026-12-22). Every NaN a float instruction generates is the positive
+canonical NaN, 0x7fc00000 and 0x7ff8000000000000: Wasm 3.0's deterministic profile, defined once in float.ae (`canon32`,
+`canon64`). abs, neg and copysign are bit operations and generate none; reinterpret, loads, stores, select and calls carry
+a NaN's bits unchanged.
+
+**The judge of a NaN (CR11-W32).** The evaluator departs from wai's bits by design: wai stays the host's machine (its
+NaNs the host's arithmetic's).
+- The evaluator's driver (bin/lib/core/wasm-build's copy of wai's light driver) holds a scalar result the testsuite writes
+  `nan:canonical` or `nan:arithmetic` to exactly the positive canonical NaN (corewasm's `DetNaN` in place of the
+  pattern's test; v128's lanes, SIMD on wai's leaves, keep the patterns); wai's driver keeps the specification's patterns.
+- A NaN not generated (a constant's, a load's, reinterpret's, abs's, neg's, copysign's) is compared bit for bit on both
+  sides, as every other value.
+- A generated NaN's bits reaching an integer or a float the row writes exactly: the row's own value decides. The evaluator
+  must meet it; where the row's value is the positive canonical NaN and wai, the host's machine, gives another NaN, judge-run
+  (arbace/kernel/wasm.ae) counts the row in the class `det-nan` (printed with its rows, written to the run's record as
+  `:det-nan` and `:det-nan-ids`), never equal and never a failure; any other disagreement is `different`.
+
+**Products.** Every float product is converted explicitly (`float32(x*y)`, `float64(x*y)`), so that none is fused into a
+multiply-add (queue 675's rule, wai's fma-check).
+
+**The sample** (test/core/kernel/wasm-run-sample.wast) gains two modules: every f32 and f64 instruction of `num.float`,
+`num.math`, `num.cmp` and `num.conv` (67 functions; NaN propagation, the canonical NaN, -0, ties to even, subnormals,
+the saturating bounds, i64 conversions rounded once), with 148 assertions; and bulk memory and two tables (memory.fill, copy
+and init, table.get, set, size, fill, copy and init, data.drop and elem.drop, the bounds and their no-write traps), with 44.
+Each module has owned operations in unreachable code. The controls gain four (f32.min made max; an i64 convert made signed;
+memory.copy's operands swapped; table.copy's source changed) and a decoy (a memory.fill given two operands: the unit must
+be refused).
+
+**Measured (2026-12-22, this host, 08:10 UTC):** `bin/core-kernel wasm-run-sample`: the table's 568 rows; 6 modules lowered
+and loaded, their leaves only SIMD's, GC's, `throw`, `ref.is_null` and the two drops; 253 assertions (testsuite 227, msg
+26) equal to wai's run, 259 rows; 19 controls (the 14 before and the 5 above), 0 failed; the speed script 0.81 s against
+wai's 0.66 s (1.23x; slice 2's 1.20x). The base's evaluator over the same sample passes every row but has no census (6
+modules without it: the check fails first). Code mutants, each caught by the sample: the canonical NaN changed, an
+operand's NaN not quieted, min's -0 rule, nearest rounding away, the sticky bit dropped, demote's NaN, a saturating bound,
+memory.copy as a forward loop, an f32 comparison on bits; the floats routed to leaves (refused `own`, or with the refusal
+off, found by the census); the arity refusal off (the decoy's unit then crashes the driver). tools/fmacheck over the
+printed package: every product converted, its control (one unconverted) found; no fused instruction in arbace/corewasm.
+The whole testsuite is the main host's.
+
+**The record refuses an `own` refusal.** `bin/core-kernel wasm --run --record` fails and writes nothing when a row is
+refused in the class `own` (a float, bulk-memory or table instruction the evaluator does not take is to be fixed, not
+recorded); wasm-run-sample's controls `record-own` (a judged run of one row refused `own`: rc 1, nothing written) and
+`record-load` (the same row refused `load`: recorded) hold it.
+
+**A6's follow-up (2026-12-22, the review's findings and CR11-W19 (c)).** The sample gains, after the review's two rows (a
+quiet NaN and a signalling one added: `nan:arithmetic`, the evaluator exactly canonical, wai its host's), a module of 42
+rows: a NaN in the second operand alone (f32.add, f64.sub); generated NaNs' bits through reinterpret (two NaN operands, 0/0,
+promote of a NaN), each the positive canonical NaN; f32.convert_i64_u's exact tie 0x8000008000000000 (to even, 0x1p63); and
+the bounds nothing proved yet: memory.copy with d < s, a source out of bounds (memory.copy, table.copy), a length 0 one past
+the end (memory.copy and init, table.fill, copy and init, on both sides of copy and init), two memories (copy, fill and init
+into the second, the first unchanged), and memory64's and table64's address guards (fill, copy, init at 2^64-1).
+
+**Measured (2026-12-22, this host, arm64, 10:06 UTC):** `bin/core-kernel wasm-run-sample`: 8 modules lowered and loaded,
+none with an owned instruction among its leaves; 318 assertions (testsuite 273, msg 45): 315 equal to wai's run, 3 `det-nan`
+(#234: wai i32:7fe00000; #235 and #237: wai i64:7ffc000000000000; the row 0x7fc00000 or 0x7ff8000000000000), 0 different;
+326 rows; the controls 19 and `record-own`, `record-load`, 0 failed (the judge before this change records the `own` row:
+rc 0, the record written); the speed script 0.78 s against 0.67 s (1.17x). Code mutants, each caught: a NaN second operand
+returned (MB: #229, #232, #234); the first operand's payload let through (MA: #36, #229, #234); the old rule (a) whole (#36,
+#229, #232, #234); MA with the driver's patch withheld (only #234 caught: the strict `DetNaN` is what holds #36 and #229);
+memOp's mi and si swapped (#252); memory.copy as a backward loop (#241); fill on memory 0 whatever `:memory` (#255);
+memory.init's 64-bit wrap guard dropped (#263, a crash); u64tof32's sticky bit always set (#238). tools/fmacheck over the
+printed package: every product converted, its control found; no fused instruction in arbace/corewasm.
+
+**The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn;
+it fails on an `own` refusal); `bin/core-kernel wasm-run-sample`. On x86_64 wai's default NaN is negative (x86's "real
+indefinite"), so that run confirms the classes, not the bits: rows #234 to #237 (the two-NaN sums', 0/0's and promote's bits) may come
+out `det-nan` there (on arm64 #234, #235 and #237 do: wai keeps the signalling operand's payload); every evaluator row must
+pass.
+
+### 22.9 Decisions A6 adds (CR11-W18 to CR11-W21, CR11-W32): CR11-W19 ruled (c); the others not taken, what is built carries the recommended option
+
+**DECISION CR11-W18: which operations leave wai's leaves.**
+- (a) **The floats (`num.float`, `num.math`, `num.cmp` at f32 and f64, every `num.conv`), bulk memory (`flat.copy`) and the
+  tables (`obj.array-*` `:of :table`) are the evaluator's own steps; a leaf of one is refused (`own`).** The five
+  instructions of Wasm alone stay wai's primitives (CR11-W3 (a)); SIMD, GC and the atomics stay leaves.
+- (b) As (a), with `memory.grow`, `memory.size`, `table.grow` and the drops natively too: their limits (wai's maxPages,
+  maxTableSize) would be exported from wai, whose key then moves, and CR11-W3 (a) would be reopened.
+- (c) CR11-W11 (a) as it stands: the floats wai's leaves.
+- *Recommended: (a).* What the core says about numbers and memory ranges is the evaluator's, as the integers already are;
+  SIMD's lanes and GC's subtyping stay the crop's library (CR11-W11's reason, unchanged for them).
+
+**DECISION CR11-W19: a NaN result. Ruled (c), the user, 2026-12-22.**
+- The freedom: Wasm 3.0 §4.3.3 "NaN Propagation" (document/core/exec/numerics.rst:1044-1063) lets an arithmetic
+  instruction's NaN result be any canonical NaN when every NaN operand is canonical, else any arithmetic NaN; those rules
+  are marked `\exprofiles{DET}`. The deterministic profile (document/core/appendix/profiles.rst:116-124) excludes them:
+  "All NaN values generated by floating-point instructions are canonical and positive."
+- (a) The first NaN operand quieted, else the positive canonical NaN: as first built, deterministic but neither the
+  default profile's host answer nor the deterministic profile's (the review, F1).
+- (b) The host's arithmetic (Go's float operations, as wai's machine): within the default profile, the bits the host's
+  (a default NaN positive on arm64, negative on amd64; a signalling operand first on arm64).
+- (c) **Every generated NaN the positive canonical NaN: Wasm 3.0's deterministic profile.**
+- *Ruled: (c)* (relayed 2026-12-22). Built: float.ae `canon32` and `canon64`, the rule's one definition; abs, neg and
+  copysign unchanged (bit operations).
+
+**DECISION CR11-W32 (A6's judge of a NaN; numbered by main).**
+- (i) Every row against wai's verdict alone: the evaluator's canonical NaN would pass any `nan:` pattern, and a NaN's bits
+  through an integer would differ from wai's on the host's whim.
+- (ii) Wai made deterministic too: its machine and its records move.
+- (iii) **The deterministic profile in the evaluator alone, wai the host's machine:** the evaluator's generated NaNs must
+  be exactly the positive canonical NaN (its driver's `DetNaN`); wai's any NaN the row allows; NaNs not generated bit for
+  bit on both sides; a generated NaN's bits the row writes exactly decided by the row's own value, wai's other NaN there
+  counted `det-nan` (a recorded class with its count and ids), never equal.
+- *Recommended: (iii).* Not ruled: built as recommended.
+
+**DECISION CR11-W20: an owned operation whose operands are not its instruction's.**
+- (a) **Refused (`own`), the unit not registered** (CR11-W15 (a)).
+- (b) A step that traps when run: unreachable code is never loaded (load.ae's `terminal`), so such a step could only
+  hide a lowering's mistake.
+- *Recommended: (a).*
+
+**DECISION CR11-W21: the leaves' census.**
+- (a) **Each module's leaves counted by instruction in the load's log line; the sample fails on a missing census or an
+  owned instruction among them.**
+- (b) No census: the rule shown only by the `own` refusals.
+- *Recommended: (a):* it is also the failing-first fixture (before A6 the sample's float, bulk-memory and table
+  instructions were leaves and the log had no census), and a whole run's census shows what the evaluator still leaves to
+  wai.
+
+### 22.10 Wasm on the flat dialect: the design (wasm-flat-1222, 2026-12-22)
+
+§22.6's evaluator runs a unit over wai's machine: its memory, stack and calls are wai's, and no other half of the core can take
+the unit. `arbace.kernel.wasmflat` lowers the same unit to the flat dialect (§10), the hub C, LLVM IR, C++ and Rust use, so CR3's
+evaluator (§12), its compiler and the own native back end (CR12) take a Wasm module with no code of their own for it. wai stays
+the oracle: an assertion's verdict must be the recorded one (test/wasm/eval-results.edn).
+
+**The path.** In: a module's unit as §22.1 lowers it (typed SSA; its items for what the operations name). Out: one fragment
+(§13.5: each function a `code` command, raised by CR2 into §10's operations), the way of LLVM IR's direct emission (§13.6) and of
+MLIR's (§35), whose fragment, integer and comparison helpers it calls. Linked with the runtime layer
+(`arbace/kernel/wasmflat/rt.c.ae`, C's fragment, as `none.c.ae` is LLVM's) and the parts of musl that names. No operation is added
+to the flat dialect, no table of test/core/ changes (CR11-W22).
+
+**Values.** An SSA value is used once and in stack order (Wasm's own), so it is the flat dialect's tree as it stands: a pure
+operation stays pending as a node until its use. A pending node that reads a local, a global or memory goes to a slot before the
+statement that writes what it reads (a call writes globals and memory); every pending node goes to a slot before control. Every
+trap is a statement of its own, made where the operation stands, so no pending node can trap and no trap moves.
+
+| Wasm type | held as |
+|---|---|
+| `i32` | an I value, zero-extended (LLVM's rule, §13.6) |
+| `i64` | an I value |
+| `f32` | its bits, an I value; widened to F for arithmetic and comparison only (CR11-W24) |
+| `f64` | an F value: every move of one keeps its bits (the slots', loads' and stores' are 64-bit moves) |
+| `funcref`, `externref` | an I value: 0 null, else a function record's address, or the host's number plus 1 |
+
+**Control** (CR11-W23). A `block` and an `if` end with a `cf.label`, a `loop` begins with one; `br` is copies to the target's
+slots and a `cf.br`; `br_if` an `scf.if` around them; `br_table` an `scf.switch` (its default the last target); the function's
+own label is a return. Block parameters and results are frame slots, a branch's values evaluated before any is assigned. What
+follows a branch, a return or `unreachable` in its region is not emitted.
+
+**Linear memory** (CR11-W25). An instance is an object of three words: the base, the length in bytes, the largest page count. A
+function that accesses memory holds the base and the length in two slots (the window), read at entry and again after what may
+grow it: `memory.grow`, and a call from which one can be reached. A call that leaves the module (an import's but spectest's, or
+one through a table) counts as reaching every function of the module, whether its memory is shared or private: the function
+called can come back through a table the module wrote into. The window is all a function keeps over a call; globals and tables
+are read from their objects at each use, and a value read before the call goes to a slot.
+An access of N bytes at address `a` and offset `o` traps unless
+`a + o + N <= length`, computed in 64 bits (`a` and `o` are 32-bit, so nothing wraps); then it is a `flat.load` or `flat.store` at
+`base + a + o`. `memory.grow` allocates, copies and moves the base; at most 16384 pages, wai's bound. The first storage of a small
+memory or table is a static object (CR11-W33). `memory.fill`, `copy` and
+`init` check their whole range before the first byte, in the layer.
+
+**Globals** are objects of 8 bytes; an imported global is the exporting module's object. **Tables** are instances as memories are
+(the elements' address, their count, the largest count), an element 8 bytes. A function named by an element segment, a table
+or `ref.func` has a record: its signature's key, its code address. `call_indirect` traps in the spec's order: the index past the
+count ("undefined element"), a null ("uninitialized element"), another key ("indirect call type mismatch"); then it is a
+`core.call-indirect` through the record. A signature's key is a number made from its types alone (CR11-W28), so two modules
+agree on it without a link step.
+
+**Traps** are named exits: a call of the layer's `wf$trap(CODE, OPERAND)`, which does not return. Under a harness it longjmps to
+the command that called (the layer's setjmp); with none it writes `wasm trap: MESSAGE` and ends the program with status 134
+(CR11-W26). The messages are eval.ml's, one table in the layer. The machine's own faults (ci's SIGFPE, SIGSEGV) are never a
+trap's meaning: division by zero, the least value by -1 and a conversion's range are tested before the operation. Exhaustion
+("call stack exhausted") is a count of nested calls, kept only by functions on a cycle of the call graph (one that calls through
+a table, or another module's function, counts as on one, so the frames of a cycle across modules are all counted), its bound
+wai's 20000 (CR11-W30).
+
+**Multi-value** (CR11-W29). The first result is the function's; the others are written through a hidden last parameter, the
+address of the caller's frame bytes.
+
+**Floats.** `add sub mul div` are `num.float`; `sqrt` ci's native; `ceil floor trunc nearest` musl's; `min`, `max` and the
+conversions compositions of comparisons and `num.conv`. `abs`, `neg` and `copysign` change the sign bit of the bits, alone,
+under every NaN rule. The rule for a NaN that arithmetic gives is **one definition**, `nan-result` (CR11-W27).
+
+**Imports.** A function, global, table or memory exported by a module of the same script, or by the layer's `spectest`, is that
+module's symbol, resolved by the lowering, a function's by its signature and a global's by its type too; any other import is refused
+(`import`). Limits and mutability are not compared (assert_unlinkable's subject, refused as `link`). Host functions through
+§20's boundary dialect are a later slice's (CR11-W31).
+
+**Refused by name** (`(ex-info ... {:wasmflat/class CLASS})`, the module never lowered in part): `simd`, `gc` (struct, array,
+i31, casts, recursion groups, subtyping; a reference to a module's own function type is taken, but not in a signature that is
+compared), `exceptions`, `atomics` (and shared memories), `tail-call`, `memory64` (and table64),
+`wide-arithmetic`, `page-size` (a memory of its own page size), `import`, `instance` (a module instantiated twice).
+
+**The judge.** A script's modules and commands become one program: each module's fragment, each command a row of a table (a
+thunk, its arguments), the layer's `main` running the rows in order and printing each one's status and result bits. The rows are
+compared with the script's expected values, and each verdict with wai's recorded one. Where the script allows a class of NaNs
+(`nan:canonical`, `nan:arithmetic`: an instruction generated it) this side's result must be the one the rule gives, bit for bit
+(CR11-W32, as §22.8's evaluator); wai's own was judged by the class. Any
+other NaN is compared bit for bit, as is an integer a NaN's bits reached. A command that gives results no assertion expects is
+`unjudged`, a class counted apart, never equal.
+
+### 22.11 Decisions this slice adds (CR11-W22 to CR11-W33), not ruled but W27: what is built carries the recommended option
+
+**CR11-W22: what Wasm needs that the flat dialect lacks.** Checked memory access, traps with a message, an f32 whose bits stay,
+rounding to an integral value, bit counts.
+- (a) **Compositions and calls**: the check a comparison and a branch, a trap the layer's call, f32 as bits, rounding musl's,
+  counts ci's natives.
+- (b) Operations of the dialect (`flat.load {:bound ...}`, `core.trap` with an operand, `num.math`): every half (the evaluator's
+  table, the compiler, both ISAs' templates) learns them, and C's node program has none of them, so CR2's lowering would refuse
+  the unit.
+- *Recommended: (a).* (b) for the checked load alone, if the native timing shows the check's cost.
+
+**CR11-W23: structured control.**
+- (a) **Labels and jumps** (LLVM IR's emission): one rule for every branch, any depth.
+- (b) `scf.loop` and `scf.scope` with break and continue: the dialect's break leaves one loop; Wasm's leaves N levels, so labels
+  stay beside it.
+- *Recommended: (a).*
+
+**CR11-W24: an f32's holding.** §10.2 holds a float widened to F, and narrowing one back rounds.
+- (a) **Bits in I, widened at an arithmetic use**, the result of arithmetic kept in F while it is pending (it is never a
+  signaling NaN, so both directions are exact).
+- (b) F everywhere: crt's `F32ToF64` keeps a signaling NaN on purpose, but by a branch at each load and store on amd64.
+- *Recommended: (a):* a value only moved costs an integer move.
+
+**CR11-W25: the window.**
+- (a) **Base and length in slots, read again after what may grow the memory.**
+- (b) Read from the instance at each access: two loads more an access.
+- (c) The largest size reserved at once and the check left to a guard page: ci's memory has no guard pages, and a fault would be
+  a machine fault, not a trap.
+- *Recommended: (a).*
+
+**CR11-W26: a trap's exit.**
+- (a) **One call that does not return; the harness's setjmp catches it.**
+- (b) A pending flag tested after each call (C++'s protocol, §13.7 Q4): a test a call.
+- (c) `core.trap`: SIGILL ends the program, so each trapping assertion would be a run of its own.
+- *Recommended: (a).*
+
+**CR11-W27: the NaN arithmetic gives: ruled** (CR11-W19, the user, 2026-12-22: option (c)). Every NaN a float instruction
+generates is the canonical one, positive: `7fc00000`, `7ff8000000000000` (Wasm 3.0's deterministic profile,
+document/core/appendix/profiles.rst: "all NaN values generated by floating-point instructions are canonical and positive").
+That is `num.float`, `min`, `max`, `sqrt`, the roundings, `demote` and `promote`; the instructions that only touch the sign bit,
+loads, stores and reinterpretations keep every bit. `nan-result` is the rule's one definition here, as
+`canon32` and `canon64` are §22.8's evaluator's.
+What the rule costs an operation on amd64, whose default NaN is negative:
+
+| rule | the path of a result that is no NaN | the operands | a NaN's path |
+|---|---|---|---|
+| the machine's own | nothing | not kept | nothing; the sign differs between amd64 and arm64 |
+| **the ruled one** | a compare of the result with itself and a branch not taken | not kept | a constant |
+| the first operand's (before) | the same | both kept until the test | two more compares, then a quieting add or the constant |
+
+On arm64 FPCR.DN set gives the ruled one with no test, a mode the process would have to hold (not built). The measured count is
+§22.12's.
+
+**CR11-W28: a signature's key.**
+- (a) **A number from the types alone**: three bits a type, parameters then results, up to 18 types; longer ones a hash's 62 bits
+  with the top bit set.
+- (b) An index interned by the link: a table every module shares.
+- *Recommended: (a).* Structural equality is the rule for the types this slice takes (no subtyping, no recursion groups).
+
+**CR11-W29: results past the first.**
+- (a) **A hidden pointer to the caller's frame.** (b) A static area: not reentrant with threads. (c) An aggregate return
+  (`retm`): every result through memory, the first too.
+- *Recommended: (a).*
+
+**CR11-W30: exhaustion.**
+- (a) **A counter in the functions on a call-graph cycle**, a cycle through another module among them. A function on no cycle is
+  not counted, so the depth can pass 20000 by the frames of such calls, a bounded number a round.
+- (b) ci's own limit: a fault, not a trap, and the native path's is another.
+- (c) The frame's address compared with a bound: a function with no frame bytes does not move it.
+- *Recommended: (a).*
+
+**CR11-W31: imports.**
+- (a) **Symbols, resolved by the lowering among the script's modules and spectest.**
+- (b) §20's boundary declarations: right for a host's C functions, needless between two modules of the core.
+- *Recommended: (a) now; (b) when a program imports a host's function (WASI).*
+
+**CR11-W33: where a memory's first storage is.** The native back end reads and writes the stack, the static data and the brk heap
+in its windows; an access anywhere else is a step of the evaluator, and musl's allocator maps (mmap).
+- (a) **A static object of the module**, up to 16 pages for a memory and 65536 elements for a table; larger ones, and any that
+  has grown, the allocator's.
+- (b) Always the allocator's: every access of a linear memory is a step (the sieve's 173 thousand).
+- (c) A native window over the mapping used last, set by the step that misses: CR12's to build, and it serves C's large blocks too.
+- *Recommended: (a) now, (c) in CR12*, after which (a) is not needed.
+
+### 22.12 As built (wasm-flat-1222, 2026-12-22)
+
+`arbace/kernel/wasmflat.ae` (the lowering), `arbace/kernel/wasmflat/rt.c.ae` (the layer: traps, instances, bulk instructions,
+spectest, the harness's `main`), `arbace/kernel/wasmflat/run.ae` (scripts as programs, the census, the judge),
+`bin/lib/core/wasm-flat` and `wasm-flat-controls` (`bin/core-kernel wasm-flat`). Neither §22.6's evaluator nor any table, template
+or reader of the flat dialect was changed.
+
+**The census** (`bin/core-kernel wasm-flat --census`; nothing run): 2,647
+modules of the testsuite, 1,711 lowered (5,955 functions), 936 refused by class, 0 thrown: simd 420, gc 213, memory64 209 (tables
+of 64-bit indices with them), exceptions 34, import 32, atomics 12, page-size 8 (the custom page sizes), tail-call 6,
+wide-arithmetic 2. Lowered means lowered: neither linked nor run, but for the sample below.
+
+**On the evaluator** (`bin/core-kernel wasm-flat`, 17 scripts, test/core/kernel/wasm-flat-sample.txt, each one program): 8,721
+verdicts, all equal to wai's record, 0 refused. §22.8's own sample (wasm-run-sample.wast), whose rows write a NaN's bits exactly:
+214 equal, 76 refused with their modules (43 memory64, 22 simd, 5 tail-call, 3 gc, 3 exceptions), so this lowering and §22.8's
+evaluator agree on every NaN both give there.
+
+**Natively on amd64** (`--native`, arbace.kernel.native as it stands): the same 8,721 verdicts, all equal; every function of every
+program accepted by the back end and by the loader (0 refused). The operations left to the evaluator are calls into the harness
+and returns to it, musl's x87 operations where a program links them, a NaN (the template's
+nan-check!: one that num.float gives or an f32's load meets), and accesses of memory the allocator mapped (one that has grown).
+
+**A compute-heavy script** (test/core/kernel/wasm-run-speed.wast: fib 30, a sum of 20 million, a sieve, a harmonic sum), whole
+process, one run each, on a busy host:
+
+| wai | corewasm | flat, evaluated | flat, native |
+|---|---|---|---|
+| 0.66 s (§22.8) | 0.81 s (§22.8) | 4.4 s | 0.35, 0.43 and 0.60 s (one other run, on the busy host, 4.9 s: not explained) |
+
+Evaluated, the flat unit is about five times slower than corewasm (why is not measured); native code is what this path is for. A
+script's build is the cost today: 3 s a script to the unit, 30 to 100 s with the native image, nearly all of
+it musl's 250 functions emitted again for each program by the interpreted back end. On arm64 the driver's default for
+REPR_ASM_TABLE (the amd64 assembler's table) is not read: a script's arm64 image was made with the variable naming no file. (Only
+arbace.asm.amd64 reads it; arm64's words are arbace.repr.asm.arm64.enc's.)
+
+**CR11-W32 and W27 measured.** The ruled NaN rule is 32 emitted instructions an operation (the canonical constant's path among
+them): f64.mul's function 120 against 88, f64.div's 322 against 290, f32.add's 363 against 331. An f32 costs more than an f64
+because each operand widens by the template that keeps a signaling NaN; the ruled rule makes that needless for arithmetic (the
+result of any NaN is the canonical one), so a widening that may quiet is an improvement open to CR12.
+
+**CR11-W33 measured.** With the allocator's storage call_indirect.wast took 45.2 s natively (20,000 nested calls, a table access a
+step each); with static storage 0.57 s. The sieve's 172,973 steps became 0.
+
+**Controls** (`bin/core-kernel wasm-flat --controls`; test/core/kernel/wasm-flat-controls.wast passes on both; each mutant fails
+exactly the rows wasm-flat-controls.txt names):
+
+| mutant | what is faulty | rows failed |
+|---|---|---|
+| no-bounds | an access's bounds check left out | #3 |
+| no-sig | call_indirect's signature check left out | #5 |
+| trap-zero | a division by zero gives 0 | #7 |
+| nan-moved | abs, neg, copysign canonicalise a NaN | #8 #9 |
+| nan-raw | arithmetic's NaN left the machine's | #10 to #12, #15 to #21 (a NaN in the second operand, two different NaNs, an invented one) |
+| own-growth | an imported function's call taken to grow only a shared memory | reenter #4, #12, #17, #18 |
+| own-depth | a cycle through another module not counted | reenter #15 |
+| keep-reads | a value read from a global or the memory kept as a node over a call | reenter #11, #12, #13 |
+
+**The re-entry** (the review's F1; wasm-flat-reenter.wast). As first built, a call of an imported function was taken to grow only a
+shared memory; a function of another module that came back through a table and grew a private one left the suspended caller its
+old window: a wrong trap, or a store into freed memory. The own-growth mutant is that rule. The speed script's program is the
+same text under both rules (it has no import, table or growth); a module pays two loads after each call that leaves it, and only
+when its memory may grow, and a counter in the functions that make such calls.
+
+**Not built:** `return_call` and `return_call_indirect`, memory64, SIMD, GC's types, exceptions, threads, a module instantiated
+twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
+program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
@@ -14005,7 +14395,7 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
 | derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
-| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused; javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get` (untested: none of the 428) |
+| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | interp's FiAdapter: `obj.is`, the host's `adaptFn` for an IFn, else `obj.cast` (A10, CR9b-49, §24.21); javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get :dynamic`, then `core.call-indirect` for a call (A10's probe a10var, §24.21); a Clojure constant's `get-static` `core.const {:datum}` of its printed text (CR9b-50, §24.21) |
 
 The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
 the same control marks), `obj.monitor` (`#{:unwind}`, recursive), `unit.java`, and the attributes above in the docs of
@@ -14670,6 +15060,7 @@ namespaces):
   shape-dependent.
 - *Recommended: (b).* corejrt.ae is the reference evaluator on the tools' host, the twin the core's runtime; (a) costs a build
   and widens every evaluated program's limit for one test of the set.
+- *Ruled (b)* (the user, 2026-12-18 about 13:55 UTC, the queue's tasks/ANSWERS.md). Built in §24.20.
 
 ### 24.15 Review 776 of queue 738: the recursion cap, the read's key, the classes' evidence (branch cr9b-phase3-738-1218 from 97af08d26, this host: arm64, stage 0, light runs)
 
@@ -15589,6 +15980,148 @@ Not 823's (after the tag): a proxy of Object implementing an interface that decl
 - 801's `.tmp/801/probe0.ae` on it: M3's row equal on the runtime side;
 - `bin/core-kernel corejrt-build`, then `bin/core-kernel clojure-sample arbace.pprint arbace.core.server` with the twin;
 - §24.16's and §24.17's lists.
+
+### 24.20 The twin's Java-call counter (CR9b-44 (b), branch core-twin-depth-1222 from 685f11276; this host: arm64, no build)
+
+**The rule.** go/arbace/corejrt/java.ae's `jfn.invoke`, the one way into a Java region on the twin (a method's region through
+`jentry`, a closure's clause through `jlam`), is a Java call of its thread. The thread's state is a `jthread` (an `int32` depth)
+held in a jrt `ThreadLocal` of the twin's own (`javaThreads`: jrt's Thread keeps the value in its own map, read by the thread
+itself only). The seed's jrt, which the twin links (corejrt-build), has no field to spare on its Thread, so a field there would
+wait for a re-seed. A call at depth `d` (the calls running on the thread) with `d >= javaDepthCap` raises StackOverflowError
+before its frame is made; otherwise the depth goes up by one and a deferred `leave` gives it back on every exit: a return, a
+throw (a Java exception is a Go panic), a refusal. Interp throws when a frame's depth `d + 1 > Rt/MAX_DEPTH`
+(arbace/lang/Compiler.ae, `Thr.acquire` and Frame's constructor); `javaDepthCap` is `maxJavaDepth`, 10000, the same bound:
+the outermost call is 1, as interp's main frame is, so Deep2's `probe` stops at 9998 when this counter is what answers. A
+thread's depth starts at 0, as interp's `Thr` does. corejrt.ae is unchanged: its depth stays the evaluator's (CR9b-44 (b)).
+
+**What answers first on stage 0's twin (read, not run: the twin is the main host's to build).** Between two Java calls the twin
+still passes through two other counters, so today its own counter should not be the first to throw:
+- arbace.kernel.java's world call (`world-call`'s fn) calls interp's `Meth.invoke`, which makes the frame at `Thr.depth + 1`
+  and raises `Thr.depth` while the body runs (the seed's lang/Compiler.go: `Compiler_CF_Meth.Invoke_O_O1__O`, Frame's
+  constructor `if depth > 10000`). So interp's own counter counts each Java call of the core, on corejrt.ae and on the twin, at
+  the same depth as this one. Review 776's "`Meth.invoke` from outside does no depth check" does not hold at 685f11276 nor in
+  the seed;
+- that fn and load-entries!' `(fn [& xs] ...)` (the Meth's body, a `CF$VarInvoke`) are evaluated Clojure on stage 0, two
+  `EvalState.depth` steps a Java call (corejrt.ae's other five, the steps and regions, are Go on the twin). The evaluator's
+  `Evaluator/MAX_DEPTH` (10000) is then reached near Java depth (10000 − c) / 2, about 5000, before either 10000 counter.
+So the twin's deep recursion today is most likely an evaluator StackOverflowError near 5000 Java calls, not a fatal Go stack
+overflow. The twin's counter is its own bound for when those hops leave the path (CR9b-1 (b)'s classes made by the evaluator,
+arbace.kernel.java compiled into an executable), and the control below shows it answering.
+
+**DECISION CR9b-48: how the twin's counter is shown to answer, while two other counters answer first.**
+- (a) **A control, `ARBACE_CORE_CONTROL=java-depth`:** the twin's cap 100 instead of 10000, read once when the package starts
+  (`javaDepthCap`, set from `depthCap` at the package's initialization; no data race with threads that run Java). One twin build
+  serves the rule and its control.
+- (b) A source mutant (maxJavaDepth 100), a second corejrt-build each time it is checked.
+- (c) No control: the counter is checked when the hops leave the path.
+- *Recommended: (a)*, built.
+
+**The probe.** test/core/kernel/java_probes/p776/DeepAgain (its forms written by hand in the shape read gives Deep2's): `probe`
+recurses to its StackOverflowError three times on one thread, each caught in `depthOf`, one call below main, and main prints
+the three depths. Every call that threw must give its depth back, or the second `depthOf` starts deeper than the first. At
+interp on stage 0 (08:02:43–08:06:15 UTC, status 0): "first 9997 second 9997 third 9997", DeepAgain.out; at `core` on stage 0
+(corejrt.ae, 08:06:15–08:07:55 UTC, status 0): "first 1424 second 1424 third 1424", DeepAgain.core.out (Deep2's 1425 less the one
+call of `depthOf`: the evaluator's depth, given back each time).
+
+**Checked here:** the forms printed by `bin/repr-go print --layout lines --no-line-directives go/arbace/corejrt.ae` (the
+command corejrt-build runs), and the printed package parsed by the pinned toolchain's gofmt (`gofmt -e -l`: no syntax error).
+Not type-checked: the package's imports are the seed's jrt and lang, whose compile is the main host's (more than 8 GiB). The
+calls it makes were read in the seed's printed jrt instead: `ThreadLocal_New() *ThreadLocal`, `Get__O() any`,
+`Set_O__V(any)`, `StackOverflowError_New() *StackOverflowError`.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; the command of §24.12's probes, `p=$PWD/test/core/kernel/java_probes`,
+`ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae --core
+$PWD --load files $p p776.NAME`):
+1. DeepAgain, Deep2 and Deep3 under `ARBACE_CORE_CONTROL=java-depth` (the twin's counter at 100): "first 97 second 97 third
+   97"; "main max 98 null" and "thread max 98"; "expr max 98" and "locals max 98". Under the same control with
+   `ARBACE_CORE_TWIN=off` (corejrt.ae; the control is the twin's): the `.core.out` files.
+2. Deep2, Deep3, DeepShape and DeepAgain with no control: interp's `.out` (9998, 9998, "0 a Java call", 9997 three times)
+   is what the ruling aims at; by the reading above the twin gives an evaluator overflow near 5000 instead (DeepShape: "2 a
+   Java call" in both shapes), every line still a caught StackOverflowError and no fatal Go error. Each output recorded as
+   NAME.twin.out beside the others.
+3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
+   its frames (CR9b-47: the twin keeps the seed's frames) fail it.
+
+### 24.21 The lowering's last refusals (A10: `fi-adapter`, `var-deref`, `var-invoke`; branch core-lower-last-1222 from 7b02b0896; this host: arm64, stage 0, no build)
+
+No test of java-check's 3360 reaches these kinds (§24.13's census), so each was asked first whether any source reaches it.
+
+**Who makes them (arbace/classes/analyze.ae).** Java text never does: repr/java's read writes Java's operators, calls,
+lambdas and literals, never a Clojure function's call, a Clojure fn or a keyword. Arbace's own Java forms do, since a
+Java form's body is Clojure too (§5.13 of doc/classes/SPEC.md):
+- `:var-invoke`: a call whose head resolves to a Clojure var with no `:inline` for its arity (`clj-call-node`, `var-invoke-node`),
+  as `(str "a" x)` in a method's body; past 20 arguments the same call is a `:var-deref` called through IFn (`analyze-fn-call`);
+- `:var-deref`: a symbol resolving to a var used as a value (`analyze-symbol`), as `+` in `(reduce + xs)` or a dynamic var;
+- `:fi-adapter`: an argument converted as Clojure converts it (`clj-arg-convert`, a method chosen by `clj-select`: `:clojure`
+  bodies only, the methods of the class a Clojure `fn` inside a method's body becomes, `classes/lower.ae`'s `:clojure-fn`), a
+  reference not convertible to a `@FunctionalInterface` parameter other than Callable, Runnable and Comparator
+  (`clj-fi-method`): Clojure's `FISupport.maybeEmitFIAdapter`.
+- A fourth refusal of the same family met on the way: a Clojure constant (a keyword, a quoted datum, a regex: `clj-constant`,
+  a `get-static` of the class's `const__N` read at class initialization) was refused at `get-static` ("a Clojure constant").
+
+**What was built.**
+- `var-deref` and `var-invoke` were lowered already (`unit.global-get :dynamic`, then `core.call-indirect`), as interp's
+  CF$VarDeref and CF$VarInvoke run them (`Var.deref` at each run: a thread binding seen, a root changed later seen). Their
+  "no var for" refusal is unreachable: `clj-var-field` records every var constant as `{:kind :var}`, which `clj-const-value`
+  answers with `RT/var`, a Var always (interned). It stays as a guard; no test pins it (it would need a forged node).
+- `fi-adapter` (**CR9b-49 (a)**): interp's CF$FiAdapter in managed and control operations: `obj.is {:class C}` passes an
+  object of the interface as it is; else `obj.is {:class "arbace.lang.IFn"}` adapts an IFn by the host's adapter,
+  `obj.get` of `Compiler$CF$Rt/HOST` then `obj.call :virtual Compiler$CF$Host/adaptFn (Class, Object)` with `core.const
+  {:class C}` (on stage 0 GoHost's, `Reflector.boxArg`: the interface's FnInvokers adapter or jrt's `AdaptFn`); else
+  `obj.cast {:class C}` (nil passes, another object a ClassCastException through the host's `checkCast`). No new operation,
+  no dialect bump.
+- A Clojure constant (**CR9b-50 (a)**): `core.const {:datum TEXT}`, TEXT its printed text (`*print-meta*`), read once at load
+  as interp's `konst` holds the value it read; a value whose text does not read back to the same text (`*read-eval*` off)
+  is refused as before.
+- Controls (arbace/kernel/java.ae's list): `fi-adapter` (an IFn cast, never adapted), `var-deref-root` and `var-invoke-root`
+  (the root, not the thread binding), `clj-const-string` (the constant's text as a String).
+
+**The probes** (CR9b-34 (a): run by hand; forms written by hand, the package's comment giving what each line checks):
+test/core/kernel/java_probes/a10var (VarCall: calls, 21 arguments, `+` as a value, a dynamic var and a dynamic var's fn under
+`binding`, `alter-var-root` between two calls, a keyword, a quoted symbol and list, a regex) and a10fi (FiFn: in a Clojure
+fn's body, Function, Supplier, Predicate with a truthy result and BiFunction adapted; a Function, nil and a String passed,
+each the value of `identity`'s call so that the analyzer sees an Object). NAME.out is interp's output; the core's equals
+it. An object both an IFn and of the interface is not made: a Java form's class extending `arbace.lang.AFn` does not load
+on stage 0's interp ("duplicate class definition: arbace.lang.IFn"), so CF$FiAdapter's order (the interface first) is
+built as read, not checked.
+
+**The proof** (stage 0, `ulimit -v 8388608`, 2026-12-22; the command of §24.12 with this host's executable, `ROOT` the
+probes' directory, which loads every probe package):
+
+| run | UTC | status | result |
+|---|---|---|---|
+| interp VarCall, FiFn | 08:44:10–08:44:13 | 0, 0 | VarCall.out (10 lines), FiFn.out (7 lines) |
+| core VarCall, FiFn | 08:44:13–08:44:18 | 0, 0 | equal to interp's; census of the probes' packages: `:fi-adapter` 8, `:var-deref` 3, `:var-invoke` 34, nothing refused |
+| base (7b02b0896's java.ae), each package alone | 08:44:18–08:44:20 | 125, 125 | VarCall `core-refused: get-static (a Clojure constant const__11)`, FiFn `core-refused: fi-adapter` |
+| control `var-deref-root` | 08:44:20–08:44:22 | 0 | "hello thread" for "bound thread" |
+| control `var-invoke-root` | 08:44:22–08:44:25 | 0 | "root op 2" for "bound op 2" |
+| control `clj-const-string` | 08:44:25–08:44:27 | 1 | the "const" line lost: ClassCastException, a String for a Pattern |
+| control `fi-adapter` | 08:44:27–08:44:30 | 1 | no line: ClassCastException, the fn for a Function |
+| core p725's Dflt beside them | 08:44:30–08:44:32 | 0 | equal to Dflt.out |
+
+c2j's compile check over arbace.kernel.java (`bin/arbace-go --host-compile-check`, HEAVY_MEM_GIB=24, under heavy-lock,
+08:44:42–08:57:24 UTC with the lock's queue): "aot: 47 sources compiled, 6388 classes; 0 failed", status 0. No java-check
+row reaches the changed lowering (none of the 3360 has these kinds), so no row was run. The text forms are operations the
+dialects had (no core-read-test owed, test/core/dialects.edn unchanged).
+
+**DECISION CR9b-49: how the core adapts a Clojure fn to a functional interface.**
+- (a) **The host's adapter, interp's route** (built): `obj.is`, `adaptFn` of `Rt/HOST`, `obj.cast`, the same adapter object
+  interp makes.
+- (b) An `obj.closure {:iface}` whose clause calls FnInvokers' invoker on the captured fn (j2g's `fi-adapter-val`, the JVM's
+  LambdaMetafactory site), a lambda class made at lowering for each site.
+- (c) A new operation (`obj.adapt {:iface}`), a dialect bump.
+- *Recommended: (a)*: interp is the oracle and no operation is added; (b) when the core no longer leans on interp's host.
+
+**DECISION CR9b-50: a Clojure constant in a Java form's body.**
+- (a) **`core.const {:datum}` of its printed text** (built), refused when the text does not read back to itself.
+- (b) Kept refused (Java text never makes one).
+- *Recommended: (a)*: the constant is a value the core's `core.const` already reads, and the probe's Clojure needs it.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; `p=$PWD/test/core/kernel/java_probes`): `for m in a10var.VarCall
+a10fi.FiFn; do ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae
+--core $PWD --load files $p $m; done`: each status 0, its output its `.out`; the twin's steps used are ones it had
+(`stGlobalGet`'s `dyn`, `stCall`, java.ae's `obj.is`, `obj.get`, `obj.call`, `obj.cast`, `core.const`). Every earlier probe's
+run now loads a10var and a10fi too (the probes' directory is one root).
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
@@ -19153,3 +19686,141 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+## 34. The passes over the flat dialect
+
+One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
+pass may move, merge or remove a value"; this section is the first use: `arbace.kernel.passes` (`arbace/kernel/passes.ae`), five
+passes over the flat dialect (§10), off everywhere by default. C is the crop it is measured on; any crop lowered to flat has it.
+
+### 34.1 What a pass is
+
+- **A pass is a function from a unit to a unit.** A pass list is composed over the units' files: the evaluator (§12),
+  arbace.kernel.flatc, arbace.kernel.native and the lowering to the node program read what it writes as any unit, and none of
+  them changes.
+- **What it may do is the operations' to say, never a list of names in the pass.** An operation's *facts* are read off its body
+  (arbace.kernel.flat's `bodies`, the static choices of its attributes taken): the slots it reads and writes, the memory read
+  (`:rd-mem`) and written (`:wr-mem`), a trap or a fault (`:trap`), a floating exception's sticky flag (`:fenv`), a value of its
+  frame's (`:frame`). An operation with no body has its definition's (test/core/flat.edn): a terminator or a join is `:control`,
+  one with regions its regions' facts when it is `:recursive`, and anything else `:unknown`, which is every effect. A loop has
+  `:loops`: it may not end. The one table is of the *bodies' vocabulary* (`head-facts`: what a Go operator or a runtime call of
+  the bodies may do), and a head it does not list is `:unknown`, so that a new body is never optimised by mistake.
+- **The two sources are held together**: every fact of a body must be declared by its operation's definition (`check`; 60 bodies),
+  the control a body with a load in `num.conv`.
+- **CRS9 (b)**: nothing is concluded from undefined behaviour. Integers wrap, a division by zero traps where it did, a load whose
+  value nothing uses may fault and so stays, a load is not moved over a store (no aliasing rule is assumed), and a loop with
+  nothing in it is not assumed to end.
+
+**Who may enter is never read off the commands that name a label.** A label's address is a number: a static's table holds it
+(written by the unit's `init` command, not the function's), memory or an argument carries it, a difference of two makes it again.
+So a `goto *` (cf.indirect-br) is taken to reach every label of its function, whatever takes their addresses; without one a
+label is entered only by the jumps and switches that name it, which are the function's own. The first version looked for a taken
+address in the function's own command, and `forward` miscompiled a loop entered through a static table (found by the non-author
+review; `direct-only` is that version, kept as a mutant). The other passes ask nothing of who enters: `sink` and the dead stores
+stop at any label, `fold` keeps any part with one, `inline` refuses a leaf with a label, a label's address or a `goto *`.
+
+Two questions decide everything: `droppable?` (a value nothing uses may go when its facts are only reads and its frame's) and
+`conflict?` (two evaluations keep their order when one writes what the other reads or writes; when both may trap, or one traps
+and the other writes memory or raises a flag; when one is unknown or may not end and the other is more than the frame's own;
+when either is control). A frame's slots are private to an activation, no operation yields a slot's address, so an unknown call
+does not touch them; a function that calls setjmp is entered again with them changed, and forward, sink and the dead places skip
+it (`:reentry`, counted).
+
+### 34.2 The passes
+
+A block is worked on as its expression trees: each value's operation under the one operation that uses it, the roots in order.
+
+| pass | what it does |
+|---|---|
+| `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to |
+| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
+| `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
+| `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
+| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
+
+The default list (`pipeline`): inline, dead, forward, fold, dead, sink, forward, fold, dead, sink.
+
+### 34.3 The contract
+
+What a list gives is held to four things, else refused by name:
+
+- the kernel's shape and identity (`unit-problems`, §3-§6);
+- a later version of the unit it took (`succession-problems`, §6): an operation that stays keeps its id, a new one takes a new
+  id above `:next-id` with `:from` the ids it stands for;
+- §10.4's order: values block-local, used once, in ci's evaluation order (by construction, the block being written from its
+  trees, the names numbered as the raising numbers them) and the regions' shapes (one statement in a branch, one effect in a
+  loop's step);
+- the lowering to the node program accepts it, so ci runs it as well.
+
+An empty list gives the unit's text byte for byte (`check`, c-sample and pass-sample).
+
+### 34.4 Provenance and the key
+
+The unit's header says what it went through: `:source {... :passes ["inline/1" "dead/1" ...]}`, name and version; a change of
+what a pass gives takes a new version. A stage's key is its input's key with that list. `inline` depends on the functions a
+command calls, so its key is by content (`:content`, the callees' included); the other four depend on the command alone
+(`:name`). `pass-key` gives both. No driver stores a passed unit yet.
+
+### 34.5 The commands
+
+`bin/core-kernel passes run ROOT UNIT OUT [--passes LIST]` (its usage the namespace's text), `passes-sample` (the judge), and
+`--passes LIST` on `flat` and `native`: each unit passed before it runs, then judged as without. `--record` with `--passes` is
+refused.
+
+### 34.6 The judge
+
+- **A program's runs** on the evaluator before and after, equal in status, output and fault line (the trace included):
+  pass-sample.c (a case a rule) with 4 arguments, native-sample.c with 7.
+- **The folds against the evaluator**: a generated unit compares 7,598 constant operations (each operator, type and edge value the
+  interpreter folds), evaluated, with the value it gives; an operation it leaves is not in the count.
+- **Twelve rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
+  `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `direct-only`, `closed-region`, `shared-slots`,
+  `param-order`.
+
+- **Three programs with their library** (musl), `flat --passes all --corpus compcert --only` fannkuch, lists and nbody: each equal
+  to ci's run of the program as raised and to gcc's record, their 26,327, 26,087 and 31,092 operations 18,958, 18,749 and 21,406.
+
+Equal runs show the cases they reach, not every unit's: the whole run corpora have not been run with `--passes`, and `native
+--passes` has not been run (native-sample, passed by hand, runs natively as before).
+
+### 34.7 Measured (2026-12-22, x86_64, a shared host, load 10 to 30)
+
+Operations, static: c-sample 295 to 227, pass-sample 1,163 to 979, native-sample 6,160 to 5,156 (14 calls inlined).
+native-sample's four compute-heavy programs, wall time in ms, the best of 5 runs, the unit's load included (about 60 for the
+evaluator, 100 natively, 9 for Go):
+
+| program | evaluator | flatc's Go | native |
+|---|---|---|---|
+| `k` (a sieve, array sums) | 3,043 to 2,213 | 105 to 110 | 196 to 175 |
+| `b` (the same with a leaf's call, fib) | 3,035 to 1,810 | 156 to 85 | 200 to 171 |
+| `f` (floating point) | 448 to 387 | 27 to 27 | 172 to 162 |
+| `c` (2,000,000 calls of a leaf) | 929 to 292 | 77 to 15 | 157 to 135 |
+
+Inlining is what pays in compiled code (`b`, `c`): Go's compiler already does the rest within a function (`k`, `f`: no gain, `k`
+within the noise). Natively each gains 10 to 30 ms, on a shared host, of which the loads are 100. The evaluator gains by every
+operation removed. The passes take about 5 s over native-sample's 6,160 operations on stage 0, and as much again for reading,
+checking and printing: too slow to be a default for a program with its library.
+
+### 34.8 Decisions (not ruled)
+
+- **PS1, the slot an operation with no body reads** (`core.return`'s `:slot`, the aggregate's result). (a) **A one-row table in
+  the namespace (`slot-attrs`)**; (b) a key of flat.edn's definition, its proper place, which moves the dialect's hash and every
+  record that holds it. *Recommended: (a) now, (b) with the next change of flat.edn.*
+- **PS2, a leaf that may trap or touches memory.** (a) **Not inlined: a fault's line names the functions called, and the inlined
+  one's name would be missing**; (b) inlined with the call's location kept for the trace, which needs the evaluator's trace to
+  read it. *Recommended: (a), then (b): 8 of native-sample's calls and 44 of an AES program's are refused by the trap, more by a
+  frame in memory.*
+- **PS3, the floating exceptions' flags.** The bodies' arithmetic sets a sticky flag no definition of flat.edn declares. (a) **The
+  flag is a fact of the body (`:fenv`), kept in order and never dropped**; (b) a resource `:fenv` declared in flat.edn.
+  *Recommended: (a) now, (b) with PS1 (b).*
+- **PS4, `core.va-start`** may fault through its operand, and its definition has no `:unwind`. *Recommended: declare it with PS1
+  (b)*; the check names it as the one known exception.
+- **PS5, the stack's end.** An inlined call no longer takes its 16 bytes of ci's stack nor counts in its depth, so a program that
+  overflows the stack does so later. (a) **Accepted: the depth a program faults at is no promise of the dialect**; (b) no
+  inlining in a function that may recurse. *Recommended: (a).*
+- **PS6, threads.** ci may switch threads at a call. (a) **A unit that names the thread-starting native (`__clone`) has nothing
+  inlined**; (b) inlining there too, the switch points not being promised. *Recommended: (a) until (b) is asked for.*
+
+Not built, by name: a frame's *memory* promoted to slots (flat.frame's locals whose address stays in loads and stores: it needs an
+argument that no other pointer reaches them which uses no undefined behaviour); common subexpressions; `scf.switch` on a constant;
+inlining of a leaf with a label, a loop with a return in it, a frame or memory; loop-invariant code.

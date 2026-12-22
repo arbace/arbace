@@ -1,0 +1,59 @@
+(in-ns 'go.arbace.corewasm) (go/file "own.go" :doc "own.go: the operations the evaluator owns (doc/core/SPEC.md §22.8, CR11-W18 (a)): the floats (num.float, num.math, num.cmp at f32\nand f64, num.conv), bulk memory (flat.copy) and the tables (obj.array-* :of :table) are its own steps, never a leaf run by\nwai's machine; a leaf of one is a refusal. Each module's leaves are counted for the log (the census).\n" :imports [
+
+    [sort "sort"]
+    [strconv "strconv"]
+    [strings "strings"]])
+
+
+
+(go/var "leafCount is the census of the module being loaded: its leaves by wai's instruction name (register resets it).\n"
+  [^{:tag (map string int)} leafCount])
+
+
+(go/func own "own: operation o is one of the evaluator's own steps (CR11-W18 (a)), never a leaf.\n" ^bool [^{:tag (* op)} o]
+  (switch (.-name o)
+    (case ["num.float" "num.math" "num.conv" "flat.copy"]
+      (return true))
+    (case ["num.cmp"]
+      (let [ty (attrSym (.-attrs o) "ty")]
+        (return (or (== ty "f32") (== ty "f64")))))
+    (case ["obj.array-get" "obj.array-set" "obj.array-len" "obj.array-copy"]
+      (return (== (attrKw (.-attrs o) "of") "table"))))
+
+  false)
+
+
+(go/func shape "shape is the operands and results of an operation the evaluator owns, its instruction's (unreachable code, where the\nvalidator's stack may hold fewer, is never loaded: load.go's terminal).\n" [^{:tag (* op)} o] :results [int int]
+  (switch (.-name o)
+    (case ["num.float" "num.cmp"]
+      (return 2 1))
+    (case ["num.math"]
+      (switch (attrKw (.-attrs o) "op")
+        (case ["min" "max" "copysign"]
+          (return 2 1)))
+
+      (return 1 1))
+    (case ["num.conv" "obj.array-get"]
+      (return 1 1))
+    (case ["obj.array-set"]
+      (return 2 0))
+    (case ["obj.array-len"]
+      (return 0 1)))
+
+  (return 3 0))
+
+
+(go/func census "census is the module's leaves for the log, INSTRUCTION:N comma-separated in order, - when none.\n" ^string []
+  (when (== (len leafCount) 0)
+    (return "-"))
+
+  (let [ks (make (slice string) 0 (len leafCount))]
+    (range [k leafCount]
+      (set! ks (append ks k)))
+
+    (sort/Strings ks)
+    (let [out (make (slice string) (len ks))]
+      (range [i k ks]
+        (aset out i (+ k ":" (strconv/Itoa (aget leafCount k)))))
+
+      (strings/Join out ","))))
