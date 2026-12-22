@@ -22773,6 +22773,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.const` | a constant the lowering builds by operations: made once |
 | `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
 | `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
+| `:clojure.placed` | a conversion a parameter's primitive type makes of an argument: a call by reflection makes it itself |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 | `:clojure.renamed`, `:clojure.boxed`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
@@ -22797,23 +22798,36 @@ compared. The normal form is what the code does in order: each step with an effe
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
 by member. It takes away eight things and nothing else:
 
-- **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor;
+- **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor: the constructor is read, each
+  field the value it sets it to;
 - **N2 nesting**: an expression in its use's form or bound before it, the order of effects the same;
-- **N3 a constant's number**: its value, class and metadata are compared;
+- **N3 a constant's number**: its value, class and metadata are compared, the classes inside a collection too, a double by its bits;
 - **N4 a value with no effect that nothing uses**;
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
-  Java makes itself (never a floating value's `long`); a cast that cannot fail; a boolean and its box;
+  Java makes itself that changes no value, an int's to long, a float's to double; a cast that cannot fail; a boolean and its box;
 - **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`;
 - **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read.
 
+**Primitive types** (since the review of clj-run-1222). A value has the type of the local, parameter, field or conversion it was kept as.
+The int an `(long i)` widens is the same value, and the core writes that `long` where c2j leaves it to Java (138 forms of the census, the review counted), so
+the widening is no difference by itself; the type it gives is read wherever the meaning depends on it: an arithmetic operation or a shift
+carries the type it is made at (two ints' product wraps at 32 bits), a call no tag resolves the types of its arguments. Any other
+conversion, a long's to double among them, is a term of its own, and a primitive kept as an Object is its box. A division by what may be 0 is a step.
+
 A difference is named by the first step where the two part, `STEP: C2J'S | THE EMITTER'S`. Lines are compared beside, not in the
 verdict: a form's lines agree in most steps, not in all (arbace.walk 106 of 108). A parameter whose type neither the form's tags nor
-a single overload tells is left to j2g's resolution and matches any, unless what is known of the arguments' types says otherwise.
+a single overload tells in c2j's code is left to j2g's resolution and matches what the emitter says, unless what is known of the arguments'
+types says otherwise; one c2j tells the emitter must tell.
 A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form
 cannot read (a name bound nowhere) is a difference.
 
 What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
-the second in part.
+the second in part. By name:
+
+- an Integer, Short, Byte or Float **inside** a constant (`[#=(int 1)]`): the unit's text gives it back as a Long or a Double, so the judge
+  takes the two for one. A build compiles the objects, not the text; the calls of §33.12 test it (`nested`);
+- a reference local's class, when it is wrong and not Object: j2g's or Go's to refuse;
+- whether two boxes are one object (`identical?` of a long's box), for a box is a value here.
 
 ### 33.4 What the judge found in the lowering
 
@@ -22883,6 +22897,31 @@ And pairs of codes whose meaning differs, given to the judge alone:
 | `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
 | `captured-or-own` | a fn's captured first parameter of the fn around it, and its own | `new: param \| param` |
 | `another-methods-cast` | a method's third value and its second, the method before it casting its second | `new: v \| v` |
+
+From the review of clj-run-1222, which found each of these pairs, or the mutant, judged equal:
+
+| control | the two | found as |
+|---|---|---|
+| `constructor-exchanged`, `constructor-sets-none` | a fn's captured values set in each other's fields; never set | `new: v \| v`, `new: v \| unset` |
+| `fn-class-initializer`, `fn-method-static` | a fn's class with a static initializer; its method static | `new: ... \| []`, `new: false \| true` |
+| `minus-zero` | `0.0` and `-0.0` | `static f/g: lit \| lit` |
+| `local-type`, `mutable-type` | a value kept as a long, and as an int; a mutable long, and double | `static f/g: "long" \| "int"`, `mut: ...` |
+| `local-object` | an int kept as an int, and as an Object | `v \| box` |
+| `double-of-long`, `double-compared` | a division, a comparison made at double, and at long | `... \| op`, `if: conv \| v` |
+| `int-product`, `int-shift` | an int widened before a product, a shift, and not | `static f/g: "long" \| "int"` |
+| `overload-untold` | an overload named by its parameters' types, and not | `static ...valueOf: [java.lang.Object] \| untold` |
+| `array-in-a-link` | one array twice in a linked call, and two | `arr \| static f/r` |
+| `zero-division` | a division nothing uses, and none | `op \| nothing` |
+| `nested-class` | a constant holding an array map, and a hash map | `const \| const` |
+
+and seven mutants of what the emitter gives (`mutants`), each over a form of cr9.records: a fn's captures exchanged or lost, a reify's
+exchanged, -0.0 written 0.0, an overloaded method's types not said, a record's hash kept in an Object, a long's conversion to double lost.
+
+With them the census: every form equal, once the emitter was cured of what they showed: **a record's `hasheq` and `hashCode` kept their
+int in an Object**, in every `defrecord`, which j2g refuses ("Cannot convert value of method hasheq"); a method's return no longer makes its
+value a reference. Cured beside it: a guarded call's reflective branch lost the conversions the source writes (`(.iz y (int \a))` gave the
+Character); a worker made where c2j makes none, for an argument given by a local's name. `clojure-emit --beyond` judges 17 namespaces more, of
+eleven other crops, the kernel, j2g and goi (`:beyond` in test/core/cljemit.edn): 597 of 597 forms equal.
 
 ### 33.6 Into a build
 
@@ -23013,7 +23052,7 @@ units are read, so none of its own is compiled in; not there, the run fails and 
 - The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
   (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
 - The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
-  on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
+  on, and whether the units go through their text (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
 
 ### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
 
