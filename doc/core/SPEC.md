@@ -14109,6 +14109,118 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
 - (b) Unset once at the top of the run's function: one place, but a helper called alone (a control, a probe) would inherit.
 - *Recommended: (a).*
 
+### 23.13 CR11-O24 (b): the effects on the core's own delimited control, measured and built behind a switch (ocaml-fibers-o24-1222)
+
+Branch ocaml-fibers-o24-1222 from 710c62691, this host (arm64, stage 0, light runs, CPUs shared with other agents). CR11-O24
+(a) (§23.9) left OCaml's fibers oi's: perform and the externals oi's primitives, runstack, resume and reperform oi's native
+closures, a fiber a goroutine handed over by unbuffered channels under oi's lock. (b) puts them on the core's delimited
+control. This section is the measurement (b) waited on, the design, and what is built behind `CORE_OCAML_FIBERS`.
+
+**The programs** (test/core/kernel/ocaml_o24.ml, its Lambda by the native typer `ocaml_o24.ae`, oi's output at the sample's
+sizes `ocaml_o24.out`): `CASE N` runs one case, no argument every case at the sample's size.
+
+| case | what it does |
+|---|---|
+| gen | a generator via effects: an iterator turned into a pull function, each next a resume of the stored continuation (not in tail position) |
+| deep | 100 nested handlers, N performs from the innermost handled by the outermost (99 reperforms and a 100-fiber resume each) |
+| shallow | Effect.Shallow: continue_with a fresh handler at each of N performs |
+| tight | perform and continue in a tight loop: one deep handler, continue in tail position |
+| disc | N handlers each entered, performed to and discontinued with an exception the body catches |
+| twice | N continuations each resumed twice: the second Continuation_already_resumed |
+| unhandled | N effects performed with no handler (Effect.Unhandled), and N through a handler that does not match (a reperform to the top) |
+| live | N generators each suspended at once, all alive together, then each resumed to its end |
+
+**The configurations**: **oi** (oi's driver alone, 710c62691's build), **(a)** (the program's unit and the stdlib's 71 on the
+evaluator, CR11-O24 (a) as built), **(b)** (the same units, `CORE_OCAML_FIBERS=core`: the prototype below). Each the least
+of 5 wall times, interleaved (run r of every case and configuration before run r+1 of any), 11:38:50Z-11:42:31Z, the host's
+1-minute load 7.9-10.2, GOMAXPROCS 4, an 8 GiB address-space limit, GOMEMLIMIT 6GiB; CPU the user and system time of that
+run; RSS the least of the 5 maximum resident sets; allocation Go's TotalAlloc at exit (a measurement build's hook,
+`.tmp/o24/build-stats.sh`, not committed). A case's time a operation is its best less `gen 0`'s (each configuration's
+start: oi 0.04 s, (a) and (b) 0.09 s, the 71 units loaded) over N. Every run's output was the same in the three
+configurations, status 0, no unit left to oi.
+
+| case, N | oi | (a) | (b) | (b) against (a), a operation | (b) against oi, a operation |
+|---|---|---|---|---|---|
+| gen, 10^6 yields | 1.70 s (1.66 µs a yield) | 1.91 s (1.82 µs) | **1.40 s (1.31 µs)** | 1.39x | 1.27x |
+| deep, 10^5 performs through 100 handlers | 8.35 s (83 µs a perform) | 7.97 s (79 µs) | **5.59 s (55 µs)** | 1.43x | 1.51x |
+| shallow, 10^5 | 0.19 s (1.5 µs) | 0.25 s (1.6 µs) | **0.21 s (1.2 µs)** | 1.33x | 1.25x |
+| tight, 10^6 | 1.19 s (1.15 µs) | 1.29 s (1.20 µs) | **0.94 s (0.85 µs)** | 1.41x | 1.35x |
+| disc, 10^5 | 0.45 s (4.1 µs) | 0.50 s (4.1 µs) | **0.33 s (2.4 µs)** | 1.71x | 1.71x |
+| twice, 10^5 | 0.51 s (4.7 µs) | 0.60 s (5.1 µs) | **0.32 s (2.3 µs)** | 2.22x | 2.04x |
+| unhandled, 10^5 (2 a turn) | 0.55 s (5.1 µs) | 0.60 s (5.1 µs) | **0.44 s (3.5 µs)** | 1.46x | 1.46x |
+| live, 10^5 fibers | 0.75 s, 999 MB | 0.82 s, 978 MB | **0.71 s, 980 MB** | 1.18x a turn | 1.15x |
+
+The medians keep the order (gen 1.86 / 2.00 / 1.84 s, deep 10.0 / 8.99 / 7.14 s, tight 1.33 / 1.43 / 1.09 s, twice
+0.55 / 0.64 / 0.37 s). **Allocation** is the interpreter's, not the fibers': a yield allocates 2,151 B on oi, 2,183 B on (a),
+2,151 B on (b) (gen), a perform through 100 handlers 99.7 KB, 102.9 KB and 99.7 KB; the switch itself allocates nothing
+either way beyond a message (oi's channel messages are values, (b)'s one small struct a switch). **Memory a live fiber** is
+a Go stack either way (a goroutine's, or the coroutine's goroutine under iter.Pull): ~9.7 KB on oi ((999 - 33) MB /
+10^5), ~9.2 KB on (b) ((980 - 65) MB / 10^5); RSS at the other cases is the start's plus a few MB. **The CPU** beside the wall time: oi's
+hand-off wakes another P (gen 1.88 s of CPU in 1.70 s), (b)'s coroutine switch does not hand over a P (1.60 s in 1.40 s, the
+rest the collector's). So (b) is faster at every case, 1.18x to 2.2x against (a), never larger, and its outputs are oi's: the
+numbers support it.
+
+**§19.3's route.** The evaluator over oi's machine runs on the Go stack: oi's nodes are Go closures calling one another, a
+frame of OCaml's a Go frame, as compiled code's are. It has no heap frames to copy, so the heap route (the evaluator's one-shot
+route since queue 735, si's frames) is not open to it; the route is **iter.Pull's** (704-1 (a), the user 2026-12-18: the
+compiled route; 868's decision 4, mc-scheme-1222's §32: iter.Pull when a crop's captures are all `:one`, which OCaml's
+are). So (b) is the compiled route's model running in an evaluator, as `managedrun --one-shot coro` is for the managed
+dialect (§19.8), and needs no runtime patch.
+
+**The design** (go/arbace/coreocaml/fx.ae; the switch read in twin.ae's init). A stack is a prompt of OCaml's tag whose
+handlers are the stack's three:
+
+| OCaml's | the core's delimited control | fx.ae |
+|---|---|---|
+| `caml_alloc_stack hval hexn heff` | a prompt not yet entered, its handler regions the three closures | a `fiber`: the handlers, then its worker, its thread, its parent |
+| `%runstack s f a` | `dc.prompt` (the stack's), its region `f a`; the region's value to retc, its exception to exnc, an abort carrying an effect to effc with `%k` and the fiber | the region a job on a pooled worker (an `iter.Pull` coroutine, at most 64 kept, as coremanaged's coro.ae), run on the fiber's own `oi.Thread` (its backtrace slots, depth and tail-call registers, as oi's fiber has); the region's message dispatched in the resumer's thread as a tail call (`TwinTail`) |
+| `%perform e` | `dc.capture {:shots :one}` to the nearest prompt, its region a `dc.abort` carrying `e` and `%k` (§19.3's suspend), then the value sent applied | the region yields `(effect e k)` to the resumer; `k` a block of Cont_tag `[fiber; fiber]` (oi's shape); on resume, `f arg` applied at the perform |
+| `%resume s f a`, `continue`, `discontinue` | `dc.resume` under the stack's prompt again, `f a` the value sent (continue's identity, discontinue's raise) | the fiber's worker driven by `next`, the resumer the fiber's new parent |
+| `%reperform e k last` | `dc.abort` to the next prompt out carrying `e` and a continuation that resumes that prompt's region and then `k` (CR7-C3's composition) | the parent fiber's region yields `(effect e k2)`, k2 its own; resumed, it tail-resumes `k` with what it was sent; with no prompt out, `k` resumed with Effect.Unhandled raised at its perform |
+| `caml_continuation_use_noexc`, `..._and_update_handler_noexc` | the one-shot take (`:shots :one`'s linearity at run time) | oi's `ContinuationUse` (the block emptied), the handlers updated for Shallow's continue_with |
+| `caml_get_continuation_callstack` | the slots in flight on the continuation's fibers | the fibers' threads' slots, innermost first (oi's rule, queue 384; `oi.CallstackIds`) |
+
+**The rules on the core, a second implementation beside oi's.** One shot: the take empties the continuation; a resume of
+an emptied one, or of a stack whose region ended, raises Effect.Continuation_already_resumed (oi raises it by name too:
+`RaiseNamed`). Unhandled: a perform on a thread running no core fiber raises Effect.Unhandled with the effect; a reperform
+with no prompt out resumes the performer with it raised (oi's `reperformN`). A callback from C (oi's `ApplyCallback`, the
+managed boundary's §36.6) runs on no handler: the thread's core fiber (`Thread.Twin`, oi's one new field) is hidden as oi's
+own fiber is, so an effect performed in it whose handler is outside is Unhandled where it is performed. A thread's root
+(`oi.Root`, the boundary's thread check, §36.8) follows a core fiber to the thread that ran it last, as it follows oi's.
+**Kept equal by a judge against oi** (`bin/core-kernel ocaml-o24-sample`, step 3): the o24 sample and the effects program
+(ocaml_run_fx) run three ways, oi alone, the evaluator on oi's fibers, the evaluator on the core's, each equal to oi's
+output, stdout and stderr apart, no unit left to oi; with controls that must fail: a continuation resumed twice let through,
+a perform with no handler returning, and the callback rule off (duo's effect through Scheme, §36.9).
+
+**What changes, what stays oi's.** The lowering is unchanged in (b) as built (CR11-O29 (a) below): the effects stay
+`core.call-indirect {:via :prim}` of `["ocaml" NAME]`, and the evaluator gives the names the core's meaning when the switch
+is on. What stays oi's: the values (the continuation's block, the stack an opaque value), the exceptions Effect.Unhandled and
+Continuation_already_resumed (by their registered names), the threads (each fiber an `oi.Thread`), the domains and the
+interpreter's lock (a coroutine switch keeps it held: no lock is given up at a switch, where oi's hand-off gives it up and
+takes it again), and a unit left to oi, whose effects would be oi's: a core fiber and an oi fiber do not see each other's
+handlers, which is sound only because such a run is refused anyway (CR11-O23 (a)). Not built: a suspended continuation
+never resumed keeps its coroutine (oi's keeps its goroutine); releasing it when the continuation is collected
+(`runtime.AddCleanup`, §19.3's compiled route) is the compiled route's.
+
+### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
+
+The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), so it is CR11-O29.
+
+**DECISION CR11-O29: OCaml's effects on the core's own delimited control** (CR11-O24 (b)).
+- (a) **The evaluator's own fibers on iter.Pull's coroutines, carried by the primitives' names (the lowering unchanged),
+  behind `CORE_OCAML_FIBERS=core|oi`; oi's the default until the judge passes on the main host's 36 effects programs (§23.9)
+  both ways, then the core's**: 1.2x to 2.2x faster than (a) of CR11-O24 on the o24 cases, the same memory, a second
+  implementation of the one-shot and Unhandled rules held equal to oi's by the o24 judge.
+- (b) The same fibers, the lowering writing the effects as `dc.*` operations (runstack a `dc.prompt` whose operands are the
+  stack, the function and its argument, perform a `dc.capture {:shots :one}` whose region is a `dc.abort` carrying the effect
+  and `%k`, resume a `dc.resume` after the take): the unit says what the evaluator does, but control.edn's `dc.prompt` takes a
+  stack's three handlers as operands (an attribute added, `dc`'s version moved), and the lowering of Stdlib__Effect and of
+  duo.ml changes for no run-time difference. The form the compiled OCaml will need; worth it then.
+- (c) CR11-O24 (a) stays: oi's fibers, no second implementation to keep equal, and the evaluator 1.2x-2.2x slower at effects
+  than it could be.
+- *Recommended: (a)*, and (b) when OCaml's units are compiled ahead of time (the compiled route takes the operations, not the
+  names).
+
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
