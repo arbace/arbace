@@ -25,6 +25,8 @@
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
+// --native-unlinked, first: the checks taken out, as in a program that does not link arbace/corecheck (a control: every native
+// function refused, the evaluator running it).
 package main
 
 import (
@@ -40,7 +42,8 @@ import (
 	"time"
 
 	"arbace/ci"
-	_ "arbace/cix86" // functions of machine code run on x86i (queue 522c), as tools/cirun
+	_ "arbace/cix86"     // functions of machine code run on x86i (queue 522c), as tools/cirun
+	_ "arbace/corecheck" // the native images' checks: without them coreflat refuses every native function
 	"arbace/coreflat"
 	"arbace/crt"
 )
@@ -58,6 +61,10 @@ func main() {
 	nodes, env := false, false
 	native, report, census, checks := "", "", "", ""
 	gcProbe := false
+	if len(args) > 0 && args[0] == "--native-unlinked" {
+		coreflat.CheckA64, coreflat.CheckX86 = nil, nil
+		args = args[1:]
+	}
 	if len(args) == 2 && args[0] == "--native-check" {
 		itext, err := os.ReadFile(args[1])
 		if err != nil {

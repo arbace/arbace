@@ -1,4 +1,4 @@
-;; coreflat: the native image's checks on amd64 (doc/core/BACKEND-PILOT.md §17; CR12-A8 (a), CR12-A9 (a)): one sweep of x86i's
+;; corecheck: the native image's checks on amd64 (doc/core/BACKEND-PILOT.md §17; CR12-A8 (a), CR12-A9 (a)): one sweep of x86i's
 ;; decoder over a function's bytes, each instruction at its recorded offset, of its recorded length and with the matcher's MCInst
 ;; text the image records (x86i's Inst.Text), inside a whitelist of the templates' instructions and amd64's ABI rules (no write
 ;; of RSP, RBP, R14 or X15, no RSP- or RBP-based access: no red zone; R15 only in a -buildmode=exe executable); then the boundary
@@ -7,28 +7,13 @@
 ;; yield resuming at its target); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
 ;; templates. Pure Go, built on every host (the file's name names no GOARCH): the VM (arm64) checks amd64's images statically
 ;; (tools/flatrun --native-check).
-(in-ns 'go.arbace.coreflat) (go/file "check_x86.go" :imports [
+(in-ns 'go.arbace.corecheck) (go/file "check_x86.go" :imports [
     [fmt "fmt"]
     [debug "runtime/debug"]
     [strconv "strconv"]
     [strings "strings"]
+    [coreflat "arbace/coreflat"]
     [x86i "arbace/x86i"]])
-
-(go/type x86Ins "x86Ins is an amd64 image's instruction: its offset, length, form and the matcher's MCInst text (CR12-A8 (a)).\n" (struct
-    ^{:tag int} Off
-    ^{:tag int} Len
-    ^{:tag string} Form
-    ^{:tag string} Text))
-
-(go/type x86Stats "x86Stats counts what checkX86 checked in a function.\n" (struct
-    ^{:tag int} Insts
-    ^{:tag int} Bytes
-    ^{:tag int} Branches
-    ^{:tag int} Polls
-    ^{:tag int} EntryPolls
-    ^{:tag int} Leas
-    ^{:tag int} Resumes
-    ^{:tag int} Jumps))
 
 (go/var ^{:tag (map string bool) :doc "x86Allowed is the whitelist (CR12-A8 (a)): the instructions amd64's templates emit (arbace.kernel.native.amd64), by\nthe matcher's name, each one the templates' test produces (bin/core-kernel native-sample --decode-only, queue 745: MOV16mi a zero\nfill's 2-byte piece, CMP64i32 a copy's overlap test against RAX). Anything else (push, pop, call, std, syscall, loop, jrcxz,\nenter, leave, any VEX or EVEX encoding) is refused; the x87's instructions are x86X87's, judged further by x87Check.\n"} x86Allowed
   (lit (map string bool)
@@ -126,7 +111,7 @@
                  (or (and (== (aget f 0) "MOV64rm") (== (aget f 2) "RSI") (!= (aget f 1) "RSI") (!= (aget f 1) "RBX") (!= (aget f 1) "R13"))
                      (and (== (aget f 0) "MOVSDrm") (== (aget f 2) "RDX")))))))
 
-(go/func isYieldTo "isYieldTo is whether the exit code is a yield of f resuming at off.\n" ^bool [^{:tag (* nativeFn)} f ^int code ^int off]
+(go/func isYieldTo "isYieldTo is whether the exit code is a yield of f resuming at off.\n" ^bool [^{:tag (* coreflat/NativeFn)} f ^int code ^int off]
   (let [k (- code 2)]
     (return (and (>= k 0) (< k (len (.-Exits f))) (.-Yield (aget (.-Exits f) k)) (== (conv int (.-Resume (aget (.-Exits f) k))) off)))))
 
@@ -148,7 +133,7 @@
     (return (or (!= err nil) (!= (aget (.-MI d) 2) "") (and (>= at from) (< at 124))))))
 
 (go/func x87Check "x87Check is the x87's discipline (cr12-x87-1222, CR12-P45): the x87 stack is empty and the control word Go's wherever the\ncode leaves (a return, an indirect jump), is entered or goes back (a back edge), so that no path of a template leaves\neither changed. Go's control word is the one fnstcw stored: no other instruction may write its place or the operation's by
-the context's register (a store through another register is not seen here, as no store is). The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* nativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
+the context's register (a store through another register is not seen here, as no store is). The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* coreflat/NativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
   (let [ins (.-Insts f)
         at (make (slice int) (len ds))
         ;; a state: 1 + 2 * the depth + the control word's 1 when set; 0 none known yet; 1 at an entry
@@ -203,8 +188,8 @@ the context's register (a store through another register is not seen here, as no
             (set! st 0)))))
     (return "")))
 
-(go/func checkX86 "checkX86 is amd64's check of a function (CR12-A8 (a), A9 (a)): its refusal, \"\" when it passed, and what it counted.\n" [^{:tag (* nativeFn)} f] :results [string x86Stats]
-  (let [^x86Stats st (zero x86Stats)
+(go/func checkX86 "checkX86 is amd64's check of a function (CR12-A8 (a), A9 (a)): its refusal, \"\" when it passed, and what it counted.\n" [^{:tag (* coreflat/NativeFn)} f] :results [string coreflat/X86Stats]
+  (let [^coreflat/X86Stats st (zero coreflat/X86Stats)
         code (.-Code f)
         ins (.-Insts f)
         ds (make (slice (* x86i/Inst)) (len ins))
