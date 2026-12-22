@@ -2000,6 +2000,8 @@
   (let [ids (mapv #(:id (k/op-opts %)) (walk-ops (:regions (k/op-opts x))))]
     {:fn (lng (:fn (:attrs (k/op-opts x)))) :name fname :size size :at (mapv (fn [[o i]] [o (if (neg? (long i)) 0 (ids i))]) at)}))
 
+(def ^:private kept-opts "emit-unit's units of at most these functions keep their operations' keys between the passes." 2000)
+
 (defn emit-unit
   "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]. Its
   functions are emitted side by side (each-fn), the text theirs in the unit's order whatever the number of threads."
@@ -2008,8 +2010,10 @@
         cs (cond->> (codes forms) *only-fns* (filterv (fn [x] (contains? *only-fns* (lng (:fn (:attrs (k/op-opts x))))))))
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
         tls (set (for [x forms :when (and (:tls-step *abi-mutants*) (= 'flat.static (k/op-name x))) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
-        by-fn (IdentityHashMap.)]
-    (doseq [x cs] (.put by-fn x (IdentityHashMap.)))
+        ;; the operations' keys kept from pass to pass, but for a unit of more functions than kept-opts (a program with Rust's std), where
+        ;; they are as large as the unit again: each pass makes them anew, the text the same
+        by-fn (when (<= (count cs) (long kept-opts)) (IdentityHashMap.))]
+    (when by-fn (doseq [x cs] (.put by-fn x (IdentityHashMap.))))
     (binding [*fn-opts* by-fn]
       (let [wrets (unit-wrets forms)
             callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})
@@ -2027,7 +2031,7 @@
                                                  (store/through st x (context-of x fid fname) #(emit-fn x fid fname))
                                                  (emit-fn x fid fname))))
                                      ;; its operations, which the passes before have asked for
-                                     (fn [x] (.size ^IdentityHashMap (.get by-fn x)))
+                                     (if by-fn (fn [x] (.size ^IdentityHashMap (.get by-fn x))) (constantly 0))
                                      cs)]))
             native (remove :refused-by fs) steps (mapcat :steps native)
             sb (StringBuilder. (str (isa :header) "\n"))]

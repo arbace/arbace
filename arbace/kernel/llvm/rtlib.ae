@@ -166,7 +166,8 @@
     (let [ix (read-string (slurp (str dir "/index.edn")))
           frags (java.util.concurrent.ConcurrentHashMap.)
           lib (fn [rows] (when (seq rows) {:kind kind :dir dir :index (into {} rows) :by-name (by-name rows) :frags frags}))
-          rows (for [u (:order ix)] [u (get-in ix [:units u])])]
+          ;; the panic runtime std links is panic_unwind (test/rust/runtime/std.edn's panic-unwind): panic_abort defines the same two
+          rows (for [u (:order ix) :when (not (str/starts-with? u "panic_abort/"))] [u (get-in ix [:units u])])]
       (doseq [[u fr] cs] (.put frags u (delay fr)))
       {:kind kind :dir dir :beside (sha (pr-str cs)) :null-weak (:null-weak ix) :absent (into {} (for [[u r] rows] [u (:absent r)]))
        :libs [(lib c-rows) (lib (vec (remove (comp last? first) rows)))] :last (lib (vec (filter (comp last? first) rows)))})))
@@ -177,6 +178,11 @@
   (let [^java.util.concurrent.ConcurrentHashMap m (:frags lib)
         d (or (.get m unit) (let [d (delay (read-fragment lib unit))] (or (.putIfAbsent m unit d) d)))]
     @d))
+
+(defn release "The IR's fragments read so far let go (a large program's emission needs the memory): the next link reads them again." [rt]
+  (doseq [lib (conj (:libs rt) (:last rt)) :when lib u (vec (.keySet ^java.util.concurrent.ConcurrentHashMap (:frags lib)))
+          :when (.exists (File. (str (:dir lib) "/" (str/replace u "/" "%") ".frag")))]
+    (.remove ^java.util.concurrent.ConcurrentHashMap (:frags lib) u)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the runtime's numbers (arbace.c.build/*numbers*): each function and static of a runtime and of the part of musl it can reach has one

@@ -4441,6 +4441,11 @@ What a runtime's units have that a program's did not:
 
 C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
 
+**Left out on purpose** (`rtlib/left-out`): one function of std, its symbolizer (`std::backtrace_rs::symbolize::gimli::resolve`), a body
+that names itself. A panic's default hook reaches it through a pointer and calls it only with RUST_BACKTRACE set; it alone reaches gimli,
+addr2line, object and miniz_oxide: a Rust program reaches 9,603 functions with it and 4,136 without (eval/panics). And one unit, panic_abort's: it defines the same
+`__rust_start_panic` and `__rust_panic_cleanup` as panic_unwind, which std links; the only two names Rust's units define twice.
+
 A program's own refusal found on the way: `atomicrmw fadd`, `fsub` and `xchg` of a float or a double (cppi's runtime/deferred): on the
 bits, the exchange tried again (fixture llvm-atomic-float). And a fault: the direct emission gave libc's v* functions the va_list's
 overflow area, ci's va_list before after-tag 276 and not since (fixture llvm-va fails without the repair).
@@ -4476,6 +4481,10 @@ program's own come after. With them the second program keeps what the first emit
 
 (§28.4's second program kept 1 of 145.) What is not kept is new, or calls through a pointer: its candidates are the unit's (CR12-P39), so it
 is keyed by every function whose address the program takes. The raising to the flat unit and its reading are still a program's own work.
+
+**Memory.** The flat unit's text is now raised a command at a time (`arbace.kernel.c/raise-text`, print-unit's text byte for byte), and a unit of
+more than 2,000 functions is emitted without its operations' keys kept between the passes: eval/panics (4,130 functions) is emitted at
+GOMEMLIMIT=2GiB, peak 4.7 GB, much of its time the collector's. The unit is still read whole; that is what a larger program costs.
 
 A name the *program* leaves undefined refuses it, as before; one only the runtime names (`dl_iterate_phdr`, reached from std's backtraces) is told,
 and a call of it faults by its name, as in C's link.
@@ -4529,8 +4538,8 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 >
 > **CR12-P115. Names nothing defines.** Weak: null. The runtime's own strong ones: told at the link, a call faults by name. The program's own: refused.
 >
-> **CR12-P116. Rust's backtraces.** (a) Kept, though more than half of what a Rust program reaches is the symbolizer (gimli, addr2line, object, miniz_oxide). (b) std's
-> symbolizer cut, its output no more std's. Built: (a).
+> **CR12-P116. Rust's backtraces.** (a) Kept whole: more than half of what a Rust program reaches is the symbolizer. (b) The symbolizer's entry left out, a body that names
+> itself: a program run with RUST_BACKTRACE set is refused by that name, any other's output is std's. Built: (b).
 
 ### 34.8 Left
 
