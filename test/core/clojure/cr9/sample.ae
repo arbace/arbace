@@ -2,8 +2,10 @@
   "CR9's evaluator sample (queue 697, doc/core/SPEC.md §21.3): what arbace.math, arbace.string, arbace.set and arbace.walk do
   not hold, lowered and diffchecked as they are (bin/core-kernel clojure-sample cr9.sample): try with catches and finally, a
   throw out of a catch, a finally alone, a fn's own name, multiple arities and a rest parameter, closures, keyword invokes,
-  collection literals, primitive loops. Its reference is this source loaded by the closure compiler (no c2j build holds it),
-  and it has no upstream test file.")
+  collection literals, primitive loops; since queue 747 (SPEC §21.17), the classes of form the review of the lowering found
+  wrong or no grid reached, each a grid's target. Its reference is this source loaded by the closure compiler (no c2j build
+  holds it), and it has no upstream test file."
+  (:require [arbace.reflect]))
 
 (defn safe-div [a b]
   (try (quot a b)
@@ -60,3 +62,145 @@
       (if (< i 2)
         (recur (inc a) (* 2 b) (fn [] [a b (f)]) (inc i) (conj acc (f)))
         [a b (f) acc]))))
+;; ---------------------------------------------------------------------------------------------------------------
+;; queue 747 (SPEC §21.17): the review of the lowering (03326abdb), a probe per finding and per class no grid reached
+
+;; M1: a ^long or ^double fn whose body is no primitive returns its Number's longValue (doubleValue), as compiled code does
+(defn ret-long ^long [x] x)
+
+(defn ret-double ^double [x] x)
+
+(defn long-param [^long n] n)
+
+(defn ret-prims
+  "ret-long, ret-double and long-param on x and on the values that tell a checked cast from Number's: a double past long's
+  range, a BigInt past it, a ratio, a char, an int past int's range, a byte."
+  [x]
+  (mapv (fn [v] (mapv (fn [f] (try (f v) (catch Exception e (class e)))) [ret-long ret-double long-param]))
+        [x 1e20 -1e300 18446744073709551616N 3/2 \a 2147483648 (byte 3)]))
+
+;; M2: an interface's call on nil: the argument's code runs before the call's NullPointerException
+(defn add-counted [l]
+  (let [a (atom 0)]
+    [(try (.add ^java.util.List l (swap! a inc)) (catch Exception e (class e))) @a]))
+
+(defn get-cast [l x] (try (.get ^java.util.List l (int x)) (catch Exception e (class e))))
+
+;; M3: a call of 6 or more arguments: the rest parameter an ArraySeq (IFn's invoke up to 20, then applyTo)
+(defn rest-info [& r] [(class r) (chunked-seq? r) (count r)])
+
+(defn calls-many [x]
+  [(rest-info x 2 3 4 5) (rest-info x 2 3 4 5 6) (rest-info x 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
+   (rest-info x 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)])
+
+(defn first-of-many
+  "The first of six fns called lazily over the rest parameter: how many ran (a chunked seq would run them all)."
+  [x]
+  (let [n (atom 0) f (fn [] (swap! n inc) x) g (fn [& fs] (first (map #(%) fs)))]
+    [(g f f f f f f) @n]))
+
+;; M5: constants that do not read back: a record, a sorted set, collections with metadata, ##NaN, as compiled code makes them
+(defmacro konst [k]
+  (list 'quote (case k
+                 :rec (arbace.reflect/map->Field {:name 'x :type 'long})
+                 :sorted-map (sorted-map 2 :b 1 :a)
+                 :entry (first {:a 1})
+                 :sorted-set (sorted-set 3 1 2)
+                 :meta-vec (with-meta [1 2] {:m 1})
+                 :meta-class-map (with-meta {:c String} {:m 2}))))
+
+(defn consts [x]
+  (mapv (fn [c] [(class c) c (meta c)])
+        [(konst :rec) (konst :sorted-map) (konst :entry) (konst :meta-vec) (konst :meta-class-map) x]))
+
+(defn sorted-set-const [x] [(konst :sorted-set) x])
+
+(defn nan-const [x] [##NaN ##-Inf (Double/isNaN ##NaN) x])
+
+;; L1: a double as a float argument
+(defn float-args [x] [(Float/valueOf (double 1.5)) (Float/valueOf (* 2.0 (double (count (str x)))))])
+
+;; L2: an int a macro puts in the code, typed long: its box a Long
+(defmacro five [] (int 5))
+
+(defn int-literal [x] (let [y (five)] [y (class y) (= y x)]))
+
+;; L3: a def in a fn: its metadata set before its init runs
+(defn def-order [x]
+  (def ^{:seen x} order-var (:seen (meta #'order-var)))
+  [order-var (:seen (meta #'order-var))])
+
+;; L4: a call of a var the namespace defines later (no arglists at the call's analysis), under with-redefs
+(declare fwd-long)
+
+(defn calls-fwd [x] (fwd-long x))
+
+(defn fwd-long ^long [x] (if (number? x) x 0))
+
+(defn redef-fwd [x] (with-redefs [fwd-long (fn [y] [y])] (try (calls-fwd x) (catch Exception e (class e)))))
+
+;; L5: a ^:once fn's closed-over value cleared at its last use
+(defn once-twice [x] (let [y [x] f (^:once fn* [] y)] [(f) (f)]))
+
+;; L7: a qualified method the class has not: called on the class named, not the value's
+(defn qualified-call [x] (try (java.lang.Object/.toUpperCase x) (catch Exception e [(class e) (.getMessage e)])))
+
+;; the probe gaps: case (ints, sparse ints, hashes, collisions, a primitive key, chars, lists)
+(defn case-int [x] (case x 1 :one 2 :two 100 :hundred -5 :neg 1000000 :big :default))
+
+(defn case-sparse [x] (case x 1 :a 1024 :b 1048576 :c 7 :d :none))
+
+(defn case-hash [x] (case x "a" 1 :k 2 [1 2] 3 abc 4 nil 5 \c 6 2.5 7 :none))
+
+(defn case-collide [x] (case x "Aa" :aa "BB" :bb :k :k :none))
+
+(defn case-prim [^long x] (case x 1 :one 2 :two 3 :three :other))
+
+(defn case-int-prim [x] (case (int (count (str x))) 0 :empty 1 :one 3 :three :other))
+
+(defn case-chars [x] (case x \a :a \b :b (\c \d) :cd :other))
+
+(defn case-lists [x] (case x (1 2 3) :small ([1 2] [3 4]) :pair :other))
+
+;; letfn beyond loops
+(defn even-odd [x]
+  (letfn [(ev? [n] (if (zero? n) true (od? (dec n))))
+          (od? [n] (if (zero? n) false (ev? (dec n))))]
+    (let [n (count (str x))] [(ev? n) (od? n) (map ev? (range 4))])))
+
+;; bit operations, checked
+(defn bit-ops [x]
+  (let [n (long (hash x))]
+    [(bit-and n 255) (bit-or n 3) (bit-xor n -1) (bit-not n) (bit-shift-left n 3) (bit-shift-right n 2)
+     (unsigned-bit-shift-right n 60) (bit-test n 1) (bit-set n 4) (bit-clear n 0) (bit-flip n 2)]))
+
+;; set! of a host field, and of a nil target's
+(defn box-set [x]
+  (let [b (arbace.lang.Box. 0)]
+    (set! (.-val b) x)
+    [(.-val b) (try (set! (.-val ^arbace.lang.Box (identity nil)) 1) (catch Exception e (class e)))]))
+
+;; dynamic vars in threads' frames
+(def ^:dynamic *dyn* :root)
+
+(defn thread-frames [x]
+  (binding [*dyn* x] [@(future *dyn*) ((bound-fn [] *dyn*)) @(future-call (bound-fn [] *dyn*))]))
+
+;; destructuring, keyword arguments, lazy-seq, volatile, delay
+(defn destr [x]
+  (let [{:keys [a b] :or {a 1 b x}} (if (map? x) x {})
+        [p & q :as all] (if (sequential? x) x [x])]
+    [a b p q all]))
+
+(defn kw-args [x & {:keys [k] :or {k :none}}] [x k])
+
+(defn kw-call [x] [(kw-args x) (kw-args x :k 2) (kw-args x {:k 3})])
+
+(defn lazy-pairs [x] (letfn [(step [n] (lazy-seq (when (< n 5) (cons [n x] (step (inc n))))))] (step 0)))
+
+(defn vol [x] (let [v (volatile! 0)] (dotimes [i 3] (vswap! v + i)) [@v x]))
+
+(defn delayed [x] (let [n (atom 0) d (delay (swap! n inc) x)] [(realized? d) @d @d @n (realized? d)]))
+
+;; a fn returning itself by its own name
+(defn self-fn [x] (let [f (fn me [] me)] [(identical? f (f)) x]))
