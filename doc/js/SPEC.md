@@ -5407,7 +5407,8 @@ serve.test.ts's two TLS rows of `idleTimeout: 1`, their clients in the program a
 secureConnect heard after 1.1 to 1.6 s under load), were closed before their requests came, so no handler ran, no abort came and each
 timed out at 15 s (7 of 32 whole-file runs at a load of 14 to 17); a client whose handshake the stall held back failed instead
 (ECONNRESET, 1 of 32). The http package's tests TestIdleWaitStall and TestIdleWaitHandshakeStall, each with its fault leg
-(`IdleWaitAtOnce`, the wait as before).
+(`IdleWaitAtOnce`, the wait as before). Own case bun-serve-idle-wait (677-D3 (a)): requests written after a timer's and a handler's
+stalls of 2 s, twice the idle time, are served; its control the driver's fault idle-wait-at-once (the wait as before).
 
 **As built, pending the user's ruling: a due timer is not held by the sockets** (queue 677, 2026-12-17). The loop took a posted
 completion first whenever one was queued, and looked at its timers only when none was: completions that come as fast as the loop takes
@@ -5416,7 +5417,9 @@ them held every timer and immediate for as long as they came (64 node:net connec
 for 100 ms (`timerLate`, net.ae) runs before the next completion; of a timer just due and a completion, the completion still goes first.
 It was serve.test.ts's "should allow use of custom timeout": its stream's "Hello," is flushed by an immediate (the writes of one tick go
 out together), which the uploads of the tests beside it held for 2 to 3 s, so its idle time of 8 s, counted from that late write,
-outlasted the stream's own sleep of 10 s, counted from the enqueue.
+outlasted the stream's own sleep of 10 s, counted from the enqueue. Own case bun-loop-late-timer (677-D3 (a)), judged by order: 16
+reads queued in a stall of 400 ms run after a timer of 1 ms; its control the driver's fault timers-behind-io (every queued completion
+first, as before).
 
 **As built: the errors of a file that does not load** (JS11.4, 2026-12-14; build-error.test.ts). A file that imports by a statement,
 exports nothing, awaits nothing at its top level and uses the free name `module` or `exports` is CommonJS to Bun's parser whatever its
