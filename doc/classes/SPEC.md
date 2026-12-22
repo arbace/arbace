@@ -1443,6 +1443,11 @@ one simple name, the converter writes binary names instead. The alternative, one
 in `gen-class` style (`(ns arbace.lang.Keyword)` with `(defclass arbace.lang.Keyword ...)`), is
 question 5 in §12.
 
+Every converted file begins with its unit form (queue 871, item 324, ruled by the user 2026-12-21: the reader writes one
+for every file): a package's `(in-ns 'p)`, a module's `(defmodule m)`, and for a file of the unnamed package, an empty or
+comment-only one included, `(in-ns '_)`, which the printer reads back as the unnamed package. The shape `_` is a
+recommendation, for the user (doc/classes/PRINTER-NOTES.md, "Item 324"): it names no Java package, where `user` would.
+
 ### 9.2 Declarations before code, and cycles
 
 Java classes refer to each other in cycles (`RT`, `Var`, `Namespace`, `Symbol`, `Keyword` all

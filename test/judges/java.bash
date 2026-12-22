@@ -1,14 +1,15 @@
 #!/bin/bash
 # repr/java's round-trip judge held to queue 871's rules (test/judges/lib.bash; after-tag 214 and 215): compare-forms (F1's
 # converted files against F2's, the forms and ae levels), compare-text's record level, and -main's verdict against the
-# reference (CORPUS.edn) and the known rows (CORPUS-known.edn). JUDGES_BASE=REV: the cases against REV's
-# arbace/repr/java/roundtrip.ae.
+# reference (CORPUS.edn) and the known rows (CORPUS-known.edn); (c)'s guard, and the reader's unit form for every file
+# (queue 871, item 324, ruled by the user 2026-12-21), with repr/java's read without javac and its printer on stage 0.
+# JUDGES_BASE=REV: the cases against REV's arbace/repr/java/roundtrip.ae, names.ae (the unit form's writer) and print.ae.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
-judges_overlay arbace/repr/java/roundtrip.ae
+judges_overlay arbace/repr/java/roundtrip.ae arbace/repr/java/names.ae arbace/repr/java/print.ae
 d=$scratch/java; mkdir -p "$d/e1" "$d/e2" "$d/f1" "$d/f2" "$d/g1" "$d/g2" "$d/full" "$d/lines"
 printf ';; read from p/A.java\n' > "$d/e1/A.ae"; cp "$d/e1/A.ae" "$d/e2/A.ae"
-printf ';; read from p/A.java\n(defclass A)\n' > "$d/f1/A.ae"; cp "$d/f1/A.ae" "$d/f2/A.ae"; cp "$d/f1/A.ae" "$d/g1/A.ae"
+printf ';; read from p/A.java\n(in-ns (quote p))\n(defclass A)\n' > "$d/f1/A.ae"; cp "$d/f1/A.ae" "$d/f2/A.ae"; cp "$d/f1/A.ae" "$d/g1/A.ae"
 printf ';; read from p/A.java\n' > "$d/full/A.ae"; cp "$d/full/A.ae" "$d/lines/A.ae"
 ev() { ae -e "(require 'arbace.repr.java.roundtrip) (prn $1)" 2>&1 | tail -1; }
 # rule 1: two converted files with no forms
@@ -43,4 +44,41 @@ s=$(ev "(:classes (get (arbace.repr.java.roundtrip/compare-classes \"$d/cf\" \"$
 judge "rule 1, the classes level: two empty class files are $s" "$([ "$s" = :fail ]; echo $?)"
 s=$(ev "(:classes (get (arbace.repr.java.roundtrip/compare-classes \"$d/cf\" \"$d/k1\" \"$d/k2\" []) \"p/A.ae\"))")
 judge "control: two equal class files with bytes are $s" "$([ "$s" = :pass ]; echo $?)"
+# (c)'s guard (item 324): the reader writes a unit form for every file (a package's (in-ns 'p), the unnamed package's
+# (in-ns '_), a module's defmodule, a package's namespace file's ns), so a side without one is no reading, even equal to
+# the other side (one process's sides)
+mkdir -p "$d/n1" "$d/n2" "$d/p1" "$d/p2" "$d/nfull" "$d/nlines" "$d/u1"
+printf ';; read from A.java\n(defclass A)\n' > "$d/n1/A.ae"
+for x in n2 p2 nfull nlines; do cp "$d/n1/A.ae" "$d/$x/A.ae"; done
+printf ';; read from A.java\n(in-ns (quote _))\n(defclass A)\n' > "$d/p1/A.ae"; cp "$d/p1/A.ae" "$d/u1/A.ae"
+printf ';; read from module-info.java\n(defmodule m)\n' > "$d/u1/module-info.ae"
+printf ';; the namespace of p\n(ns p)\n(load "p/A")\n' > "$d/u1/p.ae"
+s=$(ev "(let [r (get (arbace.repr.java.roundtrip/compare-forms \"$d/n1\" \"$d/n2\") \"A.ae\")] [(:forms r) (:forms-why r)])")
+judge "guard: F1 and F2 equal, with no unit form, are $s" "$([ "$s" = '[:fail :original-no-unit]' ]; echo $?)"
+s=$(ev "(let [r (get (arbace.repr.java.roundtrip/compare-forms \"$d/p1\" \"$d/p2\") \"A.ae\")] [(:forms r) (:forms-why r)])")
+judge "guard: F2 without the unit form F1 has is $s" "$([ "$s" = '[:fail :printed-no-unit]' ]; echo $?)"
+s=$(ev "(:record (get (arbace.repr.java.roundtrip/compare-text \"$d/nfull\" \"$d/nlines\" \"$d/none\" \"$d/none\" nil) \"A.ae\"))")
+judge "guard, the text level's record: two equal files with no unit form are $s" "$([ "$s" = :fail ]; echo $?)"
+s=$(ev "(mapv (comp :forms val) (arbace.repr.java.roundtrip/compare-forms \"$d/u1\" \"$d/u1\"))")
+judge "control: the unit forms (in-ns '_), defmodule and ns pass: $s" "$([ "$s" = '[:pass :pass :pass]' ]; echo $?)"
+# item 324: an empty and a comment-only file of the unnamed package read to its unit form, and so does a class of it; each
+# round-trips, at the forms level (read, print, read: the same forms) and at mode :full's text (the source byte for byte)
+r=$d/r; mkdir -p "$r/src"
+: > "$r/src/Empty.java"; printf '// a comment only\n/* a block */\n' > "$r/src/Comment.java"
+printf 'class D {\n    int x;\n}\n' > "$r/src/D.java"
+ae -m arbace.repr.java read --no-javac "$r/f1" "$r/src" > "$r/read-f1.log" 2>&1
+ae -m arbace.repr.java.print --quiet --layout lines "$r/f1" "$r/java" > "$r/print-lines.log" 2>&1
+ae -m arbace.repr.java read --no-javac "$r/f2" "$r/java" > "$r/read-f2.log" 2>&1
+ae -m arbace.repr.java read --no-javac --full "$r/full" "$r/src" > "$r/read-full.log" 2>&1
+ae -m arbace.repr.java.print --quiet "$r/full" "$r/fjava" > "$r/print-full.log" 2>&1
+for n in Empty Comment D; do
+  judge "item 324: $n.java reads to the unnamed package's unit form" "$(grep -qx "(in-ns '_)" "$r/f1/$n.ae"; echo $?)"
+done
+s=$(ev "(into (sorted-map) (for [[p r] (arbace.repr.java.roundtrip/compare-forms \"$r/f1\" \"$r/f2\")] [p (:forms r)]))")
+judge "item 324: the three round-trip at the forms level: $s" \
+  "$([ "$s" = '{"Comment.ae" :pass, "D.ae" :pass, "Empty.ae" :pass}' ]; echo $?)"
+for n in Empty Comment; do
+  judge "item 324: mode :full prints $n.java back byte for byte" "$(cmp -s "$r/src/$n.java" "$r/fjava/$n.java"; echo $?)"
+done
+judge "control: mode :full prints D.java back byte for byte" "$(cmp -s "$r/src/D.java" "$r/fjava/D.java"; echo $?)"
 judges_end
