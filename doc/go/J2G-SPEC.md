@@ -344,6 +344,15 @@ the same as the sequential translation's:
   `env/*declared*`, `d/*reached*`, `m/*metadata-fields*`) are closed but for the class's own declaration. A function that reads another class's facts, jrt's scan or the
   reached set is a question, written `door/defask` instead of `defn`; its arguments are data (names, descriptors, flags), never a node or a
   declaration. A read beside it fails the class, "read beside the door: TABLE KEY". `J2G_ASKED=FILE` writes each class's count of them.
+- **The classes kept** (DH3b; doc/DEFINITION-HASH-SURVEY.md §14.11, `arbace.j2g.store`, `bin/lib/j2g-classes.bash`; off by default).
+  `ARBACE_J2G_CLASSES`: 1, the main checkout's `.tmp/j2g-classes`; a path, that directory; 0 or unset, none. A class's translation is kept by a
+  **local key**: j2g's sources, the host's runtime, the run's facts (among them the names' tables) and the class's own text, in which the analyzer's ids are their places and lines are relative to
+  the first (absolute in a class with Java lines, which are compared with them). Beside it stand the questions the class asked at the door with their answers, a long answer by its digest. It is
+  taken again when the present world answers every one the same; what differs, is missing, damaged or unreadable is a miss, never an error. A hit asks the edge's
+  questions again, so edge-asked.edn stays whole. **Never kept**, counted by reason: a class whose translation failed, one that asked `vh-runtime-access`, one that holds a value of a kind the
+  store does not know. One kept class of sixteen, another sixteenth each day, is translated again and compared, both the entry and what a restore makes of it; a difference stops the run
+  (`ARBACE_J2G_CLASSES_CHECK=N`, of 16). `ARBACE_J2G_CLASSES_REPORT=FILE` writes a line a class. At most four entries a key, 3 GiB by last use
+  (`ARBACE_J2G_CLASSES_MAX_GIB`). `J2G_ASKED` sets the store aside.
 
 **The run in bounded memory** (2026-11-20, the user: javac's tool's rebuild slim; branch
 `j2g-chunks-1120`). What j2g's heap holds, measured on javac's tool's world (the first tool build's
