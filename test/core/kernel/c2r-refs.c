@@ -31,7 +31,7 @@ static int grow(struct shape *s, int k) {
 static int chain(const struct shape *s) { return s->next->at.y + s->next->next->side[1] + (s->next->next->next == 0); }
 
 // an object behind a pointer read on the way: no reference can be made of it, so its callee keeps the raw pointer
-// c2r-ref: reach.p - declined
+// c2r-ref: reach.p - source
 // c2r-ref: far.s - passed-to reach
 static int reach(const struct point *p) { return p->x * 3 + p->y; }
 static int far(const struct shape *s) { return reach(&s->next->at) - reach(&s->at); }

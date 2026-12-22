@@ -4774,11 +4774,14 @@ which one may hold the other are refused. A parameter that is a Cell is passed o
 **What is not taken from the facts.** The slice is the object the call names, never `:length`: the count stays a parameter and every
 index keeps its check; `:least` is not read. `:out` is a reference stored through where C stores, so a way that never returns has
 stored too. An argument's place is read again from its operations; one that goes through a pointer read from memory (`&s->next->at`,
-which the facts call a member of `*s`), through a union's member or a bit-field gets no reference, whatever the facts say.
+which the facts called a member of `*s` until 2b9d52da5), through a union's member or a bit-field gets no reference, whatever the facts say.
 
 **What the printer declines by itself.** An object that is or holds a volatile or `_Atomic` one: a reference lets the compiler read it
 whole when it likes, and a Cell's `get` does. A function under a name the linked libc defines (`:reserved?`, musl's names from its
 index; a unit asked as the whole program without them has no reference). A C shim's function, a `va_list`.
+Every parameter of a program that names `pthread_create`, `thrd_create` or `clone`: two threads may each use its own member of one
+structure through a reference to the whole, which C allows and Rust's rule for `&mut` does not, though no value changes. A unit that is
+not the whole program may be run by threads it does not show: that is not seen.
 
 **Where C has no answer.** An index past the object, or below it, stops the program (Rust's panic, here SIGABRT) where the raw
 pointer read or wrote a neighbour; a null read through stops at `unwrap`. A program whose C is defined must not stop: that rests on
@@ -4816,7 +4819,8 @@ not in this table is not printed):
 give fewer than the object has, and the function may use the count otherwise. **RR2, a null-able parameter.** (a) `Option`; (b) the
 raw pointer. *Built: (a).* **RR3, `:out`.** (a) `&mut T`; (b) a result, a tuple with the function's own. *Built: (a)*: it holds on a
 way that never returns and needs no order between the out value and the result. **RR4, a parameter without a use.** (a) Dropped; (b)
-kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).* **RR6, a member written through a
+kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).* **RR7, a program that starts threads.** (a) No reference in it; (b) none in the functions a thread's body reaches. *Built: (a)*:
+what the starting thread does beside them would need the same proof. **RR6, a member written through a
 Cell.** (a) The raw pointer; (b) the structure read, changed and set whole. *Built: (a)*: (b) writes bytes C does not.
 
 **A cursor as an index: not built, by measure** (2026-12-22). `while (p < e) *p++` could be printed as a slice and an index. Counted over
@@ -4828,13 +4832,13 @@ pointer read from memory 10, `void *` 9, main's `argv` 6, a libc function 5, sto
 7 are references. One program, ci-run/atomic-gcc.c, has 25 of the 64.
 
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
-pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option;
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option; c2r-refs-threads.c, two threads on one structure;
 c2r-refs-order.c, a read beside a
 call that writes the same object, and arrays decayed from a member and a row; c2r-refs-libc.c, musl's names; c2r-refs-chain.c, long chains of refusals; c2r-refs-vol.c, volatile accesses, as many as without; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
 built by rustc at its pin, debug and -O, and run against ci, and judged by rust-front's route with no rustc (§15.5; a text that calls a
 body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
-dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-long` (a slice of one element too many: the program runs on where it must stop).
 
 ### 15.8 The proof and the sample
 
