@@ -1,0 +1,77 @@
+(ns census
+  "oneshot-1222's census (doc/core/SPEC.md §32.5): the dc.capture operations of units on the core, each in one class by what its unit
+  alone proves of its continuation %k. ARBACE_PATH=tools/oneshot:. HOST -m census UNIT.core...
+
+  one       :shots :one, linear by §19.3's rule (arbace.kernel.control)
+  unused    :multi, call/cc's shape, the receiver a closure made there that never names k
+  extent    the receiver only calls k, itself or in closures that are only called: k is an escape while the receiver runs, never a resume
+  escapes   k is a value: stored, passed or returned, or called in a closure that is; it may be resumed later, and more than once
+  receiver  the receiver is no closure made there
+  other     no call/cc
+
+  A library's code is in the dump of each program that uses it: it is counted once. A line a unit's new captures that are not unused,
+  then the totals."
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str]))
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- blocks [o] (for [r (:regions (k/op-opts o)) b (rest r)] b))
+(defn- args [o] (nth o 3))
+
+(defn- index
+  "Unit operation U: {:defs {VALUE OP} :uses {VALUE [[OP PLACE CHAIN] ...]} :chain {OP-ID CHAIN}}, CHAIN the operations around, outermost first."
+  [u]
+  (let [m (volatile! {:defs {} :uses {} :captures []})]
+    ((fn go [o chain]
+       (doseq [v (nth o 1)]
+         (when (get-in @m [:defs v]) (throw (ex-info (str "two definitions of " v) {})))
+         (vswap! m assoc-in [:defs v] o))
+       (dorun (map-indexed (fn [i a] (vswap! m update-in [:uses a] (fnil conj []) [o i chain])) (args o)))
+       (when (= 'dc.capture (k/op-name o)) (vswap! m update :captures conj o))
+       (doseq [b (blocks o) x (k/block-ops b)] (go x (conj chain o))))
+     u [])
+    @m))
+
+(declare only-called?)
+
+(defn- held-here?
+  "Whether an operation under CHAIN runs only while closure TOP's body does: each closure between is only called, no thunk is."
+  [ix top chain seen]
+  (every? (fn [o] (case (k/op-name o) obj.closure (only-called? ix top (first (nth o 1)) seen) lazy.thunk false true))
+          (rest (drop-while #(not (identical? top %)) chain))))
+
+(defn- only-called?
+  "Whether value V is nothing but called, inside closure TOP: at once, or through a letrec's cell read only to be called."
+  [ix top v seen]
+  (or (contains? seen v)
+      (let [seen (conj seen v)]
+        (every? (fn [[o i chain]]
+                  (case (k/op-name o)
+                    core.call-indirect (and (= 0 i) (held-here? ix top chain seen))
+                    place.cell (only-called? ix top (first (nth o 1)) seen)
+                    place.cell-get (only-called? ix top (first (nth o 1)) seen)
+                    place.cell-set (or (= 0 i) (only-called? ix top (first (args o)) seen))
+                    false))
+                (get-in ix [:uses v])))))
+
+(defn classify [ix o]
+  (let [[c a] (k/block-ops (first (blocks o)))
+        f (get-in ix [:defs (first (when a (args a)))])]
+    (cond (= :one (:shots (attrs o))) :one
+          (not (and c a (= 'obj.closure (k/op-name c)) (:continuation (attrs c)) (= 'core.call-indirect (k/op-name a)))) :other
+          (not (and f (= 'obj.closure (k/op-name f)) (= [[1 false]] (:clauses (attrs f))))) :receiver
+          :else (let [kv (ffirst (nth (first (blocks f)) 2))]
+                  (cond (empty? (get-in ix [:uses kv])) :unused
+                        (only-called? ix f kv #{}) :extent
+                        :else :escapes)))))
+
+(defn -main [& files]
+  (let [total (volatile! {}) seen (volatile! #{})]
+    (doseq [f files :let [here (volatile! {})]]
+      (doseq [u (filter k/op? (:forms (k/read-unit (slurp f)))) :let [ky (hash (pr-str (k/op-name u) (:name (attrs u)) (:kind (attrs u)) (count (k/all-ops [u])) (when (not= :library (:kind (attrs u))) f)))]
+              :when (not (contains? @seen ky))]
+        (vswap! seen conj ky)
+        (let [ix (index u)] (doseq [o (:captures ix)] (let [c (classify ix o)] (vswap! here update c (fnil inc 0)) (vswap! total update c (fnil inc 0))))))
+      (println (str (last (str/split f #"/")) "\t" (pr-str (into (sorted-map) @here)))))
+    (println (str "total\t" (count files) " units\t" (pr-str (into (sorted-map) @total))))
+    (shutdown-agents)))

@@ -664,12 +664,29 @@
 ;; the reason its own dg-error directives state (own-rejects?), its read error's line and message judged by own-rejects? against
 ;; the reference's directives, which must not accept them (the line judge and the words judge alike).
 
+(defn- mutated-own
+  "A :roundtrip-own control's :mutate [FROM TO] applied to what judges the reference: its file (main file `path`) or its
+  recorded :at (`table`'s entry of `fid`), FROM once in the two together: [path table] (a changed file written to `out`),
+  else nil."
+  [^String path table fid [^String from ^String to] ^String out]
+  (let [text (String. ^bytes (lex/read-bytes path) "ISO-8859-1")
+        at (get-in table [:invalid fid :at])
+        times (fn [^String s] (if s (loop [i (.indexOf s from) n 0] (if (neg? i) n (recur (.indexOf s from (inc i)) (inc n)))) 0))]
+    (when (and (seq from) (= 1 (+ (times text) (times at))))
+      (if (= 1 (times at))
+        [path (assoc-in table [:invalid fid :at] (str/replace at from to))]
+        (do (.mkdirs (.getParentFile (java.io.File. out)))
+            (with-open [o (java.io.FileOutputStream. out)] (.write o (.getBytes (str/replace text from to) "ISO-8859-1")))
+            [out table])))))
+
 (defn own-control-result
   "A :roundtrip-own control judged after the corpora (ids): :left when a corpus was not judged, the reference is not in the run
   or the subject's own read is not rejected for its own directives' reason, else own-rejects? on the subject's error (its line,
   column and message, the file's name dropped) against the reference's file: :passes or :differs. Since queue 495 own-verdict:
-  also the reference's recorded verdict (test/repr/c/print-own.edn's :at) must not accept the subject's error."
-  [^String work ids {:keys [subject reference]}]
+  also the reference's recorded verdict (test/repr/c/print-own.edn's :at) must not accept the subject's error. With :mutate
+  [FROM TO] what judges the reference is changed first (mutated-own), for a verdict no other file of the corpus states one
+  thing apart (the line, a recorded verdict's words); :unmutated when FROM is not there once."
+  [^String work ids {:keys [subject reference mutate]}]
   (let [split (fn [^String fid] (let [i (.indexOf fid "/")] [(subs fid 0 i) (subs fid (inc i))]))
         [sc sn] (split subject) [rc rn] (split reference)
         sd (str work "/" sc) rd (str work "/" rc)
@@ -683,20 +700,26 @@
           (not (and (= read "error") sb rb lcm (contains? (read-tsv (str rd "/forms.tsv")) rn))) :left
           ;; queue 495: own-verdict, the dg-error words or the recorded verdict (print-own.edn), with each file's own id
           (not (own-verdict (str sb "/" sn) subject detail)) :left
-          (own-verdict (str rb "/" rn) reference lcm) :passes
-          :else :differs)))))
+          :else
+          (if-let [[path table] (if mutate
+                                  (mutated-own (str rb "/" rn) @own-table reference mutate (str rd "/control/" rn ".mutated"))
+                                  [(str rb "/" rn) @own-table])]
+            (if (or (own-rejects? path lcm reference) (own-invalid? table path reference lcm)) :passes :differs)
+            :unmutated))))))
 
 (defn own-controls
   "The :roundtrip-own controls of the corpora judged (ids), each printed; the failing ones as rows [ID :fail WHY]."
   [^String work ids]
-  (vec (for [{:keys [id subject reference] :as c} (filter #(= :roundtrip-own (:level %)) (read-string (slurp "test/c/controls.edn")))
+  (vec (for [{:keys [id subject reference mutate] :as c} (filter #(= :roundtrip-own (:level %)) (read-string (slurp "test/c/controls.edn")))
              :let [v (own-control-result work ids c)
-                   pair (str subject "'s read error against " reference "'s dg-error directives")
+                   pair (str subject "'s read error against " reference "'s dg-error directives"
+                             (when mutate (str ", " (pr-str (first mutate)) " made " (pr-str (second mutate)))))
                    _ (println (case v
                                 :differs (str "repr-c roundtrip: control " id " (" pair "): differs, as a control must (GTS81 (a))")
                                 :passes (str "repr-c roundtrip: control passed: " id " (" pair "): the judge passes what differs")
+                                :unmutated (str "repr-c roundtrip: control " id ": " (pr-str (first mutate)) " is not once in what judges " reference)
                                 :left (str "repr-c roundtrip: control " id ": left (" subject " or " reference " not in the run, or " subject " not rejected for its own reason)")))]
-             :when (= :passes v)]
+             :when (#{:passes :unmutated} v)]
          [id :fail (str "control " (name v) " (test/c/controls.edn)")])))
 
 (defn record

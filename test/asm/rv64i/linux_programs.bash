@@ -3,7 +3,10 @@
 # assembler (bin/repr-asm --arch riscv64 object, RV64GC) and linked by its linker (arbace.asm.riscv64.link), run on rv64i and
 # judged by each program's stated exit status (its "# exit: N" line); then the controls, each a program run under
 # RV64I_LINUX_INJECT=FAULT (signal.go's injLinux), which must not end with its stated status:
-#   linux-signal under nodeliver (no signal delivered), linux-clone under notls (clone ignores CLONE_SETTLS).
+#   linux-signal under nodeliver (no signal delivered), linux-clone under notls (clone ignores CLONE_SETTLS). Each states the
+#   status it must end with (fail-open-2-1222, the sweep's item 4), the number of the step its fault undoes (rv64i's runs of
+#   2026-12-22): linux-signal 2 (the signal sent by kill never runs its handler), linux-clone 3 (the child's tp not the tls);
+#   any other status fails the control (a hang, a crash, another step: another fault than the one injected).
 #   linux_programs.bash ROOT RV64I_EXE
 set -uo pipefail
 root=$1 exe=$2
@@ -26,11 +29,12 @@ for s in "$root"/test/asm/rv64i/linux-*.s; do
   ok=$((ok + 1)); echo "rv64i linux-check: $p: status $st as stated ($(tail -1 "$w/$p.err" | sed 's/^rv64i: //'))"
 done
 echo "rv64i linux-check: $ok of $n programs by their stated status"
-for c in "linux-signal nodeliver" "linux-clone notls"; do
+for c in "linux-signal nodeliver 2" "linux-clone notls 3"; do
   set -- $c
   [ -x "$w/$1" ] || continue
   st=0; (cd "$w" && RV64I_LINUX_INJECT=$2 timeout 60 "$exe" run "./$1" > "$1.$2.out" 2> "$1.$2.err") || st=$?
   if [ "$st" = "$(want "$root/test/asm/rv64i/$1.s")" ]; then echo "FAIL: control $1 under $2: status $st passes"; bad=1
-  else echo "control $1 under $2: fails as it must (status $st)"; fi
+  elif [ "$st" != "$3" ]; then echo "FAIL: control $1 under $2: status $st, not its stated $3 $(tail -2 "$w/$1.$2.err" | tr '\n' ' ')"; bad=1
+  else echo "control $1 under $2: fails as it must (status $st, as stated)"; fi
 done
 exit $bad
