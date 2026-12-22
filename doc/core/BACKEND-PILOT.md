@@ -2809,7 +2809,8 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
 - arm64's templates (arbace/kernel/native/arm64.ae): `gen-qcmp` sends an unsupported x87 operand to FE_INVALID and unordered
   for every op (eq and ne too); the x87 conversion to a double or a float gives the indefinite with FE_INVALID inline (a
   pseudo-zero was a zero inline, an unnormal its step). amd64's file is untouched: its wide class is its steps (CR12-A13),
-  so it follows crt; main's cr12-x87-1222 owns it.
+  so it followed crt at this base; merged with cr12-x87-1222, the x87 itself gives these answers (§24.2) and native-x87u,
+  native-x87fix and native-x87a run on it with bounds of 0.
 - The fixture test/core/kernel/native-x87u.{c,nodes,core,out}: x87u.c, its .out gcc 15.2's bytes. Its probe row: status 0,
   the evaluator's output its .out, native as the evaluator, arm64's bounds num.cmp 0 and num.conv 2 (the pseudo-denormal's
   two conversions, its step). Failing first: at 685f11276 the evaluator and the native code (both the base's) printed
@@ -3017,7 +3018,7 @@ P48 with one check at load. The texts below are the ones ruled on.
 >
 > **CR12-P48. Truncation by `fisttp`** (SSE3). (a) As built: one instruction, whatever the rounding mode; (b) `fistp` with the
 > control word set toward zero. Recommended: (a). Every amd64 processor since 2005 has it, but Go's GOAMD64=v1 does not
-> promise it, and nothing checks for it at load.
+> promise it, and nothing checked for it at load. **Ruled: checked once at load** (§24.3).
 >
 > **CR12-P49. 128-bit division and products of any width natively.** (a) As built: only a divisor of 0, and a division over 128
 > bits, step; (b) arm64's limits (P29, P35: a large divisor and a product over 128 bits step). Recommended: (a). `divq` gives
@@ -3401,7 +3402,7 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 - each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
 - the load segments the kernel will map are at the addresses the code holds as constants.
 
-### 27.6 Decisions (CR12-P60 to CR12-P69; none ruled)
+### 27.6 Decisions (CR12-P60 to CR12-P71; none ruled)
 
 > **CR12-P60. The addresses.** (a) ci's own, kept in the ELF (as built); (b) the linker's, every address a relocation.
 > Recommended: (a). The bodies hold function and label addresses as constants, a program's output that prints an address stays
