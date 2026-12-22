@@ -1090,13 +1090,15 @@ resident at the bound. On the merged tree, amd64: `native-sample --only depth` 5
 
 One shape stays above it and is named in §33: calls of the evaluator inside nested loops, fatal by Go between 245,625 and 262,143 frames. Lowering the bound to 1<<17 would close it; the user decides. core-native-sample declares 4 GiB. Owed: the whole native-sample, amd64, at the final head.
 
-## 2026-12-22 18:30 UTC: core-imports-1222, cr8-py-1222 and cr8-hs-1222 land: five managed languages and C in one program
+## 2026-12-22 18:36 UTC: core-imports-1222, cr8-py-1222 and cr8-hs-1222 land: five managed languages and C in one program
 
 core-imports-1222 (fa10bb21b; doc/core/SPEC.md §20.13): the core's packages do not import the crops' machines. pyi's executable links corebound and coreflat for _bz2, and by today the two had come to import Scheme's machine and the decoders of both processors, so pyi's AOT module no longer compiled. Now corebound's adapters are bzip2's alone, the boundary
 programs with a machine's side are the package go/arbace/coreunits, and the checks of native images are corecheck, which registers itself with coreflat: a program that does not link it refuses native functions and the evaluator runs them. test/gate/go-packages-test.bash holds the 19 fixed lists of Go packages closed under their imports. coreflat is
 declared as the hand-written package it is, so goi reads it from source again.
 
 cr8-py-1222 (982c81abe; §36.16 to §36.18): Python on its own frame machine as a world of a mixed program: Scheme, OCaml, JavaScript, Python and C (quartet). cr8-hs-1222 (22c06f13a; §36.25 to §36.27): Haskell on its graph machine, the fifth (quintet). Both were reviewed by a non-author and their findings fixed before.
+
+The new versions of the dialects that cstruct-seq-1222 brought (core 10, scf 13) had left the boundary units' recorded keys stale on main since its landing today: `bound-gen` made them again (keys alone changed), and the landing script now runs it and refuses a difference.
 
 On the merged tree: `bin/core-kernel bound` 109 judged, 0 failed; the build; trio, quartet and quintet with their sources made again byte for byte, each composed against its .expect, and every control refused. core-imports' own checks: the runtime's vet, the register allocator's rows on amd64 (55), arm64 decoded (59), the host compile check of
 arbace.kernel.bound. Haskell's and Python's programs are a step of their own, core-bound-worlds; core-bound's inputs name the worlds its build holds. core-prov-sample had landed in no row of the steps' :crops (costs-test); put in, and the landing script now runs that test. Owed: bound-sample's remaining programs at the final head, arm64 on the Mac, the two steps' audits.
