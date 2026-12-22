@@ -13,7 +13,7 @@
 #                                    want.status, want.err; the tests' --- lines; the scene's frames.edn and digests.edn by
 #                                    test/wasm/frames.ae), the same IDs (js/...); the controls test/wasm/controls-js.txt's
 #                                    program lines (vs, self, shift, input, scene-self) and test/js/controls-shim.txt's;
-#                                    fs (Node's fs and process: the same program on the host its judge), node-api (Node's forms
+#                                    fs (Node's fs and process: the same program on the host its judge), node-api and node-rejection (Node's forms
 #                                    Go never uses, a script) and wasm-api (WebAssembly's API and the other globals: the pinned
 #                                    Chromium its judge), js-shim-cure-1222;
 #                                    against test/js/shim-results.edn, classes test/js/divergences-shim.edn (arbace.js.shim)
