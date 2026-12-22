@@ -51,7 +51,7 @@
 (defn- read-op [o]
   (let [m (k/op-opts o)]
     {:r (first (nth o 1)) :op (k/op-name o) :in (vec (nth o 3)) :rg (mapv read-region (:regions m)) :at (or (:attrs m) {})
-     :loc (:loc m)}))
+     :line (let [l (:loc m)] (when (and (seq? l) (= 'file-loc (first l))) (nth l 2)))}))
 
 (defn read-region [r]
   (let [[_ _ args & more] (second r)]
@@ -521,10 +521,15 @@
 
 (defn- as-type [v to] (let [x (if (map? v) v (val-of v))] (if (or (= (:t x) to) (nil? to)) x {:x (as x to) :t to :nn (:nn x)})))
 
+(defn- lined
+  "Go form x with the Java line of the operation being emitted (its :loc's; c/*line*), where forms can carry one."
+  [x]
+  (if (and (seq? x) (instance? arbace.lang.IObj x)) (c/with-line x) x))
+
 (defn- temp!
   "x bound to a fresh Go local."
   [x]
-  (let [s (c/tmp)] (c/decl! s (c/gotype (if (= :null (:t x)) OBJ (:t x))) (:x x)) (c/use-sym! s) (assoc x :x s)))
+  (let [s (c/tmp)] (c/decl! s (c/gotype (if (= :null (:t x)) OBJ (:t x))) (lined (:x x))) (c/use-sym! s) (assoc x :x s)))
 
 (defn- bind!
   "The result x of an operation with an effect as value r: a statement when nothing uses it, else a local."
@@ -1031,8 +1036,11 @@
 (defn- run!*
   "Operations ops in order, the last one's value into ctx."
   [ops ctx]
+  ;; an operation without a line has the last one's before it in its region, or the region's own operation's
+  (binding [c/*line* c/*line*]
   (loop [ops (seq ops)]
     (when ops
+      (when-let [l (when-not (ctl? "lines") (:line (first ops)))] (set! c/*line* l))
       (let [{:keys [r in at] :as o} (first ops) more (next ops) nx (first more)]
         (case (:op o)
           scf.yield (finish! (first in) ctx)
@@ -1105,7 +1113,7 @@
                    (re-matches #"java\.lang\.(Integer|Long|Short|Byte|Character|Boolean|Float|Double)/valueOf" (:member at)) (not= STR (subs (:desc at) 1 (min (count (:desc at)) 19))))
               nil
 
-              :else (do (simple-op! o) (recur more)))))))))
+              :else (do (simple-op! o) (recur more))))))))))
 
 (defn- adapter
   "The adapter value of lambda l (its declaration) whose body is region b, its last arguments the interface's: J2G-SPEC §7.11."

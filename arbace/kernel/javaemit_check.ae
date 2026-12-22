@@ -126,7 +126,7 @@
                                       r (if (= :lp (first x)) x (mapv w x))]
                                   (when id (vswap! ids assoc [:step id] (vswap! n inc) [:version id] [:set @n]))
                                   (when after (vswap! ids assoc [:version after] [:after e]))
-                                  r)
+                                  (with-meta r (meta x)))
                     (symbol? x) [:v (first (nth! x))]
                     (and (keyword? x) (re-matches #"L\d+" (name x))) [:l (first (nth! x))]
                     :else x))]
@@ -153,7 +153,10 @@
         env (atom (into {'t [:this] 'this [:this]} (map-indexed (fn [i p] [p [:p i]]) params)))
         n (atom -1) vars (atom {}) vtypes (atom {}) at (atom {}) synth (atom {})
         ^:dynamic out (atom (atom []))
-        step! (fn [s & [m]] (let [i (swap! n inc)] (when (#{:set :inc} (first s)) (swap! at assoc (second s) i)) (swap! @out conj (with-meta s (assoc m :id i))) [:s i]))
+        ln (volatile! nil)
+        ;; x's value by f under its Java line, when it has one
+        at-line (fn [f x] (if-let [l (:j2g/line (meta x))] (let [o @ln _ (vreset! ln l) v (f x)] (vreset! ln o) v) (f x)))
+        step! (fn [s & [m]] (let [i (swap! n inc)] (when (#{:set :inc} (first s)) (swap! at assoc (second s) i)) (swap! @out conj (with-meta s (assoc m :id i :line @ln))) [:s i]))
         ;; the variables fs assign have a new version, its name
         meet! (fn [fs] (let [k (gensym "v")] (doseq [[x _] (assigned fs) :when (contains? @vars x)] (swap! at assoc x k)) k))
         ;; the versions after ways [VERSIONS STEPS] that part and meet: of those that arrive, a new one where they differ
@@ -190,7 +193,7 @@
                 (or (nil? x) (number? x) (string? x) (boolean? x) (char? x)) (if (and (number? x) (zero? x) (integer? x)) 0 x)
                 (keyword? x) x
                 (symbol? x) (sym x)
-                (seq? x) (form x)
+                (seq? x) (at-line form x)
                 :else [:form (pr-str x)]))
             ;; an atomic field's address, no read of it
             (place [x] (cond (and (seq? x) (str/starts-with? (nm (first x)) ".-F_")) [:field (nm (first x)) (expr (second x))]
@@ -304,7 +307,7 @@
                     :else (step! [:put (pr-str p) v])))
             (block [fs]
               (let [fs (vec fs)]
-                (doseq [f fs] (stmt f))))
+                (doseq [f fs] (at-line stmt f))))
             (branch [c th el]
               (cond (true? c) (block th)
                     (false? c) (block el)
@@ -371,6 +374,21 @@
             b (if (= [:return] (peek b)) (pop b) b)
             [steps order] (numbered b)]
         (or @again {:steps steps :types (mapv @vtypes (filter symbol? order))})))))
+
+(defn- line-counts
+  "The calls and panics of equal steps a (j2g's) and b by their Java lines: {:same N :none N :other N :first [STEP LINE-A LINE-B]}, none the
+  unit's without a line where j2g's has one."
+  [a b]
+  (let [acc (volatile! {})]
+    ((fn w [a b]
+       (when (and (vector? a) (vector? b))
+         (when (and (#{:call :panic} (first a)) (:line (meta a)))
+           (let [x (:line (meta a)) y (:line (meta b)) k (cond (= x y) :same (nil? y) :none :else :other)]
+             (vswap! acc update k (fnil inc 0))
+             (when (= :other k) (vswap! acc update :first #(or % [(subvec a 0 (min 2 (count a))) x y])))))
+         (dorun (map w a b))))
+     a b)
+    @acc))
 
 (defn- show [x] (let [s (pr-str x)] (if (> (count s) 230) (str (subs s 0 230) "...") s)))
 
@@ -494,6 +512,9 @@
                   (seq as?) (say :ordered (str/join " " (sort (map name as?))))
                   :else
                   (do (swap! verdicts assoc (str n "." key) :equal)
+                      (let [l (line-counts (:steps x) (:steps y))]
+                        (swap! census update :lines #(merge-with + % (dissoc l :first)))
+                        (when (:first l) (swap! lines conj (str "line " n "." key ": " (pr-str (:first l))))))
                       (when (not= (:types x) (:types y))
                         (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0)))
                       (when (some #(and (vector? %) (= "J2g_Missing" (second %))) (tree-seq coll? seq (:steps x))) (swap! census update-in [:why [:missing "equal, with a part j2g's world lacks"]] (fnil inc 0)))
@@ -537,7 +558,8 @@
            (swap! lines conj (str "FAILED package " p ": " (str (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))))))))
   (spit out (str/join "\n" (conj @lines "")))
   (doseq [[k n] (sort-by (comp - val) (:why @census))] (println (str "  " n "  " (name (first k)) ": " (second k))))
-  (println (str "javaemit-check: classes " (pr-str (:class @census)) ", bodies " (pr-str (:body @census))))
+  (println (str "javaemit-check: classes " (pr-str (:class @census)) ", bodies " (pr-str (:body @census))
+                ", lines of the equal bodies' calls " (pr-str (:lines @census))))
   (and (known! root) (seq @lines) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
 
 (defn -main [& [cmd root & args]]
