@@ -17,9 +17,11 @@
     N7  a loop nothing turns is a let
   The lines the two put on their steps are compared beside, not in the verdict.
 
-  -main census ROOT OUT NS ...   each namespace's forms judged; OUT/census.edn, a line a namespace; exit 1 when a form that is not in
-                                 test/core/cljemit.edn differs, or one that is there does not
-  -main show ROOT NS NAME ...      c2j's code and the emitter's of the forms defining NAME, and where their normal forms part"
+  -main census ROOT [NS ...]     the namespaces' forms judged (those of test/core/cljemit.edn); exit 1 when one differs, or the counts
+                                 are not the recorded ones
+  -main record ROOT NS ...       the record's lines
+  -main control ROOT             units made wrongly, the difference each time named
+  -main show ROOT NS NAME ...    c2j's code and the emitter's of the forms defining NAME, and where their normal forms part"
   (:require [arbace.kernel :as k]
             [arbace.kernel.clojure :as clj]
             [arbace.kernel.cljemit :as em]
@@ -152,7 +154,7 @@
     nil))
 
 (defn- instance-call [S f c m recv args]
-  (let [r (nf S recv) c (or (some-> c str) (when (= recv 'this) :this) (class-of-term S r))
+  (let [r (nf S recv) c (or (some-> c str) (when (= recv 'this) :this) (when (and (seq? recv) (= 'cast (first recv))) (str (second recv))) (class-of-term S r))
         [as ts] (member-args S f (when (string? c) c) m args)]
     (if (some #{none} (cons r as)) none (step S f :call c m ts r as))))
 
@@ -320,21 +322,33 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the comparison
 
+(defn- same-but-untold? "Equal, but for parameters one side does not tell (:untold)?" [a b]
+  (or (= a b) (= :untold a) (= :untold b)
+      (and (vector? a) (vector? b) (= (count a) (count b)) (every? true? (map same-but-untold? a b)))))
+
+(defn- step? [x] (and (vector? x) (number? (first x)) (keyword? (second x))))
+
 (defn- part
-  "Where a and b part: [PATH A B], the innermost place, or nil."
-  [a b path]
+  "Where a and b part, in the order they run: [PATH A B STEP], the innermost place and the step it is in (a's), or nil."
+  [a b path in]
   (cond
     (= a b) nil
     ;; the parameters neither its tags nor its class's one overload tell: j2g's resolution chooses them
     (or (= :untold a) (= :untold b)) nil
-    (and (vector? a) (vector? b) (= (count a) (count b)) (or (not (keyword? (first a))) (= (first a) (first b)))
-         (or (not (and (number? (first a)) (keyword? (second a)))) (= (second a) (second b))))
-    (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i))) (range (count a))))
-    ;; two blocks' steps: the first that differs
-    (and (vector? a) (vector? b) (vector? (first a)) (vector? (first b)))
-    (or (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i))) (range (min (count a) (count b)))))
-        [path (get a (count b)) (get b (count a))])
-    :else [path a b]))
+    ;; one kind of step: what it holds first, then its number (a step more or less before it)
+    (and (step? a) (step? b))
+    (or (when (and (= (second a) (second b)) (= (count a) (count b)))
+          (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) a)) (range 2 (count a)))))
+        (when-not (same-but-untold? (vec (rest a)) (vec (rest b))) [path a b in]))
+    (or (step? a) (step? b)) [path a b in]
+    ;; steps, one after the other: the first that differs
+    (and (vector? a) (vector? b) (or (step? (first a)) (step? (first b))))
+    (or (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) in)) (range (min (count a) (count b)))))
+        (when-not (= (count a) (count b)) [path (get a (count b)) (get b (count a)) in]))
+    (and (vector? a) (vector? b) (= (count a) (count b)) (not (#{:v :param :lit :const} (first a)))
+         (or (not (keyword? (first a))) (= (first a) (first b))))
+    (first (keep (fn [i] (part (nth a i) (nth b i) (conj path i) in)) (range (count a))))
+    :else [path a b in]))
 
 (defn- head-of [x]
   (cond (and (vector? x) (number? (first x))) (let [[_ k a b] x] (str (name k) (when (#{:call :static} k) (str " " a "/" b)) (when (#{:cast :newc :num} k) (str " " a))))
@@ -342,9 +356,12 @@
         (nil? x) "nothing" :else (let [s (pr-str x)] (subs s 0 (min 40 (count s))))))
 
 (defn judge
-  "The normal forms of c2j's code and the emitter's: nil when equal, else [\"C2J | EMITTED\" PATH A B]."
+  "The normal forms of c2j's code and the emitter's: nil when equal, else [\"C2J | EMITTED\" PATH A B], after the step they are in."
   [ref out]
-  (when-let [[path a b] (part (:nf ref) (:nf out) [])] [(str (head-of a) " | " (head-of b)) path a b]))
+  (if-let [[path a b in] (part (:nf ref) (:nf out) [] nil)]
+    [(str (when in (str (head-of in) ": ")) (head-of a) " | " (head-of b)) path a b]
+    ;; none found and not equal: a judge's own fault, never a pass
+    (when-not (= (:nf ref) (:nf out)) (when-not (same-but-untold? (:nf ref) (:nf out)) ["unlocated" [] nil nil]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a namespace
@@ -361,55 +378,144 @@
         code (last (nth m 3))]
     {:code code :classes @classes :pools @pools}))
 
-(defn judge-ns
-  "Namespace ns-sym's forms: [{:head :verdict :why ...} ...] in order, a verdict :equal, :differs (:why its class), :refused (by the
-  lowering or the emitter: :why the class)."
-  [root ns-sym & [{:keys [text only keep]}]]
-  (let [refs (volatile! []) src (clj/ns-file ns-sym) lname (str (str/replace (subs src 0 (- (count src) 3)) "/" ".") "__init")
+(defn lowered
+  "Namespace ns-sym lowered beside c2j's code of each form: {:ns :src :lname :unit :refs {INDEX {:head :ref}} :order [INDEX ...]}."
+  [root ns-sym]
+  (let [refs (volatile! {}) src (clj/ns-file ns-sym) lname (str (str/replace (subs src 0 (- (count src) 3)) "/" ".") "__init")
         u (binding [clj/*facts* true
-                    clj/*on-form* (fn [i f x um] (vswap! refs conj {:i i :head (@#'clj/form-head f)
-                                                                    :ref (try (reference src lname x um)
-                                                                              (catch Throwable t {:error (str (.getMessage t))}))}))]
-            (binding [clj/*src-root* (when (str/starts-with? (str ns-sym) "cr9.") (str root "/test/core/clojure"))] (clj/lower-ns root ns-sym)))
-        t (cond-> (k/print-unit u) text text)
-        ru (k/read-unit t)
+                    clj/*src-root* (when (str/starts-with? (str ns-sym) "cr9.") (str root "/test/core/clojure"))
+                    clj/*on-form* (fn [i f x um] (vswap! refs assoc i {:head (@#'clj/form-head f)
+                                                                       :ref (try (reference src lname x um)
+                                                                                 (catch Throwable t {:error (str (.getMessage t))}))}))]
+            (clj/lower-ns root ns-sym))]
+    {:ns ns-sym :src src :lname lname :unit u :refs @refs :order (vec (sort (keys @refs)))}))
+
+(defn verdicts
+  "The forms of a lowered namespace judged, from its unit's text read back (mutate, when given, first applied to the operations):
+  [{:head :verdict :why ...} ...] in order, a verdict :equal, :differs (:why its class), :refused (by the lowering or the emitter:
+  :why the class). only: a predicate of a form's head."
+  [{:keys [ns src lname unit refs order]} & [{:keys [mutate only keep]}]]
+  (let [ru (k/read-unit (k/print-unit (if mutate
+                                       (let [[fs n] (k/assign-ids (mutate (:forms unit)) (:next-id (:header unit)))]
+                                         (-> unit (assoc :forms fs) (assoc-in [:header :next-id] n)))
+                                       unit)))
         _ (when (seq (:problems ru)) (throw (ex-info (str "unit: " (first (:problems ru))) {})))
-        op (first (filter k/op? (:forms ru)))
-        rs (:regions (k/op-opts op))
-        by-i (into {} (map (juxt :i identity) @refs))
-        idx (sort (keys by-i))]
+        opts (k/op-opts (first (filter k/op? (:forms ru))))
+        file (subs src (inc (.lastIndexOf ^String src "/")))
+        want? (or only (constantly true))]
     (vec (concat
-           (binding [*ns* (the-ns ns-sym)]
-             (doall (for [[i r] (map vector idx rs) :let [{:keys [head ref]} (by-i i)] :when (or (nil? only) (only head))]
-               (let [out (try (em/emit-region lname (subs src (inc (.lastIndexOf ^String src "/"))) r)
-                              (catch arbace.lang.ExceptionInfo x (if-let [c (:core/cljemit (ex-data x))] {:refused c :msg (.getMessage x)} (throw x))))]
-                 (merge {:i i :head head}
-                        (cond
-                          (:error ref) {:verdict :no-reference :why (:error ref)}
-                          (:refused out) {:verdict :refused :why (str "emit " (name (:refused out))) :msg (:msg out)}
-                          :else
-                          (let [a (normal lname ref) b (normal lname out) d (judge a b)]
-                            (merge (if d {:verdict :differs :why (d 0) :path (d 1) :a (d 2) :b (d 3)} {:verdict :equal})
-                                   {:lines (count (:lines a)) :lines-equal (count (filter (fn [[k v]] (= v (get (:lines b) k))) (:lines a)))})))
-                        (when keep {:ref ref :out out}))))))
-           (for [[i head cls] (:refused (:attrs (k/op-opts op))) :when (or (nil? only) (only head))] {:i i :head head :verdict :refused :why (str "lower " cls)})))))
+           (binding [*ns* (the-ns ns)]
+             (doall
+               (for [[i r] (map vector order (:regions opts)) :let [{:keys [head ref]} (refs i)] :when (want? head)]
+                 (let [out (try (em/emit-region lname file r)
+                                (catch arbace.lang.ExceptionInfo x
+                                  (if-let [c (:core/cljemit (ex-data x))] {:refused c :msg (.getMessage x)} (throw x))))]
+                   (merge {:i i :head head}
+                          (cond
+                            (:error ref) {:verdict :no-reference :why (:error ref)}
+                            (:refused out) {:verdict :refused :why (str "emit " (name (:refused out))) :msg (:msg out)}
+                            :else
+                            (let [a (normal lname ref) b (normal lname out) d (judge a b)]
+                              (merge (if d {:verdict :differs :why (d 0) :path (d 1) :a (d 2) :b (d 3)} {:verdict :equal})
+                                     {:lines (count (:lines a)) :lines-equal (count (filter (fn [[k v]] (= v (get (:lines b) k))) (:lines a)))})))
+                          (when keep {:ref ref :out out}))))))
+           (for [[i head cls] (:refused (:attrs opts)) :when (want? head)] {:i i :head head :verdict :refused :why (str "lower " cls)})))))
 
-(defn- summary [ns-sym rs]
-  (let [n (fn [v] (count (filter #(= v (:verdict %)) rs)))]
-    {:ns ns-sym :forms (count rs) :equal (n :equal) :differs (n :differs) :refused (n :refused) :no-reference (n :no-reference)
-     :lines (reduce + 0 (keep :lines rs)) :lines-equal (reduce + 0 (keep :lines-equal rs))
-     :classes (into (sorted-map) (frequencies (keep :why rs)))}))
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls: a unit lowered wrongly, the difference named
 
-(defn census [root out nss]
-  (doall (for [n nss]
-           (let [rs (judge-ns root n) s (summary n rs)]
-             (println (pr-str s))
-             (doseq [r rs :when (not= :equal (:verdict r))] (println "  " (:verdict r) (:head r) "--" (:why r) (or (:msg r) "")))
-             (flush)
-             s))))
+(defn- in-form
+  "FORMS (a unit's) with the first block of the form setting var nm whose operations f changes (f of their vector: the new ones, or
+  nil), a block before those inside it."
+  [nm f forms]
+  (let [done (volatile! false)]
+    (letfn [(region [r] (if @done r (list* 'region (block (second r)) (drop 2 r))))
+            (op [o] (if (or @done (not (k/op? o))) o
+                      (apply list (concat (take 4 o) (mapcat (fn [[k v]] [k (if (= k :regions) (mapv region v) v)]) (k/op-pairs o))))))
+            (block [b]
+              (let [os (vec (k/block-ops b)) head (take (- (count b) (count os)) b) os' (f os)]
+                (if os' (do (vreset! done true) (apply list (concat head os'))) (apply list (concat head (mapv op os))))))
+            (sets? [r] (some #(and (= 'unit.global-set (k/op-name %)) (= nm (:name (:attrs (k/op-opts %))))) (k/block-ops (second r))))
+            (unit [o] (apply list (concat (take 4 o) (mapcat (fn [[k v]] [k (if (= k :regions) (mapv #(if (sets? %) (region %) %) v) v)]) (k/op-pairs o)))))]
+      (let [out (mapv #(if (and (k/op? %) (= 'unit.clojure (k/op-name %))) (unit %) %) forms)]
+        (when-not @done (throw (ex-info (str "control: no such code in " nm) {})))
+        out))))
+
+(defn- at "os with the first operation p holds of (p of os and its index) replaced by f's, n operations wide." [p n f]
+  (fn [os] (when-let [i (first (filter #(p os %) (range (count os))))] (vec (concat (subvec os 0 i) (f (subvec os i (+ i n))) (subvec os (+ i n)))))))
+
+(defn- opn? [nm & [attrs]] (fn [o] (and (k/op? o) (= nm (k/op-name o)) (= (or attrs {}) (select-keys (:attrs (k/op-opts o)) (keys attrs))))))
+
+(defn- mop [r nm in & [attrs]] (list* 'op (if r [r] []) nm in (when attrs [:attrs attrs])))
+
+(def ^:private box-long {:member "java.lang.Long/valueOf" :desc "(J)Ljava/lang/Long;" :dispatch :static})
+
+(def controls
+  "A unit made wrongly in one form, and what the judge must say of it: [NAME NS FORM'S-VAR WHAT CHANGE \"C2J | EMITTED\"]."
+  [["boxed-primitive" 'arbace.string "trimr" "a long's operation made on boxes"
+    (at (fn [os i] ((opn? 'num.int {:ty "i64"}) (os i))) 1
+        (fn [[o]] [(mop '%m1 'obj.call (nth o 3) box-long)
+                   (mop '%m2 'obj.call ['%m1] {:member "arbace.lang.Numbers/unchecked_dec" :desc "(Ljava/lang/Object;)Ljava/lang/Number;" :dispatch :static})
+                   (mop (first (nth o 1)) 'obj.call ['%m2] {:member "arbace.lang.RT/longCast" :desc "(Ljava/lang/Object;)J" :dispatch :static})]))
+    "if: static arbace.lang.RT/intCast | if"]
+   ["keyword-callsite-lost" 'arbace.zip "branch?" "a keyword's invoke made an IFn's"
+    (at (fn [os i] ((opn? 'obj.call {:member "arbace.lang.Keyword/invoke"}) (os i))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'core.call-indirect (nth o 3))]))
+    "call arbace.lang.Keyword/invoke: \"arbace.lang.Keyword\" | \"arbace.lang.IFn\""]
+   ["last-use-dropped" 'cr9.sample "once-twice" "a ^:once fn's last read of a captured value not clearing it"
+    (at (fn [os i] (and ((opn? 'place.cell-get) (os i)) (some-> (get os (+ i 2)) ((opn? 'place.cell-set))))) 3
+        (fn [[o]] [o]))
+    "new: captured | nothing"]
+   ["recur-as-call" 'arbace.zip "root" "a recur made a call of the fn"
+    (at (fn [os i] ((opn? 'scf.continue) (os i))) 1
+        (fn [[o]] [(mop '%m1 'unit.global-get [] {:name "arbace.zip/root"}) (mop '%m2 'core.call-indirect (into ['%m1] (nth o 3)))
+                   (mop nil 'scf.yield ['%m2])]))
+    "new: loop | cast arbace.lang.IFn"]
+   ["operands-swapped" 'arbace.set "subset?" "a call's two arguments exchanged"
+    (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (= 3 (count (nth (os i) 3))))) 1
+        (fn [[o]] (let [[f a b] (nth o 3)] [(apply list (assoc (vec o) 3 [f b a]))])))
+    "call arbace.lang.IFn/invoke: v | param"]
+   ["effects-exchanged" 'arbace.walk "walk" "a var read after the call before it"
+    (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (some-> (get os (inc i)) ((opn? 'unit.global-get))))) 2
+        (fn [[a b]] [b a]))
+    "if: cast arbace.lang.IFn | call arbace.lang.Var/getRawRoot"]])
+
+(defn- expected "test/core/cljemit.edn: {NS {:forms N :equal N :refused {CLASS N}}}." [root]
+  (:census (read-string (slurp (str root "/test/core/cljemit.edn")))))
+
+(defn- tally [rs] {:forms (count rs) :equal (count (filter #(= :equal (:verdict %)) rs)) :refused (into (sorted-map) (frequencies (keep #(when (= :refused (:verdict %)) (:why %)) rs)))})
+
+(defn census
+  "Each namespace's forms judged, a line each and one a form not equal: true when each is as test/core/cljemit.edn records it, no
+  form different."
+  [root nss & [{:keys [record]}]]
+  (let [want (when-not record (expected root)) nss (or (seq nss) (keys want))]
+    (reduce (fn [ok n]
+              (let [rs (verdicts (lowered root n)) t (tally rs) bad (remove #(#{:equal :refused} (:verdict %)) rs)
+                    ok? (and (empty? bad) (or record (= t (get want n))))]
+                (println (if record (pr-str n t)
+                             (str "cljemit " n ": " (:equal t) " of " (:forms t) " forms c2j's" (when (seq (:refused t)) (str ", refused " (pr-str (:refused t))))
+                                  ", lines " (reduce + 0 (keep :lines-equal rs)) " of " (reduce + 0 (keep :lines rs))
+                                  (if ok? "" (str " -- FAIL" (when (empty? bad) (str ", recorded " (pr-str (get want n)))))))))
+                (doseq [r bad] (println "  " (:verdict r) (:head r) "--" (:why r) (:path r)))
+                (flush)
+                (and ok ok?)))
+            true nss)))
+
+(defn control
+  "Each control's unit judged: true when its form differs as its row says and its true unit does not."
+  [root]
+  (let [units (into {} (for [n (distinct (map second controls))] [n (lowered root n)]))]
+    (reduce (fn [ok [nm n v what change why]]
+              (let [only #(str/ends-with? (str %) (str " " v)) judge1 (fn [m] (first (verdicts (units n) {:only only :mutate m})))
+                    good (judge1 nil) r (judge1 (partial in-form (str n "/" v) change))
+                    ok? (and (= :equal (:verdict good)) (= :differs (:verdict r)) (= why (:why r)))]
+                (println (str "control " nm " (" what "): " (if ok? "caught" "MISSED") ": " (name (:verdict r)) " " (:why r)))
+                (and ok ok?)))
+            true controls)))
 
 (defn show [root ns-sym nms]
-  (doseq [r (judge-ns root ns-sym {:keep true :only (fn [h] (some #(str/ends-with? (str h) (str " " %)) nms))})]
+  (doseq [r (verdicts (lowered root ns-sym) {:keep true :only (fn [h] (some #(str/ends-with? (str h) (str " " %)) nms))})]
     (println "=====" (:head r))
     (binding [*print-meta* false]
       (doseq [[k x] [["c2j" (:ref r)] ["core" (:out r)]]]
@@ -419,9 +525,11 @@
 (defn -main [& args]
   (let [[cmd root & more] args
         ok (case cmd
-             "census" (let [[out & nss] more] (census root out (map symbol nss)) true)
+             "census" (census root (map symbol more))
+             "record" (census root (map symbol more) {:record true})
+             "control" (control root)
              "show" (do (show root (symbol (first more)) (rest more)) true)
-             (do (println "usage: arbace.kernel.cljemit-check census ROOT OUT NS ... | show ROOT NS NAME ...") false))]
+             (do (println "usage: arbace.kernel.cljemit-check census ROOT [NS ...] | record ROOT NS ... | control ROOT | show ROOT NS NAME ...") false))]
     (flush)
     (shutdown-agents)
     (System/exit (if ok 0 1))))
