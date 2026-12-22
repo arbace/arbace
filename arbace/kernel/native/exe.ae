@@ -6,11 +6,10 @@
   statics (go/arbace/crt/mem.ae's Static and Rodata), the start, ci's natives (go/arbace/ci/{natives,builtins}.ae) as templates,
   what the program reaches, the object and the checks of the finished file.
 
-  -main build UNIT OUT [--isa amd64|arm64] [--no-atomics] [--without NATIVE,...] [--mutant NAME]
+  -main build UNIT OUT [--isa amd64|arm64] [--without NATIVE,...] [--mutant NAME]
                           the executable of the unit UNIT (arbace.kernel.flat's text, or a node program, .nodes) into OUT, for
                           linux/amd64, or linux/arm64 (§29.5); refused, by function and operation, when what the program reaches
-                          holds an operation without a template (no OUT then). A signal's handler or a thread is refused
-                          unless --no-atomics says that the program's own C has no atomic access (§29.2). The
+                          holds an operation without a template (no OUT then). The
                           controls: --without takes a native out of the table (the refusal); --mutant rel-skew adds one to the
                           first call's relocation and leave-refused builds in spite of the refusals (the finished file's check
                           must refuse both, by the function's name). The mutants the judge of a run must reject: sys-skew
@@ -18,7 +17,7 @@
                           division's signs), sj-floats (longjmp leaves the float slots), flags-crt and round-crt (the SSE unit's
                           flags, its rounding), de-segv (a division's fault); §29's: no-sse3, vdso, jump-any, arena-once, no-red-zone, sig-keep,
                           stub-skew (the finished file's check), sj-mask, tls-shared, pack-skew, soft-env; the finished
-                          file's: file-refused, short-bss, entry-skew
+                          file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED
   -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY"
   (:require [arbace.asm.elf :as elf]
@@ -35,7 +34,6 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *without* #{}) ; natives taken out of the table (emit's --without)
-(def ^:dynamic *no-atomics* false) ; -main's --no-atomics: the caller states that the program's C has no atomic access of its own
 (def ^:dynamic *mutants* #{}) ; -main's --mutant, a keyword
 (def ^:dynamic *target* nil) ; the target's part (§29.5): amd64's below, arm64's arbace.kernel.native.exe-arm64
 
@@ -819,13 +817,77 @@
     ((n/*isa* :direct-call!) (assoc c :plan [] :va 0) fid res [] fail)
     (n/b! end) (deflabel! fail) (n/trap! :segv) (deflabel! end)))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; C's atomic accesses (§31): each half's :atomic!, given the operation's name, its operands' slots and the type, the old or
+;; stored value left in the ISA's result register as the type's 64-bit value
+
+(def atomic-types "An atomic type's name: [BYTES SIGNED]." {"i8" [1 true] "u8" [1 false] "i16" [2 true] "u16" [2 false] "i32" [4 true] "u32" [4 false] "i64" [8 true] "u64" [8 false] "p" [8 false]})
+
+(defn- atomic!
+  "An atomic operation of x86-64, its operands in the slots ss, its result in RAX. TSO orders every load and store but a load
+  after a store of another place: a sequentially consistent store is xchg, whose lock is implicit, the fence mfence; the
+  read-modify-writes are full barriers."
+  [nm {:keys [op order]} [w signed] ss]
+  (let [reg (fn [r] (list 'reg (get (case (long w) 1 '{rax al rcx cl r8 r8b} 2 '{rax ax rcx cx r8 r8w} 4 '{rax eax rcx ecx r8 r8d} 8 {}) r r)))
+        mn (fn [s] (symbol (str s (case (long w) 1 "b" 2 "w" 4 "l" 8 "q"))))
+        mem (M 'rdx)
+        lock (fn [f] (if (:atom-nolock *mutants*) f (lk f)))
+        strong? (contains? #{"seq_cst" "sync"} order)
+        canon! (fn [] (case (long w)
+                        8 nil
+                        4 (i! (if signed '(movslq (reg rax) (reg eax)) '(movl (reg eax) (reg eax))))
+                        2 (i! (if signed '(movswq (reg rax) (reg ax)) '(movzwl (reg eax) (reg ax))))
+                        1 (i! (if signed '(movsbq (reg rax) (reg al)) '(movzbl (reg eax) (reg al))))))
+        args! (fn [& rs] (doall (map (fn [r s] (slot-ld! r s)) rs ss)))]
+    (case (str nm)
+      "flat.fence" (when (and strong? (not (:atom-nofence *mutants*))) (i! '(mfence)))
+      "flat.atomic-load" (do (args! 'rdx) (i! (list (mn "mov") (reg 'rax) mem)) (canon!))
+      "flat.atomic-store" (do (args! 'rdx 'rax)
+                              (i! (list 'movq (R 'rcx) (R 'rax)) (list (mn (if (and strong? (not (:atom-store *mutants*))) "xchg" "mov")) mem (reg 'rcx)))
+                              (canon!))
+      "flat.atomic-cas" (do (args! 'rdx 'rax 'rcx) (i! (lock (list (mn "cmpxchg") mem (reg 'rcx)))) (canon!))
+      "flat.atomic-rmw"
+      (case op
+        ("add" "sub") (do (args! 'rdx 'rax) (when (= op "sub") (i! '(negq (reg rax)))) (i! (lock (list (mn "xadd") mem (reg 'rax)))) (canon!))
+        "xchg" (do (args! 'rdx 'rax) (i! (list (mn "xchg") mem (reg 'rax))) (canon!))
+        ("and" "or" "xor" "nand" "max" "min")
+        (let [l (label!) keep (label!)]
+          (args! 'rdx 'rcx)
+          (i! (list (mn "mov") (reg 'rax) mem))
+          (deflabel! l)
+          (i! (list 'movq (R 'r8) (R 'rax)))
+          (case op
+            ("max" "min") (do (i! (list (mn "cmp") (reg 'rax) (reg 'rcx)))
+                              (jcc! (if (= op "max") (if signed "ge" "ae") (if signed "le" "be")) keep)
+                              (i! (list 'movq (R 'r8) (R 'rcx)))
+                              (deflabel! keep))
+            (do (i! (list (case op "or" 'orq "xor" 'xorq 'andq) (R 'r8) (R 'rcx))) (when (= op "nand") (i! '(notq (reg r8))))))
+          (i! (lock (list (mn "cmpxchg") mem (reg 'r8))))
+          (jcc! "ne" l)
+          (canon!))
+        (refuse nm nil "no atomic operation " op)))
+    'rax))
+
+(defn- atomic-op!
+  "An atomic operation or a fence (§31): nil for another operation."
+  [op]
+  (when (#{'flat.atomic-load 'flat.atomic-store 'flat.atomic-rmw 'flat.atomic-cas 'flat.fence} (k/op-name op))
+    (let [opname (k/op-name op) as (into {} (for [[a v] (:attrs (k/op-opts op))] [a (if (or (string? v) (symbol? v)) (n/nm v) v)])) [res] (nth op 1)]
+      (when (= "libatomic" (:order as))
+        (refuse opname nil "an access to an atomic object the machine reads or writes by no one instruction (libatomic's lock in gcc)"))
+      (n/spill-all!)
+      (let [r ((:atomic! *target*) opname as (or (atomic-types (:ty as "p")) (refuse opname nil "no atomic access of the type " (:ty as))) (mapv n/slot-of (nth op 3)))]
+        (when res (slot-st! r (n/slot-of res))))
+      true)))
+
 (declare soft-op!)
 (defn- own!
-  "An operation an executable has of its own: the count of a pack (§29.4), or one over a software format; nil for another."
+  "An operation an executable has of its own: the count of a pack (§29.4), an atomic access (§31), or one over a software
+  format; nil for another."
   [op]
   (if (= 'core.va-pack-len (k/op-name op))
     (do (n/spill-all!) ((:pack-len! *target*) (n/slot-of (first (nth op 1)))) true)
-    (soft-op! op)))
+    (or (atomic-op! op) (soft-op! op))))
 
 (defn- soft-op!
   "The operation op over a software format as softfp's routine; nil for one it has not."
@@ -866,8 +928,6 @@
                 (let [[s w] (or (int-of ty) [0 64])]
                   (call "sf_toint" [:i res] [:w a] [:c (f from)] [:c 1] [:c w] [:c s])))
         nil))))
-
-(def ^:private unmarked "the unit does not mark C's atomic accesses, which are plain loads and stores here (--no-atomics: the program has none of its own)")
 
 (defmacro ^:private or-refusal
   "x, or a refusal's row [f WHY] given to k, where x refuses an operation."
@@ -916,14 +976,6 @@
                 ;; executable has: its handler would run on, a wait would not end
                 _ (doseq [f reached :when (= "pthread_cancel" (str ((:names p) f)))]
                     (refuse! f "a thread's cancellation: it needs the labels of musl's own system call routine (__cp_begin)"))
-                ;; C's atomic accesses are plain ones in the unit, unmarked (arbace.c.build, for ci's one thread at a time): what
-                ;; can interleave with them is refused unless the caller answers for the source (P87)
-                _ (when-not *no-atomics*
-                    (doseq [f reached :let [nm (str ((:names p) f)) x (code f)] :when x]
-                      (cond
-                        (= "__sigaction" nm) (refuse! f (str "a signal's handler: " unmarked))
-                        (and (not (#{"posix_spawn" "faccessat"} nm)) (some #(= "__clone" (native-of (resolve-fn p %))) (fn-edges x)))
-                        (refuse! f (str "a thread: " unmarked)))))
                 emit (fn [f]
                                  (cond
                                    (nil? (frames f))
@@ -986,7 +1038,7 @@
   of c/exe, the object's facts (:type a relocation's, :land where a jump's field at an offset of the code leads, :refused an
   instruction no executable may hold undeclared)."
   {:name "amd64" :isa isa :temps x86/temps :ftemps x86/ftemps :assemble #(x86/assemble %) :runtime runtime :natives natives :start! start!
-   :arg! soft-arg!
+   :arg! soft-arg! :atomic! atomic!
    :count! (fn [k limbs] (i! (list 'movq (R 'rdx) (ctx env-wslots)) (list 'movq (M 'rdx (+ (long (n/wslot-off k)) (long (n/wcount-off)))) (imm limbs))))
    :pack-len! (fn [slot] (i! (list 'movl (R 'eax) (M 'rsi (- 28 (* 8 (long record-words)))))) (slot-st! 'rax slot))
    :sig-in! (fn [] ((n/*isa* :rt-call!) "rt.sigin"))
@@ -1131,18 +1183,20 @@
         clean #(str/replace (str %) #"[\t\n]" " ")]
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :soft-env
-                                   :file-refused :short-bss :entry-skew}
+                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
+    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant"} %))) more))]
+      (println (str "arbace.kernel.native.exe: no option " o))
+      (System/exit 2))
     (when-not (#{"build" "census" "census-list"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--no-atomics] [--mutant NAME] | census UNIT ID | census-list FILE")
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--mutant NAME] | census UNIT ID | census-list FILE")
       (System/exit 2))
     (binding [*target* (case (or (second (drop-while #(not= "--isa" %) args)) "amd64")
                          "amd64" amd64 "arm64" @(requiring-resolve 'arbace.kernel.native.exe-arm64/arm64)
                          (do (println "arbace.kernel.native.exe: --isa amd64|arm64") (System/exit 2)))
               *without* (or without #{})
-              *no-atomics* (boolean (some #{"--no-atomics"} more))
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))
               n/*abi-mutants* (set (for [[a b] (partition 2 1 more) :when (and (= "--mutant" a) (#{"pack-skew"} b))] (keyword b)))]
         (if (#{"census" "census-list"} verb)

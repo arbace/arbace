@@ -1,6 +1,5 @@
 /* Threads and processes in a static executable (cr12-exe2-1222, doc/core/BACKEND-PILOT.md §29.2), through musl's pthreads and
-   fork: a line a part, thr.out gcc 15.2.0's output. It has no atomic access of its own (--no-atomics): the unit would not
-   mark one (P87). */
+   fork: a line a part, thr.out gcc 15.2.0's output. It has no atomic access of its own: C's own are atom.c's (§31). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>

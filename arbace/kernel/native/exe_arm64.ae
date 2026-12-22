@@ -454,12 +454,61 @@
     (deflabel! fail)
     (trap! :segv)))
 
+(defn- atomic-op!
+  "exe's atomic!, its result in x0: the exclusive monitors' ldaxr and stlxr in a loop, ldar and stlr for a load and a store whatever
+  the order named (Armv8.0's; LSE's single instructions are the newer CPU's alone). They order each other as C's seq_cst asks;
+  __sync_'s and a fence are dmb ish."
+  [nm {:keys [op order]} [w signed] ss]
+  (let [w (long w) R (if (= 8 w) X W)
+        mn (fn [s] (symbol (str s (case w 1 "b" 2 "h" ""))))
+        ext! (fn [r u] (when (< w 8)
+                         (i! (cond (and (= 4 w) u) (list 'mov (W r) (W r))
+                                   u (list 'and (X r) (X r) (imm (if (= 1 w) 255 65535)))
+                                   :else (list (case w 1 'sxtb 2 'sxth 4 'sxtw) (X r) (W r))))))
+        args! (fn [& rs] (doall (map (fn [r s] (slot-ld! r s)) rs ss)))
+        loop! (fn [f] (let [l (label!)]
+                        (deflabel! l)
+                        (i! (list (mn (if (:atom-nolock *mutants*) "ldar" "ldaxr")) (R 0) (m 1)))
+                        (f)
+                        (if (:atom-nolock *mutants*)
+                          (i! (list (mn "stlr") (R 3) (m 1)))
+                          (do (i! (list (mn "stlxr") (W 4) (R 3) (m 1))) (jump! 'cbnz l (W 4))))))]
+    (case (str nm)
+      "flat.fence" (when-not (or (contains? #{"signal" "relaxed"} order) (:atom-nofence *mutants*)) (i! '(dmb ish)))
+      "flat.atomic-load" (do (args! 1) (i! (list (mn "ldar") (R 0) (m 1))) (ext! 0 (not signed)))
+      "flat.atomic-store" (do (args! 1 0) (i! (if (:atom-store *mutants*) (list (case w 1 'strb 2 'strh 'str) (R 0) (m 1)) (list (mn "stlr") (R 0) (m 1))))
+                              (ext! 0 (not signed)))
+      "flat.atomic-cas" (let [out (label!)]
+                          (args! 1 2 3) (ext! 2 true)
+                          (loop! (fn [] (i! (list 'cmp (X 0) (X 2))) (cc! "ne" out)))
+                          (deflabel! out)
+                          (ext! 0 (not signed)))
+      "flat.atomic-rmw"
+      (do (args! 1 2)
+          (loop! (fn []
+                   (case op
+                     "xchg" (i! (list 'mov (X 3) (X 2)))
+                     ("add" "sub" "and") (i! (list (symbol op) (X 3) (X 0) (X 2)))
+                     "or" (i! (list 'orr (X 3) (X 0) (X 2)))
+                     "xor" (i! (list 'eor (X 3) (X 0) (X 2)))
+                     "nand" (i! (list 'and (X 3) (X 0) (X 2)) (list 'mvn (X 3) (X 3)))
+                     ("max" "min") (let [keep (label!)] ; the old value of the type, as x2's is
+                                     (ext! 0 (not signed))
+                                     (i! (list 'mov (X 3) (X 0)) (list 'cmp (X 0) (X 2)))
+                                     (cc! (if (= op "max") (if signed "ge" "hs") (if signed "le" "ls")) keep)
+                                     (i! (list 'mov (X 3) (X 2)))
+                                     (deflabel! keep))
+                     (n/refuse nm nil "no atomic operation " op))))
+          (ext! 0 (not signed))))
+    (when (and (= "sync" order) (not= "flat.fence" (str nm)) (not (:atom-nofence *mutants*))) (i! '(dmb ish)))
+    0))
+
 (def ^:private relocs {'bl 283 'b 282}) ; R_AARCH64_CALL26, R_AARCH64_JUMP26
 
 (def arm64
   "arm64's part (exe/amd64's keys): :units c/exe's files every program has, :soft-div the wide divisions softfp's."
   {:name "arm64" :isa isa :temps a64/temps :ftemps a64/ftemps :runtime runtime :natives natives :start! start!
-   :assemble (fn [items] (a64/assemble items))
+   :assemble (fn [items] (a64/assemble items)) :atomic! atomic-op!
    :arg! (fn [a ^long i]
            (case (if (vector? a) (first a) a)
              :env (i! (list 'add (X 16) (X 19) (imm (* 8 (long (if (:soft-env *mutants*) env-rm-word env-ff-word))))))
