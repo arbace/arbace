@@ -14329,6 +14329,23 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
 - (c) The two apart only, the merged file their concatenation: the own verdict wrong for any test interleaving them.
 - *Recommended: (a).* A row whose runs differ from run to run (domains, goroutines) could differ apart while equal merged:
   it is counted different, its detail `the channels apart: ...`.
+- **Its cost, cut (after-tag item 2, CR11 open item 8, 2026-12-22):** (a) as built doubled `ocaml --run`'s wall time (4:49
+  against 2:30), every equal row run twice a side. `--run`'s rows (`ocaml_pair`, `go_pair`) now run apart first (stdout and
+  stderr each a file, REPS times, the least seconds kept) and run merged once more on each side only when a side wrote to both
+  streams, since only then can the interleaving differ; otherwise each side's merged stream is the one stream it wrote. The
+  judging is (a)'s unchanged: the merged stream (the own verdict's and the comparison's), then each stream apart, now read
+  from the first runs (`ocaml_apart_diff`, `go_apart_diff`). An equal row of one stream runs once a side; a row writing both
+  runs twice a side, as before when equal and once more than before when different merged. The row's log is the first
+  run's (the merged run's `core.log.merged`, `core.out.log.merged`). The samples' rows and controls keep `ocaml_channels`
+  and `go_channels` (a merged run, then apart). The control, test/core/kernel/run-judging-test.bash's streams: four fixtures
+  on a fake executable each judged as the merged runs and the channels apart judged it, an equal one-stream row in two runs;
+  the mutants "never merged" (a row interleaving the two streams otherwise judged equal) and "always merged" (four runs)
+  both caught.
+  Review R1 (2026-12-22): a fifth fixture, half (oi's or goi's side alone writes both streams), makes the merged runs too; the
+  mutant reading the evaluator's side alone (its merged stream stdout then stderr, judged different merged in two runs) caught.
+  Review R2 (2026-12-22): no merged runs for a row they cannot change, both sides past the limit (a timeout) or the row refused
+  by the evaluator's log (ocaml-run's `ocaml_row_class` given the row's ID, go-run's `go_log_class`), so such a row runs once a
+  side; run-judging-test's streams-decided (slow, nolog, on both crops), its mutant (the merged runs made as before) caught.
 
 **DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
 - (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,
@@ -19810,6 +19827,17 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+ocaml-run's library cache (`ocaml_lib_key`, `.tmp/core-ocaml/lib`, the stdlib's units) moved onto the same helper (after-tag item
+1, CR11 open item 7, 2026-12-22): its key was a hand list (arbace/kernel/ocaml.ae, kernel.ae, string.ae, walk.ae) beside the
+host's bytes and the units' names and digests, and left out arbace/kernel/control.ae and the other files of arbace.kernel.ocaml's
+fifteen-file closure; it is now `ns_closure_key` of arbace.kernel.ocaml (the closure's files and the host's bytes) beside the units'
+names and digests. Every core driver's lowering cache is then keyed by ns-closure. The control, test/core/kernel/run-judging-test.bash's
+ocaml-lib-key, on a copy of the closure under .tmp/: the key is the digest of exactly ns_closure_files' list, an edit to
+arbace/kernel/control.ae moves it, one to arbace/kernel/haskell.ae does not; the base's key fails the first two. Not built, a
+decision for the user (CR11-O-D-key, recommended: yes, later): the check python-run and haskell-run make after a lowering (the
+namespaces it loaded, `CORE_*_LOADED`, inside the key's closure), which needs a `CORE_OCAML_LOADED` write in arbace/kernel/ocaml.ae's
+lower-list; left out here so this change stays in the shell.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 

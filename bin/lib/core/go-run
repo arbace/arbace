@@ -7,7 +7,8 @@
 # lower-list), and run, interleaved R times (--reps, default 1), by the core's evaluator over goi's machine (arbace.kernel.corego:
 # goi's program mode with the unit's functions on the evaluator) and by goi (arbace.go.run, the same executable), as bin/goi
 # runs a run test: in $GOROOT/test, run_env's environment, stdin /dev/null, limited's limits (bin/lib/limit.bash), standard
-# output and error in one stream, as Go's test driver reads them. Each run is judged by the test's own verdict (Go's test
+# output and error in one stream, as Go's test driver reads them (each run apart first, stdout and stderr each a file, and the
+# merged run made only when a side wrote to both: go_pair). Each run is judged by the test's own verdict (Go's test
 # driver: status 0 and the stream the golden .out, or empty without one), and the evaluator's verdict compared with goi's run
 # here and with goi's recorded result (test/goi/check-linux-amd64.edn, judged against gc on amd64; this host may be arm64):
 # equal (the same verdict, status and output), different, timeout (both past the limit), or refused (the program not wholly on
@@ -81,20 +82,73 @@ go_one() {
 }
 
 # go_channels EXE FROOT NS UNIT D TMO [ARG...]: a run equal on the merged stream run once more on each side with stdout and
-# stderr apart (D/core.out.stdout ..., D/goi.out.stdout ...): "same", or what differs (CR11-O26 (a))
+# stderr apart (D/core.out.stdout ..., D/goi.out.stdout ...): "same", or what differs (CR11-O26 (a)); the sample's rows and
+# controls (--run's rows are run apart first, go_pair)
 go_channels() {
-  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 r cs os c why= go_one_split=1
+  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 r cs os go_one_split=1
   shift 6
   # the first run's log stays the row's (CORE_GO_LOG is appended to): the run apart logs to its own
   [ -e "$d/core.out.log" ] && mv "$d/core.out.log" "$d/core.out.log.first"
   r=$(go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" "$@"); cs=${r%% *}
   mv "$d/core.out.log" "$d/core.out.log.apart" 2>/dev/null; [ -e "$d/core.out.log.first" ] && mv "$d/core.out.log.first" "$d/core.out.log"
   r=$(go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" "$@"); os=${r%% *}
+  go_apart_diff "$d" "$cs" "$os"
+}
+
+# go_apart_diff D CS OS: the runs apart already in D (core.out.stdout ..., goi.out.stdout ...), their statuses CS and OS: "same",
+# or what differs (CR11-O26 (a))
+go_apart_diff() {
+  local d=$1 cs=$2 os=$3 c why=
   [ "$cs" = "$os" ] || why="status $cs, goi $os apart"
   for c in stdout stderr; do
-    cmp -s "$d/core.out.$c" "$d/goi.out.$c" || why="${why:+$why; }$c: core $(wc -c < "$d/core.out.$c") bytes, goi $(wc -c < "$d/goi.out.$c")"
+    cmp -s "$d/core.out.$c" "$d/goi.out.$c" || why="${why:+$why; }$c: core $(wc -c < "$d/core.out.$c" 2>/dev/null) bytes, goi $(wc -c < "$d/goi.out.$c" 2>/dev/null)"
   done
   echo "${why:-same}"
+}
+
+# go_log_class LOG: a run's class by the evaluator's log, "CLASS<TAB>DETAIL": core (wholly on the evaluator: every function its,
+# none goi's but a package variable's initializer), no-log (no log), else the class of its first goi line (the detail that line)
+go_log_class() {
+  local log=$1 det
+  if [ ! -s "$log" ]; then printf 'no-log\t\n'
+  # (the count read from a pipe, which every grep fills only at the input's end: under pipefail grep -vq's early exit
+  # killed the first grep, 734; a count to /dev/null held only by GNU grep's draining, 746)
+  elif grep -q '^goi ' "$log" && [ "$(grep '^goi ' "$log" | grep -vc ' var-init ')" != 0 ]; then
+    det=$(grep '^goi ' "$log" | grep -v ' var-init ' | head -1 | cut -d' ' -f2- | head -c 160)
+    printf '%s\t%s\n' "$(echo "$det" | cut -d' ' -f3)" "$det"
+  else printf 'core\t\n'; fi
+}
+
+# go_pair EXE FROOT NS UNIT D TMO REPS [ARG...]: a --run row's runs, apart first (after-tag item 2, O26's doubled cost): REPS
+# times interleaved, each side with stdout and stderr apart (D/core.out.stdout ..., D/goi.out.stdout ...), the least seconds of
+# each side kept; then the merged stream Go's test driver reads (D/core.out, D/goi.out): when neither side wrote to both
+# streams, the one it wrote (no interleaving that could differ), else one run more on each side, stdout and stderr in one stream
+# (its log core.out.log.merged: the first run's stays the row's). Prints "CS OS CSA OSA CBEST OBEST MERGED": the statuses
+# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart. No
+# merged runs for a row they cannot change (review R2): both sides past the limit (a timeout row), or a row whose evaluator's
+# log is not wholly the evaluator's (go_log_class: a refused row)
+go_pair() {
+  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 reps=${7:-1} i r s cs os csa osa cbest= obest= m=0 decided=
+  shift 7
+  for i in $(seq 1 "$reps"); do
+    rm -f "$d/core.out.log"
+    r=$(go_one_split=1 go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" "$@"); csa=${r%% *}; s=${r#* }
+    [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+    r=$(go_one_split=1 go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" "$@"); osa=${r%% *}; s=${r#* }
+    [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+  done
+  cs=$csa; os=$osa
+  if { [ "$csa" = limit ] && [ "$osa" = limit ]; } || [ "$(go_log_class "$d/core.out.log" | cut -f1)" != core ]; then decided=1; fi
+  if [ -z "$decided" ] && { { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/goi.out.stdout" ] && [ -s "$d/goi.out.stderr" ]; }; }; then
+    m=1
+    [ -e "$d/core.out.log" ] && mv "$d/core.out.log" "$d/core.out.log.first"
+    r=$(go_one_split= go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" "$@"); cs=${r%% *}
+    mv "$d/core.out.log" "$d/core.out.log.merged" 2>/dev/null; [ -e "$d/core.out.log.first" ] && mv "$d/core.out.log.first" "$d/core.out.log"
+    r=$(go_one_split= go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" "$@"); os=${r%% *}
+  else
+    cat "$d/core.out.stdout" "$d/core.out.stderr" > "$d/core.out" 2>/dev/null; cat "$d/goi.out.stdout" "$d/goi.out.stderr" > "$d/goi.out" 2>/dev/null
+  fi
+  echo "$cs $os $csa $osa $cbest $obest $m"
 }
 
 # go_verdict PROGRAM STATUS OUT: the test's own verdict (Go's test driver's for a run test): pass, or fail REASON; goi's own
@@ -132,7 +186,7 @@ go_run_list() {
 }
 
 run_go_run() {
-  local step=1 from=0 only= reps=1 record= w exe id froot pf unit ns tmo a i r cs os s cbest obest cv ov n cls det row rec rf rc=0 d
+  local step=1 from=0 only= reps=1 record= w exe id froot pf unit ns tmo a i r cs os csa osa merged s cbest obest cv ov n cls det row rec rf rc=0 d
   while [ $# -gt 0 ]; do
     case $1 in
       --run) shift ;;
@@ -160,30 +214,19 @@ run_go_run() {
       det=$(awk -F'\t' -v id="$id" '$1 == id { print $4 }' "$w/units.raw" | head -c 140)
       printf '%s\trefused\t%s\t-\t-\t-\t0\t0\t%s\n' "$id" "$cls" "$det" >> "$w/rows.tsv"; continue
     fi
-    cbest=; obest=
-    for i in $(seq 1 "$reps"); do
-      rm -f "$d/core.out.log"
-      r=$(go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" ${args[@]+"${args[@]}"}); cs=${r%% *}; s=${r#* }
-      [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
-      r=$(go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" ${args[@]+"${args[@]}"}); os=${r%% *}; s=${r#* }
-      [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
-    done
+    # apart first, merged once more only when a side wrote to both streams and the row is neither a timeout nor refused (go_pair)
+    read -r cs os csa osa cbest obest merged <<< "$(go_pair "$exe" "$froot" "$ns" "$unit" "$d" "$tmo" "$reps" ${args[@]+"${args[@]}"})"
+    [ "$merged" = 1 ] && printf '%s\n' "$id" >> "$w/merged.txt"
     cv=$(go_verdict "$id.go" "$cs" "$d/core.out"); ov=$(go_verdict "$id.go" "$os" "$d/goi.out")
     n=$(grep -F "[\"$id.go\" " "$rec" | head -1 | sed 's/^ *\["[^"]*" :\([a-z-]*\).*/\1/')
     # wholly on the evaluator: every function its (the log's core lines), none goi's but a package variable's initializer
-    det=
-    if [ ! -s "$d/core.out.log" ]; then cls=no-log; det="the evaluator logged nothing (status $cs): $(head -c 200 "$d/core.out" | tr '\t\n' '  ' | head -c 120)"
-    # (the count read from a pipe, which every grep fills only at the input's end: under pipefail grep -vq's early exit
-    # killed the first grep, 734; a count to /dev/null held only by GNU grep's draining, 746)
-    elif grep -q '^goi ' "$d/core.out.log" && [ "$(grep '^goi ' "$d/core.out.log" | grep -vc ' var-init ')" != 0 ]; then
-      det=$(grep '^goi ' "$d/core.out.log" | grep -v ' var-init ' | head -1 | cut -d' ' -f2- | head -c 160)
-      cls=$(echo "$det" | cut -d' ' -f3)
-    else cls=core; fi
+    IFS=$'\t' read -r cls det <<< "$(go_log_class "$d/core.out.log")"
+    [ "$cls" = no-log ] && det="the evaluator logged nothing (status $cs): $(head -c 200 "$d/core.out" | tr '\t\n' '  ' | head -c 120)"
     if [ "$cls" != core ]; then row=refused
     elif [ "$cs" = limit ] && [ "$os" = limit ]; then row=timeout; det="both runs past the limit ($tmo s: CPU $((tmo * 5)) s, wall $((tmo * 20)) s)"
     elif [ "$cv" = "$ov" ] && [ "$cs" = "$os" ] && cmp -s "$d/core.out" "$d/goi.out"; then
       # equal merged: then stdout and stderr each goi's (CR11-O26 (a))
-      det=$(go_channels "$exe" "$froot" "$ns" "$unit" "$d" "$tmo" ${args[@]+"${args[@]}"})
+      det=$(go_apart_diff "$d" "$csa" "$osa")
       if [ "$det" = same ]; then row=equal; det=; else row=different; det="the channels apart: $det"; fi
     else row=different; det="core: $cs $(head -c 300 "$d/core.out" | tr '\t\n' '  ' | head -c 100)"; fi
     if [ -n "$n" ] && [ "${ov%% *}" = "$n" ]; then n=agrees; fi
@@ -193,6 +236,7 @@ run_go_run() {
   done < "$w/list.tsv"
   awk -F'\t' '{ print $1 "\tskipped\t" $2 "\t-\t-\t-\t0\t0\t" $3 }' "$w/skip.tsv" >> "$w/rows.tsv"
   go_run_census "$w"
+  echo "   streams: $(cat "$w/merged.txt" 2>/dev/null | wc -l) of $(wc -l < "$w/list.tsv") programs run once more merged (a side wrote to both stdout and stderr)"
   rf=$root/test/core/kernel/go-run-results.edn
   grep -q "	different	" "$w/rows.tsv" && rc=1
   if [ -n "$record" ]; then
