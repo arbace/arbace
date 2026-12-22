@@ -146,6 +146,14 @@
       float32 (late (list 'hs/MCF (list '.Lit 'C form)))
       (late (list '.Lit 'C form)))))
 
+(defn- literal-as
+  "Literal D as a constant of the Go type T, a case's label: a Char# is a word in STG's representations and its literal an int64."
+  [d t]
+  (let [f (datum-type d) e (literal d)]
+    (cond (= f t) e
+          (and (seq? e) (= 'conv (first e)) (contains? '#{int64 uint64} t) (<= 0 (long (last e)))) (list 'conv t (last e))
+          :else (as-type e f t))))
+
 (defn- con "Constructor TAG over the expressions ES: [EXPRESSION CONSTANT?]." [tag es const?]
   (let [d (dcon tag) n (count es)]
     (cond (zero? n) [(memo! [:con0 tag] "N" value (list '.NewCon0 'm d) true) true]
@@ -355,7 +363,7 @@
       flat
       (cond (= :multi on) (let [vals (mapv (fn [e v] {:e e :cls :pure :ty (type-of v)}) es args)] (into ss (mc/give (mc/next-k o rst k) (if (= 1 (count vals)) (first vals) {:many (if (empty? res) [] vals)}) env)))
             (or default (empty? res)) (into ss (mc/walk rst env k))
-            :else (let [[bs env2] (bind-fields c res env)] (into ss (with-con (into bs (mc/walk rst env2 k))))))
+            :else (let [[bs env2] (bind-fields c res env)] (let [b (mc/walk rst env2 k)] (into ss (if (empty? bs) b (with-con (into bs b)))))))
       (= :multi on)
       (let [r (first regs) env (reduce (fn [env [p e v]] (assoc-in env [:vals p] {:e (as-type e (type-of v) (type-of p)) :cls :pure :ty (type-of p) :const true})) env (map vector (:params r) es args))]
         (into ss (mc/walk (:ops r) env (mc/next-k o rst k))))
@@ -370,7 +378,7 @@
                             (and test (= 1 n) default) (let [one? (= '(int 1) (ffirst cases)) [a b] (if one? [(first alts) other] [other (first alts)])] [(list 'if test (em/do-form a) (em/do-form b))])
                             (and test (= 2 n)) (let [[a b] (if (= '(int 1) (ffirst cases)) alts (reverse alts))] [(list 'if test (em/do-form a) (em/do-form b))])
                             (contains? '#{int64 uint64} (type-of v0))
-                            [(list* 'switch e (concat (map (fn [[l] b] (let [x (literal l)] (list* 'case [x] b))) cases alts) [(list* 'default other)]))]
+                            [(list* 'switch e (concat (map (fn [[l] b] (list* 'case [(literal-as l (type-of v0))] b)) cases alts) [(list* 'default other)]))]
                             :else [(reduce (fn [els [[l] b]] (list 'if (list '== (list 'hs/LitKey e) (list 'hs/LitKey (literal l))) (em/do-form b) els)) (em/do-form other) (reverse (map vector cases alts)))])))]
         (into ss (mc/branches (mc/control-point? o) k2 env split sides))))))
 
