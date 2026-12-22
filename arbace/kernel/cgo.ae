@@ -4252,23 +4252,29 @@
                                       (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
                                         (into {} (for [d defns] [(:name d) (raise-fn d (contains? needs-t (:name d)))]))))
                             ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
-                            plain (loop [plain (set names) i 0]
-                                    (let [r (try-all plain plain)
-                                          ok (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))]
-                                      (if (or (= ok plain) (> i 8)) ok (recur ok (inc i)))))]
-                        [ctx try-all plain]))
+                            ;; each turn but the last takes a function away, so as many turns as functions, and one, settle it
+                            [plain turns] (facts/settle "the plain functions" (inc (count names))
+                                                        (fn [plain] (let [r (try-all plain plain)]
+                                                                      (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))))
+                                                        (set names))]
+                        [ctx try-all plain turns]))
                 ;; a static a machine function names stays in crt (cf2g's function reads it there)
-                [ctx try-all plain] (loop [gvars cands i 0]
-                                      (let [[c ta pl] (run gvars)
-                                            bad (set (for [n names :when (not (pl n)) x (refs n) :when (contains? gvars x)] x))]
-                                        (if (or (empty? bad) (> i 6)) [c ta pl] (recur (apply dissoc gvars bad) (inc i)))))
+                ran (atom [])
+                _ (facts/settle "the statics that are Go variables" (inc (count cands))
+                                (fn [gvars]
+                                  (let [[_ _ pl :as x] (run gvars)]
+                                    (swap! ran conj x)
+                                    (apply dissoc gvars (for [n names :when (not (pl n)) x (refs n) :when (contains? gvars x)] x))))
+                                cands)
+                [ctx try-all plain] (peek @ran)
                 r0 (try-all plain plain)
                 needs-t (loop [nt (set (for [n plain :when (:uses-t (r0 n))] n))]
                           (let [nt2 (into nt (for [n plain :when (some nt (:calls (r0 n)))] n))]
                             (if (= nt2 nt) nt (recur nt2))))
                 r (try-all plain needs-t)
                 plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))]
-            [ctx plain needs-t r]))
+            ;; the turns the plain functions took, one number a turn of the statics'
+            [ctx plain needs-t r (mapv peek @ran)]))
         ;; the reference rungs (*refs*, arbace.kernel.cgo.refs): cfacts' shapes the printer takes, settled with cfacts; then the
         ;; program raised, and asked again without what the raising could not print (a parameter whose function, or a caller of it,
         ;; is left machine; an argument it cannot make a Go pointer), until nothing more is declined
@@ -4284,7 +4290,7 @@
         reserved? (let [^java.util.HashMap bn (:by-name lib)] (fn [nm] (or (contains? build/builtin-aliases nm) (boolean (and bn (.containsKey bn nm))))))
         ;; nothing printed (the switch off's raise), why said in the row: cfacts failing, or a cap reached
         off (fn [why] (raise-with (assoc ctx :refs-off (str/replace (str why) #"[;\t\n\r]" ","))))
-        [ctx plain needs-t r] (if-not *refs*
+        [ctx plain needs-t r turns] (if-not *refs*
                                 (raise-with ctx)
                                 (loop [declined #{} n 0]
                                   (if (> n 16)
@@ -4305,14 +4311,15 @@
                                           (if (seq cd)
                                             (recur (into d cd) (inc n))
                                             (let [rx {:params pm :args args :declined (atom #{}) :answer ps}
-                                                  [c pl nt r] (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
+                                                  res (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
+                                                  [_ pl] res
                                                   ;; what the raising declined first (a function it left machine for that alone is plain
                                                   ;; again); then the parameters of a function left machine, or one a machine function calls
                                                   more (remove d @(:declined rx))
                                                   more (if (seq more) more
                                                            (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
                                                                              (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i]))))]
-                                              (if (empty? more) [c pl nt r] (recur (into d more) (inc n)))))))))))
+                                              (if (empty? more) res (recur (into d more) (inc n)))))))))))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
         ;; the nested functions of the plain ones (CR4b-Q32): no code of ci's calls one by its id
@@ -4385,6 +4392,8 @@
      :refs (cond (:refs ctx) (vec (for [[fnm ips] (sort-by key (:params (:refs ctx))) [i p] (sort-by key ips)] (str fnm "." (:name p))))
                  (:refs-off ctx) :off)
      :refs-why (:refs-off ctx) :refs-rounds (:refs-rounds ctx)
+     ;; the turns the plain functions took, one number a turn of the statics'
+     :turns turns
      :cmds cmds :text (:text lt)}))
 
 (defn plain-only
@@ -4402,11 +4411,11 @@
              :fn-frames fn-frames :cdtor-tops (cdtor-tops (:unit tu)) :centries (checker-entries (:unit tu)) :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
              :snames (agg-names recs (vals gname)) :wide (atom {:consts {}})}
         r (binding [*ctx* ctx]
-            (into {} (for [d defns] [(:name d) (raise-fn d false)])))]
+            (into {} (for [d defns] [(:name d) (raise-fn d false)])))
+        crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))]
     {:plain (vec (remove #(:machine (r %)) names)) :total (count names)
-     :rungs (let [crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))]
-              (into {} (for [n names] [n (if (:machine (r n)) :M (get crung n :P1))])))
-     :census (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))
+     :rungs (into {} (for [n names] [n (if (:machine (r n)) :M (get crung n :P1))]))
+     :census crung
      :machine (into (sorted-map) (for [n names :when (:machine (r n))] [n (:machine (r n))]))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 (go/file "scheme.go"
   :doc "Package coreworlds is the managed worlds at the core's boundary (doc/core/SPEC.md §36): each world's half of every
 signature (corebound.Managed), over its machine: Scheme's over si's (arbace/scm), OCaml's over oi's (arbace/oi).\n"
-  :imports [[strings "strings"] [utf8 "unicode/utf8"] [corebound "arbace/corebound"] [scm "arbace/scm"]])
+  :imports [[big "math/big"] [strings "strings"] [utf8 "unicode/utf8"] [corebound "arbace/corebound"] [scm "arbace/scm"]])
 
 (go/type Scheme "Scheme is a Scheme world: its machine M is the one that called out last (its one thread, §36.8), nil outside such a call;
 Main the first that did, the program's.\n"
@@ -192,12 +192,28 @@ the collector sees it from the closure alone (§36.4).\n"
     (case ["int"]
       (when [(values n ok) (assert int64 v)] ok
         (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))
+    ;; an exact integer, a bignum past int64 (§36.19)
+    (case ["u64"]
+      (type-switch [n v]
+        (case [int64]
+          (when (>= n 0)
+            (return (conv uint64 n))))
+        (case [(* big/Int)]
+          (when (.IsUint64 n)
+            (return (.Uint64 n))))))
     (case ["bool"]
       (when [(values b ok) (assert bool v)] ok
         (return b)))
     (case ["float"]
       (when [(values f ok) (assert float64 v)] ok
         (return f)))
+    (case ["f32"]
+      (when [(values f ok) (assert float64 v)] ok
+        (when [(values g ok2) (corebound/F32 f)] ok2
+          (return g))))
+    (case ["char"]
+      (when [(values c ok) (assert scm/Char v)] (and ok (corebound/Scalar (conv int64 c)))
+        (return (conv rune c))))
     (case ["string"]
       (when [(values x ok) (assert (* scm/String) v)] ok
         (return (conv string (.-R x)))))
@@ -216,14 +232,67 @@ the collector sees it from the closure alone (§36.4).\n"
           (range [i y (.-V x)]
             (aset out i (.Lift s op (aget (.-A t) i) y)))
           (return out))))
+    ;; an option a list of none or one (CR8-T4), a result a pair (ok . v) or (err . e) (CR8-T5), an enum a symbol (CR8-T6)
+    (case ["option"]
+      (when (== v (conv any scm/Null))
+        (return (lit corebound/Option)))
+      (when [(values p ok) (assert (* scm/Pair) v)] (and ok (== (.-Cdr p) (conv any scm/Null)))
+        (return (lit corebound/Option :Some true :V (.Lift s op (aget (.-A t) 0) (.-Car p))))))
+    (case ["result"]
+      (when [(values p ok) (assert (* scm/Pair) v)] ok
+        (when (== (.-Car p) (conv any (scm/Intern "ok")))
+          (return (lit corebound/Result :V (.Lift s op (aget (.-A t) 0) (.-Cdr p)))))
+        (when (== (.-Car p) (conv any (scm/Intern "err")))
+          (return (lit corebound/Result :Err true :V (.Lift s op (aget (.-A t) 1) (.-Cdr p)))))))
+    ;; a call's several results: Scheme's values, as many as the signature's (CR8-T9)
+    (case ["results"]
+      (when [(values x ok) (assert (* scm/Values) v)] (and ok (== (len (.-V x)) (len (.-A t))))
+        (let [out (make (slice any) (len (.-V x)))]
+          (range [i y (.-V x)]
+            (aset out i (.Lift s op (aget (.-A t) i) y)))
+          (return out))))
+    (case ["record"]
+      (when [(values ps ok) (scm/ListSlice v)] ok
+        (let [out (make (slice any) (len (.-A t)))
+              have (make (slice bool) (len (.-A t)))]
+          (range [_ p ps]
+            (let [(values pr ok2) (assert (* scm/Pair) p)
+                  ^{:tag (* scm/Symbol)} y nil
+                  i -1]
+              (when ok2
+                (set! (values y ok2) (assert (* scm/Symbol) (.-Car pr))))
+              (when (and ok2 (.-Gensym y))
+                (set! ok2 false))
+              (when (not ok2)
+                (corebound/NoValue op t (.-name s) (textOf v)))
+              (set! (values i ok2) (corebound/FieldOf t (.-Name y)))
+              (when (not ok2)
+                (corebound/Wrong op "%s's %s has a field %s that is none of %s's" (.-name s) (textOf v) (.-Name y) (.-Text t)))
+              (when (aget have i)
+                (corebound/Wrong op "%s's %s has the field %s twice: no %s" (.-name s) (textOf v) (.-Name y) (.-Text t)))
+              (aset have i true)
+              (aset out i (.Lift s op (aget (.-A t) i) (.-Cdr pr)))))
+          (range [i f (.-A t)]
+            (when (not (aget have i))
+              (when (!= (.-K f) "option")
+                (corebound/Wrong op "%s's %s has no field %s: no %s" (.-name s) (textOf v) (aget (.-Names t) i) (.-Text t)))
+              (aset out i (lit corebound/Option))))
+          (return out))))
+    (case ["enum"]
+      (when [(values y ok) (assert (* scm/Symbol) v)] (and ok (not (.-Gensym y)))
+        (when [(values c ok2) (corebound/CaseOf t (.-Name y))] ok2
+          (return c))))
     (case ["fn"]
       (when [r (proxyOf v)] (!= r nil)
         (return (.At r op t)))
       (when (scm/IsProcedure v)
         (return (addr (lit corebound/Ref :Home s :F v :T t)))))
+    ;; a handle; inside another type an object of a resource of Scheme's own (§36.19)
     (case ["own" "borrow"]
       (when [(values h ok) (assert corebound/Handle v)] ok
-        (return h))))
+        (return h))
+      (when (== (.HomeOf (.-j s) (.-Res t)) (.-name s))
+        (return (lit corebound/Native :V v)))))
   (corebound/NoValue op t (.-name s) (textOf v))
   (return nil))
 
@@ -244,6 +313,12 @@ ends, the text cut at TextBound bytes (at a character's start, \" ...\" after it
 
 (go/method Lower ^any [^{:tag (* Scheme)} s ^string op ^{:tag (* corebound/Itype)} t ^any x]
   (switch (.-K t)
+    (case ["u64"]
+      (return (scm/NormInt (.SetUint64 (new big/Int) (assert uint64 x)))))
+    (case ["f32"]
+      (return (conv float64 (assert float32 x))))
+    (case ["char"]
+      (return (conv scm/Char (assert rune x))))
     (case ["string"]
       (return (scm/Str (corebound/LiftString op (.-name s) "scalar" (conv (slice byte) (assert string x))))))
     (case ["bytes"]
@@ -260,14 +335,42 @@ ends, the text cut at TextBound bytes (at a character's start, \" ...\" after it
         (range [i y xs]
           (aset out i (.Lower s op (aget (.-A t) i) y)))
         (return (addr (lit scm/Vector :V out)))))
+    (case ["option"]
+      (let [o (assert corebound/Option x)]
+        (when (not (.-Some o))
+          (return scm/Null))
+        (return (scm/List (.Lower s op (aget (.-A t) 0) (.-V o))))))
+    (case ["result"]
+      (let [r (assert corebound/Result x)]
+        (when (.-Err r)
+          (return (scm/Cons (scm/Intern "err") (.Lower s op (aget (.-A t) 1) (.-V r)))))
+        (return (scm/Cons (scm/Intern "ok") (.Lower s op (aget (.-A t) 0) (.-V r))))))
+    (case ["enum"]
+      (return (scm/Intern (aget (.-Names t) (assert corebound/Case x)))))
+    (case ["results"]
+      (let [xs (assert (slice any) x)
+            out (make (slice any) (len xs))]
+        (range [i y xs]
+          (aset out i (.Lower s op (aget (.-A t) i) y)))
+        (return (addr (lit scm/Values :V out)))))
+    (case ["record"]
+      (let [xs (assert (slice any) x)
+            out (make (slice any) (len xs))]
+        (range [i y xs]
+          (aset out i (scm/Cons (scm/Intern (aget (.-Names t) i)) (.Lower s op (aget (.-A t) i) y))))
+        (return (scm/ListTail out scm/Null))))
     (case ["fn"]
       (let [r (assert (* corebound/Ref) x)]
         (when (== (.-Home r) (conv corebound/Managed s))
           (return (.-F r)))
         (return (addr (lit scm/Closure :L (addr (lit scm/Lambda :Name (+ (.Name (.-Home r)) "-function")
                                                      :Clauses (lit (slice (* scm/Clause)) (addr (lit scm/Clause :Req (len (.-A t)) :Body (addr (lit proxy :s s :r r))))))))))))
+    (case ["own" "borrow"]
+      (when [(values n ok) (assert corebound/Native x)] ok
+        (return (.-V n)))
+      (return x))
     ;; an int64, a bool, a float64 and a Handle are Scheme's own values
-    (case ["int" "bool" "float" "own" "borrow"]
+    (case ["int" "bool" "float"]
       (return x)))
   (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name s))
   (return nil))

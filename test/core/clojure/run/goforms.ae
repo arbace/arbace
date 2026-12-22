@@ -1,0 +1,89 @@
+;; bin/core-kernel clojure-emit --run's comparison of two of j2g's Go outputs (doc/core/SPEC.md §33.12): GOFORMS_A and GOFORMS_B, program
+;; roots, their packages arbace/aot_*. A script. Declaration by declaration: the same names, the same types of fields, receivers,
+;; parameters and results; and of a function's body what it uses, with how often: every function, method, type, package variable and
+;; literal. Taken away is what §33.3's N1 to N3 take away of the Java forms: a local's name, a constant's number (its value is the Java
+;; forms' judge's), a captured field's name and place, a temporary and the nesting. A body that differs only in casts (N5) or in nil
+;; checks and zero values, which follow from the temporaries, is counted by itself; the rest is named.
+;; GOFORMS_KNOWN (goforms.edn): how many declarations of a package differ, and as what; another number fails. GOFORMS_SHOW, how many of
+;; each are shown.
+(require '[arbace.string :as str] '[arbace.java.io :as io])
+
+(defn plain "Form x without lines, symbols' types kept." [x]
+  (cond (symbol? x) (if-let [t (:tag (meta x))] [:typed x (plain t)] x)
+        (seq? x) (apply list (map plain x)) (vector? x) (mapv plain x)
+        (map? x) (into {} (for [[k v] x] [(plain k) (plain v)])) :else x))
+
+(defn locals "The symbols the bindings and parameters in x name." [x]
+  (let [acc (volatile! (transient #{}))
+        add (fn [s] (when (symbol? s) (vswap! acc conj! s)))
+        w (fn w [x]
+            (when (seq? x)
+              (when (and (#{'let 'loop 'fn 'range 'if-let 'when-let 'type-switch} (first x)) (vector? (second x)))
+                (doseq [b (second x)] (if (seq? b) (run! add (rest b)) (add b))))
+              (when (= 'go/method (first x)) (run! add (first (filter vector? x))))
+              (when (= 'go/func (first x)) (run! add (first (filter vector? x)))))
+            (when (coll? x) (run! w x)))]
+    (w x) (persistent! @acc)))
+
+(defn unnamed "Symbol or text s without a constant's number, a captured field's name, the order of a constructor's parameters." [s]
+  (let [s (-> (str s) (str/replace #"_const_\d+" "_const") (str/replace #"\bLit_\d+\b" "Lit") (str/replace #"_clinit_p\d+\b" "_clinit_p") (str/replace #"\bF_c?[A-Za-z0-9_]+" "F"))]
+    (if-let [[_ a b] (re-matches #"(.*_A_New|Ctor)_(.+)" s)] (str a "_" (str/join "_" (sort (str/split b #"_")))) s)))
+
+(def structure "What nesting and temporaries add." '#{let do if set! return zero fn when jrt/NN})
+
+(defn uses "What x uses, each with how often, no local." [x]
+  (let [ls (locals x) m (java.util.TreeMap.)
+        put (fn [k] (.put m k (inc (long (or (.get m k) 0)))))
+        w (fn w [x] (cond (symbol? x) (when-not (or (ls x) (re-matches #"(tmp|v|t)\d+" (str x))) (put (unnamed x)))
+                          (coll? x) (run! w x) (nil? x) nil (keyword? x) nil :else (put (pr-str x))))]
+    (w x) (into (sorted-map) m)))
+
+(defn declared "A package's declarations: {KEY [[SIGNATURE USES] ...]}, those of one key (the constants, the literals) in an order of their own." [^java.io.File dir]
+  (update-vals (reduce (fn [m [k v]] (update m k (fnil conj []) v)) (sorted-map)
+        (for [^java.io.File f (.listFiles dir) :when (str/ends-with? (.getName f) ".ae")
+              x (with-open [r (arbace.lang.LineNumberingPushbackReader. (io/reader f))]
+                  (vec (take-while #(not= % ::eof) (repeatedly #(read {:eof ::eof} r)))))
+              :when (and (seq? x) ('#{go/func go/method go/type go/var go/const} (first x)))
+              :let [ps (first (filter vector? x)) recv (when (= 'go/method (first x)) (:tag (meta (first ps))))]]
+          [(str (first x) " " (when recv (pr-str (plain recv))) " " (unnamed (second x)))
+           [(cond (re-find #"^Lit_\d+$" (str (second x))) "Lit"
+                  ps (pr-str (plain [(:tag (meta (second x))) (sort-by pr-str (map #(:tag (meta %)) ps))]))
+                  (= 'go/type (first x)) (unnamed (pr-str (let [[_ n [k & fs]] x] [(unnamed n) k (sort (map #(unnamed (pr-str (plain %))) fs))])))
+                  :else (unnamed (pr-str (plain (rest x)))))
+            (when ps (uses x))]]))
+    (fn [vs] (vec (sort-by pr-str vs)))))
+
+;; an initializer's parts are cut every so many constants: one, without the constants' places in the pool
+(defn whole-clinit [m]
+  (into (sorted-map) (for [[k vs] m] [k (if (str/ends-with? k "_clinit_p") [[(ffirst vs) (into (sorted-map) (remove (fn [[q _]] (re-matches #"\d+" q)) (apply merge-with + (map second vs))))]] vs)])))
+
+(defn casts? [k] (re-find #"_Cast\b|Class_Cast|jrt/Cast" k))
+(defn kind "Of a key's declarations in both: :same, or what differs." [a b]
+  (let [but (fn [p xs] (mapv (fn [[_ u]] (into {} (remove (fn [[k _]] (p k)) u))) xs))]
+    (cond (= a b) :same (not= (map first a) (map first b)) :signature
+          (= (but #(contains? (into #{} (map str structure)) %) a) (but #(contains? (into #{} (map str structure)) %) b)) :nesting
+          (= (but #(or (casts? %) (contains? (into #{} (map str structure)) %)) a) (but #(or (casts? %) (contains? (into #{} (map str structure)) %)) b)) :casts
+          :else :uses)))
+
+(let [root (fn [v] (io/file (System/getenv v) "go/arbace"))
+      ps (fn [r] (sort (for [^java.io.File f (.listFiles ^java.io.File r) :when (and (.isDirectory f) (str/starts-with? (.getName f) "aot_"))] (.getName f))))
+      a (root "GOFORMS_A") b (root "GOFORMS_B") show (or (some-> (System/getenv "GOFORMS_SHOW") parse-long) 0)
+      known (some-> (System/getenv "GOFORMS_KNOWN") slurp read-string)
+      bad (atom (if (= (ps a) (ps b)) 0 1))]
+  (println "goforms:" (count (ps a)) "packages and" (count (ps b)))
+  (doseq [p (filter (set (ps b)) (ps a))]
+    (let [x (whole-clinit (declared (io/file a p))) y (whole-clinit (declared (io/file b p))) ks (into (sorted-set) (concat (keys x) (keys y)))
+          kinds (group-by (fn [k] (let [m (x k) n (y k)] (cond (nil? n) :only-a (nil? m) :only-b :else (kind m n)))) ks)]
+      (when-not (= (update-vals (dissoc kinds :same) count) (get known p {}))
+        (swap! bad inc) (println "goforms:" p "recorded" (pr-str (get known p {}))))
+      (println "goforms:" p (pr-str (into (sorted-map) (update-vals kinds count))))
+      (doseq [[kind ks] (dissoc kinds :same :nesting) k (take show ks)]
+        (println "  " kind k)
+        (when (#{:uses :casts} kind)
+          (let [sum (fn [xs] (apply merge-with + (map second xs))) m (sum (x k)) n (sum (y k))]
+            (println "      " (pr-str (into {} (for [q (into (sorted-set) (concat (keys m) (keys n))) :when (not= (get m q) (get n q))] [q [(get m q 0) (get n q 0)]]))))))
+        (when (= kind :signature)
+          (let [[a b] (first (remove (fn [[a b]] (= a b)) (map vector (concat (map first (x k)) (repeat nil)) (map first (y k)))))
+                cut (fn [t] (let [t (str t)] (subs t 0 (min 260 (count t)))))] (println "      " (count (x k)) (count (y k)) (cut a) "|" (cut b)))))))
+  (println "goforms:" @bad "packages not as recorded")
+  (shutdown-agents) (System/exit (if (zero? @bad) 0 1)))

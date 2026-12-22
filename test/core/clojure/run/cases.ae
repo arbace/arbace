@@ -1,0 +1,30 @@
+;; bin/core-kernel clojure-emit --run's test (doc/core/SPEC.md §33.12), evaluated on a program whose arbace.core, walk, set and string are
+;; compiled: each case of the oracle's records RUN_CASES (files, by commas), its form evaluated in user, its printed value and class, or
+;; its exceptions' classes and messages, those the JVM gave (test/oracle/expected). The oracle's own driver needs reflection the program
+;; does not hold. A helpful NullPointerException's message is the JVM's alone: its class is compared (doc/go/ORACLE.md, V11).
+(def files (seq (.split ^String (System/getenv "RUN_CASES") ",")))
+
+;; the namespace arbace.main would have made
+(binding [*ns* *ns*] (in-ns 'user) (refer 'arbace.core))
+
+(defn chain [^Throwable e] (loop [e e acc []] (if e (recur (.getCause e) (conj acc [(.getName (class e)) (.getMessage e)])) acc)))
+
+(defn result [form]
+  (binding [*ns* (the-ns 'user)]
+    (try (let [v (eval (read-string {:read-cond :allow} form))] {:value (pr-str v) :class (if (nil? v) "nil" (.getName (class v)))})
+         (catch Throwable t {:ex (chain t)}))))
+
+(defn right? [want got]
+  (if-let [ex (:ex want)]
+    (and (= (count ex) (count (:ex got)))
+         (every? true? (map (fn [[c m & more] [c2 m2]] (and (= c c2) (or (= m m2) (boolean (some #{:helpful-npe} more))))) ex (:ex got))))
+    (= (select-keys want [:value :class]) got)))
+
+(let [n (atom 0) bad (atom 0)]
+  (doseq [f files :let [cs (:cases (read-string (slurp f)))]]
+    (doseq [{:keys [id form] :as c} cs :let [got (result form)]]
+      (swap! n inc)
+      (when-not (right? c got)
+        (swap! bad inc)
+        (println "cases:" f id form "\n   recorded" (pr-str (dissoc c :id :line :form)) "\n   given   " (pr-str got)))))
+  (println "cases:" (- @n @bad) "of" @n))

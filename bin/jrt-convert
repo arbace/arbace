@@ -164,6 +164,11 @@ case "$work" in /*) ;; *) work=$root/$work ;; esac
 steps=${JRT_STEPS:-sources,generate,convert,javac,check,edge,report}
 twice=0 mode=
 case ${1:-} in verify|update) mode=$1; shift ;; esac
+# update writes the converter's host into jdk/provenance.edn: a javac tool that is refused is refused here, before any step
+# (small-cures-1222)
+if [ "$mode" = update ]; then
+  repr_java_host > /dev/null || { echo "jrt-convert update: refused (javac's tool, above): jdk/ is left as it was" >&2; exit 1; }
+fi
 [ "${1:-}" = "--twice" ] && twice=1
 # the committed tree (jdk/README.md)
 committed=$root/jdk
@@ -942,7 +947,9 @@ fi
 # asked); nothing of the run's place or time, so that verify compares it too (the host but
 # reported, JFS32)
 provenance() {
-  local q='s/\\/\\\\/g; s/"/\\"/g' url commit clean
+  local q='s/\\/\\\\/g; s/"/\\"/g' url commit clean host
+  # asked before a line is written: a refused tool leaves no provenance, not one with an empty :host
+  host=$(repr_java_host) || return 1
   url=$(git -C "$jdk" remote get-url origin 2>"$quiet" | sed "$q")
   commit=$(git -C "$jdk" rev-parse HEAD 2>"$quiet")
   if [ -n "$commit" ] && [ -z "$(git -C "$jdk" status --porcelain --untracked-files=no -- src make 2>"$quiet")" ]; then clean=true; else clean=false; fi
@@ -954,7 +961,7 @@ provenance() {
   echo " :locales \"${JRT_LOCALES:-common}\""
   echo " :converter {:repr-java \"$(repr_java_reader_hash)\""
   echo "             :read :$(repr_java_vendor_read)"
-  echo "             :host \"$(repr_java_host)\"}"
+  echo "             :host \"$host\"}"
   echo " :files {:sources $(grep -vc " locales " "$work/sources.txt") :forms $(find "$work/conv" -name '*.ae' | wc -l) :data $(find "$work/data" -type f | wc -l)}}"
 }
 
@@ -962,7 +969,8 @@ if has convert; then
   echo "== convert"
   t0=$(date +%s)
   convert "$work/src" "$work/conv" "$work/log/convert.log" || status=1
-  provenance > "$work/provenance.edn" || status=1
+  # no provenance.edn left behind by a refusal: an update of a later run without the step convert would copy it
+  provenance > "$work/provenance.edn" || { rm -f "$work/provenance.edn"; status=1; }
   echo "($(( $(date +%s) - t0 )) s)"
 fi
 
