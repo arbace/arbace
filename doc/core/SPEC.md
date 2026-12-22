@@ -26832,3 +26832,148 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B7 | operands as LLVM's MCInst has them; `bitmask` a word | immediates decoded by each crop | one convention for three decoders; a logical immediate's rule is a loop, which no expression here is |
 | CRS23-A5-B8 | an interpreter of the statements | expected statements alone | those are written by the code they check |
 | CRS23-A5-B5 | the table in `test/core/mach/`, not in `asm/ISA/` | beside the crop's table | a change of a meaning leaves the assembly crops' gate keys as they are |
+
+## 45. RISC-V's scalar floats (CRS23 A6)
+
+F and D in RISC-V's meaning table (`test/core/mach/riscv64.edn`, §44's form): 268 records with the integer ones. The words are on the
+cells' bits, and nothing of an instruction set is in them; the rows say what RISC-V says.
+
+### 45.1 The words
+
+`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations in
+the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` on numbers, exact.
+
+| word | value |
+|---|---|
+| `(fadd F a b)` `fsub fmul fdiv`, `(fsqrt F a)`, `(fma F a b c)` | the operation, `fma` with one rounding |
+| `(feq F a b)` `flt fle` | 1 or 0; 0 when either is a NaN |
+| `(fcv TO FROM a)` | a float of one format as the other |
+| `(itof F T a)` | the integer `a` of type `T` (signed or unsigned, 32 or 64 bits) as a float |
+| `(ftoi T F a)` | towards zero, as the integer type `T`; defined in range only |
+| `(rint F a)` | the integral value nearest, ties to even; a zero keeps its sign |
+| `(exc E)` | the exceptions the float word `E` raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
+| `(cell r)` | the whole cell the register operand `r` is part of, its view aside |
+
+**No word says which NaN comes out** (§44.4), nor what `ftoi` gives out of range. The interpreter's words give the first NaN operand
+made quiet, or the negative default NaN, and the type's least number out of range: x86's, so a RISC-V row that left either to the
+word would show it at once (the control `nan-word`). Their flat lowering is the lowering's (A5's author's): `num.float` for the
+four operations, compositions and the runtime layer's calls for the rest, as Wasm's (§22.10).
+
+### 45.2 RISC-V's rows
+
+- **Cells.** `F0_D` ... `F31_D` (64 bits), `FRM`, and the flags `NV DZ OF UF NX`. **NaN boxing is a view**, `F0_F [F0_D 0 32 :box
+  0x7fc00000]`: a write sets the upper 32 bits to ones, and a read gives the low 32 when they are all ones and the canonical NaN when
+  not. `fmv.x.w` and `fsw` read `(cell a)`, the bits as they are.
+- **NaNs.** Every NaN a result gives is the canonical one, `0x7fc00000` or `0x7ff8000000000000`, the row's `(if (nan? F r) cn r)`;
+  `fmin`/`fmax` choose the operand that is not a NaN, two NaNs the canonical one, -0 below +0; a signalling NaN raises NV (feq's
+  exceptions). `fsgnj*` and `fclass` are integer words on the bits.
+- **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
+  and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
+  special register" (D4).
+- **Rounding modes.** RNE (0) alone. Another static mode is refused, "a rounding mode other than the default"; DYN (7) reads `FRM`,
+  and a vector with `FRM` not RNE traps, "a dynamic rounding mode other than the default" (a `core.trap` of what is not lowered, as
+  JavaScript's). A conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) takes every valid mode. **A conversion to an
+  integer takes RTZ (1) as its own**: `ftoi` alone; in RNE it is `ftoi` of `rint`. It saturates, a NaN as the greatest, and raises NV
+  alone when out of range.
+- **fmadd and the negated forms** negate the operands (`xor` of the sign), so an exact zero is +0 in every form.
+
+### 45.3 The judge
+
+`bin/core-kernel asm-fp-sample` (`arbace.kernel.asm.fpsample`; the gate's `core-asm-fp-sample`, `:full`): rv64i's generated
+programs (`fp-arith-d.s` `fp-arith-s.s` `fp-fma-d.s` `fp-fma-s.s` `fp-cmp.s` `fp-cvt-int.s` `fp-cvt-fp.s`), each assembled by
+Arbace's assembler (RV64GC) and decoded by the crop's decoder. Each loop runs one instruction over a table of vectors; its body runs on
+the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and **the program's own branches judge it**: the result's
+bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
+vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
+
+| program | loops | vectors equal | refused by a rounding name |
+|---|---:|---:|---:|
+| fp-arith-d | 30 | 204 | 816 |
+| fp-arith-s | 30 | 204 | 816 |
+| fp-fma-d | 24 | 184 | 736 |
+| fp-fma-s | 24 | 184 | 736 |
+| fp-cmp | 22 | 696 | 0 |
+| fp-cvt-int | 48 | 288 | 512 |
+| fp-cvt-fp | 60 | 248 | 272 |
+
+**Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
+`nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
+`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `rtz-as-rne` (fcvt's rtz taken as RNE).
+
+### 45.4 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A6-B1 | the flags are cells, accrued from `exc`, one word for every float word | refused by name, as A7's and A8's form has it | rv64i's programs read fflags after every instruction: refused, no vector would be judged. A row that never reads `exc` (amd64, arm64) leaves it, and liveness drops the cells where no one reads them |
+| CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
+| CRS23-A6-B3 | DYN with frm not RNE a trap by name, at run time | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
+| CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
+| CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
+
+## 46. What amd64's instructions do (CRS23 A7)
+
+`test/core/mach/amd64.edn` in §44's form: the integer instructions, 835 records, x87's 134 among them, which are refused by name. The operands are those of
+§41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
+
+### 46.1 The state
+
+- **Cells**: 16 registers of 64 bits; `FS` and `GS`, the segments' base addresses; the flags `CF PF AF ZF SF OF` and `DF`, a string
+  instruction's direction. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
+- **Flags are cells set like any other.** A lowering drops the sets nobody reads; no row says "lazy".
+- **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
+  operand's width or more, four flags after a product, all six after a quotient, a `bsf`'s register when its source is 0. A program that reads one
+  is refused, though each processor gives it some value.
+- **Not held, so refused**: the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call, `adc` and `sbb` under a lock.
+
+### 46.2 What the form needed
+
+| | |
+|---|---|
+| `(clz T a)` `(ctz T a)` `(popcnt T a)` | words, `num.bits`; of 0, `clz` and `ctz` give the width |
+| `:target` in an address | the address itself. `RIP` beside it reads as 0: `instance` sees to it, and `ea` is one definition for every address |
+| `pc`, `next` in a definition's body | the instruction's own addresses, as in a row |
+| `run` | memory as bytes (`:bytes`), one thread's `rmw` and `cas`, quotients |
+
+`rep` is a `while`; when a store of it faults, the registers do not say how far it came, as the processor's do.
+
+### 46.3 The judge
+
+`bin/core-kernel asm-amd64-meaning` (`arbace.kernel.asm.amd64-judge`) gives every record of the table, with each set of modifiers it has a row for,
+operands and states from a seed, and runs each **three ways: by the statements, by this processor, by x86i**. It writes one static executable: a
+block an instruction that loads a state (16 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
+writes the state it left. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
+undefined is not compared. The judged bytes must decode to the instruction they were made from.
+
+- A state that traps (a division) is left out of that executable; one for each record that can trap runs in an executable of its own, and the
+  signal is compared.
+- §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
+- **Controls**: ten faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+  count not cut, a condition's opposite, a lost scale, a wrong push, a direction), each of which the processor must contradict, in the cell named.
+
+Measured: 698 records (all but x87's, `syscall`, and `hlt` and `ud2`, which only trap), 1,599 instructions, 9,594 states, seed 7: **the
+processor differs from the statements in none**, and the 18 traps end with their signals on both. x86i differs in 24 states, all of one fault
+of its own: `xchg` of a register with memory whose address that register is in writes the register first and takes the address from it
+(`:xchg-address`). The gate step's run is 3,200 states with the controls, 51 s and 2.1 GiB.
+
+### 46.4 x87: open, not ruled
+
+Its registers are a stack: `ST0` is the register whose number is in TOP, three bits of the status word, and `fld` and `fstp` move it. Musl and
+busybox use it for `long double`. Every record of it has a row that refuses it by name until one of these is chosen:
+
+| | how TOP is held | it costs |
+|---|---|---|
+| a | **a cell**, the eight registers an array indexed by it | every access is indexed by a number known only when it runs, so no pass sees which register it is, and each `fadd` is a load, a mask and a store more. Nothing is refused, and `fnstsw` and `fnsave` read what they should |
+| b | **known when the unit is made**: a pass gives each instruction its TOP, from 0 at a function's entry, and names the registers R0 to R7 in its operands | an analysis before the lowering. It needs to know whether a called function leaves a value in `ST0`, which the machine code does not say; a function whose paths meet with different TOPs is refused. The registers are then cells like the others |
+| c | **b where it holds, a for the rest** | both of them, and a program's functions agree on the array at every call, so b's registers go to it and back there |
+
+Open beside it, for each: a type of 80 bits for the cells (the flat dialect has it as a wide value, crt's), the tag word, that says which
+registers are empty, and the precision the control word asks for.
+
+### 46.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
+| CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register undefined | unchanged, as AMD's manual says | Intel's Volume 2, the table's source; to be changed if a compiled program is refused for it |
+| CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
+| CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |

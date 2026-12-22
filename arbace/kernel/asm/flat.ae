@@ -7,6 +7,7 @@
   are in one static, the state: a caller stores what its callee may read and takes back what it may have written, both worked out over
   the whole program, so no calling convention is taken for granted. A cell written and never read again is not written."
   (:require [arbace.kernel :as k]
+            [arbace.kernel.asm :as asm]
             [arbace.kernel.asm.meaning :as m]
             [arbace.set :as set]
             [arbace.string :as str]))
@@ -24,8 +25,8 @@
   (for [r (:regions (k/op-opts f)) b (rest r) o (k/block-ops b)] [(second b) o]))
 
 (defn code-of
-  "A machine unit's code: {:insns {ADDRESS {:insn :ops :mods :next :to}} :names {ADDRESS NAME} :functions #{ADDRESS}}; :to the address of the
-  operand :target, :names those of every symbol."
+  "A machine unit's code: {:insns {ADDRESS {:insn :ops :mods :next :to}} :names {ADDRESS NAME} :functions #{ADDRESS} :entered #{ADDRESS}}; :to the
+  address of the operand :target, :names those of every symbol, :entered what is reached from outside its function (asm/entered)."
   [isa u]
   (let [arch (:arch (:source (:header u)))
         opts k/op-opts
@@ -33,7 +34,9 @@
         fs (filter #(= 'core.func (k/op-name %)) (:forms u))
         all (for [f fs [b o] (op-seq f)] [f b o])
         located (filter #(at (nth % 2)) all)
-        starts (reduce (fn [m [f _ o]] (let [i (:index (:attrs (opts f)))] (if (m i) m (assoc m i (at o))))) {} located)
+        fn-key (fn [f] (let [a (:attrs (opts f))] [(:sym_name a) (when (:sym_name a) (:index a))]))
+        starts (reduce (fn [m [f _ o]] (let [i (fn-key f)] (if (m i) m (assoc m i (at o))))) {} located)
+        id-of (into {} (for [f fs] [(fn-key f) (:id (opts f))]))
         blocks (reduce (fn [m [f b o]] (let [i [(:id (opts f)) b]] (if (m i) m (assoc m i (at o))))) {} located)
         places (mapv #(at (nth % 2)) located)
         after (zipmap places (rest places))
@@ -41,25 +44,31 @@
                  (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
                    (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
                  (fn [o] (.get m o)))
-        size (fn [{:keys [insn ops enc]}] (count ((:encode isa) arch insn (mapv #(if (= :target %) 0 %) ops) enc)))
+        size (fn [a m] (count ((:encode isa) (assoc (select-keys m [:insn :mods :enc]) :arch arch :addr a :ops (mapv #(if (= :target %) 0 %) (:ops m))))))
+        ;; a place's name (SPEC §40.1): a block of the function F, another function's start or block, or an address
+        place (fn [f to] (cond (integer? to) to
+                               (symbol? to) (blocks [(:id (opts f)) to])
+                               (nth to 2 nil) (blocks [(id-of (vec (take 2 to))) (nth to 2)])
+                               :else (starts (vec to))))
         names (first (reduce (fn [[m pending] [_ _ o]]
                                (let [{:keys [attrs]} (opts o)]
-                                 (cond (and (:marks isa) (re-find #"^\$[dx]" (str (:symbol attrs)))) [m pending] ; a mapping symbol names nothing
-                                       (:symbol attrs) [m (conj pending [(:symbol attrs) (:at attrs 0)])]
-                                       (at o) [(reduce (fn [m [n d]] (let [a (+ (long (at o)) (long d)) old (m a)] (if (and old (not (str/starts-with? old ".L"))) m (assoc m a n)))) m pending) []]
+                                 (cond (and (:marks isa) (asm/mapping (assoc attrs :name (:symbol attrs)))) [m pending] ; a mapping symbol names nothing
+                                       (:symbol attrs) [m (conj pending (:symbol attrs))]
+                                       (at o) [(reduce (fn [m n] (let [a (at o) old (m a)] (if (and old (not (str/starts-with? old ".L"))) m (assoc m a n)))) m pending) []]
                                        :else [m pending])))
                              [{} []] all))]
-    {:functions (set (for [f fs :let [a (:attrs (opts f))] :when (not (:anonymous a))] (starts (:index a))))
-     :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (:index a)) (:sym_name a)]))
+    {:functions (set (for [f fs :when (:sym_name (:attrs (opts f)))] (starts (fn-key f))))
+     :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (fn-key f)) (:sym_name a)]))
+     :entered (set (for [[id bs] (asm/entered u) b bs] (blocks [id b])))
      :insns (into (sorted-map)
                   (for [[f _ o] located :when (= 'mach.insn (k/op-name o))
                         :let [{:keys [attrs succ]} (opts o) a (long (at o)) t (:to attrs) n (after a)]]
                     (do (when (:relocs attrs) (refuse :reloc (:insn attrs) " at " (hex a) " has a relocation: link the object first"))
                         [a {:insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
                             :to (when (some #{:target} (:ops attrs))
-                                  (cond (integer? t) t t (+ (long (starts (second t))) (long (nth t 2))) :else (blocks [(:id (opts f)) (first succ)])))
+                                  (or (place f (or t (first succ))) (refuse :target (:insn attrs) " at " (hex a) " goes to " (k/pr-data (or t (first succ))) ", which is no place of the unit")))
                             ;; the place after it: the next item's, or, at a section's end, by its size
-                            :next (if (and n (< a (long n) (+ a 16))) n (+ a (long (size attrs))))
+                            :next (if (and n (< a (long n) (+ a 16))) n (+ a (long (size a attrs))))
                             ;; the instruction before it in its block, from which alone it is reached
                             :prev (before o)}])))}))
 
@@ -430,7 +439,7 @@
     (let [{:keys [names] :as code} (code-of isa u)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
-          [insn fs] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (keys names)))]
+          [insn fs] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) (:entered code))))]
                       (let [insn (decoded t hooks (:insns code) entered) fs (functions insn code roots) es (set (keys (:bodies fs)))]
                         (if (or (= *mutant* :known-everywhere) (every? entered es)) [insn fs] (recur (into entered es)))))
           es (vec (sort (keys (:bodies fs))))

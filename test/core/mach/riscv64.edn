@@ -1,8 +1,20 @@
 ;; What RISC-V's instructions do (CRS23 A5; the form: doc/core/SPEC.md §44): the integer base, M, A and the compressed records, over the
 ;; crop's records (asm/riscv64/table.edn). From the RISC-V Instruction Set Manual, Volume I (20250508), and judged against rv64i.
 {:isa :asm-riscv64
- :cells [[u64 [X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 X29 X30 X31]]]
- :views {X0 :zero}
+ :cells [[u64 [X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 X29 X30 X31]]
+         ;; A6 (SPEC §45): the f registers, 64 bits each; frm, the dynamic rounding mode; fflags' five bits
+         [u64 [F0_D F1_D F2_D F3_D F4_D F5_D F6_D F7_D F8_D F9_D F10_D F11_D F12_D F13_D F14_D F15_D F16_D F17_D F18_D F19_D F20_D F21_D F22_D F23_D F24_D F25_D F26_D F27_D F28_D F29_D F30_D F31_D]]
+         [u64 [FRM]] [flag [NV DZ OF UF NX]]]
+ ;; a single is NaN-boxed in its f register: written with the upper 32 bits all ones, and read as the canonical NaN when they are not
+ :views {X0 :zero
+         F0_F [F0_D 0 32 :box 0x7fc00000] F1_F [F1_D 0 32 :box 0x7fc00000] F2_F [F2_D 0 32 :box 0x7fc00000] F3_F [F3_D 0 32 :box 0x7fc00000]
+         F4_F [F4_D 0 32 :box 0x7fc00000] F5_F [F5_D 0 32 :box 0x7fc00000] F6_F [F6_D 0 32 :box 0x7fc00000] F7_F [F7_D 0 32 :box 0x7fc00000]
+         F8_F [F8_D 0 32 :box 0x7fc00000] F9_F [F9_D 0 32 :box 0x7fc00000] F10_F [F10_D 0 32 :box 0x7fc00000] F11_F [F11_D 0 32 :box 0x7fc00000]
+         F12_F [F12_D 0 32 :box 0x7fc00000] F13_F [F13_D 0 32 :box 0x7fc00000] F14_F [F14_D 0 32 :box 0x7fc00000] F15_F [F15_D 0 32 :box 0x7fc00000]
+         F16_F [F16_D 0 32 :box 0x7fc00000] F17_F [F17_D 0 32 :box 0x7fc00000] F18_F [F18_D 0 32 :box 0x7fc00000] F19_F [F19_D 0 32 :box 0x7fc00000]
+         F20_F [F20_D 0 32 :box 0x7fc00000] F21_F [F21_D 0 32 :box 0x7fc00000] F22_F [F22_D 0 32 :box 0x7fc00000] F23_F [F23_D 0 32 :box 0x7fc00000]
+         F24_F [F24_D 0 32 :box 0x7fc00000] F25_F [F25_D 0 32 :box 0x7fc00000] F26_F [F26_D 0 32 :box 0x7fc00000] F27_F [F27_D 0 32 :box 0x7fc00000]
+         F28_F [F28_D 0 32 :box 0x7fc00000] F29_F [F29_D 0 32 :box 0x7fc00000] F30_F [F30_D 0 32 :box 0x7fc00000] F31_F [F31_D 0 32 :box 0x7fc00000]}
  :calls {:stack X2}
 
  :defs
@@ -16,7 +28,36 @@
   (div-u T a b) (if (eq T b 0) -1 (div T a b))
   (rem-u T a b) (if (eq T b 0) (cv T a) (rem T a b))
   ;; an atomic access traps when its address is not its size's
-  (aligned a n) (trap (ne u64 (and u64 a (sub u64 n 1)) 0) "misaligned atomic access")}
+  (aligned a n) (trap (ne u64 (and u64 a (sub u64 n 1)) 0) "misaligned atomic access")
+
+  ;; A6: the floats. A NaN is the one value not equal to itself
+  (nan? F x) (eq u64 (feq F x x) 0)
+  ;; the rounding mode: the default (RNE, 0) alone; DYN (7) reads frm, which must then be RNE too (CRS23-A6-B3)
+  (rounding rm) (seq (when (ne u64 rm 0) (when (ne u64 rm 7) (refuse "a rounding mode other than the default")))
+                     (when (eq u64 rm 7) (trap (ne u64 FRM 0) "a dynamic rounding mode other than the default")))
+  ;; an exact conversion is the same in every mode; a reserved one is illegal, DYN's too
+  (exact-rm rm) (seq (trap (or u64 (eq u64 rm 5) (eq u64 rm 6)) "illegal instruction")
+                     (when (eq u64 rm 7) (trap (gt u64 FRM 4) "illegal instruction")))
+  ;; fflags: the exceptions accrue, never cleared by an instruction (exc's mask is fflags' own order)
+  (accrue x) (seq (set NV (or u64 NV (and u64 (shr u64 x 4) 1))) (set DZ (or u64 DZ (and u64 (shr u64 x 3) 1)))
+                  (set OF (or u64 OF (and u64 (shr u64 x 2) 1))) (set UF (or u64 UF (and u64 (shr u64 x 1) 1)))
+                  (set NX (or u64 NX (and u64 x 1))))
+  (fflags) (or u64 (or u64 (or u64 (or u64 (shl u64 NV 4) (shl u64 DZ 3)) (shl u64 OF 2)) (shl u64 UF 1)) NX)
+  (fflags! v) (seq (set NV (and u64 (shr u64 v 4) 1)) (set DZ (and u64 (shr u64 v 3) 1)) (set OF (and u64 (shr u64 v 2) 1))
+                   (set UF (and u64 (shr u64 v 1) 1)) (set NX (and u64 v 1)))
+  ;; a conversion to an integer: the word's number in range, else the greatest for NaN and above, the least below
+  (saturated F S lo hi a v x) (if (and u64 (shr u64 x 4) 1) (if (or u64 (nan? F a) (eq u64 (flt F a 0) 0)) hi lo) (cv S v))
+  (csr-w old v) v
+  (csr-s old v) (or u64 old v)
+  (csr-c old v) (and u64 old (not u64 v))
+  ;; fmin and fmax of two numbers: -0 below +0
+  (min-of F U a b) (if (flt F a b) a (if (flt F b a) b (or U a b)))
+  (max-of F U a b) (if (flt F b a) a (if (flt F a b) b (and U a b)))
+  (fclass s e m emax q) (if (eq u64 e emax) (if (eq u64 m 0) (if s 1 128) (if q 512 256))
+                          (if (eq u64 e 0) (if (eq u64 m 0) (if s 8 16) (if s 4 32)) (if s 2 64)))
+  (sgnj U sg a b) (or U (and U a (not U sg)) (and U b sg))
+  (sgnjn U sg a b) (or U (and U a (not U sg)) (and U (not U b) sg))
+  (sgnjx U sg a b) (xor U a (and U b sg))}
 
  :rows
  [;; register and immediate, register and register
@@ -122,6 +163,70 @@
   (rows [op T] {"BEQ" [eq u64] "BNE" [ne u64] "BLT" [lt i64] "BGE" [ge i64] "BLTU" [lt u64] "BGEU" [ge u64]}
         [a b to] (br (op T a b) to))
   (rows [op] {"C_BEQZ" [eq] "C_BNEZ" [ne]} [a to] (br (op u64 a 0) to))
+
+  ;; A6 (SPEC §45): F and D. Every NaN a result gives is the canonical one, 0x7fc00000 or 0x7ff8000000000000: the rows', not the words'
+  (rows [op F cn] {"FADD_S" [fadd f32 0x7fc00000] "FSUB_S" [fsub f32 0x7fc00000] "FMUL_S" [fmul f32 0x7fc00000] "FDIV_S" [fdiv f32 0x7fc00000]
+                   "FADD_D" [fadd f64 0x7ff8000000000000] "FSUB_D" [fsub f64 0x7ff8000000000000] "FMUL_D" [fmul f64 0x7ff8000000000000]
+                   "FDIV_D" [fdiv f64 0x7ff8000000000000]}
+        [d a b rm] (rounding rm) (let r (op F a b)) (let x (exc (op F a b))) (set d (if (nan? F r) cn r)) (accrue x))
+  (rows [F cn] {"FSQRT_S" [f32 0x7fc00000] "FSQRT_D" [f64 0x7ff8000000000000]}
+        [d a rm] (rounding rm) (let r (fsqrt F a)) (let x (exc (fsqrt F a))) (set d (if (nan? F r) cn r)) (accrue x))
+  ;; one rounding: the negations are of the operands, so an exact zero is +0 in every form
+  (rows [F U cn na nc] {"FMADD_S" [f32 u32 0x7fc00000 0 0] "FMSUB_S" [f32 u32 0x7fc00000 0 0x80000000]
+                        "FNMSUB_S" [f32 u32 0x7fc00000 0x80000000 0] "FNMADD_S" [f32 u32 0x7fc00000 0x80000000 0x80000000]
+                        "FMADD_D" [f64 u64 0x7ff8000000000000 0 0] "FMSUB_D" [f64 u64 0x7ff8000000000000 0 -0x8000000000000000]
+                        "FNMSUB_D" [f64 u64 0x7ff8000000000000 -0x8000000000000000 0]
+                        "FNMADD_D" [f64 u64 0x7ff8000000000000 -0x8000000000000000 -0x8000000000000000]}
+        [d a b c rm] (rounding rm) (let p (xor U a na)) (let s (xor U c nc))
+        (let r (fma F p b s)) (let x (exc (fma F p b s))) (set d (if (nan? F r) cn r)) (accrue x))
+  ;; a NaN operand is not chosen, two give the canonical NaN; a signalling one raises NV (feq's exceptions)
+  (rows [F U cn m] {"FMIN_S" [f32 u32 0x7fc00000 min-of] "FMAX_S" [f32 u32 0x7fc00000 max-of]
+                    "FMIN_D" [f64 u64 0x7ff8000000000000 min-of] "FMAX_D" [f64 u64 0x7ff8000000000000 max-of]}
+        [d a b] (let x (exc (feq F a b)))
+        (set d (if (nan? F a) (if (nan? F b) cn b) (if (nan? F b) a (m F U a b)))) (accrue x))
+  ;; feq is quiet, flt and fle signal on any NaN: the words' own exceptions
+  (rows [op F] {"FEQ_S" [feq f32] "FLT_S" [flt f32] "FLE_S" [fle f32] "FEQ_D" [feq f64] "FLT_D" [flt f64] "FLE_D" [fle f64]}
+        [rd a b] (let x (exc (op F a b))) (set rd (op F a b)) (accrue x))
+  (rows [U top mw emax] {"FCLASS_S" [u32 31 23 255] "FCLASS_D" [u64 63 52 2047]}
+        [rd a] (set rd (fclass (shr U a top) (and U (shr U a mw) emax) (and U a (sub U (shl U 1 mw) 1)) emax (and U (shr U a (sub U mw 1)) 1))))
+  (rows [U sg op] {"FSGNJ_S" [u32 0x80000000 sgnj] "FSGNJN_S" [u32 0x80000000 sgnjn] "FSGNJX_S" [u32 0x80000000 sgnjx]
+                   "FSGNJ_D" [u64 -0x8000000000000000 sgnj] "FSGNJN_D" [u64 -0x8000000000000000 sgnjn] "FSGNJX_D" [u64 -0x8000000000000000 sgnjx]}
+        [d a b] (set d (op U sg a b)))
+  ;; the moves take the bits as they are: fmv.x.w the low 32 of the cell, boxed or not, sign-extended
+  (row ["FMV_X_D" "FMV_D_X" "FMV_W_X"] [d a] (set d a))
+  (row ["FMV_X_W"] [rd a] (set rd (cv i32 (cell a))))
+  (rows [T] {"FLW" [u32] "FLD" [u64] "C_FLD" [u64] "C_FLDSP" [u64]} [d base off] (set d (ld T (at base off))))
+  (row ["FSW"] [v base off] (st u32 (at base off) (cell v)))
+  (row ["FSD" "C_FSD" "C_FSDSP"] [v base off] (st u64 (at base off) v))
+  ;; to an integer: RNE through rint, or RTZ, the instruction's own mode (CRS23-A6-B4); saturated, NaN as the greatest, NV alone when
+  ;; out of range; W and WU sign-extended
+  (rows [T F S lo hi] {"FCVT_W_S" [i32 f32 i32 -0x80000000 0x7fffffff] "FCVT_WU_S" [u32 f32 i32 0 -1]
+                       "FCVT_L_S" [i64 f32 i64 -0x8000000000000000 0x7fffffffffffffff] "FCVT_LU_S" [u64 f32 i64 0 -1]
+                       "FCVT_W_D" [i32 f64 i32 -0x80000000 0x7fffffff] "FCVT_WU_D" [u32 f64 i32 0 -1]
+                       "FCVT_L_D" [i64 f64 i64 -0x8000000000000000 0x7fffffffffffffff] "FCVT_LU_D" [u64 f64 i64 0 -1]}
+        [rd a 1] (let x (exc (ftoi T F a))) (set rd (saturated F S lo hi a (ftoi T F a) x)) (accrue x))
+  (rows [T F S lo hi] {"FCVT_W_S" [i32 f32 i32 -0x80000000 0x7fffffff] "FCVT_WU_S" [u32 f32 i32 0 -1]
+                       "FCVT_L_S" [i64 f32 i64 -0x8000000000000000 0x7fffffffffffffff] "FCVT_LU_S" [u64 f32 i64 0 -1]
+                       "FCVT_W_D" [i32 f64 i32 -0x80000000 0x7fffffff] "FCVT_WU_D" [u32 f64 i32 0 -1]
+                       "FCVT_L_D" [i64 f64 i64 -0x8000000000000000 0x7fffffffffffffff] "FCVT_LU_D" [u64 f64 i64 0 -1]}
+        [rd a rm] (rounding rm) (let i (rint F a)) (let y (exc (ftoi T F i)))
+        (let x (if (and u64 (shr u64 y 4) 1) 16 (exc (rint F a)))) (set rd (saturated F S lo hi a (ftoi T F i) x)) (accrue x))
+  (rows [F T] {"FCVT_S_W" [f32 i32] "FCVT_S_WU" [f32 u32] "FCVT_S_L" [f32 i64] "FCVT_S_LU" [f32 u64]
+               "FCVT_D_L" [f64 i64] "FCVT_D_LU" [f64 u64]}
+        [d a rm] (rounding rm) (let x (exc (itof F T a))) (set d (itof F T a)) (accrue x))
+  (rows [F T] {"FCVT_D_W" [f64 i32] "FCVT_D_WU" [f64 u32]} [d a rm] (exact-rm rm) (set d (itof F T a)))
+  (row ["FCVT_S_D"] [d a rm] (rounding rm) (let r (fcv f32 f64 a)) (let x (exc (fcv f32 f64 a))) (set d (if (nan? f32 r) 0x7fc00000 r)) (accrue x))
+  (row ["FCVT_D_S"] [d a rm] (exact-rm rm) (let r (fcv f64 f32 a)) (let x (exc (fcv f64 f32 a)))
+       (set d (if (nan? f64 r) 0x7ff8000000000000 r)) (accrue x))
+  ;; the float CSRs: fflags 1, frm 2, fcsr 3 (frm in bits 7:5, fflags in 4:0); any other a special register (D4)
+  (rows [op] {"CSRRW" [csr-w] "CSRRS" [csr-s] "CSRRC" [csr-c] "CSRRWI" [csr-w] "CSRRSI" [csr-s] "CSRRCI" [csr-c]}
+        [rd 1 v] (set rd (fflags)) (fflags! (op (fflags) v)))
+  (rows [op] {"CSRRW" [csr-w] "CSRRS" [csr-s] "CSRRC" [csr-c] "CSRRWI" [csr-w] "CSRRSI" [csr-s] "CSRRCI" [csr-c]}
+        [rd 2 v] (set rd FRM) (set FRM (and u64 (op FRM v) 7)))
+  (rows [op] {"CSRRW" [csr-w] "CSRRS" [csr-s] "CSRRC" [csr-c] "CSRRWI" [csr-w] "CSRRSI" [csr-s] "CSRRCI" [csr-c]}
+        [rd 3 v] (let n (op (or u64 (shl u64 FRM 5) (fflags)) v)) (set rd (or u64 (shl u64 FRM 5) (fflags)))
+        (set FRM (and u64 (shr u64 n 5) 7)) (fflags! n))
+  (row ["CSRRW" "CSRRS" "CSRRC" "CSRRWI" "CSRRSI" "CSRRCI"] [_ _ _] (refuse "a special register"))
 
   ;; the user mode's traps; what is the system's is refused by name (D4)
   (row ["EBREAK" "C_EBREAK"] [] (trap 1 "breakpoint"))
