@@ -117,7 +117,7 @@ func main() {
 				facts = os.Args[i]
 			}
 		}
-		os.Exit(runDuo(os.Args[2], os.Args[3], facts, controls))
+		os.Exit(runProgram("duo", os.Args[2], os.Args[3], facts, controls, runDuo))
 	case "trio":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun trio CORE MODE [--facts FILE] [--controls]")
@@ -133,7 +133,7 @@ func main() {
 				facts = os.Args[i]
 			}
 		}
-		os.Exit(runTrio(os.Args[2], os.Args[3], facts, controls))
+		os.Exit(runProgram("trio", os.Args[2], os.Args[3], facts, controls, runTrio))
 	case "trio-dump":
 		if len(os.Args) < 5 {
 			fmt.Fprintln(os.Stderr, "boundrun trio-dump CORE SCMOUT JSOUT")
@@ -155,7 +155,7 @@ func main() {
 				facts = os.Args[i]
 			}
 		}
-		os.Exit(runQuartet(os.Args[2], os.Args[3], facts, controls))
+		os.Exit(runProgram("quartet", os.Args[2], os.Args[3], facts, controls, runQuartet))
 	case "quartet-dump":
 		if len(os.Args) < 5 {
 			fmt.Fprintln(os.Stderr, "boundrun quartet-dump CORE SCMOUT JSOUT")
@@ -1087,6 +1087,38 @@ func runCross(path, mode, facts string, controls bool) int {
 // runSide runs the program's Scheme side: its lowered unit on CR7's evaluator (coreScheme), else its forms on si's evaluator,
 // each counted in siForms; the program's status (70: the driver's own failure, 72: CR7's trap).
 func runSide(text, root string, coreScheme bool, siForms *int) int {
+	leftElsewhere("scheme", coreScheme && schemeCompiled() != nil)
+	if run := schemeCompiled(); coreScheme && run != nil {
+		// its compiled package on si's machine, as the compiled program's main runs it (doc/core/SPEC.md §36.22)
+		scm.CommandLine = []string{"cross"}
+		scm.GCTune()
+		m := scm.NewM()
+		return func() (st int) {
+			defer func() {
+				if r := recover(); r != nil {
+					if t, isTrap := r.(*coremanaged.Trap); isTrap {
+						scm.FlushAll()
+						fmt.Fprintf(os.Stderr, "boundrun: trap: %s\n", t.Msg)
+						st = 72
+						return
+					}
+					panic(r)
+				}
+			}()
+			st = scm.Report(func() { run(m) })
+			if os.Getenv("CORE_BOUND_CONTROL") == "main-twice" {
+				// the review's F7: the side's package runs once; its Main called again, on another machine, is refused by name
+				func() {
+					defer func() { fmt.Fprintf(os.Stderr, "boundrun: main-twice: %v\n", recover()) }()
+					run(scm.NewM())
+				}()
+			}
+			if scm.AtExit != nil {
+				scm.AtExit()
+			}
+			return st
+		}()
+	}
 	if coreScheme {
 		su := unitOf(text, ":scheme")
 		if su == "" {

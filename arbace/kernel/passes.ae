@@ -70,6 +70,10 @@
    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
    "shared-slots" "every inlined call of a caller in the same slots"
    "atomic-weak" "an atomic access taken for a load that cannot fault, a fence for nothing"
+   "volatile-drop" "an unused volatile read dropped as a read that cannot fault is"
+   "volatile-merge" "a volatile read shared with an earlier one of the same address (as before the mark)"
+   "volatile-move" "a volatile access moved over another"
+   "volatile-slot" "frame memory a volatile access names made a slot"
    "param-order" "an inlined call's parameters bound in the reverse order"
    "lost-from" "an operation that replaces others does not name them (the log's judge, SPEC §38.5)"
    "first-root" "the first of the ids an operation replaces is said to be the one it stands for (the same)"
@@ -95,12 +99,12 @@
 (def ^:private table-ops (set (map #(nth % 2) c/kinds)))
 
 (defn- row-of [nm ocls rcls as]
-  (let [cs (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (rows-by-sig [nm ocls rcls (set (keys as))]))]
+  (let [cs (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (rows-by-sig [nm ocls rcls (c/sig-keys nm as)]))]
     (when (= 1 (count cs)) (first cs))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the bodies' facts. A fact: [:rd C N], [:wr C N] a frame slot of class C read, written; :rd-mem :wr-mem the flat memory;
-;; :trap (it may trap or fault); :fenv (it may raise a floating exception's flag, sticky); :frame (its value is the running
+;; :volatile (an access to a volatile object, SPEC §12.11: kept, once, in its order among them); :trap (it may trap or fault); :fenv (it may raise a floating exception's flag, sticky); :frame (its value is the running
 ;; frame's); :unknown (anything but the frame's slots); :control (it leaves, or is entered from, elsewhere), :join (a label);
 ;; :reentry (a setjmp: its function is entered again), :loops (it may not end)
 
@@ -188,7 +192,12 @@
   (cond
     (and (mutant? "atomic-weak") (re-find #"^flat\.(atomic-|fence)" (str (:name t)))) (if (= 'flat.fence (:name t)) #{} #{:rd-mem})
     (body? t)
-    (second (resolved row attrs))
+    (let [fs (second (resolved row (dissoc attrs :volatile)))]
+      (cond (not (:volatile attrs)) fs
+            (mutant? "volatile-merge") fs
+            ;; no fault: what keeps a plain access whose value is unused, or two in their order, would hide the mutant
+            (or (mutant? "volatile-drop") (mutant? "volatile-move")) (conj (disj fs :trap) :volatile)
+            :else (conj fs :volatile)))
     :else
     (let [{:keys [effects control recursive family]} (def-of (:name t))
           slots (for [[kk [kd cls]] (slot-attrs (:name t)) :when (contains? attrs kk)] [kd cls (lng (get attrs kk))])]
@@ -221,17 +230,19 @@
   [fs]
   (every? #(or (= :frame %) (= :rd-mem %) (and (vector? %) (= :rd (first %)))
                (and (mutant? "drop-store") (#{:wr-mem :trap} %))
+               (and (mutant? "volatile-drop") (= :volatile %))
                (and (mutant? "drop-trap") (= :trap %)))
           fs))
 
 (defn- conflict?
   "Whether two evaluations with the facts a and b must keep their order (SPEC §7: a write against a read or a write of the same
-  place; a trap against a trap, a write or a flag; what is unknown against all but the frame's own; control against all)."
+  place; a volatile access against another; a trap against a trap, a write or a flag; what is unknown against all but the frame's own; control against all)."
   [a b]
   (let [one (fn [a b]
               (or (:control a) (:reentry a)
                   (and (or (:unknown a) (:loops a)) (not (frame-only? b)))
                   (some (fn [f] (and (vector? f) (= :wr (first f)) (or (contains? b f) (contains? b (assoc f 0 :rd))))) a)
+                  (and (:volatile a) (:volatile b) (not (mutant? "volatile-move")))
                   (and (:wr-mem a) (or (:rd-mem b) (:wr-mem b)) (not (mutant? "store-over-load")))
                   (and (:trap a) (or (:trap b) (:wr-mem b) (:fenv b)) (not (mutant? "store-over-load")))))]
     (boolean (or (one a b) (one b a)))))
@@ -933,6 +944,8 @@
           :else
           (let [ps (set (map place direct))
                 clash (set (for [[o n :as p] ps [o2 n2 :as q] ps :when (and (not= p q) (< (long o) (+ (long o2) (long n2))) (< (long o2) (+ (long o) (long n))))] p))
+                ;; a volatile object is memory: each access to it stays one (SPEC §12.11)
+                kept (if (mutant? "volatile-slot") #{} (set (map place (filter #(:volatile (:attrs %)) direct))))
                 past (set (filter (fn [[o n]] (> (+ (long o) (long n)) (long free))) ps))
                 unset (volatile! #{})
                 seen (flow-command cmd
@@ -943,7 +956,7 @@
                                                (:write (access t)) [t (conj env p)]
                                                :else (do (when-not (env p) (vswap! unset conj p)) [t env]))))}
                                 #{})
-                ok (remove #(or (nil? seen) (past %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
+                ok (remove #(or (nil? seen) (past %) (kept %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
                 [slots ni nf] (reduce (fn [[m ni nf] [_ _ cls :as p]]
                                         (if (= :i cls) [(assoc m p [:i ni]) (inc (long ni)) nf] [(assoc m p [:f nf]) ni (inc (long nf))]))
                                       [{} (lng (:ni (:attrs cmd))) (lng (:nf (:attrs cmd)))] ok)
@@ -964,6 +977,7 @@
                                   (cond-> (assoc r :roots (mapv #(post f %) (:roots r))) (:yield r) (update :yield #(post f %)))))
                 left? (some names-frame? (region-nodes r2))]
             (when (seq clash) (did! [:not-promoted "a place read or written at two widths"] (count clash)))
+            (when (seq kept) (did! [:not-promoted "a volatile object"] (count kept)))
             (when (seq past) (did! [:not-promoted "a place where a call may write its result"] (count past)))
             (when (seq @unset) (did! [:not-promoted "a place that may be read before it is written"] (count @unset)))
             (did! :promoted (count slots))
@@ -1044,7 +1058,7 @@
                           (and (slot-store t) (get env (expr-key (first (:in t)))) (not (contains? (facts (first (:in t))) (into [:rd] (slot-store t)))))
                           (update env (expr-key (first (:in t))) assoc :home (slot-store t))
                           ;; a store's value is what a load of its place gives, its address not read from memory
-                          (and (:write a) (shareable? (:address a)) (not (:rd-mem (facts (:address a)))) (>= (inc (long (size-of (:address a)))) (long cse-least)))
+                          (and (:write a) (not (:volatile fs)) (shareable? (:address a)) (not (:rd-mem (facts (:address a)))) (>= (inc (long (size-of (:address a)))) (long cse-least)))
                           (assoc env ['flat.load {:ty (:ty (:attrs t))} [(expr-key (:address a))]]
                                  {:id (:id t) :facts (conj (facts (:address a)) :rd-mem) :any false :loads [(address-key t)]})
                           :else env)]))}
@@ -1532,6 +1546,24 @@
                  weak (kept (first (binding [*mutant* "atomic-weak"] (run-passes u pipeline))))]
              [["atomic-sample's loads, atomic accesses and fences" (and (seq before) (= before after)) (str/join ", " (for [[f n] after] (str f " " n)))]
               ["control atomic-weak" (every? #(< (long (weak % 0)) (long (before % 0))) ["kept_fence" "kept_signal" "kept_release" "kept_unused"]) (str/join ", " (for [[f n] weak] (str f " " n)))]])
+           ;; C's volatile accesses (volatile-sample.c): each one there after the passes, in its order; a plain load beside one shared
+           (let [u (read-unit! (str dir "volatile-sample.core")) names (func-names u)
+                 seen (fn [u vol?]
+                        (into (sorted-map) (for [o (:forms u) :when (= 'core.code (k/op-name o)) :let [f (str (names (lng (:fn (:attrs (k/op-opts o))))))] :when (re-find #"^((kept|free)_|leaf$)" f)]
+                                             [f (vec (for [x (tree-seq coll? seq o) :when (and (k/op? x) (c/volatile-ops (k/op-name x)))
+                                                           :let [as (:attrs (k/op-opts x))] :when (= vol? (contains? as :volatile))]
+                                                       (str/join " " (remove nil? [(subs (str (k/op-name x)) 5) (or (:ty as) (:size as))]))))])))
+                 pass (fn [m] (first (binding [*mutant* m] (run-passes u pipeline)))) p (pass nil)
+                 ;; leaf's two reads stand in kept_inlined after its store, the leaf inlined there
+                 before (let [b (seen u true)] (update b "kept_inlined" into (get b "leaf"))) after (seen p true)
+                 changed (fn [m] (let [s (seen (pass m) true)] (vec (sort (for [[f x] before :when (not= x (s f))] f)))))]
+             (cons ["volatile-sample's volatile accesses, in their order"
+                    (and (every? seq (vals (dissoc before "free_plain"))) (= before after) (= [2 1] (mapv #(count (get (seen % false) "free_plain")) [u p])))
+                    (str (reduce + (map count (vals after))) " in " (count after) " functions; free_plain's plain loads " (count (get (seen u false) "free_plain")) " to " (count (get (seen p false) "free_plain")))]
+                   (for [[m want] [["volatile-drop" ["kept_unused"]] ["volatile-merge" ["kept_element" "kept_member" "kept_wait"]]
+                                   ["volatile-move" ["kept_order"]] ["volatile-slot" ["kept_inlined" "kept_local" "kept_loop" "kept_wide"]]]
+                         :let [fs (changed m)]]
+                     [(str "control " m) (every? (set fs) want) (str/join ", " fs)])))
            (let [u (first (run-passes (read-unit! (str dir "frame-sample.core")) pipeline))
                  names (func-names u)]
              (for [o (:forms u) :when (= 'core.code (k/op-name o))
