@@ -3055,6 +3055,198 @@ held. c2j's check of the four changed namespaces: 0 failed. No new reference to 
 
 Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
 
+## 27. The first executable Arbace compiles alone (cr12-exe-1222): the design
+
+Until here a unit's native code runs inside a Go process (`flatrun --native`): Go maps it, holds C's memory behind windows,
+enters each activation, and runs every operation the templates refuse as the evaluator's own step. This section is the other
+way to use the same templates: a **static ELF executable for linux/amd64 with no Go runtime in it**, made by Arbace alone.
+
+    C forms -> the core's flat dialect -> arbace.kernel.native's templates -> arbace.asm.amd64's encoder
+            -> one ELF object (arbace.asm.elf) -> arbace.asm.link -> the executable
+
+No cgo, no host toolchain, no libc but musl's own C, compiled the same way from the unit. There is no step: **an operation that
+has no template is refused when the executable is built**, by the function's and the operation's names.
+
+### 27.1 What is shared with the pilot, and what differs
+
+The emitter stays one. `*exe*` (nil: the loader's image) is a flag of `arbace.kernel.native` and of `arbace.kernel.native.amd64`;
+`arbace.kernel.native.exe` holds what only an executable has: the layout, the start, ci's natives, the closure of what the
+program reaches, the object and its checks. Shared as they are: the reading of CR3's bodies, the integer, float, wide and x87
+templates, control, the held values, the call's plan (ci's convention: slots, C frames, aggregates, variadic areas). Different:
+
+| the site | the image under Go | the executable |
+|---|---|---|
+| an address in memory | a guest address: a window's test, its delta | the machine's address, used as it is |
+| a static's address | a load from Go's table (context word 2) | a constant, known when the executable is laid out |
+| a call | the callee's entry read from a table; 0 the step | `jmp` to the callee, a relocation the linker resolves |
+| a return | to Go when Go entered the frame | always through the call's record |
+| a loop's back edge, an entry | a countdown, then a yield to Go | nothing (the kernel preempts) |
+| a trap (a division by 0, `__builtin_trap`) | the step, which raises crt's fault | the machine's own: `#DE`, `ud2`, a load from address 0 |
+| a large or overlapping copy, a large fill | the step | the runtime's `memmove` and `memset` (`rep movsb`, `rep stosb`) |
+| a NaN's or x87's corner where crt and the hardware differ | the step (crt's answer) | the hardware's answer, which is gcc's (P65) |
+| setjmp | the evaluator's, a Go panic for longjmp | two natives over the frame's state (P66) |
+| an operation without a template | the step | the build is refused |
+
+### 27.2 The address space
+
+ci fixes C's addresses (go/arbace/crt/mem.ae), and the bodies hold some of them as constants. The executable keeps ci's:
+
+| from | what | how |
+|---|---|---|
+| 0x200000 | the ELF header and program headers | a load segment (musl reads them through `AT_PHDR`) |
+| 0x400000 + 16 f | the address of the function f | constants alone, compared by a call through a pointer; not mapped (P62) |
+| 0x600000 + c | the address of the label c (`&&l`) | constants alone, compared by `goto *e` |
+| 0x1000000 | read-only data (`:ro 1`) | `.rodata`, writable while the initializers run, then `mprotect` |
+| 0x5000000 | the code | `.text`, at most 48 MiB |
+| 0x8000000 | data (`:ro 0`, and the main thread's thread-locals) | `.data`, then `.bss`; the context and the runtime's words at its end |
+| after it | the heap | the kernel's `brk` |
+| the kernel's | `mmap`, the stack | the kernel's |
+
+The statics get their addresses by ci's own allocation (`Static`, `Rodata`: slabs of at least 1 MiB), run at build time by
+`arbace.kernel.native.exe`. A program that prints an address prints ci's.
+
+### 27.3 The start
+
+`_start` is ours: it clears X15 (the templates' zero), sets RBX to the context (a static), maps the frames' arena (1 GiB,
+`MAP_NORESERVE`), and splits the kernel's stack: RSP stays where the kernel left it, for the runtime's own calls and a signal's
+frame, and the C stack begins 64 KiB lower, 8 MiB long as ci's. Then the unit's initializers run (`unit.init`, native
+functions as any other), `.rodata` is sealed, and the unit's entry is called as ci calls it:
+`__libc_start_main(main, argc, argv, 0, 0, 0)` with the kernel's own argv, environment and auxiliary vector, or `main` and
+then `exit_group` when the unit has no start. musl's own C does the rest: its TLS setup, its `exit`, its stdio.
+
+### 27.4 ci's natives
+
+ci replaces the functions of musl whose bodies are assembly. Each becomes a template of the same name, a native function with
+the callee's frame of §15, so a call of one is a call like any other: `__syscall0` to `__syscall6` and the cancellation
+point's (`syscall`), musl's atomics (`lock`ed operations, `xchg`), `__get_tp` (`%fs:0`, musl's own reading) and
+`__set_thread_area` (`arch_prctl`), the setjmp family, `sqrt`, `fabs`, the fenv natives over crt's two words (`FFlags`,
+`RoundMode`: two words of `.bss`, the x87 templates') and the SSE unit's own control word (P65), `__ci_fmt_fp` (answers -1: musl's own `fmt_fp` runs, by x87), the traps, `_init` and `_fini`.
+A native without a template is refused by name.
+
+### 27.5 What is refused, and by what rule
+
+The build walks what the program reaches: the start, `main`, the initializers, and from each function its calls and the
+functions whose address it takes. Every reached function is emitted; every reason why one cannot be is collected (the census,
+§27.8), and one reason is enough to write no executable. What nothing reaches is left out.
+
+Three checks stand behind the refusal, each on the finished file and not on the emitter's word:
+
+- every `ud2` of the code is a trap the emitter declared (an operation it refused leaves one it did not);
+- each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
+- the load segments the kernel will map are at the addresses the code holds as constants.
+
+### 27.6 Decisions (CR12-P60 to CR12-P69; none ruled)
+
+> **CR12-P60. The addresses.** (a) ci's own, kept in the ELF (as built); (b) the linker's, every address a relocation.
+> Recommended: (a). The bodies hold function and label addresses as constants, a program's output that prints an address stays
+> ci's, and the judge needs no exception. The price is a fixed layout: no static PIE.
+>
+> **CR12-P61. The frames.** (a) The emitter's convention: the context in RBX, integer slots at RSI, an arena of frames at R12,
+> C's memory on a second stack (as built); (b) System V's frames and registers. Recommended: (a) now, since every template
+> depends on it and it is proven; (b) belongs to a register allocator, a slice of its own.
+>
+> **CR12-P62. A function's address.** (a) ci's constant, with nothing there; a call through a pointer compares it with the
+> functions the program takes the address of and jumps to the match (as built); (b) a jump to the address itself, every
+> function with one convention for its arguments. Recommended: (a) for the pilot, as P39 and P42 (e) already do it. In (a) a
+> pointer that matches nothing is jumped to, so NULL faults as it does in gcc's code. (b) is needed for code that is not ours
+> to call a function: a signal handler.
+>
+> **CR12-P63. The natives.** (a) ci's names, each a template (as built); (b) musl's own x86-64 assembly through repr/asm.
+> Recommended: (a). musl's assembly expects System V's registers (P61); (b) follows P61 (b).
+>
+> **CR12-P64. No template.** (a) Refused at build by function and operation, for all that is reachable (as built); (b) a trap
+> at run time that names itself. Recommended: (a), the brief's.
+>
+> **CR12-P65. Where crt and the hardware differ** (§24.2: a result tiny before its rounding, two NaNs of one payload, an
+> operand the x87 does not support; an SSE operation's NaN). (a) The hardware's answer (as built); (b) crt's, written as
+> templates. Recommended: (a): it is what gcc's program gives, and P47 asks the same of crt. It follows that `<fenv.h>` reads
+> and sets both places: a flag is raised when crt's word or MXCSR has it, and `fesetround` turns both units, where ci's SSE
+> operations always round to nearest and raise nothing. The denormal operand's flag, which crt does not keep, is left out.
+>
+> **CR12-P66. setjmp.** (a) The frame's state in the jmp_buf: return address, slots, base, C stack pointer, and the three
+> areas' offsets packed in one word, five words in all, so `__builtin_setjmp`'s buffer holds it too (as built); (b) as ci, through an
+> unwinding. Recommended: (a). Every value is in memory at a call, so nothing else is live. `sigsetjmp` does not save the
+> signal mask, as ci's does not.
+>
+> **CR12-P67. Threads, processes and signal handlers.** (a) Refused by name for now: `__clone`, `fork`'s, and
+> `__restore_rt` (the address `sigaction` gives the kernel) have no template (as built); (b) built at once. Recommended: (a). A
+> thread needs its own context, arena and thread-locals; a handler needs P62 (b)'s entry.
+>
+> **CR12-P68. What is compiled.** (a) What the program reaches (as built); (b) every function of the unit. Recommended: (a):
+> smaller, and a refusal in code nothing calls does not matter. A static's initializer that takes a function's address
+> reaches it, whether or not the static is used.
+>
+> **CR12-P69. The arena.** (a) 1 GiB reserved, not committed; past it, or past the C stack's 8 MiB, the call's own test
+> faults (SIGSEGV), as ci's stack overflow does (as built); (b) grown on a fault. Recommended: (a).
+>
+> **CR12-P70. A wide result whose type the call does not name** (a call through a pointer, returns of several types). (a) Room
+> for the widest type among the functions the program takes the address of, each candidate copying by its own (as built); (b)
+> refused, as the image under Go steps. Recommended: (a).
+>
+> **CR12-P71. A division of more than 128 bits.** (a) The runtime's `rt.wdiv`, a bit at a time (as built); (b) Knuth's
+> algorithm D by `divq`. Recommended: (a) until a program's time asks for (b): its cost is the width squared.
+
+### 27.7 As built, and what ran
+
+`bin/core-kernel native-exe build UNIT OUT` writes the executable; `native-exe-sample` is its check
+(`bin/lib/core/native-exe`). All numbers are of 2026-12-22 on the loaded amd64 host (load average 24 to 30), so a time is a
+size of effect and not a benchmark.
+
+**Programs.** Status and output are ci's for a program that only writes, `puts`, `printf("hello...")` through musl, and seven of
+LIST8's eight: `20000112-1.c`, `fft.c`, `long-double-load.c`, `binary-trees.c` (with 14; with no argument both end by SIGSEGV),
+`c23-float-7a.c`, `bitint-122.c`, `atomic-gcc.c`. The eighth, `85_asm-outside-function.c`, is refused by name.
+
+**Against cf2g's executable** (the same node program through `bin/ci aot` and TamaGo's Go):
+
+| | Arbace's | cf2g's |
+|---|---|---|
+| hello, the file | 205488 bytes | 5594322 bytes |
+| hello, a run from the shell (200 runs, three times) | 0.9 to 1.5 ms | 10.6 to 11.1 ms |
+| hello, resident memory | 2060 KB | 16080 KB |
+| `fft.c`, three runs | 0.70 to 0.77 s | 0.55 to 0.66 s |
+| `binary-trees.c` 14, three runs | 1.3 to 1.6 s | 4.8 to 5.3 s |
+
+The program that only writes is 55640 bytes with musl's start. On `fft.c`'s float loops Go's compiler is the faster;
+why was not measured (P61's missing register allocator is the guess).
+
+**The fixture** `test/core/exe/ops.c` holds what an executable runs by the machine or its runtime where the image under Go
+steps: divisions of 200, 256 and 700 bits, copies past the inline size and overlapping, setjmp across frames, `goto *e`, a
+call with too many arguments, the bit builtins, the SSE flags and rounding directions. `ops.out` is gcc 15.2.0's output but for
+the line `overlap` (undefined in C, the evaluator's); the evaluator gives the same but for the line `floats` (P65). Six
+arguments pick a fault, each ending by the signal gcc's program ends by.
+
+**Existing fixtures** agree with the evaluator (`c-sample`, `native-sample` with ten arguments, `-agg`, `-big`, `-fenv`,
+`-fptr`, `-many`, `-null`, `-oob`, `-ro`, `-smem`, `-wcalls`, `-wheld`, `-wlstack`, `-wret`). Three differ from it as P65 says:
+`-x87u`, `-ldconv`, and `-ldrand` in its lines `tiny`, `unsupported` and `nans`. All three print what gcc 15.2.0's program
+prints at -O0 (the denormal operand's flag masked there; at -O2 gcc's own `compare` and `narrow` lines of `-ldrand` change).
+`-va`, `-shape`, `-wframes` and `-wlimbs` are refused (§27.8).
+
+**Controls**, each caught by name: a relocation off by one ("_start: the jump at 350 lands at 1 bytes past the entry of
+init.0") and refused operations left in the image ("main: 3 refused operations left in its code"), both by the finished
+file's check; a native taken out of the table, by the refusal; a wrong system call number, by the run (its first part,
+`divu200`, is missing: no static check knows the number a program passes). Six mutants of the runtime's rules are caught at
+the part that uses the rule: the direction of an overlapping copy, a long division's signs, longjmp's float slots, the flags
+and the rounding of the SSE unit, a division's fault.
+
+### 27.8 The census: what a whole program needs that no template has
+
+Static, over what each program reaches: the eight programs, the three above and the pilot's fixtures. No corpus was counted, so
+how often each class occurs is not established.
+
+| the class | where | what it takes |
+|---|---|---|
+| `_Float128`'s arithmetic and conversions | `native-wlimbs`, `native-wframes` | crt's software format as runtime routines, or compiled from C |
+| `__builtin_va_arg_pack` | `native-va`, `native-shape` | the caller's variadic area passed on |
+| machine code in the source (`mach.fetch`) | `85_asm-outside-function.c` | repr/asm's bytes placed as a function with System V's frame (P61 (b)) |
+| an unprototyped call whose argument is of another class | `native-wframes` (`kr`) | a trap at the call, since C leaves it undefined |
+| `__clone`, `fork`, `__restore_rt` | no program here | P67 |
+
+### 27.9 What is next
+
+A register allocator over the same templates (P61 (b)); an entry for a function's address the
+kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
+and the natives; then a static corpus census to order them.
+
 ## 28. The emission made fast (cr12-emit-1222), as built
 
 Built from ae98b476d. No template and no word changed: every image compared is the same bytes (§28.5). Times are of a shared
