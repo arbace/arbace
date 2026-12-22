@@ -15832,6 +15832,13 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   600`); a method of none (`shrink`: main refused by name, `sel`). The mutant (no `:recv`/`:method` written) fails the
   sample (main refused, `fn-ref`) and both controls.
 
+- **prim: package unsafe's builtins.** A call of goi's runtime `unsafe/Add`, `Slice`, `SliceData`, `String`,
+  `StringData`, `Sizeof`, `Alignof` or `Offsetof` (core.fn-ref {:prim ["go" "unsafe/NAME"]}, CR11-6 (a)) is the checker's
+  builtin call of NAME (`:unsafe true`), which goi's builder takes; Sizeof, Alignof and Offsetof of a type parameter's value
+  (not constant in a generic body) are made constant in each instance by goi's inst-tree. The 5 rows and 4 of §28.9's are
+  the evaluator's (probe). Controls: unsafe.String's length 4 made 2 (`he`), unsafe.Add's offset 1 made 3 (`l`), a runtime
+  name goi has not (`unsafe/SliceDatum`: main refused by name, `prim`). The mutant (the names not mapped) fails the sample.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
