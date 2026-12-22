@@ -21,6 +21,7 @@
 (def expressions
   '{add [T E E] sub [T E E] mul [T E E] div [T E E] rem [T E E] and [T E E] or [T E E] xor [T E E] shl [T E E] shr [T E E]
     neg [T E] not [T E] eq [T E E] ne [T E E] lt [T E E] le [T E E] gt [T E E] ge [T E E]
+    clz [T E] ctz [T E] popcnt [T E]
     cv [T E] wide [T E] join [E E] hi [E] lo [E] if [E E E]
     ld [T E] atomic-load [T O E] rmw [A T O E E] cas [T O E E E] reserve-load [T O E] reserve-store [T O E E]})
 (def statements
@@ -46,9 +47,16 @@
           n (fn [^BigInteger x]
               (let [i (.longValue x)] (if (< -1 i (long (first (types t)))) (int i) (refuse :shift w " of a " t " by " i))))]
       (case w
-        add (norm t (.add a b)) sub (norm t (.subtract a b)) mul (norm t (.multiply a b)) and (norm t (.and a b)) or (norm t (.or a b))
+        add (norm t (.add a b)) sub (norm t (.subtract a b)) mul (norm t (.multiply a b))
+        ;; by 0, and the least number by -1, it has no meaning, so none is given
+        (div rem) (when-not (or (zero? (.signum b)) (and (second (types t)) (= b (biginteger -1)) (= (norm t a) (norm t (.negate a))) (neg? (.signum a))))
+                    (norm t (if (= w 'div) (.divide a b) (.remainder a b))))
+        and (norm t (.and a b)) or (norm t (.or a b))
         xor (norm t (.xor a b)) shl (norm t (.shiftLeft a (n b))) shr (norm t (.shiftRight a (n b))) neg (norm t (.negate a))
-        not (norm t (.not a)) cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
+        not (norm t (.not a)) popcnt (.bitCount (.mod a (.shiftLeft BigInteger/ONE (int (first (types t))))))
+        clz (- (long (first (types t))) (.bitLength (.mod a (.shiftLeft BigInteger/ONE (int (first (types t)))))))
+        ctz (min (long (first (types t))) (let [z (.getLowestSetBit a)] (if (neg? z) 64 z)))
+        cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
         le (bit (not (pos? (.compareTo a b)))) gt (bit (pos? (.compareTo a b))) ge (bit (not (neg? (.compareTo a b)))) nil))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -81,6 +89,7 @@
 (def ^:private ^:dynamic *t* nil)
 (def ^:private ^:dynamic *temps* nil)
 (def ^:private ^:dynamic *next* "The next instruction's address, or its name while it is not known." 'next)
+(def ^:private ^:dynamic *pc* "The instruction's address, the same." 'pc)
 (def ^:dynamic *mutant* "A deliberate fault (the controls'), a keyword, or nil." nil)
 (defn- fresh [] (list 'tmp (dec (long (swap! *temps* inc)))))
 
@@ -168,7 +177,7 @@
   (cond
     (integer? e) (norm 'i64 e)
     (symbol? e) (if (and ('#{pc next} e) (not (contains? env e)))
-                  e
+                  (if (= e 'pc) *pc* *next*)
                   (let [v (look env e)] (if (and (map? v) (contains? v :loc)) (read-place (:loc v)) v)))
     (seq? e)
     (let [h (get env (first e) (first e)) args (rest e)]
@@ -240,6 +249,7 @@
           want (case h
                  (add sub mul div rem and or xor neg not eq ne lt le gt ge) (repeat t)
                  (shl shr) [t false]
+                 (clz ctz popcnt) (if t (refuse :width "no " h " of 128 bits") [false])
                  (cv wide) [false]
                  (hi lo) [true]
                  join [false false]
@@ -276,18 +286,20 @@
 
 (defn instance
   "What the instruction INSN with the operands OPS and the modifiers MODS does: its row's statements, the operands, definitions and
-  numbers in place. AT: {:pc N :next N}, the addresses of it and of what follows it, where they are known."
+  numbers in place. AT: {:pc N :next N}, the addresses of it and of what follows it, where they are known. An operand :target is an address
+  whole: a register that is the next instruction's address (RIP) beside it stands for nothing, 0."
   ([t insn ops] (instance t insn ops nil nil))
   ([t insn ops mods at]
    (let [rs (or (get (:rows t) insn) (refuse :meaning insn " has no row in " (:isa t) "'s table"))
-         mods (set mods)
+         mods (set (map (comp symbol name) mods))
+         ops (if (some #{:target} ops) (mapv #(when-not (= :next (get (:views t) %)) %) ops) ops)
          r (some (fn [r] (when (= mods (:mods r)) (when-let [env (matches t (:ops r) ops)] [r env]))) rs)]
      (when-not r
        (if (some #(= mods (:mods %)) rs)
          (refuse :meaning insn " has no row for the operands " (k/pr-data (vec ops)))
          (refuse :meaning insn " has no row with the modifiers " (k/pr-data (vec (sort mods))))))
-     (binding [*t* t *temps* (atom 0) *next* (or (:next at) 'next)]
-       (let [ss (stmts (merge (:params (first r)) (second r) (when (:pc at) {'pc (:pc at)}) (when (:next at) {'next (:next at)}))
+     (binding [*t* t *temps* (atom 0) *next* (or (:next at) 'next) *pc* (or (:pc at) 'pc)]
+       (let [ss (stmts (merge (:params (first r)) (second r))
                        (:body (first r)))
              ts (atom #{})]
          (run! #(widths! ts %) ss)
@@ -343,10 +355,26 @@
 
 (def ^:private two128 (.shiftLeft BigInteger/ONE 128))
 (defn- unsigned "A 64-bit number's bits, not negative." ^BigInteger [v] (.mod (biginteger v) (.shiftLeft BigInteger/ONE 64)))
-(defn- wide-fold [w a b]
-  (let [a (biginteger a) b (biginteger (or b 0)) n #(.intValue b)]
+(defn- wide-fold [w t a b]
+  (let [as (fn [v] (let [v (biginteger v)] (if (and (second (types t)) (.testBit v 127)) (.subtract v two128) v)))
+        a (as a) b (if ('#{shl shr} w) (biginteger b) (as (or b 0))) n #(.intValue b)]
     (.mod ^BigInteger (case w add (.add a b) sub (.subtract a b) mul (.multiply a b) and (.and a b) or (.or a b) xor (.xor a b)
-                            shl (.shiftLeft a (n)) shr (.shiftRight a (n)) not (.not a) neg (.negate a) (refuse :run "no " w " of 128 bits")) two128)))
+                            shl (.shiftLeft a (n)) shr (.shiftRight a (n)) not (.not a) neg (.negate a) div (.divide a b) rem (.remainder a b)
+                            (refuse :run "no " w " of 128 bits")) two128)))
+
+(defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
+  (if-let [m (:bytes st)]
+    (let [w (long (first (types t)))
+          v (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (or (get m (+ (long p) (long i))) (refuse :run "no byte at " (+ (long p) (long i)))))))
+                    BigInteger/ZERO (range (dec (quot w 8)) -1 -1))]
+      (if (= w 128) v (norm t v)))
+    (get-in st [:mem p])))
+(defn- store "V written there." [st t p v]
+  (if (:bytes st)
+    (let [v (biginteger v)]
+      (reduce (fn [st i] (assoc-in st [:bytes (+ (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
+              st (range (quot (long (first (types t))) 8))))
+    (assoc-in st [:mem p] (norm t v))))
 
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. A cell with no
@@ -354,7 +382,7 @@
   [ss s]
   (let [before s
         ev (fn ev [st e]
-             (cond (integer? e) e
+             (cond (or (integer? e) (keyword? e)) e
                    (symbol? e) (get before e)
                    :else
                    (let [[h a b c] e]
@@ -365,20 +393,26 @@
                        join (.add (.shiftLeft (unsigned (ev st a)) 64) (unsigned (ev st b)))
                        lo (.longValue (biginteger (ev st a)))
                        hi (.longValue (.shiftRight (biginteger (ev st a)) 64))
-                       ld (get-in st [:mem (ev st b)])
+                       ld (fetch st a (ev st b))
                        (if (= 128 (first (types a)))
-                         (wide-fold h (ev st b) (when c (ev st c)))
+                         (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
         step (fn step [st s]
                (let [[h a b c d] s]
                  (if (or (:trap st) (:goes st)) st
                      (case h
                        set (assoc st a (ev st b))
-                       let (assoc-in st [:tmp (second a)] (ev st b))
+                       let (let [[w x t _ p n m] (when (seq? b) b)]
+                             (case w
+                               rmw (let [old (fetch st t (ev st p))]
+                                     (assoc-in (store st t (ev st p) (if (= x 'xchg) (ev st n) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
+                               cas (let [[_ t _ p e n] b old (fetch st t (ev st p))]
+                                     (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
+                               (assoc-in st [:tmp (second a)] (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
                                  v (.or (.andNot old m) (.and (.shiftLeft (unsigned (ev st d)) (int b)) m))]
                              (assoc st a (if (instance? Long (get st a)) (.longValue v) v)))
-                       st (assoc-in st [:mem (ev st b)] (norm a (ev st c)))
+                       st (store st a (ev st b) (ev st c))
                        undef (reduce #(assoc %1 %2 :undefined) st (rest s))
                        when (if (zero? (long (ev st a))) st (reduce step st (nnext s)))
                        while (loop [st st] (if (zero? (long (ev st a))) st (recur (reduce step st (nnext s)))))
