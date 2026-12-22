@@ -747,6 +747,16 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
 
+(def ^:private va-offsets
+  "x86-64's va_list's gp_offset 48 and fp_offset 176 as one u64 (after-tag 276): every register used up, so SysV's va_arg takes the
+  overflow path, the cursor ci's va_start sets."
+  (bit-or 48 (bit-shift-left 176 32)))
+
+(defn- va-cursor
+  "The address of a va_list's cursor, its tag's overflow_arg_area, given the tag's address node (after-tag 276)."
+  [a]
+  (list 'adds a '(i 8) 1))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; The function's state
 
@@ -929,7 +939,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands)
+(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands effects?)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -1818,9 +1828,9 @@
                     :else
                     {:k (kind t) :t t :n (const-node (:v r) t (or (:ld r) (:dec r)))}))
             byte-string (string-node f t)
+            ;; after-tag 276: the cursor is the tag's overflow_arg_area, at its decayed address + 8 (SPEC §7.9)
             va-arg (let [[ap tf] args
-                         apl (place ap)
-                         aa (if (= :mem (:mode apl)) (:a apl) (refuse :builder "va_arg of a register place"))
+                         aa (va-cursor (:n (ex-as ap :i)))
                          vs (var-size? t)
                          slot {:k :i :t t :n (list 'vaarg aa (cond vs 8 (= :m (kind t)) (size-of t) :else (max 8 (size-of t))))}]
                      ;; a type of variable size arrives by reference (arg-node, CS106)
@@ -2253,13 +2263,21 @@
       ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
       ;; condition with no value is left to the call, as before
       "__builtin_choose_expr" (when-let [a (first (folded-operands (cons (symbol nm) args)))] (conv (ex a) t))
+      ;; after-tag 276 (SPEC §7.9): va_list is x86-64's struct __va_list_tag[1] (the checker's va-list-forms); each builtin takes
+      ;; the operand's decayed value, the tag's address A. va_start: gp_offset 48 and fp_offset 176 at A (one u64: every register
+      ;; used up, SysV's overflow path), the first variadic slot at A+8 (overflow_arg_area, ci's cursor); A evaluated once
       ("__builtin_va_start" "__builtin_c23_va_start")
-      (let [pl (place (first args))
-            _ (when-not (= :mem (:mode pl)) (refuse :builder "va_start of a register place"))]
-        {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) (rest (rest args))) (list 'vastart (:a pl)))})
+      (let [ap (first args)
+            x (ex-as ap :i)
+            [pre a] (if (effects? ap) (let [s (temp-i)] [[(list 'ei (list 'is s (:n x)))] (list 'il s)]) [[] (:n x)])]
+        {:k :v :t chk/t-void
+         :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
+                                            [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
+                          (list 'vastart (va-cursor a)))})
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
-      "__builtin_va_copy" (let [d (place (first args)) s (conv (ex (second args)) chk/t-ulong)]
-                            {:k :v :t chk/t-void :n (list 'ei (list 'st "u64" (:a d) (:n s)))})
+      ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
+      "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
+                            {:k :v :t chk/t-void :n (list 'ei (list 'copy (:n d) (:n s) 24))})
       "__builtin_classify_type"
       (let [at (chk/decay (unq (:t (res-of (first args)))))
             at (under at)]
