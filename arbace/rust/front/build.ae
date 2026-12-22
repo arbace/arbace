@@ -31,7 +31,7 @@
     (build-body DEF OPTS)    within collect/with-crate: a body map of MIR forms (:name :kind :args :ret :locals :scopes
                              :debug :blocks); OPTS {:overflow-checks bool :edition N}"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.mir :as mir] [arbace.string :as str]
-            [arbace.rust.front.types :as types] [arbace.rust.front.unsafety :as unsafety]))
+            [arbace.rust.front.types :as types] [arbace.rust.front.unsafety :as unsafety] [arbace.rust.front.mutability :as mutability]))
 
 (set! *warn-on-reflection* true)
 
@@ -4061,6 +4061,18 @@
           (let [what (str (:code m) ": " (:words m) " --> " (span-at (:span m)))]
             (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code m)))}))))))))
 
+(defn- check-mutability!
+  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594): within a run with no record, THIR (a function's or a closure's body, with
+  its PARAMS' patterns) of one of the program's own bodies (*unsafety-unit* bound): the first place borrowed mutably or
+  assigned that rustc's borrow checker finds not mutable (arbace.rust.front.mutability) refuses the body with rustc's code,
+  words and place, {:refused :e0596} or {:refused :e0594}, which build-run raises to the program's refusal; a record's run and
+  the library's bodies are not checked"
+  [thir params]
+  (when (and *refuse-unresolved* *unsafety-unit*)
+    (when-let [e (first (mutability/check thir params))]
+      (let [what (str (:code e) ": " (:words e) " --> " (span-at (:span e)))]
+        (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))}))))))
+
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
   scope (the region tree's var_parent none: they live as long as the value)"
@@ -4254,6 +4266,8 @@
             ;; queue 827: the unsafety check, a fn in its signature's context, a closure in its owner's at the closure
             (check-types! thir-body (when-not co ret))
             (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
+            ;; item 312: the mutability of the places borrowed mutably or assigned (rustc's borrowck, E0596 and E0594)
+            (check-mutability! thir-body params)
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
             (let [call-site [(:hir-id body-expr) :call-site]
