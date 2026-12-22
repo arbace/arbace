@@ -53,6 +53,12 @@
    "promote-width" "a place read and written at two widths made two slots"
    "promote-unset" "a place that may be read before it is written made a slot"
    "promote-wrap" "a slot given a store's value unwrapped"
+   "sret-frame" "a call's result taken not to name the frame it is written into"
+   "result-place" "a place where a call may write its result made a slot"
+   "result-address" "the address of a call's result taken never to leave its call"
+   "promote-setjmp" "a function that calls setjmp promoted, its regions passed over unseen"
+   "promote-memparam" "a function with a parameter in memory or a varargs area promoted"
+   "cse-fenv" "a call taken to end only the shared values that load"
    "cse-slot" "a shared value kept when a slot it reads is written"
    "cse-home" "a slot read for a value it held before it was written again"
    "cse-store" "a shared load kept over a store"
@@ -788,19 +794,29 @@
                          [body _] (flow-region m (rs 2) (if (zero? (lng (:post (:attrs t)))) ec e0))]
                      [(assoc t :regions [cnd step body]) e0])
           scf.switch (let [e0 (base env) [r _] (flow-region m (rs 0) e0)] [(assoc t :regions [r]) e0])
-          ;; an operation with regions this walk does not know: nothing carried into it, nothing kept after it
+          ;; an operation with regions this walk does not know: flow-command refuses its command
           [t top])))))
+
+(def ^:private walked-regions "The operations whose regions flow walks." '#{scf.and scf.or scf.elvis scf.if scf.scope scf.seq scf.stmt-expr scf.loop scf.switch})
 
 (defn- flow-region [m r env]
   (let [[roots env] (reduce (fn [[out env] t] (let [[x e] (flow m t env)] [(conj out x) e])) [[] env] (:roots r))
         [y env] (if (:yield r) (flow m (:yield r) env) [nil env])]
     [(assoc r :roots roots :yield y) env]))
 
-(defn- flow-command "A command's region walked by m from the state env." [cmd m env]
+(defn- flow-command
+  "A command's region walked by m from the state env; nil (counted: the pass leaves the command) when an operation in it has
+  regions the walk does not know."
+  [cmd m env]
   (let [ns (region-nodes (:region cmd))]
-    (binding [*refs* {:all (label-refs ns)
-                      :computed (and (some #(= 'cf.indirect-br (:name %)) ns) (not (mutant? "direct-only")))}]
-      (first (flow-region m (:region cmd) env)))))
+    (if-let [t (when-not (mutant? "promote-setjmp") (some #(when (and (seq (:regions %)) (not (walked-regions (:name %)))) %) ns))]
+      (do (did! [:not-walked (str "a region of " (:name t))]) nil)
+      (binding [*refs* {:all (label-refs ns)
+                        :computed (and (some #(= 'cf.indirect-br (:name %)) ns) (not (mutant? "direct-only")))}]
+        (first (flow-region m (:region cmd) env))))))
+
+(defn- walked "The command with its region walked by m, or as it is." [cmd m env]
+  (if-let [r (flow-command cmd m env)] (assoc cmd :region r) cmd))
 
 (defn- reentered? "Whether a command calls setjmp (counted: the pass skips it)." [cmd]
   (when (:reentry (all-facts (region-trees (:region cmd)))) (did! :reentry-skipped) true))
@@ -825,7 +841,7 @@
              [t (kill env (written (own-facts t)))])))})
 
 (defn- forward-pass [cmd]
-  (if (reentered? cmd) cmd (assoc cmd :region (flow-command cmd forwarding {}))))
+  (if (reentered? cmd) cmd (walked cmd forwarding {})))
 
 (defn- inside? [off size frame] (and off (<= 0 (long off)) (<= (+ (long off) (long size)) (long frame))))
 
@@ -840,23 +856,65 @@
         out
         (recur (rest ts) (into out (keep #(when (:write (access %)) (place %))) (nodes t)))))))
 
+;; what names a function's frame (SPEC §34.9's list): an operation whose value is the frame's or that works on its stack (the
+;; fact :frame: flat.frame, the variadic area, the stack's allocations), a call whose result the callee writes there, and, of the
+;; function itself, a parameter or a variadic area in memory, which its entry writes
+
+(defn- result-at "The offset in the caller's frame a call's result is written at, nil when it returns none in memory." [t]
+  (when-not (mutant? "sret-frame")
+    (when-let [[on off] (:sret (:attrs t))] (when-not (zero? (lng on)) (lng off)))))
+
+(defn- names-frame? [t] (boolean (or (contains? (own-facts t) :frame) (result-at t))))
+
+(defn- entry-writes-frame? [{:keys [variadic params]}]
+  (and (or (not= 0 (lng (or variadic 0))) (boolean (some #(not= :slot (first %)) params))) (not (mutant? "promote-memparam"))))
+
+(defn- result-of "[OFFSET ADDED] of an address in a call's result: the result plus constants, not before it." [t]
+  (let [[b off] (plus t)] (when-let [o (result-at b)] (when-not (neg? (long off)) [o off]))))
+
+(defn- kept-results
+  "How many calls' results in the frame are read there and nowhere else: by a plain access inside the frame, by a copy of a known
+  size (an argument passed by value, an aggregate returned or assigned), or not at all. Of any other the address is in hand."
+  [r size]
+  (let [n (volatile! 0)
+        take! (fn [t] (when (result-of t) (vswap! n inc)))
+        see (fn see [t]
+              (let [in (:in t) as (:attrs t)]
+                (cond
+                  (access t) (when-let [[o off] (result-of (first in))]
+                               (when (inside? (unchecked-add (long o) (long off)) (:size (access t)) size) (vswap! n inc)))
+                  (and (= 'core.return (:name t)) (contains? as :size)) (take! (first in))
+                  (= 'copy (first (:row t))) (take! (second in))
+                  (:args as) (doseq [[a x] (map vector (remove #(= :pack %) (:args as)) (if (contains? as :fn) in (rest in)))]
+                               (when (vector? a) (take! x)))
+                  :else nil)))
+        regions (fn regions [r]
+                  (doseq [t (:roots r)] (when (result-at t) (vswap! n inc)))
+                  (doseq [t (region-trees r) x (tree-seq #(seq (:in %)) :in t)] (see x) (run! #(when % (regions %)) (:regions x))))]
+    (regions r)
+    @n))
+
 (defn- promote-pass [cmd]
-  (let [{:keys [frame variadic params]} (:attrs cmd) size (lng (or frame 0)) r (:region cmd)]
-    (if (or (zero? size) (reentered? cmd))
+  (let [{:keys [frame]} (:attrs cmd) size (lng (or frame 0)) r (:region cmd)]
+    (if (or (zero? size) (and (reentered? cmd) (not (#{"promote-setjmp" "walk-alone"} *mutant*))))
       cmd
       (let [ns (vec (region-nodes r))
             place (fn [t] (when-let [{:keys [address size cls]} (access t)] (when-let [o (frame-address address)] [o size cls])))
             direct (filter place ns)
-            frames (count (filter #(contains? (own-facts %) :frame) ns))
-            escapes? (or (not= frames (count direct)) (not-every? #(let [[o n] (place %)] (inside? o n size)) direct))]
+            results (vec (keep result-at ns))
+            ;; from its first byte on, a call may write a result: how far, the unit does not say
+            free (if (or (empty? results) (mutant? "result-place")) size (reduce min results))
+            named (count (filter names-frame? ns))
+            escapes? (or (not= named (+ (count direct) (if (mutant? "result-address") (count results) (long (kept-results r size))))) (not-every? #(let [[o n] (place %)] (inside? o n size)) direct))]
         (cond
-          (or (not= 0 (lng (or variadic 0))) (some #(not= :slot (first %)) params)) (do (did! [:not-promoted "a varargs area or a parameter in memory"]) cmd)
+          (entry-writes-frame? (:attrs cmd)) (do (did! [:not-promoted "a varargs area or a parameter in memory"]) cmd)
           (and escapes? (not (mutant? "promote-escape"))) (do (did! [:not-promoted "its frame's address escapes"]) cmd)
           :else
           (let [ps (set (map place direct))
                 clash (set (for [[o n :as p] ps [o2 n2 :as q] ps :when (and (not= p q) (< (long o) (+ (long o2) (long n2))) (< (long o2) (+ (long o) (long n))))] p))
+                past (set (filter (fn [[o n]] (> (+ (long o) (long n)) (long free))) ps))
                 unset (volatile! #{})
-                _ (flow-command cmd
+                seen (flow-command cmd
                                 {:kill (fn [env _] env) :meet (fn [a b] (into #{} (filter b) a)) :top (first-stores r place)
                                  :op (fn [t env]
                                        (let [p (place t)]
@@ -864,7 +922,7 @@
                                                (:write (access t)) [t (conj env p)]
                                                :else (do (when-not (env p) (vswap! unset conj p)) [t env]))))}
                                 #{})
-                ok (remove #(or (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
+                ok (remove #(or (nil? seen) (past %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
                 [slots ni nf] (reduce (fn [[m ni nf] [_ _ cls :as p]]
                                         (if (= :i cls) [(assoc m p [:i ni]) (inc (long ni)) nf] [(assoc m p [:f nf]) ni (inc (long nf))]))
                                       [{} (lng (:ni (:attrs cmd))) (lng (:nf (:attrs cmd)))] ok)
@@ -883,8 +941,9 @@
                                                         (if (or (= "f32" ty) (= #{ty} (stored (place t)))) x (wrap-to (if (= "b" ty) "u8" ty) x)))))
                                                   t))]
                                   (cond-> (assoc r :roots (mapv #(post f %) (:roots r))) (:yield r) (update :yield #(post f %)))))
-                left? (some #(contains? (own-facts %) :frame) (region-nodes r2))]
+                left? (some names-frame? (region-nodes r2))]
             (when (seq clash) (did! [:not-promoted "a place read or written at two widths"] (count clash)))
+            (when (seq past) (did! [:not-promoted "a place where a call may write its result"] (count past)))
             (when (seq @unset) (did! [:not-promoted "a place that may be read before it is written"] (count @unset)))
             (did! :promoted (count slots))
             (when-not left? (did! :frames-gone))
@@ -927,7 +986,7 @@
       (reduce-kv
         (fn [m k {:keys [facts loads any home]}]
           (cond (or (some slots facts)
-                    (and call? (or (:rd-mem facts) (:fenv facts)))
+                    (and call? (or (:rd-mem facts) (and (:fenv facts) (not (mutant? "cse-fenv")))))
                     (and mem? (:rd-mem facts) (or any (nil? at) (some #(overlap? at %) loads))))
                 (dissoc m k)
                 (and home (contains? fs (into [:wr] home)) (not (mutant? "cse-home"))) (update m k dissoc :home)
@@ -968,7 +1027,7 @@
                           (assoc env ['flat.load {:ty (:ty (:attrs t))} [(expr-key (:address a))]]
                                  {:id (:id t) :facts (conj (facts (:address a)) :rd-mem) :any false :loads [(address-key t)]})
                           :else env)]))}
-          r (flow-command cmd m {})
+          r (or (flow-command cmd m {}) (:region cmd))
           keep-value (fn [t] (if-let [s (@marks (:id t))] (mk-store s t nil) t))
           r (if (empty? @marks) r (cond-> (assoc r :roots (mapv #(post keep-value %) (:roots r))) (:yield r) (update :yield #(post keep-value %))))
           [ni nf] @n]
@@ -1364,6 +1423,17 @@
     (when (seq (:problems u)) (refuse path ": " (first (:problems u))))
     u))
 
+(defn- func-names [u]
+  (into {} (for [o (:forms u) :when (= 'core.func (k/op-name o)) :let [as (:attrs (k/op-opts o))]] [(lng (:fn as)) (nm (:sym_name as))])))
+
+(defn- result-at-0
+  "The unit with every call's result in the function f written at its frame's first byte, a named value's place there (as a crop
+  that gives a result no temporary of its own does): frame-sample's control."
+  [u f]
+  (let [names (func-names u)
+        w (fn w [x] (cond (map? x) (into {} (map (fn [[a b]] [a (if (= :sret a) [1 0] (w b))]) x)) (vector? x) (mapv w x) (seq? x) (apply list (map w x)) :else x))]
+    (update u :forms (fn [os] (mapv #(if (and (= 'core.code (k/op-name %)) (= f (names (lng (:fn (:attrs (k/op-opts %))))))) (w %) %) os)))))
+
 (defn check
   "[[NAME OK DETAIL] ...]: the light checks (no program run)."
   [root]
@@ -1379,7 +1449,18 @@
                            [v st] (run-passes u pipeline true)]
                        [[(str f " through no pass") (= text (k/print-unit (assoc same :header (:header u)))) "its text byte for byte"]
                         [(str f " passed") true (summary st)]])]
-             row)))))
+             row)
+           ;; P4 left out alone: the walk still refuses dc.prompt's region
+           (let [[_ st] (binding [*mutant* "walk-alone"] (step (read-unit! (str dir "rv-setjmp.core")) ["promote"]))]
+             [["rv-setjmp's setjmp left by the walk alone" (contains? st [:not-walked "a region of dc.prompt"]) (str (get st [:not-walked "a region of dc.prompt"] 0) " commands")]])
+           (let [u (first (run-passes (read-unit! (str dir "frame-sample.core")) pipeline))
+                 names (func-names u)]
+             (for [o (:forms u) :when (= 'core.code (k/op-name o))
+                   :let [as (:attrs (k/op-opts o)) f (names (lng (:fn as))) size (lng (or (:frame as) 0)) [_ want] (re-find #"^(kept|gone)_\w+$" (str f))]
+                   :when want]
+               [(str "the frame of " f) (= (= "kept" want) (pos? size))
+                (str size " bytes" (when (= "kept_beside" f)
+                                     (str ", " (count (filter #(= 'flat.frame %) (tree-seq coll? seq o))) " addresses of it left")))]))))))
 
 (defn- opt [more k] (some (fn [[a b]] (when (= k a) b)) (partition 2 1 more)))
 (defn- names-of [more] (if-let [l (let [l (opt more "--passes")] (when-not (= "all" l) l))] (vec (remove str/blank? (str/split l #","))) pipeline))
@@ -1389,7 +1470,8 @@
     (when (and m (not (mutants m))) (refuse "no mutant " m))
     (binding [*defs* (when root (read-defs root)) *mutant* m]
       (case cmd
-        "run" (let [t0 (System/nanoTime) [u st] (run-passes (read-unit! a) (names-of more))]
+        "run" (let [t0 (System/nanoTime) u (read-unit! a) u (if-let [f (opt more "--result-at")] (result-at-0 u f) u)
+                    [u st] (if (= "none" (opt more "--passes")) [u {}] (run-passes u (names-of more)))]
                 (spit b (k/print-unit u))
                 (println (str "core.kernel passes: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
         "run-list" (doseq [l (str/split-lines (slurp b)) :let [id (first (str/split l #"\t"))] :when (not (str/blank? id))]
