@@ -3802,7 +3802,7 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 > (b) a table looked up by `sigaction`'s wrapper. Recommended: (a): the pointer C holds is the one the kernel calls, and `sigaction` reads back the same.
 >
 > **CR12-P87. C's atomics beside threads and handlers.** (a) Refused without `--no-atomics` (as built); (b) marks from arbace.c.build
-> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes. Built as (b), not ruled: §31.
+> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes. Built as (b): §31; ruled (b), the user, 2026-12-22.
 >
 > **CR12-P88. The thread-locals' addresses.** (a) On a page of their own, a thread's by its context (as built); (b) ci's. Recommended: (a).
 >

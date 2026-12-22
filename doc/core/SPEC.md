@@ -1022,6 +1022,9 @@ holds none, so the checked mode CRS9 (b) describes has nothing to check yet. It 
 (LLVM IR's, CR5): the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it
 (Q3).
 
+*Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
+checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
+
 ### 12.5 The compiler (slice 3, `arbace.kernel.flatc`)
 
 cf2g translates the node program's expression trees; the flat dialect holds the same trees as SSA values used once in ci's
@@ -23983,16 +23986,15 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
   98 s. That bounds the cold sum of the 7 steps at about 9.6 min. ESTIMATED: 2-3 min, since each is a sample of seconds in
   its report. The steps run as one chain (core-samples), and each is skipped when its key passed.
 
-### 37.2 Decisions (built as recommended, not ruled)
+### 37.2 Decisions (CS1 and CS2 ruled as recommended, the user, 2026-12-22; the others built as recommended, not ruled)
 
-**DECISION CS1: the tiers.** Every tier above is a recommendation; the user rules. The seven light samples go to :essential,
-in a commit of their own that can be left out. Everything above a minute or two goes to :full (the night), and the C
+**DECISION CS1: the tiers.** The seven light samples go to :essential (ruled, the user, 2026-12-22). Everything above a minute or two goes to :full (the night), and the C
 corpora on the evaluator go to :weekly.
 
 **DECISION CS2: the essential core steps are plain :essential.** The other way, `:essential-when-changed`, is refused for
 them: gate.crops requires it to name the step's own crop, and these are :shared. So the claude-md step holds CLAUDE.md's
-list of the essential gate's core to the table, and CLAUDE.md must name the seven. CLAUDE.md is the user's to edit; the
-line is in the branch's report. doc/LAYOUT.md's copy of the list follows.
+list of the essential gate's core to the table, and CLAUDE.md names the seven (by the user's word, 2026-12-22). doc/LAYOUT.md's
+copy of the list follows.
 
 **DECISION CS3: the worlds in core-bound.** CR8-M20 recommends (a): one step for all the worlds, since one build serves
 them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
