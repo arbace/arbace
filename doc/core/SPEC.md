@@ -17074,8 +17074,9 @@ host's to count (§31.6). The essential slice's block in the new shape (CR11-P-D
 ### 31.4 The classes left to pyi
 
 (Until py-own-1222: §31.8 exports what these instructions read, and `trace` is the one class left,
-test/core/kernel/python-fallback-classes.txt. The table is why the change of pyi was needed.) Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
-printed Go, .tmp/core-python/mod/py):
+test/core/kernel/python-fallback-classes.txt. The table is why the change of pyi was needed.) Each instruction below stays on
+pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's printed Go,
+.tmp/core-python/mod/py):
 
 | instruction | AOT corpus | what pyi's instruction reads |
 |---|---|---|
