@@ -15786,10 +15786,15 @@ not on the evaluator alone, status 125, its stderr `coreocaml: CORE_OCAML_FIBERS
 core's fibers are for runs on the evaluator alone`, where WHAT is
 - `a program of compiled units`: compiled.ae's `Main`, before anything runs (MC-10 (a)'s programs call oi's primitives);
 - `unit NAME left to oi`: twin.ae's `compile` (oi.TwinCompile) when it leaves a unit to oi's compiler (not listed, refused by
-  the lowering or the evaluator, unread), after its `oi NAME ...` log line.
+  the lowering or the evaluator, unread), after its `oi NAME ...` log line;
+- `no units list (CORE_OCAML_UNITS)`: twin.ae's `TwinDriver`, which oi's driver as bin/lib/core/ocaml-build links it (oicore)
+  calls at its start: its units reach the evaluator through the list alone, so with none every unit is oi's compiler's and the
+  switch would reach nothing (leftovers-1222 row 15).
 
-A run with no `CORE_OCAML_UNITS` is not refused: the evaluator taken directly (tools/boundrun's duo calls `coreocaml.Load`, §36)
-is on the evaluator alone with no list, and a driver with neither list nor compiled units never reaches the effects' names.
+A driver that takes the evaluator itself is not refused with no `CORE_OCAML_UNITS`: tools/boundrun's duo calls `coreocaml.Load`
+(§36), on the evaluator alone with no list, and does not call `TwinDriver`. *Choice (leftovers-1222 row 15's, not ruled): refuse
+oicore's run, not say so on stderr*: a line would change what a judge compares, and a run that names the switch and evaluates
+nothing is a caller's mistake; the driver says it, not coreocaml's init, which cannot tell boundrun's modes apart (below).
 Judged by `ocaml-o24-sample`'s rows `left-to-oi` (o24's row, its unit left out of the list) and `compiled` (ocaml_o24.ae
 compiled by bin/lib/core/managed-ocaml, its run without the switch ocaml_o24.out's first), each refused by name, and each let
 through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both failing first on the merge's own builds (below).
@@ -15819,6 +15824,9 @@ through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both fail
 - **Not done:** a line when the switch is set and the run is on oi's fibers alone. coreocaml's init in a driver with no units list cannot
   tell whether the run will take the evaluator (boundrun's duo in its core mode) or not (its composed mode, its fallback
   controls), and a line on stderr would break duo.expect's composed mode under the switch. The judge's duo line now names its core mode alone as the core's.
+  oi's driver (oicore) tells it itself since leftovers-1222 row 15 (`TwinDriver`, above), judged by `ocaml-o24-sample`'s row
+  `no-units` (o24's row with the switch and no list: refused by name; let through by `CORE_OCAML_FX_CONTROL=mixed`); boundrun's
+  composed mode and its fallback controls stay silent under the switch.
 
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
