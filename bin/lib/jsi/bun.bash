@@ -4,6 +4,8 @@
 # keyed by its forms and js's, so that jsi's own build (bin/jsi build) never compiles the Bun host; and the check of the Bun
 # samples. Sourced by bin/jsi with its root and the verb's arguments; corpora.bash and tools.bash sourced first.
 #
+#   bun build                        the driver built when its key changed (bun_build), its path printed (the gate's
+#                                    jsi-bun-build: the checks that run the driver find it built, 2026-12-17)
 #   bun run [--mount GUEST=HOST[:ro]|GUEST=:tmp]... [--cwd GUEST] [--conditions NAME]... [--layer DIR] FILE [ARG...]
 #                                    one run of the driver (its usage: go/arbace/jsi/bun's header); without --mount FILE's
 #                                    directory is mounted at /app
@@ -57,7 +59,7 @@ bun_dir=$root/.tmp/jsi/bun
 
 bun_exe() { echo "${JSI_BUN_EXE:-$bun_dir/bun}"; }
 
-bun_usage() { sed -n '7,43p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+bun_usage() { sed -n '7,45p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # bun_key: the SHA-256 of the driver's forms, js's (the Bun host among them, and since JS11.4i the page world's WebAssembly API
 # with wai, arbace/wai, which it links) and Go's VERSION; and js/bun, the TypeScript the driver embeds: bun:test's (JS10.2)
@@ -462,6 +464,7 @@ bun_main() {
   case ${1:-} in
     --check) shift; bun_check "$@"; return ;;
     --go-test) shift; bun_gotest; return ;;
+    build) shift; [ $# = 0 ] || bun_usage; bun_build && bun_exe; return ;;
     run|test) ;;
     *) bun_usage ;;
   esac

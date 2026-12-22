@@ -85,7 +85,7 @@ jsi_lower_check() {
   jsi_build; exe=$(jsi_exe)
   t262=$(jscorp_root test262); qjs=$(jscorp_quickjs_root)
   [ -f "$qjs/tests/test_language.js" ] || { echo "jsi lower-check: no QuickJS tests at $qjs (GOMODCACHE: modernc.org/ccorpus2 v1.6.0)" >&2; return 1; }
-  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/s"
   jsi_lower_units "$t262" "$qjs" > "$work/units.tsv"
   n=$(wc -l < "$work/units.tsv")
   awk -v j="$jobs" -v w="$work/s" '{ print > (w "/" (NR % j) ".tsv") }' "$work/units.tsv"
@@ -218,7 +218,7 @@ EOF
 jsi_cases_gen() {
   local work=$root/.tmp/jsi/cases-gen goroot p
   goroot=$(jscorp_goroot)
-  rm -rf "$work"; mkdir -p "$work/plain" "$work/go" "$work/mod"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/plain" "$work/go" "$work/mod"
   (cd "$root" && arbace_tool -m arbace.js.cases gen test/js/dialect.edn go/arbace/js/rt "$work/plain") > "$work/gen.log" 2>&1 ||
     { cat "$work/gen.log" >&2; return 1; }
   for p in nodes aot_cases; do

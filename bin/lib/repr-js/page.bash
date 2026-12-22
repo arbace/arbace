@@ -36,8 +36,10 @@ page_abs() { (cd "$1" && pwd); }
 page_engine() { grep -qE '^[^;]*:engine +true' "$1/page.edn"; }
 
 # page_files OUT: the page's files, sorted, as the record holds them: all but the two the build names by jsi's key (JS8.3,
-# doc/js/SPEC.md §16.4: engine/jsi.wasm and engine/engine.edn, which would move the record with every jsi commit)
-page_files() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vxE 'engine/(jsi\.wasm|engine\.edn)' | LC_ALL=C sort); }
+# doc/js/SPEC.md §16.4: engine/jsi.wasm and engine/engine.edn, which would move the record with every jsi commit), and the
+# guard's mark .jsi-work (OUT is guarded as a --work: outside .tmp/jsi and .tmp/repr-js it must be absent, empty or a page
+# bin/js page wrote; the coordinator, 2026-12-17)
+page_files() { (cd "$1" && find . -type f | sed 's|^\./||' | grep -vxE 'engine/(jsi\.wasm|engine\.edn)|\.jsi-work' | LC_ALL=C sort); }
 
 # page_build DIR OUT WORK: the page of DIR into OUT (replaced); the summary on stdout
 page_build() {
@@ -45,8 +47,10 @@ page_build() {
   dir=$(page_abs "$1") || return 2
   [ -f "$dir/page.edn" ] || { echo "bin/js page: no page.edn in $1" >&2; return 2; }
   case "$(realpath -m "$out")/" in "$dir"/*|"$root"/) echo "bin/js page: OUT $out is inside the app or the checkout's root" >&2; return 2 ;; esac
+  # OUT is replaced whole: guarded as a --work is (the coordinator, 2026-12-17), before anything is built; marked when written
+  out=$(arbace_work_resolve jsi "$out") || return 2
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/out"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/out"
   : > "$list"; : > "$dumps"
   while IFS= read -r f; do
     case $f in *.d.ts) continue ;; *.ts) goal=ts ;; *.js|*.mjs) goal=module ;; *.wgsl) goal=wgsl ;; *) continue ;; esac
@@ -99,7 +103,7 @@ page_build() {
     } > "$work/out/engine/engine.edn"
     echo "page: the engine: jsi.wasm, $(stat -c %s "$wasm") bytes at jsi's key $(cut -c1-12 <<< "$key")"
   fi
-  rm -rf "$out"; mkdir -p "$(dirname "$out")"; mv "$work/out" "$out"
+  rm -rf "$out"; mkdir -p "$(dirname "$out")"; mv "$work/out" "$out"; : > "$out/.jsi-work"
 }
 
 # page_judge OUT EXPECTED: the build's files against the record (the same paths, each its SHA-256); the differences on stdout

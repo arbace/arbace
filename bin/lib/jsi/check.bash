@@ -191,7 +191,7 @@ jsi_check() {
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
   t262=$(jscorp_root test262)
-  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/s"
   jsi_check_plan "$t262" > "$work/plan.tsv"
   if [ -n "$only" ]; then
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&

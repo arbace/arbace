@@ -5,6 +5,13 @@
 # families' control files: C's :run controls (test/c/controls.edn) for c-check and c-aot, goi's interp and aot ones
 # (test/goi/controls.txt) for goi-check-full and goi-aot, Java's by level (test/java/controls.edn's :levels) for its
 # rotated level steps. A subject outside the step's record (another corpus's) is not required. Seconds.
+# The other crops' rotated steps (2026-12-17, doc/AGENDA.md's "Left by JS11.4"), each family's subjects from its control file and
+# its record's ids read as the planner reads them (the :rotate's :id-re, else [\"ID\" ...] lines; :id-as applied): wasm-roundtrip
+# (test/wasm/controls.txt), x86i-check and a64i-check (LEVEL/SUBJECT of test/asm/controls-x86i.txt, controls-a64i.txt) and
+# haskell-lib-stg (test/haskell/lib-stg-controls.txt), asm-amd64-encode (subject and reference), ocaml-roundtrip (its rotated
+# parts' corpora, one control each, the opam part's in an opam-* corpus), oi-check, oi-aot and oi-suite-aot (the judged subjects), python-native (its rotated parts'
+# crossed pairs), llvmi-check and mliri-aot (eval's controls of the kinds the AOT judge runs, a :swap-check's :other too, and m2g's),
+# all held. Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
 # Usage: test/gate/rotation-controls-test.bash [STEPS]
 # needs: exe (the check on stage 0)
 set -u
@@ -32,7 +39,64 @@ arbace_tool -e "
       bad (for [s steps :let [r (:rotate s) nm (str (:name s))] :when r
                 x (need nm) :when (and (in-record? r x) (not (some #{x} (map str (:always r)))))]
             (str nm \": the control subject \" x \" is not in :always\"))
-      rotated (count (filter :rotate steps))]
+      ;; the other crops (2026-12-17): a control file's lines as fields
+      fields (fn [f] (for [l (arbace.string/split-lines (slurp f))
+                           :let [t (arbace.string/trim l)]
+                           :when (and (seq t) (not (arbace.string/starts-with? t \"#\")) (not (arbace.string/starts-with? t \";\")))]
+                       (arbace.string/split t #\"\\s+\")))
+      edn (fn [f] (read-string (slurp f)))
+      base (fn [f] (last (arbace.string/split f #\"/\")))
+      crop-need (fn [nm r]
+                  (case nm
+                    ;; the subject alone: bin/repr-wasm roundtrip reads a reference's bytes from its corpus's whole list, run or not
+                    \"wasm-roundtrip\" (map second (fields \"test/wasm/controls.txt\"))
+                    \"x86i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-x86i.txt\"))
+                    \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
+                    \"haskell-lib-stg\" (map first (fields \"test/haskell/lib-stg-controls.txt\"))
+                    ;; the round trip's controls (rt_controls: subject and reference in the list, else left) of the rotated parts' corpora
+                    ;; alone: samples' and stdlib's are ocaml-read's, never rotated (GDS28 (a)); the part opam runs the opam-* corpora, one control each (2026-12-17)
+                    \"ocaml-roundtrip\" (let [ps (set (map #(str (:part %)) (:parts (first (filter #(= nm (str (:name %))) steps)))))]
+                                          (for [x (fields \"test/ocaml/roundtrip-controls.txt\") :when (or (ps (first x)) (and (ps \"opam\") (arbace.string/starts-with? (first x) \"opam-\"))) y [(nth x 2) (nth x 3)]]
+                                            (str (first x) \"/\" y)))
+                    ;; oi's judge lines of the step's record (controls-ok: the subject in the run, else left), the subjects the record
+                    ;; runs and judges (\"pass\" or \"fail\"): a classed one has no judgment of its own, left in any run
+                    (\"oi-check\" \"oi-aot\" \"oi-suite-aot\")
+                    (let [judged (set (for [l (arbace.string/split-lines (slurp (:universe r)))
+                                            :let [m (re-find #\"^\\s*\\[\\\"([^\\\"]+)\\\" \\\"(?:pass|fail)\\\"\" l)] :when m] (second m)))]
+                      (for [x (fields \"test/ocaml/controls.txt\") :when (and (= \"judge\" (first x)) (= (nth x 1) (base (:universe r))))
+                            :let [y (nth x 3)] :when (judged y)] y))
+                    ;; python-native: test/python/controls-read.edn's crossed pairs of the rotated parts' corpora (the lex and parse checks'
+                    ;; --controls: subject and reference both in the run); the rotated parts are the corpora with a :subset-native (stdlib,
+                    ;; lib-test, site-packages): samples' corpus is no part, lex-errors' and syntax-errors' parts run whole
+                    \"python-native\" (let [ps (set (for [c (:corpora (edn \"test/python/corpora.edn\")) :when (:subset-native c)] (name (:id c))))]
+                                        (for [c (edn \"test/python/controls-read.edn\") :when (ps (:corpus c)) y [(:subject c) (:reference c)]]
+                                          (str (:corpus c) \"/\" y)))
+                    ;; llvmi: arbace.llvm.check's judge, the subject's run against the reference's recorded one
+                    \"llvmi-check\" (map :subject (edn \"test/llvm/controls.edn\"))
+                    \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
+                                              x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
+                    ;; mliri's AOT judge (arbace/mlir/mliri.ae): eval's controls of the kinds it runs at AOT (a :swap-check's :other too) and
+                    ;; m2g's, each left when its subject is not in the run; the record's ids are files (#N stripped)
+                    \"mliri-aot\" (let [k #{:positive :swap-check :break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :asm-mutate :no-asm}
+                                      f (fn [x] (first (arbace.string/split x #\"#\")))]
+                                  (concat (for [c (edn \"test/mlir/controls-eval.edn\") :when (k (:kind c))
+                                                y (cons (:subject c) (when (= :swap-check (:kind c)) [(:other c)]))]
+                                            (f y))
+                                          (for [c (edn \"test/mlir/controls-eval-aot.edn\") :when (:subject c)] (f (:subject c)))))
+                    nil))
+      ;; the record's ids as the planner reads them: the :id-re's group 1 (else [\"ID\" ...]), :id-as its replacement
+      ids (fn [r] (let [re (re-pattern (or (:id-re r) \"^\\\\s*\\\\[\\\"([^\\\"]+)\\\"\"))]
+                    (set (for [l (arbace.string/split-lines (slurp (:universe r)))
+                               :let [m (re-matcher re l)] :when (.find m)]
+                           (if (:id-as r) (.replaceFirst (re-matcher re (.group m)) ^String (:id-as r)) (.group m 1))))))
+      crop-rot (for [s steps p (cons s (:parts s)) :let [r (:rotate p) nm (str (:name s))] :when (and r (crop-need nm r))] [nm r])
+      crop-bad (for [[nm r] crop-rot :let [u (ids r)]
+                     x (distinct (crop-need nm r)) :when (and (u x) (not (some #{x} (map str (:always r)))))]
+                 (str nm \": the control subject \" x \" is not in :always\"))
+      crop-held (for [[nm r] crop-rot :let [u (ids r)] x (distinct (crop-need nm r)) :when (u x)] x)
+      bad (concat bad crop-bad)
+      rotated (+ (count (filter :rotate steps)) (count (filter :rotate (mapcat :parts steps))))]
+  (println (str \"     the other crops: \" (count crop-rot) \" rotated steps (\" (arbace.string/join \" \" (map first crop-rot)) \"), \" (count crop-held) \" control subjects in their records\"))
   (doseq [b bad] (println \"FAIL\" b))
   (println (str (if (seq bad) \"FAIL\" \"ok  \") \" rotation-controls: \" rotated \" rotated steps, \" (count bad) \" control subjects missing from :always\"))
   (System/exit (if (seq bad) 1 0)))"

@@ -241,7 +241,9 @@ bun_aot_main() {
   BUNC_TREE=$(bunc_tree); bun_build; BUNC_EXE=$(bun_exe)
   t0=$(date -u +%s)
   if [ -z "$judge_only" ]; then
-    mkdir -p "$work"; rm -rf "$work/runs" "$work/controls" "$work/copies" "$work/progs"; : > "$work/times.tsv"
+    # the guard (REVIEW-tools-1217 W3), which keeps WORK/trace, reused at its key; this run's parts removed here
+    jsi_work_take "$work" || exit 2
+    rm -rf "$work/runs" "$work/controls" "$work/copies" "$work/progs"; : > "$work/times.tsv"
     bunc_plan "$work" "$BUNC_TREE" "$only"
     echo "jsi bun check --aot: $(grep -c . "$work/files.tsv") files planned, $(grep -vc $'\trun$' "$work/files.tsv") taken out by expectations.txt; $jobs at a time"
     t=$(date -u +%s); bunaot_trace "$work" "$jobs" || exit 1; bunaot_phase trace "$t"

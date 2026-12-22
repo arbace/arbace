@@ -76,7 +76,7 @@ jsi_page_check() {
     [ "$work" != "$root/.tmp/jsi/page/check" ] || work=$root/.tmp/jsi/page/essential
   fi
   jsi_build
-  rm -rf "$work"; mkdir -p "$work/build" "$work/runs"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/build" "$work/runs"
   if [ -n "$essential" ]; then
     # JS7.8: test/js/essential-page.txt's page/APP lines, and the controls of test/js/controls-page.txt whose subject is one
     # of them (its js/NAME lines are the shim's, run after)

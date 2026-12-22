@@ -5,6 +5,8 @@
 # The work (default .tmp/repr-js/check, or .tmp/repr-js/roundtrip) holds the cases, each pass's results, the summary and
 # results.tsv; the dumps and prints are removed at the end unless --keep. The cases are split into JOBS shards (default 4):
 # jsi's dumps, then the two passes, one stage-0 process a shard at a time each (each well under 3 GiB), then the judgment.
+# WORK.lists, beside the work, holds the run's own lists (the round trip's files, arbace-own's, TypeScript's units): cleared by
+# the guard as the work is (jsi_work_clear; the coordinator, 2026-12-17: every --work), so a foreign WORK.lists is refused.
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
@@ -36,7 +38,7 @@ check_run() {
   export GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB}
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
     "$work/strip" "$work/stripped" "$work/restrip" "$work/s" "$work/sb"
   (cd "$root" && arbace_tool -m arbace.repr.js.check plan "$work" "$root/test/js/features.edn" "$@")
   # shards: round-robin over the cases (the files of a directory are alike in size)
@@ -91,7 +93,7 @@ check_main() {
     roundtrip)
       [ ${#corpora[@]} -gt 0 ] || check_usage
       work=${work:-$root/.tmp/repr-js/roundtrip}; record_path=-
-      mkdir -p "$work.lists"
+      jsi_work_clear "$work.lists" || exit 2
       for a in "${corpora[@]}"; do printf '%s\t%s\n' "$(cd "$(dirname "$a")" && pwd)/$(basename "$a")" "$goal"; done \
         > "$work.lists/files.tsv"
       known_path=$root/test/js/read-known.edn
@@ -111,7 +113,7 @@ check_main() {
       else
         work=${work:-$root/.tmp/repr-js/check}; record_path=$root/test/js/read-results.edn; known_path=$root/test/js/read-known.edn
       fi
-      local lists=$root/.tmp/repr-js/lists
+      local lists=$root/.tmp/repr-js/lists wl=
       for a in "${corpora[@]}"; do
         # arbace-own listed afresh each run (its own cases are the checkout's, no host: a few files)
         [ "$a" = typescript ] || { [ "$a" != arbace-own ] && [ -f "$lists/$a.tsv" ]; } || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
@@ -122,7 +124,7 @@ check_main() {
           bun) specs+=("bun=$(jscorp_root bun)=$lists/bun.tsv") ;;
           arbace-own)
             # its files are in two places: the checkout's shim and own cases (test/js/own), and Go's wasm_exec.js
-            mkdir -p "$work.lists"
+            [ -n "$wl" ] || { jsi_work_clear "$work.lists" || exit 2; wl=1; }
             grep -v '^#' "$lists/arbace-own.tsv" | grep -v '^wasm_exec.js' > "$work.lists/own-repo.tsv"
             grep '^wasm_exec.js' "$lists/arbace-own.tsv" > "$work.lists/own-go.tsv"
             specs+=("arbace-own=$root=$work.lists/own-repo.tsv" "arbace-own=$(jscorp_goroot)/lib/wasm=$work.lists/own-go.tsv") ;;
@@ -130,7 +132,7 @@ check_main() {
             # compiler's and conformance's cases split into their units by jsi (the harness's @filename), each unit a file
             local tsroot blroot; tsroot=$(jscorp_root typescript); blroot=$(jscorp_root typescript-baselines)
             jsi_build
-            mkdir -p "$work.lists"; rm -rf "$work.lists/units"
+            [ -n "$wl" ] || { jsi_work_clear "$work.lists" || exit 2; wl=1; }; rm -rf "$work.lists/units"
             (cd "$tsroot" && find tests/cases/compiler tests/cases/conformance -type f \( -name '*.ts' -o -name '*.tsx' \) | LC_ALL=C sort) \
               > "$work.lists/ts-cases.txt"
             "$(jsi_exe)" ts-units "$tsroot" "$work.lists/ts-cases.txt" "$work.lists/units" > "$work.lists/ts-units.tsv"

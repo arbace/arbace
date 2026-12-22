@@ -19,7 +19,7 @@ selfcheck_main() {
   done
   record=test/js/check-selfcheck.edn
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work"
   cd "$root"
   (ulimit -v 4194304; "$exe" selfcheck "${cases[@]}") > "$work/out.tsv"
   : > "$work/share.tsv"
