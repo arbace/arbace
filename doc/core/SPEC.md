@@ -272,6 +272,9 @@ corrupts. A new key enters by a header line in its table.
 
 ## 8. The checks (`bin/core-kernel`)
 
+`bin/core-kernel all` is the whole check (the step `core-kernel`): `check`, `mlir`, `c-sample`, `enc` and `units`. Without a verb it
+names its verbs and ends with status 2.
+
 - **`check`**: the samples (`test/core/kernel/*.core`) read and print back byte for byte, with no problem; the pairs of versions
   (`test/core/kernel/succession.edn`: `flat-0.core`, a C function as a C import would give it, then `flat.core`, lowered into
   would-be core dialects, then `flat-2.core`, its accumulator's place erased), each later version judged against the earlier
