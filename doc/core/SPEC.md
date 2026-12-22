@@ -4433,11 +4433,80 @@ program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its
   measures of c2rust's successors (Laertes, CRustS: the unsafe ratio by functions and by lines) and CRS15's "share of `unsafe`
   and raw pointers".
 - **rustfmt and clippy are host tools**: the oracle tier only (**K2-Q10, taken**: pin Alpine's rustfmt and clippy 1.99.1 apks
-  beside rustc's in `tools/rsdump/rustc-apks.sha256`, by hand). There is no Arbace rustfmt; repr/rust's printer follows
+  beside rustc's in `tools/rsdump/rustc-apks.sha256`, by hand; as built §15.6.6, in a file of their own). There is no Arbace rustfmt; repr/rust's printer follows
   rustfmt's layout where its SPEC says so, and the oracle tier's `rustfmt --check` count is the measure of the rest. An
   Arbace-side lint census at check time counts a few of rustc's and clippy's rules on the forms (an `unsafe` block with no
   unsafe operation, a cast to the same type, an unused label, `0 as *const T`, a needless `return`, a reference to a `static
   mut`), recorded beside clippy's counts and never claimed equal to them.
+
+#### 15.6.6 rustfmt and clippy at their pins, the oracle tier's judge (rust-tools-1222; K2-Q10 (a))
+
+**The pin.** `tools/rsdump/rust-tools-apks.sha256` holds Alpine edge's `rustfmt-1.99.1-r0` and `rust-clippy-1.99.1-r0` (x86_64), read by
+`bin/lib/repr-rust/rust-tools-pin.bash` on the shared `bin/lib/crops/apk-pin.bash`: the apks in the main checkout's
+`.tmp/pinned-apks/x86_64/`, their tree `.tmp/rust-tools-1.99.1/root`, never installed (`bin/repr-rust rust-tools fetch|take|which`; `fetch` in the
+main checkout alone, from rustc's mirrors). Both link the pinned rustc's `librustc_driver` and LLVM, so they run with that tree's `usr/lib` as
+their library path, for them alone, and are at the pin only beside a rustc tree at its own. arm64 pins nothing: absent, no failure.
+
+**The judge.** `bin/core-kernel c2r-tools [--from DIR] [--only LIST] [--jobs N] [--record [--rises]]` (`bin/lib/core/c2r-tools`, its header): the text of
+every program c2r-sample translates (raised by `c2r-sample --texts`, no front and no run) through:
+- `rustfmt --edition 2024 --check` with an empty configuration. Counted: the changes it would make, a change a run of changed lines that
+  goes on until its two sides hold the same text, and under each what it does: join (fewer lines), break (more), indent, comma, semicolon,
+  delims (parentheses, braces), other (another text: none so far);
+- `clippy-driver` with an explicit list of lints, each by `--force-warn`, `clippy::all` off and `--cap-lints` untouched, counted by the codes of its
+  JSON diagnostics: the census's six (§15.6.2: `needless_return`, `unnecessary_cast`, `zero_ptr`, `static_mut_refs`, `unused_labels`,
+  `unused_unsafe`), and `unused_parens`, `unused_braces`, `unused_mut`, `redundant_semicolons`, `deref_addrof`, `borrow_deref_ref`, `let_and_return`.
+
+A line a program in `test/core/k2/c2r-tools.tsv`; a count over the record fails, one under it, a program new or gone ask for the record again;
+`--record` refuses a rise unless `--rises` takes it by hand. Controls: `test/core/k2/tools/plant.rs`, its counts written by hand
+(`plant.expect`); a record planted one under a program's count (a rise) and one over (a fall). Where the census counts the same rule, its
+record (`test/core/kernel/c2r-idiom.edn`) is read and each difference printed, never failing.
+
+**Measured** (2026-12-22, the sample's translated programs; every text accepted by clippy-driver, that is by rustc's own checks, none refused):
+
+| | before §15.6.7 (106 programs) | after (107, c2r-tidy.c the new one) |
+|---|---|---|
+| changes by rustfmt | 2362: join 1281, break 393, indent 29; comma in 655, semicolon in 399, delims in 16 | 2067: join 1262, break 408, indent 41; comma in 664, semicolon 0, delims in 12 |
+| `deref_addrof` | 118 | 0 |
+| `unused_unsafe` | 75 | 7 |
+| `unnecessary_cast` | 33 | 0 |
+| `let_and_return` | 21 | 21 |
+| `needless_return` | 9 | 0 |
+| `unused_mut` | 7 | 7 |
+| the other seven | 0 | 0 |
+
+No program is as rustfmt prints it. The census against clippy on the same texts (its record of k2-idiom-1222, main's c2r of the same day): 630 counts, 628
+equal; the two others are same-cast in ci-run/atomic-gcc.c (clippy 5, the census 0) and c2r-atomics.c (3, 0), the smallest program `4 as usize`:
+clippy asks for `4_usize` where the census leaves an unsuffixed literal untyped.
+
+**Whose layout it is.** c2r makes forms, repr/rust's printer the lines: join, break, indent and comma are the printer's (a block of one
+expression on one line, a method chain a call a line, a comma after the last argument of a broken call and none after a block arm), and are counted and
+named here, not changed: its round trips are another contract. Semicolons, delims and the lints are c2r's forms'.
+
+**Decisions** (not ruled, each built on its recommendation):
+- **RT-1, the pin's file.** (a) A file of its own, as built: the digest of rustc-apks.sha256 is the marker of the rustc tree every host uses and a part
+  of the helper's key, so a line more there makes every host extract 200 MB and build the helper again, and the packs' helper is unchanged; (b) that
+  file, as §15.6 has it. Recommended: (a).
+- **RT-2, what fails.** (a) A rise of any count, as built (IDM-D4's rule); (b) the lints alone, the layout counted only: a change of repr/rust's
+  printer would then move the record silently. Recommended: (a), `--rises` the hand's word where a rise is meant.
+
+#### 15.6.7 What c2r's printing cures (rust-tools-1222)
+
+`arbace.kernel.c2r.tidy` (`arbace/kernel/c2r/tidy.ae`), c2r's last pass over a function's body, on its forms:
+- a `return` in the body's tail position is its value, or nothing (`needless_return`);
+- a `return`, `break` or `continue` that ends another block ends in `;` (rustfmt's);
+- an `unsafe` block of names, literals, casts, wrapping arithmetic, `&raw` of a name (a static mut's too) and c2r_rt's safe `vla` and `vla_size`
+  alone is its expression (`unused_unsafe`); every other keeps its block;
+- `*&raw mut S`, a static mut's place, is `S` (`deref_addrof`): the same place, a use of it as unsafe as before.
+
+And in c2r itself a cast to the type its operand has is not printed (`as-ty`: a bit-field's accessors, alloca, the overflow builtins' 128-bit
+result, a vector's shift count), nor one of a constant offset of an atomic pointer (`4usize`, not `4 as usize`). The fixture test/core/kernel/c2r-tidy.c runs each where its
+meaning could be lost, its texts pinned (`c2r-tidy: COUNT TEXT`); the control (C2R_FAULT=tidy) leaves the rules out and every pin must be refused.
+
+**Left, named:** 7 unused_unsafe (three `&raw mut *{ .. }` of a pointer's update, two `vla` whose length holds `&` or `%`, a `&raw`
+of a union's member by its path, a union's store of a call's value), 21
+let_and_return (an atomic's old value bound before the block's end), 7 unused_mut (a `va_list`, and objects only read), delims in 12 (a match arm's block
+of one expression; `{ }` round a block's own block). repr/rust's layout, by its lines in rustfmt's text: 1921 blocks of one expression on one line (`unsafe { x }`),
+583 lines that begin by an operator, 273 by a method of a chain; ours: 84 `},` after an arm's block and 3 `{ }` for `{}`.
 
 ### 15.7 What c2r shares with CR4b, and the move
 
