@@ -38,7 +38,8 @@
   printf("_Atomic " #T ":"); \
   v = g; printf(" " F, v); v = (g = (T) B); printf(" " F " " F, v, g); v = g += (T) A; printf(" " F " " F, v, g); \
   v = *p -= 1; printf(" " F " " F, v, l[1]); v = s.m *= 3; printf(" " F " " F, v, s.m); v = p[-1] /= 2; printf(" " F, v); \
-  v = g++; printf(" " F " " F, v, g); v = ++s.m; printf(" " F " " F, v, s.m); v = (*p)--; printf(" " F " " F, v, *p); v = --*p; printf(" " F " " F "\n", v, *p); \
+  v = g++; printf(" " F " " F, v, g); v = ++s.m; printf(" " F " " F, v, s.m); v = (*p)--; printf(" " F " " F, v, *p); v = --*p; printf(" " F " " F, v, *p); \
+  v = l[0] = (T) B; p[1] = (T) A; l[2] += l[0]; printf(" " F " " F " " F "\n", v, l[0], p[1]); \
 } while (0)
 
 struct two { int a, b; };
