@@ -2221,6 +2221,40 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   gcc's bits: a C model of the nodes equals gcc 15.2 on the test's table (7,840 pairs a type, every bit but a NaN's) and on 50
   million random pairs over the exponents of float, double and long double. ci computed `(ac - bd) + (ad + bc)i` and
   `((ac + bd) + (bc - ad)i) / (cc + dd)` alone, an infinity squared a NaN and `1e200 (1 + i)` over itself one too.
+- **The rule, for another back end to copy** (cgo's and c2r's own functions; test/c/judge/complex-bits-run.c is its table, 52 rows with
+  gcc's bits, one or more a branch). Every operation rounds to the part type but where said; `inf`, `nan` and `fin` ask one part.
+
+  ```
+  (a + bi) * (c + di):                       ; never fused: arm64's compiler may (Go's x*y + z), so round each product
+    ac = a*c, bd = b*d, ad = a*d, bc = b*c;  x = ac - bd, y = ad + bc
+    if nan(x) and nan(y):
+      r = inf(a) or inf(b) or inf(c) or inf(d) or inf(ac) or inf(bd) or inf(ad) or inf(bc)
+      if inf(a) or inf(b): a = box(a), b = box(b)          ; box(v) = 1 for +inf, -1 for -inf, else 0
+      if inf(c) or inf(d): c = box(c), d = box(d)
+      if r: each of a, b, c, d that is nan = 0;  x = inf * (a*c - b*d), y = inf * (a*d + b*c)
+
+  (a + bi) / (c + di), float and _Float16 parts: all in double, then rounded to float once
+    x = (a*c + b*d) / (c*c + d*d), y = (b*c - a*d) / (c*c + d*d)
+  double, long double and _Float128 parts:   ; s = |c| < |d|; h = s ? d : c the larger part, l = s ? c : d the smaller
+    if |h| >= BIG: a, b, c, d each * 0.5
+    if |h| < EPS, or |a| < MIN and |b| < BIGEPS and |h| < BIGEPS, or |b| < MIN and |a| < BIGEPS and |h| < BIGEPS:
+      a, b, c, d each * (1 / EPS)
+    q = l / h, t = l*q + h
+    |q| > MIN:  s: x = (a*q + b) / t, y = (b*q - a) / t        else: x = (b*q + a) / t, y = (b - a*q) / t
+    otherwise:  s: x = (c*(a/d) + b) / t, y = (c*(b/d) - a) / t  else: x = (d*(b/c) + a) / t, y = (b - d*(a/c)) / t
+  then, for every type, if nan(x) and nan(y) (a, b, c, d as scaled):
+    c = 0 and d = 0 and (a or b not nan):    x = copysign(inf, c) * a, y = copysign(inf, c) * b
+    (inf(a) or inf(b)) and fin(c) and fin(d): a = box(a), b = box(b); x = inf * (a*c + b*d), y = inf * (b*c - a*d)
+    (inf(c) or inf(d)) and fin(a) and fin(b): c = copysign(inf(c) ? 1 : 0, c), d alike; x = 0 * (a*c + b*d), y = 0 * (b*c - a*d)
+
+  BIG = max / 2, MIN = the least normal, EPS = the format's epsilon, BIGEPS = BIG * EPS:
+    double       BIG 7fdfffffffffffff  MIN 0010000000000000  EPS 3cb0000000000000 (2^-52)  BIGEPS 7c9fffffffffffff  1/EPS 2^52
+    long double  BIG 7ffd:ff..ff       MIN 0001:80..00       EPS 2^-63                     BIGEPS 7fbe:ff..ff       1/EPS 2^63
+  ```
+
+  A real operand first, before either: `r / z` alone takes the quotient with a = r, b = +0; the other mixed operations are the first
+  rule's. The branches and the constants are those of the pinned gcc 15.2's libgcc.a itself (_divsc3.o, _divdc3.o, _divxc3.o
+  disassembled, their read-only data read), beside the bits; `_Float128`'s constants are checked by the bits alone.
 - **A product or a quotient of constants** is folded, each part correctly rounded (complex-const-run: MPC's in const_binop, the
   checker's `complex-arith-cv`; the builder takes it when the operands read no object and have no effect), in a static
   initializer too: `(1.1 + 2.2i) * (3.3 + 4.7i)` differs from the run time's in both parts' last bits. One that overflows or
