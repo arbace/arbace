@@ -959,3 +959,15 @@ from a scratch directory; a function could lose an attribute without a word. All
 kernel-demo repository, on this host only. Owed at the final head: the 23 files printed by one c2r, two builds, a boot each and the mutant; c2r-sample whole.
 
 corejrt-depth-1222 (2481a5fe2; §24.20): a test program and a mutant for Java's recursion depth on the core's twin, so that a depth not given back after a throw is seen. Tests and text only. Its five runs need the twin's executable, whose build was killed twice at 12 GiB: owed at the final head with 24.
+
+## 2026-12-22 15:46 UTC: cr9b-emit-1222 and wasm-flat3-1222 land
+
+cr9b-emit-1222 (29f503215; doc/core/SPEC.md §24's last sections): Java's methods emitted as Go from the core, beside j2g's: of 448 bodies 403 are equal to j2g's, 18 differ in order only, 21 are derived, 6 differ and are recorded. Compiled by TamaGo's Go 364 of the core's
+bodies build and 330 ran; all 27 programs print what is recorded. The non-author review had found three faults (an exit that skipped its finally, a mutant not caught, a list not closed), cured. Go's type checker then found two that no judge
+saw (a local never read, a member of a wider type), which the judge checks now. In three cases of evaluation order the core's bodies follow Java where j2g's do not (j2g-order-1222 cures j2g). Off by default. Owed at the
+final head, 23 GiB each: java-emit compiled jls and probes, the 428 converted tests, suite-aot-essential, the fixpoint.
+
+wasm-flat3-1222 (73e7350e3; §22.10, §22.16): the modules the native route still refused, 715 of the corpus's 2,650, are 142: SIMD, exceptions with the legacy forms, imports, page sizes and wide arithmetic are built; gc's objects (107), modules
+whose imports have nothing to build (23) and atomics (12) stay refused by name. The non-author review, on arm64 hardware, found no wrong result and eleven faults the controls could not see, which are mutants now; its
+own scripts agree on wai, Arbace's other engine, in 321 of 323 rows, and the standard allows both answers in the other two. On amd64 114 scripts gave 34,587 verdicts, none different. Five scripts ran again on the merged tree, natively, rc 0. Owed at the final head: --controls whole on
+both ISAs. CR9b-56 to CR9b-66 and CR11-W38 to W42 are built as recommended, not ruled.
