@@ -272,7 +272,7 @@
     (when (and @*st* (contains? @*st* v))
       (swap! *st* update v (fn [s] {:u false :m false :i (conj (:i s) sp)})))))
 
-(declare ev ev-block)
+(declare ev ev-block ev-cond)
 
 (defn- ev-place-operands
   "The operands a place's projections evaluate (an index, a deref's base that is no place), in as_place's order: an index's
@@ -330,14 +330,15 @@
                      (let [s1 @*st*] (ev (:rhs x)) (reset! *st* (join s1 @*st*)))
                      (bump!))
         :let (do (ev-scrutinee (:expr x)) (bump!))
-        :if (do (ev (:cond x)) (bump!)
-                (let [s0 @*st*]
-                  (ev (:then x))
-                  (let [s1 @*st*]
-                    (reset! *st* s0) (bump!)
-                    (when (:else x) (ev (:else x)))
-                    (reset! *st* (join s1 @*st*))
-                    (bump!))))
+        :if (let [[st se] (ev-cond (:cond x))]
+              (bump!)
+              (reset! *st* st)
+              (ev (:then x))
+              (let [s1 @*st*]
+                (reset! *st* se) (bump!)
+                (when (:else x) (ev (:else x)))
+                (reset! *st* (join s1 @*st*))
+                (bump!)))
         :match (do (ev-scrutinee (:scrutinee x)) (bump!)
                    (let [s0 @*st*
                          outs (mapv (fn [a] (reset! *st* s0) (bump!)
@@ -364,6 +365,25 @@
         (:call :inline-asm :yield) (do (doseq [y (children x)] (ev y)) (bump!))
         (doseq [y (children x)] (ev y)))
       (when (= [:never] (:ty x)) (reset! *st* nil)))))
+
+(defn- ev-cond
+  "then_else_break_inner (builder/matches/mod.rs): an `if` condition's states [THEN ELSE]: `&&`'s then only through its right
+  operand's, `||`'s else only through both operands' failure, `!` the two swapped, a scope and a use passed through; any
+  other condition evaluated, its state both"
+  [c]
+  (binding [*near* (if (placed? (:span c)) (:span c) *near*)]
+    (case (:k c)
+      :scope (ev-cond (:value c))
+      :use (ev-cond (:source c))
+      :logical (let [[lt le] (ev-cond (:lhs c))]
+                 (bump!)
+                 (if (= :and (:op c))
+                   (do (reset! *st* lt) (let [[rt re] (ev-cond (:rhs c))] [rt (join le re)]))
+                   (do (reset! *st* le) (let [[rt re] (ev-cond (:rhs c))] [(join lt rt) re]))))
+      :unary (if (= "Not" (:op c))
+               (let [[t e] (ev-cond (:arg c))] [e t])
+               (do (ev c) [@*st* @*st*]))
+      (do (ev c) [@*st* @*st*]))))
 
 (defn- declare!
   "A `let` without an initializer: a binding pattern's binding uninitialized (judged), any other pattern's left"
