@@ -1,5 +1,5 @@
 /* A VLA whose address leaves it, and objects aligned past the C frame's 16 bytes (doc/core/SPEC.md §14.14, CR4b-Q33 and Q34),
-   a program of bin/core-kernel cgo-sample: each run must equal ci's. The raiser's faults vla-room and align-up break it
+   a program of bin/core-kernel cgo-sample: each run must equal ci's. The raiser's faults vla-room, vla-exit, align-up, vla-value and var-elem break it
    (cgo-controls). */
 #include <stdio.h>
 #include <string.h>
@@ -83,9 +83,32 @@ next:;
   return s * 10 + lower;
 }
 
-/* a statement expression's stays machine, by name; the static its size names stays in crt for it */
+/* a statement expression's: its value is taken before the room is given back, which `squares` then takes for its own */
 static int depth;
+static int squares(int *p, int n) { int w[n + 8]; return fill(w, n + 8) + p[1] * 1000 + p[n - 1]; }
 static int within(void) { return ({ int v[depth]; fill(v, 2) + (int)sizeof v; }); }
+static int taken_first(int n) {
+  int r = ({ int v[n]; fill(v, n); squares(v, n); });
+  return r * 10 + ({ int v[n + 1], *p = v; p[n] = 7; p[n]; });
+}
+/* VLAs of inner blocks beside a goto that neither leaves nor enters them (pr43220) */
+static int beside(int n) {
+  int s = 0, *p;
+lab:
+  { int x[n % 5 + 1]; p = x; p[n % 5] = n; s += x[n % 5]; n++; }
+  { int y[n % 7 + 1]; p = y; p[n % 7] = n; s = s * 2 + y[n % 7] % 3; n++; }
+  if (n < 40) goto lab;
+  return s;
+}
+/* a VLA of VLAs (CR4b-Q37): its rows an inner size apart, its sizes the declaration's though n changes */
+static long rows_of(int n) {
+  int m = n + 1, v[n][m], w[2][n][m];
+  int *q = &v[n - 1][m - 1];
+  n += 5;
+  *q = 9;
+  for (int i = 0; i < n - 5; i++) for (int j = 0; j < m; j++) { v[i][j] = i * 10 + j; w[1][i][j] = v[i][j] + 1; w[0][i][j] = 0; }
+  return *q + w[1][n - 6][m - 1] * 100 + (long)sizeof v * 1000 + (long)sizeof v[0] * 1000000 + (&w[1][1][0] - &w[0][1][0]) * 100000000L;
+}
 
 int main(void) {
   rows = 4;
@@ -96,5 +119,8 @@ int main(void) {
   printf("inner %d %d\n", inner(4), inner(9));
   printf("again %d\n", again(5));
   printf("within %d\n", within());
+  printf("taken_first %d %d\n", taken_first(5), taken_first(12));
+  printf("beside %d\n", beside(3));
+  printf("rows_of %ld %ld\n", rows_of(3), rows_of(6));
   return 0;
 }

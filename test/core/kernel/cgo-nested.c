@@ -1,6 +1,6 @@
 /* GNU's nested functions (doc/core/SPEC.md §14.14, CR4b-Q32), a program of bin/core-kernel cgo-sample: each run must equal ci's.
-   A nested function is a Go closure over its parent's variables; its address ci's, through the closure last put in its package
-   variable. The raiser's faults nested-stale and array-read break it (cgo-controls). */
+   A nested function is a Go closure over its parent's variables; its address one its parent's
+   activation made (§14.15, CR4b-Q35: cgo-nested-live.c). The raiser's fault array-read breaks it (cgo-controls). */
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -1,7 +1,7 @@
-/* Complex values taken plain (doc/core/SPEC.md §14.14, CR4b-Q30; queue task 863's largest reason left), a program of
-   bin/core-kernel cgo-sample: each run must equal ci's. A complex double is Go's complex128, a complex float its complex64, with
+/* Complex values taken plain (doc/core/SPEC.md §14.14, CR4b-Q30, and §14.15, Q38; queue task 863's largest reason left), a
+   program of bin/core-kernel cgo-sample: its run is gcc 15.2's (cgo-complex.gcc). A complex double is Go's complex128, a complex float its complex64, with
    Go's own + - == and unary -, and C's * and / as functions (Go's * computes a complex64 in float64, its / is scaled); a complex
-   integer or long double a Go struct of its parts. The raiser's faults cx-go-mul, cx-part, cx-div-int and cx-truth break it
+   integer or long double a Go struct of its parts. The raiser's faults cx-go-mul, cx-part, cx-div-int, cx-truth and cx-real break it
    (cgo-controls). */
 #include <stdarg.h>
 #include <stdio.h>
@@ -51,7 +51,8 @@ static double members(struct pair p, int i) {
   cf a[3] = {1.0f, 2.0fi, 3.0f + 4.0fi};
   __imag__ p.z = 7;
   __imag__ p.n[i++] = 5;
-  __real__ a[i++] -= 9;
+  __real__ a[i] -= 9;     /* not a[i++]: gcc 15.2 evaluates the part's operand twice in a compound assignment, ci once */
+  i++;
   a[0] *= a[2];
   return __real__ p.z + __imag__ p.z + __imag__ p.n[0] + __real__ a[1] + __imag__ a[1] * 100 + __real__ a[0] + i * 1000;
 }
@@ -85,14 +86,27 @@ static int truth(cd z, ci n, cl l) {
   return r * 10 + (int)__real__ (r & 1 ? z : z + 1);
 }
 
-/* ++ and -- step by a complex 1 (a postfix one's value, ci's the object's new one, is not taken: §14.14) */
+/* ++ and -- step the real part by 1, a postfix one's value the old one */
 static cd steps(cd z, ci n) {
-  cd a = z;
-  z++;
+  cd a = z++;
   cd b = --z;
   z--;
   n--;
   return a * 100 + b * 10 + ++z + ++n + n;
+}
+
+/* a real operand stays real: an imaginary -0 is kept, an infinity's other part is no NaN; narrow parts stay narrow */
+static void reals(cd z, cf f, cl l, double r) {
+  showd("z+r", z + r); showd("r+z", r + z); showd("z-r", z - r); showd("r-z", r - z);
+  showd("z*r", z * r); showd("r*z", r * z); showd("z/r", z / r); showd("r/z", r / z);
+  showd("f+1", f + 1); showd("1.0-f", 1.0 - f); showd("l*3", l * 3); showd("2-l", 2 - l); showd("r/l", r / l);
+  cd a = ++z, b = z--; z += r; showd("steps", a); showd("steps", b); showd("steps", z);
+  z *= r; z -= 1; showd("compound", z); r += z; r *= f; showd("onto a real", r);
+  f /= 3; l += 1u; showd("f/3", f); showd("l+1", l);
+}
+static long sizes(cuc a, cuc b, _Complex signed char c, _Complex signed char d) {
+  cuc q = a / b; _Complex signed char e = c / d;
+  return __real__ q + __imag__ q * 1000 + (int)sizeof(a / b) * 1000000 + (__real__ e + 200) * 10000000L + __imag__ e;
 }
 
 /* statics: constants, zeros; an address-taken local; a union; a goto over a declaration */
@@ -167,6 +181,8 @@ int main(void) {
   showd("summed", summed(2, (cd)1.5i, two[0], (cl)2.0, z[0], (ci)3, (cl)1.0i));
   showd("applied", applied(arith, 0.5 + 0.25i));
   showd("signs", -(0.0 + 0.0i)); showd("signs", ~(cd)unit * -0.0); showi("signs", __real__ -two[0], __imag__ ~two[0]);
+  { cd m = 1.0; __imag__ m = -0.0; cf g = m; cl k = m; reals(m, g, k, 2.5); __real__ m = inf; __imag__ m = 1; reals(m, 3.0f - 0.5fi, k, -2); }
+  printf("sizes %ld %ld\n", sizes(44 + 120i, 3 + 5i, 90 + 5i, -128 + 3i), sizes(250 + 7i, 9 + 2i, -100 + 77i, 5 - 128i));
   showd("libc", __builtin_conj(z[0]) + __builtin_cabs(3.0 + 4.0i));
   return 0;
 }
