@@ -200,6 +200,10 @@
 (defn- under-kind
   "The kind of a type's underlying type, a type parameter's :tparam."
   [ty] (cond (nil? ty) nil (t/tparam? ty) :tparam :else (kind ty)))
+(defn- core-kind
+  "The kind of a type's underlying type; a type parameter's its core type's (make(S, n), S{...} of a type parameter whose
+  type set shares one underlying type: SPEC §28.11), else :tparam."
+  [ty] (if (and ty (t/tparam? ty)) (if-let [c (t/core-type ty)] (kind c) :tparam) (under-kind ty)))
 (defn- scalar [ty] (let [kd (under-kind ty)] (when (keyword? kd) (scalars kd))))
 (defn- int-kind? [ty] (and ty (not (t/tparam? ty)) (t/integer-type? ty)))
 (defn- float-kind? [ty] (and ty (not (t/tparam? ty)) (t/float-type? ty)))
@@ -472,7 +476,7 @@
   (let [nm (hname f) [_ tf & as] f]
     (case nm
       "make" (let [[o vs] (lower-values env as)
-                   [nm2 at] (case (under-kind (:type n)) :slice ['obj.slice {:op :make}] :map ['obj.map {:op :make}] :chan ['conc.chan {:op :make}]
+                   [nm2 at] (case (core-kind (:type n)) :slice ['obj.slice {:op :make}] :map ['obj.map {:op :make}] :chan ['conc.chan {:op :make}]
                               (refuse (if (= :tparam (under-kind (:type n))) :generic :typed) "make of no slice, map or channel"))
                    [o2 rs] (emit nm2 vs 1 (merge at (tattrs n)) f as)]
                [(into o o2) rs])
@@ -566,7 +570,7 @@
       (let [[o rs] (prim-call f "conv" [x] [v] 1 (tattrs n))] [(into ops o) rs]))))
 
 (defn- index-op [env f n want]
-  (let [[_ x i] f xt (:type (vnode x)) kd (under-kind xt)
+  (let [[_ x i] f xt (:type (vnode x)) kd (core-kind xt)
         [ops vs] (lower-values env [x i])
         ok (= 2 want)
         [nm at] (cond
@@ -591,7 +595,7 @@
 
 (defn- lit-op [env f n]
   (let [[_ tf & items] f items (vec items)
-        kd (under-kind (:type n))
+        kd (core-kind (:type n))
         ;; the operands: every element's value, and a map's keys
         xs (loop [i 0 acc []]
              (if (>= i (count items))
@@ -804,7 +808,7 @@
                       (lower-place env x))]
           [(conj o (mk-op [r] 'place.ref [b] (merge at (when (= :pointer (under-kind xt)) {:deref true}) {:form (tmpl f (subst x (ph :arg 0)))}))) r])
         (= "aget" h)
-        (let [[_ x i] f xt (:type (vnode x)) kd (under-kind xt)
+        (let [[_ x i] f xt (:type (vnode x)) kd (core-kind xt)
               [o b] (if (= :array kd) (lower-place env x) (lower-value env x))
               [oi vi] (lower-value env i)]
           (if (= :map kd)
@@ -1034,8 +1038,11 @@
     (-> ops (into call) (conj (apply mk-op [] 'scf.switch [i rv ok] (cond-> {:on :select :cases cases :form tpl} dflt (assoc :default dflt)) rgs)))))
 
 (defn- range-kind [ty]
+  (if-let [c (and ty (t/tparam? ty) (t/core-type ty))]
+    ;; a type parameter's: its core type's (SPEC §28.11)
+    (range-kind c)
   (let [kd (under-kind ty)]
-    (cond (int-kind? ty) :int (string-kind? ty) :string (ptr-to-array? ty) :ptr-array (keyword? kd) kd :else :other)))
+    (cond (int-kind? ty) :int (string-kind? ty) :string (ptr-to-array? ty) :ptr-array (keyword? kd) kd :else :other))))
 
 (defn- loop-stmt [env f]
   (case (hname f)
@@ -1114,7 +1121,7 @@
     (let [h (hname f)]
       (case h
         "set!" (assign-stmt env f)
-        "aset" (let [[_ a i v] f xt (:type (vnode a)) kd (under-kind xt)
+        "aset" (let [[_ a i v] f xt (:type (vnode a)) kd (core-kind xt)
                      [o b] (if (= :array kd) (lower-place env a) (lower-value env a))
                      [o2 vs] (lower-values env [i v])
                      [nm at] (cond (= :map kd) ['obj.map {:op :set}]

@@ -60,6 +60,26 @@ func First[T any](ch chan T) (any, bool) {
 	return v, ok
 }
 
+func Double[S ~[]E, E Number](s S) S {
+	r := make(S, len(s))
+	for i, v := range s {
+		r[i] = v + v
+	}
+	return r
+}
+
+func Copy[M ~map[K]V, K comparable, V any](m M) M {
+	out := make(M, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+type boxed[T any] interface{ ~struct{ V T } }
+
+func Wrap[W boxed[T], T any](v T) W { return W{V: v} }
+
 func main() {
 	fmt.Println(Sum([]int{1, 2, 3}), Sum([]float64{0.5, 0.25}))
 	sq := Map[int, string]
@@ -74,4 +94,5 @@ func main() {
 	c := make(chan celsius, 1)
 	c <- 7
 	fmt.Println(First(c))
+	fmt.Println(Double([]celsius{1, 5}), len(Copy(map[string]int{"a": 1, "b": 2})), Wrap[struct{ V int }](8))
 }

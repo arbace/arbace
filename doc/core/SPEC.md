@@ -15869,6 +15869,13 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   goi's; every variable given its declaration's first region: the sample's output differs) caught. go_sample's `var a, b = 1,
   "two"` is now the evaluator's too (its run: 9 functions and 1 declaration's initializers).
 
+- **generic: a type parameter's core type in the lowering.** `make(S, n)`, a composite literal `W{V: v}`, a range and an
+  index of a type parameter whose type set shares one underlying type (its core type) are lowered as of that type (the
+  lowering's `core-kind`, `range-kind`), where they were refused (`generic`) or made a call of goi's runtime; the evaluator
+  reads a struct literal's fields and a range's values through the core type (typeparam/double, absdiff2, issue48453).
+  Fixture: go_generic_sample's Double, Copy and Wrap; control: Double's `+` made `*` (`[1°C 25°C]`); the mutants (the core
+  kind not taken: the sample not lowered; the range's not taken: Double refused, `range`) caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
