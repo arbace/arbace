@@ -1,6 +1,7 @@
 /* An operand of constant value and of effects, `(i++, 2) * 3`: the effect stays and the value follows (doc/core/SPEC.md §14.15, the
    review's round), a program of bin/core-kernel cgo-sample: its run is gcc 15.2's (cgo-effects.gcc). Each row prints a value and
-   what the effects made of i. CGO_FAULT const-effect breaks it. */
+   what the effects made of i. CGO_FAULT const-effect breaks it
+   (r + (i++, 1i), whose Go that fault leaves unbuilt, stands in cgo-complex.c). */
 #include <stdio.h>
 
 typedef _Complex double cd;
@@ -47,8 +48,6 @@ static cd real_of(void) { return __real__ (i++, 1i) + __imag__ (i++, 3i); }
 static cd less(void) { return (i++, 2) - 1i; }
 static cd product(void) { return (i++, 2i) * (i++, 3i); }
 static cd quotient(void) { return (i++, 2i) / (i++, 4.0) + -(i++, 1i); }
-static cd added(double r) { return r + (i++, 1i); }
-static cd taken(double r) { return r - ({ i++; 3.0i; }); }
 static cd late(cd z) { return z + (i++, 2.0); }
 static cd whole(ci n) { return n * (i++, 2i) + (i++, 1); }
 static int alike(cd z) { return (z == (i++, 2i)) + ((i++, 1i) != 1i) * 2; }
@@ -60,7 +59,7 @@ int main(void) {
   row("stmt", stmt()); row("called", called()); row("divided", divided()); row("single", single()); row("mixed", mixed());
   row("compared", compared()); row("tested", tested()); row("compound", compound(2)); row("extended", extended());
   row("logged", logged(2)); unused(); row("unused", 0); row("passed", passed((i++, 4), (in(), 2)));
-  crow("real_of", real_of()); crow("less", less()); crow("product", product()); crow("quotient", quotient()); crow("added", added(2));
-  crow("taken", taken(2)); crow("late", late(1i)); crow("whole", whole(3 + 1i)); row("alike", alike(2i));
+  crow("real_of", real_of()); crow("less", less()); crow("product", product()); crow("quotient", quotient()); 
+  crow("late", late(1i)); crow("whole", whole(3 + 1i)); row("alike", alike(2i));
   return 0;
 }

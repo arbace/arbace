@@ -3178,6 +3178,7 @@ checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gc
 - **Alignment above 16** of a VLA, an object of variable size and `__builtin_alloca_with_align`: the room is that much larger and
   its address rounded up (`room-size`, `room-addr`), as ci's `vla-alloc`.
 - `-D + f ()` of a real `D` took `-D` for a variable gcc reads last (`cx-late?`); ci and cgo read it first now.
+- The reader took `__imag__ (T) (e)` for a compound literal: the operand of `__real__` and `__imag__` is a cast-expression, as gcc's.
 
 **Decisions CR4b-Q35 to Q38, none ruled**, each built on its recommendation:
 
@@ -3213,9 +3214,9 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 | `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
 | `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
 | `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
-| `cgo-effects.c` | 40 / 40 | `const-effect` |
+| `cgo-effects.c` | 38 / 38 | `const-effect` |
 | `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
-| `cgo-complex.c` | 29 / 29 | §14.14's four, `cx-real` |
+| `cgo-complex.c` | 32 / 32 | §14.14's four, `cx-real` |
 | `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
 | `complex-const-run.c`, `complex-order-run.c` | 4 / 4, 17 / 17 | `cx-fold`, `cx-late` |
 | `complex-elvis-run.c`, `complex-postfix-run.c`, `complex-mixed-run.c` | 5 / 5, 9 / 9, 4 / 5 (`_Float16`) | |

@@ -73,6 +73,11 @@ static double values(double x, int i) {
   return r + __imag__ (i++) + i;
 }
 
+/* a constant of effects beside a real operand read first; the part of a cast, a cast-expression its operand */
+static cd added(double r) { return r + (calls++, 1i); }
+static cd taken(double r) { return r - ({ calls++; 3.0i; }); }
+static double cast_parts(double x, cd z) { return __imag__ (cd)(x) + __real__ (ci)(z + x) * 10 + __imag__ (cf)z; }
+
 /* truth, comparisons, a conditional */
 static int truth(cd z, ci n, cl l) {
   int r = 0;
@@ -172,6 +177,7 @@ int main(void) {
   showd("through", z[0]); showd("through", z[1]); showd("through", f);
   showi("through", __real__ two[1], __imag__ two[0]);
   printf("values %g", values(2.5, 4)); printf(" %d\n", calls);
+  showd("added", added(2)); showd("taken", taken(2)); printf("cast_parts %g %d\n", cast_parts(2.5, 1.5 + 2i), calls);
   printf("truth %d %d %d\n", truth(1.0i, 2i, 1.0), truth(0, 0, 0), truth(4.0, 3i, 2.0i));
   showd("steps", steps(2.5 - 1.0i, 4 + 1i));
   { cd m = __builtin_copysign(0.0, -1.0); __imag__ m = -0.0; showd("neg", -m); m--; showd("minus", m); }
