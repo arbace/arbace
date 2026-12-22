@@ -159,27 +159,35 @@
   process with the run's status."
   [^ClassLoader l ^String main args]
   (let [group (.getThreadGroup (Thread/currentThread))
+        died (fn [^Throwable e]
+               (.flush System/out)
+               (.print System/err "Exception in thread \"main\" ")
+               (.printStackTrace e)
+               (.flush System/err)
+               (System/exit 1))
+        ;; the main class loaded and linked (the loader's verification, JVMS 5.4.1: Bytecode/link, as Klass.init would run it),
+        ;; its main method found, not yet initialized: a failure here is the class's load failure, status 126
         m (try
-            (let [c (Class/forName main true l)
+            (let [c (Class/forName main false l)
+                  bc (arbace.lang.Bytecode/ofClass c)
+                  _ (when (some? bc) (arbace.lang.Bytecode/link bc))
                   m (.getMethod c "main" (into-array Class [(class (into-array String []))]))]
               (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
                 (throw (NoSuchMethodException. (str main ".main(String[]) is not static"))))
               m)
-            ;; the main class's static initializer failed (JLS 12.4.2: an ExceptionInInitializerError, or the Error it threw,
-            ;; after its linking): the launcher's main thread dies of it as of any exception main throws, its trace printed,
-            ;; status 1 (the JVM's launcher loads and links the main class, its initialization the main call's), as Java's
-            ;; interp level reports it; not a load failure (jv-loader-1220: t05052, t06393, t08312-t08322)
-            (catch ExceptionInInitializerError e
-              (.flush System/out)
-              (.print System/err "Exception in thread \"main\" ")
-              (.printStackTrace e)
-              (.flush System/err)
-              (System/exit 1))
             (catch Throwable e
               (let [c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
                 (.println System/err (str "jvmi: load-failed: " main ": " (one-line (str (.getName (class c)) (when-let [s (.getMessage ^Throwable c)] (str ": " s))))))
                 (.flush System/err)
                 (System/exit 126))))]
+    ;; then initialized, in a step of its own (the JVM's launcher: java.c's GetStaticMethodID initializes the main class, a
+    ;; pending exception CHECK_EXCEPTION_LEAVE(1)): whatever its static initializer throws (JLS 12.4.2: an
+    ;; ExceptionInInitializerError, or the Error it threw itself, an AssertionError) is main's uncaught exception, its trace
+    ;; printed, status 1, as Java's interp level reports it; not a load failure (jv-loader-1220: t05052, t06393,
+    ;; t08312-t08322; main's review, M2: an Error of <clinit> was load-failed while only ExceptionInInitializerError was caught)
+    (try
+      (Class/forName main true l)
+      (catch Throwable e (died e)))
     (Thread/setDefaultUncaughtExceptionHandler
      (reify Thread$UncaughtExceptionHandler
        (uncaughtException [_ t e]
@@ -193,18 +201,8 @@
     (try
       (.setAccessible ^java.lang.reflect.Method m true)
       (.invoke ^java.lang.reflect.Method m nil (object-array [(into-array String args)]))
-      (catch java.lang.reflect.InvocationTargetException e
-        (.flush System/out)
-        (.print System/err "Exception in thread \"main\" ")
-        (.printStackTrace (.getCause e))
-        (.flush System/err)
-        (System/exit 1))
-      (catch Throwable e
-        (.flush System/out)
-        (.print System/err "Exception in thread \"main\" ")
-        (.printStackTrace e)
-        (.flush System/err)
-        (System/exit 1)))
+      (catch java.lang.reflect.InvocationTargetException e (died (.getCause e)))
+      (catch Throwable e (died e)))
     (.flush System/out)
     (when-let [[tn ^Throwable e] @uncaught]
       (.println System/err (str "jvmi: uncaught: in thread \"" tn "\": " (one-line (str e))))
