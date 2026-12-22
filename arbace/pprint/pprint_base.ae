@@ -161,6 +161,15 @@ radix specifier is in the form #XXr where XX is the decimal value of *print-base
        ~@body
        (.ppflush ^PrettyFlush *out*))))
 
+;; queue 835 (after-tag 65; doc/VENDOR-NOTES.md, hand change 41): the printers' nesting bound. write-out counts the
+;; depth of the object it writes in arbace.core's *print-nest*, the count pr keeps (one more than its caller's: the
+;; form's depth, a map's entries and a code form's parts the depth of their collection whatever blocks print them), and
+;; a logical block (level-exceeded) and a reader macro (dispatch.ae, pprint-reader-macro) refuse past arbace.core's
+;; print-max-nest (check-nest), as pr does, where pprint recursed until Go's fatal stack overflow (on stage 0 between
+;; 300,000 and 500,000 levels); write-out itself refuses past the bound and one (a leaf's level), the backstop of a
+;; dispatch function that recurses without a block. A meta is one deeper than its object (pprint-meta), an atom's map at
+;; the atom's level (pprint-ideref), and an object handed to pr goes on from its own depth (pprint-simple-default), so
+;; each counts as through pr (the review's H1 and L1).
 ;;;TODO: if pretty print is not set, don't use pr but rather something that respects *print-base*, etc.
 (defn write-out
   "Write an object to *out* subject to the current bindings of the printer control
@@ -185,7 +194,15 @@ Normal library clients should use the standard \"write\" interface. "
         (print "...")
         (do
           (if *current-length* (set! *current-length* (inc *current-length*)))
-          (*print-pprint-dispatch* object))))
+          (let [depth (inc (long @#'arbace.core/*print-nest*))]
+            ;; the backstop of a recursion that neither opens a block nor is a reader macro (a dispatch function of the
+            ;; caller's): a leaf is written one level below the last collection, so the bound and one
+            (when (> depth (inc (long @#'arbace.core/print-max-nest)))
+              (throw (#'arbace.core/print-nest-error "Pretty printing" depth)))
+            (push-thread-bindings {#'arbace.core/*print-nest* depth}))
+          (try
+            (*print-pprint-dispatch* object)
+            (finally (pop-thread-bindings))))))
     length-reached))
 
 (defn write
@@ -289,7 +306,15 @@ clojure.pprint.dispatch.clj."
             ;; TODO clean up choices string
             (str "Bad argument: " arg ". It must be one of " choices)))))
 
+;; queue 835: the bound's check of a level that write-out counted (write-out, above): where a logical block opens, and
+;; where a reader macro is written (dispatch.ae, pprint-reader-macro)
+(defn- check-nest []
+  (let [depth (long @#'arbace.core/*print-nest*)]
+    (when (> depth (long @#'arbace.core/print-max-nest))
+      (throw (#'arbace.core/print-nest-error "Pretty printing" depth)))))
+
 (defn- level-exceeded []
+  (check-nest)
   (and *print-level* (>= *current-level* *print-level*)))
 
 (defmacro pprint-logical-block

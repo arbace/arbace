@@ -107,6 +107,8 @@ source rewrite can:
 | divergence | rule |
 |---|---|
 | `reduce` without an init on an `IReduceInit`-only reducible | None: Arbace reduces what upstream rejects, so code that runs on Clojure runs the same. |
+| A text nested past 100,000 levels (hand change 40) | None: the reader refuses what upstream reads until its stack overflows; no source nests so deep. |
+| A form nested past 100,000 levels prints by refusal (hand change 41) | None: the printers refuse what upstream prints until its stack overflows; no source builds a form so deep. |
 | A multimethod's ambiguity message | None: only the message's wording differs. A test comparing the message must be edited. |
 | `bean` ignores explicit `BeanInfo` classes | None: this is what `bean` returns at run time, and nothing in the source names it. |
 | Optional modules (`java.sql`, `java.xml`, `java.desktop`) | None: this depended on the JVM's runtime image, not the source (on `arbace-for-java-26`; on main since S4 the namespaces are removed, VENDOR-NOTES.md, "Without the JVM"). |

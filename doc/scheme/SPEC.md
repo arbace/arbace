@@ -272,6 +272,11 @@ A text Chez refuses is refused. The reader's error is `{:class K :message S :at 
 message to fall in the same class as the reader's error; the data before the error are compared too. Messages
 and offsets of an error are informational (Chez reports positions its own way).
 
+One refusal is Arbace's own, with no class of Chez's (queue 829, after-tag 39; doc/VENDOR-NOTES.md, hand change 40): a datum
+nested deeper than `arbace.repr.scheme.read/max-nest` (10,000 data being read around it) is refused with the class
+`:nest-limit`, where the compiled reader recursed until Go's fatal stack overflow (a list about 92,000 deep on stage 0; Chez reads
+it). The deepest text of the corpora nests 49 deep; no record holds the class.
+
 ## 9. The oracle and the check
 
 `tools/schemedump/dump.ss` (Chez 10.3.0, `chez --script`) reads files after `#!r6rs` with Chez's own `read` and
