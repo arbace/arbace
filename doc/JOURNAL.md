@@ -912,3 +912,10 @@ machine by name. The non-author review found one HIGH, on main too: a value that
 complex and string constants, cured too. In 2,586 corpus files the shape stands in 7 programs and was wrong in one (string-opt-5). Three MEDIUM and the LOW ones fixed, but for three forms ci refuses. The runs equal ci's, and gcc
 15.2.0's where recorded; three older fixtures were run again at the tip, rc 0. The C reader takes `__imag__ (C)(e)` now, so musl's forms are read and published again. The slices' decisions (CR4b-Q30 to Q38) are built as
 recommended, not ruled. Owed at the final head: cgo-sample and c2r-sample whole with their controls, cgo over the corpora, bin/repr-c's parse, print and round trips.
+
+## 2026-12-22 14:59 UTC: mc-haskell-c-1222 lands
+
+mc-haskell-c-1222 (94ac7e980; doc/core/SPEC.md §32.32): the follow-up to the review of Haskell's compiler. The fixture haskell_steps catches three faults no control saw: a loop that never gives its turn back,
+no test of the depth before a direct call, no update of a thunk with two or more free variables; each has its mutant (12 in all). The build's check of the globals an entry reaches reads them from the finished
+declarations now, not from the lowering's own memo. A judged run compares the names of the closures entered and compiled, not their counts. A program with two modules of one package name (A.B and A_B: hsi's
+generator puts both in one package) is refused by name. The main session read the diff as the non-author. Owed: the 50-program judge at the final head, as before.

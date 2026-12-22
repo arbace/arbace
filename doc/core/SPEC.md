@@ -21883,7 +21883,7 @@ entry or its frame (`MCEntry`, `MCCont`), so one missing is a wrong answer and n
 (`definitions`), joined to a fixpoint (`all-refs`), a top-level function counted by its own global. The first rule followed the
 functions' names only: a closure without free values is a variable `F<n>` made once, its code named by that variable's definition and by
 no function's, and the review of 2026-12-22 found its globals missing in both cases. `check-refs` then reads the finished
-declarations, without `all-refs`' sets: from each entry's code through whatever is named, as far as the next function that has an entry,
+declarations, without `all-refs`' sets nor the globals it was given (they are the `.Global` definitions of the text): from each entry's code through whatever is named, as far as the next function that has an entry,
 whose references must be among this one's. A global not given is refused with its name and the way to it, and so is a package variable of
 no known definition, so another kind of variable cannot be missed in silence.
 
@@ -21908,14 +21908,18 @@ bound by a case was refused, "no value for", until the review found it).
 **Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
 module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
 
-**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half a line for each compiled one
-installed (`MC_INSTALLED`). A run whose counts differ is judged `refused fallback`, whatever it printed.
+**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half the name of each compiled one
+installed (`MC_INSTALLED`). A run whose two lists differ is judged `refused fallback` with their number and the first name, whatever it
+printed. Two of a program's modules whose names differ in a sign only (`A.B`, `A_B`) are refused before the build (`haskell_names`): hsi's
+generator, which gives the closures' shapes, writes both to one package (`aotIdent`), and the first one's closures ran on the interpreter.
+Counted as compiled and yet run by neither: the few `BigNat` functions, over which hsi puts its Go natives after any compiled code
+(`bigNatInstall`), as it does over its own AOT's.
 
 **The refusals** (`test/core/kernel/managed-refused.edn`, `:haskell`): six units, one a message. An operation that names its
 primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
 
 **The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
-`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed` and `haskell_globals` against hsi's interpreter; then a fault in the
+`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed`, `haskell_globals` and `haskell_steps` against hsi's interpreter; then a fault in the
 compiler, in the program's own modules, each to be found:
 
 | mutant | the fault | found by |
@@ -21928,6 +21932,13 @@ compiler, in the program's own modules, each to be found:
 | `name-refs` | the collector's references by the functions' names alone | `haskell_globals`: refused by `check-refs`, at the build |
 | `lose-refs` | the same, unchecked | `haskell_globals`: the thread "blocked indefinitely", the `IORef` 0 |
 | `lose-const` | a case's constant scrutinee no longer one | `haskell_managed`: refused, "no value for" |
+| `lose-global` | one global unknown to the fixpoint | `haskell_globals`: refused by `check-refs` |
+| `no-turn` | a loop never gives its turn back | `haskell_steps`: a thread in a loop is never killed (the time limit) |
+| `no-depth` | no test before a direct call | `haskell_steps`: two functions that call each other end Go's stack |
+| `update-few` | no update of a thunk of two or more free variables | `haskell_steps`: `trace` three times |
+
+`haskell_steps` came of the review, whose last three faults no control had seen: a thunk of two free variables used three times, and two
+threads killed by `killThread`, one in a function that calls itself and one in a pair, neither of which allocates or leaves the module.
 
 `haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
 that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
