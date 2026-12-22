@@ -353,6 +353,9 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   - each call that may be linked: whether it may, and its link interface, the callee's primitive signature or its worker's mask;
   - what the units before left it: the names its classes find taken, the fns of its tree whose classes are made. Nothing for nearly
     every unit, so the keys are made and their entries read in parallel before the emission starts.
+- **Units made from the core** (`ARBACE_C2J_CORE`, off by default; doc/core/SPEC.md §33.9, §33.10): such a unit's text also names the
+  digest of the emitter's sources, so none is taken for c2j's own nor kept once the emitter changes; one the core refuses is c2j's,
+  never kept, and fails the build unless `test/core/c2j-core.edn` lists it.
 - **Macros** are in the key by their expansion, which the analysed tree is (DHS3 (a)): the users of a macro whose edit leaves their
   expansion alone are kept, and no model of the expansion's environment is needed. The five inputs the review of DH1 found: (a) and
   (b), a callee's `defn` line and a line that is data, are lines and numbers of the tree; (c) the link sites' ids are not kept;
