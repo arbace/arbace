@@ -17329,15 +17329,17 @@ A continuation of either machine is its own machine's frames. What it may hold, 
 A call across the boundary is never a tail call: the adapter has the result to convert, the borrows to end and the error to
 translate after it. Scheme's guarantee holds within Scheme only. A mutual loop across the two worlds therefore nests, and must not
 end in Go's stack overflow, which no program can catch: the boundary counts its calls in flight and past a limit refuses the next
-(kind `depth`), a trap either world can catch. The limit is a number, 10,000, to be set by measuring the stack a crossing takes.
+(kind `depth`), a trap either world can catch. The limit is 10,000. Measured on `duo`'s mutual recursion with the limit raised
+(`CORE_BOUND_CONTROL=depth-N`): 20,000 crossings 157 MB resident, 50,000 443 MB, the program's own 100,000 completing at 856 MB,
+under Go's 1 GB stack limit. So 10,000 leaves 100 KB of stack a crossing, some ten times what this one takes.
 
 ### 36.8 Threads and locks
 
 Scheme's machine has one thread; OCaml's has domains, and within a domain threads under a lock. The program holds **one lock for the
 managed worlds**, `managed/baton`: a call between them holds it before, during and after, so no lock is taken or let go at such a
 crossing, and none can deadlock there. A flat world's `c/thread` orders after it (CRS11 (a)); a call into C and its callbacks are
-§20.7's. A call out of an OCaml domain other than the one the program entered is refused by name: it would run Scheme's machine from
-two threads. The alternatives, a lock a world taken in order, or handed over at each crossing, are in CR8-M18.
+§20.7's. A call out of another OCaml thread than the one the program entered on, a domain's or a system thread of the same domain, is
+refused by name: it would run Scheme's machine from two threads. A fiber is the thread that runs it (oi's `Root`): its calls pass. The alternatives, a lock a world taken in order, or handed over at each crossing, are in CR8-M18.
 
 ### 36.9 The pilot, its judge and its controls
 
@@ -17350,7 +17352,109 @@ The judge is a hand-written expectation, `duo.expect`, in cross.expect's form: e
 exits by kind. The two runs share the boundary's code, so their agreement judges nothing by itself. A function left to a reference
 machine (oi's compiler, si's, ci's) is counted, and a core run with one is not equal.
 
-Controls: the adapter's arguments in another order; a handle used after its drop, a borrow after its call; the escape, the re-entry
+Controls: an adapter's arguments in another order; a handle used after its drop, a borrow after its call; the escape, the re-entry
 and the depth each with its refusal off; a side left to its reference machine; a cycle across the worlds collected, and one through
 an own handle kept until its drop; and the static ones of the check (a callee neither world defines, a type not built, an adapter
 not the signature's, a stale lowering).
+
+### 36.10 The next world: JavaScript or Python
+
+What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
+`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built.
+
+| | JavaScript (`go/arbace/js/rt`) | Python (`go/arbace/py`) |
+|---|---|---|
+| a function of another world | `CreateBuiltinFunction`, the reference in its closure; a second table is needed to know it again (a proxy goes home as itself) | a builtin function object, the same |
+| errors | a value thrown is kept in the agent's register (`Abrupt`): Lift and raise read and set it, no panic | a Go `error` holding an `Exception`: the same |
+| text | UTF-16 code units: to and from WTF-8, a lone surrogate allowed on both sides, no trap | code points, `surrogateescape`'s lone surrogates included: the same, no trap |
+| numbers | a Number is a double: `s64` past 2^53 needs a rule (a trap, or BigInt) | `int` unbounded: the trap past the type, as Scheme's |
+| continuations | none to refuse: `yield` and `await` suspend their own function's frame, never a caller's, so no foreign frame is ever held | the same |
+| what runs by itself | the job queue: `RunJobs` wants an empty stack, so a job never runs inside a call; a promise made in a callback settles after the outermost one returns: a rule to state | the GIL is yielded at the eval breaker, so another thread may run during a callback: the boundary's lock must be held against it (CR8-M18), as `py/gil` is in `bzip2.core` |
+| a side alone | an agent and a realm (`NewAgent`, `NewRealm`) | an interpreter and its import system |
+| the driver's build | 9 MB of Go forms | 30 MB |
+
+**JavaScript costs less**: no lock to share, no threads, a runtime a third of the size. Its two open rules (numbers past 2^53, the
+job queue) are small. Python has the one thing neither pilot world had, threads that switch by themselves, so it would test
+§36.8 more; that is the reason to take it second and not to skip it. For both, the refusals `escape` and `reentry` have nothing
+to refuse on their side and stay for a Scheme peer.
+
+### 36.11 Decisions (CR8-M12 to CR8-M21), not ruled: what is built carries the recommended option
+
+**DECISION CR8-M12: the shape of the boundary between managed worlds.**
+- (a) One interface a world implements over interface values, adapters generated a signature: N implementations. (b) Adapters a
+  pair of worlds, converting one's object to the other's directly: faster by one step, N² of them. (c) Through the flat world's
+  bytes, §20 as it is: nothing new, and a list or a closure cannot cross.
+- *Recommended: (a).* Built: the two worlds are 260 and 200 lines, neither names the other.
+
+**DECISION CR8-M13: a list between Scheme and OCaml.**
+- (a) Copied. (b) By reference, a view that reads the other world's cells: no copy, but each side's primitives (`car`, a `match`)
+  would have to know views, a new object model in each machine. (c) A resource, by handle.
+- *Recommended: (a)*, with (c) there for the program that wants one list shared: `ml_tally` lends a pair so.
+
+**DECISION CR8-M14: the identity of a function away from home.**
+- (a) A proxy a crossing: at home the function itself, abroad two proxies of it are not `eq?`. (b) One proxy a function and world,
+  by a map: `eq?` abroad, and a cycle across the worlds then leaks (§36.4) unless the map is an ephemeron, which Go has not.
+- *Recommended: (a).* The mutant that keeps crossed functions in a table is caught by the control cycle-collected.
+
+**DECISION CR8-M15: a raise with no handler inside the call.**
+- (a) An error of the call, raised again in the caller's world. (b) Scheme's handlers outside the call run on top of the other
+  world's frames, where the raise was: `raise-continuable` could continue across, and OCaml's `try` between them would be passed
+  over by a handler older than it.
+- *Recommended: (a)*, the dynamic order. The mutant handlers-uncut shows (b)'s harm: `ml_guard` never sees the error.
+
+**DECISION CR8-M16: a Scheme escape through a managed world's frames.**
+- (a) Refused, kind `escape`, as through C's (CR8-M2). (b) Carried as an unwinding OCaml cannot catch: right for OCaml's `try`, but
+  code that restores state by `with e -> restore (); raise e` would be skipped with no sign. (c) Carried as an exception OCaml can
+  catch: `with _ ->` would stop an exit that is no error.
+- *Recommended: (a).* The program can raise instead, which crosses.
+
+**DECISION CR8-M17: nesting across the boundary.**
+- (a) A limit, 10,000, a trap past it. (b) None: Go's stack limit ends the process, uncatchable. (c) A trampoline, tail calls kept
+  across: only for a signature that converts nothing, lends nothing and catches nothing, so for almost none.
+- *Recommended: (a).*
+
+**DECISION CR8-M18: the managed worlds' lock.**
+- (a) One lock for them all, held throughout. (b) A lock a world, ordered: a callback would take the lower one while the higher is
+  held, which CRS11 (a) refuses. (c) Handed over at each crossing: another thread of the world left could run in between, and find
+  its machine in the middle of a call.
+- *Recommended: (a)*, with a call from another thread refused by name until a world with threads joins (§36.10, Python).
+
+**DECISION CR8-M19: how a function between managed worlds is found and typed.**
+- (a) By name at each call (a Scheme global; a name OCaml registers), its existence and its parameters' count checked before the run
+  against what each side's dump defines; its types are the signature's word, checked value by value at the lift. (b) The signature
+  derived from OCaml's interface (`.mli`): nothing said twice, but one pair's solution, and Scheme has none.
+- *Recommended: (a).* What it leaves open: an OCaml `external` declared at another type than the signature is not found by the
+  check. A wrong result type is caught at the lift, a wrong parameter type inside OCaml is not (OCaml trusts its types).
+
+**DECISION CR8-M20: `duo` in the gate.**
+- (a) Its part of `bound-sample` run by the step core-bound (`bound-sample bzip2 mixed sources duo`), with the inputs of §36.12. (b)
+  A step of its own beside the one designed for `cross` (CR8-M8).
+- *Recommended: (a)*, and `cross` with it: one build serves all.
+
+**DECISION CR8-M21: the next managed world.**
+- (a) JavaScript. (b) Python. (c) Neither until a program needs one.
+- *Recommended: (a)*, for §36.10's reasons.
+
+### 36.12 As built (2026-12-22, amd64, stage 0)
+
+- `go/arbace/corebound/managed.ae`: the interface types at run time, `Managed`, functions by reference (`Ref`), errors carried
+  (`Thrown`), `Join` (the calls in flight, the imports, the flat world's exports). `bound.ae` changed only in `Entry`, which now names
+  a flat or a managed caller. corebound imports no managed machine for this: pyi, which embeds it, gains no crop.
+- `go/arbace/coreworlds`: `scheme.ae` and `ocaml.ae`. OCaml's machine gained one function, `Root` (its twin surface, §36.8).
+- `arbace.kernel.bound`: the adapters of `:dir :managed`, the interface types' variables, the unit's `Join`, `side-defs`, ten static
+  controls. The dialect `bound` is at version 6. Built itypes: `s8` ... `s64`, `u8` ... `u32`, `bool`, `f64`, `string`, `bytes`, `list`,
+  `tuple`, `fn`, `own`, `borrow`.
+- **The program**: `duo.core`, 32 imports (28 of OCaml's functions by Scheme, 3 of Scheme's by OCaml, 1 of C's by OCaml) and one export
+  to C, 25 signatures. `bin/core-kernel bound-sample duo`: both runs `duo.expect`'s (55 lines on the standard output, the
+  refusal that ends it on the standard error, status 255, refused `escape depth error reentry`), 0 fallbacks, no handle live; seven negative controls, eight of the runtime.
+- **Written by hand and then corrected**: three lines of `duo.expect` or of the program were wrong at the first run, each fixed from
+  the source and not from the output: a list `duo.ml` reverses, an exception that is `duo.ml`'s own and not Stdlib's, and a `let`, which
+  is no core form of si's.
+- **Found by a control**: the first rule for threads compared domains, and a system thread of domain 0 ran Scheme's machine in the
+  middle of a call. `other-thread` failed until `Root`.
+- **Mutants**, each a change of the printed Go, run against `duo.expect` and the runtime's controls, all fourteen caught: a function home
+  at another type; a function not itself at home; the extents not left; an error not itself at home (each world); Scheme's outer
+  handlers left in; the surrogate and the 63-bit checks off; OCaml's callback under the outer effect handlers; the thread rule by
+  domain; the lock not asked at a reference's call; crossed functions kept in a table; no depth limit; an error let through C.
+- **Not built**: the kinds §36.2 refuses; `duo` in a gate step (CR8-M20: the step's inputs would gain `go/arbace/{oi,coreocaml,coreworlds}`,
+  `libm`, `gomath`, `a64i` and `arbace/repr/ocaml`); a second OCaml unit or Scheme library in such a program; arm64 (not run).
