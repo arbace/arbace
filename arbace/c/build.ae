@@ -964,6 +964,61 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
 
+(declare ex frame-temp)
+
+(defn- whole-mode
+  "How gcc 15.2 for x86-64 reads a whole object of type t, its machine mode as far as unread-volatile asks: :blk by none (its
+  BLKmode), :x an x87 value or a complex one of two, :m any other. A member of :blk or, in a union, of :x makes its record :blk;
+  a member as large as the record gives it its own; else a record or an array of 1, 2, 4, 8 or 16 bytes is read as an integer."
+  [t]
+  (let [t (under t) sized (fn [n] (if (contains? #{1 2 4 8 16} n) :m :blk))]
+    (case (:k t)
+      (:ldouble :float64x) :x
+      :complex (whole-mode (:of t))
+      :bitint (if (> (long (:n t)) 128) :blk :m)
+      :vector (if (contains? #{8 16} (size-of t)) :m :blk)
+      :array (let [m (when (integer? (:n t)) (whole-mode (:of t)))]
+               (cond (or (nil? m) (= :blk m)) :blk (= 1 (:n t)) m :else (sized (size-of t))))
+      (:struct :union)
+      (let [n (size-of t)
+            ms (for [m (.get ^HashMap (:rec t) :members)
+                     :let [mt (under (:t m)) flex (and (= :array (:k mt)) (not (integer? (:n mt))))]
+                     :when (and (not (:bits m)) (or flex (pos? (size-of mt))))]
+                 [(if flex :blk (whole-mode mt)) (if flex 0 (size-of mt))])]
+        ;; (gcc takes a record of unnamed bit-fields alone for an empty one)
+        (cond (every? #(and (:bits %) (nil? (:name %))) (.get ^HashMap (:rec t) :members)) :blk
+              (some #(or (= :blk (first %)) (and (= :union (:k t)) (= :x (first %)))) ms) :blk
+              (some #(= n (second %)) ms) (first (last (filter #(= n (second %)) ms)))
+              :else (sized n)))
+      :m)))
+
+(defn- unread-volatile
+  "The type of the volatile aggregate the expression e names, when nothing of its value is read where e stands for its effects
+  alone (its node is its address), and gcc reads it there (6.3.2.1p2's conversion of an lvalue, 5.1.2.4's access; one of BLKmode
+  gcc's gimplifier drops); else nil."
+  [e]
+  (let [r (ex-res e) t (:t r)]
+    (when (and t *f* (:lv r) (not (:bits r)) (contains? (chk/quals t) :volatile) (not (contains? (chk/quals t) :atomic))
+               (not= :array (:k (under t))) (= :m (kind t)) (not= :blk (whole-mode t)))
+      t)))
+
+(defn- reads-volatile?
+  "Does e for its effects alone read a volatile aggregate (unread-volatile), itself, as a comma's last operand or in an arm?"
+  [e]
+  (boolean (or (unread-volatile e)
+               (and (seq? e) (case (first e) comma (reads-volatile? (last e)) ? (some reads-volatile? (drop 2 e)) false)))))
+
+(defn- for-effect
+  "The node of the expression e, evaluated for its effects alone: a volatile aggregate's is a copy of it to a temporary, its read."
+  [e]
+  (let [arm (fn [a] (list 'seq [(for-effect a)] '(i 0)))]
+    (cond
+      (not (reads-volatile? e)) (effect (ex e))
+      (unread-volatile e) (let [t (unread-volatile e) a (:n (ex e))] (list 'ei (list 'copy (frame-temp t) a (size-of t))))
+      (= 'comma (first e)) (list 'ei (list 'seq (mapv for-effect (rest e)) '(i 0)))
+      (= 4 (count e)) (let [[_ c a b] e] (list 'ei (list 'if (truth (ex c)) (arm a) (arm b))))
+      :else (effect (ex e)))))
+
 (def ^:private va-offsets
   "x86-64's va_list's gp_offset 48 and fp_offset 176 as one u64 (after-tag 276): every register used up, so SysV's va_arg takes the
   overflow path, the cursor ci's va_start sets."
@@ -2130,8 +2185,7 @@
                     ;; a floating, wide or complex value (c-complex-1222): evaluated once, kept, tested, then converted
                     (let [[es v] (held x)]
                       (seq-node es (if-node (truth v) (conv v t) (conv (ex b) t) t))))))
-            comma (let [xs (mapv ex args)]
-                    (seq-node (mapv effect (pop xs)) (peek xs)))
+            comma (let [es (mapv for-effect (butlast args))] (seq-node es (ex (last args))))
             set! (assign f)
             aset (let [[a i v] args
                        ra (res-of a) ri (res-of i)
@@ -2152,8 +2206,9 @@
                        ;; a cast to a variably modified type: its sizes evaluated, its rtt kept for the expression's users
                        [es rt] (if (and *f* (vm? t)) (elab tf t false) [[] nil])
                        _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
-                       x (ex e)
-                       x (if (and (= :void (:k (unq t))) (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
+                       void? (= :void (:k (unq t)))
+                       x (if (and void? (reads-volatile? e)) {:k :v :t chk/t-void :n (for-effect e)} (ex e))
+                       x (if (and void? (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
                        y (if (= :array (:k (unq (:t x)))) (conv (assoc x :k :i :t (chk/decay (unq (:t x)))) t) (conv x t))]
                    (seq-node (mapv second es) y))
             (sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type has-attribute?)
@@ -4114,15 +4169,15 @@
               (if (some decl-cleanup ds)
                 (list 'do (in-regions ds local-decl
                                       #(let [cn (if (= c '_) 'nil (truth (ex c)))
-                                             sn (if (= step '_) 'nil (effect (ex step)))]
+                                             sn (if (= step '_) 'nil (for-effect step))]
                                          [(list 'loop cn sn (loop-body body) 0)])))
                 (let [
                   pre (cond
                         (empty? init) []
-                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (effect (ex (first init))))]
+                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (for-effect (first init)))]
                         :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
                   cn (if (= c '_) 'nil (truth (ex c)))
-                  sn (if (= step '_) 'nil (effect (ex step)))]
+                  sn (if (= step '_) 'nil (for-effect step))]
               (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
         switch (let [[e & body] args
                      x (ex e)
@@ -4193,15 +4248,15 @@
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
-                       (list 'x (case k :m (list 'ei (list 'is sl (if (empty? *cleanups*) (:n x) (held-copy x t)))) ; before a handler changes it
+                       (list 'x (case k :m (list 'ei (list 'is sl (if (and (empty? *cleanups*) (not (unread-volatile e))) (:n x) (held-copy x t)))) ; before a handler changes it
                                         :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
         (cond
           (decl-head? s) (list 'do (local-decl s))
           (builtin-return? s) (builtin-return (second s))
           (unread? s) '(do [])
-          :else (list 'x (effect (ex s))))))
+          :else (list 'x (for-effect s)))))
     (unread? s) '(do [])
-    :else (list 'x (effect (ex s)))))
+    :else (list 'x (for-effect s))))
 
 (defn- calls-setjmp?
   "Whether forms call setjmp anywhere (the function's body is then an SjBody)."

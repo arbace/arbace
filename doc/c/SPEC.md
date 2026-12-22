@@ -2505,6 +2505,17 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
   assignment copies them (as gcc's `-O0` code does with `rep movs` or moves of the whole object).
 
+**A volatile aggregate named for its effects alone** (c-volatile-1222, 2026-12-22; test/c/judge/volatile-agg-run.c, gcc 15.2's answers, -O0
+and -O2 alike): `*p;` of a volatile structure, union or complex object converts the lvalue (6.3.2.1p2), so it reads the object, which
+5.1.2.4 makes an effect; so do `(void) *p;`, a comma's operand, a conditional's arm and a `for`'s first and last expressions, and `({ *p; })`.
+Such an expression's node is its address, and ci read nothing until this change: with p null gcc's program dies and ci's ran on.
+`for-effect` copies the object to a temporary of the frame. Which objects: those gcc reads. Its gimplifier drops the read of a type
+of BLKmode, and `whole-mode` gives that mode on x86-64: a record or an array of 1,
+2, 4, 8 or 16 bytes, or whose one member as large as itself has a mode, is read; one with a BLKmode member, a union with an x87 member and
+any other size is not. 90 of 91 shapes agree with gcc. The other is `*b;` of a volatile `_BitInt(200)`: ci reads it as it reads any scalar,
+gcc drops it by the same accident of its modes. DECISION CS-volatile-1 (not ruled): (a) **gcc's rule, as built**, by decision 86's "drop what gcc
+15.2 drops at -O0, and only that"; (b) every volatile aggregate read, as the standard's text reads. *Recommended: (a).*
+
 **An object aligned above 16** (c-byval-1222, 2026-12-22; test/c/judge/byval-align-run.c, gcc 15.2's answers at eight offsets of the
 stack). A frame of ci is 16-aligned, so such an object takes its alignment less 16 bytes more and its address is rounded up at each
 use (`frame-loc!`, `:align-up`). A parameter's bytes are stored by the call at an offset of the callee's frame, which cannot be rounded:
