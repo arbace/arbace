@@ -1626,9 +1626,12 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): an undefined weak function's address isn't null, though an object's is; the
-`scalar_storage_order` and `hardbool` attributes; `__start_SEC` and `__stop_SEC`; an object put in `.init_array` by `section`;
-a `register` variable bound to `rsp`; and a declaration's asm name. `_Pragma` was another (`_Pragma ("pack (1)")` packed
+row of §14 (found by the same probes, not ruled): the `scalar_storage_order` attribute (a refusal moves six `:pass` rows, the
+three torture tests that use it: main's and the user's choice); an object put in `.init_array` by `section`; a `register`
+variable bound to `rsp`; and a declaration's asm name. Loud since: an undefined weak function's reference (the link names it;
+gcc gives a null address, as an object's) and `__start_SEC` and `__stop_SEC` (the link names them). Refused by name since
+main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
+`hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built). `_Pragma` was another (`_Pragma ("pack (1)")` packed
 nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused by name.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
