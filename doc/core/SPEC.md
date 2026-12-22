@@ -5347,6 +5347,37 @@ global symbols; then its mutants, each refused.
   pinned rust-src with the kernel's flags; (b) a member of its own in vmlinux.a, by a change to the kernel's Makefile; (c) no
   panicking path in c2r's text (`null_call`'s abort by `ud2`). *Recommended and taken: (a)*; (c) lessens it later.
 
+**The line's sample (item 480, branch c2r-line-1222: k3-first10-1222, main and item 423 merged).** c2r-sample at the merge
+was red on 29 fixtures; each cured by intent:
+
+1. *An asm ci lowers is no candidate's barrier.* Since the C line (`lower-asm`, `asm-goto-lowered`) an x87 `fsqrt`/`fpatan`
+   and an asm goto of a `jmp` alone are `:ci/lowered`, which `build/empty-asm?` counts as the census's `:asm-barrier`, so
+   `c2r-facts` moves them to c2r's `:asm` and the census no longer names `:asm`. The shim's and the outlining's candidates
+   (`cands`) read the census's raw facts, found no `:asm`, and the functions were refused "an empty asm template". Now the
+   candidates read the facts as c2r reads them (`c2r-facts`, as the results already did); a true barrier (`barrier-asms?`) is
+   still no candidate. 16 fixtures translate again (`c2r-asm-shim.c`, `c2r-tu-shim*.c`, `c2r-asm-outline.c`, the asm gotos,
+   the immediates, the held and decl-names fixtures); 13 refusal fixtures name their own reasons again. Two pins K3-S7's
+   rule 10 (an operand an expression of names, the shim's) made stale: `c2r-asm-tls.c` translates (`c2r-run: equal`),
+   `c2r-asm-refusals.c`'s `by_value` is outlined.
+2. *A GNU nested function's definition is no external declaration.* C's checker took item 384's rule (a block's function
+   declaration with no storage class has external linkage, so it may not redeclare a file-scope object) for a nested
+   definition too: `int tick = 5; ... { int tick(void) { .. } }` was "redeclared as different kind of symbol". gcc 15.2's
+   c-decl.cc gives a definition no DECL_EXTERNAL (grokdeclarator) and a nested one no TREE_PUBLIC (start_function), so
+   pushdecl binds it in its block alone: arbace.c.check's `declare-object!` skips the file scope for `:c/nested`.
+   `c2r-nested-var-name.c` is c2r's not-yet again, as pinned. gcc's own answer: owed to the main host.
+3. *A fixture wrong for gcc too.* `c2r-vla-refusals.c`'s `static int a[n]` is gcc's "storage size of 'a' isn't constant"
+   (c-decl.cc, finish_decl; C17 6.7.6.2p2), now the checker's too: the function and its pin removed.
+4. *K3-S7's aligned-bar.* A static `aligned` over its type is not yet (item 5 above): `c2r-hosted-malloc.c`'s pool is an
+   array of `unsigned long long` (8 is all its bump allocator needs); `c2r-tu-shim-aligned.c` (tu_al `aligned(64)`) pins
+   its not-yet.
+
+*Item 482, a refusal recorded.* c2r-sample's `c2r_refusal_pin`: a fixture (a checkout path) that does not translate fails
+unless its refusal is recorded, by its functions' `c2r-expect:` reasons, a `c2r-refused: CLASS` line (the refused class, or
+`not-yet`, `check-error`), or `c2r_refused_list` for a fixture another crop owns (`cgo-ops-builtins.c`, cgo-sample's); a
+fixture pinned refused that translates fails too. Its negative control plants a refusal on the first translated fixture
+with no pin. At the merge it would have named the 17 fixtures refused with no pin (item 1's and `c2r-hosted-malloc.c`), 3
+of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing else and so passed silently.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after

@@ -82,7 +82,9 @@
 #   with their causes
 # then the counts. Writes $work/c2r/: c2r.tsv (the raiser's rows), rows.tsv, rs/pN.rs, pN/c.nodes, judge/ (the batch's work).
 # Exit 0 when every translated program prints the same text twice, round-trips, holds its layout lines and runs as ci runs the
-# C, faults on both sides, or is classed. --controls: then c2r-controls.
+# C, faults on both sides, or is classed, and every fixture (a checkout path) translates or has its refusal recorded (item 482,
+# c2r_refusal_pin: its functions' `c2r-expect:` reasons, its `c2r-refused: CLASS` line, or c2r_refused_list's entry for a
+# fixture another crop owns). --controls: then c2r-controls.
 
 # CR4b's run and its comparison (cgo_run, cgo_same, cgo_env) and the corpus driver (bin/lib/core/corpus-driver, through cgo)
 . "$root/bin/lib/core/cgo" || return 1
@@ -540,6 +542,25 @@ c2r_expect() {
   return $bad
 }
 
+# c2r_refusal_pin ID STATE: 0 when the row of fixture ID (a checkout path) is as recorded (item 482): one that does not translate
+# (STATE, rows.tsv's: `refused CLASS`, not-yet, check-error, ...) has its refusal recorded: its functions' reasons pinned
+# (`c2r-expect:`, which c2r_expect checks), or its state (`c2r-refused: CLASS`, the class of a refused program, or not-yet,
+# check-error), or the sample's own list for a fixture another crop owns (c2r_refused_list, the same pin: cgo-sample.txt's
+# programs); one whose refusal is pinned must not translate. Else why, 1. A corpus id (no checkout path) is not a fixture.
+c2r_refused_list=("test/core/kernel/cgo-ops-builtins.c|c2r-wide")
+c2r_refusal_pin() {
+  local f=$root/$1 st=$2 want= l
+  for l in "${c2r_refused_list[@]}"; do [ "${l%%|*}" = "$1" ] && want=${l#*|}; done
+  [ -n "$want" ] || want=$(sed -n 's/^ *c2r-refused: //p' "$f" | sed 's/ *\*\/ *$//; s/ *$//' | head -1)
+  if [ "$st" = ok ]; then
+    [ -z "$want" ] || { echo "translated, its refusal pinned ($want)"; return 1; }
+    return 0
+  fi
+  grep -q '^ *c2r-expect: ' "$f" && return 0
+  [ -n "$want" ] && [ "${st#refused }" = "$want" ] && return 0
+  echo "$st, not recorded${want:+ (its pin: $want)}"; return 1
+}
+
 # c2r_shim_pin FILE DIR [PLANT]: 0 when every `c2r-shim: TEXT` line of FILE (item 340, SPEC §15.18 item 13: what the C
 # shim's text must hold where no run shows it, ci's checker reading no undeclared asm operand) is a text of the program's
 # shims in DIR (shim.c, shim.tu.c), PLANT appended to each (the negative control's); else each missing one on a line, 1
@@ -619,6 +640,22 @@ run_c2r_sample() {
     if c2r_expect "$root/$id" "${detail//\"$n\" \"/\"$n\" \"planted }" > /dev/null; then echo "   FAIL control expect $id: a planted reason for $n passes"; rc=1
     else echo "   ok   control expect $id: a planted reason for $n refused"; fi
   done < "$cw/rows.tsv"
+  # item 482: every fixture translated or its refusal recorded (c2r_refusal_pin), and its negative control: the first
+  # translated fixture recording none, planted refused, must fail the check
+  local nf=0 nr=0 plant=
+  while IFS=$'\t' read -r id _ _ _ _ _ _ _ st _; do
+    [ -f "$root/$id" ] || continue
+    nf=$((nf + 1))
+    if l=$(c2r_refusal_pin "$id" "$st"); then
+      [ "$st" = ok ] || nr=$((nr + 1))
+      [ "$st" = ok ] && [ -z "$plant" ] && plant=$id
+    else echo "   FAIL refusal $id: $l"; rc=1; fi
+  done < "$cw/rows.tsv"
+  echo "   ok   refusals: $nf fixtures, $((nf - nr)) translated, $nr refused as recorded (or FAIL above)"
+  if [ -n "$plant" ]; then
+    if c2r_refusal_pin "$plant" "refused c2r-planted" > /dev/null; then echo "   FAIL control refusal $plant: a planted refusal passes"; rc=1
+    else echo "   ok   control refusal $plant: a planted refusal refused"; fi
+  fi
   # the pinned runs (c2r_run_pin), and its negative control: another verdict planted must fail the check
   while IFS=$'\t' read -r id _ _ _ _ _ run _; do
     [ -f "$root/$id" ] && grep -q '^ *c2r-run: ' "$root/$id" || continue
