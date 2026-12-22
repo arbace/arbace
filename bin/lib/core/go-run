@@ -263,21 +263,30 @@ go_run_census() {
   return 0
 }
 
-# go_sample_run W NAME FORMS NS UNIT: one sample on the evaluator and on goi (W/NAME): their output and status equal, every
-# function on the evaluator; prints its line, returns 1 on a failure
+# go_sample_run W NAME FORMS NS UNIT [REFUSED]: one sample on the evaluator and on goi (W/NAME): their output and status
+# equal, every function on the evaluator; with REFUSED (lines "FUNCTION CLASS" and "var LINE CLASS", ;; comments), exactly
+# those functions and package variables' initializers goi's, each logged with its class (a refusal by name the sample
+# proves); prints its line, returns 1 on a failure
 go_sample_run() {
-  local w=$1/$2 nm=$2 fr=$3 ns=$4 u=$5 r cs os
+  local w=$1/$2 nm=$2 fr=$3 ns=$4 u=$5 rf=${6:-} r cs os want got
   mkdir -p "$w"
   r=$(go_one "$exe" "$fr" "$ns" "$u" "$w/core.out" 10); cs=${r%% *}
   r=$(go_one "$exe" "$fr" "$ns" "" "$w/goi.out" 10); os=${r%% *}
-  if ! grep -q '^core ' "$w/core.out.log" 2>/dev/null || [ "$(grep '^goi ' "$w/core.out.log" | grep -vc ' var-init ')" != 0 ]; then
+  if [ -n "$rf" ]; then
+    want=$(grep -v '^;;' "$rf" | grep . | sort -u)
+    got=$(grep '^goi ' "$w/core.out.log" 2>/dev/null | awk '$4 == "var-init" && $5 == "-" { next } $4 == "var-init" { print "var", $3, $5; next } { print $2, $4 }' | sort -u)
+    if [ "$want" != "$got" ]; then
+      echo "   FAIL $nm: the functions refused are not those $(basename "$rf") names: $(echo $got | head -c 200) (want: $(echo $want))"; return 1
+    fi
+  fi
+  if ! grep -q '^core ' "$w/core.out.log" 2>/dev/null || { [ -z "$rf" ] && [ "$(grep '^goi ' "$w/core.out.log" | grep -vc ' var-init ')" != 0 ]; }; then
     echo "   FAIL $nm: not wholly on the evaluator: $(grep '^goi ' "$w/core.out.log" 2>/dev/null | grep -v ' var-init ' | head -1)"; return 1
   elif [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/core.out" "$w/goi.out"; then
     echo "   FAIL $nm: the evaluator's run (status $cs) differs from goi's (status $os)"; diff "$w/goi.out" "$w/core.out" | head -5; return 1
   elif r=$(go_channels "$exe" "$fr" "$ns" "$u" "$w" 10); [ "$r" != same ]; then
     echo "   FAIL $nm: equal merged, but the channels apart differ: $r"; return 1
   fi
-  echo "   ok   $nm: $(grep -c '^core ' "$w/core.out.log") functions on the evaluator$(grep -q ' var-init ' "$w/core.out.log" && echo " ($(grep -c ' var-init ' "$w/core.out.log") package variables' initializers goi's)"), the output equal to goi's (status 0): $(head -1 "$w/core.out" | cut -c1-60)"
+  echo "   ok   $nm: $(grep '^core ' "$w/core.out.log" | grep -vc '^core var ') functions on the evaluator$([ -n "$rf" ] && echo " and $(echo "$want" | wc -l) refused by name as $(basename "$rf") says")$(grep -q '^core var ' "$w/core.out.log" && echo " and $(grep -c '^core var ' "$w/core.out.log") package variables' initializers")$(grep -q ' var-init ' "$w/core.out.log" && echo " ($(grep -c ' var-init ' "$w/core.out.log") package variables' initializers goi's)"), the output equal to goi's (status 0): $(head -1 "$w/core.out" | cut -c1-60)"
 }
 
 # go_lower_one W NAME FORMS: NAME's unit lowered (arbace.kernel.go lower-list) into W/NAME.core
@@ -287,68 +296,99 @@ go_lower_one() {
   [ -s "$1/$2.core" ] || { echo "   FAIL $2: not lowered: $(cut -f3- "$1/$2.raw" | head -c 200)"; return 1; }
 }
 
-# run_go_run_sample: slice 2's light proof: go_sample (test/core/kernel/go_sample, slice 1's unit go_sample.core) and the run
-# sample (test/core/kernel/go_run_sample, lowered here) on the evaluator and on goi, equal output and status; the controls
-# (test/core/kernel/go-run-controls.txt over the run sample's unit: changed, the evaluator's output must differ from goi's;
-# "withheld": the unit not given, the run must count it as not on the evaluator); the speed program
-# test/core/kernel/go_run_speed lowered and timed on both, interleaved, the least of five runs (CR11-16 (a): within 3)
-run_go_run_sample() {
-  local w=$work/go-run-sample exe fails=0 r cs os nm find repl doc i s cbest= obest= load kd=$root/test/core/kernel fn
-  local rf=$kd/go_run_sample/forms rns=go.test.go_run_sample sp=$kd/go_run_speed/forms
-  rm -rf "${w:?}"; mkdir -p "$w/control" "$w/speed"
-  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
-  go_sample_run "$w" go_sample "$kd/go_sample/forms" go.test.go_sample "$kd/go_sample/go_sample.core" || fails=$((fails + 1))
-  go_lower_one "$w" go_run_sample "$rf" || return 1
-  go_sample_run "$w" go_run_sample "$rf" "$rns" "$w/go_run_sample.core" || fails=$((fails + 1))
+# go_controls CW CONTROLS FORMS NS UNIT GOI_OUT: each control of CONTROLS over a sample's UNIT (its forms FORMS, namespace NS,
+# goi's output GOI_OUT) in CW/NAME; returns the number failed (the caller's exe)
+go_controls() {
+  local cw=$1 cl=$2 cf=$3 cns=$4 cu=$5 cg=$6 cfails=0 nm find repl doc fn r cs
+  mkdir -p "$cw"
   while IFS=$'\t' read -r nm find repl doc; do
     case $nm in ''|';'*) continue ;; esac
-    mkdir -p "$w/control/$nm"; fn=${doc%% *}
+    mkdir -p "$cw/$nm"; fn=${doc%% *}
     case $nm in
       env-leak)
         # goi's run with CORE_GO_LOG exported by its caller: it must stay goi's alone, writing no evaluator's log (queue 794c)
-        (export CORE_GO_LOG=$w/control/$nm/leak.log; go_one "$exe" "$rf" "$rns" "" "$w/control/$nm/goi.out" 10 > /dev/null)
-        if [ -e "$w/control/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; fails=$((fails + 1))
-        elif ! cmp -s "$w/control/$nm/goi.out" "$w/go_run_sample/goi.out"; then echo "   FAIL control $nm: goi's run's output is not goi's"; fails=$((fails + 1))
+        (export CORE_GO_LOG=$cw/$nm/leak.log; go_one "$exe" "$cf" "$cns" "" "$cw/$nm/goi.out" 10 > /dev/null)
+        if [ -e "$cw/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; cfails=$((cfails + 1))
+        elif ! cmp -s "$cw/$nm/goi.out" "$cg"; then echo "   FAIL control $nm: goi's run's output is not goi's"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: goi's run took none of the exported variables (no log, its output goi's)"; fi
         continue ;;
       channel-swap)
         # the judge, not the unit: the evaluator's side run through a wrapper sending its stdout to stderr, the merged stream
         # unchanged; it must be judged different on the channels apart (queue 794c)
-        printf '#!/bin/sh\nexec "$@" 1>&2\n' > "$w/control/$nm/swap"; chmod +x "$w/control/$nm/swap"
-        r=$(go_core_wrap=$w/control/$nm/swap go_one "$exe" "$rf" "$rns" "$w/go_run_sample.core" "$w/control/$nm/core.out" 10); cs=${r%% *}
-        if [ "$cs" != 0 ] || ! cmp -s "$w/control/$nm/core.out" "$w/go_run_sample/goi.out"; then
-          echo "   FAIL control $nm: the swapped run differs merged (status $cs): the control proves nothing"; fails=$((fails + 1)); continue
+        printf '#!/bin/sh\nexec "$@" 1>&2\n' > "$cw/$nm/swap"; chmod +x "$cw/$nm/swap"
+        r=$(go_core_wrap=$cw/$nm/swap go_one "$exe" "$cf" "$cns" "$cu" "$cw/$nm/core.out" 10); cs=${r%% *}
+        if [ "$cs" != 0 ] || ! cmp -s "$cw/$nm/core.out" "$cg"; then
+          echo "   FAIL control $nm: the swapped run differs merged (status $cs): the control proves nothing"; cfails=$((cfails + 1)); continue
         fi
-        r=$(go_core_wrap=$w/control/$nm/swap go_channels "$exe" "$rf" "$rns" "$w/go_run_sample.core" "$w/control/$nm" 10)
-        if [ "$r" = same ]; then echo "   FAIL control $nm: the channels apart judged equal"; fails=$((fails + 1))
+        r=$(go_core_wrap=$cw/$nm/swap go_channels "$exe" "$cf" "$cns" "$cu" "$cw/$nm" 10)
+        if [ "$r" = same ]; then echo "   FAIL control $nm: the channels apart judged equal"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: equal merged, differs on the channels apart as it must: $r"; fi
         continue ;;
     esac
-    if [ "$find" = - ]; then : > "$w/control/$nm/unit.core"
+    if [ "$find" = - ]; then : > "$cw/$nm/unit.core"
     else
       FIND=$find REPL=$repl awk 'BEGIN { f = ENVIRON["FIND"]; r = ENVIRON["REPL"]; RS = "^$" } { i = index($0, f); if (!i) exit 1
-        printf "%s%s%s", substr($0, 1, i - 1), r, substr($0, i + length(f)) }' "$w/go_run_sample.core" > "$w/control/$nm/unit.core" \
-        || { echo "   FAIL control $nm: its text is not in the unit: $find"; fails=$((fails + 1)); continue; }
+        printf "%s%s%s", substr($0, 1, i - 1), r, substr($0, i + length(f)) }' "$cu" > "$cw/$nm/unit.core" \
+        || { echo "   FAIL control $nm: its text is not in the unit: $find"; cfails=$((cfails + 1)); continue; }
     fi
     # the limit 1 (limited's: 5 s of CPU, 20 s of wall time): a control that blocks forever ends there
-    r=$(go_one "$exe" "$rf" "$rns" "$w/control/$nm/unit.core" "$w/control/$nm/core.out" 1); cs=${r%% *}
+    r=$(go_one "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm/core.out" 1); cs=${r%% *}
     if [ "$find" = - ]; then
-      if grep -q '^core ' "$w/control/$nm/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; fails=$((fails + 1))
-      else echo "   ok   control $nm: not on the evaluator, counted: $(grep '^goi ' "$w/control/$nm/core.out.log" | head -1)"; fi
+      if grep -q '^core ' "$cw/$nm/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; cfails=$((cfails + 1))
+      else echo "   ok   control $nm: not on the evaluator, counted: $(grep '^goi ' "$cw/$nm/core.out.log" | head -1)"; fi
     elif [[ $nm == refused-* ]]; then
       # (queue 743, L1) a change the evaluator refuses: the function goi's, logged once with the refusal's class (it was logged a
       # second time as "generic" by the RunProgram hook)
-      local ls; ls=$(awk -v f="$fn" '($1 == "goi" || $1 == "core") && $2 == f' "$w/control/$nm/core.out.log" 2>/dev/null)
+      local ls; ls=$(awk -v f="$fn" '($1 == "goi" || $1 == "core") && $2 == f' "$cw/$nm/core.out.log" 2>/dev/null)
       if [ "$(grep -c . <<< "$ls")" = 1 ] && [[ $ls == "goi $fn "* ]] && [[ $ls != *" generic "* ]]; then
         echo "   ok   control $nm: refused by name, logged once: $(cut -c1-100 <<< "$ls")"
-      else echo "   FAIL control $nm: $fn logged $(grep -c . <<< "$ls") times: $(tr '\n' ';' <<< "$ls" | cut -c1-160)"; fails=$((fails + 1)); fi
-    elif ! grep -q "^core $fn " "$w/control/$nm/core.out.log" 2>/dev/null; then
-      echo "   FAIL control $nm: the changed function $fn not on the evaluator: $(grep " $fn " "$w/control/$nm/core.out.log" | head -1)"; fails=$((fails + 1))
-    elif [ "$cs" = 0 ] && cmp -s "$w/control/$nm/core.out" "$w/go_run_sample/goi.out" \
-         && [ "$(go_channels "$exe" "$rf" "$rns" "$w/control/$nm/unit.core" "$w/control/$nm" 1)" = same ]; then
-      echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; fails=$((fails + 1))
-    else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$w/go_run_sample/goi.out" "$w/control/$nm/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
-  done < "$kd/go-run-controls.txt"
+      else echo "   FAIL control $nm: $fn logged $(grep -c . <<< "$ls") times: $(tr '\n' ';' <<< "$ls" | cut -c1-160)"; cfails=$((cfails + 1)); fi
+    elif ! grep -q "^core $fn " "$cw/$nm/core.out.log" 2>/dev/null; then
+      echo "   FAIL control $nm: the changed function $fn not on the evaluator: $(grep " $fn " "$cw/$nm/core.out.log" | head -1)"; cfails=$((cfails + 1))
+    elif [ "$cs" = 0 ] && cmp -s "$cw/$nm/core.out" "$cg" \
+         && [ "$(go_channels "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm" 1)" = same ]; then
+      echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; cfails=$((cfails + 1))
+    else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$cg" "$cw/$nm/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
+  done < "$cl"
+  return $cfails
+}
+
+# run_go_run_sample: slice 2's light proof: go_sample (test/core/kernel/go_sample, slice 1's unit go_sample.core) and the run
+# sample (test/core/kernel/go_run_sample, lowered here) on the evaluator and on goi, equal output and status; the controls
+# (test/core/kernel/go-run-controls.txt over the run sample's unit: changed, the evaluator's output must differ from goi's;
+# "withheld": the unit not given, the run must count it as not on the evaluator); the speed program
+# test/core/kernel/go_run_speed lowered and timed on both, interleaved, the least of five runs (CR11-16 (a): within 3); the
+# generic sample (test/core/kernel/go_generic_sample, SPEC §28.9) and the box sample (test/core/kernel/go_box_sample, §28.10)
+# and the smaller classes' sample (test/core/kernel/go_more_sample, §28.11) on both, and their controls
+# (go-generic-controls.txt, go-box-controls.txt, go-more-controls.txt); the refusals' sample (test/core/kernel/go_refuse_sample:
+# the functions its refused.txt names goi's, logged with their class, the rest the evaluator's, the output goi's)
+run_go_run_sample() {
+  local w=$work/go-run-sample exe fails=0 r cs os nm find repl doc i s cbest= obest= load kd=$root/test/core/kernel fn
+  local rf=$kd/go_run_sample/forms rns=go.test.go_run_sample sp=$kd/go_run_speed/forms
+  local gf=$kd/go_generic_sample/forms gns=go.test.go_generic_sample bf=$kd/go_box_sample/forms bns=go.test.go_box_sample
+  local mf=$kd/go_more_sample/forms mns=go.test.go_more_sample
+  local ff=$kd/go_refuse_sample/forms fns=go.test.go_refuse_sample
+  rm -rf "${w:?}"; mkdir -p "$w/control" "$w/speed"
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  go_sample_run "$w" go_sample "$kd/go_sample/forms" go.test.go_sample "$kd/go_sample/go_sample.core" || fails=$((fails + 1))
+  go_lower_one "$w" go_run_sample "$rf" || return 1
+  go_sample_run "$w" go_run_sample "$rf" "$rns" "$w/go_run_sample.core" || fails=$((fails + 1))
+  go_controls "$w/control" "$kd/go-run-controls.txt" "$rf" "$rns" "$w/go_run_sample.core" "$w/go_run_sample/goi.out" || fails=$((fails + $?))
+  # the generic sample (SPEC §28.9): generic functions and a generic type's methods, every instance's body the evaluator's
+  go_lower_one "$w" go_generic_sample "$gf" || return 1
+  go_sample_run "$w" go_generic_sample "$gf" "$gns" "$w/go_generic_sample.core" || fails=$((fails + 1))
+  go_controls "$w/control-generic" "$kd/go-generic-controls.txt" "$gf" "$gns" "$w/go_generic_sample.core" "$w/go_generic_sample/goi.out" || fails=$((fails + $?))
+  # the box sample (SPEC §28.10, CR11-G25 (b)): several values into interface targets, each boxed by the unit
+  go_lower_one "$w" go_box_sample "$bf" || return 1
+  go_sample_run "$w" go_box_sample "$bf" "$bns" "$w/go_box_sample.core" || fails=$((fails + 1))
+  go_controls "$w/control-box" "$kd/go-box-controls.txt" "$bf" "$bns" "$w/go_box_sample.core" "$w/go_box_sample/goi.out" || fails=$((fails + $?))
+  # the smaller classes' sample (SPEC §28.11, A4): method expressions
+  go_lower_one "$w" go_more_sample "$mf" || return 1
+  go_sample_run "$w" go_more_sample "$mf" "$mns" "$w/go_more_sample.core" || fails=$((fails + 1))
+  go_controls "$w/control-more" "$kd/go-more-controls.txt" "$mf" "$mns" "$w/go_more_sample.core" "$w/go_more_sample/goi.out" || fails=$((fails + $?))
+  # the refusals' sample (SPEC §28.11): programs the evaluator must refuse by name, the run goi's for those functions
+  go_lower_one "$w" go_refuse_sample "$ff" || return 1
+  go_sample_run "$w" go_refuse_sample "$ff" "$fns" "$w/go_refuse_sample.core" "$kd/go_refuse_sample/refused.txt" || fails=$((fails + 1))
   # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, goi, five times; the least of each
   go_lower_one "$w/speed" go_run_speed "$sp" || return 1
   load=$(cut -d' ' -f1-3 /proc/loadavg)
@@ -366,7 +406,7 @@ run_go_run_sample() {
     printf '   ok   speed: evaluator %.3f s, goi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
     [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
   fi
-  echo "core.go run-sample: 2 programs, $(grep -vc '^;\|^$' "$kd/go-run-controls.txt") controls; $fails failed"
+  echo "core.go run-sample: 6 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
   [ $fails = 0 ]
 }
 

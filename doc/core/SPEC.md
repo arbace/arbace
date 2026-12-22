@@ -18085,6 +18085,8 @@ variables' initializers (`unit.go {:var true}`'s regions, built by goi from its 
 their instances (a call of one names its callee, the type arguments only in the surface), and every function the evaluator
 refuses (an operation or a shape it does not take, a type the package does not spell once, CR11-G19). A row of the run is
 `core` when every function of the program is the evaluator's; the variables' initializers are counted beside.
+(Since §28.9, A1 of 2026-12-22: generic functions and their instances are the evaluator's too; since §28.11, the package
+variables' initializers.)
 
 ### 28.2 The run (`bin/core-kernel go --run`) and the verdicts (CR11-G22)
 
@@ -18276,6 +18278,246 @@ chain. What changed against the text above:
   (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
 - **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
   `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.
+
+### 28.9 As built: generic functions on the evaluator (A1 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+From 685f11276. CR11-G21 (a) left a generic function's body and its instances goi's, its type arguments in the surface alone:
+100 of the 127 refused rows of §28.3's run. Now:
+
+- **The lowering writes the type arguments** (`arbace.kernel.go`'s `targs-attrs`): a call of a generic function `core.call
+  {:callee F :targs [T ...]}`, an instantiation `core.fn-ref {:go :inst :fn F :targs [...]}` (F the instantiated
+  function's name, which the unit did not hold), a generic function as a value of a typed target `core.fn-ref {:fn F :targs
+  [...]}`, a generic method's own `core.call {:method M :targs [...]}`; each T the checker's type argument (written or
+  inferred) by its Go spelling (types.TypeString, as `:type`). Inside a generic body a type argument may be the body's own
+  type parameter ("T"). An untyped constant at a type parameter's type (`Sum(xs) * 2`, its `2` of type T, not constant in
+  the body) now gets its `:val` at its value's kind (CR11-G18 (a)'s rule, the type the instance's).
+- **The evaluator takes the instances** (`arbace.kernel.corego`): a call or a value of a generic function is the checker's
+  instantiated node (the function by name, its `:targs` by spelling, its signature substituted), and goi's builder makes the
+  instance's cell of it as of its own (instance-cell, one per type-argument list). goi's `build-instance` is held as
+  `build-func` is (CR11-G17 (a)): an instance's body is the evaluator's tree of the generic declaration (its `core.func`
+  compiled once, its spellings resolved through the declaration's own type parameters first, then its checked tree's types
+  and selections, then the package's), instantiated by goi's `inst-tree` for the type arguments goi's instance carries (the
+  type parameters substituted, a method selected on a type parameter resolved for the type argument, a constant at a type
+  parameter's type represented at the argument's, unsafe's sizes made constant), then built by goi's builder. A spelling
+  naming another declaration's type parameter (a generic callee's `T` beside the body's own) is left out of the body's tables.
+  A value of a type parameter's type assigned to an interface (`v, ok = <-ch` into `any`) is converted as a
+  non-interface's (by CR11-G25 (a) in this commit; by the unit's `obj.box {:ifaces}` since §28.10).
+- **The log**: `core NAME LINE` once for a generic function whose instances are the evaluator's; `goi NAME LINE CLASS WHY`
+  once when its body is refused (the class of the operation, or `build`); a call of no `:targs` is class `targs`; a generic
+  function no instance was built of has its body compiled all the same (`core NAME LINE uninstantiated`, or the class); an
+  instance goi built without asking the evaluator is `goi NAME LINE generic` (the hook's own check).
+
+**DECISION CR11-G26: how a generic instance's type arguments reach the evaluator.** Not ruled: built on (b).
+- (a) From goi's instances alone: the evaluator's generic body instantiated when goi builds an instance (its type arguments
+  goi's), and a call of a generic function from the evaluator's code given its type arguments by the caller's checked tree
+  (goi's inference), matched by the call's line and callee. No unit changes; but what a call instantiates is then read from
+  the checker's tree beside the unit, by position, against §28.1's rule that the operations say what runs.
+- (b) **From the lowering: `:targs` on the call or instantiation (the checker's type arguments by spelling, as `:type`);
+  the evaluator names the instance from the unit, goi's machine makes and caches the instance (instance-cell) and asks the
+  evaluator for its body, which the evaluator compiles once from the generic `core.func` and goi's `inst-tree` instantiates.**
+  The unit says which instance runs; the body is one core function per generic declaration (Go's own model, gc's shapes
+  aside); slice 1's units gain `:targs` where they call a generic function.
+- (c) Monomorphized by the lowering: one `core.func` per instance, the types substituted in the unit. The unit grows by every
+  instance, the lowering repeats goi's instantiation (inst-tree's method resolution, constants' representation, local
+  types' copies), and the round trip's lift must fold the copies back into one declaration.
+- *Recommended: (b).* The control: a unit's `:targs` changed (`Sum[float64]` given `["int"]`) runs the other instance
+  (go-generic-controls.txt's generic-instance-targs: the evaluator's run then panics where goi's passes); a call with its
+  `:targs` dropped is refused by name, class `targs`.
+
+**CR11-G25 (b)** (the lowering writing `obj.box` per value of several values): §28.10.
+
+**The fixture** (failing first): test/core/kernel/go_generic_sample (a constraint's arithmetic, two type parameters and a
+function argument, an instantiation as a value, a generic type's pointer methods, a type parameter's method through its
+constraint, a generic function calling another with its own T, a constant at T, a comma-ok receive of T into `any`), its forms
+read by the native reader (mode `:full`, as go_run_sample's), on the evaluator and on goi in `bin/core-kernel go-run-sample`:
+9 functions on the evaluator, the output goi's. At 685f11276 its run logs `goi main 56 generic ... a call of the generic
+function Sum` and every generic body `goi ... generic`. Its controls (test/core/kernel/go-generic-controls.txt): Twice's
+constant at T made 3 (`9°C`), Join's separator `;`, `Sum[float64]`'s `:targs` made `["int"]` (status 2), and Twice's call
+of Sum with no `:targs` (refused by name, `targs`, logged once). The mutants of the rule, each caught: the lowering's `:targs`
+dropped (the controls' texts gone, Twice refused); the `build-instance` hook removed (the bodies goi's, logged `generic`); the
+constant at T given no `:val` (Twice refused, `const`); the type parameter's value into an interface left unconverted (First
+refused, `build`: a :I node where a :R is wanted).
+
+**What stays goi's** after this slice (the 100 rows' probe on this host, the evaluator's side alone, before the run): a
+generic method's own instantiation as a value (`x.m[int]`, go1.27's generic methods: `:inst` of no `:fn`), a local generic
+type inside a generic body (issue72063, its spelling unresolved: `build`), an index into a type parameter of no core type
+(`[]int | [5]int`: `type`), a method expression (`fn-ref`, A4's class), unsafe's Sizeof and Offsetof of a type parameter's
+value (`prim`, A4's class), and the three programs the lowering refuses (`make` or a composite literal of a type parameter's
+type). §28.11 takes the method expressions, unsafe's builtins, the core types (`make`, literals, ranges, indexes) and
+issue49659b's index; what is left after its run is listed there.
+
+### 28.10 As built: CR11-G25 (b), the conversions written by the lowering (2026-12-22, branch core-go-generics-1222)
+
+CR11-G25 recommended (b) "when slice 1's lowering is next changed"; §28.9 changes it, so (b) is carried here.
+
+- **The lowering** (`arbace.kernel.go`'s `value-ifaces`): an operation of several values (a call's results, a comma-ok
+  receive, map index or assertion) whose values the checker converts to interfaces (its convert-iface of each `:result`, of
+  the comma-ok value and of its ok) is followed by one `obj.box` of them all, `{:ifaces [T-or-nil ...] :implicit true}`, each
+  value converted to its T (nil: left as it is), its results the values the assignment, the return or the binding takes; a
+  call of several results passed as the arguments of another (`fmt.Println(two())`, one value in the unit) is boxed the same
+  way, `obj.box [TUPLE] {:ifaces [...]}`, which replaces the single `:iface` such a box had (every result converted to one
+  interface, the format string of `fmt.Sprintf(fmter())` among them). The lift reads it as the operand's form (`(core.go/arg
+  0)`, its later values seconds of the first), so the round trip holds (the box sample: pass).
+- **The evaluator** (`arbace.kernel.corego`) converts what an `obj.box {:ifaces}` says and nothing else: where a return, an
+  assignment of several values or a call's argument meets an interface target with a value of a non-interface type (a type
+  parameter's included) the unit did not box, the function is refused, class `implicit` (CR11-G25 (a)'s conversion is no
+  longer made there). One case keeps (a): a select's receive assigned to interface targets (`case i, ok = <-ch`), whose
+  values come from the select's runtime call, no operation of the unit's to box.
+- **The fixture** (failing first): test/core/kernel/go_box_sample (a call's two results printed, passed to `fmt.Sprint`,
+  assigned to two `any`, returned as `(fmt.Stringer, any)`; a comma-ok receive, map index and assertion into interfaces),
+  on the evaluator and on goi in `bin/core-kernel go-run-sample`, and its controls (test/core/kernel/go-box-controls.txt):
+  pair's box emptied (refused by name, `implicit`, logged once), main's box of two()'s results passed to Println emptied
+  (the same), pair's box's operands swapped (its output differs). At e60fa93bd (§28.9) the lowering writes no `:ifaces`
+  (the controls' texts are not in the unit) and the evaluator converts the values itself. The mutants, each caught: the
+  lowering's `value-ifaces` giving nil (the three controls' texts gone); the evaluator converting an unboxed value again (both
+  refused-* controls then on the evaluator); `:ifaces` read but not converted (the sample refused, `implicit`).
+- No new operation, no new dialect version: `obj.box` and its `:implicit` are core 9's; `:ifaces` is an attribute of the
+  Go crop's, as `:targs` (§28.9). The tables' docs (test/core/managed.edn) are left as they are (a doc change moves core's
+  SHA, the boundary units' keys with it): main adds the two attributes to `obj.box`'s, `core.call`'s and `core.fn-ref`'s docs
+  at its second pass, with core's next version, if it wants them there.
+
+### 28.11 As built: Go's smaller refusal classes (A4 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+§28.3's run refused, beside `generic`, `fn-ref` 7, `prim` 5, `type` 4, `shape` 2 and `range` 1, and left the package
+variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; their fixture test/core/kernel/go_more_sample
+(grown a class a commit) and its controls (test/core/kernel/go-more-controls.txt) in `bin/core-kernel go-run-sample`.
+
+- **fn-ref: a method expression `T.M`.** The lowering writes `core.fn-ref {:go :method-expr :recv T :method M}` (the
+  checker's receiver type by spelling and the method's name; a generic method's own `:targs`); the evaluator selects M on T
+  as the checker does (go/types' LookupFieldOrMethod, goi's `t/lookup`) and gives goi's builder the checker's
+  `:method-expr` node (its function of the receiver first). The 7 rows, and 6 more among §28.9's generic rows (a method
+  expression in a generic body), are the evaluator's (probe). Controls: `:method "sum"` made `"area"` (main prints `600
+  600`); a method of none (`shrink`: main refused by name, `sel`). The mutant (no `:recv`/`:method` written) fails the
+  sample (main refused, `fn-ref`) and both controls.
+
+- **prim: package unsafe's builtins.** A call of goi's runtime `unsafe/Add`, `Slice`, `SliceData`, `String`,
+  `StringData`, `Sizeof`, `Alignof` or `Offsetof` (core.fn-ref {:prim ["go" "unsafe/NAME"]}, CR11-6 (a)) is the checker's
+  builtin call of NAME (`:unsafe true`), which goi's builder takes; Sizeof, Alignof and Offsetof of a type parameter's value
+  (not constant in a generic body) are made constant in each instance by goi's inst-tree. The 5 rows and 4 of §28.9's are
+  the evaluator's (probe). Controls: unsafe.String's length 4 made 2 (`he`), unsafe.Add's offset 1 made 3 (`l`), a runtime
+  name goi has not (`unsafe/SliceDatum`: main refused by name, `prim`). The mutant (the names not mapped) fails the sample.
+
+- **type: a composite literal's type, a promoted field's key, a type parameter's element.** An elided pointer literal
+  (`[]*pt{{1, 2}}`, `[10]*T{{x}}`) now has its literal's `:type` written by the lowering (its pointer's element type; the
+  `place.cell {:addr :elided}` keeps the pointer's), as every other literal (complit, issue46725). A struct literal's key
+  naming a promoted field (go1.27: `A{a: 1, b: "foo"}`, b of an embedded B) is the checker's field of the checker's path
+  (`t/lookup`, complit2). The element of a type parameter of no core type (`[]int64 | [3]int64`) is the one every type of
+  its type set shares (issue49659b). Left: bigmap (`map[T]V` spelling local types of two blocks of one function: CR11-G19
+  (a)'s rule, a spelling two types share is refused) and typeparam/index2 (an index read of such a type parameter, which the
+  lowering makes a call of goi's runtime `index`). Controls: the promoted key `:b` made `:c` (o.b empty). The mutants (the
+  elided literal's `:type` not written, the promoted key not looked up, the shared element not taken) each fail the sample.
+
+- **range: a range over a function** (go1.23's iterators). The evaluator's range of `:range :func` has its iteration
+  values' types from the function's yield's parameters, the checker's (range-types); goi's builder takes it as it takes the
+  checker's (range4). Control: the loop's break past k 0, not 4 (`0p0`). The mutant (`:func` refused) fails the sample.
+- **shape: `(go/id "true")`** (rename, interface/convert), a package-level name spelled as a predeclared one it shadows
+  (doc/go/SPEC.md §4.4). The lowering refused it as a value; a function's, a variable's or a constant's is now a name like a
+  symbol (`go-name`: `core.func :name "true"`, `core.fn-ref :fn`, `unit.global-get :name`), the form kept for the lift; the
+  evaluator's tables index such a name by its spelling (`form-name`), and an initializer's names read it. A local one
+  stays refused where it is bound (a parameter named by go/id). Fixture: go_more_sample's `func true() int { return nil + 1
+  }` and `var nil = 41`; control: true's read of nil made late's (`63`); the mutants (the lowering refusing it: the sample
+  not lowered; the tables by the form's text: `no function true`) caught.
+
+- **The package variables' initializers (CR11-G21 (b)).** goi's `build-inits` is held: each var-init tree of the
+  program's package takes its values from the unit's `unit.go {:var true}` operation of its line (each region a value, read
+  as an expression region; goi's tree of one variable of `var a, b = 1, "two"` the region of its name's place in the
+  declaration, read from the surface as a location; a call of several values one region, the checker's one node), compiled
+  by the evaluator as a function's expressions (`boxed` targets, CR11-G25 (b)); goi keeps its initialization order, frames and
+  files. The log: `core var LINE`, or `goi var LINE var-init CLASS WHY` (goi's tree kept); a declaration of no value logs
+  nothing (nothing runs). A row is `core` as before (CR11-G21 (a)'s count): the initializers goi keeps are counted beside,
+  `var-init`. Fixture: go_more_sample's `var late = early * 2` and `var early, scaled = 31, pt{1, 2}.sum() * 10` (the order
+  goi's, the values the unit's); control: 31 made 32 (`32 64 30`); the mutants (the hook removed: the control's initializer
+  goi's; every variable given its declaration's first region: the sample's output differs) caught. go_sample's `var a, b = 1,
+  "two"` is now the evaluator's too (its run: 9 functions and 1 declaration's initializers).
+
+- **generic: a type parameter's core type in the lowering.** `make(S, n)`, a composite literal `W{V: v}`, a range and an
+  index of a type parameter whose type set shares one underlying type (its core type) are lowered as of that type (the
+  lowering's `core-kind`, `range-kind`), where they were refused (`generic`) or made a call of goi's runtime; the evaluator
+  reads a struct literal's fields and a range's values through the core type (typeparam/double, absdiff2, issue48453).
+  Fixture: go_generic_sample's Double, Copy and Wrap; control: Double's `+` made `*` (`[1°C 25°C]`); the mutants (the core
+  kind not taken: the sample not lowered; the range's not taken: Double refused, `range`) caught.
+
+- **A function goi never builds** (a blank method `func (s *S) _()`, interface/fail): it was logged `generic` by the
+  RunProgram hook (every unit function goi never asked for). Now every function declaration's checked tree is kept by name
+  and line, and one goi built none of has its body compiled by the evaluator at RunProgram, `core NAME LINE unbuilt` (a
+  generic one's `uninstantiated`), or the class. Fixture: go_more_sample's `func (p pt) _()`; the mutant (generic
+  declarations' trees only) logs it `generic` and fails the sample.
+
+**The run at 14d1994b6** (2026-12-22, this host, under one take of the big-job lock, `ulimit -v` 8 GiB, GOMAXPROCS 4; the
+other slot busy, so both sides' times about twice §28.3's): `bin/core-kernel go-run-sample` 5 programs, 28 controls, 0
+failed, speed ratio 1.32 (175 s); the round trip `bin/core-kernel go --step 5 --from K`, 1,029 programs, 1,021 equal, 0
+failed, 8 refused (not-checked 7, shape 1: gcc61253's select assignment), against the record; the run `bin/core-kernel go
+--run --step 5 --from K`:
+
+| slice | programs | equal | different | timeout | refused | skipped (action, go-command) | wall | peak RSS | speed (sum) |
+|---|---|---|---|---|---|---|---|---|---|
+| `--from 0` | 343 | 212 | 0 | 0 | 2 | 129 (126, 3) | 1,605 s | 1.46 GB | 1.37 |
+| `--from 1` | 343 | 199 | 1 | 0 | 2 | 141 (136, 5) | 1,820 s | 2.31 GB | 1.31 |
+| `--from 2` | 343 | 205 | 0 | 0 | 7 | 131 (127, 4) | 1,665 s | 1.72 GB | 1.35 |
+| all three | 1029 | 616 | 1 | 0 | 11 | 401 (389, 12) | | | |
+
+Against §28.3's rows, program by program: every equal row stays equal (500); 97 generic, 7 fn-ref, 5 prim, 3 type, 2
+shape and 1 range rows are now equal, and finprofiled (§28.3's speed row) equal. Refused, 11: not-checked 6 (goi's checker),
+type 1 (bigmap, a spelling two types share), prim 1 (typeparam/index2, an index of a type parameter of no core type, goi's
+runtime `index`), generic 1 (genmeth2, a generic method's instance as a value), no-log 1 (noinit), absent 1 (issue29504's
+line 20001). **Different, 1: typeparam/nested** (§28.3: refused generic): local types declared in a generic body (F's `type
+Int int`, its `type T[B intish] struct{}`) and type arguments that are main's local types (`F[Int]`, `F[U[int]]`): the
+evaluator's instances give `T[Int]` the identity of `T[int]` (`[int int] != [main.Int int], but main.T[int] ...`) where
+goi's are distinct. A spelling the body's local types and the package's share is not refused there as CR11-G19 (a) refuses
+it elsewhere: the next fix is to refuse (class `type`) a generic body that declares a local type whose spelling another type
+of the program shares, until a spelling carries the declaration's identity. The package variables' initializers: 96 on the
+evaluator in slice 2 (`core var`), and left to goi, logged, 21 in 5 programs, 48 in 9 and 24 in 9 by slice, nearly all
+`absent`: a `var ( ... )` group's operation is at the group's line and goi's trees at each spec's (const4, convert4,
+zerodivide), which the line match misses; a few `shape` (a call of two values in a group's spec), `type`, `lit-key`. The
+match is by line alone: a program of two files whose variables share a line in both is matched by the first's line (no
+row so far differs); matching by file, line and name, and a group's specs by name, is the next step.
+
+- **typeparam/nested's cure: a generic body's local types, one per instance** (the follow-up, 2026-12-22). The
+  evaluator's tree of a generic body has no `:local-type` statement (a local type declaration is no operation of the unit's),
+  so goi's inst-tree, which makes one copy of each local named type per instance (gc's `T[A;B]`, its runtime name the
+  instance's type arguments), found none, and every instance shared the declaration's own: `T[Int]` the identity of
+  `T[int]`. The evaluator's tree now begins with the checked tree's local type declarations (`local-type-decls`, in order,
+  function literals' included; goi's builder makes each a `Nop`), so inst-tree copies them as for goi's own instances.
+  Rather than §28.11's proposed refusal: the cure makes the row equal (typeparam/nested's output goi's golden `.out`, the
+  probe). Fixture: go_generic_sample's `Local[A any]() any { type mark int; return mark(1) }`, printed `%T` for int and
+  string and compared (`main.mark[int] main.mark[string] false`); control: the compared call's `:targs ["string"]` made
+  `["int"]` (`true`); the mutant (the declarations not prepended: `true`, the sample's output differs from goi's) caught.
+
+- **The initializers by file, line and name** (the follow-up, 2026-12-22). The line match above missed a `var ( ... )`
+  group (its operation at the group's line, goi's trees at each spec's) and could not tell two files' variables of one line
+  apart. Now each unit.go {:var true} operation knows its file (the `unit.go {:file F}` that starts its file's operations,
+  by stem), and its surface is read as locations (`var-specs`): each spec of a group, each name with its line (`:name-pos`)
+  and its value's region (`(core.go/yield I)`; a call of several values every name's one region). goi's var-init tree takes
+  the operation of its variables' file that declares each of them by name at its line, `absent` or `ambiguous` else; the
+  RunProgram log names a region no tree took. Fixture: go_more_sample's second file go_more_vars.go (the forms of the two
+  files one package, read as `go_more_sample.go,go_more_vars.go`): a group (`gSecond = gFirst * 3`, `gThird, gFourth = 5,
+  "four"`) and a blank variable `var _ = note("vars")` at line 81, the line of the first file's `var _ = note("main")`.
+  Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
+  mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
+
+- **The review's F1: a type parameter's spelling shared** (the follow-up, 2026-12-22). `ty` named the declaration's own
+  type parameter first, with no look at the body's other types: a local type `T` in a nested block of `Shadow[T any]`
+  (goi `int64 main.T[int64] 6`, the evaluator `int64 int64 6`) and a type parameter named `int` beside len's int
+  (`Count[int any]`: goi `int 2`, the evaluator `int8 2`). The own type parameter is now taken only when the function's
+  table holds no other type of its spelling (`::ambiguous` there: add-type! puts the type parameter in it too, and
+  foreign-tparam? keeps another declaration's out); else the function is refused, class `type`, as CR11-G19 (a) refuses a
+  spelling two types share. A generic method's `:targs` resolve through the same `ty`. The 100 generic rows of §28.3 lose
+  none (the probe: all on the evaluator but genmeth2 and index2, as before). A type parameter named `any`, `string` or
+  `error` that a body uses beside the predeclared type is the same case; one the package's other functions name (main
+  converting to `any`) makes the package's spelling ambiguous, and that function is refused (CR11-G19 (a)). Fixture: the
+  refusals' sample test/core/kernel/go_refuse_sample (Shadow, Count, and `Fails[error any]` beside fmt.Errorf's error),
+  whose refused.txt names the functions the evaluator must refuse and their class: go-run-sample checks exactly those are
+  goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
+  and Count on the evaluator.
+
+- **The review's F2: two blank variables of one line** (the follow-up, 2026-12-22). `var _, _ = note("a"), note("b")`
+  (and a group's two `_` specs written on one line) gave both of goi's trees the first entry of name `_` at that line:
+  goi `[a b c d] 3 4`, the evaluator `[a a c d] 3 4`. goi's tree of a package variable carries no column (pkg-obj's `:pos`
+  is the resolve mode's only), and the order of goi's trees is the initialization order, not the declaration's, so
+  neither tells two entries of one name and line apart: such a variable is now `ambiguous`, its initializer goi's, logged.
+  Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
+  ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
+  first entry taken) fails it.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
