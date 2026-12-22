@@ -580,3 +580,12 @@ fn passed for a functional interface (fi-adapter, through the host's one adapter
 form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
 fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
 p776 on the compiled twin.
+
+## 2026-12-22 11:12 UTC: cr8-managed-1222 lands
+
+cr8-managed-1222 (30cacfa55, doc/core/SPEC.md §36): two managed worlds in one program call each other through the core's boundary, C the
+third: Scheme and OCaml each implement one interface (corebound.Managed), an adapter per signature lifts and lowers the values, an
+error comes home with its identity, borrowed handles are counted, a continuation that would cross is refused. The program is
+test/core/bound/duo. The non-author review (item 489) had one finding, fixed: a cyclic list at the lift ended the process out of memory;
+it is the trap now, its text bounded at 160 bytes. `bin/core-kernel bound` at the merged head: 49 judged, 0 failed. CR8-M12 to M21 are built
+as recommended, not ruled. JavaScript's world is next (cr8-js-1222, the Mac).
