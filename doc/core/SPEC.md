@@ -24124,14 +24124,42 @@ so the emitter refused a function with more than 4095 float slots ("a float slot
 synth complex/add-f32, sub-f32 and div-f32 hold every lane of their vectors in slots. A slot past the reach is now reached as
 wfar! reaches the wide area: x16 takes the slot's address from x17, the frame's float slots, and x17 is kept for the slots
 after it. That covers a float's load and store, the multi-slot spill and reload, a variadic argument, a native call's float
-result, and the native entry's zeroing. The control `emit --fslot-near` refuses as before. amd64's displacements are 32 bits and
-had no limit. The shared check of a yield's copy of class f (copy-f!) still refuses past the reach; no lowered program reaches it.
+result, a yield's copy of class f, and the native entry's zeroing of float slots. The control `emit --fslot-near` refuses as
+before. amd64's displacements are 32 bits and had no limit.
+- The cost of a far slot: up to slot 8191 (offset 65535) the offset is one movz, so two instructions with the add. Past it the
+  offset takes movz and movk, so three. (The review's F5; the first text said two.)
+- The native entry's zeroing is reachable only by an arm64 executable (*exe*). A loader's image gives no native entry to a
+  frame past 32760 bytes (native.ae's `:nentry` test), so a far slot is never zeroed there. (The review's F5.)
+- A yield's copy of class f (copy-f!) with the allocator off had a shared check in native.ae that refused past 32760 bytes on
+  both ISAs. The review's F4 found a C function that reaches it: native-far.c's `tern`, a double conditional over far slots.
+  The check is gone. arm64's copy-f! now copies through an integer temporary with fmem on both sides, and amd64's disp32 has no
+  limit. Both ISAs emit and run tern in off.
+
+**The rows** (the review's F1-F4, F6).
+- `native-sample --only temps`: native-temps.c also uses the and/or's value after it: ar (arithmetic with values live around
+  it), arg (three results as a call's arguments) and chain (one result the left side of another). So the review's mutant MA1,
+  r taken back as nil and owned twice, fails two rows: arm64 off refuses arg and chain ("ldp … Rt2==Rt"), and its run differs
+  from the evaluator's.
+- `native-sample --only far` (also inside native-sample): native-far.c, of some 4400 double locals made by the preprocessor.
+  It is built at check time without musl, since its unit of 6.7 MB is not kept in git. Its evaluator's run is held to
+  native-far.out. It is emitted for both ISAs in each register mode with none refused and the loader's check passed, arm64's
+  reaching far slots. The host's image of each mode runs as the evaluator. The control `--fslot-near` (arm64, off) refuses
+  exactly big (core.call) and tern (scf.if). The review's mutants of fmem's far branch each fail a row:
+  - MF1 (no add of x17) faults in every mode;
+  - MF2 (the offset +8) changes values in every mode;
+  - MF3 (x17 not kept) changes tern's values in off: tern's yield copies two far slots in a row.
+  The several far pairs that block and loop's spills and reloads put together did not come on a path that runs in this
+  fixture.
+- The gate step `core-mlir-native` (:full, on core-mlir-flat's chain): `mlir-flat emit-sample`, which now also runs each of its
+  programs on the evaluator, held to its verdict, and natively by the host's image as the evaluator. Its control compares the
+  exact refused set: `main: core.call: a float slot too far`.
 
 **The emission's verbs.** `mlir-flat emit LIST [ISA ...]` builds a list's runs and emits each for each ISA (amd64 and arm64 by
 default) without running them. Each image goes through the loader's check (`flatrun --native-check`, either ISA on any host).
 Every function refused is a row of WORK/emit/refused.tsv, and any refusal is a failure. `mlir-flat emit-sample` does the same for
-test/core/kernel/mlir-flat-native.list (complex/add-f32), then its controls (mlir-flat-native-controls.list: `--fslot-near` on
-arm64 must refuse main).
+test/core/kernel/mlir-flat-native.list (complex/add-f32), then runs it natively against the evaluator, then its controls
+(mlir-flat-native-controls.list: `--fslot-near` on arm64 must refuse exactly main). Both verbs set GOMEMLIMIT to 2500MiB
+(MLIR_FLAT_EMIT_GOMEM). Under ulimit -v 8 GiB, 6GiB let two of the review's amd64 emissions run out of memory.
 
 **The census by emission** (2026-12-22, at 7bf2ca43b, before both cures). 195 of the 851 lowered files, one run each, chosen
 evenly by directory: eval 129, runner 6, synth 60. All 851 would have taken about six hours of this host at its load. Each was
@@ -24162,7 +24190,7 @@ The 12 sparse programs were also emitted with `--regs loop` and run in both mode
 - The cure frees the left side's temporary in one place, scf.and's and scf.or's allocator-off branch, and nowhere else. A
   call of a long double needs all six temporaries, so any other construct that holds one across a call is still refused
   on amd64. The census found none.
-- A far float slot costs two instructions (mov-imm and add) at every access past the reach. The alternative, a second base
+- A far float slot costs two or three instructions (movz, movk past slot 8191, and add) at every access past the reach. The alternative, a second base
   register for the far half, was not taken: it would cost a register in every function to serve MLIR's mains alone.
 - The census covered 195 of 851 lowered files, an even sample by directory, not all of them.
 
