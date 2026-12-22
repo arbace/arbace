@@ -235,7 +235,11 @@ Java forms files and a jrt manifest:
 A Java forms file without an `in-ns` holds classes of Java's unnamed package (repr/java writes a unit without a package
 declaration so): its imports are entered in the namespace `arbace.j2g.unnamed-package` and its top-level classes get
 `:package ""`, named by their simple names (`arbace.j2g.world/unnamed-package`, 2026-11-30; until then such a file was
-dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found").
+dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found"). A file in the forms' marker of
+the unnamed package, `(in-ns '_)` (repr/java's since item 324), is a namespace's file like any other: arbace.classes gives
+the namespace `_` the package `""` (classes/SPEC.md §4.1, item 335, ruled by the user 2026-12-21), and the world names its
+classes and variants by arbace.classes' rule (`arbace.classes.analyze/ns-class-name`), so they too are named by their simple
+names.
 
 j2g enters all classes into one class environment (classes/SPEC.md §9.2: the compilation set,
 then sources), runs the analyzer over every class body (`resolve-members!`, `analyze-class!`,
@@ -736,7 +740,23 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     roots its class's initializer (so that `Class.forName` finds it), its constructors when it asks for them
     (`allPublicConstructors`, `allDeclaredConstructors`, a method `<init>`), the members it names, all of them for
     `allPublicMethods`/`allDeclaredMethods`; resource-config's `bundles` their classes' constructors; an entry
-    with `condition.typeReachable` (or `typeReached`) once that class is reached, the others at once;
+    with `condition.typeReachable` (or `typeReached`) once that class is reached, the others at once.
+    **The metadata's JSON** (queue 841, after-tag 66; a decision for the user, built as recommended, not ruled):
+    `meta/read-json` refuses arrays and objects nested deeper than `meta/json-max-nest`, **1000** (alternatives:
+    10,000, or no bound), by an ex-info "JSON: nests D deep at I, past read-json's bound max-nest (1000)" with
+    `{:at I :depth D :max-nest 1000}` (a second argument gives another bound), which `data-metadata-roots` reports
+    among the metadata's `:errors` as it does a malformed file. GraalVM's schema nests 5 deep, as do the
+    repository's two files (test/programs/{prune,reflect-meta}); without a bound the compiled reader died of Go's
+    stack overflow between 100,000 and 1,000,000 levels and the evaluated one threw StackOverflowError near
+    10,000, so 1000 refuses by name on both. The literals `true`, `false` and `null` are compared in place
+    (`String.startsWith` at the offset), not on `(subs s i)`, which made a large array of them quadratic. Held by
+    `bin/j2g-unit`'s `read-json-bounds`. Since queue 856 (after-tag 154 and its addendum): a `\` ending the text, a
+    `\u` without 4 hex digits (`Character.digit`'s, so Unicode digits and fullwidth letters pass: item 181) and a token
+    of number characters that Java's parsers refuse are refused as "JSON: ... at I" at the escape or the token (they
+    threw StringIndexOutOfBounds, NumberFormatException or IllegalArgumentException, and `\u+123` read silently as
+    U+0123; `+1`, `01`, `1.`, `.5` and `1e400` still read, item 181); an integer beyond
+    Long's range is read as a BigInt, exactly (RFC 8259 §6 leaves the range to the reader; Clojure's data.json reads
+    it so), every other integer a Long as before. Held by `read-json-escapes-numbers`;
   - **reflective sites of constant names**, in the program's own classes (`nm/own-class?`): `Class.forName("p.C")`
     and `ClassLoader.loadClass` root C's initializer (rooted, not run: the run initializes as the JVM does, A18);
     `C.class.getMethod("m", ...)`, `getDeclaredMethod` C's
@@ -4327,6 +4347,22 @@ gc fuses `x*y + z` into a fused multiply-add on arm64 (`FMADDD`, `FMADDS`) and o
 (checked with `go build -gcflags=-S`, experiment `fma`). Java forbids fusion, so j2g converts
 every floating-point product explicitly (§7.4). The conversion costs nothing where no fusion
 would happen.
+
+Every product, not only one written as an addition's operand (queue 674, 2026-12-16): Go may fuse
+"possibly across statements", and its specification's own example fuses `t = x*y; r = t + z`. gc's
+arm64 rules (`cmd/compile/internal/ssa/_gen/ARM64.rules`, the `useFMA` lines) fuse a product, or
+its negation (`FNMULD`: `-(x*y)`, `(-x)*y`), that is either operand of an addition or subtraction:
+`FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`. Measured on arm64 with go1.27.1: gc fuses the product through
+a local, a compound assignment, a field store read back, an array element and an inlined call as
+well. So only a product that is itself the operand of a product or a quotient could go unconverted;
+j2g converts those too, at no cost. The fixture `test/j2g/fixtures/FxFma.ae` holds each shape, its
+inputs in static fields so that gc cannot fold them, and its results recorded on the frozen JVM:
+every shape gives 0.0, where fused it gives 2^-54 (2^-26 in `float`). `test-fma` (bin/j2g-unit)
+checks that each of its 18 products is converted. Built for arm64 from j2g's printed Go, the
+fixture's methods give the JVM's results; with the conversions removed they differ in all 22
+values, with 11 fused instructions. A scan of stage 0 (arm64) finds fused instructions in jrt and
+lang only where `Math.fma` is inlined (`Math_Fma_D_D_D__D`'s `math.FMA`; `RandomSupport`'s
+Gaussian and exponential samplers call `Math.fma`, as the JDK's code does).
 
 ### 13.6 Code size and compile time
 

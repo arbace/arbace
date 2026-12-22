@@ -4,11 +4,16 @@
 ;; keeps that invariant; arithmetic runs on the parts with the real operations (Chez's exact zero rules carry
 ;; over: (* 0 1.5+2.0i) is 0), division by Smith's method for flonums (Chez does not overflow on
 ;; (/ 1e200+1e200i 1e200+1e200i)); the transcendental functions of flonum complex numbers are math/cmplx's, the
-;; logarithm over si's own correctly rounded one.
+;; logarithm over si's own (pnLn). Queue 675 (674-Q3 (a), Q4 (b)): exp, expt, log's angle, magnitude, and the
+;; real functions of cxTrig, cxAsinReal and cxAcosReal are go/arbace/libm's (musl 1.2.6, as Chez's and Chibi's C on Alpine
+;; computes them), and every float product is converted to its own type (tools/fmacheck), so that gc fuses no multiply-add on
+;; arm64 (bin/si fma-check); sqrt, sin, cos, tan, asin, acos and atan of a complex are math/cmplx's algorithms (675-S3-2 (a)),
+;; since 675's slice 6 its copy go/arbace/gomath/cmplx (go1.27.1's pure Go, vendored with no product fused: the same bits on
+;; every host, 674-Q4 (a)).
 (in-ns 'go.arbace.scm)
 
 (go/file "complex.go"
-  :imports [[math "math"] [cmplx "math/cmplx"] [big "math/big"]])
+  :imports [[math "math"] [cmplx "arbace/gomath/cmplx"] [big "math/big"] [libm "arbace/libm"]])
 
 (go/func IsReal "IsReal is whether x is a real number: not a *Complex.\n" ^bool [^any x]
   (type-switch x
@@ -98,17 +103,17 @@
     (return m))
   (let [fm (ToFloat m)
         fa (ToFloat a)]
-    (return (MkRect (* fm (pnCos fa)) (* fm (pnSin fa))))))
+    (return (MkRect (conv float64 (* fm (pnCRCos fa))) (conv float64 (* fm (pnCRSin fa)))))))
 
 (go/func cxMagnitude "cxMagnitude is the magnitude of complex x.\n" ^any [^any x]
   (let [(values re im) (cxParts x)]
     (when (IsExact x)
       (return (pnSqrt (Add (Mul re re) (Mul im im)))))
-    (return (math/Hypot (ToFloat re) (ToFloat im)))))
+    (return (libm/Hypot (ToFloat re) (ToFloat im)))))
 
 (go/func cxAngle "cxAngle is the angle of complex x.\n" ^float64 [^any x]
   (let [(values re im) (cxParts x)]
-    (return (math/Atan2 (ToFloat im) (ToFloat re)))))
+    (return (libm/Atan2 (ToFloat im) (ToFloat re)))))
 
 (go/func cxSqrtNeg "cxSqrtNeg is the square root of a negative real: +s i, exact when s is.\n" ^any [^any x]
   (MkRect (conv int64 0) (pnSqrt (Neg x))))
@@ -132,10 +137,10 @@
     (return (cxF (cmplx/Sqrt (cxC x))))))
 
 (go/func cxLogF "cxLogF is the logarithm of re+im i (flonums).\n" ^any [^float64 re ^float64 im]
-  (let [m2 (+ (* re re) (* im im))]
+  (let [m2 (+ (conv float64 (* re re)) (conv float64 (* im im)))]
     (when (and (> m2 1e-290) (< m2 1e290))
-      (return (MkRect (/ (pnLn m2) 2) (math/Atan2 im re))))
-    (return (MkRect (pnLn (math/Hypot re im)) (math/Atan2 im re)))))
+      (return (MkRect (/ (pnLn m2) 2) (libm/Atan2 im re))))
+    (return (MkRect (pnLn (libm/Hypot re im)) (libm/Atan2 im re)))))
 
 (go/func cxLog "cxLog is the principal logarithm of complex x.\n" ^any [^any x]
   (let [(values re im) (cxParts x)]
@@ -145,9 +150,9 @@
   (cxLogF (ToFloat x) 0.0))
 
 (go/func cxExpScaled "cxExpScaled is e^a times t for a finite a and t, without the overflow of e^a alone when t is small (SMR4: exp of 800+1e-200i has a finite imaginary part).\n" ^float64 [^float64 a ^float64 t]
-  (let [r (* (math/Exp a) t)]
+  (let [r (conv float64 (* (libm/Exp a) t))]
     (when (and (math/IsInf r 0) (!= t 0))
-      (let [m (math/Exp (+ a (math/Log (math/Abs t))))]
+      (let [m (libm/Exp (+ a (libm/Log (math/Abs t))))]
         (if (< t 0) (return (- m)) (return m))))
     r))
 
@@ -156,8 +161,23 @@
         fa (ToFloat a)
         fb (ToFloat b)]
     (when (and (> fa 700) (not (math/IsInf fa 0)) (not (math/IsInf fb 0)) (not (math/IsNaN fb)))
-      (return (MkRect (cxExpScaled fa (math/Cos fb)) (cxExpScaled fa (math/Sin fb)))))
-    (cxF (cmplx/Exp (cxC x)))))
+      (return (MkRect (cxExpScaled fa (libm/Cos fb)) (cxExpScaled fa (libm/Sin fb)))))
+    (cxF (cxExpC (cxC x)))))
+
+(go/func cxExpC "cxExpC is e^x of a complex128 x: math/cmplx's Exp (go1.27.1, src/math/cmplx/exp.go), its special cases kept, over\nlibm's exp, cos and sin (musl's), the products rounded each (queue 675).\n" ^complex128 [^complex128 x]
+  (let [re (real x)
+        im (imag x)]
+    (when (math/IsInf re 0)
+      (when (and (> re 0) (== im 0))
+        (return x))
+      (when (or (math/IsInf im 0) (math/IsNaN im))
+        (when (< re 0)
+          (return (complex 0.0 (math/Copysign 0 im))))
+        (return (complex (math/Inf 1) (math/NaN)))))
+    (when (and (math/IsNaN re) (== im 0))
+      (return (complex (math/NaN) im)))
+    (let [r (libm/Exp re)]
+      (return (complex (conv float64 (* r (libm/Cos im))) (conv float64 (* r (libm/Sin im))))))))
 
 ;; cxExpt is x^y where one of them is complex or x is a negative real and y not an integer.
 (go/func cxExpt ^any [^any x ^any y]
@@ -188,9 +208,13 @@
       (let [(values r ok) (assert (* big/Rat) y)]
         (when (and ok (.IsInt64 (.Num r)) (== (.Int64 (.Num r)) 1) (.IsInt64 (.Denom r)) (== (.Int64 (.Denom r)) 2))
           (return (pnSqrt x)))))
+    ;; y times log x as Go's complex * computes it, a*c - b*d + (a*d + b*c)i, each product rounded (queue 675: gc fused it on arm64)
     (let [l (cxLogF (ToFloat xr) (ToFloat xi))
-          c (* (cxC y) (cxC l))]
-      (return (cxF (cmplx/Exp c))))))
+          yc (cxC y)
+          lc (cxC l)
+          cr (- (conv float64 (* (real yc) (real lc))) (conv float64 (* (imag yc) (imag lc))))
+          ci (+ (conv float64 (* (real yc) (imag lc))) (conv float64 (* (imag yc) (real lc))))]
+      (return (cxF (cxExpC (complex cr ci)))))))
 
 (go/func cxTrig "cxTrig is sin (0), cos (1), tan (2), asin (3), acos (4) or atan (5) of complex x.\n" ^any [^string who ^int which ^any x]
   (let [z (cxC x)]
@@ -204,17 +228,17 @@
       (AssertionViolation who "undefined for ~s" x))
     (let [^float64 y (imag z)]
       (when (and (== (real z) 0) (> (math/Abs y) 1))
-        (return (MkRect (math/Copysign (/ math/Pi 2) y) (math/Atanh (/ 1 y))))))
+        (return (MkRect (math/Copysign (/ math/Pi 2) y) (libm/Atanh (/ 1 y))))))
     (return (cxF (cmplx/Atan z)))))
 
 (go/func cxAsinReal "cxAsinReal is asin of a real |x| > 1: +-pi/2 - sign(x) acosh|x| i.\n" ^any [^float64 x]
-  (let [h (math/Acosh (math/Abs x))]
+  (let [h (libm/Acosh (math/Abs x))]
     (when (> x 0)
       (return (MkRect (/ math/Pi 2) (- h))))
     (return (MkRect (/ (- math/Pi) 2) h))))
 
 (go/func cxAcosReal "cxAcosReal is acos of a real |x| > 1.\n" ^any [^float64 x]
-  (let [h (math/Acosh (math/Abs x))]
+  (let [h (libm/Acosh (math/Abs x))]
     (when (> x 0)
       (return (MkRect 0.0 h)))
     (return (MkRect math/Pi (- h)))))

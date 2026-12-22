@@ -692,6 +692,62 @@ constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` i
 Whether a `c/var` is a definition, a tentative definition or a declaration, and its linkage, are C's
 rules over its storage class and scope (6.2.2, 6.9.2), derived.
 
+**Variably modified objects** (queue 838, after-tag 59; its fix round). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint:
+an identifier of variably modified type has no linkage and block or function prototype scope, and an object of static or
+thread storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc
+15.2's words (c-decl.cc), once where gcc gives one:
+- grokdeclarator's `variably modified 'x' at file scope`: a file-scope object (`static`, `extern`, `_Thread_local`,
+  `thread_local` or none), a pointer to a VLA too, a file-scope `typedef`, a member of a structure or union defined at
+  file scope, a function declared or defined at file scope with a variably modified return type (after-tag 142). As gcc
+  does, each VLA in the declared type then gets size 1, so a later use of the typedef, structure or object is not
+  refused again, and an initializer is no "variable-sized object" (an array variable only through its element gets size
+  1 too, where gcc keeps its own constant size);
+- `object with variably modified type must have no linkage`: a block-scope `extern` object, and beside it finish_decl's
+  `storage size of 'x' isn't constant` when its size is not constant (`extern int a[k];`, not `extern int (*p)[k];`);
+- `non-nested function with variably modified type`: a block-scope function declaration, with no storage class or
+  `extern`, whose return type is variably modified (a GNU nested function's definition is not one);
+- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` object of variable size (a VLA, an array
+  of them, a structure with a VLA member: GNU's);
+- `function-scope 'x' implicitly auto and declared '_Thread_local'`: a block-scope `_Thread_local` or `thread_local`
+  object with neither `static` nor `extern`, whatever its type, an automatic object after it (after-tag 140; gcc names
+  `__thread` for that spelling, which the forms do not keep);
+- grokdeclarator's `size of array 'x' has non-integer type` (`size of unnamed array ...` in a type name): a size whose
+  type is not integral (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it
+  (gcc.dg/pr93573-2.c's dg-bogus).
+
+**A size gcc folds.** gcc folds an address constant to an integer (c-fold.cc): the offsetof idiom `(char *) &((T *)
+0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. Such a size is no integer constant expression. At file scope gcc keeps it
+constant with a pedwarn "variably modified 'x' at file scope" (c-decl.cc:7385-7398), an error under `-pedantic-errors`
+(gcc.dg/vla-18.c), a warning otherwise (gcc.dg/pr25682.c). The checker folds what gcc folds of these forms: a member
+(`->`, `.`, at a constant offset) or an element (a constant index) of a pointer constant `(T *) K`, its address, that
+address cast to an integer type, and two such addresses' difference, with the arithmetic over the folded integer after
+it. Such a size is constant, with the pedwarn at file scope when the size is the cast or the difference itself (the
+pedwarn is not carried through arithmetic on it). A floating constant's cast (`(int)(3.0 + 0.5)`) was already folded,
+with no pedwarn. What gcc also folds and the checker does not: the difference of two addresses of one named object (`&a[3]
+- &a[1]`, `(char *) &s.b - (char *) &s`) and comparisons of addresses. Such a size is a VLA to the checker, refused at
+file scope, where gcc only pedwarns. In a block, gcc takes a folded size that is no integer constant expression for a
+variable one (c-decl.cc:7399-7400, 7463-7465), so by this reading of c-decl.cc gcc refuses a block-scope `static` of
+such a size. The checker takes it as constant and accepts it (owed to a gcc run).
+
+A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
+let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef
+or a member at file scope ran. test/c/judge/static-vla.c holds the refusals and the cases that stay accepted,
+static-vla-pedantic.c the folded sizes under `-pedantic-errors`, and static-vla-ok-run.c runs what the constraint
+allows. c.judge-test pins every line's messages. Three choices, built as recommended, **not ruled**:
+
+> **Q838-D1. A block-scope static's test.** (a) Its size is not constant (gcc's DECL_SIZE: a structure with a VLA member
+> too); built. (b) Its type is a VLA (the constraint's words, a GNU structure of variable size let through).
+> **Recommendation: (a)**: it is gcc's, and the builder could not lay such a static out anyway.
+
+> **Q838-D2. Beyond objects.** (a) A file-scope `typedef`, a file-scope structure's member and a function's return type
+> of variably modified type refused too, as gcc refuses them; built. (b) Objects alone (the item's words).
+> **Recommendation: (a)**: the same grokdeclarator test in gcc, one diagnostic family.
+
+> **Q838-D3. A size gcc folds from an address constant.** (a) Folded as gcc folds it, constant, gcc's pedwarn at file
+> scope; built. (b) A VLA as before, with a pedwarn instead of the error where the size reads no object (the review's
+> second option). **Recommendation: (a)**: the size and every `sizeof` after it are gcc's values, and a `static` of it
+> runs; (b) would keep such a structure or typedef variable in size. The block-scope difference above is (a)'s.
+
 ### 6.3 `c/declare`: functions
 
 ```
@@ -1073,7 +1129,7 @@ decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds de
 what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
 `dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
 inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
-unit carries). gcc's table is test/c/judge/dead-code/ (123 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+unit carries). gcc's table is test/c/judge/dead-code/ (137 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1418,11 +1474,34 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   since item 134 recorded it. Its `<stddef.h>` is Arbace's c/include/stddef.h (`#define unreachable() (__builtin_unreachable())`),
   so the row runs on any host. The class is retired. `c.judge-test/link-134` holds each shape, the ruling's three beside them,
   and the class's control: the same call in live code is the link's refusal by name.
-  **Not built, gcc's answers owed** (probes q01 to q14, the VM's .tmp/for-main/c134/): a switch whose index folds but is no
-  integer constant expression (`n * 0`, `n & 0`, `(n, 2)`, `!&gv`, `__builtin_constant_p (n)`, `n == n`, `live (1) * 0`).
-  c_start_switch's c_fully_fold and the gimplifier make each an INTEGER_CST, but ci's switch reads only the checker's constant
-  (its `if` reads cfold, which folds each of them). Also `__builtin_longjmp` and `__builtin_return`, which do not return
-  (builtins.def:1079 and :1096; tree-cfg.cc:902-909). ci keeps what follows each.
+  **Item 433** (decision 86, gcc 15.2's answers data/c134/answers-amd64.txt, main's run of 2026-12-22: c134's probes q01 to
+  q14, now dead-code's rows; q06 and q12 kept, every other dropped at -O0). Three folds ci did not make, built:
+  - **A switch whose index folds but is no integer constant expression** (q01 `n * 0`, q02 `n & 0`, q03 `(n, 2)`, q04 `!&gv`,
+    q05 `__builtin_constant_p (n)`, q13 `n == n`, q14 `live (1) * 0`): c_start_switch folds the index (c-typeck.cc:13011,
+    c_fully_fold), the gimplifier evaluates a comma's first operands as statements and leaves the switch an INTEGER_CST, and
+    cleanup_control_expr_graph (tree-cfgcleanup.cc:161) keeps the edge find_taken_edge_switch_expr picks, as for a constant
+    switch. ci's switch read the checker's constant alone; it now reads `switch-index`: a comma's last operand, cfold's false as
+    0, and cfold's true as 1 where the index is a comparison, `!`, `&&` or `||` (a true fold of anything else, whose value is not
+    known, folds nothing). What the index evaluates stays (q14's call). A comparison's NaN value (:cfv, item 353's c10 rule),
+    which gcc folds only at the jump that tests it, is not read in a switch's index (no answer there). q06's `switch (sc)`, a
+    `const` object, is no constant at -O0 and stays kept (s04, s09).
+  - **Code after `__builtin_longjmp` and `__builtin_return`** (q07, q08): builtins.def:1079 gives `__builtin_longjmp`
+    ATTR_NORETURN_NOTHROW_LIST, so make_edges_bb (tree-cfg.cc:909) gives its call no fallthru edge; `__builtin_return` (:1096,
+    ATTR_NORETURN_NOTHROW_LEAF_LIST) is "really a return statement" (tree-cfg.cc:900-905: an edge to the exit, no fallthru). Both joined `noreturn-names`.
+  - **A computed goto to a known label** (q09, `goto *&&a;` while `b`'s address is taken in a static initializer): gcc reaches a
+    label whose address is taken (FORCED_LABEL, gimplify.cc:2012 and :19976) only from a computed goto, through the dispatcher
+    make_edges factors them into (tree-cfg.cc:1036, handle_abnormal_edges), and cleanup_control_flow_bb turns a computed goto
+    whose destination is the address of one of the function's own labels into a plain edge (tree-cfgcleanup.cc:276-318, "a
+    computed goto which has a compile-time determinable destination"). ci reached every label whose address is taken; dead-forms
+    now, when the function has computed gotos and each names one of its own labels (none in a nested function), takes each as a
+    goto of its label and the addresses as reaching nothing. A function with no computed goto at all (gcc's make_edges then makes
+    no dispatcher, by the same reading) and one with a computed goto whose destination is not known stay as before: the first is
+    a probe (no answer), the second reaches every such label (`link-134`'s control).
+  `c.judge-test/dead-code-link` holds the fourteen with gcc's and clang's answers (clang 23 keeps eight of them at -O0, nine
+  differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
+  fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
+  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's table has no such row, and the VM's
+  .tmp/for-main/c433/ asks gcc (q15, q16, with q17 to q19 beside them).
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
@@ -2509,8 +2588,8 @@ L3; read from gcc's source, its -fsyntax-only owed to the oracle tier). Until th
 the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
 gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
 and test/c/refused/ftoi-enum.c, ftoi-case.c, ftoi-constexpr.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
-as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's, test/c/dg-wording.edn's
-:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
+as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's until queue 838's file-scope variably
+modified check made it the checker's, in gcc's words, at task 892's merge; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 

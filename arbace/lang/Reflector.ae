@@ -24,7 +24,8 @@
 ;; for Java 8, where it is absent); instanceMethods collects with a loop instead of a stream;
 ;; boxArg adapts a Clojure function to a functional interface with the runtime's adapter of that
 ;; interface (adaptFn, a native: jrt.AdaptFn) instead of Proxy.newProxyInstance. Everything else,
-;; the method selection included, is upstream's.
+;; the method selection included, is upstream's, but for hand change 42: selectMatchingMethod
+;; looks for an accessible base's method for an instance method only.
 (defclass ^:public Reflector
   (method ^:private ^:static canAccess ^boolean [^java.lang.reflect.Method m target]
     (.canAccess m target))
@@ -172,8 +173,13 @@
               (set! m (Reflector/matchMethod methods args)))))
       (when (nil? m)
         (throw (IllegalArgumentException. (Reflector/noMethodReport methodName contextClass args))))
-      (when (or (not (Modifier/isPublic (.getModifiers (.getDeclaringClass m))))
-                (not (Reflector/canAccess m target)))
+      ;; Arbace (hand change 42, item 344): a static method is called as it is, as a compiled call
+      ;; calls it; an accessible base's method stands in for an instance method only (upstream also
+      ;; looks for one for a static method of a non-public class, whose context class is nil: a
+      ;; NullPointerException)
+      (when (and (not (Modifier/isStatic (.getModifiers m)))
+                 (or (not (Modifier/isPublic (.getModifiers (.getDeclaringClass m))))
+                     (not (Reflector/canAccess m target))))
         (let [oldm m]
           (set! m (Reflector/getAsMethodOfAccessibleBase contextClass m target))
           (when (nil? m)

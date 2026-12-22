@@ -78,6 +78,33 @@
 (defn dialect-symbol ^String [prefix d data]
   (if (simple-pretty? data) (str prefix d "." data) (str prefix d "<" data ">")))
 
+(defn- alias-name-char? [c] (and c (let [c (char c)] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))))
+
+(defn opaque-aliases-expanded
+  "An opaque dialect symbol's form, `(opaque-type D DATA)` or `(opaque-attr D DATA [T])`, with each alias its body uses
+  (`!name`, `#name` outside a string, not a dialect's `!d.x` or `!d<...>`) replaced by `(text-of 'type-alias|'attr-alias
+  NAME)`, the text of its value, when not nil (task 876; 193's review, finding 5: the section walks dropped the definitions
+  and left their uses in the body); any other form as it is."
+  [x text-of]
+  (if-not (and (seq? x) (contains? '#{opaque-type opaque-attr} (first x)) (string? (nth x 2 nil)))
+    x
+    (let [^String s (nth x 2) n (.length s) sb (StringBuilder.)]
+      (loop [i 0 changed false]
+        (if (>= i n)
+          (if changed (with-meta (apply list (first x) (second x) (str sb) (drop 3 x)) (meta x)) x)
+          (let [c (.charAt s i)]
+            (cond
+              (= c \") (let [e (loop [j (inc i)] (cond (>= j n) n (= \\ (.charAt s j)) (recur (+ j 2)) (= \" (.charAt s j)) (inc j) :else (recur (inc j))))
+                             e (min (long e) n)]
+                         (.append sb (subs s i e)) (recur (long e) changed))
+              (and (or (= c \!) (= c \#)) (< (inc i) n) (let [d (.charAt s (inc i))] (or (Character/isLetter d) (= d \_))))
+              (let [e (loop [j (inc i)] (if (and (< j n) (alias-name-char? (.charAt s j))) (recur (inc j)) j))
+                    nx (when (< e n) (.charAt s e))
+                    t (when-not (contains? #{\. \<} nx) (text-of (if (= c \!) 'type-alias 'attr-alias) (subs s (inc i) e)))]
+                (.append sb (or t (subs s i e)))
+                (recur (long e) (or changed (some? t))))
+              :else (do (.append sb c) (recur (inc i) changed)))))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types
 

@@ -366,6 +366,35 @@
 (deftest struct-conditional-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/struct-conditional-run.c"))))
 
+;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
+;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
+;; each refused by the checker on its line (the 2898b8cb8 checker refused none: the builder's "incomplete" or nothing);
+;; what the constraint allows still read with no error and run
+
+(defn- static-vla-judged
+  "A fixture of queue 838 judged as bin/ci dg judges it: its verdict, every line's dg-error regexes against that line's
+  messages (dg/msg-mismatch, CS193's check: the verdict counts lines alone, the fix round's M3), and as many errors on a
+  line as it has directives."
+  [file opts n-lines]
+  (let [d (dg/analyze (slurp (str judge-dir "/" file)))
+        r (read-one file :compile opts)]
+    (is (not (:unsupported d)))
+    (is (= n-lines (count (:msgs d))))
+    (is (= [:pass] (dg/verdict d r)))
+    (is (= [] (dg/msg-mismatch d r)))
+    (is (= (into (sorted-map) (for [[l res] (:msgs d)] [l (count res)])) (into (sorted-map) (:lines r))))))
+
+(deftest static-vla-refused
+  (static-vla-judged "static-vla.c" ["-std=gnu23"] 29))
+
+;; the fix round's H1: a size folded from an address constant (the offsetof idiom), gcc's pedwarn at file scope alone,
+;; an error under -pedantic-errors (gcc.dg/vla-18.c); static-vla.c has the same sizes accepted without it
+(deftest static-vla-folded-pedantic
+  (static-vla-judged "static-vla-pedantic.c" ["-std=gnu23" "-pedantic-errors"] 2))
+
+(deftest static-vla-allowed-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/static-vla-ok-run.c"))))
+
 ;; queue 178 (CX8's finding 3): <math.h>'s functions in __builtin_ spellings cc's Builtin does not declare (an undeclared
 ;; builtin's int result: __builtin_log2(2.75) was 0, __builtin_exp2f an undefined function), every prototype shape and
 ;; spelling with no header; the program checks itself
@@ -904,7 +933,9 @@
 ;; each records refused by the link (torture-execute/medce-1.c) that now passes is STALE and fails the check; 837's rule had
 ;; it a regression, every other refusal an improvement. 852's review F2: a read's refusal too (20000113-1.c, planted in both
 ;; records' scratch copies as :read-refused, CI_RECORD_DIR), which 837's link rule took as an improvement: at AOT
-;; (cf2g's judge) as at eval
+;; (cf2g's judge) as at eval. Queue 450 (task 892's merge): medce-1.c's link refusal is planted in the scratch copies as well,
+;; the row the records held before after-tag 134's dead-code drop made it pass (3e549f8f1): a fixture of the two records,
+;; never a live row, which goes stale whenever the program it names starts to pass (852's test failed so at the C line)
 
 (deftest stale-refusal-in-both-judges
   (let [root (System/getProperty "user.dir")
@@ -917,7 +948,11 @@
         rdir (scratch-records work)
         recs (mapv #(str rdir "/" (.getName (java.io.File. ^String %))) tracked-records)
         before (mapv slurp recs)
-        planted (mapv #(str/replace % (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")) before)
+        planted (mapv #(-> %
+                           (str/replace (str "[\"" id "\" :pass \"\"]")
+                                        (str "[\"" id "\" :refused \"link-unresolved: the link: 1 function that neither the program, musl nor ci's natives define (link_error)\"]"))
+                           (str/replace (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")))
+                      before)
         run (fn [env & cmd]
               (let [log (java.io.File/createTempFile "judge-stale" ".log" work)
                     pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
@@ -925,7 +960,10 @@
                 (doseq [[k v] env] (.put (.environment pb) k v))
                 (let [st (.waitFor (.start pb))] [st (slurp log)])))]
     (try
-      (doseq [recf recs] (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) (slurp recf))))
+      ;; both rows planted in both copies (each was :pass in the records at the merge)
+      (doseq [p planted]
+        (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) p))
+        (is (str/includes? p (str "[\"" id2 "\" :read-refused "))))
       (is (= [true true] (mapv not= before planted)))
       (doseq [[f t] (map vector recs planted)] (spit f t))
       (spit (java.io.File. d "list.tsv") (str id "\t.\tgnu23\t\tmedce-1.c\n" id2 "\t.\tgnu23\t\t20000113-1.c\n"))
@@ -1995,7 +2033,7 @@
     (put-files w {"c/files.tsv" (str "a.c\tpass\tok\tequal\tequal\tequal\tsame\tagree\t\t\n"
                                      "k.c\tknown\tok\tequal\tequal\tdiffer\t-\tagree\tobjects\tx\n"
                                      "f.c\tfail\tok\tdiffer\tequal\t-\t-\tagree\t\tform 1\n")
-                  "known.edn" (pr-str {:classes {:objects "o"} :roundtrip {:c {"k.c" {:class :objects} "s.c" {:class :objects}}}})})
+                  "known.edn" (pr-str {:classes {:objects {:levels [:l3] :what "o"}} :roundtrip {:c {"k.c" {:class :objects} "s.c" {:class :objects}}}})})
     (is (= 1 (rec w ["c"] kf)))
     (is (= {"k.c" {:class :objects}} (get-in (read-string (slurp kf)) [:roundtrip :c])))
     (is (not (re-find #"unclassified" (slurp kf))))))
@@ -2009,7 +2047,8 @@
   (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-rt-time-dependent")
         kf (str w "/known.edn")
         td {:class :eval-limits :time-dependent true}
-        known (fn [es] (pr-str {:classes {:eval-limits "e"} :roundtrip {:c es}}))
+        ;; queue 871's decision (e): a class names the failing levels it accounts for, its :levels (the known file's)
+        known (fn [es] (pr-str {:classes {:eval-limits {:levels [:read :l1 :l2 :accept] :what "e"}} :roundtrip {:c es}}))
         forms "t1.c\tok\tequal\tequal\t\t\nt2.c\ttimeout\t-\t-\tbudget\t\nt3.c\tok\tequal\tequal\t\t\n"]
     (put-files w {"c/forms.tsv" forms "gcc.tsv" "# hdr\n# hdr\n0\tc/t1.c\n0\tc/t2.c\n0\tc/t3.c\n"
                   "known.edn" (known {"t1.c" td "t2.c" td "t3.c" {:class :eval-limits}})})
@@ -2049,7 +2088,10 @@
                                              "d.c\tok\tequal\tequal\t\t\ne.c\tok\tequal\tequal\t\t\nf.c\tok\tequal\tequal\t\t\ng.c\tok\tequal\tequal\t\t\n"
                                              "h.c\tok\tequal\tequal\t\t\n")
                   "gcc.tsv" (str "# hdr\n# hdr\n0\t" id "/a.c\n0\t" id "/b.c\n0\t" id "/c.c\n0\t" id "/e.c\n0\t" id "/f.c\n0\t" id "/g.c\n0\t" id "/h.c\n")
-                  "known.edn" (pr-str {:classes {:objects "o" :objects-macro-body "m" :k "k" :reexpansion "r"}
+                  ;; queue 871's decision (e): each class's :levels, the failing levels it accounts for (c.c's :k its acceptance;
+                  ;; until 871's round 3 rtcheck's table, which named no :k, so c.c failed: the test's two assertions on it)
+                  "known.edn" (pr-str {:classes {:objects {:levels [:l3] :what "o"} :objects-macro-body {:levels [:l3] :what "m"}
+                                                 :k {:levels [:read :accept] :what "k"} :reexpansion {:levels [:l1 :l2 :l3 :l4] :what "r"}}
                                        :roundtrip {(keyword id) {"a.c" {:class :objects} "c.c" {:class :k} "gone.c" {:class :k}
                                                                  "f.c" {:class :objects-macro-body}}}})
                   "rt.edn" (pr-str [(row "a.c" :known "known: read ok, l1 equal, l2 equal, l3 differ, l4 -, gcc agree, class objects: x")
@@ -2198,7 +2240,7 @@
         (is (re-find #"(?m)^FAIL c/f\.c\tannotations differ" out))))
     ;; the round trip: the same rule
     (put-files w {"c/forms.tsv" "a.c\tok\tequal\tequal\t\t\n"
-                  "known.edn" (pr-str {:classes {:k "k"} :roundtrip {:c {"s.c" {:class :k}}}})})
+                  "known.edn" (pr-str {:classes {:k {:levels [:l1] :what "k"}} :roundtrip {:c {"s.c" {:class :k}}}})})
     (with-redefs [rt/known-file kf]
       (whole)
       (is (= 1 (rt/judge w "c")))
@@ -2489,7 +2531,10 @@
                "typedef int f_t(int) __attribute__((unused, ms_abi));\nint main(void) { return 0; }\n"]]
       (let [r (text s)] (is (ms r) (str s (:status r) " " (:message r)))))
     (doseq [s ["int (__attribute__((mode(DI))) a)[3];\nint main(void) { return 0; }\n" "int (__attribute__((__mode__(__DI__))) f)(void);\nint main(void) { return 0; }\n"]]
-      (let [r (text s)] (is (and (= :check-error (:status r)) (str/includes? (str (:message r)) "mode 'DI' applied to inappropriate type")) (str s r))))
+      ;; the message names the status and the message alone, as the cases around it: a check-error's result holds the checker's
+      ;; :results, whose struct records reach their scope and back (:scope), and printing it whole (a message is made whether the
+      ;; assertion passes or not) recursed until Go's stack overflowed, which ended judge-test with no summary (task 892's merge)
+      (let [r (text s)] (is (and (= :check-error (:status r)) (str/includes? (str (:message r)) "mode 'DI' applied to inappropriate type")) (str s (:status r) " " (:message r)))))
     (doseq [s ["int ms_abi;\nint main(void) { return ms_abi; }\n" "int x __attribute__((section(\"ms_abi\")));\nint main(void) { return x; }\n"
                "int (__attribute__((stdcall)) *p)(int, int) = sub;\nint (__attribute__((regparm(3), fastcall, cdecl, sysv_abi)) *q)(int, int) = sub;\nint main(void) { return p(2, 2) + q(1, 1); }\n"]]
       (let [r (text s)] (is (= :ok (:status r)) (str s (:status r) " " (:message r)))))
@@ -3211,8 +3256,9 @@
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
-  ;; it and only there, gcc's 123 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
-  ;; too (kept-obj-refs: g07 and g08's ug, y01 to y03's), and 884's y01 to y19 with gcc's answers at -std=c23 besides
+  ;; it and only there, gcc's 137 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
+  ;; too (kept-obj-refs: g07 and g08's ug, y01 to y03's), and 884's y01 to y19 with gcc's answers at -std=c23 besides; since item
+  ;; 433 c134's q01 to q14 (data/c134)
   (let [h (host/load-host "test/c/host")
         dir "test/c/judge/dead-code"
         rows (for [l (rest (str/split-lines (slurp (str dir "/gcc-15.2-amd64.tsv"))))] (str/split l #"\t"))
@@ -3225,18 +3271,23 @@
                         (into (set ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr) #(contains? defs %) #{}))
                               ((resolve 'arbace.c.build/kept-obj-refs) fr))))
         kept? (fn [fr] (boolean (some names (refs fr))))]
-    ;; dead/'s 92, queue 884's x01 to x12 (data/880/for-gcc/880-dead) and y01 to y19 (data/884/dead)
-    (is (= 123 (count rows)))
-    (is (= [113 10] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
+    ;; dead/'s 92, queue 884's x01 to x12 (data/880/for-gcc/880-dead) and y01 to y19 (data/884/dead), item 433's q01 to q14
+    ;; (data/c134: q06 and q12 kept)
+    (is (= 137 (count rows)))
+    (is (= [125 12] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
+    (is (= ["q06" "q12"] (map first (filter #(and (str/starts-with? (first %) "q") (= "kept" (second %))) rows))))
     ;; clang 23's -O0 column, recorded beside gcc's and never followed (doc/c/SPEC.md §7.8): 25 kept of the 92, 23 of them differ;
-    ;; of the y's 8 kept (y08 to y13, y17, y19), 7 of them differ
+    ;; of the y's 8 kept (y08 to y13, y17, y19), 7 of them differ; of the q's 8 kept (q01 to q03, q05, q10, q12 to q14), 9 differ
+    ;; (q06 dropped, q08 an error)
     (let [cl (into {} (for [l (rest (str/split-lines (slurp (str dir "/clang-23-amd64.tsv"))))] (vec (take 2 (str/split l #"\t")))))
-          g92 (remove #(re-find #"^[xy]" (first %)) rows)
-          ys (filter #(str/starts-with? (first %) "y") rows)]
+          g92 (remove #(re-find #"^[xyq]" (first %)) rows)
+          ys (filter #(str/starts-with? (first %) "y") rows)
+          qs (filter #(str/starts-with? (first %) "q") rows)]
       (is (= (set (map first rows)) (set (keys cl))))
       (is (= 25 (count (filter #(= "kept" (cl (first %))) g92))))
       (is (= 23 (count (filter #(not= (second %) (cl (first %))) g92))))
-      (is (= [8 7] [(count (filter #(= "kept" (cl (first %))) ys)) (count (filter #(not= (second %) (cl (first %))) ys))])))
+      (is (= [8 7] [(count (filter #(= "kept" (cl (first %))) ys)) (count (filter #(not= (second %) (cl (first %))) ys))]))
+      (is (= [8 9] [(count (filter #(= "kept" (cl (first %))) qs)) (count (filter #(not= (second %) (cl (first %))) qs))])))
     (doseq [[p o0] rows]
       (is (= (= "kept" o0) (kept? (frag (str p ".c") "-std=gnu23"))) (str p ": gcc -O0 " o0)))
     ;; -std=c23: y14's _exit is no builtin there, its und kept (gcc's c23 column); clang's recorded
@@ -3289,7 +3340,22 @@
              [kept (str "int f (int x) { if (sizeof (int) == 4) nowhere (); return x; }" main)]
              [[] (str "int f (int x) { switch (2) { case 1: nowhere (); break; case 2: x++; } return x; }" main)]
              [kept (str "int f (int x) { switch (1) { case 1: nowhere (); break; case 2: x++; } return x; }" main)]
-             [kept (str "int f (int x) { switch (3) { case 1: x++; break; default: nowhere (); } return x; }" main)]]]
+             [kept (str "int f (int x) { switch (3) { case 1: x++; break; default: nowhere (); } return x; }" main)]
+             ;; item 433 (decision 86; gcc 15.2's answers data/c134, dead-code's q01 to q14): the new folds' live arms, kept: the case
+             ;; a folded index selects and the default it falls to, the call before __builtin_longjmp and __builtin_return, a label
+             ;; a computed goto of its own reaches, and one another computed goto's dispatcher reaches (`goto *t[0]`, not known)
+             [kept (str "int f (int x) { switch (x * 0) { case 0: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { switch (x == x) { case 1: nowhere (); } return x; }" main)]
+             [kept (str "int f (int x) { switch ((x, 2)) { case 1: x++; break; default: nowhere (); } return x; }" main)]
+             [kept (str "static void *jb[5]; int f (int x) { if (x == 1) { nowhere (); __builtin_longjmp (jb, 1); } return x; }" main)]
+             [kept (str "int f (int x) { if (x == 1) { void *r = __builtin_apply_args (); nowhere (); __builtin_return (r); } return x; }" main)]
+             [kept (str "int f (int x) { goto *&&b; a: return x; b: nowhere (); goto a; }" main)]
+             [kept (str "int f (int x) { static void *t[] = { &&b }; if (x) goto *t[0]; goto *&&a; b: nowhere (); a: return x; }" main)]
+             ;; item 434: a case label reviving a dead body, kept (the label's block keeps the switch's edge): the one a constant
+             ;; switch selects and the one item 433's folded index selects (gcc's table has none: the VM's .tmp/for-main/c433/'s
+             ;; q15 and q16 ask gcc)
+             [kept (str "int f (int x) { switch (2) { case 1: x++; if (0) { case 2: nowhere (); } } return x; }" main)]
+             [kept (str "int f (int x) { switch (x * 0) { case 1: x++; if (0) { case 0: nowhere (); } } return x; }" main)]]]
       (is (= want (of text)) text))))
 
 (deftest link-869-left

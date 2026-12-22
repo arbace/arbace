@@ -1,0 +1,417 @@
+(ns repr.llvm.bounds-test
+  "The nesting bound of arbace.repr.llvm.read (after-tag 67) and the linear type printer of arbace.repr.llvm.print (after-tag
+  68), queue 842 (doc/llvm/SPEC.md, \"The nesting bound\"): seconds, on stage 0, no LLVM tool.
+  - The bound, *max-nest* bound to 50: a type, a value (constant getelementptrs), metadata and a summary value nested 49 deep
+    read; 50 deep refused by name (:nest, \"the parse nests beyond MAX-NEST (50)\"); at the default bound a type 999 deep
+    reads and one 100,000 deep is refused by name, the process alive (the evaluated parse's StackOverflowError comes from
+    2,000 to 5,000 levels, the compiled one's fatal stack overflow near 200,000).
+  - The printer: every case of type-str on hand forms printed as the recursive printer printed them (its texts at the base,
+    e7ee0d0b3); a type 200,000 deep printed within 10 s, its text the expected one (about 0.2 s here, evaluated; the
+    quadratic printer took 25 s at 100,000 on stage 0's compiled code, so about 100 s at 200,000, and overflowed the
+    evaluated stack from 20,000).
+  - The value and metadata printers (after-tag 155, queue 853): value-str, typed-str and md-str of hand forms of every
+    kind printed as the recursive printer printed them (its texts at 1cbad3045, refusals included); a constant expression
+    (nested addrspacecasts), a metadata tuple and a specialized node's field each 100,000 deep printed within 10 s, their
+    texts the expected ones, and at 1,000 and 2,000 those of the recursive printer kept here (the evaluated recursive
+    printer overflows from about 20,000; stage 0's compiled one dies of Go's stack overflow at 100,000 for the constant
+    expression and 1,000,000 for metadata, and took 28 s for the tuple at 100,000).
+  - The summary printer (after-tag 187, queue 860): sum-str of hand forms printed as the recursive printer printed them
+    (its texts at 83e62fac3, refusals included, in its order); a summary value 100,000 deep (a key's tuple of a bare
+    tuple, by turns) printed within 10 s, its text the expected one, and at 1,000 and 2,000 that of the recursive printer
+    kept here (which overflows the evaluated stack at 20,000).
+  - The balance (842's review, M1): under the bound of 50, each kind 200 times side by side at one or two levels
+    reads (a struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines): a
+    level not given back adds up past the bound.
+  - The lexer (after-tag 158, queue 853): the tokens lexed as the parse asks for them, so the bound acts before the text is
+    lexed: a type 100,000 deep refused by name with under 10,000 tokens lexed (the lexer of 842's base held all 400,006
+    first, about 400 B each, and a 30 MB type or 15 MB of metadata ran out of memory under 8 GiB); a type 5,000,000 deep
+    (30 MB) and metadata 5,000,000 deep (15 MB) refused by name; the forms read from the tokens lexed as asked the forms
+    read from all of them lexed first.
+  - The summary's skip (after-tag 186, queue 860): the skip of a summary entry (LLParser's skipModuleSummaryEntry) counts
+    the depth and hands the entry to the parse past the bound, so a summary 5,000,000 deep (10 MB) is refused by name with
+    under 10,000 tokens lexed (853's skip lexed all of it: 50 s, 2.8 GB, evaluated); under a bound of 50, an entry that
+    never closes 50 deep (its innermost tuple empty) and one of 60 empty tuples side by side are the end of file's error
+    as before, one that never closes 51 deep is refused by name, and in an entry that closes an error before the depth is still the
+    one given. Brackets nest in the parse too (860's review, M1): 100,000 of them refused by name with under 10,000 tokens
+    lexed; under the bound of 50, parentheses and brackets by turns 50 deep read when they close and are the end of file's
+    error when they do not, 51 deep they are refused by name; 60 empty ranges side by side, and a `]` that closes nothing,
+    are the end of file's error; and that `]` takes nothing off the depth. Each entry's depth is its own: an unclosed
+    entry after 60 that close is the end of file's error (860's review, L1).
+  - A bad escape in a summary entry (853's fix-round review, L1): the skip asks for the entry's tokens up to its closing
+    parenthesis, so `^0 = gv: (zork: %bad, ` + 3,000 x `1, ` + `x: @\"a\\zz\")` gives the escape's NumberFormatException
+    before the refusal at `%bad`, as at the base (the same text with a good escape: that refusal); with 1,000 more
+    parentheses opened after `%bad, ` the skip stops at the 1,001st (after-tag 186), 6,000 tokens before the escape, and
+    the refusal comes first.
+  - Past the :eof (853's review, F1): a string attribute's `=` with no value before the end of the text
+    (`declare void @f() \"a\"=`, and a define's) is not read as a module, by read-module or by read-module-items: the
+    reader steps past the :eof there, and the cursor throws as the arrays of the whole text did (the base's
+    ArrayIndexOutOfBoundsException), not a lookahead's clamp to the :eof (which read the declaration as a module). Only
+    \"not a module\" is asserted: what the reader should say there is after-tag 191's.
+  - REPR_LLVM_MAX_NEST (842's review, L2): a value not decimal digits naming 1 to 2^63-1 refused by name, the variable
+    named (here max-nest-of on each; bounds-test.bash runs the namespace with abc, 0 and 20 in the environment).
+  - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
+    recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails); the whole text lexed
+    first, as the base's lexer did, the 100,000-deep type (the lexer's judge fails); the recursive value and metadata
+    printers (the base's, kept here) on the 100,000-deep constant expression and tuple (the printers' judge fails); the
+    recursive summary printer on the 100,000-deep summary value.
+  Run: test/repr/llvm/bounds-test.bash."
+  (:require [arbace.repr.llvm.read :as rd]
+            [arbace.repr.llvm.print :as pr]
+            [arbace.string :as str]))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(def ^:private modules
+  "KIND -> (fn [n] a module whose KIND nests n deep: n levels around its innermost item, n + 1 levels of the parse (the
+  summary's gv tuple one of them)."
+  {"type" (fn [n] (str "@g = global " (rep "[1 x " n) "i8" (rep "]" n) " zeroinitializer\n"))
+   "value" (fn [n] (str "@h = global i8 0\n@g = global ptr " (rep "getelementptr (i8, ptr " n) "@h" (rep ", i64 1)" n) "\n"))
+   "metadata" (fn [n] (str "!0 = " (rep "!{" n) "!\"x\"" (rep "}" n) "\n"))
+   "summary" (fn [n] (str "^0 = gv: (name: \"f\", summaries: " (rep "(" (dec n)) "1" (rep ")" (dec n)) ")\n"))})
+
+(def ^:private siblings
+  "KIND -> a module of 200 KINDs side by side, one or two levels each."
+  {"type" (str "@g = global { " (str/join ", " (repeat 200 "i8")) " } zeroinitializer\n")
+   "value" (str "@h = global i8 0\n@g = global [200 x ptr] ["
+                (str/join ", " (repeat 200 "ptr getelementptr (i8, ptr @h, i64 1)")) "]\n")
+   "metadata" (str/join "" (map #(str "!" % " = !{!\"x" % "\"}\n") (range 200)))
+   "summary" (str/join "" (map #(str "^" % " = gv: (name: \"f" % "\", summaries: ((1)))\n") (range 200)))})
+
+(defn- read-verdict
+  "[:read] or [:refused MESSAGE CLASS] or [:throw CLASS]: read-module on text."
+  [^String text]
+  (try (rd/read-module text) [:read]
+       (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+       (catch Throwable e [:throw (str (class e))])))
+
+(def ^:private past-eof
+  "Texts whose reading steps past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a
+  declaration (whose header then ends, no body asked for) and in a definition (whose body's error is then raised)."
+  [["a declaration's string attribute `\"a\"=` at the end of the text" "declare void @f() \"a\"="]
+   ["the same, a newline after `=`" "declare void @f() \"a\"=\n"]
+   ["a definition's string attribute `\"a\"=` at the end of the text" "define void @f2() \"patchable-function-entry\"="]])
+
+(defn- not-a-module?
+  "The :eof's judge: neither read-module nor read-module-items (partial) reads `text` as a module (each throws, or the
+  partial reading carries its error)."
+  [^String text]
+  (and (not= [:read] (read-verdict text))
+       (try (let [[_ _ e] (rd/read-module-items text true)] (some? e))
+            (catch Throwable _ true))))
+
+(defn- refused-by-name? [[v msg cls] bound]
+  (and (= v :refused) (= cls :nest) (str/includes? (str msg) (str "the parse nests beyond MAX-NEST (" bound ")"))))
+
+(def ^:private summary-skips
+  "[what, text, the verdict's judge] under a bound of 50: summary entries the skip meets (after-tag 186)."
+  [["an unclosed summary entry 50 parentheses deep, its innermost tuple empty: the end of file's error"
+    (str "^0 = gv: " (rep "(" 50) ")\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry of 60 empty tuples side by side: the end of file's error"
+    (str "^0 = gv: (" (rep "(), " 60) "\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry 51 parentheses deep: refused by name" (str "^0 = gv: " (rep "(" 51) "\n") #(refused-by-name? % 50)]
+   ["a summary entry 51 parentheses deep that closes: refused by name" (str "^0 = gv: " (rep "(" 51) (rep ")" 51) "\n") #(refused-by-name? % 50)]
+   ["a summary entry's error before its 60 parentheses: that error, as when the skip went to the end"
+    (str "^0 = gv: (name: =, x: " (rep "(" 60) (rep ")" 60) ")\n") #(and (= :refused (first %)) (str/includes? (str (second %)) "expected a summary value"))]
+   ;; brackets nest in the parse as parentheses do (860's review, M1)
+   ["a summary entry 50 parentheses and brackets deep, by turns, that closes: read"
+    (str "^0 = gv: " (rep "([" 25) (rep "])" 25) "\n") #(= [:read] %)]
+   ["an unclosed summary entry 50 parentheses and brackets deep, its innermost range empty: the end of file's error"
+    (str "^0 = gv: " (rep "([" 25) "]\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry 51 parentheses and brackets deep: refused by name"
+    (str "^0 = gv: " (rep "([" 25) "(\n") #(refused-by-name? % 50)]
+   ["an unclosed summary entry of 60 empty ranges side by side: the end of file's error"
+    (str "^0 = gv: (" (rep "[], " 60) "\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry whose `]` closes nothing: the end of file's error (a bracket ends no entry)"
+    "^0 = gv: (]\n" #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry 51 parentheses deep past a `]` that closes nothing: the parse's error at that `]`"
+    (str "^0 = gv: (]" (rep "(" 50) "\n") #(= (take 2 %) [:refused "llvm: line 1: expected a summary value (at \"]\")"])]
+   ;; each entry's depth its own (860's review, L1)
+   ["an unclosed summary entry after 60 that close: the end of file's error"
+    (str (rep "^0 = gv: (1)\n" 60) "^1 = gv: (1\n") #(= (take 3 %) [:refused "llvm: line 62: found end of file while parsing summary entry" :llparser])]])
+
+(def ^:private summary-escapes
+  "[what, text, the verdict] at the default bound: a refusal at an entry's start and a bad escape about 6,000 tokens on."
+  [["a summary entry's bad escape 6,000 tokens after its refusal: the escape's exception first, as at the base"
+    (str "^0 = gv: (zork: %bad, " (rep "1, " 3000) "x: @\"a\\zz\")\n") [:throw "class java.lang.NumberFormatException"]]
+   ["the same entry, its escape good: the refusal"
+    (str "^0 = gv: (zork: %bad, " (rep "1, " 3000) "x: @\"a\\20\")\n")
+    [:refused "llvm: line 1: expected a summary value (at \"bad\")" :parse]]
+   ["the bad escape 6,000 tokens after a parenthesis nesting past the bound: the refusal first"
+    (str "^0 = gv: (zork: %bad, " (rep "(" 1000) (rep "1, " 3000) "x: @\"a\\zz\"" (rep ")" 1001) "\n")
+    [:refused "llvm: line 1: expected a summary value (at \"bad\")" :parse]]])
+
+(defn- lexed-at-end
+  "[verdict tokens-lexed]: read-tokens on the tokens of `text` (all of them lexed first when `eager`), the tokens lexed when
+  the reading ended."
+  [^String text eager]
+  (let [t (rd/lex text)]
+    (when eager (rd/token-arrays t))
+    [(try (rd/read-tokens t) [:read]
+          (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+          (catch Throwable e [:throw (str (class e))]))
+     (rd/tokens-lexed t)]))
+
+(defn- lexes-as-asked?
+  "The lexer's judge: `text` refused by name (the default bound) with fewer than 10,000 tokens lexed."
+  [text eager]
+  (let [[v n] (lexed-at-end text eager)] (and (refused-by-name? v rd/*max-nest*) (< (long n) 10000))))
+
+(defn- quadratic-type-str
+  "The base's printer (print.ae at e7ee0d0b3), recursive and concatenating: the printer control's subject."
+  ^String [t]
+  (cond
+    (symbol? t) (name t)
+    (and (seq? t) (= 'array (first t))) (str "[" (nth t 1) " x " (quadratic-type-str (nth t 2)) "]")
+    :else (throw (ex-info "not a type of the control" {}))))
+
+(defn- prints-deep?
+  "The printer's judge: `f` prints the type `depth` deep within `secs` seconds, its text the expected one."
+  [f ^long depth ^long secs]
+  (let [t (reduce (fn [t _] (list 'array 1 t)) 'i8 (range depth))
+        want (str (rep "[1 x " depth) "i8" (rep "]" depth))
+        fut (future (try (f t) (catch Throwable e e)))
+        r (deref fut (* 1000 secs) ::late)]
+    (when (= r ::late) (future-cancel fut))
+    (= r want)))
+
+(defn- recursive-value-str
+  "The base's value-str (print.ae at 1cbad3045) for the control's shapes, recursive: a global, nested addrspacecasts."
+  ^String [v]
+  (cond
+    (symbol? v) (str "@" (name v))
+    (and (seq? v) (= 'addrspacecast (first v))) (let [[_ t x t2] v] (str "addrspacecast (" t " " (recursive-value-str x) " to " t2 ")"))
+    :else (throw (ex-info "not a value of the control" {}))))
+
+(defn- recursive-md-str
+  "The base's md-str for the control's shapes, recursive: null, a string, a tuple, a specialized node's scope field."
+  ^String [m]
+  (cond
+    (= m 'null) "null"
+    (and (seq? m) (= '! (first m))) (let [x (second m)] (if (string? x) (str "!\"" x "\"") (str "!{" (str/join ", " (map recursive-md-str x)) "}")))
+    (and (seq? m) (= '!DIFoo (first m))) (str "!DIFoo(scope: " (recursive-md-str (nth m 2)) ")")
+    :else (throw (ex-info "not metadata of the control" {}))))
+
+(defn- recursive-sum-str
+  "The base's sum-str (print.ae at 83e62fac3), recursive: the summary printer's control."
+  ^String [v]
+  (letfn [(items [xs] (loop [xs (seq xs) out []]
+                        (cond
+                          (empty? xs) out
+                          (keyword? (first xs)) (recur (nnext xs) (conj out (str (name (first xs)) ": " (recursive-sum-str (second xs)))))
+                          :else (recur (next xs) (conj out (recursive-sum-str (first xs)))))))]
+    (cond
+      (vector? v) (str "(" (str/join ", " (items v)) ")")
+      (and (seq? v) (= (first v) 'summary)) (str (when-let [f (nth v 2 nil)] (str (name f) " ")) "^" (second v))
+      (and (seq? v) (= (first v) 'range)) (str "[" (str/join ", " (items (rest v))) "]")
+      (integer? v) (str v)
+      (symbol? v) (name v)
+      :else (throw (ex-info "not a summary value of the control" {})))))
+
+(def ^:private deep-forms
+  "KIND -> [the printer's name, (fn [n] [a form KIND n deep, its text])]."
+  {"constant expression" ['value-str (fn [n] [(reduce (fn [v _] (list 'addrspacecast 'ptr v 'ptr)) 'g/h (range n))
+                                               (str (rep "addrspacecast (ptr " n) "@h" (rep " to ptr)" n))])]
+   "metadata tuple" ['md-str (fn [n] [(reduce (fn [x _] (list '! [x])) '(! "x") (range n)) (str (rep "!{" n) "!\"x\"" (rep "}" n))])]
+   "specialized node's field" ['md-str (fn [n] [(reduce (fn [x _] (list '!DIFoo :scope x)) 'null (range n))
+                                                (str (rep "!DIFoo(scope: " n) "null" (rep ")" n))])]
+   "summary value" ['sum-str (fn [n] [(reduce (fn [x _] [:k [x]]) 1 (range (quot n 2))) (str (rep "(k: (" (quot n 2)) "1" (rep "))" (quot n 2)))])]})
+
+(defn- prints-within?
+  "The value and metadata printers' judge: `f` prints `x` within `secs` seconds, its text `want`."
+  [f x want ^long secs]
+  (let [fut (future (try (f x) (catch Throwable e e)))
+        r (deref fut (* 1000 secs) ::late)]
+    (when (= r ::late) (future-cancel fut))
+    (= r want)))
+
+(def ^:private value-cases
+  "value-str (:v), typed-str (:t) and md-str (:m) of hand forms: the form and the text the recursive printer gave at
+  1cbad3045 (THROW and its message: its refusal)."
+  '[[:v true "true"]
+    [:v 42 "42"]
+    [:v %x "%x"]
+    [:v (% "a b") "%\"a b\""]
+    [:v g/f "@f"]
+    [:v (g 3) "@3"]
+    [:v !7 "!7"]
+    [:v undef "undef"]
+    [:v (fp "1.5") "1.5"]
+    [:v (int "u0x1F") "u0x1F"]
+    [:v (c-string "a\u0001\"") "c\"a\\01\\22\""]
+    [:v (struct) "{}"]
+    [:v (struct [i8 1] [ptr null]) "{ i8 1, ptr null }"]
+    [:v (packed [i8 1]) "<{ i8 1 }>"]
+    [:v (packed) "<{}>"]
+    [:v (array [i8 1] [i8 2]) "[i8 1, i8 2]"]
+    [:v (vector [i32 0] [i32 poison]) "<i32 0, i32 poison>"]
+    [:v (getelementptr :inbounds (:inrange 1 2) i8 [ptr g/h] [i64 1] [i64 2]) "getelementptr inbounds inrange(1) (i8, ptr @h, i64 1, i64 2)"]
+    [:v (addrspacecast ptr g/h (ptr 1)) "addrspacecast (ptr @h to ptr addrspace(1))"]
+    [:v (trunc :nuw i64 (ptrtoint ptr g/h i64) i32) "trunc nuw (i64 ptrtoint (ptr @h to i64) to i32)"]
+    [:v (add :nuw :nsw i32 1 (sub i32 2 3)) "add nuw nsw (i32 1, i32 sub (i32 2, i32 3))"]
+    [:v (extractelement [(vector 2 i8) zeroinitializer] [i32 0]) "extractelement (<2 x i8> zeroinitializer, i32 0)"]
+    [:v (blockaddress g/f %bb) "blockaddress(@f, %bb)"]
+    [:v (dso_local_equivalent g/f) "dso_local_equivalent @f"]
+    [:v (no_cfi g/f) "no_cfi @f"]
+    [:v (splat [i32 7]) "splat (i32 7)"]
+    [:v (asm "nop" "~{memory}" sideeffect alignstack) "asm sideeffect alignstack \"nop\", \"~{memory}\""]
+    [:v (! "s") "!\"s\""]
+    [:v (!DILocation :line 3 :scope !1) "!DILocation(line: 3, scope: !1)"]
+    [:t [i32 1] "i32 1"]
+    [:t [metadata (! [!1 null])] "metadata !{!1, null}"]
+    [:t [ptr (getelementptr i8 [ptr g/h] [i64 1])] "ptr getelementptr (i8, ptr @h, i64 1)"]
+    [:t [(struct i8) (struct [i8 0])] "{ i8 } { i8 0 }"]
+    [:m !3 "!3"]
+    [:m null "null"]
+    [:m (! "x\\y") "!\"x\\\\y\""]
+    [:m (! []) "!{}"]
+    [:m (! [!1 (! [null]) [i32 7]]) "!{!1, !{null}, i32 7}"]
+    [:m [i64 5] "i64 5"]
+    [:m (!DIExpression DW_OP_plus_uconst 4) "!DIExpression(DW_OP_plus_uconst, 4)"]
+    [:m (!DIArgList [i32 1] [ptr %p]) "!DIArgList(i32 1, ptr %p)"]
+    [:m (!DILocalVariable :name "x" :arg 1 :scope !2 :flags (| DIFlagArtificial DIFlagObjectPointer) :type (!DIBasicType :name "int")) "!DILocalVariable(name: \"x\", arg: 1, scope: !2, flags: DIFlagArtificial | DIFlagObjectPointer, type: !DIBasicType(name: \"int\"))"]
+    [:m (!DICompositeType :tag DW_TAG_structure_type :elements (list !4 !5) :isDefinition true :value [i32 3]) "!DICompositeType(tag: DW_TAG_structure_type, elements: {!4, !5}, isDefinition: true, value: i32 3)"]
+    [:m (!DIFoo :line 3 :odd) "!DIFoo(line: 3)"]
+    [:v nil "THROW llvm print: value: nil"]
+    [:v (bogus 1) "THROW llvm print: value: (bogus 1)"]
+    [:v (struct [i8 (bogus 2)]) "THROW llvm print: value: (bogus 2)"]
+    [:v (blockaddress g/f) "THROW "]
+    [:m 5 "THROW llvm print: metadata: 5"]
+    [:m (! [(bogus)]) "THROW llvm print: metadata: (bogus)"]
+    [:t [(bogus) 1] "THROW llvm print: type: (bogus)"]
+    [:m (!DIFoo :k (bogus 3)) "THROW llvm print: metadata: (bogus 3)"]
+    ;; (853's review, F2: the parts the recursive printer met after a child, deferred: its refusal first)
+    [:v (blockaddress (bogus)) "THROW llvm print: value: (bogus)"]
+    [:v (addrspacecast ptr (bogus 1) :k) "THROW llvm print: value: (bogus 1)"]
+    [:m (!DILocation :line (bogus) 5 2) "THROW llvm print: metadata: (bogus)"]])
+
+(def ^:private sum-cases
+  "sum-str of hand forms: the form and the text the recursive printer gave at 83e62fac3 (THROW and its message: its
+  refusal, the first it met: a key's value and a bare value deferred alike)."
+  '[[1 "1"] [-5 "-5"] ["a\"b\\c" "\"a\\22b\\\\c\""] ["" "\"\""] [foo "foo"] [(summary 3) "^3"]
+    [(summary 3 :readonly) "readonly ^3"] [(summary 3 writeonly) "writeonly ^3"] [(summary) "^"] [(summary 1 nil) "^1"]
+    [(range 0 8) "[0, 8]"] [(range) "[]"] [(range :a 1) "[a: 1]"] [[] "()"] [[1] "(1)"]
+    [[:name "f" :summaries [[1]]] "(name: \"f\", summaries: ((1)))"]
+    [[:a [:b [:c (range 1 2)]] :d (summary 9 :readonly)] "(a: (b: (c: [1, 2])), d: readonly ^9)"]
+    [[[] [[]]] "((), (()))"] [[:k "x" 7 sym] "(k: \"x\", 7, sym)"]
+    [nil "THROW llvm print: summary value: nil"] [[nil] "THROW llvm print: summary value: nil"]
+    [[1 (bogus)] "THROW llvm print: summary value: (bogus)"]
+    [[(bogus 1) :k (bogus 2)] "THROW llvm print: summary value: (bogus 1)"]
+    [[:k (bogus 1) (bogus 2)] "THROW llvm print: summary value: (bogus 1)"]
+    [(range (bogus 1) [:k (bogus 2)]) "THROW llvm print: summary value: (bogus 1)"]
+    [[:k] "THROW llvm print: summary value: nil"] [[:a :b] "THROW llvm print: summary value: :b"]
+    [{:a 1} "THROW llvm print: summary value: {:a 1}"] [[1.5] "THROW llvm print: summary value: 1.5"]
+    [[:k [1 :j]] "THROW llvm print: summary value: nil"] [[[[[(bogus 4)]] (bogus 5)]] "THROW llvm print: summary value: (bogus 4)"]
+    [(range [:a] (bogus 6)) "THROW llvm print: summary value: nil"] [true "THROW llvm print: summary value: true"]])
+
+(def ^:private cases
+  "Every case of type-str: the form and the text the recursive printer gave at e7ee0d0b3."
+  '[[i32 "i32"] [%T "%T"] [(% "a b") "%\"a b\""] [ptr "ptr"] [(ptr 1) "ptr addrspace(1)"] [(ptr "sym") "ptr addrspace(\"sym\")"]
+    [(* i8) "i8*"] [(* i8 2) "i8 addrspace(2)*"] [(* (* (* i32 1))) "i32 addrspace(1)***"] [(array 4 i8) "[4 x i8]"]
+    [(vector 4 float) "<4 x float>"] [(vscale 2 i64) "<vscale x 2 x i64>"] [(struct) "{}"] [(struct i8) "{ i8 }"]
+    [(struct i8 (struct) (packed i8 i16)) "{ i8, {}, <{ i8, i16 }> }"] [(packed) "<{}>"] [(packed i8) "<{ i8 }>"]
+    [(fn void []) "void ()"] [(fn i32 [i8 &]) "i32 (i8, ...)"] [(fn void [&]) "void (...)"]
+    [(fn (* (fn void [])) [(array 2 (vector 2 double)) %T]) "void ()* ([2 x <2 x double>], %T)"]
+    [(target "spirv.Image") "target(\"spirv.Image\")"] [(target "x" 1 i8 2) "target(\"x\", 1, i8, 2)"]
+    [(target "y" (struct i8) 3) "target(\"y\", { i8 }, 3)"]
+    [(array 3 (struct (array 2 (* i8)) (fn void [i1]))) "[3 x { [2 x i8*], void (i1) }]"]
+    [nil "THROW llvm print: type: nil"] [(bogus 1) "THROW llvm print: type: (bogus 1)"]
+    [(array 1 (struct i8 "s")) "THROW llvm print: type: \"s\""]])
+
+(defn- max-nest-verdict [v]
+  (try [:bound (#'rd/max-nest-of v)]
+       (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+       (catch Throwable e [:throw (str (class e) ": " (.getMessage e))])))
+
+(defn -main [& [mode]]
+  (when (= mode "env")
+    ;; bounds-test.bash's: the bound as REPR_LLVM_MAX_NEST gave it (an invalid one never loads this namespace)
+    (println (str "max-nest " rd/*max-nest*))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    ;; the balance: siblings under the bound of 50
+    (doseq [[k text] (sort siblings)]
+      (binding [rd/*max-nest* 50]
+        (let [v (read-verdict text)]
+          (check (= [:read] v) (str "200 " k "s side by side read under a bound of 50" (when (second v) (str ": " (second v))))))))
+    ;; REPR_LLVM_MAX_NEST's values
+    (doseq [v ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [[r msg cls] (max-nest-verdict v)]
+        (check (and (= r :refused) (= cls :max-nest) (str/includes? (str msg) "REPR_LLVM_MAX_NEST") (str/includes? (str msg) (pr-str v)))
+               (str "REPR_LLVM_MAX_NEST=" (pr-str v) " refused by name: " msg))))
+    (doseq [[v want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" Long/MAX_VALUE]]]
+      (check (= [:bound want] (max-nest-verdict v)) (str "REPR_LLVM_MAX_NEST=" (pr-str v) " gives the bound " want)))
+    ;; the bound, bound to 50
+    (doseq [[k mk] (sort modules)]
+      (binding [rd/*max-nest* 50]
+        (check (= [:read] (read-verdict (mk 49))) (str k " nested 49 deep reads under a bound of 50"))
+        (let [v (read-verdict (mk 50))]
+          (check (refused-by-name? v 50) (str k " nested 50 deep refused by name: " (second v)))))
+      (binding [rd/*max-nest* 1000000000]
+        (control (refused-by-name? (read-verdict (mk 50)) 50) (str "the bound lifted, " k " nested 50 deep"))))
+    ;; the default bound
+    (check (= [:read] (read-verdict ((modules "type") 999))) (str "a type 999 deep reads under the default bound (" rd/*max-nest* ")"))
+    (let [v (read-verdict ((modules "type") 100000))]
+      (check (refused-by-name? v rd/*max-nest*) (str "a type 100,000 deep refused by name, the process alive: " (first v) " " (second v))))
+    ;; the lexer: tokens lexed as asked
+    (let [text ((modules "type") 100000)]
+      (check (lexes-as-asked? text false)
+             (str "a type 100,000 deep refused by name, " (second (lexed-at-end text false)) " tokens lexed of "
+                  (second (lexed-at-end text true))))
+      (control (lexes-as-asked? text true) "the whole text lexed first, a type 100,000 deep"))
+    ;; the summary's skip (after-tag 186)
+    (let [text ((modules "summary") 5000000) [v k] (lexed-at-end text false)]
+      (check (and (refused-by-name? v rd/*max-nest*) (< (long k) 10000))
+             (str "a summary 5,000,000 deep (" (count text) " chars) refused by name, " k " tokens lexed")))
+    (let [text ((modules "summary") 100000)]
+      (check (lexes-as-asked? text false) "a summary 100,000 deep refused by name, under 10,000 tokens lexed")
+      (control (lexes-as-asked? text true) "the whole text lexed first, a summary 100,000 deep"))
+    (let [text (str "^0 = gv: (" (rep "[" 100000) (rep "]" 100000) ")\n")]
+      (check (lexes-as-asked? text false)
+             (str "a summary's brackets 100,000 deep refused by name, " (second (lexed-at-end text false)) " tokens lexed")))
+    (doseq [[what text want] summary-escapes]
+      (let [v (read-verdict text)]
+        (check (= want v) (str what ": " (pr-str v)))))
+    (doseq [[what text ok?] summary-skips]
+      (let [v (binding [rd/*max-nest* 50] (read-verdict text))]
+        (check (ok? v) (str what " (a bound of 50): " (second v)))))
+    (doseq [k ["type" "metadata"]]
+      (let [text ((modules k) 5000000) v (read-verdict text)]
+        (check (refused-by-name? v rd/*max-nest*) (str k " nested 5,000,000 deep (" (count text) " chars) refused by name: " (second v)))))
+    (doseq [[what text] (concat (sort siblings) (map (fn [[k mk]] [(str k " 40 deep") (mk 40)]) (sort modules)))]
+      (let [as-asked (rd/read-module text)
+            all-first (let [t (rd/lex text)] (rd/token-arrays t) (rd/read-tokens t))]
+        (check (and (seq as-asked) (= as-asked all-first)) (str what ": the forms of the tokens lexed as asked those of all lexed first"))))
+    ;; past the :eof (853's review, F1)
+    (doseq [[what text] past-eof]
+      (check (not-a-module? text) (str what ": not read as a module (" (first (read-verdict text)) ")")))
+    ;; the printer
+    (doseq [[t want] cases]
+      (let [got (try (pr/type-str t) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str "type-str " (pr-str t) " => " got))))
+    (check (prints-deep? pr/type-str 200000 10) "type-str prints a type 200,000 deep within 10 s, its text the expected one")
+    (control (prints-deep? quadratic-type-str 200000 10) "the recursive printer, a type 200,000 deep within 10 s")
+    ;; the value and metadata printers
+    (doseq [[k x want] value-cases]
+      (let [f ({:v pr/value-str :t pr/typed-str :m pr/md-str} k)
+            got (try (f x) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str ({:v "value-str " :t "typed-str " :m "md-str "} k) (pr-str x) " => " got))))
+    (doseq [[x want] sum-cases]
+      (let [got (try (#'pr/sum-str x) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str "sum-str " (pr-str x) " => " got))))
+    (doseq [[what [fname mk]] (sort deep-forms)]
+      (let [f ({'value-str pr/value-str 'md-str pr/md-str 'sum-str #'pr/sum-str} fname)
+            rf ({'value-str recursive-value-str 'md-str recursive-md-str 'sum-str recursive-sum-str} fname)]
+        (doseq [n [1000 2000]]
+          (let [[x want] (mk n)]
+            (check (and (= want (rf x)) (prints-within? f x want 10)) (str fname ", a " what " " n " deep: the recursive printer's text"))))
+        (let [[x want] (mk 100000)]
+          (check (prints-within? f x want 10) (str fname " prints a " what " 100,000 deep within 10 s, its text the expected one"))
+          (control (prints-within? rf x want 10) (str "the recursive printer, a " what " 100,000 deep within 10 s")))))
+    (let [[x want] ((second (deep-forms "constant expression")) 100000)]
+      (check (prints-within? pr/typed-str ['ptr x] (str "ptr " want) 10) "typed-str prints a constant expression 100,000 deep within 10 s"))
+    (println (str "bounds-test: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))

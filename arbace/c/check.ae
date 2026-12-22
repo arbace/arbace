@@ -29,6 +29,10 @@
 
 (def ^:dynamic *cx* nil)
 (def ^:dynamic *line* 0)
+;; queue 838's fix round: the name the declarator being parsed declares (an object's, a member's, a typedef's, a
+;; parameter's, a function's), for grokdeclarator's messages that name it (gcc 15.2's c-decl.cc:7339-7344); nil in a
+;; type name (a cast's, sizeof's), gcc's "unnamed"
+(def ^:dynamic *decl-name* nil)
 ;; the included unit whose forms are being checked (its name, as the read keys it), nil for the main file's: its
 ;; errors are FILE:LINE: (review 006, finding 7)
 (def ^:dynamic *unit* nil)
@@ -231,7 +235,7 @@
 
 (defn- ldouble-size [] (long (or (cx :ldouble-size) 16)))
 
-(declare size-of align-of complete-record! vla? var-size?)
+(declare size-of align-of complete-record! vla? var-size? vm-type? pv-of vm-recover)
 
 (defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (* 8 (quot (+ n 63) 64))))
 
@@ -1400,10 +1404,22 @@
                 (= 2 (count f)) (arr (parse-type a) nil)
                 ;; 814's second review, L1: an array's size is folded with in_init false (c-decl.cc:7361), in a static
                 ;; initializer's sizeof too
-                :else (let [r (binding [*static-init* false] (ex a)) n (:v r) el (parse-type b)]
+                :else (let [r (binding [*static-init* false *decl-name* nil] (ex a)) n (:v r) el (parse-type b)
+                            st (some-> (:t r) unq)]
                         (cond
+                          ;; queue 838: a size of a type not integral (6.7.7.3p1), grokdeclarator's error, its size 1 as
+                          ;; gcc's, not a VLA (no "variably modified" after it at file scope: gcc.dg/pr93573-2.c's dg-bogus)
+                          (and st (not (or (int-type? st) (#{:invalid :enum :bool} (:k (decay st))))))
+                          (do (err! (if *decl-name* (str "size of array '" *decl-name* "' has non-integer type") "size of unnamed array has non-integer type"))
+                              (arr el 1))
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
-                          (and (integer? n) (not (:vla-expr r)) (not (vla? el))) (arr el (long n))
+                          (and (integer? n) (not (:vla-expr r)) (not (vla? el)))
+                          (do ;; queue 838's fix round (H1): a size folded from an address constant (:nice, no integer constant
+                              ;; expression) at file scope, gcc's pedwarn (c-decl.cc:7385-7398), the size kept; an error under
+                              ;; -pedantic-errors (gcc.dg/vla-18.c); a parameter's is in a scope of its own
+                              (when (and (:nice r) *decl-name* (file-scope?))
+                                (pedwarn! (str "variably modified '" *decl-name* "' at file scope")))
+                              (arr el (long n)))
                           :else (assoc (arr el nil) :vla true))))
         fn (let [ps a _ (type-pos-attrs! (:c/attrs (meta f)) :function)
                  ret (parse-type (if (> (count f) 2) b (or (:tag (meta ps)) 'int)))
@@ -1415,14 +1431,15 @@
                  pts (vec (keep (fn [p]
                                   (let [pm (meta p)
                                         nm (ident p)
-                                        t (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
+                                        t (binding [*decl-name* nm]
+                                            (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
                                                 (with-post (:tag pm) pm (param-type (or (:tag pm) 'int)))
                                                 (and nm (seq? p) (= 'c/id (first p)))
                                                 (param-type (:tag pm))
                                                 kr t-int
                                                 :else (do (when-let [sp (and (instance? arbace.lang.IMeta p) (:c/spec (meta p)))]
                                                             (type-pos-attrs! (:c/decl-attrs sp) :type)) ; CS160: `int g ([[x]] int);`
-                                                          (param-type p)))
+                                                          (param-type p))))
                                         t (param-vectorize t p)
                                         _ (when (and nm pm) (binding [*line* (or (:line pm) *line*)] (decl-position-attrs! pm :param t)))
                                         ;; c-tails: c-decl.cc's grokdeclarator, a parameter's storage class other than register
@@ -1487,8 +1504,15 @@
              (ident m)
              (let [mm (meta m)
                    _ (attr-args! mm)
-                   t (vectorize (with-post (:tag mm) mm (parse-type (:tag mm))) mm)
+                   t (vectorize (binding [*decl-name* (ident m)] (with-post (:tag mm) mm (parse-type (:tag mm)))) mm)
                    _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
+                   ;; queue 838: a member of a structure or union defined at file scope may not be variably modified
+                   ;; (grokdeclarator's FIELD context at file scope; in a block GNU's, CS106)
+                   ;; the fix round (M1): its size then 1, as gcc's, so the structure is not variably modified after it
+                   t (if (and (file-scope?) (vm-type? (unq t)))
+                       (do (binding [*line* (or (:line mm) *line*)] (err! (str "variably modified '" (ident m) "' at file scope")))
+                           (vm-recover t))
+                       t)
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
@@ -1545,6 +1569,19 @@
      (:struct :union) (and (< (long depth) 3)
                            (boolean (some #(vm-type? (:t %) (inc (long depth))) (.get ^HashMap (:rec t) :members))))
      false)))
+
+(defn- vm-recover
+  "Queue 838's fix round (M1): gcc's recovery after \"variably modified 'x' at file scope\" (c-decl.cc:7405-7409, each
+  array declarator's size 1; :6984-6991, a variably modified type from the specifiers int): every variable length
+  array's size 1, so a later use of the declaration is not refused again. An array that is variable only through its
+  element gets size 1 too (the checker does not keep its own constant size)."
+  [t]
+  (case (:k t)
+    :array (let [e (vm-recover (:of t))] (if (:vla t) (-> t (dissoc :vla) (assoc :n 1 :of e)) (assoc t :of e)))
+    :ptr (assoc t :to (vm-recover (:to t)))
+    :fn (assoc t :ret (vm-recover (:ret t)))
+    (:struct :union) (if (vm-type? t) (merge t-int (select-keys t [:q])) t)
+    t))
 
 ;; CS152: a struct or union with a variable-length array member is itself of variable size (gcc: it may not be initialized
 ;; but with an empty initializer)
@@ -2626,8 +2663,10 @@
       (and (= op '+) (int-type? ta) (ptr-type? tb)) (res tb)
       (and (= op '-) (ptr-type? ta) (int-type? tb)) (res ta)
       (and (= op '-) (ptr-type? ta) (ptr-type? tb))
-      (res t-long :v (when (and (integer? (:v ra)) (integer? (:v rb)))
-                       (let [s (long (or (size-of (unq (:to ta))) 1))] (when (pos? s) (quot (- (:v ra) (:v rb)) s)))))
+      ;; queue 838's fix round (H1): two address constants' difference folded too (pv-of: a pointer constant's value as before)
+      (res t-long :nice true :v (let [a (pv-of ra) b (pv-of rb)]
+                       (when (and (integer? a) (integer? b))
+                         (let [s (long (or (size-of (unq (:to ta))) 1))] (when (pos? s) (quot (-' a b) s))))))
       (and (arith-type? ta) (arith-type? tb))
       (let [t (usual pa pb)
             et (eval-type t)
@@ -2759,6 +2798,21 @@
   (let [t (decay (unq t))]
     (cond (ptr-type? t) (:to t) :else (do (when-not (= :invalid (:k t)) (err! "invalid type argument of unary '*'")) t-invalid))))
 
+;; queue 838's fix round (H1): an address constant of an integer, as gcc folds it (c-fold.cc, fold's pointer
+;; arithmetic): the offsetof idiom `(char *) &((T *) 0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. A member's or an
+;; element's lvalue keeps its address (:at) when its base's is known; `&` gives it as the pointer's (:pv); a cast to an
+;; integer type and a pointer difference fold it into a value (:v). A member of variable offset (GNU's, CS106) or a
+;; bit-field has none.
+
+(defn- pv-of
+  "The address constant a result stands for: an address-of's (:pv), a decayed array's (:at), a pointer constant's
+  integer value ((T *) K); nil else."
+  [r]
+  (let [t (unq (:t r))]
+    (cond (integer? (:pv r)) (:pv r)
+          (= :array (:k t)) (:at r)
+          (and (ptr-type? t) (integer? (:v r))) (:v r))))
+
 (defn- member-of [r ^String m arrow]
   (let [t (unq (:t r))
         t (if arrow (let [d (decay t)] (if (ptr-type? d) (unq (:to d)) t-invalid)) t)]
@@ -2770,7 +2824,10 @@
             (let [q (quals (if arrow (:to (decay (unq (:t r)))) (:t r)))
                   mt (if (seq q) (reduce qual (:t mm) q) (:t mm))]
               (do (when (:attr-mode (:t mm)) (feat! :cc-attr-mode))
-                  (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm)))
+                  (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm
+                       :at (let [b (if arrow (pv-of r) (:at r))]
+                             (when (and (integer? b) (integer? (:off mm)) (not (:voff mm)) (not (:bits mm)))
+                               (+' b (:off mm)))))))
             (do (err! (str "no member named '" m "' in '" (tstr t) "'")) (res t-invalid)))))
       (do (when-not (= :invalid (:k t)) (err! (str "request for member '" m "' in something not a structure or union"))) (res t-invalid)))))
 
@@ -4110,7 +4167,7 @@
                                  (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x))) (recur (second x))
                                  :else false))
                      (err! "address of register compound literal requested"))
-                   (emit! (res (ptr (:t r)) :addr true)))
+                   (emit! (res (ptr (:t r)) :addr true :pv (:at r))))
             arbace.core/deref (let [r (ex (first args))] (emit! (res (deref-type (:t r)) :lv true)))
             ? (if (= 3 n)
                 ;; queue 836: the condition by `const-truth`, the chosen operand's exact value kept (`conv-res`)
@@ -4155,8 +4212,13 @@
                                             (when (complex-type? (unq (:t r))) (pedwarn-c2y! "ISO C does not support '++' and '--' on complex types before C2Y"))
                                             (assign-check r nil) (emit! (res (unq (:t r)) :bits (:bits r))))
             aget (let [[a i] args
-                       ra (ex a) ri (ex i)]
-                   (emit! (res (deref-type (binary-index-type ra ri)) :lv true)))
+                       ra (ex a) ri (ex i)
+                       et (deref-type (binary-index-type ra ri))]
+                   (emit! (res et :lv true
+                               ;; queue 838's fix round (H1): an element of an address constant's array, a constant index
+                               :at (let [b (pv-of ra) k (:v ri)]
+                                     (when (and (integer? b) (integer? k) (not (var-size? et)))
+                                       (when-let [sz (size-of (unq et))] (+' b (*' k sz))))))))
             -> (let [[p & ms] args] (nested-arrow p ms))
             conv (let [[tf e] args t (parse-type tf) r (ex e)
                        _ (when (and (= :nullptr (:k (unq t))) (not (#{:nullptr :invalid} (:k (decay (unq (:t r))))))
@@ -4172,6 +4234,9 @@
                    ;; part const_binop declined none, the other converted
                    (let [[v ld] (conv-res r t)
                          ut (unq t)
+                         ;; queue 838's fix round (H1, ported at task 892's merge): an address constant cast to an
+                         ;; integer type, its value
+                         v (if (and (nil? v) (int-type? ut) (not= :bool (:k ut))) (some-> (pv-of r) (conv-val t)) v)
                          cv (when (= :complex (:k ut))
                               (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
@@ -4181,7 +4246,10 @@
                      ;; folded outside a static initializer, is marked (:fixov): an integer constant expression's context
                      ;; refuses it, as gcc does; marked in a static initializer too (814's second review, M1), whose value is
                      ;; saturated: a constexpr object's initializer is no integer constant expression (c-typeck.cc:8891-8893)
-                     (emit! (eff-of (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
+                     (emit! (eff-of (with-cv (res ut :v v :pv (when (ptr-type? ut) (pv-of r))
+                                                  ;; 838: a pointer's value as an integer is no integer constant expression (6.6p8)
+                                                  :nice (or (:nice r) (and (int-type? ut) (some? (pv-of r))))
+                                                  :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
                                                   :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
@@ -4843,6 +4911,44 @@
 
 (declare check-var*)
 
+(defn- static-vla-check!
+  "Queue 838 (after-tag 59): C23 6.7.7.3p2's constraint (C11 6.7.6.2p2), as gcc's c-decl.cc diagnoses it. An object
+  declared at file scope may not be variably modified, a pointer to a VLA too (grokdeclarator: \"variably modified 'n' at
+  file scope\"); a block-scope `extern` one has linkage (\"object with variably modified type must have no linkage\"); a
+  block-scope `static` or thread-local one may not have a type of variable size (finish_decl: \"storage size of 'n' isn't
+  constant\"), a VLA, an array of them or a structure with one (GNU's), a pointer to one allowed."
+  ;; the fix round: returns the type the object keeps, gcc's recovery at file scope (M1); a block-scope extern of variable
+  ;; size gets finish_decl's error too (L2, c-decl.cc:5981-5990: is_global_var covers an external); a block-scope
+  ;; thread-local without static or extern is gcc's \"implicitly auto\" (L1, after-tag 140, c-decl.cc:7176-7182), an
+  ;; automatic object after it, whatever its type
+  [n t m]
+  (let [ut (unq t)]
+    (cond
+      (= :fn (:k ut)) t
+      (file-scope?) (if (vm-type? ut) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover t)) t)
+      (and (:thread_local m) (not (:static m)) (not (:extern m)))
+      (do (err! (str "function-scope '" n "' implicitly auto and declared '_Thread_local'")) t)
+      (:extern m) (do (when (vm-type? ut)
+                        (err! "object with variably modified type must have no linkage")
+                        (when (var-size? ut) (err! (str "storage size of '" n "' isn't constant"))))
+                      t)
+      (:static m) (do (when (var-size? ut) (err! (str "storage size of '" n "' isn't constant"))) t)
+      :else t)))
+
+(defn- fn-vm-check!
+  "Queue 838's fix round (M2, after-tag 142): a function declared with a variably modified type (its return type's,
+  gcc's c_type_variably_modified_p): at file scope grokdeclarator's \"variably modified 'n' at file scope\" for the array
+  declarator (c-decl.cc:7405-7409), its size then 1; in a block, a declaration with no storage class or extern, \"non-nested
+  function with variably modified type\" (c-decl.cc:8337-8344, the branch beside the object's no-linkage error). A GNU
+  nested function's definition is neither. Returns the type the function keeps."
+  [n t m]
+  (let [ut (unq t)]
+    (cond
+      (not (and (= :fn (:k ut)) (vm-type? ut))) t
+      (file-scope?) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover ut))
+      (:static m) t
+      :else (do (err! "non-nested function with variably modified type") t))))
+
 (defn- check-var
   "(c/var name init?), its cleanup handler after its initializer."
   [f]
@@ -4885,8 +4991,9 @@
                   (when (and (not (file-scope?)) (:extern (:m prev)))
                     (err! (str "declaration of '" n "' with no linkage follows extern declaration")))))
             t (binding [*tag-context* (if cx? "underspecified object declaration" *tag-context*)]
-                (vectorize (with-post (:tag m) m (parse-type (or (:tag m) 'int))) m))
+                (vectorize (binding [*decl-name* n] (with-post (:tag m) m (parse-type (or (:tag m) 'int)))) m))
             _ (when cx? (constexpr-object-check! t))
+            t (static-vla-check! n t m)
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
             alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
@@ -5007,7 +5114,7 @@
         named (vec (keep (fn [p]
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
-                               (let [t (param-vectorize (with-post (:tag pm) pm (param-type (or (:tag pm) 'int))) p)]
+                               (let [t (param-vectorize (binding [*decl-name* nm] (with-post (:tag pm) pm (param-type (or (:tag pm) 'int)))) p)]
                                  ;; item 367's other orders (decision 86, gcc 15.2's answer data/885t k22): a parameter named as an
                                  ;; enumerator its list declares before it
                                  (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
@@ -5086,7 +5193,9 @@
         _ (when (and kr (seq ps) (>= (std-num) 123))
             (binding [*line* (or (:line (meta ps)) *line*)] (pedwarn! "old-style function definition")))
         ;; the result type first: a struct it defines is the enclosing scope's (packed after an enumeration's `}` its: K3-D5)
-        ret (fn-result (with-post (:tag (meta ps)) m (parse-type (or (:tag (meta ps)) 'int))) m)
+        ret (binding [*decl-name* n] (fn-result (with-post (:tag (meta ps)) m (parse-type (or (:tag (meta ps)) 'int))) m))
+        ;; queue 838's fix round (M2): a file-scope definition returning a variably modified type, as its declaration
+        ret (if (and (file-scope?) (vm-type? (unq ret))) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover ret)) ret)
         ;; c-tails: c-parser.cc, constexpr declares no function (a definition's `{` is no initializer)
         _ (when (:constexpr m) (err! "'constexpr' requires an initialized data declaration"))
         inline-ext (volatile! nil)
@@ -5139,18 +5248,18 @@
         _ (paren-fn-attrs! m)
         n (ident nm)]
     (if (vector? ps)
-      (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))
+      (let [t (fn-vm-check! n (binding [*decl-name* n] (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))) m)
             t (assoc t :ret (fn-result (:ret t) m))]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (record! nm (declare-object! n t m :fn nil false)))
-      (let [t (with-post (:tag m) m (parse-type (:tag m)))]
+      (let [t (fn-vm-check! n (binding [*decl-name* n] (with-post (:tag m) m (parse-type (:tag m)))) m)]
         (record! nm (declare-object! n t m :fn nil false))))))
 
 (defn- check-typedef [f]
   (let [[_ nm tf] f
         n (ident nm)
         m (assoc (meta nm) :tag tf)
-        t (vectorize (with-post tf m (parse-type tf)) m)
+        t (vectorize (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
         ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
         t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
             (assoc t :talign al) t)
@@ -5174,9 +5283,12 @@
     ;; items 367 and 371 (decision 86, gcc 15.2's answers data/885t k13, k17, k24): a typedef where the same C block has
     ;; the name as another kind of symbol
     (different-kind! n :typedef)
-    (ann! (str "d " n " n " (tstr t)))
-    (note-vm-decl! t)
-    (record! nm (declare! n {:kind :typedef :t t}))))
+    ;; queue 838: a file-scope typedef of a variably modified type (grokdeclarator's, as for an object), its sizes then 1
+    ;; (the fix round, M1)
+    (let [t (if (and (file-scope?) (vm-type? (unq t))) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover t)) t)]
+      (ann! (str "d " n " n " (tstr t)))
+      (note-vm-decl! t)
+      (record! nm (declare! n {:kind :typedef :t t})))))
 
 (defn- unbuilt-decl!
   "After-tag 227 (main's gcc 15.2 runs, data/c276): what a declaration asks that gcc gives an effect and ci doesn't build, refused

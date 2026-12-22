@@ -152,6 +152,34 @@ Each corpus's results are compared with its reference, `test/repr/java/roundtrip
 (an entry and level passing there and not now fails the run); `--record` writes the reference
 and the differences with their reasons, `CORPUS-known.edn`.
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the review's
+addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must match (F4,
+item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself, the sides of
+one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read does not,
+doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and Python's class
+-> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's reader, a reap
+self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment": `test/judges/java.bash` runs
+as the gate step `java-rt-judges` (test/gate/steps.edn beside java-check-judge: Java has no fragment and no crop tier, so it is
+a step of the full tier, run there when its inputs change). Here: (c)'s guard does not hold (below).
+
+**Queue 871 (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")):** with
+a reference, a non-pass is expected only with the status the reference records for it (`:fail` or
+`:missing`): its known row and its record are written together by `--record`, so the known row's status
+is its record's, and a recorded `:fail` found `:missing` fails (no format change: the six references and
+known files agree row for row, 2,090 known rows all recorded non-passes, no recorded non-pass unlisted). A
+file the reference records and the run lacks fails (`RECORDED, NOT JUDGED`). A converted file with no forms
+after its header is no reading, equal to nothing (the forms and ae levels, the text level's record), and
+so is a class file with no bytes on either side (the classes level, two javac runs' files; the review of
+871, F8). Planted cases: `test/judges/java.bash`.
+
+Decision (c)'s guard (871's round 3) does not hold for Java, so none is built: a Java file without declarations in the
+default package, an empty file or a comment-only one, reads to no form at all (`read --no-javac`, 2026-12-21: the
+converted file is its header alone), and JLS §7.3 takes it as a compilation unit; a file with a package line reads to its
+`(in-ns 'p)` (package-info.java with its doc comment too), module-info.java to `(defmodule m)`. No wrapper form is always
+there. The forms level's rule 1 above (no forms after the header: no reading) refuses that legitimate file as well; no file
+of samples is one. *Open (a finding of 871's round 3, not one of (a)-(f)):* the reader to write a unit form for every file (the default package's `in-ns`), or the
+judge to read the source.
+
 ### Results (2026-10-17)
 
 | corpus | files | forms | ae | classes (Java files) | time |

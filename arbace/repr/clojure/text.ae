@@ -13,12 +13,53 @@
     conditionals); `record-conditionals` and `restore-conditionals`, the same with a record of
     what it drops and that record put back (read --full);
   - `code-tokens`: the spans of the tokens outside strings, comments and character literals,
-    for rules that rewrite symbols; `list-spans`: the spans of the lists a token heads."
-  (:require [arbace.string :as str]))
+    for rules that rewrite symbols; `list-spans`: the spans of the lists a token heads.
+
+  Nesting is bounded by the reader's bound (queue 844, after-tag 70 and 71): past `max-nest`
+  levels the scanner refuses by name, as LispReader does past its MAX_NEST (doc/VENDOR-NOTES.md,
+  hand change 40), counting at most as the reader does (`max-nest`); resolve-conditionals and
+  list-spans are linear in the text."
+  (:require [arbace.string :as str])
+  (:import [java.util HashMap]))
 
 (defn- fail [^String s i msg]
   (let [line (inc (count (filter #(= \newline %) (subs s 0 (min i (count s))))))]
     (throw (ex-info (str msg " (line " line ")") {:index i :line line}))))
+
+(def max-nest
+  "The bound on the scanner's nesting (queue 844): LispReader's MAX_NEST (queue 829's hand change
+  40 in doc/VENDOR-NOTES.md), 100,000 levels, each collection, quoting macro (`'` `` ` `` `@` `~`
+  `~@`), metadata (`^`), dispatch macro (`#` with what follows it: `#{`, `#(`, `#_`, `#?(`,
+  `#:a{`, a tagged literal) or reader conditional one level, as the reader counts them. The
+  reader counts more in three places, so the scanner is the more lenient (844's review, L3): a
+  leaf macro (a string, `\\c`, `#\"`, `##`, `%`) is a level of the reader's and none here; `#(` is
+  two of the reader's and one here; syntax-quote is one here and five a level of the form it
+  quotes in the reader (829's SQ_LEVELS). Past it form-end, skip-ws, and so
+  resolve-conditionals and list-spans, refuse: \"Reading nests N deep, past the reader's bound
+  MAX_NEST (B)\", data {:depth N :max-nest B :index :line}. A text the reader reads is scanned.
+  A var, so a test sets it small (with-redefs), as repr/scheme's max-nest; the value is
+  LispReader's, written here because the tools' host before 829 has no MAX_NEST."
+  100000)
+
+(defn- nest-error [^String s i d]
+  (let [line (inc (count (filter #(= \newline %) (subs s 0 (min i (count s))))))]
+    (throw (ex-info (str "Reading nests " d " deep, past the reader's bound MAX_NEST (" max-nest ") (line " line ")")
+                    {:depth d :max-nest max-nest :index i :line line}))))
+
+(defn- deeper
+  "The level of a construct at i nested in level d, refused past max-nest."
+  [^String s i d]
+  (let [d (inc (long d))]
+    (when (> d (long max-nest)) (nest-error s i d))
+    d))
+
+;; resolve-conditionals' and list-spans' memo of form-end: the end of each form already scanned, by
+;; its index, with the level it was scanned at, so a form nested in a conditional's branch (or in a
+;; discarded form a list's head is found past) is not scanned again at each level (the quadratic
+;; part, after-tag 71); nil outside them. An entry answers a call at its level or shallower only
+;; (844's review, L4): a form scanned within the bound at level d0 is within it at any d <= d0, and
+;; one met deeper is scanned again, so a hit never hides a refusal
+(def ^:private ^:dynamic *ends* nil)
 
 (defn- ws? [c] (or (Character/isWhitespace (char c)) (= c \,)))
 
@@ -56,12 +97,11 @@
   (when (>= (inc i) (count s)) (fail s i "EOF while reading a character"))
   (token-end s (+ i 2)))
 
-(declare form-end cond-open)
+(declare form-end* cond-open)
 
-(defn skip-ws
-  "The index of the next form at or after i: whitespace, commas, comments (`;`, `#!`) and
-  discarded forms (`#_`) skipped."
-  [^String s i]
+(defn- skip-ws*
+  "skip-ws within level d: a discarded form is a dispatch macro's level."
+  [^String s i d]
   (let [n (count s)]
     (loop [i i]
       (if (>= i n)
@@ -70,57 +110,80 @@
           (cond (ws? c) (recur (inc i))
                 (= c \;) (recur (line-end s i))
                 (and (= c \#) (= \! (at s (inc i)))) (recur (line-end s i))
-                (and (= c \#) (= \_ (at s (inc i)))) (recur (form-end s (skip-ws s (+ i 2))))
+                (and (= c \#) (= \_ (at s (inc i)))) (let [d (deeper s i d)] (recur (form-end* s (skip-ws* s (+ i 2) d) d)))
                 :else i))))))
+
+(defn skip-ws
+  "The index of the next form at or after i: whitespace, commas, comments (`;`, `#!`) and
+  discarded forms (`#_`) skipped."
+  [^String s i]
+  (skip-ws* s i 0))
 
 (def ^:private closer {\( \), \[ \], \{ \}})
 
 (defn- coll-end
-  "The end of the collection whose opening delimiter is at i."
-  [^String s i]
+  "The end of the collection whose opening delimiter is at i, itself at level d."
+  [^String s i d]
   (let [close (closer (.charAt s (int i)))]
-    (loop [j (skip-ws s (inc i))]
+    (loop [j (skip-ws* s (inc i) d)]
       (let [c (at s j)]
         (cond (nil? c) (fail s i (str "EOF while reading, expected " close))
               (= c close) (inc j)
               (#{\) \] \}} c) (fail s j (str "Unmatched delimiter: " c))
-              :else (recur (skip-ws s (form-end s j))))))))
+              :else (recur (skip-ws* s (form-end* s j d) d)))))))
 
-(defn- next-form-end [s i]
-  (let [j (skip-ws s i)]
+(defn- next-form-end [s i d]
+  (let [j (skip-ws* s i d)]
     (when (>= j (count s)) (fail s i "EOF while reading"))
-    (form-end s j)))
+    (form-end* s j d)))
+
+(defn- form-end*
+  "form-end within level d; resolve-conditionals' memo (*ends*) consulted and kept, in this one
+  frame (a level of nesting costs form-end* and coll-end, as before the bound: stage 0's compiled
+  scanner died between 150,000 and 200,000 nested lists)."
+  [^String s i d]
+  (let [^HashMap m *ends*
+        k (long i)
+        hit (when m (.get m k))]
+    (if (and (some? hit) (<= (long d) (long (nth hit 1))))
+      (nth hit 0)
+      (let [c (at s i)
+            e (case c
+                nil (fail s i "EOF while reading")
+                (\( \[ \{) (coll-end s i (deeper s i d))
+                \" (string-end s i)
+                \\ (char-end s i)
+                (\' \` \@) (next-form-end s (inc i) (deeper s i d))
+                \~ (next-form-end s (if (= \@ (at s (inc i))) (+ i 2) (inc i)) (deeper s i d))
+                \^ (let [d (deeper s i d)] (next-form-end s (next-form-end s (inc i) d) d))
+                (\) \] \}) (fail s i (str "Unmatched delimiter: " c))
+                \# (let [c2 (at s (inc i))]
+                     (if (or (nil? c2) (= \" c2) (= \# c2))
+                       (case c2
+                         nil (fail s i "EOF while reading a dispatch macro")
+                         \" (string-end s (inc i))
+                         \# (token-end s (+ i 2)))
+                       (let [d (deeper s i d)]
+                         (case c2
+                           (\{ \() (coll-end s (inc i) d)
+                           (\' \=) (next-form-end s (+ i 2) d)
+                           \^ (next-form-end s (next-form-end s (+ i 2) d) d)
+                           \_ (next-form-end s (next-form-end s (+ i 2) d) d)
+                           \! (next-form-end s (line-end s i) d)
+                           \? (coll-end s (cond-open s i) d)
+                           \: (let [j (skip-ws* s (token-end s (inc i)) d)]
+                                (when-not (= \{ (at s j)) (fail s i "Namespaced map must specify a map"))
+                                (coll-end s j d))
+                           ;; a tagged literal: the tag, then its form
+                           (next-form-end s (token-end s (inc i)) d)))))
+                (token-end s i))]
+        (when m (.put m k [e d]))
+        e))))
 
 (defn form-end
   "The end of the form beginning at i (not whitespace)."
   [^String s i]
-  (let [c (at s i)]
-    (case c
-      nil (fail s i "EOF while reading")
-      (\( \[ \{) (coll-end s i)
-      \" (string-end s i)
-      \\ (char-end s i)
-      (\' \` \@) (next-form-end s (inc i))
-      \~ (next-form-end s (if (= \@ (at s (inc i))) (+ i 2) (inc i)))
-      \^ (next-form-end s (next-form-end s (inc i)))
-      (\) \] \}) (fail s i (str "Unmatched delimiter: " c))
-      \# (let [d (at s (inc i))]
-           (case d
-             nil (fail s i "EOF while reading a dispatch macro")
-             (\{ \() (coll-end s (inc i))
-             \" (string-end s (inc i))
-             (\' \=) (next-form-end s (+ i 2))
-             \^ (next-form-end s (next-form-end s (+ i 2)))
-             \_ (next-form-end s (next-form-end s (+ i 2)))
-             \! (next-form-end s (line-end s i))
-             \? (coll-end s (cond-open s i))
-             \# (token-end s (+ i 2))
-             \: (let [j (skip-ws s (token-end s (inc i)))]
-                  (when-not (= \{ (at s j)) (fail s i "Namespaced map must specify a map"))
-                  (coll-end s j))
-             ;; a tagged literal: the tag, then its form
-             (next-form-end s (token-end s (inc i)))))
-      (token-end s i))))
+  (form-end* s i 0))
 
 ;; Reader conditionals
 
@@ -148,13 +211,14 @@
         (let [ve (form-end s v)]
           (recur (skip-ws s ve) (conj bs [(keyword (subs feature 1)) v ve])))))))
 
-(declare resolve-conditionals)
+(declare resolve-into)
 
-(defn- selected
-  "The text a reader conditional at i reads as, for the platform features: the first branch
-  whose feature is one of them or :default (as LispReader chooses), with its own conditionals
-  resolved; spliced (`#?@`), the contents of its list or vector; none: empty."
-  [^String s i features depth]
+(defn- select-into
+  "Appends to sb the text a reader conditional at i reads as, for the platform features: the
+  first branch whose feature is one of them or :default (as LispReader chooses), with its own
+  conditionals resolved; spliced (`#?@`), the contents of its list or vector; none: nothing. The
+  branch is resolved where it stands in s (queue 844: no copy of it, no scan of it again)."
+  [^StringBuilder sb ^String s i features depth]
   (let [splice? (= \@ (at s (+ i 2)))
         open (cond-open s i)
         [_ v ve] (first (filter (fn [[f]] (or (contains? features f) (= f :default)))
@@ -163,43 +227,52 @@
       (fail s i "Reader conditional splicing not allowed at the top level."))
     ;; the branch's own conditionals are at the conditional's depth (a splice nested in a
     ;; spliced branch is inside the collection around them)
-    (cond (nil? v) ""
-          (not splice?) (resolve-conditionals (subs s v ve) features depth)
-          (#{\( \[} (at s v)) (resolve-conditionals (subs s (inc v) (dec ve)) features depth)
+    (cond (nil? v) nil
+          (not splice?) (resolve-into sb s v ve features depth false nil)
+          (#{\( \[} (at s v)) (resolve-into sb s (inc v) (dec ve) features depth false nil)
           :else (fail s v "Spliced form list in read-conditional must implement java.util.List"))))
 
+(defn- resolve-into
+  "resolve-conditionals' work over s from `from` to `to`, appended to sb: records (a transient
+  vector, when record? is true) the reader conditionals of that span at its own level, in
+  order, each {:at :length :text}: where its reading stands in the text made and how long it
+  is, and its own text in s (nested conditionals in it as they were). Linear in the span with
+  *ends* bound: each form's end is scanned once (queue 844, after-tag 71; it was a copy and a
+  scan of each nested conditional's branch at each level, quadratic in the nesting)."
+  [^StringBuilder sb ^String s from to features depth0 record? recs]
+  (let [to (long to)]
+    (loop [i (long from) depth depth0 recs recs]
+      (if (>= i to)
+        recs
+        (let [c (.charAt s (int i))
+              copy (fn [j] (let [j (min (long j) to)] (.append sb s (int i) (int j)) j))]
+          (case c
+            \" (recur (copy (string-end s i)) depth recs)
+            \; (recur (copy (line-end s i)) depth recs)
+            \\ (recur (copy (char-end s i)) depth recs)
+            (\( \[ \{) (recur (copy (inc i)) (inc depth) recs)
+            (\) \] \}) (recur (copy (inc i)) (max 0 (dec depth)) recs)
+            \# (case (at s (inc i))
+                 \" (recur (copy (string-end s (inc i))) depth recs)
+                 \! (recur (copy (line-end s i)) depth recs)
+                 \? (let [e (form-end s i)
+                          at0 (.length sb)]
+                      (select-into sb s i features depth)
+                      (recur e depth (if record?
+                                       (conj! recs {:at at0 :length (- (.length sb) at0) :text (subs s i e)})
+                                       recs)))
+                 (recur (copy (inc i)) depth recs))
+            (recur (copy (if (terminating? c) (inc i) (token-end s i))) depth recs)))))))
+
 (defn- resolve*
-  "resolve-conditionals' work: [text records], records (when record? is true) the reader
-  conditionals of s at its own level, in order, each {:at :length :text}: where its reading
-  stands in the text made and how long it is, and its own text in s (nested conditionals in it
-  as they were)."
+  "[text records] of s (resolve-into's), *ends* bound for the call."
   [^String s features depth0 record?]
   (if-not (str/includes? s "#?")
     [s []]
-    (let [n (count s) sb (StringBuilder.)]
-      (loop [i 0 depth depth0 recs (transient [])]
-        (if (>= i n)
-          [(str sb) (persistent! recs)]
-          (let [c (.charAt s (int i))
-                copy (fn [j] (.append sb s (int i) (int j)) j)]
-            (case c
-              \" (recur (copy (string-end s i)) depth recs)
-              \; (recur (copy (line-end s i)) depth recs)
-              \\ (recur (copy (char-end s i)) depth recs)
-              (\( \[ \{) (recur (copy (inc i)) (inc depth) recs)
-              (\) \] \}) (recur (copy (inc i)) (max 0 (dec depth)) recs)
-              \# (case (at s (inc i))
-                   \" (recur (copy (string-end s (inc i))) depth recs)
-                   \! (recur (copy (line-end s i)) depth recs)
-                   \? (let [e (form-end s i)
-                            at0 (.length sb)
-                            ^String r (selected s i features depth)]
-                        (.append sb r)
-                        (recur e depth (if record?
-                                         (conj! recs {:at at0 :length (count r) :text (subs s i e)})
-                                         recs)))
-                   (recur (copy (inc i)) depth recs))
-              (recur (copy (if (terminating? c) (inc i) (token-end s i))) depth recs))))))))
+    (binding [*ends* (HashMap.)]
+      (let [sb (StringBuilder.)
+            recs (resolve-into sb s 0 (count s) features depth0 record? (transient []))]
+        [(str sb) (persistent! recs)]))))
 
 (defn resolve-conditionals
   "Source text s with each reader conditional replaced by the text it reads as on a platform
@@ -261,24 +334,26 @@
             :else (let [e (token-end s i)] (recur e (conj! out [i e])))))))))
 
 (defn list-spans
-  "The [start end] spans of the lists of s whose head token satisfies pred."
+  "The [start end] spans of the lists of s whose head token satisfies pred. Linear: *ends* bound,
+  a list's head is found past discarded forms (`(#_ (#_ ...`) scanned once (844's review, L1)."
   [^String s pred]
-  (let [n (count s)]
-    (loop [i 0 out []]
-      (if (>= i n)
-        out
-        (let [c (.charAt s (int i))]
-          (cond
-            (= c \") (recur (string-end s i) out)
-            (= c \;) (recur (line-end s i) out)
-            (= c \\) (recur (char-end s i) out)
-            (and (= c \#) (= \" (at s (inc i)))) (recur (string-end s (inc i)) out)
-            (and (= c \#) (= \! (at s (inc i)))) (recur (line-end s i) out)
-            (= c \()
-            (let [h (skip-ws s (inc i))
-                  head (when (and (< h n) (not (terminating? (.charAt s (int h)))))
-                         (subs s h (token-end s h)))]
-              (if (and head (pred head))
-                (let [e (form-end s i)] (recur e (conj out [i e])))
-                (recur (inc i) out)))
-            :else (recur (inc i) out)))))))
+  (binding [*ends* (HashMap.)]
+    (let [n (count s)]
+      (loop [i 0 out []]
+        (if (>= i n)
+          out
+          (let [c (.charAt s (int i))]
+            (cond
+              (= c \") (recur (string-end s i) out)
+              (= c \;) (recur (line-end s i) out)
+              (= c \\) (recur (char-end s i) out)
+              (and (= c \#) (= \" (at s (inc i)))) (recur (string-end s (inc i)) out)
+              (and (= c \#) (= \! (at s (inc i)))) (recur (line-end s i) out)
+              (= c \()
+              (let [h (skip-ws s (inc i))
+                    head (when (and (< h n) (not (terminating? (.charAt s (int h)))))
+                           (subs s h (token-end s h)))]
+                (if (and head (pred head))
+                  (let [e (form-end s i)] (recur e (conj out [i e])))
+                  (recur (inc i) out)))
+              :else (recur (inc i) out))))))))

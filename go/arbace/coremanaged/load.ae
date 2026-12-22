@@ -48,9 +48,12 @@ finds.\n"
           ^{:tag (slice (* fnc))} Forms ^{:tag (slice (* fnc))} Visit ^{:tag (slice (* opc))} locs))
 
 (go/type Unit "Unit is a loaded unit: its dumped units in order, the program's settings, whether psyntax runs beside it (a late
-constant or a psyntax location, as si's AOT decides), its count of operations, and the tags of the one-shot route (CoroTags:
-those every capture of the unit takes :one, §19.3).\n"
-  (struct ^{:tag (slice (* SUnit))} Units ^bool R7RS ^bool ExpSign ^bool NeedsPsyntax ^int Ops ^{:tag (map string bool)} CoroTags))
+constant or a psyntax location, as si's AOT decides), its count of operations, the tags every capture of which in the unit is
+:one (OneShotTags, §19.3), and the tags it runs on iter.Pull's coroutines (CoroTags). The evaluator runs every tag on the heap
+frames (704-1 (b), the user 2026-12-18: CoroTags empty); the coroutines are the compiled route's, run here only when asked
+(managedrun --one-shot coro: CoroTags the one-shot tags), as its model and its pool's check.\n"
+  (struct ^{:tag (slice (* SUnit))} Units ^bool R7RS ^bool ExpSign ^bool NeedsPsyntax ^int Ops ^{:tag (map string bool)} OneShotTags
+          ^{:tag (map string bool)} CoroTags))
 
 (go/type defsite (struct ^{:tag (* fnc)} fn ^int slot ^{:tag (* blk)} b ^int i))
 (go/type usesite (struct ^{:tag (* blk)} b ^int i))
@@ -158,10 +161,11 @@ those every capture of the unit takes :one, §19.3).\n"
       (.fuse l)
       (.allocate l)
       (.operands l)
-      (set! (.-CoroTags (.-unit l)) (make (map string bool)))
+      (set! (.-OneShotTags (.-unit l)) (make (map string bool)))
       (range [t sh (.-shots l)]
         (when (== sh 1)
-          (aset (.-CoroTags (.-unit l)) t true)))
+          (aset (.-OneShotTags (.-unit l)) t true)))
+      (set! (.-CoroTags (.-unit l)) (make (map string bool)))
       (return (.-unit l) nil))))
 
 (go/method unitOf ^{:tag (* SUnit)} [^{:tag (* loader)} l ^form o]
@@ -572,7 +576,7 @@ again.\n" [^{:tag (* loader)} l]
       (let [c (addr (aget (.-ops b) i))]
         (when (>= (.-res c) 0)
           (set! (.-single c) (.single l (.-rname c)))
-          (set! (.-tail c) (.tail l (.-rname c))))))))
+          (set! (.-tail c) (.tailAt l b i)))))))
 
 (go/method single "single is whether value name lands where one value is due: an operand of a step, or (through yields) the
 result of a step that does; not a function's or a machine region's return (the frame below decides), not a seq's earlier
@@ -593,25 +597,29 @@ region (its value dropped).\n"
         (default (return true)))))
   false)
 
-(go/method tail "tail is whether value name is its function's or its machine region's return, through yields alone.\n"
-  ^bool [^{:tag (* loader)} l ^string name]
-  (let [us (aget (.-uses l) name)]
+(go/method tailAt "tailAt is whether step i of block b is its function's or its machine region's return, through yields alone:
+its value's one use the very next step of its block, a return or a yield whose owner's step is so in turn (queue 779, O1: a
+use with steps between, as a display before the return, is no tail: the steps between must run).\n"
+  ^bool [^{:tag (* loader)} l ^{:tag (* blk)} b ^int i]
+  (let [us (aget (.-uses l) (.-rname (addr (aget (.-ops b) i))))]
     (when (!= (len us) 1)
       (return false))
-    (let [u (aget us 0)
-          uo (addr (aget (.-ops (.-b u)) (.-i u)))]
-      (switch (.-kind uo)
-        (case [kReturn] (return true))
-        (case [kYield]
-          (when (== (.-parent (.-b u)) nil)
-            (return true))
-          (let [owner (addr (aget (.-ops (.-parent (.-b u))) (.-pidx (.-b u))))]
-            (when (and (== (.-kind owner) kSeq) (< (.-ridx (.-b u)) (- (len (.-regs owner)) 1)))
-              (return false))
-            (switch (.-kind owner)
-              (case [kIf kSeq kScope kElvis] (return (.tail l (.-rname owner)))))
-            (return false))))
-      false)))
+    (let [u (aget us 0)]
+      (when (or (!= (.-b u) b) (!= (.-i u) (+ i 1)))
+        (return false))
+      (let [uo (addr (aget (.-ops b) (.-i u)))]
+        (switch (.-kind uo)
+          (case [kReturn] (return true))
+          (case [kYield]
+            (when (== (.-parent b) nil)
+              (return true))
+            (let [owner (addr (aget (.-ops (.-parent b)) (.-pidx b)))]
+              (when (and (== (.-kind owner) kSeq) (< (.-ridx b) (- (len (.-regs owner)) 1)))
+                (return false))
+              (switch (.-kind owner)
+                (case [kIf kSeq kScope kElvis] (return (.tailAt l (.-parent b) (.-pidx b)))))
+              (return false))))
+        false))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; slots shared (§19.8): a function's frame holds every value of its body, one slot each as loaded; two values whose ranges

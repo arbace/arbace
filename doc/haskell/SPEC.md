@@ -1164,6 +1164,32 @@ As repr/go's (`test/repr/go/roundtrip-*-known.edn`): one file per corpus and lev
 skipped, read with the Clojure reader; the round trip fails on a difference not listed and on a
 listed one that no longer occurs.
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/haskell.bash` runs as the gate step `haskell-rt-judges` (test/gate/crops/haskell.edn and test/gate/steps.edn), when
+the crop's paths change. Here: (a) with `:detail` and (c)'s guard (`module-forms?`) are built in this section.
+
+**Queue 871 (after-tag 212 and 214; ruled by the user (2026-12-21, "accept with the additions")):** a known
+row names the status it expects, `{:status S :reason R}`: a module listed with another status, or with a
+bare reason, fails (`known-as?`), so a death on a listed module is not hidden. A row may also name the result's
+detail, `{:status S :reason R :detail RE}` (RE a string or a `#"..."` pattern, found in the result's `:detail`
+by `re-find`; meant for the refusals, `:error` and `:not-printed`): a listed module refused otherwise fails
+(`KNOWN WITH :detail`), and every `known` line prints the result's detail (871's round 3, F4, item 300). The 14 rows of
+`roundtrip-ghc-9.14.1-text-tree-known.edn` (the helper's verdict, the oracle tier) were given their status
+from their reasons, not by a run: `:differs` (the tree in mode :full) and `:error` (the conversion in mode
+:full); the oracle tier's next run confirms them. And a side another step wrote (GHC's trees and lines, an
+interface, the native reader's forms, a CPP module's view) with no text is no reading, `:original-empty` or
+`:printed-empty`, never equal; the source itself stays exempt (an empty module printed empty is an empty
+module's round trip). Decision (c)'s guard (871's round 3): the native reader's forms of every module hold its `ns`
+and its `hs/module` (an empty and a comment-only module's too, `(hs/module nil ...)`, read 2026-12-21), so forms
+lacking either are no module's reading, `:original-no-module` or `:printed-no-module` (`module-forms?`), even two
+equal sides in one comparison. Planted cases: `test/judges/haskell.bash`.
+
 ### 9.6 The command (a sketch for the build)
 
 ```

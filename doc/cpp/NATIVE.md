@@ -469,6 +469,43 @@ comment_plugin.cc, target-aarch64-1_a.C and _1_b.C, the latter in two lists, and
 c-c++-common/cpp/embed-12.c is `forms-differ`: its last `#embed` line, outside any initializer, is cut in the print, as before 878, when
 the embedded file was not found. The lists: 3,881 of 3,890 recorded files pass.
 
+An `#embed` line outside any initializer (after-tag 263) is now kept whole: its tokens stand at the line's `#` with their own lengths,
+so a text the parser's decline kept had ended inside the line (`#e`); an end inside an active directive's line is now the line's end, a
+text of directive lines alone is no item (the directives are placed as forms), the line's tokens are no unplaced text, and a text that
+begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
+c-c++-common/cpp/embed-12.c passes again: 3,882 of the 3,890 recorded files pass (the eight rows below), every list held to its record
+by the own judge (2026-12-20/21, cpp-print-1220).
+An `#embed` line inside an attribute's arguments (after-tag 243, g++.dg cpp/embed-12.C, an essential file: `__attribute__((nonnull (`,
+the line, `)))`) makes its declaration a kept text, printed as written: each line once, whole and on its own line, the print read to the
+same forms. 872's e7663de48 made it so (the rule "in an attribute or a name"); at its parent 0ea4743cc the line was written in the middle
+of the attribute's line. Three later rules keep it text as well (a directive inside that no form places, the head rule's attributes,
+attrs-accounted): only the four off together bring the fault back. `test/cpp/selftest/embed/e6.cpp` holds it (2026-12-22).
+
+The eight `native-refused` rows (2026-12-20, cpp-print-1220): none of their headers is one the reader's target should provide and does
+not, so they stay. `arm_neon.h` (mangle-arm-crypto.C, arm-neon-1.C) and `arm_sve.h` (target-aarch64-1_a.C, _1_b.C) are AArch64's: g++'s
+include directory for x86_64 has neither; clang's installed resource directory has both, but as TableGen products (NeonEmitter,
+SveEmitter: `cpp/target/clang.edn`'s `:not-made`), which the tree from the llvm-project tarball cannot make without clang-tblgen (the
+tests are ARM's and AArch64's: `arm_neon_ok`, `arm_crypto_ok`, `target aarch64*-*-*`). `gtest/gtest.h` (asan_mem_test.cc) is googletest's, no compiler's. `c-family/c-pragma.h`
+(comment_plugin.cc, first of seven: gcc-plugin.h, config.h, ...) is GCC's plugin headers, on no compiler's search list (the plugin
+tests add `-I` the plugin directory). `sanitizer/asan_interface.h` (alloca_instruments_all_paddings.c) is in gcc's own include
+directory, which the target tree has (`cpp/target/libstdcxx.edn`'s `:compiler-include`), but the native reader searches clang's list,
+and clang's resource directory has it only with compiler-rt, which the pins do not hold (`tools/llvm/llvm-apks.sha256`: clang23-headers,
+no compiler-rt): clang at the pin refuses the file too. To bring it back is the user's choice: compiler-rt's public headers in the
+tree's resource directory (from the pinned tarball's `compiler-rt/include/sanitizer`, as Alpine's compiler-rt package installs them),
+and compiler-rt among the oracle's pins.
+
+Queue 890 (decision 97 (a), the user 2026-12-21): the target tree's clang resource directory now holds compiler-rt's public
+headers, made from the pinned llvm-project tarball as its `compiler-rt/include/CMakeLists.txt` installs them, each pinned by its
+sha256 (doc/cpp/SPEC.md §10; `cpp/target/clang.edn`'s `:compiler-rt-include`). No package was added to the pins: the oracle tier
+holds the 18 headers to those pins until a compiler-rt package is pinned. c-c++-common/asan/alloca_instruments_all_paddings.c
+reads, prints and passes: **3,883 of the 3,890 recorded files pass**. Seven `native-refused` rows stay, for the reasons above
+(`arm_neon.h` 2, `arm_sve.h` 3, `gtest/gtest.h` 1, `c-family/c-pragma.h` 1). Four more files of gcc's c-c++-common/asan include
+`sanitizer/asan_interface.h` but are in no recorded list: asan-interface-1.c, pr62089.c, strlen-overflow-1.c and
+alloca_loop_unpoisoning.c. Before, each was refused for the header; now each passes the own judge (a run not held to a record,
+2026-12-21). No other file of the corpora includes a header of `sanitizer/`, `fuzzer/`, `xray/`, `orc/` or `profile/`. libstdc++'s
+`bits/shared_ptr_atomic.h` asks `__has_include(<sanitizer/tsan_interface.h>)`, but only under `_GLIBCXX_TSAN`, which needs
+`-fsanitize=thread`, and no list has that option.
+
 Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that

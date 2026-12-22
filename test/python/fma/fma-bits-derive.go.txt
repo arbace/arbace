@@ -1,0 +1,141 @@
+// Queue 675 (674-Q2 (a)): the expected output of test/python/fma/fma-bits.py derived without CPython, as CPython 3.14.10
+// computes it on x86_64 (Alpine's build: gcc with -std=c11, so no contraction, and an ISA without FMA; musl's libm, here
+// go/arbace/libm, its port): every product a conversion of itself (Go never fuses across one), the functions of
+// Objects/complexobject.c (_Py_c_prod, _Py_c_quot, _Py_c_pow, c_powu) and Modules/posixmodule.c (fill_time,
+// CONVERT_SEC_AND_NSEC_TO_DOUBLE) as 3.14.10 writes them, and float.hex() and repr() as CPython prints them.
+// Run (bin/pyi fma-check does it, then compares with test/python/records/outcomes/fma/fma-bits.py.out): in a module
+// "arbace" holding go/arbace/libm printed by bin/repr-go, as main.go, `go run .`. The oracle tier records CPython's own run
+// over the derived one (REPR_PYTHON_ORACLE=record bin/pyi fma-check, where python3 is the oracle at its pin).
+package main
+
+import (
+	"arbace/libm"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// pyHex is float.hex() for a finite double (the fixture prints no subnormal, infinity or NaN)
+func pyHex(x float64) string {
+	if x == 0 {
+		if math.Signbit(x) {
+			return "-0x0.0p+0"
+		}
+		return "0x0.0p+0"
+	}
+	b := math.Float64bits(x)
+	s := ""
+	if b>>63 != 0 {
+		s = "-"
+	}
+	return fmt.Sprintf("%s0x1.%013xp%+d", s, b&(1<<52-1), int(b>>52&0x7ff)-1023)
+}
+
+// pyRepr is repr() of a finite double: the shortest digits, positional for decimal exponents -4 to 15, else d.ddde+XX
+func pyRepr(x float64) string {
+	e := strconv.FormatFloat(x, 'e', -1, 64)
+	i := strings.IndexByte(e, 'e')
+	exp, _ := strconv.Atoi(e[i+1:])
+	if exp < -4 || exp >= 16 {
+		m := e[:i]
+		return fmt.Sprintf("%se%c%02d", m, "+-"[b2i(exp < 0)], abs(exp))
+	}
+	s := strconv.FormatFloat(x, 'f', -1, 64)
+	if !strings.Contains(s, ".") {
+		s += ".0"
+	}
+	return s
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+func show(label string, x float64) { fmt.Println(label, pyHex(x), pyRepr(x)) }
+
+func showc(label string, z complex128) {
+	show(label+".real", real(z))
+	show(label+".imag", imag(z))
+}
+
+// cProd is _Py_c_prod for finite operands (the recovery of infinities not reached)
+func cProd(z, w complex128) complex128 {
+	a, b, c, d := real(z), imag(z), real(w), imag(w)
+	return complex(float64(a*c)-float64(b*d), float64(a*d)+float64(b*c))
+}
+
+// cQuot is _Py_c_quot for finite operands, |b.real| >= |b.imag| or not
+func cQuot(a, b complex128) complex128 {
+	ar, ai, br, bi := real(a), imag(a), real(b), imag(b)
+	if math.Abs(br) >= math.Abs(bi) {
+		ratio := bi / br
+		denom := br + float64(bi*ratio)
+		return complex((ar+float64(ai*ratio))/denom, (ai-float64(ar*ratio))/denom)
+	}
+	ratio := br / bi
+	denom := float64(br*ratio) + bi
+	return complex((float64(ar*ratio)+ai)/denom, (float64(ai*ratio)-ar)/denom)
+}
+
+// cPow is _Py_c_pow for a != 0, b != 0
+func cPow(a, b complex128) complex128 {
+	vabs := libm.Hypot(real(a), imag(a))
+	l := libm.Pow(vabs, real(b))
+	at := libm.Atan2(imag(a), real(a))
+	phase := float64(at * real(b))
+	if imag(b) != 0 {
+		l = float64(l * libm.Exp(float64(-at*imag(b))))
+		phase += float64(imag(b) * libm.Log(vabs))
+	}
+	return complex(float64(l*libm.Cos(phase)), float64(l*libm.Sin(phase)))
+}
+
+// cPowu is c_powu
+func cPowu(x complex128, n int64) complex128 {
+	r, p := complex(1, 0), x
+	for mask := int64(1); mask > 0 && n >= mask; mask <<= 1 {
+		if n&mask != 0 {
+			r = cProd(r, p)
+		}
+		p = cProd(p, p)
+	}
+	return r
+}
+
+// secNsec is sec + 1e-9*nsec
+func secNsec(sec, nsec int64) float64 { return float64(sec) + float64(1e-9*float64(nsec)) }
+
+func main() {
+	A := 1 + math.Ldexp(1, -27)
+	z1, z2, w := complex(0.1, 0.1), complex(0.1, 0.2), complex(0.7, 0.6)
+	b1, b2 := complex(0.5, 0.25), complex(0.3, 1.1)
+	// the core's operators: complex_mul, complex_div, complex_pow (an integral exponent up to 100 by c_powu)
+	showc("mul (A+Aj)*(A+Aj)", cProd(complex(A, A), complex(A, A)))
+	showc("truediv (0.1+0.1j)/(0.7+0.6j)", cQuot(z1, w))
+	showc("truediv (0.1+0.2j)/(0.7+0.6j)", cQuot(z2, w))
+	showc("pow (A+Aj)**2", cPowu(complex(A, A), 2))
+	showc("pow (0.1+0.1j)**(0.5+0.25j)", cPow(z1, b1))
+	showc("pow (0.1+0.1j)**(0.3+1.1j)", cPow(z1, b2))
+	// the C API's functions called by ctypes
+	showc("_Py_c_prod (A+Aj)*(A+Aj)", cProd(complex(A, A), complex(A, A)))
+	showc("_Py_c_quot (0.1+0.1j)/(0.7+0.6j)", cQuot(z1, w))
+	showc("_Py_c_quot (0.1+0.2j)/(0.7+0.6j)", cQuot(z2, w))
+	showc("_Py_c_pow (A+Aj)**2", cPow(complex(A, A), complex(2, 0)))
+	showc("_Py_c_pow (0.1+0.1j)**(0.5+0.25j)", cPow(z1, b1))
+	showc("_Py_c_pow (0.1+0.1j)**(0.3+1.1j)", cPow(z1, b2))
+	fmt.Println("stat", 1123456844, 1123456852)
+	show("stat st_atime", secNsec(1, 123456844))
+	show("stat st_mtime", secNsec(1, 123456852))
+	show("timerfd_gettime interval", secNsec(1, 123456911))
+}

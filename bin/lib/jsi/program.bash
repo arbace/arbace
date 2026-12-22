@@ -47,7 +47,7 @@ jsi_program_build() {
   [ -n "$entry" ] && [ -f "$dir/js/$entry" ] || { echo "jsi program: $name: no entry (program.edn's :entry, below js/)" >&2; return 1; }
   case $goal in script) mode=raw ;; module) mode=module ;; *) echo "jsi program: $name: :goal :script or :module" >&2; return 1 ;; esac
   work=$jsi_program_dir/$name
-  rm -rf "$work"; mkdir -p "$work/js"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/js"
   # the sources: JavaScript copied, TypeScript stripped (bin/repr-js strip: jsi's strip, printed as JavaScript)
   while IFS= read -r rel; do
     mkdir -p "$(dirname "$work/js/$rel")"
@@ -105,7 +105,7 @@ jsi_program_check() {
   done
   t0=$(date -u +%s)
   jsi_aot_module || return 1
-  rm -rf "$work"; mkdir -p "$work"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work"
   : > "$work/rows.tsv"
   for d in "$root"/test/js/programs/*/; do
     n=$(basename "$d")

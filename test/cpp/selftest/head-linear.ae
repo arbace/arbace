@@ -1,0 +1,33 @@
+;; after-tag 245 (855's second look, F6): a declaration's read takes time linear in its declarators. The head rule (doc/cpp/SPEC.md §3.4,
+;; arbace.repr.cpp.convert/head-accounted) scanned, for each declarator, all the declarators before it twice, for their commas
+;; (head-tokens) and for their macro invocations (invocations): 400 declarators read in 8.7 s at a8a6f3c49, 3,000 in 13 s at 66f48a9a5.
+;; `int *a0, *a1, ...;` is read with N and with 4N declarators, the best of two reads each, after one read to warm up: each must be N
+;; forms of their own, and the larger read must take less than 8 times the smaller's time (linear: about 4; quadratic: 16). Read with
+;; the Clojure reader.
+(ns cpp-selftest-head-linear (:require [arbace.repr.cpp :as rc] [arbace.string :as str]))
+
+(def dir (let [d (java.io.File/createTempFile "head-linear" "")] (.delete d) (.mkdir d) d))
+
+(defn read-ms
+  "The milliseconds a read of `n` declarators takes, or a throw when its forms are not the n declarators."
+  [n]
+  (let [f (java.io.File. ^java.io.File dir (str "d" n ".cpp"))
+        _ (spit f (str "int " (str/join ", " (map #(str "*a" %) (range n))) ";\n"))
+        t0 (System/nanoTime)
+        r (rc/read-cpp-native (str f) (.getName f) "gnu++20" [])
+        t1 (System/nanoTime)]
+    (.delete f)
+    (when-not (and (not (:refused r)) (= n (count (:forms r))) (every? #(= 'c/var (first %)) (:forms r)) (empty? (:texts r)))
+      (throw (ex-info (str "the read of " n " declarators is not " n " forms: " (:texts r) " " (:message r)) {})))
+    (/ (- t1 t0) 1e6)))
+
+(let [n (long (or (some-> (first *command-line-args*) Long/parseLong) 750))
+      _ (read-ms 10)
+      small (min (read-ms n) (read-ms n))
+      large (min (read-ms (* 4 n)) (read-ms (* 4 n)))
+      ratio (/ large small)
+      ok (< ratio 8)]
+  (.delete ^java.io.File dir)
+  (println (if ok "ok  " "BAD ") (format "%d declarators %.0f ms, %d declarators %.0f ms: %.1f times (linear: about 4, at most 8)" n small (* 4 n) large ratio))
+  (shutdown-agents)
+  (System/exit (if ok 0 1)))

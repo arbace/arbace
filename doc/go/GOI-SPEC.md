@@ -328,6 +328,50 @@ but in the REPL's process and its stdout: it returns `nil`, or throws `GoExit` w
 
 `os.Exit` and the other members whose meaning goi must own are the table's overrides (§6.7).
 
+**Program mode's imports and check cache** (queue 766, 755's M2; review 772a). `bin/goi run ROOT NS` reads an import that the
+table does not list, nor its digest interpret, from the forms root, `ROOT/go/PATH.ae`, when that file exists, as a directory
+test's packages are read; such packages are checked and defined first, in dependency order. The order of the places: the
+table's index (its listed and interpretable packages), then the forms root, then `ARBACE_PATH` (`require`, which also reads the
+packages `ARBACE_GOI_FROM_SOURCE` names); so the forms root's copy of a package shadows `ARBACE_PATH`'s, never the table's nor a
+package read from source.
+
+With `GOI_CHECK_CACHE=DIR`, each interpreted package whose whole check and eager build passed in an earlier run is not checked
+whole again. Its entry, `DIR/KK/KEY.edn`, holds its initialization order as names and is read with `*read-eval*` false; an
+entry of another version or path, or not readable, is a miss. KEY is the SHA-256 of:
+
+- the cache's version, the configuration and the executable's version;
+- the digest goi checks against (`GOI_DIGEST`'s, else the executable's);
+- `ARBACE_GOI_FROM_SOURCE` and the directories of `ARBACE_PATH`;
+- goi's checker and builder sources and the forms' printer and types (`arbace/repr/go/print.ae`, `types.ae`) as the process
+  loaded them, and every file under `arbace/go/` and `arbace/repr/go/` of `ARBACE_PATH`'s directories;
+- the package's forms files (its package file and its directory's files);
+- the keys of its imports read from the forms root.
+
+A package that imports a package neither listed, interpretable nor keyed (one `require` reads from `ARBACE_PATH`, or a forms
+root package that is not keyed itself), or whose files `load` a file outside them, has no key: no entry is used or written
+for it, and so none for its importers. `GOI_GCFLAGS` is not in the key: its instrumentation is invisible to the check, and the
+entry's order is the check's.
+
+A hit checks the package's declarations with the bodies of its plain functions deferred (`arbace.go.check/*defer-bodies*`, the
+package's path: the checks of other packages it starts check whole). A plain function is one that is not a method, generic,
+`init`, `main` or `_`, and declares no type (`let-type`, whose types are numbered in the package's order). Each deferred body is
+checked and built on its first call, one at a time, and the hit takes the entry's initialization order. A hit whose
+declarations do not check, or whose order does not name the same variables, is checked whole (a miss). The verdicts when an
+entry is stale (forged, or a key that misses a change):
+
+- a deferred body that does not check and is called ends the run as a check error does: `goi: error: check: PATH: FILE:LINE:
+  MESSAGE (a body the check cache deferred: its entry was stale)`, status 126;
+- one never called is never checked: the run passes where a whole check would fail (126);
+- the unused imports are not judged.
+
+A cache that cannot be written is warned of once on standard error, and the run goes on uncached. `GOI_CHECK_CACHE_TRACE`
+prints each package's hit, miss or off (with why), and its key, on standard error. Its controls are in `test/core/m2/run.bash`:
+
+- `cache-control`: a changed unit and its importer are re-checked, a body error is found, and a forged entry hides a body never
+  called;
+- `cache-probes`: local types, an import from `ARBACE_PATH` changed (P2, P3 and P7), the other packages' init orders under a
+  hit, an entry with `#=`, an unwritable cache, and a stale entry's called body.
+
 ### 2.8 Summary of the commands
 
 | command | effect |
@@ -654,6 +698,19 @@ Nodes are typed Go closures over one frame (G2, survey §2.7). Their Go types, i
   as Go does (the node performs Go's operation at the type: `int8(a) / int8(b)`, so gc's
   semantics, `MinInt8 / -1` included, come from gc itself).
 - **Floats**: an `F` of `float32` holds the value rounded to `float32` after every operation.
+  A NaN's sign and payload are kept bit for bit (queue 761): a float32 enters an `F` slot by
+  `goi.W32` and leaves it by `goi.N32` (loads and stores, compiled calls' arguments and results,
+  the table's invokers and adapters, interfaces, complex64's parts), so a signaling NaN stays
+  signaling wherever gc only moves the float32. Go's `float32(f)` and `float64(f)` conversions
+  quiet it: goi uses them only where gc converts (`CvF32` of a float64, `CvF64` of a float32;
+  between float32 types no node), and its float32 arithmetic and `min`/`max` (`MinMaxF`) take
+  their operands by `N32` and run Go's float32 operation, so a NaN result is gc's own on the
+  architecture. reflect's `Float` and `SetFloat` quiet it too: `floatOfValue` and `setFloat` use
+  them for every value but a float32 NaN, which they read and write through its address, else by
+  `Convert` between float32 types; only a float32 NaN that is neither addressable nor
+  interfaceable (an unexported field of a struct value, which goi never reads) is still quieted.
+  A builder newer than its back end (the checkout's `arbace/go/` on an older executable) finds no
+  `CvF64` and emits no node, as before 761, where every float32 was held quieted.
 - `R` nodes return the representations of §5.1; `P` nodes the address of a place, from which
   typed loads and stores are made (§4.4).
 
@@ -1216,6 +1273,7 @@ table points them to goi's functions:
 | `runtime.Caller`, `runtime.Callers`, `runtime.FuncForPC` | goi's frames where it can (file, line, function name of interpreted frames), else gc's: a known difference (as built since v1: goi's frames and program counters, with `CallersFrames`, `runtime.Func`'s methods, `runtime.Stack`, `debug.Stack` and `reflect.Value.Pointer`: "Since v1: frames") |
 | `os.Args` | the program's arguments in program mode; at the REPL the REPL's (`*command-line-args*`) |
 | `runtime.NumGoroutine`, `runtime.GC`, `runtime.KeepAlive`, `runtime.SetFinalizer` | Go's own (finalizers of reflect-made values work; timing unspecified) |
+| `math`'s inexact functions (`Exp`, `Log`, `Pow`, `Sin`, ...: 36) | `arbace/gomath/gcamd64`'s, gc's linux/amd64 math on a CPU with FMA, on every host ("Since v1: goi's math", 675-M6 (d)) |
 
 ## 7. Calls across
 
@@ -5750,3 +5808,143 @@ pass, 0 fail, 0 error, 8 unsupported, 8 known, 4 skipped. The 36 pass (`:gc-flag
 and 2 known in three runs), so its row stays known. `bin/goi divergences`: 1,817 pass, 21 in 5 classes (foreign code 8,
 memory 6, unsafe layout 2, gc-m 1 deferred, gc-reference 4 n/a); the essential subset 827 programs, 0 not passing. The
 classes `:gc-flags`, `:gc-phases` and `:gc-std` are empty in the record and stay for an executable without the driver.
+
+## Since v1: one target on every host, never fused (2026-12-16, queue 675, 674-Q1 (b))
+
+The user's rulings of 2026-12-16 (674-Q1 (b), and 675's "goi's target" (a)): goi never fuses a float product into a sum,
+complex `*` and `/` included, and goi evaluates for the records' target, linux/amd64, on any host, so that one record judges
+every host. The AOT level stays the host's own executable (arbace.build.go builds for the host).
+
+**What goi took from its host executable, and what it takes now.**
+- *The configuration* (`arbace.go.repl/config`): it was the executable's digest's (`linux/arm64` on an arm64 stage 0), so a
+  program's files were chosen by arm64's build constraints (`fixedbugs/bug385_64.go`, `issue15002.go` and `issue15277.go`,
+  `//go:build amd64`, were "unsupported: no Go files for the configuration" on arm64). Now `config` is the target, linux/amd64,
+  on a linux executable of any architecture (GOAMD64 v1 by `tag-set`'s default); `host-config` is the executable's own, which
+  the digest's packages (the checking session of the listed and interpretable packages) and `go/run-compiled`'s build keep. A
+  tamago executable (parked) keeps its own. Equal on an amd64 host, where nothing moves.
+- *The float-to-integer conversions* (ops.ae's `Fto*`): Go's own conversion on the executable's architecture, so an operand out
+  of range (or a NaN) gave arm64's saturated value (FCVTZS, FCVTZU) on arm64: `uint64(-3.9)` printed 0 where gc's amd64 build
+  prints 18446744073709551613 (test/goi/run's `arith`). Now convert.ae's `amd64FtoI64`, `amd64FtoI32`, `amd64FtoU64`: gc's
+  conversion table (ssagen's `fpConvOpToSSA`: the 8- and 16-bit types through int32's, uint32 through int64's) on amd64's
+  CVTTSD2SQ and CVTTSD2SL (the indefinite integer, the minimum, out of range), and ssagen's `floatToUint` for the 64-bit
+  unsigned types. Go's own conversions on amd64. Under `-d=converthash=qy` the target's `SatFto*`, as before.
+- *Complex `*` and `/`* (ops.ae's `MulC128`, `MulC64`, `DivC128`, `DivC64`): Go's own `a * b` and `a / b`, which gc fuses on
+  arm64 (FMADDD and FMSUBD in `MulC128` and `MulC64`; `runtime.complex128div`, 10 fused instructions in stage 0). Now
+  convert.ae's `mulC128`, `mulC64` (ssagen's form, complex64's parts widened to float64 and the results narrowed), `divC128`
+  (go1.27.1's `runtime.complex128div`, Smith's algorithm and C99's infinities) and `divC64` (on the operands widened, as walk
+  lowers it), every product converted (`float64(x*y)`: Go's spec, "An explicit floating-point type conversion rounds to the
+  precision of the target type, preventing fusion"). The interpreted float operations never fused: each operator is a node, its
+  operands' values returned by calls. Constants are exact (`arbace.go.check.const`: rationals, big floats), goi implements no
+  `math` function itself, and `real`, `imag` and `complex` only move parts.
+- *Still the executable's:* the compiled packages, whose code is the host's (`math`'s transcendentals fuse on arm64 and some are
+  assembly on both: `math.Exp`, `Log`, `Sin`, ..., and `math/cmplx`; 674-Q4, a later slice), their declarations (syscall's
+  constants are arm64's on arm64, as its compiled calls need), the digest's interpretable packages, and `runtime.GOARCH`: those
+  packages follow it (internal/buildcfg's `defaultGOARCH = runtime.GOARCH` carries `:val "arm64"` in arm64's digest, and a
+  `runtime.GOARCH` of `amd64` made go/build and go/importer fail their check in test/goi/std.ae), so it stays the host's until
+  a linux executable carries linux/amd64's interpretable packages. No essential program reads runtime.GOARCH (peano.go,
+  nosplit.go, fixedbugs/bug276.go and issue75764.go do).
+
+**gc's references follow the target.** `bin/goi`'s `target_env` (GOOS=linux GOARCH=amd64 GOAMD64=v1) is `gc_env`'s and
+`nethttp_gc_env`'s, and gc_ref's cache key names it, so that a reference built for another target is never taken for it (the
+key moved: every reference is built again once).
+
+**A host that does not run the target's executables** (`target_runs`: an x86_64 host runs them; `GOI_REF=gc|golden` forces
+either). gc's run is the reference of a run program only; directory tests are judged by their golden output already, and
+errorcheck programs by gc's compile, which any host runs for the target. On such a host (arm64: no binfmt or emulator is
+assumed) `golden_ref` makes the reference of the test's own verdict, as Go's test driver judges gc's run: status 0, and
+standard output and error read together the golden `.out`, or nothing without one; `run_verdict` judges the run's two
+streams together against it (or, both written, their lines interleaved: `interleaves`). It is the record's verdict when gc's own
+run passes, which it does for every run program of test/goi/check-linux-amd64.edn (its 4 skips are errorcheck programs); it
+cannot tell standard output from standard error. The check says so at its start and in its summary, and refuses `--record`;
+`bin/goi test --gc` and `--regen` refuse too. The record format is unchanged. A stricter reference would need gc's
+streams recorded (a digest of each passing row's status, stdout and stderr), not done.
+
+**The class of 674-Q1 (b).** goi's results are linux/amd64's on every host, so on arm64 they differ from gc's own arm64 build
+where gc fuses, converts out of range natively or picks arm64's files. No check compares goi with gc's arm64 build any more
+(gc's references are the target's), and no record has arm64 rows: the difference is stated here, not a class of
+divergences.edn.
+
+**Checked on the VM (arm64, stage 0 c8aea390 with the checkout's arbace.go.* on ARBACE_PATH).**
+- test/goi/run's `fma` (new): madd, msub, a float32 madd, a product assigned then summed, a compound `+=`, a dot product's
+  loop, `complex(A,A)*complex(A,A)` (also `*=`), complex64's, three complex divisions whose fused results differ (one of them
+  the 674 case) and complex64's, each printed with `%b` and its bits. fma.out is gc's linux/amd64 output derived on arm64 by the
+  same program with every product converted; `bin/goi test --gc` on x86_64 checks it against gc's own. Stage 0 (its back end
+  before this change) prints the float lines as fma.out and differs on five complex lines; arm64's own gc build of fma.go
+  differs on eleven.
+- The back end's change, at the package level (stage 0 cannot carry it): go/arbace/goi printed by repr/go and built for arm64
+  by TamaGo's go against a stub of arbace/jrt (jrt's compile passes 8 GiB), its nodes called by a harness: the complex lines
+  equal fma.out's after and differ before; the conversions are amd64's after. The fused-instruction scan of the package
+  (fmascan2): 4 before (`MulC128`, `MulC64`) and none after, no `runtime.complex128div` reached.
+- `bin/goi check --essential --jobs 2` (by golden output): 828 of 828 pass, no regression against check-linux-amd64.edn, the
+  controls failing as they must, 625 s at 2 jobs on 4 cores (before, 674's run against gc's arm64 references: 825 pass and the 3
+  unsupported). `bin/goi test`: as before, the checker's tests passing and `arith` and `fma` differing only by the back end
+  stage 0 predates.
+- The main host's: the build (`bin/arbace-go --gate-build`), then `bin/goi test --gc` (gc's own fma.out on x86_64), `bin/goi
+  test`, and `bin/goi check` whole (every reference built again for the new key).
+
+## Since v1: goi's math, gc's linux/amd64 math on every host (2026-12-17, queue 675, 675-M6 (d))
+
+The user's ruling of 2026-12-17 (675-M6 (d)): amd64's Exp (its FMA path written as `math.FMA`) and Log ported, (a)'s unfused
+copy for the other inexact functions, goi's math mapped onto it, and a class for an amd64 without FMA. A Go program goi
+interprets computes, in every bit and on every host, what gc's linux/amd64 math computes on the records' host (an amd64 with
+AVX and FMA, GOAMD64=v1), goi's reference.
+
+**What go1.27.1's math is on linux/amd64.** Assembly: `Exp` (exp_amd64.s, two paths chosen at run time by exp_amd64.go's
+`useFMA = cpu.X86.HasAVX && cpu.X86.HasFMA`: VFMADD213SD and VFNMADD231SD on the FMA path), `Log` (log_amd64.s, one path) and
+`Hypot` (hypot_amd64.s, one path, whose bits equal its pure Go's), and the exact `Floor`, `Ceil`, `Trunc`, `Max`, `Min`
+(`Sqrt`, `FMA`, `Abs`, `Copysign` are the compiler's intrinsics, exact). Everything else is pure Go, compiled unfused at v1
+(`Exp2` has no amd64 assembly). The pure Go calls `Exp` or `Log` in `Pow`, `Sinh`, `Cosh`, `Tanh`, `Erf`, `Erfc`, `Gamma`
+(through `stirling` and `Pow`), `Log10`, `Log2`, `Acosh`, `Asinh`, `Erfinv`, `Erfcinv`, `Lgamma`, `Y0`, `Y1`, `Jn` and `Yn`: on
+amd64 those calls reach the assembly. The inexact functions: `Acos`, `Acosh`, `Asin`, `Asinh`, `Atan`, `Atan2`, `Atanh`, `Cbrt`,
+`Cos`, `Cosh`, `Erf`, `Erfc`, `Erfcinv`, `Erfinv`, `Exp`, `Exp2`, `Expm1`, `Gamma`, `Hypot`, `J0`, `J1`, `Jn`, `Lgamma`, `Log`,
+`Log10`, `Log1p`, `Log2`, `Pow`, `Sin`, `Sincos`, `Sinh`, `Tan`, `Tanh`, `Y0`, `Y1`, `Yn`. The exact ones, every host's alike:
+the bits' conversions, `Abs`, `Ceil`, `Copysign`, `Dim`, `FMA`, `Floor`, `Frexp`, `Ilogb`, `Inf`, `IsInf`, `IsNaN`, `Ldexp`,
+`Logb`, `Max`, `Min`, `Mod` and `Remainder` (exactly representable results, no product), `Modf`, `NaN`, `Nextafter`,
+`Nextafter32`, `Pow10` (one table product, correctly rounded), `Round`, `RoundToEven`, `Signbit`, `Sqrt`, `Trunc`.
+
+**The packages.** go/arbace/gomath (slice 6's, extended: (a)'s copy) holds every inexact function in pure Go, every product
+converted (tools/fmacheck -w): the same on every host, for the crops (scm's and mliri's bits do not move: slice 6's 40 values on
+its 1,000,000 arguments are identical before and after). go/arbace/gomath/gcamd64 is goi's math: `exp.go` ports `·archExp`
+instruction by instruction, both paths (`useFMA` true, the records' host's), each VFMADD a `math.FMA`; `log.go` ports `·archLog`;
+the thirteen files whose functions call `Exp` or `Log` are gomath's copies (the package's name changed and nothing else), so their
+calls reach the ports; `gomath.go` forwards the other inexact functions to gomath. amd64's quirks stay, as the reference has
+them: `Exp` is +Inf from 709.436139303104 up to its Overflow (pure Go is finite there), `Log` of a subnormal reads its exponent
+unnormalized (`Log(5e-324)` is -709.09), so `Log10`, `Pow`, `Lgamma`, `Y0` inherit it, and `Log` of a negative NaN is NaN
+0x7FF8000000000001.
+
+**The table.** go/arbace/gotable.edn's `:overrides` takes, besides goi's function names, a function of another package of the
+program, `[path name]` (arbace.go.table: the member's value that function, its package imported by the table's file): math's
+36 inexact functions are `arbace/gomath/gcamd64`'s, its exact functions and constants Go's. math/cmplx, interpreted, calls them.
+j2g copies the package into the program (`gomath/gcamd64` beside gomath and cmplx); version.bash keeps it out of the runtime key
+as gomath, gate_key hashes it.
+
+**What stays the executable's.** The compiled packages call the executable's own math: math/rand's and math/rand/v2's
+`NormFloat64`, `ExpFloat64` and `Zipf` (`Exp` and `Log` in the ziggurat's wedges and tails, compared in float32), math/big's
+digit estimate (`Log2`, a buffer size) and runtime/pprof's heap profile scaling. On the records' host that is gc's amd64 math,
+so they agree with the reference there; on another host math/rand's tails can differ in rare last bits (675-M6's DECISION
+math/rand). The AOT level builds with gc for the host (`host-config`), its math gc's own: unchanged.
+
+**The class.** An amd64 without AVX and FMA (or `GODEBUG=cpu.fma=off`) runs gc's other Exp path: test/goi/divergences.edn's
+`:gc-amd64-no-fma`, with its evidence; `bin/goi test --gc` there reports mathbits' gc run in it, and `--regen` keeps the golden.
+
+**Checked on the VM (arm64, 2026-12-17).**
+- gomath against the copy before its conversions built with `-gcflags=-d=fmahash=n`: 41 values on 1,000,000 arguments, equal;
+  against Go's own math built so, equal for every function that does not reach arm64's Exp or Exp2 assembly.
+- gcamd64 against Go's own math built with fusion off and its archExp and archLog M6's transcription (whose non-FMA path equals
+  amd64's machine code under x86i on 1,000,000 arguments): equal on all 41 values, FMA path; with `useFMA` false, equal to the
+  non-FMA transcription.
+- test/goi/run's `mathbits` (new): 107 lines, the edges above and every inexact function at two arguments where gc's arm64 math
+  differs. Its golden is derived twice, equal: the program over gcamd64 and over the transcription. Stage 0 (before) prints
+  gc's arm64 build's lines, 91 of them differing; an amd64 without FMA would differ in 11.
+- The generator on a reduced list (math and os, tamago/amd64): math's table file imports arbace/gomath/gcamd64 and names its 36
+  functions, Go's math the 31 others.
+- The fused-instruction scan (fmascan2) of an arm64 build calling every function: 0 in gomath, 10 in gcamd64, all `archExp`'s
+  explicit `math.FMA`s (Go's own math on arm64: 490).
+- `bin/goi check --essential --jobs 2` on stage 0 with the checkout's arbace.go.* (by golden output): 828 of 828 before (375 s of
+  checking) and after (364 s), no regression; the three run programs that reach math (heapsampling, known;
+  fixedbugs/issue7740 and bug258, passing) as recorded. `bin/goi test`: the checker's 4 tests and 48 assertions, repl 127 of
+  127, std 197 of 197, the run programs 25 of 28: `arith`, `fma` and `mathbits` wait for a back end and table built with the
+  change (stage 0 predates them). `bin/goi divergences`: 1,838 programs, 20 in 4 classes, the new one empty.
+- The main host's: the build (`bin/arbace-go --gate-build`: j2g's copy of gcamd64, the table's math file), then `bin/goi test
+  --gc` (gc's own mathbits.out on the EPYC, equal to the derived one; a CPU without FMA reports `:gc-amd64-no-fma`), `bin/goi
+  test` (mathbits by goi), and `bin/goi check --essential`.

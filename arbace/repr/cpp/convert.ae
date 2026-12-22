@@ -9,7 +9,7 @@
   location), counted by kind; else the unit is refused with :cpp/gap. The main file's directives outside the
   conditional groups are placed between the items of the top level, the namespaces and the linkage blocks."
   (:require [arbace.repr.cpp.print :as print]
-            [arbace.repr.cpp.types :as ty]
+            [arbace.repr.cpp.types :as ty] [arbace.repr.cpp.stack :as stk]
             [arbace.string :as str])
   (:import [java.util HashMap]))
 
@@ -55,12 +55,22 @@
         (:expansionLoc l) (plain (:expansionLoc l))
         :else nil))
 
+(declare ^:dynamic *all-directives*)
+(defn- past-directive
+  "After-tag 263: an end `e` inside an active directive's line is that line's end: the tokens an #embed line makes stand at its # with
+  their own lengths, so a node they end (`#embed \"d.bin\"` outside any initializer, read as a declaration and kept as text) had
+  ended inside the line, its text cut (`#e`)."
+  ^long [^long e]
+  (if-let [[_ d] (first (rsubseq *all-directives* < e))]
+    (let [de (long (:end d))] (if (< e de) de e))
+    e))
+
 (defn rng
   "A node's plain text range [begin end) in the main file (both ends outside macros), or nil."
   [n]
   (let [r (:range n) b (plain (:begin r)) e (plain (:end r))]
     (when (and b e (<= (long (:offset b)) (long (:offset e))))
-      [(long (:offset b)) (+ (long (:offset e)) (long (:tokLen e)))])))
+      [(long (:offset b)) (past-directive (+ (long (:offset e)) (long (:tokLen e))))])))
 
 (defn- macro-loc? [l] (and (map? l) (or (:expansionLoc l) (:spellingLoc l))))
 
@@ -78,7 +88,7 @@
     (macro-extent n)
     (let [r (:range n) b (exp-loc (:begin r)) e (exp-loc (:end r))]
       (when (and b e (<= (long (:offset b)) (long (:offset e))))
-        [(long (:offset b)) (+ (long (:offset e)) (long (:tokLen e)))]))))
+        [(long (:offset b)) (past-directive (+ (long (:offset e)) (long (:tokLen e))))]))))
 
 (defn- text-at ^String [b e]
   (when (> (long b) (long e)) (gap :text "a range that ends before it begins"))
@@ -289,7 +299,7 @@
   "A statement's or a declaration's extent with its ;."
   [n]
   (when-let [[b e] (extent n)]
-    [b (cond (or (macro-node? n) (:_semi-missing n) (ends-body? n)) e
+    [b (cond (or (macro-node? n) (:_semi-missing n) (ends-body? n) (= "AccessSpecDecl" (kind n))) e
              (= "NativeDecline" (kind n)) (semi-end e)
              :else (semi-end e true))]))
 
@@ -330,11 +340,17 @@
                 :else (gap :directive "a directive out of its place")))))
     fs))
 
+(declare ^:dynamic *in-macro* mtext)
 (defn text-form
   "The node as its source text, or a refusal; `semi`: a statement's or a declaration's text, the ; after it
-  included. A node from a macro expansion is its extent's text, the invocations as written."
+  included. A node from a macro expansion is its extent's text, the invocations as written; an expression inside one whose
+  own forms are converted (after-tag 231: `b.A::v` in `E(b.A::v())`) is its tokens, the expansion's, as outside a macro: the
+  invocation's text is the outermost form's :cpp/macro."
   ([n why] (text-form n why false))
   ([n why semi]
+   (if-let [t (when (and *in-macro* (not semi) (macro-node? n)) (mtext n))]
+     (do (when *texts* (swap! *texts* update (keyword why) (fnil inc 0)))
+         (list 'cpp/text (utf8 (close-split t))))
    (if-let [[b e] (if (macro-node? n) (macro-extent n) (rng n))]
      (let [s ^String *src*
            ;; a body's } ends the text; after a macro that writes one, the ; written with it
@@ -360,7 +376,7 @@
          (if (and semi (macro-node? n)) ; a statement or declaration: the printer can put a #line before it
            (note-end! (vary-meta f assoc :cpp/line (logical-line s b)) e)
            f)))
-     (gap (keyword why) (str "no form for " why ", and its text is not plain")))))
+     (gap (keyword why) (str "no form for " why ", and its text is not plain"))))))
 
 
 (defn- whole-macro?
@@ -456,7 +472,7 @@
 
 (defn- esc-name
   "A name or type form from arbace.repr.cpp.types with its identifiers escaped (its metadata kept)."
-  [x]
+  [x] (stk/ensure-sufficient-stack ; (on the line before it, queue 855: the quoted lists below, '(c/null), carry this file's :line)
   (cond
     (symbol? x) (let [parts (str/split (str x) #"/")]
                   (if (some #(contains? reserved* (symbol %)) parts)
@@ -466,7 +482,7 @@
     (seq? x) (if (#{'operator 'cpp/text 'c/id} (first x))
                x
                (with-meta (apply list (first x) (map esc-name (rest x))) (meta x)))
-    :else x))
+    :else x)))
 
 (def ^:dynamic *tparams* "the enclosing templates' parameter names, by depth: [[name ...] ...]" [])
 
@@ -611,6 +627,15 @@
     (or (when (and (< i j) (tk j) (not-any? tok-mac? (range i (inc j))) (<= (tok-off i) (tok-off j)))
           (let [t (str/trim (text-at (tok-off i) (tok-off j)))] (when-not (re-find #"[\n#]|/[/*]" t) t)))
         (join-toks (map tk (range i j))))))
+
+(defn- mtext
+  "After-tag 231: a node's text; for one a macro wrote (a name in a macro's argument, `E(q::g)`), its tokens as the parser has them, the
+  expansion's, so that its qualifier and template arguments are read as outside a macro; else nil."
+  ^String [n]
+  (or (ntext n)
+      (when (and (:native? *toks*) (macro-node? n))
+        (let [b (:_b n) e (:_e n)]
+          (when (and b e (<= (long b) (long e)) (tk e)) (join-toks (map tk (range (long b) (inc (long e))))))))))
 
 (defn- directive-within?
   "True when a directive stands between the tokens `i` and `j` of the main file: between two neighbours only space, comments and directives
@@ -821,9 +846,6 @@
                     (recur j (conj! out (Long/parseLong (subs b (inc i) j) 8)))))))))))))
 
 (defn- string-lit [n]
-  ;; the parser drops a literal's suffix with letters outside ASCII (`"abc"_σ`, item 239): the text
-  (when (and (:native? *toks*) (:_b n) (:_e n) (some #(not (str/ends-with? (tk %) "\"")) (range (long (:_b n)) (inc (long (:_e n))))))
-    (gap :udl "a suffix outside ASCII"))
   (let [^String v (:value n)
         q (.indexOf v "\"")
         prefix (subs v 0 q)
@@ -873,9 +895,9 @@
   [ns] (remove #(= (kind (strip %)) "CXXDefaultArgExpr") ns))
 
 (defn- ref-name
-  "A name expression: its written text read as a name, else the declaration's name."
+  "A name expression: its written text read as a name (in a macro, its tokens: mtext), else the declaration's name."
   [n]
-  (let [t (ntext n)]
+  (let [t (mtext n)]
     (or (when t (name-of t))
         ;; queue 872: a qualifier or arguments that do not read (`decltype(s)::v`) are not dropped
         (when (and t (or (str/includes? t "::") (and (str/includes? t "<") (not (str/includes? t "operator"))))) (gap :qualified-name t))
@@ -1214,7 +1236,7 @@
             (cond
               (and (= (kind sb) "CXXThisExpr") (implicit? sb)) (ref-name n)
               (not (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" nm)) (gap :member nm)
-              (let [t (ntext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
+              (let [t (mtext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
               (and arrow (= (kind sb) "CXXOperatorCallExpr") (= (operator-of sb) "->"))
               (mk '-> (ex (second (kids sb))) (ident nm))
               arrow (mk '-> (ex base) (ident nm))
@@ -1225,7 +1247,7 @@
               (not (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" (str nm))) (gap :member (str nm))
               (nil? base) (ref-name n)
               (and (implicit? (strip base)) (= (kind (strip base)) "CXXThisExpr")) (ref-name n)
-              (let [t (ntext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
+              (let [t (mtext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
               (:isArrow n) (mk '-> (ex base) (ident nm))
               :else (mk (symbol (str ".-" nm)) (ex base))))
           ("CallExpr" "CXXMemberCallExpr")
@@ -1428,7 +1450,7 @@
 
 (defn stmt-items
   "A statement's items (a label or case is an item before the statement it labels)."
-  [n]
+  [n] (stk/ensure-sufficient-stack ; (as esc-name: no line added before the quoted lists)
   (let [k (kind n) t0 (some-> *texts* deref)]
     (if (and (macro-node? n) (not *in-macro*) (not (= k "DeclStmt")) (or (not (= k "CompoundStmt")) (whole-macro? n)))
       (macro-form n "macro" (not (= k "CompoundStmt")) #(stmt-items n))
@@ -1525,7 +1547,7 @@
           [(text-form n k true)])))
       (catch arbace.lang.ExceptionInfo e
         (when (and *texts* (:cpp/gap (ex-data e))) (reset! *texts* t0)) ; the texts inside it are in its own
-        (if (:cpp/gap (ex-data e)) [(text-form n (str k "/" (name (:cpp/gap (ex-data e)))) true)] (throw e)))))))
+        (if (:cpp/gap (ex-data e)) [(text-form n (str k "/" (name (:cpp/gap (ex-data e)))) true)] (throw e))))))))
 
 (declare ^:dynamic *directives*)
 (def ^:dynamic *pending* "the directives of the compound statement being converted that no statement holds: an atom of a sorted vector" nil)
@@ -1627,7 +1649,10 @@
       (if (>= p (alength mi)) r
         (let [i (aget mi p) o (long (tok-off i))]
           (cond (>= o z) r
-                (or (tok-mac? i) (= ";" (tk i)) (some #(and (<= (long (:off %)) o) (< o (long (:end %)))) *module-lines*)) (recur (inc p) r)
+                (or (tok-mac? i) (= ";" (tk i)) (some #(and (<= (long (:off %)) o) (< o (long (:end %)))) *module-lines*)
+                    ;; (after-tag 263: an #embed line's tokens stand at its #: the directive is placed, not a text)
+                    (when-let [[_ d] (first (rsubseq *all-directives* <= o))] (< o (long (:end d)))))
+                (recur (inc p) r)
                 :else (recur (inc p) [(if r (first r) o) (+ o (count (tk i)))])))))))
 
 (declare specs-from lead-begin)
@@ -1838,6 +1863,31 @@
               (#{")" "]"} x) (recur (next ts) (max 0 (dec d)))
               :else (recur (next ts) d))))))
 
+(defn- ctor-instance
+  "after-tag 222/233: an explicit instantiation of a constructor or a destructor (`extern template V<int>::V(int);`, clang's
+  libcxx_valarray_hack.cpp) has no declared type: ty/parse-decl reads the qualified name as an abstract function declarator's return
+  type, and the declaration had no name (the printer's \"a name: nil\"). When `body`'s declarator-id is C::C or C::~C, its class's
+  own name the template arguments aside: the constructor's ^:cpp/declare (cpp/ctor C::C [params]) or the destructor's ^:cpp/declare
+  (cpp/dtor C::C), as a member's declaration is written; else nil."
+  [^String body n]
+  (let [i (.indexOf body "(")
+        id (when (pos? i) (str/trim (subs body 0 i)))
+        [_ c dtor c2] (when id (re-matches #"(?:::\s*)?(?:[A-Za-z_]\w*\s*(?:<[^()]*>)?\s*::\s*)*([A-Za-z_]\w*)\s*(?:<[^()]*>)?\s*::\s*(~?)\s*([A-Za-z_]\w*)" id))]
+    (when (and c (= c c2))
+      (let [nm (or (name-of (str/replace id #"~\s*" "")) (gap :template "an instantiated constructor's name"))
+            [ty] (or (ty/parse-decl (str "void __arbace_ctor" (subs body i))) (gap :template "an instantiated constructor"))
+            _ (when-not (and (seq? ty) (= (first ty) 'fn)) (gap :template "an instantiated constructor"))
+            ps (second ty)
+            pl (first (filter #(= (kind %) "FunctionProtoTypeLoc") (kids n)))
+            names (when pl (mapv :name (filter #(= (kind %) "ParmVarDecl") (kids pl))))
+            ps (if (and names (= (count names) (count ps)) (some some? names))
+                 (with-meta (mapv (fn [t nm] (if nm (with-meta (ident nm) {:tag t}) t)) ps names) (meta ps))
+                 ps)
+            m (merge (dissoc (meta ty) :tag) {:cpp/declare true})]
+        (if (seq dtor)
+          (if (empty? ps) (with-meta (list 'cpp/dtor nm) m) (gap :template "an instantiated destructor's parameters"))
+          (with-meta (list 'cpp/ctor nm ps) m))))))
+
 (defn- spec-meta [n]
   (let [ws (prefix-words n)]
     (cond-> {}
@@ -1923,7 +1973,8 @@
                     (let [dflt (when (and (:init p) (let [t (ntext p)] (or (nil? t) (str/includes? t "=")))) ; not one inherited from the declaration in the class (a template's out-of-class member)
                                 (first (remove #(.endsWith ^String (kind %) "Attr") (kids p))))
                           t (or (written-param-type p dflt) (type-for p))
-                          m (cond-> (merge {:tag t} (attrs-of p)) (contains? (prefix-words p) "register") (assoc :register true) dflt (assoc :cpp/default (ex dflt)))]
+                          m (cond-> (merge {:tag t} (attrs-of p)) (contains? (prefix-words p) "register") (assoc :register true) dflt (as-> m (let [d (ex dflt)] ; (after-tag 255: a literal default's parentheses, which it cannot hold, a count beside it)
+                                                                                                                                (if (instance? PMark d) (assoc m :cpp/default (unmark d) :cpp/default-paren (.-depth ^PMark d)) (assoc m :cpp/default d)))))]
                       (cond->> (if (:name p) (addm (ident (:name p)) m) (cond dflt (gap :param "an unnamed parameter with a default") (:register m) (gap :register "an unnamed register parameter") :else t))
                         ;; (an explicit object parameter, C++23's `this S& self`: (cpp/this PARAM))
                         (:isExplicitObjectParameter p) (list 'cpp/this))))
@@ -2586,12 +2637,15 @@
         (#{"(" "[" "{"} x) (if-let [e (past-group f i)] (recur (long e) nil (or params? (and (= "(" x) (not (contains? paren-words (get head-spelling after after)))))) i)
         ;; a class or an enumeration defined in the declaration
         (and (contains? class-keys x) (not params?) (not (contains? stops :class)))
-        (let [o (loop [j (inc i)] (let [y (f j)] (cond (or (nil? y) (#{";" "=" ")" "," ">" "*" "&"} y)) nil
+        (let [o (loop [j (inc i) bases? false]
+                  (let [y (f j)] (cond (and bases? (= "," y)) (recur (inc j) true) ; `struct S : A, B {...} s;`
+                                                       (= ":" y) (recur (inc j) true)
+                                                       (or (nil? y) (#{";" "=" ")" "," ">" "*" "&"} y)) nil
                                                        (= "{" y) j
-                                                       (= "(" y) (when (contains? #{"alignas" "__attribute__" "__attribute" "_Alignas"} (f (dec j))) (when-let [e (past-group f j)] (recur (long e))))
-                                                       (and (= "<" y) (word? (f (dec j)))) (recur (long (or (past-angle f j) (inc j))))
-                                                       (= "[" y) (when-let [e (past-group f j)] (recur (long e)))
-                                                       :else (recur (inc j)))))]
+                                                       (= "(" y) (when (contains? #{"alignas" "__attribute__" "__attribute" "_Alignas"} (f (dec j))) (when-let [e (past-group f j)] (recur (long e) bases?)))
+                                                       (and (= "<" y) (word? (f (dec j)))) (recur (long (or (past-angle f j) (inc j))) bases?)
+                                                       (= "[" y) (when-let [e (past-group f j)] (recur (long e) bases?))
+                                                       :else (recur (inc j) bases?))))]
           (recur (long (or (when o (past-group f o)) (inc i))) x params?))
         :else (recur (inc i) x params?)))))
 
@@ -2622,17 +2676,28 @@
           (= h 'cpp/structured) (with-meta (list 'cpp/structured (second f)) m)
           ('#{c/typedef cpp/alias cpp/text} h) (with-meta f m))))))
 
+(def ^:dynamic *head-scans*
+  "after-tag 245: a read's scans from a declaration's first token, a HashMap ([:commas b] and [:invocations b] to where a scan may resume),
+  or nil. Each declarator of a declaration scanned all the declarators before it again (400 declarators read in 8.7 s); a scan is a
+  function of its first token and its bound alone, so the next declarator resumes it where it was known to be the same."
+  nil)
+
 (defn- invocations
   "The macro invocations among the tokens `b` to before `e`: {their tokens as written, their expansion's}."
   [^long b ^long e]
   (when (:native? *toks*)
-    (loop [i b out {}]
-      (if (>= i e) out
-        (if-not (tok-mac? i) (recur (inc i) out)
-          (let [o (tok-off i)
-                j (long (loop [j i] (if (and (< j e) (tok-mac? j) (= o (tok-off j))) (recur (inc j)) j)))
-                w (invocation-tokens i)]
-            (recur j (assoc out (mapv #(utf8 (nth % 1)) w) (mapv #(utf8 (tk %)) (range i j))))))))))
+    (let [^HashMap m *head-scans* k [:invocations b]
+          ;; [i out]: the scan's state at i, which a bound below i would not reach
+          [i0 out0] (or (when m (let [c (.get m k)] (when (and c (<= (long (first c)) e)) c))) [b {}])]
+      (loop [i (long i0) out out0]
+        (if (>= i e) (do (when m (.put m k [i out])) out)
+          (if-not (tok-mac? i) (recur (inc i) out)
+            (let [o (tok-off i)
+                  j (long (loop [j i] (if (and (< j e) (tok-mac? j) (= o (tok-off j))) (recur (inc j)) j)))
+                  w (invocation-tokens i)
+                  out2 (assoc out (mapv #(utf8 (nth % 1)) w) (mapv #(utf8 (tk %)) (range i j)))]
+              ;; an invocation the bound cut may go on under a larger one: the scan resumes at its beginning
+              (if (and (>= j e) m) (do (.put m k [i out]) out2) (recur j out2)))))))))
 
 (defn- expand-print [v invs]
   (if (empty? invs) v
@@ -2656,14 +2721,30 @@
       (when (and r (not= a b)) (doseq [k head-norms] (when-not (binding [*head-norms* (disj head-norms k)] (eq)) (swap! *head-stats* update k (fnil inc 0))))))
     r))
 
+(defn- earlier-commas
+  "The commas that end the declarators before the name at token `ni` of the declaration that begins at token `b`. A step of the scan that
+  read no token at `ni` or past it is the same under any bound past the last token it read, so the next declarator of the declaration
+  resumes there (*head-scans*: [:commas b] to [i commas last-read])."
+  [b ni]
+  (let [ni (long ni) ^HashMap m *head-scans* k [:commas b]
+        [i0 cs0 hi0] (or (when m (let [c (.get m k)] (when (and c (< (long (nth c 2)) ni)) c))) [(skip-headers tk b) [] -1])]
+    (loop [i (long i0) cs cs0 hi (long hi0) keep? (some? m)]
+      (let [last-read (long-array [hi]) past? (boolean-array 1)
+            e (long (head-end (fn [j] (let [j (long j)] (if (< j ni) (do (when (> j (aget last-read 0)) (aset last-read 0 j)) (tk j)) (do (aset past? 0 true) nil))))
+                              i #{"," ";"}))]
+        (if (and (= "," (tk e)) (< e ni))
+          (let [keep? (and keep? (not (aget past? 0)))]
+            (when keep? (.put m k [(inc e) (conj cs e) (aget last-read 0)]))
+            (recur (inc e) (conj cs e) (aget last-read 0) keep?))
+          cs)))))
+
 (defn- head-tokens
   "The source tokens of a declaration's head: those from `b` to the first of `stops`, the specifiers and type alone of the earlier
   declarators before the name at `ni` (`const int a = 1, *b;`)."
   [inner k b ni stops]
   (let [b (long b) str8 (fn [i j] (mapv #(utf8 (tk %)) (range i j)))
         cs (if (and ni (#{"VarDecl" "FieldDecl" "TypedefDecl" "FunctionDecl" "CXXMethodDecl"} k))
-             (loop [i (long (skip-headers tk b)) cs []]
-               (let [e (long (head-end (fn [i] (when (< (long i) (long ni)) (tk i))) i #{"," ";"}))] (if (and (= "," (tk e)) (< e (long ni))) (recur (inc e) (conj cs e)) cs)))
+             (earlier-commas b ni)
              [])
         s (long (if (seq cs) (inc (long (peek cs))) b))
         e (long (head-end tk s stops))
@@ -2715,8 +2796,6 @@
                     (= "EnumDecl" k) #{"{" ";" :class})
         f (first fs)]
     (when (and *keep-text* stops (not covered) (not *in-macro*) (*keep-text* n)) (gap :kept "a check's"))
-    ;; a literal operator whose suffix has letters outside ASCII, which the parser does not read back as the printer writes it (item 239)
-    (when (and fn? (not covered) (re-find #"^operator\s*\"\"\s*_?[^\x00-\x7f]" (str (:name inner)))) (gap :udl "a suffix outside ASCII"))
     (when-not covered (with-directives (specs-from n false) fs))
     (or
      (when (and stops (not covered) (not *in-macro*) (= 1 (count fs)) (not (and (seq? f) (= 'cpp/text (first f)))))
@@ -2851,10 +2930,16 @@
         h (when b (lead-begin (or (anonymous-head n) (if covered b (header-begin b)))))]
     (if (and h (< (long h) (long b))) (assoc-in n [:range :begin :offset] (tok-off h)) n)))
 
+(defn- with-header
+  "An out-of-class member enumeration's node from its template header's begin (:_tbegin), for its text; any other node as it is."
+  [n]
+  (if-let [b (:_tbegin n)] (assoc-in n [:range :begin] b) n))
+
 (defn decl-forms
   "A declaration's forms (none for an implicit one)."
   ([n ctx] (decl-forms n ctx true))
   ([n ctx outer?]
+  (stk/ensure-sufficient-stack
   (let [k (kind n) cov *covered* t0 (some-> *texts* deref) d0 (some-> *dropped* deref)]
     (binding [*covered* false]
     (cond
@@ -2862,7 +2947,7 @@
       (implicit? n) []
       (contains? n :TemplateInstantiationPattern) []
       (and (macro-node? n) (not *in-macro*) (not (#{"NamespaceDecl" "LinkageSpecDecl"} k)))
-      (macro-form n "macro" true #(decl-forms n ctx outer?))
+      (macro-form (with-header n) "macro" true #(decl-forms n ctx outer?))
       ;; (cpp-read, 2026-11-22: a member declarator the parser ended without its ;, GCC's assumed semicolon: an error the forms
       ;; would print as a declaration it is not, its text instead, cpp2a/constexpr-99287.C)
       (:_semi-missing n) [(text-form n (str k "/semi-missing") true)]
@@ -2878,7 +2963,16 @@
           "FieldDecl" (var-form n ctx)
           ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (with-headers n outer? #(vector (fn-form n)))
           "CXXRecordDecl" [(record-form n ctx)]
-          "EnumDecl" [(enum-form n)]
+          ;; (queue 855, after-tag 163: a class template's member enumeration defined outside it, [temp.mem.enum]'s
+          ;; `template <class T> enum A<T>::E : T { e1, e2 };`, under its header's parameters, the parser's :_tps; a header with a
+          ;; template template parameter or a requires-clause (:_treq), which the form cannot hold (855's review, M1, M2), and
+          ;; one whose parameter tparam refuses: the whole declaration's text, from the header's begin, :_tbegin)
+          "EnumDecl" [(if-let [ps (seq (:_tps n))]
+                        (if (or (:_treq n) (not-every? #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (kind %)) ps))
+                          (text-form (with-header n) k true)
+                          (binding [*tparams* (conj *tparams* (vec (map #(or (:name %) "") ps)))]
+                            (list 'cpp/template (mapv tparam ps) (enum-form n))))
+                        (enum-form n))]
           "TypedefDecl" (let [m (when (has-attrs? n)
                                   ;; cpp-compl: standard attributes written before `typedef` ([dcl.attr.grammar]/5: they appertain to
                                   ;; the declared typedef-name; g++.dg diagnostic/maybe_unused1.C) as :cpp/attrs; the others (GNU's,
@@ -2917,7 +3011,11 @@
                 nm (name-of (str/trim (str/replace t #"^using\s+enum\s+" "")))]
             [(list 'cpp/using-enum (or nm (gap :using t)))])
           "StaticAssertDecl"
-          (let [[c msg] (kids n)] [(if msg (mk 'c/static-assert (ex c) (ex msg)) (mk 'c/static-assert (ex c)))])
+          (let [[c msg] (kids n)
+                f (if msg (mk 'c/static-assert (ex c) (ex msg)) (mk 'c/static-assert (ex c)))]
+            ;; (after-tag 269: C11's _Static_assert, which clang takes in every C++ standard, keeps its spelling: static_assert is
+            ;; C++11's)
+            [(if (some-> (ntext n) (str/starts-with? "_Static_assert")) (vary-meta f assoc :spelling "_Static_assert") f)])
           "AccessSpecDecl" [(list 'access (keyword (:access n)))]
           "FriendDecl"
           (if-let [t (:type n)]
@@ -2978,9 +3076,13 @@
                 ext (boolean (re-find #"^extern\s+template\b" t))
                 body (-> t (str/replace #"^(extern\s+)?template\s*" "") (str/replace #"\s*;$" "") str/trim)
                 kw (second (re-find #"^(class|struct|union)\s+" body))
-                f (if kw
+                ctor (when-not kw (ctor-instance body n))
+                f (cond
+                    kw
                     (let [nm (or (name-of (str/trim (subs body (count kw)))) (gap :template "an instantiated class"))]
                       (list (symbol (str "cpp/" kw)) nm))
+                    ctor ctor
+                    :else
                     (let [[body idt] (or (split-id body) [body nil])
                           [ty nm] (or (ty/parse-decl body) (gap :template "an instantiated declaration"))
                           ;; queue 771: a conversion function's instantiation (g++.pt/memtemp19.C's `template S::operator int();`)
@@ -3025,7 +3127,7 @@
         (catch arbace.lang.ExceptionInfo e
           (when (and *texts* (:cpp/gap (ex-data e))) (reset! *texts* t0))
           (when *dropped* (reset! *dropped* (or d0 {})))
-          (if (:cpp/gap (ex-data e)) [(text-form (specs-from n cov) (str k "/" (name (:cpp/gap (ex-data e)))) true)] (throw e)))))))))
+          (if (:cpp/gap (ex-data e)) [(text-form (specs-from (if cov n (with-header n)) cov) (str k "/" (name (:cpp/gap (ex-data e)))) true)] (throw e))))))))))
 
 (defn- has-base? [x]
   (or (= x 'c/base)
@@ -3114,16 +3216,35 @@
 
 (def ^:dynamic *directives* "the main file's active directives outside the conditionals: [{:off :end :form}]" nil)
 
+(defn- directives-only?
+  "True when the text from `b` to `e` is active directive lines alone, white space between them."
+  [b e]
+  (let [^String s *src* e (long e)]
+    (loop [i (long b) any? false]
+      (cond (>= i e) any?
+            (Character/isWhitespace (.charAt s (int i))) (recur (inc i) any?)
+            :else (if-let [d (get *all-directives* i)] (recur (long (:end d)) true) false)))))
+
 (defn- items-of
   "A declaration context's items: [[begin end form] ...] (an item's extent its node's; a node whose text overlaps
   the one before it and either is a text form joins it: the two written as one text)."
   [ns ctx]
   (let [ns (remove #(or (implicit? %) (and (:native? *toks*) (half-file? %)) (contains? % :TemplateInstantiationPattern) (#{"TemplateArgument" "BindingDecl"} (kind %)) (.endsWith ^String (str (kind %)) "Attr")) ns)
         raw (for [n ns
-                  :let [t0 (some-> *texts* deref) fs (vec (decl-forms n ctx)) t1 (some-> *texts* deref)]
-                  :when (seq fs)]
-              ;; a kept text's own end (its ; and what follows the declarator): the next item may not begin before it
-              [(let [[b e] (full-extent (specs-from n false)) te (texts-end fs)] (when b [b (if te (max (long e) (long te)) e)])) fs n [t0 t1]])]
+                  :let [t0 (some-> *texts* deref) fs (vec (decl-forms n ctx)) t1 (some-> *texts* deref)
+                        ;; a kept text's own end (its ; and what follows the declarator): the next item may not begin before it
+                        ext (let [[b e] (full-extent (specs-from n false)) te (texts-end fs)] (when b [b (if te (max (long e) (long te)) e)]))]
+                  :when (seq fs)
+                  ;; after-tag 263: a text of active directive lines alone (#embed lines outside any initializer, whose tokens the
+                  ;; parser declined) is no item: the directives stand in its place as the forms they are
+                  :when (not (when (and ext (= 1 (count fs)) (seq? (first fs)) (= 'cpp/text (ffirst fs)) (directives-only? (first ext) (second ext)))
+                               (when *texts* (uncount! t0 t1))
+                               true))
+                  ;; (and a text that begins with one stays a directive: it begins its own line in the print)
+                  :let [fs (if (and ext (seq? (first fs)) (= 'cpp/text (ffirst fs)) (contains? *all-directives* (long (first ext))))
+                             (assoc fs 0 (vary-meta (first fs) assoc :cpp/directive-first true))
+                             fs)]]
+              [ext fs n [t0 t1]])]
     (loop [rs (seq raw) out []]
       (if-not rs
         out
@@ -3272,7 +3393,8 @@
         out
         (let [c (.charAt s i)]
           (cond
-            comment (if (and (= c \*) (< (inc i) n) (= \/ (.charAt s (inc i)))) (recur (+ i 2) false false depth out)
+            ;; (after-tag 254: a comment is white space, so a directive may follow one at the line's beginning: ` /* c */ #undef A`)
+            comment (if (and (= c \*) (< (inc i) n) (= \/ (.charAt s (inc i)))) (recur (+ i 2) bol false depth out)
                         (recur (inc i) (if (= c \newline) bol bol) true depth out))
             (and (= c \/) (< (inc i) n) (= \* (.charAt s (inc i)))) (recur (+ i 2) bol true depth out)
             (and (= c \/) (< (inc i) n) (= \/ (.charAt s (inc i))))
@@ -3358,6 +3480,27 @@
           (recur (if (or (in-cmt? b) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
+(def ^:dynamic *pragma-ops*
+  "After-tag 249: the main file's _Pragma operators the preprocessor ran ({:off :text}, arbace.repr.cpp.native's :pragma-ops: :off the
+  operator's ( or the invocation of the macro that wrote it, :text the #pragma line it made), or nil"
+  nil)
+
+(defn- pragma-op-directives
+  "The _Pragma operators of *pragma-ops* as directives: ^:c/operator (c/pragma TEXT) at the operator's `_Pragma` (or at the macro's
+  name), placed between the items as a #pragma line is (one inside an item makes it a text, which keeps it)."
+  [^String s]
+  (vec (for [{:keys [off text]} *pragma-ops*
+             :let [off (long off)
+                   b (if (and (< off (.length s)) (= \( (.charAt s (int off))))
+                       (let [j (loop [j off] (if (and (pos? j) (Character/isWhitespace (.charAt s (int (dec j))))) (recur (dec j)) j))]
+                         (when (and (>= j 7) (= "_Pragma" (subs s (int (- j 7)) (int j)))) (- j 7)))
+                       off)
+                   e (when b (if (= b off)
+                               (loop [j off] (if (and (< j (.length s)) (let [c (.charAt s (int j))] (or (Character/isLetterOrDigit c) (= c \_)))) (recur (inc j)) j))
+                               (let [q (.indexOf s ")" (int (or (literal-end s (long (.indexOf s "\"" (int off)))) off)))] (if (neg? q) (inc off) (inc q)))))]
+             :when (and b (str/starts-with? text "#pragma"))]
+         {:off b :end e :text (subs s (int b) (int e)) :verb "_Pragma" :depth 0 :form (with-meta (list 'c/pragma (str/trim (subs text 7))) {:c/operator true})})))
+
 (defn active-directives
   "The directives the print keeps: those outside every conditional group, and those inside an executed one that are
   not conditionals themselves (`executed`, the lines of the main file's directives the preprocessor executed, as
@@ -3388,12 +3531,13 @@
       l)))
 
 (defn- plain-split-gts [n]
+  (stk/ensure-sufficient-stack
   (cond (map? n) (if (and (:spellingLoc n) (:expansionLoc n))
                    (split-gt-loc n)
                    (persistent! (reduce-kv (fn [m k v] (if (or (map? v) (vector? v) (seq? v)) (assoc! m k (plain-split-gts v)) m)) (transient n) n)))
         (vector? n) (mapv plain-split-gts n)
         (seq? n) (doall (map plain-split-gts n))
-        :else n))
+        :else n)))
 
 (defn convert
   "The main file's forms from the kept declarations `nodes` (tools/cxxdump's lines after its header) and the file's
@@ -3403,11 +3547,12 @@
   [nodes ^String src ^String main executed]
   (let [texts (atom {})]
     (binding [*src* src *main* main *texts* texts *dropped* (atom {}) *toks* (with-attrs (or *expanded* (source-index src))) *asm?* (boolean (re-find #"\b(?:asm|__asm|__asm__)\b" src))
-              *directives* (vec (sort-by :off (concat (active-directives src executed) (module-lines src))))
+              *directives* (vec (sort-by :off (concat (active-directives src executed) (module-lines src) (pragma-op-directives src))))
               *line-dirs* (vec (for [d (directive-lines src) :when (and (= "line" (:verb d)) (zero? (long (:depth d))))
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
                                  [(:end d) (Long/parseLong (str/replace (second m) "'" ""))]))]
       (binding [*text-ends* (java.util.IdentityHashMap.)
+                *head-scans* (HashMap.)
                 *module-lines* (filter :module *directives*)
                 *all-directives* (into (sorted-map) (map (juxt :off identity) (remove :module *directives*)))
                 *conditionals* (into (sorted-map) (comp (filter #(#{"if" "ifdef" "ifndef" "elif" "elifdef" "elifndef" "else" "endif"} (:verb %))) (map (juxt :off identity))) (directive-lines src))]

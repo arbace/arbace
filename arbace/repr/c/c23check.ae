@@ -18,6 +18,37 @@
 
 (def expected-file "test/c/c23/expected.edn")
 
+(def corpus-dir "test/c/c23")
+
+(defn planned
+  "The judges' plan (queue 871, rule 2: a job that dies without its line fails the count): the corpus's files, test/c/c23/*.c
+  (the round trip's corpus c23, test/c/corpora.edn's :select [\"*.c\"]), each judged whether or not forms.tsv has its row"
+  []
+  (sort (for [^java.io.File f (or (.listFiles (java.io.File. ^String corpus-dir)) [])
+              :let [n (.getName f)]
+              :when (and (.isFile f) (.endsWith n ".c"))]
+          n)))
+
+(def no-line
+  "The answer of a planned file forms.tsv has no row for: the round trip died before its line, or did not run"
+  "0 no line: the round trip wrote no row for it")
+
+(defn- judge-no
+  "The judge an answer or an expected reason names: its leading number (\"1 the reference rejects it\", \"1: musl ...\")"
+  [s]
+  (second (re-find #"^(\d+)" (str s))))
+
+(defn status-of
+  "A file's verdict from its answer and its expected reason E (test/c/c23/expected.edn), which names the judge it expects
+  to fail, its leading number (queue 871, rule 3: a known row names the status it expects): expected only at that judge,
+  a failure at any other judge (a death included) fails"
+  [answer e]
+  (cond (and (= answer "pass") e) "fail (expected to fail, passes)"
+        (= answer "pass") "pass"
+        (and e (= (judge-no answer) (judge-no e))) "expected"
+        e (str "fail (expected at judge " (or (judge-no e) "none") ", now at " (judge-no answer) ")")
+        :else "fail"))
+
 (defn- read-tsv [^String p]
   (let [f (java.io.File. p)]
     (if (.exists f)
@@ -34,10 +65,11 @@
         syn (read-tsv (str d "/syn.tsv"))
         synp (read-tsv (str d "/syn-print.tsv"))
         expected (read-string (slurp expected-file))
-        rows (for [nm (sort (keys forms))
+        rows (for [nm (sort (distinct (concat (planned) (keys forms))))
                    :let [[read l1 l2 _ fix] (get forms nm)
                          [_ _ cmp] (get obj nm)
                          answer (cond
+                                  (not (contains? forms nm)) no-line
                                   (not= "0" (first (get syn nm))) "1 the reference rejects it"
                                   (not= read "ok") (str "2 repr/c does not read it (" read ")")
                                   (not= "0" (first (get synp nm))) "3 the reference rejects the print"
@@ -49,10 +81,7 @@
                                   (not= l1 "equal") "6 the forms differ"
                                   :else "pass")
                          e (get expected nm)
-                         st (cond (and (= answer "pass") e) "fail (expected to fail, passes)"
-                                  (= answer "pass") "pass"
-                                  e "expected"
-                                  :else "fail")]]
+                         st (status-of answer e)]]
                [nm st answer (or e "")])
         failing (filter #(.startsWith ^String (second %) "fail") rows)]
     (spit (str d "/judges.tsv") (str/join (map #(str (str/join "\t" %) "\n") rows)))

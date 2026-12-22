@@ -529,6 +529,8 @@ native_dumps() {
 # :charset) taken out of the round trip, printed: they have no forms to print, and their read is parse-check's to class
 native_left() {
   local n; n=$(awk -F'\t' '$2 ~ /^refused/' "$2" | wc -l)
+  # (queue 871, rule 2: the files left out, TSV.left, are taken out of the round trip's plan, compare's --list)
+  awk -F'\t' '$2 ~ /^refused/ { print $1 }' "$2" > "$2.left"
   [ "$n" = 0 ] && return 0
   echo "roundtrip $1: $n files the native reader refuses left out (parse-check's :charset): $(awk -F'\t' '$2 ~ /^refused/ { print $1 }' "$2" | head -3 | tr '\n' ' ')"
   awk -F'\t' '$2 !~ /^refused/' "$2" > "$2.kept" && mv "$2.kept" "$2"
@@ -741,7 +743,11 @@ roundtrip_one() {
   fi
   local rc=0 rfile=""
   [ -n "$record" ] && [ -z "$own" ] && rfile="$root/test/python/$([ -n "$TEXT" ] && echo full || echo roundtrip)-results.edn"
-  timed compare py_arbace compare --corpus "$id" --orig "$d/orig" --cand "$d/cand" --orig-tsv "$otsv" \
+  # queue 871, rule 2: the plan, the list less the files the native reader refuses (native_left's .left): compare fails a planned
+  # file with no row of the original's dump (a read that died before it), where it took its files from the dump's rows
+  { cat "$d"/helper-*.tsv.left 2>/dev/null || :; } | LC_ALL=C sort -u > "$d/left"
+  grep -vxF -f "$d/left" "$d/list" > "$d/planned" || :
+  timed compare py_arbace compare --corpus "$id" --orig "$d/orig" --cand "$d/cand" --orig-tsv "$otsv" --list "$d/planned" \
     --cand-tsv "$ptsv" --convert-tsv "$d/convert-print.tsv" --known "$known" --results "$d/results.edn" --controls "$CONTROLS_READ" \
     ${record:+--record} ${TEXT:+--text} ${ONLY:+--partial} ${deferred:+--deferred} ${recorded:+--recorded} \
     ${own:+--own --printed "$d/printed"} ${mutant:+--mutant-tsv "$mutant"} \
@@ -1135,10 +1141,10 @@ for rel in sys.stdin.read().split("\n"):
 # (verify: the oracle tier's), by the checks themselves in that mode (tools/pydump/records.bash). CORPUS: samples, synthetic,
 # errors, lex-errors, syntax-errors, stdlib, site-packages, lib-test, mutants (default every one, then outcomes); outcomes:
 # spec-check's and samples' verdicts, bin/pyi gen --check's, runtime check's smoke runs and REPL sessions, wheels check's
-# CPython runs and pip's layout. --sample N: the round trips, lex-check and parse-check over N files of each big corpus,
-# evenly spread (bin/pyi's scope-check and compile-check whole only on the essential corpora); in record mode (queue 320) a
-# slice's pack, the members of the corpus's pinned pack kept beside it (a test of the tooling, not for commit: the night's
-# record is of the whole corpus)
+# CPython runs and pip's layout, fma-check's fixture (queue 675). --sample N: the round trips, lex-check and parse-check over
+# N files of each big corpus, evenly spread (bin/pyi's scope-check and compile-check whole only on the essential corpora); in
+# record mode (queue 320) a slice's pack, the members of the corpus's pinned pack kept beside it (a test of the tooling, not
+# for commit: the night's record is of the whole corpus)
 cmd_records() {
   local mode=${1:-}; shift || true
   case $mode in record|verify) ;; *) die "usage: bin/repr-python records record|verify [--sample N] [CORPUS...|outcomes]" ;; esac
@@ -1178,7 +1184,7 @@ cmd_records() {
         run "$rp" parse-check --full --no-mutants ${o[@]+"${o[@]}"} "$id"
         [ ${#o[@]} -gt 0 ] || { run "$pyi" scope-check "$id"; run "$pyi" compile-check --full "$id"; } ;;
       mutants) run "$rp" lex-check samples; run "$rp" parse-check --full samples ;;
-      outcomes) run "$rp" spec-check; run "$rp" samples; run "$pyi" gen --check; run "$pyi" runtime check
+      outcomes) run "$rp" spec-check; run "$rp" samples; run "$pyi" gen --check; run "$pyi" runtime check; run "$pyi" fma-check
                 run "$pyi" wheels fetch; run "$pyi" wheels check ;;
       *) die "records: no corpus $id" ;;
     esac

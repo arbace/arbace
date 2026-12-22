@@ -180,6 +180,151 @@ A judge is `same`, `differs` (the outputs differ, or the print does not build wh
 original does not build: a back end that cannot lower the module, `ptrauth` on x86-64); a file passes when its forms are
 equal, no judge differs and one judge is `same`.
 
+### 6.0 The nesting bound and the type printer (queue 842, after-tag 67 and 68, 2026-12-20)
+
+**The nesting bound.**
+- The reader's recursive descent (`parse-type`, `parse-value`, `parse-md-value`, `parse-summary-value`) counts its
+  levels in the cursor's second slot. Past `arbace.repr.llvm.read/*max-nest*` it refuses the module by name, class `:nest`:
+  `llvm: line N: the parse nests beyond MAX-NEST (1000) (at "[")`. The form follows repr/c's `*max-nest*` (4,000,
+  `REPR_C_MAX_NEST`); `REPR_LLVM_MAX_NEST` names another bound: decimal digits naming 1 to 2^63-1. Any other value
+  (`abc`, empty, `1e3`, `" 1000"`, 20 digits, 0, -5) is refused by name when the namespace loads: `llvm:
+  REPR_LLVM_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not "abc"`, class `:max-nest` (842's
+  review, L2). repr/c's `REPR_C_MAX_NEST` still takes any `Long/parseLong` value (after-tag 159).
+- A level is one call of the four. A type of n nested arrays, a value of n nested constant getelementptrs, n nested
+  metadata tuples, or n nested summary parentheses inside a `gv:` tuple takes n + 1 levels.
+- **The bound is 1,000.**
+  - **Where the readers die** (stage 0, 2026-12-20). The evaluated reader, the checkout's source, gives the
+    evaluator's catchable StackOverflowError at 2,000 to 5,000 levels. The compiled reader, stage 0's own, dies of Go's
+    fatal stack overflow: types and values from 200,000, metadata from 1,000,000. 1,000 is under both, so each path
+    refuses by name.
+  - **The deepest real modules** nest 12 levels of brackets: llvm/test's Bitcode/bitcode-parseconstant-delay-select.ll.
+    The count was a scan of the brackets outside strings and comments over 57,089 modules: llvm-project 23.1.5's
+    llvm/test, llvmi's packs (test/llvm/ir: c, rt, tx), the worktree's lowered modules, test/ (the kernel's fixtures,
+    the probes, the essential copies) and rsi's IR packs (test/rust/ir). So the bound is 83 times the deepest module.
+    The scan counts brackets, not the reader's levels. Read with `REPR_LLVM_MAX_NEST` lowered, the five deepest by the scan
+    take at most 10 levels: Bitcode/shuffle.ll and MC/MachO/cstexpr-gotpcrel-64.ll are refused at 9. The essential round
+    trip (43 modules) and llvmi's essential subset (10) pass at a bound of 16.
+  - The alternative is 10,000, which is above the evaluated reader's death.
+- **The lexer lexes as the parse asks (after-tag 158, queue 853).** The lexer of 842 held every token of the module before
+  the parse counted a level, about 400 bytes a token, so a 15 MB metadata input (`!{` 5M times) or a 30 MB type input
+  (`[1 x ` 5M times) ran out of memory before the bound: Go's "fatal error: out of memory", rc 2, under `ulimit -v` 8 GiB
+  (842's review, L3; the 30 MB type: 56 s, 6.2 GB, evaluated). Now `lex` gives a cursor over the text and `lex-to!` lexes
+  on as the parse asks for a token, 4,096 tokens a batch, into arrays that double (a punctuation's text one shared
+  string). The tokens and their order are one pass's over the whole text: the forms, the refusals and mode :full's spans
+  are the base's (`read-module`, `read-module-items` partial and `token-arrays`, the base's read.ae beside the new one) on
+  42,702 of the 44,893 `.ll` files of llvm-project 23.1.5's llvm/test, every one up to 50 KB and 250 of the 2,441 larger
+  (42,054 read), and the essential round trip is unchanged. The 30 MB type and the 15 MB metadata are refused by name in 0.05 s, 0.6 GB.
+  - One order changes: an exception of the lexer itself (a quoted name's malformed `\XX` escape, which `unescape` does
+    not read) came before any refusal; now it comes when the lexer reaches it. The lexer has lexed from 0 to 4,096 tokens
+    beyond the furthest token index the parse asked for, as the batches fall (`lex-to!` lexes to index `max(i, c +
+    4,096)`, `i` the index asked, `c` the tokens lexed; 853's fix-round review, N1). The parse asks at most 4 tokens past
+    its cursor, except in a summary entry's skip (below). So outside a summary entry a refusal raised more than 4,096
+    tokens plus that lookahead before the bad escape always comes first; closer, either may (853's review, F4: the
+    exception first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens after one
+    at token 8,192, and at 4,091 after one at token 5,002). Inside a summary entry the skip asks for every token up to
+    the entry's closing parenthesis, or since after-tag 186 up to its `(` or `[` that nests past the bound, before the
+    parse reads the entry, so a bad escape up to there comes before any refusal in the entry, as at the base (853's
+    fix-round review, L1: `^0 = gv: (zork: %bad, `, then `1, ` 3,000 times, then `x: @"a\zz")` gives the escape's
+    NumberFormatException, the same text with a good escape `expected a summary value (at "bad")`; with 1,000 more
+    parentheses opened after `%bad, ` the skip stops at the 1,001st, 6,000 tokens before the escape, and the refusal
+    comes first, where the base gave the exception). With no refusal before it, the exception comes as before.
+  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before the
+    parse reads it) counts the depth (after-tag 186, queue 860), the open parentheses and the open brackets apart: only a
+    parenthesis ends the entry, both nest in the parse (each `(` or `[` a value one level deeper), and a `]` that closes
+    nothing, the parse's error, takes nothing off. Past `*max-nest*` of the two together it stops and hands the entry to
+    the parse, at least as deep there, which so gives its refusal, `:nest` at that token at the latest or its error before
+    it, with no token asked past it. A `gv:` tuple 5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB,
+    4,097 tokens lexed (853: 50.0 s, 2.79 GB, 10,000,009 tokens; 842: 5.8 GB), and 5M brackets deep in 0.05 s, 0.69 GB,
+    4,097 tokens (860's review, M1: 55.1 s, 2.77 GB, 10,000,006 tokens while the skip counted parentheses alone). An entry
+    that closes reads as before at any depth, apart from the escape above: the readings (read-module, read-module-items
+    partial: forms, spans, errors) of the 52 files of llvm/test with a summary entry, whole and cut (40 cuts at random a
+    file and 6 in each summary line; 4,010 readings), are the base's at the bounds of 1,000 and 2, and 3,754 of them at 3.
+    One order changes: an entry that never closes, deeper than the bound (parentheses and brackets together), was the end
+    of file's error (`found end of file while parsing summary entry`) and is now the parse's refusal, `:nest` or an error
+    before it (the 256 cuts that differ at a bound of 3, each such; their forms and spans the base's).
+  - Memory follows where the depth sits, not the bound alone (853's review, F5): the parse keeps every token it has asked
+    for (it looks back and backtracks) and the forms of what it has read, so the bound acts before the rest of the text
+    is lexed, not before the text before the deep part. Evaluated, peak RSS under `ulimit -v` 8 GiB, a 32 MB text made
+    in the process: a type 1,000,000 deep first, then 1.1M flat globals, refused by name in 0.0 s at 0.73 GB, 4,097
+    tokens lexed (the base: 43.4 s, 5.51 GB); 25 MB of flat globals, then that type, refused in 65.4 s at 4.08 GB,
+    5,506,368 tokens lexed (the base: 81.3 s, 5.83 GB); a flat 1,000,000-element array read in 29.7 s at 2.11 GB (the
+    base: 28.3 s, 2.26 GB).
+  - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
+- **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
+  The level is not given back on a throw.
+- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) still recurse. On forms the reader gives
+  they stay within its 1,000 levels; forms another tool builds deeper reach the evaluator's or Go's stack. The printers of
+  values, metadata and summary values no longer recurse (below).
+
+**The type printer.** `arbace.repr.llvm.print/type-str` builds the text once, in one StringBuilder from a work list, with
+no recursion, so its time is linear in the type's size.
+- The recursive concatenation it replaces was quadratic. On stage 0's compiled code it took 0.86 s at 20,000 levels and
+  25 s at 100,000, and Go's stack overflow killed it at 200,000. Evaluated, it overflowed from 20,000.
+- Now, evaluated: 0.10 s at 100,000 nested arrays, 0.46 s at 100,000 nested function types.
+- Its texts are the base's byte for byte: every case on hand forms, and the nested arrays, structs, function types,
+  pointers and a mix of all seven kinds at 1,000 and 20,000 levels (and the arrays at 100,000 against stage 0's compiled
+  base).
+
+**The value and metadata printers (after-tag 155, queue 853).** `value-str`, `typed-str` and `md-str`, a specialized
+node's fields with them, print the same way: one StringBuilder from a work list of strings and jobs (a value, a typed
+pair, metadata, a field's value, a type), no recursion. Forms another tool builds (c2r, a lowering, an emitter) print at
+any depth.
+- The recursive printer they replace: evaluated, a StackOverflowError at 100,000 levels for a constant expression
+  (nested `addrspacecast`s) and a metadata tuple; stage 0's compiled one died of Go's stack overflow (rc 2) at 100,000
+  for the constant expression and at 1,000,000 for the tuple, and took 28 s for the tuple at 100,000 (quadratic).
+- Now, evaluated: 1.4 s for the constant expression and 1.0 s for the tuple at 100,000.
+- The texts are the base's byte for byte, each part in the base's order, so a malformed form's refusal is the first the
+  base met: the hand forms of the test; print-module of the 1,989 modules read of 2,000 llvm/test files; value-str,
+  typed-str, md-str and a getelementptr instruction's inst-str, each of 20,000 random forms to depth 7 with malformed parts
+  (80,000, their refusals compared);
+  the nested forms at 1,000 and 2,000 levels, and the tuple at 100,000 against stage 0's compiled base.
+- `(fp X)` and `(int X)` at the top give X itself, as before.
+- **The summary printer (after-tag 187, queue 860).** `sum-str` prints a summary value from the same work list (a job
+  `:sum`): a tuple's items, a key's name before its value, a range's. The recursive printer it replaces overflowed the
+  evaluated stack at 20,000 levels; now a summary value 100,000 deep prints in 0.80 s, evaluated. Its texts
+  are the base's byte for byte, each part in the base's order: the hand forms of the test; the 127 summary values and
+  print-module of the 48 modules read of the 52 llvm/test files with a summary entry; and 20,000 random summary forms to
+  depth 7 with malformed parts (2,137 of them refused, each refusal the base's, its class and message).
+
+**The checks.** test/repr/llvm/bounds-test.bash (test/repr/llvm/bounds_test.ae), run by controls-test.bash in the
+llvm-essential step:
+- the four kinds at 49 levels read under a bound of 50, and at 50 are refused by name;
+- the balance of the levels: under the bound of 50, each kind 200 times side by side, at one or two levels, reads (a
+  struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines); a level not
+  given back in any of the four functions adds up past the bound (842's review, M1);
+- at the default bound, a type 999 deep reads, and one 100,000 deep is refused by name with the process alive;
+- `REPR_LLVM_MAX_NEST`'s values: ten invalid ones refused by name, four valid ones the bound; in the environment, `abc`
+  and `0` refused at the load and `20` the bound;
+- the lexer (queue 853): a type 100,000 deep refused by name with under 10,000 of its 400,006 tokens lexed, a type and
+  metadata 5,000,000 deep (30 MB, 15 MB) refused by name, and the forms of the tokens lexed as asked those of all of them
+  lexed first (the side-by-side modules, each kind 40 deep);
+- the summary's skip (queue 860): a summary 5,000,000 deep (10 MB) and one 100,000 deep refused by name with under 10,000
+  tokens lexed; under a bound of 50, an entry that never closes 50 parentheses deep (its innermost tuple empty) and one of
+  60 empty tuples side by side are the end of file's error, one that never closes 51 deep and one that closes 51 deep are
+  refused by name, and an error before 60 parentheses in an entry that closes is that error; with brackets (860's review,
+  M1): 100,000 of them refused by name with under 10,000 tokens lexed, and under the bound of 50, parentheses and brackets
+  by turns 50 deep read when they close and are the end of file's error when they do not, 51 deep they are refused by name,
+  60 empty ranges side by side or a `]` that closes nothing are the end of file's error, and that `]` takes nothing off
+  the depth of the parentheses after it; an entry that never closes after 60 that do is the end of file's error (860's
+  review, L1: each entry's depth its own);
+- a bad escape in a summary entry (853's fix-round review, L1): 6,000 tokens after a refusal at the entry's start, the
+  escape's exception first (with a good escape, the refusal); after 1,000 more parentheses, the refusal first;
+- type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
+- past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a declaration (`declare void @f()
+  "a"=`, with and without a newline) and in a definition, is not read as a module by read-module or by
+  read-module-items (partial). The reader steps past the :eof there, and the cursor throws as the base's arrays did; a
+  lookahead's clamp in its place read the declaration as a module. What the reader should report there is after-tag 191;
+- value-str's, typed-str's and md-str's cases (55 hand forms, 11 of them refusals: a blockaddress's malformed first
+  operand, a cast's malformed value before a malformed second type, and a specialized node's malformed field before a
+  malformed key, each refused as the base refused it, 853's review F2); a constant expression, a metadata
+  tuple and a specialized node's field 100,000 deep printed within 10 s, their texts the expected ones, and at 1,000 and
+  2,000 those of the recursive printer kept in the test; typed-str of the constant expression at 100,000;
+- sum-str's cases (33 hand forms, 14 of them refusals: a key's value and a bare value each refused in the base's order)
+  and a summary value 100,000 deep (a key's tuple of a bare tuple, by turns) printed within 10 s, its text the expected
+  one, and at 1,000 and 2,000 that of the recursive printer kept in the test;
+- its eleven controls, the bound lifted for each kind, the whole text lexed first (a type, a summary) and the recursive
+  printers (a type, a constant expression, a tuple, a field, a summary value), each failing.
+
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 
 `bin/repr-llvm read --full FILE.ll [-o OUT.ae]` reads a module with its text's layer, `print --full FILE.ae [-o OUT.ll]`
@@ -579,3 +724,36 @@ modular-format, `Missing funclet token on intrinsic call`, the logical-pointer a
 a few lexer cases (`*/` at the top, `u0x` integers), AutoUpgrade's rewrites beyond the old forms named above (x86
 intrinsics' signatures are not judged, targets' unknown implicit intrinsics are taken), and the order of opt's output where it
 depends on the use lists (two users of one intrinsic).
+
+### 6.3 Queue 871's rules in the check (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215), in `bin/repr-llvm check`'s record check:
+
+- **Rule 1** (two empty or missing sides never compare equal): the round trip compares in-process (the module read, printed and
+  read again by one process). The verifier's verdict of a print the round trip did not write is `none`. An empty module is an
+  empty program and is judged as any other.
+- **Rule 2** (a job that dies without its line fails the count): the run's rows were held to the record only for the rows the
+  run had.
+  - Now the plan (WORK/list) is read. A planned module without its row fails ("no line").
+  - In a whole run (neither `--essential` nor `--only`), a recorded module the plan no longer has fails.
+  - The families planned from the tree's lists hold the record's ids exactly: roundtrip-llvmtest and text-llvmtest (304),
+    verify-llvmtest (1009) and verify-probes (478), each compared with `comm -3`. The pack rt's four families (roundtrip-rt,
+    text-rt, verify-rt, verify-rt-heldout) are planned from the pack (`rt_list`), which is outside git, and were not compared.
+- **Rule 3** (a known row names the status it expects): a recorded non-pass that came back as another non-pass was only printed
+  as "changed". It now fails. Every check record of test/llvm/ holds `:pass` rows only, so no verdict moves.
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/llvm.bash` runs as the gate step `llvm-rt-judges` (test/gate/crops/llvm-rust.edn and test/gate/steps.edn), when the
+crop's paths change. 871-LL1 and LL2 below are the crop's part of (a)-(f).
+
+**Ruled by the user (2026-12-21, "accept with the additions"; built as recommended, with the additions):**
+- **871-LL1:** the check reads the plan, and in a whole run the record's ids too.
+- **871-LL2:** a recorded non-pass holds to its status.
+
+The planted cases are in `test/judges/llvm.bash`.

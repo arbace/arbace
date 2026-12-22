@@ -85,6 +85,57 @@ Exact-print annotations are not built (mode `:lines`' dump has them as `nil`); w
 a node's location from a token (`comb2` with a token, `stmtsLoc`'s leading semicolon, an `@`'s
 `InvisPat`), the token's span is used.
 
+The nesting bound (queue 847, after-tag 74 and 45): a PV value runs the values it was made of, so
+a text nested N deep is N nested calls when it runs, and GHC's own perf test `parsing001.hs` (one
+application of 84,092 arguments) ended the evaluated reader in a `StackOverflowError`. The driver
+now keeps each value's depth beside it (`arbace.repr.haskell.parse`'s `value-depth`: a PV value
+one deeper than the deepest it was made of, a value passed through or not a PV value no deeper)
+and refuses a value past `post/*max-nest*`, 1,000 (`REPR_HASKELL_MAX_NEST`, decimal digits 1 to
+2^63-1, anything else refused naming the variable), before any of them runs: `haskell: the PV
+values nest 1001 deep, past MAX-NEST (1000)`, ex-data `{:haskell/refused :nest}`; its stack is
+bounded at 8 times that, a right-nested type's arrows (`haskell: the parser's stack entries nest
+8001 deep, ...`). The flat chains, a list literal's elements, a do block's statements, a case's
+alternatives and guards, whose forms are flat, are walked without recursion (`post/chain-pv`) and
+count one level in all; an application's arguments and an operator chain nest in the forms
+(`HsApp`, `OpApp`) and count one a link. Over GHC 9.14.1's testsuite (the 11,064 modules read
+without CPP, 2026-12-20), the deepest value is 514 (`perf/compiler/T13379.hs`, a chain of `>>`),
+then 507 (`perf/compiler/T8095.hs`, a type of 500 nested `Succ (`, also the deepest stack, 1,017
+entries) and 409 (`ghci/should_run/GHCiPrimCall/GHCiPrimCall.hs`, an application of 400
+arguments): a margin of 1.9 over GHC's own stress tests. Every module's tree and messages are the
+same as before but `parsing001.hs`'s, now refused by name. A `forall` type, which nests with no PV
+value, counts one level (847's review, H2). The tree's walks after the parse (`ast/to-dump`,
+`native`'s `write-dump` and `write-form`) run under a red zone (`arbace.repr.haskell.stack`, a copy of
+repr/rust's `ensure-sufficient-stack`: past 7,000 evaluated calls the walk goes on in a new thread),
+so that a text the bound takes is also dumped: 999 nested lambdas, a `forall a. a ->` chain and
+nested `forall a.` 999 deep read and dump through `bin/repr-haskell read --reader native` (the
+review's 950 lambdas died in `write-dump` before). Queue 859 (item 168) put the later walks under the
+same red zone, each function that is the only one on some cycle of its call graph: the Haddock pass
+(`hdk-type`, and the run of `hdk-seq`, through which every computation that nests others runs), the
+converter (`type-form`, `expr`, `pat`, `rhs-forms`, `stmt-form`, MINIMAL's formulas, `with-files`'
+walks), the writer (`write-form`, `data-of`, `first-diff`), the printer (`type!`, `field-wrapper!`,
+`expr!`, `pat!`, `decl!`, `stmt!`, MINIMAL's formulas, `lift-all`, `full-data`'s walk) and mode
+:full's walks (`full`'s `walk-forms` and `rebuild`, and `native`'s `remap-tree`, which runs only on a
+module with a `{-# LINE #-}` pragma of its own: its review's F1, 999 lambdas and one pragma died there
+inside the bound of 1,000, the job with them). Before it, at a bound of 2,000 a `forall a. a ->`
+chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflowError`), and under
+`-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
+job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
+mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
+the parse hold as well, and since after-tag 197 so does the parse's own post-processing of patterns
+(`post/check-pat` under the red zone, through which every recursion of `check-lpat` passes: 2,999
+nested constructor patterns and 5,900 parentheses in a pattern died of `StackOverflowError` before;
+`bounds_test` reads 2,999 and 5,998, as deep as 6,000 takes). One recursion inside the bound
+is not under the red zone: the messages' printer (`pprhs` and `doc`), when a rejected module's message
+prints a deep tree (`type (a -> ... 3,900 times) = b` dies of `StackOverflowError` in `doc`, the job
+with it); the red zone alone does not cure it, since `doc` makes the whole layout, whose size grows
+with the square of the depth (6,000,000 characters at 2,000 arrows).
+`bin/repr-haskell bounds` holds the bound (the step `haskell-read-essential`):
+test/haskell/bounds_test.ae; test/haskell/walks_test.ae, the walks on trees 12,000 levels deep and the
+red zone's own properties, the exception it passes on and its headroom; the real tool on the 999 cases
+and 1,000 lambdas; and in mode :full, at 1,000, four modules read and printed back (lambdas with a
+LINE pragma, the `-haddock` forall chain and arrows, constructor patterns). `bin/repr-haskell bounds
+--at-2000` is the 2,000 control, the step `haskell-bounds-2000` of the full tier.
+
 ## CPP, unlit, hsc2hs
 
 Before 2026-11-04 (branch `haskell-pp`) left to GHC's driver, the helper's `cpp` verb writing the
@@ -447,9 +498,73 @@ The two facts of the build host, `/dev/ptmx` and `/dev/ptc` (AC_CHECK_FILE), are
 neither musl's nor GHC's tarball's): since HFS-I11 (a) (FRONTEND-SURVEY's "As built: HFS-I9 (b), HFS-I11 (a)") `ffi.h` and `ffitarget.h`
 are derived from libffi 3.8.0's pinned release tarball (`test/haskell/target/libffi.edn`) as its configure makes them, into the tree's
 `sysroot/usr/include`, named in `SYSTEM` (the comparison leaves them out: the pack holds no system header but stdc-predef.h), and
-`target hsc` gives every module's program that directory last, as gcc's `/usr/include`. What the derivation does not make yet is taken from the pack when it is in the store
-and named in the tree's `BORROWED` (none once `target hsc` has run: `bin/repr-haskell target hsc` makes DerivedConstants.h and the
-90 modules, 46 minutes of ci on this host, one process, under 2 GiB; the night's or `haskell-roundtrip`'s first run).
+`target hsc` gives every module's program that directory last, as gcc's `/usr/include`.
+The tree holds nothing the derivation does not make: DerivedConstants.h and the 90 `.hsc` modules' outputs are ci's, `bin/repr-haskell
+target hsc` (below), never the pack's.
+
+**ci's outputs read in place (decision 94 (b), the user, 2026-12-21; queue 889).** Until then the derived tree held the pack's
+GHC-made DerivedConstants.h and the 90 `.hsc` modules' outputs (181 members, named in `BORROWED`), and every step but
+`haskell-roundtrip` read them: after-tag 192 had made ci's outputs a thing a step asked for (`REPR_HASKELL_HSC=ci`, a copy of the
+tree, `derived-ci`, with them in place). The user ruled that every step that reads the derived tree reads ci's outputs in place,
+and that the keys move. As built:
+
+- **The tree.** `target derive` copies nothing from the pack: no `BORROWED`, no `hsc/`, no DerivedConstants.h (`derive.log` says
+  "no source for rts DerivedConstants.h"); it is the same byte for byte whether `target hsc` ran or not (192's rule kept). A tree
+  made before (no `derived.own`) is derived again, and 192's `derived-ci` removed.
+- **ci's outputs, where `target hsc` makes them.** `.tmp/repr-haskell/target/constants/DerivedConstants.h` (made first, a directory of
+  its own: the `.hsc` programs whose C includes it, GHC.Internal.Stack's Constants.hsc and ConstantsProf.hsc and ghc-heap's
+  PeekProfInfo_ProfilingEnabled.hsc, find ci's there by `-I`, as the tree holds none) and `target/hsc/PKG/X.hs` with its record,
+  kept a package at a time by `hsc/PKG.key` (written when every `.hsc` module of PKG was made; `hsc/PKG.failed` names the ones ci
+  could not make, which no read takes from anywhere else). The key: the tree's (`target_key`), `hsc2hs.ae`, `constants.ae`, the
+  corpus's plan and ci's identity (`target_ci_key`: ci's front end and libc, `bin/ci` and its scripts, gcc's and musl's pins, and
+  ci's own key's inputs, the back end `bin/lib/ci/cirun-build` hashes, with TamaGo's version), the files steps.edn's `:hsc-ci`
+  declares. `target hsc` runs under the native reads' lock, and exits 1 when a module failed.
+- **The reads.** `native_env` gives the native reads ci's `hsc/` as it is (`nhsc`, no copy into any tree); `native_place_inputs`,
+  for each selected package that has `.hsc` modules, requires its outputs at their key: when they are not, it makes them first
+  (`target hsc` for those packages; about 20 s on the VM for DerivedConstants.h and hpc's one module), and with
+  `REPR_HASKELL_HSC=made` refuses by name instead; a package ci cannot make is refused by name. It then removes every selected
+  `.hsc` module's `X.hs` an earlier read left in the extracted tree before putting ci's there (where Cabal's build puts it), so no
+  read takes a stale one. `REPR_HASKELL_HSC` takes `ci` (the default) or `made`, any other value refused by name.
+  `REPR_HASKELL_INPUTS=pack` (the oracle tier's, asked for by name) still reads the pack's.
+- **The census** (every verb and step that reads the derived tree, and which of ci's outputs it reads):
+
+  | verb or step | what of the tree it reads | before (BORROWED) | now |
+  |---|---|---|---|
+  | `read --reader native --corpus`, `roundtrip` (native), `lib-check`'s package read | the sysroot (CPP), the `.hsc` modules' `X.hs` and records | the tree's `hsc/`, the pack's (192: ci's only with `REPR_HASKELL_HSC=ci`, a copy) | ci's `hsc/PKG` in place, made first or refused |
+  | `read --reader native FILE...` (`bounds`, lib-check's PrimopWrappers) | the sysroot | no `.hsc` output (an `.hsc` FILE goes through the helper, live), no module includes DerivedConstants.h | the same, from a tree with no member of the pack |
+  | `native-libdir` (hsi check's RTS include directory, lib-check's `$libdir`) | Rts.h, HsFFI.h for hsi's programs' C | the pack's DerivedConstants.h in that directory, included by no program (none of samples', synthetic's or testsuite-core's C includes it or Cmm.h; hsi's Cmm has its own Cmm.h) | the directory without it: a program that included it would be refused by ci's preprocessor, by name |
+  | `target hsc` | the RTS include directory for the `.hsc` programs' C | the pack's DerivedConstants.h, every run | ci's, made first, `-I target/constants` |
+  | `target compare` (haskell-target-oracle) | the tree and ci's outputs | `derived-ci`, a copy | in place (`compare OUT PACK --hsc DIR --constants FILE`); refused by name when one is not made |
+  | `target probe` (haskell-target-probe) | none (the extracted sources) | | |
+  | haskell-read-essential | `bounds`, `test`, the order test, array, deepseq and containers | none of the `.hsc` outputs (no `.hsc` module in its selection) | none; its key unmoved |
+  | hsi-essential, hsi-check, hsi-check-aot | `native-libdir` | DerivedConstants.h offered, not read | none |
+  | haskell-roundtrip | the whole corpus | ci's (192: by asking) | the 90, made first by its `target hsc`; `:hsc-ci` |
+  | haskell-lib-check, -lib-check-own, -lib-stg, -lib-stg-own | ghc-internal | the pack's 22 | ci's 22; `:hsc-ci` |
+  | haskell-lib-own-base, -time, -unix, -directory, -process, -ghc-heap, -ghci, -old-time | the package | the pack's 4, 1, 48, 3, 1, 5, 3 (old-time's 1 was ci's) | ci's; `:hsc-ci` |
+  | haskell-iface-own | 45 packages, the `.hsc` ones among them | the pack's | ci's; `:hsc-ci` |
+
+- **The keys.** A step that reads ci's outputs declares `:hsc-ci` (test/gate/steps.edn: `bin/ci`, `bin/lib/ci/`, musl's hold,
+  `bin/lib/repr-c/`, `c/`, `arbace/c`, `arbace/repr/c`, `tools/cirun/`, `test/c/host/`, `test/c/corpora.edn`, gcc's pin and
+  `:c-run`, ci's own key's inputs); `hsc2hs.ae` and `constants.ae` are `:haskell`'s, the `.hsc` sources the corpus's pin.
+  haskell-lib-check's load closure (test/gate/loads.edn) takes the files `target_ci_key` hashes and `hsc2hs.ae`, and drops `:c`
+  from its `:never`; haskell-roundtrip's takes `arbace/c.ae`. The cost: a change to ci reruns those steps, and their first read makes
+  ci's outputs again (on the VM, 2026-12-21: DerivedConstants.h and hpc's one module 23 s, ghc-heap's 5 made first by a read, then
+  the other 84 by `target hsc` in 6 minutes, 3 jobs; the 90 were 46 minutes on the main host on 2026-11-08, one process).
+- **lib-check's kept dumps** carry the package's key of ci's outputs (`bin/repr-haskell target hsc-key PKG`, `none` for a package
+  without `.hsc` modules), so dumps read before 889 are read again.
+- **The test** `test/haskell/target-order-test.bash` (haskell-read-essential, a target store of its own): the tree holds no member of
+  the pack and is the same with and without ci's outputs; with ci's stood in at a key of the test's own (`REPR_HASKELL_HSC_KEY`,
+  honored only with `REPR_HASKELL_TARGET_STORE`), hpc's read takes Trace/Hpc/Reflect.hs from them in place; without them it is
+  refused by name; `REPR_HASKELL_HSC=yes` and `target compare` refused by name. 12 checks, about 20 s.
+- **Ruled by the user, as built** (2026-12-21, choices 1-4 confirmed; the earlier ruling, decision 94 (b), settled the reading
+  and the keys): (1) a
+  read whose outputs are not made makes them first by default; refusing by name is asked for (`REPR_HASKELL_HSC=made`): the gate's
+  steps then need no `target hsc` of their own, and a checkout's first read of a package pays ci's run; (2) the outputs' own key holds
+  ci's identity, so a change to ci makes them again at the next read (the planner reruns those steps anyway); (3) a step whose
+  selection has no `.hsc` module, and hsi's, keep their keys (they read none of ci's outputs); (4) `REPR_HASKELL_HSC_KEY`, the
+  order test's way to stand in for ci's outputs without running ci, honored only in a store of its own.
+- **Left as it was.** `target_key` does not hash ci (the tree is made by Arbace's code alone). hsi's programs are offered no
+  DerivedConstants.h; should one ever include it, ci's could be given by `-I` as `target hsc` does (not built: none does).
 
 ## Messages
 
@@ -478,7 +593,27 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   `-Wstar-is-type`, `-Wdeprecated-pragmas`' SPECIALISE), filtered by the module's `-W` flags
   (`header/warning-on?`: `-w`, `-W`, `-Wall`, `-Weverything`, `-Wcompat`, `-W<flag>`,
   `-Wno-<flag>`; `standardWarnings` by default). `native/read-text` gives `{:messages [warnings
-  errors]}` in the driver's order, the header's parse run when the module's fails.
+  errors]}` in the driver's order, the header's parse run when the module's fails. A message holds
+  values only, printed the same from run to run and equal between two reads (queue 849, 2026-12-20):
+  where GHC's constructor carries an `SDoc` of the source (`PsErrParseErrorInCmd`,
+  `PsErrIllegalTraditionalRecordSyntax`, `PsErrTypeSyntaxInPat`), the message holds the nodes it shows,
+  with the document's kind (`[:list xs]`, `[:arrow arg arr res]`...), printed by `pprhs` with the message
+  (`ppr-cmd-failure`, `ppr-type-syntax-in-pat`, `ppr-type`), and `PsErrIllegalQualifiedDo` the qualified
+  keyword's text, a string (after-tag 174); a document made at parse time held its unions' lazy
+  alternatives as `Delay` objects, which the message's data printed by their addresses.
+  `test/haskell/messages_test.ae` (`bin/repr-haskell test`'s case 10) holds the rule: one module a kind
+  (`test/haskell/messages/cases.edn`: the 20 kinds of a command's (a forall's since 858), the 4 of a pattern's, the record's two
+  forms, the qualified do), each read twice, its messages equal, holding no document, `Delay` or fn,
+  their text pinned and ghc's line (the testsuite's `.stderr`) in it, or, where ours is not ghc's yet, the
+  item that would make it so. Since queue 858 (after-tags 183 and 172) no case is unlike ghc's: a forall in a
+  command is the command's message, and the placeholders `<forall>`, `<context>`, `<record>`, `%<PatBuilderVar>`,
+  `%<PatBuilderOverLit>` and `%<HsCmdPar>` are the nodes printed, a tuple's commas without a space, as ghc prints them
+  (cmdFail007, 009, 010, 011 and T24159_pat_parse_error_2, 4, 5, 6 line for line their `.stderr`). Since 858's
+  second round (after-tag 206) a splice in a command is printed too, `$(foo)`, `$foo` or the quasi-quote, where
+  `<splice>` stood (`ppr-untyped-splice`, GHC's `pprUntypedSplice`), and the 17 cases no `.stderr` covered take
+  ghc's line from GHC 9.14.1's output on the main host (the queue's `data/main-1220/ghc-9.14.1-messages.txt`):
+  all 17 line for line; the three cases added then (a bare splice, a quasi-quote, a typed splice) too (the queue's
+  `data/858-r2/ghc-9.14.1.txt`).
 - **Where they are made.** The lexer: `reportLexError` with the span to where Alex's automaton
   stops (`lex/dfa-stop`: within a string or a character literal), a `\0` as a UTF-8 decoding error
   at its position, unterminated comments (a documentation comment's from after its decoration),
@@ -627,6 +762,41 @@ seed 13 1,899 (1,264 equal, 635 accepted); seed 14 1,899 (1,208 equal, 691 accep
 list `test/haskell/errors-check.txt`, seed 16 and 150 mutants: 468 modules (352 equal, 116 accepted).
 `native-check` (the trees): 54 of 54 equal. The mutator's pool did not change (the seeds stay
 reproducible): its headers do not reach the deprecated flags or the response files, the samples do.
+
+**A deep head's message (after-tag 207, 2026-12-22; main's choice (a) of 02:11 UTC, built on its measurement).** `type (a -> ...
+-> a) = b` is inside the bound up to 3,993 arrows (one level of parentheses; the arrows a flat chain, 2 of the parser's
+8 x 1,000 stack entries each, 3,994 refused by the stack's bound). GHC's message (`PsErrMalformedTyOrClDecl`, `text "Malformed head
+of type or class declaration:" <+> ppr ty`, GHC/Parser/Errors/Ppr.hs:409; `ppr_fun_ty` is `sep [p1, arr <+> p2]`,
+GHC/Hs/Type.hs:1506; no `pprDeeper` for types) prints the whole head as a staircase: past the line's 100 columns no sep fits, each
+arrow's line 3 columns right of the one before, so n arrows are about 1.5 n^2 + 50 n characters (500: 406,875; 1,000: 1,563,626;
+2,000: 6,127,126; 3,900: 23,062,776). doc.ae built that layout eagerly, each level's one-line alternative whole: quadratic in
+time and memory, and an evaluated recursion as deep as the head (doc/one-liner's StackOverflowError at 3,900, the job ended
+with it). Its reductions are lazy now as GHC.Utils.Ppr's (doc.ae's namespace docstring) and display's indentation is appended at
+once; the text is unchanged (the same SHA-256 at 500, 1,000 and 2,000 as the eager printer's). Measured on the VM (stage 0,
+the message alone, `read-text` then `messages-text`):
+
+| arrows | characters | eager: message ms, process peak RSS | eager with 859's red zones | lazy: message ms, peak RSS |
+|---|---|---|---|---|
+| 500 | 406,875 | 1,201 ms, 1.14 GB | 1,471 ms, 1.18 GB | 24 ms, 0.85 GB |
+| 1,000 | 1,563,626 | 5,214 ms, 2.07 GB | 5,741 ms, 2.03 GB | 48 ms, 0.86 GB |
+| 2,000 | 6,127,126 | 22,348 ms, 4.22 GB | 23,109 ms, 5.32 GB | 97 ms, 0.90 GB |
+| 3,900 | 23,062,776 | StackOverflowError | out of memory at 8 GiB (859's review) | 226 ms, 1.03 GB |
+
+The message's size stays GHC's, quadratic in the arrows; the work is linear. A module whose read still overflows the stack is
+that module's failure by name, the job's other modules read (`native/read-files`, after-tag 207's first part).
+`bin/repr-haskell bounds` holds both: a job of the 3,900-arrow head and a plain module (GHC's staircase checked line by line,
+the plain module read) and read-files over a module whose read throws StackOverflowError. GHC 9.14.1 confirmed the text (the main
+host, 2026-12-22 02:41 UTC, `ghc -fno-code` at the pin on x86_64): its standard error equals the native reader's message by
+SHA-256 for 500, 3,900 and 3,993 arrows (406,875, 23,062,776 and 24,169,755 characters), each under 0.6 s, and the plain
+module's is empty in both.
+
+**In the logs, a named cut (after-tag 411, main's rule of 2026-12-22).** The message stays whole where it is the result: the
+errors check compares GHC's text with the whole, and its report holds both. Where a log shows it (`read-files`' rejection line,
+the errors check's `--- ghc` and `--- native` blocks, `check`'s error line), a message of more than 40 lines is cut to its
+first 20 and `... (N more lines; the whole in FILE)`. FILE holds the whole message: the read's OUT/FILE.errors (a stale one is
+removed when the module is read again), the errors check's own reference file for GHC's side and ERRORS.native for the native
+reader's, DUMP.native-errors for `check`. The bounds job's log went from 23,064,370 bytes to about 3 KB. The cut counts lines
+only: a message of few but very long lines is still shown whole.
 
 ## Speed (2026-11-04, branch `parsers-speed`)
 

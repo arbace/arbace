@@ -60,6 +60,15 @@ Bun.file("/tmp/three.bin").arrayBuffer().then(async ab => {
   fs.closeSync(fd2);
   console.log("default, Bun.file:", await Bun.file("/dev/full").text().then(() => "ok", e => e.code + " " + e.message));
   console.log("/dev/null:", code(() => fs.readFileSync("/dev/null").length));
+  // queue 695: /dev/null and /dev/full are character devices to stat and fstat, with Linux's numbers (1,3 and 1,7), as /dev/zero is
+  // (1,5); none is a terminal; the last, the simulated /dev/zero alone has no inode and the epoch's times (the host's has both)
+  for (const p of ["/dev/null", "/dev/full", "/dev/zero"]) {
+    const st = fs.statSync(p), fd = fs.openSync(p, "r"), fst = fs.fstatSync(fd), big = fs.statSync(p, { bigint: true });
+    console.log("device " + p + ":", st.isCharacterDevice(), st.isFIFO(), (st.mode & 0o170000).toString(8), st.rdev >> 8, st.rdev & 255,
+      fst.isCharacterDevice(), fst.rdev === st.rdev, big.isCharacterDevice(), big.rdev, require("node:tty").isatty(fd),
+      st.ino === 0 && st.mtimeMs === 0);
+    fs.closeSync(fd);
+  }
   console.log("missing:", code(() => fs.readFileSync("/tmp/none")));
   await zero();
 });

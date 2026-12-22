@@ -26,9 +26,18 @@ one but y17 at gnu23, and y14 too is kept at c23 (`_exit` no builtin there): `c2
 113 dropped and 10 kept of the 123 at gnu23. Queue 885 made ci follow gcc on y01 to y09, y15 and y19 (ci kept them, or did not ask
 objects); on y08, y09 and y19 what the condition evaluates (`side`, `vn`) stays, its `und` goes.
 
+q01 to q14 (item 433, decision 86; data/c134, byte for byte, c134's probes in their own header; the main host's run of 2026-12-22,
+data/c134/answers-amd64.txt, gcc and clang at -O0 and -O2; `-` in the gnu17 column): `switch (n * 0)` (q01), `switch (n & 0)`
+(q02), `switch ((n, 2))` (q03), `switch (!&gv)` (q04), `switch (__builtin_constant_p (n))` (q05), `switch (sc)` of a `const`
+object (q06), `__builtin_longjmp (jb, 1); und (1);` (q07), `__builtin_return (r); und (1);` (q08), `goto *&&a;` past `b: und
+(1);`, b's address taken (q09), medce-1.c's case label in an `if (0)` body (q10), c23-unreachable-1.c's `unreachable ();
+und (1);` (q11), `und (1); __builtin_unreachable ();` (q12), `switch (n == n)` (q13), `switch (live (1) * 0)` (q14). gcc -O0
+drops every one but q06 and q12. So 125 dropped and 12 kept of the 137 at gnu23. Item 433 made ci follow gcc on q01 to q05,
+q07 to q09, q13 and q14 (ci kept them; doc/c/SPEC.md §7.8).
+
 `clang-23-amd64.tsv`: clang 23.1.5's answers (the main host's, 2026-12-20, data/880/clang-23-amd64.tsv and the x's), at -O0 and
 -O2, recorded beside gcc's and never followed: of the 92 it keeps 25 at -O0, and differs from gcc's -O0 on 23 (doc/c/SPEC.md §7.8
-lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06; of the y's y08 to y13, y17 and y19 (and y14 at c23).
+lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06; of the y's y08 to y13, y17 and y19 (and y14 at c23); of the q's q01 to q03, q05, q10 and q12 to q14 (q08 an error).
 
 `c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns, and since
 queue 885 kept-obj-refs for the objects) to name `und`, `ug` or `h` exactly where gcc's -O0 column says kept, at -std=gnu23 and,

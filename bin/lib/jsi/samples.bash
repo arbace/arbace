@@ -39,7 +39,7 @@ jsi_samples_check() {
   [ -n "$only" ] && [ "$record" = record ] && { echo "jsi page: --samples --only records nothing" >&2; return 2; }
   tree=$(jscorp_root webgpu-samples) || return 1
   jsi_build
-  rm -rf "$work"; mkdir -p "$work/apps" "$work/build" "$work/runs" "$work/lists"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/apps" "$work/build" "$work/runs" "$work/lists"
   cd "$root"
   arbace_tool -m arbace.js.samples check "$tree" "$list" || { echo "jsi page: FAILED: $list is not held to the tree" >&2; return 1; }
   while IFS=$'\t' read -r nm frames; do

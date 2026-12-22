@@ -41,22 +41,6 @@
   '{bf16 16 f16 16 tf32 19 f32 32 f64 64 f80 80 f128 128 f8E5M2 8 f8E4M3 8 f8E4M3FN 8 f8E5M2FNUZ 8 f8E4M3FNUZ 8
     f8E4M3B11FNUZ 8 f8E3M4 8 f4E2M1FN 4 f6E2M3FN 6 f6E3M2FN 6 f8E8M0FNU 8})
 
-(defn resolve-type
-  "A type alias's use replaced by its value (the section's aliases read so far), else the type itself."
-  [st t]
-  (loop [t t n 0]
-    (if (and (= 'type-alias (head t)) (< n 32))
-      (if-let [v (.get (l/type-alias-values st) (second t))] (recur v (inc n)) t)
-      t)))
-
-(defn resolve-attr
-  "An attribute alias's use replaced by its value, else the attribute itself."
-  [st a]
-  (loop [a a n 0]
-    (if (and (= 'attr-alias (head a)) (< n 32))
-      (if-let [v (.get (l/attr-alias-values st) (second a))] (recur v (inc n)) a)
-      a)))
-
 (defn int-info
   "An integer type's [WIDTH KIND] (KIND :signless, :signed, :unsigned; `index` [64 :index], IndexType's internal storage
   width), else nil."
@@ -138,7 +122,7 @@
 (defn check-complex-element!
   "parseComplexType (TypeParser.cpp:146): the element a FloatType or an IntegerType, at the element's place `pos`."
   [st ^long pos t]
-  (when-let [k (type-kind (resolve-type st t))]
+  (when-let [k (type-kind (l/resolve-type-alias st t))]
     (when-not (#{:int :float} k) (fail! st "invalid element type for complex" pos))))
 
 (defn check-memref-element!
@@ -146,7 +130,7 @@
   `pos`: an integer, index or float type, a complex, memref or vector type, or a type with MemRefElementTypeInterface (a
   dialect's: not judged)."
   [st ^long pos t]
-  (when-let [k (type-kind (resolve-type st t))]
+  (when-let [k (type-kind (l/resolve-type-alias st t))]
     (when (#{:tensor :tuple :fn :none :token} k) (fail! st "invalid memref element type" pos))))
 
 (defn- attr-role
@@ -154,7 +138,7 @@
   memref_layout), :supported (a memory space isSupportedMemorySpace takes: an integer, a string, a dictionary, a dialect's
   attribute), :unsupported (another builtin attribute), or nil (an alias with no value: not judged)."
   [st a]
-  (let [a (resolve-attr st a)]
+  (let [a (l/resolve-attr-alias st a)]
     (cond (or (string? a) (map? a) (true? a) (false? a) (number? a)) :supported
           (or (symbol? a) (vector? a)) :unsupported
           (not (seq? a)) nil
@@ -192,7 +176,7 @@
   [st ^long loc dims attrs]
   (let [roles (map #(attr-role st %) attrs)]
     (when-not (some nil? roles)
-      (let [layout (some (fn [[a r]] (when (= :layout r) (resolve-attr st a))) (map vector attrs roles))
+      (let [layout (some (fn [[a r]] (when (= :layout r) (l/resolve-attr-alias st a))) (map vector attrs roles))
             space (some (fn [r] (when (#{:supported :unsupported} r) r)) roles)
             rank (when (vector? dims) (count dims))]
         (when rank
@@ -209,7 +193,7 @@
   "parseTensorType (TypeParser.cpp:440): TensorType::isValidElementType (BuiltinTypes.cpp:433), at the element's place
   `pos`: a complex, float, integer, index, opaque or vector type, or a dialect's type."
   [st ^long pos t]
-  (when-let [k (type-kind (resolve-type st t))]
+  (when-let [k (type-kind (l/resolve-type-alias st t))]
     (when (#{:tensor :memref :tuple :fn :none :token} k) (fail! st "invalid tensor element type" pos))))
 
 (defn check-vector!
@@ -217,7 +201,7 @@
   check of the element parameter (Builtin_VectorTypeElementType, AnyTypeOf<[VectorElementTypeInterface]>: the integer,
   index and float types, a dialect's type not judged), then VectorType::verify's sizes (BuiltinTypes.cpp:349)."
   [st ^long loc dims t]
-  (when-let [k (type-kind (resolve-type st t))]
+  (when-let [k (type-kind (l/resolve-type-alias st t))]
     (when-not (#{:int :index :float} k)
       (fail! st "failed to verify 'elementType': VectorElementTypeInterface instance" loc)))
   (let [shape (mapv #(if (vector? %) (first %) %) dims)]
@@ -231,7 +215,7 @@
   "parseDecOrHexAttr (AttributeParser.cpp:420-431) for the integer token `sp` at `pos` in the type `t`: a float type takes
   it through parseFloatFromIntegerLiteral; another type than an integer or index one refuses it."
   [st ^long pos neg ^String sp t]
-  (let [t (resolve-type st t) k (type-kind t)]
+  (let [t (l/resolve-type-alias st t) k (type-kind t)]
     (cond (= :float k) (float-from-int-literal! st pos neg sp t)
           (and k (not (#{:int :index} k))) (fail! st "integer literal not valid for specified type" pos))))
 
@@ -239,7 +223,7 @@
   "parseFloatAttr (AttributeParser.cpp:353): the float form `r`'s type a FloatType (the error at the current token, after the
   type); returns `r`."
   [st r]
-  (when-let [k (type-kind (resolve-type st (nth r 2 nil)))]
+  (when-let [k (type-kind (l/resolve-type-alias st (nth r 2 nil)))]
     (when-not (= :float k) (fail! st "floating point value not valid for specified type")))
   r)
 
@@ -264,7 +248,7 @@
   "Parser::parseElementsLiteralType's checks (AttributeParser.cpp:1146-1156) at the literal's keyword `loc`: a ShapedType
   with a static shape. Returns the resolved type when the elements' checks can follow (a builtin shaped type), else nil."
   [st ^long loc t]
-  (let [rt (resolve-type st t) k (type-kind rt)]
+  (let [rt (l/resolve-type-alias st t) k (type-kind rt)]
     (cond (nil? k) nil
           (not (#{:tensor :vector :memref} k)) (fail! st "elements literal must be a shaped type" loc)
           (not (static? rt)) (fail! st "elements literal type must have static shape" loc)
@@ -288,7 +272,7 @@
   "getDenseElementStorageWidth (BuiltinAttributes.cpp:459) of an element type: its dense bit size aligned to 8 (a complex
   type's twice its element's)."
   [st et]
-  (let [et (resolve-type st et)]
+  (let [et (l/resolve-type-alias st et)]
     (case (type-kind et)
       (:int :index) (let [w (long (first (int-info et)))] (* 8 (quot (+ w 7) 8)))
       :float (let [w (long (float-bits et))] (* 8 (quot (+ w 7) 8)))
@@ -319,7 +303,7 @@
   another type (getStringAttr: string tokens)."
   [st ^long loc ^long from ^long to lit t]
   (when t
-    (let [et0 (resolve-type st (nth t 2))
+    (let [et0 (l/resolve-type-alias st (nth t 2))
           ;; a type of another dialect (no IntegerType, IndexType, FloatType or ComplexType) takes string elements
           ek0 (or (type-kind et0) (when (and (seq? et0) (not= 'type-alias (first et0))) :other))
           hex (string? lit)]
@@ -336,7 +320,7 @@
             (when (and (not hex) (empty? xs) (pos? n))
               (fail! st (str "parsed zero elements, but type (" (quoted-type t) ") expected at least 1") loc))
             (let [cplx (= :complex ek0)
-                  et (if cplx (resolve-type st (second et0)) et0)
+                  et (if cplx (l/resolve-type-alias st (second et0)) et0)
                   ek (type-kind et)]
               (when cplx
                 (when (and (empty? shape) (pos? n) (not= 2 (count xs)))
@@ -368,7 +352,7 @@
   "parseDenseArrayAttr's element type (AttributeParser.cpp:924-933) at its place `pos`: an integer or float type (not
   index), its width a multiple of 8 unless i1. Returns the resolved type when the elements' checks can follow, else nil."
   [st ^long pos t]
-  (let [rt (resolve-type st t) k (type-kind rt)]
+  (let [rt (l/resolve-type-alias st t) k (type-kind rt)]
     (cond (nil? k) nil
           (not (#{:int :float} k)) (fail! st (str "expected integer or float type, got: " (quoted-type rt)) pos)
           (and (not= 'i1 rt) (not (zero? (rem (long (if (= :int k) (first (int-info rt)) (float-bits rt))) 8))))
@@ -404,7 +388,7 @@
 (defonce ^:private ^java.util.WeakHashMap distinct-ids (java.util.WeakHashMap.))
 
 (defn- canonical-attr [st a]
-  (let [a (resolve-attr st (if (nil? a) 'unit a))]
+  (let [a (l/resolve-attr-alias st (if (nil? a) 'unit a))]
     (cond (and (= 'int (head a)) (= 2 (count a))) (list 'int (second a) 'i64)
           (and (= 'float (head a)) (= 2 (count a))) (list 'float (second a) 'f64)
           :else a)))
@@ -426,7 +410,7 @@
   "parseDenseResourceElementsAttr (AttributeParser.cpp:1124-1128): the type a ShapedType, at `pos` (the keyword when the
   type was given, else the `:`)."
   [st ^long pos t]
-  (when-let [k (type-kind (resolve-type st t))]
+  (when-let [k (type-kind (l/resolve-type-alias st t))]
     (when-not (#{:tensor :vector :memref} k) (fail! st "`dense_resource` expected a shaped type" pos))))
 
 (defn check-sparse-literals!
@@ -457,8 +441,8 @@
 (defn check-tensor-encoding!
   "parseTensorType's verifyEncoding of the encoding `enc` of a tensor of `dims` and element type `elt`."
   [st dims elt enc]
-  (let [e (resolve-attr st enc)]
+  (let [e (l/resolve-attr-alias st enc)]
     (when (and (= 'dialect-attr (head e)) (map? (nth e 3 nil)))
       (when-let [f (.get tensor-encoding-verifiers [(nth e 1) (nth e 2)])]
-        (when-let [msg (f dims (resolve-type st elt) (nth e 3))]
+        (when-let [msg (f dims (l/resolve-type-alias st elt) (nth e 3))]
           (fail! st msg (l/tstart st)))))))

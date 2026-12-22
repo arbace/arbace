@@ -1,0 +1,163 @@
+;; The printers' nesting bound (doc/VENDOR-NOTES.md, hand change 41; queue 835, after-tag 64 and 65, and its review's
+;; fixes): run by bin/arbace-go's smoke test on the built executable. pr-str prints a list, vector, map, set and record
+;; nested to the bound byte for byte, and arbace.pprint/pprint a list, vector and set (a map breaks its lines, its text
+;; growing with the square of its depth: checked only under a small bound); one level more is refused by name (an
+;; ExceptionInfo whose data names the depth and the bound), and so is a form 1,000,000 deep of each path that recursed
+;; uncounted before the review (a meta's meta, a :tag's, a tagged literal's, a conditional's, a reader macro's), the
+;; process going on (an executable without the bound ends there with Go's fatal stack overflow, exit 2). A level is a
+;; form's (a meta's map one deeper than its object, an atom's map at the atom's, a map's entries none, a Java list
+;; handed from pprint to pr one), pprint at the bound takes seconds, and *out* is the stream it was after every refusal.
+;; The bound is the readers' (arbace.lang.LispReader/MAX_NEST), so every form the reader accepts prints. The last line:
+;; "print-nest: N passed, M failed".
+
+(require 'arbace.pprint)
+
+(def bound @#'arbace.core/print-max-nest)
+
+(def passed (atom 0))
+(def failed (atom 0))
+
+;; the stream the checks print on: a printer that left *out* bound after a refusal still shows its FAIL and the summary
+(def out0 *out*)
+
+(defn- check [ok what]
+  (swap! (if ok passed failed) inc)
+  (when-not ok (binding [*out* out0] (println "FAIL" what))))
+
+(check (= bound arbace.lang.LispReader/MAX_NEST) ["the printers' bound is the readers'"])
+
+(defn- nest [n open close inner] (str (apply str (repeat n open)) inner (apply str (repeat n close))))
+
+;; a record: printed as a map, a level
+(defrecord R [a])
+
+;; each shape: the form n levels deep, and its printed text
+(def shapes
+  {:list   [(fn [n] (reduce (fn [x _] (list x)) 1 (range n)))   (fn [n] (nest n "(" ")" "1"))]
+   :record [(fn [n] (reduce (fn [x _] (->R x)) 1 (range n)))    (fn [n] (nest n (str "#" (.getName R) "{:a ") "}" "1"))]
+   :vector [(fn [n] (reduce (fn [x _] [x]) 1 (range n)))        (fn [n] (nest n "[" "]" "1"))]
+   :map    [(fn [n] (reduce (fn [x _] {:a x}) 1 (range n)))     (fn [n] (nest n "{:a " "}" "1"))]
+   :set    [(fn [n] (reduce (fn [x _] #{x}) 1 (range n)))       (fn [n] (nest n "#{" "}" "1"))]})
+
+(defn- pp [x] (with-out-str (arbace.pprint/pprint x)))
+
+(defn- pp-code [x] (with-out-str (arbace.pprint/with-pprint-dispatch arbace.pprint/code-dispatch (arbace.pprint/pprint x))))
+
+(def printers
+  {:pr-str [pr-str "" "Printing" [:list :vector :map :set :record]]
+   :pprint [pp "\n" "Pretty printing" (if (<= bound 2000) [:list :vector :map :set :record] [:list :vector :set])]})
+
+(defn- attempt [f x]
+  (try [:printed (f x)] (catch Throwable t [:refused t])))
+
+(defn- refused-by-name? [[st t] what depth]
+  (and (= st :refused)
+       (= {:depth depth :max-nest bound} (ex-data t))
+       (= (str what " nests " depth " deep, past the printer's bound print-max-nest (" bound ")") (.getMessage ^Throwable t))))
+
+;; pprint breaks a map's lines: its text is checked with each run of white space one space
+(defn- flat [x] (if (string? x) (.trim (.replaceAll ^String x "\\s+" " ")) x))
+
+(doseq [[pname [f nl what ks]] (sort printers)
+        k ks
+        :let [[make text] (shapes k)]]
+  (if (and (= pname :pprint) (#{:map :record} k)) ; pprint prints a record as its map, as upstream's does
+    (check (= [:printed ((second (shapes :map)) bound)] (update (attempt f (make bound)) 1 flat))
+           [pname k "printed at the bound"])
+    (check (= [:printed (str (text bound) nl)] (attempt f (make bound))) [pname k "printed byte for byte at the bound"]))
+  (check (refused-by-name? (attempt f (make (inc bound))) what (inc bound)) [pname k "refused by name one level past"]))
+
+(check (refused-by-name? (attempt pp-code ((first (shapes :list)) (inc bound))) "Pretty printing" (inc bound))
+       [:pprint :code-dispatch "refused by name one level past"])
+
+;; a meta's map and a tagged object's map are levels as well; a meta one deeper than its object, as ^ reads
+(let [m ((first (shapes :map)) (dec bound))]
+  (check (= [:printed (str "^" ((second (shapes :map)) (dec bound)) " x")]
+            (attempt #(binding [*print-meta* true] (pr-str %)) (with-meta 'x m)))
+         [:pr-str "a meta's map at the bound"])
+  (check (refused-by-name? (attempt #(binding [*print-meta* true] (pr-str %)) (with-meta 'x {:a m})) "Printing" (inc bound))
+         [:pr-str "a meta's map refused one level past"]))
+;; an atom is not a level of its own, through pprint (pprint-ideref) as through pr (the review of 835, L1)
+(doseq [[pname [f _ what _]] (sort printers)]
+  (check (= :printed (first (attempt f (atom ((first (shapes :list)) (dec bound))))))
+         [pname "an atom's map at the bound"])
+  (check (refused-by-name? (attempt f (atom ((first (shapes :list)) bound))) what (inc bound)) [pname "an atom's map is a level"]))
+
+;; a Java list is a level, printed by pr also within pprint (dispatch.ae, pprint-simple-default), which refuses it
+(defn- around [n x] (reduce (fn [x _] (list x)) x (range n)))
+(doseq [[pname [f nl what _]] (sort printers)]
+  (check (= [:printed (str (nest (dec bound) "(" ")" "[1]") nl)] (attempt f (around (dec bound) (java.util.ArrayList. [1]))))
+         [pname "a Java list at the bound"])
+  (check (refused-by-name? (attempt f (around bound (java.util.ArrayList. [1]))) "Printing" (inc bound)) ; pr's refusal
+         [pname "a Java list refused one level past"]))
+
+;; a map's entries are its own level, whatever blocks pprint opens for them: a map at the bound inside lists
+(doseq [[pname [f _ what _]] (sort printers)]
+  (check (= [:printed (nest (dec bound) "(" ")" "{:a 1}")] (update (attempt f (around (dec bound) {:a 1})) 1 flat))
+         [pname "a map inside lists at the bound"]))
+
+;; the time pprint takes at the bound: seconds (pprint_base.ae's write-out a binding more a level)
+(let [x ((first (shapes :list)) bound)
+      t0 (System/nanoTime)
+      r (attempt pp x)
+      secs (/ (- (System/nanoTime) t0) 1e9)]
+  (check (and (= :printed (first r)) (< secs 60)) [:pprint "the bound's depth in under a minute" secs]))
+
+;; the paths that recurse outside print-sequential and the logical blocks (the review of 835, H1): a meta's meta, a
+;; :tag's, a tagged literal's and a reader conditional's form, a reader macro's (pprint writes 'x, @x, #'x, ~x without a
+;; block); each n levels deep
+(def chains
+  {:meta-of-meta [(fn [n] (reduce (fn [m _] (with-meta {:k 1} m)) {:z 1} (range (dec n)))) true]
+   :tag          [(fn [n] (reduce (fn [x _] (with-meta 'x {:tag x})) 'y (range n))) true]
+   :tagged       [(fn [n] (reduce (fn [x _] (tagged-literal 'foo x)) 1 (range n))) false]
+   :conditional  [(fn [n] (reduce (fn [x _] (reader-conditional x false)) 1 (range n))) false]
+   :quote        [(fn [n] (reduce (fn [x _] (list 'quote x)) 1 (range n))) false]
+   :deref        [(fn [n] (reduce (fn [x _] (list 'arbace.core/deref x)) 1 (range n))) false]
+   :var          [(fn [n] (reduce (fn [x _] (list 'var x)) 'x (range n))) false]
+   :unquote      [(fn [n] (reduce (fn [x _] (list 'arbace.core/unquote x)) 1 (range n))) false]})
+
+(defn- with-meta-printed [f meta?] (if meta? #(binding [*print-meta* true] (f %)) f))
+
+;; pprint prints a :tag, a tagged literal and a conditional with pr, which refuses them
+(def chain-refuser {:pr-str {} :pprint {:tag "Printing" :tagged "Printing" :conditional "Printing"}})
+
+(doseq [[pname [f _ what _]] (sort printers)
+        [k [make meta?]] (sort chains)
+        :let [g (with-meta-printed f meta?) what (get-in chain-refuser [pname k] what)]]
+  (when (= pname :pr-str)
+    (check (= :printed (first (attempt g (make bound)))) [pname k "prints at the bound"]))
+  (check (refused-by-name? (attempt g (make (inc bound))) what (inc bound)) [pname k "refused by name one level past"])
+  (check (refused-by-name? (attempt g (make 1000000)) what (inc bound)) [pname k "1,000,000 deep refused by name"]))
+
+;; a dispatch of the caller's that recurses through write-out without a block is stopped by write-out's backstop, the
+;; bound and one (a leaf's level)
+(defn- pp-own [x]
+  (with-out-str
+    (arbace.pprint/with-pprint-dispatch
+      (fn own [x] (if (seq? x) (do (.write ^java.io.Writer *out* "<") (arbace.pprint/write-out (first x))) (pr x)))
+      (arbace.pprint/pprint x))))
+(check (= :printed (first (attempt pp-own ((first (shapes :list)) bound))))
+       [:pprint "a dispatch of the caller's at the bound"])
+(check (refused-by-name? (attempt pp-own ((first (shapes :list)) 1000000)) "Pretty printing" (+ bound 2))
+       [:pprint "a dispatch of the caller's, 1,000,000 deep, stopped by name"])
+
+;; *print-level* still cuts where it did
+(check (= "((#))" (binding [*print-level* 2] (pr-str '(((1)))))) [:pr-str "*print-level*"])
+(check (= "((#))\n" (binding [*print-level* 2] (pp '(((1)))))) [:pprint "*print-level*"])
+
+(let [huge ((first (shapes :list)) 1000000)]
+  (doseq [[pname [f _ what _]] (sort printers)]
+    (check (refused-by-name? (attempt f huge) what (inc bound)) [pname "1,000,000 deep refused by name"])))
+
+;; the count is per thread (a binding frame, which a future conveys) and comes back after a refusal
+(check (= [:printed ((second (shapes :list)) bound)] (attempt deref (future (pr-str ((first (shapes :list)) bound)))))
+       [:pr-str "the bound's depth on another thread"])
+(check (= [:printed (str ((second (shapes :list)) bound) "\n")] (attempt pp ((first (shapes :list)) bound)))
+       [:pprint "the bound's depth prints again after a refusal"])
+(check (= [:printed ((second (shapes :list)) bound)] (attempt pr-str ((first (shapes :list)) bound)))
+       [:pr-str "the bound's depth prints again after a refusal"])
+(check (identical? *out* out0) ["*out* is the stream it was, after every refusal"])
+
+(binding [*out* out0] (println (str "print-nest: " @passed " passed, " @failed " failed")))
+(shutdown-agents) ; the future's pool would hold the process a minute
+
