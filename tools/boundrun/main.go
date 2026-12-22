@@ -1048,6 +1048,7 @@ func runCross(path, mode, facts string, controls bool) int {
 // runSide runs the program's Scheme side: its lowered unit on CR7's evaluator (coreScheme), else its forms on si's evaluator,
 // each counted in siForms; the program's status (70: the driver's own failure, 72: CR7's trap).
 func runSide(text, root string, coreScheme bool, siForms *int) int {
+	leftElsewhere("scheme", coreScheme && schemeCompiled() != nil)
 	if run := schemeCompiled(); coreScheme && run != nil {
 		// its compiled package on si's machine, as the compiled program's main runs it (doc/core/SPEC.md §36.22)
 		scm.CommandLine = []string{"cross"}
@@ -1066,6 +1067,13 @@ func runSide(text, root string, coreScheme bool, siForms *int) int {
 				}
 			}()
 			st = scm.Report(func() { run(m) })
+			if os.Getenv("CORE_BOUND_CONTROL") == "main-twice" {
+				// the review's F7: the side's package runs once; its Main called again, on another machine, is refused by name
+				func() {
+					defer func() { fmt.Fprintf(os.Stderr, "boundrun: main-twice: %v\n", recover()) }()
+					run(scm.NewM())
+				}()
+			}
 			if scm.AtExit != nil {
 				scm.AtExit()
 			}

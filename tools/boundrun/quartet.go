@@ -77,6 +77,7 @@ func (q *quartet) initPy(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
+	leftElsewhere("py", core && pyCompiled())
 	if core && !pyCompiled() {
 		if err := corepy.Register(string(ir), []byte(unitOf(q.text, ":python")), "quartet"); err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)

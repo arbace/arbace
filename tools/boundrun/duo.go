@@ -78,6 +78,7 @@ func (d *duo) initOCaml(core bool) (st int) {
 		return 70
 	}
 	var code *oi.Code
+	leftElsewhere("ocaml", core && ocamlCompiled())
 	if core && ocamlCompiled() {
 		code, err = coreocaml.Compiled(p, u)
 	} else if core {

@@ -24406,12 +24406,16 @@ code between two calls was produced:
   §32.5) holds the same frames and the same wind.
 - **Handles and cycles.** One collector still sees every edge (§36.4): a compiled closure keeps what it captures in an environment
   frame (Scheme, MC-8 (a)), in Go variables of a Go closure (OCaml, `:direct`) or in cells (Python), each an ordinary pointer from
-  the closure. What a compiled package keeps in its own variables (constants, primitives, locations; §32.2's `memo!`) holds no
-  value made at run time, so it is no root of a crossed function or a handle. A handle held only by a compiled closure is held as
+  the closure. What a compiled package keeps in its own variables (constants, primitives, locations; §32.2's `memo!`) is no
+  root of a crossed function or a handle: constants are made at its init; Scheme's primitives and locations are bound by its
+  `setup(m)` when the side runs (CR8-C2, `*late*`), machine m's own (its import primitives, its globals' cells), never a value
+  that crossed. (Corrected by the review's F7: the first text said "made before the program runs", which `*late*` is not.) So the
+  package serves one machine: its `Main` runs once and refuses a second call by name (a second machine would rebind the
+  first's primitives under its running code). A handle held only by a compiled closure is held as
   long as that closure is reachable, and its cell by the table until its drop (§36.3).
   **The rule for a target** (main's review of the design, 2026-12-22): a compiled world needs no collector's check of its own when
   its machine has no root but Go's, so that every reference a compiled closure's code names is a Go pointer Go's collector follows,
-  and when its package variables hold only what is made before the program runs. Scheme, OCaml and Python meet it. **Its exception
+  and when its package variables hold no value that crossed (constants, and the one machine's primitives and locations). Scheme, OCaml and Python meet it. **Its exception
   by name: Haskell.** hsi has roots of its own (its constant applicative forms, reset past a floor; the scheduler's threads, judged
   blocked by the globals their code names), so a reference named only by a compiled closure's code is lost to hsi though Go still
   sees it (§32.32, the review's finding); Haskell as a compiled world at the boundary needs its compiler's own check (`check-refs`),
@@ -24441,8 +24445,9 @@ code between two calls was produced:
 `*scm.Closure` whose clause bodies are compiled `scm.Node`s, a compiled OCaml function an `oi` closure, a compiled Python function a
 function object whose code has its native function. The machine enters it as any other. To know that it did, a unit compiled for a
 boundary counts its functions (CR8-C5): each closure clause (Scheme) or Go function of a closure (OCaml) marks its entry in the
-package's `Entered`, a slice of one flag a function; Python's code objects are counted as §32.20's runs count them (`corepy.Logged`,
-the log's `ran` lines), its frames left to pyi's loop by `corepy.Left`.
+package's `Entered`, a slice of one flag a function; Python's code objects each count their first run (`corepy.Counted`, read by
+`corepy.Ran`; as built, no per-function log: §32.20's `ran` lines are pycore's, whose Main opens `CORE_PYTHON_LOG`'s file, and the
+boundary's executable has none, the review's F5), its frames left to pyi's loop by `corepy.Left`.
 
 **Left to the evaluator, by name and counted.** A side whose unit the compiler refuses is left whole to its evaluator, its
 refusal printed by the build and named in the run's facts (`scheme refused: MESSAGE: the lowered unit on CR7's evaluator`); there is
@@ -24471,8 +24476,10 @@ old number cannot hide.
 - *the count's own mutant*: a compiled side silently not entered (`CORE_BOUND_CONTROL=skip-SIDE`: the side's unit run on its
   evaluator inside the compiled executable, the facts unchanged): every row equal, so only the count can fail it;
 - *a trap that passes a compiled frame*: the compiler's own faults about extents, `wind-plain` (Scheme: a wind's thunks called in
-  turn, no entry in the wind list) and `no-exit` (OCaml), put into the program's compiled sides: the rows where a boundary trap or an
-  error crosses a compiled `dynamic-wind` or `try` must differ;
+  turn, no entry in the wind list), `try-tail` (OCaml: a call in a `try`'s body made a tail call, so its handler is gone when it
+  raises) and `no-exit` (OCaml: a static exit out of a `try`'s body not made after it), put into the program's compiled sides: the
+  rows where a boundary trap or an error crosses a compiled `dynamic-wind` or `try`, or a value leaves a `try` by a static exit,
+  must differ;
 - *a handle held only by a compiled closure*: the runtime controls `cycle-collected`, `cycle-held` and `cycle-dropped` run on the
   compiled sides (`make_held`'s closure is the one holder of its own handle's object); and a compiler fault that makes a compiled
   package a root of its closures (`keep-closures`: every closure kept in a package variable), which `cycle-collected` and
@@ -24555,8 +24562,9 @@ no new program, nothing the expectations judge changes. (b) A program of its own
 - **boundrun's mode `compiled`** (`tools/boundrun/compiled.go`): the core run with `compiledNow` set; `runSide` runs Scheme's `Main` on a
   new `scm.M` (traps as the evaluator's, status 72), `initOCaml` takes the code from `coreocaml.Compiled`, `initPy` registers no
   evaluator (pyi attaches the package's natives to the IR text). The facts say which machine ran each side and give a line a side,
-  `count SIDE RAN TOTAL ELSEWHERE` (ELSEWHERE: Python's entries left to pyi's loop, `corepy.Left`; Scheme's and OCaml's units have no
-  fallback inside them). The executable of the core run has no compiled sides and refuses the mode.
+  `count SIDE RAN TOTAL ELSEWHERE` (ELSEWHERE computed for every side, the review's F4: a side's unit run on its evaluator or reference
+  machine 1 (a refused side, skip-SIDE, a fallback), Scheme's forms si's compiler compiled, Python's entries left to pyi's loop,
+  `corepy.Left`). The executable of the core run has no compiled sides and refuses the mode.
 - **The judge** (`bin/core-kernel bound-sample compiled`, 2026-12-22 15:13:48 to 15:14:14 UTC, 26 s with every build kept, rc 0):
   duo 58 lines, status 255; trio 65 lines, status 255; quartet 94 lines, status 3; each its expectation's standard output, standard
   error and refused kinds (`escape depth error reentry`), 0 fallbacks, no handle live. The counts, each the record's
@@ -24592,9 +24600,41 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   packages by name, so the move needed nothing of it.
 - **The step** (after main's core-steps-1222, §37): `core-bound-compiled`, `:full`, `:needs [core-bound]`, `bound-sample compiled`,
   its inputs core-bound's (whose build it links) with `bin/build-go` and `bin/lib/build-go/`; its controls waived as the verb's own
-  (the count's three and the three mutants), §37.1's row. core-bound names quartet with the other worlds (CS3, P5: `bound_worlds`
+  (the count's three, the mutants and the controls of the fix round below), §37.1's row. core-bound names quartet with the other worlds (CS3, P5: `bound_worlds`
   gains quartet, whose .expect cr8-py-1222 added) and its inputs gain what quartet's build hashes (coreunits, corepy, pyi's runtime
   and python-build's key).
+- **The review's fix round** (a reviewer other than the author, at e01b56171; all built, 2026-12-22):
+  - F1: the compiled build's key and core-bound-compiled's inputs missed what the targets load (`arbace/scheme/aot.ae`, which
+    `:tools` leaves out, `arbace/python/ir.ae`, `arbace/kernel.ae`, `munits`). Both now read one list, test/gate/steps.edn's group
+    `:managedc` (bound-build takes it from that line, `--compiler-key [DIR]`); bound-sample compiled holds it to the closure that
+    stage 0 loads for managedc.scheme, .ocaml and .python (27 files; a list without aot.ae fails), and plants a change in a copy of
+    aot.ae, which must move the key.
+  - F2: CR8-C4 was built as (b) (a refused Scheme or OCaml side ended the build). Now (a), as decided: a side the compiler refuses
+    (its verb's status 3) is left to its evaluator, its reason in the generated file, named in the facts' machine line and counted
+    `count SIDE 0 0 ELSEWHERE refused`; the record names such a side `:refused`, and a refusal it does not name fails. The control
+    `refuse-side` (managedc.scheme's `bound` refusing every Scheme side): each program as its expectation, its Scheme side on CR7's
+    evaluator by name, found by the record.
+  - F3: no OCaml side left a `try` by a static exit, so the compiled `try`'s exit mark was never made and `no-exit` was never
+    found: the construct was missing from the programs, not only the mutant's row. duo.ml's `guard` is now `match f () with v -> v
+    | exception ...` (a staticcatch around the try, its value case reached by a static exit; the compiled unit's `if t121 == 1
+    { break l116 }`), and duo.scm gains a row of a value through it (`ml_guard` of `x * x` at 7: 49; duo's Scheme 41 of 44). `no-exit`
+    is back among the sample's mutants and found (duo's row 49 missing). The reviewer's `tail-push` (a frame pushed before each
+    Scheme tail call) changes code no row of the boundary finds: no side of these programs runs a deep tail loop within Scheme, and a
+    crossing is never a tail call (§36.7), so it shows only as memory; it is the compiler's own fault, found by
+    core-managed-compile-sample's 10^7-turn tail loop under a 2 GiB bound (§32.9), which this step does not repeat. `lose-value`,
+    `drop-env` and `reuse-frame` change no line of these programs' generated code.
+  - F4: ELSEWHERE is computed for every side (above), so a skip, a fallback or a refused side shows there (`scheme 0 of 44
+    compiled, 1 elsewhere`).
+  - F5: `corepy.Counted` no longer wraps `Logged`: the boundary's executable opens no `CORE_PYTHON_LOG` file, so what ran is Ran's
+    count alone (§36.22 corrected).
+  - F6: each skip control must differ on its own side alone; its own control, a record wrong for OCaml alone, differs on OCaml's
+    side and not on Scheme's.
+  - F7: the package variables' text corrected (§36.22's paragraph on the collector and the rule for a target); a Scheme side's `Main` runs once and refuses a
+    second call by name (`mainRan`), the control `main-twice`.
+  - The proof (16:50:27 to 16:52:43 UTC, rc 1 for one control's own pattern, fixed; `bound-sample compiled` again 16:52:53 to 16:53:12,
+    rc 0): `bin/core-kernel bound` 93 judged, 0 failed; duo (59 lines now), trio and quartet core and composed as their
+    expectations; compiled: duo Scheme 41 of 44, OCaml 44 of 47; trio 21 of 25, 15 of 19; quartet 25 of 27, 25 of 28, Python 43 of 75;
+    0 elsewhere; every control above found.
 - **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; amd64, not run.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)

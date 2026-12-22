@@ -41,7 +41,7 @@
 #   compiled duo, trio and quartet with their managed sides compiled (§36.22; bin/core-kernel bound-build --compiled): each its
 #           expectation's, its runtime controls on compiled closures, a line a side of the functions that ran compiled held to
 #           test/core/bound/compiled.edn; the count's own control (skip-SIDE: a compiled side silently not entered) and three of
-#           the compiler's faults in every side (wind-plain, try-tail, keep-closures), each found; a side refused (refuse-side) left
+#           the compiler's faults in every side (wind-plain, try-tail, no-exit, keep-closures), each found; a side refused (refuse-side) left
 #           to its evaluator by name and found by the record; the compiler's list (:managedc) against its closure and the key
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
 # Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet|compiled]...   (default bzip2, mixed and sources;
@@ -288,19 +288,21 @@ for p in "${parts[@]}"; do
       cexpected() { cmp -s "$cw/$1.out" "$cw/expect.out" && cmp -s "$cw/$1.err" "$cw/expect.err" \
                     && [ "$(cat "$cw/$1.status")" = "$(cat "$cw/expect.status")" ] && [ "$(cfact "$1" refused)" = "$(cat "$cw/expect.refused")" ]; }
       # NAME PROGRAM: the counts against the record, a word a side ("scheme 40/43" or "scheme 0/43 (recorded 40)"); its status 1 when one is not the record's
-      ccount() { local nm=$1 pg=$2 side want got line out="" st=0
+      ccount() { local nm=$1 pg=$2 rec=${3:-$rec} side want got line out="" st=0
         for side in scheme ocaml py; do
           line=$(cfact "$nm" "count $side") ; [ -n "$line" ] || continue
           want=$(sed -n "s/.*:$pg .*:$side \[\([0-9]*\) \([0-9]*\)\].*/\1 \2 0/p" "$rec")
           [ -n "$want" ] || ! grep -q ":$pg .*:$side :refused" "$rec" || want=refused
           got=$line
-          if [ "$got" = refused ]; then out+="$side refused by the compiler, on its evaluator$([ "$want" = refused ] || echo " (the record: ${want:-none})"); "
+          if [[ $got == *" refused" ]]; then out+="$side refused by the compiler, on its evaluator, $(echo "$got" | cut -d' ' -f3) elsewhere$([ "$want" = refused ] || echo " (the record: ${want:-none})"); "
             [ "$want" = refused ] || st=1
           elif [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
           else out+="$side $(echo "$got" | cut -d' ' -f1) of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere (the record: ${want:-none}); "; st=1; fi
         done
         [ -z "$(cfact "$nm" "count js")" ] || out+="js on corejs's evaluator (no target yet)"
         echo "${out%; }"; return $st; }
+      # OUT: the sides ccount found not the record's, a word each (the review's F6: a control names its own side)
+      cdiffer() { echo "$1" | tr ';' '\n' | grep '(the record: ' | sed 's/^ //' | cut -d' ' -f1 | tr '\n' ' ' | sed 's/ $//'; }
       x=$out/compiled/boundrun
       for pg in duo trio quartet; do
         cw=$out/compiled-runs/$pg; rm -rf "$cw"; mkdir -p "$cw"
@@ -319,13 +321,27 @@ for p in "${parts[@]}"; do
         sides="scheme ocaml"; [ $pg = quartet ] && sides="scheme ocaml py"
         for sd in $sides; do
           crun "$x" "skip-$sd" $pg CORE_BOUND_CONTROL=skip-$sd
-          if c=$(ccount "skip-$sd" $pg); then bad "control skip-$sd: not found by the count ($c)"
-          else ok "control skip-$sd: found by the count alone (rows $(cexpected "skip-$sd" && echo "as $pg.expect's" || echo OTHER)): $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"; fi
+          c=$(ccount "skip-$sd" $pg)
+          if [ "$(cdiffer "$c")" != "$sd" ]; then bad "control skip-$sd: not found by its own side's count (the sides that differ: $(cdiffer "$c"); $c)"
+          else ok "control skip-$sd: found by $sd's count alone (rows $(cexpected "skip-$sd" && echo "as $pg.expect's" || echo OTHER)): $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"; fi
         done
+        # the skip controls' own control (F6): under a record wrong for OCaml alone, the run compiled differs on OCaml's side, never
+        # on Scheme's, so a skip-scheme judged so would not pass
+        if [ $pg = duo ]; then
+          sed 's/:duo     {:scheme \[\([0-9]*\) \([0-9]*\)\] :ocaml \[\([0-9]*\) /:duo     {:scheme [\1 \2] :ocaml [9\3 /' "$rec" > "$cw/wrong-ocaml.edn"
+          c=$(ccount compiled duo "$cw/wrong-ocaml.edn")
+          if [ "$(cdiffer "$c")" = ocaml ]; then ok "control of the skip controls: a record wrong for OCaml alone differs on OCaml's side alone ($(cdiffer "$c")), not on Scheme's"
+          else bad "control of the skip controls: a record wrong for OCaml gave the sides '$(cdiffer "$c")' ($c)"; fi
+          # Main runs once (F7): called again on another machine, it is refused by name
+          crun "$x" main-twice $pg CORE_BOUND_CONTROL=main-twice
+          if grep -q "main-twice: managedc: a boundary's Scheme side runs once: Main called again" "$cw/main-twice.err"; then
+            ok "control main-twice: the Scheme side's Main called again is refused by name ($(grep -m1 main-twice: "$cw/main-twice.err" | sed 's/^boundrun: main-twice: //' | cut -c1-90))"
+          else bad "control main-twice: a second Main not refused: $(grep -m1 main-twice "$cw/main-twice.err")"; fi
+        fi
       done
       # the compiler's own faults put into every compiled side (MANAGEDC_MUTANT): a trap or an error that passes a compiled extent
-      # (wind-plain: Scheme's dynamic-wind; try-tail: OCaml's try), a compiled closure a package's root (keep-closures: the cycles)
-      for mt in wind-plain try-tail keep-closures; do
+      # (wind-plain: Scheme's dynamic-wind; try-tail: OCaml's try; no-exit: a static exit out of a try, duo's guard), a compiled closure a package's root (keep-closures: the cycles)
+      for mt in wind-plain try-tail no-exit keep-closures; do
         MANAGEDC_MUTANT=$mt "$root/bin/lib/core/bound-build" --compiled --ensure > "$out/compiled-runs/$mt.build.log" 2>&1 \
           || { bad "mutant $mt: not built: $(tail -1 "$out/compiled-runs/$mt.build.log")"; continue; }
         found=""
@@ -347,8 +363,8 @@ for p in "${parts[@]}"; do
           cw=$out/compiled-runs/$pg
           crun "$out/compiled-$mt/boundrun" "$mt" $pg
           c=$(ccount "$mt" $pg); cst=$?
-          if cexpected "$mt" && [ "$(cfact "$mt" "count scheme")" = refused ] && cfact "$mt" scheme | grep -q 'the compiler refused it: the control refuse-side' \
-               && [ $cst = 1 ] && echo "$c" | grep -q "scheme refused by the compiler, on its evaluator (the record: " \
+          if cexpected "$mt" && [[ $(cfact "$mt" "count scheme") == "0 0 "[1-9]*" refused" ]] && cfact "$mt" scheme | grep -q 'the compiler refused it: the control refuse-side' \
+               && [ $cst = 1 ] && echo "$c" | grep -q "scheme refused by the compiler, on its evaluator, [1-9][0-9]* elsewhere (the record: " \
                && echo "$c" | grep -q "ocaml [0-9]* of [0-9]* compiled, 0 elsewhere"; then
             ok "control $mt: $pg as $pg.expect's, its Scheme side on CR7's evaluator by name ($(cfact "$mt" scheme | sed 's/ (the compiler.*//')), found by the record: $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"
           else bad "control $mt: $pg: status $(cat "$cw/$mt.status"), scheme $(cfact "$mt" scheme), count $(cfact "$mt" "count scheme"); $c"; fi

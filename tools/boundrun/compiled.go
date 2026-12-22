@@ -35,7 +35,17 @@ var (
 	compiledNow *compiledSide
 	// pyCodes is the Python side's code objects (its IR's), counted when it is read
 	pyCodes int
+	// elsewhere is, a side, what of it ran on another machine than its compiled package in the mode compiled (the review's F4): its
+	// unit on its evaluator or reference machine (a refused side, skip-SIDE, a fallback) 1, and Scheme's forms si's compiler compiled
+	elsewhere = map[string]int{}
 )
+
+// leftElsewhere counts side's unit run elsewhere when the program runs compiled and compiledHere is false.
+func leftElsewhere(side string, compiledHere bool) {
+	if compiledNow != nil && !compiledHere {
+		elsewhere[side]++
+	}
+}
 
 // skipCompiled is the count's own control (CORE_BOUND_CONTROL=skip-SIDE): the side's compiled package silently not entered, its
 // unit run on its evaluator in its place, the facts as if it had been.
@@ -77,8 +87,9 @@ func ranOf(fns []bool) int {
 
 // runProgram runs prog by run in mode; compiled is the core run with the compiled sides, its facts rewritten to say so and given the
 // counts: a line a side, "count SIDE RAN TOTAL ELSEWHERE" (the functions that ran compiled, those the unit has, the entries left
-// to another machine: Python's to pyi's loop), "count SIDE refused" for a side the compiler refused (left to its evaluator, its
-// machine's line naming the reason), "count js -" (no target).
+// to another machine: a unit run on its evaluator or reference machine 1, Scheme's forms si compiled, Python's entries left to pyi's
+// loop), "count SIDE 0 0 ELSEWHERE refused" for a side the compiler refused (left to its evaluator, its machine's line naming the
+// reason), "count js -" (no target).
 func runProgram(prog, path, mode, facts string, controls bool, run func(path, mode, facts string, controls bool) int) int {
 	if mode != "compiled" {
 		return run(path, mode, facts, controls)
@@ -89,7 +100,9 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 		return 2
 	}
 	compiledNow = cs
+	compiles0 := scm.Compiles
 	st := run(path, "core", facts, controls)
+	elsewhere["scheme"] += scm.Compiles - compiles0
 	if facts != "" {
 		raw, err := os.ReadFile(facts)
 		if err == nil {
@@ -99,17 +112,17 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 				line := "\n" + name + " the lowered unit on " + evaluator + "\n"
 				if why := cs.refused[name]; why != "" {
 					t = strings.Replace(t, line, "\n"+name+" the lowered unit on "+evaluator+" (the compiler refused it: "+why+")\n", 1)
-					t += "count " + name + " refused\n"
+					t += fmt.Sprintf("count %s 0 0 %d refused\n", name, elsewhere[name])
 					return
 				}
 				t = strings.Replace(t, line, "\n"+name+" "+compiled+"\n", 1)
 				t += "count " + name + " " + count() + "\n"
 			}
 			side("scheme", "CR7's evaluator", "the compiled unit on si's machine", func() string {
-				return fmt.Sprintf("%d %d 0", ranOf(cs.schemeFns), len(cs.schemeFns))
+				return fmt.Sprintf("%d %d %d", ranOf(cs.schemeFns), len(cs.schemeFns), elsewhere["scheme"])
 			})
 			side("ocaml", "CR11's evaluator", "the compiled unit on oi's machine", func() string {
-				return fmt.Sprintf("%d %d 0", ranOf(cs.ocamlFns), len(cs.ocamlFns))
+				return fmt.Sprintf("%d %d %d", ranOf(cs.ocamlFns), len(cs.ocamlFns), elsewhere["ocaml"])
 			})
 			t = strings.Replace(t, "\njs the lowered unit on corejs's evaluator\n", "\njs the lowered unit on corejs's evaluator (no target yet: mc-js-1222)\n", 1)
 			if prog != "duo" {
@@ -117,7 +130,7 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 			}
 			if prog == "quartet" {
 				side("py", "corepy's evaluator", "the compiled module on pyi's machine", func() string {
-					return fmt.Sprintf("%d %d %d", corepy.Ran(), pyCodes, corepy.Left())
+					return fmt.Sprintf("%d %d %d", corepy.Ran(), pyCodes, int(corepy.Left())+elsewhere["py"])
 				})
 			}
 			os.WriteFile(facts, []byte(t), 0o644)
