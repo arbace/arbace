@@ -929,3 +929,13 @@ arm64, threads, signals and binary128. Two non-author reviews. The first (the ex
 outcome, 336,923 with the fence left out; gcc 15.2.0's own run on x86-64 agrees. Decisions CR12-P99 and CS-atomics-1 to 4 are built as recommended, not ruled. Known and not cured: C++'s and Rust's lowered C still makes
 atomics plain by macros (a decision for the user); `volatile` has no mark in the core (c-volatile-1222 follows). Owed at the final head: native-exe-sample whole on amd64 (77 rows), C's dg and run corpora (arbace.c.check: the alignment and the
 conditional's type).
+
+## 2026-12-22 15:30 UTC: core-steps-1222 lands
+
+core-steps-1222 (59ce4c88a; doc/core/SPEC.md §37; queue 509): the core's checks are steps of the gate, 30 of them in the tiers --full and --weekly, each with its inputs, memory, hosts and controls. The non-author review found that five steps
+could pass without judging anything (a crash before the first row, a missing record, a table kept from an earlier run) and that eight declared fewer inputs than their drivers read, so that a change would not have run them again.
+All cured, each with a planted control (test/gate/core-cures-test.bash, 42 checks), and a data test now holds every literal path a core step's driver names to the step's inputs (test/gate/core-inputs-test.bash): it found
+seven more. The core's Haskell images had been written into hsi's own directory; they have one of their own now. core-wasm and core-kernel-flat fail until their records (wasm-results.edn, flat-results.edn) are made, which the final head's run does.
+Seven samples are proposed for the essential tier (core-steps-essential-r2-1222; CLAUDE.md's list would name them): the user's decision, so they stay in --full. The crops' older steps have the same shapes in
+places; fail-open-1222 cures them.
+The entry of c-atomics-1222 above names doc/core/BACKEND-PILOT.md §30 for the executables; it is §29 (§30 is the register allocator's).
