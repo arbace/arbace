@@ -1075,9 +1075,13 @@ worktrees_list() {
 # gate_cache_cap: the table's cheap rules before a step, at most every GATE_CACHE_CAP_EVERY seconds (300) and by one step at a
 # time (flock -n: a concurrent step skips it): Go's build cache held to its size between the night's builds, not a 90-minute wipe
 gate_cache_cap() {
-  local st=$logs/cache-cap.at now
+  local st=$logs/cache-cap.at now last
   now=$(date +%s)
-  [ $(( now - $(cat "$st" 2>"$logs/count.err" || echo 0) )) -ge "${GATE_CACHE_CAP_EVERY:-300}" ] || return 0
+  # an empty or non-numeric cache-cap.at (a concurrent writer's echo > truncates before it writes, GG5's fourth run) reads as 0:
+  # the step goes on to flock -n, which a writer holding the lock refuses
+  last=$(cat "$st" 2>"$logs/count.err" || echo 0)
+  case $last in ''|*[!0-9]*) last=0 ;; esac
+  [ $(( now - last )) -ge "${GATE_CACHE_CAP_EVERY:-300}" ] || return 0
   { flock -n 9 || return 0; echo "$now" > "$st"; caches_prune "" cheap >> "$logs/cache-cap.log" 2>&1; } 9>>"$logs/cache-cap.lock"
 }
 
