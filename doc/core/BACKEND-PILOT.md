@@ -3671,7 +3671,7 @@ which POSIX allows, since the parent's frames are in the shared arena; `posix_sp
 
 `_Float128`'s operations, comparisons and conversions are routines of `c/exe/softfp.c`: C written for this from IEEE 754's rules, integers alone, raised once to
 `softfp.nodes` and compiled by the same templates into each program that needs them. crt's own
-bodies are no units of the core: they are Go over `math/big`. The five rounding and flag rules are the ones of
+bodies are no units of the core: they are Go over `math/big`. The rounding directions and the flags are those of
 the machine's own types, so `fesetround` and `fetestexcept` see one environment. Against gcc's own operations (libgcc's),
 300000 random operands in each of the four rounding directions: no difference in value or flags. The same file
 divides and multiplies wide integers for arm64 (20000 random pairs a width, against gcc: no difference), and converts between the x87's format and
@@ -3815,6 +3815,10 @@ Each rule failed first or has a mutant the run or the file's check catches (the 
 start; `no-red-zone`, `sig-keep`, `sj-mask`, `stub-skew` for handlers; `tls-shared`; `pack-skew`; `soft-env`; `file-refused`, `short-bss`,
 `entry-skew` for the finished file's check. On arm64 the fixtures found two faults as it was built: a handler's context read through X2, which
 arm64's kernel sets for `SA_SIGINFO` alone, and longjmp's value lost in its stack's bound.
+
+`native-exe-sample` at 2026-12-22 11:47 UTC: 52 rows in 27 minutes under heavy-lock, 3 failed. Two were refusals this branch had
+brought (`native-wret`, `qf`), since fixed and those programs built and run again at the commit; one row judged a timer's mutant by its status, which is the
+timer's, and now judges the part that differs. The part an arm64 host runs, here with qemu-aarch64 for the host: 14 rows, 1 failed, `thr`'s `processes` (§29.5).
 
 ### 29.10 What is next
 
