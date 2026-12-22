@@ -2643,14 +2643,17 @@ is refused.
 
 | dialect | a unit | its name |
 |---|---|---|
-| the flat dialect (CR2, §10) | one command, one top-level operation: a `core.func` (a declaration or a native), a `core.code`, a `mach.fetch`, a `flat.static` or `flat.static-at`, a `flat.static-alias`, a `flat.data`, a `unit.fn-alias`, a `unit.init`, the `unit.entry` (CR6-P2) | `[KIND & NAME]`: `[:fn "f"]`, `[:native "f"]`, `[:code "f"]`, `[:mcode "f"]`, `[:static N]`, `[:alias N]`, `[:data N OFFSET]`, `[:fnalias "f"]`, `[:init H]`, `[:entry]`; a function by its symbol, a static by its name as the node program writes it, an internal one by its symbol, `["internal" "name"]` (its node name `"[TU \"name\"]"`, TU its translation unit's number in the program, the link's: CR6-Q3 (b), §16.15), an anonymous static `["anon" H]` by its data, an undefined object `["at" K]` by its order, an initializer by its text (H, 16 hex digits of a SHA-256) (CR6-P3) |
+| the flat dialect (CR2, §10) | one command, one top-level operation: a `core.func` (a declaration or a native), a `core.code`, a `mach.fetch`, a `flat.static` or `flat.static-at`, a `flat.static-alias`, a `flat.data`, a `unit.fn-alias`, a `unit.init`, the `unit.entry` (CR6-P2) | `[KIND & NAME]`: `[:fn "f"]`, `[:native "f"]`, `[:code "f"]`, `[:mcode "f"]`, `[:static N]`, `[:alias N]`, `[:data N OFFSET]`, `[:fnalias "f"]`, `[:init H]`, `[:entry]`; a function by its symbol, a static by its name as the node program writes it, an internal one by its symbol, `["internal" "name"]` (its node name `"[TU \"name\"]"`, TU its translation unit's number in the program, the link's: CR6-Q3 (b), §16.15), an anonymous static `["anon" H]` by its data, an undefined object by its declaration's symbol, its unit `[:at NAME]` (`["at" "*"]` without one; CR6-Q-D13), an initializer by its text (H, 16 hex digits of a SHA-256) (CR6-P3); a name more than one function (or static) of the program has is ambiguous, and each one's units are named by the name and the hash of its units' forms, `[:code "bits" H]`, `[:static "internal" "xdigits" H]` (CR6-Q-D4 (b), §16.16) |
 | the program's link (flat) | `unit.link` | the program's name, `:source {:crop :c :link P}` |
 | the structured dialect (CR4a, §11) | a top-level operation: a `unit.tu` (a file: the main file or a header unit) or a `type.layout` (CR6-P5) | `[:tu N KIND KEY]` (the header unit's key or the file's namespace), `[:layout N]` |
 | the program's link (CR4a) | `unit.link` | `:source {:crop :c :link P}` |
 | a `.core` file | each `(core/unit H)` with the forms after it | its `:source`'s `:unit`, else its `:source` |
 | a crop's forms (`jdk/`, `tamago/`, musl's forms, any `.ae`) | a top-level form | `[HEAD NAME]` (`[defclass Foo]`, `[go/func F]`, `[ns arbace.x]`), `[HEAD]` when its second member is not an atom (CR6-P10) |
 
-A name met twice in a program or a file is taken again as `[NAME K]`, K its occurrence (2, 3, ...).
+A unit's name met twice in a program or a file is taken again as `[NAME K]`, K its occurrence (2, 3, ...). In a flat program
+identical units are one unit instead (two copies of one `static inline` function, held once, the link repeating it), and a
+name more than one function or static has is hashed, so that no unit's name holds the program's order (CR6-Q-D4 (b),
+§16.16); `[NAME K]` is left to two different units of one name and hash, none known.
 
 A program, a file or a translation unit is then a sequence of units: its text is the units' texts one after the other, each
 beginning with its `(core/unit H)` header (§2), and its encoded file has one unit section per unit. Units refer to each other
@@ -2687,11 +2690,15 @@ one a program) and gives its units, one a command in the program's order, and it
   `:fn` and `:to`, `unit.entry`'s `:fn` and `:start`) and a static's `:static` (`flat.static`, `flat.static-at`, `flat.data`,
   `flat.global`, `flat.static-alias`'s `:static` and `:of`) its name, not its index;
 - the link unit `(core/unit {:next-id 2 :source {:crop :c :link P}})` with one `(op [] unit.link [] :attrs {:fns [NAME ...]
-  :statics [NAME ...] :tus {NAME TU}} :id 1)`: the functions' names in index order from 0, the statics' from 1. It records the
+  :statics [NAME ...] :tus {INDEX TU} :picks {:f {INDEX [POSITION ...]} :s {INDEX [POSITION ...]}}} :id 1)`: the functions'
+  names in index order from 0, the statics' from 1, a name ambiguous when more than one index has it. It records the
   statics' numbering because the node program does not give statics their indices in its text's order (`at` commands come
-  late). `:tus` (CR6-Q3 (b), `unit` 14; left out when there is none) gives each internal static's translation unit's number:
-  its unit's `flat.static` holds `:name` its symbol, and the link gives it back its node name `"[TU \"name\"]"`, as
-  `link-commands` gives it to its lowered `static` command.
+  late). `:tus` (CR6-Q3 (b), `unit` 14, keyed by the static's index since `unit` 15; left out when there is none) gives each
+  internal static's translation unit's number: its unit's `flat.static` holds `:name` its symbol, and the link gives it back
+  its node name `"[TU \"name\"]"`, as `link-commands` gives it to its lowered `static` command. `:picks` (CR6-Q-D4 (b),
+  `unit` 15; left out when no name is ambiguous) gives, for each function or static of an ambiguous name, the positions (from
+  0, the program's commands' order) of the commands that name it: the units write the name alone, and the link gives each
+  its index. `:repeats {POSITION NAME}` (`unit` 15; left out when none) puts a unit held once back at its other positions.
 
 `link` is `split`'s inverse: the units in order, each name its index, each unit's ids after the ones before it, each command's
 location its line of `P.nodes`, the header `{:next-id N :source {:crop :c :nodes P}}`. **Linked, the units are the raised unit
@@ -3503,7 +3510,11 @@ CR6-Q2 (a), CR6-Q3 (b).**
   Built below.
 
 **CR6-Q1 as built** (`arbace/kernel.ae`: `indent-cap`, 16; `indent` writes `(min depth 16)` depths). A line deeper than depth
-16 is written at 32 columns; the reader ignores indentation, so the forms, the keys and the `.aeb` are what they were. Five
+16 is written at 32 columns; the reader ignores indentation, so the forms, the keys of forms (`unit-key`, the units' and the
+programs' `.aeb`s `program-aeb` and munits' `aeb` encode, no layer) and those `.aeb`s are what they were. **A text-encoded `.aeb`
+is not** (review 783's M1, corrected by queue 809; CR6-Q-D8, §16.16): `arbace.kernel.enc/encode-text` keeps each unit's layer,
+its text against `print-unit`'s, so a text the printer wrote before the cap now encodes with a layer (other bytes, other
+by-name keys), and an `.aeb` written from such a text before the cap prints back the capped text, not its own. Five
 committed texts held deeper lines and are reprinted, their lines' text after the indentation unchanged:
 `test/core/kernel/scheme-sample.core` (84 columns at its deepest; 52,133 bytes now 46,645), `c-sample.core` (48; 36,826 now
 35,742), `c-sample-units.core` (48; 38,086 now 37,002), `haskell_sample.core` (42; 46,676 now 46,446) and
@@ -3615,7 +3626,7 @@ measurement says the functions' `[NAME K]` keep most of libc's copies apart.
 - (c) ci's builder writes a static function's translation unit, as it does a static's (`[TU "name"]`), and the link keeps it
   as `:tus` here: every node program and its records move, and `[NAME K]` stays for one symbol's copies across translation
   units, the common case (`__syscall3` in every file of musl that makes a system call).
-- *Recommended: (b).*
+- *Recommended: (b).* **Ruled (b)** (the user, 2026-12-18); built in §16.16, the hash in the units' names alone (CR6-Q-D9).
 
 **DECISION CR6-Q-D5: `test/core/dialects.edn` append-only.** (a) **A version raised is appended inside its dialect's
 `:versions`, the old vector a prefix of the new** (the convention every branch follows), a form after the table refused by name
@@ -3639,6 +3650,151 @@ static), unchanged (`bound`: 18 judged, 0 failed).
 - the gate's steps on these paths (`bin/gate --plan` names them): the core's units and enc steps, and C's flat path's;
 - CR6-Q-D4 for the user.
 
+
+### 16.16 CR6-Q-D4 (b) built, and review 783's findings (queue 809, branch cr6-static-hash-809-1218 from d616e2668, this host: arm64, stage 0, light runs)
+
+**The ruling: CR6-Q-D4 (b)** (the user, 2026-12-18): a repeated static function is named by a hash of its code, so that a
+relink moves no unit. Review 783's findings are taken with it: M1 (the cap and a text-encoded `.aeb`: §16.15 corrected,
+CR6-Q-D8 below), L1 (a sample of one name in several translation units: `c-statics`) and L2 (a repeated internal static
+named as a repeated function is).
+
+**As built** (`arbace/kernel/units.ae`: `names`, `split`, `link-tables`, `resolver`, `in-order`, `link`, `unit-refs`,
+`link-commands`; `unit` 15):
+
+- **A name is ambiguous** when more than one function (or static) of the program has it: a function by its symbol, a static
+  by its name (an internal one `["internal" NAME]`, an anonymous one `["anon" H]` by its data, an undefined object by its
+  declaration's symbol, `["at" "*"]` when it has none). In musl's programs these are the `static inline` helpers defined in
+  every file that uses them (`__syscall3` 26 times in one program, `a_cas`, `__FLOAT_BITS`) and internal statics of one name.
+  A name one index has is written and named as before.
+- **The units write an ambiguous name as it is**, no index, translation unit or occurrence: `(core.call :fn "a_cas")`. A
+  command naming two statics of one name (two static locals clib's node programs both name `"anon"`) writes the second
+  `[NAME "#2"]`, in the order the command first names them.
+- **The link gives the indices back**: `unit.link`'s `:picks {:f {INDEX [POSITION ...]} :s {INDEX [POSITION ...]}}`, for each
+  function and static of an ambiguous name the positions (from 0, the commands' order) of the commands that name it
+  (`[POSITION K]` for a command's K-th). `link` and `link-commands` number each command's names through them.
+- **Each ambiguous function's or static's units are named by the name and H**, 16 hex digits of the SHA-256 of its units'
+  forms as written (sorted, its declaration's, code's, native's, data's): `[:fn "twice" H]`, `[:code "twice" H]`,
+  `[:static "internal" "xdigits" H]`. Two bodies of one name have two H; a changed body moves its function's units and no
+  unit naming it (the units name it by its name alone).
+- **Identical copies are one unit**: commands whose unit has one name and the same forms (every copy of `a_cas`, their
+  identical initializers) are held once, the first; the link's `:repeats {POSITION NAME}` puts the unit back at its other
+  positions (`in-order`). One name for two different units takes the later one's occurrence, `[BASE K]`: none is known (the
+  48 programs below have none).
+- `:tus` (CR6-Q3 (b)) is keyed by the static's index: an internal static's name may be ambiguous.
+- An undefined object's unit is `[:at NAME]`, NAME its declaration's symbol (`__init_array_start`), not `[:static "at" K]`
+  by its order: the node program declares every one (`(static 26 8 8 0 "__init_array_start")`, then `(at 26 0)`).
+- `link-commands` takes the units with their commands (`[units cmds link-unit]`): a repeated unit's command is lowered once.
+- **`unit` 15**: `unit.link`'s `:tus` keyed by index, `:picks` and `:repeats` (its `:doc` in `test/core/flat.edn`), appended
+  inside `:versions` (CR6-Q-D5 (a)). Every unit holding a `unit.*` operation moves with it, in every crop, as at 14.
+
+**The readers of the old `[NAME K]` shape**, each moved: `names` (no occurrence: the units' names of an index are as the
+units write them), `split`'s units' names (an occurrence only for one base of two different units), `link-tables` (a name
+to its index for the unambiguous names only; the ambiguous through `:picks`), `link`, `link-commands`, `unit-refs` (a unit's
+entity and references numbered by the link at each position, a repeated unit's references the union of its positions'),
+`program-aeb`, `judge-program`, `build` and `check-sample`; SPEC §16.8 and `unit.link`'s `:doc`. Not moved, as they do not
+read it: `arbace.kernel.bound` (its imports are `[:fn NAME]` units of external functions, unambiguous: `bound` 18 judged, 0
+failed, its `:decl-key`s unchanged), `split-top` (CR4a), `arbace.kernel.munits` (the managed units, their own naming),
+`go/arbace/coreflat` and `arbace.kernel.flatc` (the linked unit, indices).
+
+**The sample** (`test/core/kernel/c-statics/a.c` to `d.c`, built without musl in two orders, `c-statics.nodes` (a, b, c, d)
+and `c-statics-rev.nodes` (d, c, b, a), `CI_NO_MUSL=1 bin/ci nodes`; no host toolchain): three internal `xdigits`, two of the
+same bytes; a static function `xdigits`; an internal `shared` beside an external one; two internal `count`s and a block-scope
+`count`; a static `twice` of two bodies; a `static inline bits` in three files. 43 commands, 35 units. `units sample`'s
+`c-statics` row raises both, splits, links back to the raised unit and lowers per unit to the node text, byte for byte.
+
+**The controls** (`units sample`; "the base" is d616e2668's split with these rows):
+
+| control | on the base | here |
+|---|---|---|
+| `relink-order`: c-statics linked d.c to a.c, not a.c to d.c: the units by name and key | 7 of 43 units other: FAIL | 0 of 35: ok |
+| `body-changed`: c.c's `twice` given another body: the units that move | `[:code "twice" 2]` alone: ok (the base names by order, not by code) | `[:fn "twice" H]` and `[:code "twice" H]`, no caller: ok |
+| `picks-swapped`: the link's picks of the two `twice`s swapped | no picks: FAIL | refused, other forms: ok |
+| `pick-dropped`: one `twice`'s picks dropped | no picks: FAIL | refused, "which the link picks for no index": ok |
+| `repeat-dropped`: the link's first repeat dropped | no repeats: FAIL | refused: ok |
+
+`body-changed` does not fail on the base: it is a guard of the hash's place, which a name `[NAME H]` written in the callers
+(CR6-Q-D9 (b)) would fail. The other rows are as they were; `c-sample-units.core` still differs (below).
+
+**The store's sharing measured again** (scratch `core.d809`, as 783's `core.d783`: M1's 48 C programs built and raised again
+here, each split and encoded, each command's unit's section bytes and by-name key; the links left out; libc-like as 783's
+table, a unit whose name, translation unit numbers taken out, is in at least 10 of the programs, by the base's rows; the base
+d616e2668):
+
+M1's C programs outside gcc's corpora, 29 programs, 45,475 commands' units:
+
+| | units | distinct by key, the base | their bytes | distinct, picks and H, a copy a unit (D11 (b)) | their bytes | distinct, here | their bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| libc-like | 38,477 | 3,609 | 7,052,301 | 1,951 | 1,684,325 | 707 | **979,779** |
+| the programs' own | 6,998 | 2,964 | 4,888,085 | 2,480 | 3,032,986 | 1,068 | 2,012,832 |
+| all | 45,475 | 6,573 | 11,940,386 | 4,188 | 4,610,366 | 1,605 | **2,869,308** |
+
+With gcc's corpora, the 48 programs, 63,678 commands' units: 7,288 distinct (27.6 MB) on the base, 2,238 (18.4 MB) here;
+libc-like 7.74 MB on the base, 1.50 MB here. The base's libc-like (7.05 MB) is a little above 783's table (6.97 MB): its
+classification takes the base's names, CR6-Q3's `["internal" NAME]` already without the translation unit. 783's bound for
+this (every occurrence number taken out of the forms, two functions of one name merged) was 962,581 bytes; here 979,779,
+without merging any two functions. Of the 2,869,308 bytes left over the 29 programs, code units are 1,748,155 (379 units) and
+initializers 878,398 (103: an initializer's text names the program's own statics, so most are a program's own).
+
+**Correctness at scale**: every one of the 48 programs splits and encodes (no refusal), and 11 of them (every fourth of the list but
+`embed-1.c`, 94 s alone to encode) are judged as `bin/core-kernel units programs` judges (`judge-program`: split, linked back,
+the units' text read back, encoded and decoded, lowered per unit and linked to the node text, byte for byte): 11 pass, 354 s. The
+other 37 are the main host's.
+
+**`c-sample-units.core` moves again**: against the text 783 expects, one line, the link's `:tus`, now `{1 0 2 0 3 0}` (by
+index); c-sample has no ambiguous name, so no unit moves. It stays the main host's reprint (`arbace_tool -m arbace.kernel.units split
+test/core/kernel/c-sample.core`).
+
+**Decisions (CR6-Q-D8 to CR6-Q-D14):**
+
+**DECISION CR6-Q-D8: a text-encoded `.aeb` across the cap (review 783's M1; for the user, (b) recommended and carried).** The
+cap changes `print-unit`'s text, and `arbace.kernel.enc/encode-text` keeps each unit's layer, its text against `print-unit`'s.
+Shown by review 783's probe (scratch, rerun by the VM): base's `scheme-sample.core` encoded with the printer before the cap (no
+layer), its `.aeb` decoded and printed with the capped printer gives 46,645 bytes, not its 52,133; the same text encoded now
+has a layer, other bytes and other by-name keys, and still prints back byte for byte. No text-encoded `.aeb` is stored or
+committed, and CR6's store keys on forms (`unit-key`, no layer).
+- (a) The printer's layout a version the `.aeb` carries (a text-encoded `.aeb` names the layout its layers are against, and a
+  decoder refuses another);
+- (b) **record it**: a text-encoded `.aeb` written before 783 from a text deeper than 16 no longer gives back its text; none is
+  kept;
+- (c) `encode-text` takes the indentation out before comparing (the layer then never holds a line's leading blanks, and a
+  text's own indentation is lost).
+- *Recommended: (b)*, carried here (this paragraph, §16.15's corrected sentence and `indent-cap`'s docstring). (a) when
+  `.aeb`s of texts are kept.
+
+**DECISION CR6-Q-D9: where the hash goes.** (a) **In the units' names alone; the units write an ambiguous name as it is and
+the link picks its index for each command** (built); (b) `[NAME H]` written in every unit naming it (D4 (b)'s first
+wording): a changed body moves every caller, and a cycle of static functions needs its hash taken as one; (c) `[NAME H]` with
+K among identical copies written in the callers: the copies' order is the program's again. *Taken: (a).*
+
+**DECISION CR6-Q-D10: which names are hashed.** (a) **The ambiguous ones** (built: a name one index has is named as before);
+(b) every function's and static's: a function defined once in one program and three times in another would be one unit, but
+a unique function's units would move on every edit of its body by name too, and bound's `[:fn NAME]` imports would need H.
+*Taken: (a).*
+
+**DECISION CR6-Q-D11: identical copies.** (a) **One unit, held once; the link repeats it** (`:repeats`, built); (b) a unit a
+copy, `[NAME H K]`, K among identical copies (as built first: libc-like 1.68 MB over the 29 programs, against 0.98 MB with one unit). *Taken: (a)*: "collisions
+of equal code share one unit by design".
+
+**DECISION CR6-Q-D12: the picks' key.** (a) **The command's position** (built: the link is the program's numbering, and a
+position is what `link` and `link-commands` both have); (b) the unit's name (a repeated unit has several positions); (c) the
+command's translation unit (the flat program does not say which file a function's command came from). *Taken: (a).*
+
+**DECISION CR6-Q-D13: an undefined object's name.** (a) **Its declaration's symbol, its unit `[:at NAME]`** (built); (b)
+`["at" "*"]` for all, ambiguous (bzip2's initializer names `__init_array_start` and `__init_array_end` together: two picks of
+one name in one command); (c) `["at" K]` by order, as before (the order is the program's). *Taken: (a)*, `["at" "*"]` kept
+for an undefined object without a declaration (none known).
+
+**DECISION CR6-Q-D14: the sample's programs.** (a) **Built once without musl and committed, in two orders** (built: the
+check reads them, as `c-sample.nodes`); (b) built at the check by ci's builder (seconds, but the check then holds the
+builder's code too). *Taken: (a).* The block-scope static's name in them, `"java.lang.Object@11daa21d"`, is the builder's
+(review 783's L4: an identity hash, stable in a fresh process; clib's node programs rewrite it `"anon"`): another build of the
+sample may print another.
+
+**For the main host:**
+- `test/core/kernel/c-sample-units.core` printed again (above), then `bin/core-kernel units sample` (light);
+- the gate's steps on these paths (`bin/gate --plan`): the core's units and enc steps, C's flat path's, bound's;
+- `bin/core-kernel units programs` over C's corpora with musl (judge-program, a minute or more a program);
+- CR6-Q-D8 to CR6-Q-D14 for the user.
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
 
