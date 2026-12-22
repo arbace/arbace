@@ -47,13 +47,16 @@
       (if-let [v (valid/message (:items d))] {:invalid v} (kw/lower-module (:items d) (:layer d) id)))
     (catch Throwable e {:invalid (str (.getMessage e))})))
 
+(defn- items-of [^String path]
+  (try (:items (bin/decode (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get path (make-array String 0))))) (catch Throwable _ nil)))
+
 (defn- lower
   "A module lowered: wf/lower-unit's map, or {:refused CLASS :why WHY} or {:invalid WHY}. A fault of the lowering's own is the
   class :threw, the module's alone: the list goes on, its rows count as different (census: threw)."
-  [path id prefix imports wanted]
+  [path id prefix imports wanted opts]
   (let [u (module-unit path id)]
     (if (:invalid u) u
-        (try (wf/lower-unit u prefix imports wanted)
+        (try (wf/lower-unit u prefix imports wanted opts)
              (catch arbace.lang.ExceptionInfo e
                (if-let [c (:wasmflat/class (ex-data e))] {:refused c :why (.getMessage e) :mismatch (:wasmflat/mismatch (ex-data e))} {:refused :threw :why (.getMessage e)}))
              (catch Throwable e {:refused :threw :why (str (.getName (class e)) ": " (.getMessage e))})))))
@@ -68,10 +71,13 @@
   [{:keys [^String plan mods] nm :name}]
   (let [lines (tsv plan) short (subs nm (inc (.indexOf ^String nm "/")))
         called (reduce (fn [s [_ kind & fs]]
-                         (if (#{"action" "assert_return" "assert_trap" "assert_exhaustion"} kind) (conj s (unhex (nth fs 2))) s)) #{} lines)
+                         (if (#{"action" "assert_return" "assert_trap" "assert_exhaustion" "assert_exception"} kind) (conj s (unhex (nth fs 2))) s)) #{} lines)
+        ;; the program's own knowledge (CR11-W40): with no tag in any of its modules nothing throws
+        file (fn [kind fs] (case kind ("module" "definition") (second fs) ("assert_trap_module" "assert_uninstantiable") (first fs) nil))
+        opts {:throws (boolean (some (fn [[_ kind & fs]] (when-let [f (file kind fs)] (some #(and (seq? %) (= 'wasm/tag (first %))) (items-of (str mods "/" f))))) lines))}
         st (atom {:insts {} :reg {"spectest" wf/spectest} :last nil :frags [] :mods []})
         imports (fn [m n] (get (get (:reg @st) m) n))
-        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called)]
+        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)]
                            (swap! st update :mods conj [(str short "#" k) r])
                            (when (:fragment r) (swap! st update :frags conj (:fragment r)))
                            r))
@@ -90,10 +96,10 @@
         rows (vec (keep (fn [[k kind & fs]]
                           (let [row {:id (str short "#" k) :kind kind}]
                             (case kind
-                              ("module" "definition") (let [r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
-                                                        (if (= kind "definition") (assoc row :refused :instance :why "a module definition")
+                              ("module" "definition" "instance") (let [fs (if (= kind "instance") [(first fs) (get-in @st [:defs (second fs)])] fs) r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
+                                                        (if (= kind "definition") (do (swap! st update :defs assoc (first fs) (second fs) "-" (second fs))
+                                                                                          (assoc (dissoc row :thunk) :refused (or (:refused row) :definition) :why (or (:why row) "a module definition: nothing runs")))
                                                             (do (swap! st #(cond-> (assoc % :last r) (not= "-" (first fs)) (assoc-in [:insts (first fs)] r))) row)))
-                              "instance" (do (swap! st assoc :last {:refused :instance :why "a module instantiated again"}) (assoc row :refused :instance :why "a module instantiated again"))
                               "register" (do (swap! st assoc-in [:reg (unhex (first fs))] (let [m (inst (second fs))] (:exports m))) nil)
                               "action" (merge row (action fs))
                               "assert_return" (merge row (action fs) {:expect (vec (remove str/blank? (str/split (nth fs 4) #" ")))})
@@ -101,7 +107,7 @@
                               ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) {:thunk (:init r) :args [] :types []}) {:msg (unhex (second fs))}))
                               ;; an import of another type is refused here too; limits, mutability and absence are the link's own check
                               "assert_unlinkable" (if (:mismatch (lower! k (first fs))) (assoc row :judged :pass) (assoc row :refused :link :why "the link's own check, no program"))
-                              "assert_exception" (assoc row :refused :exceptions :why "assert_exception")
+                              "assert_exception" (merge row (action fs) {:exn true})
                               "valid" nil
                               (assoc row :refused :plan :why (str kind " " (first fs))))))
                         lines))]
@@ -211,7 +217,7 @@
   (loop [rs (seq rows) ls (seq lines) out []]
     (if-not rs
       out
-      (let [{:keys [id kind expect msg refused why thunk types judged]} (first rs) t (str "testsuite/" id)]
+      (let [{:keys [id kind expect msg exn refused why thunk types judged]} (first rs) t (str "testsuite/" id)]
         (if-not thunk
           (if judged (recur (next rs) ls (conj out [t judged ""]))
           (recur (next rs) ls (conj out [t :refused (str (name refused) ": " why)])))
@@ -219,6 +225,8 @@
                 got (when (= st "trap") (str/join " " (rest vs)))
                 r (cond
                     (nil? l) [[t :fail "no line: the program ended before it"]]
+                    exn (if (= st "exn") [[t :pass ""]] [[t :fail (str "no exception: " l)]])
+                    (= st "exn") [[t :fail "uncaught exception"]]
                     msg (if got
                           (cond-> [[t :pass ""]]
                             true (conj [(str "msg/" id) (if (str/starts-with? got msg) :pass :fail) (if (str/starts-with? got msg) "" (str "got " got))]))
