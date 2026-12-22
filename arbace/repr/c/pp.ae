@@ -763,15 +763,22 @@
         :else (bad p)))))
 
 (defn- has-answer
-  "Arbace: the reference's answer to `__op(name)`, recorded (arbace.repr.c.host); 0 when not."
-  ^long [^Cpp c ^String op ^String nm]
-  (let [has (:has (.-cfg c))
-        op (case op "__has_extension" "__has_feature" op)
-        v (get has [op nm])]
-    (if (some? v)
-      (long v)
-      (do (when-let [^java.util.Set miss (:missing (.-cfg c))] (.add miss [op nm]))
-          0))))
+  "Arbace: the reference's answer to `__op(name)`, recorded (arbace.repr.c.host); 0 when not. After-tag 401 (the user, 2026-12-22): a
+  configuration with :has-refuse (C++'s, arbace.repr.cpp.host/config) refuses a name with no recorded answer by name, the operator and
+  the name at `at`'s place, {:cpp/gap :has-unrecorded} (the reader's refusal, arbace.repr.cpp/read-cpp-native), never 0 with no word;
+  a collector (:missing, pp-check's --add-missing) gathers the name and answers 0 instead; C's configuration answers 0 as before; an
+  operand already reported malformed (`ok?` false) answers 0. (No ^long: a function of five arguments has no primitive interface.)"
+  [^Cpp c ^String op ^String nm ^Tok at ok?]
+  (let [cfg (.-cfg c)
+        k (case op "__has_extension" "__has_feature" op)
+        v (get (:has cfg) [k nm])]
+    (cond
+      (some? v) (long v)
+      (:missing cfg) (do (.add ^java.util.Set (:missing cfg) [k nm]) 0)
+      (and ok? (:has-refuse cfg))
+      (throw (ex-info (str (pos-str at) ": " op "(" nm ") has no recorded answer (bin/repr-cpp has-add " k ":" nm ")")
+                      {:cpp/gap :has-unrecorded :op op :name nm}))
+      :else 0)))
 
 (defn- parse-has
   "Arbace (cc: parseHasFeature, its own answers for __has_feature and __has_builtin, 0 else): the
@@ -813,7 +820,10 @@
                         (not @closed) (eh c (str (pos-str p) ": missing ')' after \"" op "\"")))))
                 parts (mapv src toks*)
                 nm (str/join parts)
-                v (has-answer c op nm)]
+                ;; (after-tag 401: the operator's place, a macro's invocation where it came from one; a well-formed operand alone
+                ;; refuses, a malformed one has its error above)
+                v (has-answer c op nm (if (and opt (lex/tok-position opt)) opt p)
+                              (boolean (and @closed (re-matches #"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)?" nm))))]
             (ts-prepend ts [(Tok. :PPNUMBER (str v) "" (.-pf ^Tok p) (.-po ^Tok p) nil nil)])
             ts)))))
 

@@ -782,6 +782,22 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   of preprocessing directive"): the form is the answer, a number, and the print writes the number, not the operator (after-tag
   222, test/cpp/selftest/forms-head/has-outside-if.cpp; built on the recommendation, not ruled: the spelling could be kept as a
   macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it).
+  **A name with no recorded answer is refused by name** (after-tag 401, the user's ruling of 2026-12-22: "first record the
+  corpora's missing `__has_*` answers from the pinned g++, then refuse an unrecorded name by name, after a census"): the read is
+  `{:refused :has-unrecorded :message "FILE:L:C: __has_builtin(__builtin_abs) has no recorded answer (bin/repr-cpp has-add
+  __has_builtin:__builtin_abs)"}`, in an `#if` and outside it, at the operator's place (a macro's invocation where the operator
+  came from one), in a header as in the main file. Before, it was answered 0 with no word, so the print could say what g++ does
+  not (`static_assert(__has_builtin(__builtin_abs), "")` printed `static_assert(0, "")` before after-tag 401 recorded the name). The names the corpora ask were
+  recorded first (the census: every row of the recorded lists and of the corpora's files that can ask one, read as the round
+  trip reads them, the preprocessor's own lookup instrumented; test/cpp/host/has-extra.tsv and cpp/target/probes.tsv). The rule
+  is C++'s configuration's (`:has-refuse`, arbace.repr.cpp.host/config); C's reader keeps its 0. pp-check's collector
+  (`--add-missing`, its `:missing` set) still gathers such names instead of refusing. `__has_extension(n)` asks the table's
+  `__has_feature` row, so has-add's key is `__has_feature:n`. An operand the reader does not take for a name (a syntax test's
+  `__has_builtin(1+2)`, which g++ refuses) keeps its answer 0 and its error, if any. **Open for the user (the author's
+  recommendations, as built):** (a) the operand is answered as its line is expanded, before `||` and `&&` are evaluated
+  (libcpp answers it as it expands the line too), so `#if 1 || __has_builtin(n)` refuses too; (b) the refusal covers every C++ preprocessing made with
+  arbace.repr.cpp.host/config (the native reader's, so the round trip's and the dg checks' and the own front end's; the dg
+  preprocess check's; `bin/repr-cpp pp` and `lex`), not only the round trip's; pp-check's check gathers instead.
 
 ## 11. Positions, comments and mode `:full`
 
