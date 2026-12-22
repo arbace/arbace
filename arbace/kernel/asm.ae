@@ -43,9 +43,10 @@
 (def isas
   "The instruction sets by their crop's name, each loaded when first asked for."
   {:asm-riscv64 (delay @(requiring-resolve 'arbace.kernel.asm.riscv64/isa))
-   :asm-amd64 (delay @(requiring-resolve 'arbace.kernel.asm.amd64/isa))})
+   :asm-amd64 (delay @(requiring-resolve 'arbace.kernel.asm.amd64/isa))
+   :asm-arm64 (delay @(requiring-resolve 'arbace.kernel.asm.arm64/isa))})
 
-(def ^:private machines "The crop of an ELF file's e_machine." {243 :asm-riscv64, 62 :asm-amd64})
+(def ^:private machines "The crop of an ELF file's e_machine." {243 :asm-riscv64, 62 :asm-amd64, 183 :asm-arm64})
 
 (defn refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
 
@@ -761,6 +762,22 @@
      ["data" "a byte of the data changed" (j (swap1 t "00000000ffffffff" "00000000ffffff7f")) "bytes: number 61"]
      ["symbol" "a symbol's item left out" (j (str/replace t #"[^\n]*first_alias[^\n]*\n" "")) "symbols: number"]]))
 
+(defn- controls-arm64
+  "The controls on sum128 of asm-arm64 (CRS23 A3, doc/core/SPEC.md §42): [NAME WHAT THE-JUDGE'S-ANSWER PART-OF-THE-REASON] each
+  must give."
+  [ds crop ss]
+  (let [t (k/print-unit (lower crop ss)) j #(judge-text ds % ss false)]
+    [["arm64-register" "a register changed" (j (swap1 t "[X2 X2 X4 0]" "[X2 X2 X5 0]")) "bytes: number 18 is 5, not 4"]
+     ["arm64-flag" "a flag dropped: ADDS made ADD" (j (swap1 t "\"ADDSXrs\"" "\"ADDXrs\"")) "bytes: number 19 is 139, not 171"]
+     ["arm64-width" "a wrong width: the add of W registers" (j (swap1 t "\"ADDSXrs\" :ops [X2 X2 X4 0]" "\"ADDSWrs\" :ops [W2 W2 W4 0]")) "bytes: number 19 is 43, not 171"]
+     ["arm64-width-register" "an X record with a W register" (j (swap1 t "[X2 X2 X4 0]" "[X2 X2 W4 0]")) "ADDSXrs's W4 is no register of GPR64"]
+     ["arm64-successors" "a branch's two successors swapped" (j (swap1 t ":succ [b2 b1]" ":succ [b1 b2]")) "falls through to b2, which does not follow"]
+     ["arm64-call" "a call's place moved to a block inside its function" (j (swap1 t ":to [\"sum128\" 1]" ":to [\"sum128\" 1 b1]")) "bytes: number 44 is 248, not 245"]
+     ["arm64-immediate" "an immediate beyond its field" (j (swap1 t "[X1 X1 1]" "[X1 X1 16384]")) "SUBSXri's imm 16384 is beyond its field of 14 bits"]
+     ["arm64-tie" "a written-back base not its base" (j (swap1 t "[X0 X4 X0 8]" "[X1 X4 X0 8]")) "LDRXpost's wback X1 is tied to Rn, X0"]
+     ["arm64-no-register" "a register the table does not have" (j (swap1 t "[X0 X2 X3 0]" "[X0 X2 X33 0]")) "X33 is no register of GPR64"]
+     ["arm64-record" "a record the table does not have" (j (swap1 t "ADCXr" "ADCXq")) "record: ADCXq"]]))
+
 (defn- name-rows
   "Units that name a place there is not, and numbers that count bytes where no :loc says whether they still do: [[NAME WHAT ANSWER PART] ...].
   The first are `problems`' own to refuse, with nothing encoded."
@@ -871,6 +888,7 @@
                           (read-string (slurp (str dir "mach-meaning-forms.edn"))))
            (let [on (fn [f g] (let [[crop ss] (fixture (str dir f))] (g ds crop ss)))]
              (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-mixed.edn" mixed-controls) (on "asm-riscv64-relax.edn" relocated-controls)
+                                              (on "asm-arm64-sum128.edn" controls-arm64)
                                               (mapcat #(own-controls ds (str dir %)) names) (name-rows dir))]
                [:control n (boolean (and got (str/includes? got want))) (str what ": " (or got "not refused") (when-not (and got (str/includes? got want)) (str " (expected " want ")")))]))
            (for [f names [n what why] (edits ds (str dir f))] [:edit n (nil? why) (str what (when why (str ": " why)))])
