@@ -33,8 +33,9 @@
   "The unit of class n's nest, read back from its text: {:methods :lambdas} (arbace.kernel.javaemit/read-java-unit)."
   [n]
   (let [nest (nest-of n)
-        make (fn [] (je/read-java-unit (j/lower-nest "." (vec (filter #(and (= nest (nest-of %)) (not (:declared-only (a/decl %))) (not (:switch-holder (a/decl %))))
-                                                                      @(:order a/*unit*))))))]
+        make (fn [] (let [[text refused] (j/lower-nest "." (vec (filter #(and (= nest (nest-of %)) (not (:declared-only (a/decl %))) (not (:switch-holder (a/decl %))))
+                                                                        @(:order a/*unit*))))]
+                      (assoc (je/read-java-unit text) :refused refused)))]
     @(get (swap! units (fn [m] (if (m nest) m (assoc m nest (delay (try (make) (catch Throwable e {:error e}))))))) nest)))
 
 (defn- why [^Throwable e]
@@ -53,7 +54,7 @@
                 [::own])]
       (cond
         (:error u) (own (why (:error u)))
-        (nil? r) (own "no region")
+        (nil? r) (own (get-in u [:refused [n key]] "no region"))
         :else (try (let [x (binding [je/*regions* (:methods u) je/*guard* false] (f r (:lambdas u)))]
                      (swap! census update [kind :core] (fnil inc 0)) x)
                    (catch Throwable e (own (why e))))))))
@@ -172,22 +173,31 @@
                                            [(subs (.getPath f) (inc (count d))) f])))
         fa (files a) fb (files b) counts (atom {:same 0 :body 0 :lacking 0 :helpers 0})
         lits (memoize literals)
-        lines (atom (vec (concat (for [k (keys fa) :when (not (fb k))] (str "only j2g's: " k)) (for [k (keys fb) :when (not (fa k))] (str "only the core's: " k)))))
-        both (for [[k f] fa :let [g (fb k)] :when (and g (not (re-find #"/j2g_strings[^/]*$" k)))] [k f g])
-        special? #(re-find #"/j2g_(up|cut|frames)\.ae$" (first %))
+        ;; a pool's file is there when a body has a literal
+        pool? #(re-find #"/j2g_strings[^/]*$" %)
+        lines (atom (vec (concat (for [k (keys fa) :when (not (or (fb k) (pool? k)))] (str "only j2g's: " k)) (for [k (keys fb) :when (not (or (fa k) (pool? k)))] (str "only the core's: " k)))))
+        both (for [[k f] fa :let [g (fb k)] :when (and g (not (pool? k)))] [k f g])
+        special? #(re-find #"/j2g_(up|cut|lambdas|frames)\.ae$" (first %))
         lacking (atom #{})
+        ;; the names the core's run writes, but for the helpers' own
+        names (delay (into #{} (for [[k f g] both :when (not (re-find #"/j2g_(up|cut|lambdas)\.ae$" k)) x (w/read-forms g) s (tree-seq coll? seq x) :when (symbol? s)] (name s))))
         short (fn [x] (let [t (pr-str x)] (subs t 0 (min 300 (count t)))))
         fn? #(and (seq? %) (#{'go/func 'go/method} (first %)) (not= 'init (second %)))]
     (doseq [[k ^java.io.File f ^java.io.File g] (remove special? both)]
-      (let [ma (lits (.getParent f)) mb (lits (.getParent g)) xs (w/read-forms f) ys (w/read-forms g)]
+      (let [ma (lits (.getParent f)) mb (lits (.getParent g))
+            ;; a long initializer's parts (d/split-clinit) are bodies, in as many functions as each side needs
+            whole (fn [f] (vec (remove #(and (seq? %) (symbol? (second %)) (re-find #"_clinit_p\d+$" (name (second %)))) (w/read-forms f))))
+            xs (whole f) ys (whole g)]
         (when (not= (count xs) (count ys)) (swap! lines conj (str k ": " (count xs) " forms, " (count ys))))
         (doseq [[x y] (map vector xs ys)]
           (cond
             (= (shape ma x false) (shape mb y false)) (swap! counts update :same inc)
             (and (fn? x) (fn? y) (= (shape ma x true) (shape mb y true)))
             (do (swap! counts update :body inc)
-                (when (some #(and (symbol? %) (= "J2g_Missing" (name %))) (tree-seq coll? seq x))
-                  (swap! counts update :lacking inc) (swap! lacking conj (go-name x))))
+                (let [lacks? (fn [x] (some #(and (symbol? %) (= "J2g_Missing" (name %))) (tree-seq coll? seq x)))]
+                  (cond (lacks? x) (do (swap! counts update :lacking inc) (swap! lacking conj (go-name x)))
+                        (lacks? y) (swap! lines conj (str k ": only the core's body of " (go-name y) " asks for what the world lacks: "
+                                                          (some #(when (and (string? %) (str/includes? % "world")) %) (tree-seq coll? seq y)))))))
             :else (swap! lines conj (str k ":\n    j2g:  " (short x) "\n    core: " (short y)))))))
     (doseq [[k f g] (filter special? both) :let [xs (w/read-forms f) ys (w/read-forms g)]]
       (if (re-find #"frames" k)
@@ -195,7 +205,9 @@
           (doseq [e (remove y x)] (swap! lines conj (str k ": only j2g's: " (short e))))
           (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e)))))
         (let [x (set (map #(shape {} % false) xs)) y (set (map #(shape {} % false) ys)) more (count (remove x y))]
-          (doseq [e (remove y x)] (swap! lines conj (str k ": only j2g's: " (short e))))
+          ;; one only j2g's bodies use (a conversion of a value the core knows not null) is no loss
+          (doseq [e (remove y x)] (if (@names (name (second (rest e))))
+                                    (swap! lines conj (str k ": only j2g's: " (short e))) (swap! counts update :unused (fnil inc 0))))
           (if (seq @lacking) (swap! counts update :helpers + more)
               (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e))))))))
     [@lines @counts]))

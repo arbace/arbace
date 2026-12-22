@@ -681,8 +681,12 @@
           (when (and (#'c/guarded-static? nd) (not (ctl? "clinit"))) (c/emit! (c/class-init-call (or (:declarer f) (:owner f)))))
           (let [x (c/expr-op nd)]
             ;; read now: its Go form is a variable's name, which an operand after it could assign
-            (if (zero? (used r))
-              (set-val! r x)
+            (cond
+              (zero? (used r)) (set-val! r x)
+              ;; a constant VarHandle an access mode is called on: j2g's builder compiles the mode by the constant (J2G-SPEC §8.5)
+              (and (= 1 (used r)) (contains? (:handles *e*) r) (get (:handles (:vh m/*w*)) [(or (:declarer f) (:owner f)) nm]) (not (ctl? "varhandle")))
+              (set-val! r {:x nil :node nd :t desc})
+              :else
               ;; an enum's $VALUES: set by its <clinit> before any other code reads it
               (set-val! r (temp! (cond-> x (= nm "$VALUES") (assoc :nn true)))))))
         desc (bind! r (c/expr {:op :get-field :field (field-of ow nm desc) :type desc :target (go (first in))}))
@@ -1194,10 +1198,44 @@
   {:region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) 
    ;; the values called; the elements of arrays
    :callees (operands-of #(when (= 'core.call-indirect (:op %)) (take 1 (:in %))) r)
+   :handles (operands-of #(when (and (= 'obj.call (:op %)) (str/starts-with? (str (:member (:at %))) "java.lang.invoke.VarHandle/")) (take 1 (:in %))) r)
    :elements (operands-of #(when (and (= 'obj.array-new (:op %)) (not (:dims (:at %)))) (:in %)) r)
    :this this :lambdas lambdas :regions *regions*})
 
 (defn- this-value [n] {:x (:this c/*f*) :t (t/internal->desc n) :nn true :node {:op :this-path :path [] :type (t/internal->desc n)}})
+
+(defn- kept
+  "Region r without the stores j2g drops (c/dropped-store?: into a field whose type the world has not, or erased) and the
+  operations only they need: the field has no Go place, and a value of such a type would panic. c/*f* the function's; this its
+  receiver."
+  [r this]
+  (if (ctl? "dropped")
+    r
+    (letfn [(dropped? [nulls o]
+              (let [{:keys [member desc static]} (:at o) [ow nm] (when (= 'obj.set (:op o)) (split-member member))]
+                (and ow desc (not (str/includes? ow "$$Lambda/")) (not (str/starts-with? nm "#")) (not (str/starts-with? nm "val$"))
+                     (#'c/dropped-store? {:op (if static :set-static :set-field) :field (field-of ow nm desc)
+                                          :val (if (contains? nulls (last (:in o))) {:op :const :val nil} {:op ::c/go})
+                                          :target (if (and (not static) (= this (first (:in o)))) {:op :this-path} {:op ::c/go})}))))
+            (nulls* [ops] (into #{} (mapcat (fn [o] (concat (when (and (= 'core.const (:op o)) (= "nil" (:datum (:at o)))) [(:r o)]) (mapcat (comp nulls* :ops) (:rg o))))) ops))
+            (w [nulls ops]
+              (let [ops (mapv (fn [o] (if (= 'obj.closure (:op o)) o (update o :rg (fn [rs] (mapv #(update % :ops (comp vec (partial w nulls))) rs))))) ops)
+                    all (uses {:ops ops})
+                    ;; an object made and its constructor called: the call, and its implicit fields' stores, go with the object
+                    made (into #{} (keep #(when (and (= 'obj.new (:op %)) (:class (:at %))) (:r %))) ops)
+                    makes (fn [o] (when (or (and (= 'obj.set (:op o)) (not (:static (:at o)))) (and (= 'obj.call (:op o)) (str/ends-with? (str (:member (:at o))) "/<init>")))
+                                    (made (first (:in o)))))
+                    own (frequencies (keep makes ops))
+                    freed (volatile! {})
+                    free! (fn [o] (doseq [[v n] (uses {:ops [o]})] (vswap! freed update v (fnil + 0) n)))]
+                (reduce (fn [acc o]
+                          (let [n (get all (:r o) 0) v (makes o) others (when v (- (get all v 0) (own v)))]
+                            (if (or (and v (zero? n) (pos? others) (>= (get @freed v 0) others))
+                                    (and (zero? n) (dropped? nulls o)) (and (pos? n) (= n (get @freed (:r o)))))
+                              (do (free! o) acc)
+                              (cons o acc))))
+                        () (reverse ops))))]
+      (update r :ops (comp vec (partial w (nulls* (:ops r))))))))
 
 (def ^:dynamic *guard* "Does a static method's body start with its class's initialization guard? false where the declarations write it." true)
 
@@ -1229,6 +1267,7 @@
               c/*line* nil]
       (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
         (let [this (when-not static (first (:args r)))
+              r (kept r this)
               params (go-params ps)]
           (binding [*e* (emitter r (concat (when this [(t/internal->desc n)]) ps) lambdas this)]
             (when this (set-val! this (this-value n)))
@@ -1255,6 +1294,7 @@
     (binding [c/*f* (d/new-fn-state pkg n :t 't :this (if leaf 't 'this) :method-ret "V" :ctor true :method-name "<init>") c/*line* nil]
       (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
         (let [this (first (:args r))
+              r (kept r this)
               outer (when (:outer-instance? dd) (c/fresh-raw "this_0"))
               so (when (:super-outer dd) (c/fresh-raw "x0"))
               es (when enum? [(c/fresh-raw "enumName") (c/fresh-raw "enumOrdinal")])
@@ -1287,10 +1327,28 @@
                    (ctor-call! [] {:member (str (:super dd) "/<init>") :desc "()V"}))
                  (run!* (:ops r) {:k :stmt :end true})))]))))))
 
+(defn- parts
+  "Operations ops cut after each one whose results, and those before it, no later one uses."
+  [ops]
+  (let [ops (vec ops)
+        last-use (reduce (fn [m [i o]] (reduce #(assoc %1 %2 i) m (keys (uses {:ops [o]})))) {} (map-indexed vector ops))]
+    (loop [i 0 start 0 reach 0 acc []]
+      (if (= i (count ops))
+        (cond-> acc (< start i) (conj (subvec ops start i)))
+        (let [reach (max reach (get last-use (:r (ops i)) 0))]
+          (if (<= reach i) (recur (inc i) (inc i) reach (conj acc (subvec ops start (inc i)))) (recur (inc i) start reach acc)))))))
+
 (defn clinit
   "Class n's static initializer's statements, its region r (without the declarations' prologue: the superclasses' guards)."
   [n r lambdas]
   (binding [c/*f* (d/new-fn-state (m/pkg n) n :static true :method-ret "V" :clinit true :method-name "<clinit>") c/*line* nil]
-    (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))
-              *e* (emitter (reshape r) [] lambdas nil)]
-      (c/with-block #(run!* (:ops (:region *e*)) {:k :stmt :end true})))))
+    (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
+      (let [r (kept (reshape r) nil)]
+        (binding [*e* (emitter r [] lambdas nil)]
+          (c/with-block
+            ;; each run of operations no later one needs a value of is a block of its own, so that the declarations may split a
+            ;; long initializer (d/split-clinit) as they split j2g's
+            #(loop [[p & more] (parts (:ops r)) line nil]
+               (when p
+                 (run! c/emit! (binding [c/*line* line] (c/with-block (fn [] (run!* p (cond-> {:k :stmt} (nil? more) (assoc :end true)))))))
+                 (recur more (or (last (keep :line p)) line))))))))))

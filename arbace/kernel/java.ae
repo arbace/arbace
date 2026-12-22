@@ -1870,6 +1870,20 @@
     (ctl? (str "klass-refuse:" (name (klass-kind n)))) (klass-kind n)
     (some #(let [c (const-datum %)] (not (or (nil? c) (number? c) (string? c)))) (:fields (a/decl n))) :constant))
 
+(def ^:private ^:dynamic *refused*
+  "An atom of {[CLASS KEY] WHY} for the bodies the lowering refuses, left out of the unit; nil where one refused is an error."
+  nil)
+
+(defn- or-refused
+  "f's value; a refusal of the lowering in it noted in *refused*, when there is one, for the body key of class n."
+  [n key f]
+  (if-let [no *refused*]
+    (try (f) (catch Throwable e
+               (if-let [[kind msg] (refused-kind e)]
+                 (do (swap! no assoc [n key] (str kind ": " msg)) nil)
+                 (throw e))))
+    (f)))
+
 (defn- lower-class!
   "Class n's bodies lowered, each an entry of its nest's unit: its methods', its constructors' (interp's order, a HashMap's:
   the lambdas' numbers follow it), its initializer's."
@@ -1878,18 +1892,21 @@
     (doseq [m (:methods d)] (if (= "<init>" (:name m)) (.put cs (:desc m) m) (.put ms (str (:name m) (:desc m)) m)))
     (doseq [[_ m] (concat ms cs) :when (not (has? (:flags m) 0x0400))]
       (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
-        (let [[ps r] (method-region d m)
-              ks #(mapv interp/tc %)]
-          (when-not (= (ks ps) (ks (jk/frame-types d m)))
-            (throw (ex-info (str "core: the region of " n "." (:name m) (:desc m) " takes " (vec ps)) {})))
-          (add-entry! n (str (:name m) (:desc m)) r nil))))
+        (or-refused n (str (:name m) (:desc m))
+         #(let [[ps r] (method-region d m)
+                ks (fn [ds] (mapv interp/tc ds))]
+            (when-not (= (ks ps) (ks (jk/frame-types d m)))
+              ;; a constructor whose analysis failed (a class j2g's world lacks): refused there
+              (throw (ex-info (str "core: the region of " n "." (:name m) (:desc m) " takes " (vec ps)) (if *refused* {:core/refused :region} {}))))
+            (add-entry! n (str (:name m) (:desc m)) r nil)))))
     (when (and (seq (:clinit @(:state d))) (not (ctl? "clinit")))
       (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
-        (add-entry! n "<clinit>()V" (second (clinit-region n)) nil)))))
+        (or-refused n "<clinit>()V" #(add-entry! n "<clinit>()V" (second (clinit-region n)) nil))))))
 
 (defn lower-nest
   "The text of the unit of the classes ns of one nest, analyzed without accessors and not defined (a whole program's, in
-  arbace.j2g's world: arbace.kernel.javaemit-j2g): each class's bodies, the lambdas' declarations, no class's own."
+  arbace.j2g's world: arbace.kernel.javaemit-j2g): each class's bodies, the lambdas' declarations, no class's own; and the
+  bodies the lowering refused, left out: [TEXT {[CLASS KEY] WHY}]."
   [root ns]
   (let [chain (fn [n] (take-while #(and % (a/decl %)) (iterate #(:super (a/decl %)) n)))
         laid (distinct (mapcat #(reverse (chain %)) ns))
@@ -1898,11 +1915,11 @@
                     (cond-> (fields n)
                       (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
                       (#{:local :anon} (:nesting d)) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) (:captures @(:state d)))))))
-        units (atom (sorted-map)) lambdas (atom [])]
-    (binding [*root* root *layouts* (layouts laid (into {} (map (juxt identity d)) laid)) *units* units *lambdas* lambdas]
+        units (atom (sorted-map)) lambdas (atom []) refused (atom {})]
+    (binding [*root* root *refused* refused *layouts* (layouts laid (into {} (map (juxt identity d)) laid)) *units* units *lambdas* lambdas]
       (doseq [n ns] (lower-class! n))
       (let [nest (nest-of (first ns))]
-        (judged nest (sort-by (juxt :class :key) (get @units nest)) {:classes [] :lambdas @lambdas})))))
+        [(judged nest (sort-by (juxt :class :key) (get @units nest)) {:classes [] :lambdas @lambdas}) @refused]))))
 
 (defn- resolver
   "Names outside the compilation for its classes' making (arbace.kernel.javaklass's resolver): interp's registry, the world,
