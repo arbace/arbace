@@ -54,6 +54,9 @@ function js_main() {
   show(ml_echo("a\uD800b") === "a\uD800b");
   show(Array.from(ml_twice_bytes(new Uint8Array([1, 255]))));
   show(caught(() => ml_sum([1, , 3])));
+  const sparse = [];
+  sparse.length = 2 ** 32 - 1;
+  show(caught(() => ml_sum(sparse)));
   const g = [1];
   Object.defineProperty(g, 1, { get() { return 2; }, enumerable: true, configurable: true });
   show(caught(() => ml_sum(g)));
