@@ -26882,7 +26882,8 @@ vector's frm) is not RNE; any other refusal fails it. No lowering is used: the t
 
 ## 46. What amd64's instructions do (CRS23 A7)
 
-`test/core/mach/amd64.edn` in §44's form: the integer instructions, 835 records, x87's 134 among them, which are refused by name. The operands are those of
+`test/core/mach/amd64.edn` in §44's form: 1,051 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
+integers of 32 and 64 bits, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
 §41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
 
 ### 46.1 The state
@@ -26893,7 +26894,12 @@ vector's frm) is not RNE; any other refusal fails it. No lowering is used: the t
 - **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
   operand's width or more, four flags after a product, all six after a quotient, a `bsf`'s register when its source is 0. A program that reads one
   is refused, though each processor gives it some value.
-- **Not held, so refused**: the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call, `adc` and `sbb` under a lock.
+- **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
+  in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
+- **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
+  negative default one (`settled`); a conversion to an integer gives the least number for what does not fit.
+- **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
+  program sees that they are not kept; packed integers of 8 and 16 bits (no row yet); the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call, `adc` and `sbb` under a lock.
 
 ### 46.2 What the form needed
 
@@ -26910,20 +26916,25 @@ vector's frm) is not RNE; any other refusal fails it. No lowering is used: the t
 
 `bin/core-kernel asm-amd64-meaning` (`arbace.kernel.asm.amd64-judge`) gives every record of the table, with each set of modifiers it has a row for,
 operands and states from a seed, and runs each **three ways: by the statements, by this processor, by x86i**. It writes one static executable: a
-block an instruction that loads a state (16 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
+block an instruction that loads a state (32 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
 writes the state it left. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
 undefined is not compared. The judged bytes must decode to the instruction they were made from.
 
 - A state that traps (a division) is left out of that executable; one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: ten faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
-  count not cut, a condition's opposite, a lost scale, a wrong push, a direction), each of which the processor must contradict, in the cell named.
+- **Controls**: thirteen faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+  count not cut, a condition's opposite, a lost scale, a wrong push, a direction, a NaN and an integer out of range left to the word, an unordered comparison), each of which the processor must contradict, in the cell named where one is.
 
-Measured: 698 records (all but x87's, `syscall`, and `hlt` and `ud2`, which only trap), 1,599 instructions, 9,594 states, seed 7: **the
-processor differs from the statements in none**, and the 18 traps end with their signals on both. x86i differs in 24 states, all of one fault
-of its own: `xchg` of a register with memory whose address that register is in writes the register first and takes the address from it
-(`:xchg-address`). The gate step's run is 3,200 states with the controls, 51 s and 2.1 GiB.
+Judged: 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap. **The processor differs from the
+statements in no state, nor does x86i**; the 62 traps, at most one a record, end with their signals on both.
+The gate step's run is 4,056 states with the controls, 87 s and 2.2 GiB.
+
+**The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
+the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
+
+The judge found three faults of x86i, mended with fixtures in x86i's own check (test/asm/x86i/xchg-seg.s, cvt-memory.s): `xchg` wrote a register
+before it took the address that register is in; an ignored segment prefix after `fs` undid it; `cvttsd2si` and its like from memory raised SIGILL.
 
 ### 46.4 x87: open, not ruled
 
@@ -26946,4 +26957,5 @@ registers are empty, and the precision the control word asks for.
 | CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
 | CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register undefined | unchanged, as AMD's manual says | Intel's Volume 2, the table's source; to be changed if a compiled program is refused for it |
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
+| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |

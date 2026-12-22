@@ -185,7 +185,39 @@
   (psrl-32 x n) (if (gt u32 n 31) 0 (shr u32 x (if (gt u32 n 31) 0 n)))
   (psra-32 x n) (shr i32 x (if (gt u32 n 31) 31 n))
   (psll-64 x n) (if (gt u32 n 63) 0 (shl u64 x (if (gt u32 n 63) 0 n)))
-  (psrl-64 x n) (if (gt u32 n 63) 0 (shr u64 x (if (gt u32 n 63) 0 n)))}
+  (psrl-64 x n) (if (gt u32 n 63) 0 (shr u64 x (if (gt u32 n 63) 0 n)))
+
+  ;; floats, in the default rounding mode. A NaN that comes out is the first operand's that is one, made quiet, or the negative default one
+  (double? T) (eq u32 (bits T) 64)
+  (nan F a) (eq u8 (feq F a a) 0)
+  (quiet T a) (or T a (if (double? T) 0x0008000000000000 0x00400000))
+  (default-nan T) (if (double? T) 0xFFF8000000000000 0xFFC00000)
+  (settled F T a b r) (if (nan F a) (quiet T a) (if (nan F b) (quiet T b) (if (nan F r) (default-nan T) r)))
+  (low T a v) (if (double? T) (join (hi a) v) (low-word a v))
+  (scalar op F T d a y) (seq (let x (cv T (lo a))) (let z (cv T y)) (let r (op F x z)) (set d (low T a (settled F T x z r))))
+  (doubles op d a b) (seq (let r1 (op f64 (hi a) (hi b))) (let r0 (op f64 (lo a) (lo b)))
+                          (set d (join (settled f64 u64 (hi a) (hi b) r1) (settled f64 u64 (lo a) (lo b) r0))))
+  (single op a b n) (settled f32 u32 (word a n) (word b n) (op f32 (word a n) (word b n)))
+  (singles op d a b) (set d (join (pair (single op a b 3) (single op a b 2)) (pair (single op a b 1) (single op a b 0))))
+  ;; the second operand when either is a NaN, or both are zeros
+  (least F a b) (if (flt F a b) a b)
+  (greatest F a b) (if (flt F b a) a b)
+  (chosen op F T d a y) (seq (let x (cv T (lo a))) (let z (cv T y)) (set d (low T a (op F x z))))
+  (root F T d a y) (seq (let z (cv T y)) (let r (fsqrt F z)) (set d (low T a (settled F T z z r))))
+  (compare F x y) (seq (let u (or u8 (nan F x) (nan F y))) (set ZF (or u8 u (feq F x y))) (set PF u) (set CF (or u8 u (flt F x y)))
+                       (set OF 0) (set SF 0) (set AF 0))
+  (mask F T x y n) (neg T (case (and u32 n 7) 0 (feq F x y) 1 (flt F x y) 2 (fle F x y) 3 (or u8 (nan F x) (nan F y))
+                            4 (eq u8 (feq F x y) 0) 5 (eq u8 (flt F x y) 0) 6 (eq u8 (fle F x y) 0) 7 (eq u8 (or u8 (nan F x) (nan F y)) 0)))
+  (compared F T d a y n) (seq (let x (cv T (lo a))) (let z (cv T y)) (set d (low T a (mask F T x z n))))
+  ;; from one format to the other: a NaN keeps its sign and the upper bits of its payload
+  (narrowed z) (if (nan f64 z) (or u32 (or u32 (shl u32 (shr u64 z 63) 31) 0x7FC00000) (and u32 (shr u64 z 29) 0x7FFFFF)) (fcv f32 f64 z))
+  (widened z) (if (nan f32 z) (or u64 (or u64 (shl u64 (shr u32 z 31) 63) 0x7FF8000000000000) (shl u64 (and u64 z 0x7FFFFF) 29)) (fcv f64 f32 z))
+  ;; to an integer: the least number for a NaN and for what does not fit
+  (in-range F T z) (and u8 (fle F (if (double? T) 0xC3E0000000000000 0xDF000000) z) (flt F z (if (double? T) 0x43E0000000000000 0x5F000000)))
+  (to-long F T z) (if (in-range F T z) (ftoi i64 F z) (shl i64 1 63))
+  (to-int F T z) (if (and u8 (in-range F T z) (eq i64 (to-long F T z) (cv i32 (to-long F T z)))) (to-long F T z) 0x80000000)
+  (nearest F z) (rint F z)
+  (cut F z) z}
 
  :rows
  [;; ---- two operands: add, adc, sub, sbb, and, or, xor
@@ -653,6 +685,56 @@
   (rows [op] {"PSLLQri" [psll-64] "PSRLQri" [psrl-64]} [d a n] (set d (join (op (hi a) n) (op (lo a) n))))
   (rows [op] {"PSLLDQri" [shl] "PSRLDQri" [shr]} [d a n]
         (set d (if (gt u32 n 15) (wide u64 0) (op u128 a (mul u32 (and u32 n 15) 8)))))
+
+  ;; ---- floats: scalar ones leave the rest of the first operand
+  (rows [op F T] {"ADDSDrr_Int" [fadd f64 u64] "SUBSDrr_Int" [fsub f64 u64] "MULSDrr_Int" [fmul f64 u64] "DIVSDrr_Int" [fdiv f64 u64]
+                  "ADDSSrr_Int" [fadd f32 u32] "SUBSSrr_Int" [fsub f32 u32] "MULSSrr_Int" [fmul f32 u32] "DIVSSrr_Int" [fdiv f32 u32]}
+        [d a b] (scalar op F T d a (lo b)))
+  (rows [op F T] {"ADDSDrm_Int" [fadd f64 u64] "SUBSDrm_Int" [fsub f64 u64] "MULSDrm_Int" [fmul f64 u64] "DIVSDrm_Int" [fdiv f64 u64]
+                  "ADDSSrm_Int" [fadd f32 u32] "SUBSSrm_Int" [fsub f32 u32] "MULSSrm_Int" [fmul f32 u32] "DIVSSrm_Int" [fdiv f32 u32]}
+        [d a base scale index disp seg] (scalar op F T d a (ld T (ea base scale index disp seg))))
+  (rows [op] {"ADDPDrr" [fadd] "SUBPDrr" [fsub] "MULPDrr" [fmul] "DIVPDrr" [fdiv]} [d a b] (doubles op d a b))
+  (rows [op] {"ADDPDrm" [fadd] "SUBPDrm" [fsub] "MULPDrm" [fmul] "DIVPDrm" [fdiv]} [d a base scale index disp seg]
+        (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (doubles op d a b))
+  (rows [op] {"ADDPSrr" [fadd] "SUBPSrr" [fsub] "MULPSrr" [fmul] "DIVPSrr" [fdiv]} [d a b] (singles op d a b))
+  (rows [op] {"ADDPSrm" [fadd] "SUBPSrm" [fsub] "MULPSrm" [fmul] "DIVPSrm" [fdiv]} [d a base scale index disp seg]
+        (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (singles op d a b))
+  (rows [op F T] {"MINSDrr_Int" [least f64 u64] "MAXSDrr_Int" [greatest f64 u64] "MINSSrr_Int" [least f32 u32] "MAXSSrr_Int" [greatest f32 u32]}
+        [d a b] (chosen op F T d a (lo b)))
+  (rows [op F T] {"MINSDrm_Int" [least f64 u64] "MAXSDrm_Int" [greatest f64 u64] "MINSSrm_Int" [least f32 u32] "MAXSSrm_Int" [greatest f32 u32]}
+        [d a base scale index disp seg] (chosen op F T d a (ld T (ea base scale index disp seg))))
+  (rows [F T] {"SQRTSDr_Int" [f64 u64] "SQRTSSr_Int" [f32 u32]} [d a b] (root F T d a (lo b)))
+  (rows [F T] {"SQRTSDm_Int" [f64 u64] "SQRTSSm_Int" [f32 u32]} [d a base scale index disp seg] (root F T d a (ld T (ea base scale index disp seg))))
+  (rows [F T] {"COMISDrr" [f64 u64] "UCOMISDrr" [f64 u64] "COMISSrr" [f32 u32] "UCOMISSrr" [f32 u32]}
+        [a b] (let x (cv T (lo a))) (let y (cv T (lo b))) (compare F x y))
+  (rows [F T] {"COMISDrm" [f64 u64] "UCOMISDrm" [f64 u64] "COMISSrm" [f32 u32] "UCOMISSrm" [f32 u32]}
+        [a base scale index disp seg] (let x (cv T (lo a))) (let y (ld T (ea base scale index disp seg))) (compare F x y))
+  (rows [F T] {"CMPSDrri_Int" [f64 u64] "CMPSSrri_Int" [f32 u32]} [d a b n] (compared F T d a (lo b) n))
+  (rows [F T] {"CMPSDrmi_Int" [f64 u64] "CMPSSrmi_Int" [f32 u32]}
+        [d a base scale index disp seg n] (compared F T d a (ld T (ea base scale index disp seg)) n))
+  (rows [F T S] {"CVTSI2SDrr_Int" [f64 u64 i32] "CVTSI642SDrr_Int" [f64 u64 i64] "CVTSI2SSrr_Int" [f32 u32 i32] "CVTSI642SSrr_Int" [f32 u32 i64]}
+        [d a b] (set d (low T a (itof F S b))))
+  (rows [F T S] {"CVTSI2SDrm_Int" [f64 u64 i32] "CVTSI642SDrm_Int" [f64 u64 i64] "CVTSI2SSrm_Int" [f32 u32 i32] "CVTSI642SSrm_Int" [f32 u32 i64]}
+        [d a base scale index disp seg] (let b (ld S (ea base scale index disp seg))) (set d (low T a (itof F S b))))
+  (rows [to way F T] {"CVTTSD2SIrr_Int" [to-int cut f64 u64] "CVTTSD2SI64rr_Int" [to-long cut f64 u64]
+                      "CVTSD2SIrr_Int" [to-int nearest f64 u64] "CVTSD2SI64rr_Int" [to-long nearest f64 u64]
+                      "CVTTSS2SIrr_Int" [to-int cut f32 u32] "CVTTSS2SI64rr_Int" [to-long cut f32 u32]
+                      "CVTSS2SIrr_Int" [to-int nearest f32 u32] "CVTSS2SI64rr_Int" [to-long nearest f32 u32]}
+        [d a] (let z (way F (cv T (lo a)))) (set d (to F T z)))
+  (rows [to way F T] {"CVTTSD2SIrm_Int" [to-int cut f64 u64] "CVTTSD2SI64rm_Int" [to-long cut f64 u64]
+                      "CVTSD2SIrm_Int" [to-int nearest f64 u64] "CVTSD2SI64rm_Int" [to-long nearest f64 u64]
+                      "CVTTSS2SIrm_Int" [to-int cut f32 u32] "CVTTSS2SI64rm_Int" [to-long cut f32 u32]
+                      "CVTSS2SIrm_Int" [to-int nearest f32 u32] "CVTSS2SI64rm_Int" [to-long nearest f32 u32]}
+        [d base scale index disp seg] (let z (way F (ld T (ea base scale index disp seg)))) (set d (to F T z)))
+  (row ["CVTSD2SSrr_Int"] [d a b] (let z (lo b)) (set d (low-word a (narrowed z))))
+  (row ["CVTSD2SSrm_Int"] [d a base scale index disp seg] (let z (ld u64 (ea base scale index disp seg))) (set d (low-word a (narrowed z))))
+  (row ["CVTSS2SDrr_Int"] [d a b] (let z (cv u32 (lo b))) (set d (join (hi a) (widened z))))
+  (row ["CVTSS2SDrm_Int"] [d a base scale index disp seg] (let z (ld u32 (ea base scale index disp seg))) (set d (join (hi a) (widened z))))
+  (row ["CVTPS2PDrr"] [d a] (let y (word a 1)) (let x (word a 0)) (set d (join (widened y) (widened x))))
+  (row ["CVTPD2PSrr"] [d a] (let y (hi a)) (let x (lo a)) (set d (join 0 (pair (narrowed y) (narrowed x)))))
+  (row ["CVTDQ2PDrr"] [d a] (set d (join (itof f64 i32 (word a 1)) (itof f64 i32 (word a 0)))))
+  (row ["CVTDQ2PSrr"] [d a] (set d (join (pair (itof f32 i32 (word a 3)) (itof f32 i32 (word a 2))) (pair (itof f32 i32 (word a 1)) (itof f32 i32 (word a 0))))))
+  (row ["CVTTPD2DQrr"] [d a] (let y (hi a)) (let x (lo a)) (set d (join 0 (pair (to-int f64 u64 y) (to-int f64 u64 x)))))
   (row ["LDMXCSR" "STMXCSR"] [_ _ _ _ _] (refuse "the mode and the flags of floating-point operations are not held"))
 
   ;; ---- x87: refused until where its registers are is decided (doc/core/SPEC.md §46.4)
