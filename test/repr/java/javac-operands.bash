@@ -137,7 +137,8 @@ info() {
   else no "$name: status $st (want $want), $(wc -l < "$name.out") lines (want $lines): $(head -2 "$name.out" "$name.err" | tr '\n' '|')"; fi
 }
 help='Usage: javac <options> <source files>'
-info version 0 "" 1 'javac 26*' -version
+release=$(sed -n 's/.*\["release" "\([^"]*\)"\].*/\1/p' "$src/jdk/javac/forms/com/sun/tools/javac/resources/version.ae")
+info version 0 "" 1 "javac ${release:-?}" -version
 info version-long 0 "" 1 'javac 26*' --version
 info full-version 0 "" 1 'javac full version "26*"' --full-version
 info help 0 "" 83 "$help" --help
@@ -146,11 +147,30 @@ info help-lint 0 "" 49 'The supported keys for -Xlint are:' --help-lint
 info no-arguments 2 "" 83 "$help"
 info version-then-bad 2 "error: invalid flag: -foo
 $usage" 1 'javac 26*' -version -foo
+# an option refused before --version stops the line, one after it is said and leaves status 0 (javac's own quirk: a refused
+# value is no counted error)
+info bad-value-then-version 2 "error: invalid source release: 99
+$usage" 0 '' -source 99 -version
+info version-then-bad-value 0 "error: invalid source release: 99
+$usage" 1 'javac 26*' -version -source 99
+info version-twice 0 "" 1 'javac 26*' -version --version
+: > empty.txt
+info empty-argument-file 2 "error: no source files" 0 '' @empty.txt
 info version-missing 0 "error: file not found: Missing.java
 $usage" 1 'javac 26*' -version Missing.java
 rm -rf out; mkdir out
 info version-compiles 0 "" 1 'javac 26*' -version -d out T.java
 [ -f out/T.class ] && ok "version-compiles: out/T.class" || no "version-compiles: no out/T.class"
+# the same line through ToolProvider (JavacToolProvider's variant; until java-left-1222 a line with --version went to javac's
+# launcher there, which printed it and could not read T.java)
+exe=${REPR_JAVA_EXE:-$(root=$src; . "$src/bin/lib/host.bash"; echo "$src/target/arbace-go/$(arbace_host_arch)/arbace-javac")}
+printf '%s\n' '(System/setProperty "jdk.internal.jrt.javac.platform" (first *command-line-args*))' \
+  '(let [w (fn [s] (java.io.PrintWriter. ^java.io.OutputStream s true))]' \
+  '  (System/exit (.run (com.sun.tools.javac.main.JavacToolProvider.) (w System/out) (w System/err) (into-array String (rest *command-line-args*)))))' > tool.ae
+rm -rf out; mkdir out
+"$exe" tool.ae "$("$src/bin/repr-java" platform-dir)" -version -d out T.java > tool.out 2> tool.err; st=$?
+if [ "$st" = 0 ] && [ "$(cat tool.out)" = "javac ${release:-?}" ] && [ -f out/T.class ]; then ok "tool-provider: status 0, out/T.class"
+else no "tool-provider: status $st (want 0), $(head -2 tool.out tool.err | tr '\n' '|')$(ls out)"; fi
 # no source file: said once the options are judged, as Arguments.validate says it
 case_ no-files 2 "error: no source files" -g:none
 case_ no-files-bad-value 2 "error: invalid source release: 99

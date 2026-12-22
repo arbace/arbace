@@ -112,24 +112,60 @@ public final class Main {
      */
     static final Set<Option> INFO = Set.of(Option.VERSION, Option.FULLVERSION, Option.HELP, Option.X, Option.HELP_LINT);
 
-    /** What INFO's option o prints, as spelled, to out: Option.process over javac's messages (Main.compile's helper). */
-    static void info(Option o, String as, PrintWriter out) {
-        Log log = Log.instance(new Context());
-        log.setWriter(Log.WriterKind.STDOUT, out);
-        try {
-            o.process(new OptionHelper.GrumpyHelper(log) {
-                @Override
-                public String getOwnName() {
-                    return "javac";
-                }
+    /**
+     * What an option finds of the command line while it is judged (Arguments' cmdLineHelper): the options before it, and a
+     * log whose standard output is what INFO's options print to.
+     */
+    static final class Judge extends OptionHelper.GrumpyHelper {
+        private final Options options;
 
-                @Override
-                public void put(String name, String value) { }
-            }, as);
-        } catch (Option.InvalidValueException e) {
-            throw new AssertionError(as, e);
+        Judge(Context context) {
+            super(Log.instance(context));
+            options = Options.instance(context);
         }
-        out.flush();
+
+        @Override
+        public String getOwnName() {
+            return "javac";
+        }
+
+        @Override
+        public String get(Option option) {
+            return options.get(option);
+        }
+
+        @Override
+        public void put(String name, String value) {
+            options.put(name, value);
+        }
+
+        @Override
+        public void remove(String name) {
+            options.remove(name);
+        }
+
+        @Override
+        public boolean handleFileManagerOption(Option option, String value) {
+            options.put(option, value);
+            return true;
+        }
+
+        @Override
+        public void initialize() {
+            options.initialize();
+        }
+
+        /** Option o, spelled a, its value the first of rest: javac's refusal of the value, null when it takes it. */
+        String refusal(Option o, String a, List<String> rest, PrintWriter stdout) {
+            getLog().setWriter(Log.WriterKind.STDOUT, stdout);
+            try {
+                o.handleOption(this, a, rest.iterator());
+            } catch (Option.InvalidValueException e) {
+                return unprefixed(e.getMessage());
+            }
+            stdout.flush();
+            return null;
+        }
     }
 
     /** JavaCompiler.explicitAnnotationProcessingRequested, of the options this command line serves (jdk26u JavaCompiler.java:1306). */
@@ -206,6 +242,17 @@ public final class Main {
         }
     }
 
+    static boolean onlyPlatforms(String[] argv) {
+        for (int i = 0; i < argv.length; i++) {
+            if (argv[i].equals("--platform")) {
+                i++;
+            } else if (!argv[i].startsWith("--platform=")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static List<String> expand(String[] args) throws IOException {
         List<String> out = new ArrayList<>();
         for (String a : args) {
@@ -232,6 +279,12 @@ public final class Main {
     /** javac's command line, its diagnostics to err, what --version and --help print to stdout; the exit status. */
     public static int run(String[] argv, PrintWriter stdout, PrintWriter err) throws IOException {
         List<String> args;
+        // javac's Main.compile: no argument at all, before an @-file is read, is --help and a bad command line (jdk26u
+        // Main.java:206-218); --platform is this command line's own, no argument of javac's
+        if (onlyPlatforms(argv)) {
+            new Judge(new Context()).refusal(Option.HELP, "-help", List.of(), stdout);
+            return 2;
+        }
         try {
             args = expand(argv);
         } catch (IOException e) {
@@ -249,9 +302,9 @@ public final class Main {
         String outV = null;
         String sourceOutV = null;
         String headerOutV = null;
-        // an INFO option has printed; an argument other than --platform, this command line's own, was given
+        // an INFO option has printed
         boolean shown = false;
-        boolean any = false;
+        Judge judge = new Judge(new Context());
         // --module (-m): Arguments.validate's isEmpty allows no operand (jdk26u Arguments.java:459-468)
         boolean module = false;
         List<String[]> patches = new ArrayList<>();
@@ -262,7 +315,6 @@ public final class Main {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             boolean more = i + 1 < args.size();
-            any |= !a.equals("--platform") && !a.startsWith("--platform=");
             // an option parsed here or refused here: its value, --NAME=VALUE's or the next argument (javac's
             // Option.handleOption: none left is req.arg)
             String v = null;
@@ -340,12 +392,16 @@ public final class Main {
                         return usage(err, "invalid flag: " + a);
                     }
                     module |= o == Option.MODULE;
-                    if (INFO.contains(o == null ? Option.SOURCEFILE : o)) {
-                        info(o, a, stdout);
-                        shown = true;
-                    } else if (a.startsWith("-") && o != Option.SOURCEFILE) {
-                        if (WITH_ARG.contains(a) && !more) {
-                            return refused(err, primary(a) + " requires an argument", shown, files);
+                    if (a.startsWith("-") && o != Option.SOURCEFILE) {
+                        // each option judged where it stands, as Arguments.doProcessArgs does: the first refused stops the
+                        // command line, before a later --version prints (-J is the launcher's, refused by javac's API below)
+                        String no = o == Option.J ? null : judge.refusal(o, a, args.subList(i + 1, args.size()), stdout);
+                        if (no != null) {
+                            return refused(err, no, shown, files);
+                        }
+                        if (INFO.contains(o)) {
+                            shown = true;
+                            continue;
                         }
                         opts.add(a);
                         if (WITH_ARG.contains(a)) {
@@ -376,11 +432,6 @@ public final class Main {
                     }
                 }
             }
-        }
-        // javac's Main.compile: no argument at all is --help, a bad command line (jdk26u Main.java:206-218)
-        if (!any) {
-            info(Option.HELP, "-help", stdout);
-            return 2;
         }
         FileManager fm = new FileManager(sourcePath, classPath == null ? path(".") : classPath, out);
         for (File p : platforms) {
@@ -438,8 +489,7 @@ public final class Main {
             task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts,
                     classNames.isEmpty() ? null : classNames, units);
         } catch (IllegalArgumentException e) {
-            // (after an INFO option with no source file javac exits 0 for a refused value alone, refused's; the API does not
-            // tell one from the errors that Arguments counts: 2 for both)
+            // (each option's own value is judged above; what is left is what Arguments counts as an error, --release's)
             return usage(err, unprefixed(e.getMessage()));
         }
         try {
