@@ -39,6 +39,10 @@ function js_depth() { let n = 0; const r = () => { n++; r(); }; try { r(); } cat
 function js_make_cycle() { let other = null; const mine = x => x === 0 ? 0 : other(x - 1); other = ml_wrap(mine); return mine; }
 
 function js_main() {
+  // jobs (CR8-J9, ECMA-262 §9.5): each runs to its end before the next, though job A calls into Scheme, which calls JavaScript
+  Promise.resolve().then(() => { scm_show("job A1"); scm_show("job A: scm_call_js(2) = " + caught(() => scm_call_js(2))); scm_show("job A2"); });
+  Promise.resolve().then(() => scm_show("job B"));
+
   // values: copies, each side's encoding (CR8-J1 to CR8-J6)
   show(ml_join(", ", ["a", "λ", ""]));
   show(scm_scale(3, [["x", 1], ["é", -2]]));

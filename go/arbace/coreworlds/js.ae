@@ -150,11 +150,19 @@ read without running code.\n"
       (corebound/Wrong op "the world %s defines no %s" (.-name w) name))
     v))
 
+(go/method Script "Script runs f, a host's entry into JavaScript (a script's evaluation), as a call in flight: no call into
+JavaScript that f makes drains the job queue; the host drains it after the script, as jsi's does.\n"
+  [^{:tag (* JS)} w ^{:tag (func [])} f]
+  (set! (.-calls w) (+ (.-calls w) 1))
+  (defer ((fn [] (set! (.-calls w) (- (.-calls w) 1)))))
+  (f))
+
 (go/method Call "Call calls the JavaScript function f for the call e, this undefined (CR8-J7): a value it throws is the call's error,
 itself (CR8-J8); a Promise it returns read once, fulfilled its value, rejected its reason the error, pending the trap (CR8-J9);
 another world's panic carried through its frames raised again, the agent's frames and depth restored by rt.Protect (CR8-J10).
-When it is the outermost call into JavaScript, the job queue runs after it, on an empty stack: a job's throw is the call's error
-when the call had none (CR8-J9).\n"
+When it is the outermost entry into JavaScript, the job queue runs after it, on JavaScript's empty stack: a job's throw is the
+call's error when the call had none (CR8-J9). The drain is itself an entry, as a host's script is (Script): a call into
+JavaScript made by a job, or by the script, never drains the queue, so each job runs to its end before the next (ECMA-262 §9.5).\n"
   [^{:tag (* JS)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
   (let [ag (.-Ag w)
         xs (make (slice rt/Value) (len args))
@@ -178,7 +186,9 @@ when the call had none (CR8-J9).\n"
             (case ["rejected"] (set! t (.thrown w v)))
             (default (set! pending true))))))
     (when (== (.-calls w) 0)
+      (set! (.-calls w) 1)
       (let [o (.RunJobs ag nil)]
+        (set! (.-calls w) 0)
         (when (!= (.-Abort o) nil)
           (.Resume w)
           (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason (.-Abort o))))))

@@ -107,7 +107,9 @@ func (t *trio) initJS(core bool) int {
 	}
 	t.jsUnit = rt.NewUnitCode(u, string(src))
 	t.coreJS = core && t.jsUnit.AOTAttached()
-	o := rt.ScriptEvaluation(t.ag, t.jsUnit)
+	// the script's evaluation an entry into JavaScript (JS.Script): no call it makes drains the job queue
+	var o rt.Outcome
+	t.js.Script(func() { o = rt.ScriptEvaluation(t.ag, t.jsUnit) })
 	if o.Abort != nil {
 		t.js.Resume()
 		fmt.Fprintln(os.Stderr, "boundrun: js aborted:", o.Abort.Reason)
