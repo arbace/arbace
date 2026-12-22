@@ -2820,7 +2820,8 @@ template sets it anyway when it is not. In arithmetic they differ in three place
 
 The third also holds for a conversion to a double or a float. gcc 15.2.0's program on this host gives the x87's answers in all
 three (`native-ldrand`'s lines `tiny`, `unsupported` and `nans`; every other line of it is equal in gcc, crt and the native run,
-the denormal operand's flag masked).
+the denormal operand's flag masked). With the rules left out (`--x87-tiny-hw`, `--x87-nan-hw`) the native run's `tiny` and
+`nans` are gcc's bytes.
 
 **Unsupported operands in compares and in conversions to double and float** are the x87's here, with no step, by the
 coordinator's correction of 2026-12-22 on the evidence of the queue's `data/rv12` (gcc 15.2.0 on x86-64: unordered or the
@@ -2847,7 +2848,7 @@ merged the native run differs from the evaluator on:
 |---|---|---|
 | native-ldconv | 11556 (flat.load 7194, num.cmp 2892, flat.store 1194, num.conv 276) | 0 |
 | native-fenv | 2264 (flat.load 1048, flat.store 571, num.int 401, core.const 163, num.conv 81) | 0 |
-| native-sample | 23549 (flat.load 9486, num.int 6393, flat.store 3050, num.conv 2833, num.cmp 1169, others 618) | @SAMPLE@ |
+| native-sample | 23549 (flat.load 9486, num.int 6393, flat.store 3050, num.conv 2833, num.cmp 1169, others 618) | 5 (num.float 3, flat.copy 1, num.int 1) |
 | native-sample V (dvs) | 4131 | 0 |
 
 By function, from native-sample's report: `ldops` 1428 steps to 0, `bigs` 455 to 0, `wides` 375 to 2 (a double's 0 / 0,
@@ -2891,8 +2892,8 @@ NaN keep it signaling, which `cvtss2sd` and `cvtsd2ss` would not, so it was the 
 > **CR12-P45. Long double by the x87, inline at each site.** (a) The x87's instructions in each operation's template, the
 > loader proving the stack and the control word (as built); (b) one routine an image an operation, called as arm64's are (P25);
 > (c) crt's integer algorithms as templates, as arm64's. Recommended: (a). The hardware is the reference crt copies, an
-> operation is some 40 instructions, and (b)'s calls would save code size alone (native-sample grew from 29931 to
-> @SAMPLEWORDS@ instructions, the integers' templates included).
+> operation is a few dozen instructions, and (b)'s calls would save code size alone (native-sample grew from 29931 to
+> 55067 instructions, the integers' templates included).
 >
 > **CR12-P46. The control word, and memory for it.** (a) The word in force compared with the one wanted, set only when they
 > differ, both kept in the context's words 15 and 16 (as built): Go writes them before each entry and the prologue reads them
