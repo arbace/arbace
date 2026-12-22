@@ -2618,11 +2618,14 @@
          (mapv (fn [b] [(sorted (filter acc b)) (head-decl (vec (remove acc b)) {:param? true})]) (split-items (vec (rest bs))))]))))
 
 (defn- head-enum [items]
-  (let [items (vec items) ki (first (filter #(vector? (get items (inc (long %)))) (keep-indexed (fn [i x] (when (contains? class-keys x) i)) items)))
-        ;; the attributes after the key first: an enumeration's, as a class's
-        items (if ki (into [(items (inc (long ki)))] (into (subvec items 0 (inc (long ki))) (subvec items (+ (long ki) 2)))) items)]
+  (let [items (vec items)]
+    ;; (enum-header-1222: the template header of a member enumeration defined outside its class first, its attributes then: moved before
+    ;; the header, they hid it, and `class` against the print's `typename` was a difference, :key's (2f88a4eee with 855's headers))
     (if (and (= "template" (first items)) (vector? (second items)))
       [:template (second (head-decl (subvec items 0 2) {})) (head-enum (subvec items 2))]
+      ;; (enum-header-1222, its review's I1: the attributes in place, GNU's pulled as everywhere (pull-attrs); 2f88a4eee moved the first
+      ;; standard one after the key before it, which changed nothing where the print writes them as the source does and made
+      ;; `enum __attribute__((packed)) [[gnu::aligned(4)]] G {...}`, printed with the standard one first, a text; forms-head/enum-attr-order.cpp)
       (let [[l r] (split-with #(not= ":" %) items)
             [as l] (pull-attrs (vec l) nil false) l (vec l)
             t (when (seq r) (head-decl (vec (rest r)) {:param? true}))]
@@ -2931,7 +2934,12 @@
   with, of any kind (`[[gnu::packed]] alignas(8) int a;`), so that its text has them; and, but for a declaration whose headers another form has (`covered`), the
   template headers its node begins after (header-begin)."
   [n covered]
-  (let [b (when (plain (:begin (:range n))) (decl-begin n))
+  ;; (enum-header-1222: a member enumeration defined outside its class, unless covered, from its header's begin, :_tbegin, as with-header
+  ;; gives it, the parser's and not header-begin's scan: one whose node begins in a macro (`template <...> EN : int { e };` with
+  ;; `#define EN enum TT<X>::E`) or after `__extension__` before its header had its item's extent begin after the header, the header's
+  ;; tokens were a second, unplaced text (e7663de48's fill-gaps), and the print wrote the header twice; forms-head/ext-enum-out.cpp)
+  (let [n (if-let [tb (when-not covered (:_tbegin n))] (assoc-in n [:range :begin] tb) n)
+        b (when (plain (:begin (:range n))) (decl-begin n))
         h (when b (lead-begin (or (anonymous-head n) (if covered b (header-begin b)))))]
     (if (and h (< (long h) (long b))) (assoc-in n [:range :begin :offset] (tok-off h)) n)))
 
@@ -2974,7 +2982,9 @@
           ;; one whose parameter tparam refuses: the whole declaration's text, from the header's begin, :_tbegin)
           "EnumDecl" [(if-let [ps (seq (:_tps n))]
                         (if (or (:_treq n) (not-every? #(#{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl"} (kind %)) ps))
-                          (text-form (with-header n) k true)
+                          ;; (enum-header-1222: one with a requires-clause counted as `requires`, as the accounting rule counts every
+                          ;; other declaration's, 297574200; test/cpp/selftest/forms-head/requires.cpp)
+                          (text-form (with-header n) (if (:_treq n) (str k "/requires") k) true)
                           (binding [*tparams* (conj *tparams* (vec (map #(or (:name %) "") ps)))]
                             (list 'cpp/template (mapv tparam ps) (enum-form n))))
                         (enum-form n))]

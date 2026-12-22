@@ -1,0 +1,66 @@
+;; For bin/core-kernel java-emit run (doc/core/SPEC.md §24.27): the order of an expression's effects and of its failures, where
+;; Go's own rules leave it open or have another (JLS 15.7, 15.10, 15.12.4, 15.26, 12.4.1). What main prints is Order.out.
+
+(in-ns 'p750)
+
+(defclass ^:public Order
+  (field ^int f 0)
+  (field ^:static ^int s 0)
+  (field ^:static ^int/1 Z nil)
+  (field ^:static ^StringBuilder log (StringBuilder.))
+
+  (method ^:static t ^int [^String n ^int v] (.append log n) v)
+  (method ^:static o ^Order [^String n ^Order v] (.append log n) v)
+  (method ^:static a ^int/1 [^String n ^int/1 v] (.append log n) v)
+  (method ^:static two ^int [^int x ^int y] (unchecked-add-int x y))
+  (method m ^int [this ^int x] x)
+  (method ^:static up ^int [] (set! s (unchecked-add-int s 10)) 1)
+  (method ^:static say ^void [^String case ^int v] (.println System/out (java-str case ": " log " " v)) (.setLength log 0))
+  (method ^:static bad ^void [^String case ^RuntimeException e]
+    (.println System/out (java-str case ": " log " " (.getSimpleName (.getClass e)))) (.setLength log 0))
+
+  (defclass ^:static D
+    (field ^:static ^int d (Order/t "[D]" 5))
+    (method ^:static of ^int [^int x] x))
+  (defclass ^:static D2 (field ^:static ^int d (Order/t "[D2]" 5)))
+  (defclass ^:static D3 (field ^:static ^int d (Order/t "[D3]" 5)))
+
+  ;; a store whose value reads an element: after the index (JLS 15.26.1, 15.7.1); j2g reads it before
+  (method ^:static compound ^void [^int/1 z ^int/1 one]
+      (try (aset z (Order/t "a" 0) (unchecked-add-int (aget z 0) (Order/t "b" 1))) (catch RuntimeException e (Order/bad "read of null in a store" e)))
+      (aset one (Order/t "a" 0) (unchecked-add-int (aget one 0) (Order/t "v" 9)))
+      (Order/say "compound element" (aget one 0)))
+
+  (method ^:public ^:static main ^void [^String/1 args]
+    (let [^Order n nil ^int/1 z Order/Z ^int/1 one (new int/1 [7]) ^Order x (Order.) ^Integer box nil
+          ^:mutable ^int i 1]
+      ;; an operand that fails keeps the ones after it from running
+      (try (Order/two (.-f (Order/o "a" n)) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "field of null, then a call" e)))
+      (try (Order/two (.-f n) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "field of a null local, then a call" e)))
+      (try (Order/two (aget one (Order/t "a" 9)) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "index out of bounds, then a call" e)))
+      (try (Order/two (aget z 0) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "element of null, then a call" e)))
+      (try (Order/two (unchecked-divide-int 1 (Order/t "a" 0)) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "division by zero, then a call" e)))
+      (try (Order/two (.intValue box) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "unboxed null, then a call" e)))
+      (try (Order/two (alength z) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "length of null, then a call" e)))
+      ;; a null receiver or place after its arguments
+      (try (.m n (Order/t "b" 1)) (catch RuntimeException e (Order/bad "call on null" e)))
+      (try (set! (.-f n) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "store in a field of null" e)))
+      (try (aset z (Order/t "a" 0) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "store in null" e)))
+      (try (aset one (Order/t "a" 9) (Order/t "b" 1)) (catch RuntimeException e (Order/bad "store out of bounds" e)))
+      (Order/compound z one)
+      ;; a variable, a field and a static read before a later operand changes them
+      (Order/say "local" (Order/two i (set! i 5)))
+      (Order/say "local again" (unchecked-add-int i (unchecked-multiply-int 10 (set! i 2))))
+      (Order/say "field" (Order/two (.-f x) (set! (.-f x) 4)))
+      (Order/say "static" (unchecked-add-int s (unchecked-multiply-int 100 (Order/up))))
+      (Order/say "static argument" (Order/two s (Order/up)))
+      (Order/say "element" (Order/two (aget one 0) (aset one 0 3)))
+      ;; both dimensions before the check
+      (try (new int/2 (Order/t "a" -1) (Order/t "b" 2)) (catch RuntimeException e (Order/bad "negative dimension" e)))
+      ;; a class initialized after the arguments of its static method, after the value stored in its field, before a read of it
+      (Order/say "static method" (D/of (Order/t "a" 1)))
+      (set! D2/d (Order/t "a" 1))
+      (Order/say "static store" D2/d)
+      (Order/say "static read" (unchecked-add-int D3/d (Order/t "a" 1)))
+      ;; an int as a long: its sign kept
+      (.println System/out (java-str "widened: " (unchecked-add 1 (long (Order/t "a" -5))))))))
