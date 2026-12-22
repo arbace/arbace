@@ -17578,6 +17578,9 @@ parameter, not of an expression.
 
 ### 24.28 Clojure's deftype, reify and defrecord as classes on the evaluator (CR9-9 (a), ruled; branch clj-class-1222 from 1fc8e8001; this host: arm64, stage 0, no build)
 
+CR9-9 (a) is the user's ruling; D1 to D10 below were recommended here and built as recommended on main's word (2026-12-22),
+not ruled by the user: they go on the user's list as built. D11 and D12 were decided while building (the as-built part).
+
 CR9-9 (a), ruled 2026-12-17, asks deftype and reify as classes. Until this slice the lowering made them only behind the facts
 (§33.2, CLJE-2 (a)): `obj.object` for a reify and `unit.class` for a deftype, outside the core's tables, read by the emitter
 alone. Without the facts a reify was refused as `new-instance` and a top-level `deftype` or `defrecord` was refused before its
@@ -17685,6 +17688,51 @@ operations in the core. *Recommended: (a).*
 - (b) The twin given a second unit lowered without classes (CR9-49's shape): two lowerings a check, and controls whose texts
   the second unit lacks.
 - *Recommended: (a).*
+
+**As built (clj-class-1222, 2026-12-22; stage 0, no build).**
+- The lowering (arbace/kernel/clojure.ae): `new-instance` is `unit.class` or `obj.object` in both modes; the refusal before
+  analysis is gone; a deftype's or defrecord's form is analysed after the others in both modes (its region in load order).
+  The emitter's units are unchanged (the same function makes them).
+- The tables: `obj.object` (obj 12 → 13) and `unit.class` (unit 17 → 18) in test/core/managed.edn, raised with no flag (D1,
+  main's word: every key over them is owed at the final head anyway).
+- corejrt.ae: `define-classes!` at the unit's load (the shells, then the statics: `hideField`, `defineCtor` with the drops'
+  tails, `getBasis`, `create`; a reify's `__frame` and `__meta`, its `meta` and `withMeta`), every method set to a forwarding fn
+  whose body is filled once the methods are compiled; `unit.class` a step of nothing; `obj.object` the object over its frame (a
+  copy in a loop, CR9-39 (b)). A field of the unit's class is read and set by index (Dyn's getField and setField). The class a
+  deftype's methods name while they are analysed, `compile__stub.NAME` (the compiler's stub), is the unit's class NAME.
+- Two controls of the evaluator by environment, `ARBACE_CORE_CONTROL=no-covariants` (D6's covariants not set) and
+  `fields-public` (D7's mutable fields not hidden), each found by cr9.classes (pt-methods, counter-fields); one of the
+  lowering, `new-interfaces` (gen-interface's class made anew at analysis, CR9-49's fault), found by arbace.core.reducers'
+  probes over each side's own Cat (fold and foldcat through c2j's coll-fold: 3 probes differ).
+- The fixture cr9.classes (test/core/clojure/cr9/classes.ae): a deftype (a primitive field, a mutable one, a protocol and
+  IDeref inline), a defrecord (its map behaviour, equality and hash, factories, basis, `create`, its methods by reflection), a
+  protocol extended to the record, reifies (Counted's int, Object's toString, metadata, in a loop, a protocol inline); the
+  check requires every form of it lowered (`must-lower`), so the base fails it (its 5 class forms refused as `new-instance`);
+  four unit-text controls (Pt's fields swapped, Counter's mutable field made final, the reify's count named size, Pt's basis
+  swapped), each found by its own target alone.
+
+**The census after** (2026-12-22 16:45 UTC, the same lowering over the same 36 namespaces plus cr9.classes): no form refused,
+of any class. The 32 forms are lowered: arbace.core.reducers 30 forms, arbace.reflect 29, arbace.java.process 13,
+arbace.spec.alpha 141, arbace.core 968; cr9.classes 15 (the base's lowering, loaded over the branch's: 10, 5 refused as
+`new-instance`: deftype Counter, defrecord Pt, counted-of, reifies-in-loop, reify-area). The checks of the namespaces the
+census moved, corejrt.ae alone (`--no-twin`, D10): arbace.core.reducers 19415 probes equal and its test file's 18 passes,
+arbace.reflect 5954 (CR9-49's 107 among them), arbace.java.process 586, arbace.spec.alpha 53693, cr9.classes 1879, each 0
+different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is in no check's list (stage 0's own namespace).
+
+**DECISION CR9-9-D11: the reference of a sample whose unit defines classes** (decided while building).
+- (a) **Loaded again after the core's load, its interfaces kept** (gen-interface given the class of the name, as the
+  lowering's), a protocol's implementation of a class made again then dropped: the closure compiler's code names its own
+  class when it runs (a record's `equals` casts to it by its stub's name), and the lowering's analysis and the core's load each
+  made a class of that name, so without it the reference's `=` of two records failed (ClassCastException, 31 probes).
+- (b) The core's classes under private names: their printed text and `(class x)` differ (D4 (b)).
+- *Built: (a).* A namespace c2j compiled names its classes as Go types, not by name: nothing is loaded again for it.
+
+**DECISION CR9-9-D12: a protocol fn the core's code calls on the core's class** (decided while building).
+- (a) **The runtime's protocol fns built again over the implementations the side's run added for the classes it made** (its
+  var's root, the reference's value, kept): a protocol's method var is the runtime's (a declared name, CR9-60), and the check
+  puts the run's changes to the runtime back after it, so the core's `extend` of its own record was lost to the core's code.
+- (b) The side's effects set while its probes run: every namespace's probes would then run on other roots than today's.
+- *Built: (a)*, for the core's run and each control's.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
