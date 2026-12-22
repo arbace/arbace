@@ -1,0 +1,375 @@
+(ns rust.bounds-test
+  "repr/rust's nesting bound (after-tag 72, queue 845; doc/rust/NATIVE-READER.md, \"The nesting bound\"): seconds, on
+  stage 0 (repr/rust is evaluated), no rustc. The bound counts the parser's levels (arbace.repr.rust.parse's deep:
+  thirteen counted recursions) and the lexer's open delimiters (arbace.repr.rust.lex's token trees and their errors).
+  - The edges, bound to 50: 50 open delimiters read and 51 are refused by name (the lexer); an else-if chain whose
+    deepest level is exactly 50 reads and one more `else if` is refused by name (the parser).
+  - Each kind of recursion nested past the bound of 50 is refused by name, by the parser where its open delimiters fit
+    (parentheses, unary operators, an else-if chain, blocks, closures, an attribute's value, patterns, generic types,
+    references, function pointer types, use trees, modules), by the lexer where they do not (parentheses, a macro
+    call's token trees, unclosed delimiters, and unclosed ones after a mismatch: the token trees' error path).
+  - The balance: under the bound of 50, each counted recursion entered 200 times side by side reads, so a level not
+    given back adds up past the bound (842's lesson); and 200 `try` blocks, whose speculative parse fails inside three
+    levels, read (deep gives its level back in a finally: a snapshot's restore never resets the levels).
+  - At the default bound: 20,000 and 1,000,000 nested parentheses and 200,000 unary operators refused by name, each
+    within 60 s (about a second here), the process alive; the deepest real inputs' shapes (rustc's UI suite's
+    expr-stack-overflow.rs, 5,213 levels, and survive-peano-lesson-queue.rs, 6,016) read, and 9,990 nested `&` patterns
+    (could-be-never-pattern?'s walk overflowed the evaluator there before 845), and `if` and `if let` conditions chaining
+    20,000 `&&` operands (cond-check's walk).
+  - The recursions outside the counted ones, under the red zone (845's fix round), at the default bound: `let mut` over
+    9,990 `&` patterns and 9,990 nested slice patterns before `::` give rustc's parse errors (the mutable bindings' walk,
+    to-ty?), 9,990 unclosed `(` and 9,990 `(` then `]` the lexer's (its token trees' error path), and an attribute's meta
+    item 9,990 deep reads (the native reader's meta-item parse); `dyn (A + dyn (...))` in edition 2015 refused by
+    name; the trees verb names the parser's refusal as the dump verb does.
+  - The read path past the parser (queue 851), at the default bound: 3,330 parentheses, 4,999 generic types and 9,990 of
+    sixteen other nestings and chains dumped by the native reader, converted (read-dump: the converter, implicit-parens'
+    printing, the forms' text and its check), printed and compared as the round trip compares, the trees equal, each
+    within 120 s (the converter, printer and writer overflowed the evaluator on most of them before, and a binary chain
+    took 205 s); three of them in the text round trip's full layout, the text equal, and two in the pretty layout, the
+    trees equal; the six shapes of 851's review that drive four red zones no other case reaches (print-block, rewrite,
+    ty-trailing-brace-mac?, write-flat), and a meta list 9,990 deep, on an item and (the full layout, the text equal) on
+    an expression under 3,000 unary operators, the two bounds' nesting added up; and the walks over forms (data-of,
+    form-text-flat, decorate, close-last) on forms 20,000 deep, and native first-diff's on forms 5,000 deep (quadratic).
+    Mode read-path, a process of its own (bounds-test.bash's second run).
+  - Every parser refusal's level is one past the bound (the bound checked before the descent).
+  - REPR_RUST_MAX_NEST: values not decimal digits naming 1 to 2^63-1 refused by name, the variable named
+    (test/rust/bounds-test.bash also runs this namespace with abc, 0 and 20 in the environment).
+  - The negative controls, each by the same judge: the bound lifted, the 200-deep forms read (the refusal's judge
+    fails); the bound lifted, the edges' refused texts read.
+  Run: test/rust/bounds-test.bash."
+  (:require [arbace.repr.rust :as rr]
+            [arbace.repr.rust.parse :as ps]
+            [arbace.repr.rust.lex :as lx]
+            [arbace.repr.rust.native :as nat]
+            [arbace.repr.rust.convert :as cv]
+            [arbace.repr.rust.full :as fu]
+            [arbace.repr.rust.print :as pr]
+            [arbace.repr.rust.write :as wr]
+            [arbace.repr.rust.stack :as stk]
+            [arbace.string :as str]))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(defn- verdict
+  "[:read] or [:refused MESSAGE] (an ex-info by name: :rust-lex from the lexer) or [:refused MESSAGE DEPTH] (:rust-nest
+  from the parser, the level it refused) or [:error MESSAGE] (another error: a parse error with its first diagnostic's
+  message) for the text parsed as a crate root (edition 2024, or ed)"
+  ([^String text] (verdict text 2024))
+  ([^String text ^long ed]
+   (let [errs (java.util.ArrayList.)]
+     (try (binding [ps/*errs* errs ps/*stash* (java.util.ArrayList.) lx/*late* (java.util.ArrayList.)]
+            (ps/parse-file (lx/source text) ed)
+            [:read])
+          (catch arbace.lang.ExceptionInfo e
+            (let [d (ex-data e)]
+              (cond (:rust-nest d) [:refused (.getMessage e) (:rust-nest d)]
+                    (:rust-lex d) [:refused (.getMessage e)]
+                    :else [:error (str (.getMessage e) (when-let [x (first errs)] (str ": " (:msg x))))])))
+          (catch Throwable e [:error (str (class e) ": " (.getMessage e))])))))
+
+(defn- refused-by-name?
+  "v a refusal by name past bound: by the parser (:parse; the level refused one past the bound, so the bound is checked
+  before the descent), by the lexer (:delimiters), or either"
+  ([v ^long bound] (or (refused-by-name? v bound :parse) (refused-by-name? v bound :delimiters)))
+  ([[v msg d] ^long bound by]
+   (and (= v :refused) (= msg (str "the " (name by) " nest" (when (= by :parse) "s") " beyond MAX-NEST (" bound ")"))
+        (if (= by :parse) (= d (inc bound)) (nil? d)))))
+
+(defn- dump-verdict
+  "The native reader's dump of text (nat/dump-forms, through a file in TMPDIR, deleted): [:read] or [:rejected MESSAGE]"
+  [^String text]
+  (let [f (java.io.File/createTempFile "bounds-test" ".rs" (java.io.File. (or (System/getenv "TMPDIR") ".tmp/tmp")))]
+    (try (spit f text)
+         (let [x (second (nat/dump-forms (.getPath f) 2024 false {"version" "1.99.1"} nil))]
+           (if (and (seq? x) (= 'rsdump/error (first x))) [:rejected (second x)] [:read]))
+         (finally (.delete f)))))
+
+(defn- trees-verdict
+  "The native reader's trees verb on text (nat/file-trees, through a file in TMPDIR, deleted): its first line"
+  [^String text]
+  (let [f (java.io.File/createTempFile "bounds-test" ".rs" (java.io.File. (or (System/getenv "TMPDIR") ".tmp/tmp")))]
+    (try (spit f text)
+         (first (str/split-lines (first (nat/file-trees (.getPath f) 2024 false))))
+         (finally (.delete f)))))
+
+(defn- delete-tree [^java.io.File f]
+  (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree c)))
+  (.delete f))
+
+(defn- read-path-verdict
+  "text through the round trip's read path (queue 851), in a directory of TMPDIR, deleted: the native dump, read-dump
+  (the converter, the writer and the forms read back), the forms printed (print-file), the trees of the original and of
+  the printed text (the native trees verb with depths, as the round trip runs it) judged by the round trip's
+  compare-file: [:ok], or [STAGE MESSAGE] (:rejected, :read, :print, :trees, :differs, or :throw). layout :full: the
+  text round trip's (dump and read-dump in mode :full, print-full), the printed text the original byte for byte;
+  :pretty: the forms printed in the pretty layout (print-pretty, c2r's), the trees alone compared (the round trip's
+  pretty level, whose lines are its own)"
+  ([text] (read-path-verdict text :lines))
+  ([^String text layout]
+  (let [tmp (java.io.File. (or (System/getenv "TMPDIR") ".tmp/tmp"))
+        d (doto (java.io.File/createTempFile "bounds-test" ".d" tmp) (.delete) (.mkdirs))
+        p (fn [nm] (.getPath (java.io.File. d ^String nm)))]
+    (try
+      (spit (p "orig.rs") text)
+      (let [full (= layout :full)
+            forms (nat/dump-forms (p "orig.rs") 2024 full {"version" "1.99.1"} nil)
+            e (some #(when (and (seq? %) (= 'rsdump/error (first %))) (second %)) forms)]
+        (if e
+          [:rejected e]
+          (do (spit (p "dump.edn") (apply str (map #(str (pr-str %) "\n") forms)))
+              (let [r (rr/read-dump (p "dump.edn") (fn [_] (p "forms.ae")) nil (if full {"--full" true} {}))]
+                (if (not= :ok (:status r))
+                  [:read (str (name (:status r)) ": " (:error r))]
+                  (let [t (try (:text (let [fs (wr/read-all (slurp (p "forms.ae")))]
+                                        (case layout
+                                          :full (pr/print-full fs)
+                                          :pretty (binding [pr/*warnings* (atom {})] (pr/print-pretty fs))
+                                          (pr/print-file fs))))
+                               (catch Throwable x [:print (str (class x) ": " (.getMessage x))]))]
+                    (cond
+                      (vector? t) t
+                      full (if (= t text) [:ok] [:differs (str "the text level: " (count t) " bytes printed of " (count text))])
+                      :else
+                      (do (spit (p "cand.rs") t)
+                          (let [[ot ol] (nat/file-trees (p "orig.rs") 2024 false true)
+                                [ct cl] (nat/file-trees (p "cand.rs") 2024 false true)]
+                            (doseq [[nm x] [["orig.tree" ot] ["orig.lines" ol] ["cand.tree" ct] ["cand.lines" cl]]] (spit (p nm) x))
+                            (let [c (rr/compare-file (p "orig.tree") (p "cand.tree") (p "orig.lines") (p "cand.lines") (= layout :pretty))]
+                              (if (= :ok (:status c)) [:ok] [:differs (pr-str (select-keys c [:level :status :at]))])))))))))))
+      (catch Throwable x [:throw (str (class x) ": " (.getMessage x))])
+      (finally (delete-tree d))))))
+
+(def ^:private read-path-cases
+  "[KIND N]: KIND nested N deep (inside the default bound: the levels of deep-cases' docstring) through the read path,
+  each of which overflowed the evaluator in a later walk before queue 851: the converter (use trees; the printer it runs
+  for the implicit parentheses: parentheses, unary operators), the writer (patterns, generic and reference and function
+  pointer types, modules, tuple and slice patterns, array and tuple types), and N operands of a chain the parser reads by
+  iteration (method calls, index and try expressions, casts, assignments: the printer's walks down the chain; binary
+  operators: the converter's and the printer's work on the flat chain, quadratic before, 205 s at 9,990)"
+  [["parentheses" 3330] ["unary" 9990] ["patterns" 9990] ["generic types" 4999] ["references" 9990]
+   ["function pointer types" 9990] ["use trees" 9990] ["modules" 9990] ["tuple patterns" 9990] ["slice patterns" 9990]
+   ["array types" 9990] ["tuple types" 9990] ["method calls" 9990] ["index expressions" 9990] ["try expressions" 9990]
+   ["casts" 9990] ["assignments" 9990] ["binary operators" 9990]
+   ;; the text round trip's full layout (full.ae's decorate and walks) and the pretty layout (print.ae's break-line)
+   ["unary" 9990 :full] ["patterns" 9990 :full] ["modules" 9990 :full] ["unary" 9990 :pretty]
+   ["generic types" 4999 :pretty]
+   ;; (851's review, M1: the shapes that drive the red zones no case above reaches, each deep enough to overflow at the
+   ;; base and with that red zone alone removed, not the deepest accepted (a let-else reads 4,997 deep, the calls have no
+   ;; bound, the others read at 9,994 to 9,999): print-block (a let-else's block),
+   ;; rewrite (a deep form and one parenthesis the printer adds anyway: rewrite runs only when the paren log is
+   ;; non-empty), ty-trailing-brace-mac? (a cast's type asked by trailing-brace?), write-flat (a call's callee a call);
+   ;; L1: a meta list 9,990 deep on an item, which meta-inner reads without its red zone too)
+   ["let else" 3330] ["refs and a paren" 9990] ["unary and a paren" 9990] ["cast refs" 9990] ["cast raw pointers" 9990]
+   ["call chains" 9990] ["meta lists" 9990]
+   ;; (the fix round's review, F1: the lexer's delimiters and the parser's levels are bounded apart, so 3,000 levels above
+   ;; 9,990 delimiters read: an overflow with the red zone of meta-inner or of full-entries' walk alone removed)
+   ["meta list under 3,000 unary operators" 9990 :full]])
+
+(def ^:private deep-forms
+  "KIND -> (fn [n] a crate root whose KIND nests n deep)"
+  {"parentheses" (fn [n] (str "fn f() { let _ = " (rep "(" n) "1" (rep ")" n) "; }\n"))
+   "unary" (fn [n] (str "fn f() { let _ = " (rep "!" n) "x; }\n"))
+   "else-if" (fn [n] (str "fn f() { if a {} " (rep "else if a {} " n) "}\n"))
+   "blocks" (fn [n] (str "fn f() " (rep "{ " n) (rep "} " n) "\n"))
+   "closures" (fn [n] (str "fn f() { let _ = " (rep "|x| " n) "1; }\n"))
+   "attribute value" (fn [n] (str "fn f() { let _ = " (reduce (fn [s _] (str "#[a = " s "] 1")) "1" (range n)) "; }\n"))
+   "patterns" (fn [n] (str "fn f() { let " (rep "&" n) "x = 1; }\n"))
+   "generic types" (fn [n] (str "type T = " (rep "V<" n) "u8" (rep ">" n) ";\n"))
+   "references" (fn [n] (str "type T = " (rep "&" n) "u8;\n"))
+   "function pointer types" (fn [n] (str "type T = " (rep "fn() -> " n) "u8;\n"))
+   "use trees" (fn [n] (str "use " (rep "a::{" n) "b" (rep "}" n) ";\n"))
+   "modules" (fn [n] (str (rep "mod a { " n) (rep "} " n) "\n"))
+   "macro token trees" (fn [n] (str "fn f() { m!" (rep "(" n) (rep ")" n) "; }\n"))
+   "unclosed delimiters" (fn [n] (str "fn f() { " (rep "(" n) "\n"))
+   "unclosed delimiters after a mismatch" (fn [n] (str "fn f() { ] " (rep "(" n) "\n"))
+   ;; (queue 851: chains the parser reads by iteration, and nestings for the read path's cases)
+   "method calls" (fn [n] (str "fn f() { let _ = x" (rep ".m()" n) "; }\n"))
+   "index expressions" (fn [n] (str "fn f() { let _ = x" (rep "[0]" n) "; }\n"))
+   "try expressions" (fn [n] (str "fn f() { let _ = x" (rep "?" n) "; }\n"))
+   "casts" (fn [n] (str "fn f() { let _ = x" (rep " as u8" n) "; }\n"))
+   "assignments" (fn [n] (str "fn f() { let _ = " (rep "x = " n) "x; }\n"))
+   "binary operators" (fn [n] (str "fn f() { let _ = x" (rep " + x" n) "; }\n"))
+   "tuple patterns" (fn [n] (str "fn f() { let " (rep "(" n) "x" (rep ",)" n) " = 1; }\n"))
+   "slice patterns" (fn [n] (str "fn f() { let " (rep "[" n) "x" (rep "]" n) " = 1; }\n"))
+   "array types" (fn [n] (str "type T = " (rep "[" n) "u8" (rep "; 1]" n) ";\n"))
+   "tuple types" (fn [n] (str "type T = " (rep "(" n) "u8" (rep ",)" n) ";\n"))
+   ;; (851's review, M1 and L1)
+   "let else" (fn [n] (str "fn f() { " (rep "let x = y else { " n) "return" (rep " };" n) " }\n"))
+   "refs and a paren" (fn [n] (str "type T = " (rep "&" n) "u8;\nfn g() { let _ = (1 + 2) * 3; }\n"))
+   "unary and a paren" (fn [n] (str "fn f() { let _ = (1 + 2) * 3; let _ = " (rep "!" n) "x; }\n"))
+   "cast refs" (fn [n] (str "fn f() { let _ = x as " (rep "&" n) "u8; }\n"))
+   "cast raw pointers" (fn [n] (str "fn f() { let _ = x as " (rep "*const " n) "u8; }\n"))
+   "call chains" (fn [n] (str "fn f() { let _ = x" (rep "()" n) "; }\n"))
+   "meta lists" (fn [n] (str "#[a" (rep "(a" n) (rep ")" n) "]\nfn f() {}\n"))
+   "meta list under 3,000 unary operators"
+   (fn [n] (str "fn f() { let _ = " (rep "!" 3000) "#[a" (rep "(a" n) (rep ")" n) "] x; }\n"))})
+
+(def ^:private deep-cases
+  "[KIND N BY]: KIND nested N deep is refused under the bound of 50 by the parser (:parse: its open delimiters at most
+  50, its levels past 50) or by the lexer (:delimiters). The levels at depth n (measured 2026-12-20): parentheses
+  3n + 6, unary n + 6, else-if n + 8, blocks 4n - 2, closures 3n + 6, an attribute's value n + 6, patterns n + 4,
+  generic types 2n + 2, references n + 2, function pointer types n + 2, use trees n + 2, modules n + 1"
+  [["parentheses" 45 :parse] ["unary" 200 :parse] ["else-if" 200 :parse] ["blocks" 45 :parse] ["closures" 200 :parse]
+   ["attribute value" 45 :parse] ["patterns" 200 :parse] ["generic types" 200 :parse] ["references" 200 :parse]
+   ["function pointer types" 200 :parse] ["use trees" 49 :parse] ["modules" 50 :parse]
+   ["parentheses" 200 :delimiters] ["macro token trees" 200 :delimiters] ["unclosed delimiters" 200 :delimiters]
+   ["unclosed delimiters after a mismatch" 200 :delimiters]])
+
+(def ^:private siblings
+  "COUNTED RECURSION -> a crate root entering it 200 times side by side, each a level or two deep"
+  {"parse-stmt-without-recovery, parse-expr-res, parse-expr-assoc-after-attrs, parse-expr-prefix"
+   (str "fn f() { " (rep "1; " 200) "}\n")
+   "parse-expr-else's else-if" (str "fn f() { " (rep "if a {} else if a {} " 200) "}\n")
+   "parse-block-common" (str "fn f() { " (rep "{} " 200) "}\n")
+   "parse-pat-with-range-pat" (str "fn f() { let (" (str/join ", " (repeat 200 "a")) ") = x; }\n")
+   "parse-ty-common" (str "type T = (" (str/join ", " (repeat 200 "u8")) ");\n")
+   "parse-item-common" (rep "fn f() {}\n" 200)
+   "parse-angle-args" (str "type T = (" (str/join ", " (repeat 200 "V<u8>")) ");\n")
+   "parse-use-tree" (str "use a::{" (str/join ", " (repeat 200 "b")) "};\n")
+   "parse-generic-params" (rep "fn f<T>() {}\n" 200)
+   "parse-trait-bound" (str "fn f<T: " (str/join " + " (repeat 200 "A")) ">() {}\n")
+   "deep's finally (a `try` block: a speculative parse failing three levels down, its error caught, the levels given back)"
+   (str "fn f() { " (rep "let t = try { 1? }; " 200) "}\n")})
+
+(defn- within
+  "f's value within secs seconds, or ::late"
+  [f ^long secs]
+  (let [fut (future (f)) r (deref fut (* 1000 secs) ::late)]
+    (when (= r ::late) (future-cancel fut))
+    r))
+
+(defn- max-nest-verdict [v]
+  (try [:bound (stk/max-nest-of v)]
+       (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:rust-max-nest (ex-data e))])
+       (catch Throwable e [:throw (str (class e) ": " (.getMessage e))])))
+
+(defn- k-wrap "x as the last element of an `&` form, a level deeper" [x] (list '& x))
+
+(defn- read-path-main
+  "Mode read-path (queue 851), a process of its own (bounds-test.bash's second run): within the default bound, the read
+  path's later walks (the converter, the printer it runs, the writer, the forms read back, the printer, the trees) on
+  each shape that overflowed the evaluator there or was quadratic: the round trip equal, within 120 s each"
+  []
+  (let [fails (atom 0)]
+    (doseq [[k n layout] read-path-cases]
+      (let [t0 (System/nanoTime) v (read-path-verdict ((deep-forms k) n) (or layout :lines))
+            secs (/ (- (System/nanoTime) t0) 1e9) ok (and (= [:ok] v) (< secs 120))]
+        (when-not ok (swap! fails inc))
+        (println (if ok "ok  " "FAIL")
+                 (str k " nested " n " deep through the read path within 120 s"
+                      (case layout :full ": the full layout's text equal" :pretty ": the pretty layout's trees equal"
+                            ": the round trip's trees equal")
+                      (when (second v) (str ": " (first v) " " (second v))) (format " (%.1f s)" secs)))
+        (flush)))
+    ;; the walks over forms (the writer's check, its flat text, the full layout's decorate, the converter's close-last) on
+    ;; forms 20,000 deep, past the depth the read path's shapes give them: each walk's own red zone holds; first-diff's
+    ;; 5,000 deep, where it overflows unwrapped (it compares the whole forms at each level: 1 s there, 14 s at 20,000)
+    (let [deep (fn [k leaf] (loop [i 0 x leaf] (if (= i k) x (recur (inc i) (k-wrap x)))))
+          walks [["the forms' data (write's data-of) on forms 20,000 deep" #(@#'wr/data-of (deep 20000 'x))]
+                 ["the forms' flat text (write's form-text-flat) on forms 20,000 deep" #(@#'wr/form-text-flat (deep 20000 'x))]
+                 ["the full layout's decorate on forms 20,000 deep" #(@#'fu/decorate (deep 20000 'x) (java.util.IdentityHashMap.))]
+                 ["the converter's close-last on forms 20,000 deep" #(cv/close-last (deep 20000 'x) 1)]
+                 ;; (851's review, L1: the check verb's comparison of the native and the helper's forms)
+                 ["the check verb's first-diff (native) on forms 5,000 deep"
+                  #(when-not (= [(vec (repeat 5000 1)) 'x 'y] (nat/first-diff (deep 5000 'x) (deep 5000 'y)))
+                     (throw (ex-info "first-diff: not the leaf's difference" {})))]]]
+      (doseq [[what f] walks]
+        (let [v (try (f) :ok (catch Throwable x (str (class x))))]
+          (when-not (= :ok v) (swap! fails inc))
+          (println (if (= :ok v) "ok  " "FAIL") (str what (when-not (= :ok v) (str ": " v)))))))
+    (println (str "bounds-test read-path: " (+ 5 (count read-path-cases)) " cases, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))
+
+(defn -main [& [mode]]
+  (when (= mode "env")
+    ;; bounds-test.bash's: the bound as REPR_RUST_MAX_NEST gave it (an invalid one never loads this namespace)
+    (println (str "max-nest " stk/*max-nest*))
+    (System/exit 0))
+  (when (= mode "read-path") (read-path-main))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))
+        mac (fn [k] (str "fn f() { m!" (rep "(" k) (rep ")" k) "; }\n"))
+        chain (fn [k] (str "fn f() { if a {} " (rep "else if a {} " k) "}\n"))]
+    ;; the edges, bound to 50: the lexer's (the fn's brace and 49 more open delimiters), the parser's (an else-if chain
+    ;; whose deepest level is 50: 7 levels to the first `if`'s block, one an `else if`)
+    (binding [stk/*max-nest* 50]
+      (check (= [:read] (verdict (mac 49))) "50 open delimiters read under a bound of 50")
+      (let [v (verdict (mac 50))] (check (refused-by-name? v 50 :delimiters) (str "51 open delimiters refused by name: " (second v))))
+      (check (= [:read] (verdict (chain 42))) "an else-if chain 50 levels deep reads under a bound of 50")
+      (let [v (verdict (chain 43))] (check (refused-by-name? v 50 :parse) (str "an else-if chain 51 levels deep refused by name: " (second v)))))
+    (binding [stk/*max-nest* 1000000000]
+      (control (refused-by-name? (verdict (mac 50)) 50 :delimiters) "the bound lifted, 51 open delimiters")
+      (control (refused-by-name? (verdict (chain 43)) 50 :parse) "the bound lifted, an else-if chain 51 levels deep"))
+    ;; each kind past the bound
+    (doseq [[k depth by] deep-cases]
+      (binding [stk/*max-nest* 50]
+        (let [v (verdict ((deep-forms k) depth))]
+          (check (refused-by-name? v 50 by) (str k " nested " depth " deep refused by name (" (name by) ") under a bound of 50: " (second v))))))
+    (binding [stk/*max-nest* 1000000000]
+      (control (refused-by-name? (verdict ((deep-forms "parentheses") 45)) 50 :parse) "the bound lifted, parentheses nested 45 deep"))
+    ;; the balance
+    (doseq [[k text] (sort siblings)]
+      (binding [stk/*max-nest* 50]
+        (let [v (verdict text)]
+          (check (= [:read] v) (str k ": entered 200 times side by side, read under a bound of 50" (when (second v) (str ": " (second v))))))))
+    ;; the default bound, in seconds
+    (doseq [[what text] [["20,000 nested parentheses" ((deep-forms "parentheses") 20000)]
+                         ["1,000,000 nested parentheses" ((deep-forms "parentheses") 1000000)]
+                         ["200,000 unary operators" ((deep-forms "unary") 200000)]]]
+      (let [t0 (System/nanoTime) v (within #(verdict text) 60) secs (/ (- (System/nanoTime) t0) 1e9)]
+        (check (refused-by-name? v stk/*max-nest*)
+               (str what " refused by name within 60 s, the process alive: " (if (= v ::late) "not within 60 s" (second v))
+                    (format " (%.1f s)" secs)))))
+    ;; the deepest real inputs' shapes read at the default bound: rustc's UI suite's expr/if/expr-stack-overflow.rs (5,204
+    ;; `else if`s, 5,213 levels) and parser/survive-peano-lesson-queue.rs (6,016 levels: here 3,007 generic types, 6,016)
+    (doseq [[what text] [["an else-if chain of 5,204 (expr-stack-overflow.rs's 5,213 levels)" (chain 5204)]
+                         ["3,007 nested generic types (survive-peano-lesson-queue.rs's 6,016 levels)" ((deep-forms "generic types") 3007)]
+                         ["9,990 nested `&` patterns (9,994 levels: the walks over a parsed pattern under the red zone)" ((deep-forms "patterns") 9990)]
+                         ["an `if` whose condition chains 20,000 `&&` operands (cond-check's walk under the red zone)"
+                          (str "fn f() { if a" (rep " && a" 20000) " {} }\n")]
+                         ["an `if let` chaining 20,000 `&&` operands (cond-check's walk under the red zone)"
+                          (str "fn f() { if let x = a" (rep " && a" 20000) " {} }\n")]]]
+      (let [v (verdict text)]
+        (check (= [:read] v) (str what " reads under the default bound" (when (second v) (str ": " (second v)))))))
+    ;; within the default bound, the recursions outside the counted ones (845's fix round, under the red zone): their
+    ;; errors are rustc's, not the evaluator's StackOverflowError
+    (doseq [[what text want] [["`let mut` over 9,990 `&` patterns (make-all-value-bindings-mutable's walk)"
+                               (str "fn f() { let mut " (rep "&" 9990) "x = 1; }\n")
+                               [:error "rust parse error: `mut` must be attached to each individual binding"]]
+                              ["9,990 nested slice patterns before `::` (maybe-recover-from-bad-qpath's to-ty?)"
+                               (str "fn f() { let " (rep "[" 9990) "x" (rep "]" 9990) "::y = 1; }\n")
+                               [:error "rust parse error: missing angle brackets in associated item path"]]
+                              ["9,990 unclosed `(` (the lexer's token trees' error path)" ((deep-forms "unclosed delimiters") 9990)
+                               [:refused "this file contains an unclosed delimiter"]]
+                              ["9,990 `(` then `]` (the lexer's token trees' error path)" (str "fn f() { " (rep "(" 9990) "]\n")
+                               [:refused "mismatched closing delimiter: `]`"]]]]
+      (let [v (verdict text)]
+        (check (= want v) (str what ": " (second v)))))
+    (let [v (dump-verdict (str "#[a" (rep "(a" 9990) (rep ")" 9990) "] fn f() {}\n"))]
+      (check (= [:read] v) (str "an attribute's meta item nested 9,990 deep reads (the native reader's meta-item parse)"
+                                (when (second v) (str ": " (second v))))))
+    ;; `dyn (A + dyn (A + ...))`: rejected at its first nested `dyn` from edition 2018; in edition 2015 `dyn(...)` is a
+    ;; path's parenthesized arguments, its recursion counted in parse-ty-common (parse-trait-bound's count, 845's fix
+    ;; round, is for uniformity: no text reaches its cycle)
+    (binding [stk/*max-nest* 50]
+      (let [v (verdict (str "type T = Box<dyn " (rep "(A + dyn " 49) "A" (rep ")" 49) ">;\n") 2015)]
+        (check (refused-by-name? v 50 :parse) (str "edition 2015: `dyn (A + dyn (...))` 49 deep refused by name under a bound of 50: " (second v)))))
+    (let [v (verdict (str "type T = Box<dyn " (rep "(A + dyn " 9900) "A" (rep ")" 9900) ">;\n") 2015)]
+      (check (refused-by-name? v stk/*max-nest* :parse) (str "edition 2015: `dyn (A + dyn (...))` 9,900 deep refused by name: " (second v))))
+    ;; the trees verb names the parser's refusal as the dump verb does
+    (let [l (trees-verdict ((deep-forms "unary") 20000))]
+      (check (= l (str "rsdump/error error: the parse nests beyond MAX-NEST (" stk/*max-nest* ")"))
+             (str "the trees verb: 20,000 unary operators refused as the dump verb names it: " l)))
+    ;; REPR_RUST_MAX_NEST's values
+    (doseq [v ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [[r msg named] (max-nest-verdict v)]
+        (check (and (= r :refused) (= named v) (str/includes? (str msg) "REPR_RUST_MAX_NEST") (str/includes? (str msg) (pr-str v)))
+               (str "REPR_RUST_MAX_NEST=" (pr-str v) " refused by name: " msg))))
+    (doseq [[v want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" Long/MAX_VALUE]]]
+      (check (= [:bound want] (max-nest-verdict v)) (str "REPR_RUST_MAX_NEST=" (pr-str v) " gives the bound " want)))
+    (println (str "bounds-test: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))

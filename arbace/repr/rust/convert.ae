@@ -167,8 +167,12 @@
   exclusive)"
   [[l1 c1] [l2 c2]]
   (let [^java.util.List ls *src*
-        cut (fn [^String s a b] (let [cps (sx/string->cps s)]
-                                  (sx/cps->string (subvec cps (min a (count cps)) (min b (count cps))))))]
+        ;; (queue 851: by the string's own code point offsets, not a vector of the line's code points made at each
+        ;; call: a span on a long line was linear in the line, and each level of a type nested on one line paid it)
+        cut (fn [^String s a b] (let [n (.codePointCount s 0 (.length s)) a (min (long a) n) b (min (long b) n)]
+                                  (when (or (neg? a) (< b a)) (throw (IndexOutOfBoundsException. (str a " " b))))
+                                  (let [i (.offsetByCodePoints s 0 (int a))]
+                                    (.substring s i (.offsetByCodePoints s i (int (- b a)))))))]
     (if (= l1 l2)
       (cut (.get ls (dec l1)) (dec c1) (dec c2))
       (let [sb (StringBuilder.)]
@@ -251,6 +255,10 @@
   "A meta item's form from its tokens (rust-lisp's meta_inner): a literal, a path, (= path lit),
   (path meta...); nil when the tokens are no meta item"
   [tts]
+  ;; (851's reviews: a self-recursion over a meta list's parenthesized parts, an evaluated call a level. The lexer bounds
+  ;; the delimiters apart from the parser's levels, so a meta list near that bound is reached below other nesting:
+  ;; unwrapped, 9,990 deep on an item read, on an expression overflowed, as under 3,000 unary operators)
+  (stk/ensure-sufficient-stack
   (let [k (tok-kind (first tts))]
     (if (and (= 1 (count tts)) (seq? k) (= 'Literal (first k)))
       (lit-token-form (first tts))
@@ -268,7 +276,7 @@
               (let [ms (map meta-inner parts)]
                 (when (every? some? ms)
                   (with-meta-line (attach (apply list p ms) (form-line p)) :rs/close (spos (fld (arg d 1) :close)))))))
-          :else nil)))))
+          :else nil))))))
 
 (defn stream-trees
   "The trees of a token stream (TokenStream [...])"
@@ -673,6 +681,7 @@
   parameters or arguments, ) of parameters or tuple fields, ] of a slice), for the empty span of
   a missing where clause that follows it on a line of its own"
   [f l]
+  (stk/ensure-sufficient-stack
   (let [v (sx/lv f)]
     (cond
       (vector? v) (vary-meta f assoc :rs/close l)
@@ -691,7 +700,7 @@
           (with-meta (apply list (conj (pop xs) (close-last (peek xs) l))) (meta f))
           (= 1 (count xs)) f
           :else (vary-meta f assoc :rs/close l)))
-      :else f)))
+      :else f))))
 
 (defn where-mark
   "The elements standing for a where clause in an item: the where form, or a marker that
@@ -915,7 +924,11 @@
                        (if (and (seq? lv) (= sym (sx/lv (first lv))) (> (count lv) 2)
                                 (not (head-has-line? lv)) (nil? (::attrs (meta lv)))
                                 (= 'Binary (hd (fld (arg k 2) :kind))))
-                         (ls (concat [head] (rest lv) [r]))
+                         ;; (queue 851: lv's operands spliced already, an element of a list made by ls or lst carrying
+                         ;; no ::attrs, so only head and r are spliced: ls over the whole chain at each level made a chain
+                         ;; of n operands n^2 /2 splices; 851's review, L5: nil removed from the two new elements, ls's
+                         ;; contract, the chain below nil-free by the same rule)
+                         (apply list (concat (splice (remove nil? [head])) (rest lv) (splice (remove nil? [r]))))
                          (lst head l r)))
               Unary (let [op (arg k 1) x (arg k 2) xk (fld x :kind)]
                       (if (and (= 'Neg op) (empty? (fld x :attrs)) (= 'Lit (hd xk))
@@ -1112,6 +1125,7 @@
 (defn token-list
   "The tokens of a token stream as [text line] (delimiters as tokens, at their spans' lines)"
   [ts]
+  (stk/ensure-sufficient-stack
   (vec (mapcat (fn [t]
                  (case (hd t)
                    Token (let [tk (arg t 1)] [[(sx/token-text (fld tk :kind)) (sline (fld tk :span))]])
@@ -1119,7 +1133,7 @@
                                    [o c] (case (str (arg t 3)) "Parenthesis" ["(" ")"] "Bracket" ["[" "]"] "Brace" ["{" "}"])]
                                (concat [[o (sline (fld ds :open))]] (token-list (arg t 4)) [[c (sline (fld ds :close))]]))
                    (fail! "a token tree" t)))
-               (stream-trees ts))))
+               (stream-trees ts)))))
 
 
 (defn token-entries
@@ -1135,7 +1149,7 @@
                                   [o c] (case (str (arg t 3)) "Parenthesis" ["(" ")"] "Bracket" ["[" "]"] "Brace" ["{" "}"])
                                   i (count out)]
                               (conj! out [:open o (sline (fld ds :open)) (delim-text ds) nil])
-                              (walk (arg t 4))
+                              (stk/ensure-sufficient-stack (walk (arg t 4)))
                               (conj! out [:close c (sline (fld ds :close))])
                               (let [e (nth out i)] (assoc! out i (assoc e 4 (dec (count out))))))
                   (fail! "a token tree" t))))]
@@ -1465,6 +1479,7 @@
     (with-attrs f (outer-attrs (fld v :attrs)))))
 
 (defn use-tree [t]
+  (stk/ensure-sufficient-stack
   (let [prefix (fld t :prefix)
         segs (vec (fld prefix :segments))
         names (mapv seg-name segs)
@@ -1486,7 +1501,7 @@
                (if (empty? names)
                  (glob (at (vc subs) (fld k :span)))
                  (glob (ls (cons (psym names) subs)))))
-      (fail! "a use tree" t))))
+      (fail! "a use tree" t)))))
 
 (defn- assoc-or-item-kind
   "The elements of an item's kind (ItemKind, AssocItemKind, ForeignItemKind) after the
