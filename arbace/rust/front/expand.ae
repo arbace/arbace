@@ -901,6 +901,13 @@
                    :else [it]))
                items)))
 
+(defn- calls-macro?
+  "Whether a macro's transcriber holds a `!`: a macro called or a macro_rules! defined there (or a `macro` item)"
+  [x]
+  (cond (instance? Tok x) (let [^Tok t x] (or (= :Bang (.-kind t)) (= "macro" (.-sym t))))
+        (map? x) (some calls-macro? (vals x))
+        (coll? x) (some calls-macro? x)))
+
 (defn expand-rules
   "A macro_rules! call: the first arm whose matcher matches all of the input, transcribed with a fresh mark"
   [mac input]
@@ -914,6 +921,11 @@
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
       (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m))
+      ;; rust-dup-1222: a `macro` item's expansion: its items' names are hygienic (resolve's *decl-marks*); one that calls or
+      ;; defines another macro gives its hygiene to that one's output too, which the marks here do not tell: [:decl :nested]
+      (when (:decl mac)
+        (swap! *mark-crates* assoc [:decl mark] true)
+        (when (calls-macro? (map second (:arms mac))) (swap! *mark-crates* assoc [:decl :nested] true)))
       ;; queue 600c: a macro a statement defines: its expansion's mark -> the definition's context (resolve's lexical)
       (when (contains? mac :def-ctxt) (swap! *mark-crates* assoc [:local-def mark] (:def-ctxt mac))))
     (or (some (fn [[m t]]
@@ -1293,7 +1305,7 @@
                 ;; (queue 600c: with the definition's syntax context, :def-ctxt, so that its expansions' identifiers resolve
                 ;; to the locals in scope where it is defined: late.rs' MacroDefinition rib, which removes the expansion's mark;
                 ;; from_ascii_bytes_radix_impl's `digits` and `result` in run_unchecked_loop!)
-                (swap! *macros* assoc (second idf) {:name (second idf) :def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)
+                (swap! *macros* assoc (second idf) {:name (second idf) :decl (= false (fget md :macro_rules)) :def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)
                                                     :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))))
         [(apply list (map expand-form st))]))))
 
@@ -1334,7 +1346,7 @@
                              (not (and (contains? std-builtins (second (second k))) (some #(= "rustc_builtin_macro" (attr-name %)) (fget it :attrs)))))
                     ;; a macro_rules! a macro's expansion defines is in scope from there on (textual scoping)
                     (let [[_ idf md] k]
-                      (swap! *macros* assoc (second idf) {:name (second idf) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))
+                      (swap! *macros* assoc (second idf) {:name (second idf) :decl (= false (fget md :macro_rules)) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})))
                 it (if (and *def-order* (tool-attr-item? it) (not (some #{:rf-order} it)))
                      (apply list (concat it [:rf-order (swap! *def-order* inc)]))
                      it)
@@ -1407,7 +1419,7 @@
                            (= path "std::panic::panic_2015")
                            (assoc m path {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})
                            (contains? m nm) m
-                           :else (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
+                           :else (assoc m nm {:name path :decl (= false (fget body :macro_rules)) :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
                    m)))))))
 
 (defn- collect-user-macros [crate]
@@ -1422,7 +1434,7 @@
                                              (some #(= "rustc_builtin_macro" (attr-name %)) (fget x :attrs)))))
                           (let [[_ idf md] (fget x :kind)
                                 toks (second (fget (fget md :body) :tokens))]
-                            (swap! acc assoc (second idf) {:name (second idf) :arms (macro-arms (dump-tts->items toks nil))})))
+                            (swap! acc assoc (second idf) {:name (second idf) :decl (= false (fget md :macro_rules)) :arms (macro-arms (dump-tts->items toks nil))})))
                         (doseq [y x] (walk y)))
                     (vector? x) (doseq [y x] (walk y))))]
       (walk crate))

@@ -153,6 +153,12 @@
 #                          RF6: arbace.rust.front.lower (AST to HIR) over the helper's expanded crates and resolutions, printed by
 #                          arbace.rust.front.hir-pretty, against rustc's -Zunpretty=hir text (front-oracles' NAME.hir.txt) byte for
 #                          byte (HIR_VERBOSE=1: each program's first differing line; HIR_DUMP=DIR: our texts); --ours: the pipeline
+#   bin/rust-front dup-check [--rustc] [FILE.rs...]
+#                          rust-dup-1222 (doc/core/SPEC.md §15.5): the names rustc refuses given twice (E0428, E0252, E0254, E0255, E0259,
+#                          E0260, E0403, E0415, E0416, E0124, E0201, E0592) and a binding over a static or a constructor (E0530), a file's
+#                          expansion and resolution alone, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
+#                          with none must be accepted), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
+#                          too, their lines, columns and words equal to the front's
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path # the user's ruling of 2026-12-10: gcc and g++ 15.2.0 at their pin (the tree bin/repr-c gcc take extracts, else the host's when at the pin)
@@ -341,6 +347,36 @@ front_files() {
   if [ $# -gt 0 ]; then echo "$@"; else ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs "$root"/test/rust/front/*.rs; fi
 }
 case ${1:-} in
+  dup-check)
+    # rust-dup-1222: the names given twice, against the files' annotations; --rustc: against rustc's own errors too
+    shift
+    orc=0; [ "${1:-}" = --rustc ] && { orc=1; shift; }
+    [ $# -gt 0 ] || set -- "$root"/test/rust/front/dup/*.rs
+    std=$(rfr_stage std) || exit 1
+    d=$work/dup; rm -rf "$d/split"; mkdir -p "$d/split"; fs=()
+    # a file of several programs, each from its line `//# NAME` on, is judged a program at a time
+    for f in "$@"; do
+      if grep -q '^//# ' "$f"; then
+        while read -r n; do fs+=("$d/split/$n.rs"); done < <(sed -n 's|^//# ||p' "$f")
+        awk -v d="$d/split" '/^\/\/# / { f = d "/" $2 ".rs"; next } f { print > f }' "$f"
+      else fs+=("$(realpath "$f")"); fi
+    done
+    (cd "$root" && arbace_tool -m arbace.rust.front.dup-check "$std/std-names.edn" --print "$d/ours.txt" "${fs[@]}") > "$d/check.raw" 2>&1; st=$?
+    grep -v -E '^Reflection warning|recur arg|^Auto-boxing' "$d/check.raw"
+    [ "$st" = 0 ] || exit 1
+    if [ "$orc" = 1 ]; then
+      [ "$ARBACE_RUSTC" != "$rustc_pin_absent" ] || { echo "rust-front dup-check: no rustc at its pin" >&2; exit 1; }
+      codes='E0428|E0252|E0254|E0255|E0259|E0260|E0403|E0415|E0416|E0124|E0201|E0592|E0530'
+      : > "$d/rustc.raw"
+      for f in "${fs[@]}"; do
+        n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
+        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
+        if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
+        sed -n -E 's/.*"rendered":"error\[('"$codes"')\]: (([^\\]|\\[^n])*)\\n +--> [^ ]*:([0-9]+:[0-9]+)\\n.*/'"$n"' \4 \1 \2/p' "$d/$n.rustc.json" >> "$d/rustc.raw"
+      done
+      if diff <(sort "$d/ours.txt") <(sort "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"
+      else echo "   FAIL dup: ours (<) against rustc's (>)"; cat "$d/diff.txt"; exit 1; fi
+    fi ;;
   resolve-check)
     # RF5: arbace.rust.front.resolve over the helper's expanded crates against its HIR paths (front-oracles first)
     shift
@@ -1038,6 +1074,9 @@ case ${1:-} in
     # queue 847: cargo-meta's read-json bound (its own line, outside the summary held to essential-known.txt)
     if "$0" json-bounds > "$ess/json-bounds.log" 2>&1; then echo "rust-front essential: $(grep '^json-bounds: ' "$ess/json-bounds.log" | tr '\n' ' ')"
     else echo "rust-front essential: FAIL: json-bounds ($ess/json-bounds.log): $(grep '^FAIL\|^json-bounds: ' "$ess/json-bounds.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-dup-1222: the names given twice (its own line, likewise)
+    if "$0" dup-check > "$ess/dup.log" 2>&1; then echo "rust-front essential: $(grep '^dup-check: ' "$ess/dup.log")"
+    else echo "rust-front essential: FAIL: dup-check ($ess/dup.log): $(grep '^   FAIL\|^dup-check: ' "$ess/dup.log" | head -3 | tr '\n' ' ')"; st=1; fi
     known=$root/test/rust/front/essential-known.txt
     if [ $rec = 1 ]; then
       [ $st = 0 ] || { echo "rust-front essential: not recorded: the run failed"; exit 1; }
