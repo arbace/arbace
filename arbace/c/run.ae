@@ -139,46 +139,143 @@
           :else [id :fail (str (if same-status "differ stdout" (str "differ status " (if (keyword? st) (name st) st) " (gcc " (if (keyword? want) (name want) want) ")"))
                                (when (seq fault) (str " " fault)) ld)])))))
 
+;; after-tag 131 (queue 852): a class of test/c/divergences.edn (and divergences-aot.edn) takes a row by :tests (its ids) or
+;; :match, as reap's classify (test/reap/main.ae) and llvmi's (arbace.llvm.check) read them; C's judges read :match alone
+;; before, so a class written with :tests took nothing and its rows fell to a later class or failed, without a word. A key
+;; the judges do not read, and a class that can take no row, are refused by name. 852's review F1: a class's :programs (its
+;; ids) is a condition besides, as reap's classify reads it (test/reap/main.ae): a class with :match and :programs takes a row
+;; its :match finds of one of its programs only, so that :speed-benchmarks (the five compcert benchmarks' timeouts at eval, CR2)
+;; takes their timeouts and not a wrong answer or a crash of the same programs.
+
+(def class-keys
+  "The keys a class of C's run judges (test/c/divergences.edn, divergences-aot.edn) may carry: :id, :match (regexes over
+  \"RESULT REASON\"), :tests (program ids, each taken whatever its result) and :programs (program ids, a condition besides:
+  the class takes only these programs' rows), which the judges read, and the prose :title, :kind, :why and :decided."
+  #{:id :title :kind :why :decided :match :tests :programs})
+
+(defn class-problems
+  "The problems of CLASSES (the forms of the classes file FILE) for a judge that reads the keys `ks` (default class-keys),
+  each naming the class: a key outside `ks` (another judge's :programs, :levels, :results, :ids ... would be ignored
+  silently), a :match that is not a vector of regexes, a :tests that is not a vector of ids, a class that can take no row
+  (no :match regex and no :tests id: test/c/divergences.edn's :speed-benchmarks and :ub-na had :match [] before :tests was
+  read), and an :id that is not a keyword or is not unique."
+  ([file classes] (class-problems file classes class-keys))
+  ([file classes ks]
+   (let [ids (frequencies (map :id (filter map? classes)))]
+     (vec
+      (concat
+       (when-not (vector? classes) [(str file ": not a vector of classes")])
+       (for [[i c] (map-indexed vector (if (sequential? classes) classes []))
+             :let [who (str file ": class " (if (and (map? c) (:id c)) (pr-str (:id c)) (str "#" (inc i))))]
+             p (if-not (map? c)
+                 [(str who ": not a map")]
+                 (concat
+                  (when-not (keyword? (:id c)) [(str who ": its :id is not a keyword")])
+                  (when (and (:id c) (< 1 (get ids (:id c) 0))) [(str who ": its :id is not unique")])
+                  (for [k (sort-by str (remove ks (keys c)))]
+                    (str who " carries " k ", a key the judge does not read (it reads " (str/join " " (sort-by str (filter #{:match :tests :programs} ks))) ")"))
+                  (when (and (contains? c :match) (not (and (vector? (:match c)) (every? #(instance? java.util.regex.Pattern %) (:match c)))))
+                    [(str who ": its :match is not a vector of regexes")])
+                  (when (and (contains? c :tests) (not (and (vector? (:tests c)) (every? string? (:tests c)))))
+                    [(str who ": its :tests is not a vector of program ids")])
+                  (when (and (contains? c :programs) (not (and (vector? (:programs c)) (seq (:programs c)) (every? string? (:programs c)))))
+                    [(str who ": its :programs is not a vector of program ids")])
+                  (when (and (empty? (:match c)) (empty? (when (ks :tests) (:tests c))))
+                    [(str who " can take no row: no :match regex" (when (ks :tests) " and no :tests id"))])))]
+         p))))))
+
+(defn read-classes
+  "The classes of FILE for C's run judges (class-problems' keys `ks`): its forms, or an ex-info naming each problem."
+  ([^String file] (read-classes file class-keys))
+  ([^String file ks]
+   (let [cs (read-string (slurp file))
+         ps (class-problems file cs ks)]
+     (when (seq ps) (throw (ex-info (str/join "\n" ps) {:ci/classes file :problems ps})))
+     cs)))
+
+(defn classes-or-exit
+  "read-classes, or each problem printed on the standard error (WHO's) and the exit status 2."
+  ([who file] (classes-or-exit who file class-keys))
+  ([who file ks]
+   (try (read-classes file ks)
+        (catch arbace.lang.ExceptionInfo e
+          (if-let [ps (:problems (ex-data e))]
+            (binding [*out* *err*]
+              (doseq [p ps] (println (str who ": " p)))
+              (System/exit 2))
+            (throw e))))))
+
+(defn classify
+  "A row [ID RESULT REASON]'s class id: the first of CLASSES that names ID in :tests or one of whose :match finds \"RESULT
+  REASON\", and, when it lists :programs, names ID there (reap's classify, llvmi's), else nil."
+  [classes [id r reason]]
+  (let [s (str (name r) " " reason)]
+    (some (fn [c] (when (and (or (some #{id} (:tests c)) (some #(re-find % s) (:match c)))
+                             (or (nil? (:programs c)) (some #{id} (:programs c))))
+                    (:id c)))
+          classes)))
+
 (defn- link-refusal?
   "A record's row refused by C's link's rule of an unresolved function (check-unresolved's :link-unresolved, queue 837)."
   [r reason]
   (and (= :refused r) (str/starts-with? (str reason) "link-unresolved:")))
 
+(defn refusal?
+  "after-tag 132 (queue 852): a record's row that is a refusal, of any class: refused by the builder or the link (:refused,
+  the link's rule included) or by the read (:read-refused). C's judges count such a row that now passes as stale."
+  [r _reason]
+  (contains? #{:refused :read-refused} r))
+
+(defn record-file
+  "852's review R4: C's committed record NAME (check-linux-amd64.edn, check-aot-linux-amd64.edn), read and written by the run
+  judges in test/c, or in CI_RECORD_DIR when set (as Rust's RSI_RECORD_DIR): c.judge-test's tests that plant a record's row
+  plant it in a scratch copy, so that a killed test leaves no tracked file written."
+  [^String name]
+  (str (or (not-empty (System/getenv "CI_RECORD_DIR")) "test/c") "/" name))
+
 (defn compare-record
   "A judge's rows against its committed record (review 006, finding 3), for the corpora judged: {:regressions [[id why]]
-  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed; a row the link's
-  rule refused that now passes, link-refusal?), :absent [id] (the record's rows of these corpora the run does not hold)}."
-  [rows ^String recf corpora]
-  (let [old (let [f (java.io.File. recf)] (if (.exists f) (read-string (slurp f)) []))
-        in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
-        now (into {} (map (juxt first identity) rows))
-        old-in (filter #(in? (first %)) old)]
-    {:regressions (vec (for [[id r reason] old-in
-                             :let [n (get now id)]
-                             :when n
-                             :when (or (and (= :pass r) (not= :pass (second n)))
-                                       (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2)))
-                                       ;; 837's review, M1 (after-tag 132's rule): a recorded refusal of the link's rule
-                                       ;; (:link-unresolved) that now passes is the rule lost, not an improvement
-                                       (and (link-refusal? r reason) (= :pass (second n))))]
-                         [id (str "recorded " (name r) (when (not= :pass r) (str " " reason)) ", now " (name (second n)) " " (nth n 2))]))
-     ;; CS212 (R2): a known row that now passes is an improvement, not a regression: re-record
-     :improved (vec (for [[id r reason] old-in
-                          :let [n (get now id)]
-                          :when (and n (not= :pass r) (= :pass (second n)) (not (link-refusal? r reason)))]
-                      id))
-     :absent (vec (for [[id] old-in :when (not (contains? now id))] id))}))
+  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed), :stale [[id why]]
+  (a row recorded as a refusal, `stale?` of its result and reason, that now passes: the record no longer says what the
+  judge does, so it fails until re-recorded; after-tag 132, generalizing 837's review M1), :improved [id] (another recorded
+  non-pass that now passes, CS212 (R2)), :absent [id] (the record's rows of these corpora the run does not hold)}.
+  `stale?` is link-refusal? by default (837's rule, as C++'s and Rust's judges take it), refusal? for C's own judges."
+  ([rows recf corpora] (compare-record rows recf corpora link-refusal?))
+  ([rows ^String recf corpora stale?]
+   (let [old (let [f (java.io.File. recf)] (if (.exists f) (read-string (slurp f)) []))
+         in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
+         now (into {} (map (juxt first identity) rows))
+         old-in (filter #(in? (first %)) old)
+         passes? (fn [id] (= :pass (second (get now id))))]
+     {:regressions (vec (for [[id r reason] old-in
+                              :let [n (get now id)]
+                              :when n
+                              :when (or (and (= :pass r) (not= :pass (second n)))
+                                        (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2))))]
+                          [id (str "recorded " (name r) (when (not= :pass r) (str " " reason)) ", now " (name (second n)) " " (nth n 2))]))
+      :stale (vec (for [[id r reason] old-in
+                        :when (and (not= :pass r) (passes? id) (stale? r reason))]
+                    [id (str "now passes, recorded a refusal (" (name r) " " reason ")")]))
+      ;; CS212 (R2): a known row that now passes is an improvement, not a regression: re-record
+      :improved (vec (for [[id r reason] old-in
+                           :when (and (not= :pass r) (passes? id) (not (stale? r reason)))]
+                       id))
+      :absent (vec (for [[id] old-in :when (not (contains? now id))] id))})))
 
 (defn report-record
   "Prints compare-record's result; the rows that fail because of it (absent rows only when the run is not a subset:
-  CI_SUBSET, set by --only and --sample)."
-  [{:keys [regressions absent improved]}]
-  (doseq [[id why] (take 40 regressions)] (println "REGRESSION" id why))
-  (when (seq improved) (println (count improved) "recorded failures now pass (an improvement, not a failure; re-record):" (pr-str (vec (take 10 improved)))))
-  (when (seq absent)
-    (println (count absent) "recorded rows absent from the run" (if (System/getenv "CI_SUBSET") "(a subset run)" "") (pr-str (vec (take 10 absent)))))
-  (concat (map (fn [[id why]] [id :fail (str "regression: " why)]) regressions)
-          (when-not (System/getenv "CI_SUBSET") (map (fn [id] [id :fail "absent from the run"]) absent))))
+  CI_SUBSET, set by --only and --sample; stale rows unless `recorded`, the run's --record having written them again)."
+  ([cmp] (report-record cmp false))
+  ([{:keys [regressions stale absent improved]} recorded]
+   (doseq [[id why] (take 40 regressions)] (println "REGRESSION" id why))
+   (doseq [[id why] (take 40 stale)] (println "STALE" id why (if recorded "(re-recorded)" "(re-record)")))
+   (when (seq improved) (println (count improved) "recorded failures now pass (an improvement, not a failure; re-record):" (pr-str (vec (take 10 improved)))))
+   (when (seq absent)
+     (println (count absent) "recorded rows absent from the run" (if (System/getenv "CI_SUBSET") "(a subset run)" "") (pr-str (vec (take 10 absent)))))
+   (concat (map (fn [[id why]] [id :fail (str "regression: " why)]) regressions)
+           ;; (852's review F3: "stale: " as a regression's "regression: ", so that Rust's RSI_RECORD_REGRESSIONS=1 re-records it)
+           (when-not recorded (map (fn [[id why]] [id :fail (str "stale: " why)]) stale))
+           (when-not (System/getenv "CI_SUBSET") (map (fn [id] [id :fail "absent from the run"]) absent)))))
 
 (defn subset-record-refusal
   "Review 027, finding 3: the message refusing --record when the run judged is a subset (CI_SUBSET, or a corpus's
@@ -235,32 +332,62 @@
      (when-let [f (not-empty file)]
        (spit f (apply str (map #(str (line %) "\n") failing)) :append true)))))
 
+(defn judge-rows
+  "The judge's rows of the corpora judged in WORK (CORPUS/list.tsv, nodes.tsv, run.tsv): each program's result against
+  REFS (gcc's runs or its own verdict, by id), a known row's reason from KNOWN (test/c/check-known.edn's map), a non-pass's
+  class from CLASSES (classify: :tests, then :match) as the row's fourth item, nil when none takes it."
+  [work refs classes known corpora]
+  (vec (for [c corpora
+             :let [nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
+                   runs (into {} (map (juxt first identity) (tsv (str work "/" c "/run.tsv"))))]
+             [id] (tsv (str work "/" c "/list.tsv"))]
+         (let [row (result id (get refs id) (get nodes id) (get runs id))
+               ;; the mirror's copies of the torture tests share their entries
+               kr (or (get known id) (get known (str/replace id "torture-execute-mirror/" "torture-execute/")))
+               row (if (and (not= :pass (second row)) kr (not (str/starts-with? (str (nth row 2)) "internal: ")))
+                     [id :fail (str "known " kr " (" (nth row 2) ")")]
+                     row)]
+           (if (= :pass (second row)) row (conj row (classify classes row)))))))
+
+(defn count-refusal
+  "after-tag 156 (queue 852, 840's review M2): nil when CORPUS's :count (test/c/corpora.edn) is the number of its FILES (its
+  files by :select, :select-regex or :files, arbace.repr.c.ppcheck/corpus-files), else the refusal naming the corpus and both
+  numbers. A :count nil (the gcc-*-run groups, their :like corpus's run files) is not counted. Three branches that each made
+  the same edit of ci-run's count (26 to 27) merged it once, silently, at 27 for 29 files: the count is the files', checked."
+  [corpus files]
+  (let [n (:count corpus)]
+    (when (and (some? n) (not= n (count files)))
+      (str "corpus " (name (:id corpus)) ": test/c/corpora.edn's :count is " (pr-str n) ", its files " (count files)
+           " (by " (cond (:files corpus) ":files" (:select-regex corpus) ":select-regex" :else (str ":select " (pr-str (:select corpus))))
+           " under " (:path (:where corpus)) "): set :count to " (count files)))))
+
+(defn count-refusals
+  "count-refusal of each corpus id of IDS in the manifest MAN (test/c/corpora.edn's forms), its directory under ROOTS (a :root
+  of :where to its directory, as bin/lib/ci/check gives arbace.repr.c.ppcheck's lists): the refusals."
+  [man roots ids]
+  (let [files (requiring-resolve 'arbace.repr.c.ppcheck/corpus-files)]
+    (vec (for [id ids
+               :let [c (or (first (filter #(= (:id %) (keyword id)) (:corpora man)))
+                           (throw (ex-info (str "no corpus " id) {})))
+                     c (if-let [l (:like c)] (merge (first (filter #(= (:id %) l) (:corpora man))) c) c)
+                     dir (str/replace (str (get roots (:root (:where c))) "/" (:path (:where c))) #"/$" "")
+                     m (count-refusal c (files c dir))]
+               :when m]
+           m))))
+
 (defn- judge
   "judge WORK REF DIVERGENCES [--record] CORPUS...: each program's result against gcc's run and the classes, and against
-  the committed record (compare-record)."
+  the committed record (compare-record; a recorded refusal that now passes is stale, refusal?)."
   [[work reff divf & more]]
   (let [record (some #{"--record"} more)
         corpora (remove #{"--record" ""} more)
         _ (when-let [m (and record (subset-record-refusal work corpora))]
             (binding [*out* *err*] (println "ci judge:" m)) (System/exit 2))
         refs (into {} (map (juxt :id identity) (read-all-forms reff)))
-        classes (read-string (slurp divf))
+        classes (classes-or-exit "ci judge" divf)
         known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
-        klass (fn [[_ r reason]]
-                (let [s (str (name r) " " reason)]
-                  (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
-        rows (vec (for [c corpora
-                        :let [nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
-                              runs (into {} (map (juxt first identity) (tsv (str work "/" c "/run.tsv"))))]
-                        [id] (tsv (str work "/" c "/list.tsv"))]
-                    (let [row (result id (get refs id) (get nodes id) (get runs id))
-                          ;; the mirror's copies of the torture tests share their entries
-                          kr (or (get known id) (get known (str/replace id "torture-execute-mirror/" "torture-execute/")))
-                          row (if (and (not= :pass (second row)) kr (not (str/starts-with? (str (nth row 2)) "internal: ")))
-                                [id :fail (str "known " kr " (" (nth row 2) ")")]
-                                row)]
-                      (if (= :pass (second row)) row (conj row (klass row))))))
-        cmp (compare-record rows "test/c/check-linux-amd64.edn" corpora)
+        rows (judge-rows work refs classes known corpora)
+        cmp (compare-record rows (record-file "check-linux-amd64.edn") corpora refusal?)
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)]
     (spit (str work "/results.edn") (str "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
     (doseq [c corpora]
@@ -268,7 +395,7 @@
             by (frequencies (map #(if (= :pass (second %)) :pass (or (nth % 3 nil) :fail)) rs))]
         (println (format "%-24s %5d programs: %s" c (count rs) (str/join ", " (map (fn [[k v]] (str (name k) " " v)) (sort-by (comp - val) by)))))))
     (when record
-      (let [f "test/c/check-linux-amd64.edn"
+      (let [f (record-file "check-linux-amd64.edn")
             old (if (.exists (java.io.File. f)) (read-string (slurp f)) [])
             keep (remove (fn [[id]] (some #(str/starts-with? id (str % "/")) corpora)) old)
             all (sort-by first (concat keep (map (fn [[id r reason]] [id r reason]) rows)))]
@@ -277,7 +404,7 @@
                      (str/join "\n" (map pr-str all)) "\n]\n"))
         (println "recorded" f)))
     (let [fids (set (map first failing))
-          failing (concat failing (remove #(fids (first %)) (report-record cmp))
+          failing (concat failing (remove #(fids (first %)) (report-record cmp (boolean record)))
                           ;; GTS81 (a): the negative controls (test/c/controls.edn, :run), no row of the results or the record
                           (controls-failing "ci judge" work refs corpora))]
       (report-failing failing)
@@ -342,17 +469,20 @@
       (spit (str work "/nodes.tsv") (str (str/join "\n" (sort (vals out))) "\n"))
       (System/exit 0))
     "judge" (judge args)
+    "corpus-counts"
+    ;; corpus-counts ROOTS ID...: each corpus's :count against its files (count-refusal), the refusals printed; exit 1 on any
+    ;; (bin/ci check and check --aot, after the lists)
+    (let [[roots & ids] args
+          ms (count-refusals (read-string (slurp "test/c/corpora.edn")) (read-string roots) ids)]
+      (doseq [m ms] (binding [*out* *err*] (println (str "ci check: " m))))
+      (System/exit (if (seq ms) 1 0)))
     "divergences"
     ;; divergences RESULTS CLASSES: the recorded check's non-passes, each in a class or listed
     (let [[resf divf] args
           rows (read-string (slurp resf))
-          classes (read-string (slurp divf))
-        known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
-          klass (fn [[_ r reason]]
-                  (let [s (str (name r) " " reason)]
-                    (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
+          classes (classes-or-exit "ci divergences" divf)
           non (remove #(= :pass (second %)) rows)
-          by (group-by klass non)]
+          by (group-by #(classify classes %) non)]
       (println (count rows) "programs," (- (count rows) (count non)) "pass")
       (doseq [c classes] (println (format "  %-22s %5d  %s" (name (:id c)) (count (get by (:id c))) (:title c))))
       (doseq [r (get by nil)] (println "UNCLASSED" (pr-str r)))
