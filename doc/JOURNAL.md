@@ -632,3 +632,12 @@ programs, 0 bad. The non-author review (item 492) found that a function's frame 
 there; one predicate now says what names a frame, for the escape count and for the size (§34.9's table, each entry with its row), and
 the review's programs and mutants are in the sample. PS7 to PS10 are built as recommended, not ruled. Owed: `flat --passes all` and `native
 --passes all` over the corpora, LIST8 and TORTURE62 with the corrected pass, arm64, a gate row.
+
+## 2026-12-22 11:38 UTC: core-run-keys-1222 lands
+
+core-run-keys-1222 (19294c4f6; after-tag items 1 and 2, CR11's open items 7 and 8; doc/core/SPEC.md §31.7): the library cache of `ocaml --run` is
+keyed by the closure of files arbace.kernel.ocaml loads, as every other core driver's (the hand list lacked arbace/kernel/control.ae);
+`ocaml --run` and `go --run` judge each row's two streams apart first, and run it merged only when a side wrote to both. The non-author
+review (item 494) had two findings, fixed: a merged run is no longer made for a timed out or refused row, and a fixture where one side
+alone writes both streams. run-judging-test at the merged head: ok. Not built, open: CR11-O-D-key (a check of the namespaces a lowering
+loaded against the key's closure, for OCaml as for Python and Haskell; recommended, later).
