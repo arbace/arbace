@@ -3247,11 +3247,13 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
   place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
   `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
-  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  (E0384, the dataflow's); another crate's static.
   **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
   bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
   (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
-  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  first), and (item 426) a constant's initializer and an inline const's block (rustc refuses data/rf312's m4, `const P: *mut
+  i32 = &raw mut K;`, with E0596 alone at the borrow, 11:21, no const-checking or final-value error first or instead; an
+  immutable static's initializer the same, m5b's `static P: S = S(&raw mut K);` of a Sync `S`, 9:17 alone); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
   (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
   std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
   an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
@@ -3265,7 +3267,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
   (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
   answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
-  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. Round 2 (2026-12-22 05:55 UTC, answers-amd64-round2.txt): b13 and b14 as written; m4 E0596 alone (11:21);
+  m5b E0596 alone (9:17); m5a (m5b's shape without the Sync wrapper, `static P: *mut i32 = &raw mut K;`) E0277 first
+  (`*mut i32` cannot be shared between threads safely, 7:11), then E0596: rust-front has no check of a static's Sync bound,
+  so it refuses m5a with E0596 alone (the program refused either way, by another code first). **Item 426's controls:** b15
+  (m4's shape), b16 (m5b's), b17 (an inline const's `const { &raw mut K }`, rustc's answer asked: .tmp/for-main/rf426), each
+  held to its words and its line:column. On the base (7c5bcce6f) b15 and b17 were refused by codegen (`unsupported const
+  unevaluated const P`), not by the check, and b16 already refused (an immutable static's initializer was checked): b16 is the
+  control of the mutant "only a `static mut`'s initializer checked". **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
   unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
   (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
   mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
