@@ -210,8 +210,11 @@ driver (`bin/lib/wai/go-run.bash`).
    working directory, `PWD`), `/tmp` a fresh scratch directory (`TMPDIR=/tmp`), the environment Go's test driver gives a run test (goi's
    `run_env`), the action's arguments; under `limited` at three times the action's limit (`WAI_GO_SLOW`), the driver's
    `GOMEMLIMIT` 1200 MiB; three programs at a time (`WAI_GO_JOBS`).
-4. **The judge**: goi's: against gc's linux/amd64 build and run of the original (its reference, goi's cache `.tmp/goi-check/gcref` read
-   by goi's own key, a missing one made the same way into `.tmp/wai-go/gcref`): exit status, standard output byte for byte, standard
+4. **The judge**: goi's: against gc's linux build for the host's arch and run of the original (its reference; on amd64 goi's cache
+   `.tmp/goi-check/gcref` read by goi's own key, a missing one made the same way into `.tmp/wai-go/gcref`; on another arch, the arm64
+   VM's, only `.tmp/wai-go/gcref`, by goi's key with `goarch: ARCH` added; after-tag item 285, the recommendation, unruled: a
+   reference whose program could not be executed, status 126 or the shell's exec-format line, is no verdict, never cached nor
+   taken, its program a fail row; `test/wasm/gcref-test.bash`): exit status, standard output byte for byte, standard
    error up to the goroutines' traces; a program gc's own run does not pass is a skip. Go's own programs by their `want.out` (status
    0, standard error empty). Rows `[go/ID RESULT REASON]` against `test/wasm/go-results.edn`, every non-pass in a class of
    `test/wasm/divergences-go.edn`.
