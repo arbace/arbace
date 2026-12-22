@@ -13843,7 +13843,7 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
 most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
 do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. All steps have a bound of
-their own, 2,000: it takes @STEPS@, and with every call a step (`--native-calls off`) @CALLS@. A recursion 40,000 calls deep through
+their own, 2,000: it takes 1,214, and with every call a step (`--native-calls off`) 5,096,639. A recursion 40,000 calls deep through
 a reference takes 936 of them, where the native code's nesting ends; wasm-flat-deep.wast, 19,900 rounds of 32 chained calls, takes
 about 369,000 there, so it is a script of its own.
 
