@@ -4314,11 +4314,39 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
   a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
   shapes in a no_std frame, their places by the same rule).
+- **E0428 and its kin, the names given twice** (rust-dup-1222, 2026-12-22; reviews of 768b, 864 round 15, k2-review-1221 and
+  c2r-ctor-1222 each found by hand a text of c2r's with two items of one name that every judge passed and rustc refuses).
+  arbace.rust.front.resolve kept the first binding of a name silently (`define!`); it now records every declaration beside it
+  and refuses the second, with rustc's code, words and place. One mechanism, a scope's names seen; the rules are rustc 1.99.1's
+  (rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67; rustc_resolve's build_reduced_graph.rs, imports.rs
+  try_plant_decl_into_local_module, diagnostics/impls.rs report_conflict, late.rs with_generic_param_rib, fresh_binding and
+  try_resolve_as_non_binding; rustc_hir_analysis' collect.rs and coherence/inherent_impls_overlap.rs):
+  **a module's, a block's, an enum's and a trait's declarations**, the type, value and macro namespaces apart, foreign items
+  their module's: item against item E0428, import against import E0252, import against item E0255, an extern crate against an
+  import E0254, against an extern crate E0259, against an item E0260; **a list of generic parameters**, and an associated item's
+  against its impl's or trait's, E0403; **a parameter list's bindings** E0415 (a function without a body binds nothing), **a
+  pattern's** E0416 (an or-pattern's alternatives bind the same names); **fields** E0124; **an impl's items** E0201 (a trait's)
+  and E0592 (one inherent impl's); and **a binding over a static, a constant or a constructor** E0530. Legal and left alone: `_`,
+  textually scoped macro_rules!, an item over a glob import, a `macro` item's hygienic items, macro_rules! locals of another
+  context, a private constructor beside its type's import. The program is refused in build-check's with-program, before
+  lowering: `E0428: the name `f` is defined multiple times --> FILE:L:C (the value namespace of this module; first at L:C)`,
+  `(and N more)`; c2r's judges give it the verdict `refused`. **The judge:** `bin/rust-front dup-check`, test/rust/front/dup/*.rs
+  against their `//~ CODE` annotations, legal.rs accepted, in rust-front essential; `--rustc` (the oracle tier) holds the errors'
+  places and words to rustc's. b45 and b46 (c2r_mutability_controls) are the route's.
+  **Decisions (not ruled; the recommended options, built):** (a) the check in the resolver, always on in with-program, not only in
+  a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
+  the library's own modules (core-check, alloc-check) are not checked, as by the other checks. (b) E0530 with them, though it is
+  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named: one name in
+  two inherent impls of one type (E0592 across impls: needs the impls' overlap), a lifetime parameter shadowing an outer one
+  (E0496) and a `for<'a, 'a>` binder's, a binding missing in an alternative (E0408), a macro import against a #[macro_export]
+  macro (E0255), the injected `extern crate std` of edition 2015 (E0260), a glob import's ambiguity (E0659), and two exported
+  symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker). An import the resolver does not resolve
+  (edition 2015's `use a::f` in a nested module) is not seen.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
-3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
+3. **rust-front's front** accepts the text: expanded, resolved (a name given twice refused: rust-dup-1222), lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
    `types`), its places' mutability checked (E0596 and E0594: item 312), its bindings' initialization (E0381: item 424) and built to MIR with no error
    (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check and item 424's initialization check), and each `#[repr(C)]` type's layout by rust-front's
