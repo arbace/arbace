@@ -76,7 +76,7 @@ func (q *quartet) initPy(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	if core {
+	if core && !pyCompiled() {
 		if err := corepy.Register(string(ir), []byte(unitOf(q.text, ":python")), "quartet"); err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
 			return 3
@@ -88,6 +88,7 @@ func (q *quartet) initPy(core bool) int {
 		return 70
 	}
 	q.corePy = core && code.Native != nil
+	pyCodes = codesOf(code)
 	if t := q.py.Load(code, "quartet"); t != nil {
 		fmt.Fprintln(os.Stderr, "boundrun: py raised at its module:", t)
 		return 2

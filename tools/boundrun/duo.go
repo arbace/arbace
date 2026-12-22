@@ -77,7 +77,9 @@ func (d *duo) initOCaml(core bool) (st int) {
 		return 70
 	}
 	var code *oi.Code
-	if core {
+	if core && ocamlCompiled() {
+		code, err = coreocaml.Compiled(p, u)
+	} else if core {
 		code, err = coreocaml.Load(p, u, []byte(unitOf(d.text, ":ocaml")))
 	} else {
 		code, err = p.Compile(u)
