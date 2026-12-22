@@ -9,6 +9,8 @@
    dead:  a callee in a branch never taken: checked, never entered;
    sj:    a longjmp out of an armed first entry's callee into the setjmp prompt of a function entered from Go;
    ptr:   a function reached through a pointer alone: its first call is the step CR12-P44 (c) leaves;
+   alias: a function called by an alias alone (CR12-P52), its long double result's type known through it; with the argument d
+          it divides by zero, and the fault's trace names the alias, as ci's;
    gone:  a callee the emitter refuses in one image (emit --refuse gone) and whose word is changed in another: the step.
 
    A C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into native-entry.nodes, raised into native-entry.core
@@ -51,7 +53,12 @@ static long viaptr(long x) { return leaf(x, 0.5) ^ 85; }
 static long (*volatile fp)(long) = viaptr;
 static long gone(long x) { return x * 9 + 2; }
 static long hasgone(long x) { return gone(x) + gone(x + 1); }
-int main(void) {
+static long under(long x, long y) { return leaf(x, 1.5) / y; }
+static long over(long x, long y) __attribute__((alias("under")));
+static long double wunder(long x) { return x * 3.0L; }
+static long double wover(long x) __attribute__((alias("wunder")));
+static long double wvia(long x) { return wover(x); }
+int main(int argc, char **argv) {
   struct S s = {1, 2, 3};
   say("chain", c1(5));
   say("args", args(3, 2.75, s, 1.5f, 3, 4L, 5L, 6L));
@@ -60,6 +67,7 @@ int main(void) {
   say("dead", dead(7));
   say("sj", sj(3));
   say("ptr", fp(11) + fp(12));
+  say("alias", over(9, 4 - (argc > 1 ? 4 : 0)) + (long)wvia(5));
   say("gone", hasgone(6));
   return 41;
 }

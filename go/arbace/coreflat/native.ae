@@ -73,6 +73,8 @@
     ^{:tag (slice string)} Report
     ^{:tag (slice (* nativeFn))} used
     ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15), 0 for none (a native call to it is then its evaluator step). Only\nfill writes it, and only for a function that passed its check: at its first entry from Go, or at its first caller's own\n(CR12-P44 (c), §25).\n"} fntab
+    ^{:tag (map int int) :doc "aliasOf is the function each alias names (unit.fn-alias; CR12-P52): a native call by the alias carries the alias's index\nin its frame, as ci's Call by it does, and finds the function's entry in the alias's own place of fntab.\n"} aliasOf
+    ^{:tag (map int (slice int)) :doc "aliases are each function's aliases.\n"} aliases
     ^{:tag (slice (* nativeFn)) :doc "checks are the functions checked, in order (ChecksText).\n"} checks
     ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 3; 1 before queue 819) or amd64 (arbace-native 4; 2 before queue 819, CR12-A11 (a)).\n"} ISA
     ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
@@ -267,8 +269,22 @@
     (set! (.-why f) why)
     (.refuse im f why)))
 
+(go/method alias "alias records the unit's alias a of the function to (an alias of an alias's its own).\n" [^{:tag (* NativeImage)} im ^int a ^int to]
+  (when [(values t ok) (aget (.-aliasOf im) to)] ok
+    (set! to t))
+  (when (== (.-aliasOf im) nil)
+    (set! (.-aliasOf im) (make (map int int)))
+    (set! (.-aliases im) (make (map int (slice int)))))
+  (aset (.-aliasOf im) a to)
+  (aset (.-aliases im) to (append (aget (.-aliases im) to) a)))
+
+(go/method fnAt "fnAt is the image's function of the index id, an alias's its function; nil for none.\n" ^{:tag (* nativeFn)} [^{:tag (* NativeImage)} im ^int id]
+  (when [(values t ok) (aget (.-aliasOf im) id)] ok
+    (set! id t))
+  (return (aget (.-Fns im) id)))
+
 (go/method pending "pending is the function id when a caller's first entry has still to check it (CR12-P44 (c)): one of the image, attached,\nwith a native entry and not yet checked; nil for any other (a native of ci, a function refused, checked before, or entered from\nGo alone).\n" ^{:tag (* nativeFn)} [^{:tag (* NativeImage)} im ^int id]
-  (let [g (aget (.-Fns im) id)]
+  (let [g (.fnAt im id)]
     (when (or (== g nil) (.-checked g) (< (.-NEntry g) 0) (== (.-body g) nil))
       (return nil))
     (return g)))
@@ -302,7 +318,11 @@
       (when (< at 0)
         (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-entry\tits native entry's yield not where the poll has it" (.-Fn f) (.-Name f))))
         (return)))
-    (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 at)))))
+    (let [e (+ (conv uint64 (.-addr f)) (conv uint64 at))]
+      (aset (.-fntab im) (.-Fn f) e)
+      (range [_ a (aget (.-aliases im) (.-Fn f))]
+        (when (< a (len (.-fntab im)))
+          (aset (.-fntab im) a e))))))
 
 (go/method lookAhead "lookAhead is the function's first entry's work (CR12-P44 (c)), its own check passed: its direct callees checked and their\nentries filled, then its own. One level: a callee's callees follow at its own first entry, from Go or armed.\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
   (when (not (.-ahead f))
@@ -696,7 +716,7 @@
             (runtime/KeepAlive wl)
             (set! cur f)
             (when (or nested (!= (aget env 19) (conv uint64 (.-Fn f))))
-              (set! cur (aget (.-Fns im) (conv int (aget env 19))))
+              (set! cur (.fnAt im (conv int (aget env 19))))
               (when (or (== cur nil) (== (.-body cur) nil))
                 (panic (fmt/Sprintf "coreflat: native: an exit of function %d, not in the image" (aget env 19)))))
             (when (or (== code 0) (== code 1))

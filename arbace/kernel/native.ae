@@ -77,6 +77,8 @@
                           set, --ldcvt-special-sign its zeros', infinities' and NaNs' sign dropped, --ldext-sub-skew a
                           subnormal double to a long double one binade high, --ldext-nan-quiet no FE_INVALID for a
                           signaling NaN there, --ldext-special-sign its zeros', infinities' and NaNs' sign dropped;
+                          --alias-name a natively called frame's index after a call always its function's own, not the
+                          alias's it was called by (CR12-P52, native-entry's);
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
@@ -196,6 +198,8 @@
 (def ^:dynamic *label-codes* []) ; the function's labels' control codes (cf.label), cf.indirect-br's targets (queue 692)
 (def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
 (def ^:dynamic *fid* nil)     ; the function being emitted
+(def ^:dynamic *aliased* #{})  ; the functions an alias names (fn-aliases): their frames' index the call's, not theirs always
+(defn aliased? "Whether the function being emitted has an alias (CR12-P52): its frame's index is then read from the context, not known at emission." [] (contains? *aliased* *fid*))
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
 (def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
 (def ^:dynamic *callable* false) ; the function being emitted has a native entry (its returns check who called it)
@@ -1013,6 +1017,18 @@
                      (wide-value-type prod (first (nth y 3)) (dec depth) of-call))]
             (when (and (seq ts) (every? some? ts)) (wjoin ts))))))))
 
+(defn fn-aliases
+  "The unit's function aliases (unit.fn-alias, C's weak and strong aliases): alias fid -> the function it names, an alias of an
+  alias's its own. ci gives an alias its function's code under the alias's own name (go/arbace/ci/load.ae)."
+  [forms]
+  (let [m (into {} (for [x forms :when (= 'unit.fn-alias (k/op-name x)) :let [as (:attrs (k/op-opts x))]] [(lng (:fn as)) (lng (:to as))]))]
+    (into {} (for [[a b] m] [a (loop [b b n 0] (if-let [c (when (< n 64) (get m b))] (recur c (inc n)) b))]))))
+
+(defn- with-aliases
+  "The map m by fid with each alias's its function's."
+  [m forms]
+  (into m (for [[a b] (fn-aliases forms) :let [v (get m b)] :when v] [a v])))
+
 (defn unit-wrets
   "The wide return types of the unit's functions (queue 862, CR12-P42 (b)): fid -> the one type of every wide value it returns,
   a returned call's its callee's; the least fixpoint over the unit's calls (a function's own calls of itself add nothing),
@@ -1028,10 +1044,11 @@
       {}
       ;; a type, :any (no return's type known yet) or nil (of no known type)
       (loop [m (zipmap (keys known) (repeat :any))]
-        (let [of-call (fn [o] (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get m (lng f)))))
+        (let [named (with-aliases m forms)
+              of-call (fn [o] (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get named (lng f)))))
               m2 (into {} (for [[fid [prod rs]] known :let [ts (mapv #(wide-value-type prod % 16 of-call) rs)]]
                             [fid (when (and (get m fid) (every? some? ts)) (wjoin ts))]))]
-          (if (= m m2) (into {} (filter (comp map? val) m)) (recur m2)))))))
+          (if (= m m2) (with-aliases (into {} (filter (comp map? val) m)) forms) (recur m2)))))))
 
 (defn- wide-param
   "A parameter in memory of a wide type (ci's Param of K m, Wide: [:mem OFF TYPE]) the caller's template stores (queue 819,
@@ -1196,10 +1213,13 @@
   @(requiring-resolve (symbol (str "arbace.kernel.native." name) "isa")))
 
 (defn unit-callees
-  "The unit's natively callable functions (callee-frame) by index: forms its forms; *wrets* bound to its unit-wrets."
+  "The unit's natively callable functions (callee-frame) by index: forms its forms; *wrets* bound to its unit-wrets. An alias
+  of one is one too, under its own index (CR12-P52): the call's frame carries the alias's, as ci's Call by the alias does (a
+  fault's trace names it), and the loader fills its entry with its function's."
   [forms]
-  (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
-             [(lng (:fn (:attrs (k/op-opts x)))) c])))
+  (with-aliases (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
+                           [(lng (:fn (:attrs (k/op-opts x)))) c]))
+    forms))
 
 (defn emit-unit
   "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]."
@@ -1215,7 +1235,7 @@
     ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
     ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
     (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
-    (binding [*tls* tls *callees* callees *wrets* wrets
+    (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
               *fnrefs* (set (for [x forms o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
                               (lng (:fn (:attrs (k/op-opts o))))))]
       (doseq [x forms :when (= 'core.code (k/op-name x))]
@@ -1296,7 +1316,7 @@
                                                         "--shape-any" :shape-any "--va-noround" :va-noround
                                                         "--vargs-any" :vargs-any "--sret-skew" :sret-skew
                                                         "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
-                                                        "--icall-max8" :icall-max8 "--wret-short" :wret-short
+                                                        "--icall-max8" :icall-max8 "--alias-name" :alias-name "--wret-short" :wret-short
                                                         "--vwide-short" :vwide-short "--icall-nobound" :icall-nobound
                                                         "--wret-any" :wret-any "--ro-empty" :ro-empty "--smem-fcvt" :smem-fcvt
                                                         "--ldcmp-nan-key" :ldcmp-nan-key "--ldcmp-inf-nan" :ldcmp-inf-nan

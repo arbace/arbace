@@ -1005,10 +1005,12 @@ nat_leak_row() {
 # each armed entry; with the check at a function's own first entry from Go alone (--native-ahead off) the steps of before. The
 # controls: the callees' entries asked for unchecked (--native-ahead unchecked), each refused by name and its first call the step;
 # a word of the callee gone changed, its text kept, refused at hasgone's first entry before it runs (hasgone's sum would be
-# another); gone refused whole by the emitter (--refuse). Prints the rows; sets nat_entry_n and nat_entry_bad
+# another); gone refused whole by the emitter (--refuse). `alias trap` (CR12-P52): a division by zero in a function natively called
+# by an alias, the fault's trace the evaluator's, which names the alias; its control, the frame's index after a call the
+# function's own (emit --alias-name). Prints the rows; sets nat_entry_n and nat_entry_bad
 nat_entry_rows() {
   local dir=$1 nw=$2 isa=$3 img=$2/native-entry.img core=$1/native-entry.core ev r why w x t
-  local want="main<- go,c1<main armed,say<main -,args<main armed,even<main armed,self<main -,dead<main armed,hasgone<main armed,c2<c1 armed,c3<c2 armed,c4<c3 armed,c5<c4 -,leaf<args -,odd<even -,never<dead -,sj<- go,deep<sj armed,deeper<deep -,viaptr<- go,gone<hasgone -"
+  local want="main<- go,c1<main armed,say<main -,args<main armed,even<main armed,self<main -,dead<main armed,under<main armed,wvia<main armed,hasgone<main armed,c2<c1 armed,c3<c2 armed,c4<c3 armed,c5<c4 -,leaf<args -,odd<even -,never<dead -,sj<- go,deep<sj armed,deeper<deep -,viaptr<- go,wunder<wvia -,gone<hasgone -"
   nat_entry_n=0 nat_entry_bad=0
   arbace_tool -m arbace.kernel.native emit "$core" "$img" --isa $isa || return 1
   arbace_tool -m arbace.kernel.native emit "$core" "$nw/native-entry-refused.img" --isa $isa --refuse gone > /dev/null || return 1
@@ -1030,24 +1032,36 @@ nat_entry_rows() {
   for w in ahead moved; do
     if [ $w = moved ]; then nat_entry_run $w "$img" --native-stack-move on; else nat_entry_run $w "$img"; fi
     [ "$t" = "$want" ] || why="$why; checked $t"
-    [ "$x" = "core.call 12, core.call-indirect 1" ] || why="$why; steps $x"
+    [ "$x" = "core.call 13, core.call-indirect 1" ] || why="$why; steps $x"
     ! grep -q '; [1-9][0-9]* yields; ' "$nw/entry-$w.report" || why="$why; an armed entry not made plain: $(grep -m1 '; [1-9][0-9]* yields; ' "$nw/entry-$w.report" | cut -f2,4)"
     nat_entry_say "first entries$([ $w = moved ] && echo ", Go's stack moved"): native-entry as the evaluator, $(tr ',' '\n' <<< "$t" | grep -c armed) armed entries, 3 from Go; steps $x"
   done
   nat_entry_run off "$img" --native-ahead off
-  [ "$x" = "core.call 28, core.call-indirect 1" ] || why="$why; steps $x"
+  [ "$x" = "core.call 32, core.call-indirect 1" ] || why="$why; steps $x"
   nat_entry_say "path ahead-off: a function checked at its own first entry from Go alone, as the evaluator; steps $x"
   nat_entry_run unchecked "$img" --native-ahead unchecked
   w=$(awk -F'\t' '$3 == "refused-entry" && $4 == "its words not checked"' "$nw/entry-unchecked.report" | wc -l)
-  [ "$w" = 17 ] && [ "$x" = "core.call 28, core.call-indirect 1" ] || why="$why; $w entries refused, 17 to be; steps $x"
+  [ "$w" = 20 ] && [ "$x" = "core.call 32, core.call-indirect 1" ] || why="$why; $w entries refused, 20 to be; steps $x"
   nat_entry_say "control entry-unchecked: $w entries asked for without a check refused by name, each first call its step; as the evaluator"
   nat_entry_run word "$nw/native-entry-word.img"
   w=$(awk -F'\t' '$2 == "gone" && $3 == "refused-load" && $4 ~ /^decode: / { print $4 }' "$nw/entry-word.report")
-  [ -n "$w" ] && grep -q ',gone<hasgone -' <<< "$t" && [ "$x" = "core.call 14, core.call-indirect 1" ] || why="$why; gone: ${w:-taken}; steps $x"
+  [ -n "$w" ] && grep -q ',gone<hasgone -' <<< "$t" && [ "$x" = "core.call 15, core.call-indirect 1" ] || why="$why; gone: ${w:-taken}; steps $x"
   nat_entry_say "control entry-word: a callee's word changed, refused at its caller's first entry (${w:0:80}...), its 2 calls steps; as the evaluator"
   nat_entry_run refused "$nw/native-entry-refused.img"
-  ! grep -q 'gone<' <<< "${t/hasgone</}" && [ "$x" = "core.call 14, core.call-indirect 1" ] || why="$why; checked $t; steps $x"
+  ! grep -q 'gone<' <<< "${t/hasgone</}" && [ "$x" = "core.call 15, core.call-indirect 1" ] || why="$why; checked $t; steps $x"
   nat_entry_say "control entry-refused: a callee the emitter refused, its 2 calls steps; as the evaluator"
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/native-entry-alias-name.img" --isa $isa --alias-name > /dev/null || return 1
+  ev=$(nat_one 60 "$core" d | cut -f1-4)
+  for w in native-entry native-entry-alias-name; do
+    r=$(nat_one 60 --native "$nw/$w.img" "$core" d | cut -f1-4); nat_entry_n=$((nat_entry_n + 1)); why=
+    if [ $w = native-entry ]; then
+      [ "$r" = "$ev" ] && grep -q ' in over < main$' <<< "$r" || why="native $(tr '\t' ' ' <<< "$r"), the evaluator $(tr '\t' ' ' <<< "$ev")"
+      nat_entry_say "alias trap: a function called natively by its alias, its fault the evaluator's: $(cut -f4 <<< "$r")"
+    else
+      [ "$r" != "$ev" ] || why="its run is the evaluator's"
+      nat_entry_say "control alias-name: rejected by the judge: $(cut -f4 <<< "$r")"
+    fi
+  done
 }
 
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
@@ -1214,7 +1228,7 @@ EOF2
   # native calls with floats (queue 692, §16): fmix, fhalf, fq and fbits entered from Go at most once each, then called natively; fq's
   # 0 / 0 its step in a natively called frame (its float slots the arena's), and fbits's signaling NaN's store
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "fmix" || $2 == "fhalf" || $2 == "fq" || $2 == "fbits" { print $2 ": " $4 }' "$nw/native-sample-.report")
-  if [ "$(grep -c '; [01] entries, ' <<< "$r")" = 4 ] && grep -q '^fq: .*num.float 1, .*; 1 nested' <<< "$r" && grep -q '^fbits: .*; 1 nested' <<< "$r"; then
+  if [ "$(grep -c '; [01] entries, ' <<< "$r")" = 4 ] && grep -q '^fq: .*num.float 1[,)].*; 1 nested' <<< "$r" && grep -q '^fbits: .*; 1 nested' <<< "$r"; then
     echo "   ok   float calls: fmix, fhalf, fq and fbits entered from Go at most once each, then called natively, fq's NaN and fbits's store their steps nested: $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL float calls: $r"; bad=$((bad + 1)); fi
   # control: a float parameter rounded by fcvt alone (emit --f32-fcvt): fbits's signaling NaN made quiet, the judge must
