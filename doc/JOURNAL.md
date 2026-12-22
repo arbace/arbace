@@ -1081,3 +1081,11 @@ Decisions CRS13-P1 to P7, built as recommended, not ruled. A gate step of its ow
 managed-steps-1222 (4e0ab3a2e): JavaScript's managed compiler has a gate step (five of its 17 mutants; the whole sample takes over ten minutes); the other four crops had theirs.
 
 On the merged tree, with cstruct-seq-1222: `prov sample` 86 rows, native-exe-sample 78 rows (before the join), both 0 failed. Owed: passes-sample, native-sample, the audits of the two new steps.
+
+## 2026-12-22 18:20 UTC: cr12-depth-1222 lands: one bound for the depth of calls, native or not
+
+cr12-depth-1222 (d194605c2; doc/core/BACKEND-PILOT.md §33): a function the native back end compiled did not count against the bound of the depth of calls (1<<18), so a deep recursion of native functions went past it and ended at the stack's own limit. Now every native frame counts, on both processors, and gives the evaluator's fault at the evaluator's
+depth; the C stack the image runs on is large enough for the bound. The non-author review found Go's own stack limit (1 GB by default, half of it usable for a doubling stack) reached before the bound where native code and the evaluator call each other: tools/flatrun and tools/boundrun raise it to 2 GB (debug.SetMaxStack), which costs up to 2.2 GB
+resident at the bound. On the merged tree, amd64: `native-sample --only depth` 53 judged, 0 failed; arm64 on the Mac the same count, and 13 of 54 failing with Go's default limit.
+
+One shape stays above it and is named in §33: calls of the evaluator inside nested loops, fatal by Go between 245,625 and 262,143 frames. Lowering the bound to 1<<17 would close it; the user decides. core-native-sample declares 4 GiB. Owed: the whole native-sample, amd64, at the final head.
