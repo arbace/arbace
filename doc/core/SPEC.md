@@ -17359,9 +17359,36 @@ not say where one object ends), no "a loop ends".
   control), a loop's body gives its exit nothing.
 - *P4, no second entry*: a function that calls setjmp is left.
 - *P5, no other writer*: a function with a parameter in memory, with a varargs area, or that allocates on the stack is left.
+- *P6, a call's result* (`:sret [1 OFF]`; added after the first form of the pass missed it, §34.10): the callee writes it into the
+  caller's frame from OFF on, and the call's value is an address of the frame. The frame keeps its size. A place that ends at or
+  before OFF may still be a slot; one past it may not, since the unit does not say how long the result is, and a crop may give a
+  named value's place as OFF (LLVM's does). The value counts as P1's addresses do: read by a plain access at or after OFF, copied
+  by a known size (an argument by value, an aggregate returned or assigned) or dropped, it stays; used otherwise, it escapes.
 - `volatile` is not in a unit. A place that passes P1 has no other observer (a handler or a thread would need its address), so it
   loses nothing.
-- A function none of whose operations names its frame any more has `:frame 0`, and is a leaf for `inline` if the rest allows.
+- A function none of whose operations names its frame any more has `:frame 0`, and is a leaf for `inline` if the rest allows. *Names*
+  is one predicate (`names-frame?`), P1's count and this rule both reading it.
+
+**What names a frame**, and the row that shows it kept (`passes check` reads the sizes of frame-sample.c's functions after the
+default list, `passes-sample` runs them):
+
+| what | how the unit shows it | kept by | row |
+|---|---|---|---|
+| an address of the frame | `flat.frame` | P1 | rv-escape.c |
+| a call's result in memory | `:sret` on `core.call`, `core.call-indirect` | P6 | `kept_get`, `_pass`, `_wrap`, `_drop`, `_through`, `_address`, `_before`, `_beside`, `_named`; rv-sret.c |
+| the variadic area, past the frame's end | `:variadic`; `core.va-start`, `core.va-addr` (`$vaa`) | P5 | `kept_va` |
+| a parameter by value, written by the entry | a `:params` entry that is no slot | P5 | `kept_param`; rv-memparam.c |
+| an object passed by value, read by the call | its address, a `flat.frame` | P1 | `kept_byvalue` |
+| memory below the frame | `flat.stack-alloc`, `flat.vla-*` (`$t`) | P1's count | `kept_alloca`, `kept_vla` |
+| setjmp's buffer and its second return | the buffer's address; `dc.prompt` | P1, P4 | rv-setjmp.c |
+| a nested function's use of the outer's names | their address, a `flat.frame` | P1 | `kept_nested` |
+
+The hidden result's pointer in the callee is a slot holding an address of the *caller's* frame, which P6 keeps there. Computed labels,
+`scf.switch` and the managed operations name no frame. A new operation that does must have the fact `:frame` (a hole `$base`, `$vaa`,
+`$fr` or `$t` in its body gives it) or be added to `names-frame?`.
+
+**The walk refuses what it does not know**: an operation with regions that `flow` has no case for leaves its whole command to the
+pass (counted, `not walked`), since a read or a write inside would go unseen.
 
 **`cse`** keeps the first value of an expression in a slot and reads it where the same expression comes again. It is legal when:
 
@@ -17398,11 +17425,16 @@ promote, inline, dead, forward, fold, dead, promote, forward, fold, dead, cse, s
 `cse` shares an expression of at least 3 operations, reads the slot the value was already stored in when there is one, and gives a
 load the value of a store before it.
 
-The judge (`passes-sample`, 30 judged): pass2-sample.c beside the samples of §34.6, and a mutant for each rule: `promote-escape`
+*Corrected after review (2026-12-22).* The first form counted only operations with the fact `:frame`, so a function whose frame held
+nothing but a call's result lost it (`:frame 0`), and the callee wrote over the caller's variables. The 69 programs below did not show
+it: the bytes were dead there. P6, the table above and the walk's refusal are the correction.
+
+The judge (`passes-sample`, 43 judged): pass2-sample.c beside the samples of §34.6, and a mutant for each rule: `promote-escape`
 (P1), `promote-width` and `promote-wrap` (P2), `promote-unset` (P3), `cse-arm` (E2), `cse-slot`, `cse-home`, `cse-store`, `cse-width`,
 `cse-call` (E3), `inline-trace` (L1); the walk's `loop-kill`, `label-keep`, `direct-only` and `closed-region` serve all three.
-Without a mutant, held by reading alone: P4 (the evaluator keeps a slot over a longjmp as it keeps memory, so no run of it can tell),
-P5, and a flag cleared by a call (E3's `:fenv`: it needs the library).
+The review's programs (rv-*.c) and frame-sample.c, with `promote-setjmp` (P4 and the walk's refusal), `promote-memparam` (P5), `sret-frame`,
+`result-place` and `result-address` (P6) and `cse-fenv` (E3's flags). C gives a call's result a temporary of its own, so `result-place` is
+judged on `kept_named` with its call's OFF set to the named value's (`passes run --result-at`).
 
 LIST8's programs and TORTURE62's (69 in all, each with its library), passed whole and run on the evaluator: 69 equal in status, output
 and fault line to the unit as raised. The other corpora are not run.
