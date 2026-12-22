@@ -19315,7 +19315,7 @@ control.ae case fails (the key the hand list's).
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces, 1991 top-level forms, 1990 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
+namespaces and the review's fixture, 2000 top-level forms, 1999 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
 namespace through j2g and Go (§33.6).
 
 ### 33.1 What the core already decided, and what an emitter still decides
@@ -19436,6 +19436,7 @@ About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a con
 | the 35 namespaces, no classes, no setup forms | 1907 | 1861 | 46 | 0 |
 | monitors, import, reflective members, reify, deftype | 1907 | 1906 | 1 | 0 |
 | setup forms | 1991 | 1990 | 1 | 0 |
+| the judge in a build's context, its holes closed (§33.4); the emitter fixed; cr9.protoarg's 9 forms | 2000 | 1999 | 1 | 0 |
 
 The controls make a unit wrong between the lowering and the emitter; each must be found, with the difference recorded for it:
 
