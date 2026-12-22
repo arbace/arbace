@@ -1,9 +1,9 @@
 # CR12's pilot: the flat dialect's integer subset to arm64 machine code, loaded in process (queue 682)
 
 Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
-written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
-recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review, §14.1 P9 (a) as built). The branch merges only
-on the user's ruling.
+written before the pilot; its open choices are DECISION blocks (§8), ruled since (P1-P8 as carried, P9 (a), the user, 2026-12-17): what the pilot builds carries the
+recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review, §14.1 P9 (a) as built). The branch was to merge only
+on the user's ruling; it is on main.
 
 The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
 (SPEC.md §10) from the assembly crops' encoders, loaded in process (wazero's method), judged per test against CR3's evaluator
@@ -154,7 +154,7 @@ a value region`, ...), and records it; the loader runs a refused unit on CR3's e
 accepted units natively and the rest evaluated, all over one frame layout. The loader also refuses a unit whose words its decoder
 does not take back to the intended forms, and runs it evaluated.
 
-## 8. Decisions (CR12-P1 to CR12-P8; none ruled; CR12-P9 in §14)
+## 8. Decisions (CR12-P1 to CR12-P8; ruled as carried, the user, 2026-12-17; CR12-P9 in §14)
 
 > **CR12-P1. The code region.** (a) `syscall.Mmap` anonymous RW, the code copied, `syscall.Mprotect` to RX, nothing more:
 > wazero's method, relying on Linux's coherence when a user page first becomes executable; (b) as (a), plus the architecture's
@@ -3742,7 +3742,7 @@ programs gave:
 
 `ops`'s line `floats` differs by NaN bits alone: the same
 operations with every NaN made one, their flags, the four directions and the long doubles print what gcc's program prints, line for
-line. Not established: arm64's hardware (the Mac's part), and results tiny before rounding only, whose underflow flag arm64
+line. Not established here: arm64's hardware (since: `native-exe-sample`'s arm64 rows passed on it, journal 2026-12-22 15:01 UTC). Still not established: results tiny before rounding only, whose underflow flag arm64
 decides before rounding and x86-64 after.
 
 ### 29.6 The start, and pointers that are not ours (the review of cr12-exe-1222)
@@ -3805,7 +3805,7 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 > (b) a table looked up by `sigaction`'s wrapper. Recommended: (a): the pointer C holds is the one the kernel calls, and `sigaction` reads back the same.
 >
 > **CR12-P87. C's atomics beside threads and handlers.** (a) Refused without `--no-atomics` (as built); (b) marks from arbace.c.build
-> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes. Built as (b): §31.
+> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes. Built as (b): §31; ruled (b), the user, 2026-12-22.
 >
 > **CR12-P88. The thread-locals' addresses.** (a) On a page of their own, a thread's by its context (as built); (b) ci's. Recommended: (a).
 >
@@ -4058,8 +4058,8 @@ region was added.
 > **CR12-P106. What next.** (a) Slow paths out of line, after the function's end, and a compare joined to its branch: the inner loops' largest parts now. (b) A window's test
 > once a loop. (c) P100 (b). Recommended: (a). It needs the check to take a backward jump from a cold path to its resume.
 
-**Owed, after the goal**, with `CORE_KERNEL_REGS=loop`: `bin/core-kernel native-sample` whole on both ISAs, `bin/core-kernel native --only` LIST8 and TORTURE62, ci-run natively. An executable
-(§27) with the switch on was not built; there it leaves out R12, and a trap needs no store.
+**Owed, after the goal**, with `CORE_KERNEL_REGS=loop`: `bin/core-kernel native-sample` whole on both ISAs, `bin/core-kernel native --only` LIST8 and TORTURE62, ci-run natively. Of executables
+(§27), `native-exe-sample` builds `atomloop` and its mutant with the switch on (§31); there it leaves out R12, and a trap needs no store.
 
 ## 31. C's atomic accesses as themselves (c-atomics-1222), as built
 
@@ -4210,6 +4210,9 @@ now refuse an access past the context's 35 words, which nothing checked before.
 
 Copies and fills (`host-range!`) do not test the spare windows: they step, and the step gives the slab a window in turn.
 
+**The limit**: four writable slabs besides the stack. A program that reads a fifth in turn with them steps at each access again, about as `off` does (the review:
+six mappings read in turn, 7,200 load steps). The result is right; only the time is lost.
+
 ### 32.5 A fault found on the way
 
 With the slow path moved, an indirect call whose last candidate did not match fell into whatever came next instead of its step. Every program linked
@@ -4275,6 +4278,10 @@ from there reads before it is written is a fault. `lostReg` (check_regs.ae) is t
 each instruction's registers as the decoder reads them (amd64) or as the checked form gives them (arm64). A call's results may be read where it comes back.
 
 - It refuses `no-reload`, `no-freload`, `no-load` and `edge` on both ISAs, so these controls are now the check's and no longer run.
+- **The leaf register** (r12, x27) is not free there: it is the arena's top, and a variable only in a loop without calls. `lostLeaf` follows what it holds from
+  those places on. A read as a value where it may be the top is refused, and any read where it may be either. Controls: `no-leaf` (after a step), `no-leaf-edge`
+  (after a yield), and `jump`, whose letter `b` leaves such a loop without giving the register back. None of 787 images is refused for it:
+  84 of 21 fixtures, both ISAs, and 703 kept from earlier rounds. Not seen: its use as an address before the two ways meet, since the arena's records are addressed the same way.
 - It refuses nothing else: 593 images of both ISAs, 23,772 functions, `off` and allocated, but for the enumeration's own controls; and none of
   native-sample.core under each of the 75 older control flags, whose rows need their broken code to run.
 - **What it does not see**: a register never stored, or stored too late, two slots in one register, a jump past a transition's moves, a copy read after its
@@ -4314,6 +4321,15 @@ and the enumeration took them for templates of the loader's images. It refused t
 - `bin/core-kernel native-sample --only templates [--isa ISA]` runs these rows alone, and `--decode-only` with its others.
 - Not covered: the forms of exe.ae and exe_arm64.ae (the runtime, atomics, the start), in no enumeration. A finished executable's check compares bytes with
   the emitted ones (§27.5) and decodes nothing.
+
+### 32.12 After part two's review (review-cr12-regs2-1222: 239 new random programs, 948 native runs, 0 wrong)
+
+- **The leaf register** was outside the registers' check: §32.9 has it now.
+- **`retarget!`** had no test that sees it broken. Letter `q` does (the reviewer's program), with the mutant `retarget-any`.
+- **`fused`** had none either. Neither C nor the passes put an operation between a compare and its branch (the passes sink the compare), so regs-far.core has
+  a second compare moved there by hand, and the mutant `fuse-far` takes that one's flags: 40 for 13.
+- **Slabs beyond four**: §32.4's limit.
+- The gate decodes only the other ISA's images (`core-native-decode`), so the whole native-sample now has §32.11's rows for the host's own.
 
 ## 33. The depth of calls, native frames counted (cr12-depth-1222), as built
 

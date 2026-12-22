@@ -3,7 +3,8 @@
 # compiled.ae): FILE.ml typed and translated by Arbace's typer (or its Lambda dump UNIT.ae as it is), lowered (arbace.kernel.ocaml),
 # each unit to a Go package, the stdlib's units it needs too, printed by repr/go and built by TamaGo's go (CGO_ENABLED=0) over oi's
 # machine into .tmp/core-mcocaml/bin/NAME. Nothing runs on oi's compiler or the core's evaluator: a unit not compiled ends the build.
-# The library: .tmp/oi/lib (bin/oi stdlib), its units compiled once for their text and the compiler.
+# The library: .tmp/oi/lib (bin/oi stdlib, which this driver runs itself, oi's key keeping it), its units compiled once for their
+# text and the compiler; the sample's reference, oi's driver (bin/oi build), likewise.
 #   managed-ocaml [-g] [-o OUT] FILE.ml|UNIT.ae [FILE...]   built (-g: with debugging events), the files' units in that order; MANAGEDC_MUTANT=NAME a control's fault,
 #                                                       MO_MUTANT=NAME the same in the files' units, not the library's
 #   managed-ocaml lib                                   the library's packages alone
@@ -98,7 +99,21 @@ mo_program() {
   echo "built $out ($(tail -1 "$w/program.log"))"
 }
 
+# mo_oi [driver]: oi's library (bin/oi stdlib) and, for the sample, its driver (bin/oi build), made by this driver itself, each kept
+# by oi's own key (core-steps-1222's F5: the step ran in a fresh worktree only after another had run bin/oi build); then their
+# locks held shared for the rest of the run, as bin/repr-ocaml's rt_types reads stdlib-native-build, so no oi build rewrites the
+# library or the driver while they are read. A build the sample runs of its own (MO_OI_HELD) finds them made and held
+mo_oi() {
+  [ -z "${MO_OI_HELD:-}" ] || return 0
+  mkdir -p "$mow/log" "$oi/bin"
+  "$root/bin/oi" stdlib > "$mow/log/oi-stdlib" 2>&1 || mo_die "bin/oi stdlib failed" "$mow/log/oi-stdlib"
+  if [ "${1:-}" = driver ]; then "$root/bin/oi" build > "$mow/log/oi-build" 2>&1 || mo_die "bin/oi build failed" "$mow/log/oi-build"; fi
+  exec 6> "$oi/stdlib.lock" 7> "$oi/bin/oi.lock"; flock -s 6; flock -s 7
+  export MO_OI_HELD=1
+}
+
 case ${1:-} in gen|check) mo_tool arbace.kernel.managedc.ocaml "$1" "$root"; exit ;; esac
+if [ "${1:-}" = sample ]; then mo_oi driver; else mo_oi; fi
 [ -s "$oi/lib/order.txt" ] && [ -d "$oi/stdlib-native-build" ] || mo_die "$oi/lib missing (bin/oi stdlib)"
 case ${1:-} in
   lib) mo_runtime; mo_lib; mo_go ./mcocaml/...; echo "managed-ocaml: $(wc -l < "$mow/lib/list") units of the library compiled"; exit ;;
