@@ -17243,7 +17243,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.case` | the conversion that begins a `case`'s test |
 | `:clojure.const` | a constant the lowering builds by operations: made once |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
-| `:clojure.args N` | a protocol call's N operations before it are its arguments' code, run before the look at its target |
+| `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
 With the facts two operations also exist, a region a method:
 
@@ -17259,7 +17259,8 @@ form that defines a class is analyzed after all the others, since its analysis m
 ### 33.3 The judge (`arbace.kernel.cljemit-check`)
 
 For each top-level form, on the very node the lowering read, c2j's own emitter runs (`emit-source`, no link sites) and the unit's
-region is emitted; both codes, with every class they make, are brought to one normal form and compared. The normal form is what the
+region is emitted, both among the classes a build of the loaded namespaces compiles (their protocols' and `definterface`'s
+interfaces, a call of whose methods c2j guards: SA142); both codes, with every class they make, are brought to one normal form and compared. The normal form is what the
 code does in order: each step with an effect (a call, a var's or a mutable field's read, a cast, a throw, a branch, a loop, a new
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
 by member. It takes away seven things and nothing else:
@@ -17269,12 +17270,13 @@ by member. It takes away seven things and nothing else:
 - **N3 a constant's number**: its value, class and metadata are compared;
 - **N4 a value with no effect that nothing uses**;
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
-  Java makes itself; a cast that cannot fail; a boolean and its box;
+  Java makes itself (never a floating value's `long`); a cast that cannot fail; a boolean and its box;
 - **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`.
 
 A difference is named by the first step where the two part, `STEP: C2J'S | THE EMITTER'S`. Lines are compared beside, not in the
 verdict: a form's lines agree in most steps, not in all (arbace.walk 106 of 108). A parameter whose type neither the form's tags nor
-a single overload tells is left to j2g's resolution and matches any.
+a single overload tells is left to j2g's resolution and matches any, unless what is known of the arguments' types says otherwise.
+A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form cannot read (a name bound nowhere) is a difference.
 
 What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N7 take away wrongly. The controls test
 the second in part.
@@ -17294,6 +17296,18 @@ Each was a difference between the core's code and c2j's, or a refusal, fixed in 
   field is resolved.
 
 These move units without the facts too: §33.8.
+
+What a review found in the judge and, once it was repaired, in the emitter (2026-12-22):
+
+- the judge compared outside a build's context: c2j's reference knew no compiled interface, so it wrote no guard either, and the
+  emitter's missing guard was called equal in every `defprotocol`. The counts before this are of that judge;
+- five pairs of different codes it called equal: now steps, types or literals it reads, each a control below;
+- the emitter: a protocol fn's call holds its arguments' code twice, once a branch, made over one environment: a value the first
+  bound by name was named, unbound, in the second (cr9.protoarg); no guard on a compiled interface's method (a class made at run
+  time implements it by name alone, and is called by reflection), now a call of two branches as a protocol's; the direct call of a
+  protocol whose interface was made at run time; a refused unit's constants left in the pools; in a build, a form that is no def
+  emitted as if its calls were not a fn's. Left: a guarded void method's call as a value is nil here, in c2j's the reflected call's
+  nil. A protocol's method of primitive types is refused by name (none in `arbace/`).
 
 ### 33.5 The census (`bin/core-kernel clojure-emit`, `test/core/cljemit.edn`)
 
@@ -17319,6 +17333,18 @@ The controls make a unit wrong between the lowering and the emitter; each must b
 | `effects-exchanged` | a var read after the call before it | `if: cast arbace.lang.IFn \| call ...Var/getRawRoot` |
 | `reify-arguments-swapped` | a call's last arguments exchanged, in a reify | `call ...CollReduce/coll_reduce: v \| param` |
 | `field-not-final` | a deftype's fields mutable | `{:final true, :public true} \| {}` |
+| `guard-lost` | a compiled interface's method called with no look at its target | `new: and \| cast cr9.protoarg.Shape` |
+
+And pairs of codes whose meaning differs, given to the judge alone:
+
+| control | the two | found as |
+|---|---|---|
+| `literal-cast` | `true` cast to String, and `true` | `cast java.lang.String \| nothing` |
+| `array-identity` | one array twice under `identical?`, and two | `arr \| nothing` |
+| `array-over-turns` | one array over a loop's turns, and one made at each | `arr \| loop` |
+| `mutable-read` | a mutable local read before its `set!`, and after | `get \| set` |
+| `long-of-double` | `(long 1.5)`, and `1.5` | `static java.lang.Long/toString: conv \| lit` |
+| `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
 
 ### 33.6 Into a build
 
