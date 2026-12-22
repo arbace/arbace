@@ -279,18 +279,21 @@ command with each row's `-std`):
 - frexpf-867.c, data/867's frexpf.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
   item 282: `__builtin_frexpf` and `__builtin_frexpl` are musl's frexpf and frexpl, "0.75 2 0.625 4"; ci's builder has them
   since queue 854's fix round (5f132e4ca's builtin-aliases), which 867's line lacked ("undefined function __builtin_frexpf"),
-  so the row is a guard. frexp-family.c, the VM's probe (c282, gcc's answer owed): the frexp, ldexp and modf builtins of
+  so the row is a guard. frexp-family.c, the VM's probe (c282; gcc's and clang's answers data/c282, 00:36 UTC): the frexp, ldexp and modf builtins of
   double, float and long double, on constants (gcc folds them) and on volatile operands (the library's calls): a subnormal's
   exponent, a signed zero, an overflow to infinity, modf of an infinity.
 - alias-867.c, data/867's alias.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
   item 281: a function `alias ("twice")` is twice, one function, one id and one address at C's link (`fn-target`, both
-  links), so `&dbl == &twice` is 1 (ci 0 at 4932d3980, the alias a function of its own, `fnalias`). The VM's probes (c282,
-  gcc's answers owed): a weak alias (0 at 4932d3980), one declared before its target (0), a static target and a static alias
+  links), so `&dbl == &twice` is 1 (ci 0 at 4932d3980, the alias a function of its own, `fnalias`). The VM's probes (c282;
+  gcc's and clang's answers data/c282, 00:36 UTC): a weak alias (0 at 4932d3980), one declared before its target (0), a static target and a static alias
   (0, 0), an alias of an alias (cirun faulted at 4932d3980, "undefined function dbl2": fnalias's order), the alias's address
   in a static initializer and a table (0 0; the link's ids are taken after the functions are chosen), `main` an alias of the
-  program's entry and an object's alias (`alias IDX TARGET 0`), both guards, and an alias of a function the unit does not
-  define, which gcc's front end refuses ("aliased to undefined symbol") and C's link refuses by the target's name (both
-  names at 4932d3980).
+  program's entry and an object's alias (`alias IDX TARGET 0`), both guards, and an alias of a function the unit declares and
+  does not define, which gcc's and clang's front ends refuse ("'dbl' aliased to undefined symbol 'nowhere'") and ci's checker
+  since item 281's follow-up, with gcc's message (C's link refused nowhere by name at 0d15df68f, both names at 4932d3980).
+  The follow-up's probes (gcc's answers owed): alias-undeclared-target.c, a target the unit never declares (the checker's
+  refusal, gcc's source the same message), and alias-external-target.c, a target the unit declares and calls (gcc's source
+  "aliased to external symbol"; ci's link refuses nowhere, as before).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `"OUT" status N` (the standard output too, a string as the reader reads it, its last newline dropped: the main

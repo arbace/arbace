@@ -331,9 +331,16 @@ and one address, so `&alias == &f`, as gcc's and LLVM's alias names its target's
 through a chain of aliases (`fn-target`), wherever an id is taken: a call, an address in code or in a static initializer,
 the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
 so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
-`(fn ID NAME)` line, undefined, and C's link refuses it by its name alone (gcc's front end refuses the program, "aliased to
-undefined symbol"). An object's alias was its target's address already (`alias IDX TARGET 0`). Rows in
-test/c/judge/884-run/ (`alias-*`).
+`(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
+(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+
+**An alias of nothing the unit has** (item 281's follow-up; gcc 15.2's and clang 23's answers data/c282, alias-undefined-target.c,
+2026-12-22). A file-scope function whose `alias ("T")` attribute (not `weakref`'s) names a T the unit neither defines (a
+function or an object) nor evaluates (an identifier of linkage named T, in an evaluated operand) is refused by the checker when
+it compiles or builds (`compile`, `results`), at the alias's line, with gcc's message: `'A' aliased to undefined symbol 'T'`
+(gcc's handle_alias_pairs, cgraphunit.cc:1567: no symbol-table node of T; clang: "alias must point to a defined variable or
+function"). A T the unit declares and evaluates but does not define is gcc's "aliased to external symbol" (:1583), not asked yet
+(the probe alias-external-target.c): C's link refuses T by its name, as before the follow-up.
 
 ## 5. Types
 
