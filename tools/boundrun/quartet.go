@@ -278,6 +278,12 @@ func (q *quartet) controls() bool {
 	d.b.Acquire("boundrun", "managed/baton")
 	// OCaml's exit under Python's frames (CR8-P10): their finally runs, a handler that catches it is overruled, the exit OCaml's
 	before := q.state()
+	// what ended a call into Python's function name of x
+	endOf := func(name string, x any) (end any) {
+		defer func() { end = recover() }()
+		q.call(name, x)
+		return nil
+	}
 	exitOf := func(name string) (c int, other any) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -297,6 +303,28 @@ func (q *quartet) controls() bool {
 	// two ends under one call into Python: the program ends as the first says
 	code, other = exitOf("py_exit_twice")
 	row("first-end", code == 7 && other == nil, fmt.Sprintf("OCaml's exit 7, then its exit 8 from the handler that caught it: the exit's code %d (%v)", code, other))
+	// the end kept while Python's handler of it calls out and back in
+	code, other = exitOf("py_exit_then_call")
+	row("end-kept", code == 7 && other == nil, fmt.Sprintf("OCaml's exit 7, its handler's call into OCaml and Python after it: the exit's code %d (%v)", code, other))
+	// Python's own end: its status and its text pyi's (py.ExitStatus), the text by the program's sys.stderr
+	ends := ""
+	for _, x := range []any{py.NewStr("bye"), py.NewInt(-1), py.NewInt(1<<32 + 5), py.None} {
+		if e, isPy := endOf("py_exit_with", x).(*coreworlds.PyExit); isPy {
+			ends += fmt.Sprintf("%d ", e.Code())
+		}
+		said, _ := q.call("py_said")
+		if s, isStr := said.(*py.Str); isStr {
+			ends += fmt.Sprintf("%q ", s.String())
+		}
+	}
+	row("exit-status", ends == `1 "bye\n" -1 "" 5 "" 0 "" `, "sys.exit of 'bye', -1, 2**32 + 5 and None: "+ends)
+	// bound is the main interpreter's module (CR8-P12)
+	sub, _ := q.call("py_sub")
+	said := ""
+	if s, isStr := sub.(*py.Str); isStr {
+		said = s.String()
+	}
+	row("subinterpreter", said == "ImportError: bound is the main interpreter's module: the boundary has one thread", "import bound in a subinterpreter: "+said)
 	// the same of an error that leaves a call into Python
 	before = q.state()
 	_, msg = q.call("py_inc", py.NewInt(-1))
@@ -306,7 +334,7 @@ func (q *quartet) controls() bool {
 	q.call("py_at_end")
 	late, _ := q.py.Named("boundrun", "late").(*py.List)
 	q.py.End(0)
-	said := "nothing"
+	said = "nothing"
 	if late != nil && len(late.Items) == 1 {
 		if s, isStr := late.Items[0].(*py.Str); isStr {
 			said = s.String()

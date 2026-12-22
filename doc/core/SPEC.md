@@ -22822,19 +22822,21 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   (`bin/pyi ir`'s text) and judged by CR11's Python. A side's definition may be a **range of counts**, `{:min :max :required}`:
   Python's from the module's top level read in order (the parameters without a default to all positional ones, no bound with
   `*args`, the keyword-only ones without a default by name), JavaScript's since cr8-arity-1222 too (`:length` to `:params`). What a
-  side imports is checked over all its code objects: a built-in module of `_thread`, `atexit`, `bound`, `gc`, `sys`, and from
+  side imports is checked over all its code objects: a built-in module of `_interpreters`, `_thread`,
+  `atexit`, `bound`, `gc`, `sys`, and from
   `bound` only what the program imports for it.
-- **The program**: `quartet.core`, 62 imports (47 of the other worlds' functions by Python, 10 of Python's by the others, five
+- **The program**: `quartet.core`, 63 imports (48 of the other worlds' functions by Python, 10 of Python's by the others, five
   among the others) and one export to C, `py_inc`, Python's. OCaml's unit runs, then JavaScript's script, Python's module (its
   definitions), then Scheme's side, which calls `py_main` and at the end `py_finish`, whose `sys.exit(3)` under OCaml's and
-  JavaScript's frames ends the program. 84 rows, written by hand before the first run; two of them were wrong where the program
+  JavaScript's frames ends the program. 94 rows, written by hand before the first run; two of them were wrong where the program
   was right: pyi quotes no `str` argument in an exception's text (`ValueError: boom`: the world's fault, mended), and
   `OSError(2, ...)` is a `FileNotFoundError` (the row's, mended).
-- `bin/core-kernel bound-sample quartet`: both runs `quartet.expect`'s (84 lines, nothing on the standard error, status 3, refused
+- `bin/core-kernel bound-sample quartet`: both runs `quartet.expect`'s (94 lines, nothing on the standard error, status 3, refused
   `escape depth error reentry`), 0 fallbacks, no handle live, no call in flight. Six negative controls (trio's
-  and `py-recursion`: with pyi's own limit of 1,000 the chain ends at `RecursionError`), five fallbacks counted, ten of the
-  runtime: `cycle-collected` (a Python closure and a Scheme one), `cycle-held` and `cycle-dropped` (a cycle through an own handle,
-  before and after Python drops it), `other-thread`, `no-baton-py`, `no-baton-ref`, `exit-through-py`, `first-end`,
+  and `py-recursion`: with pyi's own limit of 1,000 the chain ends at `RecursionError`), five fallbacks counted, thirteen of
+  the runtime: `cycle-collected` (a Python closure and a Scheme one), `cycle-held` and `cycle-dropped` (a cycle through an own handle,
+  before and after Python drops it), `other-thread`, `no-baton-py`, `no-baton-ref`, `exit-through-py`, `first-end`, `end-kept`, `exit-status`,
+  `subinterpreter`,
   `error-out-of-py`, `after-end`. With `duo` and
   `trio`, both as expected on the head merged with JavaScript's fixes, 1m30.946s on a host at load 33.
 - **Different from the design** (§36.16):
@@ -22843,9 +22845,19 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   - **DECISION (not ruled): of two ends under one call into Python the first is kept**, as the program was ending when the second
     was asked for. The other way (the last wins, as a second `sys.exit` does within one language) lets a handler change the status
     of another world's end.
-  - An error's text reads no code of the program's in one more place: `OSError`'s and `SyntaxError`'s text reads fields
-    (`filename`, `filename2`, `msg`) that a program may set to an object of its own; such an exception, and one whose class defines
-    `__str__`, shows its arguments.
+  - An error's text runs no code of the program's where a built-in class's text reads fields, which a program may set to objects of
+    its own: `OSError`'s `filename` and `filename2`, `SyntaxError`'s `msg`, a `UnicodeError`'s `reason` and `encoding` (all that
+    pyi's `exceptionText` reads so). Such an exception, and one whose class defines `__str__`, shows its arguments.
+  - Python's globals are what it defines for others **from the moment its module binds each**: a call into Python that the module
+    itself makes, through another world, finds the `def`s above it, and a name not yet bound is the trap (`the world py defines no
+    X`); before the module starts, every name is (`the world py has not started`, as Scheme's and OCaml's).
+  - The program's status and its text at Python's end are pyi's own (`py.ExitStatus`: the text by `sys.stderr`, with its error
+    handler), not the world's.
+  - A name bound by more than one `def` (an `if`'s arms, a `try`'s) has the widest range of theirs in the static check, and a name a
+    function binds (`global`) no count: which one stands is known at the call, where a wrong count is Python's `TypeError`. A name
+    made otherwise (`globals()[...]`, `exec`) is not seen: the check says the module defines none.
+  - A ForeignError that Python raises again `from` another exception is, abroad and home again, a new ForeignError: the error itself,
+    without Python's `__cause__`. A Python exception, itself at home, keeps its own.
   - A closed coroutine's own error (its `finally` raises) is the call's error, in place of the trap that names what it waited for.
   - Python's imports are its executable's: `atexit` is among them, for the crossing after the end.
 - **From the review of JavaScript's side**: nothing runs when an outermost call into Python returns, so no such count exists (its
@@ -22858,6 +22870,5 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   passed; a list by iteration; no cycle check; a ForeignError not its error at home; a Python exception not itself; `SystemExit` an
   error; an end not raised again; an end let through as a panic; the last of two ends; a coroutine not driven, not closed; proxies
   kept in a table; a `__str__` class's text; a field's: all 21 caught (`first-end` was written because the last of two ends was not).
-- **Not established**: `bound` imported in a subinterpreter (the design's `ImportError`); a finalizer that crosses on another
-  thread (the thread check is the same statement); arm64.
+- **Not established**: a finalizer that crosses on another thread; arm64.
 - **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.

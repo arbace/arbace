@@ -2,6 +2,7 @@
 # (composed) or by corepy's evaluator from its lowered unit in quartet.core (core). Its IR is quartet.pyir. Scheme's side calls
 # py_main, which runs the rows, and at the end py_finish. The names it imports from bound are its imports; the py_ functions are
 # the others' imports from it (py_inc C's export). It imports built-in modules only (CR8-P18).
+import _interpreters
 import _thread
 import atexit
 import gc
@@ -11,7 +12,7 @@ from bound import (scm_show, scm_upcase, scm_scale, scm_same_list, scm_apply, sc
                    ml_join, ml_succ, ml_big, ml_half, ml_twice, ml_not, ml_echo, ml_twice_bytes, ml_sum, ml_sum2, ml_map, ml_each,
                    ml_adder, ml_same, ml_apply, ml_call_py, ml_div, ml_guard, ml_any, ml_box, ml_unbox, drop_box, ml_hold, ml_held,
                    drop_holder, ml_exit,
-                   js_len, js_echo, js_grin, js_big, js_relay, js_fail, js_call_py, js_any,
+                   js_early, js_len, js_echo, js_grin, js_big, js_relay, js_fail, js_call_py, js_any,
                    c_twice, ForeignError, ForeignExit, Handle)
 
 
@@ -30,9 +31,15 @@ def caught(f, *args):
         return "raised " + type(e).__name__ + ": " + str(e)
 
 
-# the others' imports from Python
+# the others' imports from Python; a call into this module by its name while it still runs, before the name is bound and after
+early = [caught(ml_call_py, 5)]
+
+
 def py_square(x):
     return x * x
+
+
+early.append(caught(ml_call_py, 5))
 
 
 def py_inc(x):
@@ -71,6 +78,10 @@ def py_rethrow(f):
 
 
 class Int(int):
+    pass
+
+
+class Real(float):
     pass
 
 
@@ -134,6 +145,13 @@ async def waits(x):
         show("the coroutine's finally")
 
 
+async def fails_closed(x):
+    try:
+        await Reply()
+    finally:
+        raise ValueError("in close")
+
+
 async def tells(x):
     show(f"told {x}")
 
@@ -171,6 +189,7 @@ def other_thread(x):
 
 def py_main():
     # values: copies, each side's encoding (CR8-P1 to CR8-P6)
+    show((early, js_early()))
     show(ml_join(", ", ["a", "λ", ""]))
     show(scm_scale(3, [("x", 1), ("é", -2)]))
     show(ml_succ(41))
@@ -187,7 +206,7 @@ def py_main():
     show(caught(ml_succ, 1.0))
     show(caught(ml_succ, None))
     show(ml_half(3))
-    show(ml_twice(1.5))
+    show((ml_twice(1.5), ml_twice(Real(1.5))))
     show(caught(ml_twice, 3))
     show(ml_not(True))
     show(caught(ml_not, 1))
@@ -206,12 +225,14 @@ def py_main():
     show(caught(ml_sum, counts(1)))
     show(caught(ml_sum, {1: 2}))
     show(caught(scm_scale, 3, [["x", 1]]))
+    show(caught(scm_scale, 3, [("x",)]))
     a = [1]
     a.append(a)
     show(caught(ml_sum, a))
     b = [[1]]
     b.append(b)
     show(caught(ml_sum2, b))
+    show(ml_sum2([c := [1, 2], c]))
 
     # functions by reference, both ways (CR8-P7)
     show(ml_map(lambda x: x * x, [1, 2, 3]))
@@ -230,6 +251,8 @@ def py_main():
     show(caught(lambda: add5(x=1)))
     show(caught(lambda: ml_succ(n=1)))
     show(caught(ml_apply, lambda: 1, 1))
+    show(caught(ml_apply, 5, 1))
+    show(caught(ml_each, add5, [1]))
     show(scm_apply(add5, 1))
     show((scm_call_py(4), ml_call_py(5), js_call_py(6)))
 
@@ -237,6 +260,7 @@ def py_main():
     show(ml_apply(later, 1))
     show(caught(ml_apply, fails, 1))
     show(caught(ml_apply, waits, 1))
+    show(caught(ml_apply, fails_closed, 1))
     ml_each(tells, [1, 2])
     show(caught(ml_apply, counts, 1))
 
@@ -255,11 +279,13 @@ def py_main():
         raise Told("why")
     show(ml_guard(tells_not, 1))
 
-    def no_file(x):
-        e = OSError(2, "gone", "f")
-        e.filename = Shown()
-        raise e
-    show(ml_guard(no_file, 1))
+    for e, field in [(OSError(2, "gone", "f"), "filename"), (OSError(2, "gone", "f", None, "g"), "filename2"),
+                     (SyntaxError("odd"), "msg"), (UnicodeDecodeError("utf-8", b"x", 0, 1, "bad"), "reason"),
+                     (UnicodeEncodeError("utf-8", "x", 0, 1, "bad"), "encoding"), (UnicodeTranslateError("x", 0, 1, "bad"), "reason")]:
+        def raises(x):
+            raise e
+        setattr(e, field, Shown())
+        ml_guard(raises, 1)
     show(caught(scm_fail, "no luck"))
     show(caught(js_fail, "late"))
     show(caught(ml_div, 1, 0))
@@ -342,6 +368,41 @@ def py_exit_twice(x):
         ml_exit(x + 1)
 
 
+# another world's end caught here, then a call into Python that ends well: the first call still ends as the end says
+def py_exit_then_call(x):
+    try:
+        ml_exit(x)
+    except ForeignExit:
+        ml_call_py(1)
+    return 0
+
+
+class Said:
+    text = ""
+
+    def write(self, s):
+        self.text += s
+
+
+def py_exit_with(x):
+    sys.stderr = said = Said()
+    late.append(said)
+    sys.exit(x)
+
+
+def py_said():
+    sys.stderr = sys.__stderr__
+    return late.pop().text
+
+
+def imports_bound():
+    import bound
+
+
+def py_sub():
+    return _interpreters.exec(_interpreters.create(), imports_bound).formatted
+
+
 def py_exit_via(x):
     try:
         ml_exit(x)
@@ -377,3 +438,18 @@ def py_keyword(x, *, j=1, k):
 
 def py_optional(x, *, k=len("abc")):
     return x + k
+
+
+if sys.byteorder == "little":
+    def py_either(x):
+        return x
+else:
+    def py_either(x, y):
+        return x + y
+
+
+def py_makes():
+    global py_made
+
+    def py_made(x):
+        return x

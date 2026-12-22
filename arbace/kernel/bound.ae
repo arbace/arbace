@@ -319,7 +319,7 @@
                 [(str "its signature has " n " parameters, " world "'s " sym_name " takes " a)])))
       (lock-problems orders locks))))
 
-(def ^:private py-modules "The modules a Python side may import (CR8-P18): built into pyi's machine, none compiled from Lib." #{"_thread" "atexit" "bound" "gc" "sys"})
+(def ^:private py-modules "The modules a Python side may import (CR8-P18): built into pyi's machine, none compiled from Lib." #{"_interpreters" "_thread" "atexit" "bound" "gc" "sys"})
 
 (defn- python-import-problems
   "The problems of what boundary b's Python sides import (side-defs' :imports): a module not of py-modules, a name of the module bound
@@ -961,7 +961,8 @@
 (defn- python-defs
   "What the module code object co binds at its top level: {NAME COUNTS}, COUNTS {:min :max :required} for a def (the counts it takes by
   position, from its parameters without a default to all its positional ones, no bound with *args; its keyword-only parameters
-  without a default), nil for a name bound otherwise; its metadata's :imports what any of its code objects imports, [MODULE NAME],
+  without a default), nil for a name bound otherwise or by a function (global). A name of more than one def (an if's arms, a try's)
+  has the widest range of theirs and only the keywords each requires: which one runs is the call's to say. Its metadata's :imports what any of its code objects imports, [MODULE NAME],
   NAME nil for the module itself. The top level's stack is read in order, a value it does not follow :any."
   [co]
   (let [bodies (tree-seq map? (fn [c] (keep #(when (map? %) (:code %)) (:consts c))) co)
@@ -980,7 +981,10 @@
                  (let [n (:argcount c) {ds :defaults ks :kwdefaults} parts]
                    (when-not (or (= ds :any) (= ks :any))
                      {:min (- n (:tuple ds 0)) :max (if (:varargs (:flags c)) Long/MAX_VALUE n)
-                      :required (vec (remove (set (:keys ks)) (take (:kwonly c) (drop n (:locals c)))))})))]
+                      :required (vec (remove (set (:keys ks)) (take (:kwonly c) (drop n (:locals c)))))})))
+        either (fn [a b] (when (and a b)
+                           {:min (min (:min a) (:min b)) :max (max (:max a) (:max b)) :required (filterv (set (:required b)) (:required a))}))
+        globals (for [c (rest bodies) [op a] (:code c) :when (= op :store-global)] (nth (:names c) a))]
     (loop [is (:code co) st [] out {}]
       (if-let [[op a] (first is)]
         (case op
@@ -992,11 +996,12 @@
           :make-function (let [[k parts] a n (count parts) c (:code (nth (:consts co) k))]
                            (recur (rest is) (conj (drop-top st n) {:def (counts c (zipmap parts (top st n)))}) out))
           :store-name (let [v (first (top st 1))]
-                        (recur (rest is) (drop-top st 1) (assoc out (nth (:names co) a) (when (map? v) (:def v)))))
+                        (recur (rest is) (drop-top st 1) (let [nm (nth (:names co) a) d (when (map? v) (:def v))]
+                                                               (assoc out nm (if (contains? out nm) (either (get out nm) d) d)))))
           (let [{:keys [shape stack]} (kpy/by-op op)
                 {:keys [pop push]} (when (contains? #{:one :prim} shape) (stack a))]
             (recur (rest is) (if pop (into (drop-top st pop) (repeat push :any)) []) out)))
-        (with-meta out {:imports imports})))))
+        (with-meta (into out (map #(vector % nil)) globals) {:imports imports})))))
 
 (defn side-defs
   "What managed world w's side defines for the boundary to find by name (§36.5): {NAME ARITY}, an arity nil when the definition is
@@ -1249,11 +1254,14 @@
                 "its signature has 1 parameters, py's py_apply takes 2"]
                ["quartet-kwonly" "py_down" #(assoc % :sym_name "py_keyword") "py's py_keyword requires the keyword k"]
                ["quartet-default" "py_main" #(assoc % :sym_name "py_default") "its signature has 0 parameters, py's py_default takes 1 to 2"]
+               ["quartet-either" "py_main" #(assoc % :sym_name "py_either") "its signature has 0 parameters, py's py_either takes 1 to 2"]
                ["quartet-rest" "py_main" #(assoc % :sym_name "py_rest") "its signature has 0 parameters, py's py_rest takes 1 or more"]
                ["quartet-bound-name" "ml_half" #(assoc % :sym_name "ml_halve") "bound.world py: imports ml_half from bound, which the program does not import for it"]]]
         (control nm (boundary-problems reg (parse (boundary-unit (swap-op qu-us 'bound.import im f))) qu-wus qu-defs) expect))
-      ;; the counts a def does take: a default given or left, *args, a keyword-only parameter with a default (CR8-P7)
-      (doseq [[nm im] [["py_default" "py_down"] ["py_default" "py_apply"] ["py_rest" "py_down"] ["py_rest" "py_apply"] ["py_optional" "py_down"]]]
+      ;; the counts a def does take: a default given or left, *args, a keyword-only parameter with a default (CR8-P7),
+      ;; one of an if's two defs, a def made by a function
+      (doseq [[nm im] [["py_default" "py_down"] ["py_default" "py_apply"] ["py_rest" "py_down"] ["py_rest" "py_apply"] ["py_optional" "py_down"]
+                       ["py_either" "py_down"] ["py_either" "py_apply"] ["py_made" "py_down"]]]
         (let [ps (boundary-problems reg (parse (boundary-unit (swap-op qu-us 'bound.import im #(assoc % :sym_name nm)))) qu-wus qu-defs)]
           (row (str "quartet " nm " at " im "'s signature") (empty? ps) (or (first ps) "taken"))))
       (control "quartet-import" (boundary-problems reg (parse (boundary-unit qu-us)) qu-wus (update qu-defs "py" vary-meta update :imports conj ["json" nil]))

@@ -6,10 +6,10 @@
   :imports [[errors "errors"] [fmt "fmt"] [strings "strings"] [corebound "arbace/corebound"] [py "arbace/py"]])
 
 (go/type Python "Python is a Python world: one interpreter of pyi's, its one thread the interpreter's main one (ident, CR8-P12), the built-in
-module bound its imports are functions of (CR8-P15), and the side's module (Load), whose globals are what it defines for others;
+module bound its imports are functions of (CR8-P15), and the globals of the side's module (nil until Load starts it), what it defines for others;
 pending is another world's end carried through Python's frames (CR8-P10); active the lists a lift is reading (CR8-P4); ended
 whether the program has ended (what runs then, atexit's functions and __del__, may not cross).\n"
-  (struct ^string name ^{:tag (* py/Interp)} In ^int64 ident ^{:tag (* py/Module)} bound ^{:tag (* py/Module)} main
+  (struct ^string name ^{:tag (* py/Interp)} In ^int64 ident ^{:tag (* py/Module)} bound ^{:tag (* py/Dict)} globals
           ^{:tag (* corebound/Join)} j ^any pending ^{:tag (map py/Object bool)} active ^bool ended))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -78,26 +78,11 @@ Handle, Ref and, as they are installed, the world's imports; in a subinterpreter
   (let [(values x ok) (assert (* PyExit) r)]
     (and ok (== (.-w x) w))))
 
-(go/method Code "Code is the exit's status, as CPython's: its code None 0, an int itself, any other value written on the standard error
-and 1.\n"
+(go/method Code "Code is the exit's status, pyi's own (py.ExitStatus, handle_system_exit): None 0, an int itself, any other value written on
+sys.stderr and 1.\n"
   ^int [^{:tag (* PyExit)} x]
-  (let [st 0
-        in (.-In (.-w x))]
-    (py/Enter in
-      (fn []
-        (let [c (.Field (.-Exc x) "code")]
-          (when (or (== c nil) (== c py/None))
-            (return))
-          (when [(values i ok) (py/ExtAsInt c)] ok
-            (set! st -1)
-            (when [(values n fits) (.Int64 i)] fits
-              (set! st (conv int (conv int32 n))))
-            (return))
-          (set! st 1)
-          (when [(values s err) (py/StrOf c)] (== err nil)
-            (.Flush (.-Stdout in))
-            (.WriteString (.-Stderr in) (+ (.String s) "\n"))
-            (.Flush (.-Stderr in))))))
+  (let [st 0]
+    (py/Enter (.-In (.-w x)) (fn [] (set! st (py/ExitStatus (.-In (.-w x)) (.-Exc x)))))
     st))
 
 (go/method End "End ends the world with the program, its status st: no crossing from here on, the interpreter finalized (atexit's functions,
@@ -133,6 +118,17 @@ the ForeignError made of it, else Python's, e itself.\n"
     (case [(* py/Int) (* py/Bool) (* py/Float) (* py/Str) (* py/Bytes)] (return true)))
   (== v py/None))
 
+(go/type textField "textField is a built-in exception class and the fields its text writes.\n"
+  (struct ^{:tag (* py/Type)} t ^{:tag (slice string)} names))
+
+(go/var [textFields (lit (slice textField)
+                      (lit textField py/OSErrorType (lit (slice string) "filename" "filename2"))
+                      (lit textField py/SyntaxErrorType (lit (slice string) "msg"))
+                      (lit textField py/UnicodeErrorType (lit (slice string) "reason" "encoding")))
+         "textFields are the classes whose text reads fields beside its arguments, the whole of pyi's exceptionText: a program may set such
+a field to an object of its own, whose code str or repr would run. A UnicodeError's object, start and end, and a SyntaxError's filename and
+lineno, are read there only as the plain values they must be.\n"])
+
 (go/method messageOf "messageOf is Python's last traceback line of e, QUALNAME: TEXT: the text pyi's str(e) gives, but its
 arguments' where the class defines a __str__ of its own, or an argument or a field that text reads is no plain value; read without
 running code, bounded.\n"
@@ -146,11 +142,12 @@ running code, bounded.\n"
           (range [_ a args]
             (when (not (plain a))
               (set! own false)))
-          ;; the fields pyi's text of a built-in class reads (exceptionText): the program may have set one to an object of its own
-          (range [_ n (lit (slice string) "filename" "filename2" "msg")]
-            (let [v (.Field e n)]
-              (when (and (!= v nil) (not (plain v)))
-                (set! own false))))
+          (range [_ c textFields]
+            (when (.IsSubtype (.-T e) (.-t c))
+              (range [_ n (.-names c)]
+                (let [v (.Field e n)]
+                  (when (and (!= v nil) (not (plain v)))
+                    (set! own false))))))
           (if own
             (set! text (strings/TrimPrefix (.Error (addr (lit py/Raised :Exc e))) (+ (.-Name (.-T e)) ": ")))
             (let [b (addr (lit strings/Builder))]
@@ -242,18 +239,20 @@ the end another world made under it when one was (CR8-P10), whatever Python's co
         (panic (addr (lit PyExit :w w :Exc (.-Exc x)))))
       (return nil (.thrown w (.-Exc x))))))
 
-(go/method Load "Load runs the side, the module of code named name, whose globals are then what Python defines for others: its error.\n"
+(go/method Load "Load runs the side, the module of code named name: its error. Its globals are what Python defines for others from the
+moment its code binds each, so a call into Python that the module itself makes finds what stands above it.\n"
   ^{:tag (* corebound/Thrown)} [^{:tag (* Python)} w ^{:tag (* py/Code)} code ^string name]
   (let [(values _ t) (.enter w "bound.world"
                        (fn [] :results [py/Object error]
-                         (let [(values m err) (.ExecModule (.-In w) code name)]
-                           (set! (.-main w) m)
-                           (return py/None err))))]
+                         (set! (.-globals w) (py/NewDict))
+                         (return py/None (.ExecModuleIn (.-In w) code name (.-globals w)))))]
     t))
 
 (go/method Named "Named is what the side's module binds name to, read from its dictionary without running code.\n"
   ^any [^{:tag (* Python)} w ^string op ^string name]
-  (let [v (.GetStr (.-Dict (.-main w)) name)]
+  (when (== (.-globals w) nil)
+    (corebound/Wrong op "the world %s has not started" (.-name w)))
+  (let [v (.GetStr (.-globals w) name)]
     (when (== v nil)
       (corebound/Wrong op "the world %s defines no %s" (.-name w) name))
     v))
