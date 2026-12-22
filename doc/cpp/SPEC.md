@@ -798,6 +798,10 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   (libcpp answers it as it expands the line too), so `#if 1 || __has_builtin(n)` refuses too; (b) the refusal covers every C++ preprocessing made with
   arbace.repr.cpp.host/config (the native reader's, so the round trip's and the dg checks' and the own front end's; the dg
   preprocess check's; `bin/repr-cpp pp` and `lex`), not only the round trip's; pp-check's check gathers instead.
+  **The operand as libcpp reads it** (gcc-15.2.0's gcc/c-family/c-lex.cc, c_common_has_attribute and
+  c_common_lex_availability_macro, each token through get_token_no_padding, so cpp_get_token): outside a directive the operator,
+  its parenthesis and its operand may stand on several lines, and the new-lines are blanks there as the spaces are (after-tag 444:
+  `__has_attribute (` NL `unused` NL `)` asked "\n  unused\n", no name, answered 0 with no word; test/cpp/selftest/has-operand).
 
 ## 11. Positions, comments and mode `:full`
 

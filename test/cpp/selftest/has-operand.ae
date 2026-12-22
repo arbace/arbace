@@ -1,0 +1,31 @@
+;; after-tag 444 and 443: the operand of a __has_* operator in the native C++ reader (arbace.repr.c.pp/parse-has), as libcpp reads
+;; it: c_common_has_attribute and c_common_lex_availability_macro (gcc-15.2.0's gcc/c-family/c-lex.cc) take each token through
+;; get_token_no_padding, cpp_get_token, which knows no new-line outside a directive (444: the reader asked "\n  unused\n", no name,
+;; answered 0 with no word) and expands macros (443). Each program of DIR (the first argument) is read in both modes; `want` is the
+;; read's top-level forms, printed and joined by a space, or the refusal's message (a name with no recorded answer, after-tag 401).
+;; Read with the Clojure reader.
+(ns cpp-selftest-has-operand
+  (:require [arbace.repr.cpp :as rc] [arbace.string :as str]))
+
+(defn- refusal [where op nm k]
+  (str where ": " op "(" nm ") has no recorded answer (bin/repr-cpp has-add " k ":" nm ")"))
+
+(def want
+  {;; 444: q/data/401/findings/newline-operand.cpp, g++ and clang++ rc 0 (the reader read `static_assert(0 == 1, "")`)
+   "newline-operand.cpp" "(c/static-assert (== 1 1) \"\") (c/defn main [] (return 0))"
+   "newline-paren.cpp" "(c/var a 1) (c/var b 1) (c/var c 1)"
+   "newline-unrecorded.cpp" (refusal "newline-unrecorded.cpp:2:9" "__has_builtin" "__builtin_arbace_unrecorded_444" "__has_builtin")})
+
+(let [dir (first *command-line-args*) bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm msg))
+      files (sort (filter #(str/ends-with? % ".cpp") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))))]
+  (check (= files (sort (keys want))) "programs" (str (count files)))
+  (doseq [nm files full [false true]]
+    (let [w (want nm)
+          r (try (rc/read-cpp-native (str dir "/" nm) nm "gnu++20" [] full) (catch Throwable x {:crash (str x)}))
+          got (cond (:crash r) (str "crash: " (:crash r)) (:refused r) (or (:message r) (str r))
+                    :else (str/join " " (map pr-str (:forms r))))]
+      (check (= w got) (str nm (when full " :full")) got)))
+  (println "has-operand:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))
