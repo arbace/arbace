@@ -16977,7 +16977,7 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   handed over at its next block start (`toloop`), and whether the evaluator ever saw a tracing tool set (`traced 1`, at a hand-over
   or at the run's end). A row with either has the class `trace` (`trace*N`, N the hand-overs, `trace*0` when only seen) and is
   refused `fallback:trace`, its count a lower bound. Counting the frames themselves needs pyi's step to report them: CR11-P-D7
-  (a), not built.
+  (a), not built. (Built since: §31.8, `tframes N`, the row's `trace*N` the hand-overs and those entries.)
 - **A row's fallbacks** (bin/lib/core/python-run's `py_fallbacks`): the `execs` and `toloop` totals of its evaluator's run, every
   process's summed, by operation (`trace` the hand-overs); `-` when no process logged a start (no log). runs.tsv gains
   FALLBACKS and FALLBACK-OPS (columns 16 and 17), rows.tsv (arbace.kernel.python run-judge) the same as 14 and 15; the run
@@ -16998,6 +16998,8 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   stdlib's modules outside `--stdlib`): 743's columns, counted already.
 
 ### 31.2 The evaluator's own operations
+
+(Queue 795's seven. Since py-own-1222 the evaluator runs every instruction itself, yield-value's two cases too: §31.8.)
 
 Seven instructions run as the evaluator's own steps (go/arbace/corepy/own.ae and run.ae; step kinds xYieldValue, xFormat,
 xBuildString, xGetLen, xLoadBuildClass, xUnpackEx, xGetAwaitable), each a transcription of pyi's instruction over pyi's
@@ -17071,7 +17073,8 @@ host's to count (§31.6). The essential slice's block in the new shape (CR11-P-D
 
 ### 31.4 The classes left to pyi
 
-Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
+(Until py-own-1222: §31.8 exports what these instructions read, and `trace` is the one class left,
+test/core/kernel/python-fallback-classes.txt. The table is why the change of pyi was needed.) Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
 printed Go, .tmp/core-python/mod/py):
 
 | instruction | AOT corpus | what pyi's instruction reads |
@@ -17194,3 +17197,95 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+### 31.8 pyi's unexported instructions on the evaluator (py-own-1222, 2026-12-22)
+
+Branch py-own-1222 from 685f11276, this host (x86_64, stage 0, light runs). The user ruled CR11-P-D2 (b) with CR11-P-D7 (a) for
+after the tag, in one rebuild of pyi (2026-12-18 20:51 UTC); this is that one change of `go/arbace/py`, and the evaluator's side of
+it. No dialect, operation or lowering changes: the units already hold each operation, their key and texts stay.
+
+**The line between the two.** An instruction is its operands and results (the unit's), where control goes on (the unit's, the
+suspension included) and its work on the operands' values (Python's object model, pyi's: CR11-P15 (a)). `AotExec` did all three
+on pyi's stack from pyi's own instruction. Now pyi exports the third alone, **by value**: a function of the operands that touches
+neither the frame's value stack nor its PC; pyi's own instruction (its `RegisterOp`, `AotExec`'s case) is that function between a
+pop and a push, so there is one copy of each, and what pyi does is unchanged (CR11-P-D9). Two reach the frame by contract, as
+their exported kin do: `AotCallEx` pushes the call's value or answers with the callee's frame, exactly `AotCall`'s contract, and
+`AotEgMatch` sets the exception the clause handles.
+
+| instructions | the unit's operation | pyi's export (its file) | the evaluator's part |
+|---|---|---|---|
+| yield-value (thrown into, or an async generator's) | `dc.capture` | `AotThrown`, `AotAsyncYield` (gen.go) | the throw raised at the capture; the value out, the frame suspended |
+| yield-from | `:prim yield-from` | `AotDelegated`, `AotThrown`, `AotSendTo`, `AotDelegateEnd` (gen.go) | the delegation: which of the three a resumption is, the suspension at the same instruction, the delegate's end |
+| get-yield-from-iter | `:prim` | none | the whole (gen.go `opGetYieldFromIter`) |
+| match-mapping, match-sequence, match-keys, match-class, copy-dict-without-keys | `obj.is`, `obj.send` | `AotMatchMapping`, `AotMatchSequence`, `AotMatchKeys`, `AotMatchClass`, `AotCopyWithoutKeys` (match.go) | operands, results |
+| with-enter, async-with-enter; with-except | `obj.send :enter`, `:aenter`; `:exit` | `AotEnter` (with.go); none | the exit below the value; the whole of with-except |
+| get-aiter, get-anext, end-async-for | `obj.send :aiter`, `:anext`; `:prim` | `AotAiter`, `AotAnext`, `AotAsyncForEnd` (coro.go) | operands, results |
+| check-eg-match, prep-reraise-star | `:prim` | `AotEgMatch`, `AotPrepReraise` (excgroup.go) | operands, results |
+| import-name, import-from, import-star | `unit.import` | `AotImportName`, `AotImportFrom`, `AotImportStar` (import.go) | operands, results |
+| load-dict-or-global, load-dict-or-deref; setup-annotations | `unit.global-get :dict`, `place.get :dict`; `:prim` | `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go); none | operands, results; the whole of setup-annotations |
+| call-ex; call-intrinsic | `core.call-indirect :spread`; `:prim intrinsic` | `AotCallEx` (aot.go); `AotIntrinsic` (typing.go) | operands; results |
+| list-extend, set-update, dict-update, dict-merge | `obj.send :extend`, `:update`, `:merge` | none, none, `AotDictUpdate`, `AotDictMerge` (aot.go) | the first two whole |
+| build-interpolation, build-template | `obj.new` | none, `AotTemplate` (format.go) | the first whole |
+| delete-attr; print-expr; exit-init-check | `obj.send :delattr`; `:prim` | `AotDeleteAttr` (attr.go); `AotPrintExpr` (repl.go); none | exit-init-check whole |
+
+28 functions and one counter, `AotTracedFrames`. `load.ae`'s kinds now name every instruction of `arbace.python.ir/ops` but the
+jumps and for-iter (which are branches), so `AotExec` runs only under `CORE_PYTHON_OWN=off`, the control. The evaluator's
+condition for a throw (PC and Lasti both at the yield, CR11-P-D3) is gone: `AotThrown` answers for the frame itself.
+
+**Tracing** (CR11-P-D7 (a)). `guardedStep` adds one to `AotTracedFrames` each time it enters a frame of a code object with a
+native function that it runs itself because a tracing tool is set: one test on that path, none elsewhere. corepy logs it
+(`tframes N`); `py_fallbacks` adds it to the row's `trace*N`, which is now the hand-overs and those entries: 0 exactly when
+the evaluator ran every frame. The row stays refused `fallback:trace`: tracing's frames are pyi's by CR11-P17 (a).
+
+**The class list** is `trace` alone: any instruction logged as a fallback now fails the run (`py_fallback_check`).
+
+**The probes.** test/core/kernel/python_run_own.py holds 37 of the 39 listed instructions, each with its errors (delegation to a
+generator, a class's iterator with a StopIteration's value and a list, thrown into and closed, a chain of 51; the patterns over
+dicts, a registered mapping, classes, built-in classes; the managers' missing methods; async with, async for, asend, athrow,
+aclose; except* split, re-raised and raised anew; imports that fail; a class's lazy aliases; the spreads and their errors;
+type parameters; t-strings). The other two are in no module compiled whole (print-expr is an interactive statement's,
+exit-init-check is emitted by nothing: pyi's calls check an `__init__` themselves), so python_run_ir.ir, a module's IR written by
+hand, holds them. Control own-off requires the probe to find each of the 39 left to pyi in one of the two.
+
+**Results** (2026-12-22 09:09-09:32 UTC, this host, load average about 35, light runs):
+
+| run | rows | before (§31.3) | after |
+|---|---|---|---|
+| `python --run --essential` | 21 | 13 equal, 8 refused `fallback:*`, 146 fallbacks | 21 equal, 0 refused, 0 fallbacks; 277 code objects on the evaluator; geomean 0.69 against pyi's loop, the most 1.43 |
+| python-run-sample's sample | 1 | refused fallback:match-class, 32 fallbacks | equal, 0 |
+| python_run_own.py (16 code objects then; 90 now, 85 of them called) | 1 | refused fallback:match-sequence, 23 | equal, 0 |
+| python_run_ir.ir | 1 | (new) | equal, 0 |
+| os._exit (python_run_osexit.py) | 1 | refused fallback:import-name | equal, 0 |
+| the trace control | 1 | refused fallback:trace, 1 hand-over, its other frames uncounted | refused fallback:trace, 1 hand-over and 6,023 entries (`trace*6024`, the tracer's own frames among them) |
+| the speed program (least of 5) | 1 | 1.07x | 1.10x (522 / 475 ms) |
+
+The AOT corpus's 36 refused rows (320 fallbacks, each of an instruction now the evaluator's) and `--lib-test` were not run: the
+main host's, below; the AOT corpus's expected result is 151 equal.
+
+**Mutants**, each built into the printed evaluator or runtime and run once: yield-from's suspension without its PC set back (the
+own program's output differs, status 1), an async generator's yield not wrapped (differs: no end within 30 s), a throw not taken at
+a yield (differs, status 1), dict-merge's step left out of the table (the output equal, `dict-merge*9` logged: the row refused and
+the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the trace control requires 6 or more).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D9: the level of pyi's exports.**
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
+  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
+  pyi's one function, called by pyi's own instruction too**.
+- (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
+  the evaluator would run nothing it did not run before, and the count would say it does.
+- (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
+  instructions' bodies copied into corepy, CR11-P15 (c)'s second object model.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D10: what `AotTracedFrames` counts.**
+- (a) **The loop's entries into such a frame (its start, its resumption, its going on after a call or at a handler)**: exact on
+  the question asked (0 or not), no new state in a frame.
+- (b) Each frame once: a mark in `Frame`, set and cleared with the frame's reuse, for a number nothing reads.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved (`go/arbace/py`): until the next stage 0 its programs run from source under goi. Owed: the
+gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
+core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
+first record, now without these refusals).
