@@ -598,3 +598,8 @@ Mac). The non-author review (item 488) found one fault, a memory window kept ove
 grows its memory (a wrong trap, or a write into freed memory); fixed by the conservative rule (any import may reach any function), with
 the review's two modules as rows and three new mutants. A cycle of calls across modules is counted at wai's depth (CR11-W30). Owed:
 `wasm-flat --controls` on arm64, the 10 other scripts on the fix.
+
+## 2026-12-22 11:15 UTC: a correction to wasm-flat-1222's landing
+
+wasm-flat-1222 landed (c98ad8b24) with core-kernel-help-test failing: the new verb wasm-flat was missing from bin/core-kernel's no-verb
+message. The test had been run before the landing and its result not read. Fixed here; the landing script now runs it and refuses.
