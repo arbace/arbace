@@ -910,13 +910,20 @@
                (let [t2 (program-text c2)
                      t2 (if (= kind :nodes-changed) (str t2 "\n") t2)]
                  (if (= text t2)
-                   (let [ops (map second (k/all-ops (:forms u2)))
+                   (let [uj (when (and (nil? kind) (System/getenv "CORE_KERNEL_UNITS"))
+                              ;; CR6 (SPEC.md §16.8): the unit split into its units, linked back, read back, encoded and decoded,
+                              ;; lowered per unit, each byte for byte (arbace.kernel.units/judge-program)
+                              ((requiring-resolve 'arbace.kernel.units/judge-program)
+                               ((requiring-resolve 'arbace.kernel.enc/registry) (or (System/getenv "ARBACE_ROOT") ".")) u2 text))
+                         ops (map second (k/all-ops (:forms u2)))
                          nm #(str (k/op-name %))]
+                     (if (and uj (not= :pass (first uj)))
+                       [:fail (str "units: " (second uj))]
                      [:pass "" (frequencies (map nm ops)) (count cmds)
                       (if-let [ds *defs*]
                         (frequencies (for [op ops :let [d (get ds (nm op))] :when (and (:recursive d) (holds-place? ds op))] (nm op)))
                         {})
-                      [(:source (:header u2))]])
+                      [(:source (:header u2))]]))
                    [:fail (str "nodes: other bytes, from line " (first-diff-line text t2))]))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -924,12 +931,17 @@
 
 (defn defs [root] (first (k/read-forms (slurp (str root "/test/core/flat.edn")))))
 
+(def link-ops
+  "The operations CR6's split and link emit (arbace.kernel.units, SPEC.md §16.8), from no node kind: the program's link."
+  '{unit.link []})
+
 (defn emitted-ops
-  "Every operation the raising emits, with the node kinds each comes from: {OP [KIND ...]}."
+  "Every operation the raising emits, with the node kinds each comes from, and the link's: {OP [KIND ...]}."
   []
   (merge-with (comp vec distinct concat)
               (reduce (fn [m [kd _ op]] (update m op (fnil conj []) kd)) {} kinds)
-              special-kinds))
+              special-kinds
+              link-ops))
 
 (defn loader-kinds
   "The node kinds of ci's loader, as the inventory reads them (test/core/inventory/c.edn's :nodes level; core.inventory on

@@ -1244,8 +1244,10 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   `arbace/mlir/oracle_bytecode.ae`, `bin/lib/repr-mlir/oracle-bytecode.bash`, `oracle-run-v2.sh`, `oracle-README-v2.txt`,
   `test/mlir/controls-oracle-bytecode.edn`, `divergences-oracle-bytecode.edn` (`MlirOptMain.cpp`, `BytecodeWriter.cpp`,
   `Parser.cpp`); the varints of the core's encoding, `emit-varint!` and `read-varint!` in `arbace/kernel/enc.ae` (CR6, after
-  `bytecode_io.ae`'s port of `BytecodeReader.cpp`'s `parseVarInt` and `BytecodeWriter.cpp`'s `emitVarInt`; the rest of the
-  file is Arbace's own).
+  `bytecode_io.ae`'s port of `BytecodeReader.cpp`'s `parseVarInt` and `BytecodeWriter.cpp`'s `emitVarInt`), and its file's
+  section framing, an id byte, a varint length and the bytes, without alignment (`emit-section!` and `read-file-index` there,
+  after `bytecode_io.ae`'s `section!` and `emit-section!`, `BytecodeReader.cpp`'s `parseSection` and `BytecodeWriter.cpp`'s
+  `emitSection`); the rest of the file, `arbace/kernel/units.ae` and `test/core/dialects.edn` are Arbace's own.
 - Tablegen-driven: `arbace/mlir/linalg_yaml.ae` and `arbace/mlir/yaml.ae` (the Linalg YAML generator;
   `test/mlir/linalg-yamlgen.sha256`, `test/mlir/linalg-yamlgen-ops.txt` pin the generator's output, never committed;
   `test/mlir/linalg_yaml_oracle.py` by hand; the opdsl names rule of
