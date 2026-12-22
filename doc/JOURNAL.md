@@ -1155,3 +1155,13 @@ Four faults that other slices' authors had seen and left (bb049c846, a commit ea
 - `bin/jrt overlay`: a package that does not print keeps no overlay; the broken one had been written with its key and used from then on.
 
 On the merged tree: the five tests that hold these, 0 failed; each control fails with the scripts as they were. Choices as built: the verify verbs still take a stale tool as before (SC-1), the line lists the files loaded and not all of arbace/c (SC-2), the verdict sits in pyi-runtime (SC-3). Owed: the three worlds made again; pyi-runtime's loads taken again.
+
+## 2026-12-22 20:15 UTC: clj-run-1222 lands: Clojure compiled through the core, run
+
+clj-run-1222 (7004734a3; doc/core/SPEC.md §33.12, §33.3), CR9: the first namespaces of Clojure that go from the core to Java forms, through j2g and Go into an executable, and run. `bin/core-kernel clojure-emit --run` compiles arbace.core and what it loads, walk, set, string, zip and two namespaces of fixtures twice, from c2j's units and from the core's, 3,107 units from the core and none of c2j's; each program gives the 223 recorded cases of Clojure's own tests, zip's 24, and 330 calls of the fixtures as the tools' host evaluates them; a function made wrong is caught.
+
+The non-author review had found that no defrecord compiled at all (a method's value tied to a reference) and that the judge which compares the core's Java forms with c2j's let conversions, types and constants through: 16 pairs and 7 mutants more hold it now, 51 of 51 controls caught; the census of 39 namespaces and 17 beyond it stayed equal, 2,264 of 2,264 and 597 of 597 forms, once, before the last cure.
+
+The merge was clean in text and not in meaning: beside clj-class-1222 the evaluated constructors of a deftype went through Reflector, 1,539 of 5,279 probes of cr9.classes different. The merged tree's light check found it; `by-reflection-class?` asks c2j's own test in a build alone, with a control of three cases (evaluated, compiled by the build, only made by the build).
+
+On the merged tree (08ed060e0's main, by the author): cr9.classes 5,279 of 5,279 and cr9.final 455 of 455 probes; clojure-emit of cr9.records 42, cr9.forms 181, cr9.classes 34 of 34, cr9.final 4 of 5 with one refused by name. Named, not cured (§33.3): an Integer or a Float inside a constant, whose class the unit's text loses. Owed: the large namespaces of the C, C++ and LLVM crops under the stricter judge, the whole tree with ARBACE_C2J_CORE=1, `--run` from an empty Go cache.
