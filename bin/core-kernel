@@ -184,7 +184,9 @@
 #                                         steps bounded on arm64) and its eleven controls (arm64's); item 390's
 #                                         native-wlstack (a frame's wide area after a step moved Go's stack, its four
 #                                         cases, and again with flatrun --native-stack-move on) and its control (the
-#                                         area made as before, --native-wlheap off, arm64's); the
+#                                         area made as before, --native-wlheap off, arm64's); item 454's
+#                                         native-x87u (x87's unsupported encodings, against gcc 15.2's bytes in its .out)
+#                                         and its two controls (arm64's); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -1417,11 +1419,12 @@ native-null 139 - a6
 native-null 139 - b0
 native-null 139 - c4
 native-null 139 - d0
-native-ldconv 50 arm64=num.cmp:0,num.conv:100-120 -
+native-ldconv 22 arm64=num.cmp:0,num.conv:100-120 -
 native-wlstack 0 - -
 native-wlstack 0 - b
 native-wlstack 0 - c
 native-wlstack 0 - d
+native-x87u 0 arm64=num.cmp:0,num.conv:2 -
 EOF6
   # the candidates a call through a pointer leaves out (the review of queue 862, F1; max-site-code, max-tcands): native-cut's
   # kilo and many (big8's and big1's structures are over max-inline, their callees without native entries), what each leaves
@@ -1486,6 +1489,21 @@ ldext-sub-skew widen
 ldext-nan-quiet widen
 ldext-special-sign widen
 EOF8
+  # item 454 (cr12-x87u-1222, BACKEND-PILOT.md §23.9): x87's unsupported encodings, invalid operands as gcc 15.2's x86-64 code
+  # takes them (native-x87u.out, the queue's data/rv12): each rule broken at emission, native-x87u's lines of its kind must
+  # differ from native-x87u.out's (cmp: the compares unordered with FE_INVALID; dbl: the conversions the indefinite)
+  while read -r cm cl; do
+    arbace_tool -m arbace.kernel.native emit "$dir/native-x87u.core" "$nw/native-x87u-$cm.img" --isa $isa --$cm || return 1
+    rd=$(mktemp -d "$TMPDIR/nat.XXXXXX"); n=$((n + 1))
+    (cd "$rd" && timeout 60 "$flat_exe" --native "$nw/native-x87u-$cm.img" "$dir/native-x87u.core" < /dev/null > out 2> err)
+    ol=$(grep "^$cl " "$dir/native-x87u.out" | sha256sum | cut -c1-12); nl=$(grep "^$cl " "$rd/out" | sha256sum | cut -c1-12)
+    if [ "$(grep -c "^$cl " "$rd/out")" -gt 0 ] && [ "$ol" != "$nl" ]; then echo "   ok   control $cm: native-x87u's $cl lines rejected by the judge ($(grep "^$cl " "$rd/out" | diff - <(grep "^$cl " "$dir/native-x87u.out") | grep -c '^<') differ)"
+    else echo "   FAIL control $cm: native-x87u's $cl lines are native-x87u.out's (or none: $nl)"; bad=$((bad + 1)); fi
+    rm -rf "$rd"
+  done <<'EOF9'
+ldcmp-unsup-ordered cmp
+ldcvt-unsup-value dbl
+EOF9
   fi
   # item 390 (cr12-wl-1221, BACKEND-PILOT.md §23.8): a frame's wide area on Go's stack (as Run made it when small) left the code
   # writing where the stack had been once a step moved the stack (at the default, when a collection had shrunk it before:
@@ -1682,7 +1700,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-wlstack; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-wlstack native-x87u; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"

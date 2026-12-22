@@ -709,9 +709,14 @@
     (aset r 1 (bit-or ex (<< (conv uint64 (.Bit b 78)) 15)))
     r))
 
-(go/func qun "qun takes a software format's value apart (as funpack).\n" [^WType t ^Wide w] :results [^bool neg ^int cls ^{:tag (* big/Int)} m ^int e]
+(go/func xunsup "xunsup reports whether the x87 value w is an encoding the 387 and later do not support (Intel's SDM vol. 1, §8.2.2,\n\"Unsupported Double Extended-Precision Floating-Point Encodings and Pseudo-Denormals\"): an exponent not 0 with the integer\nbit clear, a pseudo-NaN, a pseudo-infinity, an unnormal or a pseudo-zero. Such an operand is invalid: the x87 raises\nFE_INVALID and answers as the indefinite would (a compare unordered, a conversion the indefinite of its format; gcc 15.2's\nbytes on x86-64, queue's data/rv12, item 454). A pseudo-denormal (the exponent 0, the integer bit set) is supported.\n" ^bool [^Wide w]
+  (and (!= (bit-and (aget w 1) 0x7fff) 0) (== (bit-and (aget w 0) 0x8000000000000000) 0)))
+
+(go/func qun "qun takes a software format's value apart (as funpack). x87's unsupported encodings (xunsup) are the indefinite: a\nnegative NaN, the quiet bit alone (item 454).\n" [^WType t ^Wide w] :results [^bool neg ^int cls ^{:tag (* big/Int)} m ^int e]
   (when (not (x87 t))
     (return (funpack (qbig w) 113 16383 15)))
+  (when (xunsup w)
+    (return true 2 (.SetUint64 (new big/Int) 0x4000000000000000) 0))
   (let [se (bit-and (aget w 1) 0xffff)
         mm (aget w 0)
         ex (conv int (bit-and se 0x7fff))]
@@ -728,10 +733,10 @@
   (let [(values p emax ebits) (qfmt t)]
     (qOfFmt t (fpack neg m e p emax ebits))))
 
-(go/func qsnan "qsnan reports whether w is a signaling NaN of t's format.\n" ^bool [^WType t ^Wide w]
+(go/func qsnan "qsnan reports whether w is a signaling NaN of t's format, or an x87 encoding the 387 does not support (xunsup):\nan operand that raises FE_INVALID wherever a signaling NaN does (item 454).\n" ^bool [^WType t ^Wide w]
   (when (x87 t)
-    (return (and (== (bit-and (aget w 1) 0x7fff) 0x7fff) (== (bit-and (aget w 0) 0x4000000000000000) 0)
-                 (!= (bit-and (aget w 0) 0x3fffffffffffffff) 0))))
+    (return (or (xunsup w) (and (== (bit-and (aget w 1) 0x7fff) 0x7fff) (== (bit-and (aget w 0) 0x4000000000000000) 0)
+                 (!= (bit-and (aget w 0) 0x3fffffffffffffff) 0)))))
   (and (== (bit-and (aget w 1) 0x7fff000000000000) 0x7fff000000000000) (== (bit-and (aget w 1) 0x0000800000000000) 0)
        (or (!= (bit-and (aget w 1) 0x00007fffffffffff) 0) (!= (aget w 0) 0))))
 
@@ -759,6 +764,9 @@
 (go/func qnanop "qnanop is the NaN result of a op b, a of class ac and b of bc (qun's; one of them 2, a NaN); first: a wins a tie\n(+ and *).\n" ^Wide [^WType t ^Wide a ^Wide b ^int ac ^int bc ^bool first]
   (when (or (qsnan t a) (qsnan t b))
     (set! FFlags bit-or 1))
+  ;; an x87 operand the 387 does not support: an invalid operation, the indefinite (item 454; test/c/run/x87-nan.c's pq, ps)
+  (when (and (x87 t) (or (xunsup a) (xunsup b)))
+    (return (qnan t)))
   (when (!= bc 2)
     (return (qquiet t a)))
   (when (!= ac 2)
@@ -866,7 +874,7 @@
           (.SetBit qq qq 0 1))
         (qpk t neg qq (- (- (- ae be) k) 1))))))
 
-(go/func qmag "qmag is a software format's magnitude bits, ordered as the magnitudes are (the sign dropped). x87's: its exponent at\nleast 1 for a significand not 0, since a denormal's or a pseudo-denormal's exponent 0 scales as 1 does (review 775's M3).\n" ^{:tag (* big/Int)} [^WType t ^Wide w]
+(go/func qmag "qmag is a software format's magnitude bits, ordered as the magnitudes are (the sign dropped). x87's: its exponent at\nleast 1 for a significand not 0, since a denormal's or a pseudo-denormal's exponent 0 scales as 1 does (review 775's M3). Its\ncallers order only values qun calls finite, infinite or NaN; x87's unsupported encodings are NaNs to qun (item 454), never\nkeyed here.\n" ^{:tag (* big/Int)} [^WType t ^Wide w]
   (when (x87 t)
     (let [ex (bit-and (aget w 1) 0x7fff)]
       (when (and (== ex 0) (!= (aget w 0) 0))
@@ -880,7 +888,7 @@
     (.Or mask mask (.SetUint64 (new big/Int) (bit-not (conv uint64 0))))
     (.And b b mask)))
 
-(go/func qCmp "qCmp compares binary128 values: -1, 0 or 1, 2 when unordered (a NaN).\n" ^int [^WType t ^Wide a ^Wide b]
+(go/func qCmp "qCmp compares binary128 values: -1, 0 or 1, 2 when unordered (a NaN, or x87's unsupported encoding: item 454).\n" ^int [^WType t ^Wide a ^Wide b]
   (let [(values an ac _ _) (qun t a)
         (values bn bc _ _) (qun t b)]
     (when (or (== ac 2) (== bc 2))
@@ -965,7 +973,7 @@
   (let [neg (< (.Sign b) 0)]
     (qpk t neg (.Abs (new big/Int) b) 0)))
 
-(go/func fbits "fbits is the binary128 w rounded to the format of p bits, bias emax and ebits exponent bits: its bits (a NaN quiet,\nits payload's top bits kept).\n" ^uint64 [^WType t ^Wide w ^int p ^int emax ^int ebits]
+(go/func fbits "fbits is the binary128 w rounded to the format of p bits, bias emax and ebits exponent bits: its bits (a NaN quiet,\nits payload's top bits kept; x87's unsupported encoding the format's indefinite, with FE_INVALID: item 454).\n" ^uint64 [^WType t ^Wide w ^int p ^int emax ^int ebits]
   (let [(values neg cls m e) (qun t w)]
     (when (== cls 2)
       (when (qsnan t w)
