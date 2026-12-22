@@ -287,7 +287,9 @@
         by-fn (group-by #(fn-of (:off %)) xs)
         funcs (for [f starts
                     :let [nm (blocks-of f)
-                          blocks (reduce (fn [bs x] (if (nm (:off x)) (conj bs [x]) (conj (pop bs) (conj (peek bs) x)))) [] (by-fn f))]]
+                          blocks (reduce (fn [bs x] (cond (nm (:off x)) (conj bs [x])
+                                                          (empty? bs) (refuse :function "the function at " f " begins with no instruction or data of its own")
+                                                          :else (conj (pop bs) (conj (peek bs) x)))) [] (by-fn f))]]
                 (concat (op 'core.func nil (if-let [y (fsyms f)] (assoc (sized f y true) :sym_name (:name y)) {:anonymous true}) nil)
                         [:regions [(cons 'region
                                          (for [b blocks :let [z (peek b) nxt (+ (long (:off z)) (long (:size z)))]]
@@ -379,6 +381,38 @@
         (when (and to (seq inside)) (refuse :order insn " in " b " has both a successor, " (first inside) ", and a :to"))
         (when (and to (nil? rel)) (refuse :order insn " in " b " has a :to, but goes nowhere by an operand"))))))
 
+(defn- inside "The place in its function the instruction E goes to by a successor, or nil." [{:keys [kind succ fall]}]
+  (first (if (and (= kind :branch) (not= :end fall)) (pop succ) succ)))
+
+(defn- what [{:keys [off b] :as e}]
+  (str (or (:insn e) (:symbol e) (:sym_name e) (:from e) "data") (cond off (str " at " off) b (str " in " b))))
+
+(defn- naming
+  "What the places' names in a section are, its entries ES: (fn [E TO]) of the item E's name TO :end, an address, or [F B], a block of the
+  function F, B nil for its start. A name of nothing is refused."
+  [es]
+  (let [fns (filterv #(= :fn (:e %)) es) blocks (into #{} (keep #(when (= :block (:e %)) [(:f %) (:b %)])) es)
+        fn-at (into {} (map (fn [e] [[(:sym_name e) (when (:sym_name e) (:index e))] (:f e)])) fns)]
+    (when-not (= (count fn-at) (count fns)) (refuse :function "two functions of one name and symbol"))
+    (fn [e to & [verb]]
+      (let [none (fn [cls & more] (apply refuse cls (what e) " " (or verb "names") " " (k/pr-data to) ", " more))]
+        (cond (or (= to :end) (integer? to)) to
+              (symbol? to) (if (blocks [(:f e) to]) [(:f e) to] (none :order "no block of its function"))
+              (vector? to) (let [[nm i b] to f (or (fn-at [nm i]) (none :function "no function of its section"))]
+                             (if (or (nil? b) (blocks [f b])) [f b] (none :order "no block of that function")))
+              :else (none :operand "which names no place"))))))
+
+(defn- names!
+  "Refuses a name of no place, wherever the section's entries ES have one, and a :target with none."
+  [es]
+  (let [named (naming es)]
+    (doseq [{:keys [succ to end relocs target insn] :as e} es]
+      (doseq [b (when insn succ)] (named e b "goes to"))
+      (when to (named e to (if insn "goes to" "names")))
+      (when end (named e end))
+      (doseq [r relocs :when (:to r)] (named e (:to r)))
+      (when (and target (nil? to) (nil? (inside e))) (refuse :operand (what e) " has a :target, but neither a block nor :to says which")))))
+
 (defn- marks!
   "Refuses data that no mapping symbol says and that is an instruction, and an instruction where one says data."
   [{:keys [marks decode]} arch es]
@@ -397,9 +431,10 @@
               now))
           :code es))
 
-(defn- checked "The entries of a section's FORMS, with their flow, held to `edges!` and `marks!`." [isa arch forms]
+(defn- checked "The entries of a section's FORMS, with their flow, held to `edges!`, `names!` and `marks!`." [isa arch forms]
   (let [es (mapv (fn [e] (if (= :insn (:e e)) (with-flow isa arch e) e)) (entries forms))]
     (edges! es)
+    (names! es)
     (marks! isa arch es)
     es))
 
@@ -417,7 +452,7 @@
          out))]))
 
 (defn problems
-  "What is wrong with a unit of machine code whoever wrote it (`edges!`, `marks!`), nothing encoded: [] or the first problem.
+  "What is wrong with a unit of machine code whoever wrote it (`edges!`, `names!`, `marks!`), nothing encoded: [] or the first problem.
   arbace.kernel.control's unit-problems asks it of every unit that has a mach.insn."
   [u]
   (try (let [[isa arch ss] (split-sections u)] (doseq [s ss] (checked isa arch (:forms s))) [])
@@ -473,12 +508,11 @@
 (defn- goes-to
   "Where the instruction E goes, or what it names, by its :succ and :to, held to its relocation; nil: it says none. PLACE-OF a name's place,
   SAID a relocation's {:pc :to}, SPAN a function's [START END)."
-  [place-of said span {:keys [off insn kind rel far succ to f relocs target fall] :as e}]
-  (let [inside (first (if (and (= kind :branch) (not= :end fall)) (pop succ) succ))
+  [place-of said span {:keys [off insn kind rel far to f relocs target] :as e}]
+  (let [inside (inside e)
         own? (fn [t] (let [[a b] (span f)] (and t (goes kind) (<= (long a) (long t)) (< (long t) (long b)))))
         t (cond inside (place-of e inside) to (place-of e to))]
     (when (and to (own? t)) (refuse :order insn " at " off " goes to " (k/pr-data to) " of its own function by :to, not by a successor"))
-    (when (and target (nil? t)) (refuse :operand insn " at " off " has a :target, but neither a block nor :to says which"))
     (when (and rel (not target))
       (if-let [r (first (filter :pc (map #(said e %) relocs)))]
         (cond (and t (not= t (:to r))) (refuse :order insn " at " off ": its relocation and its successor name two places")
@@ -491,22 +525,17 @@
         es (place-entries isa arch addr (checked isa arch forms))
         n (long (reduce + (map :size es)))
         fns (filterv #(= :fn (:e %)) es)
-        fn-at (into {} (map (fn [e] [[(:sym_name e) (when (:sym_name e) (:index e))] (:f e)])) fns)
-        _ (when-not (= (count fn-at) (count fns)) (refuse :function "two functions of one name and symbol in section " (:section attrs)))
+        named (naming es)
         span (into {} (map (fn [e nxt] [(:f e) [(:off e) nxt]]) fns (concat (map :off (rest fns)) [n])))
         block-at (into {} (for [e es :when (= :block (:e e))] [[(:f e) (:b e)] (:off e)]))
-        what (fn [e] (str (or (:insn e) (:symbol e) (:sym_name e) (:from e) "data") " at " (:off e)))
         place-of (fn [e to]
-                   (cond
-                     (= to :end) n
-                     (symbol? to) (or (block-at [(:f e) to]) (refuse :order (what e) " goes to " to ", no block of its function"))
-                     (vector? to) (let [[nm i b] to f (fn-at [nm i])]
-                                    (when-not f (refuse :function (what e) " goes to " (k/pr-data to) ", no function of its section"))
-                                    (if b (or (block-at [f b]) (refuse :order (what e) " goes to " (k/pr-data to) ", no block of that function")) (first (span f))))
-                     (integer? to) (let [t (- (long to) addr)]
-                                     (when (<= 0 t n) (refuse :order (what e) " goes to " to ", a place of its own section by a number"))
-                                     t)
-                     :else (refuse :operand (what e) " goes to " (k/pr-data to) ", which names no place")))
+                   (let [x (named e to)]
+                     (cond (= x :end) n
+                           (integer? x) (let [t (- (long x) addr)]
+                                          (when (<= 0 t n) (refuse :order (what e) " goes to " to ", a place of its own section by a number"))
+                                          t)
+                           (second x) (block-at x)
+                           :else (first (span (first x))))))
         syms (for [e es :when (or (= :sym (:e e)) (and (= :fn (:e e)) (:sym_name e)))
                    :let [nm (or (:symbol e) (:sym_name e)) v (+ (long (:off e)) (long (:at e 0))) {:keys [end extent]} e
                          size (cond (and end extent) (refuse :item "the symbol " nm " has both a :size and an :end")
@@ -536,15 +565,20 @@
                                 (= :insn (:e e)) (when (or (and relative (relative (assoc (told arch addr e) :relocs (:relocs e))))
                                                            (and (:far e) (not (:target e)) (not-any? #(:pc (said e %)) (:relocs e))))
                                                    (str (what e) " is relative to its place by a number")))))
-        _ (when-let [m (first (filter #(when-let [l (second (:loc %))] (not= l (+ addr (long (:off %))))) es))]
+        holds (filterv #(#{:insn :data} (:e %)) es)
+        moved (first (filter #(when-let [l (second (:loc %))] (not= l (+ addr (long (:off %))))) holds))
+        unsaid (when-not moved (first (remove #(second (:loc %)) holds)))
+        _ (when (or moved unsaid)
             (when-let [why (if (not= 0 addr) "the section is linked, and what other sections hold of its addresses is not here" (some counted es))]
-              (refuse :moved "the text has moved (" (what m) " was at " (- (long (second (:loc m))) addr) "), but " why)))
+              (if moved
+                (refuse :moved "the text has moved (" (what moved) " was at " (- (long (second (:loc moved))) addr) "), but " why)
+                (refuse :moved "nothing says whether the text has moved (" (what unsaid) " has no :loc), but " why))))
         es (mapv (fn [e] (if (:relocs e) (assoc e :relocs (mapv #(added e %) (:relocs e))) e)) es)
         _ (unbroken! isa arch addr (for [e es :when (#{:insn :data} (:e e))]
                                      (assoc e :relocs (map #(assoc % :offset (+ (long (:off e)) (long (:at % 0)))) (:relocs e)))))
         bytes-of (fn [{:keys [off insn mods enc target] :as e}]
                    (let [t (goes-to place-of said span e)
-                         {:keys [ops] :as e} (if target (assoc-in e [:ops target] (imm (assoc (told arch addr e) :to (+ (long t) addr)))) e)
+                         {:keys [ops] :as e} (if (and target t) (assoc-in e [:ops target] (imm (assoc (told arch addr e) :to (+ (long t) addr)))) e)
                          b (encode (told arch addr e))
                          d (decode {:arch arch :bytes b :off 0 :addr (+ addr (long off))})]
                      (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= mods (:mods d)) (= enc (:enc d)) (= (count b) (:size e) (:size d)))
@@ -563,7 +597,7 @@
 
 (defn lift
   "A unit's code sections as `lower` took them: each instruction encoded again, each place the layout's. :loc is read for one thing: what is a
-  number that counts bytes of the text is refused (`moved`) once the text is not where it was."
+  number that counts bytes of the text is refused (`moved`) once the text is not where it was, or when an instruction does not say."
   [u]
   (let [[isa arch ss] (split-sections u) out (mapv #(lift-section isa arch %) ss)]
     ;; one code section's relocation into another counts by its number: the other, moved, has it as another one
@@ -589,8 +623,9 @@
                       (str "number " i " is " (k/pr-data (get (kk g) i)) ", not " (k/pr-data (get (kk w) i))))
                     (str (k/pr-data (kk g)) ", not " (k/pr-data (kk w)))))))))
 
-(defn- refusal "(f), or the refusal it throws as a text after PRE." [pre f]
-  (try (f) (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (str pre (.getMessage e)) (throw e)))))
+(defn- told-by "An exception's own words: a refusal's, or what crashed, which is a fault of this namespace and fails what is judged." [^Throwable e]
+  (if (:asm/class (ex-data e)) (.getMessage e) (str "crash: " e)))
+(defn- refusal "(f), or the refusal it throws as a text after PRE." [pre f] (try (f) (catch RuntimeException e (str pre (told-by e)))))
 
 (defn judge-text
   "A unit's text against the sections WANT it stands for, DS the core's definitions: nil, or the first reason it fails.
@@ -612,9 +647,9 @@
   "Code sections judged through the core: [RESULT CLASS DETAIL INSTRUCTIONS UNDECODED], RESULT :pass, :fail or :refused; UNDECODED the bytes
   that are data only because they decode to nothing, a pass's DETAIL then where the first of them are."
   [ds crop ss arch]
-  (let [u (try (lower crop ss arch) (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) e (throw e))))]
+  (let [u (try (lower crop ss arch) (catch RuntimeException e e))]
     (if (instance? Throwable u)
-      [:refused (:asm/class (ex-data u)) (.getMessage ^Throwable u) 0 0]
+      (let [c (:asm/class (ex-data u))] [(if c :refused :fail) (or c :crash) (told-by u) 0 0])
       (let [ops (map second (k/all-ops (:forms u)))
             n (count (filter #(= 'mach.insn (k/op-name %)) ops))
             un (filter #(:undecoded (:attrs (k/op-opts %))) ops)
@@ -699,7 +734,7 @@
      ["to-lost" "a call's :to left out" (j (swap1 t " :to [\"second\" 3]" "")) "has a :target, but neither a block nor :to"]
      ["to-number" "a call's :to a number of its own section" (j (swap1 t ":to [\"second\" 3]" ":to 70")) "a place of its own section by a number"]
      ["to-no-function" "a call to a function there is not" (j (swap1 t ":to [\"second\" 3]" ":to [\"second\" 4]")) "no function of its section"]
-     ["to-no-block" "a jump to a block there is not" (j (swap1 t ":to [\"first\" 10 b1]" ":to [\"first\" 10 b7]")) "goes to [\"first\" 10 b7], no block of that function"]
+     ["to-no-block" "a jump to a block there is not" (j (swap1 t ":to [\"first\" 10 b1]" ":to [\"first\" 10 b7]")) "names [\"first\" 10 b7], no block of that function"]
      ["to-own" "a branch into its own function by :to" (j (swap1 t "[X10 X11 :target] :to [\"second\" 3]" "[X10 X11 :target] :to b4")) "of its own function by :to, not by a successor"]
      ["one-name" "two functions of one name and symbol" (j (swap1 t ":index 7 :sym_name \"third\"" ":index 3 :sym_name \"second\"")) "two functions of one name and symbol"]
      ["size-none" "a symbol with no size" (j (swap1 t ":end [\"second\" 3] " "")) "the symbol table has neither a :size nor an :end"]
@@ -724,6 +759,31 @@
      ["fall" "a block that falls into another than the next" (j (swap1 t "cf.br [] :succ [b1]" "cf.br [] :succ [b2]")) "a block falls into [b2], but the next one"]
      ["data" "a byte of the data changed" (j (swap1 t "00000000ffffffff" "00000000ffffff7f")) "bytes: number 61"]
      ["symbol" "a symbol's item left out" (j (str/replace t #"[^\n]*first_alias[^\n]*\n" "")) "symbols: number"]]))
+
+(defn- name-rows
+  "Units that name a place there is not, and numbers that count bytes where no :loc says whether they still do: [[NAME WHAT ANSWER PART] ...].
+  The first are `problems`' own to refuse, with nothing encoded."
+  [dir]
+  (let [t (fn [f] (let [[crop ss] (fixture (str dir f))] (k/print-unit (lower crop ss)))) mixed (t "asm-riscv64-mixed.edn") relax (t "asm-riscv64-relax.edn") places (t "asm-riscv64-places.edn")
+        sum (t "asm-riscv64-sum128.edn")
+        p (fn [t] (first (problems (k/read-unit t)))) l (fn [t] (refusal "" #(do (lift (k/read-unit t)) "lifted")))
+        nop "      (op [] mach.insn [] :attrs {:insn \"C_NOP\" :ops []} :id 9999)\n"
+        ;; a C_NOP before the first instruction
+        put (fn [t nop] (let [a "      (op [] mach.insn []"] (str/replace (swap1 t a (str nop a)) #":next-id \d+" ":next-id 10000")))
+        no-loc (fn [t] (str/replace t #" :loc \[[^\]]*\]" ""))]
+    [["name-block" "a :to that is no block" (p (swap1 mixed ":to [\"second\" 3]" ":to b7")) "goes to b7, no block of its function"]
+     ["name-successor" "a successor that is no block" (p (swap1 sum ":succ [b2 b1]" ":succ [b9 b1]")) "goes to b9, no block of its function"]
+     ["name-reloc-block" "a relocation's place that is no block" (p (swap1 relax ":to [\"first\" 13 b1]" ":to [\"first\" 13 b9]")) "names [\"first\" 13 b9], no block of that function"]
+     ["name-reloc-function" "a relocation's place in no function" (p (swap1 relax ":to [\"first\" 13 b1]" ":to [\"nosuch\" 3]")) "names [\"nosuch\" 3], no function of its section"]
+     ["name-end" "a symbol's end that is no function" (p (swap1 mixed ":end [\"second\" 3] " ":end [\"second\" 9] ")) "names [\"second\" 9], no function of its section"]
+     ["name-section" "a block renamed, but not where .rodata names it"
+      (p (str/join "\n" (map #(if (str/includes? % ":from") % (str/replace % #"\bb4\b" "b44")) (str/split-lines places)))) "names [\"table_jump\" 12 b4], no block of that function"]
+     ["name-none" "a jump's :target with no place" (p (swap1 mixed " :to [\"second\" 3]" "")) "has a :target, but neither a block nor :to"]
+     ["loc-none" "a pair's halves, an instruction put in, no :loc anywhere" (l (no-loc (put mixed nop))) "nothing says whether the text has moved (C_NOP at 0 has no :loc), but AUIPC"]
+     ["loc-one" "a pair's halves, one other instruction without its :loc" (l (str/replace-first mixed #"(\"C_SDSP\"[^\n]*) :loc \[[^\]]*\]" "$1")) "nothing says whether the text has moved (C_SDSP at"]
+     ["loc-kept" "the same put in, the others' :loc kept: refused, though the pair and its place move together" (l (put mixed nop)) "moved: the text has moved ("]
+     ["loc-new" "and with new ones, which say that the numbers were counted there" (l (str/replace (put mixed (str/replace nop " :id" " :loc [\".text\" -2] :id")) #":loc \[\".text\" (-?\d+)\]" (fn [[_ n]] (str ":loc [\".text\" " (+ 2 (parse-long n)) "]")))) "lifted"]
+     ["loc-unneeded" "no number, no :loc needed" (l (no-loc (put sum nop))) "lifted"]]))
 
 (defn- unplaced "A unit's text without its operations' numbers and places." [t] (-> t (str/replace #" :loc \[[^\]]*\]" "") (str/replace #" :id [0-9]+" "") (str/replace #":next-id [0-9]+" "")))
 
@@ -806,7 +866,7 @@
              [:sample f (nil? why) (or why (str (count (re-seq #" mach\.insn " t)) " instructions, " (reduce + (map (comp count :bytes) ss)) " bytes back"))])
            (let [on (fn [f g] (let [[crop ss] (fixture (str dir f))] (g ds crop ss)))]
              (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-mixed.edn" mixed-controls) (on "asm-riscv64-relax.edn" relocated-controls)
-                                              (mapcat #(own-controls ds (str dir %)) names))]
+                                              (mapcat #(own-controls ds (str dir %)) names) (name-rows dir))]
                [:control n (boolean (and got (str/includes? got want))) (str what ": " (or got "not refused") (when-not (and got (str/includes? got want)) (str " (expected " want ")")))]))
            (for [f names [n what why] (edits ds (str dir f))] [:edit n (nil? why) (str what (when why (str ": " why)))])
            ;; the blocks a fixture says are entered from elsewhere, {FUNCTION [BLOCK ...]}
