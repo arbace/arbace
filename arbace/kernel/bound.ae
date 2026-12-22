@@ -983,20 +983,22 @@
 (defn- haskell-defs
   "What a Haskell side (its modules' STG [[MODULE TEXT] ...], the side's own the last) gives out: {NAME nil} for each top-level value
   made by Bound's exported, its count and types Haskell's to know (the world compares them as it starts). Its metadata: :imports the
-  names of its bound.NAME primitives, :modules the program's modules it names, :stale the sources of directory dir whose digest is not
+  names of its bound.NAME primitives (its primcalls' labels), :modules the program's modules it names (no text of a literal's), :stale the sources of directory dir whose digest is not
   sources.sha256's."
   [root dir mods]
-  (let [strings (fn [x] (filter string? (tree-seq coll? seq x)))
+  (let [nodes (fn [x] (tree-seq #(and (coll? %) (not (and (seq? %) (= 'str (first %))))) seq x))
+        strings (fn [x] (filter string? (nodes x)))
         [m text] (peek mods)
         pre (str "main:" m "/")
-        all (mapcat (comp strings k/read-forms second) mods)
+        forms (mapcat (comp k/read-forms second) mods)
+        all (mapcat strings forms)
         sums (into {} (for [l (str/split-lines (slurp (str root "/" dir "/sources.sha256")))] (let [[d f] (str/split l #"  ")] [f d])))
         sha (fn [f] (enc/hex (enc/sha256 (slurp (str root "/" dir "/" f)))))]
     (with-meta
       (into {} (for [f (k/read-forms text) :when (= 'bind (first f))
                      :let [n (first (second f))] :when (and (str/starts-with? n pre) (some #{"main:Bound/exported"} (strings (nth f 2))))]
                  [(subs n (count pre)) nil]))
-      {:imports (set (for [x (distinct all) :when (str/starts-with? x "bound.")] (subs x 6)))
+      {:imports (set (for [f forms x (nodes f) :when (and (seq? x) (= 'primcall (first x)) (str/starts-with? (second x) "bound."))] (subs (second x) 6)))
        :modules (set (for [x (distinct all) :let [[_ q] (re-matches #"main:([A-Z][A-Za-z0-9_.]*)/.*" x)] :when q] q))
        :stale (vec (for [[q _] mods :let [f (str q ".hs")] :when (not= (get sums f) (sha f))] (str dir "/" f)))})))
 
