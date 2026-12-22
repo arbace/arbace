@@ -919,3 +919,13 @@ mc-haskell-c-1222 (94ac7e980; doc/core/SPEC.md §32.32): the follow-up to the re
 no test of the depth before a direct call, no update of a thunk with two or more free variables; each has its mutant (12 in all). The build's check of the globals an entry reaches reads them from the finished
 declarations now, not from the lowering's own memo. A judged run compares the names of the closures entered and compiled, not their counts. A program with two modules of one package name (A.B and A_B: hsi's
 generator puts both in one package) is refused by name. The main session read the diff as the non-author. Owed: the 50-program judge at the final head, as before.
+
+## 2026-12-22 15:01 UTC: c-atomics-1222 and cr12-exe2-1222 land
+
+c-atomics-1222 (4fcba8cba, with cr12-exe2-1222; doc/core/BACKEND-PILOT.md §30, §31; doc/core/SPEC.md §12): C's atomics are operations of their own in the core (the user's P87 (b)): load, store, read-modify-write, compare-exchange and
+fence, each with its order; no pass moves, merges or drops anything across one. The evaluator does them, amd64 with lock prefixes, arm64 with exclusive loops. With them static executables without Go (cr12-exe2) have
+arm64, threads, signals and binary128. Two non-author reviews. The first (the executables) found one HIGH and four MEDIUM; the second (the atomics) one: a store by subscript into an `_Atomic` array was plain, and showed
+80,589 forbidden outcomes per million on arm64 hardware; the author found two more of the family (access through `c ? p : q`; the alignment of `_Atomic` types). All fixed. On arm64 hardware native-exe-sample gives 20 rows, 0 failed; the litmus tests give 0 of every forbidden
+outcome, 336,923 with the fence left out; gcc 15.2.0's own run on x86-64 agrees. Decisions CR12-P99 and CS-atomics-1 to 4 are built as recommended, not ruled. Known and not cured: C++'s and Rust's lowered C still makes
+atomics plain by macros (a decision for the user); `volatile` has no mark in the core (c-volatile-1222 follows). Owed at the final head: native-exe-sample whole on amd64 (77 rows), C's dg and run corpora (arbace.c.check: the alignment and the
+conditional's type).
