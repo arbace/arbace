@@ -211,3 +211,11 @@
   (func $f (type $t) (if (result i32) (local.get 0) (then (return_call_ref $t (i32.sub (local.get 0) (i32.const 1)) (local.get 1) (local.get 1))) (else (i32.const 7))))
   (func (export "go") (param i32) (result i32) (call $f (local.get 0) (ref.func $f))))
 (assert_return (invoke $S "go" (i32.const 1000000)) (i32.const 7))
+;; a host's function in a module's own table has its type's key too
+(module $H
+  (type $v (func (param i32)))
+  (import "spectest" "print_i32" (func $p (param i32)))
+  (table 1 funcref)
+  (elem (i32.const 0) func $p)
+  (func (export "go") (call_indirect (type $v) (i32.const 1) (i32.const 0))))
+(assert_return (invoke $H "go"))

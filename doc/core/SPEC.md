@@ -13824,7 +13824,7 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 
 **The speed script** (once each, a shared host): evaluated 4.9 s before, 4.3 s after; native 0.47 s before, 0.49 s after.
 
-**Controls** (`--controls`): wasm-flat-more.wast, 58 rows, on both sides, and wasm-flat-deep.wast's 3, and beside §22.12's eight:
+**Controls** (`--controls`): wasm-flat-more.wast's 70 verdicts and wasm-flat-deep.wast's 4 on both sides, and beside §22.12's eight:
 
 | mutant | what is faulty | rows failed |
 |---|---|---|
