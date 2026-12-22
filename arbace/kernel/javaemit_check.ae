@@ -53,21 +53,58 @@
 
 (def ^:private new-re #"(?:.*_)?New(?:_.*)?|.*_ValueOf_.*|Concat|Box|RefArrayOf|ConstRefArray|New\w+Array|\w+ArrayOf|NewMultiArray|Str|Object_New")
 
+(defn- leaves?
+  "Does step x end the block it is in?"
+  [x]
+  (case (first x)
+    (:return :panic :break :continue) true
+    :if (let [[_ _ a b] x] (boolean (and (peek a) (peek b) (leaves? (peek a)) (leaves? (peek b)))))
+    false))
+
+(defn- live-steps
+  "Steps without those no way reaches (N4: j2g writes a jump after an arm that already left), a block nothing breaks out of its steps."
+  [steps]
+  (loop [[x & more] steps out []]
+    (if (nil? x)
+      out
+      (let [x (with-meta (mapv (fn w [y] (cond (and (vector? y) (vector? (first y)) (:id (meta (first y)))) (live-steps y) (vector? y) (with-meta (mapv w y) (meta y)) :else y)) x) (meta x))
+            used? (fn [l] (some #(and (vector? %) (#{:break :continue} (first %)) (= l (second %))) (tree-seq coll? seq x)))]
+        (cond (and (= :block (first x)) (not (used? (second x)))) (recur (concat (nth x 2) more) out)
+              (and (= :if (first x)) (empty? (nth x 2)) (empty? (nth x 3))) (recur more out)
+              (leaves? x) (conj out x)
+              :else (recur more (conj out x)))))))
+
+(defn- numbered
+  "Steps with their results, variables and labels numbered in the order they appear: [STEPS ORDER]."
+  [steps]
+  (let [ids (volatile! {}) order (volatile! []) n (volatile! -1)
+        nth! (fn [k] (or (@ids k) (let [i (count @order)] (vswap! order conj k) (vswap! ids assoc k [i]) [i])))]
+    (letfn [(w [x]
+              (cond (and (vector? x) (= :s (first x)) (integer? (second x))) [:s (get @ids [:step (second x)] :unreached)]
+                    (vector? x) (let [r (if (= :lp (first x)) x (mapv w x))]
+                                  (when-let [i (:id (meta x))] (vswap! ids assoc [:step i] (vswap! n inc)))
+                                  r)
+                    (symbol? x) [:v (first (nth! x))]
+                    (and (keyword? x) (re-matches #"L\d+" (name x))) [:l (first (nth! x))]
+                    :else x))]
+      [(w steps) @order])))
+
 (defn normal
   "Function body forms (its parameters' symbols params, lits {SYMBOL STRING}) as {:steps [...] :types [GO-TYPE ...]}: the steps, and
-  the Go types of the variables in their order."
-  [params forms lits]
+  the Go types of the variables in their order. as?: with :check-order a receiver's null check is its call's (JLS 15.12.4.4), as j2g's
+  nested one, which Go evaluates before the arguments, is not."
+  [params forms lits & [as?]]
   (let [counts (assigned forms)
         env (atom (into {'t [:this] 'this [:this]} (map-indexed (fn [i p] [p [:p i]]) params)))
-        n (atom -1) vars (atom {}) vtypes (atom []) sets (atom {}) labels (atom {})
+        n (atom -1) vars (atom {}) vtypes (atom {}) sets (atom {})
         ^:dynamic out (atom (atom []))
-        step! (fn [s] (swap! @out conj s) [:s (swap! n inc)])
-        nonnull (atom #{[:this]})
+        step! (fn [s] (let [i (swap! n inc)] (swap! @out conj (with-meta s {:id i})) [:s i]))
+        nonnull (atom #{[:this]}) tested (atom #{})
         nm (fn [s] (if (symbol? s) (name s) s))]
     (letfn [(sub [f] (let [o @out b (atom [])] (reset! out b) (f) (reset! out o) @b))
             (stmts [fs] (sub #(block fs)))
             (nn! [v] (swap! nonnull conj v) v)
-            (label [l] (or (get @labels l) (let [k (count @labels)] (swap! labels assoc l k) k)))
+            (label [l] l)
             (sym [s]
               (let [k (name s)]
                 (cond (contains? @vars s) [:var (@vars s) (get @sets s 0)]
@@ -77,6 +114,8 @@
                       (re-matches #".*(_class|_init)|Prim_\w+|J2g_AssertionsDisabled|(?:Pos|Neg)?(?:Inf|Zero|NaN)\d\d" k) (nn! [:g k])
                       (str/includes? k "_") (step! [:get-static k])
                       :else [:g k])))
+            ;; the value of an operand that is no step
+            (pure-value [x] (let [i @n v (volatile! nil) ss (sub #(vreset! v (expr x)))] (if (empty? ss) @v (do (reset! n i) ::step))))
             (exprs [xs] (mapv expr xs))
             (short? [x] (and (seq? x) ('#{and or} (first x))))
             (logic [op [x & more]]
@@ -119,9 +158,11 @@
                 (= h 'lit) (if (some #{:Fn} as)
                              (let [[_ ps & body] (second (drop-while #(not= :Fn %) as))]
                                (nn! (step! [:closure (nm (first as)) (count ps)
-                                            (do (doseq [[i p] (map-indexed vector ps)] (swap! env assoc p [:lp @n i]))
+                                            (do (doseq [[i p] (map-indexed vector ps)] (swap! env assoc p [:lp i]))
                                                 (stmts body))])))
                              (into [:lit (pr-str (first as))] (exprs (rest as))))
+                (= h 'fn) (let [[ps & body] as]
+                            (nn! (step! [:function (count ps) (do (doseq [[i p] (map-indexed vector ps)] (swap! env assoc p [:lp i])) (stmts body))])))
                 (= h 'assert) (step! (into [:assert (pr-str (first as))] (exprs (rest as))))
                 (= h 'zero) nil
                 (= h 'values) (into [:values] (exprs as))
@@ -141,7 +182,14 @@
                     (or (str/ends-with? s "_InstanceOf") (#{"J2g_Truth" "J2g_BoolHash" "StrOfInt" "StrOfLong" "StrOfChar" "StrOfBool" "StrOfFloat" "StrOfDouble"
                                                             "F2I" "F2L" "D2I" "D2L" "J2g_FloatBits" "J2g_DoubleBits" "math/Float32bits" "math/Float64bits"} s))
                     (into [:pure s] (exprs as))
-                    :else (let [v (step! (into [:call s] (exprs as)))]
+                    (and (str/ends-with? s "_Cast") (seq @tested) (nil? (next as)) (contains? @tested [(subs s 0 (- (count s) 5)) (pure-value (first as))]))
+                    (expr (first as))
+                    (and (= s "StrOfObj") (:string-order as?)) [:str-of (expr (first as))]
+                    (= s "Box") (nn! (step! [:call "Box" (expr (first as))]))
+                    (re-matches #"(Integer|Long|Short|Byte|Character)_ValueOf_.__.*" s) (nn! (step! [:call "Box" (expr (first as))]))
+                    :else (let [rc (first as)
+                                late? (and (:check-order as?) (str/starts-with? s ".") (seq? rc) (= 'NN (symbol (name (if (symbol? (first rc)) (first rc) 'x)))))
+                                v (step! (into [:call s] (if late? (let [v (expr (second rc))] (into [(if (contains? @nonnull v) v [:nn v])] (exprs (rest as)))) (exprs as))))]
                             (if (re-matches new-re s) (nn! v) v))))))
             (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (= f "NN") "NN" f) v]) v)))
             (literal [[_ _ & more] as]
@@ -150,20 +198,19 @@
                 (if (and (empty? as) (= 1 (count body)) (= 'return (first (first body))) (empty? results))
                   (expr (second (first body)))
                   (step! [:literal (count results) (stmts body)]))))
-            (var! [s init]
-              (let [k (count @vars)]
-                (swap! vtypes conj (pr-str (:tag (meta s))))
-                (let [v init] (swap! vars assoc s k) (step! [:var k v]))))
+            ;; a declaration without a value is no step
+            (var! [s init] (swap! vars assoc s s) (swap! vtypes assoc s (pr-str (:tag (meta s)))) (when-not (= init ::zero) (step! [:set s init]) (swap! sets update s (fnil inc 0))))
             (bind [s init]
               (cond (and (seq? s) (= 'values (first s)))
                     (let [v (expr init)] (doseq [[i x] (map-indexed vector (rest s))] (swap! env assoc x [:r v i])))
                     (= '_ s) (expr init)
                     :else
-                    (let [v (if (and (seq? init) (= 'zero (first init))) ::zero (expr init)) c (get counts s 0)]
+                    (let [v (if (and (seq? init) (= 'zero (first init))) ::zero (expr init)) c (get counts s 0)
+                          v (if (and (pos? c) (contains? #{nil false 0 0.0} v)) ::zero v)]
                       (cond (zero? c) (swap! env assoc s (if (= v ::zero) nil v))
                             ;; declared, then assigned at one place: that value (N1), where it is used
                             (and (= 1 c) (or (= v ::zero) (nil? v))) (swap! env assoc s ::later)
-                            :else (var! s (if (= v ::zero) nil v))))))
+                            :else (var! s v)))))
             (assign [p v]
               (cond (= '_ p) nil
                     (symbol? p) (cond (contains? @vars p) (do (swap! sets update p (fnil inc 0)) (step! [:set (@vars p) v]))
@@ -178,7 +225,10 @@
               (cond (true? c) (block th)
                     (false? c) (block el)
                     (and (vector? c) (= :not (first c))) (branch (second c) el th)
-                    :else (let [a (stmts th) b (stmts el)] (when (or (seq a) (seq b)) (step! [:if c a b])))))
+                    :else (let [t0 @tested
+                                _ (when (and (vector? c) (= :pure (first c)) (str/ends-with? (second c) "_InstanceOf"))
+                                    (swap! tested conj [(subs (second c) 0 (- (count (second c)) 11)) (nth c 2)]))
+                                a (stmts th) _ (reset! tested t0) b (stmts el)] (when (or (seq a) (seq b)) (step! [:if c a b])))))
             (body-of [x] (if (and (seq? x) (= 'do (first x))) (rest x) [x]))
             (conds [cs] (when-let [[c b & more] (seq cs)]
                           (if (or (= c true) (= c :else)) (block (body-of b))
@@ -217,9 +267,10 @@
                     panic (when-not (= "j2g: unreachable" (first as)) (step! [:panic (expr (first as))]))
                     defer (step! [:defer (sub #(expr (first as)))])
                     (expr x)))))]
-      (let [b (stmts forms)
-            b (if (= [:return] (peek b)) (pop b) b)]
-        {:steps b :types @vtypes}))))
+      (let [b (live-steps (stmts forms))
+            b (if (= [:return] (peek b)) (pop b) b)
+            [steps order] (numbered b)]
+        {:steps steps :types (mapv @vtypes (filter symbol? order))}))))
 
 (defn- show [x] (let [s (pr-str x)] (if (> (count s) 230) (str (subs s 0 230) "...") s)))
 
@@ -252,7 +303,7 @@
                        n (concat (map second (re-seq #"L([\w/$]+);" x)) [(str/replace (str/replace x #"/[^/]*$" "") "." "/") (str/replace x "." "/")])
                        :when (re-matches #"[\w$]+(/[\w$]+)+" n)] n))
         ok? (memoize (fn [n] (some? (try (env/info n) (catch Throwable _ nil)))))]
-    (into (set own) (for [n raw :when (ok? n) s (env/all-supertypes n)] s))))
+    (into (into (set own) ["jdk/internal/jrt/SerialLambdas" "jdk/internal/jrt/SerialLambdas$Site" "jdk/internal/jrt/SerialLambdas$Factory"]) (for [n raw :when (ok? n) s (env/all-supertypes n)] s))))
 
 (defn- world [T]
   (let [w {:jrt @scan :T T :jrt-classes @jrt-classes :vmethods-cache (atom {}) :trivial-cache (atom {}) :erased #{} :vh (vh/handles @(:order a/*unit*))}
@@ -271,12 +322,12 @@
   [f]
   (let [ps (nth f 2)] [(vec (remove '#{t this} ps)) (drop 3 f)]))
 
-(defn- emitted [f]
+(defn- emitted [f & [as?]]
   (let [ps {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
     (binding [c/*pkgstate* ps
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
       (let [[params body] (f) body (vec body)]
-        (normal params body (into {} (map (fn [[s y]] [y s]) @(:lits ps))))))))
+        (normal params body (into {} (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
 
 (defn- j2g-body
   "j2g's forms of method mm of class n."
@@ -295,23 +346,37 @@
                         :else (str (type x))))]
     (str (h x) " / " (h y))))
 
+(def ^:private orders
+  "The sets of what the judge may forgive by name (arbace.kernel.javaemit/*as-j2g*, and :check-order, the normal form's)."
+  (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] [:check-order :string-order :pattern-flag :label-equals]))
+
 (defn- body! [unit n mm]
   (let [key (str (:name mm) (:desc mm)) r (get-in unit [:methods [n key]]) pkg (m/pkg n)]
     (when r
       (let [say (fn [v why & more] (swap! census update-in [:body v] (fnil inc 0)) (swap! census update-in [:why [v why]] (fnil inc 0))
                   (swap! lines conj (str (name v) " " n "." key ": " why (apply str more))) v)]
         (try
-          (let [x (try (emitted #(j2g-body pkg n mm)) (catch Throwable e {:error e}))
-                y (emitted #(case (:name mm) "<init>" (je/ctor n mm r (:lambdas unit)) "<clinit>" [[] (je/clinit n r (:lambdas unit))] (je/method n mm r (:lambdas unit))))]
+          (let [theirs (fn [as?] (try (emitted #(j2g-body pkg n mm) as?) (catch Throwable e {:error e})))
+                ours (fn [as?] (binding [je/*as-j2g* as? je/*regions* (:methods unit)]
+                                 (emitted #(case (:name mm) "<init>" (je/ctor n mm r (:lambdas unit)) "<clinit>" [[] (je/clinit n r (:lambdas unit))]
+                                             (je/method n mm r (:lambdas unit))) as?)))
+                x (theirs #{}) y (ours #{})]
             (if-let [e (:error x)]
               (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
-              (if-let [[p a b u v :as df] (difference (:steps x) (:steps y))]
-                (say :different (str (when (:derived mm) (str (name (:derived mm)) " ")) (why-of df)) " at " (pr-str p) "\n    j2g:  " (show u) "\n    core: " (show v)
-                     "\n    in:   " (show a) "\n    and:  " (show b))
-                (if (not= (:types x) (:types y))
-                  (do (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0))
-                      (swap! census update-in [:body :equal] (fnil inc 0)) :equal)
-                  (do (swap! census update-in [:body :equal] (fnil inc 0)) :equal)))))
+              ;; equal; equal but for the named orders (the fewest); else the first difference beside them
+              (let [as? (first (filter #(nil? (difference (:steps (theirs %)) (:steps (ours %)))) (for [n (range 5) x orders :when (= n (count x))] x)))
+                    all (last (sort-by count orders))]
+                (cond
+                  (nil? as?)
+                  (let [[p a b u v :as df] (difference (:steps (theirs all)) (:steps (ours all)))]
+                    (say :different (str (when (:derived mm) (str (name (:derived mm)) " ")) (why-of df)) " at " (pr-str p) "\n    j2g:  " (show u) "\n    core: " (show v)
+                         "\n    in:   " (show a) "\n    and:  " (show b)))
+                  (seq as?) (say :ordered (str/join " " (sort (map name as?))))
+                  :else
+                  (do (when (not= (:types x) (:types y))
+                        (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0)))
+                      (when (some #(and (vector? %) (= "J2g_Missing" (second %))) (tree-seq coll? seq (:steps x))) (swap! census update-in [:why [:missing "equal, with a part j2g's world lacks"]] (fnil inc 0)))
+                      (swap! census update-in [:body :equal] (fnil inc 0)) :equal)))))
           (catch Throwable e
             (let [w (some #(:javaemit/refused (ex-data %)) (take 16 (take-while some? (iterate (fn [^Throwable x] (.getCause x)) e))))]
               (if w (say :refused (str w) " (" (.getMessage e) ")")
@@ -327,7 +392,7 @@
       (doseq [[_ dc _] classes
               :let [n (str/replace (:name dc) "." "/")
                     vs (keep #(body! unit n %) (concat (remove #(= "<clinit>" (:name %)) (:methods (a/decl n))) [{:name "<clinit>" :desc "()V" :flags 8}]))
-                    v (or (some (set vs) [:failed :j2g :refused :different]) :equal)]]
+                    v (or (some (set vs) [:failed :j2g :refused :different :ordered]) :equal)]]
         (swap! census update-in [:class v] (fnil inc 0))
         (swap! lines conj (str "class " (name v) " " n " " (count vs)))))))
 

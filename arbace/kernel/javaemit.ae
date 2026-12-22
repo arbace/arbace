@@ -29,6 +29,14 @@
 (def ^:dynamic *control* "A deliberate fault (§24.26's controls), or nil." nil)
 (defn- ctl? [s] (= *control* s))
 
+;; Where j2g's order is not the unit's, and the unit's is Java's: each a named class of the judge's (§24.27), which asks for j2g's
+;; to compare the rest.
+;; - :string-order: an operand of a concatenation is converted when it is evaluated (JDK-8273914); j2g converts the ones it moved
+;;   to temporaries after them all
+;; - :pattern-flag: a record pattern's arm follows its last test; j2g sets a flag there and tests it after
+;; - :label-equals: a pattern switch's constant label is asked equals of the selector (SwitchBootstraps); j2g asks the selector
+(def ^:dynamic *as-j2g* "What of j2g's to write in place of the unit's: a set of the names above (the judge's alone)." #{})
+
 (defn refuse [what & msg]
   (throw (ex-info (apply str "javaemit: refused: " (name what) (when (seq msg) (cons ": " msg))) {:javaemit/refused what})))
 
@@ -81,7 +89,7 @@
   [{:keys [datum type class var]}]
   (cond
     class {:class (cname->desc class)}
-    var (refuse :clojure-var var)
+    var {:type "Larbace/lang/Var;" :var var}
     (= type "java.lang.Float") {:type "F" :val (Float/parseFloat datum)}
     type {:type ({"java.lang.Integer" "I" "java.lang.Short" "S" "java.lang.Byte" "B"} type) :val (Long/parseLong datum)}
     (= datum "nil") {:type :null :val nil}
@@ -92,7 +100,7 @@
     :else (let [v (case datum ("NaN" "##NaN") Double/NaN ("Infinity" "##Inf") Double/POSITIVE_INFINITY
                     ("-Infinity" "##-Inf") Double/NEGATIVE_INFINITY
                     (try (Double/parseDouble datum) (catch NumberFormatException _ nil)))]
-            (if v {:type "D" :val v} (refuse :clojure-constant datum)))))
+            (if v {:type "D" :val v} {:type OBJ :datum datum}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; members
@@ -105,18 +113,50 @@
         (some in (env/all-supertypes o))
         (when (env/interface? o) (in "java/lang/Object")))))
 
+(defn- raw-name [n b] (let [own (set (map :name (:fields (a/decl n))))]
+                        (loop [nm (str "val$" (name (:sym b)))] (if (contains? own nm) (recur (str nm "$")) nm))))
+
 (defn- capture-names
-  "The captured locals of class n by their fields' names: {\"val$x\" BINDING}."
+  "The captured locals of class n by their Go fields' names (j2g's, two of one name told apart): {\"val$x\" BINDING}."
   [n]
   (when-let [dd (a/decl n)]
     (when (#{:local :anon} (:nesting dd))
       (into {} (for [b (:captures @(:state dd))] [(#'d/capture-field-name n b) b])))))
+
+(defn- own-fields
+  "The instance fields class n declares in an object's order, [NAME-IN-THE-UNIT NAME] each."
+  [n]
+  (when-let [dd (a/decl n)]
+    (concat (for [f (:fields dd) :when (not (m/static? f))] [(:name f) (:name f)])
+            (when (:outer-instance? dd) [["this$0" "this$0"]])
+            (when (#{:local :anon} (:nesting dd)) (for [b (:captures @(:state dd))] [(raw-name n b) (#'d/capture-field-name n b)])))))
+
+(defn- numbered-field
+  "The name of class o's field the unit names nm: where two captures have one name the unit's is the last's, the others' #I (the
+  index in the object, its superclasses' fields first)."
+  [o nm]
+  (cond (str/starts-with? nm "#")
+        (let [base (reduce + (map (comp count own-fields) (rest (env/superclass-chain o))))]
+          (or (second (nth (own-fields o) (- (Long/parseLong (subs nm 1)) base) nil)) (refuse :field o "." nm)))
+        (str/starts-with? nm "val$") (or (second (last (filter #(= nm (first %)) (own-fields o)))) nm)
+        :else nm))
+
+(defn- clj-field
+  "The static field of class n (or of its nest's top-level class) that holds a Clojure var or datum its bodies use, by what makes it
+  (the analyzer's :clj-consts, a declaration's): of (fn [INIT] BOOL)."
+  [n of]
+  (some (fn [c] (some (fn [[_ f]] (when (of (:init f)) (assoc f :owner c :declarer c :flags 0x18))) (some-> (a/decl c) :state deref :clj-consts)))
+        (distinct [n (m/nest-top n)])))
+
+(defn- var-field [n vname] (or (clj-field n #(and (= :var (:kind %)) (= vname (str (:ns %) "/" (:name %))))) (refuse :clojure-var vname)))
+(defn- datum-field [n text] (or (clj-field n #(and (= :read (:kind %)) (= text (:text %)))) (refuse :clojure-constant text)))
 
 (defn- field-type
   "The type of field nm of class o (desc the unit's when it has one)."
   [o nm desc]
   (cond desc desc
         (= nm "this$0") (str "L" (:outer (a/decl o)) ";")
+        (str/starts-with? nm "#") (field-type o (numbered-field o nm) nil)
         :else (or (:type (get (capture-names o) nm))
                   (:desc (env/find-field o nm))
                   (refuse :field o "." nm))))
@@ -145,6 +185,164 @@
   (cond (and (= [false] (const-region th)) (= [true] (const-region el))) :not
         (yields? el c0) :and
         (yields? th c0) :or))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reshaping: a pattern's tests and switches as the arms they decide (goto-free: CR9b-60 (a)), before types and emission
+
+(defn- fresh-name [] (symbol (str "%e" (gensym ""))))
+
+(defn- uses [r]
+  (let [m (volatile! {})]
+    (letfn [(w [rg] (doseq [o (:ops rg)] (doseq [v (:in o)] (vswap! m update v (fnil inc 0))) (run! w (:rg o))))] (w r))
+    @m))
+
+(defn- tail-if
+  "[OPS IF] of ops [... IF yield-of-it], IF an scf.if used only there, or nil."
+  [ops us]
+  (let [n (count ops) y (peek ops) i (when (> n 1) (nth ops (- n 2)))]
+    (when (and (= 'scf.yield (:op y)) (= 'scf.if (:op i)) (= [(:r i)] (:in y)) (= 1 (us (:r i))) (not (if-shape i)))
+      [(subvec ops 0 (- n 2)) i])))
+
+(defn- leaf
+  "[OPS VALUE CONSTANT] of a leaf's ops [... yield v]; CONSTANT [true], [false], [N] or nil."
+  [ops]
+  (let [v (first (:in (peek ops))) b (pop ops) k (peek b)]
+    (if (and (= 'core.const (:op k)) (= v (:r k)) (:datum (:at k)))
+      [(pop b) v (case (:datum (:at k)) "true" [true] "false" [false] (when (re-matches #"-?\d+" (:datum (:at k))) [(Long/parseLong (:datum (:at k)))]))]
+      [b v nil])))
+
+(defn- leaves [ops us]
+  (cond (not= 'scf.yield (:op (peek ops))) []
+        (empty? (:in (peek ops))) [::none]
+        :else (if-let [[_ i] (tail-if ops us)] (mapcat #(leaves (:ops %) us) (:rg i)) [(leaf ops)])))
+
+(defn- with-leaves
+  "ops with each leaf's ops replaced by (f OPS VALUE CONSTANT)."
+  [ops us f]
+  (cond (not= 'scf.yield (:op (peek ops))) ops
+        :else (if-let [[pre i] (tail-if ops us)]
+                (let [r (fresh-name)]
+                  (conj pre (assoc i :r r :rg (mapv #(update % :ops with-leaves us f) (:rg i))) {:op 'scf.yield :in [r] :rg [] :at {}}))
+                (apply f (leaf ops)))))
+
+(defn- to-break
+  "Region r's ops, its value given to label l's block."
+  [r l]
+  (let [y (peek (:ops r))] (if (= 'scf.yield (:op y)) (conj (pop (:ops r)) (assoc y :op 'scf.break :at {:label l})) (:ops r))))
+
+(defn- pattern-chain
+  "A pattern switch's index chain: [{:pre OPS :t V :ci N} ...] and the last constant, or nil."
+  [ops us]
+  (loop [ops ops acc []]
+    (let [[pre i] (tail-if ops us)]
+      (if i
+        (let [[_ _ [ci]] (when (= 2 (count (:ops (first (:rg i))))) (leaf (:ops (first (:rg i)))))]
+          (when (integer? ci) (recur (:ops (second (:rg i))) (conj acc {:pre pre :t (first (:in i)) :ci ci}))))
+        (let [[pre _ [k]] (when (= 'scf.yield (:op (peek ops))) (leaf ops))] (when (and (integer? k) (empty? pre)) {:els acc :last k}))))))
+
+(defn- or-tests
+  "Consecutive tests of one arm as one."
+  [els]
+  (reduce (fn [acc {:keys [pre t ci] :as e}]
+            (let [p (peek acc)]
+              (if (and p (= ci (:ci p)))
+                (let [r (fresh-name)]
+                  (conj (pop acc) {:ci ci :t r
+                                   :pre (conj (:pre p) {:op 'scf.if :r r :in [(:t p)] :at {}
+                                                        :rg [{:args [] :ops [{:op 'scf.yield :in [(:t p)] :rg [] :at {}}]}
+                                                             {:args [] :ops (conj pre {:op 'scf.yield :in [t] :rg [] :at {}})}]})}))
+                (conj acc e))))
+          [] els))
+
+(defn- pattern-switch
+  "x the scf.if of a pattern switch's index (null, then the chain) and sw its scf.switch as one scf.block, each arm under its test
+  and leaving the block, the default last; nil when they are none. test: the operation before x, the null test."
+  [test x sw us]
+  (when (and (= 'obj.eq (:op test)) (= [(:r test)] (:in x))  (= 'scf.if (:op x)) (= 'scf.switch (:op sw)) (= [(:r x)] (:in sw)) (= 1 (us (:r x))))
+    (let [[nul chn] (:rg x) {:keys [els] :as c} (pattern-chain (:ops chn) us)
+          nk (when (= 'scf.yield (:op (peek (:ops nul)))) (first (nth (leaf (:ops nul)) 2)))
+          at (:at sw) index (into {} (for [[i ks] (map-indexed vector (:cases at)) k ks] [k i]))
+          l (str "P" (gensym ""))
+          empty-region {:args [] :ops [{:op 'scf.yield :in [] :rg [] :at {}}]}
+          arm (fn [ci] {:args [] :ops (to-break (nth (:rg sw) (index ci)) l)})]
+      (when (and c (every? #(index (:ci %)) els) (or nk (= 'dc.abort (:op (peek (:ops nul))))))
+        {:op 'scf.block :r (:r sw) :in [] :at {:label l}
+         :rg [{:args []
+               :ops (vec (concat [{:op 'scf.if :r (fresh-name) :in (:in x) :at (:at x)
+                                   :rg [(if nk (arm nk) {:args [] :ops [{:op 'dc.abort :in [] :rg [] :at {:npe true}}]}) empty-region]}]
+                                 (mapcat (fn [{:keys [pre t ci]}] (conj (vec pre) {:op 'scf.if :r (fresh-name) :in [t] :at (:at x) :rg [(arm ci) empty-region]}))
+                                         (or-tests els))
+                                 (:ops (if (integer? (:default at)) (nth (:rg sw) (:default at)) (last (:rg sw))))))}]}))))
+
+(defn- thread
+  "x an scf.if of a test's constants and y the scf.if on it as one: y's arms where x decides, when no arm is written twice."
+  [x y us]
+  (when (and (= 'scf.if (:op x)) (= 'scf.if (:op y)) (= [(:r x)] (:in y)) (= 1 (us (:r x))) (not (if-shape x)) (not (if-shape y))
+             (not (and (:pattern-flag *as-j2g*) (some (fn prompt [o] (or (= 'dc.prompt (:op o)) (some #(some prompt (:ops %)) (:rg o)))) (:ops (first (:rg x)))))))
+    (let [ops [x {:op 'scf.yield :in [(:r x)] :rg [] :at {}}] ls (remove #(= ::none %) (leaves ops us))
+          false? #(= [false] (nth % 2)) yes (remove false? ls) no (filter false? ls)
+          [th el] (:rg y) nothing? (= [['scf.yield []]] (map (juxt :op :in) (:ops el)))]
+      (when (and (= 1 (count yes)) (seq no) (or nothing? (and (= 1 (count no)) (= [true] (nth (first yes) 2)))))
+        (let [out (with-leaves ops us (fn [b v k]
+                                        (cond (= [false] k) (into b (:ops el))
+                                              (= [true] k) (into b (:ops th))
+                                              :else (let [r (fresh-name)] (conj b {:op 'scf.if :r r :in [v] :at (:at y) :rg [th el]} {:op 'scf.yield :in [r] :rg [] :at {}})))))]
+          (assoc (first out) :r (:r y)))))))
+
+(defn- reshape-ops [ops us]
+  (loop [[o nx & more :as ops] ops out []]
+    (cond
+      (empty? ops) (mapv (fn [o] (update o :rg (fn [rs] (mapv #(update % :ops reshape-ops us) rs)))) out)
+      nx (if-let [b (or (pattern-switch (peek out) o nx us) (thread o nx us))]
+           (recur (cons b more) out)
+           (recur (rest ops) (conj out o)))
+      :else (recur (rest ops) (conj out o)))))
+
+(defn- refine
+  "ops with a pattern's binding, set under an obj.is of the value it is set to, set to that value cast (the test gives the value its
+  type, which a Go variable's store asks for)."
+  [ops]
+  (let [tests (into {} (for [o ops :when (= 'obj.is (:op o))] [(:r o) [(first (:in o)) (:class (:at o))]]))]
+    (mapv (fn [o]
+            (let [o (update o :rg (fn [rs] (mapv #(update % :ops refine) rs))) [v cl] (when (= 'scf.if (:op o)) (tests (first (:in o))))]
+              (if v
+                (update-in o [:rg 0 :ops]
+                           (fn [ops] (vec (mapcat (fn [x] (if (and (= 'place.set (:op x)) (= v (second (:in x))))
+                                                            (let [c (fresh-name)] [{:op 'obj.cast :r c :in [v] :rg [] :at {:class cl}} (assoc x :in [(first (:in x)) c])])
+                                                            [x]))
+                                                  ops))))
+                o)))
+          ops)))
+
+(defn- refs [o p] (+ (count (filter #(= p %) (:in o))) (reduce + 0 (for [r (:rg o) x (:ops r)] (refs x p)))))
+
+(defn- settle
+  "ops with place p, declared at its function's entry without a value, set once before every read of it in one block: its value;
+  else declared where its uses start."
+  [ops p]
+  (let [is (vec (keep-indexed (fn [i o] (when (pos? (refs o p)) i)) ops)) i (first is) o (when i (nth ops i))]
+    (cond
+      (nil? i) ops
+      (and (= 1 (count is)) (not (some #{p} (:in o))) (= 1 (count (filter (fn [r] (some #(pos? (refs % p)) (:ops r))) (:rg o)))))
+      (assoc ops i (update o :rg (fn [rs] (mapv (fn [r] (if (some #(pos? (refs % p)) (:ops r)) (update r :ops settle p) r)) rs))))
+      (and (= 'place.set (:op o)) (= p (first (:in o))) (not (some (fn sets [x] (or (and (= 'place.set (:op x)) (= p (first (:in x)))) (some #(some sets (:ops %)) (:rg x))))
+                                                                  (drop (inc i) ops))))
+      (let [v (second (:in o)) gets (volatile! #{})
+            _ ((fn w [xs] (doseq [x xs] (when (and (= 'place.get (:op x)) (= [p] (:in x))) (vswap! gets conj (:r x))) (doseq [r (:rg x)] (w (:ops r))))) ops)
+            sub (fn sub [xs] (vec (for [x xs :when (not (contains? @gets (:r x)))]
+                                    (assoc x :in (mapv #(if (contains? @gets %) v %) (:in x)) :rg (mapv #(update % :ops sub) (:rg x))))))]
+        (into (subvec ops 0 i) (sub (subvec ops (inc i)))))
+      :else (into (conj (subvec ops 0 i) {:op 'place.local :r p :in [] :rg [] :at {}}) (subvec ops i)))))
+
+(defn reshape
+  "Function region r with its pattern tests threaded, its pattern switches blocks, its bindings' places settled."
+  [r]
+  (let [ops (reshape-ops (refine (:ops r)) (uses r))
+        late (fn late [ops]
+               (let [ps (for [o ops :when (and (= 'place.local (:op o)) (empty? (:in o)))] (:r o))]
+                 (reduce settle (vec (remove #(and (= 'place.local (:op %)) (empty? (:in %))) ops)) ps)))
+        deep (fn deep [o] (update o :rg (fn [rs] (mapv #(update % :ops (fn [os] (if (= 'obj.closure (:op o)) (late (mapv deep os)) (mapv deep os)))) rs))))]
+    (assoc r :ops (late (mapv deep ops)))))
 
 (defn- catch-clauses
   "A jvm prompt's handler ops (after a normal-finally's flag) on exception e: [{:classes [C ...] :body REGION} ...], or nil."
@@ -178,6 +376,15 @@
     (when (and (= 'place.get (:op g)) (= [p] (:in g)) (= 'scf.if (:op i)) (= [(:r g)] (:in i)) (= 'scf.yield (:op y)))
       (first (:rg i)))))
 
+(defn- accessor-call
+  "The call of a record pattern's accessor when prompt o is one, its exception wrapped in a MatchException (JLS 14.30.2), or nil."
+  [{[b h] :rg}]
+  (let [[c1 y & m1] (:ops b) [ts mx ab & m2] (:ops h) e (first (:args h))]
+    (when (and (nil? m1) (nil? m2) (= 'obj.call (:op c1)) (= 'scf.yield (:op y)) (= [(:r c1)] (:in y))
+               (= "java.lang.Throwable/toString" (:member (:at ts))) (= "arbace.lang.Compiler$CF$Rt/matchException" (:member (:at mx)))
+               (= 'dc.abort (:op ab)) (= [(:r mx)] (:in ab)) (= [(:r ts) e] (:in mx)))
+      c1)))
+
 (defn- catch-type [classes] (reduce env/lub (map t/internal->desc classes)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -204,7 +411,7 @@
             ;; k: where a yield, a break, a continue go: {:yield V :labels {L V} :loops {L [ARG ...]}}
             (op [{:keys [r in rg at] :as o} k]
               (case (:op o)
-                core.const (let [cc (const-of at)] (put! r (if (:class cc) "Ljava/lang/Class;" (:type cc))))
+                core.const (let [cc (const-of at)] (put! r (cond (:class cc) "Ljava/lang/Class;" :else (:type cc))))
                 (num.int num.float) (put! r (ty-desc (:ty at)))
                 num.conv (put! r (ty-desc (:ty at)))
                 (num.cmp obj.eq obj.is) (put! r "Z")
@@ -218,6 +425,7 @@
                 obj.array-get (let [x (ty (first in))] (when (and (string? x) (t/array? x)) (put! r (t/elem-type x))))
                 obj.array-set (put! r (ty (nth in 2)))
                 obj.array-len (put! r "I")
+                (unit.global-get core.call-indirect) (put! r OBJ)
                 obj.cast (put! r (cname->desc (:class at)))
                 obj.closure (let [l (get lambdas (:lambda at)) [b] rg]
                               (put! r (cname->desc (:iface at)))
@@ -235,7 +443,8 @@
                 scf.break (meet! (get-in k [:labels (:label at)]) (ty (first in)))
                 scf.continue (doseq [[v i] (map vector (get-in k [:loops (:label at)]) in)] (meet! v (ty i)))
                 scf.yield (meet! (:yield k) (ty (first in)))
-                dc.prompt (let [h (handler o)]
+                dc.prompt (let [ac (accessor-call o) h (when-not ac (handler o))]
+                            (when ac (put! (:r (first (:ops (second rg)))) STR))
                             (region (first rg) (assoc k :yield r))
                             (doseq [{:keys [classes body]} (:clauses h)]
                               (swap! tys assoc (:e h) (catch-type classes))
@@ -257,11 +466,6 @@
   [r]
   (set (mapcat (fn [o] (concat (when (= "java.lang.StringBuilder/append" (:member (:at o))) [(second (:in o))]) (mapcat parts-of (:rg o)))) (:ops r))))
 
-(defn- uses [r]
-  (let [m (volatile! {})]
-    (letfn [(w [rg] (doseq [o (:ops rg)] (doseq [v (:in o)] (vswap! m update v (fnil inc 0))) (run! w (:rg o))))] (w r))
-    @m))
-
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; whether operations complete normally (a yield reached), as the analyzer's :none type says of a node
 
@@ -272,7 +476,7 @@
             (case (:op o)
               (scf.if scf.switch) (some completes? rg)
               (scf.block scf.loop) (or (completes? (first rg)) (breaks-to? (first rg) (:label at)))
-              dc.prompt (or (completes? (first rg)) (some #(completes? (:body %)) (:clauses (handler o))))
+              dc.prompt (or (completes? (first rg)) (accessor-call o) (some #(completes? (:body %)) (:clauses (handler o))))
               dc.wind (and (completes? (nth rg 1)) (completes? (nth rg 2)))
               obj.monitor (completes? (first rg))
               (scf.break scf.continue core.return dc.abort) false
@@ -286,6 +490,8 @@
   "The function being written: {:vals (atom {V {:x FORM :t DESC :nn B ...}}) :types {V DESC} :uses {V N} :this V :lambdas {NAME DECL}
   :ctor INFO}."
   nil)
+
+(def ^:dynamic *regions* "The unit's regions, {[CLASS KEY] REGION}: a serializable lambda's implementation is one." nil)
 
 (defn- val-of [v] (or (get @(:vals *e*) v) (refuse :value "no value " v)))
 (defn- set-val! [v x] (swap! (:vals *e*) assoc v x) nil)
@@ -324,10 +530,10 @@
   (let [x (when v (val-of v)) x (when-not (= "V" (:t x)) x)]
     (case (:k ctx)
       :stmt nil
-      :assign (when x (c/emit! (list 'set! (:var ctx) (as x (:desc ctx)))))
+      :assign (when (and x (not (and (:flag ctx) (false? (:const x))))) (c/emit! (list 'set! (:var ctx) (as x (:desc ctx)))))
       :return (#'c/method-return! (if x (as x (:method-ret c/*f*)) ::c/void)))))
 
-(declare run!* structured! call! closure!)
+(declare run!* structured! call! closure! serial!)
 
 (def ^:private control-ops '#{scf.if scf.switch scf.block scf.loop dc.prompt dc.wind obj.monitor})
 
@@ -363,20 +569,21 @@
           (recur (:ops el) acc (or r (:r i))))
         :else nil))))
 
-(defn- concat-chain
-  "The operations ops of a StringBuilder's life from its obj.new: {:parts [V ...] :r V :n COUNT}, or nil."
+(defn- own-builder?
+  "Is the StringBuilder the first of ops makes used by appends and one toString of the same block alone (a concatenation's)?"
   [[{sb :r} & more]]
-  (let [apps (vec (take-while #(and (= "java.lang.StringBuilder/append" (:member (:at %))) (= sb (first (:in %)))
-                                    (= "(Ljava/lang/Object;)Ljava/lang/StringBuilder;" (:desc (:at %))) (zero? (used (:r %)))) more))
-        ts (nth more (count apps) nil)]
-    (when (and (= "java.lang.StringBuilder/toString" (:member (:at ts))) (= [sb] (:in ts)) (= (used sb) (inc (count apps))))
-      {:parts (mapv #(second (:in %)) apps) :r (:r ts) :n (+ 2 (count apps))})))
+  (let [mine (filter #(= sb (first (:in %))) more)]
+    (and (= (used sb) (count mine)) (= "java.lang.StringBuilder/toString" (:member (:at (last mine))))
+         (every? #(and (= "java.lang.StringBuilder/append" (:member (:at %))) (= "(Ljava/lang/Object;)Ljava/lang/StringBuilder;" (:desc (:at %)))
+                       (= 2 (count (:in %))) (not= sb (second (:in %))) (zero? (used (:r %))))
+                 (butlast mine)))))
 
 (defn- str-of
   "Value v's string in a Concat."
   [v]
-  (let [{:keys [x lit] ty :t :as vv} (val-of v)]
-    (case ty
+  (let [{:keys [x late] ty :t :as vv} (val-of v)]
+    (case (if late ::late ty)
+      ::late (str-of late)
       ("I" "S" "B") (list (c/jsym "StrOfInt") (if (= ty "I") x (list 'conv 'int32 x)))
       "J" (list (c/jsym "StrOfLong") x) "C" (list (c/jsym "StrOfChar") x) "Z" (list (c/jsym "StrOfBool") x)
       "F" (list (c/jsym "StrOfFloat") x) "D" (list (c/jsym "StrOfDouble") x)
@@ -390,8 +597,13 @@
   [{:keys [r in at] :as o}]
   (case (:op o)
     core.const (let [k (const-of at)]
-                 (set-val! r (if (:class k)
+                 (set-val! r (cond
+                               (or (:var k) (:datum k))
+                               (let [n (:class c/*f*) f (if (:var k) (var-field n (:var k)) (datum-field n (:datum k)))]
+                                 (temp! (c/expr-op {:op :get-static :field f :owner (:owner f) :type (:desc f)})))
+                               (:class k)
                                (c/expr {:op :class-lit :class (:class k) :type "Ljava/lang/Class;"})
+                               :else
                                (if (string? (:val k))
                                  {:x nil :t STR :nn true :str (:val k)}
                                  (assoc (c/expr {:op :const :type (:type k) :val (:val k)}) :const (:val k))))))
@@ -423,9 +635,9 @@
     place.get (let [p (val-of (first in))] (when (pos? (used r)) (set-val! r (temp! {:x (:place p) :t (:t p)}))))
     place.set (let [p (val-of (first in))]
                 (c/emit! (list 'set! (:place p) (as (second in) (:t p))))
-                (set-val! r (val-of (second in))))
+                (when (pos? (used r)) (set-val! r (temp! {:x (:place p) :t (:t p)}))))
     obj.get
-    (let [[ow nm] (split-member (:member at)) desc (:desc at)]
+    (let [[ow nm] (split-member (:member at)) nm (numbered-field ow nm) desc (:desc at)]
       (cond
         (= nm "$assertionsDisabled")
         (set-val! r {:x (list 'not (if (and (m/translated? ow) (not (m/trivial-init? ow)))
@@ -454,17 +666,21 @@
                              :else (list (symbol (str ".Self_" (m/go-name ow))) (:x x)))]
               (bind! r {:x (list (symbol (str ".-" fname)) base) :t ty}))))))
     obj.set
-    (let [[ow nm] (split-member (:member at)) desc (:desc at) v (last in)]
+    (let [[ow nm] (split-member (:member at)) serial? (str/includes? ow "$$Lambda/") nm (if serial? nm (numbered-field ow nm)) desc (:desc at) v (last in)]
       (cond
         (:static at) (c/stmt! {:op :set-static :field (field-of ow nm desc) :owner ow :type desc :val (go v)})
         (:new (get @(:vals *e*) (first in))) (swap! (:new (val-of (first in))) assoc [ow nm] v)
         (and (nil? desc) (this? (first in)) (:ctor *e*)) (swap! (:sets (:ctor *e*)) assoc [ow nm] v)
         desc (c/stmt! {:op :set-field :field (field-of ow nm desc) :owner ow :type desc :target (go (first in)) :val (go v)})
         :else (refuse :field "a store of " ow "." nm))
-      (set-val! r (val-of v)))
+      (set-val! r (val-of v))
+      ;; a serializable lambda's object is made once its last captured value is set
+      (when-let [left (:left (get @(:vals *e*) (first in)))]
+        (when (zero? (swap! left dec)) (serial! (val-of (first in))))))
     obj.new
     (if-let [cn (:class at)]
-      (if (str/includes? cn "$$Lambda/") (refuse :serializable-lambda cn)
+      (if (str/includes? cn "$$Lambda/")
+          (set-val! r {:new (atom {}) :serial cn :of r :left (atom (count (:fields (get (:lambdas *e*) cn)))) :t OBJ})
           ;; its implicit fields, then its constructor's call, make one C_New_ (call!)
           (set-val! r {:new (atom {}) :class (iname cn) :t (t/internal->desc (iname cn))}))
       (let [[cn _] (split-member (:member at))
@@ -472,6 +688,15 @@
             outer? (:outer-instance? (env/info cn))]
         (bind! r (c/expr {:op :new :class cn :type (t/internal->desc cn) :outer (when outer? (go (first in)))
                           :ctor {:desc (t/method-desc (if outer? (rest ps) ps) "V")} :args (mapv go (if outer? (rest in) in))}))))
+    unit.global-get
+    (let [x (temp! (c/expr-op {:op :var-deref :field (var-field (:class c/*f*) (:name at)) :type OBJ}))]
+      ;; a callee: an IFn before its arguments are evaluated, as javac casts it
+      (set-val! r (if (and (= 1 (used r)) (contains? (:callees *e*) r))
+                    (temp! {:x (list (c/csym (t/lang-class "IFn") "_Cast") (:x x)) :t (t/lang-desc "IFn")}) x)))
+    core.call-indirect
+    (let [args (map #(as % OBJ) (rest in)) ds (repeat (count args) OBJ)]
+      (bind! r {:x (apply list (symbol (str "." (nm/method-base "invoke" (t/method-desc ds OBJ)))) (let [f (val-of (first in))] (if (= (:t f) (t/lang-desc "IFn")) (:x f) (list (c/csym (t/lang-class "IFn") "_Cast") (as f OBJ)))) args)
+                :t OBJ}))
     obj.call (call! o)
     (refuse :operation (:op o))))
 
@@ -549,14 +774,26 @@
         (when-not (ctl? "null-check")
           (set-val! (first in) (temp! (c/expr {:op :null-checked :type (:t x) :expr (go (first in))}))))
         (set-val! r {:x nil :t "V"}))
+      ;; a concatenation (own-builder?): each part converted where it is appended, one Concat at the end
+      (and (not= disp :static) (:sb (val-of (first in))))
+      (let [parts (:sb (val-of (first in)))]
+        (if (= nm "toString")
+          (bind! r {:x (apply list (c/jsym "Concat") @parts) :t STR :nn true})
+          (let [x (str-of (second in))]
+            (swap! parts conj (if (and (seq? x) (= (c/jsym "StrOfObj") (first x)) (not (:string-order *as-j2g*))) (:x (temp! {:x x :t STR})) x))
+            (set-val! r {:x nil :t "V"}))))
+
       ;; an operand of a concatenation converted as it is evaluated (JDK-8273914)
       (and (= "java.lang.String/valueOf" (:member at)) (= desc "(Ljava/lang/Object;)Ljava/lang/String;") (contains? (:parts *e*) r))
-      (bind! r {:x (str-of (first in)) :t STR :nn true})
+      (if (:string-order *as-j2g*)
+        (set-val! r {:late (first in) :t STR :x nil})
+        (bind! r {:x (str-of (first in)) :t STR :nn true}))
       (:array at) (bind! r (c/expr {:op :invoke :kind :virtual :array-clone true :owner "java/lang/Object" :name nm :desc desc :type (type-of r)
                                     :target (go (first in))}))
       :else
       (let [mm (find-method* ow nm desc)
             static? (= disp :static)
+            in (if (and (:label-equals *as-j2g*) (= ["java/lang/Object" "equals"] [ow nm]) (:label (val-of (first in)))) (reverse in) in)
             kind (if (and (= disp :special) mm (m/private? mm)) (if (env/interface? ow) :interface :virtual) disp)
             tv (when-not static? (val-of (first in)))
             od (t/internal->desc ow)
@@ -574,7 +811,7 @@
                     (and (ctl? "null-check") (seq? (second (:x x))) (= (c/jsym "NN") (first (second (:x x)))))
                     (assoc x :x (list* (first (:x x)) (second (second (:x x))) (drop 2 (:x x))))
                     :else x)]
-        (bind! r x)))))
+        (bind! r (if (and static? (= nm "valueOf") (t/unbox-of od) (contains? (val-of (first in)) :const)) (assoc x :label true) x))))))
 
 (defn- with-target [label ti f] (binding [c/*f* (assoc-in c/*f* [:targets label] (assoc ti :fn-id (:fn-id c/*f*)))] (f)))
 
@@ -770,7 +1007,7 @@
           core.return (when-not (and (:end ctx) (empty? in)) (finish! (first in) {:k :return}))
           scf.break (break! (:label at) (first in))
           scf.continue (jump! :recur (:label at) in)
-          dc.abort (c/emit! (list 'panic (list (c/jsym "Thrown") (as (first in) "Ljava/lang/Throwable;"))))
+          dc.abort (c/emit! (list 'panic (if (:npe at) (list (c/jsym "NPE")) (list (c/jsym "Thrown") (as (first in) "Ljava/lang/Throwable;")))))
           obj.closure (do (bind! r (closure! o)) (recur more))
           ;; a control operation: its value where its one use takes it
           (let [structured (fn [o r run more]
@@ -787,9 +1024,12 @@
                                    nil)
                                  (or none? (zero? (used r))) (do (run {:k :stmt}) (set-val! r {:x nil :t "V"}) more)
                                  :else
-                                 (let [s (c/tmp) ty (type-of r)]
+                                 (let [s (c/tmp) ty (type-of r)
+                                       ;; a test's flag, declared false: its false leaves say nothing
+                                       flag? (and (= "Z" ty) (= 'scf.if (:op o)) (nil? (if-shape o))
+                                                  (every? #(nth % 2) (remove #(= ::none %) (leaves [o {:op 'scf.yield :in [r] :rg [] :at {}}] (:uses *e*)))))]
                                    (c/decl! s (c/gotype ty) nil) (c/use-sym! s)
-                                   (run {:k :assign :var s :desc ty})
+                                   (run (cond-> {:k :assign :var s :desc ty} flag? (assoc :flag true)))
                                    (if (and alone? (= 'place.local (:op nx)) (= ty (type-of (:r nx))))
                                      (do (set-val! (:r nx) {:place s :t ty}) (next more))
                                      (do (set-val! r {:x s :t ty}) more))))))]
@@ -797,16 +1037,22 @@
               (and (= 'scf.if (:op o)) (= :not (if-shape o)))
               (do (pure! r {:x (list 'not (c/cond-expr (go (first in)))) :t "Z"}) (recur more))
 
+              (and (= 'dc.prompt (:op o)) (accessor-call o))
+              (let [ac (accessor-call o) [ow nm] (split-member (:member (:at ac))) s (c/tmp) ty (type-of r) x (val-of (first (:in ac)))
+                    v (if (zero? (used r)) '_ s)]
+                (c/decl! s (c/gotype ty) nil) (c/use-sym! s)
+                (#'c/accessor-call! (:x x) (:t x) {:owner ow :name nm :desc (:desc (:at ac))} s)
+                (when (= '_ v) (c/emit! (list 'set! '_ s)))
+                (set-val! r {:x s :t ty}) (recur more))
+
               (control-ops (:op o)) (recur (seq (structured o r #(structured! o %) more)))
 
               ;; a with-resources' flag: the wind that reads it takes it
               (and (= 'place.local (:op o)) (= 'dc.wind (:op nx)) (normal-finally nx r))
               (do (set-val! (:r nx) {:nfin {:flag r}}) (recur more))
 
-              (and (= 'obj.new (:op o)) (= "java.lang.StringBuilder/<init>" (:member at)) (= "()V" (:desc at)) (concat-chain ops))
-              (let [{:keys [parts r n]} (concat-chain ops)]
-                (bind! r {:x (apply list (c/jsym "Concat") (mapv str-of parts)) :t STR :nn true})
-                (recur (seq (drop n ops))))
+              (and (= 'obj.new (:op o)) (= "java.lang.StringBuilder/<init>" (:member at)) (= "()V" (:desc at)) (own-builder? ops))
+              (do (set-val! r {:sb (atom [])}) (recur more))
 
               (and (= 'obj.call (:op o)) (or (and (= "java.lang.String/hashCode" (:member at)) (zero? (used r))) (= "java.lang.Enum/name" (:member at)))
                    (string-chain more (if (= "java.lang.Enum/name" (:member at)) r (first in))))
@@ -817,14 +1063,17 @@
                                                                       (rest (drop-while (fn [x] (not (identical? x sw))) ops))))))]
                 (if n (recur (seq @next-ops)) (do (simple-op! o) (recur more))))
 
+              ;; a box whose value nothing takes
+              (and (= 'obj.call (:op o)) (= 'scf.yield (:op nx)) (= [r] (:in nx)) (= 1 (used r)) (= :stmt (:k ctx))
+                   (re-matches #"java\.lang\.(Integer|Long|Short|Byte|Character|Boolean|Float|Double)/valueOf" (:member at)) (not= STR (subs (:desc at) 1 (min (count (:desc at)) 19))))
+              nil
+
               :else (do (simple-op! o) (recur more)))))))))
 
-(defn- closure!
-  "A lambda or method reference: its adapter on a function literal (J2G-SPEC §7.11)."
-  [{:keys [rg at]}]
-  (let [l (or (get (:lambdas *e*) (:lambda at)) (refuse :lambda (:lambda at)))
-        _ (when (:serial l) (refuse :serializable-lambda (:lambda at)))
-        fi (iname (:iface at)) b (first rg)
+(defn- adapter
+  "The adapter value of lambda l (its declaration) whose body is region b, its last arguments the interface's: J2G-SPEC §7.11."
+  [l b]
+  (let [fi (iname (:iface l))
         {:keys [ps r]} (c/sam-sig fi)
         conv #'c/convert-ref-or-prim
         syms (vec (for [i (range (count ps))] (c/fresh (str "p" i))))
@@ -838,24 +1087,59 @@
                (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))]
                  (c/with-block
                    (fn []
-                     (doseq [[v s sp p] (map vector (:args b) syms ps (:params l))]
+                     (doseq [[v s sp p] (map vector (take-last (count ps) (:args b)) syms ps (:params l))]
                        (set-val! v (if (= sp p) {:x s :t p} (temp! {:x (conv s sp p) :t p}))))
                      ;; the value returned converted from the lambda's type to its interface's
                      (let [ops (:ops b) o (last ops)]
                        (if (and (= 'core.return (:op o)) (seq (:in o)) (not= "V" (get (:types *e*) (first (:in o)))))
-                         (let [x (volatile! nil)]
-                           (run!* (concat (butlast ops) [{:op 'scf.yield :in []}]) {:k :stmt})
-                           (vreset! x (val-of (first (:in o))))
-                           (when-not (= "V" (:t @x)) (c/emit! (list 'return (conv (as @x ret) ret r)))))
+                         (do (run!* (concat (butlast ops) [{:op 'scf.yield :in []}]) {:k :stmt})
+                             (let [x (val-of (first (:in o)))]
+                               (when-not (= "V" (:t x)) (c/emit! (list 'return (conv (as x ret) ret r))))))
                          (run!* ops {:k :stmt :end true})))))))
         markers (c/lambda-markers {:fi fi :markers (map iname (:markers l))})]
     {:x (list 'addr (list 'lit (c/adapter-sym fi markers) :Fn (list* 'fn tagged body))) :t (t/internal->desc fi) :nn true}))
 
+(defn- closure! [{:keys [rg at]}]
+  (let [l (or (get (:lambdas *e*) (:lambda at)) (refuse :lambda (:lambda at)))]
+    (when (:serial l) (refuse :serializable-lambda (:lambda at)))
+    (adapter l (first rg))))
+
+(declare emitter)
+
+(defn- serial!
+  "A serializable lambda's object v (CR9b-24 (b)), its captured values set: j2g's factory at its site (c/serial-lambda-val), the
+  implementation's region, whose first arguments are those values, its adapter's body."
+  [{sets :new nm :serial o :of}]
+  (let [l (get (:lambdas *e*) nm) {:keys [region capturing kind desc inst-desc] cl :class iname* :name} (:serial l)
+        r (reshape (or (get (:regions *e*) [(iname (:host l)) region]) (refuse :serializable-lambda nm)))
+        vs (for [i (range (count (:fields l)))] (get @sets [(iname nm) (str "#" i)]))
+        this-cap? (and (seq vs) (this? (first vs)))
+        locals (vec (for [v vs] (let [x (val-of v)] (if (symbol? (:x x)) x (temp! x)))))
+        fields (map (fn [f x] (if (= f OBJ) (:t x) f)) (:fields l) locals)
+        [ips iret] (t/parse-method-desc desc) fi (iname (:iface l))
+        node (merge {:fi fi :sam {:name (first (:sam l)) :desc (second (:sam l))} :class (iname capturing) :inst-desc inst-desc :serializable true
+                     :markers (map iname (:markers l))}
+                    (if (:body l)
+                      {:op :lambda :name iname* :ret iret :params [] :boundary {:uses-this (atom (= 7 kind)) :captures (atom (mapv #(hash-map :type %) ips))}}
+                      {:op :method-ref :owner (iname cl) :name iname* :desc desc :kind (case (long kind) 6 :static 8 :new :virtual)}))
+        t* (:t c/*f*) this* (:this c/*f*)
+        ad (binding [*e* (assoc (emitter r (concat fields (:params l)) (:lambdas *e*) (when this-cap? (first (:args r)))) :regions (:regions *e*))]
+             (doseq [[a x] (map vector (:args r) locals)] (set-val! a x))
+             (adapter (assoc l :markers (cons "java.io.Serializable" (:markers l))) r))]
+    (when-not (m/translated? c/serial-lambdas) (refuse :serializable-lambda "no SerialLambdas in the world"))
+    (set-val! o (temp! (c/serial-lambda-val node (:x ad) (mapv (fn [x f] [(:x x) f]) locals fields)
+                                            (when (and this-cap? t* (not= t* this*)) [[t* (list (symbol (str ".Self_" (m/go-name (:class c/*f*)))) this*)]]))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; functions
 
+(defn- callees-of
+  "The values region r calls (core.call-indirect's first operands)."
+  [r]
+  (set (mapcat (fn [o] (concat (when (= 'core.call-indirect (:op o)) [(first (:in o))]) (mapcat callees-of (:rg o)))) (:ops r))))
+
 (defn- emitter [r arg-types lambdas this]
-  {:vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) :this this :lambdas lambdas})
+  {:region r :vals (atom {}) :types (types r arg-types lambdas) :uses (uses r) :parts (parts-of r) :callees (callees-of r) :this this :lambdas lambdas :regions *regions*})
 
 (defn- this-value [n] {:x (:this c/*f*) :t (t/internal->desc n) :nn true :node {:op :this-path :path [] :type (t/internal->desc n)}})
 
@@ -879,7 +1163,7 @@
 (defn method
   "Method mm of class n, its region r: [PARAMS STATEMENTS], the parameters after the receiver's t and this."
   [n mm r lambdas]
-  (let [pkg (m/pkg n) iface (m/interface? n) leaf (and (not iface) (m/leaf? n)) static (m/static? mm)
+  (let [r (reshape r) pkg (m/pkg n) iface (m/interface? n) leaf (and (not iface) (m/leaf? n)) static (m/static? mm)
         [ps ret] (t/parse-method-desc (:desc mm))
         sync (m/has? (:flags mm) 0x20)]
     (binding [c/*f* (d/new-fn-state pkg n :static static :t (when-not (or static iface) 't)
@@ -906,7 +1190,7 @@
 (defn ctor
   "Constructor mm of class n, its region r: [PARAMS STATEMENTS] of its Ctor_, the parameters after t (and this)."
   [n mm r lambdas]
-  (let [pkg (m/pkg n) dd (a/decl n) leaf (m/leaf? n)
+  (let [r (reshape r) pkg (m/pkg n) dd (a/decl n) leaf (m/leaf? n)
         enum? (or (= :enum (:kind dd)) (:enum-body dd))
         [ps _] (t/parse-method-desc (:desc mm))
         eps (when enum? [STR "I"])]
@@ -950,5 +1234,5 @@
   [n r lambdas]
   (binding [c/*f* (d/new-fn-state (m/pkg n) n :static true :method-ret "V" :clinit true :method-name "<clinit>") c/*line* nil]
     (binding [c/*f* (assoc c/*f* :method-fn (:fn-id c/*f*))
-              *e* (emitter r [] lambdas nil)]
-      (c/with-block #(run!* (:ops r) {:k :stmt :end true})))))
+              *e* (emitter (reshape r) [] lambdas nil)]
+      (c/with-block #(run!* (:ops (:region *e*)) {:k :stmt :end true})))))
