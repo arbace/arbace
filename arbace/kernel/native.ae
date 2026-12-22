@@ -1831,6 +1831,54 @@
       (spit (str image ".tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (str/replace (str why) #"[\t\n]" " ") "\n"))))
       st)))
 
+;; emit's flags, each named once here: a flag of none of these is refused by name (check-flags!), so that a mistyped one is never the
+;; default's image in silence
+(def ^:private switch-flags
+  #{"--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
+    "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--x87-trunc"
+    "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact"})
+(def ^:private control-flags {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store})
+(def ^:private abi-flags
+  {"--agg-off" :agg-off "--agg-byref" :agg-byref "--agg-short" :agg-short
+   "--sret-off" :sret-off "--ret-nocopy" :ret-nocopy "--va-skew" :va-skew
+   "--icall-first" :icall-first "--ret-step" :ret-step
+   "--wide-notop" :wide-notop "--rets-any" :rets-any
+   "--shape-any" :shape-any "--va-noround" :va-noround
+   "--vargs-any" :vargs-any "--sret-skew" :sret-skew
+   "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
+   "--icall-max8" :icall-max8 "--alias-name" :alias-name "--wret-short" :wret-short
+   "--vwide-short" :vwide-short "--icall-nobound" :icall-nobound
+   "--wret-any" :wret-any "--ro-empty" :ro-empty "--smem-fcvt" :smem-fcvt
+   "--ldcmp-nan-key" :ldcmp-nan-key "--ldcmp-inf-nan" :ldcmp-inf-nan
+   "--ldcmp-quiet" :ldcmp-quiet "--ldcmp-eq-invalid" :ldcmp-eq-invalid
+   "--ldcvt-trunc" :ldcvt-trunc "--ldcvt-no-inexact" :ldcvt-no-inexact
+   "--ldcvt-nan-raw" :ldcvt-nan-raw "--ldcvt-special-sign" :ldcvt-special-sign
+   "--ldext-sub-skew" :ldext-sub-skew "--ldext-nan-quiet" :ldext-nan-quiet
+   "--ldext-special-sign" :ldext-special-sign
+   "--ldcmp-unsup-ordered" :ldcmp-unsup-ordered "--ldcvt-unsup-value" :ldcvt-unsup-value
+   "--ldfix-unsup-value" :ldfix-unsup-value "--ldtest-unsup-quiet" :ldtest-unsup-quiet
+   "--x87-cw-left" :x87-cw-left "--x87-stack-left" :x87-stack-left
+   "--x87-tiny-before" :x87-tiny-before "--x87-nan-first" :x87-nan-first
+   "--wdiv-nofix" :wdiv-nofix "--tls-step" :tls-step
+   "--bits-smear" :bits-smear "--bits-step" :bits-step})
+(def ^:private regs-flags
+  {"--regs-no-store" :no-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
+   "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias})
+(def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs"})
+(def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
+
+(defn- check-flags!
+  "Refuses by name an argument of command that is none of its flags, and a flag of values without its value."
+  [command flags values args]
+  (loop [[a v & more :as as] (seq args)]
+    (when as
+      (cond
+        (values a) (if (or (nil? v) (str/starts-with? v "--"))
+                     (throw (ex-info (str command ": " a " without its value") {}))
+                     (recur (seq more)))
+        (flags a) (recur (next as))
+        :else (throw (ex-info (str command ": no flag " a) {}))))))
+
 (defn- opt [more k] (some (fn [[a b]] (when (= k a) b)) (partition 2 1 more)))
 
 (defn- regs-mode [more] (if-let [m (or (opt (cons nil more) "--regs") (opt more "--regs"))] (regs-of m) *regs-mode*))
@@ -1838,6 +1886,7 @@
 (defn -main [& args]
   (case (first args)
     "emit" (let [[_ unit image & more] args
+                 _ (check-flags! "emit" emit-flags emit-values more)
                  without (when-let [w (opt more "--without")] (set (map symbol (str/split w #","))))
                  t0 (System/nanoTime)
                  unit (reading unit) ; while the ISA's namespaces load
@@ -1853,37 +1902,16 @@
                               *wcarry* (not (some #{"--wide-nocarry"} more)) *sj-entry* (not (some #{"--sj-after"} more))
                               *wdiv-sign* (not (some #{"--wdiv-nosign"} more))
                               *x87-mode* (not (some #{"--x87-any-mode"} more)) *x87-inexact* (not (some #{"--x87-no-inexact"} more))
-                              *controls* (set (keep {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store} more))
-                              *abi-mutants* (set (keep {"--agg-off" :agg-off "--agg-byref" :agg-byref "--agg-short" :agg-short
-                                                        "--sret-off" :sret-off "--ret-nocopy" :ret-nocopy "--va-skew" :va-skew
-                                                        "--icall-first" :icall-first "--ret-step" :ret-step
-                                                        "--wide-notop" :wide-notop "--rets-any" :rets-any
-                                                        "--shape-any" :shape-any "--va-noround" :va-noround
-                                                        "--vargs-any" :vargs-any "--sret-skew" :sret-skew
-                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
-                                                        "--icall-max8" :icall-max8 "--alias-name" :alias-name "--wret-short" :wret-short
-                                                        "--vwide-short" :vwide-short "--icall-nobound" :icall-nobound
-                                                        "--wret-any" :wret-any "--ro-empty" :ro-empty "--smem-fcvt" :smem-fcvt
-                                                        "--ldcmp-nan-key" :ldcmp-nan-key "--ldcmp-inf-nan" :ldcmp-inf-nan
-                                                        "--ldcmp-quiet" :ldcmp-quiet "--ldcmp-eq-invalid" :ldcmp-eq-invalid
-                                                        "--ldcvt-trunc" :ldcvt-trunc "--ldcvt-no-inexact" :ldcvt-no-inexact
-                                                        "--ldcvt-nan-raw" :ldcvt-nan-raw "--ldcvt-special-sign" :ldcvt-special-sign
-                                                        "--ldext-sub-skew" :ldext-sub-skew "--ldext-nan-quiet" :ldext-nan-quiet
-                                                        "--ldext-special-sign" :ldext-special-sign
-                                                        "--ldcmp-unsup-ordered" :ldcmp-unsup-ordered "--ldcvt-unsup-value" :ldcvt-unsup-value
-                                                        "--ldfix-unsup-value" :ldfix-unsup-value "--ldtest-unsup-quiet" :ldtest-unsup-quiet
-                                                        "--x87-cw-left" :x87-cw-left "--x87-stack-left" :x87-stack-left
-                                                        "--x87-tiny-before" :x87-tiny-before "--x87-nan-first" :x87-nan-first
-                                                        "--wdiv-nofix" :wdiv-nofix "--tls-step" :tls-step
-                                                        "--bits-smear" :bits-smear "--bits-step" :bits-step} more))
+                              *controls* (set (keep control-flags more))
+                              *abi-mutants* (set (keep abi-flags more))
                               *store-cut* (opt more "--store-cut")
                               *regs-mode* (regs-mode more)
-                              *regs-mutants* (set (keep {"--regs-no-store" :no-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
-                                                         "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias} more))
+                              *regs-mutants* (set (keep regs-flags more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list & more] args
+                      _ (check-flags! "emit-list" #{} #{"--isa" "--regs"} more)
                       ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
                       ;; the next program's unit is read while one is emitted, no further ahead
                       read-of (fn [id] (when id (reading (str dir "/" id ".core"))))
@@ -1922,6 +1950,7 @@
     ;; the templates' test (queue 745; arm64's, queue 756): every form the ISA's emitter can produce, from its source, one
     ;; function each (amd64's by its table's :templates, arm64's by arbace.kernel.native.arm64-templates)
     "templates" (let [[_ src image & more] args
+                      _ (check-flags! "templates" #{} #{"--isa"} more)
                       isa-name (or (opt more "--isa") "amd64")
                       [text st] ((if (= "arm64" isa-name)
                                    @(requiring-resolve 'arbace.kernel.native.arm64-templates/templates)
@@ -1934,5 +1963,7 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--ldcmp-unsup-ordered] [--ldcvt-unsup-value] [--ldfix-unsup-value] [--ldtest-unsup-quiet] [--x87-cw-left] [--x87-cw-store] [--x87-stack-left] [--x87-tiny-before] [--x87-nan-first] [--wdiv-nofix] [--tls-step] [--bits-smear] [--bits-step] [--store-cut PART] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println (str "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--refuse F,...] [--store-cut PART] [--regs off|block|loop]"
+                  (apply str (map #(str " [" % "]") (sort emit-flags)))
+                  " | emit-list DIR LIST [--isa arm64|amd64] [--regs off|block|loop] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]"))
         (System/exit 2))))

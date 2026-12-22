@@ -3785,7 +3785,8 @@ loads and moves by the plan; each ISA adds its register lists and four functions
   such loads. `checkPolls` takes the stub as checkX86 does.
 - `CORE_KERNEL_REGS` is the switch's default, for the commands that pass no flag. The emission's store (§28.4) has the switch in its key.
 
-**The judge**: `bin/core-kernel native-sample --only regs`, 22 judged, 0 failed. regs-sample.c has a letter a rule: a slow path in a loop, calls, yields, gotos
+**The judge**: `bin/core-kernel native-sample --only regs`, 28 judged, 0 failed (the whole `native-sample` has the rows too). Six of them hold that emit refuses
+by name a flag that is none of its own or without its value: before, a mistyped one gave the default's image in silence. regs-sample.c has a letter a rule: a slow path in a loop, calls, yields, gotos
 (out of two loops, back into one, Duff's device), copies read across a write, more variables than registers, a variable written through its
 address, values through control, returns from a loop, `goto *`, wide values, loops of jumps. off, block and loop give the evaluator's
 status; the other ISA's images are decoded; each mutant is caught by the letter named for it; a yield made to resume at its function's
