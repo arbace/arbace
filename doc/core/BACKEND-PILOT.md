@@ -3682,7 +3682,7 @@ which POSIX allows, since the parent's frames are in the shared arena; `posix_sp
 
 | what | why |
 |---|---|
-| a thread or a handler, unless `--no-atomics` | C's atomic accesses reach the core as plain loads and stores (arbace.c.build: ci runs one thread at a time), so nothing can tell them from others. Eight threads' `at++` on an `atomic_long` gave 154881 for 160000. The flag is the caller's word that the program's own C has none; musl's own are natives, `lock`ed |
+| an atomic object of a size the machine has no instruction for | gcc calls libatomic, whose lock an executable has not (§31). Until §31 every thread and handler was refused unless `--no-atomics` said that the program's C has no atomic access, since the unit did not mark one |
 | `pthread_cancel` | its handler looks for the interrupted place between labels of musl's own assembly. Before this it was built, and died by SIGSEGV |
 | an indirect call's target the program never takes the address of | a line on standard error, status 127 (§29.6) |
 
@@ -3777,7 +3777,7 @@ stride in each, all 75 read and raised: 7367 functions reached, 7 programs refus
 | decimal floating point | 4: `gcc-c23-sub-run`'s three, `ci-run/fabsl-sign.c` | refused; crt's decimal routines would need C bodies as binary128's |
 | the x87's format to integers of 135 to 575 bits | 1: `gcc-bitint-run/bitint-29.c` | built: `softfp.c` |
 | `__builtin_isinf`, `isnan`, `finite` and their float spellings | 1: `ci-run/builtin-fpclass-fl.c` | built: natives |
-| threads without `--no-atomics` | 1: `benchmarksgame/mandelbrot.c` | refused (P87) |
+| threads without `--no-atomics` | 1: `benchmarksgame/mandelbrot.c` | built since §31 |
 
 Both built ones then ran with gcc's output and status, on both machines (arm64's by qemu). By corpus, programs, sampled, refused: torture-execute 1532, 6, 0;
 mir 312, 6, 0; torture-execute-mirror 100, 6, 0; gcc-bitint-run 90, 6, 1; tcc-tests2 82, 6, 0; ci-run 70, 6, 2; gcc-c23-run 47, 6, 0;
@@ -3798,7 +3798,7 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 > (b) a table looked up by `sigaction`'s wrapper. Recommended: (a): the pointer C holds is the one the kernel calls, and `sigaction` reads back the same.
 >
 > **CR12-P87. C's atomics beside threads and handlers.** (a) Refused without `--no-atomics` (as built); (b) marks from arbace.c.build
-> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes.
+> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes. Built as (b): §31.
 >
 > **CR12-P88. The thread-locals' addresses.** (a) On a page of their own, a thread's by its context (as built); (b) ci's. Recommended: (a).
 >
@@ -3841,5 +3841,77 @@ timer's, and now judges the part that differs. The part an arm64 host runs, here
 
 ### 29.10 What is next
 
-Marks for C's atomics (P87 (b)); the register allocator (P61 (b)), and with it indirect calls by the function's own address;
+The register allocator (P61 (b)), and with it indirect calls by the function's own address;
 decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).
+
+## 31. C's atomic accesses as themselves (c-atomics-1222), as built
+
+Before this, arbace.c.build lowered `__atomic_`, `__sync_` and `_Atomic` to plain loads and stores, since ci runs one thread at a
+time. The core could not tell them from others: no pass knew to leave them, and an executable's threads lost updates. The review
+of cr12-exe2-1222 found that a refusal of threads and handlers was not enough: four forked children, each adding 2000000 times to two
+counters in a `MAP_SHARED` page, gave 3140052 and 3014229 for 8000000 twice, unrefused.
+
+### 31.1 The operations
+
+| node | operation | attributes |
+|---|---|---|
+| `(ald TY A ORDER)` | `flat.atomic-load` | `:ty` i8 to u64 or p, `:order` |
+| `(ast TY A V ORDER)` | `flat.atomic-store`, the value stored | |
+| `(armw OP TY A V ORDER)` | `flat.atomic-rmw`, the old value | `:op` add sub and or xor nand xchg max min |
+| `(acas TY A EXPECTED NEW WEAK ORDER FAILURE)` | `flat.atomic-cas`, the value found | |
+| `(fence ORDER)` | `flat.fence` | also `signal` and `libatomic` |
+
+`:order` is C's word, or `sync` for `__sync_`'s, a full barrier besides; an order that is no constant, or that the operation does not
+take, is `seq_cst`, as in gcc. **The effects are unknown** (SPEC §7), so no pass moves, folds, merges or drops one, or anything else
+across it, whatever the order.
+
+- **`_Atomic` objects** in memory: a read and a write are `seq_cst` nodes. `x op= e`, `++` and `--` are one `armw` where the
+  operation on the object's bytes is the operation (integers' `+ - & | ^`, a pointer's step); else (a product, a shift, a
+  floating object, `_Bool`, `_BitInt`) an `acas` tried until no other thread came between. A floating or structure object goes by the
+  integer of its size. An initialization is no atomic access. An object kept in a slot has no address and stays as it was.
+- **Another size**, or a type aligned to less than its size: the plain access stands after `(fence "libatomic")`. ci runs it; an
+  executable refuses it by name.
+- **LLVM IR's** `atomicrmw`, `cmpxchg`, `fence`, `load atomic` and `store atomic` go to the same nodes.
+- `__atomic_test_and_set` and `__atomic_clear` now take the byte at any address, as gcc's do: stdatomic.h's `atomic_flag` was refused.
+- ci, the evaluator and the Go back ends run each as the plain access it was: `ci.AtomicLoad` and its neighbours, plain because no
+  other thread runs between two calls. The node text of a program with no atomic access is unchanged.
+
+### 31.2 The machines
+
+| | x86-64 | arm64 |
+|---|---|---|
+| load | `mov` | `ldar` |
+| store | `xchg` when `seq_cst` or `sync`, else `mov` | `stlr` |
+| add, sub | `lock xadd` | `ldaxr`, `stlxr` in a loop |
+| xchg | `xchg` | the same loop |
+| the others | a loop of `lock cmpxchg` | the same loop |
+| compare and exchange | `lock cmpxchg` | the same loop, left when the value is another |
+| fence | `mfence` when `seq_cst` or `sync` | `dmb ish`, none for `relaxed` |
+| `sync` | nothing more | `dmb ish` after |
+
+`signal` is no instruction. arm64 has Armv8.0's exclusive loops, not LSE's single instructions, which its later processors alone have.
+The weak compare and exchange is the strong one. The loader's image (`--native`) runs them as evaluator steps: its threads are ci's.
+
+### 31.3 The checks
+
+- `test/core/exe/atomops.c`: every operation on every size, on one thread; gcc's output on ci's evaluator, amd64, a64i and qemu-aarch64.
+- `test/core/exe/atom.c`: eight threads and four processes on shared counters, a timer's handler beside the code it
+  interrupts, a bounded lock-free queue, a seqlock, and the store then load that needs a `seq_cst` store or a fence.
+- Mutants, rows of `native-exe-sample`: `atom-nolock` (the counters), `atom-store` (a plain `seq_cst` store: both threads read 0),
+  `atom-nofence` (the same with fences).
+- `test/core/kernel/atomic-sample.c` and the passes' mutant `atomic-weak`; `test/core/kernel/llvm-atomics.ll` for LLVM IR.
+
+### 31.4 Decisions (none ruled)
+
+> **CR12-P99. The effects.** (a) Unknown whatever the order (as built); (b) an acquire or a relaxed access lets some accesses past.
+> Recommended: (a) until a program shows what it costs.
+>
+> **CS-atomics-1. The nodes.** (a) Kinds of their own in ci's loader (as built); (b) the plain nodes with a mark beside them.
+> Recommended: (a): a reader that does not know one fails by name instead of running it plain.
+>
+> **CS-atomics-2. Other sizes.** (a) Refused in an executable, plain in ci (as built); (b) a lock as libatomic's. Recommended: (a).
+>
+> **CS-atomics-3. arm64's instructions.** (a) The loops (as built); (b) LSE's where the processor has them. Recommended: (a) now.
+>
+> **CS-atomics-4. `--no-atomics`.** (a) Gone, an unknown option refused (as built); (b) kept as a word for speed. Recommended: (a): a
+> program without atomics has no atomic instruction to save.
