@@ -1,0 +1,109 @@
+;; CR8 between managed worlds (doc/core/SPEC.md §36.25): the Scheme side of the program quintet, si's core forms (no macro, every
+;; primitive written (primitive NAME)), dumped by si's dumper into quintet.dump and lowered by CR7 into quintet.core. It is the
+;; program: OCaml's unit (quintet.ml), JavaScript's script (quintet.js), Python's module (quintet.py) and Haskell's
+;; (quintet-hs/Quintet.hs) are started before it, which define functions only; it calls hs_main, the rows, re-enters a
+;; continuation captured under Haskell's frames, and calls hs_finish, which ends the program. The hs_ and ml_ primitives are its
+;; imports; the scm_ procedures are the others' imports from it.
+
+(define show (lambda (x) ((primitive display) x) ((primitive newline))))
+
+;; thunk's value, or what it raised (another world's error, by its world and text, or an object of Scheme's): #f
+(define catch
+  (lambda (thunk)
+    ((primitive call/cc)
+     (lambda (k)
+       ((primitive with-exception-handler)
+        (lambda (e) (k ((primitive list) e)))
+        thunk)))))
+
+;; the others' imports
+(define scm_show (lambda (s) (show s)))
+(define scm_upcase (lambda (s) ((primitive string-upcase) s)))
+(define scm_add (lambda (x y) ((primitive +) x y)))
+(define scm_narrow (lambda (x) ((primitive hs_narrow) x)))
+(define scm_apply (lambda (f x) (f x)))
+(define scm_relay (lambda (f x) ((primitive ml_apply) f x)))
+(define scm_fail (lambda (s) ((primitive error) 'scm_fail s)))
+;; the bytes y and a 1
+(define more
+  (lambda (y)
+    ((lambda (n)
+       ((lambda (z) ((primitive bytevector-copy!) y 0 z 0 n) z) ((primitive make-bytevector) ((primitive +) n 1) 1)))
+     ((primitive bytevector-length) y))))
+;; a value of every type that crosses, given to Haskell's hs_turn and turned again: the number less one, the boolean its opposite,
+;; the double twice, the text and the bytes with one more at the end, the list without its first, the function applied twice
+(define scm_via
+  (lambda (v)
+    ((lambda (w)
+       ((lambda (a b l f)
+          ((primitive vector)
+            ((primitive vector) ((primitive -) ((primitive vector-ref) a 0) 1) ((primitive not) ((primitive vector-ref) a 1))
+                                ((primitive *) ((primitive vector-ref) a 2) 2.0))
+            ((primitive vector) ((primitive string-append) ((primitive vector-ref) b 0) "s")
+                                (more ((primitive vector-ref) b 1)))
+            ((primitive cdr) l)
+            (lambda (x) (f (f x)))))
+        ((primitive vector-ref) w 0) ((primitive vector-ref) w 1) ((primitive vector-ref) w 2) ((primitive vector-ref) w 3)))
+     ((primitive hs_turn) v))))
+;; a resource of Scheme's, a pair, and Haskell's counter used by Scheme
+(define scm_new (lambda (n) ((primitive list) n)))
+(define scm_plus (lambda (t n) ((primitive set-car!) t ((primitive +) ((primitive car) t) n)) ((primitive car) t)))
+(define scm_count
+  (lambda ()
+    ((lambda (c)
+       ((primitive hs_plus) c 2)
+       ((lambda (r) ((primitive drop_counter) c) r) ((primitive hs_plus) c 3)))
+     ((primitive hs_new) 10))))
+(define scm_lent (lambda (c) ((primitive hs_plus) c 5)))
+(define scm_lent_gc (lambda (c) ((primitive hs_collect)) ((primitive hs_plus) c 5)))
+;; a pair of Scheme's lent to Haskell, whose callback keeps it, adds 1 and throws: the error caught here, the pair's count back
+(define scm_lend
+  (lambda ()
+    ((lambda (t)
+       (catch (lambda () ((primitive hs_hold_tally) t)))
+       ((primitive car) t))
+     ((primitive list) 0))))
+;; an object of Scheme's raised through Haskell, which catches and throws it again: home it is itself (eq?)
+(define scm_home
+  (lambda ()
+    ((lambda (x)
+       (if ((primitive eq?) ((primitive car) (catch (lambda () ((primitive hs_rethrow) (lambda (y) ((primitive raise) x)))))) x) 1 0))
+     ((primitive list) 'mine))))
+;; what a call into Haskell raised, by its text; "none"
+(define scm_said
+  (lambda (f x)
+    ((lambda (r)
+       (if ((primitive pair?) r) ((primitive condition-message) ((primitive car) r)) "none"))
+     (catch (lambda () (f x) #f)))))
+;; a continuation of Scheme's taken outside a call into Haskell and invoked inside a callback it makes: an escape
+(define scm_escape
+  (lambda ()
+    ((primitive call/cc) (lambda (out) ((primitive hs_apply) (lambda (x) (out 0)) 1)))))
+;; a chain across the two worlds: no tail call
+(define scm_down (lambda (n) (if ((primitive =) n 0) 0 ((primitive +) ((primitive hs_down) ((primitive -) n 1)) 1))))
+;; a function kept in a global of Scheme's, and called later
+(define kept #f)
+(define scm_keep (lambda (f) (set! kept f)))
+(define scm_call_kept (lambda (x) (kept x)))
+
+;; what thunk raised, by its text; its value written when it raised nothing
+(define said
+  (lambda (thunk)
+    ((lambda (r)
+       (if ((primitive pair?) r)
+           (if ((primitive condition?) ((primitive car) r)) ((primitive condition-message) ((primitive car) r)) r)
+           r))
+     (catch thunk))))
+
+;; the rows: Haskell's
+((primitive hs_main))
+
+;; a continuation captured under Haskell's frames (in a callback of hs_map's), re-entered after hs_map returned: refused where it
+;; would re-enter, whose handler is catch's, so the row is shown again
+(define again #f)
+(show (said (lambda () ((primitive list->vector) ((primitive hs_map) (lambda (x) ((primitive call/cc) (lambda (k) (if ((primitive =) x 2) (set! again k)) x))) '(1 2 3))))))
+(if again ((lambda (k) (set! again #f) (k '100)) again))
+
+;; the end: Haskell's exitWith, which no handler here stops
+(show (catch (lambda () ((primitive hs_finish) 3))))
+(show "not reached")
