@@ -558,3 +558,9 @@ after. 371 branches whose tips were in main were deleted (312 on mac, 59 here; n
   finding (`forward` kept a value into a loop entered by `goto *` through a static label table) fixed, with a fixture and two mutants.
 - Checks here: `core-kernel check` (39 samples, 46 controls, 0 failed), passes-sample (17 judged, 0 bad), 48 namespaces compiled by c2j (0
   failed), reap and crops-score recorded again.
+
+## 2026-12-22 10:05 UTC: c-items-429-1222 lands
+
+c-items-429-1222 (190ce5dbc, item 429, the user's ruling of 07:26 UTC): `scalar_storage_order("little-endian")` is taken, only "big-endian"
+refused; pr86659-2.c passes at eval and AOT again. Reviewed by a non-author (by reading: the rule, the four rows and the counts agree).
+`#pragma scalar_storage_order little-endian` is still refused: item 461, ruled, next on the Mac. Scores and matrix recorded again.
