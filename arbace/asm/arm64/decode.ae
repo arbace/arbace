@@ -87,7 +87,7 @@
   getVecShiftR<N>OpValue (N - shift), getVecShiftL<N>OpValue (shift - N, in the field's bits), getSVEIncDecImm (imm - 1) and
   getVecShifterOpValue (lsl #0, 8, 16, 24 as 0-3), getMoveVecShifterOpValue (msl #8 and #16 as 0-1, the MC value MSL above
   the amount's six bits); getImm8OptLsl keeps its field. A fixed
-  point scale of a 32-bit integer below 32 is none (DecodeFixedPointScaleImm32 refuses it)."
+  point scale of a 32-bit integer has its bit 5 from the record's fixed bits (`operand-bits`)."
   [ty]
   (when-let [em (:encoder (get (:operands (table)) ty))]
     (or (when-let [[_ n] (re-matches #"getVecShiftR(\d+)OpValue" em)] (let [b (Long/parseLong n)] [(fn [^long v] (- b v)) (fn [^long v] (- b v))]))
@@ -120,8 +120,10 @@
 (def ^:private operand-bits
   "The bits of an operand's value that its record's fixed bits hold, not its field, which LLVM's decoder puts in the MCInst all the
   same: arith_extendlsl64's extension (UXTX or SXTX, option<1:0> fixed 11, DecodeAddSubERegInstruction's six bits) and
-  tbz_imm32_63's bit 5 (b5, fixed 1 in TBZX and TBNZX: DecodeTestAndBranch's bit)."
-  {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20})
+  tbz_imm32_63's bit 5 (b5, fixed 1 in TBZX and TBNZX: DecodeTestAndBranch's bit), and a 32-bit integer's fixed point scale's bit 5
+  (bit 15, fixed 1 in the W records: DecodeFixedPointScaleImm32 is given the six bits, and the scale is 32 or fewer)."
+  (into {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20}
+        (for [r ["" "recip_"] f ["f16" "f32" "f64"]] [(str "fixedpoint_" r f "_i32") 0x20])))
 
 (defn- word-bits
   "The word's bits that hold the bits M of field FLD."
@@ -178,7 +180,7 @@
         (if-let [lw (logical-width type)]
           (if-let [ign (logical-ignored v lw)] (bit-and v (bit-not (long ign))) ::fail)
           (cond (signed? type) (sext v (field-width rec field))
-                (xform type) (if (and (re-matches #"fixedpoint_.*_i32" type) (< v 32)) ::fail ((first (xform type)) v))
+                (xform type) ((first (xform type)) (bit-or v (long (operand-bits type 0))))
                 :else (bit-or v (long (operand-bits type 0)))))))))
 
 (defn- ignored-bits

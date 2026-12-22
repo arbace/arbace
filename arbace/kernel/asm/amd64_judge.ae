@@ -36,7 +36,7 @@
 (def ^:private stack (+ (long cur) 0x1800))
 (def ^:private fs-base (- (long scratch) 0x1000))
 
-(defn- enc [insn & ops] ((:encode a/isa) nil insn (vec ops) nil nil))
+(defn- enc [insn & ops] ((:encode a/isa) {:insn insn :ops (vec ops)}))
 (defn- at [insn reg p] (enc insn reg nil 1 nil p nil))
 (defn- at' [insn p x] (enc insn nil 1 nil p nil x))
 (defn- xmm [i] (symbol (str "XMM" i)))
@@ -45,7 +45,7 @@
 (defn- head "The block's start after the counter is set: the next state in place, then in the registers." []
   (bytes-of-all
    (concat [(at "MOV64rm" 'RSI in-pointer) (enc "MOV32ri" 'EDI cur) (enc "MOV32ri" 'ECX (quot (long state-size) 8)) (enc "CLD")
-            ((:encode a/isa) nil "MOVSQ" '[RDI RSI nil] [:rep] nil) (at' "MOV64mr" in-pointer 'RSI)
+            ((:encode a/isa) {:insn "MOVSQ" :ops '[RDI RSI nil] :mods [:rep]}) (at' "MOV64mr" in-pointer 'RSI)
             (enc "MOV64ri32" 'RSP (+ (long cur) (long flags-at))) (enc "POPF64")]
            (for [i (range 16)] (at "MOVUPSrm" (xmm i) (+ (long cur) (long xmm-at) (* 16 (long i)))))
            (for [[i r] (map-indexed vector gprs)] (at "MOV64rm" r (+ (long cur) (* 8 (long i))))))))
@@ -169,12 +169,12 @@
                   (assoc ops (+ 3 (long mem)) (- (+ (long scratch) 64 (* 8 (.nextInt r 12))) (if (nth ops (+ 4 (long mem))) (long fs-base) 0) here (long size)))
                   ops))
         numbers (fn [ops] (mapv #(if (= :target %) skip %) ops))
-        encode (fn [ops] ((:encode a/isa) nil insn (numbers ops) (not-empty mods) nil))]
+        encode (fn [ops] ((:encode a/isa) {:insn insn :ops (numbers ops) :mods (not-empty mods)}))]
     (loop [tries 0 why nil]
       (if (= tries 60) why
           (let [res (try
                       (let [ops (operands t r insn rec) len (count (encode ops)) ops (fixed ops len) bs (encode ops)
-                            back ((:decode a/isa) nil bs 0)
+                            back ((:decode a/isa) {:bytes bs :off 0})
                             _ (when-not (and (= insn (:insn back)) (= (numbers ops) (:ops back)) (= mods (vec (:mods back))))
                                 (throw (ex-info "its bytes are another instruction's" {:asm/class :judge})))
                             c {:insn insn :ops ops :mods mods :mem mem :goes-by (goes-by insn) :to (+ here len skip) :next (+ here len) :bytes bs
@@ -217,8 +217,8 @@
     (loop [pc place s s left 5000]
       (cond (= pc (long to)) (assoc s :goes true)
             (or (zero? left) (not (< -1 (- pc place) (count bs)))) (assoc s :lost pc)
-            :else (let [off (- pc place) {:keys [insn ops mods size]} ((:decode a/isa) nil bs off) next (+ pc (long size))
-                        at (:pc ((:flow a/isa) insn ops)) ops (vec ops)
+            :else (let [off (- pc place) {:keys [insn ops mods size]} ((:decode a/isa) {:bytes bs :off off}) next (+ pc (long size))
+                        at (:pc ((:flow a/isa) {:insn insn :ops ops})) ops (vec ops)
                         target (when at (+ next (long (nth ops at))))
                         e (m/run (m/instance t insn (if at (assoc ops at :target) ops) mods {:pc pc :next next}) s) g (:goes e)]
                     (cond (:trap e) e
