@@ -3652,7 +3652,8 @@ gcc is 15.2.0, pinned.
 
 A signal's frame goes under the machine's stack pointer, so C's stack is that stack: RSP is C's pointer (§27.3's second
 stack is gone; so is 64 KiB of it lost to the runtime). A call moves RSP before it writes an argument below it.
-**Its depth**: ci's 8 MiB below the start is tested by each call, but the pages are the kernel's own stack, which grows to
+**An overflow's `si_addr` is 0**: the call's own test traps by a load from address 0, so a handler that tells an overflow from a NULL
+access by the address takes the wrong branch. **Its depth**: ci's 8 MiB below the start is tested by each call, but the pages are the kernel's own stack, which grows to
 `RLIMIT_STACK` counted from the top, the arguments and the environment included. With the usual limit of 8 MiB the kernel's
 end comes first, by what those take. Both ends are SIGSEGV. A larger limit does not make it deeper.
 
@@ -3672,7 +3673,7 @@ integers stands a jump to its entry `sig.F`, at `__restore_rt`'s the `rt_sigretu
 
 ### 29.2 Threads and processes
 
-`__clone` is a native: it maps 64 MiB (`MAP_NORESERVE`) for the thread, its context, its copy of the thread-locals, its arena;
+`__clone` is a native: it maps 64 MiB or more (`MAP_NORESERVE`, §31.4) for the thread, its context, its copy of the thread-locals, its arena;
 the stack is musl's own. The child finds its function among those the program takes the address of, as a call through a pointer
 does. `__unmapself` and the thread's exit unmap it. A thread-local's address is the context's word 29 plus its place: ci's
 addresses for them are the main thread's alone, so they are laid out on a page after the statics. `fork` is the system call; `vfork` is `fork`,
@@ -3718,6 +3719,7 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **long double**: the x87's format through `softfp.c`;
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
+- **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
 - **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
@@ -3804,7 +3806,7 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 >
 > **CR12-P89. vfork.** (a) fork (as built); (b) a child on the parent's memory. Recommended: (a).
 >
-> **CR12-P90. A thread's arena.** (a) 64 MiB reserved (as built); (b) by the stack size asked. Recommended: (a).
+> **CR12-P90. A thread's arena.** (a) 64 MiB reserved (as built); (b) by the stack size asked. Recommended: (a). Built as (b) after the review: §31.4.
 >
 > **CR12-P91. Software formats.** (a) Our own C, a unit of the core (as built); (b) libgcc's soft-fp vendored. Recommended: (a).
 >
@@ -3901,7 +3903,27 @@ The weak compare and exchange is the strong one. The loader's image (`--native`)
   `atom-nofence` (the same with fences).
 - `test/core/kernel/atomic-sample.c` and the passes' mutant `atomic-weak`; `test/core/kernel/llvm-atomics.ll` for LLVM IR.
 
-### 31.4 Decisions (none ruled)
+### 31.4 A thread's memory (the review of cr12-exe2-1222, F2 to F6)
+
+Before this a thread had 64 MiB and its stack's guard page, whatever it asked for. `test/core/exe/stacks.c` has a part for each fault, wrong
+in the executable built before (gcc right in all):
+
+| the part | before | now |
+|---|---|---|
+| `aligned`: thread-locals aligned to 256 and 4096 | at 64 and 320 past it in each thread but the main | placed by the most aligned; past a page refused by name |
+| `deep`: a stack of 256 MiB, 1000000 calls | SIGSEGV | the arena is 128 times the stack's size, as the main thread's is (1 GiB for 8 MiB), halved while the system refuses, never under 64 MiB |
+| `small`: a stack of 1 MiB, 200000 calls | ran on past the guard page | SIGSEGV: the bound is the stack's lowest address |
+| `over`, `wide`: recovery by a handler on `sigaltstack`, twice | died by SIGSEGV | recovered |
+| `mapped`: what 100 joined threads, 100 children of `clone()` leave | arm64: each thread's 64 MiB; both: each child's | nothing |
+
+- The stack's address and size are musl's own, from the `struct pthread` that `__clone` gets as the thread's pointer
+  (`CLONE_SETTLS`), taken when its stack is the one given. A raw `clone()` has its guard page alone and 64 MiB.
+- **The arena's last 2 MiB are for handlers**: a call faults before them, and the kernel's call of a handler gives them to it (its
+  own context, put back at its return and by `siglongjmp`). Functions of many locals end the arena before the stack.
+- A child of `CLONE_VFORK` leaves the mapping to its parent, which waits; before, both unmapped it.
+- Mutants, rows of `native-exe-sample`: `tls-64`, `arena-fixed`, `stack-any`, `no-reserve`, `map-keep`.
+
+### 31.5 Decisions (none ruled)
 
 > **CR12-P99. The effects.** (a) Unknown whatever the order (as built); (b) an acquire or a relaxed access lets some accesses past.
 > Recommended: (a) until a program shows what it costs.
