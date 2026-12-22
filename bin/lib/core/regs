@@ -1,0 +1,46 @@
+# The register allocator's rows (doc/core/BACKEND-PILOT.md §30, arbace.kernel.native.regs): sourced by bin/core-kernel, never run.
+
+# the mutants (a rule of §30.4 broken), each with regs-sample's letter that must see it
+regs_mutants='no-store s
+no-load c
+no-reload s
+share y
+edge y
+jump g
+alias a'
+
+# nat_regs_rows DIR NW ISA: regs-sample.core emitted with --regs off, block and loop, each letter run natively against the
+# evaluator; off the image without the switch; the yields and the steps run, so that the rules are exercised; the mutants; a
+# yield made to resume elsewhere refused by the checker. Sets nat_regs_n and nat_regs_bad
+nat_regs_rows() {
+  local dir=$1 nw=$2 isa=$3 u=$1/regs-sample.core m a r d x want
+  nat_regs_n=0; nat_regs_bad=0
+  regs_say() { nat_regs_n=$((nat_regs_n + 1)); if [ "$1" = 0 ]; then echo "   ok   regs $2"; else echo "   FAIL regs $2"; nat_regs_bad=$((nat_regs_bad + 1)); fi; }
+  for a in - s c y g a v p l r i w; do nat_one 60 "$u" ${a#-} | cut -f1-4 > "$nw/regs-$a.ev"; done
+  arbace_tool -m arbace.kernel.native emit "$u" "$nw/regs.img" --isa $isa > /dev/null || return 1
+  for m in off block loop; do
+    r=$(arbace_tool -m arbace.kernel.native emit "$u" "$nw/regs-$m.img" --isa $isa --regs $m) || return 1
+    if [ $m = off ]; then cmp -s "$nw/regs.img" "$nw/regs-off.img"; regs_say $? "off: the image without the switch"; continue; fi
+    d=
+    for a in - s c y g a v p l r i w; do
+      [ "$(nat_one 60 --native "$nw/regs-$m.img" --native-report "$nw/regs-$m-$a.report" "$u" ${a#-} | cut -f1-4)" = "$(cat "$nw/regs-$a.ev")" ] || d="$d $a"
+    done
+    [ -z "$d" ] && ! awk -F'\t' '$3 != "native"' "$nw/regs-$m--.report" | grep -q .
+    regs_say $? "$m: every unit native and every letter as the evaluator${d:+ but$d}: ${r#*native: }"
+  done
+  # the other ISA's images decoded here, their polls checked: their runs are their host's
+  for m in block loop; do
+    x=$( [ $isa = amd64 ] && echo arm64 || echo amd64 )
+    arbace_tool -m arbace.kernel.native emit "$u" "$nw/regs-$m.$x.img" --isa $x --regs $m > /dev/null || return 1
+    r=$("$flat_exe" --native-check "$nw/regs-$m.$x.img" 2>&1 | tail -1); grep -q ' 0 refused' <<< "$r"; regs_say $? "$m, $x decoded: ${r#*: }"
+  done
+  r=$(awk -F'\t' '$2 == "yields" { print $4 }' "$nw/regs-loop-y.report"); grep -q '[1-9][0-9]* yields' <<< "$r"; regs_say $? "loop: yields' loop yields and goes on: $r"
+  r=$(awk -F'\t' '$2 == "slow" { print $4 }' "$nw/regs-loop-s.report"); grep -q '[1-9][0-9]* steps' <<< "$r"; regs_say $? "loop: slow's loop takes its steps: $r"
+  while read -r x a; do
+    arbace_tool -m arbace.kernel.native emit "$u" "$nw/regs-mutant.img" --isa $isa --regs loop --regs-$x > /dev/null || return 1
+    want=$(cat "$nw/regs-$a.ev"); r=$(nat_one 20 --native "$nw/regs-mutant.img" "$u" $a | cut -f1-4)
+    [ "$r" != "$want" ]; regs_say $? "control $x: ${a}'s status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$want")"
+  done <<< "$regs_mutants"
+  awk '$1 == "x" && $3 == "yield" && $2 > 2 { $5 = 0 } { print }' "$nw/regs-loop.img" > "$nw/regs-resume.img"
+  r=$("$flat_exe" --native-check "$nw/regs-resume.img" 2>&1 | grep -m1 -o 'is no load of a slot'); [ -n "$r" ]; regs_say $? "control resume: a yield resuming at its function's start refused: ${r:-taken}"
+}
