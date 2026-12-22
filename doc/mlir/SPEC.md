@@ -179,25 +179,34 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   sees the aliases' values), not in the forms. Proposed by the author, not ruled: the scope as a dynamic binding rather than an
   argument through every check (the checks' signatures unchanged); the judge's PRINT differences of `emitc.load : !w` and
   `async.runtime.store : !v` are the judge's substitution, not the reader's (MLIR prints the alias where the forms keep it).
-- A custom form's trailing function type through an alias (after-tag 218; proposed, not ruled): llvm.alloca, tosa.while_loop,
+- A custom form's trailing function type through an alias (after-tag 218; proposed, not ruled; MLIR's sources read, not an
+  oracle's answer): llvm.alloca, tosa.while_loop,
   tosa.cond_if and the ops of parseWithEnumHandling (tosa.argmax), test.pretty_printed_region's `start` form and generic tail
   and toy's binary ops read since task 876 (ops/common's `fn-type?`, `fn-inputs` and `fn-results` through `lex/seen`), as the
   format's `functional-type`, spirv's one-result ops in parentheses, emitc.expression, scf.while, transform's
   MultitileSizesTypes and func.call_indirect did before (bounds_test's rows "218 C" and "218 R"). The op's form holds the
   operand and result types its parse takes from the function type (getInputs, getResults: MLIR's OperationState holds no
   function type), not the alias; the alias is the layer's spelling (§6), so the text prints back byte for byte. MLIR's
-  printer keeps no alias of the text (its aliases are the dialects' getAlias, and BuiltinDialect.cpp gives a function type
-  none): by AllocaOp::print, mlir-opt prints `llvm.alloca %arg0 x i32 : (i32) -> !llvm.ptr` (read from the source, not run
-  on the VM), as the canonical print does. Holding `(type-alias
-  "q")` as the op's `:type`, as the generic form does, would need the ports of toy's printBinaryOp and spirv's
+  printer keeps no alias of the text (its aliases are the dialects' getAlias, and BuiltinDialect.cpp:61-69 gives one only to
+  a tuple of more than 16 types): by AllocaOp::print (LLVMDialect.cpp:391-407, building `FunctionType::get` from the operand's
+  and the result's types), mlir-opt prints `llvm.alloca %arg0 x i32 : (i32) -> !llvm.ptr`, as the canonical print does. Holding
+  `(type-alias "q")` as the op's `:type`, as the generic form does, would need the ports of toy's printBinaryOp and spirv's
   printOneResultOp to print otherwise than MLIR's (`!q` for their one type, the parenthesized form); the author recommends
-  against it.
+  against it. The sources cited are LLVM 23.1.5's (`mlir/`, the pinned extraction); no mlir-opt ran (MLS18 (b)). The
+  bundle of after-tag 218's 15 probes for the by-hand oracle (doc/mlir/ORACLE.md; `mlir-oracle-bundle-218.tar.xz`, SHA-256
+  `ff40aaac831d83bb8673af647489e91f03ed641ed6b7f0de5ec7e80b636dce40`, the cases' expectations in its README) is not run
+  yet: this note and the next stand on the sources until its results, the pin winning where 23.1.7 differs (class
+  `:version-23.1.7`). Open for that run: whether Homebrew's mlir-opt registers the test dialect (mlir/test/lib), which the
+  probes of test.pretty_printed_region need.
 - An attribute or a type the form keeps as an alias is printed as written where MLIR's printer writes a value taken from it
-  (after-tag 218; proposed, not ruled): spirv.GlobalVariable's `built_in(#q)` (MLIR writes the string's value) and a quant
-  type's storage `!q` (MLIR writes `i8`, from the width), as the generic print writes them; else the round trip's canonical
-  print reads again to another form. Where MLIR's printer leaves out a default seen through its alias (task 876's
-  genNonDefaultValueCheck), the round trip's judge takes the alias as the default (format's `drop-elided-defaults`, DECISION
-  633-D2). bounds_test's `:plain` rows pass the round trip (bin/repr-mlir roundtrip's judge) at 1 and 1,000 links.
+  (after-tag 218; proposed, not ruled; MLIR's sources read, not an oracle's answer, pending the bundle above):
+  spirv.GlobalVariable's `built_in(#q)` (MLIR writes the string's value: SPIRVOps.cpp:133-154, printVariableDecorations, and
+  SPIRVParsingUtils.cpp:42-48 parses a string attribute there, an alias too) and a quant type's storage `!q` (MLIR writes
+  `i8`, from the width: Quant/IR/TypeParser.cpp:558-563, printStorageType; its parseStorageType takes any type, :28), as the
+  generic print writes them; else the round trip's canonical print reads again to another form. Where MLIR's printer leaves
+  out a default seen through its alias (task 876's genNonDefaultValueCheck, OpFormatGen.cpp:1987, comparing the attribute's
+  value), the round trip's judge takes the alias as the default (format's `drop-elided-defaults`, DECISION 633-D2).
+  bounds_test's `:plain` rows pass the round trip (bin/repr-mlir roundtrip's judge) at 1 and 1,000 links.
 - One expansion for every walk (after-tag 194, 219, 220; proposed, not ruled): `lex/expand-aliases` expands each alias once a call
   and shares it, counts the levels inside the aliases' expansions and refuses past `lex/*max-nest*` by name
   (`{:mlir/refused :nest}`), a memo's hit charged its height. names/canon keeps its own walk, its expansions memoized in the
