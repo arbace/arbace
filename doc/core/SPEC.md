@@ -25212,6 +25212,11 @@ world's own form (§36.2's table, a column a world), and keeps two refused: `cst
 value crosses exactly or not at all: what the receiver cannot hold is the trap, at the lift or at the lower, never a rounding.
 Its rows are `trio`'s (§36.13), a family of types a function of JavaScript's (`js_rows_NAME`) and Scheme's calls after it.
 
+**Haskell** (§36.25, cr8-hs-1222, merged after) is the managed world whose new types are not crossed yet: its edge takes none of
+them (`Maybe`, `Either` and a lone `Char` refused by name as the side is compiled, the others without an instance), and the check
+refuses each wherever a Haskell world is a side of a call (`world-forms`' `:haskell`: `u64`, `f32`, `char`, an option, a result,
+an enum, a record, several results, a handle inside a list or a tuple), so §36.2's table has no Haskell column.
+
 **Scalars** (CR8-T1 to CR8-T3). Each has an interface value of its own: a `u64` a uint64, an `f32` a float32, a `char` a rune that
 is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world shares).
 
@@ -25280,7 +25285,8 @@ handle of a resource the callee does not live with are refused by the check.
   (`drop_R`), as for one at the top.
 - **Not built**: a handle inside a function's type: a function type's adapter is the type's (§36.2), whose worlds are known only
   when it is called, so where a handle's resource lives is not the adapter's to know (CR8-T11).
-- **The dialect `bound`** is at version 7: `bound.handle`'s `:op` has `:each` and `:keep` (test/core/bound.edn).
+- **The dialect `bound`** is at version 8 (7 is shared-place-1222's `bound.shared`): `bound.handle`'s `:op` has `:each` and `:keep`,
+  and `bound.world` says a Haskell side's `:modules` (§36.25) (test/core/bound.edn).
 
 **Python's column** (CR8-T12 to CR8-T18; §36.2's table). Python's world (§36.16) takes every type above in Python's own form, by
 §36.16's three rules: the lift runs no code of Python's (no `__index__`, `__float__`, `__eq__`, `__hash__`, `__iter__`,
@@ -25942,7 +25948,7 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
 - **The kernel** (`arbace.kernel.bound`): a side of several modules, a unit each (`{:crop :haskell :unit "quintet/Quintet"}`), judged by
   CR11's Haskell; `bin/core-kernel bound-hs` dumps the side again (the oracle tier). Its `bound.world` has `:modules`, the side's
   modules in load order, the one that gives its names out last, and a directory as `:side` and `:dump`; the dialect's table
-  (`test/core/bound.edn`) does not say so yet, as cr8-types-1222 raises its version at the same time.
+  (`test/core/bound.edn`) says so since version 8, cr8-types-1222's.
 - **The program**: `quintet.core`, 8 units, 1.9 MB of text, most of it Haskell's two modules at `-O0`. 102 rows. Its texts were first
   seen in a run and then derived by hand from the sources, each with its cause: not written before it, as quartet's were.
 - `bin/core-kernel bound-sample quintet`: both runs `quintet.expect`'s, nothing on the standard error, status 3, refused `error escape
