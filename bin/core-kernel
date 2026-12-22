@@ -212,7 +212,7 @@
 #                                         (passes mutants) caught
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates|depth]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -245,7 +245,9 @@
 #                                         emission's store (§28.4: --only store runs its rows alone); the
 #                                         register allocator (§30: --only regs, its rows run there alone; CORE_KERNEL_REGS
 #                                         off|block|loop is the switch's default for every emission); the
-#                                         depth of calls (§33: native-depth past MaxDepth, --only depth); the
+#                                         depth of calls (§33: native-depth past MaxDepth, --only depth); amd64's
+#                                         temporaries and arm64's far float slots (§35.11: native-temps, native-far.c
+#                                         built here, --only temps, --only far); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -520,7 +522,7 @@
 #                                         python_run_own.py and probe (python-run-own.txt, its control own-off), the controls of
 #                                         test/core/kernel/python-run-controls.txt, the CR11-P13 probe (python_p4.ir), the speed
 #                                         program python_run_speed.py (CR11-16's factor 3)
-#        bin/core-kernel mlir-flat census [OUT [--record]] | attrs | run LIST [ci|native] | sample
+#        bin/core-kernel mlir-flat census [OUT [--record]] | attrs | run LIST [ci|native] | sample | emit LIST [ISA ...] | emit-sample
 #                                         MLIR's standard dialects lowered to the flat dialect and run (SPEC.md §35,
 #                                         bin/lib/core/mlir-flat, its header), judged by mliri's recorded verdicts
 #        bin/core-kernel haskell-sample [--judged N]
@@ -1381,11 +1383,12 @@ nat_store_rows() {
 }
 
 # nat_temps_rows DIR NW ISA: amd64's six temporaries (mlir-native-1222, SPEC.md §35.11; native-sample --only temps runs these alone):
-# native-temps.core, a call of a long double argument on the right side of || and of &&, nested two deep and as a branch's
-# condition, emitted for amd64 and arm64 in each register mode (off, block, loop) with no function refused and each image passing
+# native-temps.core, a call of a long double argument on the right side of || and of &&, nested two deep, as a branch's
+# condition, and with the and/or's value used after it (ar, arg, chain: a temporary owned twice, the review's mutant MA1, gives a
+# wrong value or a register allocated twice), emitted for amd64 and arm64 in each register mode (off, block, loop) with no function refused and each image passing
 # the loader's check (flatrun --native-check, either ISA's on any host); each mode's image of
 # the host's ISA run natively, as the evaluator, whose run is native-temps.out's; the control: emit --andor-hold (the allocator
-# off) must refuse the five functions on amd64. Sets nat_temps_n and nat_temps_bad.
+# off) must refuse the eight functions on amd64. Sets nat_temps_n and nat_temps_bad.
 nat_temps_rows() {
   local dir=$1 nw=$2 isa=$3 core=$1/native-temps.core m i r ck ev nat want
   nat_temps_n=0; nat_temps_bad=0
@@ -1408,8 +1411,50 @@ nat_temps_rows() {
   done
   arbace_tool -m arbace.kernel.native emit "$core" "$nw/temps-hold.img" --isa amd64 --regs off --andor-hold > /dev/null || return 1
   r=$(awk -F'\t' '$3 == "refused" { print $2 }' "$nw/temps-hold.img.tsv" | sort | paste -sd,); nat_temps_n=$((nat_temps_n + 1))
-  if [ "$r" = cond,deep,deep2,land,lor ]; then echo "   ok   control andor-hold: amd64 refuses $r ($(awk -F'\t' '$3 == "refused" { print $4; exit }' "$nw/temps-hold.img.tsv"))"
-  else echo "   FAIL control andor-hold: amd64 refuses '$r', not cond, deep, deep2, land and lor"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+  if [ "$r" = ar,arg,chain,cond,deep,deep2,land,lor ]; then echo "   ok   control andor-hold: amd64 refuses $r ($(awk -F'\t' '$3 == "refused" { print $4; exit }' "$nw/temps-hold.img.tsv"))"
+  else echo "   FAIL control andor-hold: amd64 refuses '$r', not ar, arg, chain, cond, deep, deep2, land and lor"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+}
+
+# nat_far_rows DIR NW ISA: arm64's far float slots (mlir-native-1222, SPEC.md §35.11, the review's F2-F4; native-sample --only far
+# runs these alone): native-far.c, built here without musl (CI_NO_MUSL=1 bin/ci nodes, then arbace.kernel.cstruct/flat-text: its
+# unit of some 6.7 MB is not kept in git), its functions of some 4400 double locals: its evaluator's run against native-far.out
+# (status 0); emitted for amd64 and arm64 in each register mode with no function refused and each image passing the loader's
+# check, arm64's reaching far slots (add x16, x17, x16; tern's conditional yields copied far to far with the allocator off: x17
+# kept between two far slots); each mode's image of the host run natively as the evaluator (a far slot reached wrongly faults or
+# changes a value: the review's MF1, MF2, MF3); the control: emit --fslot-near (arm64, off) must refuse exactly big (at a
+# core.call) and tern (at its scf.if), "a float slot too far". Sets nat_far_n and nat_far_bad.
+nat_far_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$2/native-far.core m i r ck ev nat want far
+  nat_far_n=1; nat_far_bad=0
+  mkdir -p "$nw/far" && cp "$dir/native-far.c" "$nw/far/"
+  if ! (cd "$nw/far" && CI_NO_MUSL=1 "$root/bin/ci" nodes native-far.c -o "$nw/native-far.nodes") > "$nw/far/nodes.log" 2>&1 ||
+     ! arbace_tool -e "(spit \"$core\" ((requiring-resolve 'arbace.kernel.cstruct/flat-text) (slurp \"$nw/native-far.nodes\") \"native-far\"))" > "$nw/far/core.log" 2>&1; then
+    echo "   FAIL far: native-far.c not built: $(tail -1 "$nw/far/nodes.log") $(tail -1 "$nw/far/core.log")"; nat_far_bad=1; return 0
+  fi
+  want="0"$'\t'"$(sha256sum < "$dir/native-far.out" | cut -d' ' -f1)"$'\t'"$(wc -c < "$dir/native-far.out")"$'\t'
+  ev=$(nat_one 120 "$core" | cut -f1-4)
+  if [ "$ev" = "$want" ]; then echo "   ok   far: the evaluator's run native-far.out's, status 0"
+  else echo "   FAIL far: the evaluator $(tr '\t' ' ' <<< "$ev"); native-far.out's status 0, $(wc -c < "$dir/native-far.out") bytes"; nat_far_bad=$((nat_far_bad + 1)); fi
+  for m in off block loop; do
+    for i in amd64 arm64; do
+      arbace_tool -m arbace.kernel.native emit "$core" "$nw/far-$i-$m.img" --isa $i --regs $m > /dev/null || return 1
+      r=$(awk -F'\t' '$3 == "refused" { print $2 ": " $4 }' "$nw/far-$i-$m.img.tsv"); nat_far_n=$((nat_far_n + 1))
+      ck=$("$flat_exe" --native-check "$nw/far-$i-$m.img" 2>&1 | tail -1)
+      far=$(grep -c 'add (reg x16) (reg x17) (reg x16)' "$nw/far-$i-$m.img")
+      if [ -z "$r" ] && grep -q ' passed, 0 refused;' <<< "$ck" && { [ $i = amd64 ] || [ "$far" -gt 0 ]; }; then
+        echo "   ok   far $i $m: $(awk -F'\t' '$3 == "native"' "$nw/far-$i-$m.img.tsv" | wc -l) functions native, none refused, the loader's check $(sed 's/;.*//' <<< "$ck")$([ $i = arm64 ] && echo ", $far far accesses")"
+      else echo "   FAIL far $i $m: refused $(tr '\n' ';' <<< "$r" | cut -c1-300); $ck; $far far accesses"; nat_far_bad=$((nat_far_bad + 1)); fi
+    done
+    nat=$(nat_one 120 --native "$nw/far-$isa-$m.img" "$core" | cut -f1-4); nat_far_n=$((nat_far_n + 1))
+    if [ "$nat" = "$ev" ]; then echo "   ok   far run $isa $m: native as the evaluator"
+    else echo "   FAIL far run $isa $m: native $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev")"; nat_far_bad=$((nat_far_bad + 1)); fi
+    rm -f "$nw"/far-*-$m.img
+  done
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/far-near.img" --isa arm64 --regs off --fslot-near > /dev/null || return 1
+  r=$(awk -F'\t' '$3 == "refused" { print $2 ": " $4 }' "$nw/far-near.img.tsv" | sort | paste -sd';' | sed 's/;/; /g'); nat_far_n=$((nat_far_n + 1))
+  if [ "$r" = "big: core.call: a float slot too far; tern: scf.if: a float slot too far" ]; then echo "   ok   control fslot-near: arm64 refuses $r"
+  else echo "   FAIL control fslot-near: arm64 refuses '$r', not big and tern, a float slot too far"; nat_far_bad=$((nat_far_bad + 1)); fi
+  rm -f "$nw/far-near.img" "$core" "$nw/native-far.nodes"
 }
 
 # nat_depth_rows DIR NW ISA: the depth of calls (cr12-depth-1222, doc/core/BACKEND-PILOT.md §33; native-sample --only depth runs
@@ -1538,8 +1583,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = templates ] || [ "$only" = depth ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|templates|depth" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates|depth]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -1554,11 +1599,15 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad
   . "$root/bin/lib/core/regs"
   if [ "$only" = depth ]; then
     nat_depth_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the depth of calls alone: $nat_depth_n judged, $nat_depth_bad failed"; [ $nat_depth_bad = 0 ]; return
+  fi
+  if [ "$only" = far ]; then
+    nat_far_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the far float slots alone: $nat_far_n judged, $nat_far_bad failed"; [ $nat_far_bad = 0 ]; return
   fi
   if [ "$only" = temps ]; then
     nat_temps_rows "$dir" "$nw" $isa || return 1
@@ -2279,6 +2328,9 @@ EOF9
   # amd64's six temporaries (mlir-native-1222, SPEC.md §35.11)
   nat_temps_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_temps_n)); bad=$((bad + nat_temps_bad))
+  # arm64's far float slots (mlir-native-1222, SPEC.md §35.11)
+  nat_far_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_far_n)); bad=$((bad + nat_far_bad))
   # the depth of calls (cr12-depth-1222, §33)
   nat_depth_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_depth_n)); bad=$((bad + nat_depth_bad))
