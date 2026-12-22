@@ -53,11 +53,19 @@
 ;; a chain across the two worlds: no tail call
 (define scm_down (lambda (n) (if ((primitive =) n 0) 0 ((primitive +) ((primitive js_down) ((primitive -) n 1)) 1))))
 
+;; for the control other-agent (tools/boundrun): an import with an effect, a count of its calls
+(define bumps 0)
+(define scm_bump (lambda () (set! bumps ((primitive +) bumps 1)) bumps))
+(define scm_bumps (lambda () bumps))
+
 ;; for the control exit-through-js (tools/boundrun): Scheme's exit inside a callback under JavaScript's frames, carried through them
 (define scm_exit_via_js (lambda () ((primitive js_apply) (lambda (x) ((primitive exit) x)) 7)))
 
 ;; the rows: JavaScript's
 ((primitive js_main))
+
+;; a function of JavaScript's with a default parameter (its :length 1, its :params 2), imported at two parameters
+(show ((primitive js_times) 4 3))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

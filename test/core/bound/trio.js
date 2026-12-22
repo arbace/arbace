@@ -26,6 +26,7 @@ function thrownName(f) { try { f(); return "nothing"; } catch (e) { return e.nam
 
 // the others' imports from JavaScript
 function js_square(x) { return x * x; }
+function js_times(x, k = 10) { return x * k; }
 function js_inc(x) { if (x < 0) throw new RangeError("negative " + x); return x + 1; }
 function js_apply(f, x) { return f(x); }
 function js_map(f, l) { return l.map(x => f(x)); }
@@ -33,10 +34,16 @@ function js_down(n) { return n === 0 ? 0 : scm_down(n - 1) + 1; }
 let kept = null;
 function js_hold_tally(t) { kept = t; scm_tally_add(t, 1); throw new Error("after one"); }
 function js_rethrow(f) { try { return f(0); } catch (e) { throw e; } }
+// for the control exit-through-js (tools/boundrun): the depth a recursion reaches before jsi's RangeError
+function js_depth() { let n = 0; const r = () => { n++; r(); }; try { r(); } catch (e) { } return n; }
 // for the collector's control (tools/boundrun): a closure of JavaScript's and one of OCaml's that hold each other
 function js_make_cycle() { let other = null; const mine = x => x === 0 ? 0 : other(x - 1); other = ml_wrap(mine); return mine; }
 
 function js_main() {
+  // jobs (CR8-J9, ECMA-262 §9.5): each runs to its end before the next, though job A calls into Scheme, which calls JavaScript
+  Promise.resolve().then(() => { scm_show("job A1"); scm_show("job A: scm_call_js(2) = " + caught(() => scm_call_js(2))); scm_show("job A2"); });
+  Promise.resolve().then(() => scm_show("job B"));
+
   // values: copies, each side's encoding (CR8-J1 to CR8-J6)
   show(ml_join(", ", ["a", "λ", ""]));
   show(scm_scale(3, [["x", 1], ["é", -2]]));
@@ -45,6 +52,10 @@ function js_main() {
   show(ml_succ(2 ** 53 - 2));
   show(caught(() => ml_succ(1.5)));
   show(caught(() => ml_succ(2 ** 53)));
+  show(caught(() => ml_succ(2 ** 53 - 1)));
+  show(ml_succ(-(2 ** 53 - 1)));
+  show(caught(() => ml_succ(-(2 ** 53))));
+  show(caught(() => ml_adder(-(2 ** 53 - 1))(-1)));
   show(caught(() => ml_big()));
   show(caught(() => ml_succ(undefined)));
   show(caught(() => ml_succ(null)));
@@ -54,6 +65,9 @@ function js_main() {
   show(ml_echo("a\uD800b") === "a\uD800b");
   show(Array.from(ml_twice_bytes(new Uint8Array([1, 255]))));
   show(caught(() => ml_sum([1, , 3])));
+  const sparse = [];
+  sparse.length = 2 ** 32 - 1;
+  show(caught(() => ml_sum(sparse)));
   const g = [1];
   Object.defineProperty(g, 1, { get() { return 2; }, enumerable: true, configurable: true });
   show(caught(() => ml_sum(g)));
@@ -89,6 +103,8 @@ function js_main() {
   show(ml_apply(async x => x + 1, 1));
   show(caught(() => ml_apply(async x => { throw new TypeError("late"); }, 1)));
   show(caught(() => ml_apply(async x => { await null; return x; }, 1)));
+  show([...(function* () { yield ml_succ(1); yield scm_call_js(3); })()]);
+  (async () => { await null; scm_show("an async body after its await: ml_succ(1) = " + ml_succ(1)); })();
   Promise.resolve(7).then(v => scm_show("a job of js's after the outermost call returned: " + v));
 
   // errors (CR8-J8)
@@ -104,6 +120,7 @@ function js_main() {
   // a borrow of Scheme's held by a callback when an error passes: dead after
   show(scm_lend());
   show(caught(() => scm_tally_add(kept, 5)));
+  show(caught(() => scm_tally_add(Object.create(Object.getPrototypeOf(kept)), 5)));
 
   // control: an escape of Scheme's through JavaScript's frames refused; the depth limit through JavaScript
   show(caught(() => scm_escape()));

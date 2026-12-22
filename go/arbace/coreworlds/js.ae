@@ -150,11 +150,19 @@ read without running code.\n"
       (corebound/Wrong op "the world %s defines no %s" (.-name w) name))
     v))
 
+(go/method Script "Script runs f, a host's entry into JavaScript (a script's evaluation), as a call in flight: no call into
+JavaScript that f makes drains the job queue; the host drains it after the script, as jsi's does.\n"
+  [^{:tag (* JS)} w ^{:tag (func [])} f]
+  (set! (.-calls w) (+ (.-calls w) 1))
+  (defer ((fn [] (set! (.-calls w) (- (.-calls w) 1)))))
+  (f))
+
 (go/method Call "Call calls the JavaScript function f for the call e, this undefined (CR8-J7): a value it throws is the call's error,
 itself (CR8-J8); a Promise it returns read once, fulfilled its value, rejected its reason the error, pending the trap (CR8-J9);
 another world's panic carried through its frames raised again, the agent's frames and depth restored by rt.Protect (CR8-J10).
-When it is the outermost call into JavaScript, the job queue runs after it, on an empty stack: a job's throw is the call's error
-when the call had none (CR8-J9).\n"
+When it is the outermost entry into JavaScript, the job queue runs after it, on JavaScript's empty stack: a job's throw is the
+call's error when the call had none (CR8-J9). The drain is itself an entry, as a host's script is (Script): a call into
+JavaScript made by a job, or by the script, never drains the queue, so each job runs to its end before the next (ECMA-262 §9.5).\n"
   [^{:tag (* JS)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
   (let [ag (.-Ag w)
         xs (make (slice rt/Value) (len args))
@@ -178,7 +186,9 @@ when the call had none (CR8-J9).\n"
             (case ["rejected"] (set! t (.thrown w v)))
             (default (set! pending true))))))
     (when (== (.-calls w) 0)
+      (set! (.-calls w) 1)
       (let [o (.RunJobs ag nil)]
+        (set! (.-calls w) 0)
         (when (!= (.-Abort o) nil)
           (.Resume w)
           (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason (.-Abort o))))))
@@ -273,14 +283,15 @@ in int64's range; the type's own range is the caller's check.\n"
   (return nil))
 
 (go/method elems "elems is the Array a's elements lifted at t's (a list's one type, a tuple's each), read without running code: a
-hole, an accessor, or an array already on the lift's path (a cycle) the trap (CR8-J3).\n"
+hole, an accessor, or an array already on the lift's path (a cycle) the trap (CR8-J3). Its elements grow as they are read, never
+allocated by the array's length first: a sparse array of length 2^32 - 1 is the hole trap at 0, not a length-sized allocation.\n"
   ^{:tag (slice any)} [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^{:tag (* rt/Array)} a]
   (when (aget (.-active w) a)
     (corebound/Wrong op "%s's array holds itself (a cycle): no %s" (.-name w) (.-Text t)))
   (aset (.-active w) a true)
   (defer (delete (.-active w) a))
   (let [n (conv int (.Length a))
-        out (make (slice any) n)]
+        out (make (slice any) 0 (min n 64))]
     (for [i 0] (< i n) (inc! i)
       (let [(values d ok) (.GetOwnProperty a (.-Ag w) (rt/IndexKey (conv uint32 i)))
             et (aget (.-A t) 0)]
@@ -290,7 +301,7 @@ hole, an accessor, or an array already on the lift's path (a cycle) the trap (CR
           (corebound/Wrong op "%s's array has a hole at %d: no %s" (.-name w) i (.-Text t)))
         (when (== (bit-and (.-Fields d) rt/HasValue) 0)
           (corebound/Wrong op "%s's array has an accessor at %d: no %s" (.-name w) i (.-Text t)))
-        (aset out i (.Lift w op et (.-Value d)))))
+        (set! out (append out (.Lift w op et (.-Value d))))))
     out))
 
 (go/method Lower ^any [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^any x]
@@ -397,6 +408,14 @@ a control as \\uXXXX.\n"
       (set! cut (- cut 1)))
     (+ (subslice x 0 cut) " ...")))
 
+(go/method isHandle "isHandle is whether the object x is a handle the world made: its prototype the world's, a corebound.Handle in
+its internal slot; an object of that prototype without one is no handle (a forgery).\n"
+  ^bool [^{:tag (* JS)} w ^rt/Object x]
+  (when [o (rt/OrdinaryOf x)] (and (!= o nil) (== (.GetPrototypeOf o (.-Ag w)) (.-handleProto w)))
+    (let [(values _ ok) (assert corebound/Handle (.-Data o))]
+      (return ok)))
+  (return false))
+
 (go/method textOf "textOf is v's text for a trap's message: an array's elements (a cycle <cycle>, a hole <hole>, an accessor
 <accessor>), read without running code, cut at TextBound bytes (CR8-J3).\n"
   ^string [^{:tag (* JS)} w ^any v]
@@ -442,7 +461,7 @@ a control as \\uXXXX.\n"
               (when [(values s ok2) (assert (* rt/String) n)] (and ok2 (> (.Len s) 0))
                 (.WriteString b " ")
                 (.WriteString b (quoteUnits (.Units s) false)))))
-        (== (.GetPrototypeOf x (.-Ag w)) (.-handleProto w)) (.WriteString b "a handle")
+        (.isHandle w x) (.WriteString b "a handle")
         :else
         (if [(values _ ok) (.ownData w x (rt/KeyOf "message"))] ok
           (.WriteString b (.messageOf w x))
