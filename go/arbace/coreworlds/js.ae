@@ -8,9 +8,9 @@
 
 (go/type JS "JS is a JavaScript world: one agent of jsi's, its one thread (§36.8), and its main realm, whose global object holds the
 imports and ForeignError; pending is another world's panic carried through JavaScript's frames as jsi's abort (CR8-J10); active
-the arrays a lift is reading (CR8-J3).\n"
+the arrays a lift is reading (CR8-J3); calls the calls into JavaScript in flight (the job queue runs when the outermost returns).\n"
   (struct ^string name ^{:tag (* rt/Agent)} Ag ^{:tag (* rt/Realm)} Realm ^{:tag (* corebound/Join)} j
-          ^rt/Object foreignProto ^rt/Object handleProto ^any pending ^{:tag (map rt/Object bool)} active))
+          ^rt/Object foreignProto ^rt/Object handleProto ^any pending ^{:tag (map rt/Object bool)} active ^int calls))
 
 (go/func NewJS "NewJS is the JavaScript world name over the agent ag and its realm r: ForeignError defined on r's global object, a
 built-in function whose instances the boundary alone makes, their prototype inheriting Error.prototype (CR8-J8).\n"
@@ -152,24 +152,42 @@ read without running code.\n"
 
 (go/method Call "Call calls the JavaScript function f for the call e, this undefined (CR8-J7): a value it throws is the call's error,
 itself (CR8-J8); a Promise it returns read once, fulfilled its value, rejected its reason the error, pending the trap (CR8-J9);
-another world's panic carried through its frames raised again, the agent's frames and depth restored by rt.Protect (CR8-J10).\n"
+another world's panic carried through its frames raised again, the agent's frames and depth restored by rt.Protect (CR8-J10).
+When it is the outermost call into JavaScript, the job queue runs after it, on an empty stack: a job's throw is the call's error
+when the call had none (CR8-J9).\n"
   [^{:tag (* JS)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
   (let [ag (.-Ag w)
         xs (make (slice rt/Value) (len args))
-        ^rt/Value res nil]
+        ^rt/Value res nil
+        ^{:tag (* corebound/Thrown)} t nil
+        pending false]
     (range [i a args]
       (aset xs i a))
-    (when [ab (rt/Protect ag (fn [] (set! res (rt/Call ag f (lit rt/Undefined) xs))))] (!= ab nil)
-      (.Resume w)
-      (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason ab)))))
-    (when (.Abrupt ag)
-      (return nil (.thrown w (.Catch ag))))
-    (when [(values p ok) (rt/IsPromise res)] ok
-      (let [(values st v) (.PromiseState p)]
-        (switch st
-          (case ["fulfilled"] (return v nil))
-          (case ["rejected"] (return nil (.thrown w v))))
-        (corebound/Wrong "bound.foreign-call" "a pending Promise of %s's: the rest of the async function would run after the call returned" (.-name w))))
+    (set! (.-calls w) (+ (.-calls w) 1))
+    (let [ab (rt/Protect ag (fn [] (set! res (rt/Call ag f (lit rt/Undefined) xs))))]
+      (set! (.-calls w) (- (.-calls w) 1))
+      (when (!= ab nil)
+        (.Resume w)
+        (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason ab))))))
+    (if (.Abrupt ag)
+      (set! t (.thrown w (.Catch ag)))
+      (when [(values p ok) (rt/IsPromise res)] ok
+        (let [(values st v) (.PromiseState p)]
+          (switch st
+            (case ["fulfilled"] (set! res v))
+            (case ["rejected"] (set! t (.thrown w v)))
+            (default (set! pending true))))))
+    (when (== (.-calls w) 0)
+      (let [o (.RunJobs ag nil)]
+        (when (!= (.-Abort o) nil)
+          (.Resume w)
+          (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason (.-Abort o))))))
+        (when (and (.-Threw o) (== t nil) (not pending))
+          (set! t (.thrown w (.-Thrown o))))))
+    (when pending
+      (corebound/Wrong "bound.foreign-call" "a pending Promise of %s's: the rest of the async function would run after the call returned" (.-name w)))
+    (when (!= t nil)
+      (return nil t))
     (return res nil)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
