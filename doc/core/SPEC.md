@@ -8061,7 +8061,9 @@ its printer there.
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
   `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786; Haskell's `:full` reads: queue 787).
-- `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
+- `deep-reply` (M5; the row `scheme deep form` until llvm-red-1222): a reply that holds a list 20000 deep, made by the server's control verb:
+  refused with a message naming the value's depth (below). It was read by repr/scheme, whose reader has a bound of 10,000 since queue 829 and, run
+  from the checkout's source on an older stage 0, overflows between 3000 and 4000: the reply then carried the reader's own exception.
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
 writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
@@ -9588,7 +9590,7 @@ alone):
 - **What it would add:** isolation. A list nested 1,000,000 deep read in process ends the process (Go's `fatal error: stack
   overflow`, exit 2, not an exception; 100,000 deep reads in 243 ms); a server's death would be classed `:died`. That is the
   reader's own robustness, for every caller of `read` (the loader first), not an attachment's: after-tag, a nesting bound in
-  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep form`).
+  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep-reply`).
 - **The tables say so** (`arbace.attach/in-process`, `crop!`): `(attach :clojure)`, `(read :clojure ...)`, `read-local`, the
   key (`arbace.attach key clojure`), `attach corpus clojure`, and a server started as `-m arbace.attach.server clojure` (exit
   1 before any hello) are refused by name, `:attach/class :in-process`, the message naming CR10-CL1; `bin/core-kernel attach
