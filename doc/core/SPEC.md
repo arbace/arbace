@@ -25797,9 +25797,10 @@ boundary's executable has none, the review's F5), its frames left to pyi's loop 
 **Left to the evaluator, by name and counted.** A side whose unit the compiler refuses is left whole to its evaluator, its
 refusal printed by the build and named in the run's facts (`scheme refused: MESSAGE: the lowered unit on CR7's evaluator`); there is
 no fallback inside a unit (MC-7 (a)), but Python's, whose module refused is pyi's loop's whole (§32.23) and whose frames a tool
-watches go to the loop, counted. **JavaScript** has no target yet (mc-js-1222, being built on main's host): its side stays the
-core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output; when that target lands, JavaScript's
-side joins by the same entry (CR8-C1 (a)), its functions counted as the others'. **C** stays the core run's flat unit on CR3's evaluator (the flat
+watches go to the loop, counted. **JavaScript** had no target when this was written (mc-js-1222, then being built on main's host):
+its side stayed the core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output. That target
+landed (`arbace.kernel.managedc.js`, §32.40), and mc-bound-js-1222 joins JavaScript's side by the same entry (CR8-C1 (a)), its
+functions counted as the others' (§36.28). **C** stays the core run's flat unit on CR3's evaluator (the flat
 compiler, §12.5, is not this slice's).
 
 **The build.** `bin/core-kernel bound-build --compiled`: the core run's build first (`--ensure`), then for each program each
@@ -25863,8 +25864,10 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
 **DECISION CR8-C4: a side the compiler refuses.**
 - (a) Left whole to its evaluator, named by the build and in the run's facts, and the judge fails the row unless the record says so.
 - (b) The build fails.
-- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side is
-  left so until its target (mc-js-1222) lands, then joins by CR8-C1 (a).
+- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side was
+  left so until its target (mc-js-1222) landed. Status (mc-bound-js-1222, §36.28): it has joined by CR8-C1 (a), compiled in
+  `trio` and `quartet`, and (a) holds for it too: a JavaScript side `managedc.js` refuses is left to corejs's evaluator, named and
+  counted `count js 0 0 ELSEWHERE refused` (the control `refuse-side`, which refuses JavaScript's sides beside Scheme's).
 
 **DECISION CR8-C5: what is counted.**
 - (a) Each function the compiler made (a closure's clause, a Go function of a closure; a Python code object) marks its first
@@ -25985,7 +25988,8 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   counted 0 elsewhere: ELSEWHERE now follows what pyi attached, the control `aot-loop` (PYI_AOT_LOOP=1: `py 0 of 75 compiled, 1
   elsewhere`). The nit: a refused side must be elsewhere at least once, the control `refused-nowhere`. Run: `bound-sample duo trio
   quartet compiled` 17:03:47 to 17:08:21 UTC rc 0, then `compiled` again with the last control 17:08:32 to 17:09:05, rc 0.
-- **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; amd64, not run.
+- **Not built**: JavaScript's side compiled (mc-js-1222; built since by mc-bound-js-1222, §36.28); C's flat unit compiled (§12.5's
+  compiler) in the program; amd64, not run.
 
 ### 36.25 Haskell, the fifth managed world (cr8-hs-1222): the design
 
@@ -26195,6 +26199,103 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
 - **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
   refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
   integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
+
+### 36.28 JavaScript's side compiled (mc-bound-js-1222)
+
+§36.22 left JavaScript's sides of `trio` and `quartet` on corejs's evaluator, since managed-compile had no JavaScript target; it
+has one now (`arbace.kernel.managedc.js`, §32.40, the functions of a unit as Go functions over jsi's frame, registered under jsi's
+key of the unit and attached by jsi when it makes the unit's code). This section joins it to the mixed programs compiled whole, by
+the same entry as the others (CR8-C1 (a)): the machine is jsi's in every mode, so traps, errors, handles and the collector's view
+are §36.13's unchanged (§36.22's argument: a compiled frame is a frame of the same machine; jsi has no root but Go's, so §36.22's
+rule for a target holds). Decisions CR8-J16 to CR8-J19, none ruled.
+
+**The verb.** `arbace.kernel.managedc.js bound ROOT CORE SRC PATH SOURCE`: the side's unit (the program's `:crop :js` unit, its
+header's `:key` jsi's key of SOURCE) as the package PATH (`arbace/boundc/PROGRAM/js`), made by emit's own functions with
+`em/*count*` bound: each function's first piece (a region entered later is no function of its own) begins by setting its flag in
+the package's `Entered`, one a function of the unit, the script's own included; and the package registers the unit only when its
+`Attach` is called (CR8-J16), never in its `init`. A function too large for the compiler (MC-51) is named in a `left` line and runs
+on jsi's machine; a unit the compiler refuses is the verb's status 3, as the other targets' (CR8-C4 (a)). The control
+`refuse-side` refuses every JavaScript side beside Scheme's.
+
+**The build and the run.** `bound-build --compiled` compiles trio's and quartet's JavaScript sides beside their Scheme and OCaml
+sides; the generated `compiled_sides.go` gives each its `Attach` and `Entered`. In the mode `compiled`, `initJS` calls `Attach`
+in the place of corejs's `Register`, so jsi's `NewUnitCode` attaches the compiled bodies (`rt.aotAttachBodies`); a refused side,
+`skip-js` and `fallback-js` take corejs's or jsi's way as in the core and composed runs, and count 1 elsewhere. The facts' line
+`count js RAN TOTAL ELSEWHERE` replaces `count js -`: ELSEWHERE the unit left elsewhere (1) and the functions jsi's machine ran
+(`AOTCounts`' static and dynamic: a function the compiler left, code made at run time).
+
+**The judge** (`bound-sample compiled`): the record `test/core/bound/compiled.edn` gains `:js [RAN TOTAL]` (trio 124 of 132,
+quartet 27 of 27, each function not entered named there); each compiled run is also held to the evaluator's way, the mode core of
+the evaluators' executable, byte for byte (standard output, standard error, status, refused kinds: CR8-J18), beside its
+expectation; `skip-js` is the count's control for JavaScript's side (every row as the expectation's, found by js's count alone);
+`js-evaluator` holds the record against a run whose JavaScript side stayed on corejs's evaluator as the base wrote it (`count js
+-`); the compiler's fault `drop-edge` (an error raised inside a compiled `try` dropped, not taken to its handler; the graph walk's,
+so Python's side has it too) is found by the rows (CR8-J19).
+
+**The values that cross** (§36.19, cr8-types-1222): every row of trio's `js_rows_scalars`, `js_rows_variants`, `js_rows_records`,
+`js_rows_results` and `js_rows_handles` runs through compiled JavaScript: a `u64` as a BigInt (`scm_u64_succ(18446744073709551614n)`,
+`2n ** 62n` at OCaml's edge) and as a Number, `f32`s and `char`s, options (`undefined`, `null`), results (`{tag, val}`, an
+accessor, a prototype's key, a symbol key), enums, records (an own key missing, one too many, an accessor, a class's instance),
+several results as an Array, and handles inside lists, options and records (OCaml's cells handed out, Scheme's tallies lent in a
+list, one kept and dead after). The three accessors those rows hand the lift are functions of the unit never entered (the lift
+reads no accessor, CR8-T8), which the count shows function by function.
+
+### 36.29 Decisions (CR8-J16 to CR8-J19), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J16: when a compiled JavaScript side is registered.**
+- (a) By the package's `Attach`, called by the mode compiled where corejs's `Register` would be: the evaluators' runs and jsi's
+  alone, in either executable, never find it (CR8-C3's concern for Python, met here without a second executable's reason).
+- (b) In the package's `init`, as `managed-js` drivers do: every run of the compiled executable, the core and composed ones too,
+  would attach the compiled bodies (jsi's registry is by the unit's key alone), and a later `Register` would replace them silently.
+- *Recommended: (a).* A unit compiled outside a boundary keeps its `init`.
+
+**DECISION CR8-J17: what is counted of JavaScript's side.**
+- (a) Each function of the unit (each `js.func`, the script's included) marks its first entry in its first piece; TOTAL the unit's
+  functions; ELSEWHERE the unit left elsewhere and the functions jsi's machine ran.
+- (b) Each piece (a region entered later, a wait's resumption) counted: a generator's resumption is no new function.
+- *Recommended: (a).*
+
+**DECISION CR8-J18: the evaluator's way as the reference.**
+- (a) Each compiled run held to its expectation (CR8-C6 (a)) and also to the mode core's run of the evaluators' executable, byte for
+  byte: two runs agreeing judge nothing alone (§36.9, CR8-C6 (b)), but beside the expectation the second says the compiled sides
+  change nothing the evaluator's way prints, the stderr's text and the refused kinds included.
+- (b) The expectation alone, as before.
+- *Recommended: (a)*, one run more a program.
+
+**DECISION CR8-J19: the compiler's fault the rows must find on JavaScript's side.**
+- (a) `drop-edge` (the graph walk's: an error inside a `try` dropped), which the rows' `caught` find wherever a boundary trap meets
+  a compiled `try`. `skip-handler`, the first chosen, does not build for JavaScript's target (its handler's line is jsi's op index,
+  and the mutant writes -1): a fault of the mutant, not of the target, left as it is.
+- (b) A new JavaScript fault of the boundary's own.
+- *Recommended: (a).*
+
+### 36.30 As built (2026-12-22, arm64, stage 0)
+
+- **The verb** compiles trio's JavaScript side whole, 132 functions (none left), and quartet's, 27; `bound-build --compiled` with
+  them, the core build kept: 1 min 44 s at load about 15 (21:12:06 to 21:13:50 UTC, the queue's wait included).
+- **The runs** (`bound-sample cross duo trio quartet quintet compiled`, 2026-12-22 21:27:01 to 21:30:47 UTC, rc 0, 169 checks,
+  none failed): the core and composed runs of every program as before (initJS's evaluator path unchanged); compiled, trio 198
+  lines, status 255, quartet 149 lines, status 3, each its expectation's and the evaluator's way's byte for byte, 0 fallbacks, no
+  handle live; the counts, each the record's: trio Scheme 64 of 68, OCaml 45 of 49, JavaScript 124 of 132; quartet Scheme 37 of
+  39, OCaml 39 of 42, Python 67 of 99, JavaScript 27 of 27; 0 elsewhere everywhere. The runtime's controls on the compiled
+  closures: trio's 9 (`exit-through-js`, `cycle-lift`, `inner-own-unmade`, ... through compiled JavaScript frames), quartet's 14.
+- **trio's 8 functions not entered**, read one by one from the package (`code15` ...): `js_depth` and its arrow `r` (only the
+  runtime's control `exit-through-js` calls them, after the facts are written); `js_make_cycle` and its arrow `mine` (the
+  collector's controls'); the three getters the rows hand the lift (an array's index `1` by `defineProperty`, a result's `get
+  val()`, a record's `get label()`), which the lift refuses without calling (CR8-T8: no code of the sender runs at the lift);
+  `js_tallies_check`, whose one call (`scm_check_tallies`) traps at JavaScript's lower (2^60 past 2^53 − 1) before it is entered.
+  None is a function that ran elsewhere: each would count ELSEWHERE.
+- **The controls, each found**: `skip-js` (trio `js 0 of 132 compiled, 1 elsewhere`, quartet `0 of 27`; rows as the
+  expectation's); `js-evaluator` (the base's facts line `count js -` differs on js's count alone); `drop-edge` (trio's row `caught
+  bound's: bound.import ml_succ: js's 1.5 is no s64` missing, the error taken past its `try`; quartet's rows and two controls);
+  `refuse-side` with JavaScript's sides refused (each program as its expectation, `js the lowered unit on corejs's evaluator (the
+  compiler refused it: ...)`, found by the record), `refused-recorded` with the record's `:js :refused` (trio and quartet pass the
+  judge, their skip-js none). Every earlier control and mutant as in §36.24.
+- **Failing first at bd7133f45**: the base's mode compiled writes `count js -` and `js the lowered unit on corejs's evaluator (no
+  target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
+  `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
+- **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
+  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25); amd64, not run.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
