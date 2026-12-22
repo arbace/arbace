@@ -33,6 +33,12 @@
 (show (caught (lambda () ((primitive ml_map) square '(1 . 2)))))
 (show (caught (lambda () ((primitive ml_kept) 4611686018427387904))))
 (show (caught (lambda () ((primitive ml_kept) 18446744073709551616))))
+;; a cyclic list each way: the trap at the lift, its text with datum labels; a long value's text cut (the review's F1)
+(show (caught (lambda () ((primitive ml_cycle) 1))))
+(define cy ((primitive list) 1 2))
+((primitive set-cdr!) ((primitive cdr) cy) cy)
+(show (caught (lambda () ((primitive ml_map) square cy))))
+(show (caught (lambda () ((primitive ml_kept) ((primitive make-string) 200 #\a)))))
 
 ;; closures both ways, by reference: Scheme's called by OCaml, OCaml's by Scheme, each at home itself again
 (show ((primitive ml_map) square '(1 2 3)))

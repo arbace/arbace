@@ -38,6 +38,8 @@ let rec map f = function [] -> [] | x :: r -> let y = f x in y :: map f r
 let () = register "ml_scale" (fun k l -> rev [] (map (fun (s, n) -> (s ^ "'", n * k)) l))
 let () = register "ml_raw" (fun (n : int) -> if n = 0 then "a\xed\xa0\x80" else "a\xffb")
 let () = register "ml_twice_bytes" (fun (b : string) -> b ^ b)
+(* a cyclic list: no list at the lift, the trap and not a copy that never ends (§36.2; the review's F1) *)
+let () = register "ml_cycle" (fun (n : int) -> let rec cyc = n :: 2 :: cyc in cyc)
 
 (* closures both ways *)
 let () = register "ml_map" (fun (f : int -> int) (l : int list) -> map f l)

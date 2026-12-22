@@ -17245,7 +17245,10 @@ reach the sender's own object; "copied" that it cannot.
   checked at its lift (malformed: the trap, §20.6's message), Scheme's runes encoded. WTF-8 allows a lone surrogate; Scheme has no
   such character, so the trap is at Scheme's lower, naming it (CR8-B7). OCaml would take it: its strings are bytes. Bytes that are
   no text cross as `bytes`.
-- **A list that is no list.** An improper or a cyclic list is the trap at the lift: a copy of a cycle does not end.
+- **A list that is no list.** An improper or a cyclic list is the trap at the lift: a copy of a cycle does not end. Each world
+  finds the cycle by a slow pointer at half the pace (Scheme's `scm.ListSlice`, OCaml's list lift), and a trap's message writes a
+  Scheme value with R7RS's datum labels (`#0=(1 2 . #0#)`), cut at 160 bytes (`coreworlds.TextBound`), so that no value, cyclic
+  or long, makes a message that does not end (the review of cr8-managed-1222, F1).
 - **A function crosses by reference and is a function there.** The receiver gets a value of its own function representation whose
   body calls home through the adapter of the type's own signature: arguments and result convert as an import's do. Sent home, the
   very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
@@ -17318,7 +17321,11 @@ A continuation of either machine is its own machine's frames. What it may hold, 
   catch what is no error, and its cleanup code has no way to say "let it pass" (CR8-M16).
 - **A Scheme continuation captured inside a call, invoked after the call returned** (re-entry): **refused** (kind `reentry`). The
   frames it would re-enter are OCaml's Go frames, which are gone: a stack cannot be entered twice. The refusal is raised where the
-  re-entry would happen, by a wind at the call's edge, so it is a condition in the environment re-entered.
+  re-entry would happen, by a wind at the call's edge, so it is a condition in the environment re-entered. Intended as built
+  (the review's Q2): a handler around the code that invokes the continuation never sees the refusal, only the handlers that were
+  around the original call, since the environment re-entered is the one control would come back into.
+- **A continuation captured in a callback that has returned, invoked in a sibling callback of the same live call**: always
+  `escape`, never `reentry` (the review's Q1): the escape out of the current callback is met first, at its innermost crossing.
 - **An OCaml effect performed inside a call, its handler outside it**: OCaml's own rule, `Effect.Unhandled` where it is performed
   (OCaml 5 does this for a callback from C, whose frames cannot be captured either). So no OCaml continuation ever holds Scheme's
   frames, and there is nothing to refuse at a resume. A handler inside the call, or one around a call whose callback handles its
@@ -17339,7 +17346,9 @@ Scheme's machine has one thread; OCaml's has domains, and within a domain thread
 managed worlds**, `managed/baton`: a call between them holds it before, during and after, so no lock is taken or let go at such a
 crossing, and none can deadlock there. A flat world's `c/thread` orders after it (CRS11 (a)); a call into C and its callbacks are
 §20.7's. A call out of another OCaml thread than the one the program entered on, a domain's or a system thread of the same domain, is
-refused by name: it would run Scheme's machine from two threads. A fiber is the thread that runs it (oi's `Root`): its calls pass. The alternatives, a lock a world taken in order, or handed over at each crossing, are in CR8-M18.
+refused by name: it would run Scheme's machine from two threads. A fiber is the thread that runs it (oi's `Root`): its calls pass.
+The check comes before a world arms anything (OCaml's `run` checks the thread, then sets and defers the restore of the thread
+it called out on, the review's Q3): a world with free threads (§36.10's Python) must never touch that state from another thread. The alternatives, a lock a world taken in order, or handed over at each crossing, are in CR8-M18.
 
 ### 36.9 The pilot, its judge and its controls
 
@@ -17456,5 +17465,11 @@ to refuse on their side and stay for a Scheme peer.
   at another type; a function not itself at home; the extents not left; an error not itself at home (each world); Scheme's outer
   handlers left in; the surrogate and the 63-bit checks off; OCaml's callback under the outer effect handlers; the thread rule by
   domain; the lock not asked at a reference's call; crossed functions kept in a table; no depth limit; an error let through C.
+- **The review's F1, fixed** (the review of cr8-managed-1222): a cyclic list crashed both worlds, OCaml's lift copying it until the
+  memory ran out and Scheme's trap message writing it without end. OCaml's list lift gained a slow pointer, Scheme's message
+  `textOf` (R7RS's write with datum labels, cut at 160 bytes). `duo` gained an import of OCaml's (`ml_cycle`, `let rec cyc = n :: 2
+  :: cyc`) and three rows: OCaml's cycle, Scheme's cycle (`#0=(1 2 . #0#)`), a string of 200 characters at `s64` (its text cut):
+  58 lines now, 33 imports, 26 signatures. Three mutants of the printed Go, each caught: no slow pointer (out of memory, status 2),
+  Scheme's message by `scm.WriteValue` (out of memory, status 2), no cut (the long row's text).
 - **Not built**: the kinds §36.2 refuses; `duo` in a gate step (CR8-M20: the step's inputs would gain `go/arbace/{oi,coreocaml,coreworlds}`,
   `libm`, `gomath`, `a64i` and `arbace/repr/ocaml`); a second OCaml unit or Scheme library in such a program; arm64 (not run).

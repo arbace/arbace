@@ -2,7 +2,7 @@
 (in-ns 'go.arbace.coreworlds)
 
 (go/file "ocaml.go"
-  :imports [[corebound "arbace/corebound"] [oi "arbace/oi"]])
+  :imports [[fmt "fmt"] [corebound "arbace/corebound"] [oi "arbace/oi"]])
 
 (go/type OCaml "OCaml is an OCaml world: its thread is the one that called out last (the main one, or a fiber's), of its one domain
 (§36.8).\n"
@@ -49,6 +49,11 @@ goes on. Another thread of OCaml's than the one that called out last (a domain's
 runs on) is refused: the worlds it would enter have one thread (§36.8).\n"
   [^{:tag (* OCaml)} o ^string op ^{:tag (* oi/Thread)} th ^{:tag (func [] [any])} f] :results [^any res]
   (let [prev (.-Th o)]
+    ;; the thread checked before anything is armed (review Q3): a world with free threads must not touch o.Th from another
+    ;; thread; the trap is raised in OCaml, on the calling thread, as the boundary's
+    (when (or (== prev nil) (!= (.Root th) (.Root prev)))
+      (.raise o (corebound/TrapOf (addr (lit corebound/Trap :Op op
+                                              :Msg (fmt/Sprintf "called from another thread of %s (domain %d): the boundary has one thread" (.-name o) (.-ID (.-Dom th))))))))
     (defer ((fn []
               (set! (.-Th o) prev)
               (when [r (recover)] (!= r nil)
@@ -56,8 +61,6 @@ runs on) is refused: the worlds it would enter have one thread (§36.8).\n"
                   (when (== t nil)
                     (panic r))
                   (.raise o t))))))
-    (when (or (== prev nil) (!= (.Root th) (.Root prev)))
-      (corebound/Wrong op "called from another thread of %s (domain %d): the boundary has one thread" (.-name o) (.-ID (.-Dom th))))
     (set! (.-Th o) th)
     (f)))
 
@@ -120,17 +123,25 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
     (case ["bytes"]
       (when [(values x ok) (assert (* oi/Bytes) v)] ok
         (return (append (lit (slice byte)) (spread (.-B x))))))
+    ;; a cyclic list is no list (§36.2): a slow pointer at half the pace meets the fast one, as scm.ListSlice's (review F1)
     (case ["list"]
       (let [out (lit (slice any))
-            l v]
+            l v
+            slow v
+            n 0]
         (while true
-          (when [(values n ok) (assert int l)] (and ok (== n 0))
+          (when [(values z ok) (assert int l)] (and ok (== z 0))
             (return out))
           (let [(values b ok) (assert (* oi/Block) l)]
             (when (or (not ok) (!= (len (.-F b)) 2))
               (break))
             (set! out (append out (.Lift o op (aget (.-A t) 0) (aget (.-F b) 0))))
-            (set! l (aget (.-F b) 1))))))
+            (set! l (aget (.-F b) 1))
+            (set! n (+ n 1))
+            (when (== (% n 2) 0)
+              (set! slow (aget (.-F (assert (* oi/Block) slow)) 1)))
+            (when (== l slow)
+              (break))))))
     (case ["tuple"]
       (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (len (.-F b)) (len (.-A t))))
         (let [out (make (slice any) (len (.-F b)))]
