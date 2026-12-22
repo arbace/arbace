@@ -50,6 +50,12 @@
    :rust [["rsi-rt" "arbace/rust/rt/eh.c.ae"] ["cx-dyn" "arbace/llvm/rt/dyn.c.ae"] ["ci-builtins" "test/rust/runtime/ci/builtins.c"]]})
 (def packs {:cxx "test/cpp/records/cpp-runtime-ir.sha256" :rust "test/rust/records/rust-std-ir.sha256"})
 
+(def left-out
+  "By kind, the runtime's functions left out on purpose, each a body that names itself (emit/*left-out*): std's symbolizer, which a
+  panic's hook reaches by a pointer and calls only with RUST_BACKTRACE set. With it a Rust program reaches 9600 functions, without
+  4140: gimli, addr2line, object and miniz_oxide are its alone. The names are the pack's; build refuses one no unit defines."
+  {:rust {"_RNvNtNtNtCsddYV2PBJW9h_3std12backtrace_rs9symbolize5gimli7resolve" "std's symbolizer, a backtrace's (RUST_BACKTRACE)"}})
+
 (defn- read-forms [path] ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
 (defn- normalize [forms] ((requiring-resolve 'arbace.llvm.run/normalize) forms))
 
@@ -78,7 +84,7 @@
         raw (read-forms path)
         [forms stubbed] (if (= :rust kind) ((requiring-resolve 'arbace.rust.lower/runtime-forms) raw) [raw nil])
         forms (normalize forms)
-        fr (binding [emit/*eh-dyn* true emit/*absent* absent emit/*null-weak* null-weak
+        fr (binding [emit/*eh-dyn* true emit/*absent* absent emit/*null-weak* null-weak emit/*left-out* (get left-out kind {})
                      emit/*personalities* (conj emit/*personalities* "rust_eh_personality")]
              (emit/emit-module forms))]
     [(with-cdtors (with-meta fr nil) forms)
@@ -127,6 +133,8 @@
                                                    {:defs {} :refs #{} :absent [[:unit u (or (:direct/class (ex-data e)) :throw) (str (.getName (class e)) ": " (.getMessage e))]]})))
                                 (recur))))))]
     (doseq [w ws] @w)
+    (doseq [n (keys (left-out kind)) :when (not-any? (fn [r] (some #(and (= n (nth % 1)) (= :left-out (nth % 2))) (:absent r))) (vals out))]
+      (throw (ex-info (str "the runtime " (name kind) ": no unit defines " n ", to be left out") {})))
     (let [order (mapv first units)
           ix {:order order :null-weak null-weak :units (into {} out)}
           ab (mapcat (fn [u] (map #(into [u] %) (:absent (get-in ix [:units u])))) order)]
