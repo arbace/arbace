@@ -495,6 +495,32 @@ run_cgo_faults() {
   # in the table's order
   for x in "${cgo_faults[@]}"; do grep -F " control fault ${x%%:*} (" "$d/rows.txt"; done
   for x in "${cgo_guards[@]}"; do cgo_guard_one "$d" "$x" || bad=1; done
+  cgo_refs_on "$d" || bad=1
+  return $bad
+}
+
+# cgo_refs_on DIR: the reference rungs printed (doc/core/SPEC.md §15.7.2), test/core/kernel/cgo-refs.txt's rows (FILE FAULT
+# POINTERS): each FILE raised with CGO_FAULT=FAULT (ref-on plants nothing and turns CGO_REFS on; ref-cfacts-throw makes cfacts
+# fail), goi 0, built, its run ci's, and its row's "Go pointers:" item POINTERS (a list, none, off; * any), with what follows it
+# (refs rounds, refs off) shown
+cgo_refs_on() {
+  local d=$1/refs f x id gerr gofmt vet base pf build same gr cr got want bad=0 n=0
+  for f in $(grep -v '^#' "$root/test/core/kernel/cgo-refs.txt" | cut -f2 | sort -u); do
+    # shellcheck disable=SC2046
+    if ! cgo_fault_pkg "$d/$f" "$f" $(awk -F'\t' -v f="$f" '!/^#/ && $2 == f { print $1 }' "$root/test/core/kernel/cgo-refs.txt"); then
+      echo "   FAIL control refs $f: $(cat "$d/$f/error")"; bad=1; continue
+    fi
+    while IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr; do
+      n=$((n + 1))
+      got=$(awk -F'\t' -v x="$id" '$1 == x { print $9 }' "$d/$f/cgo.tsv" | grep -o 'Go pointers: [^;]*\(; refs rounds: [0-9]*\)\?\(; refs off: [^;]*\)\?')
+      want=$(awk -F'\t' -v x="$id" -v f="$f" '$1 == x && $2 == f { print $3 }' "$root/test/core/kernel/cgo-refs.txt")
+      if [ "$gerr" = 0 ] && [ "$build" = ok ] && [ "$same" = yes ] && [ -n "$want" ] \
+         && { [ "$want" = '*' ] || [ "$(sed 's/^Go pointers: //; s/;.*//' <<< "$got")" = "$want" ]; }; then
+        echo "   ok   control refs $f ${id##*/}: ${got:-no Go pointers item}; goi 0, built, its run ci's (${gr%% *})"
+      else echo "   FAIL control refs $f ${id##*/}: goi $gerr, build $build, same run $same (go $gr; ci $cr); '${got:-no Go pointers item}', recorded '$want'"; bad=1; fi
+    done < "$d/$f/judged.tsv"
+  done
+  [ "$n" = "$(grep -v '^#' "$root/test/core/kernel/cgo-refs.txt" | grep -c .)" ] || { echo "   FAIL control refs: $n rows judged of cgo-refs.txt's"; bad=1; }
   return $bad
 }
 

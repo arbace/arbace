@@ -84,7 +84,8 @@
 ;; cgo-nested-out.c), vla-value, var-elem (cgo-frame-room.c), var-offset, var-copy, vla-align (an over-aligned VLA's
 ;; address not rounded; cgo-var-struct.c), and cx-real, cx-annex,
 ;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c); §15.7.2's ref-null (a null
-;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), which turns *refs* on.
+;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), ref-cfacts-throw (cfacts failing,
+;; arbace.kernel.cgo.refs/answer) and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -2166,6 +2167,8 @@
                         x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64 :vd (:el (:vd x))) x)
                         ct (or ct (when (vec-of x) :lane) (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
                     (if (vec-of x) (vec-lane-place x i)
+                    ;; a Go pointer indexed (the reference rungs): p[0] is *p, cfacts' :ref allowing no other index
+                    (if (gptr? x) (if (and (go-const? i) (zero? (long (:c i)))) (ref-target x ct) (machine! "a Go pointer indexed"))
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
                             g (place-g ct) n (:n (chk/unq (:ct p)))]
@@ -2178,7 +2181,7 @@
                       (let [sc (dsize ct (:vd x))]
                         (cond-> {:place :mem :addr (if first-i (binary '+ (scaled first-i sc) x 'int64) (binary '+ x (scaled i sc) 'int64))
                                  :ct ct :g (place-g ct)}
-                          (:vd x) (assoc :vd (:vd x)))))))
+                          (:vd x) (assoc :vd (:vd x))))))))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
       place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
@@ -4272,20 +4275,38 @@
         target-ok? (fn [t] (let [to (:to (ctype t))]
                              (boolean (and to (= :struct (:k (chk/unq to))) (not (frame-only? to))
                                            (try (agg-g to) (catch arbace.lang.ExceptionInfo _ nil))))))
+        ;; the names something outside the unit calls all the same: musl's, which its own code calls by name (§15.7.1's Limits),
+        ;; and the builder's library names
+        reserved? (let [^java.util.HashMap bn (:by-name lib)] (fn [nm] (or (contains? build/builtin-aliases nm) (boolean (and bn (.containsKey bn nm))))))
+        ;; nothing printed (the switch off's raise), why said in the row: cfacts failing, or a cap reached
+        off (fn [why] (raise-with (assoc ctx :refs-off (str/replace (str why) #"[;\t\n\r]" ","))))
         [ctx plain needs-t r] (if-not *refs*
                                 (raise-with ctx)
                                 (loop [declined #{} n 0]
-                                  (let [[ps d] (binding [*ctx* ctx] (refs/settle unit target-ok? declined))
-                                        pm (refs/printed ps)
-                                        rx {:params pm :args (refs/arguments unit pm) :declined (atom #{}) :answer ps}
-                                        [c pl nt r] (raise-with (assoc ctx :refs rx))
-                                        ;; what the raising declined first (a function it left machine for that alone is plain again);
-                                        ;; then the parameters of a function left machine, or one a machine function calls
-                                        more (remove d @(:declined rx))
-                                        more (if (seq more) more
-                                                 (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
-                                                                   (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i]))))]
-                                    (if (or (empty? more) (> n 16)) [c pl nt r] (recur (into d more) (inc n))))))
+                                  (if (> n 16)
+                                    (off "16 rounds, a parameter still declined")
+                                    (let [st (try (binding [*ctx* ctx] (or (refs/settle unit target-ok? declined reserved?) :cap))
+                                                  (catch Exception e (str "cfacts failed: " (.getMessage e))))]
+                                      (cond
+                                        (string? st) (off st)
+                                        (= :cap st) (off "cfacts asked 32 times, a parameter still declined")
+                                        :else
+                                        (let [[ps d] st
+                                              pm (refs/printed ps)
+                                              args (refs/arguments unit pm)
+                                              ;; every parameter given an object that stays in crt's memory, at once (a chain in one round)
+                                              cd (remove d (refs/crt-declines unit pm args))]
+                                          (if (seq cd)
+                                            (recur (into d cd) (inc n))
+                                            (let [rx {:params pm :args args :declined (atom #{}) :answer ps}
+                                                  [c pl nt r] (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
+                                                  ;; what the raising declined first (a function it left machine for that alone is plain
+                                                  ;; again); then the parameters of a function left machine, or one a machine function calls
+                                                  more (remove d @(:declined rx))
+                                                  more (if (seq more) more
+                                                           (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
+                                                                             (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i]))))]
+                                              (if (empty? more) [c pl nt r] (recur (into d more) (inc n)))))))))))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
         ;; the nested functions of the plain ones (CR4b-Q32): no code of ci's calls one by its id
@@ -4355,7 +4376,9 @@
      :own (vec (concat (for [n names] (str "cf" (get fn-ids n))) (for [n names :when (plain n)] (gname n))))
      :machine (into (sorted-map) (for [n names :when (not (plain n))] [n (:machine (r n))]))
      :folds (reduce + (for [n names :when (plain n)] (or (:folds (r n)) 0)))
-     :refs (when (:refs ctx) (vec (for [[fnm ips] (sort-by key (:params (:refs ctx))) [i p] (sort-by key ips)] (str fnm "." (:name p)))))
+     :refs (cond (:refs ctx) (vec (for [[fnm ips] (sort-by key (:params (:refs ctx))) [i p] (sort-by key ips)] (str fnm "." (:name p))))
+                 (:refs-off ctx) :off)
+     :refs-why (:refs-off ctx) :refs-rounds (:refs-rounds ctx)
      :cmds cmds :text (:text lt)}))
 
 (defn plain-only
@@ -4452,7 +4475,9 @@
                                                   (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r))
                                                        (when (seq (:absent r)) (str "; not linked: " (count (:absent r))))
                                                        (when (pos? (long (:folds r))) (str "; constant ifs folded: " (:folds r)))
-                                                       (when (:refs r) (str "; Go pointers: " (if (seq (:refs r)) (str/join " " (:refs r)) "none")))
+                                                       (when (:refs r) (str "; Go pointers: " (cond (= :off (:refs r)) "off" (seq (:refs r)) (str/join " " (:refs r)) :else "none")
+                                                                            (when (:refs-rounds r) (str "; refs rounds: " (:refs-rounds r)))
+                                                                            (when (:refs-why r) (str "; refs off: " (:refs-why r)))))
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
                                          (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
