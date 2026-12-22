@@ -1,6 +1,6 @@
 #!/bin/bash
-# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | compiled [jls|probes]]: Java compiled from the core, unit.java -> Go forms
-# (arbace.kernel.javaemit; doc/core/SPEC.md §24.26, §24.27), nothing built but by compiled.
+# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes]]: Java compiled from the core, unit.java -> Go forms
+# (arbace.kernel.javaemit; doc/core/SPEC.md §24.26, §24.27), nothing built but by run and compiled.
 #   judge     each body of the packages (the default: test/core/kernel/java_probes' and the 8 jls programs' of test/java/core.txt;
 #             tNNNNN any of test/java/forms) as arbace.j2g writes it and as the core's emitter does, both in the normal form: the
 #             census, and the bodies that differ against test/core/kernel/java-emit.edn
@@ -13,6 +13,10 @@
 #             controls emit:frames (the lambdas' frame names lost), varhandle (a constant VarHandle read as a value) and dropped (a
 #             store the world lacks the type of, kept), each of which it must find by name. Where j2g has its door and its store
 #             of translated classes: a run with the core neither reads nor writes an entry, controls store and door
+#   run       the core's bodies compiled by Go and run: one small program without compiled namespaces, p725, p738, the fixtures of
+#             java_emit and the 8 jls programs, each main printing what is recorded (15 to 20 minutes: HEAVY_MEM_GIB=12
+#             J2G_GOMEMLIMIT=9GiB bin/heavy-lock bin/core-kernel java-emit run); and emit:late-read, widen and new-init, each in a
+#             copy of a package, bodies that compile and are wrong, whose output must differ
 #   compiled  the core's bodies compiled by Go and run, two j2g --program runs and two builds (heavy: HEAVY_MEM_GIB=23
 #             bin/heavy-lock bin/core-kernel java-emit compiled): jls, the 8 jls programs by bin/java-check's compiled level with
 #             J2G_CORE=t0; probes, the probes in one program, each printing what is recorded, with emit:late-read in t03209 alone,
@@ -51,9 +55,9 @@ case $cmd in
   controls)
     # the fault, and what the judge must name: the step lost or changed
     while read -r c want; do
-      if ARBACE_CORE_CONTROL=emit:$c judge "$work/$c.txt" p5k t03209 p750 > "$work/$c.log" 2>&1; then
+      if ARBACE_CORE_CONTROL=emit:$c judge "$work/$c.txt" p5k t03209 p750 $([ "$c" != wide-member ] || echo t03218) > "$work/$c.log" 2>&1; then
         echo "FAIL emit:$c: not found"; st=1
-      elif [ "$c" = lines ] && hit=$(grep -a -m1 -- "$want" "$work/$c.txt") || { [ "$c" = new-init ] && hit=$(grep -a -m1 -- "$want" "$work/$c.log"); }; then echo "ok   emit:$c: ${hit:0:170}"
+      elif [ "$c" = lines ] && hit=$(grep -a -m1 -- "$want" "$work/$c.txt") || { [[ $c = @(new-init|unread|wide-member) ]] && hit=$(cat "$work/$c.txt" "$work/$c.log" | grep -a -m1 -- "$want"); }; then echo "ok   emit:$c: ${hit:0:170}"
       elif hit=$(grep -a -A4 '^different' "$work/$c.txt" | awk -v w="$want" '/^different/{b=$2} index($0, w){print b ": " $0; exit}') && [ -n "$hit" ]; then
         echo "ok   emit:$c: ${hit:0:170}"
       else echo "FAIL emit:$c: not by name: $(tail -1 "$work/$c.log" | cut -c1-200)"; st=1; fi
@@ -66,6 +70,8 @@ late-read in:   [:set
 new-init ^STALE p750/NewInit.main
 as-nn j2g:  [:up
 typed-null core: [:untyped-nil
+unread ^failed .*Go refuses: nothing reads
+wide-member ^failed .*Go refuses: \.-F_
 lines ^line t03209/EvalOrder
 CONTROLS
     ;;
@@ -124,18 +130,18 @@ CONTROLS
     ;;
   run)
     # one small program: the packages' classes, what their mains reach of jdk/forms, no compiled namespace (j2g --root, not
-    # --program); its main package calls the main its argument names. m9, w5 and q0 are t03209, p5k and p750 again under other names, each
+    # --program); its main package calls the main its argument names, the JDK's data read from jdk/data. Not here, the whole
+    # program's: p5k, p748, p802 (reflection's tables, a program's Java lines) and a10fi, a10var (arbace.core). m9 is t03209, q0 and w5 are p750 again under other names, each
     # with a fault of the emitter's that compiles
     unset GOMEMLIMIT; export J2G_GOMEMLIMIT=${J2G_GOMEMLIMIT:-6GiB}
-    [ $# -gt 0 ] || set -- p5k p725 p738 p748 p802 a10fi p750 rv9a rv9b rv9c rv9d rv9e rv9f $(grep '^t0' "$root/test/java/core.txt")
+    [ $# -gt 0 ] || set -- p725 p738 p750 rv9a rv9b rv9c rv9d rv9e rv9f $(grep '^t0' "$root/test/java/core.txt")
     in=$work/in; mkdir -p "$in" "$work/run" "$work/main/go/arbace/cmd/emitrun"; roots=() cases="" mains=()
     for p in "$@"; do
       d=$probes; case $p in t0*) d=$root/test/java/forms/$p ;; p749|p750|rv9?) d=$root/test/core/kernel/java_emit ;; esac
       cp -r "$d/$p" "$d/$p.ae" "$in/"
     done
     if [ -d "$in/t03209" ]; then cp -r "$in/t03209" "$in/m9"; cp "$in/t03209.ae" "$in/m9.ae"; sed -i 's/t03209/m9/g' "$in/m9.ae" "$in"/m9/*.ae; fi
-    if [ -d "$in/p5k" ]; then cp -r "$in/p5k" "$in/w5"; cp "$in/p5k.ae" "$in/w5.ae"; sed -i 's/p5k/w5/g' "$in/w5.ae" "$in"/w5/*.ae; fi
-    if [ -d "$in/p750" ]; then cp -r "$in/p750" "$in/q0"; cp "$in/p750.ae" "$in/q0.ae"; sed -i 's/p750/q0/g' "$in/q0.ae" "$in"/q0/*.ae; fi
+    if [ -d "$in/p750" ]; then for q in q0 w5; do cp -r "$in/p750" "$in/$q"; cp "$in/p750.ae" "$in/$q.ae"; sed -i "s/p750/$q/g" "$in/$q.ae" "$in/$q"/*.ae; done; fi
     find "$in" -type f ! -name '*.ae' -delete
     for f in $(cd "$in" && grep -lE '^ *\(method .*:static main ' */*.ae | sort); do
       m=${f%.ae}; mains+=("${m/\//.}"); roots+=(--root "${m/\//.}#main")
@@ -143,7 +149,7 @@ CONTROLS
     done
     printf '%s\n' '(ns go.arbace.cmd.emitrun (:require [arbace.go :as go]))' '(go/package main :path "arbace/cmd/emitrun" :files ["main.go"])' '(load "emitrun/main")' > "$work/main/go/arbace/cmd/emitrun.ae"
     printf '%s\n' "(in-ns 'go.arbace.cmd.emitrun)" '(go/file "main.go" :imports [[os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"]])' \
-      "(go/func main [] (jrt/SetHost (jrt/ProgramHost nil)) (let [args (jrt/NewRefArray jrt/String_class (conv int32 0))] (os/Exit (jrt/RunMain (fn [] (switch (aget os/Args 1) $cases))))))" > "$work/main/go/arbace/cmd/emitrun/main.ae"
+      "(go/func main [] (jrt/SetHost (jrt/ProgramHost (os/DirFS (aget os/Args 2)))) (let [args (jrt/NewRefArray jrt/String_class (conv int32 0))] (os/Exit (jrt/RunMain (fn [] (switch (aget os/Args 1) $cases))))))" > "$work/main/go/arbace/cmd/emitrun/main.ae"
     J2G_SOURCES="arbace.classes.analyze arbace.kernel.javaemit-j2g" J2G_CORE="$(cd "$in" && for p in */; do printf '%s.,' "${p%/}"; done)" J2G_CORE_MARK=1 ARBACE_CORE_CONTROL=emit:late-read@m9.,widen@w5.,new-init@q0. J2G_CORE_RECORDS=1 \
       "$root/bin/j2g" --input "$in" "${roots[@]}" --main "$work/main" --out "$work/gen" > "$work/j2g.log" 2>&1 || { tail -5 "$work/j2g.log"; echo "FAIL run: j2g ($work/j2g.log)"; exit 1; }
     grep '^j2g core' "$work/j2g.log" | tail -5
@@ -157,9 +163,9 @@ CONTROLS
     grep "^j2g core: j2g's own" "$work/j2g.log" | grep -v "$records: calls " && { echo "FAIL run: bodies left to j2g"; st=1; }
     for m in "${mains[@]}"; do
       p=${m%%.*} c=${m#*.} f=
-      case $p in m9) p=t03209 f=late-read ;; w5) p=p5k f=widen ;; q0) p=p750 f=new-init ;; esac
+      case $p in m9) p=t03209 f=late-read ;; w5) p=p750 f=widen ;; q0) p=p750 f=new-init ;; esac
       case $p in t0*) want=$root/test/java/jls/$c.out ;; p749|p750|rv9?) want=$root/test/core/kernel/java_emit/$p/$c.out ;; *) want=$probes/$p/$c.out ;; esac
-      (cd "$work/run" && timeout 60 "$work/prog" "$m" > "$m.out" 2> "$m.err"); a=$?
+      (cd "$work/run" && XDG_CACHE_HOME=$work/cache timeout 60 "$work/prog" "$m" "$root/jdk/data" > "$m.out" 2> "$m.err"); a=$?
       k=$(sed -n 's/^j2g core body //p' "$work/run/$m.err" | sort -u | wc -l) d=$(diff "$want" "$work/run/$m.out" 2>&1)
       if [ -z "$f" ]; then
         if [ $a = 0 ] && [ "$k" -gt 0 ] && [ -z "$d" ]; then echo "ok   run $m: as recorded ($(wc -l < "$want") lines), $k of the core's bodies ran"
@@ -232,6 +238,6 @@ CONTROLS
       else echo "FAIL compiled emit:late-read: status $a, not found"; st=1; fi
       rm -rf "$work/prog.gen" "$work/go"
     fi ;;
-  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | compiled [jls|probes]]" >&2; exit 2 ;;
+  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes]]" >&2; exit 2 ;;
 esac
 exit $st

@@ -521,11 +521,38 @@
       (vreset! at (inc (quot @n 2))) (vreset! n 0)
       (vec (doall (map w body))))))
 
+(defn- go-faults
+  "What Go would refuse in the statements body, of what the normal form does not show: a local nothing reads, and a member of a
+  class taken of a local or a parameter (types, {SYMBOL GO-TYPE}) declared wider. Each a string."
+  [body types]
+  (let [types (volatile! types) bound (volatile! []) read (volatile! #{}) wide (volatile! [])
+        names (fn [b] (if (symbol? b) [b] (filter symbol? (rest b))))]
+    ((fn w [x]
+       (cond (symbol? x) (vswap! read conj x)
+             (vector? x) (run! w x)
+             (seq? x) (let [[h a & more] x]
+                        (when (and (symbol? h) (symbol? a) (contains? @types a))
+                          (let [ty (@types a) n (name h)]
+                            (when (or (and (str/starts-with? n ".-F_") (not (and (seq? ty) (= '* (first ty))))) (and (str/starts-with? n ".Self_") (= 'any ty)))
+                              (vswap! wide conj (str n " of " a ", " (pr-str ty))))))
+                        (cond (and ('#{set! inc!} h) (symbol? a)) (run! w more)
+                              (and (= 'let h) (vector? a))
+                              (do (doseq [[s init] (partition 2 a)]
+                                    (w init)
+                                    (doseq [n (names s) :when (not= '_ n)] (vswap! bound conj n) (when-let [ty (:tag (meta n))] (vswap! types assoc n ty))))
+                                  (run! w more))
+                              :else (run! w x)))))
+     (vec body))
+    (concat (for [s (distinct @bound) :when (not (@read s))] (str "nothing reads " s)) (distinct @wide))))
+
+(def ^:private ^:dynamic *forms* "Where emitted leaves its [PARAMS BODY] (a volatile), or nil." nil)
+
 (defn- emitted [f & [as?]]
   (let [ps {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
     (binding [c/*pkgstate* ps
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
       (let [[params body] (f) body (vec body) body (if *mutate* (*mutate* body) body)]
+        (when *forms* (vreset! *forms* [params body]))
         (when *dump* (doseq [x body] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
         (normal params body (into (constants) (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
 
@@ -578,9 +605,13 @@
                 ours (fn [as?] (binding [je/*as-j2g* as? je/*regions* (:methods unit)]
                                  (emitted #(case (:name mm) "<init>" (je/ctor n mm r (:lambdas unit)) "<clinit>" [[] (je/clinit n r (:lambdas unit))]
                                              (je/method n mm r (:lambdas unit))) as?)))
-                [x y] (binding [*dump* (when-let [d (System/getenv "JAVAEMIT_DUMP")] (str/includes? (str n "." key) d))] [(theirs #{}) (ours #{})])]
-            (if-let [e (:error x)]
-              (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
+                forms (volatile! nil)
+                [x y] (binding [*dump* (when-let [d (System/getenv "JAVAEMIT_DUMP")] (str/includes? (str n "." key) d))] [(theirs #{}) (binding [*forms* forms] (ours #{}))])
+                [ps body] @forms faults (go-faults body (when-not (= "<init>" (:name mm)) (zipmap ps (map #(m/go-type pkg %) (first (t/parse-method-desc (:desc mm)))))))]
+            (cond
+              (:error x) (say :j2g (str "j2g: " (.getMessage ^Throwable (:error x))))
+              (seq faults) (say :failed "Go refuses" ": " (str/join "; " (take 4 faults)))
+              :else
               ;; equal; equal but for the named orders (the fewest); else the first difference beside them
               ;; the orders that change either form, all of them for the difference shown beside them
               (let [ours* ours theirs* theirs theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
