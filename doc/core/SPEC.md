@@ -16840,7 +16840,9 @@ after (js_run_runtime); wai, WebAssembly's API, Node's part and the page world's
 3. the runs themselves (js-hosts' js_hosts_verdict): a program's status, output and errors jsi's; the scene's frames.edn too; the
    binary's output with each test's time `(N.NNs)` made `(Ns)` (the only text of a run that is not the program's); a test's own
    lines (`=== RUN` to its `--- ` line, so timed); and the twin's counts 0 and 0 (a test's are its binary's: one process), else
-   refused in §29.16's classes (CLASS/OP, absent, unattached, run-time, nocount).
+   refused in §29.16's classes (CLASS/OP, absent, unattached, run-time, nocount); and the row's glue ran on the evaluator (the
+   twin's log has its `ran` lines: Go's two scripts, or the scene's arbace.js), else `refused unran`, so that a row whose glue
+   never reached the evaluator is not equal for counting nothing.
 Every ID of the record is a row exactly once, and a row of either side's runs the record lacks fails the run.
 
 | control | the change | expected |
@@ -16852,8 +16854,31 @@ Every ID of the record is a row exactly once, and a row of either side's runs th
 | shim-test-lines-binary | the same copy, judged as the binary's row | `different` |
 | shim-twin-vs-callback | the twin's hello judged against callback's statement | `different`, "the twin's own verdict: fail" |
 | shim-oracle-vs-callback | jsi's hello judged against callback's statement | `refused oracle` |
+| shim-scene-unran | the scene's `ran` line of arbace.js taken out of a copy of the twin's log | `refused unran` |
 
-The last four are judged again from the runs made (no run of their own). hello's three controls of §29.17 stay js-run-hosts'.
+The last five are judged again from the runs made (no run of their own). hello's three controls of §29.17 stay js-run-hosts'.
+
+Each check of the judge has its mutant (queue 881, judged again from the kept runs of a development run, 08:00 UTC): without
+the oracle's check shim-oracle-vs-callback fails; without the twin's own verdict shim-twin-vs-callback (equal); a test's row
+compared without its lines shim-test-lines; without the `ran` lines shim-scene-unran (equal). Failing first: at 685f11276 the
+verb does not exist (`core-kernel: no verb js-run-shim`, status 2), and jsi's and the shim's prints fail there (§29.18's
+first commit: repr/go's wrap-spelled refused a string's recorded spelling).
+
+**DECISIONS 881 adds, not taken: what is built carries the recommended option.**
+- **J-S4-D12, the verb.** (a) **A verb of its own, `js-run-shim`, with its own record; js-run-hosts keeps the essential
+  js/hello and its three controls.** (b) js-run-hosts runs the 45 rows (its record 55 rows; the essential gate step designed in
+  §29.16 would then run the whole corpus). *Recommended: (a).*
+- **J-S4-D13, jsi no oracle.** (a) **A row whose jsi run does not meet its own statement (its record's verdict) is `refused
+  oracle` and fails the run**, as `refused unexpected` does (J-S4-D10 (a)). (b) A FAIL line without a row (866's js/hello).
+  *Recommended: (a).*
+- **J-S4-D14, the binary's time.** (a) **`(N.NNs)` made `(Ns)` on both sides before comparing; a test's own lines compared,
+  its counts its binary's.** (b) The binary's row alone held to jsi's output, the tests by their verdicts. *Recommended: (a).*
+- **J-S4-D15, `unran`.** (a) **An equal row needs its glue's `ran` lines (a new class, `refused unran`).** (b) The counts
+  alone, as §29.17. *Recommended: (a).*
+
+The gate step (designed, not added, as §29.16's): `bin/core-kernel js-run-shim`, `:phase :full`, inputs §29.17's with
+bin/lib/core/js-shim, test/wasm/js-run.txt, test/wasm/js, test/js/shim-results.edn, wasm/web/arbace.js, wasm/demo and the
+record; about a minute here and under 4 GiB a run.
 
 ## 30. CR11's coverage accounting and the run steps (queues 743, 754)
 
