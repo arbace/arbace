@@ -144,7 +144,8 @@
         _ (phase! :native (- t1 t0))]
     (if (:error n)
       {:job j :n n :rejected (str (:file n) ": " (:error n))}
-      (let [ctx (rg/dump-context n (str (:key j) ".edn") (:goroot j))
+      (let [;; the text from the job's own directory (CR10-G8 (b), queue 812)
+            ctx (assoc (rg/dump-context n (str (:key j) ".edn") (:goroot j)) :text-dir (:dir j))
             rc (cv/convert-package n (assoc ctx :positions :full :raw true :source-text @conform-raw))
             src (raw-source rc (merge (:import-map j) more-imports))]
         (phase! :raw (- (System/nanoTime) t1))
@@ -912,6 +913,22 @@
                [k [st msg]]))
     {}))
 
+(defn- refuse-not-found!
+  "A package the loads' :args name and the loader cannot find, however spelled (the loader's :not-found, the argument:
+  ./nosuch for /nosuch; a :sub load's too), refused by name before any job runs, by read and check alike (queue 812; it
+  threw a NullPointerException without a message, and a check that judges nothing must not pass). verb names the command."
+  [verb nm loads]
+  (when-let [[[l r] :as nf] (seq (for [[l _ res] loads r res
+                                       :when (string? (:not-found r))]
+                                   [l r]))]
+    (throw (ex-info (str verb ": spec " (pr-str nm) ": the load's :args name "
+                         (str/join ", " (for [[_ r] nf]
+                                          (if (= (:not-found r) (:key r))
+                                            (pr-str (:key r))
+                                            (str (pr-str (:not-found r)) " (" (:key r) ")"))))
+                         ", which the loader cannot find (:mode " (:mode l) ", :cwd " (:cwd l) "): " (:msg r))
+                    {:refused :not-found :packages (mapv (comp :not-found second) nf) :msg (:msg r)}))))
+
 (defn- check-corpus
   "per dump of corpus spec: E-tree, raw, E-ann, E-forms (-main's check). only (GT8, --only): nil, or the set
   of ids NAME/KEY the check is restricted to (the others' dumps neither checked nor missing; a selected
@@ -922,6 +939,7 @@
         sel? (fn [k] (or (nil? only) (contains? only (str nm "/" k))))
         dumps (str/replace (:dumps spec) #"/+$" "")
         loads (spec-loads spec)
+        _ (refuse-not-found! "check" nm loads)
         load-ms (/ (- (System/nanoTime) t0) 1e6)
         helper (into {} (for [p (rd/dump-files [dumps])
                               :let [k (str/replace (subs p (inc (count dumps))) #"\.edn$" "")]
@@ -1053,7 +1071,7 @@
                 res (try
                       (rg/convert-data ad path (str k ".edn") t0 t1
                                        (merge opts {:out (str out (when (:sub j) (str "/" (:sub j)))) :positions positions
-                                                    :goroot (:goroot j) :check true}))
+                                                    :goroot (:goroot j) :text-dir (:dir j) :check true}))
                       (catch Throwable ex
                         {:path path :fail (str (.getName (class ex)) ": " (.getMessage ex))
                          :trace (vec (take 12 (map str (.getStackTrace ex))))}))
@@ -1077,6 +1095,7 @@
   (let [t0 (System/nanoTime)
         nm (:name spec)
         loads (spec-loads spec)
+        _ (refuse-not-found! "read" nm loads)
         work (vec (mapcat (fn [[l js]]
                             (let [[sess-of js] (load-sessions l js)]
                               (for [j js]
@@ -1232,10 +1251,16 @@
         groups (vals (group-by #(nth % 2) (sort-by (fn [[i _ ks]] [(count ks) (first ks) i]) specs)))
         results (->> (for [g (sort-by #(apply min (map first %)) groups)
                            :let [rs (doall (for [[i sp] g]
-                                             [i (if (= cmd "read")
-                                                  (read sp (assoc (select-keys opts [:full :out :jobs :forms :print :text :text-known :quiet :report :tsv])
-                                                                  :pool pool :values false))
-                                                  (check-corpus sp pool known only))]))]]
+                                             [i (try
+                                                  (if (= cmd "read")
+                                                    (read sp (assoc (select-keys opts [:full :out :jobs :forms :print :text :text-known :quiet :report :tsv])
+                                                                    :pool pool :values false))
+                                                    (check-corpus sp pool known only))
+                                                  ;; a package the loader cannot find: its one line, status 1 (queue 812)
+                                                  (catch arbace.lang.ExceptionInfo ex
+                                                    (when-not (:refused (ex-data ex)) (throw ex))
+                                                    (binding [*out* *err*] (println (.getMessage ex)))
+                                                    (System/exit 1)))]))]]
                        (do (drop-std-sessions!) (System/gc) rs))
                      (apply concat)
                      (sort-by first)
