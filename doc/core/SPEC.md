@@ -17529,7 +17529,10 @@ and status against oi's interpreter on the same dumps; then `managed_ocaml` with
 | `one-const` | constants of equal text are one block | `==` of two functions' lists |
 
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
-`any-attr` compiles it.
+`any-attr` compiles it. Both samples hold the refusals, `test/core/kernel/managed-refused.edn`: thirteen units, one a message, each refused with
+it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
+(`coremanaged.Traps`); it was a Go panic.
 
 ### 32.15 Decisions (not ruled; what is built carries the recommendation)
 
@@ -17551,4 +17554,24 @@ evaluator then stays the judge of what it does not read. *Recommended: (a).*
 
 ### 32.16 As built (OCaml)
 
-@@ASBUILT@@
+Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), so the times are of one evening's pairs, not of a quiet host.
+
+- **Whole**: the stdlib's 71 units compile, none refused, and a program links those it needs (`ocaml_sample` 20 of them).
+- **Run, output and status oi's**: `ocaml_sample`, `ocaml_run_fx`, `ocaml_run_speed`, `managed_ocaml`; the five mutants found.
+- **oi's recorded programs** (the testsuite's of OCaml 5.5.0, against the digest and status recorded for oi's own run): basic/tailcalls,
+  basic/patmatch, basic/recvalues, backtrace/backtrace2 (`-g`), effects/backtrace (`-g`), effects/sched, lib-hashtbl/htbl (functors), lazy/lazy3 (two
+  domains), misc/bdd, misc/nucleic: 10 of 10. Not a corpus: the others are not established.
+- **Speed**, against oi's **interpreter** on the same dump (no AOT executable of oi's is kept, so the ratio to it is **not measured**), seconds:
+
+| program | oi's interpreter | through the core |
+|---|---:|---:|
+| misc/bdd | 8.75, 8.19 | 4.83, 1.73 (1.91 alone) |
+| misc/nucleic | 1.34, 1.28 | 0.51, 0.53 |
+| ocaml_run_speed | 2.50 | 0.68 |
+| basic/tailcalls (10^7 turns, up to 32 parameters) | 68 | 41 |
+
+- **Where the time goes**: in basic/tailcalls half is Go's allocation of boxed integers (`runtime.convT64` 46%, a profile). oi's value is a Go
+  interface, so an integer outside the small ones is a heap word; the compiled code keeps every parameter and local a value. Integers known
+  to be integers held as Go's `int` (the unit's `num.*` operations say which) are the next step for speed, **not built**.
+- **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
+  without the trampoline.
