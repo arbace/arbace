@@ -313,9 +313,11 @@
     (when (and (= 1 (count rs)) (.isPrimitive ^Class (first rs))) (vswap! (:prim S) assoc v (.getName ^Class (first rs))))
     v))
 
+(defn- own-tag "The tag of field nm of the class being read." [S nm]
+  (:tag (meta (first (for [[h f] (filter seq? (:members (get (:classes S) (:this S)))) :when (and (= 'field h) (= nm (str f)))] f)))))
+
 (defn- field-read "Term v, the value read of class c's field nm (nil: maybe the class's being read): its primitive type kept." [S v c nm]
-  (when-let [f (when (nil? c) (first (filter #(= nm (str %)) (for [[h f] (filter seq? (:members (get (:classes S) (:this S)))) :when (= 'field h)] f))))]
-    (when (prim-desc (:tag (meta f))) (vswap! (:prim S) assoc v (str (:tag (meta f))))))
+  (when-let [g (when (nil? c) (own-tag S nm))] (when (prim-desc g) (vswap! (:prim S) assoc v (str g))))
   (let [^java.lang.reflect.Field x (when-let [k (some-> c str klass)] (try (.getField ^Class k nm) (catch NoSuchFieldException _ nil)))]
     (when (and x (.isPrimitive (.getType x))) (vswap! (:prim S) assoc v (.getName (.getType x))))
     v))
@@ -399,9 +401,11 @@
       (inner S))))
 
 (defn- box-field
-  "Field nm of class k's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5)."
-  [k ^String nm t]
-  (let [ty (when (and k (not= "fn-class" nm)) (try (.getType (.getField ^Class k nm)) (catch NoSuchFieldException _ nil))) b (when (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
+  "Field nm of class k's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5); own, the
+  tag of a field of the class being read."
+  [k ^String nm t & [own]]
+  (let [ty (when (and k (not= "fn-class" nm)) (try (.getType (.getField ^Class k nm)) (catch NoSuchFieldException _ nil)))
+        b (cond own (when (prim-desc own) (symbol (str own))) (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
     (if b [:box ('{boolean "java.lang.Boolean" long "java.lang.Long" int "java.lang.Integer" double "java.lang.Double"
                  char "java.lang.Character" float "java.lang.Float" short "java.lang.Short" byte "java.lang.Byte"} b) t] t)))
 
@@ -412,7 +416,8 @@
     (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (box-field (klass (namespace place)) (name place) (uncast S t)))))
     (and (= 'this (second place)) (contains? (:caps S) (first place))) (let [t (nf S x)] (step S f :set-captured (get (:caps S) (first place)) t) t)
     :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t)
-                                                                                 (box-field (some-> (class-of-term S o) str klass) (subs (name (first place)) 2) (uncast S t)))))))
+                                                                                 (box-field (some-> (class-of-term S o) str klass) (subs (name (first place)) 2) (uncast S t)
+                                                                                            (when (= 'this (second place)) (own-tag S (subs (name (first place)) 2)))))))))
 
 (defn- sym-nf [S s]
   (cond
@@ -823,7 +828,9 @@
      ["record-hash-object" 'cr9.records "P2" "the int a record's hash is kept in an Object (every defrecord, refused by j2g)"
       (in-code (fn [x] (when (and (seq? x) (= 'let (first x)))
                          (apply list 'let (vec (mapcat (fn [[s v]] [(if (= 'int (:tag (meta s))) (vary-meta s assoc :tag 'java.lang.Object) s) v]) (partition 2 (second x)))) (drop 2 x))))) "if: v | long"]
-     ["conversion-lost" 'cr9.records "n14" "a long divided as a double, its conversion lost" (in-code #(when (and (seq? %) (= 'arbace.lang.RT/doubleCast (first %))) (second %))) "static arbace.lang.Numbers/divide: conv | param"]]))
+     ["conversion-lost" 'cr9.records "n14" "a long divided as a double, its conversion lost" (in-code #(when (and (seq? %) (= 'arbace.lang.RT/doubleCast (first %))) (second %))) "static arbace.lang.Numbers/divide: conv | param"]
+     ["set-in-another-box" 'cr9.classes "M" "the long a deftype's field is set to, used as a value, in a Double"
+      (in-code #(when (and (seq? %) (= 'java.lang.Long/valueOf (first %)) (symbol? (second %))) (list (with-meta 'java.lang.Double/valueOf '{:param-tags [double]}) (second %)))) "static arbace.lang.RT/vector: \"java.lang.Long\" | \"java.lang.Double\""]]))
 
 (def pairs
   "Two codes of different meaning and what the judge must say of them: [NAME WHAT CODE CODE \"ONE | OTHER\"], each one's classes
@@ -906,10 +913,27 @@
                 (and ok ok?)))
             true nss)))
 
+(defn- made-class-control
+  "How a deftype's constructor is reached, one an evaluated form made (clj-class-1222's, cr9.records' One): constructed by a unit the
+  evaluator runs (no facts); under the facts as c2j's runtime-class? says (CLJE-17), directly where the build compiles the class and
+  by reflection where it only made it. Before any unit is lowered: the analysis of the deftype makes the class again, and jrt no longer
+  tells the one replaced as made at run time."
+  []
+  (require 'cr9.records)
+  (reduce (fn [ok [what facts own want]]
+            (let [r (binding [clj/*n* (volatile! -1) clj/*facts* facts e/*event-classes* own *ns* (the-ns 'cr9.records)]
+                      (pr-str (clj/lower-form (clj/analyze 'cr9.records '(One. 1)) false)))
+                  got (cond (str/includes? r "obj.new") :new (str/includes? r "Reflector/invokeConstructor") :reflected) ok? (= want got)]
+              (println (str "control made-class (a deftype's constructor, " what "): " (if ok? "caught" "MISSED") ": " got))
+              (and ok ok?)))
+          true [["evaluated" false #{} :new] ["the build's class" "cr9/records.ae" #{"cr9.records.One"} :new]
+                ["a class a build only made" "cr9/records.ae" #{} :reflected]]))
+
 (defn control
-  "Each control's unit and each mutant's code judged: true when its form differs as its row says and its true one does not; then the pairs."
+  "Each control's unit and each mutant's code judged: true when its form differs as its row says and its true one does not; a made
+  class's constructor first, the pairs last."
   [root]
-  (let [units (into {} (for [n (distinct (map second (concat controls mutants)))] [n (lowered root n)])) of-emitter (set mutants)]
+  (let [made (made-class-control) units (into {} (for [n (distinct (map second (concat controls mutants)))] [n (lowered root n)])) of-emitter (set mutants)]
     (pair-control
      (reduce (fn [ok [nm n v what change why :as row]]
               (let [only #(str/ends-with? (str %) (str " " (str/replace v "->" ""))) judge1 (fn [m] (first (verdicts (units n) (merge {:only only} m))))
@@ -917,7 +941,7 @@
                     ok? (and (= :equal (:verdict good)) (= :differs (:verdict r)) (= why (:why r)))]
                 (println (str "control " nm " (" what "): " (if ok? "caught" "MISSED") ": " (name (:verdict r)) " " (:why r)))
                 (and ok ok?)))
-            true (concat controls mutants)))))
+            made (concat controls mutants)))))
 
 (defn show [root ns-sym nms]
   (doseq [r (verdicts (lowered root ns-sym) {:keep true :only (fn [h] (some #(str/ends-with? (str h) (str " " %)) nms))})]

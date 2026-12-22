@@ -23493,6 +23493,10 @@ From the review of clj-run-1222, which found each of these pairs, or the mutant,
 and seven mutants of what the emitter gives (`mutants`), each over a form of cr9.records: a fn's captures exchanged or lost, a reify's
 exchanged, -0.0 written 0.0, an overloaded method's types not said, a record's hash kept in an Object, a long's conversion to double lost.
 
+With clj-class-1222's fixtures (2026-12-22, evening): cr9.classes 34 of 34, cr9.final 4 of 5 (a `set!` of a field not mutable refused by
+name). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
+for a field's new value now knows the fields of the deftype being read. An eighth mutant, `set-in-another-box`, puts that long in a Double.
+
 With them the census: every form equal, once the emitter was cured of what they showed: **a record's `hasheq` and `hashCode` kept their
 int in an Object**, in every `defrecord`, which j2g refuses ("Cannot convert value of method hasheq"); a method's return no longer makes its
 value a reference. Cured beside it: a guarded call's reflective branch lost the conversions the source writes (`(.iz y (int \a))` gave the
@@ -23732,7 +23736,10 @@ it judges, and `ARBACE_C2J_CORE_TEXT` puts a build through the text; (b) always 
 time. *Recommended: (a).*
 
 **DECISION CLJE-17: a class found at run time.** (a) **c2j's own `runtime-class?` asked by the lowering, under the facts**; (b) a rule of
-the lowering's own: two that must agree. *Recommended: (a).*
+the lowering's own: two that must agree. *Recommended: (a).* Without the facts, a unit the evaluator runs, a class an evaluated form
+made is there and is reached directly, §24.28's own classes among them; asked there too until 2026-12-22, `runtime-class?` sent their
+constructors to `Reflector` and 1,539 of cr9.classes' 5,279 probes failed. The control `made-class` holds the three cases: evaluated,
+a class the build compiles, a class a build only made.
 
 **DECISION CLJE-18: what c2j reads and no value tells.** c2j chooses by a local's name, by the kind of node a value came from, by a
 def's place. (a) **Each such reading a fact of its own, `:clojure.*`, that no evaluator reads**; (b) c2j changed to choose by values: better
