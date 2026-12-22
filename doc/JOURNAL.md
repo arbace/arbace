@@ -976,3 +976,9 @@ both ISAs. CR9b-56 to CR9b-66 and CR11-W38 to W42 are built as recommended, not 
 
 3674e6d2b, picked from k3-path-1222: c2r-tu-shim-attr.c reached the shim's attribute bar by `aligned`, which K3-D21 (doc/core/SPEC.md §15.20) prints since the kernel slices landed (967ecb54f); it reaches the bar by `nocommon` now. Found by the slice's author after the
 landing: between the two commits c2r-sample failed at this row on main. The author ran the fixtures; the whole of c2r-sample stays owed at the final head, and more stale pins are possible.
+
+## 2026-12-22 15:55 UTC: mixed-ref-1222 lands
+
+mixed-ref-1222 (94a3fecc0; doc/core/SPEC.md, CR8-M7 (c), ruled by the user 2026-12-18): the mixed program of C and Scheme has a reference that shares none of Arbace's code: its C side compiled by the pinned gcc, its Scheme side on the pinned Chez, joined by Chez's own foreign interface (tools/boundref/run, by hand, oracle tier; no gate
+step). Of the 24 lines the hand-written expectation gives 10 have a counterpart there and all are equal, and so is the status; the other 14 depend on what the boundary refuses, each listed with its reason. A sentence of the design was wrong: Chez too refuses to
+re-enter C's frames once they returned. Run again on the merged tree, with both controls. duo and trio have no call between C and Scheme, so this reference says nothing of them.
