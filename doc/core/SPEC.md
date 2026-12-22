@@ -16876,6 +16876,19 @@ first commit: repr/go's wrap-spelled refused a string's recorded spelling).
 - **J-S4-D15, `unran`.** (a) **An equal row needs its glue's `ran` lines (a new class, `refused unran`).** (b) The counts
   alone, as §29.17. *Recommended: (a).*
 
+**Measured** (2026-12-22, the VM: arm64, stage 0, GOMAXPROCS 4): `bin/core-kernel js-run-shim --record` at 04221d222,
+08:07:28 to 08:07:58 UTC, rc 0: 45 rows, 45 equal, 0 different, 0 refused, the eight controls ok. The twin's three units all
+lowered (none left to jsi's machine); Go's two scripts ran on the evaluator in the 44 Node rows (one process for syscall/js's 38),
+arbace.js in the scene's; code made at run time 4 units in syscall/js's run, 1 in hello's, 3 each in promise's and callback's,
+each passing J-S1's judge and the kernel's lowering. `bin/jsi shim --check` beside it, its judges now apart: 45 pass, 12
+controls held.
+
+Two faults of the merged line at 685f11276 stopped these verbs before their first run, each fixed in its own commit: repr/go's
+wrap-spelled refused a string's recorded spelling, so jsi's and the shim's prints failed (a string child is kept as its value;
+test/repr/go/print_test.ae's string-spelling), and js-build linked jsi's `js` package alone, not `libm` (every package of
+jsi's print but its command linked). A third stopped js-run-hosts' Bun build: whatwg.ae's :embed-files kept the old hashes of
+04-encoding.ts and 99-install.ts after origins-deep-1217's license notices (comments only); the hashes are the files'.
+
 The gate step (designed, not added, as §29.16's): `bin/core-kernel js-run-shim`, `:phase :full`, inputs §29.17's with
 bin/lib/core/js-shim, test/wasm/js-run.txt, test/wasm/js, test/js/shim-results.edn, wasm/web/arbace.js, wasm/demo and the
 record; about a minute here and under 4 GiB a run.
