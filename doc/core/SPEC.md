@@ -24038,6 +24038,10 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   lift and lower, `Join`'s entry, the world's handler cut and winds), which compiling the sides does not change. The rounds spread by
   up to 40% at this load (Python's first compiled round 0.364 and 0.510), so the ratios say "no slower", not a gain to rely on.
   CR8-C1 (b), a direct call between two compiled sides, is where the next measure would look.
+- **After core-imports-1222** (merged at 75b908be1, coreunits holding the boundary programs' machine sides): the four parts again
+  (`bound-sample duo trio quartet compiled`, 15:36:31 to 15:41:40 UTC, rc 0, both executables built again): every row, count, control
+  and mutant as above; `test/gate/go-packages-test.bash` rc 0 (19 lists closed under imports). The build links the core build's
+  packages by name, so the move needed nothing of it.
 - **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; the step in the gate
   (CR8-M20, not built for the core runs either: it would be `bound-sample duo trio quartet compiled` in core-bound's command, its inputs
   gaining go/arbace/{oi,coreocaml,coreworlds,corejs,corepy,py} and arbace/kernel/managedc's, with jsi's and pyi's builds); amd64, not run.
