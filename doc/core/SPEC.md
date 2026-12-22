@@ -3315,7 +3315,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   and line:column; b24, the shapes initialized on every path (both arms, every match arm, a loop assigning before its break,
   a labeled block's break, a returning and a diverging branch, a `let`-`else`, a raw borrow and a capture after the
   assignment), ready and run (status 0). b19-b24 are read from rustc's sources; their answers are asked of main's rustc
-  (.tmp/for-main/rf426). On the base (23a138789, the VM 2026-12-22) b18-b23 were built (`ready`). The mutants (the VM,
+  (.tmp/for-main/rf426). On the base (7c5bcce6f, the VM 2026-12-22) b18-b23 were built (`ready`). The mutants (the VM,
   2026-12-22): a borrow taken for no use (b18 and b21 fail), no assignment later in the use's block reaching (b23's words), an
   assignment initializing nothing (b24 refused), only a binding uninitialized on every path judged (b20 ready), an
   expression of type `!` not ending the path (b24 refused at `n`): each caught; a `return` not ending the path is
