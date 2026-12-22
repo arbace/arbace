@@ -238,39 +238,51 @@
         dir (.getParentFile (io/file source))]
     (if (some #(.exists (io/file dir (str base %))) [".clj" ".ae"]) (str base "_class") base)))
 
-(defn write-output
-  "Write the converted `units` under directory `out`. Returns [{:path p :text t}]. Each package's files with its
+(defn- output-files
+  "The files of the converted `units`: [{:path p :text t :from what it is the forms of}]. Each package's files with its
   namespace file p.ae beside p/; the unnamed package's files at the top with theirs, `_.ae` (queue 871, item 338),
   which loads them but a module's file."
+  [units]
+  (for [[pkg us] (group-by :package units)
+        :let [table (names/naming pkg us)
+              ordered (names/topo-order us)
+              pkg-path (str/replace pkg "." "/")
+              last-seg (last (str/split pkg #"\."))
+              files (for [u ordered]
+                      (let [nm (out-file-name u)
+                            ;; a file _.java of the unnamed package: _.ae is its namespace file (item 338), so
+                            ;; _class appended, as out-file-name does for a name that is taken
+                            nm (if (and (empty? pkg) (= nm names/unnamed-package)) (str nm "_class") nm)
+                            text (names/unit-text table pkg u)
+                            text (if *full*
+                                   (full/record-hashes text #(binding [*read-eval* false] (read-forms %)))
+                                   text)
+                            path (str (if (seq pkg) (str pkg-path "/") "") nm ".ae")]
+                        {:path path :text text :from (:source u)
+                         :load (cond (seq pkg) (str last-seg "/" nm)
+                                     ;; the namespace _'s directory is the top: (load "D") is D.ae there
+                                     (not (names/module-unit? u)) nm)}))]
+        f (concat files
+                  (when-let [loads (seq (keep :load files))]
+                    [{:path (str (if (seq pkg) pkg-path names/unnamed-package) ".ae")
+                      :from (if (seq pkg) (str "package " pkg "'s namespace file") "the unnamed package's namespace file")
+                      :text (names/package-text pkg loads)}]))]
+    f))
+
+(defn write-output
+  "Write the files of the converted `units` (output-files) under directory `out`. Returns [{:path p :text t}]. Files that go
+  to one path are refused by name before any is written."
   [out units]
-  (vec
-   (for [[pkg us] (group-by :package units)
-         :let [table (names/naming pkg us)
-               ordered (names/topo-order us)
-               pkg-path (str/replace pkg "." "/")
-               last-seg (last (str/split pkg #"\."))
-               files (for [u ordered]
-                       (let [nm (out-file-name u)
-                             ;; a file _.java of the unnamed package: _.ae is its namespace file (item 338), so
-                             ;; _class appended, as out-file-name does for a name that is taken
-                             nm (if (and (empty? pkg) (= nm names/unnamed-package)) (str nm "_class") nm)
-                             text (names/unit-text table pkg u)
-                             text (if *full*
-                                    (full/record-hashes text #(binding [*read-eval* false] (read-forms %)))
-                                    text)
-                             path (str (if (seq pkg) (str pkg-path "/") "") nm ".ae")]
-                         {:path path :text text
-                          :load (cond (seq pkg) (str last-seg "/" nm)
-                                      ;; the namespace _'s directory is the top: (load "D") is D.ae there
-                                      (not (names/module-unit? u)) nm)}))]
-         f (concat files
-                   (when-let [loads (seq (keep :load files))]
-                     [{:path (str (if (seq pkg) pkg-path names/unnamed-package) ".ae")
-                       :text (names/package-text pkg loads)}]))]
-     (let [o (io/file out (:path f))]
-       (io/make-parents o)
-       (spit o (:text f))
-       f))))
+  (let [files (vec (output-files units))]
+    (when-let [twice (seq (filter #(next (val %)) (group-by :path files)))]
+      (throw (ex-info (str "files that go to one name: "
+                           (str/join "; " (for [[p fs] (sort-by key twice)] (str p " from " (str/join " and " (map :from fs))))))
+                      {})))
+    (vec
+     (for [f files :let [o (io/file out (:path f))]]
+       (do (io/make-parents o)
+           (spit o (:text f))
+           (dissoc f :from))))))
 
 (defn head-symbols
   "Counts of the heads of lists and the metadata keywords used in the forms of `units`."

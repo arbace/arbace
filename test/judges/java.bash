@@ -119,4 +119,16 @@ s=$(TMPDIR=$l/tmp ae -e "(require 'arbace.repr.java.load) (let [n (arbace.repr.j
 judge "item 338: load-java of a file of the unnamed package defines its class through _.ae: $s" "$([ "$s" = '[[_] 2]' ]; echo $?)"
 s=$(cd "$l/fm" && ls *.ae | tr '\n' ' ')
 judge "control: a module's file alone gets no namespace file: $s" "$([ "$s" = 'module-info.ae ' ]; echo $?)"
+# two files that go to one name: refused by name, nothing written (until then one was lost and `_.ae` loaded the other twice):
+# `_.java` beside `__class.java`, and a file `p.java` of the unnamed package beside a package p, whose namespace file is p.ae
+for t in one two; do
+  mkdir -p "$l/$t/p"; printf 'class V {\n}\n' > "$l/$t/$([ $t = one ] && echo _ || echo p).java"
+done
+printf 'class W {\n}\n' > "$l/one/__class.java"; cp "$l/src/p/A.java" "$l/two/p/"
+for t in one two; do
+  ae -m arbace.repr.java read --no-javac "$l/f$t" "$l/$t" > "$l/read-$t.log" 2>&1; st=$?
+  p=$([ $t = one ] && echo __class.ae || echo p.ae)
+  judge "files that go to one name are refused by name, nothing written: $p ($st)" \
+    "$([ $st != 0 ] && grep -q "files that go to one name: $p from .*$t/.* and " "$l/read-$t.log" && [ ! -e "$l/f$t/$p" ]; echo $?)"
+done
 judges_end
