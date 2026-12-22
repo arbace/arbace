@@ -4241,6 +4241,43 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
    `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (today it also calls cgo's `nbit-uses!` and `machine`; cfacts is not built).
 
+**Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
+Rust; what it holds, by its sections:
+
+| section | names |
+|---|---|
+| the unit's shape | `attrs`, `regions`, `results`, `operands` (cgo's `op-res`, `op-args`), `oname` (a string), `op-nm` (a symbol), `un`, `result-type`, `ptr-result?`, `walk`, `uses`, `producers`, `region-ops`, `ops-of`, `evaluated-ops-of`, `own-ops-of` |
+| types | `wide?`, `rec-of`, `has-union?`, `aggregate?`, `volatile-in?` |
+| the ladder | `place-fate`, `fate-cause`, `callee`, `pure-builtin?`, `local-objects`, `ptr-param-shape`, `c-blocks`, `goto-into-block?`, `jump-out-of-stmt-expr?`, `asm-volatile-ops`, `function-facts`, `census` |
+| sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]), `nbit-uses!` |
+| constants | `wrap-bits` (at a width and signedness; cgo's `wrap-int` names Go's type), `fold-int`, `fold-float`, `f32`, `imaginary-value`, `lit-value` |
+| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `fill-list`, `init-els`, `str-units` |
+| order of evaluation | `effects?`, `ordered`, `all-ordered`, `bound-args` (each given the raiser's own binding), `evaluated-walk` |
+| control, entries | `label-of`, `own-cases`, `case-clauses`, `ends-in-break?`; `cdtor-tops`, `checker-entries`, `file-obj-refs`, `vla-names`, `static-refs` |
+
+A raiser binds `*ctx*` to its program's map: `:recs` the records, `:unsigned-char`, and `:init`, four functions by which an
+initializer's values are read as the target's (`:whole?`, `:effects?`, `:lanes`, `:order!`). A refusal is `machine!`, its
+ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts, and names for `walk`, `form-head` and
+`census`, which c2r and test/core/cgo.ae read there until step 3; cgo keeps `nbit-uses!` for c2r the same way.
+
+*A narrowing of the list above (cfacts-1222's choice, not ruled).* Left in cgo: `terminating?`, `has-break?`, `goto-pass`,
+`hoist-decls` and `drop-dead` read Go's statement forms by Go's specification, not the unit; `const-init?`, `zero-init?` and
+`init-expr` read values already printed as Go's; `promoted` answers a Go type. (a) Moved as they stand, cfacts would name Go;
+(b) left, each raiser keeping its own over its own forms, as c2r does already (its labelled blocks). *Recommended and built:
+(b).* `stable-past?`, named by nothing, is deleted.
+
+*Found by the move, not cured in it.* cgo's `char-array?` does not take a `long long` or `unsigned long long` element, which
+c2r's `char-arr?` does; `region-ops` keeps every item of a block, c2r's only its operations.
+
+**Step 3, prepared** (it waits for c2r-481-1222 and c-volatile-1222 on main). c2r's own copies and what replaces each:
+`attrs`, `regions`, `results`, `operands`, `oname`, `un`, `producers`: the same names; `region-ops`: the same with `k/op?`
+filtered where c2r needs it; `rec-of` (it answers [KEY RECORD]): `rec-key` and `rec-of`; `ct`: `ctype` (which reads an
+enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *, c2r's own / % << >> staying; `lit-number` and
+`lit-const`: `lit-value`; `desig-path`, `init-subs`, `designate`, `put-part`, `fill-one`, `fill-list`, `char-arr?`, `vec-arr`:
+`init-node` (a tree of another shape, so a commit of its own with c2r-sample's Rust byte for byte); `function-uses` and
+`consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
+`census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
+
 ### 15.8 The proof and the sample
 
 - **The sample of slice 2** is CR4b's `test/core/kernel/cgo-sample.txt` (c-sample.c, cstruct-cases.c by path, and the 23

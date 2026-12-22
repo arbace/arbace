@@ -8,6 +8,7 @@
     bit-field's unit, gcc's N-bit bit-fields (over the program's records, *ctx*);
   - constants wrapped and folded, a literal's value; an initializer list as a tree over its type;
   - ci's order of evaluation: the values to bind before a later one's statements, or before a call;
+  - labels, a switch's labels and clauses, the file's objects a function names;
   - the ladder (§14.4): an object's fate (the escape rule), a pointer parameter's shape, the gotos and cases no structured
     target takes, each function's facts and causes, the statics' classes, the rungs' fixpoint over the calls (`census`).
 
@@ -931,3 +932,74 @@
   _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
   [op]
   (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (walk op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; control: labels and a switch's clauses
+
+(defn label-of "A cf.label's or cf.br's C label name." [op]
+  (let [f (cs/undatum (:c.form (attrs op)))]
+    (or (when (and (seq? f) (or (keyword? (second f)) (symbol? (second f)))) (name (second f))) (machine! "a label of no name"))))
+
+(defn case-label? "A switch's case or default label." [op] (#{'scf.case 'scf.default} (op-nm op)))
+
+(defn own-cases
+  "The case labels of a switch whose body's operations are ops: those within, but not an inner switch's nor a nested
+  function's, in lists: labels with no statement between them stand together."
+  [ops]
+  (let [ops (vec ops)]
+    (concat (filter #(case-label? (first %)) (partition-by #(boolean (case-label? %)) ops))
+            (mapcat (fn [o] (when-not (or (case-label? o) (#{'scf.switch 'unit.defn} (op-nm o))) (mapcat #(own-cases (region-ops %)) (regions o)))) ops))))
+
+(defn case-clauses
+  "The operations ops of a switch's body, its first a label: [[LABEL [OPERATION ...]] ...], a clause a label."
+  [ops]
+  (reduce (fn [acc o] (if (case-label? o) (conj acc [o []]) (conj (pop acc) (update (peek acc) 1 conj o)))) [] ops))
+
+(defn ends-in-break?
+  "Whether a clause's operations end in its switch's break, or in a block that does (case 1: { ...; break; }), a preprocessing
+  directive's marker after it (an #undef, an #include's end) aside."
+  [ops]
+  (loop [b (vec ops)]
+    (let [o (peek b)]
+      (cond (nil? o) false
+            (= 'scf.break (op-nm o)) true
+            (= 'unit.directive (op-nm o)) (recur (pop b))
+            (= 'scf.scope (op-nm o)) (recur (region-ops (first (regions o))))
+            :else false))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checked unit's entries, the file's objects a function names
+
+(defn cdtor-tops
+  "The functions whose nested functions are constructors or destructors (the checker's cdtors-key): the start code calls one by
+  its id, outside any activation, where a Go closure does not exist."
+  [u]
+  (set (keep #(nth % 2 nil) (get (:results u) chk/cdtors-key))))
+
+(defn checker-entries
+  "The checked unit's object entries by their ids: {ID ENTRY}, the checker's (the builder's :locals keys)."
+  [u]
+  (let [out (HashMap.)]
+    (doseq [r (.values ^java.util.Map (:results u))
+            e [r (when (map? r) (:entry r))]
+            :when (and (map? e) (:id e) (= :obj (:kind e)))]
+      (.put out (:id e) e))
+    out))
+
+(defn file-obj-refs
+  "The references to the file's objects under op: [[OP NAME] ...]."
+  [op]
+  (for [[o] (walk op) :let [e (get-in (attrs o) [:c.res :entry])]
+        :when (and (= 'place.ref (op-nm o)) (empty? (operands o)) (:file-scope e) (= :obj (:kind e)))]
+    [o (:name e)]))
+
+(defn vla-names
+  "The names in the declarators of op's variable arrays (their sizes, for which the unit holds no operation)."
+  [op]
+  (for [[o] (walk op) :when (and (= 'place.local (op-nm o)) (vm-type? (:c.type (attrs o))))
+        x (tree-seq coll? seq (cs/undatum (:tag (:m (:c.res (attrs o)))))) :when (symbol? x)]
+    (name x)))
+
+(defn static-refs
+  "The names of the file's objects op's function names, in a VLA's size too: one a machine function reads stays in crt."
+  [op] (into (set (map second (file-obj-refs op))) (vla-names op)))

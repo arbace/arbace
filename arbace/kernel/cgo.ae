@@ -46,12 +46,12 @@
             [arbace.repr.c.print :as cprint]
             [arbace.kernel.cfacts :as facts :refer [attrs regions results operands un op-nm region-ops ops-of evaluated-ops-of
                                                     own-ops-of *ctx* machine! rec-of recs-of defns-of defn-info vm-type? ctype
-                                                    dyn-type? csize calign obj-align scalar? rec-key unnamed-bits? subs-of
-                                                    sub-named? sub-index char-array? nbit-field? wide-nbit-field? bit-unit
-                                                    wrap-bits f32 fold-int fold-float imaginary-value lit-value init-els
-                                                    node-effects? put-sub vec-arr fill-one fill-sub fill-into fill-list
-                                                    init-node str-units node-leaves init-leaves effects? merge-flags ordered
-                                                    all-ordered bound-args evaluated-walk]]
+                                                    dyn-type? csize calign obj-align scalar? rec-key subs-of wide-nbit-field?
+                                                    bit-unit wrap-bits f32 fold-int fold-float imaginary-value lit-value
+                                                    init-els vec-arr init-node str-units node-leaves init-leaves effects?
+                                                    merge-flags ordered all-ordered bound-args evaluated-walk label-of
+                                                    case-label? own-cases case-clauses ends-in-break? cdtor-tops
+                                                    checker-entries file-obj-refs static-refs]]
             [arbace.repr.go.convert :as gconvert]
             [arbace.go.check :as gck]
             [arbace.go.check.env]
@@ -243,7 +243,7 @@
             :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
 
-(declare seqv conv label-of zero-return)
+(declare seqv conv zero-return)
 
 (def ^:private label-base 6291456) ; ci's labelBase, crt.LabelBase (labels as values, CR4b-Q22)
 
@@ -2861,16 +2861,6 @@
   (let [ops (region-ops r) st (block-stmts ops (HashMap.) (uses-of ops))]
     (nest (if (and (= 1 (count st)) (seq? (first st)) (= 'do (ffirst st))) (vec (rest (first st))) st))))
 
-(defn- case-label? [op] (#{'scf.case 'scf.default} (op-nm op)))
-
-(defn- own-cases
-  "The case labels of a switch whose body's operations are ops: those within, but not an inner switch's nor a nested
-  function's, in lists: labels with no statement between them stand together."
-  [ops]
-  (let [ops (vec ops)]
-    (concat (filter #(case-label? (first %)) (partition-by #(boolean (case-label? %)) ops))
-            (mapcat (fn [o] (when-not (or (case-label? o) (#{'scf.switch 'unit.defn} (op-nm o))) (mapcat #(own-cases (region-ops %)) (regions o)))) ops))))
-
 (defn- case-values
   "A case label's values, each a constant expression of Go type g."
   [lab g]
@@ -2939,7 +2929,7 @@
             (some #(= 'place.local (op-nm %)) ops)
             (some (fn [labs] (some (fn [o] (not-any? #(identical? o %) ops)) labs)) (own-cases ops)))
       (into (vec s) (switch-jumps e g ops))
-  (let [groups (reduce (fn [acc o] (if (label? o) (conj acc [o []]) (conj (pop acc) (update (peek acc) 1 conj o)))) [] ops)
+  (let [groups (case-clauses ops)
         clauses (vec (for [[lab body] groups]
                        (let [st (block-stmts body (HashMap.) (uses-of body))
                              st (if (and (seq? (last st)) (= '(break) (last st))) (vec (butlast st)) st)]
@@ -2954,14 +2944,7 @@
                          ;; a clause that ended in break does not fall
                          ;; (or in a block ending in break, case 1: { ...; break; }, or before a preprocessing
                          ;; directive's marker, an #undef or an #include's end: queue 803)
-                         ended-break (let [[_ b] (nth groups i)]
-                                       (loop [b (vec b)]
-                                         (let [o (peek b)]
-                                           (cond (nil? o) false
-                                                 (= 'scf.break (op-nm o)) true
-                                                 (= 'unit.directive (op-nm o)) (recur (pop b))
-                                                 (= 'scf.scope (op-nm o)) (recur (region-ops (first (regions o))))
-                                                 :else false))))
+                         ended-break (ends-in-break? (second (nth groups i)))
                          st (if (and falls (not ended-break)) (conj st '(fallthrough)) st)]
                      (if (= 'scf.default (op-nm lab))
                        (with-meta (apply list 'default st) (when (has-break? st #{'break}) {::breaks true}))
@@ -3049,15 +3032,8 @@
           [(apply list 'do (nest (conj (vec init) loop-form)))]
           [loop-form])))))
 
-(defn- label-of "A cf.label's or cf.br's C label name." [op]
-  (let [f (cs/undatum (:c.form (attrs op)))]
-    (or (when (and (seq? f) (or (keyword? (second f)) (symbol? (second f)))) (name (second f))) (machine! "a label of no name"))))
-
 (defn- label-kw "A C label as Go's (labels are a namespace of their own; a Go keyword gets go-name's suffix)." [l]
   (keyword (str (go-name l))))
-
-(defn- local-labels? "A __label__ declaration, held as its C form." [op]
-  (and (= 'core.form (op-nm op)) (= 'c/local-labels (facts/form-head op))))
 
 (declare nested-fn nested-declare)
 
@@ -3146,7 +3122,7 @@
       ;; what cstruct leaves as C's form (§11.2's core.form): __label__'s declaration emits nothing (queue 863, CR4b-Q28 (a)),
       ;; its labels the function's own (two blocks labelling one: goto-pass's "a label twice")
       ;; Fault (test/core/kernel/cgo-local-labels.c): label-decl, the declaration taken as a statement that leaves the function
-      core.form (if (local-labels? op) (if (fault? "label-decl") [(zero-return)] []) (machine! "a statement cstruct leaves as its C form (" (pr-str (facts/form-head op)) ")"))
+      core.form (if (facts/local-labels? [op]) (if (fault? "label-decl") [(zero-return)] []) (machine! "a statement cstruct leaves as its C form (" (pr-str (facts/form-head op)) ")"))
       unit.defn (nested-fn op)
       (core.call core.call-indirect flat.store flat.update core.builtin num.conv) (expr-stmt (op-value op vs))
       (machine! "a statement " nm))))
@@ -3241,22 +3217,6 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; functions
-
-(defn- cdtor-tops
-  "The functions whose nested functions are constructors or destructors (the checker's cdtors-key): the start code calls one by
-  its id, outside any activation, where a Go closure does not exist."
-  [u]
-  (set (keep #(nth % 2 nil) (get (:results u) chk/cdtors-key))))
-
-(defn- checker-entries
-  "The checked unit's object entries by their ids: {ID ENTRY}, the checker's (the builder's :locals keys)."
-  [u]
-  (let [out (HashMap.)]
-    (doseq [r (.values ^java.util.Map (:results u))
-            e [r (when (map? r) (:entry r))]
-            :when (and (map? e) (:id e) (= :obj (:kind e)))]
-      (.put out (:id e) e))
-    out))
 
 (defn- builder-locs
   "Where the builder keeps each of a function's objects (arbace.c.build/fn-frames' :locals, CR4b-Q10 (b)): {PLACE-VALUE LOC}.
@@ -4068,22 +4028,6 @@
 
 ;; file-scope statics as Go variables (§14.4's static rule): defined here, every reference keeps its address in, the
 ;; initializer constants, the type a scalar or a fixed array of scalars, not thread-local
-
-(defn- file-obj-refs [op]
-  (for [[o] (facts/walk op) :let [e (get-in (attrs o) [:c.res :entry])]
-        :when (and (= 'place.ref (op-nm o)) (empty? (operands o)) (:file-scope e) (= :obj (:kind e)))]
-    [o (:name e)]))
-
-(defn- vla-names
-  "The names in the declarators of op's variable arrays (their sizes, for which the unit holds no operation)."
-  [op]
-  (for [[o] (facts/walk op) :when (and (= 'place.local (op-nm o)) (vm-type? (:c.type (attrs o))))
-        x (tree-seq coll? seq (cs/undatum (:tag (:m (:c.res (attrs o)))))) :when (symbol? x)]
-    (name x)))
-
-(defn- static-refs
-  "The names of the file's objects op's function names, in a VLA's size too: one a machine function reads stays in crt."
-  [op] (into (set (map second (file-obj-refs op))) (vla-names op)))
 
 (defn- gvar-candidates
   "{name {:sym :t :decl}} of the unit's file-scope statics that may be Go variables."
