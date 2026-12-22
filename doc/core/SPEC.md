@@ -19601,6 +19601,101 @@ hsi's list names it, and the judge counts the run refused, never equal (as §27.
 **DECISION MC-34: primops and foreign calls.** (a) the node hsi's compiler makes of the STG form, run on the operands (recommended): its
 argument orders, its result conversions and its C resolution are hsi's; (b) each primop's Go function called by name.
 
+**DECISION MC-35: a known callee in another module.** (a) through the global and its call site, as any call hsi does not know (built);
+(b) the callee's Go function called directly, its package imported. (b) needs the packages in an order: the modules' definitions form
+cycles (one of 472 definitions over 36 modules, measured 2026-12-22), so packages would follow the cycles, not the modules. *Recommended:
+(a) now*, (b) when a program's profile shows the global's cost.
+
+### 32.32 As built (Haskell)
+
+**The files.** `arbace/kernel/managedc/haskell.ae` the target; `go/arbace/hscompiled` its runtime half, one file of package `hs`
+(MC-32); `bin/lib/core/managed-haskell` the driver, `bin/core-kernel managed-compile haskell ...`. No file of `go/arbace/hs` changed.
+
+**What the walk gained** (`arbace/kernel/managedc.ae`; a target without the new keys gets the text it got before, compared byte for
+byte on Scheme's and OCaml's fixtures):
+
+- `:type-of` and `:cast`: a value has a Go type, a branch's variable and a continuation's parameters theirs, and an operation may have
+  several results (`:ret-many`): unboxed tuples.
+- `:function`, `:close`, `:enter`: a closure is a Go function of its free values, then its parameters. `known-callee` finds it at a call:
+  the closure itself, a recursive let's cell that always holds it, or a global of the module set once, given as many arguments as it has
+  parameters. A self tail call is a turn of a Go loop while the slice allows one (`:turn`).
+- `:enter-join`: a join point a control point stands in is a Go function of its parameters and of the values live in it. §32.30 said a
+  recursive group would be one function with a number for which; each is a function of its own, and one that jumps to itself loops.
+- `:op`, `:point?`, `:takes`, `:constant?`: a crop's own operations with their own rules, asked before the walk's tables.
+
+**A closure of the program** `f`: the Go function `fN(m, free..., params...)`; `fNe(m, env)`, which reads them from a slice of slots and
+drops the slice's hold on them; the machine's code of it, `fNn`, whose liveness is its slot count and whose globals are those its text
+names, through every function and continuation it can reach, for the collector's walk over constant applicative forms. A
+continuation has the same three, its slots the live values. What the machine enters (a thunk, an unknown call, a caught exception's
+handler) comes by `fNe`; a known call goes to `fN`.
+
+**Go's stack.** `m.MCGo` lets a known call run on it when the chain is under 100 deep, the slice has budget and the machine's own
+stack is within its limit; else its slots are filled and the trampoline runs it. So preemption, stack overflow and `<<loop>>` stay hsi's.
+
+**A force** is `hs.MCVal(x)`: the value and no thunk (an indirection followed), or the thunk to enter. The first case goes on in the same
+Go function.
+
+**A primitive** is one Go operator (58 of them: `operators`), else hsi's node (MC-34). Its kind is asked of hsi's own tables
+(`MC_PRIMKINDS=1`): of the 145 that hsi calls transitions, those on raw memory give their value at once and are run so; a node taken for
+a value that transfers after all ends the run (`MCEval`). `minDouble#` and its three like are given their literal operand as a
+literal, not a slot: hsi's compiler puts it second, as GHC's code generator does, and the order decides a NaN's and a zero's result
+(`primops-double` found it).
+
+**`Char#`.** STG gives it the word's representation and its literals are ints: a case label takes its scrutinee's Go type, and it
+compares as a word (`primops-int` found it: `chr#` of a negative number is above every character). An operator on literals alone puts
+one in a variable: Go refuses a constant expression that overflows (`haskell_managed` found it).
+
+**Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
+module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
+
+**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half a line for each compiled one
+installed (`MC_INSTALLED`). A run whose counts differ is judged `refused fallback`, whatever it printed.
+
+**The refusals** (`test/core/kernel/managed-refused.edn`, `:haskell`): six units, one a message. An operation that names its
+primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
+
+**The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
+`haskell_run_joins` (groups of two and three recursive join points) and `haskell_managed` against hsi's interpreter; then a fault in the
+compiler, in the program's own modules, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `no-update` | a thunk's value is not written back | `runtime-laziness`: "shared" traced twice |
+| `no-blackhole` | the thunk being entered is not marked | `Deadlock`: no `<<loop>>` |
+| `known-arity` | a known callee called with another count of arguments | `haskell_managed`: a call with too few arguments, one with too many |
+| `strict-lazy` | a strict case goes on without its scrutinee's value | `haskell_managed`: a thunk in a strict case |
+| `catch-twice` | the frame under a returning `catch#` is popped with it | `haskell_managed`: a print waiting under a `catch#` |
+
+Two of these were at first found by nothing or by a wrong reason: no program's own module had a strict case of a thunk outside tail
+position, and `known-arity` made Go that did not build, which the harness took for a find because an earlier run's files were still there.
+The fixture is the answer to the first; a fixture's outputs are now removed before its build.
+
+**The judge** (2026-12-22, 12:15 to 12:35 UTC, amd64, load 26 to 32; `managed-compile haskell judge`): the 50 samples and synthetic
+programs of the essential list, each its own executable, **50 equal to their records, 8,465 closures entered and every one compiled**;
+22.6 s for all the runs, hsi's interpreter 23.5 s (most is start-up; the two were not run at one time). The library: 2,005 closures of
+94 modules, one build for all. Before the last fixes (10:36 UTC) the compiler was asked for all 3,100 closures of 213 modules that 57
+programs of the packs enter: none refused, 46 s, 1.3 GB.
+
+**The speed** (12:37 to 12:41 UTC, load 25 to 32; the least user and system seconds of three rounds in turn; hsi's own AOT over the same
+closures and driver, without a profile):
+
+| program | hsi's interpreter | hsi's AOT | compiled | against the interpreter | against hsi's AOT |
+|---|---|---|---|---|---|
+| `samples/Nfib` | 7.69 | 5.10 | **4.79** | 1.61x | 1.06x |
+| `synthetic/runtime-deep` | 15.59 | 23.13 | **4.13** | 3.8x | 5.6x |
+| `samples/StmBlock` | 2.27 | 1.62 | **1.40** | 1.62x | 1.16x |
+| `samples/Hello` (start-up) | 0.11 | 0.13 | 0.11 | | |
+
+The evaluator was not run again: §27.15 has it at 1.01x hsi's interpreter on Nfib. Hello starts as hsi's bare driver does, so the
+evaluator's fixed cost (42 ms for the index, CR11-H42) is not there, and a program's packages add nothing seen at 10 ms.
+
+**What bounds it.** Nfib is an -O0 program: each arithmetic step goes through a dictionary (`AotCallG`) and makes thunks, so most of its
+time is hsi's machine and Go's allocator. A known call into another module still goes through the global: the next step for the speed.
+
+**Not built**: a program that needs no loader or image (MC-31 (b)); library closures no listed program enters (a new program's are
+added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
+worktree); arm64, not run.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
