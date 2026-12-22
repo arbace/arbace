@@ -2781,6 +2781,137 @@ Arbace's executable.
 
 The other kinds left after §23 are in §23.3; the first entries are CR12-P44.
 
+## 24. CR12's wide class on amd64 (cr12-x87-1222): integers past 64 bits, long double by the x87, as built
+
+The base is 685f11276. This is CR12-A13's (b) and (c), "next, on the main host". The image format, the shared half's rules and
+arm64's images are unchanged; only emit's list of controls grew.
+
+### 24.1 What was built (arbace/kernel/native/amd64.ae)
+
+A wide register lives in its frame's native area (§16.1, §18.2, §20.1). x86 takes the area's limbs as memory operands, so every
+template is memory to memory, for any number of limbs the area holds. None keeps a limb in a register between operations.
+
+- **Integers**: constants, loads and stores (crt's LoadWide, StoreWide and Norm), `+ -` with their carries in the flags, `*` by
+  columns with a three-limb accumulator, `& | ^ ~` and negation, shifts by any count (`shld`, `shrd`), compares by a subtraction
+  over all the limbs, truth, and conversions between integer types.
+- **Division** to 128 bits in full: two `divq` for a divisor below 2^64, else one `divq` by the divisor's top 64 bits and one
+  correction. A divisor of 0 is the step, which raises crt's SIGFPE. A division over 128 bits is the step.
+- **Long double** by the x87's own instructions: `fldt`/`fstpt`, `faddp`, `fsubrp`, `fmulp`, `fdivrp` (AT&T's names for
+  st(1) - st and st(1) / st), `fcomip` for the ordered compares and `fucomip` for `==` and `!=`, `fstpl`/`fstps` to double and
+  float, `fldl` and `fildq` from them and from integers, `fisttp` to integers.
+- **_Float128**: compares, truth, negation, loads and stores. Its arithmetic and conversions stay the step, as do the decimal
+  types' operations and the wide bit-fields.
+
+The rounding: x87's RC field and crt's `RoundMode` have the same numbering. The control word wanted is 0x37f with `RoundMode` at
+bits 10 and 11. When the word in force is that one, the operation runs as it is; else it is set for the one operation and the
+former put back. The flags come from the status word: x87's exception bits are crt's `FFlags` bits, less the denormal operand's.
+
+### 24.2 Where the x87 and crt agree, and where not
+
+They agree, value and flags, in the four modes, on normals, zeros, denormals, pseudo-denormals, infinities, invalid operations,
+division by zero, overflow and one NaN or two of different significands. Go leaves the precision control at 64 bits; the
+template sets it anyway when it is not. In arithmetic they differ in three places, and there the operation is its step:
+
+| the case | the x87 | crt |
+|---|---|---|
+| an unsupported operand (exponent not 0, integer bit 0) | FE_INVALID, the indefinite NaN | the value its bits spell |
+| two NaNs of one significand and opposite signs | the positive one | the first for `+` and `*`, the second for `-` and `/` |
+| a result rounded up to the smallest normal number | tiny after rounding: no FE_UNDERFLOW | tiny before it: FE_UNDERFLOW |
+
+The third also holds for a conversion to a double or a float. gcc 15.2.0's program on this host gives the x87's answers in all
+three (`native-ldrand`'s lines `tiny`, `unsupported` and `nans`; every other line of it is equal in gcc, crt and the native run,
+the denormal operand's flag masked). With the rules left out (`--x87-tiny-hw`, `--x87-nan-hw`) the native run's `tiny` and
+`nans` are gcc's bytes.
+
+**Unsupported operands in compares and in conversions to double and float** are the x87's here, with no step, by the
+coordinator's correction of 2026-12-22 on the evidence of the queue's `data/rv12` (gcc 15.2.0 on x86-64: unordered or the
+indefinite NaN, FE_INVALID). crt still answers otherwise at this base; its fix and arm64's are cr12-x87u-1222's. Until it is
+merged the native run differs from the evaluator on:
+
+- `native-x87u`: 70 of its 130 lines. The native run is gcc's, all 130;
+- `native-ldconv`: all four lines, since each hash carries on from the one before. The native run is gcc's on all four:
+  `cmp-x87 2477d3cedcb53433`, `cmp-f128 f71f880de498e0aa`, `narrow 688cd275166092f4`, `widen 5f969b4d8ad1cb16`, status 22.
+
+### 24.3 The loader's check (go/arbace/coreflat/check_x86.ae)
+
+- The integer forms are 28 more names of the whitelist, each one the templates' enumeration emits.
+- The x87's instructions are a table of their own, `x86X87`: what each needs on the stack and leaves on it, and its register
+  operand where it has one. No other x87 instruction is taken.
+- `x87Check` follows each function: the stack's depth and whether the control word is Go's, the same on every way into an
+  instruction. Both must be as Go left them at each return, indirect jump, entry and back edge. `fnstcw` and `fldcw` are taken
+  only at their two places in the context, and only in turn.
+- The enumeration (`templates`) gives a lone x87 form the instructions that balance it, so the check judges it as code.
+
+### 24.4 What it gives (amd64, `flatrun --native-report`; core.return's returns to Go left out)
+
+| run | steps at the base, calls left out | here |
+|---|---|---|
+| native-ldconv | 11556 (flat.load 7194, num.cmp 2892, flat.store 1194, num.conv 276) | 0 |
+| native-fenv | 2264 (flat.load 1048, flat.store 571, num.int 401, core.const 163, num.conv 81) | 0 |
+| native-sample | 23549 (flat.load 9486, num.int 6393, flat.store 3050, num.conv 2833, num.cmp 1169, others 618) | 5 (num.float 3, flat.copy 1, num.int 1) |
+| native-sample V (dvs) | 4131 | 0 |
+
+By function, from native-sample's report: `ldops` 1428 steps to 0, `bigs` 455 to 0, `wides` 375 to 2 (a double's 0 / 0,
+and the sum of two NaNs that differ in their signs alone, §24.2), `fctl` 318 to 0, `lddiv` 144 to 0; `dvs` 3731 to 0 (V).
+
+### 24.5 The fixtures and the controls (native-sample, amd64)
+
+- **native-ldrand** (new): random operands, half of them drawn near the edges, a hash line a kind: the four operations, `tiny`,
+  `unsupported`, `nans`, `compare`, `narrow`, `widen`, `fix`, `int128`, `div128`, `int200`. The four rounding modes for
+  arithmetic and narrowing, the flags in every floating line but `fix`. Its row bounds the steps from both sides on amd64: the
+  steps left are §24.2's.
+- **native-x87u** (new): the queue's `data/rv12/x87u.c`, judged by gcc's bytes. The evaluator is not read.
+- The rows `edges`, `wides`, `ldops`, `bigs`, `dvs`, `fctl`, `wide calls` and `native-ldconv` now bound amd64's steps as they
+  do arm64's; the control `wlheap-off` runs on amd64 too.
+
+Each control breaks a rule at emission and must change its own line of native-ldrand:
+
+| controls | the line |
+|---|---|
+| `--x87-no-inexact`, `--x87-any-mode`, `--x87-trunc` | add, mul, div |
+| `--x87-tiny-hw`, `--x87-nan-hw` (new: §24.2's cases left to the x87) | tiny, nans |
+| `--ldcmp-nan-key`, `--ldcmp-quiet`, `--ldcmp-eq-invalid` | compare |
+| `--ldcvt-trunc`, `--ldcvt-no-inexact` | narrow |
+| `--ldext-nan-quiet`, `--f32-fcvt` | widen |
+| `--wide-nocarry` | int200 |
+| `--wdiv-nosign`, `--wdiv-nofix` (new: the quotient's correction left out) | div128 |
+| `--x87-cw-left`, `--x87-stack-left` (new) | none: refused by the loader's check |
+
+arm64's `--ldcmp-inf-nan`, `--ldcvt-nan-raw`, `--ldcvt-special-sign`, `--ldext-sub-skew` and `--ldext-special-sign` break rules
+of arm64's code that the x87 keeps by itself here.
+
+### 24.6 What still steps on amd64
+
+§23.3's census of the corpora (arm64's) leaves, after the natives of ci, each callee's first entry. That is the call path,
+another slice's (cr12-entry-1222). The next kind in reach was a float NaN's load and store: crt's `F32ToF64` and `F64ToF32` of a
+NaN keep it signaling, which `cvtss2sd` and `cvtsd2ss` would not, so it was the step. Its bits are now made inline
+(`f32-conv!`); `--f32-fcvt` is its control. The corpora were not run for this section: amd64's own census is not established.
+
+### 24.7 Decisions (CR12-P45 to CR12-P49; none ruled)
+
+> **CR12-P45. Long double by the x87, inline at each site.** (a) The x87's instructions in each operation's template, the
+> loader proving the stack and the control word (as built); (b) one routine an image an operation, called as arm64's are (P25);
+> (c) crt's integer algorithms as templates, as arm64's. Recommended: (a). The hardware is the reference crt copies, an
+> operation is a few dozen instructions, and (b)'s calls would save code size alone (native-sample grew from 29931 to
+> 55067 instructions, the integers' templates included).
+>
+> **CR12-P46. The control word, and memory for it.** (a) The word in force compared with the one wanted, set only when they
+> differ, both kept in the context's words 15 and 16 (as built): Go writes them before each entry and the prologue reads them
+> once, so between they are free; (b) two new words in the context, a new image format; (c) the word set and put back at every
+> operation. Recommended: (a). `fldcw` is slow, and rounding to nearest needs none.
+>
+> **CR12-P47. Where the x87 and crt differ in arithmetic** (§24.2's table). (a) The step, crt's answer (as built); (b) the
+> x87's answer, crt then changed to it. Recommended: (a) now, and (b) as a question for crt: gcc's programs on x86-64 give the
+> x87's answers in all three cases, as they did for the compares and conversions the correction names.
+>
+> **CR12-P48. Truncation by `fisttp`** (SSE3). (a) As built: one instruction, whatever the rounding mode; (b) `fistp` with the
+> control word set toward zero. Recommended: (a). Every amd64 processor since 2005 has it, but Go's GOAMD64=v1 does not
+> promise it, and nothing checks for it at load.
+>
+> **CR12-P49. 128-bit division and products of any width natively.** (a) As built: only a divisor of 0, and a division over 128
+> bits, step; (b) arm64's limits (P29, P35: a large divisor and a product over 128 bits step). Recommended: (a). `divq` gives
+> the 128 by 64 bit division arm64 has no instruction for.
+
 ## 25. First entries, aliases and the memory windows (cr12-entry-1222), as built
 
 The user ruled CR12-P44 (c) (2026-12-22): a caller's direct callees are checked, and their `fntab` entries filled, at the
