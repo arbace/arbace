@@ -23803,3 +23803,142 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   dropped; `bound` in a subinterpreter.
 - **Not established**: a finalizer that crosses on another thread; arm64.
 - **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.
+
+### 36.22 A mixed program compiled whole (cr8-mc-1222): the design
+
+(Numbered 36.22 so that cr8-types-1222's sections, written beside Python's under the same numbers, can be renumbered into 36.19
+to 36.21 without a collision; main renumbers both.) Until here every managed side of `duo`, `trio` and `quartet` ran on an
+evaluator (the core run) or on its crop's reference machine (the composed run), while §32 compiles Scheme, OCaml and Python units
+to Go over the very machines those evaluators run on (MC-2 (a)). This section makes the two meet: the same program text, each managed
+side's lowered unit compiled by managed-compile's own functions, linked into one executable with the boundary, judged by the
+programs' own expectations. Written before the code; §36.24 says what was built. Decisions CR8-C1 on (§36.23), none ruled.
+
+**What does not change, and why.** A compiled unit runs on its crop's own machine (MC-2 (a)): si's `scm.M`, oi's `Thread`, pyi's
+frames. Everything §36.5 to §36.8 rests on is a property of the machine and of the world's adapter around a call, never of how the
+code between two calls was produced:
+
+- **Traps and errors** are raised by the world's adapter at the edge as the crop's own error object (`scm.RaiseObj` of a `&foreign`
+  condition, oi's `Foreign` exception as a Go panic of `*oi.Exn`, a Python error returned), and taken by the crop's own handling,
+  which compiled code shares with the evaluator: Scheme's handler stack on the machine, oi's `RunTry`, pyi's exception table and
+  `AotHandle`. A trap passing a compiled frame passes a frame of the same machine, and an extent in it (a `dynamic-wind` compiled
+  by `dc.wind`, OCaml's `try ... with e -> ...; raise e`, Python's `finally`) is left as the evaluator's is.
+- **Escapes and re-entries** are refused by the Scheme world's own wind at the call's edge (§36.6), a frame of the machine's: under
+  `:frames` a compiled procedure waits in the machine's frames (§32.4), so a continuation captured by compiled code (call/cc's idiom,
+  §32.5) holds the same frames and the same wind.
+- **Handles and cycles.** One collector still sees every edge (§36.4): a compiled closure keeps what it captures in an environment
+  frame (Scheme, MC-8 (a)), in Go variables of a Go closure (OCaml, `:direct`) or in cells (Python), each an ordinary pointer from
+  the closure. What a compiled package keeps in its own variables (constants, primitives, locations; §32.2's `memo!`) holds no
+  value made at run time, so it is no root of a crossed function or a handle. A handle held only by a compiled closure is held as
+  long as that closure is reachable, and its cell by the table until its drop (§36.3).
+- **Tail calls** (§36.7): a crossing is still never a tail call; a compiled call of an import is a call of the world's primitive
+  (Scheme), external (OCaml) or built-in (Python), which waits for the adapter as the evaluator's call does. Within a side the
+  target's own rule holds (Scheme's transfers, OCaml's trampoline, Python's frames). The limit of 10,000 calls in flight is the
+  boundary's, counted in `Join`; what a crossing costs on Go's stack is the compiled frames' and is measured again (§36.24).
+- **Threads** (§36.8): the baton and every thread check are the world's, made before an adapter arms anything; compiled code runs
+  on the machine's one thread, as the evaluator's.
+
+**What the compiler must know of a side.** Nothing of the boundary, and one thing of time:
+
+- **Exports** are the side's globals as its machine holds them (a Scheme global's location, a name OCaml registers when its unit
+  runs, a Python module's dictionary), read by name at each call (`Named`, CR8-M19 (a)): a compiled unit defines them as the
+  evaluator's does.
+- **Imports** are names the world installs before the side runs (`scm.Def`'s primitives, `oi.Externals`, the built-in module
+  `bound`). A compiled unit must find them **when it runs, never when its package is initialised**: si's dumper classes an import
+  as a control primitive (`["pc" "ml_map"]`), and a compiled Scheme unit looks its primitives up in its package's `init`
+  (`scm.PrimProc`, which panics on a name not yet defined). So a unit compiled for a boundary resolves its primitives in its
+  `setup`, which runs when the unit runs. OCaml's units already resolve primitives when they run (§32.12); Python's imports are
+  `import-from` of `bound`, run as code.
+- **Static arity** (§36's check, CR8-M19 (a), `side-defs`): read from the same lowered unit the compiler compiles, so the check holds
+  for the compiled build unchanged; the build compiles the unit that is in the program's text, never one made again.
+
+**The entry, and the count.** The adapter calls a function value of the crop's own (CR8-C1 (a)): a compiled Scheme procedure is a
+`*scm.Closure` whose clause bodies are compiled `scm.Node`s, a compiled OCaml function an `oi` closure, a compiled Python function a
+function object whose code has its native function. The machine enters it as any other. To know that it did, a unit compiled for a
+boundary counts its functions (CR8-C5): each closure clause (Scheme) or Go function of a closure (OCaml) marks its entry in the
+package's `Entered`, a slice of one flag a function; Python's code objects are counted as §32.20's runs count them (`corepy.Logged`,
+the log's `ran` lines), its frames left to pyi's loop by `corepy.Left`.
+
+**Left to the evaluator, by name and counted.** A side whose unit the compiler refuses is left whole to its evaluator, its
+refusal printed by the build and named in the run's facts (`scheme refused: MESSAGE: the lowered unit on CR7's evaluator`); there is
+no fallback inside a unit (MC-7 (a)), but Python's, whose module refused is pyi's loop's whole (§32.23) and whose frames a tool
+watches go to the loop, counted. **JavaScript** has no target yet (mc-js-1222): its side stays the core run's, its lowered unit
+on corejs's evaluator over jsi's machine, said so in the output. **C** stays the core run's flat unit on CR3's evaluator (the flat
+compiler, §12.5, is not this slice's).
+
+**The build.** `bin/core-kernel bound-build --compiled`: the core run's build first (`--ensure`), then for each program each
+managed side's unit taken out of the program's text and compiled by the target's own driver functions
+(`arbace.kernel.managedc.scheme`, `.ocaml`, `.python`), printed into the boundary's module beside its packages
+(`arbace/boundc/PROGRAM/scheme`, `.../ocaml`, `arbace/pymc/...`), and one more Go file of the main package that names them; one
+executable, `.tmp/core-bound/compiled/boundrun`, whose mode `compiled` runs a program with its compiled sides (CR8-C3). The
+evaluator's build and this one are made from the same program files.
+
+**The judge.** `bin/core-kernel bound-sample compiled` (CR8-C6): for each of `duo`, `trio` and `quartet` the compiled run judged as
+the core run is (the expectation's standard output, standard error, status and refused kinds; 0 fallbacks, no handle live, no call
+in flight), its runtime controls (`--controls`, their closures now compiled), and a line a side: `scheme: N of T functions ran
+compiled, 0 elsewhere`. A side meant to be compiled whole fails the row when a function of it ran elsewhere or when fewer ran
+compiled than the record says (`test/core/bound/compiled.edn`: the count a side for each program, written from the first run and
+read against the code: the functions the program never calls are named there).
+
+**The controls** (CR8-C7), each to fail first:
+- *the count's own mutant*: a compiled side silently not entered (`CORE_BOUND_CONTROL=skip-SIDE`: the side's unit run on its
+  evaluator inside the compiled executable, the facts unchanged): every row equal, so only the count can fail it;
+- *a trap that passes a compiled frame*: the compiler's own faults about extents, `wind-plain` (Scheme: a wind's thunks called in
+  turn, no entry in the wind list) and `no-exit` (OCaml), put into the program's compiled sides: the rows where a boundary trap or an
+  error crosses a compiled `dynamic-wind` or `try` must differ;
+- *a handle held only by a compiled closure*: the runtime controls `cycle-collected`, `cycle-held` and `cycle-dropped` run on the
+  compiled sides (`make_held`'s closure is the one holder of its own handle's object); and a compiler fault that makes a compiled
+  package a root of its closures (`keep-closures`: every closure kept in a package variable), which `cycle-collected` and
+  `cycle-dropped` must find.
+
+**The speed, once** (CR8-C8): a call across the edge in a loop, Scheme to OCaml (`scm_even` and `ml_odd` calling each other, each
+call a crossing) and Python to C, the program's functions called from the driver after the program ran, each side on the evaluator
+(the core run's executable) and compiled; the host's load said beside the times.
+
+### 36.23 Decisions (CR8-C1 to CR8-C8), not ruled: what is built carries the recommended option
+
+**DECISION CR8-C1: the entry a compiled unit gives the boundary.**
+- (a) The crop's own function value, which the machine enters as any other: the adapters and the worlds do not change, compiled and
+  evaluated functions mix in one side (Scheme's `eval`, Python's loop), and §36.5 to §36.8 keep their one implementation.
+- (b) A direct Go call where both sides are compiled, the adapter calling the callee's Go function: one dispatch less a crossing, but
+  the lift and lower still run, and the world's `Call` (the handlers cut, the winds at the edge, the re-entry's refusal, the baton) would
+  have to be written again around a call the machine does not see.
+- *Recommended: (a)*; (b) when a measure shows the machine's own entry, not the conversion, is the crossing's cost.
+
+**DECISION CR8-C2: when a compiled unit finds its imports.**
+- (a) When the unit runs (its `setup`), for a unit compiled for a boundary: the world has installed them by then.
+- (b) In the package's `init`, as today, with the boundary's imports defined before (a registry the package reads): the order of Go's
+  package initialisation would then be the boundary's contract.
+- *Recommended: (a).* A unit compiled outside a boundary keeps its text unchanged.
+
+**DECISION CR8-C3: one executable or two.**
+- (a) Two: the core run's (evaluators and reference machines) as it is, and the compiled one (`bound-build --compiled`), which links
+  the compiled sides; pyi registers a compiled module for its IR text in the package's `init`, so in one executable every run of
+  `quartet`, the composed one too, would find Python's side compiled.
+- (b) One executable, the compiled packages' registrations deferred to a call the compiled mode makes: one build, but Python's emitter
+  and its registry would gain a second way to register.
+- *Recommended: (a)*; both from the same program files and the same driver's sources.
+
+**DECISION CR8-C4: a side the compiler refuses.**
+- (a) Left whole to its evaluator, named by the build and in the run's facts, and the judge fails the row unless the record says so.
+- (b) The build fails.
+- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show.
+
+**DECISION CR8-C5: what is counted.**
+- (a) Each function the compiler made (a closure's clause, a Go function of a closure; a Python code object) marks its first
+  entry in a flag of its package; the run's facts give, a side, how many ran compiled, how many ran elsewhere (an evaluator, pyi's
+  loop) and how many the unit has.
+- (b) Only the side as a whole (its package entered or not): blind to a function that falls back.
+- (c) Every entry counted, not the first: the speed pays a counter a call.
+- *Recommended: (a).* The flag is one store a call, compiled only for a boundary's units.
+
+**DECISION CR8-C6: the judge's reference.**
+- (a) The programs' own hand-written expectations, as the core and composed runs are judged, and a record of the counts a side.
+- (b) The core run's output: two runs of one boundary agreeing judge nothing by themselves (§36.9).
+- *Recommended: (a).*
+
+**DECISION CR8-C7: the controls.** (a) As listed above: the count's mutant at the run, the compiler's own faults (`wind-plain`,
+`no-exit`, `keep-closures`) in the program's compiled sides, the runtime's controls on compiled closures. (b) New fixtures beside the
+programs: rows the programs already have. *Recommended: (a).*
+
+**DECISION CR8-C8: the speed.** (a) The programs' own functions called in a loop from the driver after the run, both executables:
+no new program, nothing the expectations judge changes. (b) A program of its own for the speed. *Recommended: (a).*
