@@ -810,7 +810,10 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   `__has_builtin`, `__has_feature` and `__has_extension` (llvm-project-23.1.5's clang/lib/Lex/PPMacroExpansion.cpp,
   EvaluateFeatureLikeBuiltinMacro's ExpandArgs): for a macro operand of those three the reader asks the expanded name in clang's
   column, which clang would not; the alternative is the rule of the column's compiler (a configuration key). No recorded list's
-  file has such an operand.
+  file has such an operand. Main's probes (q/data/444, g++ 15.2 and clang 23.1.5 by hand) bear both rules out: with `BI`, `FE`
+  macros, g++ answers `__has_builtin(BI)`, `__has_feature(FE)`, `__has_extension(FE)` 1, clang 0. **Clang's behaviour, not
+  modelled:** clang's `__has_attribute` takes no scope: `__has_attribute(gnu::noreturn)` (also from a macro) is clang's error
+  "missing ')' after 'gnu'" and 0, where g++ answers 1; the reader answers clang's recorded 0 with no error.
 
 ## 11. Positions, comments and mode `:full`
 
