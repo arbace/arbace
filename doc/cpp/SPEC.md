@@ -855,7 +855,15 @@ whole: a name in it is read from the parser's tokens of the expansion, its quali
 an expression in it that has no form is the text of those tokens (`(cpp/text "b.A::v")` in `E(b.A::v())`), never the invocation's; the
 check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read. A value that cannot carry metadata (a number, `nullptr`
 as `nil`, a boolean: `INT_MAX`, `NULL`, `SIGSEGV`) is wrapped, `(cpp/macro "INT_MAX" 2147483647)`: the printer writes the text (an operand of
-precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. `:cpp/line` is on every
+precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. A value the macro's body parenthesises
+(`#define P (2)`) keeps its parentheses in the wrapper's `:c/aparen`, as any form's parent keeps its operands' (review 495's F2:
+the wrapper held the converter's paren mark itself, an object the .ae text wrote as `#object[...]` and could not read back;
+test/cpp/selftest/macro-paren). The census of that leak, before the cure (49cef7da2's reader, the base's arbace/ first on
+ARBACE_PATH with stage 0 called directly, checked by a control first: the fixture's two programs showed their 4 and 1 marks):
+the recorded round-trip lists only (3,890 rows: 401's census rows and libstdcxx-testsuite-every-40), 3,881 read, 9 refused by
+the preprocessor, **none** with a mark; the other corpora were not read (the coordinator's cut). An earlier run that reported 0
+over 7,706 rows is void: arbace_tool puts the checkout before the caller's ARBACE_PATH, so it read the cured converter.
+`:cpp/line` is on every
 macro form of a statement or a declaration and on an expression whose expansion depends on the place (a token spelled in the oracle's scratch
 space: `__LINE__`, `__FILE__`, `##`, `#`); the wrapper then has the line as a fourth element, `(cpp/macro "__LINE__" 12 12)`.
 The printer writes `#line N` before the text (on a line of its own, inside an expression too: CP79 (b), CP91 (b)), the text's own
