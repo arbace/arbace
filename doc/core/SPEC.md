@@ -25634,13 +25634,19 @@ It is off unless ARBACE_UNIT_STORE names a directory (0 is off too); without it 
 `(through ST NAME PARTS EMIT)` gives the unit's value: the store's when it has an entry by the key, else EMIT's, then kept. The key is
 the SHA-256 of the stage's name, of the code and the switches (§39.2) and of each part, a label and the digest of its text. The text
 (`text`) is injective: every string by its length, every number by its type, metadata with it; a unit's (`unit-text`) leaves out
-operations' :loc, :id and :from for a stage that reads none.
+operations' :loc, :id and :from for a stage that reads none. The digest is of UTF-8, and of UTF-16 units after a byte UTF-8 has not
+where the text holds a lone surrogate, which UTF-8 writes as `?`.
 
 - **An entry** (DIR/STAGE/KK/KEY) is a line with the SHA-256 of the rest, a line for each part (its label and digest), and the value
   as the reader gives it back. It is written beside its place and moved there in one step. A file that is not that is counted as
   broken, made again and written again.
 - **One value, made or kept.** A value just made is given as the reader would give it back (`bare`: a reader's places left out, an
-  Integer or a BigInteger the number the reader gives). A value the reader does not give back is never kept, and counted.
+  Integer or a BigInteger the number the reader gives). A value the reader does not give back is never kept. A lone surrogate is
+  written in a string as its escape; in a symbol it is such a value.
+- **Never kept is said.** A unit made that no entry can hold is counted in the stage's report with its reason (`33 never kept (33 an answer
+  that is no data: [:init :get])`): a stage that keeps nothing of some units is right and slow, and nothing else would show it.
+- **A directory that cannot be written** when the store is opened is no store, said once, and the run goes on; one that fails later (a full
+  disk) takes nothing more, said too.
 - **Why.** ARBACE_UNIT_STORE_WHY=1 names, for each unit made, the parts that moved since its last entry; for the code and the switches,
   which source or which variable; for a stage that asks (§39.3), which question's answer.
 - **The proof of a key.** ARBACE_UNIT_STORE_CHECK=1 makes every kept unit again, and stops the run at the first that differs, its entry
@@ -25650,7 +25656,11 @@ operations' :loc, :id and :from for a stage that reads none.
 
 The key holds every namespace loaded (not a list of the stage's: a list is what goes stale), the executable, the data files, every
 dynamic var of the stage's namespaces but those its parts hold, and every variable of the environment with one of the tools'
-prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`).
+prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`). The judge lists the variables the
+loaded namespaces name in a `System/getenv` and fails on one of another prefix that it does not know to be no input.
+
+The vars a stage's parts hold are given by their whole names (NS/NAME). One that is no dynamic var of the stage's namespaces stops the
+store, said: the var moved, and its new home is in no key (cfacts-1222 moved cgo's `*ctx*` so, on main, under this branch).
 
 A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
 `bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no
@@ -25662,7 +25672,19 @@ cgo and c2r read a map of the program's facts as they go: callees' types, record
 function reads depends on what it holds, so it is not listed but asked: the stage gets the map behind one that writes down each
 question ([KEY :get X], [KEY :has X], or [KEY :all] for a whole reading) and the digest of its answer. The entry holds them, and is
 taken only when the present program answers every one the same. One key may have four entries (`max-answers`), so that going back and
-forth between two states keeps both. A question the recorder does not know is asked whole; it is never missed.
+forth between two states keeps both; a fifth takes the place of the one taken or written the longest ago. Whether the program has a fact at
+all is a question too, when a default is given for its absence.
+
+The facts so given are equal, hashed, counted and described (metadata) as the map or set they stand for, each such reading a question of the
+whole. One question of the language is answered otherwise and not written down: `sorted?` says no. So the recorder is not trusted either:
+what the program gets of an entry, its tables included, is compared, when the entry is made and by CHECK, with the stage run on the program's own facts
+and copies of its tables, no recorder between. Where they differ the unit is made as without a store and counted as never kept.
+
+A fact that is no data cannot be asked. cgo's hooks for initializer lists (`:init`) are functions of the raiser's own: they are its code, in
+the key by §39.2, and are given as they are; what they read of the facts is asked. A unit that reads any other
+such fact is never kept, which the report says. Of cgo's facts (measured on cgo-inits.c; c2r's hold none) those are a struct type as the
+checker gives it, which holds a table of its members: a function that asks one of the checker's entries or of a file-scope object of such a
+type as it stands (a nested function; a VLA whose size names the object) is raised each time.
 
 A table that the functions fill in turn (c2r's struct names, strings, statics by first read) is given as a copy. What the function read of
 it is asked as it stood before; what it wrote is kept and made again on the program's table, for a kept function and a made one alike.
@@ -25691,8 +25713,8 @@ H1's fault), and the reasons. The allocator's mode is in the key as a dynamic va
 
 The unit is a function's raising (raise-fn), which translate-program runs several times to its fixpoint. Its values, operations, objects and lines are
 numbered through the program, so a local more in the first function moves all the later ones; the function is therefore raised in
-numbers of its own, from a base above any program's. As in §39.4 a function made is raised by the program's numbers too, which is what the
-cold run gives; the other is kept only when it is the same and names no number, else the function is kept as it stands. plain-fn read every static's declaration for
+numbers of its own, from a base above any program's. A function made is raised a second time as without a store (§39.3), and its entry is
+kept only when it gives the program the same and names no number, else the function is kept as it stands. plain-fn read every static's declaration for
 its name alone; it reads the names now (:gvar-names), so a static's type is asked only by the functions that use it.
 
 ### 39.7 c2r
@@ -25704,17 +25726,21 @@ deterministic (DET), never takes the store: with one, that row compares the stor
 
 ### 39.8 The judge (`bin/core-kernel unit-stores [STAGE ...]`)
 
-test/core/unit_stores.ae and bin/lib/core/unit-stores: each stage over three programs, cold = warm = the store off byte for byte; one
+test/core/unit_stores.ae and bin/lib/core/unit-stores. The interface by a stage of its own over a few facts: each kind of question answered
+otherwise (made again), another fact changed (kept), and the mutant that leaves the kind unasked (stale). Each stage over three programs, cold = warm = the store off byte for byte; one
 function edited, a callee's type, a record's member and a static's type changed, each with the units made again named and the text the storeless
 one. The controls: a part of the key left out (stale, and refused by the check), entries torn three ways, a namespace written
-otherwise, a variable of the environment, c2r's *wrap*, a source written after the stamp, no stamp. The mutants: marks and own numbers
-kept without the comparison (frame-sample.core and cgo-inits.c, each then another text). No program at hand makes cgo's own numbers
-differ, so cgo's comparison, the same code as c2r's, has no mutant of its own.
+otherwise, a variable of the environment, c2r's *wrap*, a source written after the stamp, no stamp, a directory that cannot be written. The
+mutants: marks and own numbers kept without the comparison (frame-sample.core and cgo-inits.c, each then another text), and a recorder
+that says of every map and set that it holds nothing, in cgo and c2r: the text stays the storeless one, the functions never kept. No
+program at hand makes cgo's own numbers differ. A warm run that keeps fewer than all its units fails its row.
+
+`--sample` is the gate's (core-unit-stores-sample): the interface's rows, flatc's driver, a program a stage with an edit, flatc's controls.
 
 ### 39.9 Measured
 
 `bin/core-kernel unit-stores`, amd64, the stage alone in one warm process, the host at a load of about 30, so the times are of one run each and
-rough. "Edit" is one function's body changed: the storeless time, then the store's. Every text was the storeless one.
+rough; reading the program, starting the process and opening the store are not in it. "Edit" is one function's body changed: the storeless time, then the store's. Every text was the storeless one.
 
 | stage, program | units | storeless ms | cold ms | warm ms | edit ms | made again |
 |---|---|---|---|---|---|---|
@@ -25738,8 +25764,10 @@ rough. "Edit" is one function's body changed: the storeless time, then the store
   the entries costs what the stage does. An edit of flatc's 25 took half the storeless time, one of native's 23 twice it.
 - **cgo gains 29 to 42% warm, 14 to 43% at an edit**: what is kept, the raising and the printing, is that much of it. The rest is §39.11's.
 - **c2r gains nothing at these sizes**: its functions are a sixth of its time, and asking costs what translating them does.
-- A callee's type makes again the callee and its callers; a record's member, in cgo the one function that reads its layout, in c2r
-  every function; a static's type, the functions that use it (in c2r also the first translated, which reads every object).
+- **A program a process gains little**: the table is the stage alone, in a process that has run it. @@PROC@@
+- **c2r over units the size of a kernel's**: @@S6@@
+- A callee's type makes again the callee and its callers; a record's member, in cgo the one function that reads its layout (every function
+  when a file-scope object has the record: the structs' table is then filled before any function, and is a part), in c2r every function; a static's type, the functions that use it (in c2r also the first translated, which reads every object).
 
 ### 39.10 Decisions (none ruled by the user)
 
