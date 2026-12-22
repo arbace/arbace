@@ -17507,6 +17507,14 @@ control need on top of §36; each open choice is a decision of §36.14, built as
   padding with `undefined` would only move the trap to the first lift. A proxy is no constructor: `new` on it is JS's own
   TypeError.
 
+- **Identity across lowers** (the review's Q2, recorded 2026-12-22, not ruled): only a function at home is itself. Another
+  world's function lowered into JavaScript is a new proxy at each lower, so `ml_same(add5) === add5` is false while
+  `ml_same(js_square) === js_square` is true; a handle is a new frozen object at each lower too, so two lowers of one handle are
+  not `===`. The reference and the handle they carry are the same: calling either proxy calls the one function, and either
+  handle object lifts to the one handle.
+- **-0 at an integer type** (the review's Q3, recorded, not ruled): `-0` is an integer Number and lifts as 0 at `s64` (and at
+  any integer type), so `ml_succ(-0)` is 1; the sign of a zero crosses only at `f64`.
+
 **Errors** (CR8-J8). Any value JavaScript throws out of a call is the call's error: its world `js`, the value itself, its text
 `NAME: message` for an object whose `message` is an own data property (`NAME` the first data property `name` up its prototype
 chain), else the value's bounded text. In JavaScript another world's error is a `ForeignError`: a global built-in function
@@ -17685,5 +17693,37 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
   row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
   turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
   TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
+- **Fixed after the review** (cr8-js-1222's non-author review, 2026-12-22), each with a row of `trio` or a control that failed
+  first and a mutant:
+  - F1, the job queue drained inside a running job: the drain is itself an entry into JavaScript (`calls` held at 1 around
+    `RunJobs`), and so is a host's script (`JS.Script`, boundrun's evaluation): a call into JavaScript a job makes drains
+    nothing, so each job runs to its end before the next (§9.5). Row: jobs A (which calls Scheme, which calls JavaScript) and B,
+    `job A1`, `job A: ...`, `job A2`, `job B`; before the fix `job B` and the later job ran inside A. Mutant: the guard dropped.
+  - F2, a sparse array at a list's lift was a fatal out-of-memory: `elems` grows its elements as it reads them (capacity at most
+    64 first), so an array of length 2^32 - 1 holding nothing is the hole trap at 0. Row: that array at `ml_sum`; before the fix
+    the run died (`cannot allocate 68719476736-byte block`, status 2). Mutant: a length-sized allocation again.
+  - F3, `bound`'s arity check refused a JavaScript function with default or rest parameters: fixed on cr8-arity-1222 (main's,
+    merged here); `trio`'s row `js_times (x, k = 10)`, `:length` 1 and `:params` 2, imported at `(fn [s64 s64] [s64])` (12),
+    which d5630855a's check refused.
+  - F4, four mutants passed `trio`: rows at the edges, `ml_succ(2**53 - 1)` (the lower's trap of 2^53), `ml_succ(-(2**53 - 1))`,
+    `ml_succ(-(2**53))` (the lift's trap) and OCaml's -2^53 lowered into JavaScript (the trap); `exit-through-js` compares the
+    agent's depth and realm before and after the exit and the depth a recursion reaches before jsi's RangeError (`js_depth`,
+    39999 both times); `other-agent` calls `scm_bump`, an import with an effect, and requires that Scheme's count and the
+    boundary's refusals did not change. The review's four mutants (`no-restore`, `thread-late`, `lift-edge`, `lower-negative`)
+    are caught, with the eight before and three new (`drain-nested`, `length-sized`, `handle-by-proto`): fifteen.
+  - The program now: 42 imports and one export, 65 lines on the standard output.
+  - F5, an object of the handle prototype without a handle was named "a handle" in a trap's text: `isHandle` asks for the
+    handle in its internal slot. Row: such an object at `scm_tally_add`, `js's an object is no (borrow "tally")`.
+- **The review's questions** (cr8-js-1222's non-author review, recorded 2026-12-22, not ruled):
+  - Q1, two halves of a pair: `"\uD83D"` and `"\uDE00"` each cross as WTF-8's three bytes, and joined by OCaml's `^` they are
+    two surrogates in a row, which §36.2's rule makes the trap at OCaml's lift (`malformed WTF-8`), while JavaScript's own
+    concatenation of the two is `"😀"`. Built as the trap: joining the halves at the lift would make a string's value depend on
+    which world concatenated it.
+  - Q2 and Q3 are stated in §36.13 (identity across lowers, -0 at an integer type).
+  - Q4, an async callback at a signature of no result: CR8-J9 holds for it too, so one that awaits is the pending trap, as
+    intended: the rest of its body would run after the call returned.
+  - Q5, calls out of a generator's body or an async body after its await: they run on jsi's `iter.Pull` goroutine (an abort
+    crossing there by iter.Pull's panic propagation). Two rows of `trio`: a generator that calls OCaml and Scheme between its
+    yields (`[2, 10]`), and an async body after its await that calls OCaml, a job.
 - **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
   is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
