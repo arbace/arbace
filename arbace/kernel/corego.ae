@@ -1304,13 +1304,14 @@
                    tr))))))))
 
 (defn- unused-generic!
-  "A generic function or method of the unit no instance was built of (none runs): its body compiled by the evaluator all the
-  same, logged core (with \"uninstantiated\") or goi's class."
-  [fnm line tree fop]
+  "A function or method of the unit goi built none of (none runs): a generic one no instance was built of, a blank one
+  (func (s *S) _()); its body compiled by the evaluator all the same, logged core (with WHY: uninstantiated, unbuilt) or
+  goi's class."
+  [fnm line tree fop why]
   (let [g (generic-body tree fop)]
     (if (and (vector? g) (= ::refused (first g)))
       (log-once! "goi" fnm line (nth g 1) (nth g 2))
-      (log-once! "core" fnm line "uninstantiated"))))
+      (log-once! "core" fnm line why))))
 
 (defn -main [& args]
   (let [[root ns-name unit & more] args
@@ -1325,10 +1326,13 @@
     (alter-var-root #'repl/define! (fn [f] (fn [st r o]
                                              (when (= (:path u) (some #(when (e/obj? (:obj %)) (e/o (:obj %) :pkg)) (:trees r)))
                                                (index-trees! (:ix @state) (:trees r))
-                                               ;; the generic declarations' trees by name and line (an instance's body: SPEC §28.9)
+                                               ;; the functions' declarations' trees by name and line (a generic one's: an instance's body,
+                                               ;; SPEC §28.9; one goi never builds, a blank method: its body checked at RunProgram)
+                                               (doseq [t (:trees r) :let [o (:obj t)]
+                                                       :when (and (map? t) (e/obj? o) (contains? t :body) (= :func (e/o o :kind)))]
+                                                 (swap! state assoc-in [:decl-trees [(e/o o :name) (:line t)]] t))
                                                (doseq [t (:trees r) :let [o (:obj t)]
                                                        :when (and (map? t) (e/obj? o) (or (seq (e/o o :tparams)) (seq (e/o o :rtparams))))]
-                                                 (swap! state assoc-in [:generic-trees [(e/o o :name) (:line t)]] t)
                                                  ;; a generic function named only in an instantiation (Map[int, string]) by its declaration
                                                  (when-not (e/o o :method)
                                                    (.putIfAbsent ^HashMap (:funcs (:ix @state)) (e/o o :name)
@@ -1346,13 +1350,14 @@
     (alter-var-root #'b/op (fn [f] (fn [nm & xs]
                                      (when (= nm "RunProgram")
                                        (doseq [[[fnm line] fs] (:funcs u) :when (not (contains? (:built @state) [fnm line]))]
-                                         (if-let [t (and (= 1 (count fs)) (get-in @state [:generic-trees [fnm line]]))]
+                                         (if-let [t (and (= 1 (count fs)) (get-in @state [:decl-trees [fnm line]]))]
                                            (if (some (fn [k] (let [x (first k)] (and (= fnm (e/o x :name)) (= (:path u) (e/o x :pkg))
                                                                                        (identical? t (some-> (e/o x :decl) deref :tree)))))
                                                      (keys b/instances))
                                              ;; an instance goi built itself, never asking the evaluator
                                              (log! "goi" fnm line "generic" "an instance goi built of its own checked tree")
-                                             (unused-generic! fnm line t (first fs)))
+                                             (unused-generic! fnm line t (first fs)
+                                                              (if (or (seq (e/o (:obj t) :tparams)) (seq (e/o (:obj t) :rtparams))) "uninstantiated" "unbuilt")))
                                            (log! "goi" fnm line "generic" "a generic function's or method's body goi built no instance of")))
                                        ;; an initializer goi built none of (no var-init tree asked: a variable of no value is none)
                                        (doseq [v (:vars u) :let [l (form-line (attrs v))]

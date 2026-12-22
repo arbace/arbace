@@ -1,6 +1,6 @@
 // The sample of CR11's Go slice 2's smaller classes (doc/core/SPEC.md §28.11, A4 of the open list): method expressions,
 // unsafe's builtins, composite literals (an elided pointer's, a promoted field's key), an index of a type parameter, a
-// range over a function, package variables' initializers.
+// range over a function, package variables' initializers, a blank method (never built, its body checked).
 package main
 
 import (
@@ -69,3 +69,5 @@ func main() {
 	fmt.Println()
 	fmt.Println(early, late, scaled)
 }
+
+func (p pt) _() { p.x++ }

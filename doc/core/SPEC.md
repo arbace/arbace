@@ -15876,6 +15876,12 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   Fixture: go_generic_sample's Double, Copy and Wrap; control: Double's `+` made `*` (`[1°C 25°C]`); the mutants (the core
   kind not taken: the sample not lowered; the range's not taken: Double refused, `range`) caught.
 
+- **A function goi never builds** (a blank method `func (s *S) _()`, interface/fail): it was logged `generic` by the
+  RunProgram hook (every unit function goi never asked for). Now every function declaration's checked tree is kept by name
+  and line, and one goi built none of has its body compiled by the evaluator at RunProgram, `core NAME LINE unbuilt` (a
+  generic one's `uninstantiated`), or the class. Fixture: go_more_sample's `func (p pt) _()`; the mutant (generic
+  declarations' trees only) logs it `generic` and fails the sample.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
