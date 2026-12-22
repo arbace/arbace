@@ -1,0 +1,85 @@
+#!/bin/bash
+# The independent reference of the mixed C and Scheme program test/core/bound/cross (doc/core/SPEC.md §20.12, DECISION CR8-M7
+# (c), ruled by the user 2026-12-18): the C side compiled by the pinned gcc into a shared object, the Scheme side, its text
+# unchanged, on the pinned Chez, the two joined by Chez's foreign-procedure and foreign-callable through cross-glue.{c,ss}; the
+# lines that do not depend on a refusal of the boundary's compared with the hand-written cross.expect (cross-table.ss says which,
+# and why not the others). The oracle tier's: by hand, on a host with both toolchains; no gate step and no check reads a
+# toolchain through it (CLAUDE.md: host toolchains only in the oracle tier). No Arbace code runs.
+#
+# Usage: tools/boundref/run             runs it, judges it by the expectation and against the record; exit 1 on a difference
+#        tools/boundref/run record      writes the record, test/core/bound/cross.ref.{out,err,pins}, when the judge passes
+#        tools/boundref/run controls    the controls, each of which must be reported: a line of the expectation altered; the C
+#                                       side's answer altered
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env --oracle
+. "$root/bin/lib/repr-scheme/chez-pin.bash"; chez_pin_env --oracle
+. "$root/test/oracle-records/oracle.bash"
+here=$root/tools/boundref
+bound=$root/test/core/bound
+gcc_pin_have || { echo "boundref: $(gcc_pin_why)" >&2; exit 2; }
+chez_pin_have || { echo "boundref: $(chez_pin_why)" >&2; exit 2; }
+work=${BOUNDREF_WORK:-$root/.tmp/boundref}
+rm -rf "${work:?}"; mkdir -p "$work" || exit 2
+
+# run DIR C: cross run on Chez with the C side C; DIR/{out,err,status}
+run() {
+  local d=$1
+  mkdir -p "$d"
+  ( ulimit -v $((8<<20)); "$ARBACE_GCC" -shared -fPIC -O2 -fno-builtin -Wl,-Bsymbolic -Wl,-z,defs -o "$d/cross.so" "$2" "$here/cross-glue.c" ) || return 2
+  # -fno-builtin and -Bsymbolic: cross.c defines its own malloc and free (a bump arena), which gcc must neither reason about as
+  # libc's nor, once loaded into Chez, have libc's answer for
+  local skips; skips=$(sed -n 's/^(skip \([^ ]*\) .*/\1/p' "$here/cross-table.ss")
+  # shellcheck disable=SC2086
+  timeout 60 "$CHEZ" --script "$here/cross-glue.ss" "$d/cross.so" "$bound/cross.scm" $skips > "$d/out" 2> "$d/err"
+  echo $? > "$d/status"
+}
+judge() { # DIR EXPECT
+  "$CHEZ" --script "$here/cross-judge.ss" "$2" "$here/cross-table.ss" "$1/out" "$(cat "$1/status")"
+}
+pins() {
+  local f
+  echo "gcc $(oracle_host_id gcc)"
+  echo "chez $(chez_pin_id)"
+  for f in test/core/bound/cross.c test/core/bound/cross.scm test/core/bound/cross.expect \
+           tools/boundref/cross-glue.c tools/boundref/cross-glue.ss tools/boundref/cross-table.ss tools/boundref/cross-judge.ss; do
+    echo "$(sha256sum < "$root/$f" | cut -c1-64) $f"
+  done
+  echo "status $(cat "$work/run/status")"
+}
+
+case ${1:-} in
+  ""|record)
+    run "$work/run" "$bound/cross.c" || exit 2
+    judge "$work/run" "$bound/cross.expect"; st=$?
+    pins > "$work/run/pins"
+    if [ "${1:-}" = record ]; then
+      [ $st = 0 ] || { echo "boundref: not recorded: the judge failed" >&2; exit 1; }
+      for f in out err pins; do cp "$work/run/$f" "$bound/cross.ref.$f"; done
+      echo "boundref: recorded test/core/bound/cross.ref.{out,err,pins}"
+    else
+      for f in out err pins; do
+        diff -u "$bound/cross.ref.$f" "$work/run/$f" || { echo "boundref: $f differs from the record" >&2; st=1; }
+      done
+      [ $st = 0 ] && echo "boundref: ok (as recorded)"
+    fi
+    exit $st ;;
+  controls)
+    bad=0
+    found() { # NAME DIR EXPECT PATTERN: the judge must fail with a line matching PATTERN
+      judge "$2" "$3" > "$2/judge"; local st=$?
+      if [ $st = 1 ] && grep -q -- "$4" "$2/judge"; then echo "ok control $1: $(grep -- "$4" "$2/judge")"
+      else echo "FAIL control $1: not reported (judge status $st)"; bad=1; fi
+    }
+    run "$work/run" "$bound/cross.c" || exit 2
+    sed 's/^(out "105" /(out "106" /' "$bound/cross.expect" > "$work/expect"
+    ! cmp -s "$work/expect" "$bound/cross.expect" || { echo "FAIL control expect: nothing altered"; exit 1; }
+    found expect "$work/run" "$work/expect" '^FAIL line 1:'
+    sed 's/a->total += x;/a->total += x + 1;/' "$bound/cross.c" > "$work/cross.c"
+    ! cmp -s "$work/cross.c" "$bound/cross.c" || { echo "FAIL control c-answer: nothing altered"; exit 1; }
+    run "$work/c" "$work/cross.c" || exit 2
+    found c-answer "$work/c" "$bound/cross.expect" '^FAIL line 1:'
+    exit $bad ;;
+  *) echo "usage: tools/boundref/run [record|controls]" >&2; exit 2 ;;
+esac

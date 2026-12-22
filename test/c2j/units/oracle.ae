@@ -1,0 +1,27 @@
+;; test/c2j/units-test.bash's oracle: which definitions an edit must have emitted again, read from the fixture's text alone (no
+;; analysis, nothing of c2j's): FILE EDIT NAME ..., EDIT body (the definition alone), interface (and those that call it) or macro
+;; (and those whose expansion comes from it). A definition calls what stands first in a list of its form outside a quote, and
+;; what the templates (the quoted symbols) of the macros it calls name, theirs included. Prints NS/NAME, a line each
+(let [[file & edits] *command-line-args*
+      forms (with-open [r (java.io.PushbackReader. (java.io.FileReader. ^String file))]
+              (doall (take-while #(not= ::end %) (repeatedly #(read r false ::end)))))
+      ns-name (second (first forms))
+      quote? #(and (seq? %) (= 'quote (first %)))
+      nm #(symbol (name %))
+      children #(when (coll? %) (seq %))
+      calls (fn calls [f] (cond (quote? f) nil
+                                (seq? f) (concat (when (symbol? (first f)) [(nm (first f))]) (mapcat calls f))
+                                :else (mapcat calls (children f))))
+      template (fn template [f] (cond (quote? f) (map nm (filter symbol? (tree-seq coll? seq (second f))))
+                                      :else (mapcat template (children f))))
+      defs (for [f forms :when (and (seq? f) (symbol? (second f)) (re-find #"^def" (name (first f))))] f)
+      macros (into {} (for [f defs :when (= 'defmacro (first f))] [(second f) (set (template (nnext f)))]))
+      all-calls (fn [f] (loop [todo (set (calls (nnext f))) seen #{}]
+                          (if-let [c (first todo)]
+                            (recur (into (disj todo c) (remove (conj seen c) (macros c))) (conj seen c))
+                            seen)))]
+  (doseq [d (sort (distinct (mapcat (fn [[edit n]]
+                                      (let [n (symbol n)]
+                                        (cons n (when (#{"interface" "macro"} edit) (for [f defs :when (contains? (all-calls f) n)] (second f))))))
+                                    (partition 2 edits))))]
+    (println (str ns-name "/" d))))
