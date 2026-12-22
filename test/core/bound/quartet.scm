@@ -55,6 +55,27 @@
 ;; a chain across the two worlds: no tail call
 (define scm_down (lambda (n) (if ((primitive =) n 0) 0 ((primitive +) ((primitive py_down) ((primitive -) n 1)) 1))))
 
+;; the interface types of cr8-types (§36.19) for Python's column (§36.20, CR8-T12 to CR8-T18): trio's probes, and Scheme's calls of
+;; Python's, their values a vector back to Python
+(define field (lambda (r n) ((primitive cdr) ((primitive assq) n r))))
+(define scm_u64_succ (lambda (n) ((primitive +) n 1)))
+(define scm_f32_neg (lambda (x) ((primitive -) x)))
+(define scm_char_up (lambda (c) ((primitive char-upcase) c)))
+(define scm_opt_succ (lambda (o) (if ((primitive null?) o) '() ((primitive list) ((primitive +) ((primitive car) o) 1)))))
+(define scm_res_flip
+  (lambda (r) ((primitive cons) (if ((primitive eq?) ((primitive car) r) 'ok) 'err 'ok) ((primitive cdr) r))))
+(define scm_color_next (lambda (c) (if ((primitive eq?) c 'red) 'green (if ((primitive eq?) c 'green) 'blue 'red))))
+(define scm_point_move
+  (lambda (p) ((primitive list) ((primitive cons) 'x ((primitive +) (field p 'x) 1))
+                                ((primitive cons) 'label ((primitive string-append) (field p 'label) "'")))))
+(define scm_divmod (lambda (a b) ((primitive values) ((primitive quotient) a b) ((primitive remainder) a b))))
+(define scm_rows_py
+  (lambda ()
+    ((primitive vector) ((primitive py_u64_succ) 18446744073709551614) ((primitive py_f32_half) 0.5) ((primitive py_char_up) #\λ)
+                        ((primitive py_opt_succ) '(1)) ((primitive py_opt_succ) '()) ((primitive py_res_flip) '(err . "e"))
+                        ((primitive py_color_next) 'blue) ((primitive py_point_move) '((x . 5) (label . "s")))
+                        ((primitive call-with-values) (lambda () ((primitive py_divmod) -7 2)) (primitive vector)))))
+
 ;; what thunk raised, by its text; its value written when it raised nothing
 (define said
   (lambda (thunk)

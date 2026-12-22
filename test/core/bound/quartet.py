@@ -13,6 +13,12 @@ from bound import (scm_show, scm_upcase, scm_scale, scm_same_list, scm_apply, sc
                    ml_adder, ml_same, ml_apply, ml_call_py, ml_div, ml_guard, ml_any, ml_box, ml_unbox, drop_box, ml_hold, ml_held,
                    drop_holder, ml_exit,
                    js_early, js_len, js_echo, js_grin, js_big, js_relay, js_fail, js_call_py, js_any,
+                   ml_u64_succ, ml_f32_half, ml_char_succ, ml_opt_succ, ml_res_flip, ml_color_next, ml_point_move, ml_greet, ml_divmod,
+                   ml_rows_py, ml_boxes, ml_boxes_sum,
+                   scm_u64_succ, scm_f32_neg, scm_char_up, scm_opt_succ, scm_res_flip, scm_color_next, scm_point_move, scm_divmod,
+                   scm_rows_py,
+                   js_u64_succ, js_f32_neg, js_char_up, js_opt_succ, js_res_flip, js_color_next, js_point_move, js_divmod,
+                   js_rows_py, js_pair_py, js_cups_sum, js_cups_take, js_cups_bad,
                    c_twice, ForeignError, ForeignExit, Handle)
 
 
@@ -308,6 +314,143 @@ def py_main():
     # C: Python calls C, which calls Python; an error under C's frames refused at the export
     show(c_twice(5))
     show(caught(c_twice, -1))
+
+    # the interface types of cr8-types (§36.19), Python's column (§36.20, CR8-T12 to CR8-T18)
+    py_rows_types()
+
+
+# the interface types of cr8-types (§36.19) in Python (§36.20, CR8-T12 to CR8-T18): the others' imports from Python, and the rows
+class Tag(str):
+    pass
+
+
+# a resource of Python's, cup: its objects lent and handed out in a list (CR8-T18)
+class Cup:
+    def __init__(self, n):
+        self.n = n
+
+
+def py_u64_succ(n):
+    return n + 1
+
+
+def py_f32_half(x):
+    return x / 2
+
+
+def py_char_up(c):
+    return c.upper()
+
+
+def py_opt_succ(o):
+    return None if o is None else o + 1
+
+
+def py_res_flip(r):
+    tag, v = r
+    return ("err" if tag == "ok" else "ok", v)
+
+
+def py_color_next(c):
+    return {"red": "green", "green": "blue", "blue": "red"}[c]
+
+
+def py_point_move(p):
+    return {"x": p["x"] + 1, "label": p["label"] + "'"}
+
+
+def py_divmod(a, b):
+    return divmod(a, b)
+
+
+def py_pair_bad(k):
+    return [(1,), [1, 2], (1, 2, 3)][k]
+
+
+def py_cups(n):
+    return [Cup(k) for k in range(1, n + 1)]
+
+
+def py_cup_get(c):
+    return c.n
+
+
+held = []
+
+
+def py_cups_bad():
+    return [Cup(1), Cup(2), held[0]]
+
+
+# Python's cups made for JavaScript, the third a box's handle: the trap, the two cups made freed (the runtime's control too)
+def py_cups_bad_row():
+    held.append(ml_box(9))
+    said = js_cups_bad()
+    drop_box(held.pop())
+    return said
+
+
+# a list of OCaml's boxes lent back, the third dropped first: the trap, the first two not lent after it (the runtime's control too)
+def py_boxes_row():
+    bs = ml_boxes(3)
+    drop_box(bs[2])
+    said = caught(ml_boxes_sum, bs)
+    drop_box(bs[0])
+    drop_box(bs[1])
+    return said
+
+
+def py_rows_types():
+    # u64, f32 and char (CR8-T12): into each other world and back; Python's lift's traps
+    show((ml_u64_succ(41), scm_u64_succ(2 ** 64 - 2), js_u64_succ(2 ** 53 - 2)))
+    show(caught(scm_u64_succ, -1))
+    show(caught(scm_u64_succ, 2 ** 64))
+    show(caught(scm_u64_succ, True))
+    show((ml_f32_half(3.0), scm_f32_neg(0.5), js_f32_neg(float("inf")), ml_f32_half(float("nan"))))
+    show(caught(ml_f32_half, 0.1))
+    show(caught(ml_f32_half, 1))
+    show((ml_char_succ("a"), scm_char_up("λ"), js_char_up("\U0001F600")))
+    show(caught(ml_char_succ, "ab"))
+    show(caught(ml_char_succ, ""))
+    show(caught(ml_char_succ, "\ud800"))
+    # option, result, enum (CR8-T13 to CR8-T15)
+    show((ml_opt_succ(1), ml_opt_succ(None), scm_opt_succ(2), scm_opt_succ(None), js_opt_succ(3), js_opt_succ(None)))
+    show(caught(ml_opt_succ, "x"))
+    show((ml_res_flip(("ok", 1)), ml_res_flip(("err", "e")), scm_res_flip(("ok", 2)), js_res_flip(("err", "j"))))
+    show(caught(ml_res_flip, ("fine", 1)))
+    show(caught(ml_res_flip, (Tag("ok"), 1)))
+    show(caught(ml_res_flip, ("ok",)))
+    show(caught(ml_res_flip, ("ok", 1, 2)))
+    show(caught(ml_res_flip, ["ok", 1]))
+    show(caught(ml_res_flip, ("ok", "x")))
+    show((ml_color_next("red"), scm_color_next("green"), js_color_next("blue")))
+    show(caught(ml_color_next, "pink"))
+    show(caught(ml_color_next, 0))
+    # records (CR8-T16)
+    show((ml_point_move({"x": 1, "label": "a"}), scm_point_move({"label": "b", "x": 5}), js_point_move({"x": 7, "label": "c"})))
+    show((ml_greet({"name": "Bo"}), ml_greet({"name": "Bo", "nick": None}), ml_greet({"nick": "B", "name": "Bo"})))
+    show(caught(ml_point_move, {"x": 1}))
+    show(caught(ml_point_move, {"x": 1, "label": "a", "y": 2}))
+    show(caught(ml_point_move, {1: 1, "x": 1, "label": "a"}))
+    show(caught(ml_point_move, {Tag("x"): 1, "label": "a"}))
+    show(caught(ml_point_move, [("x", 1), ("label", "a")]))
+    # several results (CR8-T17)
+    show((ml_divmod(7, 2), scm_divmod(-7, 2), js_divmod(9, 4)))
+    show(caught(js_pair_py, 0))
+    show(caught(js_pair_py, 1))
+    show(caught(js_pair_py, 2))
+    # each other world calls Python's: its lift and Python's lower, Python's lift and its lower
+    show(ml_rows_py())
+    show(scm_rows_py())
+    show(js_rows_py())
+    # a handle inside another type (CR8-T18): OCaml's boxes in a list, lent back; Python's cups lent in a list and made
+    bs = ml_boxes(3)
+    show((len(bs), ml_boxes_sum(bs), ml_boxes_sum([bs[1], bs[1]])))
+    for b in bs:
+        drop_box(b)
+    show(py_boxes_row())
+    show((js_cups_take(3), js_cups_sum([Cup(1), Cup(2), Cup(3)])))
+    show(py_cups_bad_row())
 
 
 # Python's end of the program under OCaml's, JavaScript's and Python's own frames, whose catch-alls do not stop it (CR8-P9, CR8-P10)

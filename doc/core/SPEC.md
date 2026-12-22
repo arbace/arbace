@@ -22875,25 +22875,25 @@ The table is the whole of it, a row a type and a column a world: a world's cell 
 made at its lower, its traps there (§36.13 gives JavaScript's lift and lower apart, §36.19 the types cr8-types-1222 built). A
 world that joins later adds its column, and its `corebound.Managed` one case a row.
 
-| type | crosses | interface value | Scheme | OCaml | JavaScript |
-|---|---|---|---|---|---|
-| `s8` ... `s64`, `u8` ... `u32` | copied | int64 | an exact integer in range, else the trap | an int in range; a value beyond 63 bits the trap at the lower | a Number that is a safe integer, or a BigInt, in range; a Number back, past 2^53 − 1 the trap (CR8-J1) |
-| `u64` | copied | uint64 | an exact integer 0 to 2^64 − 1, a bignum past int64 | an int, never negative; past 2^62 − 1 the trap at the lower | as `s64`'s, never negative (CR8-T1) |
-| `bool` | copied | bool | `#t`, `#f` only | 0, 1 only | `true`, `false` only |
-| `f64` | copied | float64 | a flonum | a float | a Number |
-| `f32` | copied | float32 | a flonum that is a float32's value, else the trap at the lift (CR8-T2) | a float, the same | a Number, the same |
-| `char` | copied | a rune, a Unicode scalar value | a character | an int that is a scalar value (`Uchar.t`'s) | a string of one code point, no lone surrogate (CR8-T3) |
-| `string` | copied, transcoded | WTF-8 text | a string (scalar values) | a string (bytes) | a string (UTF-16, CR8-J2) |
-| `bytes` | copied | a byte slice | a bytevector | a string or bytes | a `Uint8Array` |
-| `(list T)` | copied, each element by T | a slice | a proper list | a list | an `Array` (CR8-J3) |
-| `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple | an `Array` of that length |
-| `(option T)` | copied, its value by T | `Option` (some or none, its value) | a list of none or one, `()` or `(v)` (CR8-T4) | `None` or `Some v` | `undefined` (or `null` at the lift), or the value; an option of an option refused (CR8-T4) |
-| `(result T E)` | copied, its value by T or E | `Result` (ok or err, its value) | a pair `(ok . v)` or `(err . e)` (CR8-T5) | `Ok v` or `Error e` | an object of the own keys `tag` (`"ok"`, `"err"`) and `val` (CR8-T5, CR8-T8) |
-| `(enum [NAME ...])` | copied | `Case`, the case's index | a symbol, the case's name (CR8-T6) | a variant of constant constructors in the enum's order | a string, the case's name |
-| `(record [[NAME T] ...])` | copied, each field by its T | a slice, the fields in order | an association list `((NAME . v) ...)`, any order (CR8-T7) | a record by position, the type's fields in the interface's order; a record of floats a float array | an ordinary object of the fields' own keys (CR8-T7, CR8-T8) |
-| `[R ...]`, a call's several results | copied, each by its R | a slice | Scheme's values (`values`, CR8-T9) | a tuple | an `Array` of that length |
-| `(fn [P ...] [R ...])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
-| `(own "R")`, `(borrow "R")` | by handle (§36.3), inside another type too (CR8-T10) | the handle's word; on its way from or to its home, the object (`Native`) | the handle | a custom block | a frozen handle object |
+| type | crosses | interface value | Scheme | OCaml | JavaScript | Python (§36.16, CR8-T12 to CR8-T18) |
+|---|---|---|---|---|---|---|
+| `s8` ... `s64`, `u8` ... `u32` | copied | int64 | an exact integer in range, else the trap | an int in range; a value beyond 63 bits the trap at the lower | a Number that is a safe integer, or a BigInt, in range; a Number back, past 2^53 − 1 the trap (CR8-J1) | an `int` (no `bool`) in range, else the trap; an `int` back (CR8-P1) |
+| `u64` | copied | uint64 | an exact integer 0 to 2^64 − 1, a bignum past int64 | an int, never negative; past 2^62 − 1 the trap at the lower | as `s64`'s, never negative (CR8-T1) | an `int` from 0 to 2^64 − 1 (no `bool`); an `int` back, exact (CR8-T12) |
+| `bool` | copied | bool | `#t`, `#f` only | 0, 1 only | `true`, `false` only | `True`, `False` only |
+| `f64` | copied | float64 | a flonum | a float | a Number | a `float` (no `int`) |
+| `f32` | copied | float32 | a flonum that is a float32's value, else the trap at the lift (CR8-T2) | a float, the same | a Number, the same | a `float`, the same (CR8-T12) |
+| `char` | copied | a rune, a Unicode scalar value | a character | an int that is a scalar value (`Uchar.t`'s) | a string of one code point, no lone surrogate (CR8-T3) | a `str` of one code point that is a scalar value (CR8-T12) |
+| `string` | copied, transcoded | WTF-8 text | a string (scalar values) | a string (bytes) | a string (UTF-16, CR8-J2) | a `str` (WTF-8, CR8-P2) |
+| `bytes` | copied | a byte slice | a bytevector | a string or bytes | a `Uint8Array` | `bytes` or a `bytearray`; `bytes` back (CR8-P3) |
+| `(list T)` | copied, each element by T | a slice | a proper list | a list | an `Array` (CR8-J3) | a `list` (CR8-P4) |
+| `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple | an `Array` of that length | a `tuple` of that length |
+| `(option T)` | copied, its value by T | `Option` (some or none, its value) | a list of none or one, `()` or `(v)` (CR8-T4) | `None` or `Some v` | `undefined` (or `null` at the lift), or the value; an option of an option refused (CR8-T4) | `None` or the value; an option of an option refused (CR8-T13) |
+| `(result T E)` | copied, its value by T or E | `Result` (ok or err, its value) | a pair `(ok . v)` or `(err . e)` (CR8-T5) | `Ok v` or `Error e` | an object of the own keys `tag` (`"ok"`, `"err"`) and `val` (CR8-T5, CR8-T8) | a 2-tuple `("ok", v)` or `("err", e)`, its tag an exact `str`; any other 2-tuple the trap (CR8-T14) |
+| `(enum [NAME ...])` | copied | `Case`, the case's index | a symbol, the case's name (CR8-T6) | a variant of constant constructors in the enum's order | a string, the case's name | a `str`, the case's name (CR8-T15) |
+| `(record [[NAME T] ...])` | copied, each field by its T | a slice, the fields in order | an association list `((NAME . v) ...)`, any order (CR8-T7) | a record by position, the type's fields in the interface's order; a record of floats a float array | an ordinary object of the fields' own keys (CR8-T7, CR8-T8) | a `dict` of exactly the fields, its keys exact `str`s, read in order (CR8-T16) |
+| `[R ...]`, a call's several results | copied, each by its R | a slice | Scheme's values (`values`, CR8-T9) | a tuple | an `Array` of that length | a `tuple` of that length (CR8-T17) |
+| `(fn [P ...] [R ...])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) | a callable (CR8-P7) |
+| `(own "R")`, `(borrow "R")` | by handle (§36.3), inside another type too (CR8-T10) | the handle's word; on its way from or to its home, the object (`Native`) | the handle | a custom block | a frozen handle object | a `bound.Handle` (CR8-P19); inside another type an object of Python's resource itself (CR8-T18) |
 
 - **Copying is chosen where the two worlds disagree on the object, not where bytes are needed.** Nothing is lowered to flat memory.
   A list cannot be shared: Scheme may `set-cdr!` a pair OCaml's typer proved immutable. A string cannot be shared: the two
@@ -23925,7 +23925,29 @@ handle of a resource the callee does not live with are refused by the check.
   when it is called, so where a handle's resource lives is not the adapter's to know (CR8-T11).
 - **The dialect `bound`** is at version 7: `bound.handle`'s `:op` has `:each` and `:keep` (test/core/bound.edn).
 
-### 36.20 Decisions (CR8-T1 to CR8-T11, CR8-T19, CR8-T20), not ruled: what is built carries the recommended option
+**Python's column** (CR8-T12 to CR8-T18; §36.2's table). Python's world (§36.16) takes every type above in Python's own form, by
+§36.16's three rules: the lift runs no code of Python's (no `__index__`, `__float__`, `__eq__`, `__hash__`, `__iter__`,
+`__getattr__`), a subclass's instance crosses by its base's value where §36.16 lets it (int, float, str, list, tuple, dict), and a
+`bool` is no `int`. Its rows are `quartet`'s (`py_rows_types`, after `py_main`'s): Python calls each other world's probe of each
+type, and each other world calls Python's (`ml_rows_py`, `scm_rows_py`, `js_rows_py`, their values a tuple back).
+
+- `u64` an `int` from 0 to 2^64 − 1; `f32` a `float` exactly a float32's value (`corebound.F32`); `char` a `str` of one code
+  point that is a scalar value, so a lone surrogate (`"\ud800"`, a `str` of length 1 in Python) is the trap.
+- An option `None` or the value; an option of an option has no Python form (both nones `None`): the check refuses it wherever a
+  Python world is a side (`world-forms`' `:python`).
+- A result the 2-tuple `("ok", v)` or `("err", e)`: a tuple (or a tuple subclass's instance) of exactly two whose first is an
+  exact `str` (not a subclass's instance, main's ruling), `"ok"` or `"err"`; any other 2-tuple is the trap
+  (`py's tuple's tag 'fine' is neither the str "ok" nor "err"`), any other value too.
+- An enum a `str`, its case's name.
+- A record a `dict` of exactly the fields: its entries read in order (`Dict.Items`, no key compared or hashed), each key an exact
+  `str` naming a field; a key that is no `str`, a `str` subclass's included, or that names no field, is the trap; a field without
+  a key the trap unless it is an option's (none then, as a `None` value is). The lower makes a new `dict`, the type's order.
+- Several results a `tuple` of exactly that length; a list or another length the trap.
+- A handle inside another type: a `bound.Handle` where it stands, an object of Python's own resource itself (`Native`, for
+  `bound.handle :each`): `quartet`'s resource `cup` is Python's. The names a Python side may import from `bound` include the drop
+  of a resource held inside an import's result (`drop_R`, as the generator gives).
+
+### 36.20 Decisions (CR8-T1 to CR8-T20), not ruled: what is built carries the recommended option
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -23995,6 +24017,45 @@ handle of a resource the callee does not live with are refused by the check.
   caller), so each handle's home is known when it crosses.
 - *Recommended: (a)* until a program needs it; (b) is the way when one does.
 
+**DECISION CR8-T12: `u64`, `f32` and `char` in Python.**
+- `u64`: Python's int has no bound, so every edge is at the lift, as for `s64` (CR8-P1); the lower never traps.
+- `f32`: (a) exact, T2's rule; (b) rounded, as `struct.pack('f', x)` and `array('f')` do. *Recommended (a)*: T2 holds in every
+  world, and a rounding silent at the boundary is the bug T2 exists to stop. Python has no float32, so it is a `float`.
+- `char`: Python has no char type (`ord` and `chr` work on strs of length one), so a `str` of length one. (a) A lone surrogate the
+  trap; (b) let it through, as `chr(0xD800)` exists. *Recommended (a)*: T3 says a scalar value.
+
+**DECISION CR8-T13: option in Python.** (a) `None`, or the value itself: `Optional[T]` is `T | None` (PEP 484); an option of an
+option refused for a Python side. (b) A 0- or 1-tuple, `()` or `(v,)`, which tells every nesting apart. *Recommended (a)*: the form
+every Python API uses, and JavaScript's (T4).
+
+**DECISION CR8-T14: result in Python** (main's answer, 12-22: (a), its tag compared exactly, any other 2-tuple the trap).
+- (a) The 2-tuple `("ok", v)` or `("err", e)`: `match r: case ("ok", v): ...` (PEP 634) reads it as it is; one shape both ways and
+  at any depth. (b) An exception: err raised at the lower, a raised exception err at the lift. (c) A dict `{"tag": "ok", "val":
+  v}`, JavaScript's form (T5).
+- (b) works only at a function's top result (a result inside a list, an option or a record, or a parameter, has no exception
+  form), mixes a value with the call's own errors (a `ForeignError`, a trap, a bug's `TypeError`), and parts from §36.5, where an
+  exception crossing a call is the callee's error. (c) is JavaScript's idiom, not Python's.
+- *Recommended (a)*, the tag an exact `str` (a subclass's `__eq__` could run code).
+
+**DECISION CR8-T15: enum in Python.** (a) A `str`, the case's name; (b) an `enum.Enum` member. *Recommended (a)*: `enum` is Lib's,
+which a side cannot import (CR8-P18), nor could the boundary make a member of a class it cannot name; `Literal["red", "green",
+"blue"]` (PEP 586) is typing's form of a closed set of names, and it is JavaScript's (T6).
+
+**DECISION CR8-T16: record in Python.** (a) A `dict` of exactly the fields (`TypedDict`, PEP 589); (b) a dataclass or any
+instance; (c) a tuple by position. *Recommended (a)*, by T8's rules as Python holds them: (b) cannot be named (`dataclasses` is
+Lib's), reading it runs code (`__getattr__`, properties, descriptors), and an instance of a class of the program's crosses as
+nothing (§36.16); (c) carries no name, so two fields swapped are never seen. A key that is no exact `str` is the trap, since its
+`__eq__` or `__hash__` could run code: the entries are read in order, never looked up. A `None` value of an option's field is
+none, so a key left out (`total=False`) and `None` mean the same.
+
+**DECISION CR8-T17: several results in Python.** (a) A `tuple` of exactly that length; (b) a `list`. *Recommended (a)*: `return
+q, r` makes a tuple and `q, r = f()` takes one.
+
+**DECISION CR8-T18: a handle inside another type in Python.** T10 as it is: the lift gives a `bound.Handle` where it stands, or
+`Native` for an object of a resource whose home is Python; any other object at a handle's type the trap (an object of Python's
+own resource is any object: the boundary cannot tell a cup from another value of Python's, as for JavaScript's). Python's only
+addition: a handle is the `bound.Handle` object, immutable and made by the boundary only (CR8-P19). *Recommended* as built.
+
 **DECISION CR8-T19: one object twice as own handles in one call's result** (the review's R6).
 - Inside another type each object of the callee's resource in a result is a new own handle (`:each`), as `:new` makes one at a
   signature's top. So one object twice in one result, `[c; c]`, would be two own handles of it, and where its resource has a
@@ -24063,4 +24124,15 @@ handle of a resource the callee does not live with are refused by the check.
   - R6, T10's "the home's drop is not run" proved: `cell` has a drop now, `ml_cell_free`, counted; at the end
     `ml_cells_freed` is 7, the `drop_cell`s, none of the six handles made and freed unhanded; one cell twice in one result is
     the trap (T19).
+- **Python's column** (CR8-T12 to CR8-T18, after core-imports-1222):
+  - `go/arbace/coreworlds/python.ae`: `Lift` and `Lower` take `u64`, `f32`, `char`, `option`, `result`, `enum`, `record` and
+    `results` (`Python.record` reads a dict's entries), and the `Native` arm of `own` and `borrow`; `items` takes a tuple's and
+    the results' types by position.
+  - `arbace.kernel.bound`: `world-forms`' `:python` (an option of an option), with the control `quartet-py-option-option`;
+    `python-import-problems` lets a Python side import the drop of a resource inside an import's result (`drop_box` of
+    `ml_boxes`' list), as the generator makes one.
+  - `quartet`: the resource `cup` (Python's); OCaml's, Scheme's and JavaScript's probes of trio's, Python's (`py_u64_succ` ...
+    `py_divmod`, `py_pair_bad`, `py_cups`, `py_cup_get`, `py_cups_bad`), 34 imports from Python and 28 into it; 48 rows after
+    `py_main`'s; the runtime's control `py-inner-unmade` (Python's cups made for a result whose third is a box's handle: freed;
+    OCaml's boxes lent back whose third was dropped: the first two not lent after it), so quartet has 14 controls.
 
