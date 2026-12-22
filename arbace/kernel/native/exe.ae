@@ -489,6 +489,11 @@
                                       (i! '(movq (reg rdx) (reg rax)) '(sarq (reg rdx) (imm 63)) '(xorq (reg rax) (reg rdx)))
                                       (clz! 64) (i! (list 'subq (R 'rax) (imm (- 65 N)))))}]
               [(str "__builtin_" b s) [1 :i #(bits! wide f)]]))
+   ;; a double's class by its bits, the sign's shifted out, against infinity's
+   (into {} (for [[s cc] {"isinf" 'sete "isinff" 'sete "isnan" 'seta "isnanf" 'seta "isfinite" 'setb "finite" 'setb "finitef" 'setb}]
+              [(str "__builtin_" s) [:f :i #(do (i! (list 'movq (R 'rdx) (ctx env-fslots)) '(movq (reg rax) (mem {:base rdx})) '(addq (reg rax) (reg rax)))
+                                                (n/mov-imm! 'rcx -0x20000000000000) (i! '(cmpq (reg rax) (reg rcx)) (list cc '(reg al)) '(movzbl (reg eax) (reg al)))
+                                                (ret! :rax))]]))
    {"__clone" [:clone :i clone!] "__unmapself" [2 nil unmapself!]
     ;; fork's own call: the parent's frames stay the parent's (POSIX lets vfork be fork)
     "vfork" [0 :i #(do (i! '(movq (reg r15) (reg rsi)) '(movl (reg eax) (imm 57)) '(syscall) '(movq (reg rsi) (reg r15))) (ret! :rax))]
@@ -673,11 +678,11 @@
   (with-emission {'a 0 'b 1 'c 2} -1
     (let [fail (label!) as (vec (take (count (:params c)) '[a b c]))
           pl (n/call-plan c {} as (vec (repeat (count as) :i)))]
-      ((n/*isa* :rt-call!) "rt.sigin")
+      ((:sig-in! *target*))
       ((n/*isa* :direct-call!) (merge c pl) f nil as fail)
-      (n/rel! "rt.sigout" (fn [t] (list 'jmp (list 'mem {:disp t}))))
+      ((:sig-out! *target*))
       (deflabel! fail)
-      (trap! :segv))))
+      (n/trap! :segv))))
 
 (def ^:private sys {:mmap 9 :mprotect 10 :exit-group 231}) ; linux's syscall_64.tbl
 
@@ -777,11 +782,16 @@
     (seq (mapcat (fn [i u] (c-unit u (+ (long soft-base) (* 0x1000 (long i))))) (range) us))))
 
 (defn- soft-type? [t] (contains? (:soft *target*) (when t (n/nm t))))
+(defn- wide-x87?
+  "Whether a conversion of the types ty and from is of the x87's format and an integer of more than 128 bits, softfp's too."
+  [ty from]
+  (let [z (fn [t] (when (re-matches #"[siu][0-9]+" (str (when t (n/nm t)))) (> (long (:limbs (n/wtype t))) 2)))]
+    (boolean (or (and (= "q80" (some-> ty n/nm)) (z from)) (and (= "q80" (some-> from n/nm)) (z ty))))))
 (defn- soft-program?
   "Whether an operation of the forms is over a format the ISA has no instruction for."
   [forms]
   (some (fn [x] (and (= 'core.code (k/op-name x))
-                     (some (fn [o] (let [a (:attrs (k/op-opts o))] (or (soft-type? (:ty a)) (soft-type? (:from a))))) (n/walk-ops (:regions (k/op-opts x))))))
+                     (some (fn [o] (let [a (:attrs (k/op-opts o))] (or (soft-type? (:ty a)) (soft-type? (:from a)) (wide-x87? (:ty a) (:from a))))) (n/walk-ops (:regions (k/op-opts x))))))
         forms))
 
 (def ^:private formats {"q128" 0 "q80" 1})
@@ -822,7 +832,7 @@
   (when *soft*
     (let [opts (k/op-opts op) as (:attrs opts) [oc rc] (n/op-sig opts) [res] (nth op 1) [a b] (nth op 3)
           kd (first (n/kind-of (k/op-name op) oc rc as)) ty (some-> (:ty as) n/nm) from (some-> (:from as) n/nm)
-          f #(when (soft-type? %) (get formats %)) int-of (fn [t] (when-let [[_ s w] (and t (re-matches #"([siu])([0-9]+)" t))] [(if (= "u" s) 0 1) (Long/parseLong w)]))
+          f #(when (or (soft-type? %) (and (= "q80" %) (wide-x87? ty from))) (get formats %)) int-of (fn [t] (when-let [[_ s w] (and t (re-matches #"([siu])([0-9]+)" t))] [(if (= "u" s) 0 1) (Long/parseLong w)]))
           count! (fn [] ((:count! *target*) (get n/*wregs* res) (:limbs (n/wtype ty))) true)
           call (fn [nm & args] (n/spill-all!) (soft-call! nm (into [:env] args) nil) true)]
       (case (str kd)
@@ -901,6 +911,10 @@
                   *threads* (when (natives-in "__clone") {:starts (ints #(= 1 %)) :tls-at (:tls-at lay) :tls-size (:tls-size lay)})]
           (let [refused (atom [])
                 refuse! (fn [f why] (swap! refused conj [((:names p) f) why]) nil)
+                ;; musl's cancellation finds the thread's place among the labels of its own assembly (__cp_begin), which no
+                ;; executable has: its handler would run on, a wait would not end
+                _ (doseq [f reached :when (= "pthread_cancel" (str ((:names p) f)))]
+                    (refuse! f "a thread's cancellation: it needs the labels of musl's own system call routine (__cp_begin)"))
                 ;; C's atomic accesses are plain ones in the unit, unmarked (arbace.c.build, for ci's one thread at a time): what
                 ;; can interleave with them is refused unless the caller answers for the source (P87)
                 _ (when-not *no-atomics*
@@ -974,6 +988,10 @@
    :arg! soft-arg!
    :count! (fn [k limbs] (i! (list 'movq (R 'rdx) (ctx env-wslots)) (list 'movq (M 'rdx (+ (long (n/wslot-off k)) (long (n/wcount-off)))) (imm limbs))))
    :pack-len! (fn [slot] (i! (list 'movl (R 'eax) (M 'rsi (- 28 (* 8 (long record-words)))))) (slot-st! 'rax slot))
+   :sig-in! (fn [] ((n/*isa* :rt-call!) "rt.sigin"))
+   :sig-out! (fn [] (n/rel! "rt.sigout" (fn [t] (list 'jmp (list 'mem {:disp t})))))
+   ;; the code at a function's own address (§29.1): jmp sig.F; mov $15,%rax, syscall (rt_sigreturn); hlt between
+   :stub {:jump [0xe9 0 0 0 0] :at 1 :type 2 :addend -4 :skew 1 :restorer [0x48 0xc7 0xc0 15 0 0 0 0x0f 5] :hole 0xf4}
    :soft #{"q128"} :arch link/*arch* :fill 0xcc :type (fn [_ _] 2) ; R_X86_64_PC32
    :land (fn [text ^long i] (+ i 4 (long (i32 text i)))) :refused [0x0f 0x0b]}) ; ud2
 
@@ -1007,16 +1025,17 @@
         data (if (zero? (alength data)) (byte-array 1) data)
         bss0 (align-up (+ (long data0) (alength data)) 16)
         w (bit-or elf/SHF_ALLOC elf/SHF_WRITE)
+        stub (:stub *target*)
         ;; the page run of the functions' own addresses that hold code; elsewhere in it hlt, a fault as an address without a page
         s0 (when (seq stubs) (+ (long fn0) (* page (quot (* 16 (long (reduce min (keys stubs)))) page))))
         sb (when s0 (let [b (byte-array (align-up (- (+ (long fn0) (* 16 (inc (long (reduce max (keys stubs)))))) (long s0)) page))]
-                      (java.util.Arrays/fill b (unchecked-byte 0xf4))
-                      (doseq [[f s] stubs] (doseq [[i x] (map-indexed vector (if (= :restorer s) [0x48 0xc7 0xc0 15 0 0 0 0x0f 5] [0xe9 0 0 0 0]))]
+                      (java.util.Arrays/fill b (unchecked-byte (:hole stub)))
+                      (doseq [[f s] stubs] (doseq [[i x] (map-indexed vector (if (= :restorer s) (:restorer stub) (:jump stub)))]
                                              (aset-byte b (+ (- (+ (long fn0) (* 16 (long f))) (long s0)) (long i)) (unchecked-byte x))))
                       b))
         _ (when (and s0 (> (* 16 (inc (long (reduce max (keys stubs))))) (long fn-max))) (refuse "native" nil "more functions than addresses"))
         stub-relocs (vec (for [[f s] stubs :when (string? s)]
-                           {:offset (+ (- (+ (long fn0) (* 16 (long f))) (long s0)) 1) :sym s :type 2 :addend (if (:stub-skew *mutants*) -3 -4)}))
+                           {:offset (+ (- (+ (long fn0) (* 16 (long f))) (long s0)) (long (:at stub))) :sym s :type (:type stub) :addend (+ (long (:addend stub)) (if (:stub-skew *mutants*) (long (:skew stub)) 0))}))
         obj (elf/write-object
              {:machine (:machine (:arch *target*))
               :sections (cond-> [{:name ".rodata" :type elf/SHT_PROGBITS :flags w :align page :data ro}
@@ -1055,7 +1074,7 @@
                 (let [a (+ (long fn0) (* 16 (long f)))
                       [_ off] (some (fn [[la [fl o n _]]] (when (and (= 5 fl) (<= (long la) a) (< a (+ (long la) (long n)))) [fl (+ (long o) (- a (long la)))])) loads)]
                   (cond (nil? off) (str "no code at the address of the function " f)
-                        (string? s) (let [to (+ a 5 (long (unchecked-int (le (inc (long off)) 4))))]
+                        (string? s) (let [to (+ (- a (long off)) (long ((:land *target*) bytes (+ (long off) (long (:at (:stub *target*)))))))]
                                       (when-not (= to (at s)) (str s ": the jump at its function's address lands at " (- to (long (or (at s) 0))) " bytes past its entry"))))))
               stubs)
         (some (fn [[nm a fl]] (when-not (= fl (first (loads a))) (str "no segment of " nm " at " a " with the flags " fl)))

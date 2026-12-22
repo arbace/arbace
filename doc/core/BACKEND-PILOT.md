@@ -3373,6 +3373,8 @@ The statics get their addresses by ci's own allocation (`Static`, `Rodata`: slab
 
 ### 27.3 The start
 
+(Since cr12-exe2-1222 there is one stack, the machine's, and the vDSO is hidden: §29.1, §29.6.)
+
 `_start` is ours: it clears X15 (the templates' zero), sets RBX to the context (a static), maps the frames' arena (1 GiB,
 `MAP_NORESERVE`), and splits the kernel's stack: RSP stays where the kernel left it, for the runtime's own calls and a signal's
 frame, and the C stack begins 64 KiB lower, 8 MiB long as ci's. Then the unit's initializers run (`unit.init`, native
@@ -3415,7 +3417,9 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 > functions the program takes the address of and jumps to the match (as built); (b) a jump to the address itself, every
 > function with one convention for its arguments. Recommended: (a) for the pilot, as P39 and P42 (e) already do it. In (a) a
 > pointer that matches nothing is jumped to, so NULL faults as it does in gcc's code. (b) is needed for code that is not ours
-> to call a function: a signal handler.
+> to call a function: a signal handler. Since cr12-exe2-1222: a pointer that matches nothing is jumped to in the first page
+> alone, any other ends the program with a line (P92); and no address of code that is not the program's may reach it, so
+> `_start` hides the vDSO from musl (§29.6). Handlers have (b)'s entry (§29.1).
 >
 > **CR12-P63. The natives.** (a) ci's names, each a template (as built); (b) musl's own x86-64 assembly through repr/asm.
 > Recommended: (a). musl's assembly expects System V's registers (P61); (b) follows P61 (b).
@@ -3619,3 +3623,200 @@ extra `)`, a text cut short, an id twice, an id too high or absent, wrong shapes
 > functions are shared by every program: it needs the templates to say which numbers are indices, since a displacement's
 > or an immediate's size depends on them; (c) no store. Built: (a), off by default. Recommended: leave it off, and (b) only if the
 > templates get relocations for another reason, as the executable's target does (§27).
+
+## 29. Handlers, threads, arm64, software floating point (cr12-exe2-1222), as built
+
+§27.9's list but the register allocator, and the review of cr12-exe-1222. All numbers are of 2026-12-22 on the loaded amd64 host.
+gcc is 15.2.0, pinned.
+
+### 29.1 One stack, and a function the kernel can call
+
+A signal's frame goes under the machine's stack pointer, so C's stack is that stack: RSP is C's pointer (§27.3's second
+stack is gone; so is 64 KiB of it lost to the runtime). A call moves RSP before it writes an argument below it.
+**Its depth**: ci's 8 MiB below the start is tested by each call, but the pages are the kernel's own stack, which grows to
+`RLIMIT_STACK` counted from the top, the arguments and the environment included. With the usual limit of 8 MiB the kernel's
+end comes first, by what those take. Both ends are SIGSEGV. A larger limit does not make it deeper.
+
+`sigaction` hands the kernel a C pointer, which is `0x400000 + 16 f` (§27.2). When the program reaches `__restore_rt`, that page
+run is mapped (`.handlers`): at the address of each function whose address is taken and whose parameters are at most three
+integers stands a jump to its entry `sig.F`, at `__restore_rt`'s the `rt_sigreturn`, elsewhere `hlt`. `sig.F`:
+
+1. finds the thread's context (RBX, which no template changes, in the interrupted registers);
+2. keeps the context's words on the stack, since a call changes them and the interrupted code may be anywhere;
+3. begins its slots 1 MiB above the interrupted top of the arena (the templates write a callee's record and arguments above
+   the top before they claim them);
+4. gives the handler a floating environment of its own, as the kernel does the machine's;
+5. bounds the C stack by the alternate stack's when it runs on one (`sigaltstack`);
+6. calls the function, puts the words back, and returns to the restorer.
+
+`sigsetjmp` keeps the mask, `siglongjmp` puts it back with the thread's stack bound (P66's note on masks no longer holds).
+
+### 29.2 Threads and processes
+
+`__clone` is a native: it maps 64 MiB (`MAP_NORESERVE`) for the thread, its context, its copy of the thread-locals, its arena;
+the stack is musl's own. The child finds its function among those the program takes the address of, as a call through a pointer
+does. `__unmapself` and the thread's exit unmap it. A thread-local's address is the context's word 29 plus its place: ci's
+addresses for them are the main thread's alone, so they are laid out on a page after the statics. `fork` is the system call; `vfork` is `fork`,
+which POSIX allows, since the parent's frames are in the shared arena; `posix_spawn` runs as musl wrote it.
+
+**Refused by name:**
+
+| what | why |
+|---|---|
+| a thread or a handler, unless `--no-atomics` | C's atomic accesses reach the core as plain loads and stores (arbace.c.build: ci runs one thread at a time), so nothing can tell them from others. Eight threads' `at++` on an `atomic_long` gave 154881 for 160000. The flag is the caller's word that the program's own C has none; musl's own are natives, `lock`ed |
+| `pthread_cancel` | its handler looks for the interrupted place between labels of musl's own assembly. Before this it was built, and died by SIGSEGV |
+| an indirect call's target the program never takes the address of | a line on standard error, status 127 (§29.6) |
+
+### 29.3 Formats without instructions
+
+`_Float128`'s operations, comparisons and conversions are routines of `c/exe/softfp.c`: C written for this from IEEE 754's rules, integers alone, raised once to
+`softfp.nodes` and compiled by the same templates into each program that needs them. crt's own
+bodies are no units of the core: they are Go over `math/big`. The five rounding and flag rules are the ones of
+the machine's own types, so `fesetround` and `fetestexcept` see one environment. Against gcc's own operations (libgcc's),
+300000 random operands in each of the four rounding directions: no difference in value or flags. The same file
+divides and multiplies wide integers for arm64 (20000 random pairs a width, against gcc: no difference), and converts between the x87's format and
+integers of more than 128 bits.
+
+Decimal floating point stays refused by name.
+
+### 29.4 Packs and wide arguments
+
+`__builtin_va_arg_pack` passes the caller's own variadic arguments on: the call's record holds the bytes and the number of a
+variadic area (word 3), a callee that packs copies them after the arguments it was written with; `_len` reads the number. What
+gcc gives for a pack passed on inside another pack changes with its `-O` level, so no fixture has one. A wide argument of more limbs than the parameter is cut to it; of
+fewer, refused by name, as is a call without a prototype whose argument is of another class (undefined in C).
+
+### 29.5 arm64
+
+`native-exe build ... --isa arm64` writes an executable for linux/arm64 from the same unit. The unit is x86-64's C: its headers,
+musl's x86-64 variants, the structures of that kernel interface, x87's long double. So arm64 needs, beside the
+templates of §12 to §26 in an executable's form and its own `_start`, natives and runtime (`arbace.kernel.native.exe-arm64`):
+
+- **the system calls**: `c/exe/arm64.c` takes x86-64's number and arguments and makes arm64's call. The numbers are musl 1.2.6's
+  two tables (`arch/x86_64` and `arch/aarch64`, `bits/syscall.h.in`); the calls arm64 has not (`open`, `stat`, `poll`, `select`,
+  `fork`, ...) go by the ones it has; `stat`'s structure, `open`'s flags and epoll's events are translated. A number without a translation ends the
+  program with a line that names it, 127;
+- **long double**: the x87's format through `softfp.c`;
+- **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
+- **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+
+It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
+
+There is no arm64 host here. The fixtures ran on a64i and on qemu-aarch64 11.1.4 (user mode), against the outputs gcc's x86-64
+programs gave:
+
+| the program | a64i | qemu-aarch64 |
+|---|---|---|
+| `ops`, its six faults | as gcc's but `floats` | the same |
+| `start` | as gcc's but `cpu` (a64i has no `getcpu`) | as gcc's |
+| `calls`, `qf`, `native-wlimbs` | as gcc's | as gcc's |
+| `sig` with a timer of 10 ms | as gcc's but `pending`: no timer interrupts a read there | as gcc's |
+| `thr` | not judged | as gcc's but three values of `processes`: this host cannot `exec` an arm64 file |
+
+`ops`'s line `floats` differs by NaN bits alone: the same
+operations with every NaN made one, their flags, the four directions and the long doubles print what gcc's program prints, line for
+line. Not established: arm64's hardware (the Mac's part), and results tiny before rounding only, whose underflow flag arm64
+decides before rounding and x86-64 after.
+
+### 29.6 The start, and pointers that are not ours (the review of cr12-exe-1222)
+
+**The vDSO.** musl looks for `clock_gettime` in the kernel's shared object and calls it through a pointer: no function of ours,
+with System V's registers. The jump went there and never came back: every program that asked the time died by SIGSEGV with no output. Beside P62 the rule is
+now: *no address of code that is not this program's may reach the program*. `_start` rewrites `AT_SYSINFO_EHDR` in the auxiliary
+vector to `AT_IGNORE`, and musl uses the system call, as in ci. The fixture `start` asks by `clock_gettime`, `gettimeofday`, `time`, `clock` and `sched_getcpu`.
+
+**A pointer that matches no candidate** is not jumped to: "arbace: a call through a pointer that is the address of no function
+of this program with the call's type", status 127. The first page is the exception: a call through NULL faults as gcc's does.
+
+**The arena.** Reserved, not committed: 1 GiB, and half as much again and again while `mmap` refuses, down to 4 MiB; then a line that says so,
+127. A refused `mprotect` is a line too. **SSE3** (CR12-P48): `_start` asks CPUID once, and ends with a line, 127, without it.
+
+**The finished file's checks** now also: the entry is `_start`; no `PT_INTERP`, no `PT_DYNAMIC`; the headers' segment is there and
+read-only; the data's segment reaches the context's end; and every instruction's bytes, read from the file, are the
+emitted ones, so that the refused operations are counted in the file and not in the emitter's list.
+
+The review's questions:
+
+- *Which entries of the auxiliary vector stay?* All but the vDSO's: they describe this process truly, and `AT_SECURE`, `AT_UID` and the like
+  must hold for a set-user-id program. Where musl then takes a path ci never takes, it is musl's own C, compiled as the rest.
+- *Is a table planned for indirect calls?* Not here. A site holds a call sequence for each function that fits its type, so
+  a program like sqlite grows by sites times candidates; past 48 MiB of code the build is refused by name. The
+  entry at a function's own address (§29.1) is the start of the better way: one jump, once functions share a convention, which is the
+  register allocator's slice (P61 (b)). How large sqlite comes out is not established.
+- *The full arena even for hello?* Yes: it costs address space, no memory (hello's resident memory was 2 MB with it), and it is halved
+  where address space is scarce.
+- *`unit.entry`'s refusal as a stack trace?* Not intended: it is now a row like any other.
+
+### 29.7 The census over C's corpora
+
+`native-exe census-list FILE`: emission alone. A sample of 75 of the 2327 programs of the 15 run corpora, at an even
+stride in each, all 75 read and raised: 7367 functions reached, 7 programs refused, 18 functions.
+
+| the class | programs | now |
+|---|---|---|
+| decimal floating point | 4: `gcc-c23-sub-run`'s three, `ci-run/fabsl-sign.c` | refused; crt's decimal routines would need C bodies as binary128's |
+| the x87's format to integers of 135 to 575 bits | 1: `gcc-bitint-run/bitint-29.c` | built: `softfp.c` |
+| `__builtin_isinf`, `isnan`, `finite` and their float spellings | 1: `ci-run/builtin-fpclass-fl.c` | built: natives |
+| threads without `--no-atomics` | 1: `benchmarksgame/mandelbrot.c` | refused (P87) |
+
+Both built ones then ran with gcc's output and status, on both machines (arm64's by qemu). By corpus, programs, sampled, refused: torture-execute 1532, 6, 0;
+mir 312, 6, 0; torture-execute-mirror 100, 6, 0; gcc-bitint-run 90, 6, 1; tcc-tests2 82, 6, 0; ci-run 70, 6, 2; gcc-c23-run 47, 6, 0;
+benchmarksgame 29, 6, 1; compcert 24, 6, 0; gcc-embed-run 17, 6, 0; gcc-gnu23-run 13, 4, 0; gcc-c23-sub-run 6, 6, 3; cxgo 2, 2, 0; gcc-va-opt-run 2, 2, 0;
+gcc-cpp-c23-run 1, 1, 0. Six of 1532 say little: a class of one program in fifty of the torture tests can be missed
+nine times in ten. The census says what refuses, not that an executable's output is right.
+
+### 29.8 Decisions
+
+**Ruled 2026-12-22, as the coordinator relays the user's word:** CR12-P47, gcc's answer on the hardware is the reference where crt
+differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable by its own start, which ends with a named message without it (§29.6).
+
+**CR12-P85 to CR12-P98; none ruled:**
+
+> **CR12-P85. The stack.** (a) One, the machine's (as built); (b) two, and handlers on an alternate stack always. Recommended: (a).
+>
+> **CR12-P86. A handler's entry.** (a) Code at the function's own address, for those the program takes the address of (as built);
+> (b) a table looked up by `sigaction`'s wrapper. Recommended: (a): the pointer C holds is the one the kernel calls, and `sigaction` reads back the same.
+>
+> **CR12-P87. C's atomics beside threads and handlers.** (a) Refused without `--no-atomics` (as built); (b) marks from arbace.c.build
+> and `lock`ed templates. Recommended: (b) next, in the C line; then the flag goes.
+>
+> **CR12-P88. The thread-locals' addresses.** (a) On a page of their own, a thread's by its context (as built); (b) ci's. Recommended: (a).
+>
+> **CR12-P89. vfork.** (a) fork (as built); (b) a child on the parent's memory. Recommended: (a).
+>
+> **CR12-P90. A thread's arena.** (a) 64 MiB reserved (as built); (b) by the stack size asked. Recommended: (a).
+>
+> **CR12-P91. Software formats.** (a) Our own C, a unit of the core (as built); (b) libgcc's soft-fp vendored. Recommended: (a).
+>
+> **CR12-P92. A pointer to no function.** (a) A line and 127, the first page jumped to (as built); (b) SIGSEGV. Recommended: (a).
+>
+> **CR12-P93. No room for the arena.** (a) Halved to 4 MiB, then a line and 127 (as built); (b) grown on demand. Recommended: (a).
+>
+> **CR12-P94. arm64's unit.** (a) x86-64's C with the system calls translated (as built); (b) a unit raised from arm64's headers
+> and musl's arm64 variants. Recommended: (a) now: one unit, one evaluator, one set of outputs. (b) is what arm64's own long double
+> and structures need.
+>
+> **CR12-P95. arm64's long double.** (a) The x87's format in software (as built, follows P94 (a)); (b) binary128. Recommended: (a) with P94 (a).
+>
+> **CR12-P96. arm64's division by 0.** (a) SIGFPE (as built); (b) arm64's 0. Recommended: (a): the unit is x86-64's.
+>
+> **CR12-P97. arm64's NaNs.** (a) The machine's bits (as built, as P65); (b) x86-64's. Recommended: (a).
+>
+> **CR12-P98. arm64's `ucontext`.** (a) An address that faults (as built); (b) x86-64's structure filled in. Recommended: (a) until a program reads it.
+
+### 29.9 The checks
+
+`bin/core-kernel native-exe-sample`. The programs of `test/core/exe`, each `.out` gcc 15.2.0's: `start` (the clock, pointers), `qf` (binary128, the environment),
+`calls` (packs, wide arguments), `sig` (arguments and nesting; 3000 timer interrupts of float, wide and aggregate work; faults recovered on another stack; environments; pending signals),
+`thr` (threads, thread-locals, 6000 created and ended, fork, vfork, `posix_spawn`), and §27.7's `ops`.
+
+Each rule failed first or has a mutant the run or the file's check catches (the sample's rows): `vdso`, `jump-any`, `arena-once`, `no-sse3` for the
+start; `no-red-zone`, `sig-keep`, `sj-mask`, `stub-skew` for handlers; `tls-shared`; `pack-skew`; `soft-env`; `file-refused`, `short-bss`,
+`entry-skew` for the finished file's check. On arm64 the fixtures found two faults as it was built: a handler's context read through X2, which
+arm64's kernel sets for `SA_SIGINFO` alone, and longjmp's value lost in its stack's bound.
+
+### 29.10 What is next
+
+Marks for C's atomics (P87 (b)); the register allocator (P61 (b)), and with it indirect calls by the function's own address;
+decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).

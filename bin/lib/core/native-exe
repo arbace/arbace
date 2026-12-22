@@ -84,9 +84,13 @@ refused() {
 refused "a call without a prototype, its argument of another type" "refused main: core.call: a call of kr" kernel/native-wframes
 refused "a thread, C's atomic accesses not marked" "refused __pthread_create: a thread: the unit does not mark C's atomic accesses" exe/thr.nodes
 refused "a signal's handler, the same" "refused __sigaction: a signal's handler: the unit does not mark" exe/sig.nodes
+refused "a thread's cancellation" "refused pthread_cancel: a thread's cancellation" exe/cancel.nodes --no-atomics
 refused "control: a handler's jump off by one" "the jump at its function's address lands at 1 bytes past its entry" exe/sig.nodes --no-atomics --mutant stub-skew
 refused "control: a native out of the table" "refused __syscall3: the native __syscall3 has no template" exe/ops --without __syscall3
 refused "control: a relocation off by one" "lands at 1 bytes past the entry of init.0" exe/ops --mutant rel-skew
+refused "control: a refused operation's bytes in the file alone" "main: 1 refused operations left in its code" exe/ops --mutant file-refused
+refused "control: the data's memory short" "the data's segment ends 8 bytes before the context's end" exe/ops --mutant short-bss
+refused "control: another entry" ", not _start's" exe/ops --mutant entry-skew
 refused "control: refused operations left in the file" "main: 2 refused operations left in its code" kernel/native-wframes --mutant leave-refused
 # the mutants the run's judge rejects: FIXTURE NAME ARG (- none) WHAT, the first part that must differ, or a number, the status
 while read -r u m a what; do
@@ -115,5 +119,30 @@ thr tls-shared - threads
 ROWS
 exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
 if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
+# arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
+# one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
+# which runs sig and thr too: under a64i no timer interrupts a read, and it has no fork with a memory of its own
+a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
+while read -r u o want arg fl; do
+  case $u in */sig.nodes|*/thr.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  # shellcheck disable=SC2086
+  if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
+  [ "$arg" = - ] && arg=
+  # shellcheck disable=SC2086
+  ( ulimit -c 0; timeout 300 $a64 "$b" $arg < /dev/null > "$b.out" 2> "$b.err" ) 2> /dev/null; st=$?
+  sed 's/^floats 7dcb254b963ad198$/floats a32a386a23edc2e8/' "$d/$o" > "$b.want"
+  [ -n "${ARBACE_EXE_ARM64:-}" ] || sed -i 's/^cpu 1 clock/cpu 0 clock/' "$b.want" # a64i has no getcpu
+  if [ "$st" = "$want" ] && cmp -s "$b.out" "$b.want"; then row ok "arm64 $u: status $st, output as recorded"
+  else row bad "arm64 $u: status $st (want $want), the first part that differs: $(part "$b.out" "$b.want")"; fi
+done << 'ROWS'
+exe/ops exe/ops.out 41 -
+exe/calls.nodes exe/calls.out 21 -
+exe/qf.nodes exe/qf.out 17 -
+kernel/native-wlimbs kernel/native-wlimbs.out 52 -
+exe/start.nodes exe/start.out 9 -
+exe/sig.nodes exe/sig.out 143 10000 --no-atomics
+exe/thr.nodes exe/thr.out 30 - --no-atomics
+ROWS
 echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

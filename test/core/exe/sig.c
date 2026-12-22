@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -52,14 +53,14 @@ static u64 work(int n) {
 }
 static volatile int ticks; static volatile u64 small, bad;
 static void tick(int s) { ticks++; if (work(3) != small) bad++; }
-static void busy(void) {
+static void busy(int us) { /* us: the timer's period, longer where the machine is emulated */
   small = work(3); u64 want = work(2000);
   signal(SIGALRM, tick);
-  struct itimerval t = { { 0, 100 }, { 0, 100 } }, off = { 0 };
+  struct itimerval t = { { 0, us }, { 0, us } }, off = { 0 };
   setitimer(ITIMER_REAL, &t, 0);
-  while (ticks < 3000) if (work(2000) != want) bad++;
+  while (ticks < 300000 / us) if (work(2000) != want) bad++;
   setitimer(ITIMER_REAL, &off, 0);
-  mix(bad); mix(ticks >= 3000); mix(work(2000) == want);
+  mix(bad); mix(ticks >= 300000 / us); mix(work(2000) == want);
 }
 /* faults recovered on another stack, the signal mask set back each time */
 static char alt[65536] __attribute__((aligned(16)));
@@ -98,9 +99,9 @@ static void pending(void) {
   int fd[2]; pipe(fd); struct sigaction a = { 0 }; a.sa_handler = plain; sigaction(SIGALRM, &a, 0); ualarm(2000, 0);
   char c; mix(read(fd[0], &c, 1) == -1 && errno == EINTR);
 }
-int main(void) {
+int main(int argc, char **argv) {
   h = 1; on(SIGUSR1, show, 0, SIGHUP); on(SIGUSR2, show, 0, 0); on(SIGHUP, show, 0, 0); raise(SIGUSR1); mix(depth); say("args", h);
-  h = 1; busy(); say("busy", h);
+  h = 1; busy(argc > 1 ? atoi(argv[1]) : 100); say("busy", h);
   h = 1; faults(); say("faults", h);
   h = 1; floats(); say("floats", h);
   h = 1; pending(); say("pending", h);

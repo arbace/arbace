@@ -6,9 +6,9 @@
   operations, and a native uses any but x18 to x22 and x27."
   (:require [arbace.asm.link :as link]
             [arbace.kernel.native :as n :refer [refuse lng ins! label! deflabel! br! slot-st! slot-ld! return! env-cur-base env-lo
-                                                env-arena-lim env-fslots env-wslots env-fflags env-round record-words]]
+                                                env-arena-lim env-fslots env-wslots env-fflags env-round env-tls record-words]]
             [arbace.kernel.native.arm64 :as a64]
-            [arbace.kernel.native.exe :as exe :refer [*mutants* *target* *soft* *threads* env-ff-word env-rm-word env-main-lo env-main-hi]]))
+            [arbace.kernel.native.exe :as exe :refer [*mutants* *target* *soft* *threads* env-ff-word env-rm-word env-main-lo env-main-hi env-map ctx-words]]))
 
 (set! *warn-on-reflection* true)
 
@@ -77,6 +77,42 @@
                 (svc! 178) (i! (list 'mov (X 1) (X 0)) (list 'mov (X 0) (X 28)))
                 (mov! 2 8) (svc! 131)
                 (jump! 'b l)))
+   ;; the kernel's call of a handler, x0 and x1 its arguments, x28 the restorer's address: exe's rt.sigin. x19 and x27 are
+   ;; the interrupted code's. The ucontext, 128 bytes above SP (x2 only for SA_SIGINFO), is arm64's and the unit's C reads
+   ;; x86-64's: the handler is given an address of the first page, whose reading faults
+   "rt.sigin" (fn []
+                (let [l (label!) big (label!) own (label!) room (* 16 (quot (+ 3 (long ctx-words)) 2))]
+                  (i! (list 'add (X 2) SP (imm 128)) (list 'sub SP SP (imm room)) (list 'str (X 19) (m SP (* 8 (long ctx-words)))) (list 'str (X 28) (m SP (* 8 (inc (long ctx-words)))))
+                      (list 'add (X 5) SP (imm 0)) (list 'mov (X 6) (X 19)))
+                  (mov! 7 ctx-words)
+                  (deflabel! l)
+                  (i! (list 'ldr (X 16) (m 6) (imm 8)) (list 'str (X 16) (m 5) (imm 8)) (list 'sub (X 7) (X 7) (imm 1)))
+                  (cbnz! 7 l)
+                  (when-not (:no-red-zone *mutants*) (mov! 16 exe/red-zone) (i! (list 'add (X 27) (X 27) (X 16))))
+                  (i! (list 'add (X 16) (X 27) (imm 32)) (list 'ldr (X 17) (ctx env-arena-lim)) (list 'cmp (X 16) (X 17)))
+                  (cc! "hi" big)
+                  (i! (list 'str (X 0) (m 27)) (list 'str (X 1) (m 27 8)) (list 'movz (X 17) (imm 1)) (list 'str (X 17) (m 27 16))
+                      (list 'mov (X 20) (X 27)) (list 'mov (X 27) (X 16)))
+                  (doseq [w [env-fslots env-wslots]] (i! (list 'str (X 20) (ctx w))))
+                  (i! (list 'add (X 21) SP (imm 0)) (list 'str (X 21) (ctx env-cur-base))
+                      (list 'str '(reg xzr) (ctx env-ff-word)) (list 'str '(reg xzr) (ctx env-rm-word)) (list 'msr 'fpcr '(reg xzr)) (list 'msr 'fpsr '(reg xzr))
+                      ;; on another stack (uc_stack, the same place in both), its bound
+                      (list 'ldr (X 16) (m 2 16)) (list 'sub (X 17) (X 21) (X 16)) (list 'ldr (X 0) (m 2 32)) (list 'cmp (X 17) (X 0)))
+                  (cc! "hs" own)
+                  (i! (list 'add (X 16) (X 16) (imm 512)) (list 'str (X 16) (ctx env-lo)))
+                  (deflabel! own)
+                  (i! '(ret))
+                  (deflabel! big) (trap! :segv)))
+   "rt.sigout" (fn []
+                 (let [l (label!) room (* 16 (quot (+ 3 (long ctx-words)) 2))]
+                   (i! (list 'ldr (X 6) (m SP (* 8 (long ctx-words)))) (list 'ldr (X 30) (m SP (* 8 (inc (long ctx-words))))) (list 'add (X 5) SP (imm 0)))
+                   (mov! 7 ctx-words)
+                   (deflabel! l)
+                   (i! (list 'ldr (X 16) (m 5) (imm 8)))
+                   (i! (if (:sig-keep *mutants*) (list 'add (X 6) (X 6) (imm 8)) (list 'str (X 16) (m 6) (imm 8))))
+                   (i! (list 'sub (X 7) (X 7) (imm 1)))
+                   (cbnz! 7 l)
+                   (i! (list 'add SP SP (imm room)) '(ret))))
    "rt.memmove" (fn []
                   (let [back (label!) f8 (label!) f1 (label!) b8 (label!) b1 (label!) out (label!)
                         copy! (fn [ld st w by]
@@ -183,13 +219,19 @@
         part! (fn [r s] (i! (list 'ubfx (X r) (X 7) (imm s) (imm 20)) (list 'add (X r) (X 20) (X r) '(shift lsl (imm 3)))))]
     (arg! 5 0)
     (i! (list 'ldr (X 7) (m 5 32)))
-    (jump! 'tbz nm (X 7) (imm 60))
-    (mask-call! 2 false)
+    (when-not (:sj-mask *mutants*) (jump! 'tbz nm (X 7) (imm 60)) (mask-call! 2 false))
     (deflabel! nm)
     (arg! 0 1) (sext!)
     (cbnz! 0 l) (mov! 0 1)
     (deflabel! l)
-    (i! (list 'ldr (X 20) (m 5 8)) (list 'ldr (X 21) (m 5 16)) (list 'str (X 21) (ctx env-cur-base)) (list 'ldr (X 6) (m 5 24)) (list 'add SP (X 6) (imm 0)))
+    (i! (list 'ldr (X 20) (m 5 8)) (list 'ldr (X 21) (m 5 16)) (list 'str (X 21) (ctx env-cur-base)) (list 'ldr (X 6) (m 5 24)))
+    ;; its stack: the thread's own bound again when it leaves a handler on another
+    (let [l (label!)]
+      (i! (list 'ldr (X 17) (ctx env-main-lo)) (list 'cmp (X 6) (X 17))) (cc! "lo" l)
+      (i! (list 'ldr (X 16) (ctx env-main-hi)) (list 'cmp (X 6) (X 16))) (cc! "hi" l)
+      (i! (list 'str (X 17) (ctx env-lo)))
+      (deflabel! l)
+      (i! (list 'add SP (X 6) (imm 0))))
     (when-not (:sj-floats *mutants*) (part! 6 40) (i! (list 'str (X 6) (ctx env-fslots))))
     (part! 6 20) (i! (list 'str (X 6) (ctx env-wslots)))
     (part! 27 0)
@@ -225,9 +267,64 @@
   (i! (list 'fmov '(reg d0) (X 1)) '(cnt (reg v0 :8b) (reg v0 :8b)) '(addv (reg b0) (reg v0 :8b)) '(fmov (reg w0) (reg s0))))
 (defn- f0! "arg0, a double, in d0." [] (i! (list 'ldr (X 6) (ctx env-fslots)) (list 'ldr '(reg d0) (m 6))))
 
+(defn- thread-exit! "exit(x24), the thread's own mapping unmapped before." []
+  (let [l (label!)]
+    (i! (list 'ldr (X 0) (ctx env-map)))
+    (cbz! 0 l)
+    (mov! 1 exe/thread-arena) (svc! 215)
+    (deflabel! l)
+    (i! (list 'mov (X 0) (X 24))) (svc! 93)))
+(defn- unmapself! [] (arg! 0 0) (arg! 1 1) (svc! 215) (mov! 24 0) (thread-exit!))
+
+(defn- clone!
+  "exe's clone!: x23 the thread's mapping. The kernel's order here is flags, stack, ptid, tls, ctid."
+  []
+  (let [{:keys [starts tls-at tls-size]} *threads* child (label!) done (label!) keep (label!) fail (label!)
+        tls0 (exe/align-up (* 8 (long ctx-words)) 64) arena0 (exe/align-up (+ (long tls0) (long tls-size)) 64)
+        at! (fn [r off] (mov! r off) (i! (list 'add (X r) (X 23) (X r))))
+        w (fn [k r] (i! (list 'str (X r) (m 23 (* 8 (long k))))))
+        unmap! (fn [] (i! (list 'mov (X 0) (X 23))) (mov! 1 exe/thread-arena) (svc! 215))]
+    (mov! 0 0) (mov! 1 exe/thread-arena) (mov! 2 3) (mov! 3 0x4022) (mov! 4 -1) (mov! 5 0) (svc! 222)
+    (i! (list 'cmn (X 0) (imm 4095))) (cc! "hs" done)
+    (i! (list 'mov (X 23) (X 0)))
+    (when (pos? (long tls-size))
+      (at! 16 tls0) (mov! 17 (+ (long tls-at) (long tls-size))) (mov! 0 tls-size)
+      (n/rt-call! "rt.memmove"))
+    (at! 5 exe/thread-arena) (w env-arena-lim 5)
+    (at! 5 arena0) (w env-fslots 5) (w env-wslots 5)
+    (at! 6 (* 8 (long env-ff-word))) (w env-fflags 6) (at! 6 (* 8 (long env-rm-word))) (w env-round 6)
+    (doseq [k [env-ff-word env-rm-word]] (i! (list 'ldr (X 6) (ctx k))) (w k 6))
+    (at! 6 tls0) (mov! 7 tls-at) (i! (list 'sub (X 6) (X 6) (X 7)))
+    (when (:tls-shared *mutants*) (i! (list 'ldr (X 6) (ctx env-tls))))
+    (w env-tls 6) (w env-map 23)
+    (arg! 6 1) (i! (list 'and (X 6) (X 6) (imm -16))) (w env-main-hi 6) (mov! 7 4096) (w env-lo 7) (w env-main-lo 7)
+    (arg! 6 0) (i! (list 'str (X 6) (m 5))) (arg! 6 3) (i! (list 'str (X 6) (m 5 8)))
+    (arg! 0 2) (i! (list 'ldr (X 1) (m 23 (* 8 (long env-main-hi)))) (list 'ldr (X 2) (m 21)) (list 'ldr (X 3) (m 21 8)) (list 'ldr (X 4) (m 21 16)))
+    (svc! 220)
+    (cbz! 0 child)
+    (jump! 'tbnz fail (X 0) (imm 63))
+    (arg! 6 2) (jump! 'tbz done (X 6) (imm 14))
+    (deflabel! fail)
+    (i! (list 'mov (X 24) (X 0))) (unmap!) (i! (list 'mov (X 0) (X 24)))
+    (deflabel! done)
+    (ret! 0)
+    (deflabel! child)
+    (i! (list 'mov (X 19) (X 23)))
+    (at! 20 arena0)
+    (i! (list 'add (X 27) (X 20) (imm 64)) (list 'add (X 21) SP (imm 0)) (list 'str (X 21) (ctx env-cur-base)))
+    (binding [n/*regs* {'fn 0 'arg 1 'r 2}]
+      (doseq [[f c] starts :let [next (label!)]]
+        (mov! 6 (+ (long exe/fn0) (* 16 (long f)))) (slot-ld! 7 0) (i! (list 'cmp (X 6) (X 7)))
+        (cc! "ne" next)
+        (let [pl (n/call-plan c {} '[arg] [:i])] ((n/*isa* :direct-call!) (merge c pl) f [:i 'r] '[arg] keep))
+        (slot-ld! 24 2)
+        (thread-exit!)
+        (deflabel! next)))
+    (deflabel! keep)
+    (trap! :segv)))
+
 (def natives
-  "exe's natives for arm64, each [PARAMETERS RESULT-CLASS-OR-nil BODY SLOTS]. __clone, __unmapself and __restore_rt are not here:
-  threads and signals' handlers are refused by those names (§29.5)."
+  "exe's natives for arm64, each [PARAMETERS RESULT-CLASS-OR-nil BODY SLOTS]."
   (merge
    (into {} (for [k (range 7)] [(str "__syscall" k) [(inc (long k)) :i #(syscall! 0) 9]]))
    (into {} (for [s ["setjmp" "_setjmp" "__builtin_setjmp"]] [s [1 :i #(setjmp! false)]]))
@@ -240,7 +337,12 @@
                          "ffs" (fn [R] (ctz! R) (i! (list 'add (X 0) (X 0) (imm 1)) (list 'cmp (R 1) (imm 0)) (list 'csel (X 0) '(reg xzr) (X 0) 'eq)))
                          "clrsb" (fn [R] (i! (list 'cls (R 0) (R 1))))}]
               [(str "__builtin_" b s) [1 :i #(bits! wide f)]]))
-   {;; the instruction: c/exe/arm64.c's
+   (into {} (for [[s cc] {"isinf" 'eq "isinff" 'eq "isnan" 'hi "isnanf" 'hi "isfinite" 'lo "finite" 'lo "finitef" 'lo}]
+              [(str "__builtin_" s) [:f :i #(do (i! (list 'ldr (X 6) (ctx env-fslots)) (list 'ldr (X 1) (m 6)) (list 'lsl (X 1) (X 1) (imm 1)))
+                                                (mov! 2 -0x20000000000000) (i! (list 'cmp (X 1) (X 2)) (list 'cset (X 0) cc)) (ret! 0))]]))
+   {"__clone" [:clone :i clone!] "__unmapself" [2 nil unmapself!]
+    "__restore_rt" [0 nil #(trap! :segv)] "__restore" [0 nil #(trap! :segv)]
+    ;; the instruction: c/exe/arm64.c's
     "__svc" [7 :i #(do (doseq [r (range 6)] (arg! r (inc (long r)))) (arg! 8 0) (i! '(svc (imm 0))) (ret! 0))]
     "vfork" [0 :i #(do (mov! 0 57) (slot-st! 0 0) (syscall! 0)) 9]
     "a_cas" [3 :i #(cas! 4)] "a_cas_p" [3 :i #(cas! 8)]
@@ -332,6 +434,9 @@
     (i! (list 'add (X 0) (X 29) (imm 8))) (slot-st! 0 2)
     (mov! 0 0) (doseq [s [3 4 5]] (slot-st! 0 s))
     (doseq [f (:inits p)] (call! f []))
+    (when (pos? (long (:tls-size *threads* 0)))
+      (mov! 17 (:tls-at *threads*)) (mov! 0 (:tls-size *threads*)) (mov! 16 (+ (long (:tls-at *threads*)) (long (:tls-size *threads*))))
+      (n/rt-call! "rt.memmove"))
     (when (> (long rodata-end) (long exe/rodata0))
       (mov! 0 exe/rodata0) (mov! 1 (exe/align-up (- (long rodata-end) (long exe/rodata0)) exe/page)) (mov! 2 1) (svc! 226)
       (let [sealed (label!)]
@@ -371,6 +476,10 @@
              (i! (list 'ldr (X 17) (ctx env-wslots)) (list 'add (X 17) (X 17) (X 16)))
              (mov! 16 limbs) (i! (list 'str (X 16) (m 17))))
    :pack-len! (fn [slot] (i! (list 'ldur (W 0) (m 20 (- 28 (* 8 (long record-words)))))) (slot-st! 0 slot))
+   :sig-in! (fn [] (i! (list 'mov (X 28) (X 30))) (n/rt-call! "rt.sigin"))
+   :sig-out! (fn [] (n/rel! "rt.sigout" (fn [t] (list 'b (imm t)))))
+   ;; b sig.F; mov x8, 139, svc 0 (rt_sigreturn); udf between
+   :stub {:jump [0 0 0 0x14] :at 0 :type 282 :addend 0 :skew 4 :restorer [0x68 0x11 0x80 0xd2 1 0 0 0xd4] :hole 0}
    :soft #{"q128" "q80"} :units ["arm64"] :soft-div true
    :arch link/aarch64 :fill 0
    :type (fn [f ^long off] (relocs (first (:form ((:code f) (quot off 4))))))
