@@ -1,7 +1,9 @@
 /* va_start and va_copy through a `va_list *` (queue 864, round 15; refused c2r-va before, 818-D5): the pointee written with
    no drop (`p.write(v)`: C's va_start and va_copy end no list), in a variadic definition, whose va_list locals of a taken
    address hold c2r_va's clone from their declaration (rustc's borrowck sees each initialized). A list restarted through the
-   pointer after its arguments were read, and copied twice through one from a list read further each time. */
+   pointer after its arguments were read, and copied twice through one from a list read further each time.
+   Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
+   c2r-run: equal */
 #include <stdarg.h>
 #include <stdio.h>
 
