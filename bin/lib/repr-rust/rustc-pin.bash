@@ -17,9 +17,6 @@
 #                     from ARBACE_RUSTC_MIRRORS (Alpine's mirrors; dl-cdn has dropped 1.99.1, the lagging mirrors keep it), then taken
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
-# its functions write their errors under $TMPDIR: a work directory or nothing loads (leftovers-1222 row 43: /.tmp/tmp/rustc-pin.err,
-# 2026-12-22, a caller's TMPDIR made of an empty variable; arbace_work_dir refuses one empty, unset, / or under /.tmp)
-arbace_work_dir rustc-pin.bash "${TMPDIR-}" > /dev/null || return 1
 . "$root/bin/lib/crops/take.bash" # crop_main
 # rustc_pin_apk_version FILE: the version of the apk whose files hold FILE (its links resolved), from apk's database (ARBACE_APK_DB, default
 # /lib/apk/db/installed: its F: directory and R: file lines), read and never run (queue 762, as 759's gcc_pin_apk_version); nothing
