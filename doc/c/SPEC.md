@@ -1504,7 +1504,9 @@ The nodes are those of the cursor model with their address operand moved to A+8,
 `va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,
 &ap2, …)` take the array and its address as under gcc. Where ci's layout cannot be gcc's it is not: the variadic arguments are
 not in registers (no reg_save_area of ci's), so a program that reads gp_offset or reg_save_area itself sees ci's values above,
-not gcc's (one that compares them is undefined anyway). The crops whose lowered C runs on ci held ci's `va_list` as the cursor:
+not gcc's (one that compares them is undefined anyway). **Ruled as built** by the user, 2026-12-22 (after-tag 427): ci keeps its own values inside gcc's layout
+(gp_offset 48 and fp_offset 176 after `va_start`, reg_save_area unwritten, the cursor in overflow_arg_area), and the checker
+supplies the type over the prelude's unchanged text, so repr/c's reader key and forms do not move. The crops whose lowered C runs on ci held ci's `va_list` as the cursor:
 LLVM's lowering for llvmi (arbace.cpp.lower's `*ci*`) wrote its own `va_start` (a `void *` cursor copied into the IR's SysV
 `va_list`) and passed a `va_list` to libc's v* functions as its overflow_arg_area; C++'s (cppi) read clang's inline va_arg
 fields through `cx$va_f0` .. `cx$va_f3` defined onto that cursor. Both now take ci's `va_list` as the IR's own SysV `va_list`:
