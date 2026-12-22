@@ -24613,10 +24613,12 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
 - **The review's round** (2026-12-22): an end met by a forked thread while the call's own loops never ended the program, and forkIO's
   handler printed it (`end-forked-loop`); the two refusals of a call for its place left a shared lazy value the refusal for good (four
   rows); a call in after the end was answered (`after-end-in`); another world's resource declared Haskell's own ended in a failure of
-  the evaluator's (`own-of-another`). Eleven more mutants, all caught: the end not thrown to the call's thread (in the world, in the
+  the evaluator's (`own-of-another`). Nine more mutants, all caught: the end not thrown to the call's thread (in the world, in the
   edge), or printed by the forked one; the refusals an ordinary exception, or the put-off call not made again; each of the two checks
   of a resource's home, and of the end (called, named), left out.
-- **The gate step** `core-bound-worlds` (`:full`): `bound-sample quartet quintet`, beside core-bound, whose build it uses. TIMES
+- **The gate step** `core-bound-worlds` (`:full`): `bound-sample quartet quintet`, beside core-bound, whose build it uses. MEASURED at load
+  about 35 (2026-12-22): both 135 s with the build kept, the build 111 s. In the first round duo, trio and quartet took 88 s together,
+  quintet 132 s, hence a step of its own.
 - **Not established**: a thread forked while an exception's text is read, which is barred too, has no control; a `displayException` that
   does not end (CR8-H7); hsi's threaded
   runtime (`-threaded`) under a call in; arm64; a side compiled by mc-haskell (the closure Scheme alone holds, which a thread waits
