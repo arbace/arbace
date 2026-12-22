@@ -88,6 +88,12 @@ printf 'a.py\tequal\tpass\n' > "$jw/rows.tsv"
 mp_judged "$jw" > "$t/o" && ok "P3: this run's rows pass to the count" || no "P3: $(cat "$t/o")"
 awk '/rm -f "\$w\/rows.tsv" "\$w\/judge.err"/ { r = NR } /run-judge/ && r && !j { j = NR } END { exit !(r && j > r) }' "$here/bin/lib/core/managed-python" \
   && ok "P3: the essential verb clears rows.tsv and judge.err before its judge" || no "P3: managed-python does not clear rows.tsv before run-judge"
+# the sweep's one more: managed-haskell's judge, its count line run on no rows and on one
+mhj=$(grep "managed-haskell judge: " "$here/bin/lib/core/managed-haskell" | grep '^ *awk' | sed 's/; exit ;;$//')
+mkdir -p "$t/mh"; wk=$t/mh; : > "$wk/rows.tsv"
+(eval "$mhj") > "$t/o" && no "P3: managed-haskell's judge passed with no program judged" || ok "P3: managed-haskell's judge fails on no program judged"
+printf 'samples/Hello\tequal\t-\t-\t1\n' > "$wk/rows.tsv"
+(eval "$mhj") > "$t/o" && ok "P3: managed-haskell's judge passes one equal program" || no "P3: managed-haskell's judge: $(cat "$t/o")"
 
 # ---- P4: core-java-klass's skip (bin/lib/core/java-klass)
 eval "$(fn klass_skip "$here/bin/lib/core/java-klass")"
