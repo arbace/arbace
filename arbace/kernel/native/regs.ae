@@ -67,6 +67,8 @@
 ;; step 2: a mapping a loop
 
 (def ^:private turns "How many times a loop inside a region is taken to run at a turn of the one around it." 8)
+(def ^:private max-level "The deepest level counted." 6)
+(def ^:private powers (vec (take (inc (long max-level)) (iterate #(* (long turns) (long %)) 1))))
 
 (defn- jumps
   "The label codes the operation o may jump to: a goto's, a switch's cases' and default's."
@@ -78,19 +80,21 @@
       nil)))
 
 (defn- weights
-  "What the loop's operations do to slots: {:n {[CLASS SLOT] ACCESSES} :w #{[CLASS SLOT]} :calls C}, an access or a call in a loop
-  inside counted turns times for each level. A call (away?) reads and writes the frame itself: it saves nothing, and costs."
-  [loop-op slots-of away?]
+  "What the region rs's operations do to slots: {:n {[CLASS SLOT] ACCESSES} :w #{[CLASS SLOT]} :calls C}, an access or a call in a
+  loop inside counted turns times for each level, a loop of jumps (depth-of: an operation -> how many are around it in the region)
+  as one of scf's. A call (away?) reads and writes the frame itself: it saves nothing, and costs."
+  [rs slots-of away? depth-of]
   (let [n (volatile! {}) w (volatile! #{}) calls (volatile! 0)]
-    (letfn [(visit [rs ^long f]
+    (letfn [(visit [rs ^long level]
               (doseq [r rs o (region-ops r)]
-                (let [{:keys [reads writes]} (slots-of o)]
+                (let [{:keys [reads writes]} (slots-of o)
+                      f (long (nth powers (min max-level (+ level (long (depth-of o))))))]
                   (vswap! w into writes)
                   (if (away? o)
                     (vswap! calls + f)
                     (doseq [s (concat reads writes)] (vswap! n update s (fnil + 0) f)))
-                  (visit (regions o) (if (= 'scf.loop (k/op-name o)) (* f (long turns)) f)))))]
-      (visit (regions loop-op) 1))
+                  (visit (regions o) (if (= 'scf.loop (k/op-name o)) (inc level) level)))))]
+      (visit rs 0))
     {:n @n :w @w :calls @calls}))
 
 (defn- assign
@@ -102,14 +106,15 @@
     (into kept (map vector (remove kept ss) left))))
 
 (defn- choose
-  "The loop's mapping inside the mapping outer. A slot's gain is its accesses, each taken to be worth turns, less a load and a
-  store at the region's edges (none for one the outer mapping holds) and around each call."
-  [loop-op outer {:keys [slots-of away? int leaf float share reach]}]
-  (let [{:keys [n w ^long calls]} (weights loop-op slots-of away?)
+  "The mapping of the region rs, taken to run times at each entry (a loop turns, a function's body once), inside the mapping outer. A
+  slot's gain is its accesses, times each, less a load and a store at the region's edges (none for one the outer mapping holds) and
+  around each call."
+  [rs ^long times depth-of outer {:keys [slots-of away? int leaf float share reach]}]
+  (let [{:keys [n w ^long calls]} (weights rs slots-of away? depth-of)
         pick (fn [cls om]
                (->> (for [[[c s] ^long a] n :when (and (= c cls) (or (nil? reach) (< (long s) (long reach))))
                           :let [k (if (w [c s]) 2 1)
-                                g (- (* (long turns) a) (* (long turns) calls k) (if (get om s) 0 k))]
+                                g (- (* times a) (* times calls k) (if (get om s) 0 k))]
                           :when (pos? g)]
                       [(- g) s])
                     sort (map second)))
@@ -124,8 +129,9 @@
       {:i i :f f :wi (dirty :i i (:i outer) (or (:wi outer) #{})) :wf (dirty :f f (:f outer) (or (:wf outer) #{}))})))
 
 (defn plan
-  "The function's mappings: {:loops IdentityHashMap (a loop's operation -> its mapping) :labels {CODE MAPPING} :back #{CODE}}, a label's
-  the mapping where it stands, :back the labels a jump goes back to. opts: :slots-of (an operation -> {:reads :writes}, each [CLASS
+  "The function's mappings: {:body MAPPING :loops IdentityHashMap (a loop's operation -> its mapping) :labels {CODE MAPPING} :back
+  #{CODE}}, :body the whole body's when it has a loop of jumps outside every scf.loop (what LLVM's crops raise), a label's the
+  mapping where it stands, :back the labels a jump goes back to. opts: :slots-of (an operation -> {:reads :writes}, each [CLASS
   SLOT]), :away? (whether an operation runs with every slot in the frame: a call, a wide one), :lng, the ISA's :int, :leaf (one
   more integer register where the region has no call) and :float, :share (a control: two slots one register).
   A loop with a label that something outside it jumps to has the mapping around it, and a function with a computed goto or a
@@ -139,17 +145,27 @@
         jumped (vec (for [o ops c (jumps o lng)] [(long (.get at o)) c]))
         closed? (fn [o] (let [a (long (.get at o)) b (long (end o)) in? #(< a (long %) b)]
                           (every? (fn [[from c]] (or (in? from) (not (in? (label-at c -1))))) jumped)))
+        ;; the loops of jumps, by label: from it to the last jump back to it; how many are around each operation
+        ranges (reduce (fn [m [from c]] (let [lo (long (label-at c Long/MAX_VALUE))] (if (<= lo (long from)) (update m lo #(max (long (or % 0)) (long from))) m)))
+                       {} jumped)
+        depths (let [^longs d (long-array (+ 2 (count ops)))]
+                 (doseq [[lo hi] ranges] (aset d lo (inc (aget d lo))) (aset d (inc (long hi)) (dec (aget d (inc (long hi))))))
+                 (vec (reductions + d)))
+        depth (fn [o] (long (nth depths (long (.get at o)))))
+        in-loop? (fn [p] (some (fn [o] (and (= 'scf.loop (k/op-name o)) (< (long (.get at o)) (long p) (long (end o))))) ops))
         loops (IdentityHashMap.)
+        body (volatile! nil)
         labels (volatile! {})]
     (when-not (some #('#{cf.indirect-br dc.prompt dc.capture} (k/op-name %)) ops)
       (letfn [(visit [rs m]
                 (doseq [r rs o (region-ops r)]
                   (case (str (k/op-name o))
-                    "scf.loop" (let [m1 (if (closed? o) (choose o m opts) m)]
+                    "scf.loop" (let [m1 (if (closed? o) (choose (regions o) turns #(max 0 (- (long (depth %)) (long (depth o)))) m opts) m)]
                                  (.put loops o m1)
                                  (visit (regions o) m1))
                     "cf.label" (vswap! labels assoc (lng (:label (attrs o))) m)
                     (visit (regions o) m))))]
-        (visit rs nil)))
-    {:loops loops :labels @labels
+        (vreset! body (when (some #(not (in-loop? (key %))) ranges) (choose rs 1 depth nil opts)))
+        (visit rs @body)))
+    {:body @body :loops loops :labels @labels
      :back (set (for [[from c] jumped :when (< (long (label-at c Long/MAX_VALUE)) (long from))] c))}))

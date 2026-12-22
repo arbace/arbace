@@ -89,8 +89,8 @@
                           --alias-name a natively called frame's index after a call always its function's own, not the
                           alias's it was called by (CR12-P52, native-entry's);
                           --regs (BACKEND-PILOT.md §30, CR12-P104) block keeps a value read once in its block in a register across
-                          exits, loop also each loop's slots, off neither; its controls, the judge must reject each:
-                          --regs-no-store the registers not stored before a step, --regs-no-load not loaded after a call,
+                          exits, loop also each loop's slots, off neither (CORE_KERNEL_REGS the default); its controls, the judge must reject each:
+                          --regs-no-store the registers not stored before a step, --regs-no-load not loaded after a call, --regs-no-reload after a step,
                           --regs-share two slots in one register, --regs-edge a yield resuming past its loads, --regs-jump a goto
                           out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register;
                           --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
@@ -284,7 +284,9 @@
 (def ^:dynamic *wrets* {})     ; a function whose every wide return's type is known -> that type (unit-wrets, queue 862)
 
 ;; cr12-regs-1222 (BACKEND-PILOT.md §30): the register allocator
-(def ^:dynamic *regs-mode* :off) ; emit --regs off (every slot in memory, P7 (b)'s held values), block (values held across exits
+(defn- regs-of [m] (or ({"off" :off "block" :block "loop" :loop} m) (throw (ex-info (str "--regs " m ": off, block or loop") {}))))
+(def ^:dynamic *regs-mode* (regs-of (or (System/getenv "CORE_KERNEL_REGS") "off")))
+                               ; emit --regs, or where nothing says it CORE_KERNEL_REGS: off (every slot in memory, P7 (b)'s held values), block (values held across exits
                                ; within a block), loop (and each loop's slots in registers)
 (def ^:dynamic *regs-mutants* #{}) ; its controls (emit --regs-no-store, -no-load (after a call), -no-reload (after a step), -share, -edge, -jump, -alias): the judge must reject
 (def ^:dynamic *rmap* nil)     ; the mapping where the emission stands (arbace.kernel.native.regs), nil every slot in memory
@@ -1377,11 +1379,15 @@
                               (if (seq cands) (nth costs (dec (count cands))) 0) " instructions estimated, "
                               (- (long (size)) (long n0)) " emitted")))))
 
+(declare region!)
 (defn- loop-region!
   "The loop op, (f) its code, with its mapping (§30.2): its slots loaded before it, those written stored after it, its registers not
   the templates' inside."
   [op f]
-  (let [m (some-> ^IdentityHashMap (:loops *rplan*) (.get op))]
+  (region! (some-> ^IdentityHashMap (:loops *rplan*) (.get op)) f))
+
+(defn- region! [m f]
+  (do
     (if (identical? m *rmap*)
       (f)
       (let [free @*free* ffree @*ffree*
@@ -1675,7 +1681,7 @@
         ((isa :prologue!) me)
         (deflabel! body)
         (binding [*callable* (boolean me) *ret-f32* (boolean (:ret-f32 me))]
-          (stmts! (rs 0))
+          (region! (:body rplan) #(stmts! (rs 0)))
           (return! :next nil))
         ;; the ISA's code after the body: arm64's runtime routines its sites call (queue 737)
         (when-let [ep (get *isa* :epilogue!)] (ep))
@@ -1827,9 +1833,7 @@
 
 (defn- opt [more k] (some (fn [[a b]] (when (= k a) b)) (partition 2 1 more)))
 
-(defn- regs-mode [more]
-  (let [m (or (opt (cons nil more) "--regs") (opt more "--regs") "off")]
-    (or ({"off" :off "block" :block "loop" :loop} m) (throw (ex-info (str "emit --regs " m ": off, block or loop") {})))))
+(defn- regs-mode [more] (if-let [m (or (opt (cons nil more) "--regs") (opt more "--regs"))] (regs-of m) *regs-mode*))
 
 (defn -main [& args]
   (case (first args)

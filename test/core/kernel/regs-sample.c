@@ -154,6 +154,26 @@ static int computed(int n) {
   return (fold(a) + fold(b)) % 250;
 }
 
+/* b: loops of jumps alone, as LLVM's crops raise them: the body one region; a call, a slow path and yields in it, a loop inside
+   left by a jump, a return from its middle */
+static int blocks(int n) {
+  int i = 0, j, k, a = 1, b = 3; D x = 0.5, y = 0, zero = 0; volatile D q = 0;
+top:
+  j = 0;
+mid:
+  a = a * 5 + j; b ^= a >> 3; x = x * 0.75 + (a & 15); y = y + x * 0.5;
+  if (++j < 40) goto mid;
+  if (i % 97 == 5) { D m = q / zero; if (m == m) y += 1; b += a; }
+  if (i % 61 == 7) b += callee(a);
+  for (k = 0; k < 6; k++) { a ^= b + k; b = b * 3 + a; x += k; if ((a & 7) == 3) goto next; y -= 0.25; }
+  a += k;
+next:
+  b += k;
+  if (++i < n) goto top;
+  if (n < 5) return fold(a);
+  return (fold(a) + fold(b) + foldd(x + y)) % 250;
+}
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -173,6 +193,7 @@ int main(int argc, char **argv) {
   if (!c || c == 'l') s += logic(90);
   if (!c || c == 'r') s += fold(ret(6)) + foldd(retd(20));
   if (!c || c == 'i') s += computed(80);
+  if (!c || c == 'b') s += blocks(3) + blocks(c ? 9000 : 300);
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }
