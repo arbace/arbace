@@ -77,3 +77,5 @@ func main() {
 }
 
 func (p pt) _() { p.x++ }
+
+var _ = note("main")

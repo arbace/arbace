@@ -15927,6 +15927,18 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   string and compared (`main.mark[int] main.mark[string] false`); control: the compared call's `:targs ["string"]` made
   `["int"]` (`true`); the mutant (the declarations not prepended: `true`, the sample's output differs from goi's) caught.
 
+- **The initializers by file, line and name** (the follow-up, 2026-12-22). The line match above missed a `var ( ... )`
+  group (its operation at the group's line, goi's trees at each spec's) and could not tell two files' variables of one line
+  apart. Now each unit.go {:var true} operation knows its file (the `unit.go {:file F}` that starts its file's operations,
+  by stem), and its surface is read as locations (`var-specs`): each spec of a group, each name with its line (`:name-pos`)
+  and its value's region (`(core.go/yield I)`; a call of several values every name's one region). goi's var-init tree takes
+  the operation of its variables' file that declares each of them by name at its line, `absent` or `ambiguous` else; the
+  RunProgram log names a region no tree took. Fixture: go_more_sample's second file go_more_vars.go (the forms of the two
+  files one package, read as `go_more_sample.go,go_more_vars.go`): a group (`gSecond = gFirst * 3`, `gThird, gFourth = 5,
+  "four"`) and a blank variable `var _ = note("vars")` at line 81, the line of the first file's `var _ = note("main")`.
+  Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
+  mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

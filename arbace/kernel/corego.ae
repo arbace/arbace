@@ -79,6 +79,10 @@
     (vector? v) (mapv dec-val v)
     :else (kg/dec-form v)))
 
+(defn- file-stem
+  "A file's name without its directory and extension (go/test/x/x1.ae and x1.go: x1), or nil."
+  [f] (when (string? f) (let [b (last (str/split f #"/"))] (str/replace b #"\.[^.]*$" ""))))
+
 (defn read-unit
   "The unit's functions: {:funcs {[NAME LINE] [OP ...]} :lang L :vars [OP ...]}, refused when the text does not read."
   [^String text]
@@ -91,7 +95,15 @@
                     ops)
           pm (when pkg (apply hash-map (drop 2 pkg)))
           lang (get-in pm [:config :lang])]
-      {:funcs (reduce (fn [m o]
+      {:var-files (let [m (IdentityHashMap.)]
+                    ;; a unit.go {:file F} starts a file's operations: each variable declaration's file (its stem)
+                    (reduce (fn [cur o]
+                              (let [at (attrs o) cur (if (and (= "unit.go" (oname o)) (string? (:file at))) (file-stem (:file at)) cur)]
+                                (when (and (= "unit.go" (oname o)) (:var at)) (.put m o cur))
+                                cur))
+                            nil ops)
+                    m)
+       :funcs (reduce (fn [m o]
                         (let [at (attrs o)]
                           (if (and (= "core.func" (oname o)) (not (:extern at)))
                             (update m [(:name at) (form-line at)] (fnil conj []) o)
@@ -1266,29 +1278,46 @@
               (orig x targs nm)
               (do (log-once! "core" fnm line) code))))))))
 
-(defn- var-names
-  "The names a unit.go {:var true} op declares, in order: its surface's (go/var NAMES ...), read for where each name's value
-  is (its region), as a location (CR11-G15)."
+(defn- var-specs
+  "The variables a unit.go {:var true} op declares, read from its surface as locations (CR11-G15): one entry a name,
+  {:name N :line L :region I}, I the index of its value's region (a call of several values: every name's the one region;
+  no value: nil). A group's specs, (go/var [NAMES VALUES] ...), each its own names and yields."
   [v]
   (let [strip (fn [x] (if (and (seq? x) (= 'core.go/meta (first x))) (nth x 2) x))
+        pos-line (fn [x] (when (and (seq? x) (= 'core.go/meta (first x)))
+                           (let [m (second x)] (or (get-in m [:go/pos :name-pos 0]) (:line m)))))
+        nm (fn [y] (cond (symbol? y) (name y) (seq? y) (form-name y)))
+        yields (fn yields [x] (let [y (strip x)]
+                                (cond (and (seq? y) (= 'core.go/yield (first y))) [(second y)]
+                                      (seq? y) (vec (mapcat yields (rest y)))
+                                      (vector? y) (vec (mapcat yields y))
+                                      :else [])))
+        spec (fn [[n0 & more]]
+               (let [y0 (strip n0)
+                     names (if (and (seq? y0) (= 'values (first y0)))
+                             (mapv (fn [z] [(nm (strip z)) (pos-line z)]) (rest y0))
+                             [[(nm y0) (pos-line n0)]])
+                     ys (vec (mapcat yields more))]
+                 (map-indexed (fn [i [n l]]
+                                {:name n :line l
+                                 :region (cond (= (count ys) (count names)) (nth ys i)
+                                               (= 1 (count ys)) (first ys)
+                                               :else nil)})
+                              names)))
         f (strip (:form (attrs v)))
-        nf (when (and (seq? f) (= 'go/var (first f))) (strip (second f)))]
-    (cond (symbol? nf) [(name nf)]
-          (and (seq? nf) (= 'go/id (first nf))) [(form-name nf)]
-          (and (seq? nf) (= 'values (first nf))) (mapv #(let [y (strip %)] (cond (symbol? y) (name y) (seq? y) (form-name y))) (rest nf))
-          :else [])))
+        args (when (and (seq? f) (= 'go/var (first f)))
+               ;; a group's spec may be wrapped (core.go/meta {:go/apos ...} [...])
+               (map #(let [y (strip %)] (if (vector? y) y %)) (remove string? (rest f))))]
+    (vec (cond (empty? args) []
+               (vector? (first args)) (mapcat spec (filter vector? args))
+               :else (spec args)))))
 
 (defn- compile-init
-  "The value nodes of a package variable's initializer from its unit.go {:var true} op v (one region a value, or one region
-  of a call of several values), for goi's var-init tree tr (its :lhs, its checked :rhs: its types), or refused. goi's tree
-  of one variable of a declaration of several values takes its region (var a, b = 1, \"two\": a's the first)."
-  [tr v]
-  (let [rgs (regions v)
-        rgs (if (and (= 1 (count (:lhs tr))) (> (count rgs) 1))
-              (let [i (.indexOf ^java.util.List (var-names v) (e/o (first (:lhs tr)) :name))]
-                (when (neg? i) (refuse :shape "a variable " (e/o (first (:lhs tr)) :name) " its declaration does not name"))
-                [(nth rgs i)])
-              rgs)]
+  "The value nodes of a package variable's initializer from regions rgs of its unit.go {:var true} op v (one region a value,
+  or one region of a call of several values), for goi's var-init tree tr (its :lhs, its checked :rhs: its types), or
+  refused."
+  [tr v rgs]
+  (let []
     (binding [*env* (volatile! {})
               *local-types* (:types (local-ix {:body (:rhs tr)}))
               *own-types* nil *local-sels* nil *decl-types* nil *rtypes* nil
@@ -1303,30 +1332,52 @@
           [(let [c (region-yield (first rgs))] (if (= ::tuple (:op c)) (refuse :shape "a boxed initializer of several values") c))]
           (mapv (fn [x o] (boxed x (e/o o :type))) xs lhs))))))
 
+(defn- init-regions
+  "The unit's regions of goi's var-init tree tr: [op [region ...]] of the unit.go {:var true} op of tr's file whose surface
+  declares each of tr's variables by its name at its line (var-specs), or a keyword why not: :absent, :ambiguous."
+  [u tr]
+  (let [xs (:lhs tr)
+        stem (file-stem (some-> (first xs) (e/o :file)))
+        ^IdentityHashMap vf (:var-files u)
+        cands (for [v (:vars u)
+                    :let [fv (.get vf v)]
+                    :when (or (nil? stem) (nil? fv) (= stem fv))
+                    :let [sp (var-specs v)
+                          hits (mapv (fn [x] (first (filter #(and (= (:name %) (e/o x :name)) (= (:line %) (e/o x :line))) sp))) xs)]
+                    :when (every? some? hits)]
+                [v hits])]
+    (cond
+      (empty? cands) :absent
+      (next cands) :ambiguous
+      :else
+      (let [[v hits] (first cands) rgs (regions v) is (distinct (map :region hits))]
+        (if (some nil? is)
+          :absent
+          [v (mapv #(nth rgs %) is)])))))
+
 (defn- core-inits
   "goi's var-init trees inits (its build-inits'), each of the program's package with its value compiled by the evaluator from
-  the unit's unit.go {:var true} op of its line (CR11-G21 (b), SPEC §28.11): logged core var LINE, or goi's tree kept, logged
-  goi var LINE var-init CLASS."
+  the regions of the unit's unit.go {:var true} op that declares its variables, by file, name and line (CR11-G21 (b), SPEC
+  §28.11): logged core var LINE, or goi's tree kept, logged goi var LINE var-init CLASS."
   [inits]
-  (let [u (:unit @state)
-        by-line (group-by #(form-line (attrs %)) (:vars u))]
+  (let [u (:unit @state)]
     (vec (for [tr inits]
-           (let [x (first (:lhs tr)) line (or (:line tr) (some-> x (e/o :line)))
-                 vs (get by-line line)]
-             (cond
-               (or (nil? u) (not (e/obj? x)) (not= (e/o x :pkg) (:path u)) (not (contains? tr :rhs))) tr
-               (not= 1 (count vs)) (do (swap! state update :inits conj line)
-                                       (log-once! "goi" "var" line "var-init" (if (empty? vs) "absent" "ambiguous")) tr)
-               :else
-               (let [_ (swap! state update :inits conj line)
-                     r (try (binding [*ix* (:ix @state)] (compile-init tr (first vs)))
-                            (catch arbace.lang.ExceptionInfo ex
-                              (if-let [c (::refuse (ex-data ex))]
-                                (do (log-once! "goi" "var" line "var-init" (name c) (str/replace (or (.getMessage ex) "") #"\s+" " ")) nil)
-                                (throw ex))))]
-                 (if r
-                   (do (log-once! "core" "var" line) (assoc tr :rhs r))
-                   tr))))))))
+           (let [x (first (:lhs tr)) line (or (:line tr) (some-> x (e/o :line)))]
+             (if (or (nil? u) (not (e/obj? x)) (not= (e/o x :pkg) (:path u)) (not (contains? tr :rhs)))
+               tr
+               (let [hit (init-regions u tr)]
+                 (if (keyword? hit)
+                   (do (log-once! "goi" "var" line "var-init" (name hit)) tr)
+                   (let [[v rgs] hit
+                         _ (swap! state update :inits (fnil into #{}) (map (fn [rg] [v rg]) rgs))
+                         r (try (binding [*ix* (:ix @state)] (compile-init tr v rgs))
+                                (catch arbace.lang.ExceptionInfo ex
+                                  (if-let [c (::refuse (ex-data ex))]
+                                    (do (log-once! "goi" "var" line "var-init" (name c) (str/replace (or (.getMessage ex) "") #"\s+" " ")) nil)
+                                    (throw ex))))]
+                     (if r
+                       (do (log-once! "core" "var" line) (assoc tr :rhs r))
+                       tr))))))))))
 
 (defn- unused-generic!
   "A function or method of the unit goi built none of (none runs): a generic one no instance was built of, a blank one
@@ -1386,7 +1437,7 @@
                                            (log! "goi" fnm line "generic" "a generic function's or method's body goi built no instance of")))
                                        ;; an initializer goi built none of (no var-init tree asked: a variable of no value is none)
                                        (doseq [v (:vars u) :let [l (form-line (attrs v))]
-                                               :when (and (seq (regions v)) (not (contains? (:inits @state) l)))]
+                                               :when (some #(not (contains? (:inits @state) [v %])) (regions v))]
                                          (log! "goi" "var" l "var-init" "-")))
                                      (apply f nm xs))))
     (apply run/-main root ns-name more)))
