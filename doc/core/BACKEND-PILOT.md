@@ -3712,7 +3712,7 @@ programs gave:
 | `start` | as gcc's but `cpu` (a64i has no `getcpu`) | as gcc's |
 | `calls`, `qf`, `native-wlimbs` | as gcc's | as gcc's |
 | `sig` with a timer of 10 ms | as gcc's but `pending`: no timer interrupts a read there | as gcc's |
-| `thr` | not judged | as gcc's but three values of `processes`: this host cannot `exec` an arm64 file |
+| `thr` | as gcc's but `processes` (it has no fork with a memory of its own) | as gcc's but three values of `processes`: this host cannot `exec` an arm64 file |
 
 `ops`'s line `floats` differs by NaN bits alone: the same
 operations with every NaN made one, their flags, the four directions and the long doubles print what gcc's program prints, line for
