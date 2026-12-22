@@ -65,6 +65,23 @@
       (let [(values n err) (strconv/ParseInt (strings/TrimRight (subslice form (+ j 5)) ")") 10 64)]
         (return n (== err nil))))))
 
+(go/func slotMoveA64 "slotMoveA64 is whether the form t only moves an integer or a float slot between the frame and a register (store: into\nthe frame), or reads the float slots' address: a poll's stub is made of these alone (BACKEND-PILOT.md §30.3).\n" ^bool [^string t ^bool store]
+  (when (== t "(ldr (reg x17) (mem (reg x19) (imm 200)))")
+    (return true))
+  (let [f (strings/Fields t)
+        op "(ldr"]
+    (when store
+      (set! op "(str"))
+    (when (or (!= (len f) 8) (!= (aget f 0) op) (!= (aget f 1) "(reg") (!= (aget f 3) "(mem") (!= (aget f 4) "(reg") (!= (aget f 6) "(imm")
+              (not (or (and (== (aget f 5) "x20)") (strings/HasPrefix (aget f 2) "x")) (and (== (aget f 5) "x17)") (strings/HasPrefix (aget f 2) "d")))))
+      (return false))
+    (when store
+      (return true))
+    (switch (aget f 2)
+      (case ["x0)" "x16)" "x17)" "x19)" "x20)" "x21)" "x22)" "x26)"]
+        (return false)))
+    (return true)))
+
 (go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): every backward branch of the function is a poll's, subs x26, x26, #1, then\nb.ne to its target, then movz x0, #CODE and ret, CODE a yield exit resuming at the target. Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
   (let [fs (.-Forms f)]
     (when (>= (.-NEntry f) 0)
@@ -84,14 +101,25 @@
           (continue))
         (let [target (+ (conv int64 (* 4 i)) off)
               code -1]
-          (when (or (not (strings/HasPrefix form "(b.ne ")) (== i 0) (> (+ i 2) (- (len fs) 1))
-                    (!= (aget fs (- i 1)) "(subs (reg x26) (reg x26) (imm 1))") (!= (aget fs (+ i 2)) "(ret)"))
-            (return (fmt/Sprintf "poll: word %d %s, a back edge to %d, without its poll" i form target)))
-          (when [(values n err) (fmt/Sscanf (aget fs (+ i 1)) "(movz (reg x0) (imm %d))" (addr code))] (or (!= err nil) (!= n 1))
-            (return (fmt/Sprintf "poll: word %d %s: its yield is %s" i form (aget fs (+ i 1)))))
-          (let [k (- code 2)]
-            (when (or (< k 0) (>= k (len (.-Exits f))) (not (.-Yield (aget (.-Exits f) k))) (!= (conv int64 (.-Resume (aget (.-Exits f) k))) target))
-              (return (fmt/Sprintf "poll: word %d %s: exit %d is not a yield resuming at %d" i form code target))))))))
+          ;; the poll's stub (§30.3): stores into the frame's slots before the yield, which resumes at the target or at loads
+          ;; from the frame's slots that run into it
+          (let [y (+ i 1)]
+            (while (and (< y (len fs)) (slotMoveA64 (aget fs y) true))
+              (inc! y))
+            (when (or (not (strings/HasPrefix form "(b.ne ")) (== i 0) (> (+ y 1) (- (len fs) 1))
+                      (!= (aget fs (- i 1)) "(subs (reg x26) (reg x26) (imm 1))") (!= (aget fs (+ y 1)) "(ret)"))
+              (return (fmt/Sprintf "poll: word %d %s, a back edge to %d, without its poll" i form target)))
+            (when [(values n err) (fmt/Sscanf (aget fs y) "(movz (reg x0) (imm %d))" (addr code))] (or (!= err nil) (!= n 1))
+              (return (fmt/Sprintf "poll: word %d %s: its yield is %s" i form (aget fs y))))
+            (let [k (- code 2)]
+              (when (or (< k 0) (>= k (len (.-Exits f))) (not (.-Yield (aget (.-Exits f) k))))
+                (return (fmt/Sprintf "poll: word %d %s: exit %d is not a yield resuming at %d" i form code target)))
+              (let [to (conv int64 (.-Resume (aget (.-Exits f) k)))]
+                (when (or (< to 0) (> to target) (!= (% to 4) 0))
+                  (return (fmt/Sprintf "poll: word %d %s: exit %d is not a yield resuming at %d" i form code target)))
+                (for [q (/ to 4)] (< q (/ target 4)) (inc! q)
+                  (when (not (slotMoveA64 (aget fs q) false))
+                    (return (fmt/Sprintf "poll: word %d %s, between a yield's resume at %d and its back edge's target %d, is no load of a slot" q (aget fs q) to target)))))))))))
   (return ""))
 
 (go/func checkResumes "checkResumes is the exits' check on arm64 (queue 805, as check_x86's resume offsets): the body's offset and every exit's resume but a\nreturn's, where Go enters the code (env[15]: after a step, a yield, or at a setjmp capture's entry, CR12-P32), a word of the\nfunction: a multiple of 4 below its length.\n" ^string [^{:tag (* nativeFn)} f]

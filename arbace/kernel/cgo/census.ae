@@ -82,19 +82,21 @@
 (defn- aggregate? [t] (boolean (#{:struct :union :array} (:k (un t)))))
 
 (defn- volatile-in?
-  "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified."
-  ([recs t] (volatile-in? recs t #{}))
-  ([recs t seen]
-   (let [t (un t)]
-     (cond (not (map? t)) false
-           (contains? (:q t) :volatile) true
-           :else (case (:k t)
-                   :array (volatile-in? recs (:of t) seen)
-                   :ptr (volatile-in? recs (:to t) seen)
-                   (:struct :union) (let [r (:rec t)]
-                                      (and (not (seen r))
-                                           (boolean (some #(volatile-in? recs (:t %) (conj seen r)) (:members (rec-of recs t))))))
-                   false)))))
+  "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified. Each record is read
+  once: a kernel unit's records point at one another, and the paths through them grow exponentially."
+  [recs t]
+  (loop [todo (list t) seen #{}]
+    (if (empty? todo) false
+        (let [t (un (first todo)) todo (rest todo)]
+          (cond (not (map? t)) (recur todo seen)
+                (contains? (:q t) :volatile) true
+                :else (case (:k t)
+                        :array (recur (cons (:of t) todo) seen)
+                        :ptr (recur (cons (:to t) todo) seen)
+                        (:struct :union) (let [r (:rec t)]
+                                           (if (seen r) (recur todo seen)
+                                               (recur (into todo (map :t (:members (rec-of recs t)))) (conj seen r))))
+                        (recur todo seen)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; where an object's place goes (§14.4's escape rule): :ok when every use reads, writes or selects a member or an element of
@@ -191,6 +193,21 @@
   [ps bs]
   (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))] b)))
 
+(defn- openable?
+  "Whether the raiser's flatten-into-blocks opens block operation p for a label in it: an if, a scope, a loop (CR4b-Q21 (a))
+  unless its init declares (a Go for's own variable)."
+  [p]
+  (or (#{"scf.if" "scf.scope"} (oname p))
+      (and (= "scf.for" (oname p))
+           (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
+                      (rest (first (regions p))))))))
+
+(defn- nested-cases
+  "The case labels of a function's walk not directly in their switch, each the blocks' operations between."
+  [ops]
+  (for [[o ps] ops :when (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))]
+    (take-while #(not= "scf.switch" (oname %)) (rseq ps))))
+
 (defn- goto-into-block?
   "A cf.br whose label stands in a C block not enclosing the jump that the raiser cannot open (Go's goto cannot enter a block;
   the raiser hoists every declaration and splices let scopes, so only a real C block counts: §14.4). Since queue 822
@@ -198,12 +215,7 @@
   loop whose init declares nothing (CR4b-Q21 (a)): only a switch's block, a statement expression's, such a loop's or another
   region on the way is the cause."
   [ops]
-  (let [;; a loop opens too (CR4b-Q21 (a)) unless its init declares (a Go for's own variable)
-        openable? (fn [p] (or (#{"scf.if" "scf.scope"} (oname p))
-                              (and (= "scf.for" (oname p))
-                                   (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
-                                              (rest (first (regions p))))))))
-        labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
+  (let [labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
                           [(second (un (:c.form (attrs o))))
                            (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
                                   [p b]))]))]
@@ -226,15 +238,22 @@
 (defn- local-labels? "A walk's entry of a __label__ declaration, held as its C form." [[o]]
   (and (= "core.form" (oname o)) (= 'c/local-labels (form-head o))))
 
-(defn- local-label-jump?
-  "Whether a nested function of these operations (a function's walk) jumps to one of the function's own labels or takes its
-  address (ci's longjmp out of the nested function's frame), or two blocks of the function label one name (Go's labels are the
-  function's)."
+(defn- in-function "The innermost function operation of a walk's entry (a nested one, or the walk's own)." [[o ps]]
+  (last (filter #(= "unit.defn" (oname %)) ps)))
+
+(defn- outer-label-address?
+  "Whether a function of these operations (a function's walk) takes the address of a label not its own."
   [ops]
-  (let [lbl (fn [o] (second (un (:c.form (attrs o))))) nested? (fn [ps] (some #(= "unit.defn" (oname %)) (rest ps)))
-        own (for [[o ps] ops :when (and (= "cf.label" (oname o)) (not (nested? ps)))] (lbl o))]
-    (boolean (or (and (seq own) (not (apply distinct? own)))
-                 (some (fn [[o ps]] (and (#{"cf.br" "core.label-addr"} (oname o)) (nested? ps) (some #{(lbl o)} own))) ops)))))
+  (let [lbl (fn [o] (second (un (:c.form (attrs o)))))
+        own (set (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (lbl o)]))]
+    (boolean (some (fn [[o :as x]] (and (= "core.label-addr" (oname o)) (not (own [(:id (k/op-opts (in-function x))) (lbl o)])))) ops))))
+
+(defn- local-label-twice?
+  "Whether two blocks of one function of these operations (a function's walk) label one name (Go's labels are the function's). A
+  nested function's goto to a label of the function around it is no cause (CR4b-Q36)."
+  [ops]
+  (let [own (for [[o :as x] ops :when (= "cf.label" (oname o))] [(:id (k/op-opts (in-function x))) (second (un (:c.form (attrs o))))])]
+    (boolean (and (seq own) (not (apply distinct? own))))))
 
 (defn- jump-out-of-stmt-expr? [ops]
   (boolean
@@ -261,10 +280,9 @@
         calls (vec (for [[o] ops :when (#{"core.call" "core.builtin"} (oname o))] [(oname o) (callee o)]))
         machine (cond-> #{}
                   ;; a form cstruct keeps as C's; a __label__ declaration is no cause (queue 863, CR4b-Q28 (a): it emits
-                  ;; nothing) but when a nested function jumps to one of the function's labels, or two of its blocks label one
-                  ;; name: :local-label
+                  ;; nothing) but when two of its blocks label one name: :local-label
                   (some (fn [[o]] (and (= "core.form" (oname o)) (not= 'c/local-labels (form-head o)))) ops) (conj :unraised)
-                  (and (some local-labels? ops) (local-label-jump? ops)) (conj :local-label)
+                  (and (some local-labels? ops) (local-label-twice? ops)) (conj :local-label)
                   ;; an asm statement but an empty template's (queue 803: the builder emits nothing for one, build/empty-asm?)
                   ;; or an empty one reading a volatile object in an input operand, which the builder does not evaluate
                   ;; (queue 822, CR4b-Q17 (a): left machine, ci's own deviation from gcc)
@@ -273,17 +291,14 @@
                         ops)
                   (conj :asm)
                   ;; labels as values (queue 822, CR4b-Q22 (a)): the raiser takes them (ci's addresses, goto * a switch) but
-                  ;; beside a nested function or for a label not the function's own
-                  (and (or (has "cf.indirect-br") (has "core.label-addr"))
-                       (or (some (fn [[o ps]] (and (= "unit.defn" (oname o)) (seq ps))) ops)
-                           (let [own (set (for [[o ps] ops :when (and (= "cf.label" (oname o))
-                                                                      (not (some #(= "unit.defn" (oname %)) (rest ps))))]
-                                            (second (un (:c.form (attrs o))))))]
-                             (some (fn [[o]] (and (= "core.label-addr" (oname o)) (not (own (second (un (:c.form (attrs o)))))))) ops))))
+                  ;; for a label not the function's own
+                  (outer-label-address? ops)
                   (conj :computed-goto)
                   (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
                   (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)
-                  (some (fn [[o ps]] (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))) ops)
+                  ;; a case label inside a block: jumps, its blocks opened as a goto's are (CR4b-Q31), but in a block that
+                  ;; does not open
+                  (some #(not-every? openable? %) (nested-cases ops))
                   (conj :case-in-nested-block)
                   (goto-into-block? ops) (conj :goto-into-block)
                   (jump-out-of-stmt-expr? ops) (conj :jump-out-of-stmt-expr))
@@ -352,6 +367,8 @@
                                  calls))
      ;; labels as values cgo takes (no cause since queue 822, CR4b-Q22): c2r's dispatch tier (§15.2's D) is its own still
      :labels-taken (boolean (or (has "cf.indirect-br") (has "core.label-addr")))
+     ;; a case label inside a block that cgo lowers to jumps (no cause since CR4b-Q31): c2r's dispatch tier is its own still
+     :cases-nested (boolean (seq (nested-cases ops)))
      ;; a __label__ declaration (no cause by itself since queue 863, CR4b-Q28): c2r refuses cstruct's core.form still
      :local-labels (boolean (some local-labels? ops))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))

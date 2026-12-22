@@ -465,7 +465,7 @@ Rejected, with the reasons:
 
 ### 10.3 The operations (test/core/flat.edn)
 
-60 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+65 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
 `:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
 level, test/core/inventory/c.edn) exactly:
 
@@ -476,6 +476,7 @@ level, test/core/inventory/c.edn) exactly:
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
 | place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
+| place, unknown: C's atomic accesses (BACKEND-PILOT.md §31) | `flat.atomic-load` (ald), `flat.atomic-store` (ast), `flat.atomic-rmw` (armw), `flat.atomic-cas` (acas), `flat.fence` (fence), each with its `:order`; nothing moves across one, whatever its order |
 | place, unknown | `core.call` and `core.call-indirect` (call fcall wcall ecall, the arguments ai af aw am apack), `dc.capture` (sj: setjmp's capture) and `dc.prompt` (sjbody) |
 
 **The control operations are places with unknown effects** (the review of 2026-12-15): a label, a jump, a return and a trap stand
@@ -674,8 +675,8 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
 - **Values** follow §10.3's first rule: a value is used once, in the block that defines it, by the operation that consumes
   its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
   operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
-  unspecified (6.5p3). The definitions mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
-  sequence point), and the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
+  unspecified (6.5p3). The definitions do not yet mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
+  sequence point); the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -1021,6 +1022,9 @@ holds none, so the checked mode CRS9 (b) describes has nothing to check yet. It 
 (LLVM IR's, CR5): the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it
 (Q3).
 
+*Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
+checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
+
 ### 12.5 The compiler (slice 3, `arbace.kernel.flatc`)
 
 cf2g translates the node program's expression trees; the flat dialect holds the same trees as SSA values used once in ci's
@@ -1085,7 +1089,7 @@ The evaluator is 2.3 times ci on fft (its one long run): every value a register'
 back; its memory is the unit's operations held beside ci's loaded data. Merging the effects between two statements into one
 step took fft from 12.0 s to 10.2 s.
 
-**Not run** (the main session's, light, after the merge): `bin/core-kernel flat --record` over C's 15 run corpora. Expected: 2,280
+**Run since** (test/core/kernel/flat-results.edn: 2,279 of 2,280 equal to ci, one classed `:speed`): `bin/core-kernel flat --record` over C's 15 run corpora. Expected then: 2,280
 programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's no-build), every one equal to ci; ci as gcc's
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
@@ -1381,7 +1385,8 @@ rsi's `--front own`); cstruct's peak on units of megabytes.
   second raise by hand).
 - **668-direct-2:** no pending check after calls (no unwinding in its scope); the main wrapper's and the constructors'
   wrappers' kept.
-- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls).
+- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls); since
+  c-atomics-1222 the flat dialect's atomic operations, with `fence` and the atomic loads and stores (BACKEND-PILOT.md §31).
 - **668-direct-4:** a linked program past `DIRECT_MAX_NODES` is `:heavy`, counted with its bar checked, not judged.
 - **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice (taken by queue 800: §13.9).
 - **668-ctl-1:** an add emitted as sub is a sample row proved held by every static judge, not a refused control.
@@ -1485,7 +1490,7 @@ judge`, which now takes an already lowered `.c`): cstruct by the fragment 13 of 
 fragment unit 13 of 13 (237,831 operations, 139 s), at one thread (at two, cpp.runtime.library's 1.7 MB of C ran out of
 6 GiB), peak 6.3 GB, 8 minutes. `--linked RTLIB` links them with C++'s lowered runtime and musl instead (the main host's:
 bin/cppi runtime-ci's library, 10 to 20 minutes and 11 GiB to build). Their runs stay bin/llvmi's (its eh link with that
-runtime), counted and not run here; their direct emission stays refused (CR5-Q4's protocol is not emitted).
+runtime), counted and not run here; their direct emission stayed refused then (CR5-Q4's protocol was not emitted; it is since, §13.10, §13.13).
 
 **Decisions.** 800-wide-1, 800-f80-1, 800-vec-1 and 800-eh-1: ruled (the user, 2026-12-18), as recommended. 800-vec-2: the
 main session's ruling on the review (2026-12-18). 800-ld-1: carried (the main session, 2026-12-18): retired at the merge with
@@ -1622,7 +1627,7 @@ How they are run and judged:
 one thread): 12 `unit`, each unit judged byte for byte (62,589 operations in all; cpp.runtime.hello's 22,113 the largest, 21
 s) and each bar byte for byte against the composed path's fragment; 62 s. Beside them, at the fragment level, cstruct passed
 13 of 13 and the fragment units 13 of 13, as in §13.9. cpp.runtime.library is refused `direct/intrinsic`: `llvm.frexp` and `llvm.is.fpclass` on float, double and x86_fp80. These
-are intrinsics outside Q4 (a) that the lowering has and the emitter does not yet (820-eh-7). It stays on the composed path.
+are intrinsics outside Q4 (a) that the lowering has and the emitter does not yet (820-eh-7). It stayed on the composed path until §13.13 emitted it.
 Their runs are the main host's (`--linked`).
 
 **Nothing else moved.** Proved by the emission alone (`emit-module` over all 562 of llvmi's modules, the base's emitter loaded
@@ -2223,7 +2228,8 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
   label not the function's own); a call of setjmp (`setjmp`, `_setjmp`,
   `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_apply*`, `__builtin_return`,
   `__builtin_va_arg_pack*`, `__builtin_setjmp`, `__builtin_longjmp`; since queue 822 alloca and a frame's or a return address
-  are not, CR4b-Q18 and Q19); an `scf.case` or `scf.default` whose parent is not its `scf.switch` (a case in a nested block); a
+  are not, CR4b-Q18 and Q19); an `scf.case` or `scf.default` whose parent is not its `scf.switch` (a case in a nested block; since
+  CR4b-Q31 only when a block between the two does not open); a
   `cf.br` whose `cf.label` stands in a C block not enclosing it that is not an `scf.if`'s branch or a plain block (a let
   scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations;
   since queue 822, CR4b-Q20 and Q21, an if's or a plain block, and a loop whose init declares nothing, is opened into the
@@ -2737,10 +2743,10 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 **What remains.**
 - Decimal constants that are not integer conversions stay machine: build's `dec-hex` is still private. Making it public under
   Q13's rule is a commit of `arbace/c/build.ae` alone.
-- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes.
+- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes (built since, CR4b-Q26).
 - Q9 (c)'s later part: musl's linked functions raised too, after which the package's vet count is below cf2g's (§14.7's first
   bar).
-- The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors, and the
+- The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
@@ -3007,6 +3013,226 @@ pr43784, pr65401, pr89369); 20020320-1 (nil in arithmetic); builtin-constant. Ea
 
 **The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
 --record`.
+
+### 14.14 As built (cr4b-complex-1222, 2026-12-22): complex values, labels in a switch's blocks, nested functions, frame room
+
+The reasons §14.13 refused by name, largest first. The count before is §14.13's second table (the whole list, 1,632 programs): a
+complex value or its size 72 functions, a nested function 19, a VLA whose address leaves it and an object aligned past the frame
+13, an aggregate read whole 7 (5 of them complex), a case label inside a block 1 by the census (medce-1's `foo`).
+
+**What was built**, `arbace/kernel/cgo.ae`:
+
+- **Complex values** (CR4b-Q30): `cx-info` and the functions after it. Two parts a value: arithmetic, `==` and `!=`, truth,
+  conversions (real, integer, `_Bool`, between complex types), `~`, `__real__` and `__imag__` of a value and as places (a
+  local's, a member's, an element's, a pointer's), `++`, `--` and compound assignment, constants folded, in arrays, structs and
+  unions, statics, passed and returned (through ci as bytes, a variable argument too), hoisted past a goto.
+- **A switch Go's cannot say** (CR4b-Q31): `switch-jumps`. The census's `:case-in-nested-block` stays for a label inside a block
+  that does not open (`openable?`: a loop whose init declares).
+- **Nested functions** (CR4b-Q32): `nested-fn`, `nested-declare`, `fn-addr`.
+- **A VLA whose address leaves it** (CR4b-Q33): `vla-room`, `vla-exits`. **An object aligned past 16 bytes** (CR4b-Q34):
+  `frame-addr`. A VLA's size may name a file's object (`file-object`) or a `for`'s variable.
+- A stored `x = x` (an empty asm's `x` in and out) is a read, `_ = x`: 20061220-1's functions, plain now, held it as vet's
+  finding.
+
+**Wrong Go found**, each at 685f11276 too:
+
+- An element of an array a call can change, read beside that call. `table[1] * 100 + grow()` printed as it stands read the
+  element after `grow` had changed it (Go leaves that order open, and gc reads after the call), where ci reads it first; a scalar
+  static was already read into a temporary (`:gread?`), an array's element was not. `shared?` covers both, and a local a nested
+  function names. Fixture `cgo-nested.c`'s `beside` (plain at 685f11276, its line of output wrong there), fault `array-read`.
+- A file's object named by a machine function only in a VLA's size was a Go variable all the same, and the machine function read
+  its copy in crt, 0: `static-refs` counts the size's names. Fixture `cgo-frame-room.c`'s `within`, mutant `vla-names`.
+- An index written before its array, `n[q]` of a pointer: Go that does not build (pr22061-1). The index's value is scaled,
+  whichever side it stands. Fixture `cgo-frame-room.c`'s `leaves`.
+- By reading: a VLA's size naming a `for`'s own variable was refused, or took an outer object of that name; `loop-stmts` keeps the
+  loop's names in scope. Fixture `cgo-frame-room.c`'s `inner`, mutant `for-name` (the refusal; the outer name has no fixture).
+
+**Decisions CR4b-Q30 to Q34, none ruled**, each built on its recommendation:
+
+30. **CR4b-Q30, a complex value's shape in Go.** (a) `_Complex double` is `complex128` and `_Complex float` `complex64`, with Go's
+    own operators where they give C's bits and a printed function where they do not; every other complex (an integer's, a long
+    double's) a Go struct `cplx_int32 {re, im}` with a function an operation; (b) a struct for all: one rule, and none of Go's
+    `z + w`, `real(z)`, `z != 0`; (c) Go's operators throughout: not C's bits. *Recommended and taken: (a)*. Go's `+`, `-`, unary
+    `-`, `==`, `real`, `imag`, `complex` and `complex128(z)` work a part at a time (`cmd/compile/internal/ssagen/ssa.go`, read at
+    the pinned toolchain), so they are C's. Go's **`*`** is not: a `complex64` product is computed in float64 and rounded once,
+    where C's rounds each product and sum to float (`arithf` in the fixture differs in its last bits), and a `complex128`
+    product's sums may be fused on arm64. Go's **`/`** is not: `complex128div` scales the divisor and has rules of its own for
+    infinities and NaNs. `complex128_mul` and `complex128_div` are ci's formulas, each step rounded.
+    Corrected by §14.15 (CR4b-Q38): this section said that ci and gcc part only in Annex G's recovery. They parted in more: the
+    quotient's method, a real operand made complex, `++`, a constant product's rounding, the operands' order. Both have gcc's
+    bits since c-complex-1222 (doc/c/SPEC.md §11.2) and §14.15.
+31. **CR4b-Q31, a case label inside a block; a statement or declaration before the first label.** (a) A Go switch whose every
+    clause is a `goto`, beside the body, each case label a Go label; the blocks the labels stand in are opened by the rule of
+    CR4b-Q20 and Q21 and the declarations hoisted, as for a C goto. A switch Go can say stays as it was; (b) the body's blocks
+    duplicated a label: no gotos, the code multiplied; (c) left machine. *Recommended and taken: (a)*.
+32. **CR4b-Q32, GNU's nested functions.** (a) A closure in the variable of its name, declared where the definition stands (`var`
+    first when it calls itself or an `auto` declaration names it), over the parent's Go variables; its own C frame, when it has
+    one, entered by the builder's code of its unique name; the parent's frame objects reached by the parent's base. It takes the
+    thread when its outermost function does; (b) its address: ci's code address, its Native calling the package variable
+    `nestedID`, which each taking of the address sets to the closure, as ci's builder stores the static chain. *Recommended and
+    taken: (a) and (b)*. An escaping address is so no reason to refuse: called after its parent returned it is undefined in GNU C.
+    Refused by name: a goto out of one (ci's longjmp), a varargs one, one used before its definition through `auto`, two of one
+    name in a function, a `goto *` beside one.
+33. **CR4b-Q33, a VLA whose address leaves it.** (a) ci's room on the thread's C stack at ci's address: `ci.AllocaT` in the
+    function's outermost block, freed when the function returns; `ci.VlaAllocAt` after a label, since a jump may pass the
+    declaration again (20040811-1, a million times); in an inner block the stack pointer kept at the block's start and put back
+    at its end, `break` and `continue`. A `sizeof` of it is a variable set at the declaration; (b) the outermost block's alone.
+    *Recommended and taken: (a)*. Refused by name: one of an inner block in a function with a goto, one in a statement
+    expression whose value is used, one of variable elements.
+34. **CR4b-Q34, an object aligned past the frame's 16 bytes.** (a) Its room is the builder's (its size and the alignment less 16)
+    and its address rounded up where it is used, `(base+31)&^31`; (b) the rounded address in a variable. *Recommended and taken:
+    (a)*, the builder's own node.
+
+**The fixtures** (each in `cgo-sample`, its faults in `cgo-controls`), plain functions at 685f11276 and after, each run ci's
+unless said:
+
+| fixture | before | after | faults |
+|---|---|---|---|
+| `cgo-complex.c` | 2 / 27 | 27 / 27 | `cx-go-mul`, `cx-part`, `cx-div-int`, `cx-truth` |
+| `cgo-case-block.c` | 2 / 7 | 7 / 7 | `case-default` |
+| `cgo-nested.c` | 4 / 11, the run wrong (`beside`) | 11 / 11 | `nested-stale`, `array-read` |
+| `cgo-frame-room.c` | 4 / 10, the run wrong (`inner`, `within`) | 9 / 10 (`within` by name) | `vla-room`, `vla-exit`, `align-up` |
+
+**Mutants of the raiser** (each once, over its fixture). Refused by the run, whose output differs from ci's: `incdec-minus` (`--`
+adds), `conj-both` (`~` negates both parts), `div-abs` (the integer division's formula), `break-inner` (a loop's `break` taken for
+the switch's), `nested-base` (a nested function reaches its parent's frame by its own base), `captured-none` (a captured local not
+read before the call), `align-range` (the room of an aligned object given out again), `vla-names`, `vla-again` (a VLA passed again
+never freed), `continue-kept` (nor at a `continue`). By Go's compiler: `nested-thread` (the thread not passed). By a function
+left machine: `dead-case` (a label in a dead `if`), `for-name`. Four of them passed the first fixtures (`div-abs`, `dead-case`,
+`nested-thread`, `align-range`) and `vla-again` the first of its own; the fixtures were made to see them.
+
+**On the corpus.** The whole list was not run (Owed). 55 of gcc.c-torture/execute's programs with a complex value, a nested
+function, a VLA or an alignment, raised, built and run while this was built: 137 of their 153 functions plain, every Go run ci's
+or the program's own verdict. 22 of them were raised after the last VLA rules, the other 33 before. The functions left, by name:
+a goto out of a nested function 4 (920501-7, nestfunc-5, nestfunc-6, pr24135: ci's longjmp), a computed goto beside one 3
+(920721-4, comp-goto-2, pr71494), a varargs one 1 (nest-stdar-1); an object the C frame's builder does not place (a struct of
+variable size) 3 (20040308-1, 20070919-1, align-nest); a query of no constant 2 (20041218-2, pr22061-3); an array of no length 1
+(pr22061-1), a VLA of variable elements 1 (pr22061-4), a VLA of an inner block beside a goto 1 (pr43220).
+
+**Found in `arbace/c`**, all four since cured: a postfix `z++` of a complex object had its new value; `z ?: w` of a complex was
+refused; a function named only in a VLA's size was not linked; `++` and `--` added a complex 1, so an imaginary -0 became +0.
+
+**Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record` (medce-1's
+`foo` leaves M: `:case-in-nested-block` 1 → 0); `bin/core-kernel cgo --jobs 4 --record`.
+
+### 14.15 As built (cr4b-last-1222, 2026-12-22): a nested function's address, the last constructs, complex arithmetic as gcc's
+
+What the review of §14.14's slice found, and what that slice left refused. The judge is gcc 15.2's own output here, where ci and cgo
+share a rule: a fixture `FILE.c` with a `FILE.gcc` beside it must print that from both (`cgo_gcc`, bin/lib/core/cgo), and C's fixtures
+of its complex arithmetic (test/c/judge/complex-*-run.c, doc/c/SPEC.md §11.2) check gcc's bits themselves.
+
+**A nested function's address** (CR4b-Q35), wrong in ci, in its AOT and in cgo alike: each kept one static chain a nested function,
+set when an address was taken, so an address taken in one activation and called after another had taken its own ran over the other's
+variables (`live (1, 0)`: gcc 21, both 11). gcc gives each activation a trampoline.
+
+- ci (`arbace/c/build.ae`): the chain is a hidden first argument, passed by a direct call (`chain-to`) and by the call of an address. A
+  function with nested ones whose address it takes has 32 bytes a nested function in its frame (`nested-addr`: a mark, the code
+  address, the frame's base, the chain's place among the arguments), and the address is that place's. A call of an address outside the
+  code (`FuncAt`, go/arbace/ci/prog.ae) reads the mark there and adds the chain. So two takings in one activation compare equal, two
+  activations' do not, and once the frame is gone the mark is, unless nothing has written there since (gcc's too).
+- cgo: the parent's activation makes an address for each nested function it names as a value, `mid := P.NewClosure()`, and
+  `P.SetClosure(mid, ...)` where the function's definition stands; a deferred `P.DropClosure(mid)` ends it with the activation,
+  however that ends (a `return`, a longjmp's or a goto's panic, `exit`). The addresses are no memory's (from 0x700000000000).
+
+**A goto out of a nested function** (CR4b-Q36). The parent runs its body within `exit.Run(t, body)`, a loop: a nested function's
+`goto` panics `exit.To(N)`, which Run catches when it is its own, and the body starts again with a switch to label N. `ci.Exit` is go/arbace/ci/aot.ae's.
+ci itself had the stack pointer wrong after one: it went back to where the function's entry had it, above a VLA still alive, whose
+room the next call took. The jump's buffer takes the pointer again after each VLA and `alloca` (`goto-marks`).
+
+**Structures of variable size** (CR4b-Q37): `dyn-size!` evaluates a definition's sizes where it stands, as build.ae's `elab`: the
+offset of each member after the VLA and the whole size in variables; the object in room of its own (`vla-room`), copied by its
+bytes; `sizeof` of the type, of an object and of an array of them. A VLA of VLAs has the same rule, a descriptor of its sizes
+carried by its place and by the pointers decayed from it.
+
+**A VLA in a statement expression**: the block's last value is taken into a variable before the room is given back. An inner
+block's VLA beside a goto that neither leaves nor enters the block (pr43220) is plain too.
+
+**Complex arithmetic** (CR4b-Q38), as doc/c/SPEC.md §11.2 has the rule: a real operand stays real (`cx-operand`, `cx-mixed`), so
+`z + 1.0`, `1.0 - z`, `++z` keep an imaginary -0; `NAME_mul` recovers Annex G's infinities; `NAME_div` has gcc's bits (a float's in
+float64, a wider one's by Smith's scaled method); a product or quotient of constants folded with each part rounded once (the
+checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gcc's order where it reads a variable last
+(`cx-late?`). An imaginary constant of a wider format is its decimal rounded once.
+
+**Wrong Go found**, each before this slice too:
+
+- `s += 10 * middle (i)`, `middle` a nested function that changes `s`: Go leaves open whether `s` is read before the call, and gc
+  reads it first. The call's value stands in a variable of its own when a call can change the target.
+- A call of `setjmp` in a function otherwise plain: its frame is gone when `longjmp` comes. Refused by name (`census/setjmp-names`).
+- `void *tab[] = {&&a, &&b}` and every automatic array its initializer counts was left machine, "a value of type nil": since b170aa205
+  the checker marks the counted type (`:c/counted`), and the raiser did not know the mark (`uncounted`).
+- `int v[n] = {}` of a VLA in room of its own was not cleared (by reading; `cgo-var-struct.c`'s `empty`).
+
+- A `va_list` parameter or object: `va_start` wrote the cursor alone and a plain function read it alone. Since after-tag 276 the
+  unit gives the tag of 24 bytes; the raiser refused it ("a va_list of no place"), and writes and reads its fields now.
+- A nested function that is a constructor or destructor: the start code calls it by its id, where cgo printed a panic
+  (`test/c/run/ctor-nested.c`). Its outermost function stays machine.
+
+**The review's round** (2026-12-22; four faults, the first in every earlier cgo too):
+
+- **An effect beside a constant was lost**: `(in (), 2.0) * 3.0` never called `in`, `(i++, 2) * 3` left `i`. A folded value has no
+  statements, and conversions, folds, unary operators and comparisons took the constant alone. `settled`, at the one exit of every
+  operation (`op-value`), makes such a value no constant: its statements, then a variable of it. So no rule that asks for a
+  constant can lose one, `r + (i++, 1i)` among them, whose Go did not build. A scan of the text of the 15 C lists' 2,586 files (no
+  macro expanded, no run) finds a constant after an effect in 12 places of 7 programs, one of them an operand of a fold:
+  string-opt-5's `foo + (x++, 6)`.
+  c2r had the same fault for a long double's, a complex's and a string's constant alone (`block-expr` dropped the others'); cured,
+  `test/core/kernel/c2r-effects.c`. wasmflat and the Wasm lowering (`arbace/kernel/wasmflat.ae`, `wasm.ae`) have no such value: a
+  constant there is an operation of its own, an effect another.
+- **A jump past a nested function's definition** left its closure unset. gcc makes the chain and the trampoline at the function's
+  entry: where gotos hoist the declarations (`hoist-decls`), what sets a closure stands before the body.
+- **Alignment above 16** of a VLA, an object of variable size and `__builtin_alloca_with_align`: the room is that much larger and
+  its address rounded up (`room-size`, `room-addr`), as ci's `vla-alloc`.
+- `-D + f ()` of a real `D` took `-D` for a variable gcc reads last (`cx-late?`); ci and cgo read it first now.
+- The reader took `__imag__ (T) (e)` for a compound literal: the operand of `__real__` and `__imag__` is a cast-expression, as gcc's.
+
+**Decisions CR4b-Q35 to Q38, none ruled**, each built on its recommendation:
+
+35. **CR4b-Q35, what a nested function's address is.** gcc 15.2 -O0 makes a trampoline an activation, always: two activations'
+    addresses differ, and a call after the parent returned faults. At -O1 and above a nested function that names nothing of its parent
+    has a plain address: the same in every activation, and callable after (gcc's manual: "you should be safe"). (a) An address an
+    activation, always, as -O0; (b) a plain address when it needs no chain, as -O1. *Recommended and taken: (a)*: ci's reference is
+    gcc at -O0 throughout, and one rule for all. A program that calls one after its parent returned, naming nothing of it, works
+    under gcc -O1 and not here.
+36. **CR4b-Q36, a goto out of a nested function in Go.** (a) A panic the parent's activation catches, the body run again from the
+    label: only a function so left pays; (b) ci's setjmp and longjmp: the function machine. *Recommended and taken: (a)*.
+37. **CR4b-Q37, an object of a structure of variable size.** (a) Room on the C stack with its offsets in Go variables, as ci has it;
+    (b) a Go slice of its bytes when no address leaves it: a second form for a construct this rare. *Recommended and taken: (a)*.
+38. **CR4b-Q38, where the complex functions stand.** (a) Printed in the package, only those it uses, as §14.14's; (b) in `arbace/ci`,
+    one copy, float64's and float32's alone (a struct of parts is the package's own type). *Recommended and taken: (a)*: the
+    package reads by itself.
+
+**Refused by name still**, each with its reason: `setjmp` and its kin (a Go function's frame cannot be entered again); a VLA's size
+of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
+`int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
+(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
+`goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
+a `_Float16` value, not taken up here.
+
+**Found in gcc 15.2** (ci and cgo part from it, and the fixture leaves it out): `__real__ a[i++] -= 9` adds 2 to `i` at -O0 and at
+-O2; `__real__ a[i++] = 9` adds 1. C evaluates a compound assignment's left operand once, and so do ci and cgo.
+
+**The fixtures**, each in `cgo-sample`, plain functions of all, ci's and the Go run gcc's own output (`FILE.gcc`; C's judges
+check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since it prints addresses' differences):
+
+| fixture | plain | faults, each refused by the run |
+|---|---|---|
+| `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
+| `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
+| `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
+| `cgo-effects.c` | 38 / 38 | `const-effect` |
+| `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
+| `cgo-complex.c` | 32 / 32 | §14.14's four, `cx-real` |
+| `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
+| `complex-const-run.c`, `complex-order-run.c` | 4 / 4, 17 / 17 | `cx-fold`, `cx-late` |
+| `complex-elvis-run.c`, `complex-postfix-run.c`, `complex-mixed-run.c` | 5 / 5, 9 / 9, 4 / 5 (`_Float16`) | |
+
+**Mutants**, each once: in ci, the chain's place of a nested function that returns a struct (`nested-addr`) and `goto-marks` left
+out, both refused by gcc's output; in cgo, the call's value not taken first (`s += 10 * middle (i)`), refused by the run, and
+`uncounted` left out, by a function left machine. An address never given back (`DropClosure` left out) is the fault `nested-keep`:
+`cgo-nested-live.c`'s `ended` compares successive activations' addresses.
+
+**Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
+`bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
@@ -3845,12 +4071,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   mutable capture of an immutable binding `&uniq`, and rustc's error is then the closure body's); a match guard (its bindings
   reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
   place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
-  `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
-  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  `used binding `x` isn't initialized on any path leading to this point`, item 424's check below); an assignment to a binding
+  (E0384, the dataflow's); another crate's static.
   **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
   bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
   (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
-  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  first), and (item 426) a constant's initializer and an inline const's block (rustc refuses data/rf312's m4, `const P: *mut
+  i32 = &raw mut K;`, with E0596 alone at the borrow, 11:21, no const-checking or final-value error first or instead; an
+  immutable static's initializer the same, m5b's `static P: S = S(&raw mut K);` of a Sync `S`, 9:17 alone); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
   (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
   std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
   an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
@@ -3864,22 +4092,88 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
   (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
   answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
-  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. Round 2 (2026-12-22 05:55 UTC, answers-amd64-round2.txt): b13 and b14 as written; m4 E0596 alone (11:21);
+  m5b E0596 alone (9:17); m5a (m5b's shape without the Sync wrapper, `static P: *mut i32 = &raw mut K;`) E0277 first
+  (`*mut i32` cannot be shared between threads safely, 7:11), then E0596: rust-front has no check of a static's Sync bound,
+  so it refuses m5a with E0596 alone (the program refused either way, by another code first). **Item 426's controls:** b15
+  (m4's shape), b16 (m5b's), b17 (an inline const's `const { &raw mut K }`, rustc's answer asked: .tmp/for-main/rf426), each
+  held to its words and its line:column. On the base (7c5bcce6f) b15 and b17 were refused by codegen (`unsupported const
+  unevaluated const P`), not by the check, and b16 already refused (an immutable static's initializer was checked): b16 is the
+  control of the mutant "only a `static mut`'s initializer checked". **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
   unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
   (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
   mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
-  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
-- **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
-  (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
-  queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. E0381 is item 424's check (below); E0384 stays open.
+- **E0381, the initialization check** (item 424; after-tag 63, 818's review L2 and M1; data/rf312's m3, main's rustc
+  2026-12-22: `let x: i32; let p = &raw mut x;` is E0381 alone at 12:13, `used binding `x` isn't initialized on any path
+  leading to this point`, and rust-front built it). arbace.rust.front.mutability's check-init ports the part of rustc_borrowck
+  that reports E0381 (lib.rs's check_if_full_path_is_moved and check_if_path_or_child_is_moved over MaybeUninitializedPlaces,
+  uninitialized_error_reported's one error a local; diagnostics/conflict_errors.rs's report_use_of_moved_or_uninitialized,
+  E0381 where no move reaches the use, else E0382, and report_use_of_uninitialized's words with is_init_reachable and
+  ConditionVisitor), over the same THIR, as a flow over its structured control instead of MIR's dataflow. **Its rule:** a
+  use of a binding declared by a `let` without an initializer, where the binding may be uninitialized on a path reaching the
+  use, is E0381 `used binding `x` WORDS`: a read or a move at the operand's place (as_operand's temporary: `x`, `s.a`, `a[i]`
+  whole), a shared, mutable or raw borrow (an autoref's too) at the borrow's; WORDS `isn't initialized` when no assignment
+  of it but one holding the use exists, `isn't initialized on any path leading to this point` when assignments exist and none
+  reaches the use, `is possibly-uninitialized` when one does (on a path to it, or later in the use's basic block: the
+  init's block dominates the use's, is_init_reachable), ConditionVisitor's filter applied (an `if` or a `match` after the use
+  with an arm assigning the binding and one not counts no reaching assignment). The flow: `if`, `match`, `&&` and `||` join
+  their arms' states, a labeled block its breaks' and its end's, a `loop` its breaks'; `return`, `break`, `continue` and an
+  expression of type `!` end the path, and code no path reaches is not judged (the dataflow's bottom). Basic blocks are
+  counted where MIR building ends one: a call, a branch, a loop, an index's bounds check, a division's and (with overflow
+  checks) an arithmetic's or a negation's Assert, inline assembly, and (the fix round's W1, W2) an assignment to a place
+  whose type needs drop (build_drop_and_replace's Drop first; its init's span the left side's) and a block's end dropping
+  its bindings that need drop; a labeled block ends one only when a break targets it (W3).
+  The errors of the mutability check and this one are ordered by their places (rustc's borrowck emits its buffered errors
+  sorted by span), the first refusing the body, `E0381: WORDS --> FILE:L:C`, raised by build-run to the program's refusal
+  (the record-less regex) as E0596's. **Decisions (not ruled; the recommended options, built):** (a) a flow over THIR's
+  structured control, not MIR's dataflow (rust-front's MIR keeps no spans, so MIR's errors would have no place); the basic
+  block count for the words is an approximation (a statement temporary's drop not counted). (b) **Left** (no judgment, a
+  miss rather than a false refusal), each named: a binding assigned anywhere inside a loop (the back edge; rustc's
+  StorageDead counts as a move there: data/rf426's n6, rustc's `is possibly-uninitialized` at 12:28), assigned in a match
+  guard (the guards' fake edges), a match's or an `if let`'s scrutinee place (n2: rustc's E0381 at the match, 11:5), a
+  destructuring `let`'s or `let _`'s initializer place (rustc reads it only by the bindings' places: PlaceMention; n1 is
+  built), a struct base `..b`, a deref's or an index's assignment, or a field's of a type that needs drop (Assignment),
+  while the binding may be uninitialized, a compound assignment of a projection while it may be uninitialized, a binding
+  moved on a path (E0382's), a `let` without an initializer whose pattern is not a by-value binding, and (the fix round's
+  FP3) every body holding inline assembly (its operands are not kept, so an `out(reg) x` assignment is unseen; such a body
+  stays the pipeline's `inline assembly` failure, as at the base). **Controls**
+  (c2r_mutability_controls, beside the mutability check's): b18 (m3's shape), b19 (a read, no assignment: `isn't
+  initialized`), b20 (an assignment on one branch: `is possibly-uninitialized`), b21 (a shared borrow), b22 (a field's read:
+  the binding named), b23 (an assignment later in the use's basic block: `is possibly-uninitialized`), each held to its words
+  and line:column; b24, the shapes initialized on every path (both arms, every match arm, a loop assigning before its break,
+  a labeled block's break, a returning and a diverging branch, a `let`-`else`, a raw borrow and a capture after the
+  assignment), ready and run (status 0). b19-b24 are read from rustc's sources; their answers are asked of main's rustc
+  (.tmp/for-main/rf426). On the base (7c5bcce6f, the VM 2026-12-22) b18-b23 were built (`ready`). The mutants (the VM,
+  2026-12-22): a borrow taken for no use (b18 and b21 fail), no assignment later in the use's block reaching (b23's words), an
+  assignment initializing nothing (b24 refused), only a binding uninitialized on every path judged (b20 ready), an
+  expression of type `!` not ending the path (b24 refused at `n`): each caught; a `return` not ending the path is
+  equivalent (a `return` is of type `!`, so the rule above ends it). **The fix round** (rf-426-1222's review,
+  q/reports/review-rf-426-1222.md; rustc 1.99.1's answers q/data/rv-rf426 and q/data/rf426): (FP4) a destructuring
+  assignment of an array, a struct or a tuple struct is lowered as destructure_assign_mut does (lower.ae: `{ let PAT = rhs;
+  a = lhs; .. }`, a slice, struct or tuple struct pattern, `..` a rest pattern), not only a tuple's, so its places are plain
+  assignments (b31-b33, ready and run; at the base they were refused with E0381); (FP1) an `if` condition's `&&`, `||`, `!`,
+  scopes and uses follow then_else_break_inner (ev-cond: the then and else states apart; b25-b28: `&&`, `||`, `!(..&&..)`, a
+  let chain, ready); (FP2) a call whose type is uninhabited ends the path (LintAndRemoveUninhabited runs in mir_built,
+  before borrowck: b29, ready; b44, an empty match on a Void, ready); (FP3) above; (W1-W4) the words: b34 (an assignment of a
+  Drop type after the use: `isn't initialized on any path leading to this point`, 15:13), b35 (an inner block's Drop value
+  between: the same, 14:13), b36 (a labeled block no break targets: `is possibly-uninitialized`, 12:21), b37
+  (ConditionVisitor's ReferencedStatementsVisitor finds only an `x = ..;` statement, not a match arm's `1 => x = 2`: `is
+  possibly-uninitialized`, 14:13); and three shapes judged now: a compound assignment `x += 1` of a binding that may be
+  uninitialized, a use at the whole (b38, `isn't initialized`, 12:5; data/rf426's n3 at 11:5), a field assignment of one
+  (check_if_assigned_path_is_moved's check_parent_of_field: `partially assigned binding `s` isn't fully initialized`, at the
+  assignment, b39; n7), and a closure's captures, each binding once in capture order at the closure's fn_decl_span (from
+  `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
+  a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
+  shapes in a no_std frame, their places by the same rule).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
 3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
-   `types`), its places' mutability checked (E0596 and E0594: item 312) and built to MIR with no error
-   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check), and each `#[repr(C)]` type's layout by rust-front's
+   `types`), its places' mutability checked (E0596 and E0594: item 312), its bindings' initialization (E0381: item 424) and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check and item 424's initialization check), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
@@ -3945,7 +4239,7 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
 3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's.
+   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (today it also calls cgo's `nbit-uses!` and `machine`; cfacts is not built).
 
 ### 15.8 The proof and the sample
 
@@ -4706,7 +5000,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
    value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
    subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated). *Amended by
-   item 481 (§15.20, 3): libgcc's __fixxfti, as ci's since CR12-P72; control `f80-i128-sat`.*
+   item 481 (§15.22, 3): libgcc's __fixxfti, as ci's since CR12-P72; control `f80-i128-sat`.*
    *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
    in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
    and the unsigned conversion giving the same 128 bits:
@@ -5289,8 +5583,8 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
     K3-D11 (`asm-typeof`, `asm-scope`). A function calling one declared with attribute `error` (the kernel's compile-time
     assertions) is not held whole by the shim, whose wrapper folds no argument: its statement is outlined
     (`shim-error-callee`). A switch on a constant (`switch (sizeof(*(p)))`, xchg's and cmpxchg's by size) is, in an object
-    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: gas
-    refuses the shim). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
+    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: the
+    text holds them; gas refused the shim until §15.20's cut of the entries rustc proves dead). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
     (`assert-fn`). The shim is printed in the unit's C standard (`shim-std`).
 
 **The counts** (the ten, 413 functions reached; the units' types, macros and inline functions included):
@@ -5304,7 +5598,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 | lib/string.c | 35 | 2 | 29 | 2 | 2 | 1 | 27 | 1859 / 1645 |
 | lib/kstrtox.c | 37 | 4 | 8 | 24 | 1 | 0 | 24 | 2620 / 2365 |
 | lib/bitmap.c | 70 | 8 | 53 | 2 | 7 | 2 | 32 | 2999 / 2836 |
-| kernel/printk/printk_ringbuffer.c | 91 | 10 | 54 | 21 | 6 | 1 | 0 | 5095 / 4116 |
+| kernel/printk/printk_ringbuffer.c | 91 | 10 | 56 | 21 | 4 | 3 | 0 | 5527 / 4116 |
 | init/do_mounts.c | 40 | 15 | 20 | 3 | 2 | 1 | 0 | 1842 / 1870 (.init.text) |
 | kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
 
@@ -5368,9 +5662,9 @@ was red on 29 fixtures; each cured by intent:
    `c2r-nested-var-name.c` is c2r's not-yet again, as pinned. gcc's own answer: owed to the main host.
 3. *A fixture wrong for gcc too.* `c2r-vla-refusals.c`'s `static int a[n]` is gcc's "storage size of 'a' isn't constant"
    (c-decl.cc, finish_decl; C17 6.7.6.2p2), now the checker's too: the function and its pin removed.
-4. *K3-S7's aligned-bar.* A static `aligned` over its type is not yet (item 5 above): `c2r-hosted-malloc.c`'s pool is an
-   array of `unsigned long long` (8 is all its bump allocator needs); `c2r-tu-shim-aligned.c` (tu_al `aligned(64)`) pins
-   its not-yet.
+4. *K3-S7's aligned-bar.* A static `aligned` over its type was not yet (item 5 above; §15.20's K3-D21 prints it since, and
+   `c2r-tu-shim-aligned.c`, tu_al `aligned(64)`, runs equal): `c2r-hosted-malloc.c`'s pool is an array of `unsigned long long`
+   (8 is all its bump allocator needs).
 
 *Item 482, a refusal recorded.* c2r-sample's `c2r_refusal_pin`: a fixture (a checkout path) that does not translate fails
 unless its refusal is recorded, by its functions' `c2r-expect:` reasons, a `c2r-refused: CLASS` line (the refused class, or
@@ -5394,7 +5688,147 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
     user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
     statement from the barriers, since a barrier prints nothing, so the shim holds the function.
 
-### 15.20 Item 481: long double and `_Complex` as ci's again (c2r-481-1222)
+### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
+
+Thirteen units stand between the kernel's entry and its first line on the console: arch/x86/boot/startup/{gdt_idt,map_kernel}.c
+(the `.pi` objects, K3-Q11), arch/x86/kernel/{head64,setup,e820}.c, init/main.c, kernel/params.c, kernel/printk/{printk,nbcon}.c,
+lib/vsprintf.c and drivers/tty/serial/{serial_core.c,8250/8250_core.c,8250/8250_port.c}. This slice printed them as §15.19 prints a
+unit and compiled each whole one with the pinned rustc; it linked no kernel and booted none (k3-boot-1222 does).
+
+**A fault found, not a refusal: GNU's `cleanup` was dropped.** cstruct raised a declaration with `__cleanup__(F)` without it and
+said nothing, so c2r printed the kernel's `guard()`, `scoped_guard` and `__free` with no unlock and no free: a program that compiles
+and never releases. cstruct now holds it, `scf.cleanup` after the declaration's initializer, its region the handler's call, lowered
+back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operation and refuses it by name (read, not run).
+
+**The rules.** Each has a shape in `test/core/kernel/object-{path,pic,data2,macros}.c` (Arbace's own) and planted faults
+(`C2R_FAULT`) the judge refuses. Those marked (o) hold in an object alone; a hosted program's rows are not moved by them.
+
+1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
+2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
+   word) (`over-align`): K3-D21.
+3. *A designated initializer whose values have effects* (o) (`desig-order`): K3-D22.
+4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
+   type (`asm-const`).
+5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
+6. *A unit compiled `-fPIC`* (o) (`pic-panic`): K3-D24. *A shim function only dead code calls* (`shim-entries`): K3-D25.
+7. *An alias of an external object* (o) (`alias-object`): `.globl` and `.set` in `global_asm!`, as an alias of a function.
+8. *A constant address of a part of a static* (`&dev.attr`, `&list.head[1]`, a list head's own) in a static's initializer
+   (`static-part`); *a compound literal of constants in a block-scope static* (a rate limit's lock) (`static-literal`); *an
+   integer whose initializer is an address* (`_brk_end`) (o) (`static-word`): Rust's constants hold no pointer as an integer, so the
+   object is `c2r_rt::AddrWord`, a union initialized by its pointer and read and written by its integer.
+9. *A constant expression the checker folds and c2r does not*: a case label (`_IOC`'s conditional on sizeof) (`case-value`), a
+   designator's index (`[0 ... (1UL << 12) - 1]`, an enumerator) (`desig-fold`); *_Generic*, the association the checker chose
+   (`generic-choice`).
+10. *An outlined asm statement's operand that is a register variable* (`put_user`'s `%rax`) (`asm-register`): its value by address, a
+    register variable of the shim's own set before the statement and stored back after it; an asm goto's still refused by name.
+11. *The kernel's macros made plain* (o), before any fact of a function is read (`loosen`; `step-break`, `local-labels`,
+    `frame-dead`): K3-D26.
+12. *A `_Bool`'s compound assignment* (`bool-update`); *a local or a parameter named as an object another unit defines* (o), renamed as
+    one of the unit's own already was (`shadow-extern`: rustc's E0530); *a conditional of bare constants under an operator*, each
+    constant given its type (`cond-lit`: rustc's E0689).
+13. *The internal functions nothing names left out before the passes* (o) (`own-part`): a kernel unit holds some thousands of inline
+    functions, of which c2r reached a hundred after reading them all.
+14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
+    linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
+    `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
+    k3-boot-1222's boot, by no check of this slice.
+15. *A compile-time assertion on a local's constant* (o): K3-D27, off unless the environment's `C2R_ASSERT_FOLD` is 1.
+
+The census's `volatile-in?` walked every path through a unit's records, exponential over the kernel's: each record is read once now,
+with the same answers (compared on the 5,664 member types of gdt_idt.c).
+
+A pair of units in one crate (K3-S1) holds no two definitions of a symbol, one of them module asm's, so there a unit whose weak
+function the other defines strong is refused by name, c2r-symbol (c2r-tu-weak.c; `weak-pair`: without the rule rust-front's lowering
+refuses the pair, its `.set` naming a symbol the module defines, so the shape was never wrong silently).
+
+**The review's four** (reports/review-k3-1222.md: M3, L2 to L4), none a shape of the 23 files but the first, whose order moves in some
+of them (`.export_symbol`, harmless):
+
+- *The order of file-scope asm statements* (`fasm-order`, object-order.c). rustc keeps none between two `global_asm!` items, and two
+  initcalls of one level in one file run in their section's. They are one item now, their texts in the unit's order, as gcc writes
+  them. Three units of this image have two such initcalls: arch/x86/kernel/cpu/amd.c, kernel/sched/build_utility.c, mm/mmap.c.
+- *A constructor or a destructor* (`constructor`, object-ctor.c) was dropped without a word; now not yet, by name, in every shape,
+  whether anything reaches it or not.
+- *A weak reference to a name the unit does not define* (o) (`weak-ref`, object-weakref.c), a `weakref` too: refused, c2r-symbol, with the
+  function that uses it. C's address is 0 where no unit defines it; rustc takes an extern's for never null, so `.weak` in module asm
+  would link and still call it. A name another unit does define is refused as well: the unit alone cannot tell.
+- *An over-aligned object in a section that may be walked* (`over-length`, object-length.c): K3-D21.
+
+What each file gives, before and after, and what the boot runs of it: K3-BRIEF §9.
+
+**Decisions** (each built on its recommended option; not ruled):
+
+- **K3-D20, a cleanup's scope.** (a) A Rust value whose drop calls the handler (`c2r_rt::Cleanup`), declared after the object, so
+  that Rust's own scope rule runs it on every way out and in C's order; in the dispatch tier, whose states cut scopes, each guard is
+  hoisted as an `Option` and set to `None` where its scope is left, the innermost first; (b) the handler's call written at every way
+  out, as gcc's lowering does: each `return`'s value then needs a temporary, and a jump missed is a lock kept; (c) refused by name.
+  *Recommended and taken: (a).* Still refused by name: a goto's region that cuts such a scope outside the dispatch tier, a computed
+  goto in one, a jump into one, and a jump out of two when the inner is no state's.
+- **K3-D21, an object aligned over its type.** (a) Its type a wrapper, `c2r_rt::AlignN<T>` (`#[repr(C, align(N))]`), the object its one
+  field; Rust's size is then a multiple of N where C's may be shorter; (b) the shim defines it; (c) refused. *Recommended and taken:
+  (a).* The larger size matters to an array the linker script makes of a section's objects (three of 24 bytes aligned to 32 span 88
+  bytes in C, 96 in Rust), so where Rust's object is longer and its section is named and none of `.data`, `.bss`, `.rodata`,
+  `.ref.data`, `.init.data`, `.init.rodata` or their `..` kin, the unit is refused by name.
+- **K3-D22, a designated initializer with effects.** C17 6.7.9 p23 leaves the values' order open. (a) In an object alone the members'
+  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program only where the list's order is the
+  members', since ci takes the list's; (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
+- **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
+  of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
+  address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
+  *Recommended and taken: (a)*: (b) gives C the callers of `static_cpu_has`.
+- **K3-D24, a trap in a unit compiled `-fPIC`.** Its code runs before the kernel's own mapping, where a panic's location is an absolute
+  address not yet mapped, and Kbuild prefixes every name of the object, core's too. (a) `ud2`, gcc's own trap; (b) a panic, with core's
+  objects given the prefix. *Recommended and taken: (a)*, for such units alone.
+- **K3-D25, a shim function the Rust object does not name.** rustc drops a call it proves dead, but the shim's function stays, and its
+  operand may be a symbol no object defines. (a) The shim marks each entry (`/* c2r-entry NAME */`) and the build leaves out those
+  not named; (b) sections and the linker's `--gc-sections`, which the kernel's tables of code addresses defeat. *Recommended and
+  taken: (a).*
+- **K3-D26, macros made plain.** In an object alone, before the facts are read: `scoped_guard`'s
+  `for (..; ..; ({ goto L; })) if (0) { L: break; } else S` is a loop whose body is S and then a break; a `__label__` declaration goes, its label staying (the checker takes
+  one label of a name a function); `__builtin_return_address(0)` given only to a parameter its function never reads is 0. (a) As said;
+  (b) the general rules alone: every `scoped_guard` in the dispatch tier, the others refused. *Recommended and taken: (a).* Any other
+  use of a frame's address stays refused (`c2r-frame`).
+- **K3-D27, `__builtin_constant_p` in a compile-time assertion** (for the user: it departs from K3-D4 (a) and decision 51). They
+  answer 0 for what only gcc's optimizer folds, since the kernel's two arms agree. In `min(x, 9600)`'s check of its operands' signs
+  they do not: with 0 the assertion is false, and the object calls `__compiletime_assert_N`, which nothing defines.
+  *What gcc answers:* 1 at `-O1`, `-O2` and `-Os`, 0 at `-O0` (run at the pin, 15.2.0, on a local `y = 9600`); at `-O0` it then
+  refuses the assertion ("call to .. declared with attribute error"). When it optimizes, gcc leaves a builtin whose operand is no
+  constant yet for after its constant propagation, which finds 9600 in a local nothing writes; at `-O0` there is no such pass.
+  *Who needs it:* of the boot path's units serial_core.c alone, for `uart_get_baud_rate` (it prints two more of that unit's functions
+  otherwise, `uart_fifo_timeout` and `uart_wait_until_sent`, which do not need it); the first ten need it nowhere.
+  (a) 1 in the condition of such an assertion alone (an `if` whose one statement calls a function of GNU's `error` attribute), where
+  the operand is of constants and of locals initialized by one, never written nor addressed; every other answer as ruled; (b) the
+  same everywhere; (c) the call of an `error` function left out, which would hide a layout c2r got wrong; (d) as ruled: such a unit
+  prints and does not link. *Recommended: (a). Built: (d) by default, (a) by the switch `C2R_ASSERT_FOLD=1`*, in one commit that can
+  be left out; a function printed otherwise by it holds `C2R_ASSERT_FOLD` in its row of ID.fns.tsv, and a result made with it says
+  so. Fixture object-assert.c, refused without the switch.
+
+### 15.21 K3's boot and harness: how a unit's Rust is held (k3-boot-1222)
+
+Nothing of c2r changes here. The demo's judges of a unit are now three, each with its reach (numbers: K3-BRIEF §10): the boot's transcript;
+the executed set, which says what the transcript can speak for; and a hosted harness that calls the C and the Rust object's
+functions with the same inputs.
+
+- **K3-D30, the transcript's race** (not ruled). The 8250's console thread drops debug records when a tick lets it run before `panic()`
+  raises the loglevel, so K0's reference holds lines a correct kernel may not print. (a) K3 boots with `ignore_loglevel` against its
+  own reference; (b) a judge's class for those lines when absent, which would hide wrong ones; (c) no tick given there, a machine
+  made for the kernel. *Recommended and taken: (a).*
+- **K3-D31, a unit all of `__init`** (not ruled). c2r's shim functions stand in `.text`; in a unit whose C object has no `.text`,
+  modpost refuses their references to init data. (a) The driver renames the shim's `.text` to `.init.text` there; (b) c2r's shim gives
+  each helper its caller's section. *Recommended: (b)*, c2r's authors' (a mixed unit needs it); *taken: (a)*, the demo's alone.
+- **K3-D32, undefined C as the harness meets it** (not ruled). An input outside a function's contract, where the C text itself has no
+  defined result, can end differently in the two objects. (a) Such an input is not drawn, and is named in the harness's own record;
+  (b) c2r keeps what gcc's object does. *Recommended and taken: (a).*
+- **K3-D33, whose code a function is** (not ruled). A unit's object holds rustc's code and gcc's (the shim: what holds inline assembly). (a) Each
+  build matches every function of both parts in vmlinux, by name and bytes with the relocated fields apart, and writes the count, c2r's
+  commit and its switches as the build's own record beside the image; the boot reads that alone, and refuses a build without it; (b) counts
+  from c2r's own table of rungs, which says what was printed, not what was linked. *Recommended and taken: (a).*
+- **K3-D34, a second boot for what the first cannot reach** (not ruled). (a) The same image at a command line that sets the units' own parameters,
+  mounts a root, and types on the serial line (the VMM raises the UART's interrupt for it, only when asked), with a reference of its own;
+  (b) that line as K3's only one, which would lose the short transcript's comparison with K0's; (c) a configuration with a process, another
+  kernel than the user's. *Recommended and taken: (a).*
+
+### 15.22 Item 481: long double and `_Complex` as ci's again (c2r-481-1222)
 
 c2r-ldouble.c and c2r-complex.c differed from ci's run since ci followed gcc 15.2 (doc/c/SPEC.md: queue 814's conversions,
 queue 836's folds, queue 840's sign builtins, c-complex-1222's complex arithmetic, CR12-P72's `__fixxfti`), and
@@ -5448,7 +5882,7 @@ and its build (phase 2): the format's grammar (§16.2-§16.6), the contracts (§
 (§16.8), what was measured (§16.9), the encoder (§16.10), the decisions (§16.11), the proof (§16.12) and phase 2's own choices
 (§16.13). **The user ruled CR6-D1 to CR6-D13 as recommended (2026-12-17)**; the grammar below is the ruled one, built in
 `arbace.kernel.enc` (`arbace/kernel/enc.ae`, the container) and `arbace.kernel.units` (`arbace/kernel/units.ae`, the units on
-the flat path and CR4a's). Phase 2's choices the rulings do not settle are §16.13's DECISION blocks, **not taken**: what is
+the flat path and CR4a's). Phase 2's choices the rulings do not settle are §16.13's DECISION blocks, not taken then (since ruled: P1-P10 as carried, P11 and P12 (a), the user, 2026-12-17): what is
 built carries their recommendations, marked with their names.
 
 ### 16.1 Prior art: MLIR's bytecode as the MLIR crop reads it
@@ -6100,12 +6534,11 @@ the flags are now apart (CR6-P11).
   units' text; musl's whole run about 50 minutes of one thread more than without, so about 12 minutes on 4).
 - The per-unit rebuild over a whole corpus (`bin/core-kernel units rebuild` per program, the store shared, CR6-P8 (b)): the
   share of units another program already lowered.
-- After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that embeds `arbace.kernel.enc` (a gate build).
+- After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that compiles `arbace.kernel.enc` (since CR10-A28 (a) no gate build embeds it; `attach build`'s program does, §17.12).
 
 ### 16.13 Phase 2's choices: decisions for the user (CR6-P1 to CR6-P10)
 
-Choices the rulings did not settle, met in phase 2. **None is taken**: what is built carries each recommendation, and changes
-with the ruling.
+Choices the rulings did not settle, met in phase 2. **Ruled since** (the user, 2026-12-17): CR6-P1 to P10 as carried, P11 and P12 (a). What is built carries each recommendation.
 
 **DECISION CR6-P1: an int in the value grammar.** Stage 0's reader gives `:line` and `:column` as `java.lang.Integer`, and the
 Go forms hold them outside a position too (`^{:line 28} @labels` read as `{:line 28 :column 5}`, a long and an int).
@@ -7462,7 +7895,7 @@ sections about 4 min.
 
 ### 17.10 Decisions the pilot adds (CR10-A10 to CR10-A13)
 
-Ruled (the user, 2026-12-17): A10 (a), built as §17.9 says; A11 and A12 as carried. A13 is open.
+Ruled (the user, 2026-12-17): A10 (a), built as §17.9 says; A11 and A12 as carried. A13 was open then; ruled (a) since (the user, 2026-12-17).
 
 **DECISION CR10-A10: a stale compiled program.** As the pilot first built it, the hello's `:key` was computed by the server
 from the checkout's files at start. For the namespaces `RT.load`'s `toolSource` reloads (`arbace/repr/`, `arbace/c/`) that is what the server runs; for
@@ -10677,7 +11110,7 @@ check`, and `cstruct-sample`) pass before and after.
 **Bounds.** The proof is the round trip (CR7-S2 (a)): nothing evaluates the managed and control dialects yet, so the dialects'
 meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
 evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
-route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).
+route on iter.Pull is specified (§19.3), not built (no crop lowered a one-shot capture then; JavaScript's and Python's lowerings do since, and OCaml's compiled units call oi's fibers, MC-10 (a)).
 
 #### The evaluator (CR7's second slice, 2026-12-17, branch cr7-eval-1217 from fd6bd742a, this host: arm64, light runs)
 
@@ -11072,7 +11505,7 @@ suspended continuation is a list of heap frames, never a Go stack.
 tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). The other evaluators already
 keep a one-shot suspension on the heap or refuse it: Python's yield on the core (corepy, §26.9) is pyi's kept frame, a
 generator's frame object between resumptions, never a goroutine; OCaml's effects are refused by the lowering (class effects,
-§23.6), and when they lower they take the heap route too. No dialect's definitions changed (no version raised).
+§23.6); since they lower, the heap route is not theirs (§23.13: oi's machine has no heap frames to copy). No dialect's definitions changed (no version raised).
 
 **Before and after** (tools/oneshot's run.py, the routes `cr7-eval0` and `cr7-eval`: the probe with no `--one-shot`, built at
 90a938176 and at 6d9d0d5f7, the same units, 5 runs interleaved, the least wall with that run's CPU; memory the median of 3;
@@ -11996,6 +12429,23 @@ them after they returned).**
   program's lines that do not depend on a refusal recorded against `cross.expect`'s; the refusals have no counterpart there
   (Chez crosses C's frames unchecked), so they stay the expectation's. Designed, not built.
 - *Recommended: (a) with `cross.expect`, (c) as the user decides.* Built: (a) and the expectation.
+
+**As built: (c)** (mixed-ref-1222, 2026-12-22, amd64; the oracle tier's, by hand, no gate step): `tools/boundref/run`. The pinned
+gcc compiles `cross.c` and `cross-glue.c` (the two exports, each a call through a pointer) into a shared object (`-fno-builtin
+-Wl,-Bsymbolic`: `cross.c`'s own `malloc` and `free`); the pinned Chez evaluates `cross.scm`'s forms, unchanged, its imports
+`foreign-procedure`s, its exports `foreign-callable`s, `(primitive NAME)` the name (`cross-glue.ss`). `cross-table.ss` says for
+each line of `cross.expect` whether it is compared or why not; the record is `test/core/bound/cross.ref.{out,err,pins}` (Chez's
+whole output, the toolchains' identities, the inputs' digests, the status). Result: **10 of the 24 lines compared, all equal**
+(105, 112, 2242, 112, 30, 705, 60, `outer in`, `inner in`, 6), and the status, 255; the other 14 depend on a refusal. Not run:
+the form of `c_try` (its longjmp would pass the Scheme callback's frames: undefined there). `tools/boundref/run controls`: the
+expectation's line 1 altered, and `c_acc_add` altered in a copy of the C side, each reported.
+Findings: (1) (c)'s "Chez crosses C's frames unchecked" holds for escapes, not for re-entry: Chez refuses the last form's
+re-entry itself, `attempt to return to stale foreign context`, when the callable returns into C, so the `reentry` refusal and
+the status have a counterpart (CR8-M2's, raised later and in other words). (2) Unchecked, the drop of the lent `acc` runs and
+C reads the freed struct (`-7` where the boundary gives 1122): no fault of the expectation, ours or Chez's, a use the boundary
+exists to refuse (in C it stays defined, `free` being the world's no-op). `duo` and `trio` have no crossing between C and
+Scheme (their C sides call OCaml's `ml_apply1` and JavaScript's `js_inc`), so this glue carries nothing to them: a reference
+for them needs OCaml and a JavaScript engine joined to Chez and gcc, not built.
 
 **DECISION CR8-M8: the run in the gate.**
 - (a) **Its own step, `core-bound-cross` (`:full`)**, designed above, not added.
@@ -13953,6 +14403,273 @@ when its memory may grow, and a counter in the functions that make such calls.
 twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
 program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
 
+### 22.13 The second step (wasm-flat2-1222, 2026-12-22): grown storage natively, tail calls, 64-bit addresses
+
+On main with cr12-merge-1222 in it (BACKEND-PILOT §25's windows). Changed: `arbace/kernel/wasmflat.ae`, its layer and its
+controls; no operation, template or reader of the flat dialect, and no evaluator.
+
+**Grown storage** (CR11-W36). BACKEND-PILOT §25.3's windows move to the mapping a step touched, so memory_grow.wast, whose 787,810
+steps were §22.12's cost, takes no step an access any more. Two things were left. (1) A native access finds two windows for
+writable mappings, the program's static data among them: a loop over a grown memory, a grown table, a second memory and a global
+has more mappings than windows, and stepped at six accesses a round. The layer now cuts blocks up to 16 MiB from one mapping of
+64 MiB, so what a program has grown lies together. (2) `memory.grow` copied the memory at each growth. An instance has room now,
+twice what it had when it last moved, and a growth within it changes the length alone. What a function keeps is as before (the
+window, §22.10): the base may move at any growth, so it is read again after one and after a call that may make one.
+
+**Tail calls** (CR11-W34). Four cases, by the module's graph of tail calls:
+
+| a tail call | is |
+|---|---|
+| to the function itself | its arguments made, then assigned to the parameters, the other locals cleared, a `cf.br` to its start |
+| in a function whose chain may have no end: one that reaches a call through a table or a reference, a direct cycle, or another module's function of this kind | the arguments stored in the layer's `wf$targs`, the callee's tail entry in `wf$tail`, a return |
+| in a function on a cycle of calls, of another on one | the same chain: each round of the cycle would keep its frames otherwise |
+| any other | the call, its results returned as they come. Its frame stays, and so does its count (W30). In a module a function on no cycle is on the stack once, so these frames are at most the module's functions |
+
+A function of the second kind is two: the *tail entry*, its body, which takes its parameters from `wf$targs`; and the function that
+every other caller, table and export names, which stores the parameters and calls tail entries while there is a next one. So the
+stack is constant, the results and the hidden pointer for the further ones (W29) are the wrapper's, and a call that is no tail
+call costs what it did. A function record's third word is its tail entry, 0 for a function without one, which a tail call through
+a table calls as it is. The callee's window is its own, read at its entry; the caller of a function that makes a tail call reads
+its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a
+chain's step: the frame is gone. A chain that crosses modules by calls of functions without a tail entry keeps its frames and
+their counts, so it meets "call stack exhausted" at 20,000 frames where wai, which counts one, would go on.
+A trap happens before the callee is named, so none leaves a chain half made.
+
+`call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null` and `br_on_non_null` came with it, on references to functions. In
+the graph of calls a call through a reference is one through a table: it may reach any function, so a growth or a recursion
+through it is seen (§22.10's conservative rule).
+
+**64-bit addresses** (CR11-W35). An access of N bytes at address `a`, offset `o` is in bounds when `o + N <= length` and
+`a <= length - (o + N)`, the second unsigned: `o + N` is a constant, and no sum of `a` is taken before it is known to be small.
+The layer's bulk instructions compare in the same way for both widths. `memory.size`, `memory.grow` and a table's give 64-bit
+values; an import's width must be its export's. Tables of 64-bit indices came for nothing. A first size past the implementation's
+(16384 pages, 10,000,000 elements, wai's bounds) is refused as `limits`, as is a chain's function of more
+than the 1,024 parameters `wf$targs` holds (no row has one); a growth past them gives -1.
+
+**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, a type's reference to
+itself a mark, hashed (W28). Each module writes this text with its own numbers, and an import is compared with its export by it: a
+function's signature, a table's elements, a global's type (one that is not mutable may be a subtype's). A module that must not link
+for its types is refused, and `assert_unlinkable` judged where that is the reason; limits, mutability and absence stay the link's
+own check (§22.12). A fault of the lowering's own refuses its module alone, as `threw`, and its rows count as different.
+
+**The census** (`--census`): 2,647 modules, 1,932 lowered (6,808 functions; before, 1,711 and 5,955), 715 refused, 0 thrown:
+simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2.
+Lowered means lowered, as in §22.12.
+
+**What each class left would take** (sizes estimated from what this lowering and §22's readers have; nothing built):
+
+| class | modules | what it would take | size |
+|---|---|---|---|
+| simd | 420 | a v128 as two I values, 236 instructions as calls of a C layer (wai's leaves are Go), lanes' NaNs by CR11-W19 (c); then templates on both ISAs for the common ones | large: the layer about 1,500 lines; the templates a slice of CR12's own |
+| gc | 199 | structs and arrays need a collector the flat world does not have: §32's managed-C runtime, or objects of the managed dialect (§16) with the memory flat beside them; type identity for recursion groups and subtyping | large: a design first; recursion groups of function types alone, about 100 lines, would lower a part |
+| exceptions | 34 | `throw` and `try_table` over the layer's setjmp, or C++'s flag protocol (§13.7), a tag an object, a payload in `wf$targs` | medium: about 300 lines |
+| import | 35 | 17 are valid modules that link once their provider is lowered: imports.wast's 10 and imports-compact.wast's 4 (its provider refused for a tag), custom-page-sizes.wast's 2, simd_linking.wast's 1. The other 18 are `module definition`s that import what no module gives: read and validated, never linked | nothing of its own |
+| atomics | 12 | one thread: the plain access with an alignment trap, `notify` 0, `wait` a trap or a time out; more threads: a shared instance whose window every growth of another thread moves | small for one thread, large for more |
+| page-size | 9 | a page's shift in the instance and in five places of the layer and the lowering | small: about 40 lines |
+| limits | 4 | nothing: the implementation's sizes | |
+| wide-arithmetic | 2 | `add128`, `sub128`, `mul_wide` on the dialect's wide class (BACKEND-PILOT §24) | small: about 40 lines |
+| instance | (rows, not modules) | a module lowered again under another prefix for each instance | small: about 30 lines, in the harness |
+
+**Judged.** On the evaluator 64 scripts, 31,776 verdicts equal to wai's record, 0 different, 216 refused (exceptions 7, import
+10, gc 7, simd 22, instance 4, and 166 of `link`: rows of modules that must not link, which this harness does not judge).
+Natively on amd64 10 of them (the grown memories, the tail calls, call_indirect, linking, the speed script): 636 equal, 0
+different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 steps of the evaluator in all ten. arm64: not run.
+
+**The speed script** (once each, a shared host): evaluated 4.9 s before, 4.3 s after; native 0.47 s before, 0.49 s after.
+
+**Controls** (`--controls`): wasm-flat-more.wast's 70 verdicts and wasm-flat-deep.wast's 4 on both sides, and beside §22.12's eight:
+
+| mutant | what is faulty | rows failed |
+|---|---|---|
+| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 56, deep#2 |
+| tail-params | a function's tail call to itself assigns its parameters one after another | more#11, 18 |
+| tail-locals | such a call keeps the other locals | more#12 |
+| no-leave | a tail call's frame stays counted | more#8, 9, 13, 56, deep#2 |
+| ref-uncounted | a call through a reference reaches no function in the graph of calls | more#44, 46 |
+| chain-frames | a direct tail call on a cycle a call, its count given back while the frame stays (the review's F1) | deep#1 to 3: the process ends |
+| importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
+| self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
+| any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
+| wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
+| low-32 | a 64-bit address cut to 32 bits | more#24 |
+
+No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
+most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
+do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. All steps have a bound of
+their own, 2,000: it takes 1,214, and with every call a step (`--native-calls off`) 5,096,639. A recursion 40,000 calls deep through
+a reference takes 936 of them, where the native code's nesting ends; wasm-flat-deep.wast, 19,900 rounds of 32 chained calls, takes
+about 369,000 there, so it is a script of its own.
+
+The same bound holds the one mapping (W36): before it, the program took 120,448 steps. The refusal of more than 1,024 parameters has
+no row.
+
+### 22.14 Decisions the second step adds (CR11-W34 to CR11-W37), not ruled: what is built carries the recommended option
+
+**CR11-W34: tail calls.** The flat dialect has none: C's node program has no such call, and neither ci, the compiler nor an ISA's
+template can give a frame up for another's.
+- (a) **In the lowering**: a jump to itself, a chain run by the wrapper of the function it began in, no cost to other calls. A step
+  of a chain is a few stores and a call through a pointer.
+- (b) An operation, `core.call {:tail true}` (and `core.call-indirect`'s): the frame is replaced. Its facts for the passes (§34): a
+  call's reads and writes, `:control` with no way on, and no address of the frame may be live, for the frame ends before the
+  callee begins; its result is the function's. It needs ci's call, the compiler, both ISAs' call templates (the arena's record
+  written over) and the loader's check; LLVM's `musttail` (§13) would use it.
+- (c) A cycle's functions made one, a switch on which of them runs: jumps for direct calls, nothing for a call through a table.
+- *Recommended: (a) now, (b) when LLVM's musttail or a measured program asks.*
+
+**CR11-W35: a 64-bit access's bound.** (a) **`a` compared with the length less the access's end.** (b) The sum, its carry tested: a
+test more. (c) The address cut to 48 bits and compared: wrong for the rest. *Recommended: (a).*
+
+**CR11-W36: where grown storage is.**
+- (a) **One mapping of 64 MiB for blocks up to 16 MiB, doubling as they grow, never freed in it**: at most as much is left behind
+  as is in use. A larger block is a mapping of its own, freed when it moves, and three such in one loop step again.
+- (b) musl's allocator for each: a mapping each, and the step an access this slice removes.
+- (c) The largest size reserved at first, never moved: 1 GiB of addresses a memory, on a host that may count them.
+- (d) More windows in the native code: every access that misses pays a test (CR12-P53 (b)).
+- *Recommended: (a).*
+
+**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, a type's own name in
+its text a mark, hashed.** With no recursion group and no declared supertype taken (gc), equal text is equal type in every module.
+(b) Refused, as before. When
+recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
+
+### 22.15 The third step (wasm-flat3-1222, 2026-12-22): v128, exceptions, pages, limits, wide arithmetic, function types
+
+What §22.13 refused as simd, exceptions, page-size, limits and wide-arithmetic lowers, and of gc the function types. No
+operation of the dialect is added.
+
+**v128** (CR11-W38). The flat dialect's vectors are the lowerings' own: LLVM's and MLIR's put lanes in frame memory and run a
+scalar operation a lane (800-vec-1). So here: a value in transit (a slot, a parameter, a result, a global, a word of a chain's
+buffer) is two i64, the low half first; an operation on lanes puts its operands in one frame place of 64 bytes, runs the scalar
+instruction's own code for each lane, and reads the halves back. Lane 0 is the lowest byte. What needs no lane works on the halves:
+and, or, xor, not, andnot, bitselect, a constant. A lane's NaN is the scalar's: one that is computed is the positive canonical NaN
+(CR11-W19), one that is moved, negated or picked by pmin and pmax keeps its bits. A swizzle's index of 16 or more gives 0.
+
+**The relaxed operations** (CR11-W39), one choice each, wai's:
+
+| Operation | Choice |
+|---|---|
+| relaxed_swizzle | swizzle: past 15, 0 |
+| relaxed_trunc, signed and not, zero | trunc_sat: NaN 0, past the range its end |
+| relaxed_madd, relaxed_nmadd | fused, one rounding: the C library's fma and fmaf |
+| relaxed_laneselect | bitselect |
+| relaxed_min, relaxed_max | min, max |
+| relaxed_q15mulr_s | the saturating one |
+| relaxed_dot_i8x16_i7x16_s and its add | both operands signed; the sum of two products wraps in 16 bits |
+
+**Exceptions** (CR11-W40): try_table with its four clauses, throw, throw_ref, and the legacy try, catch, delegate and rethrow of the
+testsuite's legacy scripts. OCaml's and Scheme's handlers do not fit: theirs are the managed runtime's (`RunTry`, a Go panic
+unwinding interpreted frames), and a flat program has no runtime beneath it. The flat dialect has C++'s mechanism (§13.7) and it
+does: a word of the layer, `wf$exn`, holds the pending exception's address, 0 for none. An exception is its tag's address and its
+values' words, allocated and never freed. A throw sets the word and goes to the innermost handler of its own function by a jump, or
+returns; each call that may throw is followed by a test of the word. Which calls may is the module's graph's answer (a throw, or a
+call through a table or an import, reached), and nothing is tested in a script none of whose modules has a tag. A frame left so
+gives its count back, and the memory's window is read again before the handler. A tag is an object, so two of one signature differ
+and an imported one is its provider's. An exception that leaves an export is the harness's line `exn`, judged by
+`assert_exception`.
+
+**Pages of one byte**: a memory's sixth word is its page's logarithm, 16 or 0; size and grow count by it, accesses go by bytes as
+before, and an import of another page is of another type. **Limits** (CR11-W41): a memory or table whose first size is past the
+implementation's (1 GiB, 10,000,000 elements) lowers, and its instantiation traps. **Wide arithmetic**: add128 and sub128 with the
+carry a comparison, mul_wide by the layer's high half. **`module instance`** of a definition instantiates it.
+
+**Function types** (CR11-W42). A type's identity is its recursion group's text, hashed, and its place in the group: each member's
+finality, supertypes and shape, a reference into the group the member's place, any other the referred type's identity. So it is the
+same in every module and its making is linear in the types (W37's text wrote a referred signature out each time it was named). A
+signature of digits stays for a type alone in its group, final and without supertypes. A module may define any types, structs and
+arrays too; what is refused is a value of one. A function's record holds after its tail entry the keys of its type's supertypes,
+the farthest first: a call through a table by a final type compares the key alone, by another type also the key at that type's own
+depth among the callee's supertypes, one load whatever the depth. ref.test, ref.cast, br_on_cast and br_on_cast_fail work the same
+way on references to functions, and on extern and exn, whose tests are of null alone. An import takes a function of a subtype, and a
+constant global one of a subtype; the function keeps its own type.
+
+**The census** (`--census`): 2,650 modules (an instance of a definition is one now), 2,508 lowered (8,761 functions; before, 1,932
+and 6,808), 142 refused, 0 thrown.
+
+**What is left** (nothing built; sizes estimated):
+
+| Class | Modules | Why, and what it would take |
+|---|---|---|
+| gc | 107 | A value of a struct, an array, i31 or any, or an exact type: what W42 leaves. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed, W42's identities the classes; (2) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large |
+| atomics | 12 | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
+| import | 23 | 21 are `module definition`s importing what no module gives: read and validated, never linked. Two name a provider refused for gc. Nothing |
+
+**Judged.** Evaluator, while building: the 66 SIMD scripts 24,942 verdicts, 48 of them different at first (trunc_sat's unsigned
+lanes read signed; a negated NaN), none in the three scripts after their fix; nine scripts of exceptions, eleven of pages, limits,
+wide arithmetic, instances and imports. Natively, amd64: 16 scripts, one or more of each kind of lane and imports.wast, 5,341
+verdicts equal, 0 different; the type scripts (type-rec, -subtyping, -equivalence, -canon, tag) 145 equal on each side, 0 different,
+1 refused. At the end (6806ce7ff) 114 scripts on both sides, those named here and wasm-flat-sample.txt's: 34,587 verdicts equal,
+0 different, 194 refused, every function native, 0 refused by the loader.
+Against wai, the three fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: all agree but four rows,
+simd#15 and 18, whose NaN is W19's here and the operand's there; exn#24, a message's words; and exn#40, a start function that
+throws, which wai reports as an exception and no trap.
+
+**After the review** (its F1 to F3): rows for eleven faults the two fixtures let pass, each now a mutant; five scripts more in
+wasm-flat-sample.txt (simd_bit_shift, simd_load_extend, wide-arithmetic, legacy/try_delegate and rethrow), 446 verdicts equal on
+both sides. An exception that leaves the start function makes the instantiation fail, a trap whose message is "uncaught exception"
+(before, the module's line said it threw, and no row could expect that). Where a script allows a class of NaNs, the judge takes
+either sign and any payload of the class from an exported function whose last instruction is a sign's (neg, abs, copysign), read
+from the module; before, it knew one row of simd_f64x2_arith.wast by its number.
+
+**Controls**: wasm-flat-simd.wast's 35 verdicts, wasm-flat-exn.wast's 43 and wasm-flat-types.wast's 31, on both sides, every
+function native, and twenty-four mutants more (nan-raw fails simd#15 and 18 besides its own):
+
+| Mutant | Rule | Fails |
+|---|---|---|
+| lane-order | an extracted or replaced lane counted from the top | simd#11 |
+| no-sat | saturation left out | simd#12, 13 |
+| swizzle-wrap | an index past the lanes taken modulo 16 | simd#14 |
+| unfused | relaxed_madd rounded twice | simd#18, 19 |
+| no-unwind | a call's exception not tested | exn#3 to 6, 8, 10, 12 to 14, 34 to 39 |
+| any-tag | a clause taking every exception | exn#4, 13, 38 |
+| stale-handler | the window not read again before a handler | exn#3 |
+| no-carry | add128 without its carry | exn#16 |
+| any-page | an imported memory's page not compared | exn#24 |
+| no-borrow | sub128 without its borrow | exn#28 |
+| half-signed | a signed high half not corrected for a negative second factor | exn#30, 31 |
+| wide-signed | mul_wide_u's high half made as the signed | exn#32 |
+| delegate-out | a delegate always leaving the function | exn#34, 35 |
+| rethrow-inner | rethrow taking the innermost handler's exception | exn#37 |
+| throws-inside | a function that calls another module's taken not to throw | exn#39 |
+| start-lost | an exception of the start function not tested | exn#40 |
+| shift-63 | a lane's shift count taken modulo 64 | simd#21 to 23 |
+| no-half | q15mulr without its rounding | simd#24 |
+| no-round | avgr without its rounding | simd#25 |
+| trunc-signed | trunc_sat's lanes all signed | simd#26, 27 |
+| load-signed | the extending loads all signed | simd#29, 31, 32 |
+| no-super | a type's supertypes not looked at | types#4, 5, 7, 13, 20, 22 to 24 |
+| no-place | the types of one recursion group alike | types#11, 27 |
+| cast-any | a cast that never fails | types#17, 18 |
+
+### 22.16 Decisions the third step adds (CR11-W38 to CR11-W42), not ruled: what is built carries the recommended option
+
+**CR11-W38: v128 on the flat dialect.**
+- (a) **Two halves in transit, lanes in frame memory, a scalar operation a lane**: the lowerings' form, nothing new in the
+  evaluator, the passes or either ISA; a lane operation costs about its lanes' count of scalar ones.
+- (b) Vector operations of the dialect, realised by SSE and NEON: what a program that uses SIMD for speed wants. LLVM's and MLIR's
+  vectors would use the same ones, so it is one decision for the three (800-vec-1's), not Wasm's.
+- *Recommended: (a) now, (b) when a measured program asks.*
+
+**CR11-W39: the relaxed operations.** (a) **wai's choices**, so the two paths agree and each result is one the standard allows.
+(b) The host's cheapest on each ISA: results that differ between machines. *Recommended: (a).*
+
+**CR11-W40: exceptions.**
+- (a) **C++'s pending word, tested after a call that may throw**: a load and a branch such a call; one mechanism for C++ and Wasm.
+- (b) An unwinder over the native frames with tables of handlers: no cost to a call that does not throw; the evaluator, both ISAs
+  and the arena's records must learn it. It would serve C++ too.
+- An exception's memory is not given back: an exnref may be held anywhere, and nothing counts it. A program that throws without
+  end grows. A count of references, or a buffer reused when no exnref is taken, would end that for the common case.
+- *Recommended: (a).*
+
+**CR11-W41: a size past the implementation's.** (a) **The module lowers and its instantiation traps**, as the standard lets an
+instantiation fail for want of resources. (b) Refused by name, as before: the module's other rows are lost with it.
+*Recommended: (a).*
+
+**CR11-W42: a function type's identity and its supertypes.** Replaces W37's text for every type that is not digits.
+- (a) **A hash of the recursion group, and the supertypes' keys in the function's record.** Modules need no common table of types;
+  two different groups are taken for one if 62 bits of SHA-256 agree.
+- (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types then.
+- *Recommended: (a).*
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
@@ -14563,6 +15280,186 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
 - (b) Unset once at the top of the run's function: one place, but a helper called alone (a control, a probe) would inherit.
 - *Recommended: (a).*
 
+### 23.13 CR11-O24 (b): the effects on the core's own delimited control, measured and built behind a switch (ocaml-fibers-o24-1222)
+
+Branch ocaml-fibers-o24-1222 from 710c62691, this host (arm64, stage 0, light runs, CPUs shared with other agents). CR11-O24
+(a) (§23.9) left OCaml's fibers oi's: perform and the externals oi's primitives, runstack, resume and reperform oi's native
+closures, a fiber a goroutine handed over by unbuffered channels under oi's lock. (b) puts them on the core's delimited
+control. This section is the measurement (b) waited on, the design, and what is built behind `CORE_OCAML_FIBERS`.
+
+**The programs** (test/core/kernel/ocaml_o24.ml, its Lambda by the native typer `ocaml_o24.ae`, oi's output at the sample's
+sizes `ocaml_o24.out`): `CASE N` runs one case, no argument every case at the sample's size.
+
+| case | what it does |
+|---|---|
+| gen | a generator via effects: an iterator turned into a pull function, each next a resume of the stored continuation (not in tail position) |
+| deep | 100 nested handlers, N performs from the innermost handled by the outermost (99 reperforms and a 100-fiber resume each) |
+| shallow | Effect.Shallow: continue_with a fresh handler at each of N performs |
+| tight | perform and continue in a tight loop: one deep handler, continue in tail position |
+| disc | N handlers each entered, performed to and discontinued with an exception the body catches |
+| twice | N continuations each resumed twice: the second Continuation_already_resumed |
+| unhandled | N effects performed with no handler (Effect.Unhandled), and N through a handler that does not match (a reperform to the top) |
+| live | N generators each suspended at once, all alive together, then each resumed to its end |
+
+**The configurations**: **oi** (oi's driver alone, 710c62691's build), **(a)** (the program's unit and the stdlib's 71 on the
+evaluator, CR11-O24 (a) as built), **(b)** (the same units, `CORE_OCAML_FIBERS=core`: the prototype below). Each the least
+of 5 wall times, interleaved (run r of every case and configuration before run r+1 of any), 11:38:50Z-11:42:31Z, the host's
+1-minute load 7.9-10.2, GOMAXPROCS 4, an 8 GiB address-space limit, GOMEMLIMIT 6GiB; CPU the user and system time of that
+run; RSS the least of the 5 maximum resident sets; allocation Go's TotalAlloc at exit (a measurement build's hook:
+`tools/oneshot/o24.sh build a` at 710c62691, `build b` at the switch's commit, then `units`, `measure` and `summary`). A case's time a operation is its best less `gen 0`'s (each configuration's
+start: oi 0.04 s, (a) and (b) 0.09 s, the 71 units loaded) over N. Every run's output was the same in the three
+configurations, status 0, no unit left to oi.
+
+| case, N | oi | (a) | (b) | (b) against (a), a operation | (b) against oi, a operation |
+|---|---|---|---|---|---|
+| gen, 10^6 yields | 1.70 s (1.66 µs a yield) | 1.91 s (1.82 µs) | **1.40 s (1.31 µs)** | 1.39x | 1.27x |
+| deep, 10^5 performs through 100 handlers | 8.35 s (83 µs a perform) | 7.97 s (79 µs) | **5.59 s (55 µs)** | 1.43x | 1.51x |
+| shallow, 10^5 | 0.19 s (1.5 µs) | 0.25 s (1.6 µs) | **0.21 s (1.2 µs)** | 1.33x | 1.25x |
+| tight, 10^6 | 1.19 s (1.15 µs) | 1.29 s (1.20 µs) | **0.94 s (0.85 µs)** | 1.41x | 1.35x |
+| disc, 10^5 | 0.45 s (4.1 µs) | 0.50 s (4.1 µs) | **0.33 s (2.4 µs)** | 1.71x | 1.71x |
+| twice, 10^5 | 0.51 s (4.7 µs) | 0.60 s (5.1 µs) | **0.32 s (2.3 µs)** | 2.22x | 2.04x |
+| unhandled, 10^5 (2 a turn) | 0.55 s (5.1 µs) | 0.60 s (5.1 µs) | **0.44 s (3.5 µs)** | 1.46x | 1.46x |
+| live, 10^5 fibers | 0.75 s, 999 MB | 0.82 s, 978 MB | **0.71 s, 980 MB** | 1.18x a turn | 1.15x |
+
+The medians keep the order (gen 1.86 / 2.00 / 1.84 s, deep 10.0 / 8.99 / 7.14 s, tight 1.33 / 1.43 / 1.09 s, twice
+0.55 / 0.64 / 0.37 s). **Allocation** is the interpreter's, not the fibers': a yield allocates 2,151 B on oi, 2,183 B on (a),
+2,151 B on (b) (gen), a perform through 100 handlers 99.7 KB, 102.9 KB and 99.7 KB; the switch itself allocates nothing
+either way beyond a message (oi's channel messages are values, (b)'s one small struct a switch). **Memory a live fiber** is
+a Go stack either way (a goroutine's, or the coroutine's goroutine under iter.Pull): ~9.7 KB on oi ((999 - 33) MB /
+10^5), ~9.2 KB on (b) ((980 - 65) MB / 10^5); RSS at the other cases is the start's plus a few MB. **The CPU** beside the wall time: oi's
+hand-off wakes another P (gen 1.88 s of CPU in 1.70 s), (b)'s coroutine switch does not hand over a P (1.60 s in 1.40 s, the
+rest the collector's). So (b) is faster at every case, 1.18x to 2.2x against (a), never larger, and its outputs are oi's: the
+numbers support it.
+
+**§19.3's route.** The evaluator over oi's machine runs on the Go stack: oi's nodes are Go closures calling one another, a
+frame of OCaml's a Go frame, as compiled code's are. It has no heap frames to copy, so the heap route (the evaluator's one-shot
+route since queue 735, si's frames) is not open to it; the route is **iter.Pull's** (704-1 (a), the user 2026-12-18: the
+compiled route; 868's decision 4, mc-scheme-1222's §32: iter.Pull when a crop's captures are all `:one`, which OCaml's
+are). So (b) is the compiled route's model running in an evaluator, as `managedrun --one-shot coro` is for the managed
+dialect (§19.8), and needs no runtime patch.
+
+**The design** (go/arbace/coreocaml/fx.ae; the switch read in twin.ae's init). A stack is a prompt of OCaml's tag whose
+handlers are the stack's three:
+
+| OCaml's | the core's delimited control | fx.ae |
+|---|---|---|
+| `caml_alloc_stack hval hexn heff` | a prompt not yet entered, its handler regions the three closures | a `fiber`: the handlers, then its worker, its thread, its parent |
+| `%runstack s f a` | `dc.prompt` (the stack's), its region `f a`; the region's value to retc, its exception to exnc, an abort carrying an effect to effc with `%k` and the fiber | the region a job on a pooled worker (an `iter.Pull` coroutine, at most 64 kept, as coremanaged's coro.ae), run on the fiber's own `oi.Thread` (its backtrace slots, depth and tail-call registers, as oi's fiber has); the region's message dispatched in the resumer's thread as a tail call (`TwinTail`) |
+| `%perform e` | `dc.capture {:shots :one}` to the nearest prompt, its region a `dc.abort` carrying `e` and `%k` (§19.3's suspend), then the value sent applied | the region yields `(effect e k)` to the resumer; `k` a block of Cont_tag `[fiber; fiber]` (oi's shape); on resume, `f arg` applied at the perform |
+| `%resume s f a`, `continue`, `discontinue` | `dc.resume` under the stack's prompt again, `f a` the value sent (continue's identity, discontinue's raise) | the fiber's worker driven by `next`, the resumer the fiber's new parent |
+| `%reperform e k last` | `dc.abort` to the next prompt out carrying `e` and a continuation that resumes that prompt's region and then `k` (CR7-C3's composition) | the parent fiber's region yields `(effect e k2)`, k2 its own; resumed, it tail-resumes `k` with what it was sent; with no prompt out, `k` resumed with Effect.Unhandled raised at its perform |
+| `caml_continuation_use_noexc`, `..._and_update_handler_noexc` | the one-shot take (`:shots :one`'s linearity at run time) | oi's `ContinuationUse` (the block emptied), the handlers updated for Shallow's continue_with |
+| `caml_get_continuation_callstack` | the slots in flight on the continuation's fibers | the fibers' threads' slots, innermost first (oi's rule, queue 384; `oi.CallstackIds`) |
+
+**The rules on the core, a second implementation beside oi's.** One shot: the take empties the continuation; a resume of
+an emptied one, or of a stack whose region ended, raises Effect.Continuation_already_resumed (oi raises it by name too:
+`RaiseNamed`). Unhandled: a perform on a thread running no core fiber raises Effect.Unhandled with the effect; a reperform
+with no prompt out resumes the performer with it raised (oi's `reperformN`). A callback from C (oi's `ApplyCallback`, the
+managed boundary's §36.6) runs on no handler: the thread's core fiber (`Thread.Twin`, oi's one new field) is hidden as oi's
+own fiber is, so an effect performed in it whose handler is outside is Unhandled where it is performed. A thread's root
+(`oi.Root`, the boundary's thread check, §36.8) follows a core fiber to the thread that ran it last, as it follows oi's.
+**Kept equal by a judge against oi** (`bin/core-kernel ocaml-o24-sample`, step 3): the o24 sample and the effects program
+(ocaml_run_fx) run three ways, oi alone, the evaluator on oi's fibers, the evaluator on the core's, each equal to oi's
+output, stdout and stderr apart, no unit left to oi; with controls that must fail: a continuation resumed twice let through,
+a perform with no handler returning, and the callback rule off (duo's effect through Scheme, §36.9).
+
+**What changes, what stays oi's.** The lowering is unchanged in (b) as built (CR11-O29 (a) below): the effects stay
+`core.call-indirect {:via :prim}` of `["ocaml" NAME]`, and the evaluator gives the names the core's meaning when the switch
+is on. What stays oi's: the values (the continuation's block, the stack an opaque value), the exceptions Effect.Unhandled and
+Continuation_already_resumed (by their registered names), the threads (each fiber an `oi.Thread`), the domains and the
+interpreter's lock (a coroutine switch keeps it held: no lock is given up at a switch, where oi's hand-off gives it up and
+takes it again), and a unit left to oi, whose effects would be oi's: a core fiber and an oi fiber do not see each other's
+handlers, which is sound only because such a run is refused: by the judge (CR11-O23 (a)), and under the switch by the run
+itself, which ends at that unit by name (§23.14's guard). Not built: a suspended continuation
+never resumed keeps its coroutine (oi's keeps its goroutine); releasing it when the continuation is collected
+(`runtime.AddCleanup`, §19.3's compiled route) is the compiled route's.
+
+**As built and judged** (this host, the units lowered afresh, every run under heavy-lock with an 8 GiB address-space
+limit). `bin/core-kernel ocaml-o24-sample` (bin/lib/core/ocaml-o24; twin.ae writes `fibers core` first in a run's log when
+the switch is on, so a core row whose log lacks it fails):
+
+| run | result |
+|---|---|
+| `ocaml-o24-sample` (12:29:06Z) | o24 and fx each on oi's fibers and on the core's: oi's stdout and stderr, status 0, 23 units on the evaluator, none on oi; the 4 controls found: one-shot (status 125, `go panic: ... nil pointer` at the second resume, `twice`'s line gone), unhandled (`unhandled 100 ...` changed), bogus-switch (status 125, `CORE_OCAML_FIBERS=bogus: core or oi`), one-shot-on-oi (equal: the mutant reaches the core's fibers alone); 0 failed |
+| the same judge over 710c62691's driver (`CORE_OCAML_EXE`, failing first, 12:32:33Z) | 3 failed: o24 and fx on the core's fibers (`no 'fibers core' line: the switch did not reach the run`), bogus-switch (status 0, not refused) |
+| `ocaml-o24-sample duo` (12:35:53Z) | the rows again, then duo (§36.9) with `CORE_OCAML_FIBERS=core`: every case held, every control refused (20 ok lines; its `ml_ask_through` an effect performed in Scheme's callback, Effect.Unhandled where performed); the callback control (`CORE_OCAML_FX_CONTROL=callback`, the core's fiber left visible in the callback) found: `FAIL duo core: status 255 ... < unhandled` |
+| `bound-sample duo` on oi's fibers (the default, after it) | every case held, every control refused (oi's ApplyCallback and Root changed: Twin hidden, followed) |
+| `ocaml-run-sample` (12:37:03Z-12:37:40Z) | 3 programs, 13 controls, 0 failed; speed 1.07x (oi's fibers, the default) |
+| §23.14's guard over the merge's own builds (main's a8bec7934 merged at 0aa4adfbd; its driver and ocaml_o24.ae compiled without the guard, `CORE_OCAML_EXE`, `O24_MC_EXE`; failing first, 12:47:54Z) | 2 failed: left-to-oi not refused (status 2, `Fatal error: exception Stdlib.Effect.Unhandled(Ocaml_o24.Yield(1))`: the unit's perform on oi's fibers, its handler on the core's), compiled not refused (status 0, the switch ignored); every other row as before |
+| at 45586cdcb (the guard): `ocaml-o24-sample duo` (12:48:24Z-13:01:16Z), `ocaml-run-sample` (-13:01:40Z), run-judging-test (-13:02:03Z), core-kernel-help-test | every row and control as above; left-to-oi and compiled refused by name, status 125, and each let through by the mutant `mixed` (status 2 and 0); compiled o24 without the switch ocaml_o24.out's; duo on the core's fibers and its callback control held; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-fibers-env and main's hs-aot-fn); core-kernel-help-test ok |
+| the review's round over 352fd08ef's driver (`CORE_OCAML_EXE`, failing first, 13:24:49Z) | 4 failed: unh on oi's fibers and on the core's (`Raised by primitive operation at unknown location`; the core's also without the perform's frame), bt on the core's (`Called from Backtrace_effects ... line 41` and the continuation's `line 20` gone), compiled o24 (the old program's build, without `stale`); run-judging-test over 352fd08ef's bin/lib/core (13:24:55Z): `FAIL ocaml-row-class: a guarded run gave absent`; the narrowed one-shot mutant on the old o24 program (without `stale`): equal to oi's, not found |
+| at c08e0b4fc (the round's fixes): `ocaml-o24-sample duo` (13:30:31Z-13:32:51Z), `ocaml-run-sample` (-13:33:32Z), run-judging-test (-13:34:18Z) | 0 failed: o24, fx, unh and bt equal three ways (bt the test's .reference, status 2); callstack-stop and perform-call found, one-shot found as a wrong answer (`stale ... k1 100 already resumed` changed); the earlier controls and the guard's as before; duo's core mode held, its callback control found; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-row-class's two new checks among it) |
+
+The default stays oi's (CR11-O29 (a)): the switch flips when the main host's 36 effects programs (§23.9's set) run equal
+both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record (ocaml-run's `ocaml_one`
+passes a caller's CORE_OCAML_FIBERS to the evaluator's side alone, every other CORE_OCAML_* still unset: run-judging-test's
+ocaml-fibers-env case, failing on 710c62691's ocaml-run, where the switch never reached a run, and on a mutant that gives it
+to the reference's side too).
+
+### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
+
+The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), so it is CR11-O29.
+
+**DECISION CR11-O29: OCaml's effects on the core's own delimited control** (CR11-O24 (b)).
+- (a) **The evaluator's own fibers on iter.Pull's coroutines, carried by the primitives' names (the lowering unchanged),
+  behind `CORE_OCAML_FIBERS=core|oi`; oi's the default until the judge passes on the main host's 36 effects programs (§23.9)
+  both ways, then the core's**: 1.2x to 2.2x faster than (a) of CR11-O24 on the o24 cases, the same memory, a second
+  implementation of the one-shot and Unhandled rules held equal to oi's by the o24 judge.
+- (b) The same fibers, the lowering writing the effects as `dc.*` operations (runstack a `dc.prompt` whose operands are the
+  stack, the function and its argument, perform a `dc.capture {:shots :one}` whose region is a `dc.abort` carrying the effect
+  and `%k`, resume a `dc.resume` after the take): the unit says what the evaluator does, but control.edn's `dc.prompt` takes a
+  stack's three handlers as operands (an attribute added, `dc`'s version moved), and the lowering of Stdlib__Effect and of
+  duo.ml changes for no run-time difference. The form the compiled OCaml will need; worth it then.
+- (c) CR11-O24 (a) stays: oi's fibers, no second implementation to keep equal, and the evaluator 1.2x-2.2x slower at effects
+  than it could be.
+- *Recommended: (a)*, and (b) when OCaml's units are compiled ahead of time (the compiled route takes the operations, not the
+  names).
+
+*Against mc-ocaml-1222 (§32 on main since this branch's base, DECISION MC-10 (a)):* the compiled units call oi's effects'
+primitives, oi's fibers. A run that mixes compiled units and units on the evaluator under `CORE_OCAML_FIBERS=core` would put
+two fiber machines in one program, an effect of one unseen by the handlers of the other (as a unit left to oi, refused by
+CR11-O23 (a)); so until MC-10 and CR11-O29 meet at (b) (one lowering to `dc.*`, one route: 32.5's coroutines compiled, fx.ae
+evaluated), the switch is for runs on the evaluator alone, and a driver that links compiled units should refuse it by name.
+
+*The guard, as built (after main's a8bec7934 merged).* fx.ae's `fibersAlone` ends a run under `CORE_OCAML_FIBERS=core` that is
+not on the evaluator alone, status 125, its stderr `coreocaml: CORE_OCAML_FIBERS=core: WHAT, whose effects are oi's fibers': the
+core's fibers are for runs on the evaluator alone`, where WHAT is
+- `a program of compiled units`: compiled.ae's `Main`, before anything runs (MC-10 (a)'s programs call oi's primitives);
+- `unit NAME left to oi`: twin.ae's `compile` (oi.TwinCompile) when it leaves a unit to oi's compiler (not listed, refused by
+  the lowering or the evaluator, unread), after its `oi NAME ...` log line.
+
+A run with no `CORE_OCAML_UNITS` is not refused: the evaluator taken directly (tools/boundrun's duo calls `coreocaml.Load`, §36)
+is on the evaluator alone with no list, and a driver with neither list nor compiled units never reaches the effects' names.
+Judged by `ocaml-o24-sample`'s rows `left-to-oi` (o24's row, its unit left out of the list) and `compiled` (ocaml_o24.ae
+compiled by bin/lib/core/managed-ocaml, its run without the switch ocaml_o24.out's first), each refused by name, and each let
+through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both failing first on the merge's own builds (below).
+
+*The non-author review's round (at 352fd08ef: equal on every semantic probe; four findings).*
+- **F1, `Printexc.get_callstack` in a core fiber:** oi's caml_get_current_callstack (go/arbace/oi/ext_sys.ae) followed only oi's
+  fibers' parents; it now follows a core fiber's thread to the thread that ran it last (`Thread.Twin`'s `TwinParent`, `oi.Root`'s
+  chain).
+- **F2, a continuation's callstack at its perform:** only runstack, resume and reperform are applied as oi's compiler applies
+  them (`effectCall`, oi.EffectFn's three); perform and the four externals are primitives (`leafOp`, leafWith over an
+  implementation given: fx.ae's `fxOp` in place of oi's PrimOp), their event's slot in flight at the suspension, as oi's. With it,
+  an external's and an effects' primitive's event is a primitive's (load.ae's `primKind`): Effect.Unhandled raised at a perform is
+  "Raised by primitive operation at" the perform, where the evaluator, on oi's fibers too, gave "at unknown location" and the
+  perform as a caller.
+- **The judge's rows for both:** `bt`, OCaml's testsuite/tests/backtrace/backtrace_effects.ml from the pinned corpus typed with
+  `--debug` and run with `OCAMLRUNPARAM=b=1` (the judge's runs take a row's OCAMLRUNPARAM, every other one unset), its .reference
+  and status 2 three ways; `unh`, test/core/kernel/ocaml_o24_unhandled.ml (Unhandled at the top, through a handler, uncaught), its
+  .out. Controls `callstack-stop` (oi.TwinCallstackStop, F1's walk stopped) and `perform-call` (perform as effectCall, F2), each
+  found.
+- **F3, the flip's class of a guarded row:** ocaml-run's `ocaml_row_class` classes a run whose log begins `fibers core`, has `oi`
+  lines and no `oi UNIT` line `lib-CLASS`, "refused under CORE_OCAML_FIBERS=core before its unit loaded (status 125)" (main's
+  choice of the review's first option); run-judging-test's ocaml-row-class case holds it, and the same log without the switch's
+  line still `absent`.
+- **F4, the one-shot judge:** ocaml_o24.ml's `stale` case (the first continuation resumed again while its fiber waits at its
+  second perform: Continuation_already_resumed by the take's rule alone), and the `one-shot` control narrowed to the take (a stack
+  whose region ended still refused): found as a wrong answer, where the old control was found only as a crash.
+- **Not done:** a line when the switch is set and the run is on oi's fibers alone. coreocaml's init in a driver with no units list cannot
+  tell whether the run will take the evaluator (boundrun's duo in its core mode) or not (its composed mode, its fallback
+  controls), and a line on stderr would break duo.expect's composed mode under the switch. The judge's duo line now names its core mode alone as the core's.
+
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
@@ -15143,7 +16040,7 @@ again with the platform (s11).
 | unread: the native read sends it to javac | 31 | every one a row of the native read's record that is not a pass (check-nread.edn) |
 | frames: the core's stack frames (CR9b-42) | 13 | |
 | reads its class files (harness) | 11 | |
-| core recursion depth (CR9b-44) | 1 | t04614 (H1, §24.15) |
+| core recursion depth (CR9b-44) | 1 | t04614 (H1, §24.15): ruled (b), the class corejrt.ae's alone; the twin's own counter at interp's 10000 (§24.20), its run the main host's |
 | core-refused | **0** | |
 | **total** | **3360** | |
 
@@ -15201,7 +16098,7 @@ namespaces):
 4. Then check-core.edn's rows for the whole set and a class for each non-pass the twin keeps (CR9b-43).
 5. jrt's frames for the Java units' (CR9b-42), a Go change and a build.
 6. Review 776's (§24.15): p776's probes (Deep2, Deep3, DeepShape) and t04614 at `core` on the twin and on corejrt.ae
-   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 when the user rules it; test/java/core-read-test.bash and
+   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 (ruled (b) since, §24.20); test/java/core-read-test.bash and
    test/core/java-whole/classes-test.bash, neither a gate step yet (bin/gate-tests' list and steps.edn are the main host's).
 
 ### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
@@ -16262,6 +17159,37 @@ $PWD --load files $p p776.NAME`):
 3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
    its frames (CR9b-47: the twin keeps the seed's frames) fail it.
 
+**The mutant, and DeepAgain made to catch it** (branch corejrt-depth-1222 from a8bec7934; this host: arm64, no build).
+- *The entries, again after CR9b-1 (b)* (9952b8916, the kernel making its classes from unit.java's declarations): every Java
+  region the twin loads is a `jfn` (`javaFn`), and a `jfn` runs only through `jfn.invoke`: a method's body (a Meth of a class
+  arbace.kernel.javaklass makes, or interp's for a kind it does not, its body `entry-fn` of the unit's `:fns`) is a
+  Compiler$AOTFn over a `jentry`; a lambda's class (javaklass's `lambda-klass`) calls the region of its `lambda$m$N` the same
+  way; a closure made by `obj.closure :iface` (`stJClosure`) is a Compiler$AOTRestFn over a `jlam`. Virtual and interface
+  dispatch, constructors, `<clinit>`, Method.invoke and a jrt callback into Java (a Comparator, a Runnable's run on a new
+  thread) all reach a Meth and so one of these. The other `.run`s of java.ae and run.ae run a block inside a frame already
+  made (a loop, a try, a switch), not a call; fn.ae's two run a Clojure unit's function, which interp's Rt/MAX_DEPTH does not
+  count either (the evaluator's `Evaluator/MAX_DEPTH` does, on corejrt.ae). No entry is left uncounted.
+- *The mutant* (test/core/kernel/java_probes/p776/DeepAgain.mutant.patch): `jfn.invoke`'s `(defer (.leave th))` dropped and
+  `(.leave (javaThread))` put after the body's run, so a call the body leaves by a throw keeps its depth (the decrement missed
+  on the thrown path, the only path a deferred `leave` covers that the straight one does not). Checked here: the patch
+  applies, the mutated package prints (`bin/repr-go print --layout lines --no-line-directives`) and the pinned gofmt parses it.
+- *DeepAgain was blind to it.* Under `java-depth` the mutant leaves the 98 frames of the first overflow counted (main's
+  depth 99 after the first `depthOf`), so the second `depthOf`'s `probe(0)` throws before its first frame; `max`, static,
+  still held the first overflow's 97, and the mutant printed "first 97 second 97 third 97" like the rule. Deep2 and Deep3
+  are blind too (Deep2's thread starts at 0; Deep3's `rec3(0)` throws at once, "locals max" the 98 `rec` left). DeepAgain's
+  `depthOf` now sets `max = -1` first (the .java and its hand-written forms, lines renumbered): the rule still prints 97
+  three times, the mutant "first 97 second -1 third -1". Its records are unchanged, rerun here on stage 0 (q620's): interp
+  (`ARBACE_PATH=$p`, as java-check's interp level) "first 9997 second 9997 third 9997", 12:43:36–12:43:37 UTC, status 0;
+  `core` (`--core`, corejrt.ae) "first 1424 second 1424 third 1424", 12:43:07–12:43:10 UTC, status 0. With no control the
+  mutant's output cannot be told here: the first overflow (the evaluator's, near Java depth 5000 by the reading above) leaks
+  about 5000, and the second meets the twin's 10000 near where the evaluator's would answer anyway; `java-depth` is the
+  control whose output is exact. corejrt.ae (`ARBACE_CORE_TWIN=off`) does not run the twin's `invoke`: its outputs do not move.
+- *The main host's mutant run*, after the runs above and in the same checkout: `git apply
+  test/core/kernel/java_probes/p776/DeepAgain.mutant.patch && bin/core-kernel corejrt-build` (the key moves: a rebuild of the
+  twin's package on a warm cache), DeepAgain under `ARBACE_CORE_CONTROL=java-depth` with the command above: "first 97 second
+  -1 third -1" (a fail of the rule's "first 97 second 97 third 97"); then `git apply -R` the same patch and `bin/core-kernel
+  corejrt-build` again (the key back, a rebuild), DeepAgain under `java-depth` once more: "first 97 second 97 third 97".
+
 ### 24.21 The lowering's last refusals (A10: `fi-adapter`, `var-deref`, `var-invoke`; branch core-lower-last-1222 from 7b02b0896; this host: arm64, stage 0, no build)
 
 No test of java-check's 3360 reaches these kinds (§24.13's census), so each was asked first whether any source reaches it.
@@ -16466,6 +17394,245 @@ compilation name each other before any is defined, and a mixed set would need ea
 2. The 428 at `core` with the own classes: the verdicts of test/java/check-core.edn; a census with no `[:klass ...]` key.
 3. `bin/core-kernel java-klass judge` and `controls` on the gate's executable, whose host has `permits`: no difference (t03218's
    Shape is sealed), its last line without "permits not compared", and `ok klass:permits`.
+
+### 24.26 Java compiled from the core, in j2g's place: the design (CR9b-15 (a); branch cr9b-emit-1222 from 1fb782cb8; this host: amd64, stage 0, no build)
+
+The step CR9b-15 (a) names: `unit.java` → Go forms, written by an emitter of the core's own (`arbace.kernel.javaemit`), where j2g
+translates the analyzer's nodes. The brief 706 §3 sets it after the evaluator's records hold (the 428 tests on the twin); that
+order is the brief's recommendation, not a ruling, and is kept here: this section and its pilot are written now, and nothing of
+them merges before those records. Written before the code; §24.27 is the as-built.
+
+**What j2g decides that the core already decided.** The lowering (§24.2 to §24.21) has fixed each of these in the unit's text, and
+the emitter reads it there and decides nothing:
+
+| j2g | in the unit |
+|---|---|
+| the member called and how (`:kind`, `:owner`, accessors, private, super, bridges) | `obj.call`'s `:member`, `:desc`, `:dispatch` |
+| conversions, boxing, unboxing, constants converted | `num.conv` (`:from`, `:ty`, `:sat`), calls of `valueOf` and `xxxValue`, `core.const`'s `:type` |
+| the order of operands (`operands`' temporaries, `effects?`, `reads-state?`) | the operations' order: each has its result |
+| null checks a language rule asks for (an outer instance, a bound reference, a string switch) | a call of `Objects.requireNonNull`; `hashCode` or `name` called on the selector |
+| assignment as a value, compound assignment, increments | `place.get`, `num.int`, `place.set` |
+| captured values, `this$0` paths, a constructor's implicit parameters | `obj.get` of `C/val$x`, `C/this$0`; `obj.set` on the new object before its `<init>` |
+| the prologue, the super call, the initializers, a record's fields, `<clinit>`'s order | one region a method, the operations in order |
+| division by zero, shifts' masks, exact arithmetic | `:div-zero`, `:mask`, `:overflow` |
+| derived bodies: bridges, record members, `values`, `valueOf` | regions as any method's |
+
+**What the emitter must still decide.** Go types and names; which Go representation a value has (a leaf's pointer, a class
+interface, `any`) and the conversions between them (`Up_`, `.Ref`, `As`), so the static Java type of every value, which the unit
+does not write (below); devirtualisation (a pointer's method, `Impl_` on `Self_`, a function for an interface's default); NN where
+Go's own nil check does not stand for Java's; layouts; an allocation and its constructor as `C_New_`; the class initialization
+guard at a static access and a static method's entry; exceptions as a function literal with `defer` and results, a jump out of one
+as a control code; labels, `break` and `continue`, never a goto; the pools of literals.
+
+**What is shared while j2g lives.** The declarations (`arbace.j2g.decls`' structs, interfaces, dispatch methods, object protocol,
+member tables), the world and the names (`model`, `names`, `jrt`), and `arbace.j2g.code`'s builders of one operation's Go form
+(`expr` of a node whose operands are already translated, `:arbace.j2g.code/go`): the emitter gives them the operation's operands
+as values and the member as the unit names it. Shared as CLJE-4 shares Clojure's, by their vars; nothing of `arbace/j2g` is
+edited (dh3a-1222 owns it). Not shared: everything that walks a node: contexts, temporaries, control flow, `try`, switches,
+patterns, lambdas' bodies, constructors' calls. The emitter never makes a Java node of a control operation: that would be CR9b-15
+(b), core → Java forms → j2g, the option the brief does not recommend.
+
+**Static types.** One pass over a region's text before emitting it: a parameter's type from the method's descriptor and class, a
+call's and a field's from `:desc`, a cast's and a new object's from `:class`, an element's from its array's, a number's from `:ty`; a
+merge (an `scf.if`'s, a loop's or a block's result, a loop's parameter, a place) is the least upper bound of what reaches it
+(`arbace.classes.env/lub`), to a fixpoint. A local's *declared* type is not in the unit when no assignment follows it: the value has
+its own type and is converted where it is used. This is sound (the use names the type it wants) and is a difference from j2g, which
+converts at the declaration; the normal form accounts for it (N5).
+
+**Shapes.** The lowering spells some Java constructs in smaller operations, and j2g's Go form for them is the better one. The emitter
+recognises, by the operations alone: `and`, `or` and `not` in an `scf.if` of constants or of its own test; the concatenation chain
+of `StringBuilder` (one `Concat`); `String.intern` of a constant (a pooled literal); the loop of a for-each; the chain of
+`String.equals` under a string switch (buckets by hash) and of `Enum.name` (the ordinal); `scf.if` on an `scf.if` of constants (a pattern's
+test: its arms threaded, no flag). A shape not recognised is emitted as its operations are, which is right and slower, and is counted.
+What is not built is refused by name, the method then j2g's own in the census and never in silence.
+
+**The judge** (`arbace.kernel.javaemit-check`), by day, on stage 0, nothing built: a package's classes analyzed once, lowered once
+to its units, the units' text read back; a world of the compilation's classes and the classes they name (`T`; jrt's hand-written ones
+from its scan); then for each method, constructor and `<clinit>` with a body j2g's own Go forms (`arbace.j2g.decls` on the very nodes the
+lowering read) beside the emitter's, each in the normal form, compared step by step: the first difference is named with both
+sides. A class is **equal** when all its bodies are, **different** by the class of its first difference, or **refused** by the emitter's
+reason. Both sides see one world, so a name that depends on the closed world (a leaf or not) is the same guess on both; what a whole
+program's world changes is the build's to show (Owed).
+
+The normal form is a list of steps in Go's order of evaluation. A step is what has an effect, can panic or reads state: a call, a
+read or write of a field, an element or a static, an integer division, a panic, a jump; a control form holds its branches' steps.
+What each of the two sides may write differently, and why it is the same program:
+
+- **N1, names.** A local, a temporary and a label is its number in order of appearance; a pooled literal is its string.
+- **N2, nesting.** A pure expression stands where it is used; a call's result is its step's number, nested in j2g's form or bound
+  to a temporary in the emitter's. The *order* of the steps is compared, never normalised.
+- **N3, numbers.** A constant converted is the constant of its type; `!=` is `not` of `==`.
+- **N4, unused.** A pure value nothing uses, and `_ = x`, are no steps.
+- **N5, representation.** The nil-preserving conversion of a pointer to an interface (`Up_`, `.Ref`, `conv any`) is its operand: gc
+  itself refuses a wrong one, and it has no effect. NN of a value the steps show not null (a new object, a literal, `this`, a result of
+  NN) is its operand. NN of anything else is a step, so that a lost null check is a difference.
+- **N6, captured values.** `this$0` and `val$x` read from the object under construction are the constructor's parameters.
+
+Nothing else is normalised: a dispatch by `Impl_` against a method, a conversion's width, an initialization guard are differences.
+A difference that is right on both sides gets a class with its reason in §24.27, not a rule of the normal form.
+
+**Controls**, each a deliberate fault of the emitter (`ARBACE_CORE_CONTROL=emit:WHAT`) the judge must name: `null-check` (an NN
+dropped), `devirtualise` (a virtual call made the class's own `Impl_`), `widen` (an int widened to long as unsigned), `clinit` (a static access's
+initialization guard dropped); then one for each shape as it is built.
+
+**The order after the pilot** (706 §3): the tests' classes, `arbace/lang`'s leaves first, `jdk/forms`' leaves first; then free to differ
+once java-compiled holds per test; j2g retires when java-compiled, `bin/arbace-go --fixpoint` and suite-aot-essential hold with the
+emitter. Each of these builds or runs a corpus: Owed, by night.
+
+**Decisions CR9b-56 to CR9b-60, not ruled: what is built carries the recommended option.**
+
+- **CR9b-56, what the emitter writes.** (a) The bodies (methods, constructors, initializers, lambdas), the declarations staying
+  `arbace.j2g.decls`' while j2g lives; (b) every form of a class from the start. Evidence: a class's declarations hold no Java code and
+  read the closed world alone; a second copy would be judged equal by construction. Recommended (a).
+- **CR9b-57, an operation's Go form.** (a) `arbace.j2g.code`'s builders on translated operands; (b) builders of the emitter's own.
+  Evidence: CLJE-4; the builders hold some 60 recorded cases of jrt's hand-written classes. Recommended (a) until j2g retires.
+- **CR9b-58, the judge's measure.** (a) The normal form above; (b) Go's text byte for byte, as the brief's words have it.
+  Evidence: the unit has no temporaries and no Java nesting, so equal text would ask the emitter to guess j2g's `simple?`. Recommended
+  (a): stricter than running the tests, and what it forgives is written in six rules.
+- **CR9b-59, static types.** (a) Inferred by the emitter; (b) a `:java-type` attribute on places, merges and locals in `unit.java`.
+  Evidence: the pilot's count of merges whose bound is not the analyzer's type. Recommended (a), with (b) for what the pilot shows
+  cannot be inferred.
+- **CR9b-60, shapes.** (a) Recognised by the emitter; (b) kept by the lowering as Java operations of the unit. Evidence: CLJE-5; an
+  operation of its own would have to be known by every reader of the core. Recommended (a).
+
+### 24.27 As built (branch cr9b-emit-1222, 2026-12-22; stage 0, and one small program compiled)
+
+- `arbace.kernel.javaemit`: a region of a `unit.java`, read back from its text, as Go forms: methods, constructors, `<clinit>`,
+  lambdas, serializable lambdas; its docstring says how.
+- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge.
+- `arbace.kernel.javaemit-j2g`: j2g's own run with the emitter's bodies. `J2G_SOURCES="arbace.classes.analyze
+  arbace.kernel.javaemit-j2g" J2G_CORE=all bin/j2g ...` (or a list of binary-name prefixes): the declarations, the reach, the
+  files and the pools are j2g's, each reached body of a chosen class is lowered from the analysis j2g loaded
+  (`arbace.kernel.java/lower-nest`, a unit a nest, read back) and emitted. A body refused is j2g's own, printed by name and
+  counted; `J2G_CORE_STRICT=1` makes it an error. `java-emit world` compares two runs over one small world without a JDK:
+  the same files and forms, functions' bodies alone different, no function asking for what the world lacks where j2g's does not.
+
+**The census.** On the probes' packages and the 8 jls programs: 333 bodies, 297 equal, 13 equal but for a named order, 21 derived
+(a record's `equals`, `hashCode`, `toString`, which j2g writes in a form of its own), 2 different; none refused. With the fixtures
+p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 403 equal, 18 ordered, 21 derived, 6
+different. The 428
+converted tests of jdk26u and some classes of `java.util` and `arbace.lang` copied into packages of their own were judged in
+pieces while the emitter was written, not in one run at one commit: what stayed different is in the table
+`test/core/kernel/java-emit.edn` (7 bodies of theirs), one more of `PersistentTreeMap$RedBranch` (an order of final fields) is not. Whole
+`arbace.lang` as one package was **not established**: stage 0 cannot define it beside its own.
+
+| difference, recorded | the unit's order or form | j2g's |
+|---|---|---|
+| callee-order (a10fi, a10var) | a call's var read before its arguments run | read after one it moved to a statement |
+| static-order (t06320) | a static field read after the call to its left (JLS 15.7) | before it |
+| box-late (t06413) | a switch expression's value boxed after its lock is released | inside |
+| element-early (p750) | a store's index evaluated before an element its value reads (JLS 15.7.1) | after it |
+| finally-variable (rv9e) | a `finally` after a `continue` reads the iteration's loop variable (JLS 14.20.2) | the next one, assigned before it |
+| loop-copy (rv9b, two) | the iteration's copy of a loop variable | the variable, assigned only before a jump: the same value, not proved |
+| local-type (t05962, three) | no declared type of a local only null is stored in; the read casts it | the declared type |
+
+**The orders forgiven by name** (the judge asks the emitter, or its normal form, for j2g's and compares the rest; a body that
+needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g leaves it to
+`C_New_`, which has them already; emitted where an argument could tell), `:check-order` (the receiver's null check after the arguments, JLS 15.12.4.4; j2g
+before), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
+`:label-equals`, `:direct-cast`, `:ref-check`, `:receiver-type`, `:empty-guard`, `:final-read`; `arbace.kernel.javaemit` says each.
+
+**What the normal form does beside N1 to N6:** a variable is compared by the assignments that reach its read, not by its
+number of assignments so far (else a read hoisted out of a loop would pass); a variable nothing reads is none; a call of
+`requireNonNull` whose value is unused is the check; `intern` of a literal is the literal; a declaration sinks to its first use;
+a `continue` at a loop's end is none.
+
+**What only the run over a world found**, each now held by a control: the lambdas' Java frames (`:j2g/frame`) were lost, so a stack
+trace would have named none (`emit:frames`); a constant VarHandle was read as a value, 69 calls of `java.util.concurrent` left
+to a class the world lacks (`emit:varhandle`); a store j2g drops, its field's type outside the world, still computed its value, which
+would panic in the initializer (`emit:dropped`); an adapter was made of an interface outside the world. A long static
+initializer is emitted in independent runs of operations, so that `split-clinit` can split it.
+
+**Over two slices of `jdk/forms`** (every class a root, the other packages absent, so many bodies are stand-ins in both): `java.util`
+and `java.util.function`, 2538 bodies the core's, none refused; `java.util.concurrent` and its `atomic`, 385 bodies: 0 differences outside the bodies in
+both. The bodies themselves are not judged there: a difference would show at the build.
+
+**Controls**: eleven of the judge (`null-check devirtualise widen clinit late-read new-init as-nn typed-null unread wide-member lines`), three of the world (`frames varhandle dropped`).
+**Mutants** (`java-emit mutants`, a call lost, a constant one more, a branch or a comparison turned, two statements exchanged, in
+each equal body): 77 found, none missed, on p5k, t03209, t03218 and p738.
+
+**The lines.** A unit lowered for the emitter alone (`lower-nest`, the judge) has a `:loc` on every operation, the line j2g has while
+it writes the same node: a statement's own, the Java line where the class was read with its Java lines, else the forms file's; for a
+call or a creation in an expression its own when it is on a later line than its statement; the member's before any statement
+(`arbace.kernel.java`'s `*place*` and `placed`). The evaluator's units are as before, a call's Java line alone (CR9b-46), so no stack
+trace of the eval level moves. Of the calls and panics in equal bodies 916 have j2g's line (at first 518, 335 none and 87 another) and 6 the
+Java line where j2g has the line of an earlier statement: it folds a temporary into the `let` before it, whose line the `let`
+then has (`folded`, established by judging j2g's forms again with each temporary's line kept). The `Catch` a try's literal defers
+and the note a serializable lambda's factory makes of its site are the runtime's own and not counted. A call with none, or
+another, now fails the judge; control `emit:lines`.
+
+**A pointer's null.** j2g converts a pointer to an interface by `Up_` or `.Ref`, which keep null null, unless it knows the pointer is
+not; bare, Go makes an interface that is not nil. The normal form at first dropped both, so that a wrong `:nn` of the emitter's
+passed (the review's F2); now the conversion is a step unless the pointer is known not null there (control `emit:as-nn`). No body of
+the default set needed a class for it. A box's class and the locals' Go types are compared too. A member taken of the constant null
+was written on Go's untyped `nil`, which does not compile: it has its type now (control `emit:typed-null`).
+
+**Decisions CR9b-61 to CR9b-65, not ruled: what is built carries the recommended option.**
+
+- **CR9b-61, how the emitter enters a build.** (a) Inside j2g's run, body by body, by a namespace loaded before it; (b) a driver of
+  its own. Evidence: the world, the reach and the declarations are j2g's (CR9b-56), and one switch gives both outputs of one
+  world. Recommended (a) until j2g retires.
+- **CR9b-62, a record's `equals`, `hashCode` and `toString`.** (a) j2g's form, a declaration's; (b) the core's regions (by
+  `ObjectMethods`' semantics as the lowering has them; `J2G_CORE_RECORDS=1`). Evidence: compiled and run, (b) prints what the JVM does
+  on the nine methods of four records that ran (t03208's `Line`, `Named` and `Point`, t03218's `Rect`); but its `toString` appends to a `StringBuilder` and boxes each primitive component, where j2g's calls the
+  runtime's helpers. No speed was measured. Recommended (a), for what (b) is likely to cost, not for a fault of (b).
+- **CR9b-63, a body refused in a run.** (a) j2g's own, named and counted; (b) an error. Evidence: none was refused in the worlds above,
+  but in one without `SerialLambdas`. Recommended (a), with (b) in a gate step.
+- **CR9b-64, a call's line where the forms have no Java line.** (a) The lowering writes the forms file's line in `:loc`, as j2g, in the
+  units made for the emitter alone; (b) in the evaluator's too; (c) none. Evidence: 335 calls had none; (b) would give the eval
+  level's stack traces a line where interp gives none. Recommended and built: (a).
+- **CR9b-65, the bodies' order against j2g's.** (a) The unit's, Java's, where j2g differs; (b) j2g's until it retires. Recommended (a):
+  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's
+  (the JVM 26 prints for rv9e, which has new-init and finally-variable, what the core's bodies print; it was not asked of the others).
+
+**What comes next**: (1) the runs owed below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
+bodies become a build's default only when the evaluator's records hold is the brief's recommendation, not a ruling; the command
+and the run are off unless named.
+
+**With j2g's door and its store of translated classes** (DH3a, DH3b, doc/DEFINITION-HASH-SURVEY.md §14): a class's translation
+there reads the world by questions alone, and its result may be kept by a key of j2g's own code. The core's body is written with
+the door open (its reads are no question of the class's) and computed whole before the door closes; the store is set aside for the
+run, so that no entry made without the core is read by it and none of its own is written (CR9b-66). Without the first the run
+stops by name (control `emit:door`), without the second it takes every body from the store and writes none (control `emit:store`:
+the census empty). Should the store be loaded and `open-store`, by which it is set aside, not be there, the run stops (control
+`emit:store-name`). `java-emit world` has the check and the three controls, and skips them by name in a checkout without
+`arbace/j2g/store.ae`. One name had moved (`enum-ordinal`, now `arbace.j2g.model`'s): the emitter finds it in either.
+
+- **CR9b-66, the store under `J2G_CORE`.** (a) Set aside; (b) the emitter's sources, the prefixes and the controls in its key, and the
+  emitter's reads questions. Recommended (a) while the run is a check: (b) when the core's bodies are a build's.
+
+**What j2g does not reach.** The reach is j2g's, from the analyzer's nodes; a method it lacks is in Go a stub that panics. A body that
+calls one is j2g's own, by name (`javaemit-j2g`'s `unreached`: a static method or a constructor by its declaration, a virtual one
+when no class's of its name and descriptor is reached).
+
+**Compiled by Go and run.** `HEAVY_MEM_GIB=14 J2G_GOMEMLIMIT=9GiB bin/heavy-lock bin/core-kernel java-emit run`, one small program:
+j2g over `jdk/forms` with the mains as its roots and no compiled namespace, the core's bodies for p725, p738, the fixtures p750 and rv9a
+to rv9f and the 8 jls programs, Go's build, then each main beside its recorded output (the JVM's; p750's by the JLS, no JVM
+asked). With `J2G_CORE_MARK=1` each of the core's bodies says its name on stderr when it runs. On
+2026-12-22, 15:28 UTC: 364 bodies written by the core (62 `<clinit>`, 86 constructors, 46 derived, 170 methods), none j2g's; 330 ran;
+the 27 mains printed what is recorded. The largest compile was seen at 11.8 GiB
+(that run had declared 12).
+Three copies of a package have a fault that compiles, and their outputs must differ: `emit:late-read` (t03209), `emit:widen` and
+`emit:new-init` (p750). Not in it, because it lacks what they need: p5k, p748 and p802 (reflection's tables of members nothing
+calls, a program's Java lines) and a10fi and a10var (`arbace.core`).
+
+**What only Go had found.** Its type checker over the printed program: 61 locals nothing reads, which Go refuses (now `(set! _ S)`, as j2g
+has it), and 25 members taken of a value whose Go type is wider than the member's class, a record's `equals` of its argument and a
+sealed interface's arm past the test (now converted). The judge's normal form has neither, so the judge looks for both in the
+forms themselves and fails the body (controls `emit:unread`, `emit:wide-member`); a wider type it knows only of a local or a
+parameter, not of an expression.
+
+**Owed (whole runs), at the final head, 23 GiB each,** `JAVA_CHECK_EXE` and `JAVA_CHECK_AOT` a build of the checkout's own runtime:
+1. `HEAVY_MEM_GIB=23 bin/heavy-lock bin/core-kernel java-emit compiled jls`: the 8 jls programs by `bin/java-check --levels compiled`
+   with `J2G_CORE=t0` (a partial run from the committed forms, never recorded, no program of it kept or taken by key), java-check's own
+   judgement. Expected: `ok   compiled jls: 8 programs pass`, no body j2g's own.
+2. `HEAVY_MEM_GIB=23 bin/heavy-lock bin/core-kernel java-emit compiled probes`: the probes but p776's (which print the evaluators'
+   limits) in one program with the compiled namespaces, p5k, p748, p802, a10fi and a10var among them. Expected: `ok` for each main, for
+   t03208 with the core's record methods and for `emit:late-read`. A difference is likeliest in p802's Java lines.
+3. The other converted tests of jdk26u (428 in all): `J2G_CORE=t0 bin/java-check --levels compiled --list FILE` with a `JAVA_CHECK_WORK` of its
+   own, each test's verdict as j2g's.
+4. The same with `J2G_CORE=arbace.lang.`, then `all`; then `suite-aot-essential` and `bin/arbace-go --fixpoint` with it.
+5. `bin/core-kernel java-emit judge` over all 428 converted tests in one run.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
@@ -18820,6 +19987,89 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
   ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
   first entry taken) fails it.
+### 28.12 As built: Go's remaining refused rows (2026-12-22, branch go-refused-1222)
+
+From 682e39015, the rows §28.11's run left refused (11) and the initializers it left to goi; one commit a class.
+
+- **generic: a generic method's instance as a value** (genmeth2, go1.27: `(&T{}).m[int]()`). The lowering wrote
+  `core.fn-ref {:go :inst}` of no `:fn`, its receiver expression inside the form and not an operand. It now lowers
+  `(inst (.-m x) T ...)` as the method value of a non-generic method is lowered, `obj.closure {:method m :bound true}` of
+  x's value, with the checker's `:targs`; the evaluator gives goi's builder the selection with the unit's `:targs`, never
+  the checked selection's (which would decide the instance by position), and refuses a generic method's value with none
+  (`targs`). Fixture: go_generic_sample's `func (s *Stack[T]) Each[U any](f func(T) U) []U` taken as `st.Each[int]`;
+  control: its `:targs` removed (main refused by name, `targs`); the mutants (the lowering's case removed: main refused,
+  `generic`; the unit's `:targs` not given: Each's build fails, the type parameter U uninstantiated) caught.
+
+- **prim: an index of a type parameter of no core type** (typeparam/index2: `T interface{ []int64 | [5]int64 }`,
+  `T interface{ []byte | string }`). The lowering made `x[i]` a call of goi's runtime `index`; where the checker's node is an
+  index (not a map's), it now writes `obj.array-get {:kind :tparam}`, the evaluator's index node of the element every type
+  of the set shares (§28.11's `tparam-elem`), a value unless its operand is a variable; a write `x[i] = v` was already a
+  place. Fixture: go_more_vars.go's `third[T string | []byte]` and `fourth[T []int64 | [5]int64]` (read and written);
+  control: fourth's read index 2 made 3 (`8 8`); the mutant (the lowering's case removed: third refused, `prim`) caught.
+
+- **absent: a file of `/*line` directives, refused by name** (fixedbugs/issue29504: `main` at goi's line 20001, two
+  initializers at 115005 and 123005). In such a file goi's run makes each form's line a key, line × 1000 + column
+  (arbace.go.run's key-lines; GOI-SPEC.md "Since v1: frames"), so that a frame's line can be the directive's at each
+  position within a line; the unit's locations are the source's lines, so no function or initializer was found
+  (`absent`). The evaluator now finds them (a line of goi absent from the unit, whose key's line is the unit's), and
+  refuses them by name, class `line`: its tree, of the unit's lines, cannot give the frames the directives' lines the
+  test reads (`runtime.Callers` in issue29504's shouldPanic), and a cure would carry the keys through the unit's
+  locations. Fixture: go_refuse_sample's second file go_refuse_lines.go (`pick`, its initializer `picked`), refused.txt's
+  `pick line` and `var 14005 line`; mutants: the refusal disabled (pick on the evaluator), the key's line not looked up
+  (`absent`): both caught.
+
+- **lit-key: an array literal's key spelled as a constant** (typeparam/graph's initializer `zork`, `[10]int{north: 11,
+  ...}`). The unit gives an array's or a slice's keys as their forms (`:keys`, which the printer spells back), and
+  lit-elems took only an integer literal. A key that is a name now takes the package constant's value (the checked
+  package's const declarations by name, the `:pconsts` table), unless the function (or initializer) declares that name
+  itself (its checked tree's objects, `*local-names*`): such a key stays refused, class `lit-key`. Fixtures:
+  go_more_vars.go's `steps` (`[4]int{down: 20, up: 10}`) and an `init`'s `[3]string{down: "d"}`; go_refuse_sample's
+  `shadowKey` (a local `const down = 0`, refused.txt's `shadowKey lit-key`) beside main's `[3]uint8{down: 8}`. Control:
+  steps' key `down` made `up`; mutants: the guard removed (shadowKey on the evaluator, `[0 0 9]`), the lookup removed
+  (`init` refused): both caught.
+
+- **shape: an initializer of several values from one node** (fixedbugs/bug227 `a, aok = m["a"]`, bug244 `var x, y, z =
+  f()` and `var v, ok = m[g()]`, bug264 `var a, b = foo()`, `var _, _ = bal()`, issue53619 `var a, b any =
+  any(nil).(bool)`). The unit's one region yields several values; region-yield took one. goi's var-init tree has one
+  :rhs node a variable (a call's :result nodes, a comma-ok pair, each converted to the variable's type), so with several
+  variables and one region region-yield now gives its values' nodes, when they are one node's: a call's results, every
+  one in order, or a comma-ok pair (seen through a conversion to an interface); else still `shape`. Two `_` of one line
+  whose entries share one region (`var _, _ = bal()`) are no longer `ambiguous` (F2's case is two regions). Fixture:
+  go_more_vars.go's `pa, pb = pair()`, `mv, mok = map[...]...["k"]`, `av, aok any = any(4).(int)`, `_, _ = pair()`;
+  controls: the call made `other()`'s, the map's key "z", the assertion `string`, the blanks' call `other()`; mutants:
+  the call's results, the conversion's unwrapping, the one region's blanks ambiguous again: each caught by its control.
+
+- **type: a function literal's variable of no read in an initializer** (gcgort's `types`, its literals' `var u uint8;
+  u++`). var-type's last resort is the checked declaration's type by name and line (`*decl-types*`, CR11-G18's note),
+  which compile-func binds from the function's tree and compile-init bound to nil; it now binds the initializer's
+  checked :rhs's. Fixture: go_more_vars.go's `counts`; go_sample_run now fails a sample of no refused.txt on a package
+  variable's initializer refused too (a region no tree took, `var-init -`, aside), which is what catches the mutant
+  (the binding nil again: `counts` refused, class `type`).
+
+- **The rows left, none the evaluator's.** not-checked (6): four rows call `syscall.Mmap`, which tamago's library
+  does not define (fixedbugs/issue15002, issue79874, issue8606b, recover4), and two disagree on the forms' `:init-order`
+  annotation with goi's checker (fixedbugs/issue22326, issue58671; issue4162 too in the whole run): goi's checker refuses
+  them before any function runs, so they are goi's checker's rows, and the platform's. no-log (noinit): goi itself
+  refuses its `go:linkname` (status 125, both sides out of scope). type (bigmap): stays refused by name, CR11-G19 (a)
+  (two types of the package spelled `map[T]V`).
+
+- **The review's F1: two variables of one name and line, of different types** (the follow-up, 2026-12-22). decl-types
+  keyed each declared variable by [NAME LINE] with a plain put, the last of a line winning: two function literals of one
+  line each declaring `var a` of no read (`[9]int`, `[2]int`) gave the first the second's type, goi `8 1`, the evaluator
+  "index out of range [8] with length 2". Reachable in functions since 1ddef63e7, in initializers since gcgort's cure.
+  Two of one key and different types are now `::ambiguous`, var-type refusing them, class `type` (CR11-G19 (a)'s rule;
+  keying by column would need goi's locals to record one). Fixture: go_refuse_sample's `inits` and `inFunc`
+  (refused.txt: `var 59 type`, `inFunc type`); the mutant (the plain put) fails it.
+- **The review's O1: an implicit final return's line** (predates the branch). `return f()` at a body's end, lowered
+  :implicit, had no :line, so runtime.Caller inside f reported a stale line of the frame (goi `slash.go:40 slash.go:90`,
+  the evaluator `slash.go:40 slash.go:40`). The return now takes its value's line when it has none of its own. Fixture:
+  go_more_sample's third file go_more_where.go (`T.Where`, `chain`, `slashLine` under //line directives); the mutant
+  (no fallback) fails it. The file's operations renumber nine controls' ids of go-more-controls.txt (their text
+  unchanged).
+- **The review's note: a local constant of a package constant's name.** const-key refuses a key whose name the function
+  declares anywhere (`*local-names*`), even where Go's scope still means the package's constant (a key before the local
+  `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
+  and position, left for now.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
@@ -20459,9 +21709,10 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 **Decisions, not ruled; what is built carries the recommended option.**
 
 **DECISION CR11-P-D9: the level of pyi's exports.**
-- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
-  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
-  pyi's one function, called by pyi's own instruction too**.
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; each
+  instruction's work is pyi's one function, called by pyi's loop, by its AOT (`AotExec`) and by the evaluator, none spelled in
+  corepy** (as built since py-own-f-1222, §31.9; py-own-1222 had spelled thirteen in corepy by CR11-P-D2 (a)'s rule, and the loop
+  kept its own inline copy of eight).
 - (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
   the evaluator would run nothing it did not run before, and the count would say it does.
 - (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
@@ -20478,6 +21729,124 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
 core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
 first record, now without these refusals).
+
+### 31.9 One copy of each, and three answers made CPython's (py-own-f-1222, 2026-12-22)
+
+Branch py-own-f-1222 from 556f7b165, the arm64 host (stage 0, light runs): the py-own review's F1, F2 and its questions (a) and
+(b), and two findings of the mc-python review. CR11-P-D9 (a) now holds literally (its text above): no instruction's work is
+spelled in corepy, and pyi's loop runs the same function its AOT and the evaluator call. No dialect, operation or lowering
+changes; pyi's IR changes for one pattern (below), so python_sample.ir and its unit were made again.
+
+**The changes, one a line.**
+- F1: `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go) reify a 3.15 `LazyImport` placeholder found in the mapping (`lazyReify`),
+  as the loop's inline cases did; the evaluator and pyi's AOT had answered the placeholder itself.
+- F1: the loop's inline list-extend, set-update, dict-update, dict-merge, unpack-ex, load-dict-or-global, load-dict-or-deref and
+  call-ex call the exports (`AotListExtend`, `AotSetUpdate`, `AotUnpackEx` new; `AotDictUpdate`, `AotDictMerge`, the two above,
+  `AotCallEx`); `AotExec`'s cases too.
+- F1, call-ex on the loop: through `AotCallEx` it ends as call's `callStack` does, entering the callee by `t.enter` and running
+  the periodic check after a callable not a Python function's (CPython's CALL_FUNCTION_EX ends with `_CHECK_PERIODIC`); the
+  loop's copy had neither (CR11-P-D11).
+- Question (a): the instructions corepy spelled are pyi's exports, pyi's own instruction calling each: `AotFormat`,
+  `AotBuildString`, `AotInterpolation` (format.go), `AotGetLen` (match.go), `AotLoadBuildClass` (class.go), `AotGetAwaitable`
+  (coro.go), `AotWithExcept` (with.go), `AotExitInitCheck` (attr.go), `AotSetupAnnotations` (annotate.go), `AotYieldFromIter`
+  (gen.go; `kept`: the operand left in place, a generator or coroutine, or the coroutine-in-a-generator TypeError).
+  `AotFormat` takes the spec as a value (nil the empty spec), its "a format spec not a str" SystemError after the pop.
+- F2: `stopIterationValue` (gen.go, `_PyGen_FetchStopIterationValue`) reads the exception's `value` member, which CPython's
+  reads (`->value`), where it read the first argument; exported for the thrown case as `AotThrownEnd`, which pyi's yield-from
+  and corepy's `ownYieldFrom` call. Every caller takes it: `genSendTo`, anext's and asyncio's ends too (CR11-P-D12).
+- mc-python, break: corepy's pop step pops with `py.AotDrop`, pyi's AOT's pop, which closes a for loop's fresh generator
+  (queue 339's `dropLoopGen`), as pyi's loop and CPython's POP_TOP do: a break or a return out of `for x in gen()` runs the
+  generator's GeneratorExit and finally there, before the next statement; the evaluator had left it suspended.
+- mc-python, mapping patterns: `arbace.python.compile`'s match-mapping emits, for a pattern with keys, get-len, the keys'
+  count and compare `>=` before match-keys, as CPython's `codegen_pattern_mapping` does: a registered Mapping without
+  `__len__` raises TypeError where pyi matched it. `{}` and `{**rest}` check none, as CPython's. The IR changes, so pyi's
+  loop, its AOT and the evaluator take it alike.
+- The fixtures: `go/arbace/py/aot_own_test.ae` (`TestLazyReifyOneCopy`: the loop and both exports on a placeholder) and
+  `gen_own_test.ae` (`TestThrownEndValue`); test/core/kernel/python_run_own.py's `thrown_end`, `take_first`, `return_first`
+  and `no_len`, each checked against CPython 3.14.10's answer (`expect`), the program ending with status 1 when one differs;
+  python-run-sample requires its status 0 now, beside the evaluator's output equal to the loop's. Its `Maps` gets the
+  `__len__` CPython requires.
+- python-run-controls.txt's wrong-exception follows its operation (`%949` now `%954`: python_run_sample.py's `case {"k": v}`
+  lowers five more operations before it).
+
+**Question (b).** python_run_own.py has 104 code objects now (90 at the base, 14 the fixtures'); the evaluator's log (by
+qualified name, the nine lambdas one name) shows six never called: `T`, both `U` (generic's lazy bound, constraints and default),
+`NoExit.__enter__`, `BadEnter.__aexit__` and `NoLen.get` (the length check raises before match-keys would call it; at the base it
+was called and `Maps.__len__` was not). Their IR holds nop, const, load-global, load-fast, load-attr, build-map, build-tuple,
+compare, jump-if-false, call, call-intrinsic not-implemented-error, raise and return: none of the 37, so no call was added.
+
+**Results** (2026-12-22, this host, light runs):
+
+| run | UTC | result |
+|---|---|---|
+| the Go tests on the base's printed module (`TestLazyReifyOneCopy`, `TestThrownEndValue`) | 11:15 | fail first: both exports answer `<lazy_import 'sys'>`; the thrown end 1 for 99 |
+| python_run_own.py at the base (the fixtures, the base's evaluator and compiler) | 12:25-12:31 | different: the evaluator's break and return rows; status 1 on both sides (the thrown end, the mapping row) |
+| the Go tests and `go vet ./py` at the tip | 12:42 | ok, vet clean |
+| python-sample (python_sample.ir and its unit made again) | 12:38 | 29 judged, 0 failed |
+| python_run_own.py, python_run_sample.py and the py-own review's five programs at the tip | 12:39-12:40 | all seven equal, status 0; fallbacks 0 but the trace program's `trace*14` |
+| `bin/core-kernel python-run-sample` | 12:42-12:47 | ok, rc 0: the own program equal at status 0, 98 of its 104 code objects called, all on the evaluator |
+| `bin/core-kernel python --run --essential` | 12:47-12:47 | 21 equal, 0 refused, 0 fallbacks, 277 code objects on the evaluator, geomean 0.735; rc 1 for NOTHING JUDGED (no record on this host), as expected |
+| c2j: `bin/arbace-go --host-compile-check` over arbace.python.compile, alone at 24 GiB | 12:48 | `aot: 38 sources compiled, 4492 classes; 0 failed`, rc 0 |
+
+
+**Mutants**, each alone in the tree and run once on python_run_own.py (12:41 UTC): the pop step back to `py.AotPop` (the
+evaluator's output differs from the loop's, status 1: the break and return rows); the compiler's length check left out (both
+sides status 1, the mapping row); corepy's own.ae as F1's commit left it, its own thrown rule (differs, status 1, 1 for 99);
+the loop's inline load-dict-or-global without the reification and the base's `stopIterationValue` (the Go tests fail).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D11: call-ex on pyi's loop.**
+- (a) **`AotCallEx`, the one copy: the loop enters the callee and runs the periodic check after a native callable, as call does
+  and CPython's CALL_FUNCTION_EX**.
+- (b) The loop's own inline call-ex kept beside the export: the loop unchanged, two copies, the evaluator's differing from
+  the loop's on a periodic event.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D12: whose end reads StopIteration's `value`.**
+- (a) **Every caller of `stopIterationValue` (yield-from thrown into, `genSendTo`, anext, asyncio): CPython's
+  `_PyGen_FetchStopIterationValue` reads `->value` for all of them**.
+- (b) The thrown case alone (`AotThrownEnd` its own rule): the others keep the first argument, which differs from CPython's only
+  when a program sets `value`.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved again (`go/arbace/py`, `arbace/python/compile.ae`), and pyi's IR changed for mapping
+patterns with keys. Owed, as §31.8's: the gate build at the key; bin/pyi's runtime check, `check --aot`, its bytecode check
+against CPython's and its records at the new IR; core-python-run-sample and core-run-judging; `python --run --record` for
+`--essential`, `--aot` and `--lib-test`.
+
+**After the review (py-own-f-1222's second round, 2026-12-22).** The review found no wrong output in its scope; main 5e6e15c54
+merged, and two older faults it found on both sides cured, each against CPython 3.14.10's answer run at its pin on the
+main host.
+- The merge: main's 71f2526ff exported corepy's own steps by name (`OwnX`) for the code arbace.kernel.managedc.python compiles
+  from a unit (§32.20); each keeps this branch's body (pyi's export called) under main's name, parameters and results, so the
+  compiled code and the evaluator call the same step and no instruction's work is spelled twice. py's `aot_unit.go`
+  (`AotHandle`, `AotBindMethod`, `AotDiscard`, `AotTake`) is main's, unchanged.
+- O1: `aotInvoke` (aot.go), AotCallEx's call, stamps a generator function's generator with its caller's instruction
+  (`stampGen`), as callStack and AotCallV do: `for x in gen(*args): break` closes it at the break, CPython's answer
+  `[('q5', 'finally'), 'q5 after break']`, where both sides left it suspended.
+- O2: BaseException's `__new__` leaves StopIteration's `value` and SystemExit's `code` None (`clearInitFields`), as
+  BaseException_new leaves them NULL; their `__init__` sets them, so a subclass whose `__init__` skips the base's reads None
+  (`None None (5,)`), where pyi gave the arguments'. `stopIterationValue` (CR11-P-D12) reads None for such a value, as
+  `_PyGen_FetchStopIterationValue` does.
+- The nit: match-mapping's key count is a long, so it and a later 1 are one const (`const!` keys by the value's type);
+  python_sample.ir and its unit made again, no output changed.
+- The fixtures: python_run_own.py's `spread_first` (the review's q5) and `SkipsStop`, `SkipsExit` (q6), each failing first
+  on both sides (status 1) and each fix's mutant, built into the evaluator's printed runtime, failing them again.
+- Left as they are, both sides equal: the review's p4 (a generator held by a local closed when its frame ends) and p7 (one
+  made by another function's frame closed at the break), which reference counting closes and pyi's loop-held rule does not
+  see.
+- Two found on the way (both before this branch): py.ae's `:init-order` lacked main's `AotNoSelf`, which reading the package
+  back puts after `AotStackCall` (put there); and an uncaught SystemExit's status came from its arguments where CPython's
+  `_Py_HandleSystemExit` (Python/pythonrun.c) reads its `code` attribute: `systemExitStatus` reads it, so a code set after
+  construction is the status (7) and a subclass whose `__init__` skips the base's exits 0 (`TestSystemExitCode`, failing
+  first at 1 and 3; its mutant, the arguments read for a code not an int, failing it again).
+- Results (this host, light runs): python-sample 29 judged, 0 failed (13:12); the own program, the sample, the review's two
+  programs and its five earlier ones all equal at status 0 (13:12-13:14; the review's drop program still differs from
+  CPython at p4 and p7 alone, its match program is CPython's); the Go tests and `go vet ./py` ok (13:15); python-run-sample
+  ok, the own program at status 0 with 104 of its 110 code objects called, all on the evaluator (13:16-13:21);
+  `python --run --essential` 21 equal, 0 fallbacks, rc 1 for no record (13:21-13:23); c2j over arbace.python.compile 0 failed
+  (13:23-13:24).
 
 ## 32. The managed and control dialects' compiler (queue 868, Scheme first)
 
@@ -20552,7 +21921,7 @@ built; the others' columns name what the crops' machines export today, read at t
 | `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
 
 The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
-that is a control point are Python's and **not built**: a target that needs them has no walk for them yet.
+that is a control point are Python's and **not built**: a target that needs them has no walk for them yet (since: §32.20 gives Python `:unwind :result` in its own walk, and no test there is a control point).
 
 **The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
 fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
@@ -20757,7 +22126,7 @@ The pilot (base 685f11276; amd64; the host shared with other agents' runs, so th
   handler, loops, blocks, switches, boxed arithmetic, arrays, methods) is emitted whole under `:direct` and accepted by Go's
   compiler over oi; the pilot did not run it (32.12 does). What it cost: 190 lines of target, and the walk's cases Scheme does not use
   (lets by name, `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler).
-- **Not built**: `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
+- **Not built** (then; since, §32.20, Python's): `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
   `:frames` (refused; Python and JavaScript have them, Scheme's loops are calls).
 
 ### 32.12 OCaml, the second crop
@@ -21024,13 +22393,206 @@ amd64; the host shared with other agents' runs (load about 28 to 45).
   the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
 - **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
+### 32.30 Haskell, the fourth crop: the strategy (before the code)
+
+(§32.20 on is Python's, written at the same time.) A Haskell program is compiled through the core as Scheme's and OCaml's are: its
+modules' units (§27), and the library closures it needs, become Go packages linked over hsi's machine (`go/arbace/hs`). hsi's
+trampoline, frames, blackholes, exceptions, STM, scheduler, primops and collector stay the runtime; what is compiled is the code
+between them. The evaluator (§27.9) runs closures that walk an operation tree and keep hsi's frame of slots; a compiled function
+keeps its values in Go variables and gives the machine a frame only where it waits.
+
+- **Frames.** `:frames` (§32.4): a function is split where it waits. The frame it leaves is hsi's own case frame, its environment
+  the live values and no other, its code the continuation. A frame is copied when it is captured (`control0#`, a frozen thunk), and
+  a continuation reads its frame into Go variables before anything else, so it can be entered twice.
+- **Thunks.** A `lazy.thunk` is hsi's `Thunk` over a compiled function of its free values; `lazy.force` is hsi's `Machine.Enter`:
+  the blackhole set, `<<loop>>` raised or another thread waited for, the update frame pushed (or squeezed), the update made when the
+  value returns. `:update false` and `:single true` go in the closure's code word, where hsi reads them. None of it is written again.
+- **Evaluated or not.** GHC tags a pointer to an evaluated value; here the value's own Go type says it. A force tests in line whether
+  the value is an unevaluated thunk, and when it is not goes on at once: no frame, no call of the machine.
+- **Calls.** A callee known in its module and given as many arguments as it has parameters is a call of its Go function, free values
+  and arguments its Go parameters: no closure opened, no slice made. The analysis is the walk's (`called-exactly?`); under `:frames`
+  the function it leads to is new. Such a call is a tail call, or its caller's frame has been pushed: Go's stack grows by the
+  chain of tail calls alone, which a depth and the slice's budget bound; beyond them the call goes back to the trampoline as an entry
+  and its arguments. Any other callee is hsi's own `AotApp` (`stg_ap`'s counterpart: a selector on an evaluated dictionary, exact,
+  a partial application, too many arguments).
+- **Unboxed values and tuples.** A value's representation (a binder's `REP`, an operation's `:ty`, a literal's) gives its Go type:
+  `int64`, `uint64`, `float64`, `float32`, else `any`. An unboxed tuple is so many Go variables. They are put in an interface only
+  where the machine holds them: a frame, a closure, a constructor, a returned value.
+- **Join points.** A join point nothing waits in is a Go block or loop; one with a control point inside is a Go function of its
+  parameters and the values live in it. A group of recursive ones is one function with a number for which.
+- **What stays a call.** Exceptions, masks, STM, MVars, threads, delays, weak pointers, arrays, bytes, foreign calls: hsi's primops
+  and foreign calls, each through the node hsi's own compiler makes of the STG form (MC-34). Compiled in line are the operations on
+  64-bit integers and doubles that are one Go operator.
+
+**What a program does not pay.** The evaluator reads each closure's bytes by an index (42 ms to register its 46,000 lines, CR11-H42)
+and lifts and generates each closure it enters. A compiled program reads no unit and no index: that cost is none. It still pays what
+hsi's own compiled programs pay: hsi's loader, its images, and a check of each entered closure's tree against the one compiled (MC-31).
+
+**The order of work.** (1) the walk's changes, each a commit; (2) the target and its runtime; (3) one program's own modules; (4) the
+library closures the judged programs enter; (5) the mutants; (6) the judge and the speed.
+
+**The mutants**, each to be found by a fixture: `no-update` (a thunk's value not written back), `no-blackhole` (a re-entered thunk not
+seen), `known-arity` (a known call taken with another count of arguments), `strict-lazy` (a strict case's scrutinee not evaluated),
+`catch-twice` (a handler's frame popped twice).
+
+### 32.31 Decisions (Haskell; not ruled; what is built carries the recommendation)
+
+**DECISION MC-30: what a waiting function's frame holds.** (a) the live values, in a case frame of its own (recommended); (b) hsi's
+layout, every binder in the slot hsi's compiler gave it, as hsi's AOT and the evaluator have it. (b) keeps hsi's liveness tables as they
+are and forces each value through memory and an interface. (a) needs one thing of hsi, a frame whose every slot is live, told to the
+collector with the globals its code names.
+
+**DECISION MC-31: how compiled code reaches the loader.** (a) hsi's AOT registry, as hsi's generated packages and the evaluator use
+it: hsi loads a module's image and, when a closure is first entered, puts the compiled code in its place (recommended first); (b) a
+module table of its own, no image read. (b) saves the images' load as well, and must then make what the loader makes: constructors,
+static pointers, constant applicative forms, the native `BigNat` functions. (a) is the stage that holds; (b) comes after.
+
+**DECISION MC-32: where the runtime's half lives.** It needs hsi's unexported names (a primop's node, a frame's liveness). (a) a file of
+package `hs` kept beside the target and added to the driver's copy of hsi's packages, as §27.9's driver adds one to hsi's command
+(recommended): hsi's own forms and its keys do not move; (b) in `go/arbace/hs`.
+
+**DECISION MC-33: which library closures are compiled.** (a) those the judged programs enter, listed by hsi's own record of entered
+closures (recommended); (b) all that a program can reach: 6,399 definitions of 147 modules for the essential list's programs (measured
+2026-12-22 over the pinned -O2 pack), of which most are never entered. In either a closure entered and not compiled is a fallback:
+hsi's list names it, and the judge counts the run refused, never equal (as §27.15 does).
+
+**DECISION MC-34: primops and foreign calls.** (a) the node hsi's compiler makes of the STG form, run on the operands (recommended): its
+argument orders, its result conversions and its C resolution are hsi's; (b) each primop's Go function called by name.
+
+**DECISION MC-35: a known callee in another module.** (a) through the global and its call site, as any call hsi does not know (built);
+(b) the callee's Go function called directly, its package imported. (b) needs the packages in an order: the modules' definitions form
+cycles (one of 472 definitions over 36 modules, measured 2026-12-22), so packages would follow the cycles, not the modules. *Recommended:
+(a) now*, (b) when a program's profile shows the global's cost.
+
+### 32.32 As built (Haskell)
+
+**The files.** `arbace/kernel/managedc/haskell.ae` the target; `go/arbace/hscompiled` its runtime half, one file of package `hs`
+(MC-32); `bin/lib/core/managed-haskell` the driver, `bin/core-kernel managed-compile haskell ...`. No file of `go/arbace/hs` changed.
+
+**What the walk gained** (`arbace/kernel/managedc.ae`; a target without the new keys gets the text it got before, compared byte for
+byte on Scheme's and OCaml's fixtures):
+
+- `:type-of` and `:cast`: a value has a Go type, a branch's variable and a continuation's parameters theirs, and an operation may have
+  several results (`:ret-many`): unboxed tuples.
+- `:function`, `:close`, `:enter`: a closure is a Go function of its free values, then its parameters. `known-callee` finds it at a call:
+  the closure itself, a recursive let's cell that always holds it, or a global of the module set once, given as many arguments as it has
+  parameters. A self tail call is a turn of a Go loop while the slice allows one (`:turn`).
+- `:enter-join`: a join point a control point stands in is a Go function of its parameters and of the values live in it. §32.30 said a
+  recursive group would be one function with a number for which; each is a function of its own, and one that jumps to itself loops.
+- `:op`, `:point?`, `:takes`, `:constant?`: a crop's own operations with their own rules, asked before the walk's tables.
+
+**A closure of the program** `f`: the Go function `fN(m, free..., params...)`; `fNe(m, env)`, which reads them from a slice of slots and
+drops the slice's hold on them; the machine's code of it, `fNn`, whose liveness is its slot count and whose globals are those it
+reaches ("The collector's references", below). A
+continuation has the same three, its slots the live values. What the machine enters (a thunk, an unknown call, a caught exception's
+handler) comes by `fNe`; a known call goes to `fN`.
+
+**The collector's references.** hsi's collector decides two things by the globals a closure's code names: whether a thread is blocked for
+good, and which constant applicative forms may go back to unevaluated when the heap is past its floor. Compiled code gives them with its
+entry or its frame (`MCEntry`, `MCCont`), so one missing is a wrong answer and no crash: a global `MVar` taken for dead, a global
+`IORef` at its first value again. They are read from the graph of the package's definitions, functions and package variables alike
+(`definitions`), joined to a fixpoint (`all-refs`), a top-level function counted by its own global. The first rule followed the
+functions' names only: a closure without free values is a variable `F<n>` made once, its code named by that variable's definition and by
+no function's, and the review of 2026-12-22 found its globals missing in both cases. `check-refs` then reads the finished
+declarations, without `all-refs`' sets nor the globals it was given (they are the `.Global` definitions of the text): from each entry's code through whatever is named, as far as the next function that has an entry,
+whose references must be among this one's. A global not given is refused with its name and the way to it, and so is a package variable of
+no known definition, so another kind of variable cannot be missed in silence.
+
+**Go's stack.** `m.MCGo` lets a known call run on it when the chain is under 100 deep, the slice has budget and the machine's own
+stack is within its limit; else its slots are filled and the trampoline runs it. So preemption, stack overflow and `<<loop>>` stay hsi's.
+
+**A force** is `hs.MCVal(x)`: the value and no thunk (an indirection followed), or the thunk to enter. The first case goes on in the same
+Go function.
+
+**A primitive** is one Go operator (58 of them: `operators`), else hsi's node (MC-34). Its kind is asked of hsi's own tables
+(`MC_PRIMKINDS=1`): of the 145 that hsi calls transitions, those on raw memory give their value at once and are run so; a node taken for
+a value that transfers after all ends the run (`MCEval`). `minDouble#` and its three like are given their literal operand as a
+literal, not a slot: hsi's compiler puts it second, as GHC's code generator does, and the order decides a NaN's and a zero's result
+(`primops-double` found it).
+
+**`Char#`.** STG gives it the word's representation and its literals are ints: a case label takes its scrutinee's Go type, and it
+compares as a word (`primops-int` found it: `chr#` of a negative number is above every character). An operator on literals alone puts
+one in a variable: Go refuses a constant expression that overflows (`haskell_managed` found it). A constant that
+is a case's scrutinee stays one in the case's sides, for the closures made there write it again rather than hold it (a string literal
+bound by a case was refused, "no value for", until the review found it).
+
+**Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
+module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
+
+**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half the name of each compiled one
+installed (`MC_INSTALLED`). A run whose two lists differ is judged `refused fallback` with their number and the first name, whatever it
+printed. Two of a program's modules whose names differ in a sign only (`A.B`, `A_B`) are refused before the build (`haskell_names`): hsi's
+generator, which gives the closures' shapes, writes both to one package (`aotIdent`), and the first one's closures ran on the interpreter.
+Counted as compiled and yet run by neither: the few `BigNat` functions, over which hsi puts its Go natives after any compiled code
+(`bigNatInstall`), as it does over its own AOT's.
+
+**The refusals** (`test/core/kernel/managed-refused.edn`, `:haskell`): six units, one a message. An operation that names its
+primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
+
+**The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
+`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed`, `haskell_globals` and `haskell_steps` against hsi's interpreter; then a fault in the
+compiler, in the program's own modules, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `no-update` | a thunk's value is not written back | `runtime-laziness`: "shared" traced twice |
+| `no-blackhole` | the thunk being entered is not marked | `Deadlock`: no `<<loop>>` |
+| `known-arity` | a known callee called with another count of arguments | `haskell_managed`: a call with too few arguments, one with too many |
+| `strict-lazy` | a strict case goes on without its scrutinee's value | `haskell_managed`: a thunk in a strict case |
+| `catch-twice` | the frame under a returning `catch#` is popped with it | `haskell_managed`: a print waiting under a `catch#` |
+| `name-refs` | the collector's references by the functions' names alone | `haskell_globals`: refused by `check-refs`, at the build |
+| `lose-refs` | the same, unchecked | `haskell_globals`: the thread "blocked indefinitely", the `IORef` 0 |
+| `lose-const` | a case's constant scrutinee no longer one | `haskell_managed`: refused, "no value for" |
+| `lose-global` | one global unknown to the fixpoint | `haskell_globals`: refused by `check-refs` |
+| `no-turn` | a loop never gives its turn back | `haskell_steps`: a thread in a loop is never killed (the time limit) |
+| `no-depth` | no test before a direct call | `haskell_steps`: two functions that call each other end Go's stack |
+| `update-few` | no update of a thunk of two or more free variables | `haskell_steps`: `trace` three times |
+
+`haskell_steps` came of the review, whose last three faults no control had seen: a thunk of two free variables used three times, and two
+threads killed by `killThread`, one in a function that calls itself and one in a pair, neither of which allocates or leaves the module.
+
+`haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
+that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
+collection's floor at 1 MB (`HSI_CAF_FLOOR_MB`, 1024 by default). Under `lose-refs` the `IORef` reads 0 at that floor and 5 at the
+default one, so it is the collection that lost it (2026-12-22, 14:20 UTC).
+
+Two of these were at first found by nothing or by a wrong reason: no program's own module had a strict case of a thunk outside tail
+position, and `known-arity` made Go that did not build, which the harness took for a find because an earlier run's files were still there.
+The fixture is the answer to the first; a fixture's outputs are now removed before its build.
+
+**The judge** (2026-12-22, 12:15 to 12:35 UTC, amd64, load 26 to 32; `managed-compile haskell judge`): the 50 samples and synthetic
+programs of the essential list, each its own executable, **50 equal to their records, 8,465 closures entered and every one compiled**;
+22.6 s for all the runs, hsi's interpreter 23.5 s (most is start-up; the two were not run at one time). The library: 2,005 closures of
+94 modules, one build for all. Before the last fixes (10:36 UTC) the compiler was asked for all 3,100 closures of 213 modules that 57
+programs of the packs enter: none refused, 46 s, 1.3 GB.
+
+**The speed** (12:37 to 12:41 UTC, load 25 to 32; the least user and system seconds of three rounds in turn; hsi's own AOT over the same
+closures and driver, without a profile):
+
+| program | hsi's interpreter | hsi's AOT | compiled | against the interpreter | against hsi's AOT |
+|---|---|---|---|---|---|
+| `samples/Nfib` | 7.69 | 5.10 | **4.79** | 1.61x | 1.06x |
+| `synthetic/runtime-deep` | 15.59 | 23.13 | **4.13** | 3.8x | 5.6x |
+| `samples/StmBlock` | 2.27 | 1.62 | **1.40** | 1.62x | 1.16x |
+| `samples/Hello` (start-up) | 0.11 | 0.13 | 0.11 | | |
+
+The evaluator was not run again: §27.15 has it at 1.01x hsi's interpreter on Nfib. Hello starts as hsi's bare driver does, so the
+evaluator's fixed cost (42 ms for the index, CR11-H42) is not there, and a program's packages add nothing seen at 10 ms.
+
+**What bounds it.** Nfib is an -O0 program: each arithmetic step goes through a dictionary (`AotCallG`) and makes thunks, so most of its
+time is hsi's machine and Go's allocator. A known call into another module still goes through the global: the next step for the speed.
+
+**Not built**: a program that needs no loader or image (MC-31 (b)); library closures no listed program enters (a new program's are
+added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
+worktree); arm64, not run.
+
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces and the review's fixture, 2000 top-level forms, 1999 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
-namespace through j2g and Go (§33.6).
+namespaces and the review's fixture, 2008 top-level forms, each equal (§33.5). In a build: §33.9 on.
 
 ### 33.1 What the core already decided, and what an emitter still decides
 
@@ -21069,8 +22631,10 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:loc`, a block argument's `name-loc` | the line; the local's name |
 | `:clojure.sigs` | a fn's primitive signatures, a descriptor a clause |
 | `:clojure.at` (the unit's) | each form's line and column |
-| `:clojure.case` | the conversion that begins a `case`'s test |
+| `:clojure.case` | the conversion that begins a `case`'s test, and each arm's own check of the key |
 | `:clojure.const` | a constant the lowering builds by operations: made once |
+| `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
+| `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
@@ -21142,7 +22706,7 @@ What a review found in the judge and, once it was repaired, in the emitter (2026
 ### 33.5 The census (`bin/core-kernel clojure-emit`, `test/core/cljemit.edn`)
 
 The namespaces are §21's but arbace.pprint, which stage 0 cannot load (its arbace.core lacks `*print-nest*`, newer than the seed).
-About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a constant, which does not read back from a unit
+About 100 s on this host. Refused then (compiled since, §33.9): one form of cr9.sample, a sorted set as a constant, which does not read back from a unit
 (`lower constant`). Setup forms (`ns`, `set!`), which the evaluators leave out (CR9-16), are lowered and judged with the facts.
 
 | step | forms | equal | refused | different |
@@ -21151,6 +22715,7 @@ About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a con
 | monitors, import, reflective members, reify, deftype | 1907 | 1906 | 1 | 0 |
 | setup forms | 1991 | 1990 | 1 | 0 |
 | the judge in a build's context, its holes closed (§33.4); the emitter fixed; cr9.protoarg's 9 forms | 2000 | 1999 | 1 | 0 |
+| with the calls linked and unboxed (§33.9), the judge told of levels and methods apart; eight forms more of cr9.sample | 2008 | 2008 | 0 | 0 |
 
 The controls make a unit wrong between the lowering and the emitter; each must be found, with the difference recorded for it:
 
@@ -21176,22 +22741,23 @@ And pairs of codes whose meaning differs, given to the judge alone:
 | `mutable-read` | a mutable local read before its `set!`, and after | `get \| set` |
 | `long-of-double` | `(long 1.5)`, and `1.5` | `static java.lang.Long/toString: conv \| lit` |
 | `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
+| `captured-or-own` | a fn's captured first parameter of the fn around it, and its own | `new: param \| param` |
+| `another-methods-cast` | a method's third value and its second, the method before it casting its second | `new: v \| v` |
 
 ### 33.6 Into a build
 
-`(arbace.kernel.cljemit/install! SRCS)` puts the emitter in c2j's own run: for the sources named, `unit-method`'s code comes from
-the core, one unit at a time; what c2j adds to a unit (its line, its namespace's events), its classes' printing, pools and link plan
-stay c2j's. A unit the core refuses is c2j's whole, and counted by its class: never silently. Calls of vars are link sites as c2j's
-are (F5), though not all: with arbace.walk, zip, string and set from the core, a run links 16502 calls where c2j's own links 16729.
-A primitive fn's direct call (F6) is not made. Neither changes what the code does, and the judge, run without links, sees neither.
+The emitter runs in c2j's own run: for the sources named, a unit's code comes from the core, one unit at a time; what c2j adds to a
+unit (its line, its namespace's events), its classes' printing, pools and link plan stay c2j's. A unit the core refuses is c2j's
+whole, and counted by its class: never silently. (As first built, by wrapping `unit-method`, without F6 and with fewer link sites
+than c2j's own; §33.9 replaces that.)
 
 - `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. The census's 33 namespaces of `arbace/`, arbace.core
   among them: 61 sources compiled, 4756 classes, 0 failed; of the 33 sources' 2162 units 2161 from the core, one c2j's, the `ns`
   form that opens arbace/core.ae (`lower constant`, as it is analyzed when arbace.core itself loads; in the census, analyzed after,
   it is equal). The files arbace.core loads (core_print.ae, ...) are sources of their own and stay c2j's there.
 - `clojure-emit --program DIR TEST NS`: a program for `bin/arbace-go --build-program DIR`: the namespace's source as
-  `core-emit.NAME`, compiled through the core, and its upstream test file run by `-main`. Its compiling step was run on stage 0
-  for arbace.walk (15 of 15 units from the core, 0 failed); j2g, Go and the tests' run were not (by day; owed).
+  `core-emit.NAME` and its upstream test file run by `-main`; it prints the command, with `ARBACE_C2J_CORE` naming that one source.
+  Built by night (owed).
 
 ### 33.7 Decisions the emitter adds (CLJE-1 to CLJE-9), not ruled: what is built carries the recommended option
 
@@ -21245,15 +22811,85 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
-With dh1-1220's and dh2-1222's c2j (units kept by their keys) the emitter needs one more step, not built: that c2j writes a unit's
-lines, and the `:line` of its constants, relative to the unit's first line, and adds it back when it assembles the source; this
-emitter writes them absolute. A trial merge with dh2-1222 (6d7a6e962), in scratch: with the judge's `:line` values and Integer
-constants masked, arbace.math, arbace.core.reducers and arbace.core all equal (47, 32, 997); unmasked, 45 of arbace.math's 47 differ.
-Whichever merges second: the emitted code and constants made relative (its `map-lines`, `entry-map-lines`) in `through-core`, and the
-judge comparing under the base.
-
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
-tests (§33.6); arbace.pprint's census after the next seed; F6's direct calls; the two operations in the evaluators (CLJE-2).
+tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
+
+### 33.9 A unit's code from the core in c2j's run (clj-links-1222)
+
+`arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
+the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
+
+- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
+  gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
+  (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
+- **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
+  is called as any value, as c2j calls it, and so is a var called by more than its name (`((do f) x)`, a one-clause `condp`'s test:
+  the fact `:clojure.held`); a call's value is given unboxed only where the place converts it, not where the source does
+  (`:clojure.taken`), and never to a method's return, whose body is a `do` in c2j.
+- **The sites compared.** `bin/core-kernel clojure-emit --links [NS ...]` runs c2j over what the namespaces load, once as c2j's own and
+  once with every source from the core, and compares each site: caller, var, number of arguments, primitive signature or worker's
+  mask, whether its value stays unboxed and its conversion, the frame of its temporaries, arguments, entry's arguments and guard,
+  the other packages' classes its code names, and the code the link plan gives it; one number twice fails. What the arguments
+  compute is the judge's (§33.3). Over arbace.walk, zip, string and set (2026-12-22): 34 sources loaded, all 34 from the core (2,772
+  units, none c2j's), so each of its 18,512 sites is the core's own, set beside c2j's of the same units; the same. (The sentence
+  before said 18,515 sites of the same caller, var, number of arguments, signature or mask, which is all it compared: what this
+  comparison found at first is in the review's fixes, below.) With no namespace it runs over test/core/clojure/linkcycle: 62 sites
+  of every kind, and two namespaces of which one names the other's class in the argument of a primitive call alone.
+- **What the wider comparison found**, each now in linkcycle: a value taken unboxed where the source converts it; a var linked where
+  its root is held; a site numbered before the sites in its arguments were made (a case past its fourth arm), so that two shared a
+  number and one was linked to the other's code, its guard always failing; and `:number`, a conversion defined nowhere (F2).
+- **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
+  which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
+  no edge of the graph, and two packages could import each other (the review's F1).
+- **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
+  every line the source's, and a unit is emitted at each run.
+- **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
+  print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
+  whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
+  leave; the `ns` form that opens arbace/core.ae.
+
+The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
+the conversion of each site. Three controls more here (`line-as-number`, a def's line kept relative, comes with the store):
+
+| control | the unit made wrong | found as |
+|---|---|---|
+| `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
+
+`operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
+
+### 33.10 The switch
+
+`ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
+their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+units are read, so none of its own is compiled in; not there, the run fails and says so.
+
+- The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
+  (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+  on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
+
+### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
+
+**DECISION CLJE-10: the seam.** (a) **A hook of c2j's own `unit-method`, asked a source at a time**: one place that writes a unit's line,
+base, events and temporaries. (b) c2j's vars wrapped from outside, as first built: c2j untouched, and every change of it to follow.
+*Recommended: (a).*
+
+**DECISION CLJE-11: how the emitter knows an object.** (a) **A table beside the unit, by the lowering's names, in a build only**;
+(b) identities written in the unit: they mean nothing to another reader; (c) by value: two equal constants become one, and a fn's
+class is found by no caller. *Recommended: (a).*
+
+**DECISION CLJE-12** is the units' store's (clj-build-1222).
+
+**DECISION CLJE-13: a unit left to c2j.** (a) **Fails the run unless listed by source, name and the refusal's class**; (b) a number that
+may not grow: one unit gained hides another lost. *Recommended: (a).*
+
+**DECISION CLJE-14: the switch.** (a) **An environment variable, off by default, by source**, as `ARBACE_C2J_UNITS`; (b) on once the
+census holds. *Recommended: (a)* until a whole tree built from the core has passed the suites by night.
+
+**DECISION CLJE-15: a primitive local a `case` gives.** (a) **The arms lowered as its class**, as `if` and `let` pass it; (b) boxed, then
+unboxed by the local: what was refused. *Recommended: (a).*
 
 ## 34. The passes over the flat dialect
 
@@ -21344,7 +22980,7 @@ refused.
   interpreter folds), evaluated, with the value it gives; an operation it leaves is not in the count.
 - **Twelve rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
   `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `direct-only`, `closed-region`, `shared-slots`,
-  `param-order`.
+  `param-order`. `atomic-weak` (c-atomics-1222), an atomic access taken for a load and a fence for nothing, by atomic-sample.c.
 
 - **Three programs with their library** (musl), `flat --passes all --corpus compcert --only` fannkuch, lists and nbody: each equal
   to ci's run of the program as raised and to gcc's record, their 26,327, 26,087 and 31,092 operations 18,958, 18,749 and 21,406.
@@ -21598,12 +23234,12 @@ the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit 
 | `vector` | a vector value as its lanes in row-major order in frame memory, each operation one scalar operation a lane |
 | `tensor`, `bufferization` | a tensor of a dense layout as an immutable buffer of the identity layout, each operation giving a new one (§35.4, MLF-4): `empty`, `extract`, `insert`, `from_elements`, `splat`, `generate`, the slices, the reshapes, `pad`, `concat`, `cast`, `dim`; `alloc_tensor`, `to_tensor`, `to_buffer`, `materialize_in_destination`, `clone` |
 | `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`: a nest of loops, the payload's region inline |
-| `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
+| `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` and the elementary functions as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
 | `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused): a function of LLVM's own features is LLVM IR, whose path is §13's |
-| `sparse_tensor` | refused: its storage, its inputs and the sparsifier's kernels are a runtime of their own (doc/mlir/MLIRI.md §4, SP1 to SP3) |
+| `sparse_tensor` | a tensor with an encoding as a pointer to its storage, the operations as loops over the stored entries, a structured operation on one as a kernel (§35.8); refused: `iterate`, `coiterate` and the sparsifier's own inner operations (`expand`, `compress`, ...) |
 | `async`, `gpu`, `tosa` | refused by the dialect's name |
 | `transform` | a schedule beside the payload is skipped (MLF-6) |
-| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by the dialect's name: an ISA's operations, not the flat dialect's |
+| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by name: an ISA's operations, not the flat dialect's; but `arm_sve.masked.*`, `arm_sme.streaming_vl` and `arm_sme.tile_load`, which the programs hold beside scalable vectors, are lowered (§35.9) |
 
 A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a named construct; the module is not lowered in part.
 
@@ -21611,7 +23247,7 @@ A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a n
 
 - `index` is 64 bits (amd64 and arm64, and mliri's). An `iN` of at most 64 bits is an I value held zero-extended; a wider one is
   refused (`wide`: two runs). `f32` and `f64` are F values; a narrower float is an F value holding its double, rounded to
-  its format after each operation (mliri's computation), its bits in memory.
+  its format after each operation (mliri's computation), its bits in memory. `f8E8M0FNU` is a power of two alone: no zero, no sign, its NaN all ones.
 - A block argument, a loop's carried value and a structured operation's result are frame slots, assigned on the edge; a set of
   edge copies whose sources read a destination goes through temporaries.
 - Poison and overflow, under CRS9 (b): mliri's answer is the reference. `ub.poison` is zero; `nsw`, `nuw`, `exact`, `nneg` and
@@ -21659,8 +23295,10 @@ The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CH
 signed compare made unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`), a
 narrow float cut instead of rounded (`:float-round`), linalg's cast taken the other way (`:cast`), a vector's lane order lost
 (`:lane`), a tensor's insert into its operand (`:tensor-alias`), a contraction's accumulator forgotten (`:linalg-out`), a switch's
-case turned (`:switch`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
-program's own output before it accepted). `:attr` leaves the attribute table's hold out: the refused programs are lowered, and the
+case turned (`:switch`), a sparse product stored where either operand is (`:lattice`), a sparse constant's listed zero dropped
+(`:listed`), a scalable dimension left at its minimum (`:vscale`), a dense output not filled (`:kernel-fill`), a zero stored from dense operands
+(`:kernel-zeros`), ArmSME's masked-off lanes left in (`:sme-mask`), a coordinate stored twice visited twice (`:segment`), the widths not held (`:width`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
+program's own output before it accepted). `:attr` leaves the attribute table's hold, and `foreach`'s order's, out: the refused programs are lowered, and the
 judge must say so. The table's static check has four of its own.
 
 `-generate-runtime-verification` is lowered: the operations mliri's side table names (`arbace.mlir.mliri/rv-table`: each one's text
@@ -21671,18 +23309,28 @@ reads or writes memory after its failed check is left out and its results are ze
 
 `bin/core-kernel mlir-flat` (bin/lib/core/mlir-flat): `census`, the three corpora lowered, held to
 test/core/kernel/mlir-flat-census.edn; `attrs`, the attribute table's check; `run LIST`, the runs of a list on the evaluator (`ci`: its node program on ci; `native`: then
-as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (thirty of the corpora, eight of this section's own) and the
+as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (forty of the corpora, seventeen of this section's own) and the
 controls of mlir-flat-controls.list. The runtime the lowered code calls (`arbace/kernel/mlirflat/rt.c.ae`: the narrow floats, the
 saturating conversions, the memref printers and verifiers, the complex kernels) is C forms, compiled by the C crop and linked as
 musl is. CR2 judges the module's own unit; the linked program is judged only with `MLIRFLAT_JUDGE=1`, since the rest of it is C
 units whose own judges hold them.
 
-The census of 2026-12-22, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 782 lowered (203, 20, 559), 458
-refused: `sparse_tensor` 380; `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1);
-`scalable` 14; `arm_sme` 11; `entry` 9 (the runner's own checks of its entry); `float` 7 (f8E8M0FNU); `async` 5; `complex` 3; the
-other 13 one or two each. Lowered is not run: what has run is the sample and 28 runs beside it, each as
-mliri's record; the whole corpora on the evaluator are owed. As machine code (amd64, arbace.kernel.native as it stands): three runs
-of the sample, every function native, the output and the status the evaluator's.
+The census of 2026-12-22, after the second slice, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 1,203 lowered
+(616, 21, 566), 37 refused: `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1); `entry` 9
+(the runner's own checks of its entry); `async` 5; `op:llvm.inline_asm` 2; `wide` 2 (i128); one each of `tosa` (a dynamic
+`max_pool2d`), `llvm` (global constructors) and `attr` (a call with variable arguments). The first slice's was 782 and 458.
+Lowered is not run, and not passed: 1,203 counts the programs the lowering takes. Of them 242 have run on the evaluator and been
+judged by their own CHECK lines (200 eval, 7 runner, 35 synth; every one of the 104 sparse files at least once), and 242 end as mliri's
+record; two of these, ArmSME's outerproduct-f32.mlir#17 and outerproduct-f64.mlir#17, failed in the non-author review's sixty and were cured
+after it. Most ran before the last changes and were not run again; 35 were, one a file the changes can reach. The other 961 have been run by
+nobody: owed. As machine code (amd64, arbace.kernel.native as it stands): three
+runs of the first slice's sample, every function native, the output and the status the evaluator's.
+
+The first failures of the second slice's runs, by class, each cured: a sparse payload's argument found by the wrong key (its presence
+lost), a masked reduction (a lane that is off is the least or the largest finite number, not an infinity: `lowerMaskedReductionWithRegular`), a masked
+outer product without an accumulator (its mask is not used in the plain lowering; under `-test-lower-to-arm-sme` a masked-off lane is
+zero, §35.9), the runner's library's generator (`rtsrand` and its three), a complex
+function without its kernel.
 
 ### 35.7 Decisions, none ruled
 
@@ -21697,9 +23345,93 @@ Each is built as the first option, the recommendation.
   makes the recorded verdicts the reference, and they were taken with (a).
 - **MLF-4, tensors.** (a) An immutable buffer an operation, never freed, no copy avoided; (b) refused until one-shot bufferization
   exists as a pass; (c) that pass now. (a) is mliri's own semantics; its cost is memory, a fresh buffer an `insert`.
-- **MLF-5, scalable vectors.** (a) `vscale` is 1 for the whole run and a program that changes it (`setArmVLBits`,
+- **MLF-5, scalable vectors** (replaced by MLF-9, §35.10). (a) `vscale` is 1 for the whole run and a program that changes it (`setArmVLBits`,
   `setArmSVLBits`) is refused (`scalable`); (b) shapes that depend on a run-time `vscale`, every lane loop's bound read then.
 - **MLF-6, transform.** (a) A schedule beside the payload is skipped, the payload run as it stands, as mliri does; (b) refused.
+
+### 35.8 Sparse tensors
+
+**The design.** MLIR runs these programs by its sparsifier (`--sparsifier`, or the pipeline's passes by name): sparsification turns
+each `linalg.generic` on an encoded tensor into co-iterating loops over the levels, then the storage becomes either calls of
+SparseTensorRuntime (C++) or, under codegen, a tuple of memrefs with a storage specifier. Neither of the two forms is an input
+here: the corpora's files hold the source form alone (convert, print, new, foreach, assemble and structured operations on encoded
+types), so a lowering of the passes' outputs would need the passes first. The source form is what is lowered, and one storage
+serves both of MLIR's modes: the two print the same tensors, which is what the tests' runs with and without codegen assert.
+
+**The value.** An encoded tensor is a pointer to a `struct sp` (`arbace/kernel/mlirflat/sparse.c.ae`, C forms, linked as rt.c.ae
+is): its dimensions' and levels' sizes, a position and a coordinate array a level, the values, laid out as
+SparseTensorStorage lays them out (Storage.h's `fromCOO`, `appendCrd` and `finalizeSegment` are ports). It passes through slots,
+calls, loops and blocks as any pointer, is made whole by each operation and never freed (MLF-4). The encoding is a static table the
+lowering writes: every level format of 23.1.5 is taken (dense, batch, compressed, loose_compressed, singleton, structured[n, m]),
+with nonunique, nonordered and soa, the level maps of dimensions, `floordiv` and `mod` by a constant, any position and coordinate
+width. A position or a coordinate past its width stops the program by name, where Storage.h's `checkOverflowCast` asserts (a build
+without assertions cuts it, and the tensor is another). An `implicitVal` is zero by its verifier; an `explicitVal` is a promise about
+the stored values and says nothing more. A slice that drops a dimension is refused (`sparse_tensor`).
+
+Where a level is not unique a coordinate may be stored twice. The storage, `print` and `number_of_entries` hold both; a loop stands
+at the first of a segment of equal coordinates and steps over the others (SparseTensorIterator.cpp: `makeSimpleIterator` gives
+every level that is not unique a `DedupIterator`), and a kernel's, `foreach`'s and a conversion's loops are all LoopEmitter's. A
+kernel's output that stores one twice stops the program by name.
+
+**The entries.** `convert` stores of a dense tensor the values that are not zero as the sparsifier asks it (`une`: a NaN is stored,
+-0.0 is not), of another sparse tensor or of a `sparse<...>` constant every one it lists, zeros too; `concatenate` and the
+reshapes, slices and pads of encoded tensors follow the same rule. `foreach` visits the stored entries in storage order. `print`
+gives PrintRewriter's text (positions, coordinates with a COO segment's interleaved, the batches nested). `new` reads Matrix Market
+and extended FROSTT files as SparseTensorReader does; `getTensorFilename` answers from the RUN line's `TENSOR{i}`. `assemble`,
+`disassemble`, `push_back` and the four `sort` algorithms (SparseBufferRewriting.cpp's, whose order of equal keys shows) are the
+runtime's.
+
+**The kernels.** A structured operation with an encoded operand or result is one loop nest over its whole iteration space. At each
+point each value carries its presence, as Merger's lattices would give it: a stored operand is present where it has an entry, a
+dense one everywhere; a product is present where all its operands are; a sum, a difference, a disjunction where either is, the
+absent side not read (a difference's right side alone negated); a comparison takes an absent side as zero;
+`sparse_tensor.unary`, `binary`, `reduce` and `select` by the regions they have. A presence is a node, constant where the operands
+are dense, so a dense kernel costs no test. What is present is written to the output, for an encoded one into a table keyed by
+coordinates, stored in level order when the nest ends; an output only read (an accumulator no operand reached) is left as it was.
+What a point with nothing present leaves in a dense output is Sparsification.cpp's `genBuffers`: a payload that uses the output's
+argument is an update, and the value stays; any other output is filled with zero before the nest (`isInitTensor`); an encoded one, all-dense
+too, is never filled. And what an encoded output gets from operands of which none is encoded is `genInsertionStore`'s: inserted in order, only a
+value that is not zero is stored (`genIsNonzero`); with a reduction loop the value is stored whatever it is, from the expanded row or once a
+reduction. `foreach`'s `order` is `ForeachRewriter`'s: on a sparse constant alone; on any other tensor it is unreachable there and refused here
+(`attr`).
+The rewritings that run before sparsification and change what is stored are applied too (a select on a semi-ring, a reduction
+densified, a zero yielded into an empty output, a custom reduction's identity).
+
+The nest's cost is the dense iteration space's, not the entries': the tests' tensors are small, and a sparse program at scale waits
+for the co-iterating loops (MLF-7).
+
+### 35.9 The vector length
+
+A scalable dimension `[N]` holds N times vscale lanes, vscale the running function's vector length over 128: SVE's length, 512
+bits at the start of a run as the user settled it for mliri (doc/mlir/MLIRI.md §15), or in a streaming function SME's, 256 at the
+start (§11 there); `setArmVLBits` and `setArmSVLBits` change them. The program sees them while it runs, but the lowering knows them:
+it walks the program from its entry with the two lengths and the mode, and a function whose lowering depends on them is lowered once
+for each state it is called in (`version!`: a function that has a scalable type, `vector.vscale`, an `arm_sme` operation or a setter,
+or calls one that has), under a name that says the state. So every shape stays constant, every lane loop's bound too, and a program
+without scalable vectors is what it was. A length set through a function's argument is followed when the caller's is constant.
+
+Refused by name (`scalable`): a length not known when the program is lowered; one set under a condition, in a loop or in one of
+several blocks; one changed in a recursion; a scalable value used, or passed, at another length than the one it was made at (LLVM
+leaves it undefined); the address of a function that depends on a length that changes. `arm_sme.streaming_vl` and `tile_load`, and
+`arm_sve.masked.*` are lowered with it; the tiles are vectors of two scalable dimensions as elsewhere. A masked
+`vector.outerproduct` without an accumulator has two lowerings: the plain one gives the bare product, its mask not used
+(LowerVectorContract.cpp's `createContractArithOp`), ArmSME's splits the mask over the operands and the tile starts zero
+(VectorToArmSME.cpp), so a masked-off lane is zero there: mliri's `acc != nil || ArmSME`.
+
+### 35.10 Decisions of the second slice, none ruled
+
+- **MLF-7, a sparse kernel's loops.** (a) The dense nest with presences, mliri's (DECISION 633-N5 (a)); (b) the sparsifier's
+  co-iterating loops over the levels, from Merger's lattices; (c) MLIR's own sparsification as a pass, its scf and memref lowered.
+  What is stored is the same; the cost is not, and the order in which a reduction adds floats may not be ((a) adds in the order of
+  the iteration space, (b) in the levels'), which no recorded verdict tells apart. Built (a), the recommendation while the judge is
+  the corpus; (b) is the later work, held to (a). One difference shows in a value, by reading: at a
+  level that is neither unique nor ordered, equal coordinates that do not stand side by side are two entries to (b) and one to (a),
+  the first.
+- **MLF-8, the storage.** (a) One runtime of C forms for both of MLIR's modes; (b) the codegen's tuple of memrefs. (b) shows in no
+  output of the corpora, and a program that takes `positions` or `values` gets a copy under (a). Built (a).
+- **MLF-9, the vector length.** Replaces MLF-5 (a). (a) Known at each point while lowering, a function lowered once a state; (b) read
+  at run time, every lane loop's bound and every frame's size with it. (a) refuses what (b) would run (a length from an input); no
+  program of the corpora does that. Built (a), its start 512 bits, the record's.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
@@ -21875,7 +23607,7 @@ not the signature's, a stale lowering).
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
-`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built.
+`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13 to §36.15).
 
 | | JavaScript (`go/arbace/js/rt`) | Python (`go/arbace/py`) |
 |---|---|---|
@@ -21979,3 +23711,405 @@ to refuse on their side and stay for a Scheme peer.
   Scheme's message by `scm.WriteValue` (out of memory, status 2), no cut (the long row's text).
 - **Not built**: the kinds §36.2 refuses; `duo` in a gate step (CR8-M20: the step's inputs would gain `go/arbace/{oi,coreocaml,coreworlds}`,
   `libm`, `gomath`, `a64i` and `arbace/repr/ocaml`); a second OCaml unit or Scheme library in such a program; arm64 (not run).
+
+### 36.13 JavaScript, the third managed world (cr8-js-1222): the design
+
+JavaScript joins Scheme, OCaml and C through the same boundary and by the same rules (§36.2-§36.8): strings, bytes, lists and
+tuples copied both ways; functions by reference, a proxy a crossing (CR8-M14); resources by handle; one thread; escapes and
+re-entries refused by name; the depth limit of 10,000 calls in flight; borrows released when the call ends, an error's way
+included. It is one more implementation of `corebound.Managed`, `go/arbace/coreworlds/js.ae`, over jsi's machine
+(`go/arbace/js/rt`): no change to `corebound` and none to the other two worlds. What follows is what JavaScript's values and
+control need on top of §36; each open choice is a decision of §36.14, built as recommended.
+
+**Values** (CR8-J1 to CR8-J7):
+
+| interface type | JavaScript, lift (JS's value to the boundary's) | JavaScript, lower (the boundary's to JS's) |
+|---|---|---|
+| `s8` ... `u32` | a Number that is an integer in the type's range, or a BigInt in range; else the trap | a Number (exact) |
+| `s64` | a Number that is a safe integer (\|n\| ≤ 2^53 − 1), or a BigInt in range; 2^53 and past as a Number the trap (it may be a rounding) | a Number when \|v\| ≤ 2^53 − 1; past it the trap (no Number holds it exactly) |
+| `f64` | a Number | a Number |
+| `bool` | `true` or `false` (no truthiness) | a boolean |
+| `string` | UTF-16 to WTF-8: a pair one code point, a lone surrogate WTF-8's three bytes; never a trap | WTF-8 to UTF-16, the same; malformed WTF-8 the trap |
+| `bytes` | a `Uint8Array` (its elements copied; a detached or out-of-bounds one the trap) | a new `Uint8Array` |
+| `(list T)` | an `Array` (the exotic object; a Proxy, an array-like or an iterable refused), its own data elements read without running code: a hole, an accessor, or an array already being lifted (a cycle) the trap | a new `Array` |
+| `(tuple [T ...])` | an `Array` of exactly the tuple's length, the same rules | a new `Array` |
+| `(fn [...] [...])` | a function: a proxy of another world's function its reference again (checked at its type); any other callable a new reference | the function itself at home; abroad a built-in function, the proxy |
+| `(own R)`, `(borrow R)` | the handle object the world made | a handle object: frozen, of a prototype the world keeps, the handle in its internal slot |
+
+- **Nothing else crosses**: `undefined`, `null`, a Symbol, an ordinary object, a Map, a generator object, a Promise (but as a
+  function's result, below) are no value of a built type: the trap, its text bounded (§36.2's rule, at most 160 bytes, a cycle
+  written `<cycle>`, a hole `<hole>`, an accessor `<accessor>`: the text is read without running code too).
+- **A call into JavaScript** passes exactly the signature's arguments and `this` undefined: a method keeps no receiver (CR8-J7).
+  A no-result signature ignores the function's value. **A call out of JavaScript** (an import, a proxy) takes exactly the
+  signature's count, its `this` ignored; another count is the trap (`bound.import X: called with N arguments, it takes M`): JS's
+  padding with `undefined` would only move the trap to the first lift. A proxy is no constructor: `new` on it is JS's own
+  TypeError.
+
+- **Identity across lowers** (the review's Q2, recorded 2026-12-22, not ruled): only a function at home is itself. Another
+  world's function lowered into JavaScript is a new proxy at each lower, so `ml_same(add5) === add5` is false while
+  `ml_same(js_square) === js_square` is true; a handle is a new frozen object at each lower too, so two lowers of one handle are
+  not `===`. The reference and the handle they carry are the same: calling either proxy calls the one function, and either
+  handle object lifts to the one handle.
+- **-0 at an integer type** (the review's Q3, recorded, not ruled): `-0` is an integer Number and lifts as 0 at `s64` (and at
+  any integer type), so `ml_succ(-0)` is 1; the sign of a zero crosses only at `f64`.
+
+**Errors** (CR8-J8). Any value JavaScript throws out of a call is the call's error: its world `js`, the value itself, its text
+`NAME: message` for an object whose `message` is an own data property (`NAME` the first data property `name` up its prototype
+chain), else the value's bounded text. In JavaScript another world's error is a `ForeignError`: a global built-in function
+whose instances are made by the boundary only (calling it is a TypeError), their prototype inheriting `Error.prototype`, so
+`e instanceof ForeignError` and `e instanceof Error` both hold; `e.world` and `e.message` its world and text. As in Scheme and
+OCaml (§36.5), the very object thrown out of JavaScript again is that error itself, and a JavaScript value that comes home is
+itself: `catch (e) { throw e }` in JavaScript keeps another world's error, and a thrown JS object goes through Scheme and OCaml
+and comes back `===`. A trap of the boundary's is a `ForeignError` of world `bound`.
+
+**Control** (CR8-J9, CR8-J10). JavaScript has no non-local exit of its own: `yield` and `await` suspend their own function's
+frame, lexically, never a caller's, so no JS continuation ever holds another world's frames and the world refuses nothing
+itself; the escapes its frames meet are Scheme's continuations, refused by Scheme's adapter where they would cross (kinds
+`escape` and `reentry`, §36.6), and the program shows both through JavaScript's frames. A Promise as a JavaScript function's
+result (an async function's) is read once, at the call's return: fulfilled, its value; rejected, its reason is the call's
+error (the promise marked handled); pending, the trap, since the rest of the function would run from the job queue after the
+call returned. The job queue runs after the main script, as jsi's host runs it, never inside a call (`RunJobs` wants an empty
+stack): a promise made in a callback settles after the outermost call returns. Anything else that leaves a call into
+JavaScript by a Go panic (the program's end, an OCaml `exit`, an internal failure) crosses JavaScript's frames as jsi's abort
+(no `finally` runs, the agent's frames and depth restored at the crossing) and is raised again as itself beyond it.
+
+**Threads** (CR8-J11). The world's agent is its one thread. An import or a proxy called by another agent (a worker, on its own
+goroutine) is refused before anything is armed, by an `Error` thrown in that agent's own realm: `called from another thread of
+js (agent): the boundary has one thread`. **Depth** (CR8-J12): the boundary's 10,000 calls in flight hold through
+JavaScript; the agent's own call depth (jsi's default 4,000, two of which a crossing takes) is raised by the program's host to
+40,000, so that the boundary's refusal is the one a chain meets, and JS's RangeError stays past it.
+
+**On the core** (CR8-J13). The JS side is lowered ahead as the other two are: its `:dump` is jsi's IR print of its `:side`
+(`ir.Print`, `boundrun trio-dump`), lowered by CR11's JavaScript (`arbace.kernel.js/lower-unit`, the unit's `:key` the side's)
+into the program's last unit, `{:crop :js :unit NAME ...}`; the core run registers it through corejs (`corejs.Register`) and
+jsi's machine attaches it, its functions on corejs's evaluator. A function entered on jsi's machine instead is a fallback,
+counted (`ag.AOTCountsOf`).
+
+**The program** (CR8-J14): `trio`, a new program, `duo` unchanged. Its worlds: C (`trio.c`), Scheme (`trio.scm`, its
+definitions), OCaml (`trio.ml`, its registrations) and JavaScript (`trio.js`, the main program); OCaml's unit runs first, then
+Scheme's, then JavaScript's script and its jobs. Every row prints through Scheme's `scm_show`, one output stream. It shows:
+JavaScript calling Scheme, OCaml and C, and each of them calling JavaScript (C through an export JavaScript answers); an error
+from JavaScript through Scheme into OCaml and back home, itself; a JavaScript callback holding a borrowed handle of Scheme's
+when an error passes, the handle dead after; a continuation of Scheme's escaping through JavaScript's frames, and one
+re-entering them after they returned, each refused by name; a cyclic array at the lift (the trap, not a crash); the depth
+limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes, `this`, async results settled and pending.
+
+### 36.14 Decisions (CR8-J1 to CR8-J15), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J1: `s64` and a Number.**
+- (a) Lift: a safe integer Number or a BigInt in range, 2^53 and past as a Number the trap; lower: a Number up to 2^53 − 1, the
+  trap past it. (b) `s64` always a BigInt in JavaScript: exact, but `n + 1` on it is JS's TypeError, so every callee's
+  arithmetic changes. (c) A Number, rounded past 2^53: a silent change, against §20's rule that a value crosses exactly or not
+  at all. (d) Lower past 2^53 to a BigInt: exact, but a value's JS type would then depend on its size.
+- *Recommended: (a).* The narrower types are exact as Numbers both ways and take a BigInt in range too.
+
+**DECISION CR8-J2: text.**
+- (a) UTF-16 to WTF-8 and back, a lone surrogate kept (WTF-8's three bytes), the trap only where a world of scalar values
+  receives it (Scheme's, §20.6). (b) A lone surrogate replaced by U+FFFD at the lift (`String.GoString`'s way): no trap
+  anywhere, a silent change. (c) The trap at JavaScript's lift: JS's own strings refused for what Scheme cannot hold, though OCaml
+  can.
+- *Recommended: (a)*, §36.10's reading.
+
+**DECISION CR8-J3: an Array at the lift.**
+- (a) The Array exotic object only, its own data elements read without running code; a hole, an accessor element or a cycle
+  (an array already on the lift's path) the trap. (b) JS's iteration (`Array.from`'s way): any iterable, but the lift would run
+  the program's code (getters, iterators, a Proxy's traps) in the middle of an adapter, which could cross the boundary again
+  between a lend and its call. (c) Array-likes (`length` and indices) as well: the same objection for their getters.
+- *Recommended: (a).* The cycle check is the world's own from the start (the review of cr8-managed-1222, F1): a list of lists is
+  where a JS array can hold itself; a list of `s64` that holds itself fails at the element, and its text writes `<cycle>`.
+
+**DECISION CR8-J4: objects.**
+- (a) Refused at the lift: no record type is built between managed worlds (§36.2); an object crosses as a resource, by handle,
+  when a program declares one. (b) A plain object to a `record` by its own enumerable data properties: needs `record` in every
+  world first. (c) An object to a tuple by its values' order: an order the program does not see.
+- *Recommended: (a).*
+
+**DECISION CR8-J5: `undefined` and `null`.**
+- (a) No value of any built type: the trap at a lift; `undefined` is what an import or a proxy of no result returns in
+  JavaScript, and a JS function's value is ignored at a no-result signature. (b) `undefined` and `null` as `option`'s none:
+  `option` is not built (§36.2).
+- *Recommended: (a).*
+
+**DECISION CR8-J6: BigInt.**
+- (a) Lifted at the integer types when in range (exact), never at `f64`; nothing lowers to a BigInt (CR8-J1 (a)). (b) Refused
+  everywhere: JS's one exact 64-bit integer could not cross. (c) A type of its own (`bigint`): no other world has one.
+- *Recommended: (a).*
+
+**DECISION CR8-J7: functions and `this`.**
+- (a) A JS function called by another world with `this` undefined and exactly its signature's arguments; a proxy in JS a
+  built-in function, not a constructor, its `length` the signature's count, `this` ignored, another count the trap. (b) `this`
+  the global object (sloppy JS's default for a plain call): a method would see an unrelated object. (c) Pad and drop arguments
+  as JS does: the trap moves to the first lift of `undefined`, with a worse message.
+- *Recommended: (a).*
+
+**DECISION CR8-J8: an error into and out of JavaScript.**
+- (a) Any thrown value the call's error, itself; another world's error a `ForeignError` (instances made by the boundary only,
+  an `Error` by prototype, `world` and `message`), that very object thrown out again the error itself. (b) A plain `Error` with
+  the other world's text: `instanceof` cannot tell another world's error, and identity is lost through JavaScript. (c) The other
+  world's value itself thrown into JavaScript (a Scheme condition as an opaque JS value): JS's `catch` could not read it.
+- *Recommended: (a)*, as Scheme's `&foreign` and OCaml's registered `Foreign`.
+
+**DECISION CR8-J9: promises and async functions.**
+- (a) A Promise as a function's result read once at the return: fulfilled its value, rejected its reason the call's error,
+  pending the trap; elsewhere a Promise is an object (CR8-J4). (b) Every Promise refused: an async function that never waits
+  could not cross either. (c) The job queue run inside the call until the promise settles: other jobs would run on top of
+  another world's frames, in the middle of its call, and `RunJobs` wants an empty stack.
+- *Recommended: (a).* "Trivially settled" is (a)'s fulfilled and rejected: the async function's body ran to its end within the
+  call.
+
+**DECISION CR8-J10: a Go panic through JavaScript's frames.**
+- (a) Caught where JavaScript called out (an import, a proxy), kept, and carried through JavaScript's frames as jsi's abort (no
+  `finally`, as a program's end should), the agent's state restored by `rt.Protect` at the crossing into JavaScript, then
+  raised again as itself. (b) Let it cross jsi's machine as it is: the agent's frame stack and depth are left wrong for any JS
+  that runs after.
+- *Recommended: (a).* Errors never take this way: the boundary's traps and other worlds' errors are thrown in JavaScript as
+  values (CR8-J8).
+
+**DECISION CR8-J11: another agent calling out.**
+- (a) Refused before anything is armed, an `Error` thrown in the calling agent's realm (the main realm's `ForeignError` is not
+  its to see). (b) No check: jsi's workers have realms of their own and cannot see the main realm's imports. A host can post
+  one to them, though, and `$262.agent` is such a host.
+- *Recommended: (a)*, §36.8's rule.
+
+**DECISION CR8-J12: JavaScript's own depth.**
+- (a) The program's host raises the agent's call depth to 40,000: the boundary's limit is met first, JS's RangeError still
+  past it. (b) jsi's 4,000: a chain through JavaScript ends at JS's RangeError after about 2,000 crossings, an error and not the
+  boundary's refusal.
+- *Recommended: (a).*
+
+**DECISION CR8-J13: the JS side on the core.**
+- (a) Lowered ahead into the program's last unit (jsi's IR print the `:dump`, arbace.kernel.js's lowering), registered through
+  corejs: the same path as Scheme's and OCaml's sides. (b) Lowered at run time by corejs's Go lowering (`rt.AOTRunTime`): no
+  unit in the program's text, nothing for `bound-gen` to keep byte for byte.
+- *Recommended: (a).*
+
+**DECISION CR8-J14: the program.**
+- (a) A new program, `trio`: `duo` and its records unchanged, a baseline. (b) `duo` extended to four worlds: one program less,
+  but its expect file, its controls and its 58 rows all change.
+- *Recommended: (a).*
+
+**DECISION CR8-J15: a handle in JavaScript.**
+- (a) A frozen object of a prototype the world keeps, the handle in its internal slot: JavaScript can keep it and give it back,
+  not forge or change it. (b) The handle's word as a Number or a BigInt: forgeable, and a word past 2^53 would not fit (J1).
+- *Recommended: (a).*
+
+### 36.15 As built (2026-12-22, arm64, stage 0)
+
+- `go/arbace/coreworlds/js.ae`: the world, `corebound.Managed` over one agent and its realm (`NewJS`), with `ForeignError`
+  defined on the realm's global object. `go/arbace/corejs/twin.ae` gained `Register` (a unit registered by a program that is not
+  jsi's command, its line of what it registered to a file of the caller's). `bin/lib/core/bound-build` builds jsi's print first
+  (`jsi_build`, its key in the build's) and links its module into the build (`go/js`). corebound and the other two worlds
+  unchanged.
+- `arbace.kernel.bound`: `trio` in the programs; a JavaScript side lowered from its `:dump` by `arbace.kernel.js/lower-unit`
+  (its `:key` the side's bytes'); `side-defs` of a script (its top level's `js.global-declare`, each function's `:length`); the
+  unit through CR11's JavaScript judge (`judge-ir`, run as a script); two static controls, `trio-no-callee` and `trio-arity`. A
+  program's text is written with each lone surrogate as its escape `\uXXXX` (`arbace.kernel.js/escape-lone`): before it, the
+  lowered unit's `"a\uD800"` was written as `"a?"` by UTF-8 and the core run's row differed from the composed run's (found by the
+  first run of both). The dialect `bound` is unchanged (version 6): no operation and no attribute was added.
+- **The program**: `trio.core`, 40 imports (13 of Scheme's and 16 of OCaml's functions by JavaScript, 7 of JavaScript's by Scheme,
+  1 of OCaml's by Scheme, 1 of Scheme's and 1 of JavaScript's by OCaml, 1 of C's by JavaScript) and one export to C (`js_inc`,
+  JavaScript's). As built, Scheme's side is the main program and JavaScript's script defines functions only: OCaml's unit runs
+  first, then JavaScript's script, then Scheme's side, which calls `js_main` (the rows) and then re-enters a continuation captured
+  under `js_map`'s frames (the program's end, status 255). The design's order (JavaScript's script last, the main program) would
+  have put the re-entry, which needs a continuation, in JavaScript, which has none.
+- `bin/core-kernel bound-sample trio`: both runs `trio.expect`'s (52 lines on the standard output, the refusal that ends it on the
+  standard error, status 255, refused `escape depth error reentry`), 0 fallbacks (corejs's evaluator for every function of the
+  script: `AOTCountsOf` 0), no handle live; four negative controls (`pass-escape`, `pass-reentry`, `depth-20`, `swap-args` on
+  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), six of the runtime:
+  `cycle-collected` (a JavaScript closure and an OCaml one that hold each other), `no-baton-js`, `no-baton-ref`, `other-agent`
+  (CR8-J11), `cycle-lift`, `exit-through-js` (Scheme's `exit` inside a callback under JavaScript's frames: carried as jsi's
+  abort and raised again as itself beyond them, CR8-J10; the agent usable after it).
+- **Different from the design** (§36.13): the job queue runs when the outermost call into JavaScript returns (JavaScript's stack
+  empty then, Go's and Scheme's frames below it), not after the main script, since the script is not the main program; a job's
+  throw is that call's error when it had none. A rejected Promise read at a call's return is not marked handled: jsi's machine
+  tracks no unhandled rejections, so there is nothing to mark. The other agent's error reads `... of js (another agent): the
+  boundary has one thread`. The arity trap of a proxy reads `bound.fn TYPE of WORLD: called with N arguments`, the proxy's own.
+- **A cyclic array needs no check to end**: a lift is directed by the interface type, whose depth is finite, so a cycle through
+  arrays meets an element of the wrong kind within the type's depth. The world's own check (CR8-J3) names the cause (`holds
+  itself (a cycle)`) where the type would name only the element; its mutant is caught by that row's text, not by a crash.
+- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's six controls: no cycle check (the
+  row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
+  turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
+  TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
+- **Fixed after the review** (cr8-js-1222's non-author review, 2026-12-22), each with a row of `trio` or a control that failed
+  first and a mutant:
+  - F1, the job queue drained inside a running job: the drain is itself an entry into JavaScript (`calls` held at 1 around
+    `RunJobs`), and so is a host's script (`JS.Script`, boundrun's evaluation): a call into JavaScript a job makes drains
+    nothing, so each job runs to its end before the next (§9.5). Row: jobs A (which calls Scheme, which calls JavaScript) and B,
+    `job A1`, `job A: ...`, `job A2`, `job B`; before the fix `job B` and the later job ran inside A. Mutant: the guard dropped.
+  - F2, a sparse array at a list's lift was a fatal out-of-memory: `elems` grows its elements as it reads them (capacity at most
+    64 first), so an array of length 2^32 - 1 holding nothing is the hole trap at 0. Row: that array at `ml_sum`; before the fix
+    the run died (`cannot allocate 68719476736-byte block`, status 2). Mutant: a length-sized allocation again.
+  - F3, `bound`'s arity check refused a JavaScript function with default or rest parameters: fixed on cr8-arity-1222 (main's,
+    merged here); `trio`'s row `js_times (x, k = 10)`, `:length` 1 and `:params` 2, imported at `(fn [s64 s64] [s64])` (12),
+    which d5630855a's check refused.
+  - F4, four mutants passed `trio`: rows at the edges, `ml_succ(2**53 - 1)` (the lower's trap of 2^53), `ml_succ(-(2**53 - 1))`,
+    `ml_succ(-(2**53))` (the lift's trap) and OCaml's -2^53 lowered into JavaScript (the trap); `exit-through-js` compares the
+    agent's depth and realm before and after the exit and the depth a recursion reaches before jsi's RangeError (`js_depth`,
+    39999 both times); `other-agent` calls `scm_bump`, an import with an effect, and requires that Scheme's count and the
+    boundary's refusals did not change. The review's four mutants (`no-restore`, `thread-late`, `lift-edge`, `lower-negative`)
+    are caught, with the eight before and three new (`drain-nested`, `length-sized`, `handle-by-proto`): fifteen.
+  - The program now: 42 imports and one export, 65 lines on the standard output.
+  - F5, an object of the handle prototype without a handle was named "a handle" in a trap's text: `isHandle` asks for the
+    handle in its internal slot. Row: such an object at `scm_tally_add`, `js's an object is no (borrow "tally")`.
+- **The review's questions** (cr8-js-1222's non-author review, recorded 2026-12-22, not ruled):
+  - Q1, two halves of a pair: `"\uD83D"` and `"\uDE00"` each cross as WTF-8's three bytes, and joined by OCaml's `^` they are
+    two surrogates in a row, which §36.2's rule makes the trap at OCaml's lift (`malformed WTF-8`), while JavaScript's own
+    concatenation of the two is `"😀"`. Built as the trap: joining the halves at the lift would make a string's value depend on
+    which world concatenated it.
+  - Q2 and Q3 are stated in §36.13 (identity across lowers, -0 at an integer type).
+  - Q4, an async callback at a signature of no result: CR8-J9 holds for it too, so one that awaits is the pending trap, as
+    intended: the rest of its body would run after the call returned.
+  - Q5, calls out of a generator's body or an async body after its await: they run on jsi's `iter.Pull` goroutine (an abort
+    crossing there by iter.Pull's panic propagation). Two rows of `trio`: a generator that calls OCaml and Scheme between its
+    yields (`[2, 10]`), and an async body after its await that calls OCaml, a job.
+- **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
+  is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
+
+## 37. The kernel's verbs as gate steps (core-steps-1222)
+
+A new section number, §37; main renumbers it if another branch takes it. bin/core-kernel had gained verbs that no gate step
+ran, so a change that broke one of them would pass the gate. At 85ca3ebcb its 110 rows (verbs and sub-verbs) are 84 checks,
+1 oracle check, 3 builds and 22 tools or record writers. 35 checks were in a step: 25 in :full, 9 in :full heavy and 1 in
+:oracle. None was in :essential or :weekly. The whole inventory, a row a verb with its inputs, time, memory and source, is
+the branch's `.tmp/for-main/csteps/verbs.tsv`.
+
+### 37.1 The steps as built (test/gate/steps.edn, :crops :shared)
+
+Times are MEASURED, naming the queue report (q/reports/NAME.md), or ESTIMATED from what is named. The first gate run
+replaces them. None of these steps was run for this section: only `bin/gate --plan`, `--why` and the gate's data tests.
+
+| step | command | tier (recommended) | time | memory | :mem-gib |
+|---|---|---|---|---|---|
+| core-control | `control` | :essential | MEASURED: seconds; it ran with scheme-sample, check, enc and managed-sample within 16:36-16:37 UTC (684-cr7-managed-control) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-scheme-sample | `scheme-sample` | :essential | MEASURED: the same minute (684) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-wasm-sample | `wasm-sample` | :essential | MEASURED: under 2 min; it ran with wasm --step 3 (16 s) within 19:25-19:26 UTC (701-cr11-wasm-slice1) | 1.08 GB (wasm --step 3, 701) | 1.5 |
+| core-ocaml-sample | `ocaml-sample` | :essential | MEASURED: under 93 s; it ran with ocaml --step 10 (87 s) within 20:23-20:25 UTC (703-cr11-ocaml-slice1) | under 1.06 GB (703) | 1.5 |
+| core-go-sample | `go-sample` | :essential | MEASURED: under 2 min; it ran with check and enc within 22:35-22:36 UTC (708-cr11-go-slice1) | not measured | 2 |
+| core-python-sample | `python-sample` | :essential | MEASURED: under 98 s; it ran with check, enc, python --essential (2.5 s) and python (19 s) within 22:32-22:33 UTC (710-cr11-python-slice1) | not measured | 1.5 |
+| core-js-sample | `js-sample` (jsi built at its key) | :essential | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
+| core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
+| core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
+| core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured | 4 |
+| core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured | 3 |
+| core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured | 3 |
+| core-native-exe-sample | `native-exe-sample` | :full, on the host :amd64 alone | MEASURED: 157 s (cr12-merge-1222); about 4 min (cr12-exe-1222) | GOMEMLIMIT 3 GiB | 3 |
+| core-kernel-cgo-census | `cgo-census --jobs 3` | :full | MEASURED: 155-171 s (822-cr4b-census-rungs), 161 s (822-review) | ESTIMATED 4 GiB (822) | 4 |
+| core-java-klass | `java-klass judge`, `controls`, `units` | :full | MEASURED: judge 19 s, controls 2 min, judge and units 45 s together (cr9b-klass-1222) | not measured | 2 |
+| core-clojure-emit | `clojure-emit` | :full | MEASURED: about 100 s (clj-emit-1222) | 6 GiB (clj-emit-1222's row) | 6 |
+| core-managed-compile-sample | `si light`, `managed-compile sample` | :full | MEASURED: 1.5-2 min (mc-scheme-1222); over 5 min on the loaded host (mc-python-1222) | under GOMEMLIMIT 6 GiB, peak not measured | 3 |
+| core-managed-compile-ocaml | `oi stdlib`, `managed-compile ocaml sample` | :full | MEASURED: over 5 min on the loaded host (mc-python-1222) | not measured | 3 |
+| core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |
+| core-managed-compile-haskell | `managed-compile haskell sample` | :full | ESTIMATED: minutes, 6 programs against the judge's 20 min for 50 at load 26-32 (§32.32) | ESTIMATED under 3 GiB: the library's build 1.3 GB (§32.32), the runs at GOMEMLIMIT 2 GiB | 3 |
+| core-managed-compile-haskell-judge | `managed-compile haskell judge`, 50 programs | :full heavy | MEASURED: 20 min at load 26-32 on amd64 (§32.32) | as the sample | 3 |
+| core-wasm-flat | `wasm-flat`, `wasm-flat --controls` | :full | MEASURED: about 2.5 min, controls about 4 min (wasm-flat-1222); controls 12:32:05-12:44:55 UTC (review-wasm-flat2-1222); about 14 min loaded (wasm-flat2-1222) | GOMEMLIMIT 4 GiB | 4 |
+| core-mlir-flat | `mlir-flat attrs`, `sample`, `census` | :full | MEASURED: census about 4 min, sample about 7 min, over 30 min loaded (mlir-core-1222, before mlir-core2-1222 made it 57 runs and 20 controls: not measured since); attrs not measured | under 4 GiB (mlir-core2-1222) | 4 |
+| core-kernel-llvm-native | `llvm-native` | :full heavy | MEASURED: 565 s (cr12-llvm-1222); 20 min at load 25-30 (cr12-merge-1222) | under 12 GiB (cr12-llvm-1222) | 12 |
+| core-js-run | `js-run --essential --jobs 3` | :full | MEASURED: 53 s (797-cr11-js-s2), 74 s (821-review) | not measured | 3 |
+| core-js-run-sample | `js-run-sample` | :full | not measured alone | not measured | 3 |
+| core-js-run-hosts | `js-run-hosts` | :full | MEASURED: 63 s, failing first (js-shim-881-1222) | the Bun check's own 8 GiB ulimit (866-review) | 4 |
+| core-js-run-shim | `js-run-shim` | :full | MEASURED: 30 s with --record (js-shim-881-1222) | not measured | 3 |
+| core-kernel-flat | `flat` | :weekly heavy | ESTIMATED: hours, from about 50 s a musl-linked program (core-passes-1222) | GOMEMLIMIT 3 GiB a worker | 6 |
+| core-bound (widened) | `bound`, `bound-sample bzip2 mixed sources` and every world | :full (as before) | MEASURED: duo 8 s, trio 7 s with the build kept (cr8-js-1222); cross not measured alone | ESTIMATED 4 GiB | 4 |
+
+- **:mem-gib**: the last column is the data's figure, the memory lanes' reservation and the cap `bin/gate-policy mem` gives a
+  verb's own GOMEMLIMIT default (java-klass's, core-steps-1222's fix round). It is at or above every figure measured in the
+  memory column. Where only a GOMEMLIMIT or a ulimit of the verb is named there, that is a ceiling, not a peak.
+- **Inputs**: each step names the verb's script and libraries, its fixtures and records, and the core's tables (the group
+  :core-tables). Steps that build CR3's evaluator name what flat-build's key hashes (the group :core-flatrun). They also name
+  the crops' groups for the crop namespaces that :tools leaves out (:python for python-sample, :wasm, :jsi, :mlir, ...), with
+  their pins. The kernel's own namespaces are under :tools. The inputs come from the scripts and the namespaces' require
+  closures; none was audited on the VM. `bin/gate --audit STEP` on the main host holds each one to what it reads.
+- **Controls**: each verb runs its own negative controls in the same command, so a control that is not refused fails the
+  step. The table's :controls names the two control files, wasm-flat-controls.wast and mlir-flat-controls.list. For the
+  others it names the verb's own controls, as a waiver with the count.
+- **The essential tier's sum**: core-js-sample's 3 s is the only time measured alone, plus jsi's build when its key moves
+  (about 40 s cold). The other five shared each window with other verbs, so the windows give an upper bound for each:
+  control and scheme-sample under 2 min together, wasm-sample 104 s, ocaml-sample 93 s, go-sample 2 min, python-sample
+  98 s. That bounds the cold sum of the 7 steps at about 9.6 min. ESTIMATED: 2-3 min, since each is a sample of seconds in
+  its report. The steps run as one chain (core-samples), and each is skipped when its key passed.
+
+### 37.2 Decisions (CS1 and CS2 ruled as recommended, the user, 2026-12-22; the others built as recommended, not ruled)
+
+**DECISION CS1: the tiers.** The seven light samples go to :essential (ruled, the user, 2026-12-22). Everything above a minute or two goes to :full (the night), and the C
+corpora on the evaluator go to :weekly.
+
+**DECISION CS2: the essential core steps are plain :essential.** The other way, `:essential-when-changed`, is refused for
+them: gate.crops requires it to name the step's own crop, and these are :shared. So the claude-md step holds CLAUDE.md's
+list of the essential gate's core to the table, and CLAUDE.md names the seven (by the user's word, 2026-12-22). doc/LAYOUT.md's
+copy of the list follows.
+
+**DECISION CS3: the worlds in core-bound.** CR8-M20 recommends (a): one step for all the worlds, since one build serves
+them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
+ruling) replaced the first build's glob over test/core/bound/*.expect, under which a deleted expectation silently dropped
+its world. bound-sample refuses a world without its .expect and an .expect without its part (`bound_worlds_whole`), so a
+new world (cr8-py-1222's quartet) joins by name, with its file and its part. The alternative was a step of its own for the
+worlds.
+
+**DECISION CS4: an :amd64 host.** native-exe-sample's subject is a linux/amd64 executable run on this CPU, and the verb
+exits 2 elsewhere. The new host :amd64 is an :arch item, as :arm64 is. The step is absent off amd64, neither failed nor
+passed.
+
+**DECISION CS5: native-decode, the other ISA.** native-sample checks the host's ISA, and core-native-decode checks the
+other ISA's images by its decoder (amd64's on arm64, arm64's on amd64). Both hosts' stores therefore hold both ISAs'
+checks.
+
+### 37.3 The checks left without a step, each with its reason
+
+These are the runs owed once at a final head on the main host, as main lists them:
+
+1. `wasm --run`: the testsuite on the evaluator against wai's record. No record in the tree; time not established.
+2. `ocaml`: the stdlib's and the corpus's units. No record in the tree; ESTIMATED about 15 min from --step 10's 87 s (703).
+3. `ocaml --run`: about 15-20 min (707, 794). No record in the tree.
+4. `go`: linux-test's programs. No record in the tree; ESTIMATED about 8 min from three slices of 104-256 s (708).
+5. `go --run`: about 41 min (716). No record in the tree.
+6. `python [--aot|--stdlib|--lib-test]`: no record in the tree; the AOT corpus 19 s, the stdlib at step 3 204 s, a whole
+   record about 45 min (710).
+7. `python --run`: no record in the tree; time not established.
+8. `haskell`: the packs' modules. No record in the tree; about 20 min, 3.42 GB (715).
+9. `haskell --run`: testsuite-core 20 min, one program at 9.7 GB (732). No record in the tree.
+10. `js --test262|--quickjs|--arbace-own|--bun|--all`: jsi's read corpora. Time not established.
+11. `scheme [--corpus ...]`: si's dumps judged. No record in the tree; check --compiled about 15 min (mc-scheme-1222).
+12. `flat-compile`: no record and no whole run yet.
+13. `native [--cstruct] [--stack-move]`: no list in the tree. LIST8 takes 144 s (cr12-merge-1222); the whole run is not
+    established (over 20 min of emission, cr12-entry-1222).
+14. `mlir-flat run LIST [ci|native]`: about 3 h by proportion (mlir-core-1222).
+15. `units c2j all`: 36-40 min, 6.19 GB, over 8 GiB in one process (806).
+16. `c --units`, `cstruct --units`, `cstruct-musl --units`: flags of the heavy corpus steps (cstruct-musl --units about
+    12 min more on 4 threads, 679). Folding them into those steps is the user's call.
+17. `llvm-native --census`: no record; not measured.
+18. `wasm-flat --census`: about 2 min (wasm-flat-1222); no record.
+19. `llvm --linked`, `llvm-cpp --linked`, `llvm-rust --linked`: the main host's, by the usage; not measured.
+20. `clojure-sample`: the twin needs corejrt-build, the main host's build. `--no-twin` takes 2.3 s to 293 s a namespace
+    (693, 823).
+21. `attach corpus CROP ...`: needs attach build, the main host's; go:std about 20 min, over 5.5 GiB (789).
+
+### 37.4 Found on the way
+
+- core-bound's inputs had missed what bound-build's key hashes since §36 and §36.13: a64i, libm, gomath, oi, coreocaml,
+  coreworlds, corejs and jsi's build. A change there rebuilt boundrun while core-bound kept its key. They are added with
+  CS3.
+- core-flat-sample, core-kernel-llvm and core-kernel-llvm-direct build tools/flatrun, whose key hashes go/arbace/a64i
+  (queue 682), but declared none of it. They now do.
+
+### 37.5 The review's fix round
+
+The review of the first build (main's sweep, its rulings) found steps that could pass while their verb had judged nothing,
+and inputs that missed what a verb reads. Each cure has its commit and a control in test/gate/core-cures-test.bash, run
+small on stubs:
+
+- **Nothing judged is a failure.** flat holds its counts to test/core/kernel/flat-results.edn and fails on 0 programs or
+  without the record (P1). wasm holds the whole testsuite to wasm-results.edn, refused counts included (P2).
+  managed-python's essential clears its rows before the judge and fails on a throw, no rows or none (P3), and so does
+  managed-haskell's judge.
+- **A skip under the gate is a failure** unless the step's data lists it with its reason, as core-java-klass's
+  `CORE_KERNEL_SKIPS=klass:permits` does (P4).
+- **core-bound names its worlds** (P5, CS3).
+- **A managed compiler makes the other crop's build it uses and holds its lock** (F5): `bin/si aot-module` under si.lock;
+  oi's stdlib and driver under oi's locks, shared; pycore's and hscore's modules under their build locks, shared. The core's
+  Haskell images are its own, .tmp/core-haskell/image, no longer hsi's .tmp/hsi/image.
+- **Inputs** (F1-F4): a driver that takes files of test/core/kernel/ through a variable makes its step declare the
+  directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
+  (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
+  test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.

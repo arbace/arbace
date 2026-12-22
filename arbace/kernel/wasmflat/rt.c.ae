@@ -2,8 +2,8 @@
 ;; The runtime layer of Wasm on the flat dialect (doc/core/SPEC.md §22.10; arbace.kernel.wasmflat): the traps' one exit, the
 ;; memories' and tables' instances with their growth and bulk instructions, the testsuite's host module (spectest), and the
 ;; harness that runs a script's commands. C forms written by hand, linked as arbace/llvm/rt/none.c.ae is.
-;; An instance is four words: a memory's base, length in bytes, largest page count, and whether the base is the allocator's; a
-;; table's elements' address, count, largest count, the same. The first storage may be a static object the module gives (CR11-W33). A segment is two: its address and its length, 0 once dropped.
+;; An instance is six words: a memory's base, length in bytes, largest page count, whether the base is a mapping to free, and the
+;; bytes there are at the base, zero past the length (CR11-W36), and its page's size's logarithm; a table's elements' address, count, largest count, the same two. The first storage may be a static object the module gives (CR11-W33). A segment is two: its address and its length, 0 once dropped.
 
 (c/declare calloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long size])
 (c/declare free ^void [^{:tag (* void)} p])
@@ -21,13 +21,19 @@
 
 (c/var ^{:tag (array nil (* char))} wf$messages
   (init "" "unreachable" "integer divide by zero" "integer overflow" "invalid conversion to integer" "out of bounds memory access"
-        "out of bounds table access" "undefined element" "uninitialized element" "indirect call type mismatch" "call stack exhausted"))
+        "out of bounds table access" "undefined element" "uninitialized element" "indirect call type mismatch" "call stack exhausted"
+        "null function reference" "null reference" "null exception reference" "the implementation's limit" "cast failure" "uncaught exception"))
 (c/var ^{:tag (array 40 unsigned-long)} wf$jb)
 (c/var ^int wf$armed 0)
 (c/var ^long wf$code 0)
 (c/var ^long wf$operand 0)
 ;; the nested calls counted (CR11-W30), by the functions on a cycle of the call graph
 (c/var ^long wf$depth 0)
+;; a tail call's callee's parameters, each its 8 bytes, and its tail entry, 0 when the chain has ended (CR11-W34)
+(c/var ^{:tag (array 1024 long)} wf$targs)
+(c/var ^long wf$tail 0)
+;; the exception on its way to a handler: its address, 0 for none (CR11-W40)
+(c/var ^long wf$exn 0)
 
 (c/var ^{:tag (array 65536 char)} wf$obuf)
 (c/var ^long wf$on 0)
@@ -66,75 +72,144 @@
   (write 2 "\n" 1)
   (_exit 134))
 
+;; the relaxed multiply and add of f32 lanes, rounded once (CR11-W39)
+(c/declare fmaf ^float [^float x ^float y ^float z])
+(c/defn wf$fma32 ^double [^double x ^double y ^double z] (return (conv double (fmaf (conv float x) (conv float y) (conv float z)))))
+
+;; the high half of a product of two 64-bit numbers
+(c/defn wf$mulhi_u ^unsigned-long [^unsigned-long a ^unsigned-long b]
+  (let [^unsigned-long al (bit-and a 0xffffffff)
+        ^unsigned-long ah (>> a 32)
+        ^unsigned-long bl (bit-and b 0xffffffff)
+        ^unsigned-long bh (>> b 32)
+        ^unsigned-long t (+ (* ah bl) (>> (* al bl) 32))
+        ^unsigned-long u (+ (* al bh) (bit-and t 0xffffffff))]
+    (return (+ (+ (* ah bh) (>> t 32)) (>> u 32)))))
+(c/defn wf$mulhi_s ^long [^long a ^long b]
+  (let [^long h (conv long (wf$mulhi_u (conv unsigned-long a) (conv unsigned-long b)))]
+    (when (< a 0) (set! h (- h b)))
+    (when (< b 0) (set! h (- h a)))
+    (return h)))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; memories
 
+;; Zeroed storage. Blocks up to a quarter of a chunk are cut from one mapping of 64 MiB, so that a program's grown memories and
+;; tables lie together: the native code has two windows for the program's mappings, its static data's among them (CR12-P53), and an
+;; access outside them is a step of the evaluator (CR11-W36). Such a block is never freed: what a growth leaves behind is at most
+;; what it doubled to. wf$kind is the block's: 1 a mapping of its own, freed when it moves, 0 none to free.
+(c/var ^long wf$chunk 0)
+(c/var ^long wf$left 0)
+(c/var ^long wf$kind 0)
 (c/defn wf$alloc ^long [^unsigned-long n]
-  (let [^{:tag (* void)} p (calloc 1 (? (== n 0) 8 n))]
-    (return (conv long p))))
-(c/defn wf$mem_new ^void [^{:tag (* long)} m ^long first ^long min ^long max]
-  (set! (aget m 0) (? (!= first 0) first (wf$alloc (<< (conv unsigned-long min) 16))))
-  (set! (aget m 3) (== first 0))
+  (let [^long need (? (== n 0) 64 (* (conv long (/ (+ n 63) 64)) 64)) ; no size is a block too: 0 says there is no storage
+        ^long p 0]
+    (when (<= need 16777216)
+      (when (> need wf$left)
+        (set! p (conv long (calloc 1 67108864)))
+        (when (!= p 0) (set! wf$chunk p) (set! wf$left 67108864)))
+      (when (<= need wf$left)
+        (set! p wf$chunk)
+        (set! wf$chunk (+ wf$chunk need))
+        (set! wf$left (- wf$left need))
+        (set! wf$kind 0)
+        (return p)))
+    (set! wf$kind 1)
+    (return (conv long (calloc 1 n)))))
+(c/defn wf$mem_new ^void [^{:tag (* long)} m ^long first ^long min ^long max ^long shift]
+  (set! (aget m 0) (? (!= first 0) first (wf$alloc (<< (conv unsigned-long min) shift))))
+  (set! (aget m 3) (? (== first 0) wf$kind 0))
+  (set! (aget m 4) (<< min shift))
+  (set! (aget m 5) shift)
   (when (== (aget m 0) 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
-  (set! (aget m 1) (<< min 16))
+  (set! (aget m 1) (<< min shift))
   (set! (aget m 2) max))
-;; memory.grow: the old size in pages, or 2^32-1; the memory moves (CR11-W25)
-(c/defn wf$mem_grow ^long [^{:tag (* long)} m ^long n]
-  (let [^long old (>> (aget m 1) 16)]
-    (when (> n (- (aget m 2) old)) (return 0xffffffff))
-    (when (!= n 0)
-      (let [^long p (wf$alloc (<< (conv unsigned-long (+ old n)) 16))]
-        (when (== p 0) (return 0xffffffff))
-        (memcpy (conv (* void) p) (conv (* void) (aget m 0)) (conv unsigned-long (aget m 1)))
-        (when (aget m 3) (free (conv (* void) (aget m 0))))
-        (set! (aget m 3) 1)
-        (set! (aget m 0) p)
-        (set! (aget m 1) (<< (+ old n) 16))))
+;; Sizes and indices are unsigned, 64-bit ones too: no sum of two is taken before each is known to be in range.
+(c/defn wf$within ^int [^unsigned-long at ^unsigned-long n ^long len]
+  (return (and (<= n (conv unsigned-long len)) (<= at (- (conv unsigned-long len) n)))))
+;; the units an instance has room for once it has grown to need: twice what it had, at most the largest (CR11-W36)
+(c/defn wf$room ^long [^long had ^long need ^long most]
+  (let [^long c (* 2 had)]
+    (when (> c most) (set! c most))
+    (return (? (< c need) need c))))
+;; memory.grow: the old size in pages, or -1; past its room the memory moves (CR11-W25)
+(c/defn wf$mem_grow ^long [^{:tag (* long)} m ^unsigned-long n]
+  (let [^long shift (aget m 5)
+        ^long old (>> (aget m 1) shift)]
+    (when (> n (conv unsigned-long (- (aget m 2) old))) (return -1))
+    (let [^long need (<< (+ old (conv long n)) shift)]
+      (when (> need (aget m 4))
+        (let [^long room (wf$room (aget m 4) need (<< (aget m 2) shift))
+              ^long p (wf$alloc room)]
+          (when (and (== p 0) (> room need)) (set! room need) (set! p (wf$alloc room)))
+          (when (== p 0) (return -1))
+          (memcpy (conv (* void) p) (conv (* void) (aget m 0)) (conv unsigned-long (aget m 1)))
+          (when (aget m 3) (free (conv (* void) (aget m 0))))
+          (set! (aget m 0) p)
+          (set! (aget m 3) wf$kind)
+          (set! (aget m 4) room)))
+      (set! (aget m 1) need))
     (return old)))
-(c/defn wf$mem_fill ^void [^{:tag (* long)} m ^long d ^long v ^long n]
-  (when (> (+ d n) (aget m 1)) (wf$trap 5 0))
-  (memset (conv (* void) (+ (aget m 0) d)) (conv int (bit-and v 255)) (conv unsigned-long n)))
-(c/defn wf$mem_copy ^void [^{:tag (* long)} md ^{:tag (* long)} ms ^long d ^long s ^long n]
-  (when (or (> (+ s n) (aget ms 1)) (> (+ d n) (aget md 1))) (wf$trap 5 0))
-  (memmove (conv (* void) (+ (aget md 0) d)) (conv (* void) (+ (aget ms 0) s)) (conv unsigned-long n)))
-(c/defn wf$mem_init ^void [^{:tag (* long)} m ^{:tag (* long)} seg ^long d ^long s ^long n]
-  (when (or (> (+ s n) (aget seg 1)) (> (+ d n) (aget m 1))) (wf$trap 5 0))
-  (memcpy (conv (* void) (+ (aget m 0) d)) (conv (* void) (+ (aget seg 0) s)) (conv unsigned-long n)))
+(c/defn wf$mem_fill ^void [^{:tag (* long)} m ^unsigned-long d ^long v ^unsigned-long n]
+  (when (not (wf$within d n (aget m 1))) (wf$trap 5 0))
+  (memset (conv (* void) (+ (aget m 0) (conv long d))) (conv int (bit-and v 255)) n))
+(c/defn wf$mem_copy ^void [^{:tag (* long)} md ^{:tag (* long)} ms ^unsigned-long d ^unsigned-long s ^unsigned-long n]
+  (when (or (not (wf$within s n (aget ms 1))) (not (wf$within d n (aget md 1)))) (wf$trap 5 0))
+  (memmove (conv (* void) (+ (aget md 0) (conv long d))) (conv (* void) (+ (aget ms 0) (conv long s))) n))
+(c/defn wf$mem_init ^void [^{:tag (* long)} m ^{:tag (* long)} seg ^unsigned-long d ^unsigned-long s ^unsigned-long n]
+  (when (or (not (wf$within s n (aget seg 1))) (not (wf$within d n (aget m 1)))) (wf$trap 5 0))
+  (memcpy (conv (* void) (+ (aget m 0) (conv long d))) (conv (* void) (+ (aget seg 0) (conv long s))) n))
+
+;; an exception of n words of values: its tag's address, then they; never freed (CR11-W40)
+(c/defn wf$exn_new ^long [^long tag ^long n]
+  (let [^long e (wf$alloc (* 8 (+ 1 (conv unsigned-long n))))]
+    (when (== e 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
+    (set! (aget (conv (* long) e) 0) tag)
+    (return e)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; tables
 
+;; whether the function of the record r has a type whose key is this one, or a supertype at that place from the farthest (CR11-W42)
+(c/defn wf$typed ^int [^{:tag (* long)} r ^long key ^long place]
+  (return (or (== (aget r 0) key) (and (> (aget r 3) place) (== (aget r (+ 4 place)) key)))))
+
 (c/defn wf$tab_new ^void [^{:tag (* long)} t ^long first ^long min ^long max ^long ref]
   (let [^{:tag (* long)} p (conv (* long) (? (!= first 0) first (wf$alloc (* 8 (conv unsigned-long min)))))]
     (when (== p 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
-    (set! (aget t 3) (== first 0))
     (when (!= ref 0) (for [^long i 0] (< i min) (set! i (+ i 1)) (set! (aget p i) ref)))
     (set! (aget t 0) (conv long p))
     (set! (aget t 1) min)
-    (set! (aget t 2) max)))
-(c/defn wf$tab_grow ^long [^{:tag (* long)} t ^long ref ^long n]
-  (let [^long old (aget t 1)]
-    (when (> n (- (aget t 2) old)) (return 0xffffffff))
-    (when (!= n 0)
-      (let [^{:tag (* long)} p (conv (* long) (wf$alloc (* 8 (conv unsigned-long (+ old n)))))]
-        (when (== p 0) (return 0xffffffff))
-        (memcpy p (conv (* void) (aget t 0)) (* 8 (conv unsigned-long old)))
-        (when (aget t 3) (free (conv (* void) (aget t 0))))
-        (set! (aget t 3) 1)
-        (for [^long i old] (< i (+ old n)) (set! i (+ i 1)) (set! (aget p i) ref))
-        (set! (aget t 0) (conv long p))
-        (set! (aget t 1) (+ old n))))
+    (set! (aget t 2) max)
+    (set! (aget t 3) (? (== first 0) wf$kind 0))
+    (set! (aget t 4) min)))
+(c/defn wf$tab_grow ^long [^{:tag (* long)} t ^long ref ^unsigned-long n]
+  (let [^long old (aget t 1)
+        ^{:tag (* long)} p (conv (* long) (aget t 0))]
+    (when (> n (conv unsigned-long (- (aget t 2) old))) (return -1))
+    (let [^long need (+ old (conv long n))]
+      (when (> need (aget t 4))
+        (let [^long room (wf$room (aget t 4) need (aget t 2))]
+          (set! p (conv (* long) (wf$alloc (* 8 (conv unsigned-long room)))))
+          (when (== p 0) (return -1))
+          (memcpy p (conv (* void) (aget t 0)) (* 8 (conv unsigned-long old)))
+          (when (aget t 3) (free (conv (* void) (aget t 0))))
+          (set! (aget t 0) (conv long p))
+          (set! (aget t 3) wf$kind)
+          (set! (aget t 4) room)))
+      (for [^long i old] (< i need) (set! i (+ i 1)) (set! (aget p i) ref))
+      (set! (aget t 1) need))
     (return old)))
-(c/defn wf$tab_fill ^void [^{:tag (* long)} t ^long d ^long ref ^long n]
-  (when (> (+ d n) (aget t 1)) (wf$trap 6 0))
-  (let [^{:tag (* long)} p (conv (* long) (aget t 0))]
-    (for [^long i 0] (< i n) (set! i (+ i 1)) (set! (aget p (+ d i)) ref))))
-(c/defn wf$tab_copy ^void [^{:tag (* long)} td ^{:tag (* long)} ts ^long d ^long s ^long n]
-  (when (or (> (+ s n) (aget ts 1)) (> (+ d n) (aget td 1))) (wf$trap 6 0))
-  (memmove (conv (* void) (+ (aget td 0) (* 8 d))) (conv (* void) (+ (aget ts 0) (* 8 s))) (* 8 (conv unsigned-long n))))
-(c/defn wf$tab_init ^void [^{:tag (* long)} t ^{:tag (* long)} seg ^long d ^long s ^long n]
-  (when (or (> (+ s n) (aget seg 1)) (> (+ d n) (aget t 1))) (wf$trap 6 0))
-  (memcpy (conv (* void) (+ (aget t 0) (* 8 d))) (conv (* void) (+ (aget seg 0) (* 8 s))) (* 8 (conv unsigned-long n))))
+(c/defn wf$tab_fill ^void [^{:tag (* long)} t ^unsigned-long d ^long ref ^unsigned-long n]
+  (when (not (wf$within d n (aget t 1))) (wf$trap 6 0))
+  (let [^{:tag (* long)} p (+ (conv (* long) (aget t 0)) (conv long d))]
+    (for [^long i 0] (< i (conv long n)) (set! i (+ i 1)) (set! (aget p i) ref))))
+(c/defn wf$tab_copy ^void [^{:tag (* long)} td ^{:tag (* long)} ts ^unsigned-long d ^unsigned-long s ^unsigned-long n]
+  (when (or (not (wf$within s n (aget ts 1))) (not (wf$within d n (aget td 1)))) (wf$trap 6 0))
+  (memmove (+ (conv (* long) (aget td 0)) (conv long d)) (+ (conv (* long) (aget ts 0)) (conv long s)) (* 8 n)))
+(c/defn wf$tab_init ^void [^{:tag (* long)} t ^{:tag (* long)} seg ^unsigned-long d ^unsigned-long s ^unsigned-long n]
+  (when (or (not (wf$within s n (aget seg 1))) (not (wf$within d n (aget t 1)))) (wf$trap 6 0))
+  (memcpy (+ (conv (* long) (aget t 0)) (conv long d)) (+ (conv (* long) (aget seg 0)) (conv long s)) (* 8 n)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; spectest, the testsuite's host module (the spec's interpreter/host/spectest.ml; wai's go/arbace/wai/spectest.ae): the prints
@@ -151,13 +226,16 @@
 (c/var ^long wf$spectest$global_i64 666)
 (c/var ^long wf$spectest$global_f32 0x4426a666)
 (c/var ^double wf$spectest$global_f64 666.6)
-(c/var ^{:tag (array 4 long)} wf$spectest$memory)
-(c/var ^{:tag (array 4 long)} wf$spectest$table)
+(c/var ^{:tag (array 6 long)} wf$spectest$memory)
+(c/var ^{:tag (array 8192 long)} wf$spectest$page)
+(c/var ^{:tag (array 40 long)} wf$spectest$elements)
+(c/var ^{:tag (array 5 long)} wf$spectest$table)
+(c/var ^{:tag (array 5 long)} wf$spectest$table64)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the harness: wf$words the commands one after another, THUNK NARGS NRESULTS ARG... (THUNK an index into wf$thunks, -1 the
 ;; end); each runs with its arguments in wf$buf and leaves its results there. A line a command: `ok RESULT...` in hex, or
-;; `trap CODE MESSAGE OPERAND`
+;; `trap CODE MESSAGE OPERAND`, or `exn` when an exception left the function
 
 (c/declare ^{:tag (array nil long)} wf$words)
 (c/declare ^{:tag (array nil (* (fn [(* long)] void)))} wf$thunks)
@@ -166,24 +244,28 @@
 (c/defn wf$run ^int [^{:tag (* (fn [(* long)] void))} f]
   (set! wf$armed 1)
   (set! wf$depth 0)
+  (set! wf$exn 0)
   (when (setjmp wf$jb) (return 1))
   (f wf$buf)
   (set! wf$armed 0)
-  (return 0))
+  (return (? (!= wf$exn 0) 2 0)))
 
 (c/defn main ^int [void]
-  (wf$mem_new wf$spectest$memory 0 1 2)
-  (wf$tab_new wf$spectest$table 0 10 20 0)
+  (wf$mem_new wf$spectest$memory (conv long wf$spectest$page) 1 2 16)
+  (wf$tab_new wf$spectest$table (conv long wf$spectest$elements) 10 20 0)
+  (wf$tab_new wf$spectest$table64 (conv long (+ wf$spectest$elements 20)) 10 20 0)
   (let [^{:tag (* long)} p wf$words]
     (while (>= (aget p 0) 0)
       (for [^long j 0] (< j (aget p 1)) (set! j (+ j 1)) (set! (aget wf$buf j) (aget p (+ 3 j))))
-      (if (wf$run (aget wf$thunks (aget p 0)))
+      (let [^int how (wf$run (aget wf$thunks (aget p 0)))]
+       (if (== how 2) (wf$puts "exn")
+        (if (== how 1)
         (do (wf$puts "trap ") (wf$putn (conv unsigned-long wf$code) 10 0) (wf$puts " ") (wf$puts (aget wf$messages wf$code))
             (when (or (== wf$code 7) (== wf$code 8)) (wf$puts " ") (wf$putn (conv unsigned-long wf$operand) 10 0)))
         (do (wf$puts "ok")
             (for [^long j 0] (< j (aget p 2)) (set! j (+ j 1))
               (wf$puts " ")
-              (wf$putn (conv unsigned-long (aget wf$buf j)) 16 16))))
+              (wf$putn (conv unsigned-long (aget wf$buf j)) 16 16))))))
       (wf$puts "\n")
       (wf$flush) ; a line a command: a program that dies loses no verdict before it
       (set! p (+ p (+ 3 (aget p 1))))))

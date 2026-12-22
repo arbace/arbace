@@ -755,3 +755,244 @@ host). The non-author review found no wrong value and two MEDIUM (two instructio
 fallbacks not counted), fixed with a mutant each; ten mutants in all, all found. Known and stated: a line event lost when a trace starts inside
 an operator (§32.20). MC-15 to MC-18 are built as recommended, not ruled. Owed: pyi's AOT's records (arbace/python/aot.ae changed); the sample and
 the essential list once at the final head. Haskell follows on mc-haskell-1222.
+
+## 2026-12-22 13:08 UTC: rf-426-1222 lands
+
+rf-426-1222 (dee9de8bb; doc/core/SPEC.md §15.5): items 424 and 426 of the Rust front, written on the Mac. rust-front refuses what rustc 1.99.1
+refuses for an uninitialized binding (E0381), a second assignment (E0384) and a borrow or an assignment of what is not mutable (E0596, E0594), with
+rustc's words at rustc's places, and accepts what it accepts. The non-author review found four false refusals (one a regression) and four wrong
+places; cured by following rustc's own rules (destructuring assignments desugared, then and else states through && and ||, a call of uninhabited
+type ending its path, a body with inline asm left to the older refusal). Fixtures b01 to b44, each new one failing first, each mutant caught;
+rustc at its pin was asked for the places of b15 to b24, n1 to n9 and b41 to b44 (the queue's data/rf426, rf426b): all as the front answers but n2 and
+n6, left unjudged by name in the SPEC. rust-front-essential and rust-core-essential passed at the tip on arm64 (62, 34 and 7; 566 equal). Owed: both
+once on amd64 at the final head.
+
+## 2026-12-22 13:17 UTC: cr8-js-1222 lands
+
+cr8-js-1222 (43aba77ba; doc/core/SPEC.md §36.13 to §36.15), written on the Mac: JavaScript as the third managed world at the core's boundary.
+A program of Scheme, OCaml, JavaScript and C (test/core/bound/trio.*) exchanges numbers, strings, lists, functions, errors, promises and handles through
+one adapter a signature, on the crops' own machines and on the core's evaluators alike: 65 lines, 0 fallbacks. The non-author review found four
+defects, each by a run: the job queue drained inside a running job; a sparse array's length allocated whole; valid functions with default or
+rest parameters refused by the static count (now a range, shared with Python's world: cr8-arity-1222); four mutants no control caught. All fixed, 15 of 15
+mutants caught. CR8-J1 to CR8-J15 and the review's five questions are built as recommended, not ruled. On the merged tree bound-gen changes nothing;
+duo and trio ran at the branch's tip on arm64 (rc 0) and run again with the four-world program on cr8-py-1222's merged head. Two process notes: one
+commit of the branch has no trailers (1377f1ec9), one is a cherry-pick of main's 618ecb402 (328445b4f). Next: Python as the fourth world; records,
+options, results and handles inside types (cr8-types-1222).
+
+## 2026-12-22 13:18 UTC: c2r-line-1222 lands, with the kernel's first ten files
+
+c2r-line-1222 (9940f7786) with k3-first10-1222 (22a0c24a0); doc/core/SPEC.md §15: C to Rust in one line again. k3-first10-1222: ten of Linux 7.3.8's own files
+(the string, number and command line functions, the ring buffer behind printk, e820, the early page tables) printed as Rust, each a kernel object in
+place of the C one, and booting together; the kernel's texts and the boot's scripts are in the kernel-demo repository, not here. Item 423: va_copy and
+va_list parameters by one rule, each parameter's adjusted type. Item 480: 40 red rows of c2r-sample after the merge, cured (29 refused as an empty asm
+template though the asm was lowered; a GNU nested function's definition that hides a file-scope object, taken as gcc takes it; two fixtures changed
+by their point). Item 482: a fixture that does not translate fails the sample unless its refusal is recorded, and a pinned refusal that translates fails
+too, three planted controls. The non-author review found nothing that makes a translation wrong. rustc 1.99.1 at its pin over the 18 rows whose texts are
+new: every build, debug and -O, equal to ci's run; gcc 15.2.0's answers as predicted. D1 to D5 are built as recommended, not ruled. Left: the whole
+sample is rc 1 by c2r-ldouble.c and c2r-complex.c, where gcc says ci is right and c2r wrong (item 481, c2r-481-1222). Owed: c2r-objects-judge,
+c2r-sample whole, c2r over the corpora, rustc on two new fixtures. The boot path's other 13 files follow with k3-path-1222 and k3-boot-1222.
+
+## 2026-12-22 13:20 UTC: go-refused-1222 lands
+
+go-refused-1222 (d5cd2446a; doc/core/SPEC.md §28.12), written on the Mac: the rows of Go's own tests the core's evaluator still refused after generics. A
+generic method's instance as a value, an index by a type parameter's array, an array's key written as a package constant, several variables from one
+region (a call's results, a comma-ok), an initializer's local types. Of 36 rows 29 run equal to goi, 0 different, 5 are refused by name, 2 skipped. The
+non-author review found one wrong output (two function literals on one line whose variables share a name: their types were mixed) and a stale line in
+runtime.Caller, both cured with a mutant each; 38 controls. Built as recommended, not ruled: issue29504 refused by name; two types under one name and
+line refused rather than keyed by column. go-run-sample passed at the tip on arm64 with main at 5e6e15c54 (0 failed). One merge commit has no trailers
+(227e39814). Owed: core-go-run-sample and one whole go --run at the final head.
+
+## 2026-12-22 13:23 UTC: clj-links-1222 lands
+
+clj-links-1222 (1340afe81; doc/core/SPEC.md §33.9): the core's Clojure emitter makes c2j's links. With ARBACE_C2J_CORE (off by default) c2j's back
+end takes a source's units from the core: 34 sources of arbace/, 2,772 units, none left to c2j, and their 18,512 linked call sites are equal to
+c2j's own in caller, variable, arity, signature, conversion, bindings and guard. The non-author review on the Mac found that c2j with the switch off
+no longer wrote main's program (F1: an argument's code left the package graph, so a link could close a Go import cycle) and a function declared
+and never defined (F2); it also saw that the first comparison ignored conversions and bindings. The wider one (`bin/core-kernel clojure-emit
+--links`) found three more faults, all in the core's emitter: a value left unboxed, a call linked that c2j does not link, two sites under one
+number. All fixed, with fixtures (test/core/clojure/linkcycle, links.ae) that failed first. With the switch off the 34 sources' trees are main's but
+for c2j.emit's and c2j.main's own. Census: 2,008 of 2,008 forms in 36 namespaces, 20 controls. CLJE-1 to CLJE-15 are built as recommended, not ruled.
+Owed: a whole go-build, the fixpoint and j2g-edge at the final head (c2j's source changed). Next: the first namespaces from the core run as
+compiled Go (clj-run-1222).
+
+## 2026-12-22 13:31 UTC: cpp-items-444-1222 lands
+
+cpp-items-444-1222 (0a2cf9943; doc/cpp/SPEC.md, doc/c/SPEC.md), written on the Mac: the operand of C++'s `__has_*` operators as libcpp reads it. Over several
+lines outside a directive (444), its name's halves apart and macro-expanded (443), and `__has_extension` with an answer of its own (446): 61 more
+names with g++ 15.2.0's and clang 23.1.5's answers at their pins. The non-author review found two mediums (F1, a name's two halves joined; F2, a
+macro's parenthesised value marked with a function, which the .ae text cannot hold), both cured with mutants. 2,413 round trips of
+the recorded lists, 0 regressions; on the merged tree pp-check --essential rc 0, target verify 37 files, the three fixtures 0 failing. Left open: `omp::` under
+-fopenmp, `__has_feature` at other standards. Owed: `bin/cppi lower-essential` at the final head. The three failures of the enum-header fixture on
+main are not this branch's (872 with 855); their cure is enum-header-1222.
+
+## 2026-12-22 13:46 UTC: wasm-flat2-1222 lands
+
+wasm-flat2-1222 (1af730cd9; doc/core/SPEC.md §22.13, §22.14): Wasm natively, the second step. A memory that grows stays native without a step an access;
+tail calls (return_call, return_call_indirect, return_call_ref) run natively in a bounded stack; memory64's addresses are checked in 64 bits. The non-author
+review found that memory safety holds (no access outside a memory in any probe) and six findings: three MEDIUM (a chain of tail calls whose frames grew; an
+imported function's type taken by its index in the wrong module; a module's own type against another's), three LOW, all fixed, with rows and mutants; fixing the
+second had first left the host's functions without a signature, seen by a row and cured. The whole controls run: 115 verdicts equal on the evaluator and on
+native amd64, every function native, 19 mutants found. CR11-W34 to CR11-W37 are built as recommended, not ruled. Owed: the 64-script corpus once at the final head, arm64
+on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm-flat3-1222).
+
+## 2026-12-22 13:55 UTC: bin/pyi run on main cured
+
+mc-python-1222 (5e6e15c54) added the variable AotNoSelf to go/arbace/py without its place in the package's :init-order, so goi's checker refused the package and
+every `bin/pyi run` over the checkout's forms failed on main from 12:57 UTC; the Go builds don't read that list. Found on cr8-py-1222 by its author's new fixture and on the
+Mac by reading. 256469098 of that branch taken onto main (cherry-pick); a program over the checkout's forms runs to its end again.
+
+## 2026-12-22 13:59 UTC: ocaml-fibers-o24-1222 lands
+
+ocaml-fibers-o24-1222 (60d3ebd24; doc/core/SPEC.md §23.13, §23.14), written on the Mac: OCaml's effects on the core's own delimited control instead of oi's fibers, for runs
+wholly on the evaluator, behind a switch (CORE_OCAML_FIBERS=core; oi's stay the default, CR11-O29 (a), built as recommended, not ruled); a run that leaves a unit to oi is
+refused by name. The non-author review found two faults in callstacks taken inside a fiber (F1, F2), a class of the judge's (F3) and a one-shot control that a
+wrong continuation passed (F4), all fixed. Found on the way, on oi's fibers too: an unhandled effect's backtrace named the caller for the primitive (c08e0b4fc). The sample on
+arm64: four programs three ways, 0 failed, every mutant caught. On the merged tree on amd64 the boundary's programs duo and trio pass with every control (40 rows).
+Owed: ocaml-o24-sample, ocaml-run-sample, bin/oi's essential checks and tools/oneshot/o24.sh on amd64, and the OCaml corpus's backtrace rows, which may move toward oi's.
+
+## 2026-12-22 14:03 UTC: cr12-regs-1222 lands
+
+cr12-regs-1222 (49481e16e; doc/core/BACKEND-PILOT.md §30, P61 (b)): a register allocator over the native back end's templates, on amd64 and arm64. A region's (a block's or
+a loop's) most used variables live in registers, written back where the evaluator's machine must see them (a call, a trap, a slow path). Off by default
+(`--regs off|block|loop`): off emits what it emitted before, byte for byte. Measured on the benchmarks: n-body 1080 ms to 405, fft 701 to 264. The non-author review ran 445 random
+programs in 1,906 native runs, 0 differing from the evaluator, and found no wrong result; two MEDIUM, both before loop can be a default: a function that passes a struct or an
+__int128 by value in a register loop is refused whole, and loop's planning grows with the square of a function's jumps (a 512-case switch: 128 s against 22). They are cured in
+cr12-regs2-1222, with slow paths out of line and compares joined to their branches. The decisions P100 and after are built as recommended, not ruled. Owed: native-sample whole with the 28
+rows, LIST8, the run corpora with loop, arm64 on hardware (running on the Mac).
+
+## 2026-12-22 14:12 UTC: j2g's kept classes land (DH3a, DH3b), off by default
+
+dh3b-main-1222 (43a23b618; doc/DEFINITION-HASH-SURVEY.md §14, doc/go/J2G-SPEC.md §4.1): the nine commits of dh3a-1222 and dh3b-1222 that concern j2g, taken alone onto main.
+The door (DH3a): a class's translation reads the world of the other classes through one namespace, so that what it asked is known; 1,388 classes' printed Go is
+byte for byte as before. The store (DH3b): each class's translation is kept by a key and taken again while nothing it asked has moved: ARBACE_J2G_CLASSES=1, off by default. Two
+non-author reviews: DH3a's, one correction; DH3b's, one HIGH (a source edited between j2g's load and the key's reading kept the old translation under the new key), two MEDIUM, four
+LOW, all fixed with mutants; the launcher now records each source's time and inode before j2g loads. bin/j2g-unit 744 pass. DH3-D6 to DH3-D15 are built as
+recommended, not ruled. The rest of the build-hash line (DH1, DH2, DH4) stays off main until the user rules on its proofs. Owed: the gate's j2g build twice
+with the store on, bin/j2g-edge verify (3 new class references), a --program run, arm64. With it, a cure of the gate's cache table: three of the core's directories had
+no row since today's landings, so caches-table would have failed.
+
+## 2026-12-22 14:13 UTC: py-own-f-1222 lands
+
+py-own-f-1222 (90246614a; doc/core/SPEC.md §31.9), written on the Mac: the fixes of the review of Python's own steps on the evaluator (the core's
+Python calls pyi's exported steps instead of spelling out copies of them). A module's lazy import read as a value; the value of a StopIteration raised by hand; a generator closed when a loop over it is left by break or return; an uncaught SystemExit's
+status read from its `code`, as CPython 3.14's _Py_HandleSystemExit does (0 and 7 on both probes at the pin). The non-author review found no wrong output and two observations, both
+cured. The merge keeps mc-python-1222's names for the exports both branches made. On the merged tree python-run-sample is ok, its control finding each of the 39 operations left to pyi when the own
+steps are off. Owed: `bin/pyi runtime vet`, the gate's python steps, python --run over the corpus, go-build at the final head.
+
+## 2026-12-22 14:17 UTC: repr/go prints a string of bytes that has a recorded spelling
+
+c1a2b9182 of clj-run-1222 taken onto main (cherry-pick): in the lines and gofmt layouts the printer refused a (byte-string ...) with a recorded spelling
+(119a2d7ee's rule, WF-6-H1 (c); go/arbace/py/builtins_fcntl.ae's ioctlGuard), which stopped `bin/build-go --line-file` over any program that prints go/arbace/py. It is kept as its value now, as
+queue 881 (618ecb402) did for a plain string; its fixture in print_test's string-spelling threw before. Found by the first build of Clojure from the core.
+
+## 2026-12-22 14:20 UTC: mlir-core2-1222 lands
+
+mlir-core2-1222 (5854e1d38; doc/core/SPEC.md §35.8 to §35.10): MLIR's sparse tensors (twelve storage formats, conversions, the kernels of linalg.generic over them, the semiring operations) and
+scalable vectors on the flat dialect: 1,203 of the corpus's 1,240 runs lower, 37 are refused by name. The non-author review ran 60 of them and its own programs and found two HIGH: a kernel into a dense
+output kept the output's old values where nothing is stored (MLIR fills it with zero unless the payload reads it), and a masked outer product without an accumulator ignored its mask under ArmSME;
+three smaller. All fixed with mutants. Five of the faults were mliri's too, the MLIR crop's own interpreter, shown by its old driver and cured apart (7f6a5a99c): the 118 runs of the corpus those rules reach print the
+same before and after, so no record is expected to move. 1,203 counts programs lowered, not passed: 242 have been run and match their records, 961 nobody has run. The slice's decisions are built as
+recommended, not ruled. Owed at the final head: every lowered run (about 2 to 2.5 hours), the sample whole (57 lines, 20 controls), mliri's eval and AOT checks. Next: the lowered programs as native code (mlir-native-1222).
+
+## 2026-12-22 14:35 UTC: mc-haskell-1222 lands
+
+mc-haskell-1222 (6d2474f0f; doc/core/SPEC.md §32.30 to §32.32): Haskell is the fourth crop the core's managed compiler compiles: STG's closures, the library's and the program's,
+written as Go over hsi's machine (its trampoline, updates, exceptions, scheduler and collector called, not copied). hsi's 50 judge programs, compiled, are equal to their records: 8,465 closures entered,
+all compiled. The non-author review found one HIGH (a global named only by the code of a closure with no free values was unknown to the collector: a false "blocked indefinitely in an MVar operation",
+a global IORef silently back at its first value) and one MEDIUM (a literal shared by nested closures refused with an internal error), both fixed: the references are a
+fixpoint over every definition, and a separate check refuses the build when an entry's code reaches a global it does not list. MC-30 to MC-35 are built as recommended, not ruled. Three
+mutants of the reviewer's that the author's rows miss get their fixtures in a follow-up (mc-haskell-c-1222). Owed at the final head: the 50-program judge (the emitted text changed with the fixes), the testsuite and the
+corpora, go-build, j2g-edge, arm64. The shared walk changed: three Scheme units' and OCaml's emitted text is byte for byte as before; Python's was not compared (owed: `managed-compile python sample`).
+
+## 2026-12-22 14:37 UTC: cr4b-complex-1222 and cr4b-last-1222 land
+
+cr4b-last-1222 (4eff99649, with cr4b-complex-1222; doc/core/SPEC.md §14.14 and after): C to Go printed from the core (CR4b) refuses almost nothing more. Complex arithmetic as gcc's; GNU nested functions, their
+addresses, a goto out of one, variadic ones; structures of a variable size; variable-length arrays in statement expressions; labels in blocks. Of the nine fixtures' 159 functions 157 are plain Go, 2 left to the
+machine by name. The non-author review found one HIGH, on main too: a value that is a constant but carries statements (`(f(), 1)`) lost them; cured once, at the single exit of every operation; c2r had the same for long double,
+complex and string constants, cured too. In 2,586 corpus files the shape stands in 7 programs and was wrong in one (string-opt-5). Three MEDIUM and the LOW ones fixed, but for three forms ci refuses. The runs equal ci's, and gcc
+15.2.0's where recorded; three older fixtures were run again at the tip, rc 0. The C reader takes `__imag__ (C)(e)` now, so musl's forms are read and published again. The slices' decisions (CR4b-Q30 to Q38) are built as
+recommended, not ruled. Owed at the final head: cgo-sample and c2r-sample whole with their controls, cgo over the corpora, bin/repr-c's parse, print and round trips.
+
+## 2026-12-22 14:59 UTC: mc-haskell-c-1222 lands
+
+mc-haskell-c-1222 (94ac7e980; doc/core/SPEC.md §32.32): the follow-up to the review of Haskell's compiler. The fixture haskell_steps catches three faults no control saw: a loop that never gives its turn back,
+no test of the depth before a direct call, no update of a thunk with two or more free variables; each has its mutant (12 in all). The build's check of the globals an entry reaches reads them from the finished
+declarations now, not from the lowering's own memo. A judged run compares the names of the closures entered and compiled, not their counts. A program with two modules of one package name (A.B and A_B: hsi's
+generator puts both in one package) is refused by name. The main session read the diff as the non-author. Owed: the 50-program judge at the final head, as before.
+
+## 2026-12-22 15:01 UTC: c-atomics-1222 and cr12-exe2-1222 land
+
+c-atomics-1222 (4fcba8cba, with cr12-exe2-1222; doc/core/BACKEND-PILOT.md §30, §31; doc/core/SPEC.md §12): C's atomics are operations of their own in the core (the user's P87 (b)): load, store, read-modify-write, compare-exchange and
+fence, each with its order; no pass moves, merges or drops anything across one. The evaluator does them, amd64 with lock prefixes, arm64 with exclusive loops. With them static executables without Go (cr12-exe2) have
+arm64, threads, signals and binary128. Two non-author reviews. The first (the executables) found one HIGH and four MEDIUM; the second (the atomics) one: a store by subscript into an `_Atomic` array was plain, and showed
+80,589 forbidden outcomes per million on arm64 hardware; the author found two more of the family (access through `c ? p : q`; the alignment of `_Atomic` types). All fixed. On arm64 hardware native-exe-sample gives 20 rows, 0 failed; the litmus tests give 0 of every forbidden
+outcome, 336,923 with the fence left out; gcc 15.2.0's own run on x86-64 agrees. Decisions CR12-P99 and CS-atomics-1 to 4 are built as recommended, not ruled. Known and not cured: C++'s and Rust's lowered C still makes
+atomics plain by macros (a decision for the user); `volatile` has no mark in the core (c-volatile-1222 follows). Owed at the final head: native-exe-sample whole on amd64 (77 rows), C's dg and run corpora (arbace.c.check: the alignment and the
+conditional's type).
+
+## 2026-12-22 15:30 UTC: core-steps-1222 lands
+
+core-steps-1222 (59ce4c88a; doc/core/SPEC.md §37; queue 509): the core's checks are steps of the gate, 30 of them in the tiers --full and --weekly, each with its inputs, memory, hosts and controls. The non-author review found that five steps
+could pass without judging anything (a crash before the first row, a missing record, a table kept from an earlier run) and that eight declared fewer inputs than their drivers read, so that a change would not have run them again.
+All cured, each with a planted control (test/gate/core-cures-test.bash, 42 checks), and a data test now holds every literal path a core step's driver names to the step's inputs (test/gate/core-inputs-test.bash): it found
+seven more. The core's Haskell images had been written into hsi's own directory; they have one of their own now. core-wasm and core-kernel-flat fail until their records (wasm-results.edn, flat-results.edn) are made, which the final head's run does.
+Seven samples are proposed for the essential tier (core-steps-essential-r2-1222; CLAUDE.md's list would name them): the user's decision, so they stay in --full. The crops' older steps have the same shapes in
+places; fail-open-1222 cures them.
+The entry of c-atomics-1222 above names doc/core/BACKEND-PILOT.md §30 for the executables; it is §29 (§30 is the register allocator's).
+
+## 2026-12-22 15:32 UTC: enum-header-1222's second round and c-volatile-1222's first commit land
+
+enum-header-1222 (389be6ef2; doc/cpp/SPEC.md §8.3; queue 507): the two findings of its non-author review on C++'s enum headers, each with its fixture and mutant: what stands between a class head's text and its members is printed once, and the
+order of a packed enum's attributes is the text's. The round trips of gxx-dg-essential and of the samples ran on the merged tree, rc 0.
+
+c-volatile-1222's first commit (c84fa1803; doc/c/SPEC.md, CS-volatile-1): an expression statement that only names a volatile struct, union or complex object (`*p;`, a comma's operand, a conditional's arm) read nothing in ci and in every level
+after it; gcc 15.2.0 reads it. A copy to a temporary now does, for the records gcc reads: 90 of 91 shapes agree, the last a volatile `_BitInt(200)`, which ci reads and gcc does not. None of torture-execute's 142
+programs that say volatile changes its node text. The main session read the change as the non-author. The mark for volatile in the core itself follows in the same branch: with the passes on, one of them (cse) shares a
+volatile load today. Owed at the final head: C's run and dg corpora, bin/ci check --aot.
+
+## 2026-12-22 15:38 UTC: k3-path-1222, k3-boot-1222 and corejrt-depth-1222 land
+
+k3-path-1222 and k3-boot-1222 (one commit here; doc/core/SPEC.md §15.20, §15.21; doc/core/K3-BRIEF.md): c2r prints the files the kernel's boot runs through, 23 of them, and Linux 7.3.8 boots with them to the end of its transcript: 759 functions in Rust in those
+files; four more (extend_brk, repair_env_string, console_lock_spinning_enable, __access_ok) hold inline assembly and stay gcc's code. An earlier message to the user said "all 23 files in Rust" without these four. 549 of the 759 are held by a
+run or a harness against C's own object. The non-author review of the three kernel slices found no HIGH and four MEDIUM: the count of Rust functions came from a table and not from the image; the judge took any number in the Memory line; a build's record was read
+from a scratch directory; a function could lose an attribute without a word. All fixed with controls. The branches' own commits stay on the local remote. The kernel's texts are in no repository; the scripts and results are in the
+kernel-demo repository, on this host only. Owed at the final head: the 23 files printed by one c2r, two builds, a boot each and the mutant; c2r-sample whole.
+
+corejrt-depth-1222 (2481a5fe2; §24.20): a test program and a mutant for Java's recursion depth on the core's twin, so that a depth not given back after a throw is seen. Tests and text only. Its five runs need the twin's executable, whose build was killed twice at 12 GiB: owed at the final head with 24.
+
+## 2026-12-22 15:46 UTC: cr9b-emit-1222 and wasm-flat3-1222 land
+
+cr9b-emit-1222 (29f503215; doc/core/SPEC.md §24's last sections): Java's methods emitted as Go from the core, beside j2g's: of 448 bodies 403 are equal to j2g's, 18 differ in order only, 21 are derived, 6 differ and are recorded. Compiled by TamaGo's Go 364 of the core's
+bodies build and 330 ran; all 27 programs print what is recorded. The non-author review had found three faults (an exit that skipped its finally, a mutant not caught, a list not closed), cured. Go's type checker then found two that no judge
+saw (a local never read, a member of a wider type), which the judge checks now. In three cases of evaluation order the core's bodies follow Java where j2g's do not (j2g-order-1222 cures j2g). Off by default. Owed at the
+final head, 23 GiB each: java-emit compiled jls and probes, the 428 converted tests, suite-aot-essential, the fixpoint.
+
+wasm-flat3-1222 (73e7350e3; §22.10, §22.16): the modules the native route still refused, 715 of the corpus's 2,650, are 142: SIMD, exceptions with the legacy forms, imports, page sizes and wide arithmetic are built; gc's objects (107), modules
+whose imports have nothing to build (23) and atomics (12) stay refused by name. The non-author review, on arm64 hardware, found no wrong result and eleven faults the controls could not see, which are mutants now; its
+own scripts agree on wai, Arbace's other engine, in 321 of 323 rows, and the standard allows both answers in the other two. On amd64 114 scripts gave 34,587 verdicts, none different. Five scripts ran again on the merged tree, natively, rc 0. Owed at the final head: --controls whole on
+both ISAs. CR9b-56 to CR9b-66 and CR11-W38 to W42 are built as recommended, not ruled.
+
+## 2026-12-22 15:48 UTC: a fixture of c2r-sample follows K3-D21
+
+3674e6d2b, picked from k3-path-1222: c2r-tu-shim-attr.c reached the shim's attribute bar by `aligned`, which K3-D21 (doc/core/SPEC.md §15.20) prints since the kernel slices landed (967ecb54f); it reaches the bar by `nocommon` now. Found by the slice's author after the
+landing: between the two commits c2r-sample failed at this row on main. The author ran the fixtures; the whole of c2r-sample stays owed at the final head, and more stale pins are possible.
+
+## 2026-12-22 15:55 UTC: mixed-ref-1222 lands
+
+mixed-ref-1222 (94a3fecc0; doc/core/SPEC.md, CR8-M7 (c), ruled by the user 2026-12-18): the mixed program of C and Scheme has a reference that shares none of Arbace's code: its C side compiled by the pinned gcc, its Scheme side on the pinned Chez, joined by Chez's own foreign interface (tools/boundref/run, by hand, oracle tier; no gate
+step). Of the 24 lines the hand-written expectation gives 10 have a counterpart there and all are equal, and so is the status; the other 14 depend on what the boundary refuses, each listed with its reason. A sentence of the design was wrong: Chez too refuses to
+re-enter C's frames once they returned. Run again on the merged tree, with both controls. duo and trio have no call between C and Scheme, so this reference says nothing of them.
+
+## 2026-12-22 16:35 UTC: the user's rulings of the afternoon; seven core samples in the essential gate; 21 corrections in the documents
+
+The user ruled (three rounds of questions, 16:01 to 16:29 UTC), each as recommended:
+- The assembly crops and the JVM class files go onto the core after the present goal, as the plan's next stage (CRS23 (a)). The evaluator's checked mode for undefined behaviour (CRS9 (b)) is a later item: FL5 (a) and CR5-Q3 (a) stand in its place.
+- The per-definition build cache (the hash line, DH1 to DH4) merges with every reuse switched off, its proofs right after the goal; this departs from "proofs first". The cure of Java's evaluation order in j2g merges when reviewed.
+- The heavy-job lock of the main host has 6 slots (was 4). Seven core samples enter the essential gate (CS1, CS2).
+- K3-D27: inside a compile-time assertion's condition alone, __builtin_constant_p of a local never written is 1, as gcc's at -O1 and above; K3-D4 (a) holds elsewhere.
+- The macros that made atomics plain in C++'s and Rust's lowered C go. CR12-P87 (b) is confirmed: the entry of 15:01 above called it the user's before the user had ruled it.
+- The register allocator lands switched off and becomes the default when the whole native sample passes at the final head. ci's recursion bound goes to 262,144 after the goal.
+- A small fault found in the Linux kernel's own C is reported by the user, from a draft of ours; the details are in no text of this repository.
+
+core-steps-essential-r2-1222 (b78c28e69): core-control and the Scheme, Wasm, OCaml, Go, Python and JavaScript samples are essential; CLAUDE.md and doc/LAYOUT.md name them. bin/gate --plan simulates 8:06 of wall time; these steps have never passed in a gate, so their own times count as 0 there.
+spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document and the code apart, 21 are corrected, one was the audit's error, and one stays open: the heading of doc/core/SPEC.md §12.8 says FL7 to FL11 were ruled on 12-16, and no record of that ruling was found.

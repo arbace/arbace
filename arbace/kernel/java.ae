@@ -168,12 +168,18 @@
   call's :loc's file."
   nil)
 
+(def ^:dynamic *place*
+  "nil; or, where the unit is lowered for arbace.kernel.javaemit alone (lower-nest, its judge), [MEMBER? PARENT]: each operation
+  then has the line arbace.j2g gives its statement (placed), and none of them is evaluated. MEMBER?: *line* is the member's own,
+  no statement's; PARENT: the node whose part is lowered."
+  nil)
+
 (defn- call-loc
   "Operation nm's location: a call's (obj.call, obj.new) the Java line around it, (file-loc FILE LINE 0) as the core's
   locations are (SPEC §5), which the evaluator sets as the Java frame's line before the call (CR9b-46); nil for another
-  operation, with no line, or under the control lines."
+  operation, with no line, or under the control lines. With *place*, every operation's."
   [nm]
-  (when (and *line* (or (= nm 'obj.call) (= nm 'obj.new)) (not (ctl? "lines")))
+  (when (and *line* (or *place* (= nm 'obj.call) (= nm 'obj.new)) (not (ctl? "lines")))
     (list 'file-loc (or *java-file* "") (int *line*) 0)))
 
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [x] [x any-t]) args)] ops))))
@@ -194,7 +200,7 @@
   "A terminator (core.return, dc.abort, scf.break, scf.continue): the block ends."
   [nm operands & {:keys [attrs]}]
   (when-not (dead?)
-    (vswap! *blk* update :ops conj (mk-op [] nm (vec (filter val? operands)) :attrs attrs))
+    (vswap! *blk* update :ops conj (mk-op [] nm (vec (filter val? operands)) :attrs attrs :loc (when *place* (call-loc nm))))
     (vswap! *blk* assoc :dead true))
   none)
 
@@ -321,6 +327,36 @@
 
 (defmulti lower* (fn [env an] (:op an)))
 
+;; the node kinds arbace.j2g writes as one Go expression (its simple-ops, code.ae); any other is a statement of its own
+(def ^:private expression-ops
+  #{:const :local :this-path :outer-param-path :class-lit :get-static :get-field :invoke :new :arith :compare :convert :cast
+    :instance? :not :nil? :identical? :bool= :aget :alength :java-str :null-checked :var-deref :var-invoke :new-array :array-init
+    :lambda :method-ref :fi-adapter :none})
+
+(defn- statement?
+  "Does arbace.j2g write node an, a part of node parent (nil: a member's body), as a statement (stmt!, translate-ctx)?"
+  [parent an]
+  (or (nil? parent)
+      (not (expression-ops (:op an)))
+      (and (= :method-ref (:op an)) (= :bound (:kind an)))
+      (case (:op parent)
+        (:do :break :try) true
+        (:let :loop :label :monitor :for-each :lambda) (identical? an (:body parent))
+        (:if :if-instance) (or (identical? an (:then parent)) (identical? an (:else parent)))
+        :switch (not (identical? an (:sel parent)))
+        false)))
+
+(defn- placed
+  "Node an lowered with *line* the line arbace.j2g has while it writes it (code.ae's stmt! and expr): a statement's own (a
+  throw's is on its exception), else the statement's around it, but for a call or a creation on a later line, or in a member's
+  body before any statement."
+  [env an]
+  (let [[member? parent] *place* jl (:java-line an)
+        l (if (statement? parent an)
+            (or (:line an) (when (= :throw (:op an)) (:java-line (:expr an))))
+            (when (and jl *line* (#{:invoke :new} (:op an)) (or member? (> (long jl) (long *line*)))) jl))]
+    (binding [*line* (or l *line*) *place* [(and member? (nil? l)) an]] (lower* env an))))
+
 (defn lower
   "Analyzed node an in env: its value (a value's name), nil (no value), or none (the block ended)."
   [env an]
@@ -328,7 +364,9 @@
     none
     (let [_ (when (and control (= control (str "refuse:" (name (:op an))))) (refuse (:op an) "the control " control))
           l (:java-line an)
-          v (if (and l (not= l *line*)) (binding [*line* l] (lower* env an)) (lower* env an))]
+          v (cond *place* (placed env an)
+                  (and l (not= l *line*)) (binding [*line* l] (lower* env an))
+                  :else (lower* env an))]
       (count! (:op an) :lowered)
       v)))
 
@@ -1839,7 +1877,7 @@
   [n order]
   (let [d (a/decl n)
         caps (when (#{:local :anon} (:nesting d)) (:captures @(:state d)))
-        permits ((:permitted @originals) n order)
+        permits (when-let [o @originals] ((:permitted o) n order))
         ann (try (annot/class-data n :members true) (catch Exception _ nil))
         u (suid-of n d)
         syn (a/synthetic-lambdas n)]
@@ -1870,6 +1908,20 @@
     (ctl? (str "klass-refuse:" (name (klass-kind n)))) (klass-kind n)
     (some #(let [c (const-datum %)] (not (or (nil? c) (number? c) (string? c)))) (:fields (a/decl n))) :constant))
 
+(def ^:private ^:dynamic *refused*
+  "An atom of {[CLASS KEY] WHY} for the bodies the lowering refuses, left out of the unit; nil where one refused is an error."
+  nil)
+
+(defn- or-refused
+  "f's value; a refusal of the lowering in it noted in *refused*, when there is one, for the body key of class n."
+  [n key f]
+  (if-let [no *refused*]
+    (try (f) (catch Throwable e
+               (if-let [[kind msg] (refused-kind e)]
+                 (do (swap! no assoc [n key] (str kind ": " msg)) nil)
+                 (throw e))))
+    (f)))
+
 (defn- lower-class!
   "Class n's bodies lowered, each an entry of its nest's unit: its methods', its constructors' (interp's order, a HashMap's:
   the lambdas' numbers follow it), its initializer's."
@@ -1877,15 +1929,36 @@
   (let [d (a/decl n) ms (java.util.HashMap.) cs (java.util.HashMap.)]
     (doseq [m (:methods d)] (if (= "<init>" (:name m)) (.put cs (:desc m) m) (.put ms (str (:name m) (:desc m)) m)))
     (doseq [[_ m] (concat ms cs) :when (not (has? (:flags m) 0x0400))]
-      (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
-        (let [[ps r] (method-region d m)
-              ks #(mapv interp/tc %)]
-          (when-not (= (ks ps) (ks (jk/frame-types d m)))
-            (throw (ex-info (str "core: the region of " n "." (:name m) (:desc m) " takes " (vec ps)) {})))
-          (add-entry! n (str (:name m) (:desc m)) r nil))))
+      ;; the member's own line (arbace.j2g.decls/member-line) until a statement has one
+      (binding [*n* (volatile! 0) *java-file* (source-file n) *line* (when *place* (:line (:member m)))]
+        (or-refused n (str (:name m) (:desc m))
+         #(let [[ps r] (method-region d m)
+                ks (fn [ds] (mapv interp/tc ds))]
+            (when-not (= (ks ps) (ks (jk/frame-types d m)))
+              ;; a constructor whose analysis failed (a class j2g's world lacks): refused there
+              (throw (ex-info (str "core: the region of " n "." (:name m) (:desc m) " takes " (vec ps)) (if *refused* {:core/refused :region} {}))))
+            (add-entry! n (str (:name m) (:desc m)) r nil)))))
     (when (and (seq (:clinit @(:state d))) (not (ctl? "clinit")))
       (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
-        (add-entry! n "<clinit>()V" (second (clinit-region n)) nil)))))
+        (or-refused n "<clinit>()V" #(add-entry! n "<clinit>()V" (second (clinit-region n)) nil))))))
+
+(defn lower-nest
+  "The text of the unit of the classes ns of one nest, analyzed without accessors and not defined (a whole program's, in
+  arbace.j2g's world: arbace.kernel.javaemit-j2g): each class's bodies, the lambdas' declarations, no class's own; and the
+  bodies the lowering refused, left out: [TEXT {[CLASS KEY] WHY}]."
+  [root ns]
+  (let [chain (fn [n] (take-while #(and % (a/decl %)) (iterate #(:super (a/decl %)) n)))
+        laid (distinct (mapcat #(reverse (chain %)) ns))
+        fields (fn [n] {:fields (mapv (fn [f] {:name (:name f) :desc (:desc f) :flags (long (:flags f))}) (:fields (a/decl n)))})
+        d (fn [n] (let [d (a/decl n)]
+                    (cond-> (fields n)
+                      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
+                      (#{:local :anon} (:nesting d)) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) (:captures @(:state d)))))))
+        units (atom (sorted-map)) lambdas (atom []) refused (atom {})]
+    (binding [*root* root *refused* refused *place* [true nil] *layouts* (layouts laid (into {} (map (juxt identity d)) laid)) *units* units *lambdas* lambdas]
+      (doseq [n ns] (lower-class! n))
+      (let [nest (nest-of (first ns))]
+        [(judged nest (sort-by (juxt :class :key) (get @units nest)) {:classes [] :lambdas @lambdas}) @refused]))))
 
 (defn- resolver
   "Names outside the compilation for its classes' making (arbace.kernel.javaklass's resolver): interp's registry, the world,
