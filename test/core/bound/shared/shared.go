@@ -1,13 +1,15 @@
 // The Go side of the shared places' litmus programs (doc/core/SPEC.md §20.7.1), its other side shared.c: Go's goroutine and C's
-// thread run at the same time. shared UNIT ROUNDS [TEST [CONTROL]]: UNIT is the lowered flat unit (bin/core-kernel shared), TEST
-// one test alone (all: every one). Each test is run ROUNDS times against each order C asks for; stdout holds the verdicts, stderr
-// the outcomes' counts, which differ by run.
+// thread run at the same time. shared UNIT ROUNDS [TEST]: UNIT is the lowered flat unit (bin/core-kernel shared), TEST one
+// test alone. Each test is run ROUNDS times against each order C asks for; it names its allowed outcomes, every other refused, and
+// those only bodies that ran at the same time can give, which it must see. stdout holds the verdicts, stderr the outcomes' counts,
+// which differ by run.
 
 package main
 
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync/atomic"
@@ -55,23 +57,27 @@ func meet(goFirst, cFirst bool) {
 	}
 }
 
+// begin lets fn's C thread and this goroutine go on together, once: C's MEET of the round 4.
+func begin(fn string, n int32) chan int64 {
+	atomic.StoreInt32(ready, 0)
+	atomic.StoreInt32(start, 0)
+	atomic.StoreInt32(done, 0)
+	end := make(chan int64, 1)
+	go func() { end <- c.Call(fn, int64(n)) }()
+	return end
+}
+
 // rounds runs C's fn for n rounds beside body, which gives what this side read; seen counts the outcomes. reads names the side that
 // reads what the other writes (c, go or both): a side that read the other's write came second.
 func rounds(fn string, n int32, reads string, body func(r int32) (int32, int32)) map[string]int {
 	seen := map[string]int{}
-	atomic.StoreInt32(ready, 0)
-	atomic.StoreInt32(start, 0)
-	atomic.StoreInt32(done, 0)
-	end := make(chan bool)
-	go func() {
-		c.Call(fn, int64(n))
-		end <- true
-	}()
-	for r := int32(3); r < n+3; r++ {
-		atomic.StoreInt32(x, 0)
-		atomic.StoreInt32(y, 0)
+	*d = 3
+	end := begin(fn, n)
+	for r := int32(4); r < n+4; r++ {
 		for atomic.LoadInt32(ready) != r {
 		}
+		atomic.StoreInt32(x, 0)
+		atomic.StoreInt32(y, 0)
 		atomic.StoreInt32(start, r)
 		spin(delay + r*7%64 - 32)
 		a, b := body(r)
@@ -85,18 +91,18 @@ func rounds(fn string, n int32, reads string, body func(r int32) (int32, int32))
 	return seen
 }
 
-// outcome names what C read and what Go read; a value of round r is written r, one of an earlier round old (rounds count from 3).
+// outcome names what C read (two values) and what Go read; the value of round r is written r, the round's before p.
 func outcome(r, c1, c2, g1, g2 int32) string {
 	s := ""
 	for i, k := range []int32{c1, c2, g1, g2} {
 		if i > 0 {
 			s += " "
 		}
-		switch {
-		case k == r:
+		switch k {
+		case r:
 			s += "r"
-		case k > 2:
-			s += "old"
+		case r - 1:
+			s += "p"
 		default:
 			s += strconv.Itoa(int(k))
 		}
@@ -106,9 +112,18 @@ func outcome(r, c1, c2, g1, g2 int32) string {
 
 var failed bool
 
-// judge prints a test's verdict: the forbidden outcomes' count, 0 unless the run is a control's.
-func judge(name string, seen map[string]int, forbidden func(o string) bool) {
-	bad := 0
+func fail(name, why string) {
+	failed = true
+	fmt.Printf("%s: %s\n", name, why)
+}
+
+// floor is how many of n rounds must show that the sides met.
+func floor(n int32) int { return int(n)/50 + 2 }
+
+// judge prints a test's verdict: each outcome one of allowed, or of met, those only bodies that ran at the same time can give, which
+// must be seen floor times.
+func judge(name string, n int32, seen map[string]int, allowed, met []string) {
+	bad, together := 0, 0
 	keys := []string{}
 	for k := range seen {
 		keys = append(keys, k)
@@ -116,128 +131,153 @@ func judge(name string, seen map[string]int, forbidden func(o string) bool) {
 	sort.Strings(keys)
 	for _, k := range keys {
 		mark := ""
-		if forbidden(k) {
+		switch {
+		case slices.Contains(met, k):
+			together += seen[k]
+		case !slices.Contains(allowed, k):
 			bad += seen[k]
 			mark = " FORBIDDEN"
 		}
 		fmt.Fprintf(os.Stderr, "%s: %s: %d%s\n", name, k, seen[k], mark)
 	}
+	fmt.Fprintf(os.Stderr, "%s: met in %d of %d\n", name, together, n)
 	if bad > 0 {
-		failed = true
-		fmt.Printf("%s: a forbidden outcome\n", name)
+		fail(name, "a forbidden outcome")
 		return
 	}
-	fmt.Printf("%s: forbidden 0\n", name)
-}
-
-func is(os ...string) func(string) bool {
-	return func(o string) bool {
-		for _, k := range os {
-			if o == k {
-				return true
-			}
-		}
-		return false
+	if together < floor(n) {
+		fail(name, "the sides did not meet")
+		return
 	}
+	fmt.Printf("%s: only allowed outcomes, the sides met\n", name)
 }
 
 func sb(n int32) {
 	for _, o := range []string{"rlx", "ar", "sc"} {
-		judge("sb "+o, rounds("sb_"+o, n, "both", func(r int32) (int32, int32) {
+		judge("sb "+o, n, rounds("sb_"+o, n, "both", func(r int32) (int32, int32) {
 			atomic.StoreInt32(y, 1)
 			return atomic.LoadInt32(x), 0
-		}), is("0 0 0 0"))
+		}), []string{"0 0 1 0", "1 0 0 0"}, []string{"1 0 1 0"})
 	}
 }
 
 func lb(n int32) {
 	for _, o := range []string{"rlx", "ar"} {
-		judge("lb "+o, rounds("lb_"+o, n, "both", func(r int32) (int32, int32) {
+		judge("lb "+o, n, rounds("lb_"+o, n, "both", func(r int32) (int32, int32) {
 			a := atomic.LoadInt32(x)
 			atomic.StoreInt32(y, 1)
 			return a, 0
-		}), is("1 0 1 0"))
+		}), []string{"0 0 1 0", "1 0 0 0"}, []string{"0 0 0 0"})
 	}
 }
 
 func mp(n int32) {
 	for _, o := range []string{"rlx", "ar"} {
-		judge("mp C writes "+o, rounds("mpw_"+o, n, "go", func(r int32) (int32, int32) {
+		judge("mp C writes "+o, n, rounds("mpw_"+o, n, "go", func(r int32) (int32, int32) {
 			a := atomic.LoadInt32(x)
 			return a, *d
-		}), is("0 0 r old", "0 0 r 0"))
-		judge("mp C reads "+o, rounds("mpr_"+o, n, "c", func(r int32) (int32, int32) {
+		}), []string{"0 0 0 p", "0 0 r r"}, []string{"0 0 0 r"})
+		judge("mp C reads "+o, n, rounds("mpr_"+o, n, "c", func(r int32) (int32, int32) {
 			*d = r
 			atomic.StoreInt32(x, r)
 			return 0, 0
-		}), is("r old 0 0", "r 0 0 0"))
+		}), []string{"0 p 0 0", "r r 0 0"}, []string{"0 r 0 0"})
 	}
 }
 
 func co(n int32) {
-	judge("co C writes", rounds("cow_rlx", n, "go", func(r int32) (int32, int32) {
+	judge("co C writes", n, rounds("cow_rlx", n, "go", func(r int32) (int32, int32) {
 		a := atomic.LoadInt32(x)
 		return a, atomic.LoadInt32(x)
-	}), is("0 0 1 0", "0 0 2 0", "0 0 2 1"))
-	judge("co C reads", rounds("cor_rlx", n, "c", func(r int32) (int32, int32) {
+	}), []string{"0 0 0 0", "0 0 2 2"}, []string{"0 0 0 1", "0 0 0 2", "0 0 1 1", "0 0 1 2"})
+	judge("co C reads", n, rounds("cor_rlx", n, "c", func(r int32) (int32, int32) {
 		atomic.StoreInt32(x, 1)
 		atomic.StoreInt32(x, 2)
 		return 0, 0
-	}), is("1 0 0 0", "2 0 0 0", "2 1 0 0"))
+	}), []string{"0 0 0 0", "2 2 0 0"}, []string{"0 1 0 0", "0 2 0 0", "1 1 0 0", "1 2 0 0"})
 }
 
+// add adds from both sides, until C has added n times. pace, the turns between two adds of Go's, is held where C's add comes between
+// them as often as not: a read-modify-write that is not one loses updates there.
 func add(n int32) {
 	for _, f := range []string{"add_rlx", "add_sc", "add_cas"} {
 		atomic.StoreInt64(sum, 0)
-		end := make(chan bool)
-		go func() {
-			c.Call(f, int64(n))
-			end <- true
-		}()
-		for i := int32(0); i < n; i++ {
-			atomic.AddInt64(sum, 5)
+		end := begin(f, n)
+		for atomic.LoadInt32(ready) != 4 {
+		}
+		atomic.StoreInt32(start, 4)
+		mine, between, last, pace := int64(0), 0, int64(0), int32(0)
+		for atomic.LoadInt32(done) != 4 {
+			k := atomic.AddInt64(sum, 5)
+			mine++
+			if k != last+5 {
+				between++
+				if pace > 0 {
+					pace -= 1 + pace/64
+				}
+			} else {
+				pace += 1 + pace/64
+			}
+			last = k
+			spin(pace)
 		}
 		<-end
-		got := atomic.LoadInt64(sum)
-		if got != int64(n)*8 {
-			failed = true
-			fmt.Fprintf(os.Stderr, "%s: %d for %d\n", f, got, int64(n)*8)
-			fmt.Printf("%s: updates lost\n", f)
-			continue
+		got, want := atomic.LoadInt64(sum), mine*5+int64(n)*3
+		fmt.Fprintf(os.Stderr, "%s: C's adds between two of Go's %d times, Go's adds %d, sum %d of %d\n", f, between, mine, got, want)
+		switch {
+		case got != want:
+			fail(f, "updates lost")
+		case between < floor(n):
+			fail(f, "the sides did not meet")
+		default:
+			fmt.Printf("%s: the sum exact, the sides met\n", f)
 		}
-		fmt.Printf("%s: the sum exact\n", f)
 	}
 }
 
+// wait hands turn over n times: C's when odd. In one round of two Go watches for its turn and stores pace turns after C's store, held
+// where C is about to wait: its value changes before it has the lock as often as not. In the other round Go waits too.
 func wait(n int32) {
 	atomic.StoreInt32(turn, 0)
-	end := make(chan bool)
-	go func() {
-		c.Call("pingpong", int64(n))
-		end <- true
-	}()
+	end := make(chan int64, 1)
+	go func() { end <- c.Call("pingpong", int64(n)) }()
+	pace := int32(0)
 	for i := int32(0); i < n; i++ {
 		t := atomic.LoadInt32(turn)
-		for t&1 == 1 {
-			c.Wait32(turn, t)
+		for k := 0; t&1 == 1; k++ {
+			if i&1 == 1 || k > 100000 {
+				c.Wait32(turn, t)
+			}
 			t = atomic.LoadInt32(turn)
 		}
+		spin(pace)
 		atomic.StoreInt32(turn, t+1)
-		c.Wake32(turn)
+		switch woken := c.Wake32(turn); {
+		case i&1 == 1:
+		case woken == 0:
+			pace += 1 + pace/64
+		case pace > 0:
+			pace -= 1 + pace/64
+		}
 	}
 	<-end
-	fmt.Printf("wait: %v\n", atomic.LoadInt32(turn) == 2*n)
+	late := c.Late("turn")
+	fmt.Fprintf(os.Stderr, "wait: the value changed between a side's read and its wait %d times of %d, Go's store %d turns after C's\n", late, n, pace)
+	switch {
+	case atomic.LoadInt32(turn) != 2*n:
+		fail("wait", "turns lost")
+	case late < int64(floor(n)/4+2): // the moment is short, seen less often than the others' (none on one processor)
+		fail("wait", "the sides did not meet")
+	default:
+		fmt.Println("wait: no wake lost, the sides met")
+	}
 }
 
-// together finds the delay at which C and Go enter as often first as second, then counts the rounds with both inside at once.
+// together counts the rounds with both sides inside at once: the proof that no lock is between them.
 func together(n int32) {
 	mine := 0
-	both := make(chan int64, 1)
-	atomic.StoreInt32(ready, 0)
-	atomic.StoreInt32(start, 0)
-	atomic.StoreInt32(done, 0)
-	go func() { both <- c.Call("together", int64(n)) }()
-	for r := int32(3); r < n+3; r++ {
+	both := begin("together", n)
+	for r := int32(4); r < n+4; r++ {
 		for atomic.LoadInt32(ready) != r {
 		}
 		atomic.StoreInt32(inside, 0)
@@ -257,44 +297,51 @@ func together(n int32) {
 	}
 	all := mine + int(<-both)
 	fmt.Fprintf(os.Stderr, "together: both sides inside at once in %d of %d rounds, C %d turns after Go\n", all, n, delay)
-	if all*10 < int(n) {
-		failed = true
-		fmt.Println("together: the sides did not run at the same time")
+	if all < floor(n) {
+		fail("together", "the sides did not run at the same time")
 		return
 	}
 	fmt.Println("together: the sides ran at the same time")
 }
 
-// race reads what C writes with no order: a word is one some round wrote, two words may be of two rounds.
+// race reads what C writes with no order, twice a round, the values 2r and 2r+1: 0 is the round's before, 1 the first, 2 the second,
+// -1 one no write wrote. A word is of one write, each half of two words is; the halves may be of two (torn).
 func race(n int32) {
-	judge("race of a word", rounds("word", n, "go", func(r int32) (int32, int32) {
-		k := *v
+	which := func(r, k int32) int32 {
 		switch k {
-		case r * 0x10001:
-			return r, 0
-		case (r - 1) * 0x10001:
+		case 2*r - 1:
+			return 0
+		case 2 * r:
+			return 1
+		case 2*r + 1:
+			return 2
+		}
+		if r == 4 && k == 0 {
+			return 0
+		}
+		return -1
+	}
+	judge("race of a word", n, rounds("word", n, "go", func(r int32) (int32, int32) {
+		k := uint32(*v)
+		for i := int32(-1); i < 2; i++ {
+			if k == uint32(2*r+i)*0x10001 {
+				return i + 1, 0
+			}
+		}
+		if r == 4 && k == 0 {
 			return 0, 0
 		}
-		if r == 3 && k == 0 {
-			return 0, 0
-		}
-		return 1, 0
-	}), is("0 0 1 0"))
+		return -1, 0
+	}), []string{"0 0 0 0", "0 0 2 0"}, []string{"0 0 1 0"})
 	torn := 0
-	judge("race of two words", rounds("words", n, "go", func(r int32) (int32, int32) {
+	judge("race of two words", n, rounds("words", n, "go", func(r int32) (int32, int32) {
 		k := *wide
-		lo, hi := int32(k[0]), int32(k[1])
+		lo, hi := which(r, int32(k[0])), which(r, int32(k[1]))
 		if lo != hi {
 			torn++
 		}
-		if r > 3 && (lo < r-1 || lo > r || hi < r-1 || hi > r) {
-			return 1, 0
-		}
-		if lo == r {
-			return r, 0
-		}
-		return 0, 0
-	}), is("0 0 1 0"))
+		return lo, hi
+	}), []string{"0 0 0 0", "0 0 2 2"}, []string{"0 0 0 1", "0 0 0 2", "0 0 1 0", "0 0 1 1", "0 0 1 2", "0 0 2 0", "0 0 2 1"})
 	fmt.Fprintf(os.Stderr, "race of two words: torn %d\n", torn)
 }
 
@@ -315,9 +362,6 @@ func main() {
 	only := "all"
 	if len(os.Args) > 3 {
 		only = os.Args[3]
-	}
-	if len(os.Args) > 4 {
-		coreshared.Control = os.Args[4]
 	}
 	for _, t := range tests {
 		if only == "all" || only == t.name {

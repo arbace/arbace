@@ -4,10 +4,12 @@
 #   check         shared.c and escape.c built again by ci's builder, the Go world's forms print shared.go; arbace.kernel.shared:
 #                 each access of both worlds as its place is declared, the classes' counts classes.edn's, the static controls refused
 #   run [N]       the pair as core programs: the flat unit on CR3's evaluator, the Go unit on corego (every function: none left to
-#                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: every forbidden outcome 0 times
-#   ref [N]       the same shared.go compiled by TamaGo's go, over the same flat unit and runtime (default 200000), then the runtime's
-#                 controls: Go's y = 1 a plain store (store buffering's 0 0 seen on amd64), a wait whose value is read before
-#                 its lock (a lost wake), one processor (no overlap)
+#                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: only allowed outcomes, the sides met in
+#                 every test; then the adds with a read-modify-write made a load and a store: updates lost, in each
+#   ref [N]       the same shared.go compiled by TamaGo's go, over the same flat unit and runtime (default 200000), then the controls:
+#                 Go's y = 1 a plain store (store buffering's 0 0 seen on amd64), and the runtime's (CORE_SHARED_CONTROL): lost
+#                 updates, a store of 8, a wait whose value is read before its lock (a lost wake); one processor (no test's
+#                 sides meet)
 #   gen           shared.nodes, the Go world's forms (bin/repr-go read) and go.core written again
 # Its files are under .tmp/core-bound/shared (the row .tmp/core-bound of test/gate/caches.edn).
 # Usage: bin/core-kernel shared [check | run [N] | ref [N] | gen]   (default check)
@@ -18,6 +20,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 d=$root/test/core/bound/shared; out=$root/.tmp/core-bound/shared; mod=$out/go
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 mkdir -p "$out"; exec 9>"$out/lock"; flock 9
+unset CORE_SHARED_CONTROL
 quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing'; return 0; }
 fails=0
 ok() { echo "   ok   $1"; }
@@ -73,15 +76,23 @@ run() {
          skip { deep += gsub(/\[/, "[") - gsub(/\]/, "]"); if (deep > 0) next; skip = 0; sub(/^.*\]/, "") }
          { sub(/ *:positions :lines/, ""); if ($0 != "") print }' "$root/go/arbace/$p.ae" > "$r/go/arbace/$p.ae"
   done
+  core() { # core LIMIT ARGS...: the pair, its output run.out and run.err; ci and crt from the checkout, interpreted: stage 0's
+    # compiled ones may lack what coreshared calls. The limit ends a run whose sides wait for each other
+    local limit=$1; shift
+    ARBACE_PATH=$root ARBACE_GOI_FROM_SOURCE=arbace/ci,arbace/crt CORE_GO_LOG=$out/core.log root=$root \
+      timeout -k 5 "$limit" bash -c '. "$root/bin/lib/tools.bash"; arbace_tool "$@"' shared \
+      -m arbace.kernel.corego "$r" go.arbace.shared "$d/go.core" "$out/c.core" "$@" < /dev/null > "$out/run.out" 2> "$out/run.err"
+  }
   rm -f "${out:?}/core.log"
-  # ci and crt from the checkout, interpreted: stage 0's compiled ones may lack what coreshared calls
-  ARBACE_PATH=$root ARBACE_GOI_FROM_SOURCE=arbace/ci,arbace/crt CORE_GO_LOG=$out/core.log \
-    arbace_tool -m arbace.kernel.corego "$r" go.arbace.shared "$d/go.core" "$out/c.core" "$n" < /dev/null > "$out/run.out" 2> "$out/run.err"; st=$?
-  quiet < "$out/run.err" | grep '^together\|torn\|FORBIDDEN'
-  if [ $st = 0 ] && cmp -s "$out/run.out" "$d/shared.expect"; then ok "run: $n rounds of each test on the two evaluators, every forbidden outcome 0 times"
+  core $((600 + n / 20)) "$n"; st=$?
+  quiet < "$out/run.err" | grep '^together\|met in\|between\|torn\|FORBIDDEN'
+  if [ $st = 0 ] && cmp -s "$out/run.out" "$d/shared.expect"; then ok "run: $n rounds of each test on the two evaluators, only allowed outcomes, the sides met in each"
   else fail "run: status $st"; diff "$d/shared.expect" "$out/run.out"; quiet < "$out/run.err" | tail -3; fi
   if [ -s "$out/core.log" ] && ! grep -q '^goi' "$out/core.log"; then ok "run: $(grep -c '^core' "$out/core.log") functions and declarations on the core's evaluator, none on goi's own"
   else fail "run: functions left to goi: $(grep '^goi' "$out/core.log" 2>&1 | head -3)"; fi
+  export CORE_SHARED_CONTROL=lost-update; core $((600 + n / 20)) "$n" add; st=$?; unset CORE_SHARED_CONTROL
+  if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/run.out")" = 3 ]; then ok "run: control lost-update: updates lost in the three adds, $n rounds"
+  else fail "run: control lost-update: status $st: $(paste -sd';' "$out/run.out")"; fi
 }
 
 ref() {
@@ -92,20 +103,31 @@ ref() {
   sed 's/^\(\t*\)atomic\.StoreInt32(y, 1)$/\1*y = 1/' "$d/shared.go" > "$mod/plaingo/shared.go"
   if cmp -s "$d/shared.go" "$mod/plaingo/shared.go"; then fail "control plain-go: nothing to change"; fi
   build shared "$out/ref" && build plaingo "$out/plaingo" || { fail "the Go side does not build"; return; }
-  timeout 600 "$out/ref" "$out/c.core" "$n" > "$out/ref.out" 2> "$out/ref.err"; st=$?
-  grep '^together\|torn\|FORBIDDEN' "$out/ref.err"
-  if [ $st = 0 ] && cmp -s "$out/ref.out" "$d/shared.expect"; then ok "ref: $n rounds of each test, compiled, every forbidden outcome 0 times"
+  timeout 900 "$out/ref" "$out/c.core" "$n" > "$out/ref.out" 2> "$out/ref.err"; st=$?
+  grep '^together\|met in\|between\|torn\|FORBIDDEN' "$out/ref.err"
+  if [ $st = 0 ] && cmp -s "$out/ref.out" "$d/shared.expect"; then ok "ref: $n rounds of each test, compiled, only allowed outcomes, the sides met in each"
   else fail "ref: status $st"; diff "$d/shared.expect" "$out/ref.out"; tail -3 "$out/ref.err"; fi
   # a plain store on one side: the outcome sequential consistency forbids, seen
   timeout 600 "$out/plaingo" "$out/c.core" $((n * 10)) sb > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
   if [ $st = 1 ] && grep -q '^sb .*: 0 0 0 0: .* FORBIDDEN' "$out/ctl.err"; then ok "control plain-go: $(grep FORBIDDEN "$out/ctl.err" | paste -sd';')"
   else fail "control plain-go: status $st, no forbidden outcome in $((n * 10)) rounds"; fi
-  timeout 120 "$out/ref" "$out/c.core" 2000 wait lost-wake > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  ctl() { # ctl CONTROL ROUNDS TEST: a run of ref with the runtime weakened
+    CORE_SHARED_CONTROL=$1 timeout 120 "$out/ref" "$out/c.core" "$2" "$3" > "$out/ctl.out" 2> "$out/ctl.err"
+  }
+  ctl lost-update 5000 add; st=$?
+  if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/ctl.out")" = 3 ]; then ok "control lost-update: updates lost in the three adds, 5000 rounds"
+  else fail "control lost-update: status $st: $(paste -sd';' "$out/ctl.out")"; fi
+  ctl store-8 5000 sb; st=$?
+  if [ $st = 1 ] && [ "$(grep -c ': a forbidden outcome$' "$out/ctl.out")" = 3 ]; then ok "control store-8: a value no write wrote, forbidden in each order"
+  else fail "control store-8: status $st: $(paste -sd';' "$out/ctl.out")"; fi
+  ctl lost-wake 5000 wait; st=$?
   if [ $st = 2 ] && grep -q 'all goroutines are asleep' "$out/ctl.err"; then ok "control lost-wake: both sides wait for ever"
   else fail "control lost-wake: status $st"; fi
-  GOMAXPROCS=1 timeout 120 "$out/ref" "$out/c.core" 100 together > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
-  if [ $st = 1 ] && grep -q 'did not run at the same time' "$out/ctl.out"; then ok "control one-processor: $(cat "$out/ctl.err")"
-  else fail "control one-processor: status $st: $(cat "$out/ctl.err")"; fi
+  # one processor: every test but its name's verdict fails, the sides never at work at the same time
+  GOMAXPROCS=1 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  if [ $st = 1 ] && [ "$(sed 's/:.*//' "$out/ctl.out")" = "$(sed 's/:.*//' "$d/shared.expect")" ] \
+     && ! grep -v ': the sides did not \(meet\|run at the same time\)$' "$out/ctl.out"; then ok "control one-processor: $(wc -l < "$out/ctl.out") tests, each failed by name, 100 rounds"
+  else fail "control one-processor: status $st"; fi
 }
 
 gen() {

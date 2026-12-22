@@ -11,14 +11,14 @@ sync/atomic, and the Go world's pointers to the same memory.\n"
             [ci "arbace/ci"] [coreflat "arbace/coreflat"] [crt "arbace/crt"]])
 
 (go/type Place "Place is a declared place (bound.shared): its name, its type (i32, u32, i64, u64; u128 with Race), whether plain accesses are
-declared (:race), its memory, the plain accesses the flat world made (counted by its one running thread) and who waits on it.\n"
+declared (:race), its memory, who waits on it, and the waits whose value had changed when they took the lock.\n"
   (struct ^string Name
           ^string Type
           ^bool Race
           ^{:tag unsafe/Pointer} P
-          ^int64 Plain
           ^{:tag sync/Mutex} mu
-          ^{:tag (slice (chan (struct)))} waiting))
+          ^{:tag (slice (chan (struct)))} waiting
+          ^int64 late))
 
 (go/type World "World is a flat world with places another world shares: a program of ci's over crt's memory, its places by name and by address,
 the lock of its one C thread (a call from Go holds it; an access to a place never does).\n"
@@ -27,8 +27,9 @@ the lock of its one C thread (a call from Go holds it; an access to a place neve
           ^{:tag (map unsafe/Pointer (* Place))} at
           ^{:tag sync/Mutex} mu))
 
-(go/var ^{:tag string :doc "Control weakens the runtime for a negative control: plain-c (C's atomic accesses plain ones), lost-wake (a wait's value
-read a millisecond before the lock is taken). Empty but in a control's run.\n"} Control)
+(go/var ^{:tag string :doc "Control weakens the runtime for a negative control: plain-c (C's atomic loads and stores plain ones), lost-update (C's
+read-modify-writes a load and a store apart), store-8 (C's stores of the place x write 8), lost-wake (a wait's value read a
+millisecond before the lock is taken: read just before it, the fault is met in some runs only). Empty but in a control's run; read before any unit is opened.\n"} Control (os/Getenv "CORE_SHARED_CONTROL"))
 
 (go/func trap "trap ends op with its message.\n" [^string op ^string format & ^{:tag (slice any)} a]
   (panic (+ op ": " (fmt/Sprintf format (spread a)))))
@@ -119,6 +120,13 @@ initializers: they come before every access of either world.\n"
   (return (atomic/LoadUint64 (conv (* uint64) (.-P pl)))))
 
 (go/func cas "cas is the atomic compare and swap of pl.\n" ^bool [^{:tag (* Place)} pl ^uint64 old ^uint64 new]
+  (when (== Control "lost-update")
+    (when (!= (load pl) old)
+      (return false))
+    (if (== (Size (.-Type pl)) 4)
+      (atomic/StoreUint32 (conv (* uint32) (.-P pl)) (conv uint32 new))
+      (atomic/StoreUint64 (conv (* uint64) (.-P pl)) new))
+    (return true))
   (when (== (Size (.-Type pl)) 4)
     (return (atomic/CompareAndSwapUint32 (conv (* uint32) (.-P pl)) (conv uint32 old) (conv uint32 new))))
   (return (atomic/CompareAndSwapUint64 (conv (* uint64) (.-P pl)) old new)))
@@ -152,18 +160,23 @@ address, which the check has proved to be the place's.\n"
         pl (.Place w (aget f 1))
         (values kind t given) (values (aget f 2) (aget f 3) (aget f 4))
         plain (== given "race")]
-    (when (or (!= t (.-Type pl)) (and plain (not (.-Race pl))))
+    ;; an access of the other signedness is of the same memory (C's x *= 3 of an _Atomic int compares and swaps a u32)
+    (when (or (!= (Size t) (Size (.-Type pl))) (and plain (not (.-Race pl))))
       (trap name "the place is declared %s, race %v" (.-Type pl) (.-Race pl)))
     (when (and (== Control "plain-c") (not plain) (or (== kind "load") (== kind "store")))
-      (return (plainAccess pl kind)))
+      (return (plainAccess pl kind t)))
+    (when (and (== Control "store-8") (== kind "store") (== (.-Name pl) "x"))
+      (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                (atomic/StoreUint32 (conv (* uint32) (.-P pl)) 8)
+                (return (aget a 1)))))
     (switch kind
       (case ["load"]
         (when plain
-          (return (plainAccess pl kind)))
+          (return (plainAccess pl kind t)))
         (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg] (return (ai (ival t (load pl)))))))
       (case ["store"]
         (when plain
-          (return (plainAccess pl kind)))
+          (return (plainAccess pl kind t)))
         (when (== (Size t) 4)
           (let [p (conv (* uint32) (.-P pl))]
             (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
@@ -199,17 +212,15 @@ address, which the check has proved to be the place's.\n"
 
 (go/func plainAccess "plainAccess is C's access of a place declared :race, of Go's meaning: one plain access a machine word, the low word first, so
 a value of one word is one some write wrote and a wider one may be of two writes.\n"
-  ^native [^{:tag (* Place)} pl ^string kind]
-  (let [(values t p) (values (.-Type pl) (.-P pl))]
+  ^native [^{:tag (* Place)} pl ^string kind ^string t]
+  (let [p (.-P pl)]
     (switch
       (case [(== t "u128")]
         (let [q (conv (* (array 2 uint64)) p)]
           (when (== kind "load")
             (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                      (inc! (.-Plain pl))
                       (return (lit ci/Arg :K \w :W (lit crt/Wide (aget q 0) (aget q 1)))))))
           (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                    (inc! (.-Plain pl))
                     (aset q 0 (aget (.-W (aget a 1)) 0))
                     (aset q 1 (aget (.-W (aget a 1)) 1))
                     (return (aget a 1))))))
@@ -217,19 +228,15 @@ a value of one word is one some write wrote and a wider one may be of two writes
         (let [q (conv (* uint32) p)]
           (when (== kind "load")
             (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                      (inc! (.-Plain pl))
                       (return (ai (ival t (conv uint64 (deref q))))))))
           (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                    (inc! (.-Plain pl))
                     (set! (deref q) (conv uint32 (.-I (aget a 1))))
                     (return (ai (ival t (conv uint64 (.-I (aget a 1)))))))))))
     (let [q (conv (* uint64) p)]
       (when (== kind "load")
         (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                  (inc! (.-Plain pl))
                   (return (ai (conv int64 (deref q)))))))
       (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                (inc! (.-Plain pl))
                 (set! (deref q) (conv uint64 (.-I (aget a 1))))
                 (return (aget a 1)))))))
 
@@ -246,6 +253,7 @@ before a wake is either read here, or its wake finds this waiter. C's one thread
     (when (!= Control "lost-wake")
       (set! early (ival (.-Type pl) (load pl))))
     (when (!= early old)
+      (inc! (.-late pl))
       (.Unlock (.-mu pl))
       (return))
     (let [c (make (chan (struct)))]
@@ -253,13 +261,14 @@ before a wake is either read here, or its wake finds this waiter. C's one thread
       (.Unlock (.-mu pl))
       (<! c))))
 
-(go/method wake "wake wakes every waiter of pl.\n" [^{:tag (* Place)} pl]
+(go/method wake "wake wakes every waiter of pl and gives their number.\n" ^int [^{:tag (* Place)} pl]
   (.Lock (.-mu pl))
   (let [ws (.-waiting pl)]
     (set! (.-waiting pl) nil)
     (.Unlock (.-mu pl))
     (range [_ c ws]
-      (close c))))
+      (close c))
+    (return (len ws))))
 
 (go/method find ^{:tag (* Place)} [^{:tag (* World)} w ^{:tag unsafe/Pointer} p]
   (let [pl (aget (.-at w) p)]
@@ -270,8 +279,16 @@ before a wake is either read here, or its wake finds this waiter. C's one thread
 (go/method Wait32 "Wait32 is the Go world's wait on the place p, while its value is old.\n" [^{:tag (* World)} w ^{:tag (* int32)} p ^int32 old]
   (.wait (.find w (conv unsafe/Pointer p)) (conv int64 old)))
 
-(go/method Wake32 "Wake32 is the Go world's wake of the place p's waiters.\n" [^{:tag (* World)} w ^{:tag (* int32)} p]
-  (.wake (.find w (conv unsafe/Pointer p))))
+(go/method Wake32 "Wake32 is the Go world's wake of the place p's waiters, their number its result.\n" ^int [^{:tag (* World)} w ^{:tag (* int32)} p]
+  (return (.wake (.find w (conv unsafe/Pointer p)))))
+
+(go/method Late "Late is how many waits on the place name, of either world, found its value changed when they took the lock: another world's
+store came between the waiter's own read and its wait, the moment a lost wake would need.\n"
+  ^int64 [^{:tag (* World)} w ^string name]
+  (let [pl (.Place w name)]
+    (.Lock (.-mu pl))
+    (defer (.Unlock (.-mu pl)))
+    (return (.-late pl))))
 
 (go/method Call "Call calls the flat world's function name on its one C thread, waiting for it while another goroutine has it; a C fault or
 exit is the trap.\n"

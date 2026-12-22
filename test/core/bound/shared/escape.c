@@ -24,4 +24,9 @@ int esc_compare(_Atomic int *p) { return p == &x; }
 /* not an escape: one place through one variable, and through a conditional whose arms are the same place */
 int fine(int i) { _Atomic int *p = &x; return i ? __atomic_load_n(p, __ATOMIC_SEQ_CST) : __atomic_load_n(i > 2 ? p : &x, __ATOMIC_SEQ_CST); }
 
+/* nor two slots of one number and two classes, nor a compound assignment that C's builder makes a compare and swap of the
+   unsigned type */
+int fine_float(double f) { _Atomic int *p = &x; double g = f * 2; return __atomic_load_n(p, __ATOMIC_SEQ_CST) + (int) g; }
+int fine_mul(void) { return x *= 3; }
+
 int main(void) { return 0; }

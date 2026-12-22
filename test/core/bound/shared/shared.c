@@ -26,7 +26,7 @@ PLACE unsigned __int128 wide; /* wider than a word, declared :race */
 extern void shared_wait(_Atomic int *p, int old);
 extern void shared_wake(_Atomic int *p);
 
-#define ROUNDS for (int r = 3; r < n + 3; r++) /* from 3: a value of a round is told from 0, 1 and 2 */
+#define ROUNDS for (int r = 4; r < n + 4; r++) /* from 4: a value of a round, and of the one before, is told from 0, 1 and 2 */
 #define MEET do { ready = r; while (start != r) ; } while (0)
 #define GIVE(a, b) do { r1 = (a); r2 = (b); done = r; } while (0)
 
@@ -53,17 +53,15 @@ LB(lb_ar, REL, ACQ)
 void cow_rlx(int n) { ROUNDS { MEET; __atomic_store_n(&x, 1, RLX); __atomic_store_n(&x, 2, RLX); GIVE(0, 0); } }
 void cor_rlx(int n) { ROUNDS { MEET; int a = __atomic_load_n(&x, RLX); int b = __atomic_load_n(&x, RLX); GIVE(a, b); } }
 
-/* read-modify-writes from both sides */
-void add_rlx(int n) { for (int i = 0; i < n; i++) __atomic_fetch_add(&sum, 3, RLX); }
-void add_sc(int n) { for (int i = 0; i < n; i++) sum += 3; }
-void add_cas(int n)
-{
-  for (int i = 0; i < n; i++) {
-    long old = __atomic_load_n(&sum, RLX);
-    while (!__atomic_compare_exchange_n(&sum, &old, old + 3, 0, SC, RLX))
-      ;
-  }
-}
+/* read-modify-writes from both sides, begun together; Go goes on until C has done its n */
+#define ADD(name, body) void name(int n) { int r = 4; MEET; for (int i = 0; i < n; i++) body GIVE(0, 0); }
+ADD(add_rlx, __atomic_fetch_add(&sum, 3, RLX);)
+ADD(add_sc, sum += 3;)
+ADD(add_cas, {
+  long old = __atomic_load_n(&sum, RLX);
+  while (!__atomic_compare_exchange_n(&sum, &old, old + 3, 0, SC, RLX))
+    ;
+})
 
 /* a wait on a value: turn is C's when odd */
 void pingpong(int n)
@@ -90,8 +88,12 @@ int together(int n)
   return both;
 }
 
-/* a race of one word: every value read is one some write wrote; and of two words, which may tear */
-void word(int n) { ROUNDS { MEET; v = r * 0x10001; GIVE(0, 0); } }
-void words(int n) { ROUNDS { MEET; wide = (unsigned __int128) r << 64 | (unsigned) r; GIVE(0, 0); } }
+/* races, two writes a round, so that a read may come between: of one word, every value read is one some write wrote; of two
+   words, each half is, and the two may be of two writes. The value's halves repeat it (unsigned: no overflow) */
+#define WORD(k) (int) ((unsigned) (k) * 0x10001u)
+#define WIDE(k) ((unsigned __int128) (unsigned) (k) << 64 | (unsigned) (k))
+#define PAUSE for (int i = 0; i < 2; i++) (void) __atomic_load_n(&x, RLX)
+void word(int n) { ROUNDS { MEET; v = WORD(2 * r); PAUSE; v = WORD(2 * r + 1); GIVE(0, 0); } }
+void words(int n) { ROUNDS { MEET; wide = WIDE(2 * r); PAUSE; wide = WIDE(2 * r + 1); GIVE(0, 0); } }
 
 int main(void) { return 0; }
