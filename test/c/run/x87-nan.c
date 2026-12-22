@@ -8,9 +8,10 @@
    choice (i386 sfp-machine.h, _FP_CHOOSENAN), whose rows wait for x86-64 hardware in pending/x87-nan-tie.c, so none is
    here (review 780's M1). A conversion to and from _Float128 keeps a NaN's sign and payload's top, quieted, FE_INVALID for
    a signaling one (libgcc's soft-fp extend and trunc). Checks itself: each result's significand, sign and exponent and
-   FE_INVALID against those bits, worked out by hand from the SDM (derived: gcc 15.2's run on x86-64 is to confirm it,
-   bin/ci record-ref --corpus ci-run --only on the main host); a row that differs is printed and the status is their
-   count. Its output:
+   FE_INVALID against those bits, worked out by hand from the SDM; a row that differs is printed and the status is their
+   count. The level is gcc's -O0 (the corpus's): gcc 15.2's run on x86-64 confirms it there, 0 rows differ, exit 0 (main
+   2026-12-22T07:49Z, the queue's data/ciself/answers-amd64.txt, after-tag 451); at -O2 36 rows differ, the ones whose
+   operands gcc commutes or folds, so this verdict holds at -O0 only. Its output:
      NAN + 1.0L: nan
      0 rows differ */
 #include <stdio.h>
