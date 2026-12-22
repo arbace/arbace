@@ -404,7 +404,31 @@
 
 (defn- scratch! [] (or (:scratch @*fn*) (let [o (frame-alloc! 8 8)] (swap! *fn* assoc :scratch o) o)))
 
-(declare vconst! rt-const)
+(declare vconst! rt-const store-enode load-node float-binop)
+
+(defn- float-rmw-stmts
+  "atomicrmw's fadd, fsub and xchg on a float or a double (native-runtime-1222): on its bits, xchg one exchange, the others the value
+  computed from the old one and the exchange tried until no other thread came between (the lowering's loop)."
+  [res op vt a v ord]
+  (let [u (if (= vt 'float) "u32" "u64") n (if (= vt 'float) 4 8)
+        ot (list 'fp (frame-alloc! n 8)) nt (list 'fp (frame-alloc! n 8))
+        [[_ at] [_ s] [_ c]] (repeatedly 3 #(new-place! 'i64))
+        is (fn [k e] (list 'ei (list 'is k e))) il (fn [k] (list 'il k))
+        pre [(list 'x (is at a)) (list 'x (store-enode vt nt v))]
+        out (when res [(set-stmt res (load-node vt ot))])]
+    (into (if (= op :xchg)
+            (conj pre (list 'x (list 'ei (list 'st u ot (list 'armw "xchg" u (il at) (list 'ld u nt) ord)))))
+            (let [vk (list 'fp (frame-alloc! n 8))]
+              (conj pre (list 'x (list 'ei (list 'st u vk (list 'ld u nt))))
+                    (list 'x (is s (list 'ald u (il at) "relaxed")))
+                    (list 'loop
+                          (list 'seq [(list 'ei (list 'st u ot (il s)))
+                                      (store-enode vt nt (float-binop (if (= op :fadd) 'fadd 'fsub) vt (load-node vt ot) (load-node vt vk)))
+                                      (is c (list 'acas u (il at) (il s) (list 'ld u nt) 0 ord (if (#{"acq_rel" "release"} ord) "relaxed" ord)))]
+                                (list 'cmp "ne" u (il c) (il s)))
+                          (is s (il c))
+                          '(do []) 0))))
+          out)))
 (declare ^:dynamic *eh-mutant*)
 (def ^:private rt-const-heads '#{ptrtoint trunc zext sext add sub mul and or xor shl lshr ashr})
 
@@ -1506,13 +1530,15 @@
       ;; in a module that unwinds, a call that may unwind is followed by the flag's test (queue 820)
       call (let [ss (call-stmts x res)]
              (if (and *eh* (not= *eh-mutant* :no-flag-test) (may-unwind? (nth x 2) (:attrs o))) (conj (vec ss) (pending-test)) ss))
-      atomicrmw (let [[op pv [vt v] ord] (rest x) w (int-bits vt) ptr? (and (ptr-t? vt) (= op :xchg))]
+      atomicrmw (if (and (#{'float 'double} (first (nth x 3))) (#{:fadd :fsub :xchg} (second x)))
+                  (let [[op pv [vt v] ord] (rest x)] (float-rmw-stmts res op vt (tval pv) (opnd v vt) (atomic-order ord)))
+                (let [[op pv [vt v] ord] (rest x) w (int-bits vt) ptr? (and (ptr-t? vt) (= op :xchg))]
                   (when-not (or ptr? (contains? #{8 16 32 64} w)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
                   (let [aop (or (get {:xchg "xchg" :add "add" :sub "sub" :and "and" :or "or" :xor "xor" :nand "nand" :max "max" :min "min" :umax "max" :umin "min"} op)
                                 (no :atomic "atomicrmw " op))
                         old (list 'armw aop (cond ptr? "p" (#{:max :min} op) (sty w) :else (ct w)) (tval pv) (opnd v vt) (atomic-order ord))
                         old (if (#{:max :min} op) (norm w old) old)]
-                    [(if res (set-stmt res old) (list 'x (list 'ei old)))]))
+                    [(if res (set-stmt res old) (list 'x (list 'ei old)))])))
       fence [(list 'x (list 'fence (if (= "singlethread" (:syncscope o)) "signal" (atomic-order (second x)))))]
       extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
                          addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
