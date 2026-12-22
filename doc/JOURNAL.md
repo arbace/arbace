@@ -572,3 +572,11 @@ non-author review's five findings are in it: NaN results by the standard's deter
 2026-12-22), the evaluator judged by the exact canonical NaN while wai keeps the spec's patterns (CR11-W32, not ruled), a record
 refused when `own` refuses, and the rows that killed surviving mutants. On amd64 here: 318 assertions, 314 equal, 4 `det-nan` (wai's
 NaN bits, #234 to #237; three on arm64), 0 different, 21 controls. Owed: the testsuite's `--record`.
+
+## 2026-12-22 11:09 UTC: core-lower-last-1222 lands
+
+core-lower-last-1222 (9c54e9251, the Mac's A10 with A3; doc/core/SPEC.md §24.21): the last refusals of the Java lowering are gone: a Clojure
+fn passed for a functional interface (fi-adapter, through the host's one adapter object), Clojure vars and constants in a Java
+form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
+fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
+p776 on the compiled twin.
