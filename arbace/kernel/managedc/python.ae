@@ -1,0 +1,347 @@
+(ns arbace.kernel.managedc.python
+  "Python's target of the graph walk (doc/core/SPEC.md §32.20): each code object of a unit (§26) a Go function over pyi's frame
+  (py.NativeFunc), its instructions decoded from their operations by §26.2's table read backwards (an attribute no entry has is
+  refused), each the call of what pyi exports by value or, those of §31.8, of corepy's own steps over the frame's stack.
+
+  -main emit ROOT SRC LIST     LIST's modules (IR TAB UNIT.core) as packages arbace/pymc/mKEY under SRC, a line PACKAGE CODES each
+  -main main SRC PACKAGE...    the driver that links them, arbace/pymc/prog
+  -main census ROOT LIST       each module of LIST: ok, or the reason it is refused
+  -main refused ROOT FILE      FILE's units of Python (managed-refused.edn), each refused with its message"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [refuse mutant?]]
+            [arbace.kernel.managedc.graph :as gr]
+            [arbace.kernel.munits :as mu]
+            [arbace.kernel.python :as kp]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private binops
+  '{+ py/BinAdd - py/BinSub * py/BinMul / py/BinTrueDiv floor-div py/BinFloorDiv % py/BinMod ** py/BinPow
+    << py/BinLShift >> py/BinRShift bit-and py/BinAnd bit-or py/BinOr bit-xor py/BinXor mat-mult py/BinMatMul})
+(def ^:private unops '{+ py/UnPos - py/UnNeg bit-not py/UnInvert})
+(def ^:private compares '{< py/LT <= py/LE == py/EQ != py/NE > py/GT >= py/GE})
+(def ^:private intrinsics "py.Intrinsic's order."
+  (zipmap [:assertion-error :not-implemented-error :typevar :typevar-with-constraints :typevartuple :paramspec :typealias
+           :subscript-generic :set-function-type-params] (range)))
+
+(defn- named [table x what] (or (get table x) (refuse "no " what " " (pr-str x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instructions of one statement: what each does with its operands' expressions
+
+(defn- give2 "An instruction whose value may be an error: E its call." [e] {:raises? true :code (fn [in [r]] [(list 'set! (list 'values r 'err) (e in))])})
+(defn- effect [e] {:raises? true :code (fn [in _] [(list 'set! 'err (e in))])})
+(defn- plain [e] {:quiet? true :code (fn [in [r]] [(list 'set! r (e in))])})
+(defn- quietly [e] {:quiet? true :code (fn [in _] [(e in)])})
+(defn- call-of [f & as] (fn [in] (apply list f (concat as in))))
+
+(defn- by-value
+  "Instruction [OP ARG] at N over its operands as values, or nil."
+  [n op a]
+  (case op
+    :const (plain (fn [_] (list 'aget 'consts a)))
+    :load-fast {:code (fn [_ [r]] [(list 'set! r (list 'aget 'fast a))]) :fails (fn [[r]] [(list '== r nil) (list 'py/AotUnboundLocal 'f a)])}
+    :store-fast (quietly (call-of 'py/AotStoreFastV 'f a))
+    :delete-fast (effect (call-of 'py/AotDeleteFast 'f a))
+    :load-fast-and-clear (plain (call-of 'py/AotLoadFastAndClearV 'f a))
+    :load-deref {:code (fn [_ [r]] [(list 'set! r (list '.-Value (list 'aget '(.-Cells f) a)))])
+                 :fails (fn [[r]] [(list '== r nil) (list 'py/AotUnboundDeref 't 'f a)])}
+    :store-deref (quietly (fn [[v]] (list 'set! (list '.-Value (list 'aget '(.-Cells f) a)) v)))
+    :delete-deref (effect (call-of 'py/AotDeleteDeref 't 'f a))
+    :load-closure (plain (fn [_] (list 'aget '(.-Cells f) a)))
+    :load-cell-and-clear (plain (call-of 'py/AotLoadCellAndClearV 'f a))
+    :store-cell (quietly (call-of 'py/AotStoreCellV 'f a))
+    :load-name (give2 (call-of 'py/AotLoadNameV 't 'f a))
+    :store-name (effect (call-of 'py/AotStoreNameV 'f a))
+    :delete-name (effect (call-of 'py/AotDeleteName 'f a))
+    :load-global (give2 (call-of 'py/AotLoadGlobalV 't 'f n a))
+    :store-global (effect (call-of 'py/AotStoreGlobalV 'f a))
+    :delete-global (effect (call-of 'py/AotDeleteGlobal 'f a))
+    :load-locals (plain (call-of 'py/AotLoadLocalsV 'f))
+    :binary (give2 (call-of 'py/BinaryOp (named binops a "operator")))
+    :inplace (give2 (call-of 'py/InPlaceOp (named binops a "operator")))
+    :unary (give2 (call-of 'py/UnaryOp (named unops a "unary operator")))
+    :compare (give2 (fn [in] (concat (list* 'py/RichCompare in) [(named compares a "comparison")])))
+    :is (plain (fn [[x y]] (list 'py/NewBool (list (if a '!= '==) x y))))
+    :contains (give2 (fn [[x y]] (list 'py/AotContainsV x y (boolean a))))
+    (:not :to-bool) {:raises? true :code (fn [[x] [r]] [(list 'set! '(values b err) (list 'py/AotTruthy2 x))
+                                                        (list 'set! r (list 'py/NewBool (if (= op :not) '(not b) 'b)))])}
+    :build-tuple (plain (call-of 'py/NewTuple))
+    :build-list (plain (call-of 'py/NewList))
+    :build-map (give2 (call-of 'py/AotBuildMapV))
+    :build-set (give2 (call-of 'py/AotBuildSetV))
+    :build-slice (plain (fn [[x y z]] (list 'py/NewSlice x y (or z 'py/None))))
+    :list-to-tuple (plain (call-of 'py/AotListToTupleV))
+    :list-append (quietly (call-of 'py/AotListAppendV))
+    :set-add (effect (call-of 'py/AotSetAddV))
+    :map-add (effect (call-of 'py/AotMapAddV))
+    :load-attr (give2 (call-of 'py/AotLoadAttrV 'f n a))
+    ;; the value under the object: object, then value
+    :store-attr (effect (fn [[v o]] (list 'py/AotStoreAttrV 'f n a o v)))
+    :delete-attr (effect (fn [[o]] (list 'py/AotDeleteAttr 'f n o a)))
+    :subscr (give2 (call-of 'py/GetItem))
+    :store-subscr (effect (fn [[v o i]] (list 'py/SetItem o i v)))
+    :delete-subscr (effect (fn [[o i]] (list 'py/SetItem o i nil)))
+    :unpack-sequence {:raises? true
+                      :code (fn [[x] rs] (cons (list 'set! '(values items err) (list 'py/AotUnpackV x a))
+                                               (when (seq rs)
+                                                 [(list* 'when '(== err nil) (map-indexed (fn [j r] (list 'set! r (list 'aget 'items (- (long a) 1 (long j))))) rs))])))}
+    :get-iter (give2 (call-of 'py/GetIter))
+    :make-function (let [[c parts] a order (vec (filter (set parts) [:defaults :kwdefaults :annotate :closure]))]
+                     ;; a watcher of new functions may be Python's
+                     (assoc (plain (fn [in] (let [at (zipmap order in)]
+                                       (list 'py/AotMakeFunctionV 'f c (:defaults at) (:kwdefaults at) (:annotate at) (:closure at))))) :seen? true))
+    :push-exc-info {:quiet? true :code (fn [[e] [p x]] [(list 'set! x e) (list 'set! p '(.-Handled t)) (list 'set! '(.-Handled t) x)])}
+    :pop-except (quietly (fn [[v]] (list 'set! '(.-Handled t) v)))
+    :check-exc-match (give2 (call-of 'py/AotCheckExcMatchV))
+    :import-star (effect (call-of 'py/AotImportStar 'f))
+    :print-expr (effect (call-of 'py/AotPrintExpr 't))
+    nil))
+
+(defn- own-step
+  "Corepy's own step of [OP ARG] (go/arbace/corepy/own.ae), its operands on the frame's stack, or nil: [CALL OPERANDS], the operands
+  as it finds them. A depth is 1: the value read below is the operand under the one popped."
+  [op a at in]
+  (case op
+    :format [(list 'co/OwnFormat 'f (if-let [c (first a)] (int (first (name c))) 0) (if (second a) 1 0)) in]
+    :build-string [(list 'co/OwnBuildString 'f (count in)) in]
+    :build-interpolation [(list 'co/OwnInterpolation 'f (if-let [c (first a)] (int (first (name c))) 0) (if (second a) 1 0)) in :never]
+    :build-template [(list 'co/OwnTemplate 'f (count in)) in :never]
+    :get-len ['(co/OwnGetLen f) in]
+    :load-build-class ['(co/OwnLoadBuildClass f) in]
+    :unpack-ex [(list 'co/OwnUnpackEx 'f (first a) (second a)) in]
+    :get-awaitable [(list 'co/OwnGetAwaitable 'f (or a 0)) in]
+    :get-yield-from-iter ['(co/OwnYieldFromIter f) in]
+    :match-mapping [nil in :mapping]
+    :match-sequence [nil in :sequence]
+    :match-keys ['(co/OwnMatchKeys f) in]
+    :copy-dict-without-keys ['(co/OwnCopyWithoutKeys f) in]
+    :match-class [(list 'co/OwnMatchClass 'f (if (vector? a) (first a) a)) in]
+    :with-enter ['(co/OwnEnter t f false) in]
+    :async-with-enter ['(co/OwnEnter t f true) in]
+    :with-except ['(co/OwnWithExcept f) in]
+    :exit-init-check ['(co/OwnExitInitCheck f) in]
+    :get-aiter ['(co/OwnGetAiter f) in]
+    :get-anext ['(co/OwnGetAnext f) in]
+    :end-async-for ['(co/OwnEndAsyncFor f) in]
+    :check-eg-match ['(co/OwnCheckEgMatch t f) in]
+    :prep-reraise-star ['(co/OwnPrepReraise f) in]
+    :import-name (let [[i lazy] (if (vector? a) a [a 0])] [(list 'co/OwnImportName 't 'f i lazy) in])
+    :import-from [(list 'co/OwnImportFrom 't 'f a) in]
+    :load-dict-or-global [(list 'co/OwnLoadDictGlobal 't 'f a) in]
+    :load-dict-or-deref [(list 'co/OwnLoadDictDeref 't 'f a) in]
+    :setup-annotations ['(co/OwnSetupAnnotations f) in]
+    :call-intrinsic [(list 'co/OwnIntrinsic 'f (named intrinsics (first a) "intrinsic") (count in)) in]
+    :list-extend ['(co/OwnListExtend f 1) in]
+    :set-update ['(co/OwnSetUpdate f 1) in]
+    :dict-update ['(co/OwnDictUpdate f 1) in]
+    ;; the callable two below the dict (its positional arguments between)
+    :dict-merge [(list 'co/OwnDictMerge 'f 1) in :merge]
+    :raise [(list 'set! '(values _ err) (list 'py/AotRaise 't 'f (count in))) in :raise]
+    nil))
+
+(defn- over-frame "By-value steps of an instruction that works on the frame's stack: operands written, results taken." [op a]
+  (when-let [[_ _ how] (own-step op a nil nil)]
+    (case how
+      (:mapping :sequence) (plain (fn [[x]] (list 'py/NewBool (list (if (= how :mapping) 'py/AotMatchMapping 'py/AotMatchSequence) x))))
+      {:raises? true
+       :ends? (= how :raise)
+       :code (fn [in rs]
+               (let [[call] (own-step op a nil in) m (count rs)
+                     in (if (= how :merge) (let [[c d x] in] [c 'py/None d x]) in)
+                     takes (map-indexed (fn [j r] (list 'set! r (list 'aget '(.-Stack f) (list '- '(.-SP f) (- m (long j)))))) rs)]
+                 (concat (when (seq in) [(list* 'py/AotSpill 'f in)])
+                         (case how
+                           :raise [call]
+                           :never [call '(set! err nil)]
+                           [(list 'set! 'err call)])
+                         (cond (= how :raise) []
+                               (= m 0) []
+                               (= how :never) takes
+                               :else [(list* 'when '(== err nil) takes)])
+                         ['(py/AotTake f)])))})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a block's operations as steps
+
+(defn- index-of [o] (let [l (:loc (k/op-opts o))] (when (and (vector? l) (= :py (first l))) (second l))))
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- args [o] (vec (nth o 3)))
+(defn- results [o] (vec (mapcat kp/names (nth o 1))))
+
+(defn- decoded [i ops]
+  (try (kp/decode i ops)
+       (catch arbace.lang.ExceptionInfo e (if (:core/python (ex-data e)) (refuse (str/replace-first (.getMessage e) "lift: " "")) (throw e)))))
+
+(defn- to-of "A branch's edges." [o drop-first]
+  (let [vs (subvec (args o) drop-first) ss (:succ (k/op-opts o)) [a b] (or (:args (attrs o)) [(count vs)])]
+    (when (not= (count vs) (+ (long a) (long (or b 0)))) (refuse (k/op-name o) " (id " (:id (k/op-opts o)) ") gives other values than its :args"))
+    (if (= 1 (count ss)) [[(first ss) vs]] [[(first ss) (subvec vs 0 a)] [(second ss) (subvec vs a)]])))
+
+(defn- yielded "A yield's operand (python-yield's second)." [o]
+  (let [inner (fn [o] (let [rs (:regions (k/op-opts o)) b (second (first rs))]
+                        (when (or (not= 1 (count rs)) (nil? b)) (refuse "a capture of no yield")) b))
+        b1 (inner o) a (first (k/block-ops b1)) _ (when-not (= {:tag "python-gen"} (attrs a)) (refuse "a yield's abort " (pr-str (attrs a))))
+        n (first (k/block-ops (inner a)))]
+    (when-not (and (= 'obj.new (k/op-name n)) (= {:class "python-yield"} (attrs n)) (= 2 (count (args n)))) (refuse "a yield of no value"))
+    (second (args n))))
+
+(defn- group "One instruction's operations: {:at :op :arg :in :out :ops}." [ops]
+  (let [o (first ops) i (index-of o) [op arg] (decoded i ops) l (last ops)]
+    (when (and (= :jump op) (seq (attrs o))) (refuse "no rule for cf.br (id " (:id (k/op-opts o)) ") of the attribute " (first (keys (attrs o)))))
+    {:at i :op op :arg arg :ops ops :out (results (if (= :for-iter op) o l))
+     :in (cond (= :yield-value op) [(yielded o)]
+               (= 2 (count ops)) (if (= :for-iter op) (args o) (subvec (args l) 1))
+               :else (args o))}))
+
+(def ^:private ^:dynamic *used* "How many times each value of the code object is an operand." {})
+(def ^:private ^:dynamic *async* "Whether the code object is an async generator's." false)
+
+(defn- popped [{:keys [op arg]}]
+  (let [st (:stack (kp/by-op op))] (long (:pop (st arg)))))
+
+(def ^:private crossed "What may stand between a method's getattr and its call: nothing that moves a waiting value, branches or waits."
+  #{:const :load-fast :load-deref :load-global :load-closure :load-name :binary :compare :is :contains :subscr :unary :not :list-to-tuple
+    :load-attr :build-tuple :build-list :build-set :build-slice :build-string :build-map :call :format})
+
+(defn- methods-of "The getattrs of the block's groups whose value is only a later call's callee: {AT-OF-GETATTR AT-OF-CALL}." [gs]
+  (into {} (keep-indexed (fn [i {:keys [op out at]}]
+                           (when (and (= :load-attr op) (= 1 (get *used* (first out))))
+                             (let [[mid [c]] (split-with #(and (contains? crossed (:op %)) (not= (first out) (first (:in %)))) (subvec gs (inc i)))]
+                               (when (and c (= :call (:op c)) (nil? (second (:arg c))) (= (first out) (first (:in c)))
+                                          (not-any? #(some #{(first out)} (:in %)) mid))
+                                 [at (:at c)]))))
+                         gs)))
+
+(defn- call-step [{:keys [at arg in] :as g} method?]
+  (let [[n kw] arg flip? (and (nil? kw) (mutant? "swap-args") (> (long n) 1)) k2? (and kw (mutant? "swap-keywords") (> (long n) 1))
+        order (fn [as] (cond flip? (vec (reverse as)) k2? (let [m (count as)] (assoc as (- m 1) (nth as (- m 2)) (- m 2) (nth as (- m 1)))) :else as))
+        in (into [(first in)] (order (subvec in 1)))]
+    (assoc g :kind :call :in in :pop (popped g) :waits '(== err py/AotStackCall)
+             :code (fn [xs [r]] [(list 'set! (list 'values r 'err) (if method? (list* 'py/AotCallMethodV 't 'f xs) (list* 'py/AotCallV 't 'f (or kw -1) xs)))])
+             :again (list 'set! 'err (list 'py/AotCall 't 'f n (or kw -1))))))
+
+(defn- test-step
+  "Group G and the conditional jump J after it, or J alone (G nil), as one test."
+  [g {:keys [ops op] :as j}]
+  (let [on (case op :jump-if-true true :jump-if-false false nil)
+        s (or g j) flip (fn [c] (if on c (list 'not c)))
+        base (assoc s :kind :cond :pop (popped s) :to (to-of (last ops) 1) :in (if g (:in g) [(first (:in j))]))
+        truth (fn [neg] {:raises? true :code (fn [[x] _] [(list 'set! '(values b err) (list 'py/AotTruthy2 x))]) :cond (flip (if neg '(not b) 'b))})]
+    (merge base
+           (cond (= op :jump-if-none) {:quiet? true :code (fn [[x] _] [(list 'set! 'b (list '== x 'py/None))]) :cond 'b}
+                 (= op :jump-if-not-none) {:quiet? true :code (fn [[x] _] [(list 'set! 'b (list '!= x 'py/None))]) :cond 'b}
+                 (or (nil? g) (= :to-bool (:op g))) (truth false)
+                 (= :not (:op g)) (truth true)
+                 (= :is (:op g)) {:quiet? true :code (fn [[x y] _] [(list 'set! 'b (list (if (:arg g) '!= '==) x y))]) :cond (flip 'b)}))))
+
+(defn- step-of [{:keys [at op arg in out ops] :as g} meths called]
+  (let [g (dissoc g :ops :op :arg)]
+    (or
+      (case op
+        :nop (assoc g :kind :move :layout identity)
+        :copy (assoc g :kind :move :layout (fn [st] (when (> (long arg) (count st)) (refuse "copy " arg " of " (count st))) (conj st (nth st (- (count st) (long arg))))))
+        :swap (assoc g :kind :move :layout (fn [st] (let [a (dec (count st)) b (- (count st) (long arg))] (when (neg? b) (refuse "swap " arg " of " (count st))) (assoc st a (st b) b (st a)))))
+        :jump (assoc g :kind :br :to (first (to-of (last ops) 0)))
+        (:jump-if-true :jump-if-false :jump-if-none :jump-if-not-none) (test-step nil {:at at :op op :arg arg :in in :out [] :ops ops})
+        :for-iter (assoc g :kind :next :to (to-of (last ops) 1) :code (fn [[it] [x]] [(list 'set! (list 'values x 'err) (list 'py/AotNext it))]))
+        :call (call-step (assoc g :op op :arg arg) (called at))
+        :call-ex (assoc g :kind :frame :pop (count in)
+                          :code (fn [_ _] [(list 'set! 'err (list 'co/OwnCallEx 't 'f (if arg 1 0))) '(when (!= err nil) (return nil err))]))
+        :yield-from (assoc g :kind :frame :pop 2 :again? true
+                             :code (fn [_ _] ['(set! (values tmp err) (co/OwnYieldFrom t f)) '(when (or (!= err nil) (!= tmp nil)) (return tmp err))]))
+        :yield-value (assoc g :kind :yield :pop 1 :thrown '(py/AotThrown t f) :suspend ['(set! (.-Suspended f) true)]
+                              :value (let [async? *async*] (fn [[x]] (list 'return (if async? (list 'py/AotAsyncYield x) x) nil))))
+        :return (assoc g :kind :return :pop 1 :value (fn [[x]] (list 'return x nil)))
+        ;; the lasti a reraise may set the line back to is read from the frame's stack
+        :reraise (assoc g :kind :op :pop 1 :ends? true :whole? true
+                          :code (fn [vs _] [(list* 'py/AotSpill 'f vs) (list 'set! '(values _ err) (list 'py/AotReraise 'f at)) '(py/AotTake f)]))
+        ;; a loop left closes its generator, whose finally sees this frame's line
+        :pop (assoc g :kind :op :pop 1 :quiet? true :seen? true :code (fn [[x] _] [(list 'py/AotDiscard 'f x)]))
+        :load-attr (when (meths at)
+                     (assoc g :kind :op :pop 1 :pair arg :raises? true
+                              :code (fn [[x] [r q]] [(list 'set! (list 'values r q 'err) (list 'py/AotLoadMethodV 'f at arg x))])))
+        nil)
+      (when-let [m (or (by-value at op arg) (over-frame op arg))]
+        (merge g {:kind :op :pop (popped {:op op :arg arg})} m))
+      (refuse "no rule for the instruction " op))))
+
+(defn- steps "OPS, a block's operations, as the graph walk's steps." [ops]
+  (let [gs (mapv group (partition-by index-of (filter index-of ops))) fall (filter #(nil? (index-of %)) ops)
+        meths (methods-of gs) called (set (vals meths))]
+    (when-not (or (empty? fall) (and (= 1 (count fall)) (= (first fall) (last ops)) (= 'cf.br (k/op-name (first fall))) (= {:fall true} (attrs (first fall)))))
+      (refuse "an operation of no instruction: " (k/op-name (first fall))))
+    (loop [gs gs acc []]
+      (let [[g j] gs]
+        (cond (nil? g) (into acc (map (fn [o] {:kind :br :to (first (to-of o 0))}) fall))
+              (and j (#{:to-bool :not :is} (:op g)) (#{:jump-if-true :jump-if-false} (:op j)) (= (first (:out g)) (first (:in j))) (= 1 (get *used* (first (:out g)))))
+              (recur (subvec gs 2) (conj acc (test-step g j)))
+              :else (recur (subvec gs 1) (conj acc (step-of g meths called))))))))
+
+(def target
+  {:name "python" :tag "python" :steps steps
+   :line (fn [n] (list 'set! '(.-Lasti f) n)) :go-on (fn [n] (list 'set! '(.-PC f) n)) :pc '(.-PC f)
+   :write (fn [es] (list* 'py/AotSpill 'f es)) :read (fn [d] (list 'aget '(.-Stack f) d)) :taken '(py/AotTake f) :fits (fn [d] (list '== '(.-SP f) d))
+   :watched '(py/AotTracing) :hand-over '(return (co/HandOver f)) :misfit '(return (co/Misfit f)) :poll ['(py/AotBreaking) '(set! err (py/AotBreak t))]
+   :handle '(py/AotHandle t f err) :lasti '(py/NewInt (conv int64 (.ReportedLasti f))) :fail '(return nil err) :bad '(return (py/AotBadPC f))
+   :value 'py/Object :none 'py/None :pair-value (fn [i a b] (list 'py/AotBindMethod 'f i a b)) :pair-none 'py/AotNoSelf
+   :vars '[tmp py/Object err error b bool items (slice py/Object)] :lets '[consts (.-Consts (.-Code f)) fast (.-Fast f)]})
+
+(defn- operands "Every operand of OP and of what its regions hold." [o]
+  (concat (nth o 3) (for [r (:regions (k/op-opts o)) b (rest r) x (k/block-ops b) v (operands x)] v)))
+
+(defn- code-func "Code object O's Go function NM." [o nm]
+  (when (not= 'unit.python (k/op-name o)) (refuse "no rule for the unit " (k/op-name o)))
+  (when-let [a (first (remove (conj (set kp/ir-keys) :sym) (keys (attrs o))))] (refuse "no rule for unit.python of the attribute " a))
+  (binding [*used* (frequencies (operands o)) *async* (every? (set (:flags (attrs o))) [:generator :coroutine])]
+    (list* 'go/func nm (str nm " is " (str/replace (str (:qualname (attrs o))) #"[\n\r]" " ") ".\n") '[^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results '[py/Object error]
+           (gr/function target (first (:regions (k/op-opts o)))))))
+
+(defn- codes [forms] (vec (filter k/op? forms)))
+(defn- funcs "The Go functions of the module U's code objects; a refusal names both." [u]
+  (vec (map-indexed (fn [i o]
+                      (try (code-func o (symbol (str "code" i)))
+                           (catch arbace.lang.ExceptionInfo e
+                             (if (:core/managedc (ex-data e))
+                               (refuse (get-in u [:header :source :unit] "a module") ", code object " i " (" (:qualname (attrs o)) "): " (str/replace-first (.getMessage e) "managedc: " ""))
+                               (throw e)))))
+                    (codes (:forms u)))))
+(defn- unit-of [core] (k/read-unit (slurp core)))
+
+(defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+(defn- why "nil, or the reason F is refused." [f]
+  (try (f) nil (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) (.getMessage e) (throw e)))))
+
+(defn- emit "A module's package written, and its line." [dig src [ir core] fs]
+  (let [n (count fs)
+        nm (str "m" (subs (mu/forms-key {:forms [(slurp ir) (slurp core) dig (or em/*mutant* "")]}) 0 16)) path (str "arbace/pymc/" nm)]
+    (em/write-package! src path nm '[[py "arbace/py"] ^:alias [co "arbace/corepy"]] (str "generated by arbace.kernel.managedc.python from " (subs core (inc (.lastIndexOf ^String core "/"))) "; do not edit")
+                       (concat ['(go/var _ co/OwnFormat)]
+                               fs
+                               [(list 'go/func 'init []
+                                      (list 'py/AotRegister "" (slurp ir) (list 'co/Logged (list* 'lit '(slice py/NativeFunc) (map #(symbol (str "code" %)) (range n))))))]))
+    (println (str path "\t" n))))
+
+(defn -main [& [cmd & args]]
+  (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT")) em/*u* (em/new-unit)]
+             (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "emit" (let [[root src lst] args dig (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"])]
+                          ;; a module refused is named and left out, the others go on
+                          (doseq [[_ core :as r] (lines lst)]
+                            (let [fs (volatile! nil)]
+                              (if-let [w (why #(vreset! fs (funcs (unit-of core))))] (println (str "refused\t" w)) (emit dig src r @fs)))) 0)
+                 "main" (let [[src & ps] args]
+                          (em/write-package! src "arbace/pymc/prog" "main" (into '[[corepy "arbace/corepy"] [_ "arbace/pyexpat"]] (map (fn [p] ['_ p]) ps))
+                                             "generated by arbace.kernel.managedc.python; do not edit" ['(go/func main [] (corepy/Main))])
+                          0)
+                 "census" (reduce (fn [rc [_ core]] (let [w (why #(funcs (unit-of core)))] (println (str core "\t" (or w "ok"))) (if w 1 rc))) 0 (lines (second args)))
+                 "refused" (mc/refusals (second args) :python funcs)
+                 (do (println "usage: arbace.kernel.managedc.python emit ROOT SRC LIST | main SRC PACKAGE... | census ROOT LIST | refused ROOT FILE") 2))
+               (catch arbace.lang.ExceptionInfo e
+                 (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
+    (shutdown-agents)
+    (System/exit rc)))

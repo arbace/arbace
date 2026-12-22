@@ -75,7 +75,7 @@
 (assert_return (invoke $C "rounds" (i32.const 9000)) (i32.const 0))
 (assert_exhaustion (invoke $C "rounds" (i32.const 15000)) "call stack exhausted")
 
-;; A2: the allocator's first storage (17 pages), which the growth frees: the store after the call must reach the new memory
+;; A2: the allocator's first storage (17 pages), which the growth leaves behind: the store after the call must reach the new memory
 (module $A2
   (type $v (func))
   (import "B" "h1" (func $h))

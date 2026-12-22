@@ -151,6 +151,53 @@
     (.Store64 m p (+ cur (bit-and-not (+ size 7) 7)))
     (conv int64 cur)))
 
+(go/func AtomicLoad "AtomicLoad is C's atomic load. ci runs one thread at a time and lets another run at calls alone (thread.go), so no\nother access can come between an atomic operation's own: each is plain accesses, whatever its order.\n" ^int64 [^{:tag (* crt/Mem)} m ^string t ^uint64 a]
+  (Load m t a))
+
+(go/func AtomicStore "AtomicStore is C's atomic store: the value stored.\n" ^int64 [^{:tag (* crt/Mem)} m ^string t ^uint64 a ^int64 v]
+  (let [x (Norm t v)]
+    (Store m t a x)
+    x))
+
+(go/func AtomicRMW "AtomicRMW is an atomic read-modify-write of the operation op: the old value.\n" ^int64 [^{:tag (* crt/Mem)} m ^string op ^string t ^uint64 a ^int64 v]
+  (let [old (Load m t a)
+        x (Norm t v)
+        less (< old x)]
+    (when (or (== t "u64") (== t "p"))
+      (set! less (< (conv uint64 old) (conv uint64 x))))
+    (switch op
+      (case ["add"]
+        (set! x (+ old x)))
+      (case ["sub"]
+        (set! x (- old x)))
+      (case ["and"]
+        (set! x (bit-and old x)))
+      (case ["or"]
+        (set! x (bit-or old x)))
+      (case ["xor"]
+        (set! x (bit-xor old x)))
+      (case ["nand"]
+        (set! x (bit-not (bit-and old x))))
+      (case ["max"]
+        (when (not less)
+          (set! x old)))
+      (case ["min"]
+        (when less
+          (set! x old)))
+      (case ["xchg"])
+      (default
+        (panic (+ "ci: no atomic operation " op))))
+    (Store m t a (Norm t x))
+    old))
+
+(go/func AtomicCAS "AtomicCAS is an atomic compare and exchange, C's weak one too: the value found, n stored when it is e.\n" ^int64 [^{:tag (* crt/Mem)} m ^string t ^uint64 a ^int64 e ^int64 n]
+  (let [old (Load m t a)]
+    (when (== old (Norm t e))
+      (Store m t a (Norm t n)))
+    old))
+
+(go/func AtomicFence "AtomicFence is a fence: nothing, as AtomicLoad says.\n" [])
+
 (go/func AllocaT "AllocaT is Alloca's node: n bytes on the thread's C stack, 16-aligned.\n" ^int64 [^{:tag (* Thread)} t ^int64 n]
   (let [sz (bit-and-not (+ (conv uint64 n) 15) 15)
         nsp (- (.-SP t) sz)]
@@ -209,6 +256,29 @@
                 (set! (values code v jumped) (values (.-code j) (.-val lp) true))))))))
     (body enter)
     (return 0 0 false)))
+
+(go/type Exit "Exit is a plain function's exits from its nested functions (GNU's goto out of one): the number of the label To\nleaves for, 0 when none, and the thread's state its body runs in.\n" (struct
+    ^{:tag int} Label
+    ^{:tag bool} left
+    ^{:tag uint64} sp))
+
+(go/method To "To is the panic that leaves the calls between for the function's label n.\n" ^{:tag (* Exit)} [^{:tag (* Exit)} x ^int n]
+  (set! (values (.-Label x) (.-left x)) (values n true))
+  x)
+
+(go/method Mark "Mark keeps the thread's C stack pointer where the function has room of its own on that stack (a VLA, alloca).\n" [^{:tag (* Exit)} x ^{:tag (* Thread)} t]
+  (set! (.-sp x) (.-SP t)))
+
+(go/method Run "Run runs the function's body and tells whether a nested function left it for a label of it: the calls between are\nunwound, and the body is to run again, from Label.\n" [^{:tag (* Exit)} x ^{:tag (* Thread)} t ^{:tag (func [])} body] :results [^bool again]
+  (let [(values depth top) (values (.-Depth t) (.-Top t))]
+    (set! (.-sp x) (.-SP t))
+    (defer ((fn []
+          (when (.-left x)
+            (recover)
+            (set! (values (.-left x) again) (values false true))
+            (set! (values (.-Depth t) (.-Top t) (.-SP t)) (values depth top (.-sp x)))))))
+    (body)
+    (return false)))
 
 (go/type GoStmt "GoStmt is a compiled static initializer as a statement of Prog.Inits.\n" (func [(* Frame)] [Ctl]))
 

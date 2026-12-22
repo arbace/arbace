@@ -1,0 +1,303 @@
+;; The attributes of the operations arbace.kernel.mlirflat lowers (doc/core/SPEC.md §35.3): every attribute and property the pinned
+;; .td files (mlir/ods.edn, MLIR 23.1.5) give each of them, and what the lowering does with it. An operation that carries an
+;; attribute this table does not have, or has as refused, is refused by name, and so is one whose :read attribute no code read:
+;; nothing is dropped silently. bin/lib/core/mlir-flat attrs holds the table to ods.edn and to the operations lowered.
+;;
+;;   :read            read by the lowering (held at run time: present and not read is a refusal)
+;;   [:only V ...]    taken at these values alone (an enumeration's keyword, a number's digits), any other refused
+;;   :refuse          refused when present (a unit attribute given, a string, a list that is not empty)
+;;   :args            the dictionaries of a function's arguments or results: their keys held to arg-keys
+;; and, dropped, each for its reason:
+;;   :fast            fast-math flags: leave to be less exact, not taken (§35.3; complex's are read: its lowering has flagged forms)
+;;   :poison          the promise that a result that would be poison does not come (overflow, exact, nneg, disjoint, inbounds)
+;;   :hint            for speed or a promise about memory or control (alignment of an access, tbaa, branch weights, inlining, ...)
+;;   :name            for a reader or the linker, nothing at run time (visibility, a doc string, a library call's name)
+;;   :implied         what the other attributes or the types already say (the iterator kinds of the maps, a slice's sizes)
+;;   :sme             ArmSME's streaming mode and ZA state: a scalable length only, whose types are refused on their own
+(ns arbace.kernel.mlirflat.attrs)
+
+(def free
+  "The attributes any operation may carry beside its own: the operand segments, and the discardable ones, by name."
+  '{operandSegmentSizes :read resultSegmentSizes :read
+    llvm.emit_c_interface :read          ; symbols: the C interface's wrapper called
+    arm_streaming :sme arm_locally_streaming :sme arm_streaming_compatible :sme
+    transform.with_named_sequence :name llvm.data_layout [:only ""]
+    bufferization.access :hint bufferization.writable :hint
+    sorted :hint                         ; linalg.generic's, the sparsifier's
+    reassoc :fast})                      ; llvm.intr.vector.reduce's older flag
+
+(def arg-keys
+  "The keys of arg_attrs' and res_attrs' dictionaries that say nothing the lowering must do; any other is refused."
+  '#{bufferization.access bufferization.writable llvm.noalias llvm.nocapture llvm.readonly llvm.readnone llvm.writeonly llvm.nonnull llvm.noundef llvm.align
+     llvm.dereferenceable llvm.dereferenceable_or_null llvm.nofree llvm.captures})
+
+(def ops-without
+  "The operations lowered that have no attribute."
+  '#{affine.yield arith.addui_extended arith.andi arith.bitcast arith.ceildivsi arith.ceildivui arith.extsi arith.floordivsi arith.fptosi arith.fptoui arith.index_cast arith.maxsi
+     arith.maxui arith.minsi arith.minui arith.mulsi_extended arith.mului_extended arith.ori arith.remsi arith.remui arith.select arith.sitofp arith.xori bufferization.clone
+     bufferization.dealloc_tensor builtin.unrealized_conversion_cast cf.br complex.create complex.eq complex.neq func.return index.add index.and index.casts index.castu index.ceildivs
+     index.ceildivu index.divs index.divu index.floordivs index.maxs index.maxu index.mins index.minu index.mul index.or index.rems index.remu index.shl index.shrs index.shru index.sub
+     index.xor linalg.conv_1d linalg.conv_2d linalg.conv_3d linalg.dot linalg.fill linalg.map linalg.matvec linalg.mmt4d linalg.vecmat linalg.yield llvm.and llvm.bitcast
+     llvm.extractelement llvm.insertelement llvm.intr.stepvector llvm.intr.vector.reduce.add llvm.intr.vector.reduce.and llvm.intr.vector.reduce.mul llvm.intr.vector.reduce.or
+     llvm.intr.vector.reduce.smax llvm.intr.vector.reduce.smin llvm.intr.vector.reduce.umax llvm.intr.vector.reduce.umin llvm.intr.vector.reduce.xor llvm.mlir.poison llvm.mlir.undef
+     llvm.mlir.zero llvm.ptrtoint llvm.return llvm.sext llvm.srem llvm.urem llvm.xor math.absi math.ctlz math.ctpop math.cttz math.ipowi memref.alloca_scope memref.alloca_scope.return
+     memref.cast memref.copy memref.dealloc memref.dim memref.extract_aligned_pointer_as_index memref.extract_strided_metadata memref.memory_space_cast memref.rank memref.reshape
+     memref.view scf.condition scf.if scf.parallel scf.reduce scf.reduce.return scf.while scf.yield tensor.cast tensor.dim tensor.empty tensor.extract tensor.from_elements
+     tensor.generate tensor.insert tensor.rank tensor.reshape tensor.splat tensor.yield vector.bitcast vector.broadcast vector.create_mask vector.deinterleave vector.fma
+     vector.from_elements vector.interleave vector.mask vector.shape_cast vector.step vector.to_elements vector.vscale vector.yield
+     arm_sve.masked.addi arm_sve.masked.subi arm_sve.masked.muli arm_sve.masked.divi_signed arm_sve.masked.divi_unsigned arm_sve.masked.addf arm_sve.masked.subf arm_sve.masked.mulf
+     arm_sve.masked.divf llvm.intr.vscale linalg.quantized_matmul
+     sparse_tensor.assemble sparse_tensor.convert sparse_tensor.disassemble sparse_tensor.has_runtime_library sparse_tensor.lvl sparse_tensor.new sparse_tensor.number_of_entries
+     sparse_tensor.print sparse_tensor.reduce sparse_tensor.reinterpret_map sparse_tensor.select sparse_tensor.unary sparse_tensor.values sparse_tensor.yield})
+
+(def table
+  "{OPERATION {ATTRIBUTE RULE}}."
+  '{arm_sme.streaming_vl {type_size :read}
+    arm_sme.tile_load {layout :read}
+    affine.apply {map :read}
+    affine.for {lowerBoundMap :read upperBoundMap :read step :read}
+    affine.load {map :read}
+    affine.max {map :read}
+    affine.min {map :read}
+    affine.store {map :read}
+    arith.addf {fastmath :fast roundingmode :read}
+    arith.addi {overflowFlags :poison}
+    arith.cmpf {predicate :read fastmath :fast}
+    arith.cmpi {predicate :read}
+    arith.constant {value :read}
+    arith.divf {fastmath :fast roundingmode :read}
+    arith.divsi {isExact :poison}
+    arith.divui {isExact :poison}
+    arith.extf {fastmath :fast}
+    arith.extui {nonNeg :poison}
+    arith.flush_denormals {fastmath :fast}
+    arith.index_castui {nonNeg :poison}
+    arith.maximumf {fastmath :fast}
+    arith.maxnumf {fastmath :fast}
+    arith.minimumf {fastmath :fast}
+    arith.minnumf {fastmath :fast}
+    arith.mulf {fastmath :fast roundingmode :read}
+    arith.muli {overflowFlags :poison}
+    arith.negf {fastmath :fast}
+    arith.remf {fastmath :fast}
+    arith.shli {overflowFlags :poison}
+    arith.shrsi {isExact :poison}
+    arith.shrui {isExact :poison}
+    arith.subf {fastmath :fast roundingmode :read}
+    arith.subi {overflowFlags :poison}
+    arith.truncf {roundingmode :read fastmath :fast}
+    arith.trunci {overflowFlags :poison}
+    arith.uitofp {nonNeg :poison}
+    bufferization.alloc_tensor {memory_space :refuse}
+    bufferization.materialize_in_destination {restrict :hint writable :hint}
+    bufferization.to_buffer {read_only :read}
+    bufferization.to_tensor {restrict :hint writable :hint}
+    builtin.module {sym_name :name sym_visibility :name}
+    cf.assert {msg :read}
+    cf.cond_br {branch_weights :hint}
+    cf.switch {case_values :read case_operand_segments :read}
+    complex.abs {fastmath :read}
+    complex.exp {fastmath :read}
+    complex.expm1 {fastmath :read}
+    complex.log {fastmath :read}
+    complex.log1p {fastmath :read}
+    complex.sqrt {fastmath :read}
+    complex.rsqrt {fastmath :read}
+    complex.sin {fastmath :read}
+    complex.cos {fastmath :read}
+    complex.tan {fastmath :read}
+    complex.tanh {fastmath :read}
+    complex.pow {fastmath :read}
+    complex.powi {fastmath :read}
+    complex.atan2 {fastmath :read}
+    complex.sign {fastmath :read}
+    complex.angle {fastmath :read}
+    complex.add {fastmath :fast}
+    complex.conj {fastmath :fast}
+    complex.constant {value :read}
+    complex.div {fastmath :read}
+    complex.im {fastmath :fast}
+    complex.mul {fastmath :read}
+    complex.neg {fastmath :fast}
+    complex.re {fastmath :fast}
+    complex.sub {fastmath :fast}
+    func.call {callee :read arg_attrs :args res_attrs :args no_inline :hint}
+    func.call_indirect {arg_attrs :args res_attrs :args}
+    func.constant {value :read}
+    func.func {sym_name :read function_type :read sym_visibility :name arg_attrs :args res_attrs :args no_inline :hint}
+    index.bool.constant {value :read}
+    index.cmp {pred :read}
+    index.constant {value :read}
+    linalg.batch_matmul {indexing_maps :read cast :read}
+    linalg.broadcast {dimensions :read}
+    linalg.conv_1d_ncw_fcw {strides :read dilations :read}
+    linalg.conv_1d_nwc_wcf {strides :read dilations :read}
+    linalg.conv_2d_nchw_fchw {strides :read dilations :read}
+    linalg.conv_2d_nhwc_hwcf {strides :read dilations :read}
+    linalg.conv_3d_ndhwc_dhwcf {strides :read dilations :read}
+    linalg.copy {cast :read}
+    linalg.depthwise_conv_1d_nwc_wc {strides :read dilations :read}
+    linalg.depthwise_conv_2d_nhwc_hwc {strides :read dilations :read}
+    linalg.elementwise {kind :refuse indexing_maps :refuse}
+    linalg.generic {indexing_maps :read iterator_types :implied doc :name library_call :name}
+    linalg.index {dim :read}
+    linalg.matmul {indexing_maps :read cast :read}
+    linalg.pack {outer_dims_perm :read inner_dims_pos :read static_inner_tiles :read}
+    linalg.pooling_nchw_max {strides :read dilations :read}
+    linalg.pooling_nchw_sum {strides :read dilations :read}
+    linalg.pooling_nhwc_max {strides :read dilations :read}
+    linalg.pooling_nhwc_min {strides :read dilations :read}
+    linalg.pooling_nhwc_sum {strides :read dilations :read}
+    linalg.reduce {dimensions :read}
+    linalg.transpose {permutation :read}
+    linalg.unpack {outer_dims_perm :read inner_dims_pos :read static_inner_tiles :read}
+    llvm.add {overflowFlags :poison}
+    llvm.ashr {isExact :poison}
+    llvm.br {loop_annotation :hint}
+    llvm.call {var_callee_type :refuse callee :read fastmathFlags :fast CConv [:only "ccc" "c" "0"] TailCallKind :hint memory_effects :hint convergent :hint no_unwind :hint will_return :hint
+      noreturn :hint returns_twice :hint hot :hint cold :hint noduplicate :hint no_caller_saved_registers :hint nocallback :hint modular_format :hint nobuiltins :hint allocsize :hint optsize
+      :hint minsize :hint builtin :hint nobuiltin :hint save_reg_params :hint zero_call_used_regs :hint trap_func_name :refuse default_func_attrs :refuse op_bundle_sizes [:only "" "[]"]
+      op_bundle_tags [:only "" "[]"] arg_attrs :args res_attrs :args no_inline :hint always_inline :hint inline_hint :hint access_groups :hint alias_scopes :hint noalias_scopes :hint tbaa
+      :hint}
+    llvm.cond_br {branch_weights :hint loop_annotation :hint}
+    llvm.extractvalue {position :read}
+    llvm.fadd {fastmathFlags :fast}
+    llvm.fdiv {fastmathFlags :fast}
+    llvm.fmul {fastmathFlags :fast}
+    llvm.fneg {fastmathFlags :fast}
+    llvm.fsub {fastmathFlags :fast}
+    llvm.func {sym_name :read sym_visibility :name function_type :read linkage [:only "external" "internal" "private" "0" "7" "8"] dso_local :name CConv [:only "ccc" "c" "0"] comdat :name
+      convergent :hint personality :refuse garbageCollector :refuse passthrough :refuse arg_attrs :args res_attrs :args function_entry_count :hint memory_effects :hint visibility_ :name
+      arm_streaming :sme arm_locally_streaming :sme arm_streaming_compatible :sme arm_new_za :sme arm_in_za :sme arm_out_za :sme arm_inout_za :sme arm_preserves_za :sme section :refuse
+      unnamed_addr :name alignment :refuse vscale_range :hint frame_pointer :hint target_cpu :hint tune_cpu :hint reciprocal_estimates :fast prefer_vector_width :hint target_features :hint
+      no_signed_zeros_fp_math :fast denormal_fpenv :refuse fp_contract :refuse instrument_function_entry :refuse instrument_function_exit :refuse no_inline :hint always_inline :hint
+      inline_hint :hint no_unwind :hint will_return :hint noreturn :hint optimize_none :hint returns_twice :hint hot :hint cold :hint noduplicate :hint no_caller_saved_registers :hint
+      nocallback :hint modular_format :hint nobuiltins :hint allocsize :hint optsize :hint minsize :hint save_reg_params :hint zero_call_used_regs :hint default_func_attrs :refuse
+      vec_type_hint :hint work_group_size_hint :refuse reqd_work_group_size :refuse intel_reqd_sub_group_size :refuse uwtable_kind :hint use_sample_profile :hint}
+    llvm.getelementptr {rawConstantIndices :read elem_type :read noWrapFlags :poison}
+    llvm.icmp {predicate :read}
+    llvm.insertvalue {position :read}
+    llvm.intr.matrix.multiply {lhs_rows :read lhs_columns :read rhs_columns :read}
+    llvm.intr.matrix.transpose {rows :read columns :read}
+    llvm.intr.vector.reduce.fadd {fastmathFlags :fast}
+    llvm.intr.vector.reduce.fmax {fastmathFlags :fast}
+    llvm.intr.vector.reduce.fmaximum {fastmathFlags :fast}
+    llvm.intr.vector.reduce.fmin {fastmathFlags :fast}
+    llvm.intr.vector.reduce.fminimum {fastmathFlags :fast}
+    llvm.intr.vector.reduce.fmul {fastmathFlags :fast}
+    llvm.inttoptr {dereferenceable :hint}
+    llvm.load {alignment :hint volatile_ :refuse nontemporal :hint invariant :hint invariantGroup :hint ordering [:only "not_atomic" "0"] syncscope :refuse dereferenceable :hint
+      access_groups :hint alias_scopes :hint noalias_scopes :hint tbaa :hint}
+    llvm.lshr {isExact :poison}
+    llvm.mlir.constant {value :read}
+    llvm.mul {overflowFlags :poison}
+    llvm.or {isDisjoint :poison}
+    llvm.sdiv {isExact :poison}
+    llvm.select {fastmathFlags :fast}
+    llvm.shl {overflowFlags :poison}
+    llvm.shufflevector {mask :read}
+    llvm.store {alignment :hint volatile_ :refuse nontemporal :hint invariantGroup :hint ordering [:only "not_atomic" "0"] syncscope :refuse access_groups :hint alias_scopes :hint
+      noalias_scopes :hint tbaa :hint}
+    llvm.sub {overflowFlags :poison}
+    llvm.trunc {overflowFlags :poison}
+    llvm.udiv {isExact :poison}
+    llvm.zext {nonNeg :poison}
+    math.absf {fastmath :fast}
+    math.acos {fastmath :fast}
+    math.acosh {fastmath :fast}
+    math.asin {fastmath :fast}
+    math.asinh {fastmath :fast}
+    math.atan {fastmath :fast}
+    math.atan2 {fastmath :fast}
+    math.atanh {fastmath :fast}
+    math.cbrt {fastmath :fast}
+    math.ceil {fastmath :fast}
+    math.clampf {fastmath :fast}
+    math.copysign {fastmath :fast}
+    math.cos {fastmath :fast}
+    math.cosh {fastmath :fast}
+    math.erf {fastmath :fast}
+    math.erfc {fastmath :fast}
+    math.exp {fastmath :fast}
+    math.exp2 {fastmath :fast}
+    math.expm1 {fastmath :fast}
+    math.floor {fastmath :fast}
+    math.fma {fastmath :fast roundingmode [:only "to_nearest_even" "0"]}
+    math.fpowi {fastmath :fast}
+    math.isfinite {fastmath :fast}
+    math.isinf {fastmath :fast}
+    math.isnan {fastmath :fast}
+    math.isnormal {fastmath :fast}
+    math.log {fastmath :fast}
+    math.log10 {fastmath :fast}
+    math.log1p {fastmath :fast}
+    math.log2 {fastmath :fast}
+    math.powf {fastmath :fast}
+    math.round {fastmath :fast}
+    math.roundeven {fastmath :fast}
+    math.rsqrt {fastmath :fast}
+    math.sin {fastmath :fast}
+    math.sincos {fastmath :fast}
+    math.sinh {fastmath :fast}
+    math.sqrt {fastmath :fast}
+    math.tan {fastmath :fast}
+    math.tanh {fastmath :fast}
+    math.trunc {fastmath :fast}
+    memref.alloc {alignment :read}
+    memref.alloca {alignment :read}
+    memref.assume_alignment {alignment :hint}
+    memref.atomic_rmw {kind :read}
+    memref.collapse_shape {reassociation :read}
+    memref.expand_shape {reassociation :read static_output_shape :read}
+    memref.get_global {name :read}
+    memref.global {sym_name :read sym_visibility :name type :read initial_value :read constant :hint alignment :read}
+    memref.load {nontemporal :hint alignment :hint invariant :hint}
+    memref.prefetch {isWrite :hint localityHint :hint isDataCache :hint}
+    memref.realloc {alignment :read}
+    memref.reinterpret_cast {static_offsets :read static_sizes :read static_strides :read}
+    memref.store {nontemporal :hint alignment :hint}
+    memref.subview {static_offsets :read static_sizes :read static_strides :read}
+    memref.transpose {permutation :read}
+    scf.execute_region {no_inline :hint}
+    scf.for {unsignedCmp :read}
+    scf.index_switch {cases :read}
+    sparse_tensor.binary {left_identity :read right_identity :read}
+    sparse_tensor.concatenate {dimension :read}
+    sparse_tensor.coordinates {level :read}
+    sparse_tensor.foreach {order :read}
+    sparse_tensor.load {hasInserts :hint}
+    sparse_tensor.positions {level :read}
+    sparse_tensor.push_back {inbounds :read}
+    sparse_tensor.sort {perm_map :read ny :read algorithm :read}
+    tensor.collapse_shape {reassociation :read}
+    tensor.concat {dim :read}
+    tensor.expand_shape {reassociation :read static_output_shape :read}
+    tensor.extract_slice {static_offsets :read static_sizes :read static_strides :read}
+    tensor.insert_slice {static_offsets :read static_sizes :read static_strides :read}
+    tensor.pad {static_low :read static_high :read nofold :hint}
+    ub.poison {value :implied}
+    vector.compressstore {alignment :hint}
+    vector.constant_mask {mask_dim_sizes :read}
+    vector.contract {indexing_maps :read iterator_types :implied kind :read fastmath :fast}
+    vector.expandload {alignment :hint}
+    vector.extract {static_position :read}
+    vector.extract_strided_slice {offsets :read sizes :implied strides :read}
+    vector.gather {alignment :hint}
+    vector.insert {static_position :read}
+    vector.insert_strided_slice {offsets :read strides :read}
+    vector.load {nontemporal :hint alignment :hint}
+    vector.maskedload {alignment :hint}
+    vector.maskedstore {alignment :hint}
+    vector.multi_reduction {kind :read reduction_dims :read}
+    vector.outerproduct {kind :read}
+    vector.print {punctuation :read stringLiteral :read}
+    vector.reduction {kind :read fastmath :fast}
+    vector.scalable.extract {pos :read}
+    vector.scalable.insert {pos :read}
+    vector.scan {kind :read reduction_dim :read inclusive :read}
+    vector.scatter {alignment :hint}
+    vector.shuffle {mask :read}
+    vector.store {nontemporal :hint alignment :hint}
+    vector.transfer_read {permutation_map :read in_bounds :read}
+    vector.transfer_write {permutation_map :read in_bounds :read}
+    vector.transpose {permutation :read}})

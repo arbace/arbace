@@ -56,7 +56,7 @@ arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/re
 go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
 arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
 go/arbace/corewasm.ae go/arbace/corewasm/x.ae go/arbace/coreocaml.ae go/arbace/coreocaml/x.ae go/arbace/coreworlds.ae go/arbace/coreworlds/x.ae go/arbace/corepy.ae go/arbace/corepy/x.ae
-go/arbace/corehs.ae go/arbace/corehs/x.ae
+go/arbace/corehs.ae go/arbace/corehs/x.ae go/arbace/hscompiled.ae go/arbace/hscompiled/x.ae
 bin/lib/rv64i/x bin/lib/rv64i/go-check.bash bin/lib/rv64i-torture/cc-wrap arbace/asm/riscv64/torture.ae arbace/asm/riscv64/torture_run.ae
 arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae

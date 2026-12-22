@@ -20,7 +20,8 @@
 #                "oi NAME CLASS OP WHY", a missing log one nolog) counted by its class and operation, and written in the record
 #                by row and class (794c)
 #   ocaml-row-class (queue 794c) ocaml-run's ocaml_row_class: a run that left a library unit to oi is lib-CLASS, never core;
-#                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's)
+#                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's); under CORE_OCAML_FIBERS=core a
+#                run ended by a library unit left to oi before its own loaded is lib-CLASS (the review's F3), without the switch absent
 #   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key;
 #                (after-tag item 1) the key is the lowering's loaded closure's (ns-closure): a file in it moves it, one outside not
 #   streams      (after-tag item 2) ocaml-run's ocaml_pair and go-run's go_pair: each row run apart first, merged once more only
@@ -38,6 +39,8 @@
 #                fails, CR11-P-D6); the record's :fallbacks by row and class (M3), a block with it twice failing, the check
 #                against the run's own slice printing a rise, a new class or a row no longer counted (L3); own-off's control
 #                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
+#   ocaml-fibers-env (CR11-O29 (a)) ocaml-run's ocaml_one: the caller's CORE_OCAML_FIBERS reaches the evaluator's side alone
+#                (with the units and the log), never the reference's; another CORE_OCAML_* reaches neither
 #   hs-aot-fn    (H42's fix round, O2) haskell-run's hs_aot_fn: hsi aot's keys unquoted from Go's %q (\\ and \")
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
@@ -469,6 +472,14 @@ case_ocaml_row_class() {
   got=$(ocaml_row_class "$d/refused" Main id "$d/raw" | cut -f1); [ "$got" = op ] && ok "ocaml-row-class: its unit refused by the evaluator: the refusal's class" || bad "ocaml-row-class: a refusal gave $got"
   printf 'oi Main effects perform an effect: perform\n' > "$d/lowered"
   got=$(ocaml_row_class "$d/lowered" Main p "$d/raw" | cut -f1); [ "$got" = effects ] && ok "ocaml-row-class: its unit refused by the lowering: the lowering's class" || bad "ocaml-row-class: a lowering's refusal gave $got"
+  # CR11-O29's guard (the review's F3): the run ends at the library's unit left to oi, its own unit never loaded
+  printf 'fibers core\ncore Stdlib\noi Stdlib__X absent - not given\n' > "$d/guarded"
+  got=$(ocaml_row_class "$d/guarded" Main id "$d/raw" | cut -f1,2,3)
+  [ "$got" = "lib-absent	refused under CORE_OCAML_FIBERS=core before its unit loaded (status 125)	1" ] \
+    && ok "ocaml-row-class: under CORE_OCAML_FIBERS=core, a library unit left to oi before its own loaded: lib-absent, the guard named" \
+    || bad "ocaml-row-class: a guarded run gave $got"
+  tail -n +2 "$d/guarded" > "$d/unguarded"
+  got=$(ocaml_row_class "$d/unguarded" Main id "$d/raw" | cut -f1); [ "$got" = absent ] && ok "ocaml-row-class: the same log without the switch's line: absent" || bad "ocaml-row-class: the unguarded log gave $got"
 }
 
 # ocaml-lib-key (queue 794c, the review's L3; after-tag item 1): the library cache's key moves with the tool host and a unit's
@@ -598,8 +609,22 @@ FAKE
   done
 }
 
+# ocaml-fibers-env (CR11-O29 (a)): the switch of the effects' fibers passes to the evaluator's run, and to nothing else
+case_ocaml_fibers_env() {
+  local d=$T/ocaml-fibers-env
+  mkdir -p "$d"
+  declare -F ocaml_one > /dev/null || { bad "ocaml-fibers-env: no ocaml_one in $lib/ocaml-run"; return; }
+  printf '#!/bin/sh\nenv | grep "^CORE_OCAML_" | sed "s/=.*//" | sort\n' > "$d/exe"; chmod +x "$d/exe"
+  ( export CORE_OCAML_FIBERS=core CORE_OCAML_STRAY=1
+    ocaml_one "$d/exe" L "$d" U "$d/units.list" "$d/core" 5 > /dev/null; ocaml_one "$d/exe" L "$d" U "" "$d/ref" 5 > /dev/null )
+  [ "$(tr '\n' ' ' < "$d/core")" = "CORE_OCAML_FIBERS CORE_OCAML_LOG CORE_OCAML_UNITS " ] && [ ! -s "$d/ref" ] \
+    && ok "ocaml-fibers-env: CORE_OCAML_FIBERS reaches the evaluator's run alone, a stray CORE_OCAML_* neither" \
+    || bad "ocaml-fibers-env: the evaluator's run got [$(tr '\n' ' ' < "$d/core")], the reference's [$(tr '\n' ' ' < "$d/ref")]"
+}
+
 case_fallbacks
 for f in ocaml-run go-run; do load $f; done
+case_ocaml_fibers_env
 case_ocaml_fallbacks
 case_ocaml_row_class
 case_ocaml_lib_key

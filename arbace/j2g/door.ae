@@ -1,0 +1,179 @@
+(ns arbace.j2g.door
+  "The one door through which a class's translation reads the world (doc/DEFINITION-HASH-SURVEY.md §14, DH3a;
+  doc/go/J2G-SPEC.md §4.1, \"The door\"). While a class is translated (with-class, arbace.j2g.main/translate-classes)
+  the world's tables are gates: closed, they answer nothing but the class's own declaration, and a read beside the door
+  fails by name. A question (defask) opens them for as long as its answer is computed; what it asks on its way is part of
+  its answer, so only the outermost question is one of the class's. J2G_ASKED=FILE counts them (asked-facts,
+  arbace.j2g.main). Outside a class's translation (the reach, the registrations, the generated files) no door is bound,
+  the tables are the tables and a question is a call of its function."
+  (:require [arbace.string :as str]))
+
+(deftype Door
+  [n        ; the class being translated
+   depth    ; longs, one: 1 while a question is answered, else 0
+   asked])  ; nil, or (J2G_ASKED) a java.util.LinkedHashMap: [question args] -> objects, note!'s
+
+(def ^:dynamic *door* "The Door of the class this thread translates, or nil." nil)
+
+(def questions
+  "Every question by name: {symbol {:ask fn :shape fn-or-nil :record fn-or-nil}}, the function that answers it and what
+  is kept of its answer (defask)."
+  (atom (sorted-map)))
+
+(defn open?
+  "May the world be read: no class is being translated, or a question is being answered?"
+  []
+  (let [^Door d *door*]
+    (or (nil? d) (let [^longs dp (.-depth d)] (not (zero? (aget dp 0)))))))
+
+(defn- beside
+  "The failure of a read of what's entry k with the door closed."
+  [what k]
+  (throw (ex-info (str "read beside the door: " what " " (pr-str k) ", asked by no question (arbace.j2g.door/defask), "
+                       "translating " (.-n ^Door *door*))
+                  {::beside [what k]})))
+
+(defn- gate*
+  "Table real (a map, a set or a lookup) named what, read only with the door open; closed, own's entry alone (own nil:
+  none)."
+  [what real own]
+  (let [pass? (fn [k] (or (open?) (and (some? own) (= own k)) (beside what k)))]
+    (reify
+      arbace.lang.ILookup
+      (valAt [_ k] (when (pass? k) (get real k)))
+      (valAt [_ k nf] (when (pass? k) (get real k nf)))
+      arbace.lang.Associative
+      (containsKey [_ k] (when (pass? k) (contains? real k)))
+      (entryAt [_ k] (when (pass? k) (find real k)))
+      (assoc [_ k v] (throw (UnsupportedOperationException. (str "j2g: " what " is read only during a translation")))))))
+
+(defn gate
+  "Table real named what, for a class's translation: nil when it is nil (a run without it)."
+  [what real]
+  (when (some? real) (gate* what real nil)))
+
+(defn class-gate
+  "The class environment (a map in an atom) for the translation of class n: dereferenced with the door open, the map;
+  closed, n's own declaration alone."
+  [what cell n]
+  (let [closed (gate* what @cell n)
+        real @cell]
+    (reify arbace.lang.IDeref (deref [_] (if (open?) real closed)))))
+
+;; ---------------------------------------------------------------------------------------
+;; questions
+
+(defn- realized-answer
+  "Answer a computed whole, while the door is open: a lazy sequence's rest would read the world after it closed."
+  [a]
+  (if (seq? a) (doall a) a))
+
+(defn- note!
+  "Counts question k ([q args]; answered by f, a in the entry's form) at door d: [times first-ns f answer]."
+  [^Door d k ns f a]
+  (.put ^java.util.LinkedHashMap (.-asked d) k (object-array [1 ns f a])))
+
+(defn binding-id
+  "An analyzer's binding in a recorded answer: its id n, a number of the run."
+  [n]
+  [::binding n])
+
+(defn answer
+  "What an entry holds of the answer to question q of args, the world as it is now (ask* notes the same of the same
+  question); [::unanswerable q] when no function answers it from its args alone (ask's)."
+  [q args]
+  (if-let [{:keys [ask shape record]} (get @questions q)]
+    (try
+      (let [a (apply ask args)
+            a (realized-answer (if shape (shape a) a))]
+        (if record (record a) a))
+      (catch Exception e [::threw (ex-message e)]))
+    [::unanswerable q]))
+
+(defn ask*
+  "Answers question q (a symbol) of args by f, the world open, for door d, closed until now. shape gives the part of the
+  answer a class may read (the rest is not in the answer: it reads as absent), record what an entry holds of it (nil:
+  the shaped answer). An answer that is an exception is one too."
+  [^Door d q args f shape record]
+  (let [^longs dp (.-depth d)
+        answer (fn [] (let [a (f)] (realized-answer (if shape (shape a) a))))]
+    (aset dp 0 1)
+    (try
+      (if (or (nil? (.-asked d))
+              ;; asked before by this class: the same answer (asked-facts checks that it is)
+              (when-let [^objects e (.get ^java.util.LinkedHashMap (.-asked d) [q args])]
+                (aset e 0 (inc (long (aget e 0))))
+                true))
+        (answer)
+        (let [t0 (System/nanoTime)
+              entry (fn [a] (if record (record a) a))]
+          (try
+            (let [a (answer)]
+              (note! d [q args] (- (System/nanoTime) t0) #(entry (answer)) (entry a))
+              a)
+            (catch Exception ex
+              (note! d [q args] (- (System/nanoTime) t0)
+                     #(try (entry (answer)) (catch Exception e [::threw (ex-message e)]))
+                     [::threw (ex-message ex)])
+              (throw ex)))))
+      (finally (aset dp 0 0)))))
+
+(defn ask
+  "ask* as a function, for the one question whose f needs more than its args say (code/vh-runtime-access): the answer
+  shaped and recorded as there; f's own when no door is bound or one is open."
+  [q args f record]
+  (let [d *door*]
+    (if (or (nil? d) (open?)) (f) (ask* d q args f nil record))))
+
+(defmacro defask
+  "(defask name doc [args] body...) or with several arities: defn, whose function is a question of the world. Its
+  arguments are data that name what is asked (never a declaration or a node, whose contents would not be in the question).
+  Metadata on name: :shape and :record (ask*)."
+  [nme & more]
+  (let [[doc more] (if (string? (first more)) [(first more) (rest more)] [nil more])
+        arities (if (vector? (first more)) (list more) more)
+        raw (symbol (str nme "--answer"))
+        q (list 'quote (symbol (str (ns-name *ns*)) (str nme)))
+        {:keys [shape record]} (meta nme)]
+    `(do
+       (declare ~nme)
+       (defn- ~raw ~@arities)
+       (defn ~(with-meta nme (cond-> {:arglists (list 'quote (map first arities))} doc (assoc :doc doc)))
+         ~@(for [[args] arities]
+             (let [as (vec (map (fn [i] (gensym (str "a" i "_"))) (range (count args))))]
+               `(~as (let [d# *door*]
+                       (if (or (nil? d#) (open?))
+                         (~raw ~@as)
+                         (ask* d# ~q ~as (fn [] (~raw ~@as)) ~shape ~record)))))))
+       (swap! questions assoc ~q {:ask ~raw :shape ~shape :record ~record}))))
+
+(defn with-class
+  "Calls f with class n's door, closed; bind a map {var gate-of-its-value} of the tables. asked: count its questions (a
+  java.util.LinkedHashMap), or nil."
+  [n bind asked f]
+  (with-bindings (assoc bind #'*door* (Door. n (long-array 1) asked))
+    (f)))
+
+;; ---------------------------------------------------------------------------------------
+;; the count (J2G_ASKED)
+
+(defn asked-facts
+  "What door asked (with-class's map) says of class n's questions: {:asked every call, :distinct, :first-ns the time of
+  the distinct ones' first answers, :again-ns of answering each again (the world open), :changed those whose second
+  answer differs from the first (none but by a fault: the answer reads what changes during the run), :kinds {question
+  [distinct asked]}, :text the entry's questions and answers printed}."
+  [^java.util.LinkedHashMap asked]
+  (let [es (vec (for [^java.util.Map$Entry e (.entrySet asked)] [(.getKey e) (.getValue e)]))
+        t0 (System/nanoTime)
+        again (mapv (fn [[_ ^objects v]] ((aget v 2))) es)
+        t1 (System/nanoTime)
+        changed (vec (keep (fn [[[k ^objects v] a]] (when-not (= a (aget v 3)) k)) (map vector es again)))]
+    {:asked (reduce (fn [n [_ ^objects v]] (+ n (long (aget v 0)))) 0 es)
+     :distinct (count es)
+     :first-ns (reduce (fn [n [_ ^objects v]] (+ n (long (aget v 1)))) 0 es)
+     :again-ns (- t1 t0)
+     :changed changed
+     :kinds (reduce (fn [m [[q] ^objects v]]
+                      (update m q (fn [[d n]] [(inc (or d 0)) (+ (or n 0) (long (aget v 0)))])))
+                    {} es)
+     :text (str/join "\n" (map (fn [[k ^objects v]] (pr-str (conj k (aget v 3)))) es))}))

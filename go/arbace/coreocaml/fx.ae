@@ -1,0 +1,250 @@
+;; coreocaml: OCaml's effects on the core's own delimited control (CR11-O29 (a), CORE_OCAML_FIBERS=core; doc/core/SPEC.md §23.13).
+;; A stack (caml_alloc_stack) is a prompt of the tag "ocaml" whose three handlers are the stack's (retc, exnc, effc); runstack
+;; runs its body under the prompt (dc.prompt), perform captures the continuation to the nearest prompt one-shot and aborts to it
+;; carrying the effect and the continuation (dc.capture {:shots :one} then dc.abort: §19.3's suspend), resume reinstates the
+;; captured frames under the stack's prompt again (dc.resume) with the function and argument the capture's site applies, and
+;; reperform aborts to the next prompt out with a continuation that resumes both (the composable resume of CR7-C3). The frames
+;; are oi's Go frames, so a prompt's region runs on a coroutine of Go's public iter.Pull (§19.3's route for the compiled code and
+;; for an evaluator on the Go stack, 704-1), no goroutine hand-off and no lock given up at a switch: a worker runs one region
+;; after another (pooled, as coremanaged's coro.ae). The rules are OCaml's, kept equal to oi's by the o24 judge: a continuation
+;; is taken once (caml_continuation_use_noexc empties it; a second resume raises Continuation_already_resumed), an effect with
+;; no handler is Effect.Unhandled at the perform (reperform with none left resumes the performer with it raised), and a
+;; callback from C (oi's ApplyCallback) runs on no handler (the thread's Twin hidden). Without CORE_OCAML_FIBERS=core the effects
+;; are oi's primitives (CR11-O24 (a)).
+(in-ns 'go.arbace.coreocaml) (go/file "fx.go" :imports [
+    [fmt "fmt"]
+    [iter "iter"]
+    [os "os"]
+    [oi "arbace/oi"]])
+
+(go/var ^{:tag bool :doc "fibersCore runs the effects on the core's fibers (CORE_OCAML_FIBERS=core).\n"} fibersCore)
+
+(go/var ^{:tag string :doc "fxControl is a negative control of the o24 judge (CORE_OCAML_FX_CONTROL): \"one-shot\" lets a continuation be
+resumed twice (the take does not empty it; a stack whose region ended is still refused, so only a fiber waiting at a later perform
+is resumed wrongly: o24's stale case), \"perform-call\" applies perform as runstack's kind (effectCall: no event's slot, the review's
+F2), \"callstack-stop\" stops Printexc.get_callstack's walk at a core's fiber (oi.TwinCallstackStop, F1), \"unhandled\" lets a perform with no
+handler return unit, \"callback\" leaves the core's fiber visible in a callback from C (oi.TwinCallbackKeep), \"mixed\" lets a run
+not on the evaluator alone through (fibersAlone).\n"} fxControl)
+
+;; The switch is for runs on the evaluator alone (CR11-O29 against MC-10 (a), doc/core/SPEC.md §23.14): compiled units
+;; (compiled.ae) and units left to oi's compiler call oi's effects' primitives, oi's fibers, and a fiber of one machine never
+;; sees the other's handlers; such a run under CORE_OCAML_FIBERS=core is refused by name before it runs mixed.
+(go/func fibersAlone "fibersAlone ends a run under CORE_OCAML_FIBERS=core that is not on the evaluator alone, what saying why.\n" [^string what]
+  (when (and fibersCore (!= fxControl "mixed"))
+    (fmt/Fprintf os/Stderr "coreocaml: CORE_OCAML_FIBERS=core: %s, whose effects are oi's fibers': the core's fibers are for runs on the evaluator alone\n" what)
+    (os/Exit 125)))
+
+(go/const
+  [fxDone 0]
+  [fxExn 1]
+  [fxEffect 2]
+  [fxPanic 3])
+
+(go/type fxMsg "fxMsg is what a prompt's region gives its resumer: its value (done), its exception (exn, with the backtrace), an
+abort carrying an effect and its continuation (effect), or a Go panic to pass on.\n"
+  (struct ^int kind ^Value v ^Value k ^any goPanic ^{:tag (slice int)} bt))
+
+(go/type fxWorker "fxWorker is a coroutine (iter.Pull) that runs prompts' regions one after another: next and stop, the yield its
+region suspends through, the region it runs next.\n"
+  (struct ^{:tag (func [] [(* fxMsg) bool])} next ^{:tag (func [])} stop ^{:tag (func [(* fxMsg)] [bool])} yield
+          ^{:tag (func [] [(* fxMsg)])} job))
+
+(go/type fiber "fiber is a stack of the core's (caml_alloc_stack's value): the prompt's handlers, the worker its region runs on
+while it runs or is suspended, its thread (oi's, a fiber's own), the thread that ran or resumed it last, the function and argument
+a resume sends, the continuation it reperformed while its own waits.\n"
+  (struct ^Value hval ^Value hexn ^Value heff
+          ^{:tag (* fxWorker)} w ^{:tag (* oi/Thread)} th ^{:tag (* oi/Thread)} parent
+          ^Value f ^Value arg ^Value inner))
+
+(go/method TwinParent "TwinParent is oi.TwinFiber's: the thread that ran or resumed the fiber last.\n" ^{:tag (* oi/Thread)} [^{:tag (* fiber)} fb]
+  (.-parent fb))
+
+(go/type fxKilled "fxKilled unwinds a suspended region whose worker was stopped.\n" (struct))
+
+(go/var ^{:tag (slice (* fxWorker))} fxPool)
+
+(go/const [fxPoolMax 64])
+
+(go/func newFxWorker ^{:tag (* fxWorker)} []
+  (let [w (addr (lit fxWorker))]
+    (set! (values (.-next w) (.-stop w))
+          (^{:inst [(* fxMsg)]} iter/Pull
+            (fn [^{:tag (func [(* fxMsg)] [bool])} yield]
+              (set! (.-yield w) yield)
+              (while true
+                (let [job (.-job w)]
+                  (set! (.-job w) nil)
+                  (when (not (yield (job)))
+                    (return)))))))
+    w))
+
+(go/func takeFxWorker ^{:tag (* fxWorker)} []
+  (let [n (len fxPool)]
+    (when (> n 0)
+      (let [w (aget fxPool (- n 1))]
+        (aset fxPool (- n 1) nil)
+        (set! fxPool (subslice fxPool 0 (- n 1)))
+        (return w))))
+  (newFxWorker))
+
+(go/func putFxWorker [^{:tag (* fxWorker)} w]
+  (when (>= (len fxPool) fxPoolMax)
+    ((.-stop w))
+    (return))
+  (set! fxPool (append fxPool w)))
+
+(go/func twinOf "twinOf is the core's fiber the thread runs, nil for none (or a callback's, which hides it).\n" ^{:tag (* fiber)} [^{:tag (* oi/Thread)} th]
+  (when [(values fb ok) (assert (* fiber) (.-Twin th))] ok
+    (return fb))
+  nil)
+
+(go/method body "body is the prompt's region: f applied to arg on the fiber's thread; its value, its exception or a Go panic the
+message its worker ends the region with.\n" ^{:tag (* fxMsg)} [^{:tag (* fiber)} fb ^Value f ^Value arg] :results [^{:tag (* fxMsg)} m]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values _ ok) (assert fxKilled r)] ok
+                (panic r))
+              (if [(values e ok) (assert (* oi/Exn) r)] ok
+                (set! m (addr (lit fxMsg :kind fxExn :v (.-V e) :bt (.FiberExn (.-th fb) e))))
+                (set! m (addr (lit fxMsg :kind fxPanic :goPanic r))))))))
+  (addr (lit fxMsg :kind fxDone :v (.Apply (.-th fb) f arg))))
+
+(go/func dispatch "dispatch is the prompt's answer to its region's message, in the resumer's thread: the value to retc, the exception to
+exnc, an effect to effc with its continuation and the fiber (a tail call of the thread), a Go panic passed on; a region that ended
+gives its worker back.\n" ^Value [^{:tag (* oi/Thread)} th ^{:tag (* fiber)} fb ^{:tag (* fxMsg)} m ^bool more]
+  (when (not more)
+    (oi/Internalf "the core's fiber's coroutine ended"))
+  (when (!= (.-kind m) fxEffect)
+    (putFxWorker (.-w fb))
+    (set! (.-w fb) nil))
+  (switch (.-kind m)
+    (case [fxDone]
+      (return (.TwinTail th (.-hval fb) (lit (slice Value) (.-v m)))))
+    (case [fxExn]
+      (.FiberBacktrace th (.-bt m) (.-v m))
+      (return (.TwinTail th (.-hexn fb) (lit (slice Value) (.-v m)))))
+    (case [fxEffect]
+      (return (.TwinTail th (.-heff fb) (lit (slice Value) (.-v m) (.-k m) fb)))))
+  (panic (.-goPanic m)))
+
+(go/func runstack "runstack is %runstack: the stack's prompt pushed (dc.prompt), f arg its region on a worker's coroutine.\n" ^Value [^{:tag (* oi/Thread)} th ^Value s ^Value f ^Value arg]
+  (let [fb (assert (* fiber) s)]
+    (set! (.-parent fb) th)
+    (set! (.-th fb) (.FiberThread th fb))
+    (set! (.-w fb) (takeFxWorker))
+    (set! (.-job (.-w fb)) (fn ^{:tag (* fxMsg)} [] (.body fb f arg)))
+    (let [(values m more) ((.-next (.-w fb)))]
+      (dispatch th fb m more))))
+
+(go/method suspend "suspend is the capture-then-abort at a perform (or a reperform): the effect and the continuation k carried to the
+prompt, the region suspended until a resume sends the function and argument it applies here.\n" [^{:tag (* fiber)} fb ^Value eff ^Value k] :results [Value Value]
+  (when (not ((.-yield (.-w fb)) (addr (lit fxMsg :kind fxEffect :v eff :k k))))
+    (panic (lit fxKilled)))
+  (let [(values f arg) (values (.-f fb) (.-arg fb))]
+    (set! (values (.-f fb) (.-arg fb)) (values nil nil))
+    (return f arg)))
+
+(go/func perform "perform is %perform: the continuation to the nearest prompt captured one-shot (a block of Cont_tag [stack; last
+fiber], oi's shape), Effect.Unhandled where no prompt is.\n" ^Value [^{:tag (* oi/Thread)} th ^Value eff]
+  (let [fb (twinOf th)]
+    (when (== fb nil)
+      (when (== fxControl "unhandled")
+        (return oi/Unit))
+      (oi/RaiseNamed "Effect.Unhandled" eff))
+    (let [(values f arg) (.suspend fb eff (oi/NewBlock oi/TagCont fb fb))]
+      (.Apply th f arg))))
+
+(go/func resume "resume is %resume: the continuation's frames reinstated under its stack's prompt (dc.resume), f arg applied at the
+capture's site; a stack already taken is Continuation_already_resumed.\n" ^Value [^{:tag (* oi/Thread)} th ^Value s ^Value f ^Value arg]
+  (let [(values fb ok) (assert (* fiber) s)]
+    (when (or (not ok) (== (.-w fb) nil))
+      (oi/RaiseNamed "Effect.Continuation_already_resumed" nil))
+    (set! (.-parent fb) th)
+    (set! (values (.-f fb) (.-arg fb)) (values f arg))
+    (let [(values m more) ((.-next (.-w fb)))]
+      (dispatch th fb m more))))
+
+(go/func reperform "reperform is %reperform, an effect its handler did not match: an abort to the next prompt out carrying a
+continuation that resumes the next stack and then k (both one-shot); with no prompt out, k resumed with Effect.Unhandled raised at
+its perform.\n" ^Value [^{:tag (* oi/Thread)} th ^Value eff ^Value k]
+  (let [pf (twinOf th)]
+    (when (== pf nil)
+      (let [(values u ok) (oi/UnhandledOf eff)]
+        (when (not ok)
+          (panic (addr (lit oi/FatalError :Msg "Fatal error: exception Effect.Unhandled" :Code 2))))
+        (return (.TwinTail th resumeFn (lit (slice Value) (takeCont k) oi/RaiseFn u 0)))))
+    (set! (.-inner pf) k)
+    (let [(values f arg) (.suspend pf eff (oi/NewBlock oi/TagCont pf pf))]
+      (set! (.-inner pf) nil)
+      (.TwinTail th resumeFn (lit (slice Value) (takeCont k) f arg 0)))))
+
+(go/func takeCont "takeCont is caml_continuation_use_noexc: the continuation's stack, the continuation emptied (one-shot).\n" ^Value [^Value k]
+  (when (== fxControl "one-shot")
+    (return (aget (.-F (oi/AsBlock k)) 0)))
+  (oi/ContinuationUse k))
+
+(go/var
+  [runstackFn (oi/NativeFn 3 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (runstack th (aget a 0) (aget a 1) (aget a 2))))]
+  [resumeFn (oi/NativeFn 4 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (resume th (aget a 0) (aget a 1) (aget a 2))))]
+  [reperformFn (oi/NativeFn 3 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (reperform th (aget a 0) (aget a 1))))]
+  [performFn (oi/NativeFn 1 (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (perform th (aget a 0))))]
+  [allocStackFn (oi/NativeFn 3 (fn ^Value [^{:tag (* oi/Thread)} _ ^{:tag (slice Value)} a]
+                                  (addr (lit fiber :hval (aget a 0) :hexn (aget a 1) :heff (aget a 2)))))]
+  [contUseFn (oi/NativeFn 1 (fn ^Value [^{:tag (* oi/Thread)} _ ^{:tag (slice Value)} a] (takeCont (aget a 0))))]
+  [contUpdateFn (oi/NativeFn 4 (fn ^Value [^{:tag (* oi/Thread)} _ ^{:tag (slice Value)} a]
+                                  (let [s (takeCont (aget a 0))]
+                                    (when [(values fb ok) (assert (* fiber) s)] ok
+                                      (set! (values (.-hval fb) (.-hexn fb) (.-heff fb)) (values (aget a 1) (aget a 2) (aget a 3))))
+                                    s)))])
+
+(go/func fxFn "fxFn is the core's native closure for an effects' primitive applied as oi's compiler applies it (applyFn: a tail call in
+tail position, no event's slot) when CORE_OCAML_FIBERS=core (nil else, and for any other name): runstack, resume, reperform (oi.EffectFn's).
+" ^Value [^string name]
+  (when (not fibersCore)
+    (return nil))
+  (switch name
+    (case ["runstack"] (return runstackFn))
+    (case ["resume"] (return resumeFn))
+    (case ["reperform"] (return reperformFn))
+    (case ["perform"]
+      (when (== fxControl "perform-call")
+        (return performFn))))
+  nil)
+
+(go/func fxOp "fxOp is the core's implementation of perform and the effects' externals when CORE_OCAML_FIBERS=core (nil else, and for any
+other name), a primitive as oi's compiler has it (its event's slot in flight while it runs: a continuation's callstack and
+Effect.Unhandled's backtrace keep the perform's frame): perform, caml_alloc_stack, the continuation's takes and its callstack.
+" ^oi/Op [^string name]
+  (when (not fibersCore)
+    (return nil))
+  (let [^Value fx nil]
+    (switch name
+      (case ["perform"] (return (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (perform th (aget a 0)))))
+      (case ["caml_alloc_stack"] (set! fx allocStackFn))
+      (case ["caml_continuation_use_noexc"] (set! fx contUseFn))
+      (case ["caml_continuation_use_and_update_handler_noexc"] (set! fx contUpdateFn))
+      (case ["caml_get_continuation_callstack"] (set! fx callstackFn))
+      (default (return nil)))
+    (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (.CallExact th fx a))))
+
+(go/func fxFibers "fxFibers is a continuation's fibers, the innermost first: those of the continuation fb reperformed (inner), then fb
+(oi's contFibers).\n" ^{:tag (slice (* fiber))} [^{:tag (* fiber)} fb]
+  (let [^{:tag (slice (* fiber))} out nil]
+    (when [(values b ok) (assert (* oi/Block) (.-inner fb))] (and ok (> (len (.-F b)) 0))
+      (when [(values f ok2) (assert (* fiber) (aget (.-F b) 0))] (and ok2 (!= f fb))
+        (set! out (fxFibers f))))
+    (append out fb)))
+
+(go/var "callstackFn is caml_get_continuation_callstack: the slots in flight on the continuation's fibers' threads, the
+innermost first, at most n (oi's rule, queue 384).\n"
+  [callstackFn (oi/NativeFn 2 (fn ^Value [^{:tag (* oi/Thread)} _ ^{:tag (slice Value)} a]
+                   (let [n (oi/AsInt (aget a 1))
+                         ^{:tag (slice Value)} es nil]
+                     (when [(values b ok) (assert (* oi/Block) (aget a 0))] (and ok (> (len (.-F b)) 0))
+                       (when [(values fb ok2) (assert (* fiber) (aget (.-F b) 0))] (and ok2 (!= (.-th fb) nil))
+                         (range [_ f (fxFibers fb)]
+                           (when (!= (.-th f) nil)
+                             (set! es (.CallstackIds (.-th f) es n))))))
+                     (when (== es nil)
+                       (set! es (lit (slice Value))))
+                     (oi/NewBlock 0 (spread es)))))])

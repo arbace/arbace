@@ -264,9 +264,11 @@
 (declare align-of*)
 
 (defn align-of
-  "A type's alignment (a typedef's aligned attribute's when it has one)."
+  "A type's alignment (a typedef's aligned attribute's when it has one); an _Atomic one's at least its size when that is 1, 2, 4,
+  8 or 16 (gcc's find_atomic_core_type)."
   [t]
-  (if-let [a (:talign t)] (long a) (align-of* t)))
+  (let [a (if-let [a (:talign t)] (long a) (long (align-of* t)))]
+    (if (and (contains? (or (:q t) #{}) :atomic) (contains? #{1 2 4 8 16} (size-of t))) (max a (long (size-of t))) a)))
 
 (defn- align-of*
   [t]
@@ -2741,7 +2743,8 @@
       (and (= :nullptr (:k ta)) (ptr-type? tb)) tb
       (and (= :nullptr (:k tb)) (ptr-type? ta)) ta
       (and (ptr-type? ta) (ptr-type? tb))
-      (let [ea (:to ta) eb (:to tb) q (disj (into (quals ea) (quals eb)) :atomic)
+      ;; _Atomic is no qualifier here: a pointer to an _Atomic type when both are
+      (let [ea (:to ta) eb (:to tb) q (cond-> (into (quals ea) (quals eb)) (not (and (:atomic (quals ea)) (:atomic (quals eb)))) (disj :atomic))
             ua (unq-elem ea) ub (unq-elem eb)]
         (cond
           (or (= :invalid (:k ua)) (= :invalid (:k ub))) ta
@@ -4263,10 +4266,10 @@
                           dal (when (and (:entry r) (or (symbol? (first args)) (and (seq? (first args)) (= 'c/id (first (first args))))))
                                 (:dalign (:entry r)))]
                       (when (bit-field? r) (err! "'_Alignof' applied to a bit-field"))
-                      (emit! (res t-ulong :v (or (:malign r) (if dal (max (long dal) (long (align-of (unq (:t r))))) (align-of (unq (:t r))))))))
+                      (emit! (res t-ulong :v (or (:malign r) (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
             alignof-type (let [t (parse-type (first args))]
                            (when (incomplete-type? t) (err! "invalid application of 'alignof' to incomplete type"))
-                           (emit! (res t-ulong :v (align-of (unq t)))))
+                           (emit! (res t-ulong :v (align-of t))))
             generic (emit! (generic-select f))
             compound-lit (let [[tf & els] args
                                cx? (:constexpr (meta f))
@@ -4493,11 +4496,14 @@
         ;; g (); int x (void);`, which ci took), and a block's extern against the file scope's declaration (`int x;`, then
         ;; `extern int x (void);` in a function, where ci said "conflicting types"); item 384 (decision 86, gcc 15.2's answer
         ;; data/885w k61, line 2): a block's function declaration with no storage class has the linkage an extern one has
-        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it)
+        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it); a GNU nested function's
+        ;; definition has none (item 480: gcc 15.2's grokdeclarator makes a definition no external reference, DECL_EXTERNAL
+        ;; !initialized, and start_function's nested one not public, so pushdecl binds it in its block alone, c-decl.cc), so
+        ;; `int tick;`, then `int tick (void) { .. }` in a function, hides the object (c2r-nested-var-name.c)
         pk (or prev
                (when-not (or (file-scope?) param) (block-entry n))
                (when (and (not (file-scope?)) (not param)
-                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)))))
+                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)) (not (:c/nested m)))))
                  (.get ^HashMap (:ord (.get ^ArrayList (cx :scopes) 1)) n)))
         dk (and pk (not param) (#{:obj :fn} (:kind pk)) (#{:obj :fn} kind) (not= (:kind pk) kind) (not (:param pk)))
         _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))

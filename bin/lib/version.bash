@@ -80,6 +80,8 @@ arbace_crop_paths=(
   go/arbace/corepy.ae 'go/arbace/corepy/*'
   # the core's evaluator over hsi's machine (CR11's Haskell slice 2, doc/core/SPEC.md §27.9): built into its own driver alone
   go/arbace/corehs.ae 'go/arbace/corehs/*'
+  # what the core's compiled Haskell needs of hsi's machine (doc/core/SPEC.md §32.32, MC-32): built into its own driver alone
+  go/arbace/hscompiled.ae 'go/arbace/hscompiled/*'
   # the managed worlds at the core's boundary (doc/core/SPEC.md §36): built into tools/boundrun alone
   go/arbace/coreworlds.ae 'go/arbace/coreworlds/*'
   # pyi's lazy modules (queue 208, 209, 215: _bz2's, _lzma's, _zstd's, _ssl's and _sqlite3's glue; W-P6 (a)). Queue 521
@@ -210,8 +212,14 @@ arbace_embedded_resources() {
 # shipped build's aot.key; bin/java-check's --essential-compiled compares it): the runtime key
 # and the embedded sources (the namespaces compiled and c2j, which compiles them)
 arbace_aot_key() {
-  (cd "$1" && { arbace_runtime_key "$1"; arbace_embedded_sources "$1" | xargs -d '\n' sha256sum; } \
+  (cd "$1" && { arbace_runtime_key "$1"; arbace_embedded_sources "$1" | xargs -d '\n' sha256sum; arbace_core_key "$1"; } \
      | sha256sum | cut -c1-64)
+}
+
+# arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
+# keys above, which leave the kernel out: the switch, the kernel's sources. Nothing when it is off, so that no key moves
+arbace_core_key() {
+  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
 }
 
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's

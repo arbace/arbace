@@ -27,9 +27,9 @@
                                                 slow-label! new-exit! yield-exit! slot-of unsigned-types fold-type vtype go-types
                                                 hole-attr load-widths store-widths dbits max-inline chunks wtype wint? wconst-all wide-heads
                                                 fexpr? fbin-heads record-words env-resume env-poll env-cur-slots
-                                                env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-fslots
+                                                env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-tls env-fslots
                                                 env-wslots *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
-                                                *pendable* *pending* *wregs* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
+                                                *pendable* *pending* *wregs* *wtys* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
                                                 *igoto-cmp* *frame* *slow* *fregs* *labels* *tls* *controls* *warea* wslot-off
                                                 wcount-off *wstride* *abi-mutants* env-fflags env-round
                                                 windows-first *exe* mapped fmapped room? dead? *steady* poll-resume store-regs! regs? *regs-mutants*
@@ -65,6 +65,7 @@
 (defn- MX [base index] (list 'mem {:base base :index index}))
 (defn- MS "The memory operand [base + 8 index + disp]." [base index disp] (list 'mem {:base base :index index :scale 8 :disp disp}))
 (defn- ctx [w] (M 'rbx (* 8 w)))
+(defn- csp "The C stack's pointer: the context's word 22; an executable's is RSP itself (§29.1)." [] (if *exe* (R 'rsp) (ctx env-sp)))
 (defn- imm32? [v] (and (:c v) (<= -2147483648 (long (:c v)) 2147483647)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -182,7 +183,8 @@
         (ins! (list 'movq (R 'rcx) (M 'r12 0)))
         (ins! (list 'movq (R 'rsi) (M 'r12 8)))
         ;; (an executable's current slots and arena top are RSI and R12 alone)
-        (doseq [[off w] (if *exe* [[16 env-cur-base] [32 env-sp]] [[16 env-cur-base] [24 env-cur-fn] [32 env-sp]])]
+        (when *exe* (ins! (list 'movq (R 'rsp) (M 'r12 32))))
+        (doseq [[off w] (if *exe* [[16 env-cur-base]] [[16 env-cur-base] [24 env-cur-fn] [32 env-sp]])]
           (ins! (list 'movq (R 'rdx) (M 'r12 off)))
           (ins! (list 'movq (ctx w) (R 'rdx))))
         (when-not *exe*
@@ -1588,9 +1590,10 @@
              (ins! (list 'addq (R r) (imm c)))
              {:r r :t :i64 :own true})
       $global (if *exe*
-                ;; its address, known when the executable is laid out; the main thread's thread-locals at theirs (one thread)
+                ;; its address, known when the executable is laid out; a thread-local's the running thread's (§29.2)
                 (let [r (alloc!) s (hole-attr (:as e) x)]
                   (mov-imm! r (or (get (:statics *exe*) s) (refuse "native" nil "no static " s)))
+                  (when ((:tls *exe*) s) (ins! (list 'addq (R r) (ctx env-tls))))
                   {:r r :t :i64 :own true})
                 (let [s (hole-attr (:as e) x)]
                 (when (*tls* s) (refuse "native" nil "a thread-local static"))
@@ -1858,13 +1861,13 @@
         zero-res! (fn [] (when res (let [z (alloc!)] (mov-imm! z 0) (slot-st! z (slot-of res)) (release! z))))]
     (case kd
       vlarestore (let [r (alloc!) skip (label!)]
-                   (slot-ld! r (sl :slot)) (cbz! r skip) (ins! (list 'movq (ctx env-sp) (R r))) (deflabel! skip) (release! r)
+                   (slot-ld! r (sl :slot)) (cbz! r skip) (ins! (list 'movq (csp) (R r))) (deflabel! skip) (release! r)
                    (zero-res!))
       vlamark (let [m (alloc!) sp (alloc!) l (alloc!) mark (label!) done (label!)]
-                (slot-ld! m (sl :slot)) (ins! (list 'movq (R sp) (ctx env-sp)))
+                (slot-ld! m (sl :slot)) (ins! (list 'movq (R sp) (csp)))
                 (cbz! m mark)
                 (slot-ld! l (sl :last)) (ins! (list 'cmpq (R sp) (R l))) (jcc! "ne" mark)
-                (ins! (list 'movq (ctx env-sp) (R m))) (b! done)
+                (ins! (list 'movq (csp) (R m))) (b! done)
                 (deflabel! mark) (slot-st! sp (sl :slot))
                 (deflabel! done)
                 (release! m) (release! sp) (release! l)
@@ -1872,7 +1875,7 @@
       (vlalloc alloca)
       (let [[n nown] (reg! (gen '($i 0) e {}))
             sp (alloc!) t (alloc!) slow (slow-label!)]
-        (ins! (list 'movq (R sp) (ctx env-sp)))
+        (ins! (list 'movq (R sp) (csp)))
         (when (= kd 'vlalloc)
           (let [md (alloc!) skip (label!)]
             (slot-ld! md (sl :start)) (cbz! md skip)
@@ -1887,7 +1890,7 @@
         (jcc! "b" slow)
         (when (= kd 'vlalloc)
           (slot-st! sp (sl :start)) (slot-st! t (sl :end)) (slot-st! t (sl :last)))
-        (when *vla-sp* (ins! (list 'movq (ctx env-sp) (R t))))
+        (when *vla-sp* (ins! (list 'movq (csp) (R t))))
         (when res (slot-st! t (slot-of res)))
         (when nown (release! n)) (release! sp) (release! t)))))
 
@@ -1961,6 +1964,17 @@
               :else (do (mov-imm! 'rax (:c h)) (ins! (list 'movq (M 'rsi off) (R 'rax)))))))
     @*items*))
 
+(defn- arg-limbs?
+  "Whether an executable's wide argument a, its type known at the call, has the limbs n of its parameter or more, the low ones the
+  parameter's (C's conversion, which the unit leaves to the call); fewer are refused (the unit converts those itself). False
+  outside an executable and for a type not known (a call's through a pointer to functions of several), where the count is
+  tested: in an executable fewer limbs than the parameter's are the call's fault."
+  [a n]
+  (when *exe*
+    (when-let [t (some-> (get @*wtys* a) wtype)]
+      (when (< (:limbs t) (long n)) (refuse "core.call" nil "a wide argument " (:name t) " narrower than its parameter"))
+      true)))
+
 (defn- wide-arg!
   "The wide operand a, of the parameter's type t, into the callee's C frame at t3 + off (queue 819, CR12-P36 (b)): crt's
   StoreWide as ci's Call runs it (the value normalized, the bytes above its limbs its extension), from the caller's area when
@@ -1972,10 +1986,11 @@
   ;; each limb from the area (RDX again: host-range! takes RAX and RCX), the top one fixed
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
         o (wslot-off k) n (:limbs t) b (mod (:n t) 64)]
-    (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-    (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
-    (ins! (list 'cmpq (R 'rax) (imm n)))
-    (jcc! "ne" (slow-label!))
+    (when-not (arg-limbs? a (:limbs t))
+      (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
+      (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
+      (ins! (list 'cmpq (R 'rax) (imm n)))
+      (jcc! (if *exe* "b" "ne") (slow-label!)))
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
     (let [hp (host-range! 'rdx (:size t) true)]
       (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
@@ -1990,9 +2005,10 @@
         o (wslot-off k) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))
         b (mod (:n t) 64)]
     (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-    (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
-    (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
-    (jcc! "ne" (slow-label!))
+    (when-not (arg-limbs? a (:limbs t))
+      (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
+      (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
+      (jcc! (if *exe* "b" "ne") (slow-label!)))
     (ins! (list 'movq (R lo) (M 'rdx o)))
     (when hi (ins! (list 'movq (R hi) (M 'rdx (+ o 8)))))
     ;; crt's fix: the top limb's bits above N sign-extended (signed) or zero
@@ -2092,7 +2108,7 @@
   on any check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide
   registers' area after its float slots, CR12-P36 (b)), the jump (RCX: CR12-A9's fixed template); the callee's return comes
   back here with the value in RAX (a wide one's limbs in RAX and R8, its count in R9)."
-  [{:keys [NI NF NW wstride frame plan va wret]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va wret pack vn pack-arg]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
@@ -2103,14 +2119,18 @@
     (jcc! "a" slow)
     ;; the C stack (ci's Call): t3 = (sp - frame - va - 16) &^ 15 (va: a variadic callee's further arguments' area, queue
     ;; 832), at least the stack's lowest address, below sp
-    (ins! (list 'movq (R t2) (ctx env-sp)))
+    (ins! (list 'movq (R t2) (csp)))
     (ins! (list 'movq (R t3) (R t2)))
     (when-not (<= (+ frame va 16) 2147483647) (refuse "native" nil "a frame too large"))
     (ins! (list 'subq (R t3) (imm (+ frame va 16))))
     (jcc! "b" slow)
+    ;; the caller's pack (§29.4): its bytes, the low half of its own record's word 3
+    (when pack-arg (ins! (list 'movl (R32 'rax) (M 'rsi (- 24 (* 8 record-words))))) (ins! (list 'subq (R t3) (R 'rax))) (jcc! "b" slow))
     (ins! (list 'andq (R t3) (imm -16)))
     (ins! (list 'cmpq (R t3) (ctx env-lo)))
     (jcc! "b" slow)
+    ;; an executable's, before the arguments are written below the caller's: a signal's frame goes below the pointer (§29.1)
+    (when *exe* (ins! (list 'movq (R 'rsp) (R t3))))
     ;; the arguments, the record (above the top: nothing changes until the jump); a float's from the caller's float slots
     ;; (the context's word 25) into the callee's, after its integer slots, rounded to a float for a float parameter
     ;; (n/call-plan's: queue 832 adds an aggregate's bytes into the C frame, the hidden result's address, a variadic callee's
@@ -2146,6 +2166,17 @@
       *exe* nil
       (n/aliased?) (do (ins! (list 'movq (R 'rax) (ctx env-cur-fn))) (ins! (list 'movq (M 'r12 24) (R 'rax))))
       :else (ins! (list 'movq (M 'r12 24) (imm *fid*))))
+    ;; the further arguments' bytes and, above them, their count, for a callee that packs them; the caller's pack after its own
+    (when pack
+      (mov-imm! 'rax (bit-or (long va) (bit-shift-left (long (or vn 0)) 32)))
+      (when pack-arg (ins! (list 'addq (R 'rax) (M 'rsi (- 24 (* 8 record-words))))))
+      (ins! (list 'movq (M 'r12 24) (R 'rax))))
+    (when pack-arg
+      (ins! (list 'movl (R32 'rcx) (M 'rsi (- 24 (* 8 record-words)))))
+      (ins! (list 'movq (R 'rdx) (ctx env-cur-base)))
+      (ins! (list 'addq (R 'rdx) (imm (bit-and-not (+ (long *frame*) 15) 15))))
+      (ins! (list 'leaq (R 'rax) (M t3 (+ vbase va (if (:pack-skew *abi-mutants*) 8 0)))))
+      (rt-call! "rt.memmove"))
     (ins! (list 'movq (M 'r12 32) (R t2)))
     ;; the callee's entry (an executable's jump is the linker's to resolve)
     (when-not *exe*
@@ -2159,7 +2190,7 @@
       (ins! (list 'movq (ctx env-cur-fn) (imm fid)))
       (ins! (list 'movq (ctx env-cur-slots) (R 'rsi))))
     (ins! (list 'movq (ctx env-cur-base) (R t3)))
-    (ins! (list 'movq (ctx env-sp) (R t3)))
+    (when-not *exe* (ins! (list 'movq (ctx env-sp) (R t3))))
     ;; its wide registers' area after its float slots (queue 819, CR12-P36 (b)), before the arena's store (the loader's fixed
     ;; template before the jump); emit --no-warea leaves the caller's (a control)
     (when (and (pos? NW) *warea*)
