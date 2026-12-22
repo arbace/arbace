@@ -26532,7 +26532,8 @@ decoder runs under.
 - **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
   (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
   `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4; places by name, version 5).
-- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back reads it for one thing, below.
+- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was, and what every number that counts bytes was counted from; the
+  way back reads it for that alone, below. A pass that writes new ones answers for those numbers too.
 - **A block starts** at a function, at a place that anything names (an instruction, a relocation, a symbol's end, another section's table, a
   global symbol of no type), and after an instruction that ends a block. A call does not end one. `asm/entered` answers which blocks of a
   function something outside it may enter, computed from the names: there a reader may assume no more than at a function's start.
@@ -26550,7 +26551,9 @@ shorter or longer.
 **What stays a number is refused once the text has moved** (`moved`): when an instruction is not where its `:loc` says, and the section
 holds a count of bytes that no name replaces. That is a half of a pair without its relocation (RISC-V's `auipc`, arm64's `adrp`), a relocation
 or a `:size` that names a place inside an instruction, a relocation of a type that does not say which place it means (amd64's PC32 in a table:
-a difference from the table's start), another code section's relocation into this one's middle; and any linked section, since other sections hold its addresses and are not here. **Not seen**: the
+a difference from the table's start), another code section's relocation into this one's middle; and any linked section, since other sections
+hold its addresses and are not here. Such a section is refused too when an instruction or data of it has no `:loc`: nothing says whether
+it moved. The rule errs on one side: a pair that moved together with its place is refused as well. **Not seen**: the
 tables that describe the code (`.eh_frame`, `.gcc_except_table`, the debug sections), which are made again after an edit; a difference of two of
 its places that another section holds as a plain number; padding, which is instructions like any others, so that an insertion moves
 what `.p2align` had placed.
@@ -26561,7 +26564,7 @@ no mark says are data and that decode to nothing are data with `:undecoded true`
 
 **The check of every unit** (`asm/problems`, in `arbace.kernel.control/unit-problems`), whoever wrote it: each block ends as its last
 instruction goes (`edges!`): a branch falls into the block that follows it, a jump and a branch have one place, as a successor when it is in
-their function, everything else a `cf.br`; data has a mark, or is `:undecoded` and does not decode; no instruction stands where a mark says
+their function, everything else a `cf.br`; every name, wherever one stands, is a place there is (`names!`); data has a mark, or is `:undecoded` and does not decode; no instruction stands where a mark says
 data (`marks!`).
 
 **Refused by name**, the section never lowered in part: a function, or the place an instruction goes to, inside an instruction (`function`,
@@ -26616,7 +26619,7 @@ instructions, every one equal.
 | CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
 | CRS23-A1-B6 | a place's name is its block's, and every named place starts one | a mark, an operation of its own before the instruction | a jumped-to place starts a block already; one kind of name |
 | CRS23-A1-B7 | an operand relative to RIP is `:target` with `:to`; a half of a pair stays a number | refuse every edit of a section that has one | amd64 has them everywhere: no unit could be edited |
-| CRS23-A1-B8 | a number that counts bytes is refused once the text has moved, by `:loc` | a key of its own beside each such number | `:loc` says it already |
+| CRS23-A1-B8 | a number that counts bytes is refused once the text has moved, by `:loc`, or when a `:loc` is missing; who writes new ones answers for the numbers | a key of its own beside each such number | `:loc` says it already |
 | CRS23-A1-B9 | RISC-V's `jal` and `jalr` that write another register than x1 and x5 are jumps | calls, since they leave an address | the manual's hints; a PLT entry's `jalr t1, t3` does not come back |
 
 ## 41. amd64 in the machine dialect (CRS23 A2)
