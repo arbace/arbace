@@ -1,0 +1,55 @@
+#!/bin/bash
+# The core steps' review (core-steps-1222, doc/core/SPEC.md §37.4): steps that could exit 0 without judging, each cure with
+# its planted control, run small on stub lists, never on the corpora:
+#  P1 core-kernel-flat: a units' run that died (no units.tsv), an empty list, fewer rows than programs fail flat_units_whole;
+#     arbace.kernel.flat results fails on no program judged, and under --hold on a missing record, a count moved, or a
+#     not-built program the record does not list (and passes on its record, and on a not-built one it lists)
+#  P2 core-wasm: the whole testsuite's record required and held, all of it, the refused counts included (wasm_record_hold)
+# Seconds, no build, no gate run.
+# needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+set -uo pipefail
+here=$(cd "$(dirname "$0")/../.." && pwd)
+export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
+[ -x "$ARBACE_HOST_EXE" ] || { echo "core-cures-test: no executable $ARBACE_HOST_EXE" >&2; exit 2; }
+export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+t=$(mktemp -d "$TMPDIR/core-cures-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+root=$here; . "$here/bin/lib/tools.bash"
+n=0 fail=0
+ok() { n=$((n + 1)); echo "ok   $1"; }
+no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
+fn() { sed -n "/^$1() {/,/^}/p" "$2"; }  # a shell function's text, to be run alone
+
+# ---- P1: core-kernel-flat
+eval "$(fn flat_units_whole "$here/bin/core-kernel")"
+fw=$t/flat; mkdir -p "$fw"
+printf 'a/1.c\tb\tc99\t\t\na/2.c\tb\tc99\t\t\n' > "$fw/list.tsv"
+flat_units_whole "$fw" > "$t/o" && no "P1: no units.tsv (the units' run died) passed" || ok "P1: no units.tsv fails: $(cat "$t/o")"
+printf 'a/1.c\tok\t5\n' > "$fw/units.tsv"
+flat_units_whole "$fw" > "$t/o" && no "P1: one row for two programs passed" || ok "P1: fewer rows than programs fail"
+printf 'a/1.c\tok\t5\na/2.c\trefused: x\t6\n' > "$fw/units.tsv"
+flat_units_whole "$fw" > "$t/o" && ok "P1: a row a program passes (a not-built one left to the record)" || no "P1: the whole units' rows failed: $(cat "$t/o")"
+: > "$fw/list.tsv"
+flat_units_whole "$fw" > "$t/o" && no "P1: an empty list passed" || ok "P1: an empty list fails"
+
+# results on a made-up root: the classes and the record
+fr=$t/root; mkdir -p "$fr/test/core/kernel"
+echo '[]' > "$fr/test/core/flat-divergences.edn"
+row() { printf '%s\t%s\tok\tok\tgcc\t0.1\t0.2\t10\t20\t%s\n' "$1" "$2" "${3:-}"; }
+results() { (cd "$here" && arbace_tool -p "$here/test" -m arbace.kernel.flat results "$fr" "$1" 1 "${@:2}") > "$t/r.out" 2>&1; }
+: > "$t/none.tsv"
+results "$t/none.tsv" && no "P1: no program judged passed" || { grep -q 'FAIL no program judged' "$t/r.out" && ok "P1: no program judged fails" || no "P1: $(cat "$t/r.out")"; }
+{ row x/1.c equal; row x/2.c equal; } > "$t/two.tsv"
+results "$t/two.tsv" --hold && no "P1: --hold without a record passed" || { grep -q 'FAIL no record' "$t/r.out" && ok "P1: --hold without a record fails, naming --record" || no "P1: $(cat "$t/r.out")"; }
+results "$t/two.tsv" --record && [ -f "$fr/test/core/kernel/flat-results.edn" ] && ok "P1: --record writes the record" || no "P1: --record: $(cat "$t/r.out")"
+results "$t/two.tsv" --hold && ok "P1: the run its record holds passes" || no "P1: held to its own record: $(cat "$t/r.out")"
+row x/1.c equal > "$t/one.tsv"
+results "$t/one.tsv" --hold && no "P1: a program fewer passed" || ok "P1: a program fewer fails the hold"
+{ row x/1.c equal; row x/2.c not-built "refused: k"; } > "$t/nb.tsv"
+results "$t/nb.tsv" --hold && no "P1: a not-built program the record does not list passed" || ok "P1: a not-built program the record does not list fails"
+results "$t/nb.tsv" --record > /dev/null; grep -q ':not-built-ids \["x/2.c"\]' "$fr/test/core/kernel/flat-results.edn" \
+  && ok "P1: the record lists its not-built programs" || no "P1: the record: $(cat "$fr/test/core/kernel/flat-results.edn")"
+results "$t/nb.tsv" --hold && ok "P1: a not-built program the record lists passes" || no "P1: listed not-built: $(cat "$t/r.out")"
+results "$t/one.tsv" && ok "P1: a part (no --hold) is not held" || no "P1: a part held: $(cat "$t/r.out")"
+
+echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
+exit $fail

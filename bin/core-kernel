@@ -59,8 +59,9 @@
 #                                         every program of C's run corpora built and raised (as c's), its unit run on the
 #                                         evaluator and its node program on ci: equal status, output and fault line; ci's run
 #                                         against gcc's record beside it; each difference classed with its evidence in
-#                                         test/core/flat-divergences.edn (an unclassed one fails the run);
-#                                         test/core/kernel/flat-results.edn (--record).
+#                                         test/core/flat-divergences.edn (an unclassed one fails the run); a
+#                                         whole run held to test/core/kernel/flat-results.edn, all of it (--record writes
+#                                         it); no program judged, or a units' run that died, fails.
 #                                         CORE_KERNEL_THREADS (default 2: the raising), CORE_KERNEL_JOBS (default 4: the
 #                                         runs), GOMEMLIMIT (default 3GiB)
 #        bin/core-kernel flat-compile-sample
@@ -775,8 +776,22 @@ pass_units() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.passes run-list "$root" "$1/nodes" "$1/passed.list" --passes "$2") > "$1/passes.log" \
     || { echo "core-kernel --passes $2: failed at the unit after $(tail -1 "$1/passes.log")" >&2; return 1; }
 }
+# flat_units_whole FW: the units' run left a row for every program of FW/list.tsv, and the list is not empty; 1 naming which
+# when not (core-steps-1222's P1: a units run that died left no units.tsv, and an empty flat.tsv judged 0 programs as passed).
+# Its status is not asked: it is 1 whenever a program is not built, which the record judges (flat-results.edn's :not-built-ids)
+flat_units_whole() {
+  local fw=$1 n u
+  n=$(grep -c . "$fw/list.tsv" 2> /dev/null); n=${n:-0}
+  [ "$n" -gt 0 ] || { echo "   FAIL core.kernel flat: no program listed ($fw/list.tsv)"; return 1; }
+  [ -f "$fw/units.tsv" ] || { echo "   FAIL core.kernel flat: the units' run left no $fw/units.tsv (it died)"; return 1; }
+  u=$(grep -c . "$fw/units.tsv")
+  [ "$u" = "$n" ] || { echo "   FAIL core.kernel flat: $u units' rows for $n programs listed ($fw/units.tsv)"; return 1; }
+}
+
+flat_corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+
 run_flat() {
-  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local corpora=$flat_corpora
   local record= only= passes= fw t0
   while [ $# -gt 0 ]; do
     case $1 in
@@ -793,6 +808,7 @@ run_flat() {
   fw=$work/flat; c_list "$fw" "$corpora" "$only" || return 1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  flat_units_whole "$fw" || return 1
   [ -z "$passes" ] || pass_units "$fw" "$passes" || return 1
   . "$root/bin/lib/ci/budget.bash"
   awk -F'\t' '$2 != "ok" { printf "%s\tnot-built\t\t\t\t\t\t\t\t%s\n", $1, $2 }' "$fw/units.tsv" > "$fw/rows.tsv"
@@ -801,7 +817,9 @@ run_flat() {
   # the rows in the list's order
   awk -F'\t' 'NR == FNR { row[$1] = $0; next } ($1 in row) { print row[$1] }' "$fw/rows.tsv" "$fw/units.tsv" > "$fw/flat.tsv"
   # the table judged against the classes (test/core/flat-divergences.edn): only an unclassed difference fails
-  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.flat results "$root" "$fw/flat.tsv" $(( $(date +%s) - t0 )) ${record:+--record})
+  # a whole run (the default corpora, no --only, no --passes) held to the record, all of it (core-steps-1222's P1)
+  local hold=; [ -z "$only" ] && [ -z "$passes" ] && [ "$corpora" = "$flat_corpora" ] && hold=--hold
+  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.flat results "$root" "$fw/flat.tsv" $(( $(date +%s) - t0 )) ${record:+--record} $hold)
 }
 
 # run_flat_compile [--only LIST] [--corpus C,...]: C's run corpora's programs built and raised (arbace.kernel.flat units, as
