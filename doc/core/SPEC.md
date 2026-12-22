@@ -17282,7 +17282,12 @@ saturating conversions, the memref printers and verifiers, the complex kernels) 
 musl is. CR2 judges the module's own unit; the linked program is judged only with `MLIRFLAT_JUDGE=1`, since the rest of it is C
 units whose own judges hold them.
 
-@@CENSUS@@
+The census of 2026-12-22, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 782 lowered (203, 20, 559), 458
+refused: `sparse_tensor` 380; `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1);
+`scalable` 14; `arm_sme` 11; `entry` 9 (the runner's own checks of its entry); `float` 7 (f8E8M0FNU); `async` 5; `complex` 3; the
+other 13 one or two each. Lowered is not run: what has run is the sample and 28 runs beside it, each as
+mliri's record; the whole corpora on the evaluator are owed. As machine code (amd64, arbace.kernel.native as it stands): three runs
+of the sample, every function native, the output and the status the evaluator's.
 
 ### 35.7 Decisions, none ruled
 
