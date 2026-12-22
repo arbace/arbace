@@ -17194,3 +17194,14 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+ocaml-run's library cache (`ocaml_lib_key`, `.tmp/core-ocaml/lib`, the stdlib's units) moved onto the same helper (after-tag item
+1, CR11 open item 7, 2026-12-22): its key was a hand list (arbace/kernel/ocaml.ae, kernel.ae, string.ae, walk.ae) beside the
+host's bytes and the units' names and digests, and left out arbace/kernel/control.ae and the other files of arbace.kernel.ocaml's
+fifteen-file closure; it is now `ns_closure_key` of arbace.kernel.ocaml (the closure's files and the host's bytes) beside the units'
+names and digests. Every core driver's lowering cache is then keyed by ns-closure. The control, test/core/kernel/run-judging-test.bash's
+ocaml-lib-key, on a copy of the closure under .tmp/: the key is the digest of exactly ns_closure_files' list, an edit to
+arbace/kernel/control.ae moves it, one to arbace/kernel/haskell.ae does not; the base's key fails the first two. Not built, a
+decision for the user (CR11-O-D-key, recommended: yes, later): the check python-run and haskell-run make after a lowering (the
+namespaces it loaded, `CORE_*_LOADED`, inside the key's closure), which needs a `CORE_OCAML_LOADED` write in arbace/kernel/ocaml.ae's
+lower-list; left out here so this change stays in the shell.

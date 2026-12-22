@@ -21,7 +21,8 @@
 #                by row and class (794c)
 #   ocaml-row-class (queue 794c) ocaml-run's ocaml_row_class: a run that left a library unit to oi is lib-CLASS, never core;
 #                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's)
-#   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key
+#   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key;
+#                (after-tag item 1) the key is the lowering's loaded closure's (ns-closure): a file in it moves it, one outside not
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -448,17 +449,34 @@ case_ocaml_row_class() {
   got=$(ocaml_row_class "$d/lowered" Main p "$d/raw" | cut -f1); [ "$got" = effects ] && ok "ocaml-row-class: its unit refused by the lowering: the lowering's class" || bad "ocaml-row-class: a lowering's refusal gave $got"
 }
 
-# ocaml-lib-key (queue 794c, the review's L3): the library cache's key moves with the tool host and a unit's name
+# ocaml-lib-key (queue 794c, the review's L3; after-tag item 1): the library cache's key moves with the tool host and a unit's
+# name, and it is the lowering's loaded closure's (bin/lib/core/ns-closure): in a scratch checkout of arbace.kernel.ocaml's
+# closure, the key is the digest of exactly ns_closure_files' list (recomputed here apart), an edit to arbace/kernel/control.ae (in
+# the closure, not in the hand list before) moves it, and an edit to arbace/kernel/haskell.ae (outside it) does not
 case_ocaml_lib_key() {
-  local d=$T/ocaml-lib-key k0 k1 k2
+  local d=$T/ocaml-lib-key kr=$T/ocaml-lib-key/root exe k0 k1 k2 k3 k4 want
   mkdir -p "$d/oi/lib"
   declare -F ocaml_lib_key > /dev/null || { bad "ocaml-lib-key: no ocaml_lib_key in $lib/ocaml-run"; return; }
+  exe=$(. "$here/bin/lib/host.bash"; arbace_host_exe 2> /dev/null) || { bad "ocaml-lib-key: no tools host"; return; }
+  mkdir -p "$kr/bin" "$kr/arbace/kernel"; cp -r "$here/bin/lib" "$kr/bin/lib"; cp "$lib"/* "$kr/bin/lib/core/"; : > "$kr/VERSION"
+  (cd "$here" && . bin/lib/core/ns-closure && ns_closure_files "$exe" "$here" arbace.kernel.ocaml) > "$d/files" || { bad "ocaml-lib-key: no closure"; return; }
+  (cd "$here" && tar -cf - -T "$d/files") | tar -xf - -C "$kr"; cp "$here/arbace/kernel/haskell.ae" "$kr/arbace/kernel/"
   printf 'A\nB\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/A.ae"; echo same > "$d/oi/lib/B.ae"; echo C > "$d/oi/lib/C.ae"
-  printf '#!/bin/sh\n# host1\n' > "$d/host1"; printf '#!/bin/sh\n# host2\n' > "$d/host2"; chmod +x "$d/host1" "$d/host2"
-  k0=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key); k1=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host2 ocaml_lib_key)
-  printf 'A\nC\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/C.ae"; k2=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key)
+  # two tool hosts: the same executable run, other bytes
+  printf '#!/bin/sh\n# host1\nexec %s "$@"\n' "$exe" > "$d/host1"; printf '#!/bin/sh\n# host2\nexec %s "$@"\n' "$exe" > "$d/host2"; chmod +x "$d/host1" "$d/host2"
+  key() { (root=$kr; OI_DIR=$d/oi ARBACE_HOST_EXE=$d/${1:-host1} ocaml_lib_key); }
+  k0=$(key); k1=$(key host2)
+  want=$( { printf 'closure %s\n' "$(. "$here/bin/lib/core/ns-closure"; ns_closure_digest "$d/host1" "$kr" "$d/files")"
+            printf 'A %s\nB %s\n' "$(sha256sum < "$d/oi/lib/A.ae" | cut -c1-64)" "$(sha256sum < "$d/oi/lib/B.ae" | cut -c1-64)"; } | sha256sum | cut -c1-64)
+  echo ';; an edit' >> "$kr/arbace/kernel/haskell.ae"; k3=$(key)
+  echo ';; an edit' >> "$kr/arbace/kernel/control.ae"; k4=$(key)
+  printf 'A\nC\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/C.ae"; k2=$(key)
+  [ -n "$k0" ] && [ "$k0" = "$want" ] && ok "ocaml-lib-key: the key is the closure's $(wc -l < "$d/files") files' digest (ns_closure_files, arbace/kernel/control.ae among them), the host's and the units'" \
+    || bad "ocaml-lib-key: the key is not the closure's ($k0, the closure's $want)"
   [ -n "$k0" ] && [ "$k0" != "$k1" ] && ok "ocaml-lib-key: another tool host, another key" || bad "ocaml-lib-key: the host left the key ($k0 $k1)"
-  [ -n "$k2" ] && [ "$k0" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k0 $k2)"
+  [ -n "$k3" ] && [ "$k0" = "$k3" ] && ok "ocaml-lib-key: an edit outside the closure (arbace/kernel/haskell.ae) leaves the key" || bad "ocaml-lib-key: a file outside the closure moved the key ($k0 $k3)"
+  [ -n "$k4" ] && [ "$k3" != "$k4" ] && ok "ocaml-lib-key: an edit to arbace/kernel/control.ae (in the closure) moves the key" || bad "ocaml-lib-key: an edit in the closure left the key ($k3 $k4)"
+  [ -n "$k2" ] && [ "$k4" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k4 $k2)"
 }
 
 case_fallbacks
