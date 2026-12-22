@@ -16418,6 +16418,11 @@ line, and forms read without Java lines have none, where j2g gives the forms fil
 `jdk/forms`, by prefixes of `J2G_CORE`. That nothing of this merges before the evaluator's records hold is the brief's
 recommendation, not a ruling.
 
+**With DH3a's door** (branch dh3a-1222, doc/DEFINITION-HASH-SURVEY.md §14.8, not merged here): a class's translation there may read the
+world by questions alone. This run lowers a nest inside the translation of its first class, and the emitter reads VarHandles'
+constants and other classes' fields itself, so the door will stop it by name. The units must then be lowered before the
+translation, the emitter's reads go through the door, and `J2G_CORE` joins the code key.
+
 **Owed (built or whole runs):**
 1. A program: `java-check`'s compiled level with `J2G_SOURCES` and `J2G_CORE` set in its environment and a `JAVA_CHECK_WORK` of its own,
    first `J2G_CORE=t0` over the tests of `test/java/core.txt`, then all of them: each test's verdict as j2g's. The variables are in
