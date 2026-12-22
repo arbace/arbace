@@ -216,3 +216,40 @@ void sf_toint(u64 *env, u64 *d, const void *a, long f, long n, long bits, long s
     d[i] = v;
   }
 }
+
+/* the n limbs at d = a / b, or a % b when rem: integers of n limbs, signed or not, truncated toward zero, a bit at a time (the
+   divisions arm64's templates leave); by 0 the machine's division by it */
+void sw_div(u64 *d, const u64 *a, const u64 *b, long n, long sign, long rem) {
+  u64 q[16], r[17], y[16], any = 0; long an = sign && a[n - 1] >> 63, bn = sign && b[n - 1] >> 63; u64 ac = an, bc = bn;
+  for (long i = 0; i < n; i++) {
+    u64 v = an ? ~a[i] + ac : a[i]; ac = ac && v == 0; q[i] = v; r[i] = 0;
+    v = bn ? ~b[i] + bc : b[i]; bc = bc && v == 0; y[i] = v; any |= v;
+  }
+  if (any == 0) any = 1 / any;
+  for (long k = n * 64; k > 0; k--) {
+    u64 c = 0, t; long ge;
+    for (long i = 0; i < n; i++) { t = q[i] >> 63; q[i] = q[i] << 1 | c; c = t; }
+    for (long i = 0; i < n; i++) { t = r[i] >> 63; r[i] = r[i] << 1 | c; c = t; }
+    ge = 1;
+    if (c == 0) for (long i = n - 1; i >= 0; i--) if (r[i] != y[i]) { ge = r[i] > y[i]; break; }
+    if (ge) {
+      c = 0; q[0] |= 1;
+      for (long i = 0; i < n; i++) { t = r[i] - y[i] - c; c = r[i] < y[i] || (r[i] == y[i] && c); r[i] = t; }
+    }
+  }
+  u64 c = rem ? an : an != bn; long g = c;
+  for (long i = 0; i < n; i++) { u64 v = rem ? r[i] : q[i]; if (g) { v = ~v + c; c = c && v == 0; } d[i] = v; }
+}
+
+/* the n limbs at d = a * b modulo 2^bits, the bits above in the top limb its sign's or 0 */
+void sw_mul(u64 *d, const u64 *a, const u64 *b, long n, long bits, long sign) {
+  u64 r[16];
+  for (long i = 0; i < n; i++) r[i] = 0;
+  for (long i = 0; i < n; i++) {
+    u64 c = 0;
+    for (long j = 0; i + j < n; j++) { u128 t = (u128)a[i] * b[j] + r[i + j] + c; r[i + j] = t; c = t >> 64; }
+  }
+  long s = n * 64 - bits;
+  if (s) r[n - 1] = sign ? (u64)((long)(r[n - 1] << s) >> s) : r[n - 1] << s >> s;
+  for (long i = 0; i < n; i++) d[i] = r[i];
+}
