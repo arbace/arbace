@@ -1171,3 +1171,27 @@ On the merged tree (08ed060e0's main, by the author): cr9.classes 5,279 of 5,279
 goi-table-1222 (b249d4d6a): a full build of main had stopped in its first step, goi's table, "no forms of arbace/cix86 for linux_amd64", since queue 766's commit 36f794579 had put arbace/cix86 on go/arbace/gotable.edn's list without `program-path?` (arbace/go/table.ae), which says which packages are read from go/. No build had been made since; j2g-order-1222's found it, 22 minutes in. `program-path?` names arbace/cix86 and the two packages it imports, arbace/x86i and arbace/emu.
 
 test/gate/go-packages-test.bash holds the whole list now, in seconds and without a build: each listed package and each it imports is one that program-path? names, a listed one has forms in every configuration or its reason to be left out; three controls. The generator was run on a short list (ci, cix86, crt) for linux/amd64, linux/arm64 and tamago/amd64; the whole list runs first in j2g-order-1222's build.
+
+## 2026-12-22 20:40 UTC: llvm-red-1222 lands: the core's full steps that had gone red
+
+llvm-red-1222 (0701395aa; the report in this host's .tmp/gg3/burst-1222/reports/llvm-red-1222.md). The :full steps of the core run in no light check, so what other branches changed under them had not been seen. llvm-sample's five red rows and ten other steps were run, each red row traced to its cause:
+
+- **One fault of the code:** `arbace.c.build/ci-natives` lacked `__arbace_goto_mark` (since f44a938f8), so C's link refused programs that need it. The list stays a copy held to ci's sources by llvm-sample's row: an executable that embeds arbace.c.build carries no sources of ci.
+- **Rows gone stale:** hole-renamed named a frame size; c-unresolved.c held an alias that the checker refuses since item 281; regs-far.core held a comment, which the byte check of committed units does not take; the inventory lacked CvF64 and CtlSuspend; attach's deep reply came from a reader that has a bound now, so the server's control verb makes it; go-run-sample's controls ended at 5 s of CPU on a loaded host; core-ocaml-run-sample needed another step's build in a fresh worktree; passes-sample judged the three mutants of the origin log, which change no program (core-prov-sample judges them).
+- **Records made again:** core-wasm, core-js, core-js-run, core-js-run-hosts. core-js has one unit more and, over the units it had, 335 operations fewer than on 2026-12-18: not attributed; every unit is still printed back to jsi's own bytes.
+
+llvm-sample: 33 rows, 0 failed. Owed once at the final head: passes-sample, and the four records' check runs. Not decided: whether core-kernel check, cstruct-sample and llvm-sample join the essential gate, so that this is seen within a day (the user's).
+
+## 2026-12-22 20:43 UTC: cr8-types-1222 lands: the rest of the types that cross between the languages of one program
+
+cr8-types-1222 (c72e4db9a, the Mac; doc/core/SPEC.md §36.19 to §36.21, decisions CR8-T1 to CR8-T20 built as recommended, not ruled). A mixed program's boundary takes u64, f32, chars, options, results, enums, records, several results, and owned or lent handles inside lists, tuples, options and records, both ways, between Scheme, OCaml, JavaScript, Python and C, each side with its own idiom for the type. On a trap in the middle of a conversion what was already taken is dropped; no handle is live at the end of any program. Haskell's edge takes none of them yet and refuses each by name (cr8-hstypes-1222 is on it). The bound dialect is at version 8.
+
+The author's proof, after the review's findings were fixed (arm64): the check 117 judged, 0 failed; duo, trio, quartet, quintet and cross on the evaluator and composed; 61 mutants caught. At the landing, amd64: the check again; the executable built; and the same programs with their Scheme, OCaml and Python sides compiled: stdout, stderr, status and refusals as expected in all three, every control and mutant found. The record of functions compiled is raised for trio and quartet: the functions never entered are as many as before, so every new one runs compiled.
+
+## 2026-12-22 20:58 UTC: mlir-native-1222 lands: a lowered MLIR program runs as native code
+
+mlir-native-1222 (4d4757bd2, the Mac; doc/core/SPEC.md §35.11). MLIR's programs, lowered to the core's flat form, are emitted as machine code for arm64 and amd64 with nothing refused; before, the emitter refused what they need and C's programs do not: temporaries held across && and || with long double arguments nested in them, and float slots past the reach of one instruction. The census by emission at the branch's start had refusals in 112 of 570 programs; after it, none.
+
+Reviewed (F1 to F6, all cured): the temporaries' and the far slots' rows judge values and faults on both instruction sets in the allocator's three modes, each with mutants; the step core-mlir-native (:full, 3 GiB, about 100 s) emits a sample of 528 functions for both and runs the host's.
+
+At the landing, amd64: temporaries 11 judged, far slots 11 judged, the step's sample, the review's own program in three modes (and refused 15 times under its control), gcc 15.2 -O0 and -O2 on both C sources: all as expected. Sixty programs run natively whole at 6645149e8: 59 equal to the evaluator in output and status, as on arm64; the sixtieth prints a time it measured.

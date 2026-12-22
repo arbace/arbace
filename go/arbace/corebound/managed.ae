@@ -6,12 +6,15 @@
 (in-ns 'go.arbace.corebound)
 
 (go/file "managed.go"
-  :imports [[fmt "fmt"]])
+  :imports [[fmt "fmt"] [math "math"] [reflect "reflect"]])
 
-(go/type Itype "Itype is an interface type (§20.2, §36.2) as the adapters name it: its kind K (int, bool, float, string, bytes, list, tuple,
-fn, own, borrow), its text, an integer's bits and sign, a list's element, a tuple's items or a function's parameters (A), a
-function's results (R), a handle's resource (Res), and for a function the adapter its calls take (Ad).\n"
-  (struct ^string K ^string Text ^int Bits ^bool Signed ^{:tag (slice (* Itype))} A ^{:tag (slice (* Itype))} R ^string Res ^Adapter Ad))
+(go/type Itype "Itype is an interface type (§20.2, §36.2) as the adapters name it: its kind K (int, u64, bool, float, f32, char, string,
+bytes, list, tuple, option, result, enum, record, results, fn, own, borrow), its text, an integer's bits and sign, a list's or an option's
+element, a tuple's items, a result's value and error, a record's fields' types, a call's several results (results, §36.19) or a
+function's parameters (A), a function's results
+(R), a handle's resource (Res), for a function the adapter its calls take (Ad), and an enum's cases or a record's fields (Names).\n"
+  (struct ^string K ^string Text ^int Bits ^bool Signed ^{:tag (slice (* Itype))} A ^{:tag (slice (* Itype))} R ^string Res ^Adapter Ad
+          ^{:tag (slice string)} Names))
 
 (go/type Adapter "Adapter is a signature's adapter between managed worlds: for operation op, world from calls f, a function of
 world to, with its own values a, and gets its own value of the result.\n"
@@ -28,7 +31,8 @@ the object raised there, and that world's text of it. A Go panic between an adap
 (go/method Error ^string [^{:tag (* Thrown)} t] (+ (.-World t) ": " (.-Msg t)))
 
 (go/type Managed "Managed is a managed world as the boundary sees it: its runtime's half of every signature. Lift reads one of its
-values as an interface value of type t (int64, bool, float64, string, []byte, []any for a list or a tuple, *Ref, Handle), Lower
+values as an interface value of type t (int64, uint64 for a u64, bool, float64, float32 for an f32, rune for a char, string,
+[]byte, []any for a list, a tuple, a record (its fields in order) or several results, Option, Result, Case for an enum, *Ref, Handle; §36.19), Lower
 makes one of its values from such a value; each raises op's trap for a value the type or the world has not. Named is its function
 of a name; Call calls it for the call in flight e, whose error is given as a Thrown and whose non-local exit is e's refusal; Install
 makes the import im a function of the world; Ends is whether a panic ends the program.\n"
@@ -53,11 +57,13 @@ managed one with the caller's own values (its adapter converts them).\n"
 
 (go/type Join "Join is a boundary with managed worlds: the worlds by name, the world each resource lives in, the locks a call
 between them holds, and how many calls into managed worlds may nest (each holds Go's stack, §36.7).\n"
-  (struct ^{:tag (* Boundary)} B ^int Max ^{:tag (map string Managed)} worlds ^{:tag (map string string)} res ^{:tag (slice string)} locks))
+  (struct ^{:tag (* Boundary)} B ^int Max ^{:tag (map string Managed)} worlds ^{:tag (map string string)} res ^{:tag (slice string)} locks
+          ^{:tag (map string bool)} drops))
 
 (go/func NewJoin "NewJoin joins the worlds ws at the boundary b; the boundary's Ends any of theirs.\n"
   ^{:tag (* Join)} [^{:tag (* Boundary)} b ^{:tag (slice string)} locks ^{:tag (slice Managed)} ws]
-  (let [j (addr (lit Join :B b :Max 10000 :worlds (make (map string Managed)) :res (make (map string string)) :locks locks))]
+  (let [j (addr (lit Join :B b :Max 10000 :worlds (make (map string Managed)) :res (make (map string string)) :locks locks
+                     :drops (make (map string bool))))]
     (range [_ w ws]
       (aset (.-worlds j) (.Name w) w))
     (set! (.-Ends b) (fn [^any r] :results [bool]
@@ -75,6 +81,15 @@ between them holds, and how many calls into managed worlds may nest (each holds 
 
 (go/method Declare "Declare declares the managed resource res of world world.\n" [^{:tag (* Join)} j ^string res ^string world]
   (aset (.-res j) res world))
+
+(go/method Dropped "Dropped declares that the managed resource res has a drop (its :drop, §36.3): two own handles of one object of it
+in one call's result are the trap (T19).\n" [^{:tag (* Join)} j ^string res]
+  (aset (.-drops j) res true))
+
+(go/func sameObj "sameObj is whether a and b are one object: equal and of a comparable type (a value of another, a slice's, never).\n"
+  ^bool [^any a ^any b]
+  (let [ta (reflect/TypeOf a)]
+    (and (!= ta nil) (.Comparable ta) (== ta (reflect/TypeOf b)) (== a b))))
 
 (go/method Install "Install gives each world its imports, and the flat world the managed worlds' exports.\n"
   [^{:tag (* Join)} j ^{:tag (slice (* Import))} ims ^{:tag (slice (* Export))} exs]
@@ -111,8 +126,13 @@ flight; past Max calls in flight the trap (kind depth).\n"
       (set! (.-entries b) (append (.-entries b) e))
       e)))
 
-(go/method Leave "Leave closes the call e, the innermost.\n" [^{:tag (* Join)} j ^{:tag (* Entry)} e]
+(go/method Leave "Leave closes the call e, the innermost: the own handles its result made inside another type freed unless they were
+handed out (Kept, §36.19).\n"
+  [^{:tag (* Join)} j ^{:tag (* Entry)} e]
   (let [b (.-B j)]
+    (when (not (.-kept e))
+      (range [_ h (.-news e)]
+        (.Unmade b h)))
     (set! (.-live e) false)
     (set! (.-entries b) (subslice (.-entries b) 0 (- (len (.-entries b)) 1)))
     (.Leave b)))
@@ -153,6 +173,73 @@ is: the flat adapter lends it).\n"
         (when (== (len (.-R im)) 0)
           (return nil))
         (return (.Lower from op (aget (.-R im) 0) r))))))
+
+(go/method HomeOf "HomeOf is the world the managed resource res lives in (\"\": none).\n" ^string [^{:tag (* Join)} j ^string res]
+  (aget (.-res j) res))
+
+(go/type Native "Native is an object of a managed resource's home world on its way into the table or out of it: a handle inside another
+type, lifted in its home world (§36.19), where a handle is made of it (bound.handle :each).\n"
+  (struct ^any V))
+
+(go/method Each "Each is bound.handle :each (§36.19): the handles inside v, an interface value of t, one by one in the value's order,
+each where it stands. A parameter's (result false), from world from to world to: a handle of to's resource taken back (an own
+handle lent to the call), an object of from's lent as a borrow; a result's, from to to from: an object of to's a new own handle,
+counted in e's news until Kept. Anything else is op's trap, and what was lent or made before it is released when the call
+returns (Leave): a borrow and a lent own handle by the call's frame, a new own handle by e's news.\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Entry)} e ^string op ^{:tag (* Itype)} t ^any v ^string from ^string to ^bool result]
+  (let [b (.-B j)
+        each (fn [^{:tag (* Itype)} et ^any x] :results [any] (return (.Each j e op et x from to result)))]
+    (switch (.-K t)
+      (case ["own" "borrow"]
+        (let [home (.HomeOf j (.-Res t))
+              who from]
+          (when result
+            (set! who to))
+          (type-switch [x v]
+            (case [Handle]
+              (when (and (not result) (== home to))
+                (return (lit Native :V (.Obj b op x (.-Res t)))))
+              (trap op "%s gave a handle where its own object of %s is due" who (.-Res t)))
+            (case [Native]
+              (when (and result (== home to) (== (.-K t) "own"))
+                ;; one object twice as own handles in one result: two drops of it to come, where its resource has a drop (T19)
+                (when (aget (.-drops j) (.-Res t))
+                  (range [_ h0 (.-news e)]
+                    (when (sameObj (.-obj (aget (.-cells b) (.Index h0))) (.-V x))
+                      (trap op "%s gave one object of %s twice as own handles: its drop would run twice" to (.-Res t)))))
+                (let [h (.New b (.-Res t) (.-V x) 0 0)]
+                  (set! (.-news e) (append (.-news e) h))
+                  (return h)))
+              (when (and (not result) (== home from) (== (.-K t) "borrow"))
+                (return (.Lend b op (.-Res t) (.-V x) 0 0)))
+              (trap op "an object of %s's at %s: no handle is made of it here" home (.-Text t))))
+          (return v)))
+      (case ["list" "tuple" "record" "results"]
+        (let [xs (assert (slice any) v)
+              out (make (slice any) (len xs))]
+          (range [i x xs]
+            (if (== (.-K t) "list")
+              (aset out i (each (aget (.-A t) 0) x))
+              (aset out i (each (aget (.-A t) i) x))))
+          (return out)))
+      (case ["option"]
+        (let [o (assert Option v)]
+          (when (.-Some o)
+            (set! (.-V o) (each (aget (.-A t) 0) (.-V o))))
+          (return o)))
+      (case ["result"]
+        (let [r (assert Result v)]
+          (if (.-Err r)
+            (set! (.-V r) (each (aget (.-A t) 1) (.-V r)))
+            (set! (.-V r) (each (aget (.-A t) 0) (.-V r))))
+          (return r))))
+    v))
+
+(go/method Kept "Kept is v, the result's lowered value, handed out (bound.handle :keep): the own handles its call made inside it are
+the caller's now (§36.19).\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Entry)} e ^any v]
+  (set! (.-kept e) true)
+  v)
 
 (go/method home "home is whether t is a handle of a resource of world world.\n" ^bool [^{:tag (* Join)} j ^{:tag (* Itype)} t ^string world]
   (and (!= (.-Res t) "") (== (aget (.-res j) (.-Res t)) world)))
@@ -218,3 +305,50 @@ else).\n"
 
 (go/func Wrong "Wrong raises op's trap, its message format's (a managed world's glue's).\n" [^string op ^string format & ^{:tag (slice any)} a]
   (trap op "%s" (fmt/Sprintf format (spread a))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the interface values of §36.19's types
+
+(go/type Option "Option is the interface value of an option (§36.19): Some whether it holds V, a value of its type's element.\n"
+  (struct ^bool Some ^any V))
+
+(go/type Result "Result is the interface value of a result (§36.19): Err whether V is a value of its type's error, else of its value.\n"
+  (struct ^bool Err ^any V))
+
+(go/type Case "Case is the interface value of an enum (§36.19): its case's index among the type's Names.\n" int)
+
+(go/func FloatRecord "FloatRecord is whether every field of the record t is an f64 or an f32: OCaml's record of floats, a float array.\n"
+  ^bool [^{:tag (* Itype)} t]
+  (range [_ f (.-A t)]
+    (when (and (!= (.-K f) "float") (!= (.-K f) "f32"))
+      (return false)))
+  true)
+
+(go/func FieldOf "FieldOf is the index of the record t's field name, ok false when t has none.\n" [^{:tag (* Itype)} t ^string name] :results [int bool]
+  (range [i n (.-Names t)]
+    (when (== n name)
+      (return i true)))
+  (return -1 false))
+
+(go/func CaseOf "CaseOf is the case of t named name, ok false when t has none.\n" [^{:tag (* Itype)} t ^string name] :results [Case bool]
+  (range [i n (.-Names t)]
+    (when (== n name)
+      (return (conv Case i) true)))
+  (return 0 false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the scalars of §36.19: what every world checks the same way
+
+(go/func F32 "F32 is f as the interface value of an f32 (§36.19): f must be exactly a float32's value (the infinities are; a NaN
+whose payload a float32 holds, R3), ok false else; no rounding, no payload lost. The worlds' own NaN, a quiet NaN of payload 1
+(Go's math.NaN(), which jsi's NaN is; OCaml's Stdlib nan), is the ordinary NaN: it crosses as float32's quiet NaN, its sign kept
+(CR8-T20).\n"
+  [^float64 f] :results [float32 bool]
+  (let [g (conv float32 f)]
+    (when (or (== (conv float64 g) f) (== (math/Float64bits (conv float64 g)) (math/Float64bits f))
+              (== (bit-and (math/Float64bits f) 0x7FFFFFFFFFFFFFFF) 0x7FF8000000000001))
+      (return g true))
+    (return 0 false)))
+
+(go/func Scalar "Scalar is whether c is a Unicode scalar value, a char (§36.19): 0 to 0x10FFFF, the surrogates excepted.\n" ^bool [^int64 c]
+  (and (>= c 0) (<= c 0x10FFFF) (not (and (>= c 0xD800) (<= c 0xDFFF)))))
