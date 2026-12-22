@@ -10,6 +10,7 @@ import (
 
 	"arbace/corebound"
 	"arbace/corejs"
+	"arbace/coreunits"
 	"arbace/coreworlds"
 	"arbace/js"
 	"arbace/js/ir"
@@ -23,7 +24,7 @@ import (
 // managed world, JavaScript's, on one agent of jsi's machine; C the flat world.
 type trio struct {
 	*duo
-	t      *corebound.Trio
+	t      *coreunits.Trio
 	js     *coreworlds.JS
 	ag     *rt.Agent
 	coreJS bool
@@ -53,7 +54,7 @@ func openTrio(path string, coreC bool) (*trio, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &trio{duo: d, t: corebound.NewTrio(w)}
+	t := &trio{duo: d, t: coreunits.NewTrio(w)}
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
 	t.newJS()
 	var j corebound.Managed = t.js

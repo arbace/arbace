@@ -10,6 +10,7 @@ import (
 
 	"arbace/corebound"
 	"arbace/coreocaml"
+	"arbace/coreunits"
 	"arbace/coreworlds"
 	"arbace/oi"
 	"arbace/scm"
@@ -19,7 +20,7 @@ import (
 type duo struct {
 	text, root string
 	b          *corebound.Boundary
-	x          *corebound.Duo
+	x          *coreunits.Duo
 	j          *corebound.Join
 	s          *coreworlds.Scheme
 	o          *coreworlds.OCaml
@@ -51,7 +52,7 @@ func openDuo(path string, coreC bool) (*duo, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.x = corebound.NewDuo(w)
+	d.x = coreunits.NewDuo(w)
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
 	var s corebound.Managed = d.s
 	if os.Getenv("CORE_BOUND_CONTROL") == "swap-args" {
