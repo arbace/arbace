@@ -3182,7 +3182,8 @@ checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gc
 of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
 `int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
 (ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
-`goto *` in a nested function to its parent's label; a nested constructor (above); a `_Float16` value.
+`goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
+a `_Float16` value, not taken up here.
 
 **Found in gcc 15.2** (ci and cgo part from it, and the fixture leaves it out): `__real__ a[i++] -= 9` adds 2 to `i` at -O0 and at
 -O2; `__real__ a[i++] = 9` adds 1. C evaluates a compound assignment's left operand once, and so do ci and cgo.
