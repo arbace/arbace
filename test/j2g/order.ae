@@ -1,0 +1,115 @@
+(ns j2g.order
+  "bin/j2g-check order: Java's order of evaluation in j2g's Go (J2G-SPEC §7.2). The fixtures written in Java
+  (test/j2g/fixtures/java/*.java: the class's methods t*, each giving a string in which every operand said its name;
+  their forms beside the others', NAME.out what the JVM answered, bin/j2g-check --record-java) translated alone,
+  built and run in one small program, each step compared with the JVM's. A step of test/j2g/order-known.edn must
+  give what is written there instead, a difference with its reason; one that no longer does is a failure too.
+
+  With --controls, copies of a fixture under other names, each translated with one rule of the order taken back to
+  what it was (faults), in the same program: the steps the rule cures must fail there, and only the rule's."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.j2g.main :as j2g]
+            [arbace.j2g.code :as c]
+            [j2g.check :as check]))
+
+(def java-dir "test/j2g/fixtures/java")
+(def known-file "test/j2g/order-known.edn")
+
+(defn- off "A rule that answers false." [_] (constantly false))
+
+(def faults
+  "The rules planted back: {the copy's name {:class the fixture copied, :steps those that must differ, :vars {var
+  (fn [rule] the old one)}}}, the old one used while a class of the copy is translated."
+  {:FxInitLate {:class "FxOrderInit" :vars {#'c/init-before-operands? off} :steps []}
+   :FxOuterLate {:class "FxOrderInit" :vars {#'c/outer-first (constantly (fn [node _] node))} :steps []}
+   :FxNextSeen {:class "FxOrderFinally" :vars {#'c/finally-reads? off} :steps []}
+   :FxNestedAhead {:class "FxOrderOperands" :vars {#'c/hoist-late? off} :steps []}
+   :FxNestedStore {:class "FxOrderAssign" :vars {#'c/hoist-late? off} :steps []}
+   :FxCheckFirst {:class "FxOrderOperands" :vars {#'c/check-comes-first? off} :steps []}
+   :FxSelfFirst {:class "FxOrderAssign" :vars {#'c/check-comes-first? off} :steps []}
+   :FxStringLate {:class "FxOrderOperands" :vars {#'c/string-made-in-place? off} :steps []}})
+
+(defn- names []
+  (sort (for [^java.io.File f (.listFiles (io/file java-dir)) :when (str/ends-with? (.getName f) ".out")]
+          (str/replace (.getName f) ".out" ""))))
+
+(defn- cases-of
+  "The recorded steps of fixture cn, of its copy under the name `as`."
+  [cn as]
+  (for [l (str/split (slurp (str java-dir "/" cn ".out")) #"\n")
+        :let [[n v] (str/split l #"\t" 2)]]
+    {:op :static :class (str "j2g.fixtures." as) :name n :sig [] :src (str "(" as "/" n ")")
+     :result {:type "java.lang.String" :value v}}))
+
+(defn- in-copy? [as]
+  (str/starts-with? (str (:class c/*f*)) (str "j2g/fixtures/" as)))
+
+(defn- plant!
+  "The rules of `faults` each back to what it was in the classes of its copy."
+  []
+  (doseq [[k {:keys [vars]}] faults [vr f] vars]
+    (alter-var-root vr (fn [new-rule]
+                         (let [old-rule (f new-rule) as (name k)]
+                           (fn [& args] (apply (if (in-copy? as) old-rule new-rule) args)))))))
+
+(defn- steps
+  "The fixtures and with controls? their copies, [[class name]...], and the cases of all, numbered."
+  [controls?]
+  (let [base (map #(vector % %) (names))
+        copies (when controls? (for [[k f] (sort-by key faults)] [(:class f) (name k)]))]
+    {:base base :copies copies
+     :cases (vec (map-indexed (fn [i s] (assoc s :i (inc i))) (mapcat (fn [[cn as]] (cases-of cn as)) (concat base copies))))}))
+
+(defn- translate!
+  "The fixtures and the copies translated into dir/prog, with the program that runs their steps."
+  [dir {:keys [base copies cases]}]
+  (let [in (str dir "/in")]
+    (doseq [[cn as] (concat base copies)]
+      (io/make-parents (io/file in as))
+      (spit (str in "/" as ".ae") (str/replace (slurp (str "test/j2g/fixtures/" cn ".ae")) cn as)))
+    (when (seq copies) (plant!))
+    (j2g/run (assoc (j2g/parse-args ["--out" dir "--input" in])
+                    :root-fn (fn [] (check/roots-of cases))
+                    :after (fn [{:keys [prog-dir]}]
+                             ;; the packages the program imports, not the crops'
+                             (doseq [^java.io.File f (.listFiles (io/file prog-dir "go/arbace"))]
+                               (when-not (#{"api.ae" "std.ae" "cmd" "goi" "goi.ae" "gomath" "gomath.ae" "jrt" "jrt.ae" "lang" "lang.ae"} (.getName f))
+                                 (check/sh "rm" "-rf" (str f))))
+                             (check/write-program! prog-dir cases))))))
+
+(defn- judge
+  "The program's output against the records: the number of failures."
+  [out {:keys [copies cases]}]
+  (let [known (if (.exists (io/file known-file)) (check/read-expected known-file) {})
+        got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")]
+                       (let [r (check/decode-line l)] [(:i r) r])))
+        value (fn [s] (let [g (get got (:i s))] (or (:value (:result g)) (dissoc g :i))))
+        fixture (fn [s] (second (re-find #"^\(([^/]+)/" (:src s))))
+        base (remove #(contains? (set (map second copies)) (fixture %)) cases)
+        by-src (into {} (map (juxt :src value)) base)
+        bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (println (apply str "FAIL " xs)))]
+    (doseq [s base
+            :let [v (value s) want (:value (:result s)) k (get known (symbol (fixture s) (:name s)))]]
+      (cond
+        (and k (= v want)) (fail (:src s) " gives the JVM's answer now: take it out of " known-file)
+        (and k (= v (:is k))) (println "known" (:src s) "--" (:why k))
+        (not= v want) (fail (:src s) ": " (pr-str v) ", the JVM " (pr-str want))))
+    (doseq [[cn as] copies
+            :let [want (set (:steps (get faults (keyword as))))
+                  off (set (for [s cases :when (and (= as (fixture s)) (not= (value s) (by-src (str/replace (:src s) as cn))))] (:name s)))]]
+      (if (and (seq off) (= off want))
+        (println (str "ok   control " as ": " (count off) " steps differ: " (str/join " " (sort off))))
+        (fail "control " as ": differ " (str/join " " (sort off)) "; not as said: "
+              (str/join " " (sort (remove #(and (off %) (want %)) (concat off want)))))))
+    (println (format "j2g-check order: %d steps, %d known, %d controls, %d failures" (count base) (count known) (count copies) @bad))
+    @bad))
+
+(defn -main [cmd dir & args]
+  (let [s (steps (some #{"--controls"} args))
+        bad (case cmd
+              "translate" (do (translate! dir s) 0)
+              "judge" (judge (slurp (str dir "/out.txt")) s))]
+    (shutdown-agents)
+    (System/exit (if (zero? bad) 0 1))))

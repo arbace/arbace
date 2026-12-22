@@ -8,11 +8,20 @@
 #
 # Usage: bin/j2g-check [SCRIPT...] [-- J2G-OPTIONS...]
 #        bin/j2g-check --record-fixtures
+#        bin/j2g-check --record-java
+#        bin/j2g-check order [--controls]
 #   SCRIPT: names of test/oracle/expected/classes/*.edn, e.g. Murmur3, or fixtures (the
 #   classes of test/j2g/fixtures, their results recorded on a JVM in test/j2g/fixtures.edn);
 #   default all
 #   --record-fixtures: record test/j2g/fixtures.edn again, on the frozen JVM Arbace
 #   (bin/lib/frozen.bash; test/j2g/record_fixtures.ae), after a change to the fixtures
+#   --record-java: the fixtures written in Java, test/j2g/fixtures/java/*.java: each class's results on the JVM
+#   (javac and java 26, bin/lib/java26.bash) into NAME.out beside it, and its forms, as repr/java reads it without
+#   javac, into test/j2g/fixtures/NAME.ae
+#   order: those fixtures alone (Java's order of evaluation, J2G-SPEC §7.2) in one small program, for amd64: a j2g run
+#   and a build of a few minutes, at most 6 GiB; the steps test/j2g/order-known.edn names must fail as it says;
+#   --controls: with them copies of the fixtures, each translated with one rule of the order planted back to what it
+#   was (test/j2g/order.ae), which must fail the steps that rule cures
 #   J2G-OPTIONS: bin/j2g's (--slice REGEX ..., --lang, --jdk DIR)
 # Environment: J2G_ARCH (default amd64,arm64), J2G_OUT (default .tmp/j2g/check), J2G_SHOW=1
 # (print the first failures; all: every failure and every need-core step), J2G_GO_EXE (the Go
@@ -29,6 +38,30 @@ cd "$root"
 if [ "${1:-}" = --record-fixtures ]; then
   . "$root/bin/lib/frozen.bash"
   frozen_java jar -- test/j2g/record_fixtures.ae test/j2g/fixtures.edn
+  exit
+fi
+if [ "${1:-}" = --record-java ]; then
+  . "$root/bin/lib/java26.bash"
+  j=$(arbace_java_home); d=$root/test/j2g/fixtures/java; w=$(mktemp -d "$TMPDIR/j2g-java.XXXXXX")
+  "$j/bin/javac" -nowarn -d "$w/classes" "$d"/*.java "$root/test/j2g/RecordFixtures.java"
+  (cd "$d" && "$j/bin/java" -cp "$w/classes" RecordFixtures $(ls *.java | sed 's/\.java$//'))
+  (cd "$d" && REPR_JAVA_PACK=1 arbace_tool -m arbace.repr.java read --no-javac "$w/forms" .)
+  for f in "$w"/forms/j2g/fixtures/*.ae; do sed "1s|$root/||" "$f" > "$root/test/j2g/fixtures/${f##*/}"; done
+  rm -rf "$w"
+  exit
+fi
+if [ "${1:-}" = order ]; then
+  shift
+  export ARBACE_HOST_EXE=${J2G_GO_EXE:-${ARBACE_HOST_EXE:-}}
+  d=${J2G_OUT:-$root/.tmp/j2g/order}; rm -rf "$d"; mkdir -p "$d"
+  GOGC=${GOGC:-400} GOMEMLIMIT=${J2G_GOMEMLIMIT:-7GiB} arbace_tool -p "$root/test" -m j2g.order translate "$d" "$@" > "$d/j2g.log" 2>&1 \
+    || { tail -20 "$d/j2g.log"; echo "j2g-check order: j2g failed ($d/j2g.log)"; exit 1; }
+  overlay=$(bin/jrt overlay | tail -1)
+  env -u GOMEMLIMIT bin/build-go --line-file --arch amd64 --work "$d/work" -o "$d/order" --overlay "$overlay" --root x509roots "$d/prog" > "$d/build.log" 2>&1 \
+    || { grep -v WARNING "$d/build.log" | tail -40; echo "j2g-check order: Go's build failed ($d/build.log)"; exit 1; }
+  st=0; timeout 60 "$d/order" > "$d/out.txt" 2> "$d/err.txt" || st=$?
+  [ $st = 0 ] || { tail -5 "$d/err.txt"; echo "j2g-check order: the program's status $st"; }
+  arbace_tool -p "$root/test" -m j2g.order judge "$d" "$@"
   exit
 fi
 ARBACE_HOST_EXE=${J2G_GO_EXE:-${ARBACE_HOST_EXE:-}} GOGC=${GOGC:-400} GOMEMLIMIT=${GOMEMLIMIT:-12GiB} \
