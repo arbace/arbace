@@ -13,7 +13,7 @@
 #   bin/ci check [--corpus C,...] [--only LIST] [--record] [--judge] [--resume]
 #                              ci's check (bin/lib/ci/check, its header): every program of the run corpora run
 #                              against gcc 15.2's recorded run, every non-pass in a class of test/c/divergences.edn
-#   bin/ci check --aot [--corpus C,...] [--only LIST] [--sample N] [--record] [--judge] [--resume]
+#   bin/ci check --aot [--corpus C,...] [--only LIST] [--sample N] [--record] [--judge] [--resume] [--route cf2g|flat]
 #                              ci's AOT check (bin/lib/ci/check-aot, its header): every program of the run corpora
 #                              translated by cf2g (arbace.c.cf2g) into Go over go/arbace/ci and go/arbace/crt, built
 #                              by TamaGo's go in shards and run against gcc 15.2's recorded run and the interpreted
@@ -22,7 +22,12 @@
 #                              the C23 corpus's dg check (bin/lib/ci/dg, its header): gcc 15.2's c23 tests and Arbace's
 #                              refused programs (test/c/refused/) by their DejaGnu directives, the checker's errors judged
 #                              by line and kind
-#   bin/ci aot NODES OUT       a node program (bin/ci nodes') translated by cf2g into OUT/prog.go, a main package
+#   bin/ci aot [--route cf2g|flat] NODES OUT
+#                              a node program (bin/ci nodes') translated by cf2g into OUT/prog.go, a main package.
+#                              --route flat (or CI_AOT_ROUTE=flat; here, in check --aot and in aot-lib build): its functions
+#                              through the core's flat dialect and compiler instead (doc/core/SPEC.md §12.10,
+#                              arbace.kernel.flataot); a library's units under a key of the route's own, a work directory's
+#                              runs marked with their route (bin/lib/crops/ci-route.bash)
 #   bin/ci repl-session        the REPL session of doc/C23-SURVEY.md §6.6 (test/c/repl/letters.ae) run on the tools'
 #                              host, its output against test/c/repl/letters.out
 #   bin/ci c2j-check           ci's and repr/c's namespaces compiled by c2j alone (the re-seed embeds them; a minute, 2 GB), every source must compile
@@ -38,7 +43,7 @@
 #   bin/ci musl read           musl's sources read by repr/c into the forms cache .tmp/ci-musl/forms, indexed
 #   bin/ci musl fresh|ensure   exit 0 when the forms cache was read by this checkout's repr/c (forms/key, CS211); ensure: prepare,
 #                              then read when it was not (bin/ci check and check --aot do)
-#   bin/ci aot-lib build|prune     cf2g's prebuilt libraries (RES34, doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): build:
+#   bin/ci aot-lib build [--route cf2g|flat]|prune     cf2g's prebuilt libraries (RES34, doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): build:
 #                              every musl unit translated once into its Go package in .tmp/ci-aot-lib/musl_KEY/ (CI_AOT_LIB; a
 #                              program's AOT build makes the ones it lacks itself); prune: per library the newest 3 keys kept, an
 #                              older one removed when unused for a day. CI_AOT_LIB_OFF=1: each program translated whole, as before
@@ -97,6 +102,8 @@ case "${1:-}" in musl|cirun-build|fma-check|c2j-check|cinterp-check|synth|selfre
 # re-seed; bin/lib/ci/fresh.bash's trio before it, doc/C23-SURVEY.md, "As built: CS281 (a)")
 cmd=${1:-}
 [ $# -gt 0 ] && shift
+# ci_routed ARG...: whether an AOT route is named (bin/lib/crops/ci-route.bash, read only then)
+ci_routed() { [ -n "${CI_AOT_ROUTE:-}" ] || [[ " $* " == *" --route"[\ =]* ]]; }
 case $cmd in
   diagnose) arbace_tool -m arbace.repr.c.annot check "$root/test/c/host" "$@" ;;
   annot) arbace_tool -m arbace.repr.c.annot "$cmd" "$root/test/c/host" "$@" ;;
@@ -106,7 +113,15 @@ case $cmd in
   nodes) . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold && arbace_tool -m arbace.c.run "$root/test/c/host" nodes "$@" ;;
   check)
     case " $* " in *" --judge "*) ;; *) . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1 ;; esac
-    for a in "$@"; do [ "$a" = --aot ] && { args=(); for b in "$@"; do [ "$b" = --aot ] || args+=("$b"); done; exec "$root/bin/lib/ci/check-aot" "${args[@]}"; }; done
+    for a in "$@"; do [ "$a" = --aot ] && { args=(); for b in "$@"; do [ "$b" = --aot ] || args+=("$b"); done
+      # the route, where one is named or the last run's work directory holds another's (its marks)
+      if ci_routed ${args[@]+"${args[@]}"} || compgen -G "${CI_AOT_WORK:-$root/.tmp/ci-aot}/route.*" > "$TMPDIR/ci-route.$$"; then
+        rm -f "$TMPDIR/ci-route.$$"
+        . "$root/bin/lib/crops/ci-route.bash" && ci_route ${args[@]+"${args[@]}"} && ci_route_mark ${ci_args[@]+"${ci_args[@]}"} && ci_route_host || exit 2
+        args=(${ci_args[@]+"${ci_args[@]}"})
+      fi
+      rm -f "$TMPDIR/ci-route.$$"
+      exec "$root/bin/lib/ci/check-aot" ${args[@]+"${args[@]}"}; }; done
     exec "$root/bin/lib/ci/check" "$@" ;;
   dg) exec "$root/bin/lib/ci/dg" "$@" ;;
   c2j-check) exec "$root/bin/lib/ci/c2j-check" "$@" ;;
@@ -132,7 +147,10 @@ case $cmd in
     exit "$st" ;;
   selfcheck-controls) . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1; exec "$root/bin/lib/ci/selfcheck-controls" "$@" ;;
   divergences) arbace_tool -m arbace.c.run "$root/test/c/host" divergences test/c/check-linux-amd64.edn test/c/divergences.edn ;;
-  aot) arbace_tool -m arbace.c.cf2g translate "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$2" ;;
+  aot) ns=arbace.c.cf2g
+    if ci_routed "$@"; then . "$root/bin/lib/crops/ci-route.bash" && ci_route "$@" || exit 2; ns=$(ci_route_ns); set -- ${ci_args[@]+"${ci_args[@]}"}; fi
+    [ $# = 2 ] || { echo "usage: bin/ci aot [--route cf2g|flat] NODES OUT" >&2; exit 2; }
+    arbace_tool -m "$ns" translate "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$2" ;;
   musl)
     # under a holder's shared lock (ci_musl_hold, CI_MUSL_HELD: this process descends from it) no read can take the exclusive lock
     # (it would wait on its own parent): ensure and read find the cache fresh and read nothing, or fail at once when it is stale
@@ -162,10 +180,16 @@ case $cmd in
     if diff "$root/test/c/repl/letters.out" "$out"; then echo "ci: the REPL session passes"; else echo "ci: the REPL session differs" >&2; exit 1; fi ;;
   aot-lib)
     # RES34 (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): cf2g's prebuilt libraries, .tmp/ci-aot-lib/LIB_KEY/
+    ns=arbace.c.aotlib
+    if ci_routed "$@"; then
+      . "$root/bin/lib/crops/ci-route.bash" && ci_route "$@" || exit 2
+      [ "$ci_route" = cf2g ] || ns=$(ci_route_ns)
+      set -- ${ci_args[@]+"${ci_args[@]}"}
+    fi
     case ${1:-} in
       # RES40 (a): the cache shared by the worktrees, the main checkout's (CI_AOT_LIB overrides), as bin/lib/ci/check-aot takes it
       build) export CI_AOT_LIB=${CI_AOT_LIB:-${root%%/.tmp/worktrees/*}/.tmp/ci-aot-lib}
-        . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold && arbace_tool -m arbace.c.aotlib translate-musl "${CI_THREADS:-2}" ;;
+        . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold && arbace_tool -m "$ns" translate-musl "${CI_THREADS:-2}" ;;
       prune)
         # per library (the name before its key) the newest 3 directories kept, an older one removed when unused for a day
         c=${CI_AOT_LIB:-${root%%/.tmp/worktrees/*}/.tmp/ci-aot-lib}; [ -d "$c" ] || exit 0   # RES40 (a): the main checkout's
@@ -174,7 +198,7 @@ case $cmd in
             [ -n "$(find "$d" -maxdepth 0 -mmin +1440)" ] && { echo "ci aot-lib: removed $d"; rm -rf "${d:?}"; }
           done
         done ;;
-      *) echo "usage: bin/ci aot-lib build|prune" >&2; exit 2 ;;
+      *) echo "usage: bin/ci aot-lib build [--route cf2g|flat]|prune" >&2; exit 2 ;;
     esac ;;
   runtime)
     . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold
