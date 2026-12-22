@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.coreworlds)
 
 (go/file "python.go"
-  :imports [[errors "errors"] [fmt "fmt"] [strings "strings"] [corebound "arbace/corebound"] [py "arbace/py"]])
+  :imports [[errors "errors"] [fmt "fmt"] [big "math/big"] [strings "strings"] [corebound "arbace/corebound"] [py "arbace/py"]])
 
 (go/type Python "Python is a Python world: one interpreter of pyi's, its one thread the interpreter's main one (ident, CR8-P12), the built-in
 module bound its imports are functions of (CR8-P15), and the globals of the side's module (nil until Load starts it), what it defines for others;
@@ -328,12 +328,27 @@ yield of anything else what it waits for, the coroutine closed first (its finall
           (when [(values i ok) (py/ExtAsInt o)] ok
             (when [(values n fits) (.Int64 i)] fits
               (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))))
+      ;; an int from 0 to 2^64 - 1, no bool (CR8-T12)
+      (case ["u64"]
+        (when (not isBool)
+          (when [(values i ok) (py/ExtAsInt o)] (and ok (.IsUint64 (.Big i)))
+            (return (.Uint64 (.Big i))))))
       (case ["bool"]
         (when isBool
           (return (== b py/True))))
       (case ["float"]
         (when [(values f ok) (assert (* py/Float) base)] ok
           (return (.Value f))))
+      ;; a float exactly a float32's value (CR8-T12, T2)
+      (case ["f32"]
+        (when [(values f ok) (assert (* py/Float) base)] ok
+          (when [(values g ok2) (corebound/F32 (.Value f))] ok2
+            (return g))))
+      ;; a str of one code point, a Unicode scalar value (CR8-T12, T3)
+      (case ["char"]
+        (when [(values s ok) (py/ExtAsStr o)] (and ok (== (.Len s) 1))
+          (when [c (.At s 0)] (corebound/Scalar (conv int64 c))
+            (return c))))
       (case ["string"]
         (when [(values s ok) (py/ExtAsStr o)] ok
           (return (.strOf w op s))))
@@ -344,17 +359,44 @@ yield of anything else what it waits for, the coroutine closed first (its finall
       (case ["list"]
         (when [(values l ok) (assert (* py/List) base)] ok
           (return (.items w op t l (.-Items l)))))
-      (case ["tuple"]
+      ;; a tuple, and several results a tuple of exactly their count (CR8-T17)
+      (case ["tuple" "results"]
         (when [(values l ok) (assert (interface (BaseTuple ^{:tag (* py/Tuple)} [])) base)] (and ok (== (len (.-Items (.BaseTuple l))) (len (.-A t))))
           (return (.items w op t base (.-Items (.BaseTuple l))))))
+      ;; None none, any other value some (CR8-T13); an option of an option no type of Python's (the check's refusal)
+      (case ["option"]
+        (when (== o py/None)
+          (return (lit corebound/Option)))
+        (return (lit corebound/Option :Some true :V (.Lift w op (aget (.-A t) 0) v))))
+      ;; a 2-tuple ("ok", v) or ("err", e), its tag an exact str (CR8-T14, main's ruling): any other 2-tuple the trap
+      (case ["result"]
+        (when [(values l ok) (assert (interface (BaseTuple ^{:tag (* py/Tuple)} [])) base)] (and ok (== (len (.-Items (.BaseTuple l))) 2))
+          (let [xs (.-Items (.BaseTuple l))]
+            (when [(values tag ok2) (assert (* py/Str) (aget xs 0))] ok2
+              (switch (.String tag)
+                (case ["ok"] (return (lit corebound/Result :V (.Lift w op (aget (.-A t) 0) (aget xs 1)))))
+                (case ["err"] (return (lit corebound/Result :Err true :V (.Lift w op (aget (.-A t) 1) (aget xs 1)))))))
+            (corebound/Wrong op "%s's tuple's tag %s is neither the str \"ok\" nor \"err\": no %s" (.-name w) (.textOf w (aget xs 0)) (.-Text t)))))
+      ;; a str, its case's name (CR8-T15)
+      (case ["enum"]
+        (when [(values s ok) (py/ExtAsStr o)] ok
+          (when [(values c ok2) (corebound/CaseOf t (.String s))] ok2
+            (return c))))
+      ;; a dict of exactly the fields, each key an exact str (CR8-T16)
+      (case ["record"]
+        (when [(values d ok) (assert (* py/Dict) base)] ok
+          (return (.record w op t d))))
       (case ["fn"]
         (when [r (pyRefOf v)] (!= r nil)
           (return (.At r op t)))
         (when (!= (.-Call (.-Slots (.Type o))) nil)
           (return (addr (lit corebound/Ref :Home w :F o :T t)))))
+      ;; a Handle; inside another type an object of a resource of Python's own (CR8-T18, T10)
       (case ["own" "borrow"]
         (when [(values h ok) (assert (* pyHandle) o)] ok
-          (return (.-h h)))))
+          (return (.-h h)))
+        (when (== (.HomeOf (.-j w) (.-Res t)) (.-name w))
+          (return (lit corebound/Native :V v)))))
     (corebound/NoValue op t (.-name w) (.textOf w o)))
   (return nil))
 
@@ -368,10 +410,39 @@ lift's path (a cycle) the trap (CR8-P4).\n"
   (let [out (make (slice any) (len xs))]
     (range [i x xs]
       (let [et (aget (.-A t) 0)]
-        (when (== (.-K t) "tuple")
+        (when (!= (.-K t) "list")
           (set! et (aget (.-A t) i)))
         (aset out i (.Lift w op et x))))
     out))
+
+(go/method record "record is the dict d's entries as the record t's fields (CR8-T16, T8's rules), read in order without running code
+(Dict.Items: no __eq__ or __hash__ of a key's): each key an exact str naming a field (a dict's keys are distinct, so none twice); a field
+with no key the trap, unless it is an option's (none then, as a None value is).\n"
+  ^{:tag (slice any)} [^{:tag (* Python)} w ^string op ^{:tag (* corebound/Itype)} t ^{:tag (* py/Dict)} d]
+  (let [vs (make (slice py/Object) (len (.-A t)))
+        ^py/Object badKey nil
+        why ""]
+    (.Items d (fn [^py/Object k ^py/Object v] :results [bool]
+                (let [(values s ok) (assert (* py/Str) k)]
+                  (when (not ok)
+                    (set! (values badKey why) (values k "that is no str"))
+                    (return false))
+                  (let [(values i ok2) (corebound/FieldOf t (.String s))]
+                    (when (not ok2)
+                      (set! (values badKey why) (values k (+ (+ "that is none of " (.-Text t)) "'s")))
+                      (return false))
+                    (aset vs i v)
+                    (return true)))))
+    (when (!= badKey nil)
+      (corebound/Wrong op "%s's dict has a key %s %s" (.-name w) (.textOf w badKey) why))
+    (let [out (make (slice any) (len vs))]
+      (range [i f (.-A t)]
+        (when (== (aget vs i) nil)
+          (when (!= (.-K f) "option")
+            (corebound/Wrong op "%s's dict has no key %s: no %s" (.-name w) (.textOf w (py/NewStr (aget (.-Names t) i))) (.-Text t)))
+          (aset vs i py/None))
+        (aset out i (.Lift w op f (aget vs i))))
+      out)))
 
 (go/method strOf "strOf is a str's WTF-8 as pyi holds it, a lone surrogate kept; a surrogate pair of two code points, which WTF-8 would write
 as one, the trap (CR8-P2).\n"
@@ -390,28 +461,58 @@ as one, the trap (CR8-P2).\n"
 (go/method Lower ^any [^{:tag (* Python)} w ^string op ^{:tag (* corebound/Itype)} t ^any x]
   (switch (.-K t)
     (case ["int"] (return (py/NewInt (assert int64 x))))
+    (case ["u64"]
+      (let [n (assert uint64 x)]
+        (when (<= n 9223372036854775807)
+          (return (py/NewInt (conv int64 n))))
+        (return (py/NewIntBig (.SetUint64 (addr (lit big/Int)) n)))))
     (case ["bool"] (return (py/NewBool (assert bool x))))
     (case ["float"] (return (py/NewFloat (assert float64 x))))
+    (case ["f32"] (return (py/NewFloat (conv float64 (assert float32 x)))))
+    (case ["char"] (return (py/NewStrRunes (lit (slice rune) (assert rune x)))))
     (case ["string"]
       (return (py/NewStr (corebound/LiftString op (.-name w) "wtf8" (conv (slice byte) (assert string x))))))
     (case ["bytes"] (return (py/NewBytes (assert (slice byte) x))))
-    (case ["list" "tuple"]
+    (case ["list" "tuple" "results"]
       (let [xs (assert (slice any) x)
             out (make (slice py/Object) (len xs))]
         (range [i y xs]
           (let [et (aget (.-A t) 0)]
-            (when (== (.-K t) "tuple")
+            (when (!= (.-K t) "list")
               (set! et (aget (.-A t) i)))
             (aset out i (assert py/Object (.Lower w op et y)))))
-        (when (== (.-K t) "tuple")
+        (when (!= (.-K t) "list")
           (return (py/NewTuple (spread out))))
         (return (py/NewList (spread out)))))
+    (case ["option"]
+      (let [p (assert corebound/Option x)]
+        (when (not (.-Some p))
+          (return py/None))
+        (return (.Lower w op (aget (.-A t) 0) (.-V p)))))
+    (case ["result"]
+      (let [r (assert corebound/Result x)
+            tag "ok"
+            et (aget (.-A t) 0)]
+        (when (.-Err r)
+          (set! tag "err")
+          (set! et (aget (.-A t) 1)))
+        (return (py/NewTuple (py/NewStr tag) (assert py/Object (.Lower w op et (.-V r)))))))
+    (case ["enum"]
+      (return (py/NewStr (aget (.-Names t) (assert corebound/Case x)))))
+    (case ["record"]
+      (let [xs (assert (slice any) x)
+            d (py/NewDict)]
+        (range [i y xs]
+          (.SetStr d (aget (.-Names t) i) (assert py/Object (.Lower w op (aget (.-A t) i) y))))
+        (return d)))
     (case ["fn"]
       (let [r (assert (* corebound/Ref) x)]
         (when (== (.-Home r) (conv corebound/Managed w))
           (return (.-F r)))
         (return (.proxy w r))))
     (case ["own" "borrow"]
+      (when [(values n ok) (assert corebound/Native x)] ok
+        (return (.-V n)))
       (return (addr (lit pyHandle :h (assert corebound/Handle x))))))
   (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name w))
   (return nil))

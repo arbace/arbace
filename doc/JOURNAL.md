@@ -1181,3 +1181,9 @@ llvm-red-1222 (0701395aa; the report in this host's .tmp/gg3/burst-1222/reports/
 - **Records made again:** core-wasm, core-js, core-js-run, core-js-run-hosts. core-js has one unit more and, over the units it had, 335 operations fewer than on 2026-12-18: not attributed; every unit is still printed back to jsi's own bytes.
 
 llvm-sample: 33 rows, 0 failed. Owed once at the final head: passes-sample, and the four records' check runs. Not decided: whether core-kernel check, cstruct-sample and llvm-sample join the essential gate, so that this is seen within a day (the user's).
+
+## 2026-12-22 20:43 UTC: cr8-types-1222 lands: the rest of the types that cross between the languages of one program
+
+cr8-types-1222 (c72e4db9a, the Mac; doc/core/SPEC.md §36.19 to §36.21, decisions CR8-T1 to CR8-T20 built as recommended, not ruled). A mixed program's boundary takes u64, f32, chars, options, results, enums, records, several results, and owned or lent handles inside lists, tuples, options and records, both ways, between Scheme, OCaml, JavaScript, Python and C, each side with its own idiom for the type. On a trap in the middle of a conversion what was already taken is dropped; no handle is live at the end of any program. Haskell's edge takes none of them yet and refuses each by name (cr8-hstypes-1222 is on it). The bound dialect is at version 8.
+
+The author's proof, after the review's findings were fixed (arm64): the check 117 judged, 0 failed; duo, trio, quartet, quintet and cross on the evaluator and composed; 61 mutants caught. At the landing, amd64: the check again; the executable built; and the same programs with their Scheme, OCaml and Python sides compiled: stdout, stderr, status and refusals as expected in all three, every control and mutant found. The record of functions compiled is raised for trio and quartet: the functions never entered are as many as before, so every new one runs compiled.
