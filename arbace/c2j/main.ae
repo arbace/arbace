@@ -12,7 +12,8 @@
   (:require [arbace.string :as str]
             [arbace.set]
             [arbace.java.io :as io]
-            [arbace.c2j.emit :as e])
+            [arbace.c2j.emit :as e]
+            [arbace.c2j.units :as units])
   (:import [arbace.lang Compiler$AST]))
 
 (defn units
@@ -145,6 +146,18 @@
 (defn- file-name [^String cname]
   (str "aot_" (str/replace cname "." "_") ".ae"))
 
+(declare back-end-sources)
+
+(defn- open-units
+  "The units' store (arbace.c2j.units, DH2) in the directory ARBACE_C2J_UNITS names, nil when unset or
+  not usable (said): ARBACE_C2J_UNITS_CHECK emits each kept unit again and compares,
+  ARBACE_C2J_UNITS_REPORT names a file saying what became of each unit."
+  [us]
+  (when-let [dir (not-empty (System/getenv "ARBACE_C2J_UNITS"))]
+    (let [st (units/open dir (back-end-sources (map first us))
+                         {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")})]
+      (if (string? st) (println "aot: units: the store is not used:" st) st))))
+
 (defn- compile-all
   "Compiles the sources of us (each [src units]) whose names are in want: their results, and the
   classes made (name → record). A class a source's events make is a class of the program when
@@ -162,9 +175,14 @@
             fn-names (java.util.IdentityHashMap.)
             pools (atom {})
             sites (atom [])
+            st (open-units us)
+            _ (when st
+                (binding [e/*var-fns* var-fns e/*event-classes* all-rt]
+                  (units/prepare st compiled {:classes classes :runtime-classes rt :fn-names fn-names :pools pools})))
             results (doall
                       (for [[src ss] compiled]
-                        (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt]
+                        (binding [e/*link* sites e/*var-fns* var-fns e/*event-classes* all-rt
+                                  e/*unit-store* (when st (units/store-fn st))]
                           (let [before @classes]
                             (try
                               {:src src :loader (e/emit-source classes rt fn-names pools src ss)}
@@ -172,6 +190,7 @@
                                 (reset! classes before)
                                 {:src src :error (str (.getMessage t)
                                                       (when-let [d (not-empty (ex-data t))] (str " " (pr-str d))))}))))))
+            _ (when st (units/finish st))
             bad (set (map :src (filter :error results)))]
         (if (empty? bad)
           [(concat results (for [src failed] {:src src :error (get-in (meta failed) [:errors src])})) @classes @pools fn-names @sites]
@@ -385,7 +404,8 @@
               (sym! (:tag m))
               (run! sym! (:param-tags m)))
             (cond
-              (and (seq? x) (= 'c2j/link (first x))) (let [{:keys [root args parts]} (second x)] (walk root) (run! walk args) (walk parts))
+              (and (seq? x) (= 'c2j/link (first x))) (let [{:keys [root args binds pri spass guard]} (second x)]
+                                                       (walk root) (run! walk args) (walk binds) (walk pri) (walk spass) (walk guard))
               (or (seq? x) (vector? x)) (run! walk x)
               (symbol? x) (sym! x)
               :else nil))]
@@ -471,7 +491,7 @@
     (let [[cname variadic prims specs] (get plan (:id (second m)))
           d (second m)]
       (swap! links update (if cname :linked :generic) (fnil inc 0))
-      (when (and cname (:psig d) (= (:psig d) (get prims (count (:args d)))))
+      (when (and cname (:psig d) (= (e/site-sig m) (get prims (count (:args d)))))
         (swap! links update :prim (fnil inc 0)))
       (when (and cname (:smask d) (= (:smask d) (get specs (count (:args d)))))
         (swap! links update :spec (fnil inc 0)))
@@ -480,10 +500,12 @@
 (defn- run*
   "Compiles sources (or all recorded) into directory out; returns the report."
   [out sources]
-  (let [us (units)
+  (let [t0 (System/nanoTime)
+        us (units)
         want (if sources (set sources) (set (map first us)))
         [results classes pools fn-names sites] (binding [e/*late-classes* (set (mapcat :names (java-forms-records)))]
                                                  (compile-all us want))
+        t1 (System/nanoTime)
         links (atom {})
         ok (filter :loader results)
         dir (io/file out)
@@ -526,7 +548,8 @@
                                            #(or (get top-pkgs0 %) (get top-pkgs0 (top-of %)))))
         top-pkgs (into {} (for [[t p] top-pkgs0] [t (get merged p p)]))
         pkg-of-class (fn [^String c] (or (get top-pkgs c) (get top-pkgs (top-of c))))
-        plan (link-plan sites classes fn-names (top-forms pkg-of-class) pkg-of-class)]
+        plan (link-plan sites classes fn-names (top-forms pkg-of-class) pkg-of-class)
+        t2 (System/nanoTime)]
     (binding [*link* (linker plan links)]
       (.mkdirs (io/file dir "arbace"))
       (with-open [w (io/writer (io/file dir "arbace.ae"))]
@@ -590,6 +613,9 @@
                           :links (into (sorted-map) @links)}
                    (seq jfs) (assoc :java-forms-classes (count (mapcat :names jfs))))]
       (spit (io/file dir "aot.edn") (with-out-str (prn report)))
+      ;; (the emission's parts, which a kept unit spares the first of: DH2)
+      (println "aot: the units" (quot (- t1 t0) 1000000) "ms, the classes and the links" (quot (- t2 t1) 1000000) "ms, the files"
+               (quot (- (System/nanoTime) t2) 1000000) "ms")
       report)))
 
 (defn run

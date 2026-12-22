@@ -8,6 +8,7 @@
 
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/version.bash"
+. "$root/bin/lib/c2j-units.bash"
 
 # the linker's flags of the executables' final links (image, pgo_build), set in ldflags by
 # link_flags: without the symbol table and DWARF (-s -w; amendment SZ1): Go's own tables
@@ -109,8 +110,8 @@ host_compile() {
   (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
   (when (seq (:failed r)) (shutdown-agents) (System/exit 1)))
 ' "$nss" "$out"     > "$dir/host-compile$variant.ae"
-  local mem; mem=$(compile_memlimit)
-  (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
+  local mem units; mem=$(compile_memlimit); units=$(c2j_units_dir)
+  (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_C2J_UNITS=$units ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
      ARBACE_PATH=${HOST_COMPILE_PATH:+$HOST_COMPILE_PATH:}$root ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/host-compile$variant.image \
      "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 \
     || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
@@ -118,6 +119,7 @@ host_compile() {
   if grep -q '^image: not prepared:\|^aot: not compiled:' "$dir/host-compile$variant.log"; then
     echo "arbace-go: the host's compilation failed: a namespace not prepared or not compiled ($dir/host-compile$variant.log)" >&2; return 2
   fi
+  c2j_units_trim "$units" >&2
   [ -f "$out/packages.edn" ] || { echo "arbace-go: the host compiled nothing ($dir/host-compile$variant.log)" >&2; return 2; }
   echo "   compiled: $(since "$t0")" >&2
 }

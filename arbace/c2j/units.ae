@@ -1,0 +1,709 @@
+(ns arbace.c2j.units
+  "The units' store (DH2 of doc/DEFINITION-HASH-SURVEY.md; doc/go/BUILD.md, \"c2j's units kept by
+  their keys\"): what c2j emits for a unit (a top-level form: its loader method, the classes it makes,
+  the constants and the call sites it adds) kept by a key, so that a unit whose key did not move is
+  not emitted again. arbace.c2j.main binds arbace.c2j.emit/*unit-store* to (store-fn (open ...)).
+
+  The key: the SHA-256 of the code key (this format, the host's runtime, the sources of the
+  namespaces c2j runs) and of the unit's text (unit-text): the analyzed tree as arbace.c2j.emit reads
+  it (keyed-fields), in one walk, with
+  - the lines less the unit's base line, but a line that is data (a number of the tree) as it is;
+  - every constant by its value, without the positions its metadata holds, and by identity (an
+    object met before is named by its number, as the pools hold one entry an object);
+  - every var called that may be linked, with its link interface (the primitive signature and the
+    speculation mask of the arity called: arbace.c2j.emit's site-facts);
+  - every class, method, field and constructor with what the emission asks of it;
+  - the classes' names already taken when the unit is emitted.
+  A macro is in the key by its expansion, which the tree is (DHS3 (a)). The numbers of the source's
+  id space in names (fn__1869000009) are each written as their order of first appearance.
+
+  The entry holds the emission's output with holes for what the key leaves out, each filled from the
+  unit as it is now: C a constant's field (the constants, objects of the tree by their numbers, are
+  pooled again in the order the emission asked for them, so the pools are numbered as a full run
+  numbers them), I an id, B and M the base lines, K the unit's index, S a link site's id. So nothing
+  in a hole needs to be in the key, and nothing else may differ (check: a kept unit emitted again and
+  compared)."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.c2j.emit :as e])
+  (:import [arbace.lang Var Keyword Symbol IObj IPersistentMap PersistentHashMap PersistentHashSet
+            Namespace IType IRecord Compiler$AST Compiler$EvalFn Compiler$Expr]
+           [java.util ArrayList HashMap IdentityHashMap]
+           [java.util.concurrent ConcurrentHashMap]
+           [java.util.concurrent.atomic AtomicInteger]
+           [java.io File]
+           [java.lang.reflect Method Constructor Field Modifier]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private format-version "arbace-c2j-unit 1")
+
+(defn- never
+  "The unit cannot be kept: why, a class of reason counted by name."
+  [why]
+  (throw (ex-info why {::never why})))
+
+;; ---------------------------------------------------------------------------------------------
+;; ids in texts: a number of seven digits or more after a letter, _ or $ (RT/nextID's in a name:
+;; the sources' spaces start at a million). Written as its order of first appearance in the unit's
+;; text, which is one-to-one, so two units of one text differ by a renaming of ids alone
+
+(def ^:private id-pattern #"(?<=[A-Za-z_$])[0-9]{7,}")
+
+(defn- with-holes
+  "text with each id as a hole of its number in ids (ArrayList) by index (HashMap); a new one added
+  when add?, else the unit cannot be kept."
+  ^String [^String text ^ArrayList ids ^HashMap index add?]
+  (let [m (re-matcher id-pattern text)]
+    (if-not (.find m)
+      text
+      (let [sb (StringBuilder.)]
+        (loop [at 0]
+          (let [s (.start m) id (.group m)
+                i (or (.get index id)
+                      (if add?
+                        (let [i (.size ids)] (.add ids id) (.put index id i) i)
+                        (never "an id its tree does not hold")))]
+            (.append sb text (int at) (int s))
+            (.append sb "\u0001I") (.append sb (str i)) (.append sb "\u0001")
+            (let [end (.end m)]
+              (if (.find m)
+                (recur end)
+                (do (.append sb text (int end) (int (.length text))) (.toString sb))))))))))
+
+(defn- fill
+  "text with its holes filled: (hole kind number) for each."
+  ^String [^String text hole]
+  (if (neg? (.indexOf text "\u0001"))
+    text
+    (let [^objects parts (.split text "\u0001" -1)
+          sb (StringBuilder.)]
+      (dotimes [i (alength parts)]
+        (let [^String p (aget parts i)]
+          (.append sb (if (even? i) p (str (hole (.charAt p 0) (when (> (.length p) 1) (Integer/parseInt (.substring p 1)))))))))
+      (.toString sb))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the unit's text
+
+(defn- quoted ^String [^String s]
+  (str "\"" (-> s (.replace "\\" "\\\\") (.replace "\"" "\\\"") (.replace "\u0001" "\\u0001")) "\""))
+
+(defn- class-text
+  "What the emission asks of class c, beside its name: whether compiled code may name it
+  (runtime-class?), its access, kind and functional method, whether the classes being compiled hold
+  it; for one not of the runtime alone, its supertypes too. The class is kept in st's by name, for the
+  constants that name it (::two when two have the name)."
+  ^String [st ctx ^Class c]
+  (let [^ConcurrentHashMap texts (:class-texts st)]
+    (or (.get texts c)
+        (let [n (e/destub (.getName c))
+              rc (e/runtime-class? c ctx)
+              made (or rc (contains? e/*event-classes* n) (contains? e/*late-classes* n))
+              nm (fn [^Class x] (when x (e/destub (.getName x))))
+              t (str "<" n (when rc " run") (when (e/public? c) " pub") (when (.isInterface c) " iface")
+                     (when (contains? e/*late-classes* n) " late") (when (e/compiled-interface? ctx c) " compiled")
+                     (when (.isAssignableFrom arbace.lang.IProxy c) " proxy")
+                     (when (.isInterface c)
+                       (when-let [m (arbace.lang.Reflector/invokeStaticMethod "arbace.lang.Compiler$AST" "fiMethod" (object-array [c]))]
+                         (str " fi=" (.getName ^Method m))))
+                     (when made (pr-str (nm (.getSuperclass c)) (mapv nm (.getInterfaces c)) (vec (sort (map nm (supers c))))))
+                     ">")
+              was (.putIfAbsent ^ConcurrentHashMap (:classes st) n c)]
+          (when-not (or (nil? was) (identical? was c)) (.put ^ConcurrentHashMap (:classes st) n ::two))
+          (when made
+            (when-let [s (.getSuperclass c)] (class-text st ctx s))
+            (doseq [i (.getInterfaces c)] (class-text st ctx i)))
+          (.put texts c t)
+          t))))
+
+(defn- member-text
+  "What the emission asks of resolved member m: its class, name, modifiers and types (whether jrt lacks
+  a method, e/jrt-lacks?, is the code key's: jrt's files are in it)."
+  ^String [st ctx m]
+  (let [^ConcurrentHashMap texts (:member-texts st)]
+    (or (.get texts m)
+        (let [ct #(class-text st ctx %)
+              t (cond
+                  (instance? Method m)
+                  (let [^Method m m]
+                    (str "(m " (ct (.getDeclaringClass m)) (.getName m) " " (.getModifiers m) (apply str (map ct (.getParameterTypes m)))
+                         ":" (ct (.getReturnType m)) ")"))
+                  (instance? Constructor m)
+                  (let [^Constructor m m]
+                    (str "(n " (ct (.getDeclaringClass m)) (.getModifiers m) (apply str (map ct (.getParameterTypes m))) ")"))
+                  :else
+                  (let [^Field m m]
+                    (str "(f " (ct (.getDeclaringClass m)) (.getName m) " " (.getModifiers m) ":" (ct (.getType m)) ")")))]
+          (.put texts m t)
+          t))))
+
+(defn- psig-text [sig]
+  (when sig (str (str/join "," (map #(.getName ^Class %) (:params sig))) ":" (.getName ^Class (:ret sig)))))
+
+(defn- unit-text
+  "Unit u's text (the ns docstring) but what other units give it (site-text, unit-state), in ctx:
+  {:text (its ids as holes) :ids :id-index :objs (the constants' objects by number) :obj-index :nodes
+  (the fns, reifys and deftypes met, their nodes) :sites (the calls that may be linked, [var nargs]) :types
+  (the deftypes its events name) :never (why it can not be kept, nil: it can)}. Reads the unit's own
+  tree alone, so the units' texts are made in parallel (prepare)."
+  [st ctx [kind line column _ _ expr events]]
+  (let [sb (StringBuilder.)
+        base (:base ctx)
+        mbase (e/unit-line-base line)
+        seen (IdentityHashMap.)
+        objs (ArrayList.) obj-index (IdentityHashMap.)
+        nodes (ArrayList.) sites (ArrayList.) types (ArrayList.)
+        rel-lines (IdentityHashMap.) defs (IdentityHashMap.)
+        absolute (volatile! false) why (volatile! nil) held-fn (volatile! false)
+        out (fn [x] (.append sb ^Object x) nil)]
+    (letfn [(cls [c] (if c (out (class-text st ctx c)) (out "_")))
+            ;; line l less the base; a line of 0 or less, or none, is told apart where it is read
+            ;; (pos?), so that a unit holding one is keyed by its base too
+            (line! [l] (if (and base (e/int-line? l))
+                         (do (when-not (pos? (long l)) (vreset! absolute true)) (out " ") (out (- (long l) (long base))))
+                         (do (out " =") (out l))))
+            (pos-map? [m] (and (map? m) (e/int-line? (get m :line)) (number? (get m :column))))
+            ;; metadata m of a constant: its positions left out (the pool's entry is the live one's)
+            ;; but where the constant is made by code (full)
+            (meta! [m full]
+              (when (pos? (count m))
+                (out "^{")
+                (doseq [[k v] m :when (or full (not (and (or (= k :line) (= k :column)) (pos-map? m))))]
+                  (value! k full) (out " ") (value! v full) (out " "))
+                (out "}")))
+            (value! [v full]
+              (when (instance? IObj v)
+                (when-not (or (instance? IRecord v) (instance? IType v) (instance? Compiler$EvalFn v)) (meta! (meta v) full)))
+              (cond
+                (nil? v) (out "_")
+                (string? v) (out (quoted v))
+                (instance? Boolean v) (out v)
+                (instance? Integer v) (do (out "i:") (out v))
+                (instance? Long v) (do (out "l:") (out v))
+                (instance? Double v) (do (out "d:") (out (Double/doubleToRawLongBits (double v))))
+                (instance? Character v) (do (out "c:") (out (int (.charValue ^Character v))))
+                (symbol? v) (do (out "'") (out v))
+                (keyword? v) (out v)
+                (var? v) (do (out "#'") (out (.-name (.-ns ^Var v))) (out "/") (out (.-sym ^Var v)) (when (.isDynamic ^Var v) (out " dyn")))
+                (class? v) (cls v)
+                (instance? Compiler$EvalFn v) (do (vreset! held-fn true) (out "fn") (node! (.-fe ^Compiler$EvalFn v)))
+                (or (instance? IRecord v) (instance? IType v)) (do (out "rec ") (out (quoted (e/type-literal v))))
+                (map? v) (do (out "{") (doseq [[k x] v] (value! k full) (out " ") (value! x full) (out " ")) (out "}"))
+                (or (vector? v) (set? v) (seq? v) (list? v))
+                (do (out (case (e/pool-kind v) :vector "[" :set "#{" :list "(" (str "<" (.getName (class v)) " ")))
+                    (doseq [x v] (value! x full) (out " "))
+                    (out ")"))
+                (instance? Namespace v) (do (out "ns:") (out (.-name ^Namespace v)))
+                :else (do (out (.getName (class v))) (out (quoted (e/dup-str v))))))
+            ;; a value the emission may pool: its number, and its value the first time
+            (const! [v def?]
+              (if (nil? v)
+                (out "_")
+                (if-let [i (.get obj-index v)]
+                  (do (out "=") (out i))
+                  (do (.put obj-index v (.size objs)) (.add objs v)
+                      (out "%")
+                      (let [at (.length sb) before @held-fn]
+                        (vreset! held-fn false)
+                        (if (and def? (pos-map? v)) (do (out "def") (value! (dissoc v :line :column) false)) (value! v false))
+                        ;; a constant holding a fn is made by code, its positions numbers there
+                        ;; (emit-value: not the pool's): in the key as they are
+                        (when @held-fn (value! (if (instance? IObj v) (meta v) nil) true)
+                          (when (coll? v) (.setLength sb at) (value! v true)))
+                        (vreset! held-fn before))))))
+            (nodes! [xs]
+              (.append sb "[")
+              (loop [xs (seq xs)] (when xs (any! (first xs)) (recur (next xs))))
+              (.append sb "]"))
+            (any! [x]
+              (cond
+                (nil? x) (.append sb "_")
+                (instance? Compiler$Expr x) (node! x)
+                (instance? Boolean x) (out (if x "T" "F"))
+                (class? x) (cls x)
+                (string? x) (out (quoted x))
+                (number? x) (do (out " ") (out x))
+                (symbol? x) (value! x true)
+                (keyword? x) (out x)
+                (or (instance? Method x) (instance? Constructor x) (instance? Field x)) (out (member-text st ctx x))
+                (instance? java.util.Map x) (do (out "{") (doseq [[k v] x] (any! k) (any! v)) (out "}"))
+                (instance? java.util.Collection x) (nodes! x)
+                (and (some? x) (.isArray (class x))) (nodes! (seq x))
+                :else (node! x)))
+            ;; the call of a var that may be linked: its link interface is added to its key apart (site-text)
+            (site! [n]
+              (when (e/site-key n)
+                (.append sb " link")
+                (.add sites [(:var (e/node (:fexpr n))) (count (:args n))])))
+            (node! [x]
+              (if-let [i (.get seen x)]
+                (do (out "@") (out i))
+                (let [n (e/node x)
+                      op (:op n)
+                      fields (e/keyed-fields op)]
+                  (.put seen x (.size seen))
+                  (when (nil? fields) (vreset! why (str "a node of kind " op)))
+                  (out "(") (out op)
+                  (when (instance? Compiler$Expr x)
+                    (cls (:class n))
+                    (when-let [p (:prim n)] (out "!") (out (.getName ^Class p)))
+                    (when (:canEmitPrimitive n) (out "*")))
+                  (case op
+                    "binding"
+                    (let [m (meta (:sym n)) i (:init n)]
+                      (out (quoted (:name n))) (out (:idx n)) (any! (:isArg n)) (any! (:canBeCleared n)) (any! (:bindingPrim n))
+                      (when (:volatile-mutable m) (out "v")) (when (:unsynchronized-mutable m) (out "u"))
+                      (when-not (:bindingPrim n)
+                        (when-let [fi (arbace.lang.Compiler$Evaluator/fiTarget x)] (out "fi") (cls fi)))
+                      (when (and i (= "method-param" (:op (e/node i)))) (node! i)))
+                    "number" (if-let [d (.get rel-lines x)]
+                               (do (line! (:n n)) (const! (:n n) false))
+                               (const! (:n n) false))
+                    ;; (the value the emission takes: ConstantExpr's evalIn makes its own once, not always :v)
+                    "constant" (const! (Compiler$AST/literal x) (some? (.get defs x)))
+                    "keyword" (const! (:k n) false)
+                    "empty" (const! (:coll n) false)
+                    ("var" "the-var") (const! (:var n) false)
+                    "def"
+                    (do (const! (:var n) false)
+                        (when-let [m (:meta n)]
+                          (.put defs m true)
+                          (when-let [l (e/meta-line n)] (.put rel-lines l true)))
+                        (any! (:initProvided n)) (any! (:isDynamic n)) (line! (:line n))
+                        (any! (:init n)) (any! (:meta n)))
+                    "qualified-method"
+                    (if (and (:fieldOverload n) (nil? (:param-tags (meta (:methodSymbol n)))))
+                      (node! (:fieldOverload n))
+                      ;; its thunk is analyzed while it is emitted, drawing ids of the runtime's space
+                      (vreset! why "a method as a value (its thunk analyzed at its emission)"))
+                    ("fn" "new-instance")
+                    (let [deftype? (boolean (:isDeftype n))]
+                      (.add nodes n)
+                      (out (quoted (:name n)))
+                      (any! (:onceOnly n)) (line! (:line n))
+                      (nodes! (keys (:closes n)))
+                      (when (= op "new-instance")
+                        (let [^Class c (:compiledClass n)]
+                          (any! deftype?) (any! (:supportsMeta n))
+                          (when c (doseq [i (.getInterfaces c)] (cls i))))
+                        (when deftype?
+                          (any! (:altCtorDrops n))
+                          (doseq [f (:hintedFields n)] (value! f true) (cls (e/tag-class (:tag (meta f)))))
+                          (when (get (:opts n) :load-ns) (out "load-ns") (out (second (:src n))))))
+                      (nodes! (:methods n)))
+                    "case"
+                    (do (node! (:expr n)) (out (:shift n)) (.append sb " ") (out (:mask n)) (out (:testType n))
+                        (out (vec (sort (seq (:skipCheck n))))) (line! (:line n))
+                        (doseq [[i t] (into (sorted-map) (:tests n))] (.append sb " ") (out i) (node! t) (node! (get (:thens n) i)))
+                        (node! (:defaultExpr n)))
+                    ;; any other: its fields in keyed-fields's order
+                    (loop [i 0]
+                      (when (< i (count fields))
+                        (let [k (nth fields i) v (get n k)]
+                          (if (identical? k :line) (line! v) (any! v))
+                          (recur (inc i))))))
+                  (when (= op "invoke") (site! n))
+                  (out ")"))))]
+      (out kind) (out " ") (out (:unchecked-math ctx)) (out " ") (out column)
+      (out (cond (nil? base) " absolute" (= base mbase) "" (nil? mbase) " no-line" :else " own-line"))
+      (when-not mbase (out " =") (out line))
+      (out " ") (when-let [x (e/unit-ns [kind nil nil nil nil expr])] (out (.-name ^Namespace x)))
+      (doseq [ev events
+              :let [ev (vec ev) k (first ev) n (nth ev 1)]]
+        (out "\n") (out k) (out " ")
+        (case k
+          "ns" (const! (nth ev 2) false)
+          "proxy" (do (cls (nth ev 2)) (doseq [c (seq (nth ev 3))] (cls c)))
+          (do (when (string? n)
+                (out (quoted n))
+                (if-let [c (try (Class/forName (e/destub n)) (catch Exception _ nil))] (cls c) (out " none"))
+                (when (= "type" k)
+                  (.add types (e/destub n))
+                  (when (some? (nth ev 2)) (node! (nth ev 2))))))))
+      (out "\n")
+      (node! expr)
+      (when @absolute (out "\nbase ") (out base))
+      (let [ids (ArrayList.) id-index (HashMap.)]
+        {:text (with-holes (.toString sb) ids id-index true) :ids ids :id-index id-index
+         :objs objs :obj-index obj-index :nodes nodes :sites sites :types types :mbase mbase :never @why}))))
+
+(defn- site-text
+  "The link interface of a call of var v with nargs arguments (e/site-facts)."
+  ^String [st [v nargs :as site]]
+  (let [^HashMap texts (:site-texts st)]
+    (or (.get texts site)
+        (let [[sig mask] (e/site-facts v nargs)
+              t (str " " (when sig (psig-text sig)) (when mask (str/join (map #(if % "l" "o") mask))))]
+          (.put texts site t)
+          t))))
+
+(defn- unit-state
+  "What the units emitted before give unit text t (unit-text): the fns of its tree whose classes they
+  made and the names they left its classes (emit-fn-class!: of each base name, the numbers free, as
+  many as the unit has classes of it); \"\" when nothing, ::deftype when one defined a deftype of its."
+  [ctx t]
+  (let [taken @(:classes ctx)
+        ^ArrayList nodes (:nodes t)]
+    (if (some #(contains? taken %) (:types t))
+      ::deftype
+      (loop [i 0 bs nil sb ""]
+        (if (< i (.size nodes))
+          (let [n (.get nodes i)]
+            (if (:isDeftype n)
+              (if (contains? taken (e/destub (:name n))) ::deftype (recur (inc i) bs sb))
+              (if-let [k (.get ^IdentityHashMap (:fn-names ctx) (:self n))]
+                (recur (inc i) bs (str sb "\nmade " i " " k " " (:variadic (get taken k))))
+                (recur (inc i) (cons (e/class-base n) bs) sb))))
+          (if (and (= "" sb) (or (empty? bs) (and (apply distinct? bs) (not-any? #(contains? taken %) bs))))
+            ""
+            (apply str sb
+                   (for [[b k] (sort-by key (frequencies bs))]
+                     (str "\n" b (vec (take k (filter #(not (contains? taken (if (zero? (long %)) b (str b "__" %)))) (range)))))))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the entry: the emission's output as text
+
+(defn- form-text!
+  "Appends emitted form f, of a class whose constants are in pool p, to sb as the reader reads it
+  again: (const p sym) a constant's number or nil, base and mbase the unit's base lines, site0 the
+  number of its first link site."
+  [^StringBuilder sb p f {:keys [const base mbase site0] :as env}]
+  (letfn [(w [f]
+            (cond
+              (nil? f) (.append sb "nil")
+              (symbol? f) (do (meta! f)
+                              (let [n (str f)]
+                                (cond
+                                  (str/starts-with? n "const-")
+                                  (if-let [i (const p n)]
+                                    (do (.append sb "\u0001C") (.append sb (str i)) (.append sb "\u0001"))
+                                    (never "a constant's field its unit did not ask for"))
+                                  (>= (.indexOf n "\u0001") 0) (never "a name holding the holes' mark")
+                                  :else (.append sb n))))
+              (string? f) (.append sb (quoted f))
+              (keyword? f) (.append sb (str f))
+              (and (seq? f) (= 'c2j/link (first f)))
+              (let [s (second f)]
+                (meta! f)
+                (.append sb "(c2j/link {:id \u0001S") (.append sb (str (- (long (:id s)) (long site0)))) (.append sb "\u0001")
+                (doseq [k [:root :args :syms :binds :pri :smask :spass :guard :out :conv]
+                        :let [v (get s k)] :when (some? v)]
+                  (.append sb " ") (w k) (.append sb " ") (w v))
+                (when-let [g (:psig s)] (.append sb " :psig ") (w (sig-names g)))
+                (.append sb "})"))
+              (seq? f) (do (meta! f) (.append sb "(") (elems f) (.append sb ")"))
+              (vector? f) (do (meta! f) (.append sb "[") (elems f) (.append sb "]"))
+              (instance? Boolean f) (.append sb (str f))
+              (or (instance? Long f) (instance? Integer f) (instance? Double f) (instance? Short f) (instance? Byte f)) (.append sb (str f))
+              (instance? Character f) (.append sb (pr-str f))
+              (map? f) (pairs f nil)
+              :else (never (str "a " (.getName (class f)) " in its code"))))
+          (elems [xs] (loop [xs (seq xs)] (when xs (w (first xs)) (when-let [r (next xs)] (.append sb " ") (recur r)))))
+          (pairs [m drop?]
+            ;; read again as an array map in this order; a hash map as small would print in another
+            ;; once a key is added
+            (when (and (instance? PersistentHashMap m) (<= (count m) 8)) (never "a small hash map in its code"))
+            (.append sb "{")
+            (doseq [[k v] m :when (not (and drop? (drop? k)))]
+              (w k) (.append sb " ")
+              (if (and (= k :c2j/base) (not= v 0))
+                (.append sb (cond (= v base) "\u0001B\u0001" (= v mbase) "\u0001M\u0001" :else (never "a base line not its own")))
+                (w v))
+              (.append sb " "))
+            (.append sb "}"))
+          (sig-names [g] {:params (mapv #(.getName ^Class %) (:params g)) :ret (.getName ^Class (:ret g))})
+          ;; (the reader's own positions, of the back end's source, dropped as the assembly drops them)
+          (meta! [f] (let [m (meta f)]
+                       (when (some #(not (#{:line :column} %)) (keys m))
+                         (.append sb "^") (pairs m #{:line :column}) (.append sb " "))))]
+    (w f)))
+
+(def ^:private sig-classes {"long" Long/TYPE "double" Double/TYPE "java.lang.Object" Object})
+
+(defn- live-sig [g] {:params (mapv sig-classes (:params g)) :ret (sig-classes (:ret g))})
+
+(defn- unit-entry
+  "The entry of a unit just emitted (its text t: unit-text): [header body], from its method, the
+  constants (consts: [pool sym value type kind] ...) and classes (recs, their records) it made and its
+  link sites. The unit can not be kept (never) when its output holds what its text does not name."
+  [st ctx t method ^ArrayList consts recs sites site0]
+  (let [lname (:name @(:cls ctx))
+        const-index (HashMap.)
+        cs (ArrayList.)
+        pools (ArrayList.) pool-index (HashMap.)
+        ^IdentityHashMap obj-index (:obj-index t)
+        _ (doseq [[cls s v ctype kind] consts
+                  :let [p (:name @cls) k (str p " " s)]]
+            (when-not (.containsKey const-index k)
+              (.put const-index k (.size cs))
+              (when-not (.containsKey pool-index p) (.put pool-index p (.size pools)) (.add pools (when-not (= p lname) p)))
+              (.add cs [(.get pool-index p) ctype kind
+                        (or (.get obj-index v)
+                            (cond
+                              (class? v) (let [n (e/destub (.getName ^Class v))]
+                                           (if (identical? v (.get ^ConcurrentHashMap (:classes st) n)) [:class n] (never "a class its key does not name")))
+                              (or (identical? v #'arbace.core/get-proxy-class) (identical? v #'arbace.core/define-proxy))
+                              [:var (str (.-sym ^Var v))]
+                              :else (never "a constant its key does not name")))])))
+        env {:const (fn [p n] (.get const-index (str p " " n))) :base (:base ctx) :mbase (:mbase t) :site0 site0}
+        by-name (into {} (for [[i n] (map-indexed vector (:nodes t))
+                               :let [c (.get ^IdentityHashMap (:fn-names ctx) (:self n))] :when c]
+                           [c i]))
+        text (fn [f]
+               (let [sb (StringBuilder.)] (f sb) (with-holes (.toString sb) (:ids t) (:id-index t) false)))
+        header (text (fn [sb]
+                       (form-text! sb nil
+                                   {:pools (vec pools) :consts (vec cs)
+                                    :sites (mapv (fn [s] [(or (.get obj-index (:var s)) (never "a var called its key does not name"))
+                                                          (:caller s) (count (:args s))])
+                                                 sites)
+                                    :classes (mapv (fn [r]
+                                                     (when-not (map? r) (never "a class not made"))
+                                                     [(:name r) (or (by-name (:name r)) (never "a class made of no node of its tree"))
+                                                      (name (:kind r)) (:super r) (:interfaces r) (:line r) (:variadic r)
+                                                      (mapv (fn [[k g]] [k (mapv #(.getName ^Class %) (:params g)) (.getName ^Class (:ret g))]) (:prims r))
+                                                      (vec (:specs r))])
+                                                   recs)}
+                                   env)))
+        ;; the method named by a hole, its index
+        [hd nm & more] method]
+    [header
+     (text (fn [^StringBuilder sb]
+             (.append sb "[")
+             (form-text! sb lname (with-meta (list* hd (with-meta 'unit (meta nm)) more) (meta method)) env)
+             (doseq [r recs]
+               (.append sb "\n")
+               (form-text! sb (e/top-name (:name r)) (vec (:members r)) env))
+             (.append sb "]")))]))
+
+(defn- later!
+  "Has f, a fn of no arguments, run by finish (in parallel with the others), before the forms made are
+  read; answers a delay of its value."
+  [st f]
+  (let [d (delay (f))] (.add ^ArrayList (:later st) d) d))
+
+(defn- restore
+  "Unit k's method (a delay of it) as the emission would answer it, from its entry (its header read, its
+  body's text) and its text t, its effects made: the constants pooled, the classes (their :members a
+  delay) and the fns' names put in ctx's, its link sites added."
+  [st ctx k t [h body]]
+  (let [^ArrayList ids (:ids t) ^ArrayList objs (:objs t) ^ArrayList nodes (:nodes t)
+        base (:base ctx)
+        pools (mapv #(if % (e/pool ctx %) (:cls ctx)) (:pools h))
+        const (fn [d] (if (number? d)
+                        (.get objs (int d))
+                        (let [[kind n] d]
+                          (if (= kind :class) (.get ^ConcurrentHashMap (:classes st) n) (ns-resolve 'arbace.core (symbol n))))))
+        syms (mapv (fn [[p ctype kind d]] (e/pool-const! (pools p) (const d) ctype base kind)) (:consts h))
+        site0 (count @e/*link*)
+        forms (later! st #(arbace.lang.RT/readString
+                            (fill body (fn [c i]
+                                         (case (char c)
+                                           \C (syms i)
+                                           \I (.get ids (int i))
+                                           \S (+ site0 (long i))
+                                           \B base
+                                           \M (:mbase t))))))]
+    (doseq [[v caller nargs] (:sites h)]
+      (swap! e/*link* conj {:id (count @e/*link*) :key (e/link-key (.get objs (int v))) :caller caller :args (repeat nargs nil)}))
+    (loop [cs (seq (:classes h)) i 1]
+      (when cs
+        (let [[cname node kind super interfaces line variadic prims specs] (first cs)]
+          (.put ^IdentityHashMap (:fn-names ctx) (:self (.get nodes (int node))) cname)
+          (swap! (:classes ctx) assoc cname
+                 (cond-> {:name cname :kind (keyword kind) :super super :interfaces interfaces :members (delay (nth @forms i))
+                          :line line :source (:source ctx)}
+                   (not= kind "deftype") (assoc :variadic variadic
+                                                :prims (not-empty (into {} (for [[n ps r] prims] [n (live-sig {:params ps :ret r})])))
+                                                :specs (not-empty (into {} specs)))
+                   base (assoc :base (long base))))
+          (recur (next cs) (inc i)))))
+    (delay
+      (let [[hd nm & more :as m] (first @forms)]
+        (with-meta (list* hd (with-meta (symbol (str "unit" k)) (meta nm)) more) (meta m))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the store: a file an entry, DIR/KK/KEY (KK its first two digits): the format and the key, the
+;; SHA-256 of what follows, the header, the body. Written under another name and renamed, so a
+;; reader sees a whole entry or none; two builds writing one key write the same bytes
+
+(defn- entry-file ^File [st ^String key] (io/file (:dir st) (subs key 0 2) key))
+
+(defn- read-entry
+  "The entry of key: [header body], nil when there is none, ::damaged when its bytes are not those
+  written. An entry's time is its last use, to the hour (what bin/lib/c2j-units.bash prunes by)."
+  [st key]
+  (let [f (entry-file st key)]
+    (when-let [b (try (java.nio.file.Files/readAllBytes (.toPath f)) (catch java.io.IOException _ nil))]
+      (let [s (String. ^bytes b "UTF-8")
+            [l1 digest payload] (.split s "\n" 3)
+            [header body] (when payload (.split ^String payload "\u0002" 2))]
+        (if (and body (= l1 (str format-version " " key)) (= digest (e/sha256-hex payload)))
+          (let [now (System/currentTimeMillis)]
+            (when (< (.lastModified f) (- now 3600000)) (.setLastModified f now))
+            [header body])
+          ::damaged)))))
+
+(defn- write-entry [st key [header body]]
+  (let [f (entry-file st key)
+        payload (str header "\u0002" body)
+        _ (.mkdirs (.getParentFile f))
+        t (File/createTempFile "new-" ".tmp" (.getParentFile f))]
+    (spit t (str format-version " " key "\n" (e/sha256-hex payload) "\n" payload))
+    (when-not (.renameTo t f) (.delete t) (throw (ex-info (str "aot: units: not written: " f) {})))))
+
+(defn- parallel
+  "f of each index below n, on as many threads as the host has processors (16 at most), in the
+  caller's bindings; the first exception thrown again."
+  [n f]
+  (let [next-i (AtomicInteger.) err (atom nil)
+        threads (vec (for [_ (range (min (long n) 16 (.availableProcessors (Runtime/getRuntime))))]
+                       (let [^Runnable r (bound-fn []
+                                           (try (loop []
+                                                  (let [i (.getAndIncrement next-i)]
+                                                    (when (and (< i (long n)) (nil? @err)) (f i) (recur))))
+                                                (catch Throwable t (reset! err t))))]
+                         (Thread. r))))]
+    (run! #(.start ^Thread %) threads)
+    (run! #(.join ^Thread %) threads)
+    (when-let [t @err] (throw t))))
+
+(defn- jrt-digest
+  "The digest of jrt's files e/jrt-lacks? reads."
+  []
+  (e/sha256-hex
+    (apply str (for [^File f (sort-by #(.getName ^File %) (.listFiles (io/file e/jrt-dir))) :when (.isFile f)]
+                 (str (.getName f) " " (e/sha256-hex (slurp f)) "\n")))))
+
+(defn open
+  "A store in directory dir for one run of the back end, or a string: why it can not be used.
+  sources: the back end's own ([path bytes] ...: the namespaces it runs, arbace.core among them), nil
+  when not known. With check, a unit kept is emitted again and its output compared, a difference an
+  error (a key that does not cover what the emission reads)."
+  [dir sources {:keys [check report]}]
+  (let [runtime (:runtime *arbace-version*)]
+    (cond
+      (some? (System/getenv "ARBACE_C2J_ABSOLUTE_LINES")) "ARBACE_C2J_ABSOLUTE_LINES is set"
+      (some? (System/getenv "ARBACE_C2J_UNIT_DUMP")) "ARBACE_C2J_UNIT_DUMP is set"
+      (not (.isAbsolute (io/file dir))) (str dir " is not an absolute path (bin/lib/c2j-units.bash gives one)")
+      (nil? runtime) "the host's version names no runtime key"
+      (empty? sources) "the back end's sources are not on ARBACE_PATH"
+      :else
+      {:dir dir :check check
+       :code-key (e/sha256-hex (str format-version "\n" runtime "\n" (System/getProperty "os.arch") "\n" (jrt-digest) "\n"
+                                    (str/join "\n" (for [[p b] sources] (str p " " (e/sha256-hex (String. ^bytes b "UTF-8")))))))
+       :class-texts (ConcurrentHashMap.) :member-texts (ConcurrentHashMap.) :classes (ConcurrentHashMap.) :site-texts (HashMap.)
+       :units (IdentityHashMap.) :later (ArrayList.)
+       :rows (when report (ArrayList.)) :report report
+       :counts (atom {:kept 0 :emitted 0}) :never (atom {})
+       :ns (long-array 4)})))
+
+(defn- lap!
+  "Adds the time since t to st's time i; the time now."
+  [st i t]
+  (let [^longs ns (:ns st) now (System/nanoTime)] (aset ns i (+ (aget ns i) (- now (long t)))) now))
+
+(defn- keyed
+  "Unit text t with its key, given the units before (state, unit-state's), and its entry, the header
+  read: [header body], nil or ::damaged."
+  [st t ^String state]
+  (let [key (e/sha256-hex (str (:code-key st) "\n" (:text t) "\nlinks" (:links t)
+                               (with-holes state (:ids t) (:id-index t) true)))
+        entry (read-entry st key)
+        ^ArrayList ids (:ids t)]
+    (assoc t :key key
+           :entry (if (vector? entry)
+                    [(arbace.lang.RT/readString (fill (first entry) (fn [_ i] (.get ids (int i))))) (second entry) entry]
+                    entry))))
+
+(defn prepare
+  "Reads what st needs of the units of sources (each [src [[unit unchecked-math] ...]]) before they are
+  emitted, in ctx (arbace.c2j.emit/emit-source's, but what is a source's own): their texts, their keys as
+  they are while no unit before gives them anything (unit-state), and those keys' entries."
+  [st sources ctx]
+  (let [t0 (System/nanoTime)
+        us (vec (for [[_ units] sources, [u um] units] [u (assoc ctx :unchecked-math um :base (e/unit-base u))]))
+        n (count us)
+        ts (object-array n)]
+    (parallel n (fn [i]
+                  (let [[u ctx] (us i)]
+                    ;; (a node cache of its own: the others are read in other threads)
+                    (binding [*ns* (or (e/unit-ns u) *ns*) e/*nodes* (IdentityHashMap.)]
+                      ;; (a tree the walk refuses is the emission's to judge)
+                      (aset ts i (assoc (try (unit-text st ctx u)
+                                             (catch arbace.lang.ExceptionInfo x {:never (str "its tree is not read: " (.getMessage x))}))
+                                        :read e/*nodes*))))))
+    (dotimes [i n]
+      (let [t (aget ts i)]
+        (e/keep-nodes! (:read t))
+        (aset ts i (assoc (dissoc t :read) :links (str/join (map #(site-text st %) (:sites t)))))))
+    (parallel n (fn [i] (let [t (aget ts i)] (when-not (:never t) (aset ts i (keyed st t ""))))))
+    (dotimes [i n] (.put ^IdentityHashMap (:units st) (first (us i)) (aget ts i)))
+    (lap! st 0 t0)))
+
+(defn- unit-name
+  "Unit u's name for a report: the var it defines, else its line."
+  [[_ line _ _ _ expr]]
+  (let [n (e/node expr)]
+    (if (= "def" (:op n)) (subs (str (:var n)) 2) (str "line " line))))
+
+(defn store-fn
+  "arbace.c2j.emit's *unit-store* of store st (open), whose units prepare read."
+  [st]
+  (fn [ctx src k u]
+    (let [t0 (System/nanoTime)
+          t (.get ^IdentityHashMap (:units st) u)
+          state (unit-state ctx t)
+          t (cond (:never t) t
+                  (= state ::deftype) (assoc t :never "a deftype of a name defined before")
+                  (= state "") t
+                  :else (keyed st t state))
+          {:keys [key entry never]} t
+          count! (fn [k] (swap! (:counts st) update k (fnil inc 0)))
+          row! (fn [what] (when-let [^ArrayList r (:rows st)]
+                            (locking r (.add r (str src "\t" k "\t" (unit-name u) "\t" what "\t" key)))))
+          never! (fn [why] (count! :emitted) (swap! (:never st) update why (fnil inc 0)) (row! (str "never: " why)))]
+      (when (and (= ::damaged entry) (not never))
+        (count! :damaged)
+        (println "aot: units: a damaged entry refused, its unit emitted again:" (str (entry-file st key))))
+      (if (and (vector? entry) (not never) (not (:check st)))
+        (let [m (restore st ctx k t entry)]
+          (lap! st 1 t0) (count! :kept) (row! "kept")
+          m)
+        (let [consts (ArrayList.) classes (ArrayList.)
+              site0 (count @e/*link*)
+              m (e/deep (e/unit-method (assoc ctx :const-log consts :class-log classes) k u))
+              sites (subvec @e/*link* site0)
+              recs (mapv #(get @(:classes ctx) %) classes)]
+          (lap! st 2 t0)
+          (if never
+            (never! never)
+            (later! st (fn []
+                         (let [new (try (unit-entry st ctx t m consts recs sites site0)
+                                        (catch arbace.lang.ExceptionInfo x
+                                          (or (::never (ex-data x)) (throw x))))]
+                           (cond
+                             (string? new) (never! new)
+                             (vector? entry) (if (= new (nth entry 2))
+                                               (do (count! :kept) (row! "kept"))
+                                               (throw (ex-info (str "units: the kept output of unit " k " of " src " (" (unit-name u)
+                                                                    ") is not its emission's: " (entry-file st key)) {})))
+                             :else (do (write-entry st key new) (count! :emitted) (row! "emitted")))))))
+          m)))))
+
+(defn finish
+  "Runs what was put off (the kept units' bodies read, the new entries written), before the forms are
+  read; writes store st's report (open's :report: a line a unit, tab-separated: source, index, name, kept,
+  emitted or never: why, key) and says the run's counts and times."
+  [st]
+  (let [t0 (System/nanoTime)
+        ^ArrayList later (:later st)
+        _ (parallel (.size later) (fn [i] (deref (.get later (int i)))))
+        _ (lap! st 3 t0)
+        {:keys [kept emitted damaged]} @(:counts st)
+        ms (fn [i] (quot (aget ^longs (:ns st) i) 1000000))]
+    (when-let [r (:report st)] (spit r (str (str/join "\n" (sort (:rows st))) "\n")))
+    (println "aot: units:" kept "kept," emitted "emitted" (str "(" (reduce + (vals @(:never st))) " never kept),") (or damaged 0) "damaged; the keys"
+             (ms 0) "ms, the kept restored" (ms 1) "ms, the emission" (ms 2) "ms, the bodies read or written" (ms 3) "ms;" (:dir st))
+    (doseq [[why n] (sort-by key @(:never st))] (println "aot: units: never kept:" n why))))

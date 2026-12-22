@@ -37,19 +37,80 @@
   "The nodes' maps by node (the back end runs on one thread)."
   (IdentityHashMap.))
 
+(def keyed-fields
+  "The fields of a node of each kind (:op) this back end reads, beside every Expr's :class, :prim and
+  :canEmitPrimitive: what a unit's key holds of its tree, in this order (DH2: arbace.c2j.units). A
+  field read here and not listed would leave a unit's output stale when it changes, so ARBACE_C2J_KEYED_FIELDS,
+  set, makes node answer these alone: the tree is then the same as without it, or a read field is not listed
+  (test/c2j/units-test.bash's check; the misses of a kind not listed: the unit is never kept, by name).
+  A binding's :sym is read for its two mutability flags alone (field-mods), its :init for a method
+  parameter's class; an fn's compiledClass is not read (a reify's is: class-interfaces)."
+  '{"local" [:b :shouldClear]
+    "binding" [:name :idx :isArg :canBeCleared :bindingPrim :sym :init]
+    "number" [:n] "constant" [:v] "string" [:str] "keyword" [:k] "nil" [] "boolean" [:val] "empty" [:coll]
+    "var" [:var] "the-var" [:var]
+    "def" [:var :init :meta :initProvided :isDynamic :line]
+    "set!" [:target :val]
+    "import" [:c]
+    "qualified-method" [:c :hintedSig :methodSymbol :methodName :kind :fieldOverload]
+    "instance-field" [:target :field :fieldName :requireField :line]
+    "static-field" [:c :field :fieldName :line]
+    "instance-method" [:target :methodName :args :method :qualifyingClass :line]
+    "static-method" [:c :methodName :args :method :line]
+    "monitor-enter" [:target] "monitor-exit" [:target]
+    "try" [:tryExpr :catchExprs :finallyExpr]
+    "catch" [:c :lb :handler]
+    "throw" [:excExpr]
+    "new" [:args :ctor :c]
+    "with-meta" [:expr :meta]
+    "if" [:testExpr :thenExpr :elseExpr :line]
+    "list" [:args] "vector" [:args] "map" [:keyvals] "set" [:keys]
+    "keyword-invoke" [:kw :target :line]
+    "str-concat" [:args :texts :line]
+    "instance?" [:expr :c]
+    "invoke" [:fexpr :args :line :isProtocol :protocolOn :onMethod]
+    "fn" [:name :closes :onceOnly :methods :line]
+    "new-instance" [:name :closes :onceOnly :methods :line :compiledClass :hintedFields :altCtorDrops :opts :src
+                    :isDeftype :supportsMeta]
+    "fn-method" [:reqParms :restParm :isVariadic :retClass :body :line]
+    "new-instance-method" [:name :argLocals :retClass :body :line]
+    "do" [:exprs]
+    "binding-init" [:binding :init]
+    "letfn" [:bindingInits :body]
+    "let" [:bindingInits :body :isLoop]
+    "recur" [:args :loopLocals :line]
+    "method-param" [:c]
+    "case" [:expr :shift :mask :tests :thens :defaultExpr :testType :skipCheck :line]})
+
+(def ^:dynamic *nodes*
+  "The nodes' maps read in this thread alone (arbace.c2j.units reads the units' trees in parallel):
+  node looks in node-cache first, which no thread writes meanwhile; nil elsewhere."
+  nil)
+
+(defn keep-nodes!
+  "Puts the maps of m (*nodes*) in node-cache."
+  [^IdentityHashMap m]
+  (.putAll ^IdentityHashMap node-cache m))
+
+(def ^:private keyed-only (some? (System/getenv "ARBACE_C2J_KEYED_FIELDS")))
+
 (defn node
   "The analyzed node x as a map (Compiler$AST/node), nil for nil."
   [x]
   (when (some? x)
     (or (.get ^IdentityHashMap node-cache x)
-        (let [n (assoc (Compiler$AST/node x) :self x)]
-          (.put ^IdentityHashMap node-cache x n)
+        (when-let [^IdentityHashMap m *nodes*] (.get m x))
+        (let [n (assoc (Compiler$AST/node x) :self x)
+              n (if-let [ks (and keyed-only (keyed-fields (:op n)))]
+                  (select-keys n (into [:op :self :class :prim :canEmitPrimitive] ks))
+                  n)]
+          (.put ^IdentityHashMap (or *nodes* node-cache) x n)
           n))))
 
 (defn- fail [msg & [data]]
   (throw (ex-info (str "aot: " msg) (or data {}))))
 
-(defn- dup-str
+(defn dup-str
   "v printed for the reader (*print-dup*), or \"#<CLASS>\" when print-dup has no method for it (an
   Object a macro left in code: print-dup's own error came before c2j's \"can't embed unreadable object\";
   queue 206's low)."
@@ -112,7 +173,7 @@
 
 (declare dynamic-class-cached?)
 
-(defn- runtime-class?
+(defn runtime-class?
   "Is class c made at run time (a Dyn class: an evaluated fn's, deftype's, interface's, proxy's)
   rather than a class of the program, or one the program does not register by name (java.sql's,
   whose members reflection reached from a world class)? Such a class is not named in compiled
@@ -128,13 +189,13 @@
         true)
       (dynamic-class-cached? c)))
 
-(defn- public? [^Class c]
+(defn public? [^Class c]
   (java.lang.reflect.Modifier/isPublic (.getModifiers c)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; the class being emitted: its constants
 
-(defn- top-name [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+(defn top-name [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; lines relative to a unit's base line (DH1, DHS5: doc/DEFINITION-HASH-SURVEY.md §4.4): a unit's
@@ -150,7 +211,7 @@
 ;; the value the var's metadata is made of (emit-def: :meta-const); a map among the constant's
 ;; data, a literal {:line 5 :column 3}, is the program's value and is left as it is, both ways.
 
-(defn- int-line?
+(defn int-line?
   "Is x a line: an Integer or a Long (a Double, a Ratio, a BigInt is a value, never moved)?"
   [x]
   (or (instance? Integer x) (instance? Long x)))
@@ -269,7 +330,7 @@
   [v k d]
   (if (zero? (long d)) v (entry-map-lines v k #(line+ % d))))
 
-(defn- pool
+(defn pool
   "The constants of top-level class top (a namespace's holder, a deftype, a loader), which its
   member classes share (SA145): an atom {:name :consts :const-map}, made on first use."
   [ctx top]
@@ -279,13 +340,15 @@
                                      (assoc m top (atom {:name top :consts [] :const-map (IdentityHashMap.) :const-prefix ""})))))
              top))))
 
-(defn- const-field
-  "The static field holding constant value v in the class being emitted, made on first use (as
-  the JVM's const__N, one per distinct object): its symbol, const-N (a munged local's name has
-  no -, so no local, name__index, can shadow it)."
-  [ctx v ctype]
-  (let [cls (:cls ctx)
-        ^IdentityHashMap m (:const-map @cls)
+(defn pool-const!
+  "The static field of pool cls (an atom) holding constant value v, made on first use (as the
+  JVM's const__N, one per distinct object): its symbol, const-N (a munged local's name has no -, so
+  no local, name__index, can shadow it). The entry holds the value as the unit's output holds it, its
+  lines less the unit's base line b (DHS5), which pool-fields adds back: [sym type value alias base
+  kind], kind :line for a def's line (its metadata made by code: emit-def's :line-const), :def for a
+  def's metadata map (emit-def's :meta-const), nil for another constant (entry-lines)."
+  [cls v ctype b kind]
+  (let [^IdentityHashMap m (:const-map @cls)
         ;; a part of a split loader (SA210): the constants its source's earlier parts made,
         ;; by value, as their fields' qualified names
         ^IdentityHashMap prev (:prev @cls)]
@@ -297,18 +360,25 @@
               alias (when prev (.get prev v))]
           (.put m v s)
           (when (and prev (not alias)) (.put prev v (symbol (:name @cls) (name s))))
-          ;; the value as the unit's output holds it, its lines less the unit's base line (DHS5),
-          ;; which pool-fields adds back: [sym type value alias base kind], kind :line for a
-          ;; def's line (its metadata made by code: emit-def's :line-const), :def for a def's
-          ;; metadata map (emit-def's :meta-const), nil for another constant (entry-lines)
-          (let [b (:base ctx)
-                kind (cond (nil? b) nil
-                           (and (some? v) (identical? v (:line-const ctx)) (int-line? v)) :line
-                           (and (some? v) (identical? v (:meta-const ctx))) :def)
-                e [s ctype (if b (entry-lines v kind (- (long b))) v) alias b kind]]
-            (swap! cls update :consts conj e)
-            (when-let [uc (:unit-consts ctx)] (swap! uc conj [(:name @cls) e])))
+          (swap! cls update :consts conj [s ctype (if b (entry-lines v kind (- (long b))) v) alias b kind])
           s))))
+
+(defn- const-field
+  "The field of constant v in the class being emitted (pool-const!), the unit's use of it logged
+  (:unit-log, DH2: the pool, the field's symbol, the value, its type, its kind; an entry it adds in
+  :unit-consts, dump-unit!)."
+  [ctx v ctype]
+  (let [cls (:cls ctx)
+        b (:base ctx)
+        kind (cond (nil? b) nil
+                   (and (some? v) (identical? v (:line-const ctx)) (int-line? v)) :line
+                   (and (some? v) (identical? v (:meta-const ctx))) :def)
+        uc (:unit-consts ctx)
+        n (when uc (count (:consts @cls)))
+        s (pool-const! cls v ctype b kind)]
+    (when (and uc (> (count (:consts @cls)) (long n))) (swap! uc conj [(:name @cls) (peek (:consts @cls))]))
+    (when-let [^java.util.ArrayList l (:const-log ctx)] (.add l [cls s v ctype kind]))
+    s))
 
 (declare emit-value fn-instance)
 
@@ -326,7 +396,7 @@
     (list 'java.lang.Double/longBitsToDouble (Double/doubleToRawLongBits d))
     d))
 
-(defn- type-literal
+(defn type-literal
   "The text the reader makes record or deftype v of again: a record's print-dup (#my.Rec{...}),
   a deftype's constructor literal of its fields (#my.T[...]), as the JVM's emitValue calls Rec's
   create and T's constructor (a literal of Clojure's suite, REAP3)."
@@ -423,7 +493,7 @@
 ;; are made once and named by the values that hold them. The code that made the values was
 ;; most of a compiled namespace's static initializers (and of gc's stack maps)
 
-(defn- pool-kind
+(defn pool-kind
   "The tag of constant v, in the order of emit-value's cases."
   [v]
   (cond
@@ -622,12 +692,10 @@
 ;; locals
 
 (defn- gsym
-  "A fresh name for a temporary of the emitted code, numbered per class being emitted (the
-  output does not depend on the program's gensym counter)."
+  "A fresh name for a temporary of the emitted code, numbered per unit (:temps, unit-method's: DH2),
+  so that the output depends neither on the program's gensym counter nor on the units before."
   [ctx base]
-  (let [cls (:cls ctx)
-        k (:gensyms (swap! cls update :gensyms (fnil inc 0)))]
-    (symbol (str base k))))
+  (symbol (str base (swap! (:temps ctx) inc))))
 
 (defn- local-sym
   "The Java forms local of LocalBinding lb (its node b): its name and index, unique in a
@@ -657,7 +725,7 @@
 ;; ---------------------------------------------------------------------------------------
 ;; expressions
 
-(declare emit emit-unboxed emit-fn-class! emit-deftype-class! emit-body jrt-lacks? prim-call spec-intrinsic
+(declare number-value emit emit-unboxed emit-fn-class! emit-deftype-class! emit-body jrt-lacks? prim-call spec-intrinsic
          emit-local)
 
 (defn- prim [e] (:prim (node e)))
@@ -719,7 +787,7 @@
               :else
               (or
                 ;; a call of a primitive fn returning p: its unboxed value (F6)
-                (prim-call ctx e p #(unbox-arg ctx % p))
+                (prim-call ctx e p (if (:unchecked-math ctx) :unbox-unchecked :unbox))
                 (let [f (emit ctx e)
                     jc (:class n)]
                 ;; (a qualified method tagged with the interface is a fn too, its thunk: REAP3)
@@ -777,7 +845,7 @@
   is known); else nil."
   nil)
 
-(defn- link-key
+(defn link-key
   "The key of the compiled fn var v's root is at the end of the prepare run, for a call site
   of v: the FnExpr of an evaluated fn (Compiler$EvalFn), or the class name of a compiled one
   (Compiler$AOTFn, Compiler$AOTRestFn: the back end's own namespaces, compiled-back-end); nil
@@ -909,17 +977,39 @@
 ;; caller's (a call of arbace.repr.java.javac/types, [^Context ctx], from arbace.repr.java, compiled
 ;; before javac.ae: "Unable to resolve classname: Context"; doc/classes/JAVA-FRONTEND-SURVEY.md,
 ;; "As built: JN4")
-(defn- site-spec
-  "The worker's mask (spec-mask) of the fixed arity nargs of the fn of var v, or nil."
+(def ^:private site-facts-cache
+  "site-facts by the callee's fn (FnExpr), then by argument count: read once a run, since the mask
+  walks the callee's body and a fn is called from many sites."
+  (IdentityHashMap.))
+
+(defn site-facts
+  "What a linked call of var v with nargs arguments reads of the fn v's last def defines: [psig mask],
+  its primitive signature (site-psig) and, without one, its worker's mask (site-spec), each or nil."
   [^Var v nargs]
-  (binding [*ns* (.-ns v)]
-    (some-> (site-fn-methods v nargs) spec-mask)))
+  (let [fe (when-let [^IdentityHashMap m *var-fns*] (.get m v))]
+    (if (nil? fe)
+      [nil nil]
+      (let [k (long nargs)
+            ^java.util.HashMap by (or (.get ^IdentityHashMap site-facts-cache fe)
+                                      (let [h (java.util.HashMap.)] (.put ^IdentityHashMap site-facts-cache fe h) h))]
+        (or (.get by k)
+            (let [r (binding [*ns* (.-ns v)]
+                      (if-let [mn (site-fn-methods v nargs)]
+                        (let [sig (psig mn)] [sig (when-not sig (spec-mask mn))])
+                        [nil nil]))]
+              (.put by k r)
+              r))))))
+
+(defn- site-spec
+  "The worker's mask (spec-mask) of the fixed arity nargs of the fn of var v without a primitive
+  signature, or nil."
+  [v nargs]
+  (nth (site-facts v nargs) 1))
 
 (defn- site-psig
   "The primitive signature of the fixed arity nargs of the fn of var v, or nil."
-  [^Var v nargs]
-  (binding [*ns* (.-ns v)]
-    (some-> (site-fn-methods v nargs) psig)))
+  [v nargs]
+  (nth (site-facts v nargs) 0))
 
 (defn- prim-arg
   "Argument e of a call of an unboxed entry, for its parameter of class p: {:binds (the
@@ -985,8 +1075,8 @@
   "A call of var fexpr (its node fnode) with args (at most 20), linked when its root's code is
   known (link-key): a marker (c2j/link {...}) holding the emitted root, arguments and
   temporaries, which link-form resolves into the guarded direct call or the generic one. With
-  out, the class a consumer converts the call's value to (long, double: the code's primitive
-  return), and conv, the consumer's conversion of the generic call's value."
+  out, whether a consumer converts the call's value to the code's primitive return, and conv, that
+  conversion of the generic call's value, as data (consumer-conv)."
   ([ctx fnode args key] (emit-link-site ctx fnode args key nil nil))
   ([ctx fnode args key out conv]
    (let [root (deep (var-value ctx (:var fnode)))
@@ -1000,23 +1090,40 @@
          as (if pargs (mapv :gen pargs) (mapv #(deep (emit ctx %)) args))
          site {:id (count @*link*)
                :key key
+               :var (:var fnode)
                :caller (top-name (:name @(:cls ctx)))
                :root root
                :args as
                :syms syms}
          site (cond
                 sig (assoc site :psig sig :out out :conv conv
-                           :binds (vec (mapcat :binds pargs)) :pri (mapv :pri pargs)
-                           :parts [(vec (mapcat :binds pargs)) (mapv :pri pargs)])
-                mask (let [guards (keep :guard pargs)
-                           spass (vec (mapcat :pass pargs))]
+                           :binds (vec (mapcat :binds pargs)) :pri (mapv :pri pargs))
+                mask (let [guards (keep :guard pargs)]
                        (assoc site :smask mask
-                              :binds (vec (mapcat :binds pargs)) :spass spass
-                              :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))
-                              :parts [(vec (mapcat :binds pargs)) spass (vec guards)]))
+                              :binds (vec (mapcat :binds pargs)) :spass (vec (mapcat :pass pargs))
+                              :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))))
                 :else site)]
      (swap! *link* conj site)
      (list 'c2j/link site))))
+
+(defn- consumer-conv
+  "The conversion conv (emit-link-site) of a consumer's class c, a fn of the boxed value's form:
+  :number, a method's return (number-value); :unbox and :unbox-unchecked, an argument's (unbox-arg,
+  as *unchecked-math* was); nil, none. Data, so that a site can be kept (DH2)."
+  [conv c]
+  (case conv
+    :number #(number-value % c)
+    :unbox #(unbox-arg nil % c)
+    :unbox-unchecked #(unbox-arg {:unchecked-math true} % c)
+    identity))
+
+(defn site-sig
+  "The primitive signature of link marker m's site (:psig), its classes named (a kept unit's: DH2) or
+  not; nil when it has none."
+  [m]
+  (when-let [g (:psig (second m))]
+    (let [c #(if (string? %) ({"long" Long/TYPE "double" Double/TYPE} % Object) %)]
+      {:params (mapv c (:params g)) :ret (c (:ret g))})))
 
 (defn link-form
   "The code of link marker m (emit-link-site): with cname, the code class of the fn the site
@@ -1038,9 +1145,10 @@
   converted as the consumer converts it."
   ([m cname variadic] (link-form m cname variadic nil nil))
   ([m cname variadic prims specs]
-   (let [{:keys [root args syms psig smask out conv binds pri spass guard]} (second m)
+   (let [{:keys [root args syms smask out conv binds pri spass guard]} (second m)
+         psig (site-sig m)
          {:keys [r w f as]} syms
-         conv (or conv identity)]
+         conv (consumer-conv conv (:ret psig))]
      (cond
        (and (or psig smask) (nil? cname))
        (list 'let (vec (concat [(tagged f 'arbace.lang.IFn) (list 'cast 'arbace.lang.IFn root)] binds))
@@ -1085,7 +1193,7 @@
         rec (when cname (get classes cname))]
     (when (= :fn (:kind rec)) [cname rec])))
 
-(defn- site-key
+(defn site-key
   "The link key of invoke node n (link-key) when its call may be linked, else nil."
   [n]
   (let [fnode (node (:fexpr n))]
@@ -1094,15 +1202,15 @@
       (link-key (:var fnode)))))
 
 (defn- prim-call
-  "The code of e, an invoke whose value a consumer converts to primitive class p by conv (a fn
-  of the boxed value's form), when it is a call of a primitive fn's arity returning p (F6):
+  "The code of e, an invoke whose value a consumer converts to primitive class p by conv
+  (consumer-conv), when it is a call of a primitive fn's arity returning p (F6):
   its direct call's value left unboxed; else nil."
   [ctx e ^Class p conv]
   (let [n (node e)]
     (when (and (= "invoke" (:op n)) (#{Long/TYPE Double/TYPE} p))
       (when-let [key (site-key n)]
         (when (= p (:ret (site-psig (:var (node (:fexpr n))) (count (:args n)))))
-          (line-meta (emit-link-site ctx (node (:fexpr n)) (:args n) key p conv) n))))))
+          (line-meta (emit-link-site ctx (node (:fexpr n)) (:args n) key true conv) n))))))
 
 (defn- invoke-linked
   "The invoke node kind's refinements of the emitted code (its emit-first): a protocol fn's
@@ -1141,10 +1249,12 @@
     (.isArray c) (str/replace (.getName c) "." "/")
     :else (str "L" (str/replace (destub (.getName c)) "." "/") ";")))
 
-(def ^:private jrt-scan
-  (delay (jrt/scan (str (or (System/getenv "ARBACE_AOT_ROOT") ".") "/go/arbace/jrt"))))
+(def jrt-dir "jrt's hand-written forms, which jrt-lacks? reads."
+  (str (or (System/getenv "ARBACE_AOT_ROOT") ".") "/go/arbace/jrt"))
 
-(defn- jrt-lacks?
+(def ^:private jrt-scan (delay (jrt/scan jrt-dir)))
+
+(defn jrt-lacks?
   "Is method m declared by a class jrt writes by hand (not a stand-in j2g's translation
   replaces) without it in Go? j2g would translate a direct call to a throw; the member tables
   (reflection) have such members, so compiled code calls them by reflection."
@@ -1176,7 +1286,7 @@
       (list* head (typed-args ctx ps args))
       (list* head (list 'cast (type-sym dc) t) (typed-args ctx ps args)))))
 
-(defn- compiled-interface?
+(defn compiled-interface?
   "Is class c an interface of a namespace being compiled (gen-interface's, a protocol's)?"
   [ctx ^Class c]
   (= :interface (:kind (get @(:classes ctx) (destub (.getName c))))))
@@ -1484,7 +1594,7 @@
       (list (with-meta 'arbace.lang.Reflector/invokeConstructor {:param-tags '[java.lang.Class java.lang.Object/1]})
             (constant ctx c) (obj-array ctx (:args n))))))
 
-(defn- meta-line
+(defn meta-line
   "The :line of def node n's metadata when code makes the metadata (a map holding a fn, as
   :inline's: its values each a constant of their own) and it is a line: the node of its value,
   whose constant const-field pools as a line (DHS5, emit: :line-expr); else nil."
@@ -1994,7 +2104,7 @@
 ;; ---------------------------------------------------------------------------------------
 ;; fn classes
 
-(defn- deep
+(defn deep
   "Form f realized throughout (the emitters build lazy seqs; what they record, the constants
   and the classes, must be recorded before it is read), metadata kept."
   [f]
@@ -2038,6 +2148,11 @@
     (vary-meta w assoc :c2j/line l)
     w))
 
+(defn- number-value
+  "Boxed form f as primitive class c by Number's method (ASM's unbox), on f's line."
+  [f ^Class c]
+  (with-line-of (list (symbol (str "." (.getName c) "Value")) (list 'cast 'java.lang.Number f)) f))
+
 (defn- ret-body
   "A deftype's method body as returned in type ret (ObjMethod.emitBody): unboxed when it can be,
   else boxed then cast or unboxed as ASM's unbox does."
@@ -2057,10 +2172,10 @@
         (list (with-meta 'arbace.lang.RT/intCast {:param-tags '[long]}) (emit-unboxed ctx body))
         (and (= ret Float/TYPE) (= bc Double/TYPE)) (list 'unchecked-float (emit-unboxed ctx body))
         :else (fail (str "mismatched primitive return, expected " ret ", had " bc)))
-      (let [num (fn [f] (with-line-of (list (symbol (str "." (.getName ret) "Value")) (list 'cast 'java.lang.Number f)) f))]
+      (let [num (fn [f] (number-value f ret))]
        (or
         ;; a call of a primitive fn returning ret: its unboxed value (F6)
-        (and (#{Long/TYPE Double/TYPE} ret) (prim-call ctx body ret num))
+        (and (#{Long/TYPE Double/TYPE} ret) (prim-call ctx body ret :number))
         (let [f (emit ctx body)
               ;; nil as an Object: unboxed, a nil literal cast to Number would lose its type
               ;; in Go (nil.LongValue__J); the JVM's unboxing of nil throws, as this does
@@ -2131,7 +2246,7 @@
   {'long Long/TYPE 'double Double/TYPE 'int Integer/TYPE 'boolean Boolean/TYPE 'char Character/TYPE
    'float Float/TYPE 'short Short/TYPE 'byte Byte/TYPE})
 
-(defn- tag-class
+(defn tag-class
   "The class a field's tag names (Compiler.tagClass): Object without one."
   [tag]
   (cond
@@ -2195,6 +2310,7 @@
         (swap! (:classes ctx) (fn [cs] (into {} (remove #(str/starts-with? (key %) (str cname "$")) cs)))))
       (when (some? (:self ox)) (.put named (:self ox) cname))
       (swap! (:classes ctx) assoc cname ::pending)
+      (when-let [^java.util.ArrayList l (:class-log ctx)] (.add l cname))
       (let [cls (pool ctx cname)
             fields (vec (keys (:closes ox)))
             ;; its methods' this is this, also when the deftype is in a fn's code (self there);
@@ -2270,15 +2386,20 @@
                                  :members members :line (:line ox) :source (:source ctx)}))))
     cname))
 
+(defn class-base
+  "The name of the class of fn or reify ox (its node), before another of that name numbers it: a $
+  ending a segment of the binary name (a fn named dec$: ns$dec$) would nest a class without a name,
+  so it is given one (ns$dec$_; Clojure's suite, REAP3)."
+  [ox]
+  (str/replace (destub (:name ox)) #"\$(?=\$|\z)" "\\$_"))
+
 (defn emit-fn-class!
   "Defines the class of fn or reify ox (its node) once, in the classes being emitted; returns
   its binary name."
   [ctx ox]
   (let [^IdentityHashMap named (:fn-names ctx)
         known (.get named (:self ox))
-        ;; a $ ending a segment of the binary name (a fn named dec$: ns$dec$) would nest a
-        ;; class without a name: given one (ns$dec$_; Clojure's suite, REAP3)
-        base (str/replace (destub (:name ox)) #"\$(?=\$|\z)" "\\$_")
+        base (class-base ox)
         ;; two fns of one name (a defn evaluated again in its source, as core's bootstrap
         ;; definitions are: the JVM's AOT keeps the last class file of the name): the later one
         ;; numbered
@@ -2289,6 +2410,7 @@
     (when-not known
       (.put named (:self ox) cname)
       (swap! (:classes ctx) assoc cname ::pending)
+      (when-let [^java.util.ArrayList l (:class-log ctx)] (.add l cname))
       (let [cls (pool ctx (top-name cname))
             fn? (= "fn" (:op ox))
             ctx' (assoc (dissoc ctx :spec-locals) :cls cls :objx ox :once (:onceOnly ox) :closed (identity-set (keys (:closes ox)))
@@ -2425,7 +2547,7 @@
   before DHS5: the control of the assembly's round trip (the tree identical either way)."
   (some? (System/getenv "ARBACE_C2J_ABSOLUTE_LINES")))
 
-(defn- unit-line-base
+(defn unit-line-base
   "The base line of a unit's method (DHS5): its line, the line Compiler$AOT/at marks; nil (lines
   absolute) for a unit of no line."
   [line]
@@ -2451,7 +2573,7 @@
                ("constant" "empty") (let [v (Compiler$AST/literal b)] (and (coll? v) (not (seq? v))))
                false))))))
 
-(defn- unit-base
+(defn unit-base
   "The base line of unit u's output (DHS5), the line its code's, its classes' and its constants'
   lines are relative to: its first line, the form's own; for a form not a list (coll-unit?) the
   reader's line before it (the line it starts on, or a comment above it starts on), its own line
@@ -2461,11 +2583,11 @@
         l (if (coll-unit? u) lb line)]
     (when (and (int-line? l) (pos? (long l)) (not absolute-lines)) (long l))))
 
-(defn- unit-method
+(defn unit-method
   "The static method unitK of a source's loader class: unit u's events made again, then its
   code."
   [ctx k [kind line column _ _ expr events]]
-  (let [ctx (assoc ctx :unit-proxies (atom #{}))
+  (let [ctx (assoc ctx :unit-proxies (atom #{}) :temps (atom 0))
         ns-events (keep identity (for [ev events
                         :let [ev (vec ev)]]
                     (case (first ev)
@@ -2550,7 +2672,7 @@
         (vary-meta (shift-lines (deep f) (- (long mb))) assoc :c2j/base mb)
         (vary-meta f assoc :c2j/base 0)))))
 
-(defn- unit-ns
+(defn unit-ns
   "The namespace unit u was analyzed in: its fn's (kind 1) or its def's, else nil."
   [[kind _ _ _ _ expr]]
   (let [n (node expr)]
@@ -2597,14 +2719,14 @@
   (cond
     (and (seq? f) (contains? (meta f) :c2j/base)) (dump-form (vary-meta f dissoc :c2j/base))
     (and (seq? f) (= 'c2j/link (first f)))
-    (with-meta (list 'c2j/link (into (sorted-map) (for [[k v] (dissoc (second f) :key :conv :syms)]
+    (with-meta (list 'c2j/link (into (sorted-map) (for [[k v] (dissoc (second f) :key :var :conv :syms)]
                                                     [k (if (or (seq? v) (vector? v)) (dump-form v) v)])))
       (meta f))
     (seq? f) (with-meta (apply list (map dump-form f)) (meta f))
     (vector? f) (with-meta (mapv dump-form f) (meta f))
     :else f))
 
-(defn- sha256-hex [^String s]
+(defn sha256-hex [^String s]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
     (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
 
@@ -2652,6 +2774,13 @@
                                "\t" (str/join "," foreign) "\n")
                 :append true))))))
 
+(def ^:dynamic *unit-store*
+  "The units' store (DH2, arbace.c2j.units, which arbace.c2j.main's compile-all binds it to when
+  ARBACE_C2J_UNITS is set): a fn of [ctx src k u] answering unit u's method as unit-method does, its
+  effects made (its classes, constants and link sites in ctx's), from the unit's kept output (then a
+  delay, as its classes' :members are) or emitted; else nil, every unit emitted."
+  nil)
+
 (defn emit-source
   "The Java forms of source path src (scriptbase.ae), compiled from its units: the loader
   class SCRIPTBASE__init's form and the fn classes made, into the atom classes (fn-names: the
@@ -2670,6 +2799,7 @@
         unit-hi (fn [k] (let [lb (nth lbs k)]
                           (when lb (some (fn [l] (when (and l (> (long l) (long lb))) l)) (subvec lbs (inc k))))))
         ;; the methods of the units ks, their constants in pool cls, in order
+        emit-1 (fn [ctx k u] (if *unit-store* (*unit-store* ctx src k u) (deep (unit-method ctx k u))))
         unit-methods (fn [cls ks]
                        (mapv (fn [k]
                                (let [[u um] (nth units k)]
@@ -2687,7 +2817,7 @@
                                                    (for [[nm r] after :when (and (map? r) (not (identical? r (get before nm))))] r)
                                                    @uc)
                                        m)
-                                     (deep (unit-method (assoc ctx :cls cls :unchecked-math um :base (unit-base u)) k u))))))
+                                     (emit-1 (assoc ctx :cls cls :unchecked-math um :base (unit-base u)) k u)))))
                              ks))
         calls (fn [cname ks] (for [k ks] (list (symbol cname (str "unit" k)))))
         n (count units)]
@@ -2698,7 +2828,7 @@
          :form (concat (list 'defclass (with-meta (symbol lname) {:public true :final true :c2j/source file}))
                        (unnamed-package lname)
                        (pool-fields (:consts @cls))
-                       ms
+                       (map force ms)
                        [(list 'method (with-meta 'load {:public true :static true}) []
                               (concat (list 'do) (calls lname (range n)) [nil]))])})
       ;; split (SA210): the units in parts of at most loader-part-units, each a static member
@@ -2717,11 +2847,11 @@
                                     (concat (list 'defclass (with-meta (symbol (str "part" p))
                                                               {:static true :final true :c2j/source file}))
                                             (pool-fields (:consts @cls))
-                                            ms
+                                            (map force ms)
                                             [(list 'method (with-meta 'init {:static true}) [] nil)
                                              (list 'method (with-meta 'load {:static true}) []
                                                    (concat (list 'do) (calls pname ks) [nil]))])
-                                    assoc :c2j/line (:c2j/line (meta (first ms))) :c2j/base (or (:c2j/base (meta (first ms))) 0))})))]
+                                    assoc :c2j/line (:c2j/line (meta (force (first ms)))) :c2j/base (or (:c2j/base (meta (force (first ms)))) 0))})))]
         {:name lname
          :form (concat (list 'defclass (with-meta (symbol lname) {:public true :final true :c2j/source file}))
                        (unnamed-package lname)
@@ -2760,14 +2890,14 @@
         :interface (concat (list 'defclass (with-meta head (mods {:public true :static true :interface true})))
                            pkg
                            (when (seq (:extends c)) [:extends (:extends c)])
-                           (:members c)
+                           (force (:members c))
                            nested)
         (concat (list 'defclass (with-meta head (mods {:public true :static true :final true}))
                       :extends (:super c))
                 pkg
                 (when (seq (:interfaces c)) [:implements (:interfaces c)])
                 const-forms
-                (:members c)
+                (force (:members c))
                 nested))
       ;; a unit's class: its line relative to its unit's base line, kept as :c2j/base (DHS5);
       ;; 0 for a class of absolute lines, so that it never takes an enclosing class's base
