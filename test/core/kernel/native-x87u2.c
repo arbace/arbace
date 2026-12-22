@@ -47,6 +47,8 @@ static volatile unsigned long vm[][2] = {
   { 0x4000000000000000ul, 0x3fff },  /* 5: unnormal */
   { 0x0000000000000000ul, 0x1234 },  /* 6: pseudo-zero */
   { 0x8000000000000000ul, 0x0000 },  /* 7: pseudo-denormal */
+  { 0x8000000000000000ul, 0x407f },  /* 8: 2^128 (c-byval-1222: __int128's low word's 2^63 subtracted inexactly) */
+  { 0xfffffffffffffffful, 0xfffe },  /* 9: -LDBL_MAX */
 };
 static long double ld(int i) { union L u; u.m[0] = vm[i][0]; u.m[1] = vm[i][1]; return u.l; }
 static void wide(const char *tag, int i, long double r, int f) { union L u; u.l = r; say(tag, i, u.m[0]); say(tag, i, (u.m[1] & 0xffff) | (unsigned long)f << 32); }

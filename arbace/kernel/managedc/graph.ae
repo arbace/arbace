@@ -1,0 +1,299 @@
+(ns arbace.kernel.managedc.graph
+  "The compiler's second walk (doc/core/SPEC.md §32.20): a region of blocks (cf.br, cf.cond-br, dc.prompts whose :succ is a handler's
+  block) read from a machine with a stack, an operation at a time, to one Go function over the machine's frame. This namespace names
+  no crop. A block is a label; the values waiting at a point are a layout, a vector of the unit's names, and the value at depth K is the
+  Go variable sK, so a branch assigns only where two layouts differ. The function is left with the frame's stack written as the
+  machine has it, and entered again by a switch on the frame's PC.
+
+  A block's operations come from the target as steps (:steps, a function of the block's operations), maps by :kind. Of each: :at N, its
+  place in the machine's code; :in [VALUE ...] what it reads, :pop P how many waiting values it takes, :out [VALUE ...] what then waits;
+  :code (fn [in out]), statements over the operands' expressions and the results' variables, an error left in err when :raises?.
+
+    :op       :fails (fn [out] [COND ERROR]) an error made when COND holds; :quiet? it cannot raise and no line is stored, but when :seen?:
+              it may run the crop's code (a dropped value's close), which looks at its caller's line;
+              :ends? it always raises; :whole? it reads every waiting value, its operands last; :pair I its result is two values, the second in a variable beside it, one value again by :pair-value
+    :move     :layout (fn [LAYOUT]) the layout after it
+    :call     answers tmp, or err; :waits COND, err says that the frame must wait: :again the machine's own call over the written frame
+    :frame    :code over the written frame, its operands on top, which leaves the results there; :again? entered again at itself
+    :yield    :value (fn [in]) handed out, the frame suspended by :suspend; :thrown the error thrown in at it, or nil
+    :cond     :cond a condition over the operands, :to [EDGE EDGE], the first when it holds; EDGE is [BLOCK VALUES]
+    :next     :in [ITERATOR], tried by :code; :to as :cond's, the first when the item is nil and with the iterator dropped
+    :br       :to EDGE
+    :return   :value (fn [in]) the statement
+
+  and the target gives the machine's words: :line and :go-on (functions of N: the line's store, the PC's), :write (fn [exprs]), :read (fn [k]),
+  :taken and :fits (fn [d]) of the frame's stack, :misfit when it holds another number, :watched and :hand-over for a tool that wants the frame, :poll [COND STATEMENT] a loop's
+  turn, :handle the exception a handler takes, or nil, :lasti the place it was raised at, :fail and :bad the function's ends, :pc, :value a
+  value's type, :pair-value (fn [i a b]), :pair-none, :tag its prompts', :vars [NAME TYPE ...] and :lets [NAME E ...] its own variables."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.managedc.emit :as em :refer [refuse mutant? tagged]]))
+
+(set! *warn-on-reflection* true)
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- sv [d] (symbol (str "s" d)))
+(defn- qv [d] (symbol (str "q" d)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the blocks (a prompt's region's after it): {:name :params :ops :base LAYOUT :prompt PROMPT :enters BLOCK?}
+
+(defn- block-of [b base prompt]
+  {:name (second b) :params (mapv first (nth b 2)) :ops (vec (k/block-ops b)) :base base :prompt prompt})
+
+(defn blocks
+  "REGION's blocks in order, the first its entry. A block that is a prompt (of tag TAG) becomes a block that goes to its region's entry."
+  [region tag]
+  (vec (mapcat
+         (fn [b]
+           (let [{:keys [name params ops] :as x} (block-of b [] nil) o (first ops)]
+             (if (= 'dc.prompt (k/op-name o))
+               (let [{:keys [depth lasti row]} (attrs o) [h & hs] (:succ (k/op-opts o)) [r & rs] (:regions (k/op-opts o))]
+                 (when-let [a (or (first (remove #{:tag :row :depth :lasti} (keys (attrs o)))) (when (not= tag (:tag (attrs o))) :tag))]
+                   (refuse "no rule for dc.prompt (id " (:id (k/op-opts o)) ") of the attribute " a))
+                 (when (or (next ops) hs rs (nil? h) (not= params (vec (nth o 3))) (> depth (count params)))
+                   (refuse name ": a prompt of another shape"))
+                 (let [base (subvec params 0 depth) p {:to h :depth depth :lasti (boolean lasti) :row row}
+                       [e & inner] (map #(block-of % base p) (rest r))]
+                   (cons (assoc x :ops (:ops e) :names (into base (:params e)) :prompt nil :head? true) inner)))
+               [x])))
+         (rest region))))
+
+(defn- layout "A block's values at its start." [b] (into (:base b) (:params b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the function being made: {:out [FORM ...] :stubs [FORM ...] :made #{KEY} :entries (sorted {PC LABEL})}, labels marked [:label L]
+
+(def ^:dynamic ^:private *f* nil)
+(def ^:dynamic ^:private *t* "The target." nil)
+
+(defn- out! [& forms] (swap! *f* update :out into (remove nil? forms)) nil)
+(defn- deepest! [d] (swap! *f* update :deep max d) nil)
+
+(defn- stub!
+  "The label of the code of KEY, kept after the blocks, made once: STMTS (a thunk) its statements."
+  [prefix key stmts]
+  (or (get-in @*f* [:made key])
+      (let [l (keyword (str prefix (count (:made @*f*))))]
+        (swap! *f* assoc-in [:made key] l)
+        (let [ss (stmts)] (swap! *f* update :stubs into (into [[:label l]] ss)))
+        l)))
+
+(defn- go-to [l] (list 'goto l))
+(defn- label-of [b] (keyword (str "B" (name (:name b)))))
+
+(defn- place
+  "Where value V waits in LAYOUT, the topmost first."
+  [layout v what]
+  (or (last (keep-indexed (fn [i x] (when (= x v) i)) layout)) (refuse what ": the value " v " waits nowhere")))
+
+(defn- moves
+  "The statements that make layout FROM the layout TO: one parallel assignment of the places that differ."
+  [from to what]
+  (let [n (count from)
+        ps (vec (keep-indexed (fn [i v] (when-not (and (< i n) (= v (nth from i))) (let [j (place from v what)] (when (not= i j) [i j])))) to))]
+    (deepest! (count to))
+    (case (count ps)
+      0 []
+      1 [(list 'set! (sv (ffirst ps)) (sv (second (first ps))))]
+      [(list 'set! (list* 'values (map (comp sv first) ps)) (list* 'values (map (comp sv second) ps)))])))
+
+(defn- waiting "The expressions of the values of a layout of N, PAIRS their second variables' makers {DEPTH I}." [n pairs]
+  (mapv (fn [d] (if-let [i (get pairs d)] ((:pair-value *t*) i (sv d) (qv d)) (sv d))) (range n)))
+
+(defn- write-out [n pairs] (if (pos? n) [((:write *t*) (waiting n pairs))] []))
+
+(defn- read-in "The frame's N values back in their variables, the frame's stack left empty; not the N expected: :misfit." [n pairs]
+  (deepest! n)
+  (into [(list 'when (list 'not ((:fits *t*) n)) (:misfit *t*))]
+        (if (zero? n) []
+          (concat (map (fn [d] (list 'set! (sv d) ((:read *t*) d))) (range n))
+                  (map (fn [d] (list 'set! (qv d) (:pair-none *t*))) (sort (keys pairs)))
+                  [(:taken *t*)]))))
+
+(defn- fail-label
+  "Where an error raised with N values waiting goes, in PROMPT's region or in none: to its handler, or out of the function."
+  [n prompt]
+  (stub! "E" [:fail n (:row prompt) (:to prompt)]
+         (fn []
+           (let [leave (conj (write-out n nil) (:fail *t*))]
+             (if-not prompt
+               leave
+               (let [{:keys [depth lasti to]} prompt d (if lasti (inc (long depth)) depth) b (get-in @*f* [:blocks to])]
+                 (when (> (long depth) (long n)) (refuse "an error with " n " values waiting, its handler's depth " depth))
+                 (deepest! (inc (long d)))
+                 (when (not= (count (layout b)) (inc (long d))) (refuse (:name b) ": a handler of " (count (layout b)) " values, given " (inc (long d))))
+                 (concat (when-not (mutant? "skip-handler")
+                           [(list* 'when ['x (:handle *t*)] '(!= x nil)
+                                   (concat (when lasti [(list 'set! (sv depth) (:lasti *t*))])
+                                           [(list 'set! (sv d) 'x) (go-to (label-of b))]))])
+                         (when (mutant? "skip-handler") [((:line *t*) -1)])
+                         leave)))))))
+
+(defn- check-err [n prompt]
+  (if (and prompt (mutant? "drop-edge")) (list 'set! '_ 'err) (list 'when '(!= err nil) (go-to (fail-label n prompt)))))
+
+(defn- edge
+  "The statements that go to block TO with VALUES from layout ST."
+  [st [to values] what]
+  (let [b (or (get-in @*f* [:blocks to]) (refuse what ": no block " to))
+        base (:base b) lay (into (vec base) values)]
+    (when (not= (count values) (count (:params b))) (refuse what " gives " (count values) " values to " to))
+    (when (not= base (subvec st 0 (min (count st) (count base)))) (refuse what " enters " to " from outside its prompt"))
+    (conj (moves st lay what) (go-to (label-of b)))))
+
+(defn- given-away "The code that gives the frame to a tool's loop at N with D values waiting." [n d pairs]
+  (go-to (stub! "T" [:tool n] (fn [] (conj (write-out d pairs) ((:go-on *t*) n) (:hand-over *t*))))))
+
+(defn- back-label [n] (keyword (str "C" n)))
+
+(defn- come-back!
+  "Instruction N's end is a place where the function is entered again, its PC N+1, with D values: the label that reads them back."
+  [n d pairs]
+  (let [l (stub! "R" [:back n] (fn [] (conj (read-in d pairs) (go-to (back-label n)))))]
+    (swap! *f* assoc-in [:entries (inc (long n))] l)
+    l))
+
+(defn- step
+  "Step S's statements put out, in layout ST with PAIRS {DEPTH I}: [ST PAIRS], or nil at the block's end."
+  [{:keys [kind at in pop out code to] :as s} st pairs prompt]
+  (let [what (str "the instruction " at) n (count st) line (when at ((:line *t*) at))
+        d (- n (long (or pop 0)))
+        _ (when (neg? d) (refuse what " takes " pop " of " n " values"))
+        _ (when (and prompt (< d (long (:depth prompt))) (not (:quiet? s)))
+            (refuse what " changes the stack below its prompt's depth " (:depth prompt) " and may raise"))
+        st2 (subvec st 0 d) st3 (into st2 out)
+        pairs2 (into {} (filter (fn [[i _]] (< (long i) d)) pairs))
+        at-of (fn [v] (place st v what))
+        xs (fn [] (vec (mapcat (fn [v] (let [i (at-of v)] (if (get pairs i) [(sv i) (qv i)] [(sv i)]))) in)))
+        ones (fn [] (mapv (fn [v] (let [i (at-of v)] (nth (waiting n pairs) i))) in))
+        os (mapv #(sv (+ d (long %))) (range (count out)))
+        written (fn [vs] ((:write *t*) (into (waiting d pairs2) vs)))
+        go-on ((:go-on *t*) (when at (inc (long at))))]
+    (deepest! (max n (count st3)))
+    (case kind
+      :move (let [st4 ((:layout s) st)] (apply out! (moves st st4 what)) [st4 pairs])
+      :op
+      (do (when (if (:seen? s) (not (mutant? "no-drop-line")) (not (or (:quiet? s) (:fails s)))) (out! line))
+          (apply out! (code (if (:whole? s) (into (waiting d pairs2) (ones)) (xs)) (if (:pair s) (conj os (qv d)) os)))
+          (when-let [[c e] (when (:fails s) ((:fails s) os))]
+            (out! (list 'when c line (list 'set! 'err e) (go-to (fail-label d prompt)))))
+          (when (:raises? s) (out! (check-err d prompt)))
+          (if (:ends? s)
+            (out! (go-to (fail-label d prompt)))
+            [st3 (cond-> pairs2 (:pair s) (assoc d (:pair s)))]))
+      :call
+      (let [r (come-back! at (inc d) pairs2)
+            again (stub! "W" [:again at] (fn [] [(written (ones)) go-on (:again s) (list 'when '(!= err nil) (:fail *t*)) (go-to r)]))]
+        (out! line)
+        (apply out! (code (xs) ['tmp]))
+        (out! (list 'when '(!= err nil) (list 'when (:waits s) (go-to again)) (if (and prompt (mutant? "drop-edge")) '(set! _ err) (go-to (fail-label d prompt))))
+              (list 'set! (sv d) 'tmp)
+              (when-not (mutant? "no-call-look") (list 'when (:watched *t*) (given-away (inc (long at)) (inc d) pairs2)))
+              [:label (back-label at)])
+        [st3 pairs2])
+      :frame
+      (let [l (keyword (str "Y" at)) r (come-back! at (count st3) pairs2)]
+        (when (:again? s)
+          (swap! *f* assoc-in [:again at] (stub! "A" [:enter at] (fn [] [(list 'when (list 'not ((:fits *t*) (+ d (count in)))) (:misfit *t*)) (go-to l)]))))
+        (out! (written (ones)) [:label l] line go-on)
+        (apply out! (code nil nil))
+        (out! (go-to r) [:label (back-label at)])
+        [st3 pairs2])
+      :yield
+      (let [l (keyword (str "Y" at)) f (fail-label d prompt)]
+        (come-back! at (inc d) pairs2)
+        (swap! *f* assoc-in [:again at]
+               (stub! "A" [:enter at] (fn [] (into [(list 'set! 'err (:thrown s))
+                                                    (list* 'when '(!= err nil) (concat (rest (read-in (inc d) pairs2)) [line (go-to f)]))]
+                                                   (conj (read-in n pairs) (go-to l))))))
+        (out! [:label l] line)
+        (when (pos? d)
+          (out! ((:write *t*) (cond-> (waiting d pairs2) (mutant? "lose-value") (assoc 0 (:none *t*))))))
+        (out! go-on)
+        (apply out! (:suspend s))
+        (out! ((:value s) (xs)) [:label (back-label at)])
+        [st3 pairs2])
+      :cond
+      (do (when-not (mutant? "no-test-line") (out! line))
+          (apply out! (code (xs) nil))
+          (when (:raises? s) (out! (check-err d prompt)))
+          (out! (list* 'when (:cond s) (edge st2 (first to) what)))
+          (apply out! (edge st2 (second to) what)))
+      :next
+      (let [it (at-of (first in)) x (sv n)]
+        (deepest! (inc n))
+        (when (not= it (dec n)) (refuse what ": its iterator is not the last value waiting"))
+        (out! line)
+        (apply out! (code [(sv it)] [x]))
+        (out! (check-err n prompt) (list* 'when (list '== x nil) (edge (subvec st 0 it) (first to) what)))
+        (apply out! (edge (conj st (first out)) (second to) what)))
+      :br
+      (let [back? (and at (<= (long ((:pc-of @*f*) (first to))) (long at))) [c poll] (:poll *t*)]
+        (when (and back? (not (mutant? "no-poll"))) (out! (list 'when c line poll (check-err n prompt))))
+        (apply out! (edge st to what)))
+      :return (do (out! line ((:value s) (xs))) nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a function
+
+(defn- edges [s] (case (:kind s) :br [(:to s)] (:cond :next) (:to s) []))
+
+(defn- jumped "The labels FORMS go to." [forms]
+  (let [seen (volatile! #{})]
+    (letfn [(go [x] (cond (and (seq? x) (= 'goto (first x))) (vswap! seen conj (second x))
+                          (or (seq? x) (vector? x)) (run! go x)))]
+      (run! go forms))
+    @seen))
+
+(defn- labelled "FORMS, each label put on the statement after it, those neither they nor ENTRY goes to left out." [entry forms]
+  (let [used (jumped (cons entry forms)) label? #(and (vector? %) (= :label (first %)))]
+    (reduce (fn [acc x]
+                       (cond (not (label? x)) (cons x acc)
+                             (not (used (second x))) acc
+                             :else (cons (list 'label (second x) (first acc)) (rest acc))))
+            () (reverse forms))))
+
+(defn function
+  "The body of the function of REGION for TARGET, a list of forms: the machine's PC says where it is entered."
+  [target region]
+  (let [bs (mapv (fn [b] (let [b (update b :name #(or % 'start))] (assoc b :steps (vec ((:steps target) (:ops b)))))) (blocks region (:tag target)))
+        by (into {} (map (juxt :name identity) bs))
+        _ (when (not= (count by) (count bs)) (refuse "two blocks of one name"))
+        block (fn [n] (or (by n) (refuse "no block " n)))
+        pc-of (fn pc-of [n] (let [s (first (:steps (block n)))] (or (:at s) (pc-of (first (:to s))))))
+        reached (loop [seen #{} todo [(:name (first bs))]]
+                  (if-let [n (peek todo)]
+                    (let [b (block n)]
+                      (if (seen n)
+                        (recur seen (pop todo))
+                        (recur (conj seen n) (into (pop todo) (concat (map first (mapcat edges (:steps b))) (when (:prompt b) [(:to (:prompt b))]))))))
+                    seen))
+        bs (filterv #(reached (:name %)) bs)]
+    (binding [*t* target *f* (atom {:out [] :stubs [] :made {} :entries {} :again {} :deep 0 :blocks by :pc-of pc-of})]
+      (when (seq (layout (first bs))) (refuse "the first block takes values"))
+      (doseq [h (distinct (keep #(:to (:prompt %)) bs)) :let [b (block h)]]
+        (swap! *f* assoc-in [:entries (pc-of h)] (stub! "H" [:handler h] (fn [] (conj (read-in (count (layout b)) nil) (go-to (label-of b)))))))
+      (doseq [b bs]
+        (out! [:label (label-of b)])
+        (when-not (or (:head? b) (nil? (:at (first (:steps b)))) (mutant? "no-block-look"))
+          (out! (list 'when (:watched target) (given-away (pc-of (:name b)) (count (layout b)) nil))))
+        (loop [ss (:steps b) st (or (:names b) (layout b)) pairs {}]
+          (if-let [s (first ss)]
+            (let [r (step s st pairs (:prompt b))]
+              (cond r (recur (rest ss) (first r) (second r))
+                    (next ss) (refuse (:name b) " goes on after its end")))
+            (refuse (:name b) " ends with no branch"))))
+      (let [{:keys [out stubs entries again deep]} @*f*
+            start (stub! "S" [:start] (fn [] (conj (read-in 0 nil) (go-to (label-of (first bs))))))
+            stubs (:stubs @*f*)
+            ents (into (sorted-map) (merge {0 start} entries again))
+            sw (list* 'switch (:pc target) (map (fn [[pc l]] (list 'case [pc] (go-to l))) ents))
+            body (labelled sw (concat out stubs))
+            text (volatile! #{})
+            _ (letfn [(go [x] (cond (symbol? x) (vswap! text conj x) (or (seq? x) (vector? x)) (run! go x)))] (run! go body))
+            vars (concat (map (fn [d] [(sv d) (:value target)]) (range (inc (long deep)))) (map (fn [d] [(qv d) (:value target)]) (range (inc (long deep))))
+                         (partition 2 (:vars target)))
+            vars (filter (fn [[v _]] (@text v)) vars)
+            lets (filter (fn [[v _]] (@text v)) (partition 2 (:lets target)))]
+        [(list* 'let (vec (concat (mapcat identity lets) (mapcat (fn [[v ty]] [(tagged v ty) (list 'zero ty)]) vars)))
+                (concat (map (fn [[v _]] (list 'set! '_ v)) (concat lets vars)) [sw (:bad target)] body))]))))

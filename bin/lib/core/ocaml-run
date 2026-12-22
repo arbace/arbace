@@ -26,11 +26,13 @@
 # closure as the tools' host loads it (bin/lib/core/ns-closure's ns_closure_key, as haskell-run's and python-run's: every
 # namespace arbace.kernel.ocaml loads and the files they load, never a hand list: the list before, ocaml.ae, kernel.ae, string.ae
 # and walk.ae, left out arbace/kernel/control.ae and the others the lowering loads), the host's bytes (in that key), and each
-# unit's name with its dump's digest, in order.txt's order
+# unit's name with its dump's digest, in order.txt's order; the closure's files stay in .tmp/core-ocaml/closure.txt, which ocaml_lib holds a
+# lowering's loaded namespaces to (CR11-O-D-key)
 ocaml_lib_key() {
   local oi=${OI_DIR:-$root/.tmp/oi} exe u k
   . "$root/bin/lib/core/ns-closure"; . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
-  k=$(ns_closure_key "$exe" "$root" arbace.kernel.ocaml) || return 1
+  mkdir -p "$root/.tmp/core-ocaml"; ns_closure_files "$exe" "$root" arbace.kernel.ocaml > "$root/.tmp/core-ocaml/closure.txt" || return 1
+  k=$(ns_closure_digest "$exe" "$root" "$root/.tmp/core-ocaml/closure.txt") || return 1
   { printf 'closure %s\n' "$k"
     while read -r u; do printf '%s %s\n' "$u" "$(sha256sum < "$oi/lib/$u.ae" | cut -c1-64)"; done < "$oi/lib/order.txt"; } | sha256sum | cut -c1-64
 }
@@ -44,8 +46,13 @@ ocaml_lib() {
   if [ "$(cat "$l/key" 2>/dev/null)" != "$key" ]; then
     rm -rf "${l:?}"; mkdir -p "$l"
     while read -r u; do printf '%s\t%s\t%s\n' "$u" "$oi/lib/$u.ae" "$l/$u.core"; done < "$oi/lib/order.txt" > "$l/lower.in"
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} CORE_OCAML_LOADED="$l/loaded" arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
       || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$l/lower.err" >&2; return 1; }
+    # the lowering loaded nothing its key does not cover: a namespace beyond the closure fails, the store removed
+    local extra; extra=$(ns_closure_extra "$root" "$root/.tmp/core-ocaml/closure.txt" "$l/loaded" | tr '\n' ' ')
+    if [ ! -s "$l/loaded" ] || [ -n "$extra" ]; then
+      echo "core-kernel ocaml: the lowering loaded ${extra:-an unknown closure (no $l/loaded)}outside its key (ocaml_lib_key)" >&2; rm -rf "${l:?}"; return 1
+    fi
     printf '%s\n' "$key" > "$l/key"
   fi
   cut -f1-5 "$l/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/lib.list"
