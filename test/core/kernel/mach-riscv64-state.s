@@ -1,6 +1,6 @@
 # CRS23 A5's judge of single functions (doc/core/SPEC.md §44.7): every function of `functions` is called with every register seeded, and
 # all 31 registers as it leaves them and the memory at `area` are written to stdout, 504 bytes a function. The stack and the area are the
-# program's own, so that every address is the same wherever it runs. rv64i's output is mach-riscv64-state.hex.
+# program's own, so that every address is the same wherever it runs. rv64i's output is mach-riscv64-state.txt.
 	.text
 	.globl	_start
 _start:
@@ -163,7 +163,7 @@ atoms:	amoadd.d	t0, a5, (a0)
 	sc.w	s4, a2, (a0)
 	ret
 # a register both read and written, and calls and a jump through registers
-	.globl	twice, away
+	.globl	twice, away, midway
 twice:	addi	sp, sp, -16
 	sd	ra, 8(sp)
 	la	t0, helper
@@ -179,11 +179,36 @@ helper:	add	a1, a1, a1
 	ret
 away:	xor	a1, a1, a2
 	ret
+# jumps that leave an address behind in another register than x1 and x5: the register is written
+link:	jal	t3, 1f
+	li	a5, 0
+1:	la	t2, 2f
+	jalr	t1, 0(t2)
+	li	a4, 0
+2:	mv	s2, ra
+	li	t0, 9
+	call	mid
+	add	a6, a6, t0
+	li	t0, 40
+	li	s4, 50
+	call	midway
+	mv	ra, s2
+	# a jump to a place only the memory says
+	la	s3, later
+	ld	s3, 0(s3)
+	jr	s3
+# entered at its middle too, where its first instructions' numbers hold no more
+mid:	li	t0, 4
+	li	s4, 5
+midway:	add	a1, a1, t0
+	mul	a2, a2, s4
+	ret
 
 	.data
 	.p2align 3
 functions:
-	.quad	sum128, fib, parts, words, muldiv, atoms, twice, 0
+	.quad	sum128, fib, parts, words, muldiv, atoms, twice, link, 0
+later:	.quad	away
 	.bss
 	.p2align 4
 next:	.zero	8
