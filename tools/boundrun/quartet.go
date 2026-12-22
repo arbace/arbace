@@ -278,7 +278,7 @@ func (q *quartet) controls() bool {
 	d.b.Acquire("boundrun", "managed/baton")
 	// OCaml's exit under Python's frames (CR8-P10): their finally runs, a handler that catches it is overruled, the exit OCaml's
 	before := q.state()
-	code, other := func() (c int, other any) {
+	exitOf := func(name string) (c int, other any) {
 		defer func() {
 			if r := recover(); r != nil {
 				if x, isExit := r.(*oi.ExitSignal); isExit {
@@ -288,11 +288,15 @@ func (q *quartet) controls() bool {
 				}
 			}
 		}()
-		q.call("py_exit_via", py.NewInt(7))
+		q.call(name, py.NewInt(7))
 		return -1, "no exit"
-	}()
+	}
+	code, other := exitOf("py_exit_via")
 	after := q.state()
 	row("exit-through-py", code == 7 && other == nil && before == after, fmt.Sprintf("OCaml's exit 7 under py_exit_via's frames: the exit's code %d (%v); the thread's state before it (%s) after it (%s)", code, other, before, after))
+	// two ends under one call into Python: the program ends as the first says
+	code, other = exitOf("py_exit_twice")
+	row("first-end", code == 7 && other == nil, fmt.Sprintf("OCaml's exit 7, then its exit 8 from the handler that caught it: the exit's code %d (%v)", code, other))
 	// the same of an error that leaves a call into Python
 	before = q.state()
 	_, msg = q.call("py_inc", py.NewInt(-1))

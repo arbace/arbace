@@ -94,6 +94,12 @@ class Times:
         return x * self.k
 
 
+class Shown:
+    def __repr__(self):
+        show("shown while the boundary reads an error")
+        return "f"
+
+
 class Told(Exception):
     def __str__(self):
         return "asked"
@@ -248,6 +254,12 @@ def py_main():
     def tells_not(x):
         raise Told("why")
     show(ml_guard(tells_not, 1))
+
+    def no_file(x):
+        e = OSError(2, "gone", "f")
+        e.filename = Shown()
+        raise e
+    show(ml_guard(no_file, 1))
     show(caught(scm_fail, "no luck"))
     show(caught(js_fail, "late"))
     show(caught(ml_div, 1, 0))
@@ -321,6 +333,13 @@ def py_call_py(x):
 
 def py_adder(n):
     return ml_adder(n)
+
+
+def py_exit_twice(x):
+    try:
+        ml_exit(x)
+    except ForeignExit:
+        ml_exit(x + 1)
 
 
 def py_exit_via(x):
