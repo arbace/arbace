@@ -13959,6 +13959,106 @@ compilation name each other before any is defined, and a mixed set would need ea
 2. The 428 at `core` with the own classes: the verdicts of test/java/check-core.edn; a census with no `[:klass ...]` key.
 3. `bin/core-kernel java-klass judge` on the gate's executable, whose host has `permits`, with a package holding a sealed class.
 
+### 24.26 Java compiled from the core, in j2g's place: the design (CR9b-15 (a); branch cr9b-emit-1222 from 1fb782cb8; this host: amd64, stage 0, no build)
+
+The step CR9b-15 (a) names: `unit.java` → Go forms, written by an emitter of the core's own (`arbace.kernel.javaemit`), where j2g
+translates the analyzer's nodes. The brief 706 §3 sets it after the evaluator's records hold (the 428 tests on the twin); that
+order is the brief's recommendation, not a ruling, and is kept here: this section and its pilot are written now, and nothing of
+them merges before those records. Written before the code; §24.27 is the as-built.
+
+**What j2g decides that the core already decided.** The lowering (§24.2 to §24.21) has fixed each of these in the unit's text, and
+the emitter reads it there and decides nothing:
+
+| j2g | in the unit |
+|---|---|
+| the member called and how (`:kind`, `:owner`, accessors, private, super, bridges) | `obj.call`'s `:member`, `:desc`, `:dispatch` |
+| conversions, boxing, unboxing, constants converted | `num.conv` (`:from`, `:ty`, `:sat`), calls of `valueOf` and `xxxValue`, `core.const`'s `:type` |
+| the order of operands (`operands`' temporaries, `effects?`, `reads-state?`) | the operations' order: each has its result |
+| null checks a language rule asks for (an outer instance, a bound reference, a string switch) | a call of `Objects.requireNonNull`; `hashCode` or `name` called on the selector |
+| assignment as a value, compound assignment, increments | `place.get`, `num.int`, `place.set` |
+| captured values, `this$0` paths, a constructor's implicit parameters | `obj.get` of `C/val$x`, `C/this$0`; `obj.set` on the new object before its `<init>` |
+| the prologue, the super call, the initializers, a record's fields, `<clinit>`'s order | one region a method, the operations in order |
+| division by zero, shifts' masks, exact arithmetic | `:div-zero`, `:mask`, `:overflow` |
+| derived bodies: bridges, record members, `values`, `valueOf` | regions as any method's |
+
+**What the emitter must still decide.** Go types and names; which Go representation a value has (a leaf's pointer, a class
+interface, `any`) and the conversions between them (`Up_`, `.Ref`, `As`), so the static Java type of every value, which the unit
+does not write (below); devirtualisation (a pointer's method, `Impl_` on `Self_`, a function for an interface's default); NN where
+Go's own nil check does not stand for Java's; layouts; an allocation and its constructor as `C_New_`; the class initialization
+guard at a static access and a static method's entry; exceptions as a function literal with `defer` and results, a jump out of one
+as a control code; labels, `break` and `continue`, never a goto; the pools of literals.
+
+**What is shared while j2g lives.** The declarations (`arbace.j2g.decls`' structs, interfaces, dispatch methods, object protocol,
+member tables), the world and the names (`model`, `names`, `jrt`), and `arbace.j2g.code`'s builders of one operation's Go form
+(`expr` of a node whose operands are already translated, `:arbace.j2g.code/go`): the emitter gives them the operation's operands
+as values and the member as the unit names it. Shared as CLJE-4 shares Clojure's, by their vars; nothing of `arbace/j2g` is
+edited (dh3a-1222 owns it). Not shared: everything that walks a node: contexts, temporaries, control flow, `try`, switches,
+patterns, lambdas' bodies, constructors' calls. The emitter never makes a Java node of a control operation: that would be CR9b-15
+(b), core → Java forms → j2g, the option the brief does not recommend.
+
+**Static types.** One pass over a region's text before emitting it: a parameter's type from the method's descriptor and class, a
+call's and a field's from `:desc`, a cast's and a new object's from `:class`, an element's from its array's, a number's from `:ty`; a
+merge (an `scf.if`'s, a loop's or a block's result, a loop's parameter, a place) is the least upper bound of what reaches it
+(`arbace.classes.env/lub`), to a fixpoint. A local's *declared* type is not in the unit when no assignment follows it: the value has
+its own type and is converted where it is used. This is sound (the use names the type it wants) and is a difference from j2g, which
+converts at the declaration; the normal form accounts for it (N5).
+
+**Shapes.** The lowering spells some Java constructs in smaller operations, and j2g's Go form for them is the better one. The emitter
+recognises, by the operations alone: `and`, `or` and `not` in an `scf.if` of constants or of its own test; the concatenation chain
+of `StringBuilder` (one `Concat`); `String.intern` of a constant (a pooled literal); the loop of a for-each; the chain of
+`String.equals` under a string switch (buckets by hash) and of `Enum.name` (the ordinal); `scf.if` on an `scf.if` of constants (a pattern's
+test: its arms threaded, no flag). A shape not recognised is emitted as its operations are, which is right and slower, and is counted.
+What is not built is refused by name, the method then j2g's own in the census and never in silence.
+
+**The judge** (`arbace.kernel.javaemit-check`), by day, on stage 0, nothing built: a package's classes analyzed once, lowered once
+to its units, the units' text read back; a world of the compilation's classes and the classes they name (`T`; jrt's hand-written ones
+from its scan); then for each method, constructor and `<clinit>` with a body j2g's own Go forms (`arbace.j2g.decls` on the very nodes the
+lowering read) beside the emitter's, each in the normal form, compared step by step: the first difference is named with both
+sides. A class is **equal** when all its bodies are, **different** by the class of its first difference, or **refused** by the emitter's
+reason. Both sides see one world, so a name that depends on the closed world (a leaf or not) is the same guess on both; what a whole
+program's world changes is the build's to show (Owed).
+
+The normal form is a list of steps in Go's order of evaluation. A step is what has an effect, can panic or reads state: a call, a
+read or write of a field, an element or a static, an integer division, a panic, a jump; a control form holds its branches' steps.
+What each of the two sides may write differently, and why it is the same program:
+
+- **N1, names.** A local, a temporary and a label is its number in order of appearance; a pooled literal is its string.
+- **N2, nesting.** A pure expression stands where it is used; a call's result is its step's number, nested in j2g's form or bound
+  to a temporary in the emitter's. The *order* of the steps is compared, never normalised.
+- **N3, numbers.** A constant converted is the constant of its type; `!=` is `not` of `==`.
+- **N4, unused.** A pure value nothing uses, and `_ = x`, are no steps.
+- **N5, representation.** The nil-preserving conversion of a pointer to an interface (`Up_`, `.Ref`, `conv any`) is its operand: gc
+  itself refuses a wrong one, and it has no effect. NN of a value the steps show not null (a new object, a literal, `this`, a result of
+  NN) is its operand. NN of anything else is a step, so that a lost null check is a difference.
+- **N6, captured values.** `this$0` and `val$x` read from the object under construction are the constructor's parameters.
+
+Nothing else is normalised: a dispatch by `Impl_` against a method, a conversion's width, an initialization guard are differences.
+A difference that is right on both sides gets a class with its reason in §24.27, not a rule of the normal form.
+
+**Controls**, each a deliberate fault of the emitter (`ARBACE_CORE_CONTROL=emit:WHAT`) the judge must name: `null-check` (an NN
+dropped), `devirtualise` (a virtual call made the class's own `Impl_`), `widen` (an int widened to long as unsigned), `clinit` (a static access's
+initialization guard dropped); then one for each shape as it is built.
+
+**The order after the pilot** (706 §3): the tests' classes, `arbace/lang`'s leaves first, `jdk/forms`' leaves first; then free to differ
+once java-compiled holds per test; j2g retires when java-compiled, `bin/arbace-go --fixpoint` and suite-aot-essential hold with the
+emitter. Each of these builds or runs a corpus: Owed, by night.
+
+**Decisions CR9b-56 to CR9b-60, not ruled: what is built carries the recommended option.**
+
+- **CR9b-56, what the emitter writes.** (a) The bodies (methods, constructors, initializers, lambdas), the declarations staying
+  `arbace.j2g.decls`' while j2g lives; (b) every form of a class from the start. Evidence: a class's declarations hold no Java code and
+  read the closed world alone; a second copy would be judged equal by construction. Recommended (a).
+- **CR9b-57, an operation's Go form.** (a) `arbace.j2g.code`'s builders on translated operands; (b) builders of the emitter's own.
+  Evidence: CLJE-4; the builders hold some 60 recorded cases of jrt's hand-written classes. Recommended (a) until j2g retires.
+- **CR9b-58, the judge's measure.** (a) The normal form above; (b) Go's text byte for byte, as the brief's words have it.
+  Evidence: the unit has no temporaries and no Java nesting, so equal text would ask the emitter to guess j2g's `simple?`. Recommended
+  (a): stricter than running the tests, and what it forgives is written in six rules.
+- **CR9b-59, static types.** (a) Inferred by the emitter; (b) a `:java-type` attribute on places, merges and locals in `unit.java`.
+  Evidence: the pilot's count of merges whose bound is not the analyzer's type. Recommended (a), with (b) for what the pilot shows
+  cannot be inferred.
+- **CR9b-60, shapes.** (a) Recognised by the emitter; (b) kept by the lowering as Java operations of the unit. Evidence: CLJE-5; an
+  operation of its own would have to be known by every reader of the core. Recommended (a).
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
