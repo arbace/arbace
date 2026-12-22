@@ -21409,7 +21409,8 @@ compiler, in the program's own modules, each to be found:
 
 `haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
 that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
-collection's floor at 1 MB (`HSI_CAF_FLOOR_MB`, 1024 by default).
+collection's floor at 1 MB (`HSI_CAF_FLOOR_MB`, 1024 by default). Under `lose-refs` the `IORef` reads 0 at that floor and 5 at the
+default one, so it is the collection that lost it (2026-12-22, 14:20 UTC).
 
 Two of these were at first found by nothing or by a wrong reason: no program's own module had a strict case of a thunk outside tail
 position, and `known-arity` made Go that did not build, which the harness took for a find because an earlier run's files were still there.
