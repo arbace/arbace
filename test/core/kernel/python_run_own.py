@@ -301,6 +301,9 @@ class Maps:
     def __getitem__(self, k):
         return self.d[k]
 
+    def __len__(self):
+        return len(self.d)
+
 
 def register():
     from collections.abc import Mapping
@@ -331,6 +334,45 @@ def match(x):
 register()
 print([match(v) for v in ({"a": 1, "b": 2, "c": 3}, {"a": 5}, Rec(1, [4, 5]), Rec(2, 3), 6, "s", deque([1]), (1, 2), "", b"xy",
                           range(2), {}, Maps({"a": 1, "b": 9, "z": 0}), 2.5)])
+
+
+class NoLen:
+    """a registered mapping without __len__ (py-own-f-1222, the mc-python review's second item)"""
+
+    def get(self, k, missing):
+        return {"a": 1}.get(k, missing)
+
+    def keys(self):
+        return ["a"]
+
+    def __getitem__(self, k):
+        return {"a": 1}[k]
+
+
+abc.Mapping.register(NoLen)
+
+
+def no_len(x):
+    out = []
+    for kind in ("keys", "empty", "rest"):
+        try:
+            match kind, x:
+                case "keys", {"a": 1}:
+                    out.append("keys matched")
+                case "empty", {}:
+                    out.append("empty matched")
+                case "rest", {**rest}:
+                    out.append(("rest matched", rest))
+        except TypeError as e:
+            out.append((kind, str(e)))
+    return out
+
+
+# codegen_pattern_mapping (Python/codegen.c): a pattern with keys checks len(subject) >= their count first (GET_LEN), so a
+# mapping without __len__ is the TypeError; {} and {**rest} check no length
+print(no_len(NoLen()))
+expect("a mapping pattern on a mapping without __len__", no_len(NoLen()),
+       [("keys", "object of type 'NoLen' has no len()"), "empty matched", ("rest matched", {"a": 1})])
 
 
 def bad_match(kind, x):
