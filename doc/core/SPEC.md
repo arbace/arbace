@@ -17956,7 +17956,7 @@ The sums of the least runs: old 28.12 s, new 19.30 s, hsi 13.49 s. Every program
 Exc, runtime-exceptions, Trace and runtime-loop exit non-zero as their plans expect). `bin/core-kernel haskell --run --only` the
 62 (2 min 52 s): 62 equal, 0 fallbacks, 15,135 closures on the core, 0 refused. haskell-run-sample: 9 equal, 0 fallbacks, 23
 controls (withheld-lib's unchanged: `fallback:absent 65 closures`, absent/package), 0 failed, Nfib 1.03x; run-judging-test 36 ok.
-What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42).
+What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42). (Since §27.22, CR11-H43 (a): 13 ms.)
 
 ### 27.21 Decisions queue 810 adds (CR11-H39 to CR11-H42), not taken: what is built carries the recommended option
 
@@ -18035,6 +18035,105 @@ run_record_check() {
 - After: haskell-run-sample 9 programs equal, 0 fallbacks, 24 controls, 0 failed, Nfib 1.01x (00:19:36-00:22:58 UTC, the
   libraries' index made again); the reviewer's cixcheck.py (an independent reader) over the store's 850 library units' new
   indexes: 44,960 entries, 0 bad; run-judging-test 40 ok.
+
+### 27.22 The index's registration, its fixed cost (CR11-H42's follow-up, CR11-H43)
+
+On branch hs-index-h42-1222 from 710c62691 (this host, arm64, stage 0, GOMAXPROCS 4, `ulimit -v 8 GiB`). Every core run
+registers its program's index in corehs's `init` (`register`, go/arbace/corehs/twin.ae): the program's own `mod` and `fn` lines,
+then the libraries' (hs_libidx's, the 20 packages): for samples/Classes 45,855 lines (5.4 MB), 851 modules and 45,004 closures,
+each given to hs.AOTRegister with its shape, whether the run enters it or not.
+
+**Measured first** (the register of 710c62691 cut into its steps in a test of corehs's printed package, not kept: one fresh
+process a sample, as `init` meets it, a small heap; Classes's index; 5 samples, ms; each column one run of its own, its rows the
+same samples, 710c62691's by its steps, the built one by its parse and its registration):
+
+| step | 710c62691 | built |
+|---|---|---|
+| the index read (os/ReadFile) | 0.8-0.9 | 0.8-1.0 |
+| its lines and fields: strings/Split twice over the text (the mod pass, the fn pass), a slice of fields a line | 4.3-6.1 + 5.7-8.5 | one pass, `parseIndex` |
+| the shapes: fmt/Sscanf `0x%x`, 45,004 calls | **25.8-29.2** | (in the pass) |
+| (the parse in all) | 35.9-42.4 | **5.5-8.3** |
+| the closures (strings/Cut, the module looked up, a `closure` and its `install` method value) | 2.0-2.3 | unchanged |
+| hs's table (45,004 inserts into `aotTable`) | 3.0-4.1 | unchanged |
+| register in all | **41.7-48.8** (45.5 MB allocated, 2 collections) | **12.6-14.7** |
+
+Six tenths of the cost were fmt/Sscanf (its reflection and its reader state, a call a shape), a quarter the two passes of
+strings/Split (a string header a field, a slice a line, both passes over 5.4 MB); the file's read is under 1 ms and what the
+registration itself must do (a closure a key and hs's map) 5-6 ms.
+
+**The change** (CR11-H43 (a)). `parseIndex` reads the index's text once: a line is cut at its newline and its fields at their tabs
+in place (strings/IndexByte, substrings of the one string, no slice of fields), a `mod` line of three or four fields gives its
+module (a later line of the same name replacing it), an `fn` line of three fields its key and its shape, `hexShape`: "0x" then hex
+digits (strconv/ParseUint, base 16, at most 64 bits) and nothing else. `registerAll` then registers the fn lines of a listed
+module in the index's order, as before (an fn line before its module's mod line still registered: the modules are all read
+first). The index stays the text it was, made by the same code (hs_units, hs_libidx), the same key; the `.cix` and M1's and
+M2's guarantees are untouched (a unit hs_cix cannot index is listed without a fourth field and read whole; a changed hs_cix
+remakes every index). `scanIndex`, the parse as it was (strings/Split, fmt/Sscanf), stays as the reference
+(`CORE_HASKELL_REGISTER=sscanf`); `CORE_HASKELL_REGDUMP=FILE` writes the map registered (KEY TAB SHAPE TAB NAME TAB UNIT TAB
+INDEX, a key's last line, sorted) and ends the process, for the control. One difference, by design: fmt/Sscanf took a shape
+with text after its digits ("0x1fz" as 0x1f) or spaces after "0x"; parseIndex refuses such a line (status 125, `corehs: index line
+"..."`, the message an unscannable shape had) where the reference registered a prefix. hsi aot's `%#x` writes neither.
+
+**The control**, haskell-run-sample's **index-register** (FIND `index:register`, Nfib: no run; `hs_index_register`,
+bin/lib/core/haskell-run): the program's whole index (Nfib's own closures, then the libraries') registered by both parsers, the
+two maps equal key for key and as many keys as the index's fn lines of a listed module (awk's count, never none); a crafted index
+of the format's corner lines (an fn line before its mod line, a module listed twice, a key twice, upper case hex with leading
+zeros, a key with no name, lines of two, four and five fields, an empty line, no final newline: 6 keys) alike; and `0x1fz`
+refused by name. Failing first: 710c62691's hscore has no dump (its run of `--prog /regdump/stg` panics, status 2): FAIL. Four
+mutants of parseIndex, each built by hand (the printed twin.go patched) and each caught on Classes's index: a mod line's fourth
+field dropped (the maps differ: 89,920 lines), the last line skipped when it has no newline (the crafted index: 5 keys where
+6), an fn line before its module's mod line skipped (5 where 6), an fn line right after a mod line skipped (the maps differ, 2
+keys).
+
+**Classes's run** (its core side as hs_one runs it, `date +%s.%N` around the process; the same index, Classes's own lines and
+the libraries' of the store; the four sides rotated, 5 rounds, 11:23:45-11:24:32 UTC): hsi alone best 0.179 s; the core with
+710c62691's hscore **0.243 s**, with this one **0.216 s**, with this one and `CORE_HASKELL_REGISTER=sscanf` 0.246 s (the
+difference the parse's alone); the core's fixed cost over hsi from 64 ms to 37 ms, the outputs alike (163 closures on the
+evaluator). What is left of the registration, about 13 ms, is a third parse and two thirds closures and hs's table.
+The proof, `bin/core-kernel haskell-run-sample` once at 3091b9efd (11:26:49-11:32:32 UTC, the lowering's key new to this
+worktree, so every unit lowered and the libraries' index made again): 9 programs equal (Classes 0.23 s / hsi 0.20 s), 0
+fallbacks, 2,014 closures on the core, 26 controls, 0 failed (index-register: 44,964 keys alike from Nfib's 45,815 lines); the
+speed line Nfib core 3.10 s, hsi 3.26 s, ratio 0.95. Its status 1 is the testsuite's two programs (ffi014 and conc040, run
+because this worktree has the testsuite's tree), refused cover:nocore on both sides alike before any Haskell ran: hsi_run_native
+(bin/lib/hsi/plan.bash) skips the C node program's build when neither `c.ok` nor `c_hash` is there (haskell-run never sets
+c_hash, bin/lib/hsi/check does), so `--c c.nodes` names no file; untouched here, a finding for its own slice. run-judging-test: 68
+ok.
+
+**Fixed (review)** (the non-author review of 09d3f7c78, 2026-12-22, each failing first at the commit before it):
+- **F1, no testsuite program's C built by haskell-run.** Merge dbc67951f wrote `[ "$(cat c.ok)" != "${c_hash:-}" ]` into
+  hsi_run_native (its parent 71aaeab67 had `[ ! -f c.ok ]`), and only bin/lib/hsi/check set c_hash: haskell-run's empty c_hash
+  equalled the missing c.ok (hs_prep removes the program's directory), no C node program was made, and ffi014 and conc040 failed
+  on both sides (`c.nodes: no such file`). bin/lib/hsi/plan.bash's `hsi_c_hash` is check's expression byte for byte (check's
+  c.ok unchanged); check and hs_env set c_hash from it, and hsi_run_native builds whenever c_hash is empty. Control: the sample's
+  two testsuite programs, refused cover:nocore at 09d3f7c78 (rc 1), now equal (100 and 119 closures on the core).
+- **L1, the control's reference engaged.** index-register also reads `0x1fz` by `CORE_HASKELL_REGISTER=sscanf` and requires
+  status 0 and `m:A f 0x1f f /u/a.core`; a mutant whose sscanf branch calls parseIndex passed the control before, now FAIL (the
+  reference not engaged: status 125).
+- **O2, the `\\` operators' keys in Go's quoted spelling.** hs_units and hs_libidx copied hsi aot's `hs.AOTRegister(%q, ...)`
+  keys with sed, so the 8 closures of `\\` (Data.OldList; Data.Set, Map, IntSet and IntMap.Internal, IntMap's `\\1` and
+  `\\_$spoly_go`, `\\_$spoly_go1`) were indexed as `.../\\\\` where hsi's aotKey asks for `.../\\`: never served. `hs_aot_fn`
+  unquotes `\\` and `\"` (as hs_cix does names) and leaves out, by name, a key with any other escape; the libraries' index's key
+  prefix is `libidx-4` (the index made again once: its text differs from libidx-3's in exactly those 8 lines). Controls:
+  run-judging-test's **hs-aot-fn** (no hs_aot_fn before: FAIL; a mutant without the unescape: FAIL) and index-register's check
+  that Data.OldList's `\\` is registered as hsi spells it (FAIL on the index made before, ok on the same index unquoted). No
+  sample program enters a `\\` operator, so no run shows it served.
+- **The nit**: the table's columns each from one run (the parse's row of 710c62691 was another run's).
+- After: haskell-run-sample at 36e9daa68 (11:44:51-11:52:23 UTC): 11 programs equal (ffi014 and conc040 among them), 0
+  fallbacks, 26 controls, 0 failed, Nfib 0.89x, rc 0; run-judging-test 69 ok, rc 0.
+
+### 27.23 Decisions H42's follow-up adds (CR11-H43), not taken: what is built carries the recommended option
+
+**DECISION CR11-H43: the index's registration.**
+- (a) **A hand-written parse of the same text, one pass, no fmt/Sscanf and no slice of fields** (built): 42 ms to 13 ms (the parse
+  6 ms), the index the text humans read and haskell-run writes, nothing new to key or to keep; the old parse kept as the
+  control's reference.
+- (b) A binary table of the libraries' lines made once with the libraries' index (hs_libidx) and keyed as M2 keys the `.cix` (its
+  maker's digest, the unit's size): saves at most the parse's 6 ms more (the closures and hs's table, 6 ms, stay), at the price of
+  a second derived file, its writer and its staleness rules, and an index no longer read as written.
+- (c) Lazy registration: hs's registry asks corehs for a key when hsi compiles a closure, in place of 45,000 entries made each run
+  (both the parse and the table gone for the closures a run never enters): a change to hsi's own runtime (go/arbace/hs, its
+  records' key), outside this slice; the follow-up if the 13 ms left ever matter.
+- *Recommended: (a).*
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
@@ -19852,7 +19951,7 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   handed over at its next block start (`toloop`), and whether the evaluator ever saw a tracing tool set (`traced 1`, at a hand-over
   or at the run's end). A row with either has the class `trace` (`trace*N`, N the hand-overs, `trace*0` when only seen) and is
   refused `fallback:trace`, its count a lower bound. Counting the frames themselves needs pyi's step to report them: CR11-P-D7
-  (a), not built.
+  (a), not built. (Built since: §31.8, `tframes N`, the row's `trace*N` the hand-overs and those entries.)
 - **A row's fallbacks** (bin/lib/core/python-run's `py_fallbacks`): the `execs` and `toloop` totals of its evaluator's run, every
   process's summed, by operation (`trace` the hand-overs); `-` when no process logged a start (no log). runs.tsv gains
   FALLBACKS and FALLBACK-OPS (columns 16 and 17), rows.tsv (arbace.kernel.python run-judge) the same as 14 and 15; the run
@@ -19873,6 +19972,8 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   stdlib's modules outside `--stdlib`): 743's columns, counted already.
 
 ### 31.2 The evaluator's own operations
+
+(Queue 795's seven. Since py-own-1222 the evaluator runs every instruction itself, yield-value's two cases too: §31.8.)
 
 Seven instructions run as the evaluator's own steps (go/arbace/corepy/own.ae and run.ae; step kinds xYieldValue, xFormat,
 xBuildString, xGetLen, xLoadBuildClass, xUnpackEx, xGetAwaitable), each a transcription of pyi's instruction over pyi's
@@ -19946,8 +20047,10 @@ host's to count (§31.6). The essential slice's block in the new shape (CR11-P-D
 
 ### 31.4 The classes left to pyi
 
-Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
-printed Go, .tmp/core-python/mod/py):
+(Until py-own-1222: §31.8 exports what these instructions read, and `trace` is the one class left,
+test/core/kernel/python-fallback-classes.txt. The table is why the change of pyi was needed.) Each instruction below stays on
+pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's printed Go,
+.tmp/core-python/mod/py):
 
 | instruction | AOT corpus | what pyi's instruction reads |
 |---|---|---|
@@ -20080,6 +20183,98 @@ arbace/kernel/control.ae moves it, one to arbace/kernel/haskell.ae does not; the
 decision for the user (CR11-O-D-key, recommended: yes, later): the check python-run and haskell-run make after a lowering (the
 namespaces it loaded, `CORE_*_LOADED`, inside the key's closure), which needs a `CORE_OCAML_LOADED` write in arbace/kernel/ocaml.ae's
 lower-list; left out here so this change stays in the shell.
+
+### 31.8 pyi's unexported instructions on the evaluator (py-own-1222, 2026-12-22)
+
+Branch py-own-1222 from 685f11276, this host (x86_64, stage 0, light runs). The user ruled CR11-P-D2 (b) with CR11-P-D7 (a) for
+after the tag, in one rebuild of pyi (2026-12-18 20:51 UTC); this is that one change of `go/arbace/py`, and the evaluator's side of
+it. No dialect, operation or lowering changes: the units already hold each operation, their key and texts stay.
+
+**The line between the two.** An instruction is its operands and results (the unit's), where control goes on (the unit's, the
+suspension included) and its work on the operands' values (Python's object model, pyi's: CR11-P15 (a)). `AotExec` did all three
+on pyi's stack from pyi's own instruction. Now pyi exports the third alone, **by value**: a function of the operands that touches
+neither the frame's value stack nor its PC; pyi's own instruction (its `RegisterOp`, `AotExec`'s case) is that function between a
+pop and a push, so there is one copy of each, and what pyi does is unchanged (CR11-P-D9). Two reach the frame by contract, as
+their exported kin do: `AotCallEx` pushes the call's value or answers with the callee's frame, exactly `AotCall`'s contract, and
+`AotEgMatch` sets the exception the clause handles.
+
+| instructions | the unit's operation | pyi's export (its file) | the evaluator's part |
+|---|---|---|---|
+| yield-value (thrown into, or an async generator's) | `dc.capture` | `AotThrown`, `AotAsyncYield` (gen.go) | the throw raised at the capture; the value out, the frame suspended |
+| yield-from | `:prim yield-from` | `AotDelegated`, `AotThrown`, `AotSendTo`, `AotDelegateEnd` (gen.go) | the delegation: which of the three a resumption is, the suspension at the same instruction, the delegate's end |
+| get-yield-from-iter | `:prim` | none | the whole (gen.go `opGetYieldFromIter`) |
+| match-mapping, match-sequence, match-keys, match-class, copy-dict-without-keys | `obj.is`, `obj.send` | `AotMatchMapping`, `AotMatchSequence`, `AotMatchKeys`, `AotMatchClass`, `AotCopyWithoutKeys` (match.go) | operands, results |
+| with-enter, async-with-enter; with-except | `obj.send :enter`, `:aenter`; `:exit` | `AotEnter` (with.go); none | the exit below the value; the whole of with-except |
+| get-aiter, get-anext, end-async-for | `obj.send :aiter`, `:anext`; `:prim` | `AotAiter`, `AotAnext`, `AotAsyncForEnd` (coro.go) | operands, results |
+| check-eg-match, prep-reraise-star | `:prim` | `AotEgMatch`, `AotPrepReraise` (excgroup.go) | operands, results |
+| import-name, import-from, import-star | `unit.import` | `AotImportName`, `AotImportFrom`, `AotImportStar` (import.go) | operands, results |
+| load-dict-or-global, load-dict-or-deref; setup-annotations | `unit.global-get :dict`, `place.get :dict`; `:prim` | `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go); none | operands, results; the whole of setup-annotations |
+| call-ex; call-intrinsic | `core.call-indirect :spread`; `:prim intrinsic` | `AotCallEx` (aot.go); `AotIntrinsic` (typing.go) | operands; results |
+| list-extend, set-update, dict-update, dict-merge | `obj.send :extend`, `:update`, `:merge` | none, none, `AotDictUpdate`, `AotDictMerge` (aot.go) | the first two whole |
+| build-interpolation, build-template | `obj.new` | none, `AotTemplate` (format.go) | the first whole |
+| delete-attr; print-expr; exit-init-check | `obj.send :delattr`; `:prim` | `AotDeleteAttr` (attr.go); `AotPrintExpr` (repl.go); none | exit-init-check whole |
+
+28 functions and one counter, `AotTracedFrames`. `load.ae`'s kinds now name every instruction of `arbace.python.ir/ops` but the
+jumps and for-iter (which are branches), so `AotExec` runs only under `CORE_PYTHON_OWN=off`, the control. The evaluator's
+condition for a throw (PC and Lasti both at the yield, CR11-P-D3) is gone: `AotThrown` answers for the frame itself.
+
+**Tracing** (CR11-P-D7 (a)). `guardedStep` adds one to `AotTracedFrames` each time it enters a frame of a code object with a
+native function that it runs itself because a tracing tool is set: one test on that path, none elsewhere. corepy logs it
+(`tframes N`); `py_fallbacks` adds it to the row's `trace*N`, which is now the hand-overs and those entries: 0 exactly when
+the evaluator ran every frame. The row stays refused `fallback:trace`: tracing's frames are pyi's by CR11-P17 (a).
+
+**The class list** is `trace` alone: any instruction logged as a fallback now fails the run (`py_fallback_check`).
+
+**The probes.** test/core/kernel/python_run_own.py holds 37 of the 39 listed instructions, each with its errors (delegation to a
+generator, a class's iterator with a StopIteration's value and a list, thrown into and closed, a chain of 51; the patterns over
+dicts, a registered mapping, classes, built-in classes; the managers' missing methods; async with, async for, asend, athrow,
+aclose; except* split, re-raised and raised anew; imports that fail; a class's lazy aliases; the spreads and their errors;
+type parameters; t-strings). The other two are in no module compiled whole (print-expr is an interactive statement's,
+exit-init-check is emitted by nothing: pyi's calls check an `__init__` themselves), so python_run_ir.ir, a module's IR written by
+hand, holds them. Control own-off requires the probe to find each of the 39 left to pyi in one of the two.
+
+**Results** (2026-12-22 09:09-09:32 UTC, this host, load average about 35, light runs):
+
+| run | rows | before (§31.3) | after |
+|---|---|---|---|
+| `python --run --essential` | 21 | 13 equal, 8 refused `fallback:*`, 146 fallbacks | 21 equal, 0 refused, 0 fallbacks; 277 code objects on the evaluator; geomean 0.69 against pyi's loop, the most 1.43 |
+| python-run-sample's sample | 1 | refused fallback:match-class, 32 fallbacks | equal, 0 |
+| python_run_own.py (16 code objects then; 90 now, 85 of them called) | 1 | refused fallback:match-sequence, 23 | equal, 0 |
+| python_run_ir.ir | 1 | (new) | equal, 0 |
+| os._exit (python_run_osexit.py) | 1 | refused fallback:import-name | equal, 0 |
+| the trace control | 1 | refused fallback:trace, 1 hand-over, its other frames uncounted | refused fallback:trace, 1 hand-over and 6,023 entries (`trace*6024`, the tracer's own frames among them) |
+| the speed program (least of 5) | 1 | 1.07x | 1.10x (522 / 475 ms) |
+
+The AOT corpus's 36 refused rows (320 fallbacks, each of an instruction now the evaluator's) and `--lib-test` were not run: the
+main host's, below; the AOT corpus's expected result is 151 equal.
+
+**Mutants**, each built into the printed evaluator or runtime and run once: yield-from's suspension without its PC set back (the
+own program's output differs, status 1), an async generator's yield not wrapped (differs: no end within 30 s), a throw not taken at
+a yield (differs, status 1), dict-merge's step left out of the table (the output equal, `dict-merge*9` logged: the row refused and
+the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the trace control requires 6 or more).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D9: the level of pyi's exports.**
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
+  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
+  pyi's one function, called by pyi's own instruction too**.
+- (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
+  the evaluator would run nothing it did not run before, and the count would say it does.
+- (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
+  instructions' bodies copied into corepy, CR11-P15 (c)'s second object model.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D10: what `AotTracedFrames` counts.**
+- (a) **The loop's entries into such a frame (its start, its resumption, its going on after a call or at a handler)**: exact on
+  the question asked (0 or not), no new state in a frame.
+- (b) Each frame once: a mark in `Frame`, set and cleared with the frame's reuse, for a number nothing reads.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved (`go/arbace/py`): until the next stage 0 its programs run from source under goi. Owed: the
+gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
+core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
+first record, now without these refusals).
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
