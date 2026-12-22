@@ -17194,3 +17194,163 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
+
+§20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
+table holds what crosses as a handle, §20.12's rules refuse what would cross C's frames. This section is the boundary between two
+managed worlds, designed first and then piloted by one program, `test/core/bound/duo.core`, in which Scheme (CR7's evaluator,
+§19.8) and OCaml (CR11's evaluator, §23.7) call each other, with C (CR3's evaluator) as the third world. Rulings it builds on: CRS4
+(b), CRS5 (b), CRS6 (a), CRS7 (b), CRS10 (b), CRS11 (a). Decisions CR8-M12 on (§36.11), none ruled.
+
+### 36.1 What is different
+
+Three facts separate this boundary from §20's:
+
+- **One heap, one collector.** Both machines are Go programs whose objects are Go's. A reference from one world to an object of the
+  other is an ordinary pointer: no table, no pin, no root to register, no address to hide.
+- **Two object models.** A Scheme string is runes and an OCaml one bytes; a Scheme procedure is `*scm.Closure`, an OCaml function
+  `*oi.Closure`; a list is mutable pairs here and immutable blocks there. Neither machine can read the other's values, and §20's CRS6
+  note stands: a protocol made explicit, not a new object model.
+- **Two controls.** Each world has its own errors, its own way to leave a call (an escape, an exception, an effect) and its own
+  idea of what a frame is. The boundary must say what each becomes in the other.
+
+The unit of work stays §20's: a boundary unit declares worlds, locks, resources, imports and exports; an adapter a signature is
+generated from it. What a world contributes is one interface, `corebound.Managed` (Lift, Lower, Named, Call, Install, Ends): N
+implementations for N worlds, not one a pair (CR8-M12).
+
+### 36.2 Interface types between managed worlds
+
+An interface type means one thing, whatever pair of worlds stands on its two sides: a set of values, carried between the adapter's
+lift and its lower as a Go value (the interface value), never as bytes of a memory. "By reference" below means the receiver can
+reach the sender's own object; "copied" that it cannot.
+
+| type | crosses | interface value | Scheme | OCaml |
+|---|---|---|---|---|
+| `s8` ... `s64`, `u8` ... `u32` | copied | int64 | a fixnum in range, else the trap | an int in range; a value beyond 63 bits is the trap at the lower |
+| `bool` | copied | bool | `#t`, `#f` only | 0, 1 only |
+| `f64` | copied | float64 | a flonum | a float |
+| `string` | copied, transcoded | WTF-8 text | a string (scalar values) | a string (bytes) |
+| `bytes` | copied | a byte slice | a bytevector | a string or bytes |
+| `(list T)` | copied, each element by T | a slice | a proper list | a list |
+| `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple |
+| `(fn [P ...] [R])` | **by reference** | a reference: home world, function, type | a procedure | a closure |
+| `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block |
+
+- **Copying is chosen where the two worlds disagree on the object, not where bytes are needed.** Nothing is lowered to flat memory.
+  A list cannot be shared: Scheme may `set-cdr!` a pair OCaml's typer proved immutable. A string cannot be shared: the two
+  encodings differ, and both are mutable somewhere (OCaml's `bytes` by `unsafe_to_string`, Scheme's by `string-set!`). A copy is
+  taken at the crossing, so a later mutation on one side is not seen on the other: stated, not hidden.
+- **Encoding.** Each world transcodes its own representation to and from the interface's WTF-8 (CRS10 (b)): OCaml's bytes are
+  checked at its lift (malformed: the trap, §20.6's message), Scheme's runes encoded. WTF-8 allows a lone surrogate; Scheme has no
+  such character, so the trap is at Scheme's lower, naming it (CR8-B7). OCaml would take it: its strings are bytes. Bytes that are
+  no text cross as `bytes`.
+- **A list that is no list.** An improper or a cyclic list is the trap at the lift: a copy of a cycle does not end.
+- **A function crosses by reference and is a function there.** The receiver gets a value of its own function representation whose
+  body calls home through the adapter of the type's own signature: arguments and result convert as an import's do. Sent home, the
+  very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
+  world trusts that type (another type: the trap). A reference sent on to a third world keeps its first home.
+- **Refused by name at this stage** (the check's problem, not a run's surprise): `u64`, `f32`, `char`, `cstring`, `(pinned bytes)`,
+  `record`, `option`, `result`, `enum`, more than one result, a handle inside another type.
+
+### 36.3 Handles when both sides are collected
+
+A function needs no handle: it is reached by a pointer and freed by nobody. A handle is for a **resource**: an object with a
+moment at which it ends, or one lent for a call only. The collector gives neither, on either side, so §20.5's table is kept as it
+is and both kinds mean what they mean against C:
+
+- `(own "R")` as a result of R's home world: a new cell holding the object (`:new`); the receiver holds the word. `Drop_R` frees the
+  cell, then calls the home world's drop once. A second drop, a use after it, or a drop while lent to a call in flight is the trap.
+- `(borrow "R")` to R's home: the cell's object taken back, the own handle lent for the call (`:get`).
+- `(borrow "R")` out of R's home: a borrow lent for the call (`:lend`), dead when the call returns: kept by the receiver and used
+  after, the trap. This is the one guarantee a plain reference cannot give, and the reason a borrow between collected worlds is not
+  pointless.
+
+An own handle never dropped is a leak of its cell, as against C: the leak check counts it (`handles-live`). Refused by name: an own
+handle as a parameter, a borrow as a result, an own handle of a resource whose home is not the callee.
+
+### 36.4 A cycle across the two worlds
+
+Scheme's closure A captures OCaml's B, which captures A. Between two heaps with a collector each (JNI's global references,
+WebAssembly's host references before its own collector) neither can see the whole cycle, and it leaks unless a protocol is added.
+Here it is Go's collector's, and sound for one reason: **every edge of the cycle is a Go pointer that lives in the object that owns
+the edge.** B's proxy in Scheme is a closure whose code holds the reference to B; A's proxy in OCaml is a closure whose environment
+holds the reference to A. No edge passes through a word, an index or a table; so reachability across worlds is reachability, and a
+cycle no root reaches is collected.
+
+Three designs would break it, and are not used: a table of crossed functions (a root for every one of them, as handles are); a map
+from function to proxy, even weak in its keys (the value reaches the key through the cycle: an ephemeron is needed, which Go has
+not); a finalizer that drops the other side (Go runs none for a cycle). The cost: a function that crosses twice has two proxies in
+the receiver, not `eq?` to each other there (CR8-M14); at home they are the same.
+
+A cycle through an **own handle** is not collected: the table is a root by design, until the drop. The controls show both.
+
+### 36.5 Errors and conditions
+
+An error that leaves a managed world's procedure is one normal form, `Thrown`: its home world, the object raised, that world's text
+of it. The caller's world raises it as an error of its own:
+
+- **A Scheme condition (or any raised object) in OCaml**: the exception the program registered as `arbace.foreign`, `Foreign of
+  string * string * foreign`: the world, the text, the error itself, opaque. The way a C stub raises an OCaml exception
+  (`Callback.register_exception`), so OCaml's `try ... with Foreign (w, m, _)` needs nothing new.
+- **An OCaml exception in Scheme**: a compound condition of `&foreign` (a child of `&error`: world, error) and `&message`. So
+  `guard`, `with-exception-handler`, `error?` and `condition-message` work unchanged.
+- **Home again it is itself.** The object the boundary made, raised on and reaching its home world, is there the original object:
+  OCaml's `Broken s` that passed through Scheme is caught by OCaml as `Broken s`. An object a program built around the parts is that
+  program's own error.
+- **The boundary's own trap** (a wrong value, a dead handle, a refusal) is an error of the world `bound`, catchable in either.
+- **Where the handler runs.** A callee's error is offered to the callee's own handlers first, inside the call; with none left it
+  leaves the call, and only then do the caller's see it. So a Scheme handler installed outside an OCaml call does not run on top of
+  OCaml's frames: OCaml's `try` between them has the first right, which is the dynamic order. Scheme's `raise-continuable` past the
+  call is therefore an error like another: its handler cannot return into it (CR8-M15).
+- **Extents are left on the way**: Scheme's `dynamic-wind` after thunks and OCaml's `try ... with e -> ...; raise e` run, innermost
+  first, none beyond the call.
+- What ends the program (Scheme's `exit`, OCaml's `sys_exit`, a fatal error) passes through both; any other Go panic is an internal
+  failure (status 70), never an error of a program's (§20.12).
+
+### 36.6 Continuations and effects
+
+A continuation of either machine is its own machine's frames. What it may hold, exactly:
+
+- **Captured and used within one call into the world**: everything works, as if the other world were not there.
+- **A Scheme continuation captured outside a call, invoked inside it** (an escape through OCaml's frames): **refused** (kind
+  `escape`), as through C's (CR8-M2). It could be carried as an error is; it is not, because OCaml's `try ... with _ -> ...` would
+  catch what is no error, and its cleanup code has no way to say "let it pass" (CR8-M16).
+- **A Scheme continuation captured inside a call, invoked after the call returned** (re-entry): **refused** (kind `reentry`). The
+  frames it would re-enter are OCaml's Go frames, which are gone: a stack cannot be entered twice. The refusal is raised where the
+  re-entry would happen, by a wind at the call's edge, so it is a condition in the environment re-entered.
+- **An OCaml effect performed inside a call, its handler outside it**: OCaml's own rule, `Effect.Unhandled` where it is performed
+  (OCaml 5 does this for a callback from C, whose frames cannot be captured either). So no OCaml continuation ever holds Scheme's
+  frames, and there is nothing to refuse at a resume. A handler inside the call, or one around a call whose callback handles its
+  own effects, works.
+
+### 36.7 Tail calls
+
+A call across the boundary is never a tail call: the adapter has the result to convert, the borrows to end and the error to
+translate after it. Scheme's guarantee holds within Scheme only. A mutual loop across the two worlds therefore nests, and must not
+end in Go's stack overflow, which no program can catch: the boundary counts its calls in flight and past a limit refuses the next
+(kind `depth`), a trap either world can catch. The limit is a number, 10,000, to be set by measuring the stack a crossing takes.
+
+### 36.8 Threads and locks
+
+Scheme's machine has one thread; OCaml's has domains, and within a domain threads under a lock. The program holds **one lock for the
+managed worlds**, `managed/baton`: a call between them holds it before, during and after, so no lock is taken or let go at such a
+crossing, and none can deadlock there. A flat world's `c/thread` orders after it (CRS11 (a)); a call into C and its callbacks are
+§20.7's. A call out of an OCaml domain other than the one the program entered is refused by name: it would run Scheme's machine from
+two threads. The alternatives, a lock a world taken in order, or handed over at each crossing, are in CR8-M18.
+
+### 36.9 The pilot, its judge and its controls
+
+`duo`: `duo.scm` (Scheme's side, si's core forms, `duo.dump`), `duo.ml` (OCaml's side, typed by the native typer against the small
+`duo-stdlib/stdlib.mli`, its Lambda `duo.ae`), `duo.c` (`duo.nodes`), the boundary unit in `duo.core`. OCaml's unit is initialized
+first and registers its functions; then Scheme's program runs. Two runs: **core** (each side lowered, on its evaluator) and
+**composed** (each on its own machine: si, oi's compiler, ci).
+
+The judge is a hand-written expectation, `duo.expect`, in cross.expect's form: each line with its cause, the status, the refused
+exits by kind. The two runs share the boundary's code, so their agreement judges nothing by itself. A function left to a reference
+machine (oi's compiler, si's, ci's) is counted, and a core run with one is not equal.
+
+Controls: the adapter's arguments in another order; a handle used after its drop, a borrow after its call; the escape, the re-entry
+and the depth each with its refusal off; a side left to its reference machine; a cycle across the worlds collected, and one through
+an own handle kept until its drop; and the static ones of the check (a callee neither world defines, a type not built, an adapter
+not the signature's, a stale lowering).
