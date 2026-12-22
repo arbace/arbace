@@ -14449,7 +14449,8 @@ is on. What stays oi's: the values (the continuation's block, the stack an opaqu
 Continuation_already_resumed (by their registered names), the threads (each fiber an `oi.Thread`), the domains and the
 interpreter's lock (a coroutine switch keeps it held: no lock is given up at a switch, where oi's hand-off gives it up and
 takes it again), and a unit left to oi, whose effects would be oi's: a core fiber and an oi fiber do not see each other's
-handlers, which is sound only because such a run is refused anyway (CR11-O23 (a)). Not built: a suspended continuation
+handlers, which is sound only because such a run is refused: by the judge (CR11-O23 (a)), and under the switch by the run
+itself, which ends at that unit by name (§23.14's guard). Not built: a suspended continuation
 never resumed keeps its coroutine (oi's keeps its goroutine); releasing it when the continuation is collected
 (`runtime.AddCleanup`, §19.3's compiled route) is the compiled route's.
 
@@ -14495,6 +14496,19 @@ primitives, oi's fibers. A run that mixes compiled units and units on the evalua
 two fiber machines in one program, an effect of one unseen by the handlers of the other (as a unit left to oi, refused by
 CR11-O23 (a)); so until MC-10 and CR11-O29 meet at (b) (one lowering to `dc.*`, one route: 32.5's coroutines compiled, fx.ae
 evaluated), the switch is for runs on the evaluator alone, and a driver that links compiled units should refuse it by name.
+
+*The guard, as built (after main's a8bec7934 merged).* fx.ae's `fibersAlone` ends a run under `CORE_OCAML_FIBERS=core` that is
+not on the evaluator alone, status 125, its stderr `coreocaml: CORE_OCAML_FIBERS=core: WHAT, whose effects are oi's fibers': the
+core's fibers are for runs on the evaluator alone`, where WHAT is
+- `a program of compiled units`: compiled.ae's `Main`, before anything runs (MC-10 (a)'s programs call oi's primitives);
+- `unit NAME left to oi`: twin.ae's `compile` (oi.TwinCompile) when it leaves a unit to oi's compiler (not listed, refused by
+  the lowering or the evaluator, unread), after its `oi NAME ...` log line.
+
+A run with no `CORE_OCAML_UNITS` is not refused: the evaluator taken directly (tools/boundrun's duo calls `coreocaml.Load`, §36)
+is on the evaluator alone with no list, and a driver with neither list nor compiled units never reaches the effects' names.
+Judged by `ocaml-o24-sample`'s rows `left-to-oi` (o24's row, its unit left out of the list) and `compiled` (ocaml_o24.ae
+compiled by bin/lib/core/managed-ocaml, its run without the switch ocaml_o24.out's first), each refused by name, and each let
+through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both failing first on the merge's own builds (below).
 
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
