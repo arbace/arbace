@@ -15916,6 +15916,17 @@ zerodivide), which the line match misses; a few `shape` (a call of two values in
 match is by line alone: a program of two files whose variables share a line in both is matched by the first's line (no
 row so far differs); matching by file, line and name, and a group's specs by name, is the next step.
 
+- **typeparam/nested's cure: a generic body's local types, one per instance** (the follow-up, 2026-12-22). The
+  evaluator's tree of a generic body has no `:local-type` statement (a local type declaration is no operation of the unit's),
+  so goi's inst-tree, which makes one copy of each local named type per instance (gc's `T[A;B]`, its runtime name the
+  instance's type arguments), found none, and every instance shared the declaration's own: `T[Int]` the identity of
+  `T[int]`. The evaluator's tree now begins with the checked tree's local type declarations (`local-type-decls`, in order,
+  function literals' included; goi's builder makes each a `Nop`), so inst-tree copies them as for goi's own instances.
+  Rather than §28.11's proposed refusal: the cure makes the row equal (typeparam/nested's output goi's golden `.out`, the
+  probe). Fixture: go_generic_sample's `Local[A any]() any { type mark int; return mark(1) }`, printed `%T` for int and
+  string and compared (`main.mark[int] main.mark[string] false`); control: the compared call's `:targs ["string"]` made
+  `["int"]` (`true`); the mutant (the declarations not prepended: `true`, the sample's output differs from goi's) caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

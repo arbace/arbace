@@ -80,6 +80,12 @@ type boxed[T any] interface{ ~struct{ V T } }
 
 func Wrap[W boxed[T], T any](v T) W { return W{V: v} }
 
+// a local type of a generic body: one per instance (gc's mark[int], mark[string])
+func Local[A any]() any {
+	type mark int
+	return mark(1)
+}
+
 func main() {
 	fmt.Println(Sum([]int{1, 2, 3}), Sum([]float64{0.5, 0.25}))
 	sq := Map[int, string]
@@ -95,4 +101,5 @@ func main() {
 	c <- 7
 	fmt.Println(First(c))
 	fmt.Println(Double([]celsius{1, 5}), len(Copy(map[string]int{"a": 1, "b": 2})), Wrap[struct{ V int }](8))
+	fmt.Printf("%T %T %v\n", Local[int](), Local[string](), Local[int]() == Local[string]())
 }

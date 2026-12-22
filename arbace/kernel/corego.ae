@@ -1219,6 +1219,21 @@
           (.put gs tree g)
           g))))
 
+(defn- local-type-decls
+  "The local named types' declarations of a checked tree ({:op :local-type}), in order, inside function literals too."
+  [tree]
+  (let [out (java.util.ArrayList.) seen (IdentityHashMap.)]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (when (nil? (.put seen x true))
+                           (if (= :local-type (:op x))
+                             (.add out x)
+                             (doseq [[k v] x :when (not (#{:form :type :obj :objs :method :tparams :underlying :refs :rmap} k))] (walk v))))
+                (vector? x) (run! walk x)
+                :else nil))]
+      (walk (:body tree)))
+    (vec out)))
+
 (defn- core-instance
   "The code of generic function or method x's instance for targs (goi's build-instance, SPEC §28.9, CR11-G26 (b)): the
   evaluator's tree of the generic body, instantiated by goi's inst-tree (its type parameters substituted, the selections on
@@ -1236,6 +1251,11 @@
         (if (and (vector? g) (= ::refused (first g)))
           (do (log-once! "goi" fnm line (nth g 1) (nth g 2)) (orig x targs nm))
           (let [m (zipmap (vec (concat (e/o x :rtparams) (e/o x :tparams))) targs)
+                ;; the body's local named types declared first, as the checked tree declares them: inst-tree makes one of
+                ;; each per instance (gc's T[A;B]), which the evaluator's tree, of no :local-type, would share across
+                ;; instances (typeparam/nested; SPEC §28.11)
+                lts (local-type-decls tree)
+                g (if (seq lts) (update-in g [:body :stmts] #(into lts %)) g)
                 code (try (let [t (b/inst-tree g m targs)
                                 t (if (e/o x :method) (assoc t :recv-type (b/isubst (:type (:recv @d)) m)) t)]
                             (b/build-code t nm []))
