@@ -3,7 +3,8 @@
 {:isa :asm-amd64
  ;; FS and GS are the segments' base addresses; the other segments' are 0. DF is the string instructions' direction
  :cells [[u64 [RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15 FS GS]]
-         [flag [CF PF AF ZF SF OF DF]]]
+         [flag [CF PF AF ZF SF OF DF]]
+         [u128 [XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]]]
  :views {EAX [RAX 0 32 :zero] ECX [RCX 0 32 :zero] EDX [RDX 0 32 :zero] EBX [RBX 0 32 :zero]
          ESP [RSP 0 32 :zero] EBP [RBP 0 32 :zero] ESI [RSI 0 32 :zero] EDI [RDI 0 32 :zero]
          R8D [R8 0 32 :zero] R9D [R9 0 32 :zero] R10D [R10 0 32 :zero] R11D [R11 0 32 :zero]
@@ -146,7 +147,45 @@
                                  (set n (sub u64 n 1)) (set go (and u64 (ne u64 n 0) (again T a b))))
                           (when (ne u64 RCX 0) (sub-flags T a b (sub T a b))) (set RSI p) (set RDI q) (set RCX n))
 
-  (swapped-32 a) (or u32 (or u32 (shl u32 a 24) (shl u32 (and u32 a 0xFF00) 8)) (or u32 (and u32 (shr u32 a 8) 0xFF00) (shr u32 a 24)))}
+  (swapped-32 a) (or u32 (or u32 (shl u32 a 24) (shl u32 (and u32 a 0xFF00) 8)) (or u32 (and u32 (shr u32 a 8) 0xFF00) (shr u32 a 24)))
+
+  ;; 128 bits: a memory operand of an instruction on the whole must be aligned; the four words of a register, and four put together
+  (aligned p) (trap (ne u64 (and u64 p 15) 0) "misaligned")
+  (word a n) (cv u32 (shr u64 (if (and u32 n 2) (hi a) (lo a)) (if (and u32 n 1) 32 0)))
+  (pair h l) (or u64 (shl u64 h 32) (cv u32 l))
+  (each-word op a b) (join (pair (op (word a 3) (word b 3)) (op (word a 2) (word b 2))) (pair (op (word a 1) (word b 1)) (op (word a 0) (word b 0))))
+  (each-double op a b) (join (op (hi a) (hi b)) (op (lo a) (lo b)))
+  (low-word a w) (join (hi a) (or u64 (and u64 (lo a) 0xFFFFFFFF00000000) (cv u32 w)))
+  (padd-32 x y) (add u32 x y)
+  (psub-32 x y) (sub u32 x y)
+  (pcmpeq-32 x y) (neg u32 (eq u32 x y))
+  (pcmpgt-32 x y) (neg u32 (gt i32 x y))
+  (padd-64 x y) (add u64 x y)
+  (psub-64 x y) (sub u64 x y)
+  (pmuludq-64 x y) (mul u64 (cv u32 x) (cv u32 y))
+  (and-128 a b) (and u128 a b)
+  (andn-128 a b) (and u128 (not u128 a) b)
+  (or-128 a b) (or u128 a b)
+  (xor-128 a b) (xor u128 a b)
+  (padd-d a b) (each-word padd-32 a b)
+  (psub-d a b) (each-word psub-32 a b)
+  (pcmpeq-d a b) (each-word pcmpeq-32 a b)
+  (pcmpgt-d a b) (each-word pcmpgt-32 a b)
+  (padd-q a b) (each-double padd-64 a b)
+  (psub-q a b) (each-double psub-64 a b)
+  (pmuludq a b) (each-double pmuludq-64 a b)
+  (low-words a b) (join (pair (word b 1) (word a 1)) (pair (word b 0) (word a 0)))
+  (high-words a b) (join (pair (word b 3) (word a 3)) (pair (word b 2) (word a 2)))
+  (low-doubles a b) (join (lo b) (lo a))
+  (high-doubles a b) (join (hi b) (hi a))
+  (shuffle-words a b n) (join (pair (word b (shr u32 n 6)) (word b (shr u32 n 4))) (pair (word a (shr u32 n 2)) (word a n)))
+  (shuffle-doubles a b n) (join (if (and u32 n 2) (hi b) (lo b)) (if (and u32 n 1) (hi a) (lo a)))
+  ;; a count past the lane leaves 0, or the sign
+  (psll-32 x n) (if (gt u32 n 31) 0 (shl u32 x (if (gt u32 n 31) 0 n)))
+  (psrl-32 x n) (if (gt u32 n 31) 0 (shr u32 x (if (gt u32 n 31) 0 n)))
+  (psra-32 x n) (shr i32 x (if (gt u32 n 31) 31 n))
+  (psll-64 x n) (if (gt u32 n 63) 0 (shl u64 x (if (gt u32 n 63) 0 n)))
+  (psrl-64 x n) (if (gt u32 n 63) 0 (shr u64 x (if (gt u32 n 63) 0 n)))}
 
  :rows
  [;; ---- two operands: add, adc, sub, sbb, and, or, xor
@@ -554,9 +593,67 @@
   (row ["NOOPWr" "NOOPLr" "NOOPQr"] [_])
   (row ["NOOPW" "NOOPL" "NOOPQ" "PREFETCHT0" "PREFETCHT1" "PREFETCHT2" "PREFETCHNTA" "PREFETCHW"] [_ _ _ _ _])
   (row ["MFENCE"] [] (fence seq_cst))
+  (row ["LFENCE"] [] (fence acquire))
+  (row ["SFENCE"] [] (fence release))
   (row ["TRAP"] [] (trap 1 "an undefined instruction"))
   (row ["HLT"] [] (trap 1 "a privileged instruction"))
   (row ["SYSCALL"] [] (refuse "a system call"))
+
+  ;; ---- vector registers: moves. A load of a part clears the rest, a move of a part from a register leaves it
+  (row ["MOVAPSrr" "MOVAPSrr_REV" "MOVAPDrr" "MOVAPDrr_REV" "MOVUPSrr" "MOVUPSrr_REV" "MOVUPDrr" "MOVUPDrr_REV" "MOVDQArr" "MOVDQArr_REV"
+        "MOVDQUrr" "MOVDQUrr_REV"] [d a] (set d a))
+  (row ["MOVUPSrm" "MOVUPDrm" "MOVDQUrm"] [d base scale index disp seg] (set d (ld u128 (ea base scale index disp seg))))
+  (row ["MOVAPSrm" "MOVAPDrm" "MOVDQArm"] [d base scale index disp seg]
+       (let p (ea base scale index disp seg)) (aligned p) (set d (ld u128 p)))
+  (row ["MOVUPSmr" "MOVUPDmr" "MOVDQUmr"] [base scale index disp seg a] (st u128 (ea base scale index disp seg) a))
+  (row ["MOVAPSmr" "MOVAPDmr" "MOVDQAmr"] [base scale index disp seg a]
+       (let p (ea base scale index disp seg)) (aligned p) (st u128 p a))
+  (row ["MOVSSrr" "MOVSSrr_REV"] [d a b] (set d (low-word a (lo b))))
+  (row ["MOVSDrr" "MOVSDrr_REV"] [d a b] (set d (join (hi a) (lo b))))
+  (rows [T] {"MOVSSrm" [u32] "MOVDI2PDIrm" [u32] "MOVSDrm" [u64] "MOVQI2PQIrm" [u64] "MOV64toPQIrm" [u64]}
+        [d base scale index disp seg] (set d (wide u64 (ld T (ea base scale index disp seg)))))
+  (rows [T] {"MOVSSmr" [u32] "MOVPDI2DImr" [u32] "MOVSDmr" [u64] "MOVPQI2QImr" [u64] "MOVPQIto64mr" [u64] "MOVLPSmr" [u64] "MOVLPDmr" [u64]}
+        [base scale index disp seg a] (st T (ea base scale index disp seg) (lo a)))
+  (row ["MOVHPSmr" "MOVHPDmr"] [base scale index disp seg a] (st u64 (ea base scale index disp seg) (hi a)))
+  (row ["MOVDI2PDIrr" "MOV64toPQIrr"] [d a] (set d (wide u64 a)))
+  (row ["MOVPDI2DIrr" "MOVPQIto64rr"] [d a] (set d (lo a)))
+  (row ["MOVPQI2QIrr" "MOVZPQILo2PQIrr"] [d a] (set d (wide u64 (lo a))))
+  (row ["MOVHPSrm" "MOVHPDrm"] [d a base scale index disp seg] (set d (join (ld u64 (ea base scale index disp seg)) (lo a))))
+  (row ["MOVLPSrm" "MOVLPDrm"] [d a base scale index disp seg] (set d (join (hi a) (ld u64 (ea base scale index disp seg)))))
+  (row ["MOVHLPSrr"] [d a b] (set d (join (hi a) (hi b))))
+  (row ["MOVLHPSrr"] [d a b] (set d (join (lo b) (lo a))))
+  (row ["MOVMSKPDrr"] [d a] (set d (or u32 (shl u32 (shr u64 (hi a) 63) 1) (shr u64 (lo a) 63))))
+  (row ["MOVMSKPSrr"] [d a]
+       (set d (or u32 (or u32 (shl u32 (shr u32 (word a 3) 31) 3) (shl u32 (shr u32 (word a 2) 31) 2))
+                  (or u32 (shl u32 (shr u32 (word a 1) 31) 1) (shr u32 (word a 0) 31)))))
+
+  ;; ---- vector registers: logic, packed integers of 32 and 64 bits, shuffles. Those of 8 and 16 bits have no row
+  (rows [op] {"ANDPSrr" [and-128] "ANDPDrr" [and-128] "PANDrr" [and-128] "ANDNPSrr" [andn-128] "ANDNPDrr" [andn-128] "PANDNrr" [andn-128]
+              "ORPSrr" [or-128] "ORPDrr" [or-128] "PORrr" [or-128] "XORPSrr" [xor-128] "XORPDrr" [xor-128] "PXORrr" [xor-128]
+              "PADDDrr" [padd-d] "PSUBDrr" [psub-d] "PCMPEQDrr" [pcmpeq-d] "PCMPGTDrr" [pcmpgt-d] "PADDQrr" [padd-q] "PSUBQrr" [psub-q]
+              "PMULUDQrr" [pmuludq] "PUNPCKLDQrr" [low-words] "UNPCKLPSrr" [low-words] "PUNPCKHDQrr" [high-words]
+              "UNPCKHPSrr" [high-words] "PUNPCKLQDQrr" [low-doubles] "UNPCKLPDrr" [low-doubles] "PUNPCKHQDQrr" [high-doubles]
+              "UNPCKHPDrr" [high-doubles]}
+        [d a b] (set d (op a b)))
+  (rows [op] {"ANDPSrm" [and-128] "ANDPDrm" [and-128] "PANDrm" [and-128] "ANDNPSrm" [andn-128] "ANDNPDrm" [andn-128] "PANDNrm" [andn-128]
+              "ORPSrm" [or-128] "ORPDrm" [or-128] "PORrm" [or-128] "XORPSrm" [xor-128] "XORPDrm" [xor-128] "PXORrm" [xor-128]
+              "PADDDrm" [padd-d] "PSUBDrm" [psub-d] "PCMPEQDrm" [pcmpeq-d] "PCMPGTDrm" [pcmpgt-d] "PADDQrm" [padd-q] "PSUBQrm" [psub-q]
+              "PMULUDQrm" [pmuludq] "PUNPCKLDQrm" [low-words] "UNPCKLPSrm" [low-words] "PUNPCKHDQrm" [high-words]
+              "UNPCKHPSrm" [high-words] "PUNPCKLQDQrm" [low-doubles] "UNPCKLPDrm" [low-doubles] "PUNPCKHQDQrm" [high-doubles]
+              "UNPCKHPDrm" [high-doubles]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (op a b)))
+  (row ["PSHUFDri"] [d a n] (set d (shuffle-words a a n)))
+  (row ["PSHUFDmi"] [d base scale index disp seg n]
+       (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (set d (shuffle-words a a n)))
+  (rows [op] {"SHUFPSrri" [shuffle-words] "SHUFPDrri" [shuffle-doubles]} [d a b n] (set d (op a b n)))
+  (rows [op] {"SHUFPSrmi" [shuffle-words] "SHUFPDrmi" [shuffle-doubles]} [d a base scale index disp seg n]
+        (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (op a b n)))
+  (rows [op] {"PSLLDri" [psll-32] "PSRLDri" [psrl-32] "PSRADri" [psra-32]} [d a n]
+        (set d (join (pair (op (word a 3) n) (op (word a 2) n)) (pair (op (word a 1) n) (op (word a 0) n)))))
+  (rows [op] {"PSLLQri" [psll-64] "PSRLQri" [psrl-64]} [d a n] (set d (join (op (hi a) n) (op (lo a) n))))
+  (rows [op] {"PSLLDQri" [shl] "PSRLDQri" [shr]} [d a n]
+        (set d (if (gt u32 n 15) (wide u64 0) (op u128 a (mul u32 (and u32 n 15) 8)))))
+  (row ["LDMXCSR" "STMXCSR"] [_ _ _ _ _] (refuse "the mode and the flags of floating-point operations are not held"))
 
   ;; ---- x87: refused until where its registers are is decided (doc/core/SPEC.md §46.4)
   (row ["ABS_F" "CHS_F" "F2XM1" "FCOMPP" "FCOS" "FDECSTP" "FINCSTP" "FLDL2E" "FLDL2T" "FLDLG2" "FLDLN2" "FLDPI" "FNCLEX" "FNINIT" "FNOP"
