@@ -6,7 +6,7 @@
   statics (go/arbace/crt/mem.ae's Static and Rodata), the start, ci's natives (go/arbace/ci/{natives,builtins}.ae) as templates,
   what the program reaches, the object and the checks of the finished file.
 
-  -main build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME]
+  -main build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME] [--pc]
                           the executable of the unit UNIT (arbace.kernel.flat's text, or a node program, .nodes) into OUT, for
                           linux/amd64, or linux/arm64 (§29.5); refused, by function and operation, when what the program reaches
                           holds an operation without a template (no OUT then). The
@@ -1041,7 +1041,8 @@
                                      (let [st (atom []) ist (atom nil)
                                            r (binding [n/*steps* st n/*cuts* (atom [])] (n/emit-code (code f)))]
                                        (doseq [w @st] (refuse! f w))
-                                       {:fid f :sym (sym f) :code (:code r) :relocs (:relocs r) :traps (:traps r 0) :steps (count @st)})
+                                       {:fid f :sym (sym f) :code (:code r) :relocs (:relocs r) :traps (:traps r 0) :steps (count @st)
+                                        :pcs (when (and (:pcs r) (< (long f) (long soft-base))) (n/pc-row (code f) (str ((:names p) f)) (:pcs r)))})
                                      (catch arbace.lang.ExceptionInfo e
                                        (if-let [o (:native/op (ex-data e))]
                                          (refuse! f (str o ": " (.getMessage e)))
@@ -1240,7 +1241,7 @@
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
-    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs"} %))) more))]
+    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs" "--pc"} %))) more))]
       (println (str "arbace.kernel.native.exe: no option " o))
       (System/exit 2))
     (when-not (#{"build" "census" "census-list"} verb)
@@ -1249,6 +1250,7 @@
     (binding [*target* (case (or (second (drop-while #(not= "--isa" %) args)) "amd64")
                          "amd64" amd64 "arm64" @(requiring-resolve 'arbace.kernel.native.exe-arm64/arm64)
                          (do (println "arbace.kernel.native.exe: --isa amd64|arm64") (System/exit 2)))
+              n/*pcs* (boolean (some #{"--pc"} more))
               n/*regs-mode* (if-let [m (second (drop-while #(not= "--regs" %) more))] (n/regs-of m) n/*regs-mode*)
               *without* (or without #{})
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))
@@ -1268,6 +1270,10 @@
               (let [f (java.io.File. ^String out)]
                 (java.nio.file.Files/write (.toPath f) ^bytes (:bytes r) ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
                 (.setExecutable f true)
+                ;; core-prov-1222 (SPEC.md §38.3): OUT.pc, the operation each address of the code is of
+                (when n/*pcs*
+                  (spit (str out ".pc") ((requiring-resolve 'arbace.kernel.prov/pc-text) (slurp unit) (:name *target*)
+                                         (for [f (:fns r) :when (:pcs f)] (assoc (:pcs f) :base (+ (long text0) (long (:at f))))))))
                 (println (str "core.kernel exe: " (:reached r) " functions reached, " (reduce + (map (comp count :code) (:fns r))) " instructions, "
                               (reduce + (map :size (:fns r))) " bytes of code, " (alength ^bytes (:bytes r)) " bytes; " (ms) " ms")))
               :else
