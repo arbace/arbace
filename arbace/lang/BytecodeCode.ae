@@ -126,10 +126,12 @@
   (field ^boolean liveDone)
   ;; the method's return type char (\V when none: a lambda's), ireturn's narrowing
   (field ^:public ^:final ^char rt)
-  ;; by pc, the LineNumberTable's line (JVMS 4.7.12: the entry of the greatest start_pc not past it; 0 none), which exec
-  ;; keeps in the frame's line at each instruction, as Node.at keeps a forms' frame's: a stack trace's line of the frame
-  ;; (Rt/snapshot reads it; 0 shows as -1). Before jv-loader-1220 a class file's frame kept none (eval's :line-numbers)
-  (field ^:final ^int/1 lineTab)
+  ;; by pc, the LineNumberTable's line (JVMS 4.7.12, read as HotSpot's Method::line_number_from_bci: lineTable; 0 none),
+  ;; which exec keeps in the frame's line at each instruction, as Node.at keeps a forms' frame's: a stack trace's line of the
+  ;; frame (Rt/snapshot reads it; 0 shows as -1, so a recorded line 0 does too, where HotSpot shows 0). Before
+  ;; jv-loader-1220 a class file's frame kept none (eval's :line-numbers). Made at the method's first run (exec), not at its
+  ;; definition (main's review of java-loader-1220, L2): a method never run costs no table
+  (field ^int/1 lineTab)
 
   (constructor ^:public [this ^BytecodeClass bc ^BytecodeMember mm ^Compiler$CF$Meth meth]
     (set! (.-bc this) bc)
@@ -139,28 +141,35 @@
     (set! (.-rt this) (if (and (some? mm) (some? (.-desc mm)) (> (.indexOf (.-desc mm) ")") 0))
                           (.charAt (.-desc mm) (unchecked-inc-int (.lastIndexOf (.-desc mm) ")")))
                           \V))
-    (set! (.-sites this) (new Object/1 (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0)))
-    (set! (.-lineTab this) (BytecodeCode/lineTable mm)))
+    (set! (.-sites this) (new Object/1 (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0))))
 
+  ;; the line of each pc in one pass over the code and one over the table (main's review of java-loader-1220, L2: an entry
+  ;; filled every pc from its start_pc on, O(code x entries)), by HotSpot's rule (jdk26u method.cpp,
+  ;; Method::line_number_from_bci; L3): at a pc that is an entry's start_pc, the first such entry of the table; past it, the
+  ;; last entry (in table order) of the greatest start_pc below the pc; before every start_pc, none (0)
   (method ^:private ^:static lineTable ^int/1 [^BytecodeMember mm]
     (let [n (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0)
           t (new int/1 n)
           ls (if (some? mm) (.-lines mm) nil)]
-      (when (some? ls)
-        ;; each entry over the pcs from its start_pc on that no later start_pc of a greater or equal value claims: the
-        ;; entries in start_pc order (an entry of the same start_pc later in the table wins, as BytecodeMember.line)
-        (let [best (new int/1 n)]
+      (when (and (some? ls) (> n 0))
+        (let [last (new int/1 n)
+              at (new boolean/1 n)]
           (loop [^int i 0]
-            (when (< i n) (aset best i -1) (recur (unchecked-inc-int i))))
-          (loop [^int i 0]
-            (when (< i (alength ls))
-              (let [s0 (aget ls i)]
-                (loop [^int pc s0]
-                  (when (and (>= pc 0) (< pc n) (>= s0 (aget best pc)))
-                    (aset best pc s0)
-                    (aset t pc (aget ls (unchecked-inc-int i)))
-                    (recur (unchecked-inc-int pc)))))
-              (recur (unchecked-add-int i 2))))))
+            (when (< (unchecked-inc-int i) (alength ls))
+              (let [s0 (aget ls i)
+                    ln (aget ls (unchecked-inc-int i))]
+                (when (and (>= s0 0) (< s0 n))
+                  (when (not (aget at s0))
+                    (aset t s0 ln)
+                    (aset at s0 true))
+                  (aset last s0 ln)))
+              (recur (unchecked-add-int i 2))))
+          (loop [^int pc 0 ^int cur 0]
+            (when (< pc n)
+              (if (aget at pc)
+                  (recur (unchecked-inc-int pc) (aget last pc))
+                  (do (aset t pc cur)
+                      (recur (unchecked-inc-int pc) cur)))))))
       t))
 
   ;; ---------------------------------------------------------------------------------------------
@@ -300,7 +309,7 @@
   (method ^:private exec [this ^Compiler$CF$Frame f ^BytecodeAct a]
     (let [s (.-s a)
           r (.-r a)
-          lt lineTab
+          lt (let [x lineTab] (if (some? x) x (let [y (BytecodeCode/lineTable mm)] (set! (.-lineTab this) y) y)))
           lp (.-p f)
           lr (.-r f)
           cf (.-cf bc)
