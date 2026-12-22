@@ -281,32 +281,44 @@
     (set! (.-Res h) res)
     h))
 
-(go/method Same "Same is whether two held objects of Haskell's are one (T19): the same constructor of the heap, or a box made again of the\nsame mutable object (an IORef's). A value that holds scalars alone, or nothing, is no object: two equal ones are two.\n" ^bool [^{:tag (* Haskell)} w ^any a ^any b]
+(go/method Same "Same is whether two held objects of Haskell's are one (T19). Only what holds something mutable is an object: the same constructor\nof the heap that does, or a box made again of the same mutable object (an IORef's). Any other value is no object: two equal ones cannot\nbe told from one given twice, in Haskell or here.\n" ^bool [^{:tag (* Haskell)} w ^any a ^any b]
   (let [(values x ok) (assert (* hs/Held) a)
       (values y ok2) (assert (* hs/Held) b)]
     (and ok ok2 (hsSame (.-V x) (.-V y) 0))))
 
 (go/func hsSame ^bool [^hs/Value a ^hs/Value b ^int depth]
   (set! (values a b) (values (hs/Whnf a) (hs/Whnf b)))
-  (type-switch [x a]
-    (case [int64 uint64 float64 float32 nil]
-      (return false))
+  (when [(values x ok) (assert (* hs/Con) a)] ok
+    (let [(values y ok2) (assert (* hs/Con) b)]
+      (when (not ok2)
+        (return false))
+
+      (when (== x y)
+        (let [(values found _) (hsMutable x 256)]
+          (return found)))
+
+      (return (and (== (.-DC x) (.-DC y)) (== (len (.-F x)) 1) (< depth 8) (hsSame (aget (.-F x) 0) (aget (.-F y) 0) (+ depth 1))))))
+
+  (let [(values found _) (hsMutable a 1)]
+    (and found (== a b))))
+
+(go/func hsMutable "hsMutable is whether v is, or holds in its evaluated constructors, a mutable object, and what is left of the values it may look at.\nhsi has one type for an array, mutable or not, so none counts.\n" [^hs/Value v ^int left] :results [bool int]
+  (when (<= left 0)
+    (return false 0))
+
+  (dec! left)
+  (type-switch [x (hs/Whnf v)]
+    (case [(* hs/MutVar) (* hs/MVar) (* hs/TVar)]
+      (return true left))
     (case [(* hs/Con)]
-      (let [(values y ok) (assert (* hs/Con) b)]
-        (when (not ok)
-          (return false))
+      (range [_ f (.-F x)]
+        (let [(values found l) (hsMutable f left)]
+          (when found
+            (return true l))
 
-        (when (== x y)
-          (range [_ f (.-F x)]
-            (type-switch f
-              (case [int64 uint64 float64 float32 nil])
-              (default (return true))))
+          (set! left l)))))
 
-          (return false))
-
-        (return (and (== (.-DC x) (.-DC y)) (== (len (.-F x)) 1) (< depth 8) (hsSame (aget (.-F x) 0) (aget (.-F y) 0) (+ depth 1)))))))
-
-  (== a b))
+  (return false left))
 
 (go/method unmade "unmade frees the own handles in the carrier v, a result that never became Haskell's value (Bound.hs's leave): as the boundary\ndoes those of a call that did not return (§36.19), their home's drop not run.\n" [^{:tag (* Haskell)} w ^hs/Value v]
   (type-switch [x (hs/Whnf v)]
@@ -632,9 +644,14 @@
       (case ["result"]
         (let [xs (.items w c)
             tag (.index w (aget xs 0))]
+          (when (or (< tag 0) (> tag 1))
+            (break))
+
           (return (lit corebound/Result :Err (== tag 1) :V (.Lift w op (aget (.-A t) tag) (aget xs 1))))))
       (case ["enum"]
-        (return (conv corebound/Case (.index w c))))
+        (let [n (.index w c)]
+          (when (and (>= n 0) (< n (len (.-Names t))))
+            (return (conv corebound/Case n)))))
       (case ["fn"]
         (when (== (.-DC c) (.-abroad w))
           (return (.At (assert (* corebound/Ref) (hs/Whnf (aget (.-F c) 0))) op t)))

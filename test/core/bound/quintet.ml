@@ -43,6 +43,9 @@ external hs_opt2 : int option option -> int option option = "hs_opt2"
 external hs_unit : (unit option, unit) result -> (unit option, unit) result = "hs_unit"
 external hs_counters : int -> (counter * int) list = "hs_counters"
 external hs_counters_sum : counter list -> int = "hs_counters_sum"
+type tag
+external hs_tags : int -> tag list = "hs_tags"
+external drop_tag : tag -> unit = "drop_tag"
 
 (* another world's error in OCaml: its world, its text, the error itself (§36.5) *)
 type foreign
@@ -127,6 +130,8 @@ let () = register "ml_chips_after" (fun (g : int -> int) x -> let n = g x in [{ 
 
 (* Haskell's counters lent and had in a list *)
 let () = register "ml_counters_sum" (fun (l : (counter * int) list) -> sum (map (fun (c, k) -> hs_plus c k) l))
+let () = register "ml_tags" (fun n ->
+  try Ok (sum (map (fun t -> drop_tag t; 1) (hs_tags n))) with Foreign (_, m, _) -> Error m)
 let () = register "ml_counters" (fun n ->
   try
     let cs = map (fun (c, _) -> c) (hs_counters (if n < 0 then 0 - n else n)) in

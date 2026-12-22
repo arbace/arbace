@@ -97,6 +97,30 @@
                                   (lambda (q r) ((primitive values) ((primitive +) ((primitive *) 10 q) r) "s")))))
 (define scm_u64 (lambda (n) ((primitive +) ((primitive hs_u64) n) 1)))
 (define scm_f32 (lambda (x) x))
+;; f of each of l, in order
+(define each
+  (lambda (f l)
+    (if ((primitive null?) l) '() ((lambda (y) ((primitive cons) y (each f ((primitive cdr) l)))) (f ((primitive car) l))))))
+(define drop (lambda (c) ((primitive drop_counter) c)))
+;; Haskell's counters had in a list, lent back and dropped
+(define scm_counters
+  (lambda (n)
+    ((lambda (r)
+       (if ((primitive pair?) r) ((primitive cons) 'err ((primitive condition-message) ((primitive car) r))) ((primitive cons) 'ok r)))
+     (catch (lambda ()
+       ((lambda (cs)
+          ((lambda (s) (each drop cs) s) ((primitive hs_counters_sum) cs)))
+        (each (lambda (p) ((primitive vector-ref) p 0)) ((primitive hs_counters) n))))))))
+;; the same in a record: an option, a list of none or one; a result, a pair
+(define scm_safe
+  (lambda (n)
+    ((lambda (v)
+       ((lambda (s o)
+          (each drop ((primitive cdr) ((primitive assq) 'first v)))
+          (if ((primitive eq?) ((primitive car) o) 'ok) (drop ((primitive cdr) o)) #f)
+          s)
+        ((primitive hs_safe_sum) v) ((primitive cdr) ((primitive assq) 'other v))))
+     ((primitive hs_safe) n))))
 
 ;; what thunk raised, by its text; its value written when it raised nothing
 (define said

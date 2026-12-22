@@ -26203,7 +26203,7 @@ exactly or not at all, forced by the Haskell thread that sends it before the cro
 | `char` | `Char` | a surrogate the trap | itself (no other world's lift gives a surrogate) |
 | `(option T)` | `Maybe a` | a list of none or one | the same, so `Just Nothing` is some none |
 | `(result T E)` | `Either e a` | `Right` ok, `Left` err | the same |
-| `(enum [...])` | a data type of the side's whose constructors hold nothing | the constructor's index | the constructor |
+| `(enum [...])` | a data type of the side's whose constructors hold nothing | the constructor's index, in range | the constructor |
 | `(record [...])` | a data type of the side's of one constructor, its fields named | every field, in order | the same |
 | `(tuple [])` | `()` | nothing | `()` |
 | several results | a tuple, `IO (a, b)` | by position | a tuple |
@@ -26238,8 +26238,13 @@ Haskell's own.
   on any exception the own handles in the carrier are freed as the boundary frees a failed call's: the cell freed, the home's drop not
   run (CR8-T10 (a)). This holds for a handle at a result's top as well.
 - *One object twice* (CR8-T19). The table holds a Haskell object in a holder made anew at each crossing (`hs.Held`), so equality of what the
-  table holds would never find one object given twice. The world says what is one object (`corebound.Identity`): the same constructor of
-  the heap that holds anything but scalars, or a box made again of the same mutable object (an `IORef`'s).
+  table holds would never find one object given twice. The world says what is one object (`corebound.Identity`), and only what
+  holds something mutable (an `IORef`, an `MVar`, a `TVar`) is one: the same constructor of the heap that holds it, or a box made again of the same mutable object, through any
+  boxes of one field. Two values of two fields over one `IORef` are two objects. An immutable value is none, whatever it shares: Haskell cannot tell
+  `[Give t, Give t]` from two equal values made apart, and GHC may turn either into the other, so a refusal would hang on the optimizer. So a `data Fd = Fd !Int` given twice
+  crosses twice and is dropped twice, where OCaml's world, which compares the objects themselves, traps two equal ints. Of the two errors a missed double is
+  the lesser: the drop is the side's own code, while a refusal of a right program has no cure. A resource over a bare array, or a closure over an `IORef`, is not seen
+  either (hsi has one type for an array, mutable or not).
 
 **C** takes and gives a `u64` too, as an import's and as an export's type, for every managed world: the flat adapters carry it as the
 int64 of its bits, which `Join.Do` and the exports convert (before, a managed world's `u64` ended in a Go type error there). An
@@ -26318,6 +26323,13 @@ everywhere.
   an exception between a call's return and the program's own binding of the value (CR8-H17's last line); duo, trio and quartet run again
   over the changed `managed.ae` and OCaml world.
 - **Not built**: an `f32` or a `char` at C; a variant whose cases hold values (no interface type); (CR8-H18)'s list.
+
+**The review's round** (2026-12-22, a non-author's on arm64, where `quintet` passes in both runs): no wrong value found.
+- What is one object (CR8-T19) was too wide: two values `Tag shared` over one immutable list were refused as one. Now as §36.28 says, with `ml_tags`'s six
+  cases as rows; three mutants of the old test had passed every row, so `one-object` compares twelve pairs.
+- Haskell's enum lift had no range check, which the other worlds' have. It and a result's tag have one now, and `carrier-shape` holds them, a tuple's length, and OCaml's unit,
+  which is 0 only: none can be reached from a program, since the edge makes every carrier (near-equivalent mutants before).
+- `quintet-tuple-five`; Haskell's counters in a list, and in a record's option and result, given to Scheme and Python, lent back and dropped.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 

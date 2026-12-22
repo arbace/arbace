@@ -43,6 +43,11 @@ data Crate = Crate { color :: Color, one :: Maybe (Own "chip"), more :: [(Own "c
 instance Edge Crate
 data Loan = Loan { some :: Maybe (Borrow "chip"), rest :: [Borrow "chip"], final :: Either String (Borrow "chip") } deriving Generic
 instance Edge Loan
+-- | Handles of Haskell's own counters in an option and a result, in a record; the same lent.
+data Safe = Safe { sFirst :: Maybe (Give "counter"), sOther :: Either String (Give "counter") } deriving Generic
+instance Edge Safe where named = map toLower . drop 1
+data Shown = Shown { hFirst :: Maybe (Lend "counter"), hOther :: Either String (Lend "counter") } deriving Generic
+instance Edge Shown where named = map toLower . drop 1
 
 -- the imports, each at its Haskell type: held to the signature as the world starts
 foreign import prim "bound.scm_show" scm_show# :: Prim
@@ -336,6 +341,21 @@ ml_counters = imported ml_counters#
 foreign import prim "bound.js_counters" js_counters# :: Prim
 js_counters :: Int -> IO (Either String Int)
 js_counters = imported js_counters#
+foreign import prim "bound.scm_counters" scm_counters# :: Prim
+scm_counters :: Int -> IO (Either String Int)
+scm_counters = imported scm_counters#
+foreign import prim "bound.py_counters" py_counters# :: Prim
+py_counters :: Int -> IO (Either String Int)
+py_counters = imported py_counters#
+foreign import prim "bound.scm_safe" scm_safe# :: Prim
+scm_safe :: Int -> IO Int
+scm_safe = imported scm_safe#
+foreign import prim "bound.py_safe" py_safe# :: Prim
+py_safe :: Int -> IO Int
+py_safe = imported py_safe#
+foreign import prim "bound.ml_tags" ml_tags# :: Prim
+ml_tags :: Int -> IO (Either String Int)
+ml_tags = imported ml_tags#
 foreign import prim "bound.c_u64" c_u64# :: Prim
 c_u64 :: Word64 -> Int -> IO Word64
 c_u64 = imported c_u64#
@@ -383,6 +403,20 @@ hs_counters = exported ((\n -> if n == 0
   then do { r <- newIORef 1; pure [(Give r, 1), (Give r, 2)] }
   else mapM (\k -> do { r <- newIORef k; pure (Give r, if k == 3 then 2 ^ (62 :: Int) else k) }) [1 .. n]) :: Int -> IO [(Give "counter", Int)])
 hs_counters_sum = exported ((fmap sum . mapM (readIORef . counter)) :: [Lend "counter"] -> IO Int)
+-- a counter of n and one of n + 1; none for 0
+hs_safe = exported ((\n -> if n == 0 then pure (Safe Nothing (Left "empty"))
+  else do { r <- newIORef n; s <- newIORef (n + 1); pure (Safe (Just (Give r)) (Right (Give s))) }) :: Int -> IO Safe)
+hs_safe_sum = exported ((\s -> (+) <$> maybe (pure 0) (readIORef . counter) (hFirst s) <*> either (pure . length) (readIORef . counter) (hOther s)) :: Shown -> IO Int)
+-- a resource whose objects are a data type's values, some over something mutable; two of them by n: apart over one list, one value
+-- twice, apart over one IORef alone, one value over an IORef twice, apart over one IORef and a number, one number's twice
+data Tag = Tag [Int] | Cell (IORef Int) | Pair (IORef Int) Int | Fd !Int
+type instance Obj "tag" = Tag
+hs_tags = exported ((\n -> do
+  r <- newIORef n
+  let { shared = [1, 2]; t = Tag shared; p = Pair r 1; f = Fd 5 }
+  pure (map Give (case n of { 0 -> [Tag shared, Tag shared]; 1 -> [t, t]; 2 -> [Cell r, Cell r]; 3 -> [p, p]; 4 -> [Pair r 1, Pair r 2]; _ -> [f, f] }))) :: Int -> IO [Give "tag"])
+hs_tag_free = exported ((\(Lend t) -> scm_show (case t of
+  { Tag l -> "tag " ++ show l; Cell _ -> "cell"; Pair _ k -> "pair " ++ show k; Fd k -> "fd " ++ show k } ++ " freed")) :: Lend "tag" -> IO ())
 
 mix :: Mix -> IO Mix
 mix v = pure Mix
@@ -604,6 +638,13 @@ rows = do
   row (scm_call_kept 5)
   -- and one nobody can: the call's error
   row (scm_said (\_ -> newEmptyMVar >>= takeMVar) 1)
+  -- Haskell's counters given in a list, and in a record's option and result, to Scheme and Python: had, lent back, dropped; one twice
+  mapM_ (row . scm_counters) [2, 0]
+  mapM_ (row . py_counters) [2, 0]
+  mapM_ (row . scm_safe) [1, 0]
+  mapM_ (row . py_safe) [1, 0]
+  -- what is one object of Haskell's
+  mapM_ (row . ml_tags) [0 .. 5]
   putStrLn "Haskell's own stdout, flushed at the program's end"
 
 -- a thread that waits for the closure Scheme keeps, which nothing of Haskell's holds: hsi's collector learns of it, and so that the

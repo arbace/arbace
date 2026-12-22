@@ -359,15 +359,51 @@ func (q *quintet) controls() bool {
 	r := caught(func() { q.hs.Lift("boundrun", s64, &hs.Thunk{L: &hs.Lambda{Name: "a control's"}}) })
 	_, internal := r.(*corebound.Internal)
 	row("not-forced", internal, fmt.Sprintf("a value not evaluated given to a lift: %v", r))
-	// one object of Haskell's or two (T19): a mutable one is itself in a box made again; the constructors of a scalar, of nothing, are
-	// shared as the compiler likes and are no object
+	// one object of Haskell's or two (T19): what holds something mutable is itself, in a box made again too, through two boxes too; two
+	// values of two fields over one mutable object are two; an immutable value is no object, whatever it shares
 	c1, _ := q.callHs("hs_new", 1)
 	c2, _ := q.callHs("hs_new", 1)
 	box := hs.Whnf(c1.(*hs.Held).V).(*hs.Con)
+	of := func(f ...hs.Value) *hs.Con { return &hs.Con{DC: box.DC, F: f} }
 	same := func(x, y hs.Value) bool { return q.hs.Same(&hs.Held{V: x}, &hs.Held{V: y}) }
-	five, none := &hs.Con{DC: box.DC, F: []hs.Value{int64(5)}}, &hs.Con{DC: box.DC}
-	row("one-object", same(box, box) && same(box, &hs.Con{DC: box.DC, F: box.F}) && !same(box, c2.(*hs.Held).V) && !same(five, five) && !same(none, none),
-		"a counter and its box made again one, two counters two, a scalar's or an empty constructor none")
+	five, pair, loop, loop2 := of(int64(5)), of(box, int64(5)), of(int64(0)), of(int64(0))
+	loop.F[0], loop2.F[0] = loop, loop2
+	var bad []string
+	for _, c := range []struct {
+		what string
+		one  bool
+		x, y hs.Value
+	}{{"itself", true, box, box}, {"its box again", true, box, of(box.F...)}, {"through two boxes", true, of(box), of(of(box.F...))},
+		{"a pair with it", true, pair, pair}, {"two counters", false, box, c2.(*hs.Held).V}, {"two pairs with it", false, pair, of(box, int64(6))},
+		{"a number's", false, five, five}, {"a double's", false, of(2.5), of(2.5)}, {"an empty one", false, of(), of()},
+		{"a shared field's", false, of(five), of(five)}, {"one that holds itself", false, loop, loop}, {"two that do", false, loop, loop2}} {
+		if same(c.x, c.y) != c.one {
+			bad = append(bad, c.what)
+		}
+	}
+	row("one-object", bad == nil, fmt.Sprintf("a counter one through its boxes made again, two of anything else; wrong: %q", bad))
+	// carriers that the edge never makes, each refused by the lift: an enum's index out of its range, a result's third tag, a tuple of
+	// another length; and OCaml's int that is no unit
+	num := func(n int64) any { return q.hs.Lower("boundrun", s64, n) }
+	list := func(n ...any) any { return q.hs.Lower("boundrun", &corebound.Itype{K: "list", Text: "(list s64)", A: []*corebound.Itype{s64}}, n) }
+	two := []*corebound.Itype{s64, s64}
+	enum := &corebound.Itype{K: "enum", Text: "(enum [a b])", Names: []string{"a", "b"}}
+	bad = nil
+	for _, c := range []struct {
+		what string
+		w    corebound.Managed
+		t    *corebound.Itype
+		v    any
+	}{{"enum 2", q.hs, enum, num(2)}, {"enum -1", q.hs, enum, num(-1)}, {"result 2", q.hs, &corebound.Itype{K: "result", Text: "(result s64 s64)", A: two}, list(int64(2), int64(0))},
+		{"tuple of 1", q.hs, &corebound.Itype{K: "tuple", Text: "(tuple [s64 s64])", A: two}, list(int64(1))},
+		{"tuple of 3", q.hs, &corebound.Itype{K: "tuple", Text: "(tuple [s64 s64])", A: two}, list(int64(1), int64(2), int64(3))},
+		{"OCaml's unit 1", q.o, &corebound.Itype{K: "tuple", Text: "(tuple [])"}, 1}} {
+		r := caught(func() { c.w.Lift("boundrun", c.t, c.v) })
+		if r == nil || !strings.Contains(fmt.Sprint(r), " is no "+c.t.Text) {
+			bad = append(bad, fmt.Sprintf("%s: %v", c.what, r))
+		}
+	}
+	row("carrier-shape", bad == nil, fmt.Sprintf("an index out of an enum's range, a tag, a length, an int for a unit: refused; not: %q", bad))
 	// what another world holds and lets go: a resource of Haskell's by its object, a function by its reference
 	q.callHs("hs_new", 1) // the export's own root, before the count
 	live := q.m.HeldLive()
