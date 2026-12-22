@@ -5863,7 +5863,7 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    (thresholds max / 2, the least normal, epsilon, max / 2 * epsilon: f64's and x87's bits), the quotient's recovery
    (G.5.2.2); a product or a quotient of constants the checker's MPC-rounded parts (`:cv`, `cplx-folded`) where it has both
    and no operand has an effect. Integer parts keep icarith's formulas and `cplx-idiv`. Fixtures: c2r-complex.c (its `1/0`
-   now `inf -nan`; new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
+   now `inf nan`, a double's NaN printed without its sign since (8); new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
    c2r-sample's list (52 rows of gcc's bits, status 0 when all hold). Controls `cx-real-complex` (a real operand complex with
    0i), `cx-recover` (no recovery), `cx-div-textbook` (no Smith, no scaling: complex-bits-run.c) and `cx-fold-run` (constants
    at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r):
@@ -5905,6 +5905,27 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    `not-yet` row as it takes a refused one (a decision of the round, not ruled: a fault that stops a fixture at a rung is
    seen as a refusal is). c2r-ldouble-fold-local.c's `-nan + nan` lines see f80-fold at run time (the fold's ra-first
    NaN against x87's positive of equal ones).
+8. **The second fix round** (the non-author re-check of e2361a239, 2026-12-22, its findings 2-4 and its mutants; gcc 15.2
+   at -O0, the re-check's programs r1-r7):
+   (a) *An unsupported encoding to double or float* (finding 2): f80_narrow gives the default NaN's narrowing for an
+   `f80_unsup` operand (crt's qun), no longer a number, an infinity or a payload. c2r-ldouble-conv.c gains a double and a
+   float column (`d`, `f`) and a pseudo-NaN with a payload; control `f80-narrow-num`.
+   (b) *A pseudo-denormal* (finding 3): f80_cmp reads a biased exponent 0 with the integer bit set as 1, so it equals the
+   least normal of its value, as x87 compares them. Fixture c2r-ldouble-nanmat.c (the re-check's r1-nanmat.c on 13 of its
+   25 encodings: 169 lines, each line gcc's); controls `f80-cmp-pden`, and the re-check's f80_prop mutants
+   `f80-prop-small`, `f80-prop-quiet`, `f80-prop-pseudo`.
+   (c) *A double's or a float's NaN at rustc -O* (finding 4; a decision of the round, not ruled): Rust promises no sign
+   for a NaN that f64 or f32 arithmetic makes, and LLVM folds `inf * 0` to a positive NaN where x86 makes a negative one,
+   so the oracle step's -O build printed another sign on c2r-complex-annexg.c's `z*(cx)2` and c2r-complex.c's `1/0`. The
+   fixtures print such a NaN without its sign (c2r-complex-annexg.c's show and showf, c2r-complex.c's nosign); a long
+   double's NaN, c2r_rt's software, keeps its sign. The alternative, an explicit sign in the printed Rust (each f64 and
+   f32 operation that may make a NaN through a c2r_rt function giving x86's default NaN), was not taken: every program's
+   floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN.
+   (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
+   the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
+   `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
+   operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
+   rule's integer test never decides.
 
 ## 16. CR6: the binary encoding and keys per unit
 
