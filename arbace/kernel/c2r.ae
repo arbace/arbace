@@ -865,6 +865,10 @@
 (def ^:dynamic *cblock* nil) ; the enclosing C block's compound literal objects: an atom of [:let D] markers (compound-lit)
 (def ^:dynamic *expr* false) ; block-stmts over an expression's region, no C block of its own
 
+;; the operands that take a place (a statement expression's value, a value's member: §15.3)
+(def ^:private place-cons #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
+                            ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]})
+
 (defn- take-val [v]
   (let [x (get @*env* v)]
     (when (nil? x) (machine! :shape (str "a value not pending: " v)))
@@ -879,7 +883,7 @@
 
 (defn- entry-of [op] (get-in (attrs op) [:c.res :entry]))
 
-(declare block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
+(declare read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
 (defn- addr-form
@@ -996,7 +1000,11 @@
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
                        (cond-> (dissoc (assoc v :p (list '. (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
-                       (cond-> {:p (list '. (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))))
+                       (let [m (cond-> {:p (list '. (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
+                         ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
+                         (if (some place-cons (get *cons* (first (results op))))
+                           m
+                           (read-place m)))))
     "place.arrow" (let [[v] args
                         ;; a chain p->a->b (cstruct's one operation, its members' names its data in order: pr41750): each
                         ;; member but the last read through its pointer, a pointer itself
@@ -1030,8 +1038,21 @@
       ;; its place kept for va_start, va_copy and va_arg
       (va-t? t) (assoc :vaplace p))))
 
-(defn- block-expr "Statements then a value: one Rust block expression." [stmts v]
-  (if (empty? stmts) v (assoc v :e (apply list 'do (concat stmts [(:e v)])) :c nil :fx true)))
+(defn- block-expr
+  "Statements then a value: one Rust block expression. A constant value suffixed: the block no constant, a method's receiver
+  (`{ if n != 0 { return 5 } 3i32 }.wrapping_add(1)`) needs its type (an unsuffixed literal's method is rustc's E0689)."
+  [stmts v]
+  (cond
+    (empty? stmts) v
+    ;; a place kept for its consumers (a statement expression's value loaded): the block reads it, a value as a place (`{ ..;
+    ;; *p }`), its statements kept (a load read the place alone); its value unused, the statements alone (20000703-1)
+    (and (:p v) (nil? (:e v)))
+    (let [r (read-place v)]
+      {:p (apply list 'do (concat stmts [(:e r)])) :e (apply list 'do (concat stmts [nil])) :t (:t v) :r (place-r v) :fx true
+       :rvalue true})
+    :else
+    (let [e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
+      (assoc v :e (apply list 'do (concat stmts [e])) :c nil :fx true))))
 
 (defn- mark-mut! [p]
   (when (:rvalue p) (machine! :shape "a store to a value's member"))
@@ -1764,9 +1785,12 @@
                           (let [[s v] (value-of-region (last rs))
                                 ;; its value a place (`({ int v = ..; v; })`) taken as a value (an operand of no place, `t +=
                                 ;; ({..})`: cstruct loads it nowhere): read
-                                pl #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
-                                     ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]}
-                                v (if (and (:p v) (not (contains? v :e)) (not (every? pl (get *cons* (first (results op))))))
+                                pl place-cons
+                                cs (get *cons* (first (results op)))
+                                ;; a member of it after statements (`({ struct large t; t.x = 2; t; }).x`, 20020320-1): read,
+                                ;; the member the block's (`{ ..; t }.x`), a value's
+                                v (if (and (:p v) (not (contains? v :e))
+                                           (or (not (every? pl cs)) (and (seq (into stmts s)) (seq cs) (every? #{["place.member" 0]} cs))))
                                     (read-place v) v)]
                             (block-expr (into stmts s) v))
                           {:stmts (into stmts (effect-region (last rs))) :void true}))
@@ -1849,11 +1873,12 @@
        (when-let [e (get @(:externs *p*) (str (first (second s))))] (:noreturn e))))
 
 (defn- loop-continues?
-  "Whether a loop's body (its ops) holds a continue of this loop."
+  "Whether a loop's body (its ops) holds a continue of this loop: a nested loop's body continues that loop, its init,
+  condition and step (a statement expression's continue there, gcc's rule) the enclosing one."
   [ops]
   (boolean (some (fn [o] (or (= "scf.continue" (oname o))
-                             (and (not= "scf.for" (oname o))
-                                  (some #(loop-continues? (region-ops %)) (regions o)))))
+                             (some #(loop-continues? (region-ops %))
+                                   (cond-> (regions o) (= "scf.for" (oname o)) butlast))))
                  ops)))
 
 (defn- seq-stmts [forms] (vec (remove nil? forms)))
@@ -2463,7 +2488,8 @@
   "The [:let D] markers made let forms (mutability known once the whole function is translated)."
   [x]
   (cond
-    (and (vector? x) (= :let (first x))) (let-form (second x))
+    ;; its initializer finished too: a statement expression's block (`struct S s = ({ struct S t = ..; t; })`) holds markers
+    (and (vector? x) (= :let (first x))) (let-form (update (second x) :init finish-lets))
     (seq? x) (apply list (map finish-lets (remove gone? x)))
     (vector? x) (mapv finish-lets (remove gone? x))
     :else x))

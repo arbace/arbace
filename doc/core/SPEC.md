@@ -2042,13 +2042,28 @@ no hoisting into statements as Go needs.
   - *Not printed.* A goto to a label of an enclosing function (GNU's nonlocal goto from a nested function, pr51447's `bar`: a
     jump out of a frame, as longjmp's) and a case inside a statement expression are not yet. A nested function's labels and
     gotos are its own, not its enclosing function's states.
-  - *ci and jumps out of statement expressions.* ci's run, the judge's reference, drops a jump out of a statement expression:
-    `return`, `continue` and `goto` there go on with the statement expression's slot, its stale value (round 9's finding, on
-    ci's own: `1 + ({ if (n < 0) return -100; n * 2; })` gives 1 for n = -1). The fixture's such jumps are never taken at
-    run time; a program that takes one is ci's divergence from gcc, not c2r's.
+  - *ci and jumps out of statement expressions.* Until queue 680 ci's run, the judge's reference, dropped a jump out of a
+    statement expression: `return`, `continue` and `goto` there went on with the statement expression's slot, its stale value
+    (round 9's finding, on ci's own: `1 + ({ if (n < 0) return -100; n * 2; })` gave 1 for n = -1), and the fixture's such
+    jumps were never taken (670-D40 (a)). Since 680 (its fixture test/c/run/stmt-expr-jumps.c) ci takes them at eval and AOT,
+    and the fixture takes each, as well as not: a `return`, `break`, `continue` and `goto` out of a statement expression in
+    D functions (`into`, `cross`) and in ones printed structured (`sx`, `sxr`), and a `continue` and a `break` in an inner
+    loop's condition, the outer loop's (`sxc`). Taking them found four faults of c2r's printing, all fixed: a loop whose
+    only `continue` stands in an inner loop's condition or step printed `break 'cN` with no block `'cN` (`loop-continues?`
+    skipped a nested `for` whole, its body alone the inner loop's); a statement expression with a declaration inside, as a
+    declaration's initializer, left its declaration's marker unprinted (`finish-lets` did not finish a `let`'s initializer);
+    a statement expression's constant value as a method's receiver was an unsuffixed literal (`{ ..; 3 }.wrapping_add(1)`,
+    rustc's E0689), now suffixed (`3i32`), as `typed-lit` suffixes a constant receiver (`sxk`, `sxm`); a struct's member of a
+    statement expression with statements (`({ struct large t; t.x = 2; t; }).x`, 20020320-1) printed the block's statements
+    and no value (`{ ..; t.x = 2; }`): the place is read, the member the block's (`{ ..; t }.x`), and a value's member that
+    no place operation consumes is read where it stands (`sxp`). Fixture test/core/kernel/c2r-sxj.c (the user's sxj-1 (b))
+    is ci's own test/c/run/stmt-expr-jumps.c less its long double and setjmp rows (c2r refuses both, which would refuse the
+    whole program), 69 rows of 34 functions, and six functions of K2's for the faults its rows do not reach (a declaration
+    inside an initializer's statement expression, a literal receiver in a let, a struct's member of one, a static's, an
+    unused place value: 20000703-1); each of the four fixes undone, it fails.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
-    device, a computed goto through a static table and a local compared, jumps out of a statement expression, and crossing
-    regions. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
+    device, a computed goto through a static table and a local compared, jumps out of a statement expression taken and not,
+    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
 - **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
   passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
   whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
