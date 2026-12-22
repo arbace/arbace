@@ -58,6 +58,8 @@
 
 (def ^:private module-kinds {"module" 3 "definition" 3 "assert_trap_module" 2 "assert_uninstantiable" 2 "assert_unlinkable" 2})
 
+(defn- halves "The bytes' hex (32 digits) as its two halves'." [^String h] [(subs h 0 16) (subs h 16)])
+
 (defn walk
   "A plan's lines in order, its modules lowered: {:rows [ROW ...] :frags [FRAGMENT ...] :mods [[ID LOWERED] ...]}, ROW {:id K :kind
   KIND :thunk SYM :args [LONG ...] :types [VT ...] :expect [TOKEN ...] :msg M}, or with :refused CLASS :why WHY."
@@ -75,10 +77,10 @@
                              (:refused m) (select-keys m [:refused :why])))
         inst (fn [i] (if (= i "-") (:last @st) (get-in @st [:insts i])))
         arg (fn [^String t] (let [[ty v] (str/split t #":" 2)]
-                              (case ty ("i32" "f32") (Long/parseLong v 16) ("i64" "f64") (Long/parseUnsignedLong v 16) "null" 0
-                                    "extern" (inc (Long/parseLong v)) nil)))
+                              (case ty ("i32" "f32") [(Long/parseLong v 16)] ("i64" "f64") [(Long/parseUnsignedLong v 16)] "null" [0]
+                                    "extern" [(inc (Long/parseLong v))] "v128" (mapv #(Long/reverseBytes (Long/parseUnsignedLong % 16)) (halves v)) [nil])))
         action (fn [[kind i nh args]]
-                 (let [m (inst i) n (unhex nh) as (mapv arg (remove str/blank? (str/split args #" ")))]
+                 (let [m (inst i) n (unhex nh) as (vec (mapcat arg (remove str/blank? (str/split args #" "))))]
                    (or (no-mod m)
                        (if-let [[s [ps rs]] (get (:thunks m) n)]
                          (if (some nil? as) {:refused :argument :why args} {:thunk s :args as :types rs})
@@ -182,6 +184,19 @@
       "ref" (if (= v "null") (zero? w) (not (zero? w)))
       false)))
 
+(defn- words-of "How many words a token's value is: a v128 is two." ^long [^String tok] (if (re-find #"^(either:)?v128:" tok) 2 1))
+(defn matches-all?
+  "matches? over a value's words: a v128's lanes each by itself, the lanes a token names no shape for by their bytes."
+  [^String tok hexes]
+  (let [[ty v] (str/split tok #":" 2)]
+    (cond
+      (= 1 (count hexes)) (matches? tok (first hexes))
+      (= ty "either") (boolean (some #(matches-all? % hexes) (str/split v #"\|")))
+      (str/includes? v ":") (let [[shape ls] (str/split v #":" 2) w (if (str/ends-with? shape "x4") 8 16) sty (subs shape 0 3)
+                                  got (for [^String h hexes i (range (quot 16 w) 0 -1)] (subs h (* w (dec (long i))) (* w (long i))))]
+                              (every? true? (map (fn [l g] (matches? (str sty ":" l) g)) (str/split ls #",") got)))
+      :else (= (mapv #(Long/reverseBytes (Long/parseUnsignedLong % 16)) (halves v)) (mapv #(Long/parseUnsignedLong % 16) hexes)))))
+
 (defn judge-rows
   "The script's rows judged by the program's lines: [[ID RESULT WHY] ...], a trap's message a msg/ row of its own, as wai's."
   [rows lines]
@@ -202,9 +217,10 @@
                     got [[t :fail (str "trapped: " got)]]
                     ;; it ran, as wai's row records; its results, when it has some, no expected value judges: a class of their own
                     (nil? expect) (if (seq vs) [[t :unjudged (str "no expected value for " (str/join " " vs))]] [[t :pass ""]])
-                    (not= (count expect) (count vs)) [[t :fail (str (count vs) " results, not " (count expect))]]
-                    :else (if-let [[e g] (first (remove (fn [[e g]] (matches? e g)) (map vector expect vs)))]
-                            [[t :fail (str "got " g ", not " e)]] [[t :pass ""]]))]
+                    (not= (reduce + (map words-of expect)) (count vs)) [[t :fail (str (count vs) " result words, not " (reduce + (map words-of expect)))]]
+                    :else (let [got (loop [es (seq expect) vs vs out []] (if es (let [k (words-of (first es))] (recur (next es) (drop k vs) (conj out (vec (take k vs))))) out))]
+                            (if-let [[e g] (first (remove (fn [[e g]] (matches-all? e g)) (map vector expect got)))]
+                              [[t :fail (str "got " (str/join " " g) ", not " e)]] [[t :pass ""]])))]
             (recur (next rs) (next ls) (into out r))))))))
 
 (defn- record-rows
