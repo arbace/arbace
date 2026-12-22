@@ -11721,7 +11721,8 @@ boundary's own, and every adapter has them.
   lifted for the managed world, its procedure called, the result lowered.
 - **The adapter unit** (`(core/unit {:source {:crop :bound :adapters NAME}})`) is generated, committed beside the boundary unit
   and checked byte for byte; the Go forms are generated from its operations, one template an operation (as §12.1's bodies, a
-  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte.
+  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte (a unit with a machine's side
+  into `go/arbace/coreunits/units.ae` since §20.13).
 - **Keyed by the declaration's unit.** An import's `:decl` names the flat function's declaration unit, `[:fn NAME]` (the
   `core.func` command, §16.8), and `:decl-key` records its by-name key. The checker splits the flat world's program into its
   units (`arbace.kernel.units/split`), computes each named declaration's by-name key, and refuses an import whose key moved
@@ -12319,6 +12320,24 @@ cross`), the steps keyed on `go/arbace/scm` and the essential gate; the merge wi
 
 **For the user**: CR8-M2 (a)'s extents left up to the export (M1, carried as recommended); CR8-M7 (c), an independent gcc + Chez
 reference in the oracle tier.
+
+### 20.13 The core's packages without the crops' machines (core-imports-1222)
+
+pyi's executable links `corebound` and `coreflat` (`_bz2`, §20.11), and by 2026-12-22 the two had come to import Scheme's machine
+(the adapters of the test programs, generated beside bzip2's) and the decoders of arm64 and amd64 (the checks of native images):
+`bin/pyi`'s AOT module and the program's own copy of the packages no longer compiled. What each imports now is a rule:
+
+- **`corebound`** imports `ci`, `crt` and `coreflat`. The generated forms go by what a unit's sides are: C and Go themselves alone
+  (bzip2) stay in `corebound/adapters.ae`; a unit with a machine's side (mixed, cross, duo, trio, quartet) goes, with its adapters,
+  to the package `coreunits` (`units.ae`), which calls `corebound` by its exported names. An adapter that both need is in both.
+  `bin/core-kernel bound` holds the first file's imports to `ci`.
+- **`coreflat`** imports `ci` and `crt`. The checks (`check_a64.ae`, `check_x86.ae`) are the package `corecheck`, whose `init` sets
+  `coreflat.CheckA64` and `CheckX86`. A program that does not link it refuses every native function (`check: no check of native
+  images is linked`), and the evaluator runs it: the control `entry-unlinked` of `native-sample --only entry` (`flatrun
+  --native-unlinked`).
+- **`test/gate/go-packages-test.bash`** (3 s, no Go): the 19 lists of packages that scripts of `bin/` and `arbace.j2g.main` print or
+  copy into a module are closed under the forms' `:imports`; a list that moved, or a script that prints a package and is no row,
+  fails by name. On main at 6db375b59 it names the three missing packages in five lists.
 
 ## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705; phase 4, queue 733)
 
