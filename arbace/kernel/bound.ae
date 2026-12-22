@@ -22,6 +22,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as kc]
             [arbace.kernel.enc :as enc]
+            [arbace.kernel.haskell :as khs]
             [arbace.kernel.ocaml :as ocaml]
             [arbace.kernel.js :as kjs]
             [arbace.js.dialect :as jd]
@@ -38,7 +39,8 @@
    {:name "cross" :file "test/core/bound/cross.core"}
    {:name "duo" :file "test/core/bound/duo.core"}
    {:name "trio" :file "test/core/bound/trio.core"}
-   {:name "quartet" :file "test/core/bound/quartet.core"}])
+   {:name "quartet" :file "test/core/bound/quartet.core"}
+   {:name "quintet" :file "test/core/bound/quintet.core"}])
 
 (def adapters-file "go/arbace/corebound/adapters.ae")
 
@@ -337,6 +339,21 @@
         :when p]
     (str "bound.world " nm ": " p)))
 
+(defn- haskell-problems
+  "The problems of boundary b's Haskell sides (side-defs' metadata, §36.25): an import used that the program does not make for it, a
+  module of the program's own that is none of :modules, a source changed since its STG was dumped (CR8-H12: no GHC here)."
+  [b defs]
+  (for [w (:worlds b) :when (= :haskell (:crop w))
+        :let [nm (:sym_name w)
+              {:keys [imports modules stale]} (meta (get defs nm))
+              ims (filter #(= nm (:from %)) (:imports b))
+              known (into #{} (concat (map :sym_name ims)
+                                      (for [im ims t (nth (:sig im) 2) :when (and (seq? t) (= 'own (first t)))] (str "drop_" (second t)))))]
+        p (concat (for [n (sort imports) :when (not (contains? known n))] (str "uses the import " n ", which the program does not make for it"))
+                  (for [m (sort modules) :when (not (some #{m} (:modules w)))] (str "uses its module " m ", none of :modules"))
+                  (for [f stale] (str f " is not the source its STG was dumped from: bin/core-kernel bound-hs")))]
+    (str "bound.world " nm ": " p)))
+
 (defn boundary-problems
   "A boundary unit's problems (parse's declarations b) against its flat world's units wus (by name) and what its managed worlds'
   sides define (defs, side-defs'): [STRING ...]."
@@ -359,6 +376,7 @@
                        (one "bound.resource" r (lock-problems orders (:locks r)))))
                    (filter #(flat-world? (get worlds (:world %))) (:resources b)))
            (python-import-problems b defs)
+           (haskell-problems b defs)
            (mapcat (fn [im] (one "bound.import" im (managed-import-problems worlds res orders defs im)))
                    (filter #(managed-import? worlds %) (:imports b)))
            (mapcat (fn [im]
@@ -935,8 +953,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a program: its units, its flat world, its generated texts
 
-(defn- side-dump "World w's :dump's text, nil without one." [root w]
-  (when (and (:dump w) (.exists (java.io.File. (str root "/" (:dump w))))) (slurp (str root "/" (:dump w)))))
+(defn- side-dump "World w's :dump's text, nil without one; a Haskell side's, its directory's: [[MODULE TEXT] ...] in :modules' order." [root w]
+  (if (= :haskell (:crop w))
+    (when (:dump w) (mapv (fn [m] [m (slurp (str root "/" (:dump w) "/" m ".stg.ae"))]) (:modules w)))
+  (when (and (:dump w) (.exists (java.io.File. (str root "/" (:dump w))))) (slurp (str root "/" (:dump w))))))
 
 (defn- js-forms "A JavaScript side's dump (jsi's IR print of its :side) read: [HEADER JS.FUNC ...]." [text] (read-string (str "[" text "\n]")))
 
@@ -947,7 +967,8 @@
   (arbace.kernel.scheme; its unit's :source {:crop :scheme :dump NAME}, NAME the program's), or the native OCaml typer's Lambda of
   it, by CR11 (arbace.kernel.ocaml; {:crop :ocaml :unit NAME}), or jsi's IR print of it, by CR11's JavaScript (arbace.kernel.js;
   {:crop :js :unit NAME ...}, its :key the side's, §36.13 CR8-J13), or pyi's IR of it, by CR11's Python (arbace.kernel.python;
-  {:crop :python :unit NAME}, §36.16 CR8-P17); nil for a world without :dump."
+  {:crop :python :unit NAME}, §36.16 CR8-P17); a Haskell side's modules, GHC's STG of them, each a unit by CR11's Haskell
+  (arbace.kernel.haskell; {:crop :haskell :unit NAME/MODULE}, §36.25), a vector; nil for a world without :dump."
   [root nm w]
   (when-let [text (side-dump root w)]
     (case (:crop w)
@@ -956,7 +977,28 @@
       :js (let [forms (js-forms text)]
             (kjs/lower-unit (first forms) (jd/verify-unit (jd/read-table (str root "/test/js/dialect.edn")) forms) nm (side-bytes root w)))
       :python (kpy/lower-module (read-string text) nm)
+      :haskell (mapv (fn [[m t]] (khs/lower-module (vec (k/read-forms t)) (str nm "/" m))) text)
       nil)))
+
+(defn- haskell-defs
+  "What a Haskell side (its modules' STG [[MODULE TEXT] ...], the side's own the last) gives out: {NAME nil} for each top-level value
+  made by Bound's exported, its count and types Haskell's to know (the world compares them as it starts). Its metadata: :imports the
+  names of its bound.NAME primitives, :modules the program's modules it names, :stale the sources of directory dir whose digest is not
+  sources.sha256's."
+  [root dir mods]
+  (let [strings (fn [x] (filter string? (tree-seq coll? seq x)))
+        [m text] (peek mods)
+        pre (str "main:" m "/")
+        all (mapcat (comp strings k/read-forms second) mods)
+        sums (into {} (for [l (str/split-lines (slurp (str root "/" dir "/sources.sha256")))] (let [[d f] (str/split l #"  ")] [f d])))
+        sha (fn [f] (enc/hex (enc/sha256 (slurp (str root "/" dir "/" f)))))]
+    (with-meta
+      (into {} (for [f (k/read-forms text) :when (= 'bind (first f))
+                     :let [n (first (second f))] :when (and (str/starts-with? n pre) (some #{"main:Bound/exported"} (strings (nth f 2))))]
+                 [(subs n (count pre)) nil]))
+      {:imports (set (for [x (distinct all) :when (str/starts-with? x "bound.")] (subs x 6)))
+       :modules (set (for [x (distinct all) :let [[_ q] (re-matches #"main:([A-Z][A-Za-z0-9_.]*)/.*" x)] :when q] q))
+       :stale (vec (for [[q _] mods :let [f (str q ".hs")] :when (not= (get sums f) (sha f))] (str dir "/" f)))})))
 
 (defn- python-defs
   "What the module code object co binds at its top level: {NAME COUNTS}, COUNTS {:min :max :required} for a def (the counts it takes by
@@ -1008,8 +1050,10 @@
   no literal function: a Scheme program's globals (its dump's setg), the names an OCaml unit registers (caml_register_named_value
   of a constant), a JavaScript script's function declarations (its top level's js.global-declare, each from its js.func's
   :length, which stops at the first default or rest parameter, to its :params; no bound with a rest parameter or a use of arguments),
-  a Python module's top-level names (python-defs'); nil for a world without :dump."
+  a Python module's top-level names (python-defs'), a Haskell side's exported values (haskell-defs'); nil for a world without :dump."
   [root w]
+  (if (= :haskell (:crop w))
+    (haskell-defs root (:dump w) (side-dump root w))
   (when-let [text (side-dump root w)]
     (let [is? (fn [x h] (and (seq? x) (= h (first x))))
           nodes (tree-seq coll? seq (case (:crop w) :scheme (:units (scheme/read-dump text)) (:js :python) nil (k/read-forms text)))]
@@ -1031,7 +1075,7 @@
                   gd (first (filter #(is? % 'js.global-declare) top))]
               (into {} (map (fn [nm v] [nm (get fns (get clos v))]) (:functions (attrs-of gd)) (nth gd 2))))
         :python (python-defs (read-string text))
-        nil))))
+        nil)))))
 
 (defn load-program
   "Program p's units read, its boundary unit parsed, its flat world raised and split, its managed worlds' sides lowered (by
@@ -1053,7 +1097,8 @@
 (defn regen-text
   "Program p's text as bound-gen writes it: every import's :decl-key its declaration's by-name key now; a flat world's unit the
   text holds (:source {:crop :c :nodes NAME}) its program raised again; the managed worlds' sides lowered again from their dumps, the
-  program's last units (:source {:crop :scheme :dump NAME}, {:crop :ocaml :unit NAME}, {:crop :js :unit NAME ...}, {:crop :python :unit NAME}). Each lone
+  program's last units (:source {:crop :scheme :dump NAME}, {:crop :ocaml :unit NAME}, {:crop :js :unit NAME ...}, {:crop :python :unit NAME},
+  then a Haskell side's modules', {:crop :haskell :unit NAME/MODULE}). Each lone
   surrogate (a JavaScript string's) written as its escape \\uXXXX, which UTF-8 cannot carry (arbace.kernel.js/escape-lone)."
   ^String [reg {:keys [us b raised wus lowered]}]
   (let [fix (fn [op] (if (= 'bound.import (k/op-name op))
@@ -1068,10 +1113,12 @@
                      (cond
                        (and raised (= :c (:crop (src u)))) (k/print-unit raised)
                        (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
+                       (= :haskell (:crop (src u))) (k/print-unit (or (first (filter #(= (src u) (src %)) (:haskell lowered))) u))
                        (get lowered (:crop (src u))) (k/print-unit (get lowered (:crop (src u))))
                        :else (k/print-unit u)))
                    (for [c [:scheme :ocaml :js :python] :when (and (get lowered c) (not-any? #(= c (:crop (src %))) us))]
-                     (k/print-unit (get lowered c))))))))
+                     (k/print-unit (get lowered c)))
+                   (for [h (:haskell lowered) :when (not-any? #(= (src h) (src %)) us)] (k/print-unit h)))))))
 
 (defn gen-all "Every program loaded; the texts bound-gen writes: {PATH TEXT}." [root]
   (let [reg (enc/registry root)
@@ -1164,12 +1211,20 @@
             :when pw]
       (let [[v c d] (kpy/judge-ir (kpy/defs root) (:name p) (slurp (str root "/" (:dump pw))))]
         (row (str (:dump pw) " (CR11's Python)") (= v :pass) (str (name v) (when c (str " " (k/pr-data c))) (when d (str ": " d))))))
+    ;; a Haskell side's modules through CR11's Haskell judge (§27, §36.25)
+    (doseq [p programs
+            :let [{:keys [b]} (get @loaded (:name p))]
+            hw (filter #(= :haskell (:crop %)) (:worlds b))
+            [m text] (side-dump root hw)]
+      (let [[v c d] (khs/judge-module (khs/defs root) (str (:name p) "/" m) text)]
+        (row (str (:dump hw) "/" m ".stg.ae (CR11's Haskell)") (= v :pass) (str (name v) (when c (str " " c)) (when-not (str/blank? d) (str ": " d))))))
     (let [{bz-us :us bz-wus :wus} (get @loaded "bzip2")
           {mx-us :us mx-wus :wus} (get @loaded "mixed")
           {cx-us :us cx-wus :wus} (get @loaded "cross")
           {du-us :us du-wus :wus du-defs :defs} (get @loaded "duo")
           {tr-us :us tr-wus :wus tr-defs :defs} (get @loaded "trio")
           {qu-us :us qu-wus :wus qu-defs :defs} (get @loaded "quartet")
+          {qi-us :us qi-wus :wus qi-defs :defs} (get @loaded "quintet")
           probs (fn [us wus] (boundary-problems reg (parse (boundary-unit us)) wus))
           control (fn [nm ps expect]
                     (row (str "control " nm) (boolean (some #(str/includes? % expect) ps))
@@ -1264,6 +1319,21 @@
                        ["py_either" "py_down"] ["py_either" "py_apply"] ["py_made" "py_down"]]]
         (let [ps (boundary-problems reg (parse (boundary-unit (swap-op qu-us 'bound.import im #(assoc % :sym_name nm)))) qu-wus qu-defs)]
           (row (str "quartet " nm " at " im "'s signature") (empty? ps) (or (first ps) "taken"))))
+      ;; quintet (§36.25): a function Haskell's side does not give out, a type of cr8-types' at its edge, an import the program does not
+      ;; make for it, a module of the program's that is none of :modules, a source changed since its STG was dumped
+      (doseq [[nm f expect]
+              [["quintet-no-callee" #(swap-op % 'bound.import "hs_apply" (fn [a] (assoc a :sym_name "hs_lost")))
+                "bound.import hs_lost: the world hs defines no hs_lost"]
+               ["quintet-option" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [s64] [(option s64)]))))
+                "(option s64): not built between managed worlds"]
+               ["quintet-import" #(swap-op % 'bound.import "ml_half" (fn [a] (assoc a :sym_name "ml_echo2")))
+                "bound.world hs: uses the import ml_half, which the program does not make for it"]
+               ["quintet-module" #(swap-op % 'bound.world "hs" (fn [a] (assoc a :modules ["Quintet"])))
+                "bound.world hs: uses its module Bound, none of :modules"]]]
+        (control nm (boundary-problems reg (parse (boundary-unit (f qi-us))) qi-wus qi-defs) expect))
+      (control "quintet-stale-source"
+               (boundary-problems reg (parse (boundary-unit qi-us)) qi-wus (update qi-defs "hs" vary-meta update :stale conj "Quintet.hs"))
+               "bound.world hs: Quintet.hs is not the source its STG was dumped from")
       (control "quartet-import" (boundary-problems reg (parse (boundary-unit qu-us)) qu-wus (update qu-defs "py" vary-meta update :imports conj ["json" nil]))
                "bound.world py: imports json, no module of the machine's own")
       (let [sw (first (filter #(= :scheme (:crop %)) (:worlds (parse (boundary-unit cx-us)))))

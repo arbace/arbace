@@ -1,0 +1,57 @@
+# CR8 between managed worlds (doc/core/SPEC.md §36.25): the Python side of the program quintet, a module of defs run by pyi's loop
+# (composed) or by corepy's evaluator from its lowered unit in quintet.core (core). Its IR is quintet.pyir. The names it imports
+# from bound are its imports; the py_ functions are the others' imports from it.
+from bound import hs_square, hs_turn, hs_new, hs_plus, drop_counter, js_relay, scm_show
+
+
+def py_call_hs(x):
+    return hs_square(x) + 1
+
+
+def py_relay(f, x):
+    return js_relay(f, x)
+
+
+def py_fail(s):
+    raise ValueError(s)
+
+
+def py_any(f, x):
+    try:
+        return f(x)
+    except Exception:
+        return -1
+
+
+# a value of every type that crosses, given to Haskell's hs_turn and turned again (as scm_via)
+def py_via(v):
+    (n, b, d), (s, y), l, f = hs_turn(v)
+    return (n - 1, not b, d * 2), (s + "p", y + b"\x04"), l[1:], lambda x: f(f(x))
+
+
+# a resource of Python's, and Haskell's counter used by Python
+class Slate:
+    def __init__(self, n):
+        self.n = n
+
+
+def py_new(n):
+    return Slate(n)
+
+
+def py_plus(p, k):
+    p.n += k
+    return p.n
+
+
+def py_free(p):
+    scm_show("slate freed")
+    p.n = -1
+
+
+def py_count():
+    c = hs_new(40)
+    hs_plus(c, 2)
+    r = hs_plus(c, 3)
+    drop_counter(c)
+    return r

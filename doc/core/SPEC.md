@@ -23804,21 +23804,22 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
 - **Not established**: a finalizer that crosses on another thread; arm64.
 - **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.
 
-### 36.19 Haskell, the fifth managed world (cr8-hs-1222): the design
+### 36.25 Haskell, the fifth managed world (cr8-hs-1222): the design
 
 Haskell joins through the same boundary and by the same rules (§36.2-§36.8), over hsi's machine (`go/arbace/hs`) and, on the
 core, corehs's evaluator (`go/arbace/corehs`, §32): one more `corebound.Managed`, `go/arbace/coreworlds/haskell.ae`, no change to
 the other worlds. What is Haskell's alone: a value may be a computation not yet run; a function has types, and the boundary
 sees none at run time (a `newtype` is gone, a `Char` and an `Int` are one Go type); many threads on one goroutine; a collector
-that raises exceptions in what it finds unreachable. Each choice below is a decision of §36.20.
+that raises exceptions in what it finds unreachable. Each choice below is a decision of §36.26.
 
 **The edge is typed in Haskell** (CR8-H1, CR8-H2). The side imports a module `Bound` (`test/core/bound/quintet-hs/Bound.hs`),
 whose class `Edge a` gives a type's interface type as text and the two conversions, to a *settled* carrier and back. An import is
 declared `foreign import prim "bound.NAME" name# :: Prim` and used as `name = imported name# :: Int -> Int -> IO Int`; what Haskell
 gives out is `hs_name = exported (...)`. GHC's checker holds each function to its Haskell type; the world compares that type's
-text with the signature's at every crossing, so no word is ever read at another type. No instance (GHC's "No instance for
-(Edge ...)", the refusal by name) for `Word` and `Word64` (`u64`), `Float`, a lone `Char`, `Maybe`, `Either`, a record or
-an enum (cr8-types-1222's).
+text with the signature's, once for each function: what is given out at the world's start, an import at its first use (the trap,
+the call not made), so no word is ever read at another type. `Maybe`, `Either` and a lone `Char` are refused by name as the side is
+compiled (an instance whose context is GHC's `TypeError`); `Word` and `Word64` (`u64`), `Float`, a record and an enum have no
+instance (GHC's own message). Options, results, records and enums are cr8-types-1222's, for Haskell a later slice's.
 
 | interface type | Haskell types | lift | lower |
 |---|---|---|---|
@@ -23851,7 +23852,9 @@ inside a call in raises first in what the collector finds unreachable, else `Non
 collector for as long as Go's collector finds that world holding it: a Go object `Held`, registered in the machine by a weak
 pointer, marked while alive, never a strong table (§36.4: a cycle across worlds is still collected). So a thread blocked on an
 `MVar` whose only other end is in another world's closure is not `BlockedIndefinitelyOnMVar`; a CAF, a `StableName` or a weak
-pointer it reaches stays. hsi's collector asks Go's first, so its answer is one run's as the next's. A resource is given back once,
+pointer it reaches stays. hsi's collector asks Go's first, so its answer is one run's as the next's. What the world itself calls
+by name (the side's exports, the edge's functions) is held while the world lives: hsi makes a constant that nothing reaches anew
+(its collection of CAFs), and a top-level `IORef` behind an export is one that only the world reaches. A resource is given back once,
 by its drop; a second drop is the boundary's trap (§36.3).
 
 **Exceptions** (CR8-H7, CR8-H8). A Haskell exception that leaves a call, asynchronous ones too, is the call's error: world `hs`,
@@ -23871,14 +23874,15 @@ modules of it, calling each other directly, not across the boundary. **Compiled 
 world (§36.12's machines are the interpreter and the core's evaluator); Haskell's libraries run on hsi in both runs, counted
 apart from the side's own closures.
 
-**The static check**: `side-defs` of a Haskell side reads its STG: the names it defines, from its export table `bound`; the imports
-it uses, from its `primcall "bound.NAME"`s, each of which the program must import for it. Types are compared at the world's start,
-not by the check: they are Haskell's, and STG has none.
+**The static check**: `side-defs` of a Haskell side reads its modules' STG: the names it gives out, the top-level values made by
+`exported`; the imports it uses, from its `primcall "bound.NAME"`s, each of which the program must import for it; the modules of
+the program's own it names, each one of the world's `:modules`; and its sources' digests against those its STG was dumped from
+(CR8-H12). Types are compared by the world, not by the check: they are Haskell's, and STG has none.
 
 **The program**: `quintet`, a new file set beside `quartet`: Haskell calls and is called by each of C, Scheme, OCaml, JavaScript
 and Python, at each class of type, then the hard cases above, each a row.
 
-### 36.20 Decisions (CR8-H1 to CR8-H12), not ruled: what is built carries the recommended option
+### 36.26 Decisions (CR8-H1 to CR8-H12), not ruled: what is built carries the recommended option
 
 **DECISION CR8-H1: who knows a Haskell value's type.**
 - (a) Haskell: a class `Edge a` in a module the side imports, the type's text compared with the signature's at each crossing. (b)
