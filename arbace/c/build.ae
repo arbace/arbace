@@ -3845,8 +3845,19 @@
 (def ^:private noreturn-names
   "The functions gcc 15.2 knows by name as not returning when the unit declares them so or not (its builtins abort and exit,
   data/880's u03 and u04; _Exit, x07), and the builtins that end control (u05, u17). Another function by its _Noreturn or
-  noreturn (u06); _exit too in a GNU mode (noreturn-gnu-names)."
-  #{"abort" "exit" "_Exit" "__builtin_abort" "__builtin_exit" "__builtin__Exit" "__builtin__exit" "__builtin_unreachable" "__builtin_trap"})
+  noreturn (u06); _exit too in a GNU mode (noreturn-gnu-names). Item 433 (decision 86, gcc 15.2's answers data/c134 q07 and
+  q08): __builtin_longjmp (builtins.def's ATTR_NORETURN_NOTHROW_LIST, tree-cfg.cc's make_edges_bb no fallthru) and
+  __builtin_return (make_edges_bb: an edge to the exit, no fallthru)."
+  #{"abort" "exit" "_Exit" "__builtin_abort" "__builtin_exit" "__builtin__Exit" "__builtin__exit" "__builtin_unreachable" "__builtin_trap"
+    "__builtin_longjmp" "__builtin_return"})
+
+(def ^:dynamic *dead-trace*
+  "Item 433's instrumentation: bound to an atom (a vector), each of item 433's folds conj's its name when it decides: :switch-index
+  (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return), and
+  :goto-known (a function whose computed gotos all name its own labels). Unbound (nil), nothing."
+  nil)
+
+(defn- trace! [k] (when *dead-trace* (swap! *dead-trace* conj k)))
 
 (def ^:private noreturn-gnu-names
   "Queue 884 (x08): _exit, a builtin of gcc 15.2's only outside a strict ISO mode (builtins.def's DEF_EXT_LIB_BUILTIN)."
@@ -3942,6 +3953,11 @@
   predicate of ?: (n23) and a comma's last operand keep it. A chain folds where it is not inverted at an even count, or
   inverted at an odd one."
   true)
+
+(def ^:dynamic *cfv-off*
+  "Item 433: true while cfold reads a switch's index (switch-index): a comparison's :cfv, which gcc folds only at the jump that
+  tests it (item 353's c10 rule, gimple_simplify of a GIMPLE_COND), is not read there (no answer for a switch's index)."
+  false)
 
 (defn- cfv-link
   "Item 363's parity (decision 86, gcc 15.2's answers data/885s and data/885t): [kind x] when c is a link of a NaN comparison's
@@ -4107,7 +4123,7 @@
         ;; parity (decision 86, gcc 15.2's answers data/885r, data/885s and data/885t): so does its chain, where it is not
         ;; inverted at an even count of inversions outside it (cfv-chain: `!!x`, `x != 0`, `!(x == 0)`, `x == 1`), or inverted at
         ;; an odd one, and not elsewhere (`!x`, `x == 0`); `(x == 0) == 0`, `!x == 0` and `x != 1` are no chain
-        cc (let [[inv v] cc] (when (= *cfv-jump* (not inv)) v))
+        cc (let [[inv v] cc] (when (and (not *cfv-off*) (= *cfv-jump* (not inv))) v))
         ;; item 363's round (decision 86, gcc 15.2's answer data/885t n49, 149): `x == 0` and `x != 0` of the constant
         ;; c_fully_fold makes of an object's `n && 0` (andor-const); the omit round (data/885u n67, n69, n71): of any operand's
         ;; `x && 0`, `(x, 0)`, its side effect kept (cleaf)
@@ -4183,7 +4199,8 @@
                        (or (:noreturn (:m e)) (some #(#{"noreturn" "_Noreturn"} (first %)) (chk/decl-attr-items (:m e)))))
                   (and (or (contains? noreturn-names nm)
                            (and (contains? noreturn-gnu-names nm) (let [sd (:std *u*)] (or (nil? sd) (str/starts-with? (name sd) "gnu")))))
-                       (or (nil? e) (and (= :fn (:kind e)) (= :x (:linkage e))))))))))))
+                       (or (nil? e) (and (= :fn (:kind e)) (= :x (:linkage e))))
+                       (do (when (#{"__builtin_longjmp" "__builtin_return"} nm) (trace! :noreturn-433)) true)))))))))
 
 (defn- switch-cases
   "A switch body's case values [[lo hi] ...] (nil for one not known) and whether it has a default, not those of a switch inside."
@@ -4196,6 +4213,25 @@
                             :else nil))]
       (doseq [x body] (walk x)))
     [(vec cs) @dflt]))
+
+(defn- switch-index
+  "A switch's index as gcc 15.2 -O0 knows it, nil when not known. An integer constant expression (the checker's constant,
+  const-free?) as before; item 433 (decision 86, gcc 15.2's answers data/c134 q01 to q05, q13 and q14): an index that is no such
+  expression but that c_start_switch's c_fully_fold folds (c-typeck.cc:13011), cfold's value: a comma's last operand (q03, `(n,
+  2)`: its first operands are evaluated all the same, leaf), false as 0 (q01 `n * 0`, q02 `n & 0`, q04 `!&gv`, q05
+  `__builtin_constant_p (n)`, q14 `live (1) * 0`, the call kept), true as 1 where the index is a comparison, `!`, `&&` or `||`
+  (q13 `n == n`); a comparison's :cfv not read (*cfv-off*). The GIMPLE_SWITCH's index is then an INTEGER_CST, and
+  tree-cfgcleanup.cc:161 (cleanup_control_expr_graph) keeps the one edge find_taken_edge_switch_expr picks."
+  [e]
+  (let [v (int-value e)]
+    (cond (and v (const-free? e)) v
+          (and (seq? e) (= 'comma (first e)) (> (count e) 1)) (when-let [i (switch-index (last e))] (trace! :switch-index) i)
+          :else (let [f (binding [*cfv-off* true] (cfold e))
+                      i (cond (false? f) 0
+                              (and (true? f) (seq? e) ('#{== != < > <= >= not and or} (first e))) 1
+                              :else nil)]
+                  (when i (trace! :switch-index))
+                  i))))
 
 (defn- dead-run
   "One pass of dead-forms over a function's body, the labels `labels` taken as reached: {:dead :live (IdentityHashMaps) :gotos}."
@@ -4300,8 +4336,7 @@
                     switch (let [[e & body] args
                                  _ (leaf e l)
                                  [cs dflt] (switch-cases body)
-                                 v (int-value e)
-                                 cv (when (and v (const-free? e) (every? (fn [[lo hi]] (and lo hi)) cs)) v)
+                                 cv (when (every? (fn [[lo hi]] (and lo hi)) cs) (switch-index e))
                                  matched (boolean (and cv (some (fn [[lo hi]] (<= lo cv hi)) cs)))
                                  ob @brk os @sw b (volatile! false)]
                              (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched})
@@ -4315,7 +4350,10 @@
                               (mark s l) l)
                     label (let [l (or l (contains? labels (first args)))] (mark s l) l)
                     goto (do (when l (.add gotos (first args))) (mark s l) false)
-                    goto* (do (leaf s l) false)
+                    ;; item 433: a computed goto of this function's own label, `goto *&&a`, is a plain edge (dead-forms)
+                    goto* (let [d (first args)]
+                            (when (and l (seq? d) (= 'label-addr (first d)) (= 2 (count d))) (.add gotos (second d)))
+                            (leaf s l) false)
                     break (do (when (and l @brk) (vreset! @brk true)) (mark s l) false)
                     continue (do (when (and l @cont) (vreset! @cont true)) (mark s l) false)
                     return (do (leaf s l) false)
@@ -4329,22 +4367,35 @@
 (defn- dead-forms
   "The forms of a function's body gcc 15.2 -O0 drops (queue 880; data/880's table): an IdentityHashMap of the dead ones (a
   statement, a declaration, an operand), nil when none. A label is reached when a goto of reached code names it, a nested
-  function's goto, or its address taken; every label when an asm goto is there. Anything unexpected: nil (every reference counts)."
+  function's goto, or its address taken; every label when an asm goto is there. Item 433 (decision 86, gcc 15.2's answer
+  data/c134 q09): when the function has computed gotos and each names one of its own labels (`goto *&&a`, none in a nested
+  function), a label's address taken no longer reaches it: each such goto is a plain edge to its label (tree-cfgcleanup.cc:276-318,
+  cleanup_control_flow_bb), and no computed goto is left to reach the others (tree-cfg.cc's make_edges: only the computed gotos
+  reach the labels whose address is taken, FORCED_LABEL, through their factored dispatcher). Anything unexpected: nil (every
+  reference counts)."
   [body]
   (try
-    (let [asm-goto (volatile! false) addrs (java.util.HashSet.)]
-      (letfn [(walk [x] (cond (and (seq? x) (= 'label-addr (first x))) (.add addrs (second x))
-                              (and (seq? x) (= 'c/asm (first x))) (when (re-find #"\bgoto\b" (str (asm-text x))) (vreset! asm-goto true))
-                              (or (seq? x) (vector? x)) (doseq [y x] (walk y))
-                              :else nil))]
-        (doseq [x body] (walk x)))
-      (loop [labels (cond-> (into (set addrs) (nested-gotos body)) @asm-goto (into (body-labels body))) n 0]
-        (let [{:keys [dead live gotos]} (dead-run body labels)]
-          (cond
-            (not (every? labels gotos)) (when (< n 64) (recur (into labels gotos) (inc n)))
-            :else (let [out (IdentityHashMap.)]
-                    (doseq [k (.keySet ^IdentityHashMap dead) :when (not (.containsKey ^IdentityHashMap live k))] (.put out k true))
-                    (when-not (.isEmpty out) out))))))
+    (let [asm-goto (volatile! false) addrs (java.util.HashSet.) cgotos (java.util.ArrayList.) own (body-labels body)]
+      (letfn [(walk [x in] (cond (and (seq? x) (= 'label-addr (first x))) (.add addrs (second x))
+                                 (and (seq? x) (= 'c/asm (first x))) (when (re-find #"\bgoto\b" (str (asm-text x))) (vreset! asm-goto true))
+                                 (and (seq? x) (= 'goto* (first x)))
+                                 (let [d (second x)]
+                                   (.add cgotos (boolean (and (not in) (= 2 (count x)) (seq? d) (= 'label-addr (first d)) (= 2 (count d))
+                                                              (contains? own (second d)))))
+                                   (doseq [y x] (walk y in)))
+                                 (and (seq? x) (= 'c/defn (first x))) (doseq [y x] (walk y true))
+                                 (or (seq? x) (vector? x)) (doseq [y x] (walk y in))
+                                 :else nil))]
+        (doseq [x body] (walk x false)))
+      (let [known (and (not (.isEmpty cgotos)) (every? true? cgotos))]
+        (when known (trace! :goto-known))
+        (loop [labels (cond-> (into (if known #{} (set addrs)) (nested-gotos body)) @asm-goto (into (body-labels body))) n 0]
+          (let [{:keys [dead live gotos]} (dead-run body labels)]
+            (cond
+              (not (every? labels gotos)) (when (< n 64) (recur (into labels gotos) (inc n)))
+              :else (let [out (IdentityHashMap.)]
+                      (doseq [k (.keySet ^IdentityHashMap dead) :when (not (.containsKey ^IdentityHashMap live k))] (.put out k true))
+                      (when-not (.isEmpty out) out)))))))
     (catch Exception _ nil)))
 
 (declare build-code)
