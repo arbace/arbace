@@ -2678,7 +2678,7 @@ rounded up to the next half GiB with at least 10% above it:
 | `jsi-ucd` | weekly | `bin/jsi ucd check` | 4.3 s | 0.93 GB | 1 | `{:waived "its control is built in: the tables with U+00C0's decomposition changed must fail NormalizationTest"}`, or the control made a file at JS12 |
 | `js-page` | full | `bin/repr-js check page` | not measured here | | | the page's digests (`expected.sha256`) |
 | `jsi-page` | full (nightly), chain `js-full` | `bin/jsi page --check` (5 rows, 18 controls), `bin/jsi page --samples` (27 rows: 22 `:recorded`, 5 classed; 6 controls), `bin/jsi wasm --check` (112 rows with `engine/scene`; 8 and 4 controls): JS7.8, MEASURED as below | 3.7 + 44.0 + 149.1 = 196.8 s | 1.21 GB (the samples' check) | 1.5 | `test/js/controls-page.txt`, `controls-samples.txt`, `controls-wasm.txt`, `controls-engine.txt` |
-| `jsi-shim` | full (nightly), chain `js-full` | `bin/jsi shim --check` (45 rows, 12 controls): JS7.8 | 11.7 s | 0.42 GB | 0.5 | `test/js/controls-shim.txt`, `test/wasm/controls-js.txt` |
+| `jsi-shim` | full (nightly), chain `js-full` | `bin/jsi shim --check` (48 rows, 88 controls since js-shim-cure-1222; 45 and 12 when measured): JS7.8 | 11.7 s | 0.42 GB | 0.5 | `test/js/controls-shim.txt`, `test/wasm/controls-js.txt` |
 | `jsi-page-essential` | essential, crops tier | `bin/jsi page --check --essential` (`test/js/essential-page.txt`: page/scene with its 9 controls, js/hello with its 3): JS7.8 | 6.1 s | 1.87 GB | 2 | `test/js/controls-page.txt`, `controls-shim.txt`, `test/wasm/controls-js.txt` (the lines whose subject is listed) |
 | `js-reap-rows` | essential beside `reap` | `bin/repr-js reap-rows --check` (the row branch's: not on this branch, exit 2 here) | | | | `test/js/controls-reap-rows.edn` (the row branch's) |
 
@@ -3167,7 +3167,7 @@ after JSS69. §16.6 sets them against §15's 6-10 and 4-8 and the clock.
 - `test/js/web/APP/expected/`: `frames.edn` (the authors' statements, as `test/wasm/js/scene/expected/frames.edn`: for the scene
   WA12's eight writes, written from the same arithmetic, cited, not copied as a run), `digests.edn` (a run's, `--record`),
   `want.out`.
-- `test/js/shim-results.edn` (JS7.3): the 45 run rows of wai's js corpus through the browser's glue on jsi, judged by wai's
+- `test/js/shim-results.edn` (JS7.3; since js-shim-cure-1222 three rows more, §16.2's last note): the 45 run rows of wai's js corpus through the browser's glue on jsi, judged by wai's
   statements (`test/wasm/js/NAME/want.*`, syscall/js's `--- PASS` lines, the scene's frames); the two static `js/shim/*` rows stay
   wai's.
 - `test/js/wgsl-results.edn` (JS7.6), `test/js/records/` (JS8.4's pack): as their slices say.
@@ -3456,6 +3456,19 @@ engine 1 with 4; shim 45 of 45 with 12 controls; the censuses as recorded. No re
 §14.7's `jsi-page`, `jsi-shim` and `jsi-page-essential` rows were measured on the Mac VM with `GOMAXPROCS=4`, at 11:51-11:55 UTC:
 196.8 s at 1.21 GB (`:mem-gib` 1.5), 11.7 s at 0.42 GB (0.5), and 6.1 s at 1.87 GB (2, within the crops tier's 3 GiB).
 test/gate/crops/js.edn stays JS12's.
+
+**The shim's members judged** (js-shim-cure-1222, 2026-12-22). Eight mutants of the shim (chmod doing nothing, `rmdir`'s error
+dropped, `pwrite` one byte off, `mtimeMs` in seconds, O_EXCL dropped, `chdir` doing nothing, `Memory.grow` answering the new size,
+`validate` always true) had passed all 45 rows. Three rows more, `test/wasm/js-run.txt`'s last:
+- `js/fs`: `test/wasm/js/fs/main.go`, fs and process as a Go program observes them. Its judge is the same source built for
+  linux/amd64 by the pinned Go (`bin/jsi shim --record-fs` writes `want.out`; the control `_check/fs-host` builds and runs it at
+  every check). It is run as root, by its chown lines; ownership is not established for another user.
+- `js/node-api`: `test/wasm/js/node-api/main.js`, the forms Go's glue never uses, stated by hand from Node's documentation. No Node
+  has run it.
+- `js/wasm-api`: `test/js/web/wasm-api`, WebAssembly's JavaScript API, TextDecoder, crypto and performance. `want.out` is the pinned
+  Chromium's run (`bin/jsi shim --record-api`, the oracle tier; `tools/js/serve.go` serves the page).
+- 75 controls `wrong {JAVASCRIPT}` in `test/js/controls-shim.txt`: JavaScript run before the row that makes one member answer wrongly,
+  the eight among them; each must fail its row. Each member's state: doc/wasm/WAI.md §10.4.
 
 **As built: JS8.1** (queue 663, 2026-12-12; bd74b1436; merged 6ebc9c09b). jsi in the page: `go/arbace/jsi/web` (package main),
 built for js/wasm from jsi's print by `bin/jsi build --wasm` (.tmp/repr-js/jsi/jsi.wasm, 13.2 MB, gzip 3.3 MB; kept by jsi's key,
