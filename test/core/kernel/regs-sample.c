@@ -163,7 +163,7 @@ top:
 mid:
   a = a * 5 + j; b ^= a >> 3; x = x * 0.75 + (a & 15); y = y + x * 0.5;
   if (++j < 40) goto mid;
-  if (i % 97 == 5) { D m = q / zero; if (m == m) y += 1; b += a; }
+  if (i % 97 == 5 && i < 900) { /* a step starts the poll's countdown again: later turns yield */ D m = q / zero; if (m == m) y += 1; b += a; }
   if (i % 61 == 7) b += callee(a);
   for (k = 0; k < 6; k++) { a ^= b + k; b = b * 3 + a; x += k; if ((a & 7) == 3) goto next; y -= 0.25; }
   a += k;

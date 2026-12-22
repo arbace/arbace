@@ -3740,7 +3740,7 @@ else is taken, so a poll still leaves for Go within a bounded number of instruct
 | rule | mutant |
 |---|---|
 | G1. A slot written in a region is stored before anything that reads the frame | `--regs-no-store`: a step reads a stale slot |
-| G2. After anything that may write the frame or change registers, every mapped slot is loaded | `--regs-no-load`: a callee's clobber |
+| G2. After anything that may write the frame or change registers, every mapped slot is loaded | `--regs-no-load`: a callee's clobber; `--regs-no-reload`: a step's |
 | G3. Two slots never share a register in one region, nor does a held value take a region's | `--regs-share` |
 | G4. A back edge finds the mapping the loop's top expects, a yield's resume included | `--regs-edge`: the resume skips the loads |
 | G5. Leaving a region by any way stores what it wrote | `--regs-jump`: a `goto` out does not |
@@ -3768,3 +3768,81 @@ in the frame's memory, or promoted under §34.9's rules, whose own mutants hold 
 
 > **CR12-P104. The switch.** `--regs off` emits what this branch's base emits, byte for byte; `--regs block` step 1 alone; `--regs loop` both. Which one is the default is the
 > proof's to say.
+
+### 30.6 As built
+
+`arbace.kernel.native.regs` plans (which values are held, which slots a region keeps, no instruction in it); arbace.kernel.native stores,
+loads and moves by the plan; each ISA adds its register lists and four functions. What differs from the design:
+
+- **A held copy of a variable** that nothing writes before the copy's use is the variable's own register (`steady`), so it costs no temporary. A
+  held operand read once by a template with no slow path gives its register to it.
+- **A function's body is a region too** when it has a loop of jumps outside every `scf.loop`. LLVM's crops (C++'s and Rust's with them) raise
+  every loop so, and without this step 2 did nothing for them: `mul` of llvm-time-matmul was the same code with `block` and `loop`. Its
+  accesses are weighted by the backward jumps around them, and it is taken to run once. Found by the measurement, not in the design.
+- **amd64**: R15 and RDI, R12 with no call, X8 to X14. Two temporaries stay free for the templates, not three: with three a loop could hold no value, and
+  `loop` gained nothing over `block`.
+- **arm64**: x15, x4, x3 (temporaries), x27 with no call, d24 to d31. A slot past an `ldr`'s immediate (4096) gets no register, since a poll's stub is made of
+  such loads. `checkPolls` takes the stub as checkX86 does.
+- `CORE_KERNEL_REGS` is the switch's default, for the commands that pass no flag. The emission's store (§28.4) has the switch in its key.
+
+**The judge**: `bin/core-kernel native-sample --only regs`, 22 judged, 0 failed. regs-sample.c has a letter a rule: a slow path in a loop, calls, yields, gotos
+(out of two loops, back into one, Duff's device), copies read across a write, more variables than registers, a variable written through its
+address, values through control, returns from a loop, `goto *`, wide values, loops of jumps. off, block and loop give the evaluator's
+status; the other ISA's images are decoded; each mutant is caught by the letter named for it; a yield made to resume at its function's
+start is refused by the check.
+
+Beyond the fixture, on amd64 with `block` and `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J,
+V), c-sample, pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, LIST8, and llvm-time-matmul, llvm-time-sieve, llvm-bits. All with
+`loop` again, and rv-memparam, after the body's region was added. With the switch off, the images of regs-sample and native-sample are the base's (e64eb4a51) byte for byte on
+both ISAs. **arm64 is decoded, not run**: its runs are the Mac's.
+
+### 30.7 Measured (2026-12-22, amd64, a shared host, load about 34)
+
+User ms, the best of 5 interleaved runs, loading included (about 80 for the bench). regs-bench's long runs:
+
+| | evaluator, raw | evaluator, passed | native, raw | native, passed | passed, `block` | passed, `loop` | raw, `loop` | gcc -O0 | gcc -O1 |
+|---|---|---|---|---|---|---|---|---|---|
+| n-body | 9,643 | 7,330 | 1,205 | 1,080 | 520 | 405 | 388 | 154 | 46 |
+| fft | 5,004 | 3,326 | 815 | 701 | 240 | 264 | 269 | 63 | 16 |
+| matmul | 14,171 | 10,029 | 1,152 | 758 | 507 | 451 | 551 | 207 | 39 |
+| sieve | 8,098 | 5,887 | 421 | 390 | 286 | 312 | 363 | 105 | 45 |
+| spectral | 13,064 | 2,420 | 722 | 331 | 192 | 183 | 425 | 66 | 21 |
+
+(The evaluator's columns are one run each; `loop`'s are from before the body's region, which none of these functions has.) Whole programs with musl, their loading much larger:
+
+| | evaluator | off | `block` | `loop` |
+|---|---|---|---|---|
+| compcert/fft | 19,910 | 1,675 | 1,148 | 1,091 |
+| binary-trees 12 (one run) | 26,544 | 20,420 | 20,827 | 20,131 |
+| llvm-time-matmul | 5,265 | 1,358 | 923 | 833 |
+| the same after the passes | not run | 907 | not run | 715 |
+| llvm-time-sieve | 4,399 | 740 | 635 | 664 |
+| the same after the passes | not run | 519 | not run | 563 |
+
+The evaluator's column is one run. The LLVM rows are one interleaved series, in which a small program linked with musl took 163 to 184 to load and run.
+gcc's times for these programs were not taken.
+
+The other programs of LIST8 and llvm-bits run under half a second, nearly all of it loading: nothing to see.
+
+- **`block` is most of the gain**: 1.4 to 2.9 times on the bench. `loop` adds to n-body and matmul (some 25 and 12%); on the other three it is
+  inside the noise, which is 10 to 20% here.
+- **Still 2 to 4 times gcc -O0, 5 to 16 times -O1**, loading left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
+  and its vector's address. What is: a window's test and a taken jump over each slow path, a compare made 0 or 1 and tested again, a move
+  before most operations.
+- binary-trees gains nothing: where its time goes was not established.
+- Code: 6 to 9% fewer instructions with `block`, 4 to 5% with `loop`, on whole programs.
+
+### 30.8 Decisions, after the proof (none ruled)
+
+> **CR12-P104, the default.** (a) `off` until native-sample whole, TORTURE62 and ci-run have passed with `loop` on both ISAs (`CORE_KERNEL_REGS=loop`), then `loop`. (b)
+> `loop` now. (c) `block`, the simpler half and most of the gain. Recommended: (a). Built: `off`.
+
+> **CR12-P105. Loops made of jumps.** (a) The whole body one region, weighted by the backward jumps around each access. (b) A region a loop found by its back edges, with a
+> mapping each. Recommended and built: (a). It needs no new edge; (b) is better for a function with several hot loops, and is the step before a
+> linear scan (P100 (b)).
+
+> **CR12-P106. What next.** (a) Slow paths out of line, after the function's end, and a compare joined to its branch: the inner loops' largest parts now. (b) A window's test
+> once a loop. (c) P100 (b). Recommended: (a). It needs the check to take a backward jump from a cold path to its resume.
+
+**Owed, after the goal**, with `CORE_KERNEL_REGS=loop`: `bin/core-kernel native-sample` whole on both ISAs, `bin/core-kernel native --only` LIST8 and TORTURE62, ci-run natively. An executable
+(§27) with the switch on was not built; there it leaves out R12, and a trap needs no store.
