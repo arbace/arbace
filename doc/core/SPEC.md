@@ -14215,7 +14215,10 @@ the switch is on, so a core row whose log lacks it fails):
 | `ocaml-run-sample` (12:37:03Z-12:37:40Z) | 3 programs, 13 controls, 0 failed; speed 1.07x (oi's fibers, the default) |
 
 The default stays oi's (CR11-O29 (a)): the switch flips when the main host's 36 effects programs (§23.9's set) run equal
-both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record.
+both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record (ocaml-run's `ocaml_one`
+passes a caller's CORE_OCAML_FIBERS to the evaluator's side alone, every other CORE_OCAML_* still unset: run-judging-test's
+ocaml-fibers-env case, failing on 710c62691's ocaml-run, where the switch never reached a run, and on a mutant that gives it
+to the reference's side too).
 
 ### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
 

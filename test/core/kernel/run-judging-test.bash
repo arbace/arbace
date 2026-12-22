@@ -32,6 +32,8 @@
 #                fails, CR11-P-D6); the record's :fallbacks by row and class (M3), a block with it twice failing, the check
 #                against the run's own slice printing a rise, a new class or a row no longer counted (L3); own-off's control
 #                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
+#   ocaml-fibers-env (CR11-O29 (a)) ocaml-run's ocaml_one: the caller's CORE_OCAML_FIBERS reaches the evaluator's side alone
+#                (with the units and the log), never the reference's; another CORE_OCAML_* reaches neither
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -461,8 +463,22 @@ case_ocaml_lib_key() {
   [ -n "$k2" ] && [ "$k0" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k0 $k2)"
 }
 
+# ocaml-fibers-env (CR11-O29 (a)): the switch of the effects' fibers passes to the evaluator's run, and to nothing else
+case_ocaml_fibers_env() {
+  local d=$T/ocaml-fibers-env
+  mkdir -p "$d"
+  declare -F ocaml_one > /dev/null || { bad "ocaml-fibers-env: no ocaml_one in $lib/ocaml-run"; return; }
+  printf '#!/bin/sh\nenv | grep "^CORE_OCAML_" | sed "s/=.*//" | sort\n' > "$d/exe"; chmod +x "$d/exe"
+  ( export CORE_OCAML_FIBERS=core CORE_OCAML_STRAY=1
+    ocaml_one "$d/exe" L "$d" U "$d/units.list" "$d/core" 5 > /dev/null; ocaml_one "$d/exe" L "$d" U "" "$d/ref" 5 > /dev/null )
+  [ "$(tr '\n' ' ' < "$d/core")" = "CORE_OCAML_FIBERS CORE_OCAML_LOG CORE_OCAML_UNITS " ] && [ ! -s "$d/ref" ] \
+    && ok "ocaml-fibers-env: CORE_OCAML_FIBERS reaches the evaluator's run alone, a stray CORE_OCAML_* neither" \
+    || bad "ocaml-fibers-env: the evaluator's run got [$(tr '\n' ' ' < "$d/core")], the reference's [$(tr '\n' ' ' < "$d/ref")]"
+}
+
 case_fallbacks
 for f in ocaml-run go-run; do load $f; done
+case_ocaml_fibers_env
 case_ocaml_fallbacks
 case_ocaml_row_class
 case_ocaml_lib_key
