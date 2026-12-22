@@ -2058,7 +2058,7 @@ the same table, so the two paths agree.
   defined, not ci's natives, not spelled `__builtin_` nor the X of a `__builtin_X` referenced, and not among the program's
   exceptions; sorted. LLVM's direct emission (`unresolved`) calls it with no exceptions, its `defined?` the module, the layer and
   musl's index.
-- **The natives:** `arbace.c.build/ci-natives`, the 51 names go/arbace/ci's natives table holds that are not spelled
+- **The natives:** `arbace.c.build/ci-natives`, the 52 names go/arbace/ci's natives table holds that are not spelled
   `__builtin_`: setjmp's and longjmp's names, the syscalls, `__atomic_is_lock_free`, musl's arch helpers and the others. They
   replace 833-4's `builtin-externals` (a program that calls `setjmp` would have been refused). `bin/core-kernel llvm-sample`'s
   row `ci-natives` requires the set to equal the names ci's sources register: `(aset Natives "X" ...)`, `(aset S "X" ...)` for
@@ -2110,11 +2110,12 @@ llvm-sample, 30 rows then, 31 since queue 869):
 - M1: `llvm-undef.ll C's AOT link`, link-traced refusing as link-text does (mutant: link-traced unchecked). And C's judge
   (`arbace.c.run/compare-record`): a row recorded refused `link-unresolved: ...` that now passes is a regression, no longer an
   improvement (after-tag 132's rule, scoped to the link's refusals).
-- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target
-  plain_static_only`: two address-only functions (code and an initializer), an alias of an undefined function, what an
+- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init plain_static_only`:
+  two address-only functions (code and an initializer), what an
   unreferenced plain static function calls (since queue 869), and not `inline_static_only`, which only an unreferenced static
   inline function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
-  Mutants: every fragment reference counted; a fnalias counted as defined; calls alone counted.
+  L1's alias of an undefined function left the file (llvm-red-1222): the checker refuses it as gcc does since item 281's
+  follow-up (test/c/judge/884-run/alias-undefined-target.c). Mutants: every fragment reference counted; calls alone counted.
 - L2: `link-unresolved.edn's classes` (a `:refuse` row refused by the reader; mutant: the class unchecked) and
   `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
   mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
@@ -8214,7 +8215,9 @@ its printer there.
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
   `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786; Haskell's `:full` reads: queue 787).
-- `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
+- `deep-reply` (M5; the row `scheme deep form` until llvm-red-1222): a reply that holds a list 20000 deep, made by the server's control verb:
+  refused with a message naming the value's depth (below). It was read by repr/scheme, whose reader has a bound of 10,000 since queue 829 and, run
+  from the checkout's source on an older stage 0, overflows between 3000 and 4000: the reply then carried the reader's own exception.
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
 writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
@@ -9741,7 +9744,7 @@ alone):
 - **What it would add:** isolation. A list nested 1,000,000 deep read in process ends the process (Go's `fatal error: stack
   overflow`, exit 2, not an exception; 100,000 deep reads in 243 ms); a server's death would be classed `:died`. That is the
   reader's own robustness, for every caller of `read` (the loader first), not an attachment's: after-tag, a nesting bound in
-  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep form`).
+  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep-reply`).
 - **The tables say so** (`arbace.attach/in-process`, `crop!`): `(attach :clojure)`, `(read :clojure ...)`, `read-local`, the
   key (`arbace.attach key clojure`), `attach corpus clojure`, and a server started as `-m arbace.attach.server clojure` (exit
   1 before any hello) are refused by name, `:attach/class :in-process`, the message naming CR10-CL1; `bin/core-kernel attach
@@ -24329,6 +24332,81 @@ test/core/kernel/native-temps.{c,nodes,core,out} (`native-sample --only temps`, 
 right side of `||` and of `&&`, nested two deep, and as a branch's condition. It is emitted for both ISAs in the three modes with
 no function refused, and run natively in each mode against the evaluator, whose run is native-temps.out's. Under the control,
 amd64 refuses its five functions.
+
+**arm64's float slots past an ldr's reach.** A64's `ldr` and `str` of a d register take a scaled offset up to 32760 bytes,
+so the emitter refused a function with more than 4095 float slots ("a float slot too far"). MLIR's lowered mains reach that:
+synth complex/add-f32, sub-f32 and div-f32 hold every lane of their vectors in slots. A slot past the reach is now reached as
+wfar! reaches the wide area: x16 takes the slot's address from x17, the frame's float slots, and x17 is kept for the slots
+after it. That covers a float's load and store, the multi-slot spill and reload, a variadic argument, a native call's float
+result, a yield's copy of class f, and the native entry's zeroing of float slots. The control `emit --fslot-near` refuses as
+before. amd64's displacements are 32 bits and had no limit.
+- The cost of a far slot: up to slot 8191 (offset 65535) the offset is one movz, so two instructions with the add. Past it the
+  offset takes movz and movk, so three. (The review's F5; the first text said two.)
+- The native entry's zeroing is reachable only by an arm64 executable (*exe*). A loader's image gives no native entry to a
+  frame past 32760 bytes (native.ae's `:nentry` test), so a far slot is never zeroed there. (The review's F5.)
+- A yield's copy of class f (copy-f!) with the allocator off had a shared check in native.ae that refused past 32760 bytes on
+  both ISAs. The review's F4 found a C function that reaches it: native-far.c's `tern`, a double conditional over far slots.
+  The check is gone. arm64's copy-f! now copies through an integer temporary with fmem on both sides, and amd64's disp32 has no
+  limit. Both ISAs emit and run tern in off.
+
+**The rows** (the review's F1-F4, F6).
+- `native-sample --only temps`: native-temps.c also uses the and/or's value after it: ar (arithmetic with values live around
+  it), arg (three results as a call's arguments) and chain (one result the left side of another). So the review's mutant MA1,
+  r taken back as nil and owned twice, fails two rows: arm64 off refuses arg and chain ("ldp … Rt2==Rt"), and its run differs
+  from the evaluator's.
+- `native-sample --only far` (also inside native-sample): native-far.c, of some 4400 double locals made by the preprocessor.
+  It is built at check time without musl, since its unit of 6.7 MB is not kept in git. Its evaluator's run is held to
+  native-far.out. It is emitted for both ISAs in each register mode with none refused and the loader's check passed, arm64's
+  reaching far slots. The host's image of each mode runs as the evaluator. The control `--fslot-near` (arm64, off) refuses
+  exactly big (core.call) and tern (scf.if). The review's mutants of fmem's far branch each fail a row:
+  - MF1 (no add of x17) faults in every mode;
+  - MF2 (the offset +8) changes values in every mode;
+  - MF3 (x17 not kept) changes tern's values in off: tern's yield copies two far slots in a row.
+  The several far pairs that block and loop's spills and reloads put together did not come on a path that runs in this
+  fixture.
+- The gate step `core-mlir-native` (:full, on core-mlir-flat's chain): `mlir-flat emit-sample`, which now also runs each of its
+  programs on the evaluator, held to its verdict, and natively by the host's image as the evaluator. Its control compares the
+  exact refused set: `main: core.call: a float slot too far`.
+
+**The emission's verbs.** `mlir-flat emit LIST [ISA ...]` builds a list's runs and emits each for each ISA (amd64 and arm64 by
+default) without running them. Each image goes through the loader's check (`flatrun --native-check`, either ISA on any host).
+Every function refused is a row of WORK/emit/refused.tsv, and any refusal is a failure. `mlir-flat emit-sample` does the same for
+test/core/kernel/mlir-flat-native.list (complex/add-f32), then runs it natively against the evaluator, then its controls
+(mlir-flat-native-controls.list: `--fslot-near` on arm64 must refuse exactly main). Both verbs set GOMEMLIMIT to 2500MiB
+(MLIR_FLAT_EMIT_GOMEM). Under ulimit -v 8 GiB, 6GiB let two of the review's amd64 emissions run out of memory.
+
+**The census by emission** (2026-12-22, at 7bf2ca43b, before both cures). 195 of the 851 lowered files, one run each, chosen
+evenly by directory: eval 129, runner 6, synth 60. All 851 would have taken about six hours of this host at its load. Each was
+emitted for both ISAs and none was run. All 195 were built and emitted, with no emitter error.
+- amd64: 110 of the 195 programs had a function refused, all of the temporaries' class: musl's atan2 and atan2f in 110, and
+  fmodl and decfloat in 22 (the sparse ones). 264 functions in all.
+- arm64: 3 programs (the complex ones above), main alone.
+After the two cures the 112 programs that had a refusal were emitted again on both ISAs, at b5b3e5cdb (15:17 to 16:42 UTC):
+112 programs, no function refused on either ISA, and no emitter error. fmodl and decfloat were the same class as atan2. fmodl
+has `y == 0 || isnan(y) || ...`, and isnan of a long double is a call of __fpclassifyl. decfloat (floatscan) has
+`... >= 2 && !fmodl(frac, 1)`. With `--andor-hold`, a sparse program's amd64 emission refuses fmodl, decfloat, atan2 and
+atan2f again.
+
+**The runs** (arm64 hardware, at b5b3e5cdb, `mlir-flat run LIST native`, 16:44 to 17:12 UTC). 60 programs from the census's
+195, spread across its directories, 12 of them sparse. Each was emitted with every function native, main included.
+- 59 equal the evaluator in output and status.
+- The other, Async/CPU/microbench-linalg-async-parallel-for.mlir#1, prints a measured time (rtclock): 9.89 on the evaluator,
+  29.9 natively. Its other lines and its status are equal.
+- 0-d-vectors.mlir#1 failed the judge on the evaluator and natively alike: a 0-d constant_mask, cured by mlir-mask-1222.
+
+The 12 sparse programs were also emitted with `--regs loop` and run in both modes. In every one:
+- every function is native, and output and status equal the evaluator's;
+- loop's code is 3.4% fewer words than off's;
+- wall time is the same within noise (about 1 s each, against the evaluator's 0.4 s: loading and checking an image of 1.2
+  million words dominates programs this short).
+
+**Decisions not ruled** (mlir-native-1222, recorded here and not ruled):
+- The cure frees the left side's temporary in one place, scf.and's and scf.or's allocator-off branch, and nowhere else. A
+  call of a long double needs all six temporaries, so any other construct that holds one across a call is still refused
+  on amd64. The census found none.
+- A far float slot costs two or three instructions (movz, movk past slot 8191, and add) at every access past the reach. The alternative, a second base
+  register for the far half, was not taken: it would cost a register in every function to serve MLIR's mains alone.
+- The census covered 195 of 851 lowered files, an even sample by directory, not all of them.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
