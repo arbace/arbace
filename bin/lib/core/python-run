@@ -1,5 +1,5 @@
 # CR11's Python slice 2 (queue task 717; doc/core/SPEC.md §26.9), sourced by bin/core-kernel (its $root, $work, $main) for
-# `bin/core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST]` and
+# `bin/core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST] [--record]` and
 # `python-run-sample`.
 #
 # The evaluator is corepy (go/arbace/corepy) in one driver with pyi's runtime, bin/lib/core/python-build's pycore: `pycore IR FILE
@@ -204,7 +204,7 @@ py_after_loop() {
 }
 
 run_python_run() {
-  local which=aot step=1 from=0 reps=1 only= w ids id f nm n=0
+  local which=aot step=1 from=0 reps=1 only= record= w ids id f nm n=0
   while [ $# -gt 0 ]; do
     case $1 in
       --essential) which=essential; shift ;;
@@ -215,9 +215,11 @@ run_python_run() {
       --from) from=$2; shift 2 ;;
       --reps) reps=$2; shift 2 ;;
       --only) only=$2; shift 2 ;;
-      *) echo "core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST]" >&2; return 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from K] [--reps R] [--only LIST] [--record]" >&2; return 2 ;;
     esac
   done
+  [ -n "$record" ] && { [ "$step" != 1 ] || [ "$from" != 0 ] || [ -n "$only" ]; } && { echo "core-kernel python --run: --record records a whole slice" >&2; return 2; }
   py_env || return 1
   w=$work/python-run; rm -rf "${w:?}"; mkdir -p "$w/runs" "$w/own"; PY_W=$w
   case $which in
@@ -257,7 +259,32 @@ run_python_run() {
     rm -f "$py_store/units/index-$$-"*
   done < "$w/programs.tsv"
   echo "core.python run: $n programs ($which, step $step from $from, reps $reps)"
-  py_report "$w" "$which"
+  local rc=0; py_report "$w" "$which" || rc=1
+  py_record "$w" "$which" "$record" || rc=1
+  return $rc
+}
+
+# py_record W WHICH RECORD (queue 754): the run's rows normalized (W/norm.tsv: ID OUTCOME CLASS; --lib-test a test a row, a
+# refused test's class its module's OWN-STATE) and, with RECORD, written as WHICH's block of test/core/kernel/python-run-results.edn
+# (bin/lib/core/run-record), else judged against every block of it
+py_record() {
+  local w=$1 which=$2 rf=$root/test/core/kernel/python-run-results.edn
+  . "$root/bin/lib/core/run-record"
+  if [ "$which" = lib-test ]; then
+    awk -F'\t' -v OFS='\t' 'NR == FNR { st[$1] = $15; next } { m = $1; sub(/\/.*/, "", m); print $1, $2, ($2 == "refused" ? st[m] : "-") }' \
+      "$w/runs.tsv" "$w/lt.tsv" > "$w/norm.tsv"
+  elif [ -f "$w/rows.tsv" ]; then
+    awk -F'\t' -v OFS='\t' '{ print $1, $2, ($2 == "refused" ? $13 : "-") }' "$w/rows.tsv" > "$w/norm.tsv"
+  else : > "$w/norm.tsv"; fi
+  if [ -n "$3" ]; then
+    run_record_write "$rf" "$which" "CR11's Python slice 2 (doc/core/SPEC.md §26.9, §29.3; bin/core-kernel python --run [--$which] --record): each
+program (--lib-test: each test, MODULE/TEST) run by the core's evaluator over pyi's machine and by pyi's loop, judged by its own
+verdict; a slice's block: its rows' outcomes, the refused by class (queue 743's: nounit:CLASS, noattach, nocore, nolog), the
+differing rows and the equal ones." "$w/norm.tsv"
+    echo "core.python run: recorded the $which slice in test/core/kernel/python-run-results.edn"
+  else
+    run_record_check "$rf" "$w/norm.tsv"
+  fi
 }
 
 # py_lt_rows D NAME MODULE: a Lib/test module's tests, each its outcome on each side (CASE lines) and pyi's record's
