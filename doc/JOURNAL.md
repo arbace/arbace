@@ -731,3 +731,16 @@ for every attribute of the 345 lowered operations whether it is read, dropped (f
 the pinned .td files, and an attribute no code read is a refusal. The branch's sample: 38 of 38 as recorded or refused as listed, 11 of 11
 controls (the last run apart, after a time limit). MLF-1 to MLF-6 are built as recommended, not ruled. Owed: the sample once whole; mliri's
 eval and AOT records after clampf's change. sparse_tensor and scalable vectors follow on mlir-core2-1222.
+
+## 2026-12-22 12:49 UTC: c-byval-1222 lands
+
+c-byval-1222 (406938029; doc/c/SPEC.md): three faults the review of cr12-merge-1222 found in C's builder, by gcc 15.2's answers at its pin. (1) A
+structure, union or vector aligned above 16 passed by value was stored at the frame's offset and read at the rounded address (every member 0):
+such a parameter now lands in a place of its own and is copied at entry; compound literals, VLAs and __builtin_alloca_with_align, right in
+value, are aligned too; C++'s by-value classes aligned above 8 (arbace/cpp/lower.ae). (2) __builtin_isunordered of wide operands compares in
+their own format; beside it, isnormal, isinf_sign and fpclassify of any long double, _Float128 or decimal had answered as for 0. (3) (__int128)x
+from 2^128 on raises FE_INEXACT. The change was read whole by the main session, not its author; 11 of 11 mutants caught, 36 torture programs.
+With it, a fault on main cured: fae897110 had moved x87-nan-tie.c into test/c/run/ without the corpus's count, so `bin/ci check` refused ci-run.
+The count is 70, the case is in both records and in REAP's list; it and twelve neighbours pass, five of them compiled too. C's cells: one pass more
+each. Owed: judge-test, check and check --aot whole; native-sample; codegen-gen; lower-corpus samples. Left: call results' temporaries and
+va_arg's storage aligned at 16 at most (values right).
