@@ -2121,8 +2121,18 @@ line): exit 0 with `stage 0 kept: ...`, else the reason, building nothing. `bin/
 worktree (git's common directory another checkout's `.git`) whose own stage 0 `--kept` refuses, the main checkout's when
 `--kept` accepts it; the stage0 step is then `bin/seed --kept MAIN/target/seed` (its summary line the same regex) and
 `ARBACE_HOST_EXE` is the main checkout's executable for the gate and every step; else `bin/seed --build --no-aot` as
-before. The main checkout, the clean run (`GATE_CLEAN_INNER`, a clone of its own) and a worktree with a current stage 0
-of its own are unchanged; `bin/gate --audit` chooses the same way. The identity is the whole line, stricter than GTS82's
+before. (Corrected 2026-12-20, queue 839: since review 001's fixes the gate sets no `ARBACE_HOST_EXE` here; it unsets the
+caller's, and `stage0_choose` links the main checkout's stage 0 into the worktree's `target/seed` (`bin/seed --link`,
+checked again by `--kept`), which `bin/lib/host.bash` then finds as the worktree's own.) `bin/gate --plan` and `--why`
+(not `--builds`) in a linked worktree whose `target/seed` `--kept` refuses link nothing (queue 839, `gate_plan_host`):
+their tools' host is the caller's `ARBACE_HOST_EXE` when it is `DIR/ARCH/arbace` of a stage 0 of this seed (a regular
+file, an ELF of this machine, `DIR/seed.sha256` the pin's seed, `DIR/pins`' Go pin this tree's; a relative path taken from
+the caller's directory), else the main checkout's `target/seed` in place when it is one, else a refusal naming both. That
+host is set in `bin/gate`'s shell and not exported, so no child of the plan sees it: `bin/arbace-go --gate-rest-key`
+(`:prog-rest`) hashes an exported `ARBACE_HOST_EXE`'s executable, which entered every program-unit step's key (queue
+839's review, H1); not exported, the plan's keys are a gate run's. The main checkout, the clean run (`GATE_CLEAN_INNER`,
+a clone of its own) and a worktree with a current stage 0 of its own are unchanged; `bin/gate --audit` chooses the same
+way. The identity is the whole line, stricter than GTS82's
 fallback in `bin/lib/host.bash` (the seed's and Go's pins only): a pass claims the `:stage0` identity, which holds the
 scripts' digest. Tested (`.tmp/gts83/test.sh`, 22 cases, a scratch repository of its own: a fake main checkout with a
 fake seed archive, its linked worktree, a clone; fake executables, no build): `seed_go_pins` equal to the old formula;
