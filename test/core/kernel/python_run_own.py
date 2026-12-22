@@ -2,6 +2,8 @@
 # each with its errors, run by the core's evaluator over pyi's machine and by pyi's loop (bin/core-kernel python-run-sample), whose
 # outputs must be equal, and none of whose code objects may leave one of them to pyi's loop. Every instruction of the
 # list but print-expr and exit-init-check, which no module compiled whole holds (python_run_ir.ir has them), is below.
+# py-own-f-1222: where pyi itself was not CPython 3.14.10, the program checks CPython's answer (expect) and ends with status 1
+# when one differs (python-run-sample requires status 0).
 from __future__ import annotations
 
 import collections.abc as abc
@@ -9,6 +11,13 @@ from collections import OrderedDict as Ordered, deque
 from string import *
 
 flag: int = 1
+cpython_differs = []
+
+
+def expect(what, got, want):
+    """CPython 3.14.10's answer want for what, by reading its source (py-own-f-1222): a difference kept for the end"""
+    if got != want:
+        cpython_differs.append((what, got, want))
 
 
 class Point:
@@ -192,6 +201,108 @@ except StopIteration as e:
     print("chain", e.value)
 
 
+class NoThrow:
+    """a receiver without throw: an exception thrown in is raised at the yield-from (py-own-f-1222, the review's F2)"""
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return "nt"
+
+
+def thrown_end():
+    r = yield from NoThrow()
+    return r
+
+
+g = thrown_end()
+next(g)
+stop = StopIteration(1)
+stop.value = 99
+try:
+    g.throw(stop)
+except StopIteration as e:
+    print("thrown end", e.value)
+    # CLEANUP_THROW (Python/bytecodes.c): the value is the exception's value member, not its first argument
+    expect("a StopIteration thrown into a yield-from", e.value, 99)
+
+
+def closing(log):
+    """a generator a for loop leaves at its first item (py-own-f-1222, the mc-python review's first item)"""
+    try:
+        yield 1
+        yield 2
+    except GeneratorExit:
+        log.append("GeneratorExit")
+        raise
+    finally:
+        log.append("finally")
+
+
+def take_first(log):
+    for x in closing(log):
+        log.append(("got", x))
+        break
+    log.append("after break")
+    return log
+
+
+def return_first(log):
+    for x in closing(log):
+        return x, list(log)
+
+
+# CPython closes the loop's generator when break pops it (POP_TOP, its last reference) and when return pops it (POP_ITER after
+# the value is made), before the next statement: its GeneratorExit and finally run there
+print(take_first([]))
+expect("break out of a loop over a generator", take_first([]), [("got", 1), "GeneratorExit", "finally", "after break"])
+log = []
+got = return_first(log)
+print(got, log)
+expect("return out of a loop over a generator", (got, log), ((1, []), ["GeneratorExit", "finally"]))
+
+
+def spread_first(log):
+    """a generator called through call-ex (f(*args)) in a for loop left by break (py-own-f-1222, the review's O1, its q5)"""
+    args = ("q5",)
+    for x in tagged(log, *args):
+        break
+    log.append("q5 after break")
+    return log
+
+
+def tagged(log, tag):
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append((tag, "finally"))
+
+
+# CPython 3.14.10 at its pin: [('q5', 'finally'), 'q5 after break']
+print(spread_first([]))
+expect("break out of a loop over gen(*args)", spread_first([]), [("q5", "finally"), "q5 after break"])
+
+
+class SkipsStop(StopIteration):
+    """__init__ not the base's: StopIteration_init never sets value (py-own-f-1222, the review's O2, its q6)"""
+
+    def __init__(self, *a):
+        pass
+
+
+class SkipsExit(SystemExit):
+    def __init__(self, *a):
+        pass
+
+
+# CPython 3.14.10 at its pin: None None (5,): BaseException_new leaves value and code NULL, read None
+print("q6", SkipsStop(5).value, SkipsExit(3).code, SkipsStop(5).args)
+expect("an exception's members its skipped __init__ sets", (SkipsStop(5).value, SkipsExit(3).code, SkipsStop(5).args),
+       (None, None, (5,)))
+
+
 def wrong():
     yield from twice()
 
@@ -230,6 +341,9 @@ class Maps:
     def __getitem__(self, k):
         return self.d[k]
 
+    def __len__(self):
+        return len(self.d)
+
 
 def register():
     from collections.abc import Mapping
@@ -260,6 +374,45 @@ def match(x):
 register()
 print([match(v) for v in ({"a": 1, "b": 2, "c": 3}, {"a": 5}, Rec(1, [4, 5]), Rec(2, 3), 6, "s", deque([1]), (1, 2), "", b"xy",
                           range(2), {}, Maps({"a": 1, "b": 9, "z": 0}), 2.5)])
+
+
+class NoLen:
+    """a registered mapping without __len__ (py-own-f-1222, the mc-python review's second item)"""
+
+    def get(self, k, missing):
+        return {"a": 1}.get(k, missing)
+
+    def keys(self):
+        return ["a"]
+
+    def __getitem__(self, k):
+        return {"a": 1}[k]
+
+
+abc.Mapping.register(NoLen)
+
+
+def no_len(x):
+    out = []
+    for kind in ("keys", "empty", "rest"):
+        try:
+            match kind, x:
+                case "keys", {"a": 1}:
+                    out.append("keys matched")
+                case "empty", {}:
+                    out.append("empty matched")
+                case "rest", {**rest}:
+                    out.append(("rest matched", rest))
+        except TypeError as e:
+            out.append((kind, str(e)))
+    return out
+
+
+# codegen_pattern_mapping (Python/codegen.c): a pattern with keys checks len(subject) >= their count first (GET_LEN), so a
+# mapping without __len__ is the TypeError; {} and {**rest} check no length
+print(no_len(NoLen()))
+expect("a mapping pattern on a mapping without __len__", no_len(NoLen()),
+       [("keys", "object of type 'NoLen' has no len()"), "empty matched", ("rest matched", {"a": 1})])
 
 
 def bad_match(kind, x):
@@ -526,3 +679,8 @@ for value in (box, 5):
         del value.a
     except AttributeError as e:
         print("del", e)
+
+if cpython_differs:
+    for what, got, want in cpython_differs:
+        print("not CPython's answer:", what, "is", repr(got), "where CPython gives", repr(want))
+    raise SystemExit(1)

@@ -116,6 +116,16 @@
       (return -1))
     (return n)))
 
+(go/func slotMove "slotMove is whether the instruction text t only moves an integer or a float slot between the frame and a register (store:\ninto the frame), or reads the float slots' address: a poll's stub is made of these alone (BACKEND-PILOT.md §30.3).\n" ^bool [^string t ^bool store]
+  (when (== t "MOV64rm RDX RBX 1 - 200 -")
+    (return true))
+  (when store
+    (return (or (strings/HasPrefix t "MOV64mr RSI 1 - ") (strings/HasPrefix t "MOVSDmr RDX 1 - "))))
+  (let [f (strings/Fields t)]
+    (return (and (== (len f) 7) (== (aget f 3) "1") (== (aget f 4) "-") (== (aget f 6) "-")
+                 (or (and (== (aget f 0) "MOV64rm") (== (aget f 2) "RSI") (!= (aget f 1) "RSI") (!= (aget f 1) "RBX") (!= (aget f 1) "R13"))
+                     (and (== (aget f 0) "MOVSDrm") (== (aget f 2) "RDX")))))))
+
 (go/func isYieldTo "isYieldTo is whether the exit code is a yield of f resuming at off.\n" ^bool [^{:tag (* nativeFn)} f ^int code ^int off]
   (let [k (- code 2)]
     (return (and (>= k 0) (< k (len (.-Exits f))) (.-Yield (aget (.-Exits f) k)) (== (conv int (.-Resume (aget (.-Exits f) k))) off)))))
@@ -234,9 +244,21 @@ the context's register (a store through another register is not seen here, as no
               (when (not (isStart target))
                 (return (fmt/Sprintf "boundary: instruction %d at %d (%s) jumps to %d, not an instruction's start" i off (.-Text (aget ins i)) target) st))
               (when (<= target off)
-                (when (or (!= (.-Text (aget ins i)) (fmt/Sprintf "JCC_4 %d 5" rel)) (!= (textAt (- i 1)) "DEC64r R13 R13")
-                          (!= (textAt (+ i 2)) "RET64") (not (isYieldTo f (x86Yield (textAt (+ i 1))) target)))
-                  (return (fmt/Sprintf "poll: instruction %d at %d (%s), a back edge to %d, without its poll" i off (.-Text (aget ins i)) target) st))
+                ;; the poll's stub (§30.3): stores into the frame's slots before the yield, which resumes at the target or at
+                ;; loads from the frame's slots that run into it
+                (let [y (+ i 1)]
+                  (while (slotMove (textAt y) true)
+                    (inc! y))
+                  (let [c (x86Yield (textAt y))
+                        to target]
+                    (when (and (>= c 2) (< (- c 2) (len (.-Exits f))))
+                      (set! to (conv int (.-Resume (aget (.-Exits f) (- c 2))))))
+                    (when (or (!= (.-Text (aget ins i)) (fmt/Sprintf "JCC_4 %d 5" rel)) (!= (textAt (- i 1)) "DEC64r R13 R13")
+                              (!= (textAt (+ y 1)) "RET64") (not (isYieldTo f c to)) (> to target) (not (isStart to)))
+                      (return (fmt/Sprintf "poll: instruction %d at %d (%s), a back edge to %d, without its poll" i off (.-Text (aget ins i)) target) st))
+                    (for [k (- (aget starts to) 1)] (< k (- (aget starts target) 1)) (inc! k)
+                      (when (not (slotMove (textAt k) false))
+                        (return (fmt/Sprintf "poll: instruction %d at %d (%s), between a yield's resume at %d and its back edge's target %d, is no load of a slot" k (.-Off (aget ins k)) (textAt k) to target) st)))))
                 (inc! (.-Polls st)))))
           ;; a RIP-relative lea: the prologue's start, a native call's return address
           (when (and (== (.-Name d) "LEA64r") (>= (len (.-MI d)) 5) (== (aget (.-MI d) 1) "RIP"))
