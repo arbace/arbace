@@ -1,6 +1,7 @@
 // std: gnu++20
 // queue 872: explicit specializations and a scoped enumeration defined outside its class template
-// text: {:unaccounted 2}
+// text: {}
+// (enum-header-1222: since 855, after-tag 163, the two enumerations defined outside R are forms, (cpp/template [...] (cpp/enum ...)); 872 had them texts)
 template <class T, bool B> struct P { static const int v = 1; };
 template <> struct P<int, true> { static const int v = 2; };
 template <> struct P<char, false> { static const int v = 3; };

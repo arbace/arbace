@@ -31,7 +31,10 @@
     controls [--file FILE] [--work DIR]
         the round trips' negative controls (test/rust/roundtrip-edit-controls.edn, GTS81 (a)): each a
         subject and a candidate made from it, judged by the tree level's judge (the native trees and
-        lines) or the text level's (byte for byte), must differ; the subject against itself equal."
+        lines) or the text level's (byte for byte), must differ; the subject against itself equal.
+    only-check --only REGEX --corpora FILE,...
+        fail-open-1222: each alternative of REGEX (its groups' alternatives one by one) matches a file of the corpora, else
+        each one that matches none named and 1 (bin/repr-rust roundtrip --only, before any level)."
   (:require [arbace.repr.rust.convert :as cv]
             [arbace.repr.rust.write :as wr]
             [arbace.repr.rust.print :as pr]
@@ -957,6 +960,71 @@
                      (if (seq bad) (str "; NOT: " (str/join ", " (map :id bad))) "")))
     (if (empty? bad) 0 1)))
 
+;; fail-open-1222 (main's ruling on the review's finding 2): an --only regex is held to the corpus: each of its alternatives,
+;; its groups' alternatives taken one by one, matches a file, or the run fails naming it (a renamed or dropped file left the run
+;; unsaid, and a control whose pair the regex did not select was left in every run)
+(defn- regex-scan
+  "The positions of S's top-level structure: [[i kind]...], kind :bar (a | at depth 0 of the region), :open, :close; escapes, character
+  classes and \\Q...\\E literals skipped."
+  [^String s]
+  (let [n (count s)]
+    (loop [i 0 depth 0 cls false q false out []]
+      (if (>= i n)
+        out
+        (let [c (.charAt s i) nx (when (< (inc i) n) (.charAt s (inc i)))]
+          (cond
+            q (if (and (= c \\) (= nx \E)) (recur (+ i 2) depth cls false out) (recur (inc i) depth cls q out))
+            (= c \\) (if (= nx \Q) (recur (+ i 2) depth cls true out) (recur (+ i 2) depth cls q out))
+            cls (recur (inc i) depth (not= c \]) q out)
+            (= c \[) (recur (inc i) depth true q out)
+            (= c \() (recur (inc i) (inc depth) cls q (conj out [i :open depth]))
+            (= c \)) (recur (inc i) (dec depth) cls q (conj out [i :close (dec depth)]))
+            (= c \|) (recur (inc i) depth cls q (conj out [i :bar depth]))
+            :else (recur (inc i) depth cls q out)))))))
+
+(defn- regex-split
+  "S's alternatives at its own top level."
+  [^String s]
+  (let [bars (for [[i k d] (regex-scan s) :when (and (= k :bar) (zero? d))] i)]
+    (mapv (fn [a b] (subs s a b)) (cons 0 (map inc bars)) (concat bars [(count s)]))))
+
+(defn regex-alternatives
+  "The leaf alternatives of the regex S: its top-level ones, each with its first group holding a | (a plain or (?: group; never
+  a lookaround) expanded choice by choice, recursively."
+  [^String s]
+  (vec (mapcat
+        (fn [^String piece]
+          (let [sc (regex-scan piece)
+                groups (loop [xs sc open {} gs []]
+                         (if-let [[[i k d] & more] (seq xs)]
+                           (case k
+                             :open (recur more (assoc open d i) gs)
+                             :close (recur more (dissoc open d) (conj gs [(get open d) i]))
+                             (recur more open gs))
+                           gs))
+                expandable (first (for [[a b] (sort groups)
+                                        :let [inner (subs piece (inc a) b)
+                                              hdr (cond (str/starts-with? inner "?:") "?:" (str/starts-with? inner "?") nil :else "")]
+                                        :when (and hdr (< 1 (count (regex-split (subs inner (count hdr))))))]
+                                    [a b hdr (subs inner (count hdr))]))]
+            (if-let [[a b hdr body] expandable]
+              (mapcat #(regex-alternatives (str (subs piece 0 a) "(" hdr % ")" (subs piece (inc b)))) (regex-split body))
+              [piece])))
+        (regex-split s))))
+
+(defn- cmd-only-check
+  "only-check --only REGEX --corpora FILE,...: each alternative of REGEX (regex-alternatives) matches a file of the corpora's
+  :files, else `repr-rust: --only's alternative ALT matches no file of the run's corpora` and 1."
+  [args]
+  (let [{:keys [opts]} (parse-args args #{"--only" "--corpora"})
+        files (vec (for [cf (str/split (get opts "--corpora") #",") :when (seq cf)
+                         c (:crates (read-string (slurp cf))) f (:files c)] f))
+        alts (regex-alternatives (get opts "--only"))
+        none (vec (remove (fn [a] (let [p (re-pattern a)] (some #(re-find p %) files))) alts))]
+    (doseq [a none] (println (str "repr-rust: --only's alternative " a " matches no file of the run's corpora")))
+    (println (str "repr-rust: --only: " (count alts) " alternatives, " (- (count alts) (count none)) " matching a file of " (count files)))
+    (if (and (seq alts) (empty? none)) 0 1)))
+
 (defn -main [& args]
   (let [[verb & more] args
         status (try
@@ -970,7 +1038,8 @@
                    "compare-run" (cmd-compare-run more)
                    "compare-code" (cmd-compare-code more)
                    "controls" (cmd-controls more)
-                   (do (println "usage: -m arbace.repr.rust read|print|compare|compare-iface|compare-text|run-plan|compare-run|compare-code|controls ...") 2))
+                   "only-check" (cmd-only-check more)
+                   (do (println "usage: -m arbace.repr.rust read|print|compare|compare-iface|compare-text|run-plan|compare-run|compare-code|controls|only-check ...") 2))
                  (catch Throwable e
                    (.printStackTrace e)
                    1))]

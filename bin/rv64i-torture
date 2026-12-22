@@ -427,6 +427,16 @@ cmd_check() {
 }
 
 # the negative controls (test/asm/rv64i/controls-torture.txt): each must fail as it must, else this fails
+# rv_found NAME RC OUT PATTERN (fail-open-1222): a judge's control found only by its own verdict: status 1 and the judge's line
+# PATTERN in OUT; a throw of the host (stage 0's "Execution error", "Syntax error", "Full report at:") or another status is no
+# find (until then any non-zero status was "failed as it must", a throw included)
+rv_found() {
+  local name=$1 rc=$2 out=$3 pat=$4
+  if [ "$rc" = 0 ]; then echo "control $name: NOT failing" >&2; return 1; fi
+  if grep -qE 'Execution error|Syntax error|Full report at:' "$out"; then echo "control $name: the judge threw, no verdict: $(grep -m1 -E 'Execution error|Syntax error' "$out")" >&2; return 1; fi
+  if [ "$rc" != 1 ] || ! grep -qF -- "$pat" "$out"; then echo "control $name: status $rc without the judge's line \"$pat\": $(tail -2 "$out" | tr '\n' ' ')" >&2; return 1; fi
+  echo "control $name: failed as it must ($pat)"
+}
 cmd_controls() {
   local t=$work/controls bad=0 n rc name
   export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$main/target/seed/amd64/arbace}
@@ -454,20 +464,25 @@ cmd_controls() {
   if grep -q '^\["nolibc" :fail :undefined' "$t/link.rows"; then echo "control no-libc: failed as it must"; else echo "control no-libc: NOT failing: $(cat "$t/link.rows")" >&2; bad=1; fi
   # judge: a failure out of every class, and a record naming another program's ELF
   echo '["clang23-torture-O2/y" :fail :bogus "m"]' > "$t/j1.rows"
-  if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j1.rows" "$recdir/torture-divergences.edn" /nonexistent part >/dev/null 2>&1; then echo "control unclassed: NOT failing" >&2; bad=1; else echo "control unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture judge "$t/j1.rows" "$recdir/torture-divergences.edn" /nonexistent part > "$t/j1.out" 2>&1
+  rv_found unclassed $? "$t/j1.out" 'unclassed failure: clang23-torture-O2/y :bogus' || bad=1
   echo '["clang23-torture-O2/x" :linked 100 "aaaa" 3]' > "$t/j2.rows"
   echo '{:programs [["clang23-torture-O2/x" :pass 100 "bbbb" 3]] :units {}}' > "$t/j2.rec"
-  if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part >/dev/null 2>&1; then echo "control foreign-record: NOT failing" >&2; bad=1; else echo "control foreign-record: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part > "$t/j2.out" 2>&1
+  rv_found foreign-record $? "$t/j2.out" 'differs from the record: clang23-torture-O2/x' || bad=1
   # the run level's judge: a program that passed in the record failing now, and a failure out of every class
   echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r1.rows"
   echo '["clang23-torture-O2/x" :pass]' > "$t/r1.rec"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part >/dev/null 2>&1; then echo "control run-regression: NOT failing" >&2; bad=1; else echo "control run-regression: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part > "$t/r1.out" 2>&1
+  rv_found run-regression $? "$t/r1.out" 'differs from the record: clang23-torture-O2/x' || bad=1
   echo '["clang23-torture-O2/x" :fail :bogus "exit 3"]' > "$t/r2.rows"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none >/dev/null 2>&1; then echo "control run-unclassed: NOT failing" >&2; bad=1; else echo "control run-unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none > "$t/r2.out" 2>&1
+  rv_found run-unclassed $? "$t/r2.out" 'unclassed failure: clang23-torture-O2/x :bogus' || bad=1
   # the triage (RV7's torture triage): a triage row naming a class out of the classes file leaves its failure unclassed
   echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r3.rows"
   echo '["clang23-torture-O2/x" 134 :bogus "a class no file names"]' > "$t/r3.triage"
-  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" >/dev/null 2>&1; then echo "control triage-unclassed: NOT failing" >&2; bad=1; else echo "control triage-unclassed: failed as it must"; fi
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" > "$t/r3.out" 2>&1
+  rv_found triage-unclassed $? "$t/r3.out" 'unclassed failure: clang23-torture-O2/x :bogus' || bad=1
   [ $bad = 0 ] || return 1
   # every control the file names is one of these
   for name in $(grep -v '^#' "$recdir/controls-torture.txt" | awk 'NF {print $1}'); do

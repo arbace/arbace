@@ -367,7 +367,7 @@ Direction:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,coreworlds,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,coreworlds,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs,hscompiled}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
     `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
@@ -738,7 +738,8 @@ Direction:
   doc/GATE-DIET-SURVEY.md, "As built: the crops tier") the essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke,
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
-  caches-table, arm64-host, repr-go-carry): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  caches-table, arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
+  core-python-sample, core-js-sample): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
@@ -793,7 +794,7 @@ Direction:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the core's core-kernel-flat (C's run corpora on CR3's evaluator, doc/core/SPEC.md §37, recommended), the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
