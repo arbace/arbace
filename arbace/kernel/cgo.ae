@@ -71,8 +71,10 @@
 ;; cx-go-mul (Go's own complex *), cx-part (a part written clears the other), cx-div-int (integer parts divided by the floating
 ;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); array-read (cgo-nested.c);
 ;; vla-room, vla-exit, align-up (cgo-frame-room.c). §14.15's: nested-stale (an address dropped at once, the next activation's
-;; the same; cgo-nested-live.c), exit-label (a goto out to the first label), exit-mark (the stack pointer not put back;
-;; cgo-nested-out.c), vla-value, var-elem (cgo-frame-room.c), var-offset, var-copy (cgo-var-struct.c), and cx-real, cx-annex,
+;; the same), nested-keep (never given back; cgo-nested-live.c), nested-first (a closure set where its definition stands, which a
+;; jump passes; cgo-nested-out.c), const-effect (an effect beside a constant lost; cgo-effects.c), exit-label (a goto out to the first label), exit-mark (the stack pointer not put back;
+;; cgo-nested-out.c), vla-value, var-elem (cgo-frame-room.c), var-offset, var-copy, vla-align (an over-aligned VLA's
+;; address not rounded; cgo-var-struct.c), and cx-real, cx-annex,
 ;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -431,6 +433,15 @@
     (let [t (decl-g! (with-meta (tmp!) {::tmp true}) (:g v))]
       {:e t :g (:g v) :s (conj (vec (:s v)) (list ::decl t (if (= :bool (:g v)) (:e v) (if (or (go-const? v) (number? (:e v)) (untyped-complex? v)) (list 'conv (:g v) (:e v)) (:e v)))))
        :writes (:writes v) :memw? (:memw? v) :reads #{t}})))
+
+(defn- settled
+  "An operation's value v, where every constant is one of no effect: (i++, 2) is i++ and a variable of 2, never the constant 2
+  beside statements, so that no folding, conversion or part of it can lose them. Fault (test/core/kernel/cgo-effects.c):
+  const-effect, the constant kept."
+  [v]
+  (if (and (map? v) (seq (:s v)) (some v [:c :cc :wc]) (:e v) (:g v) (not (fault? "const-effect")))
+    (assoc (bind (dissoc v :c :cc :wc :native-cc ::place ::real)) :ct (:ct v))
+    v))
 
 (defn- effects? [v] (or (seq (:s v)) (:call? v)))
 
@@ -1627,11 +1638,12 @@
   (if-not (:call? v)
     (let [v (if (and (seq? (:e v)) (#{'real 'imag '.-re '.-im} (first (:e v)))) (assoc v :e (second (:e v))) v)]
     ;; a value bound to a temporary and then not used (__builtin_expect's z++, queue 803; c ? 0 : ++n as a statement,
-    ;; set on each side: strlen-6): the temporary given to _
+    ;; set on each side: strlen-6; (i++, 2) + 3): the temporary, or what is made of it, given to _
     (cond-> (vec (:s v))
-      (and (symbol? (:e v)) (::tmp (meta (:e v)))
-           (or (>= 1 (count (filter #(= (:e v) %) (tree-seq coll? seq (:s v)))))
-               (not (contains? (reads-of (:s v)) (:e v)))))
+      (some (fn [t] (and (symbol? t) (::tmp (meta t))
+                         (or (>= 1 (count (filter #(= t %) (tree-seq coll? seq (:s v)))))
+                             (not (contains? (reads-of (:s v)) t)))))
+            (tree-seq coll? seq (:e v)))
       (conj (list 'set! '_ (:e v)))))
     (let [e (or (:raw-call v) (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W 'real 'imag '.-re '.-im} (first e))) (recur (last e)) e)))]
       (conj (vec (:s v))
@@ -1891,14 +1903,31 @@
       (let [old (bind (assoc (place-read p) :reads #{}))]
         (assoc old :s (conj (vec (:s old)) (place-write p (list '+ (:e old) step))) :writes #{(place-name p)} :memw? true :mem? true)))))
 
+(defn- obj-align
+  "An object's alignment, its entry e and type t (the builder's obj-align): its type's, raised by its specifiers and attributes."
+  ^long [e t]
+  (max (long (calign t)) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1))))
+
+(defn- room-size
+  "The size n (a number or a form) of room on the thread's C stack for an object aligned at al: the stack is 16-aligned, so one
+  aligned more takes the difference (the builder's vla-alloc)."
+  [n ^long al]
+  (cond (<= al 16) n (integer? n) (+ (long n) (- al 16)) :else (list '+ n (- al 16))))
+
+(defn- room-addr
+  "The object's address in room taken at address e, rounded up to al past 16. Fault (test/core/kernel/cgo-var-struct.c):
+  vla-align, not rounded."
+  [e ^long al]
+  (if (or (<= al 16) (fault? "vla-align")) e (list 'bit-and-not (list '+ e (dec al)) (dec al))))
+
 (defn- alloca-value
   "alloca (queue 822, CR4b-Q19 (a)): ci's AllocaT, n bytes of the thread's C stack below the function's frame, freed when the
-  function returns (Leave's or spUp's stack pointer back), as cf2g's alloca node; its other operands (an alignment) evaluated."
-  [vs]
-  (let [[s [e]] (seqv [(conv (conv (first vs) 'uint64) 'int64)])]
+  function returns (Leave's or spUp's stack pointer back), as cf2g's alloca node; al its alignment in bytes (__builtin_alloca_with_align's), its other operands evaluated."
+  [vs & [al]]
+  (let [[s [e]] (seqv [(conv (conv (first vs) 'uint64) 'int64)]) al (long (or al 16))]
     (swap! *f* assoc :uses-t true)
     (merge (merge-flags vs)
-           {:e (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 e)) :g 'int64
+           {:e (room-addr (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 (room-size e al))) al) :g 'int64
             :s (vec (concat s (mapcat expr-stmt (rest vs)))) :call? true :mem? true :memw? true})))
 
 (defn- overflow-value
@@ -2016,7 +2045,8 @@
       (let [info (cx-of g) [re im] (mapv #(conv % (:pg info)) vs) [s [er ei]] (seqv [re im])]
         (assoc (cx-made info (assoc re :s [] :e er) (assoc im :s [] :e ei)) :s (vec s)))
       ;; alloca (queue 822, CR4b-Q19 (a))
-      (#{"__builtin_alloca" "__builtin_alloca_with_align" "alloca"} nm) (alloca-value vs)
+      (#{"__builtin_alloca" "alloca"} nm) (alloca-value vs)
+      (= nm "__builtin_alloca_with_align") (alloca-value vs (quot (long (or (:c (second vs)) (machine! "an alignment of no constant"))) 8))
       (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
       (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
       ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
@@ -2149,7 +2179,8 @@
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
                    (throw e))))
-        ct (:c.type (attrs op))]
+        ct (:c.type (attrs op))
+        v (if *used* (settled v) v)]
     (cond-> v
       ;; a real operand made complex: num.conv's alone, for the operator that takes it
       (and (map? v) (::real v) (not= 'num.conv (op-nm op))) (dissoc ::real)
@@ -3078,6 +3109,7 @@
           again? (and (:label-seen @*f*) (not inner?))
           slot (fn [x] (fresh-name (str (go-name (str nm)) x)))
           [md ed] (when again? [(slot "Start") (slot "End")])
+          al (obj-align (:c.res a) ct)
           n64 (let [n (or b n)] (if (integer? n) (list 'conv 'int64 n) n))]
       (when inner?
         (when (and (seq (:goto-targets @*f*)) (or (nil? (:block-jumps @*f*)) @(:block-jumps @*f*)))
@@ -3087,9 +3119,10 @@
       (swap! *f* assoc-in [:cenv nm] p)
       (-> (vec vs) (into (when b [(list ::decl b (if (integer? n) (list 'conv 'int64 n) n))]))
           (into (for [x [md ed] :when x] (list ::decl (with-meta x {:tag 'int64 ::noinit true}) (list 'zero 'int64))))
-          (conj (list ::decl sym (if again?
-                                   (list 'ci/VlaAllocAt 't (list 'addr md) (list 'addr ed) (list 'addr ed) n64)
-                                   (list 'ci/AllocaT 't (or b n)))))
+          (conj (list ::decl sym (room-addr (if again?
+                                              (list 'ci/VlaAllocAt 't (list 'addr md) (list 'addr ed) (list 'addr ed) (room-size n64 al))
+                                              (list 'ci/AllocaT 't (room-size (or b n) al)))
+                                            al)))
           (into (cond (nil? init) []
                       (:dyn init) (:s (binding [*used* false] (dyn-copy p init)))
                       ;; C23's `= {}` of a VLA: its bytes zero
@@ -3184,7 +3217,7 @@
                    (and (not agg?) (or (go-const? init) (:cc init))) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
                    :else (list ::decl (decl-g! sym g) ie))]
         (cond-> (conj (into (vec vs) is) decl)
-          top? (conj (list ::vla-down (let [es (csize (:of u))] (if (= 1 es) vn (list '* vn es)))))
+          top? (conj (list ::vla-down (let [es (csize (:of u))] (room-size (if (= 1 es) vn (list '* vn es)) (obj-align (:c.res a) ct)))))
           (not read?) (conj (list 'set! '_ sym)))))))
 
 (defn- body-of
@@ -3720,7 +3753,9 @@
   "A function with a goto: every variable its body declares (its ::decl and let bindings, of unique names) declared at its
   start instead and assigned where it was declared, so that no goto passes a declaration in scope at its label (Go's rule).
   A declaration of no initializer assigns nothing: the variable keeps its value when a jump passes it again, as ci's slot
-  does. [declarations body]."
+  does. A nested function stands in its scope from the scope's start, wherever a jump enters it (gcc makes its chain and its
+  trampoline at the function's entry): its closure set before the body. [declarations body]. Fault
+  (test/core/kernel/cgo-nested-out.c): nested-first, set where its definition stands."
   [body]
   (let [vars (java.util.LinkedHashMap.)
         bare (fn [sym] (with-meta sym nil))
@@ -3729,16 +3764,19 @@
                (let [g (or (:tag (meta sym)) (get (:decl-g @*f*) (bare sym)) (get (:decl-g @*f*) sym)
                            (machine! "a declaration of no known type beside a goto"))]
                  (.put vars (bare sym) g)))
+        first-of (volatile! []) nested? (fn [x] (and (::nested (meta x)) (not (fault? "nested-first"))))
         assign (fn [sym e]
                  (add! sym)
                  (when-not (::noinit (meta sym))
-                   [(list 'set! (bare sym) (if (and (seq? e) (= 'zero (first e))) (zero-val (second e)) e))]))
+                   (let [st (list 'set! (bare sym) (if (and (seq? e) (= 'zero (first e))) (zero-val (second e)) e))]
+                     (if (nested? sym) (do (vswap! first-of conj st) []) [st]))))
         decl? (fn [c] (and (seq? c) (= ::decl (first c))))
         let? (fn [c] (and (seq? c) (= 'let (first c))))
         walk (fn walk [x]
                (letfn [(stmts [xs]
                          (vec (mapcat (fn [c]
                                         (cond
+                                          (nested? c) (do (vswap! first-of conj c) [])
                                           (decl? c) (let [[_ sym e] c] (assign sym e))
                                           (let? c) (let [[_ bv & body] c]
                                                      (concat (mapcat (fn [[sym e]] (assign sym (walk e))) (partition 2 bv))
@@ -3756,7 +3794,7 @@
                    (vector? x) (with-meta (stmts x) (meta x))
                    :else x)))
         body (walk (vec body))]
-    [(vec (for [[sym g] vars] (list ::decl (with-meta sym {:tag g}) (zero-of g)))) body]))
+    [(vec (for [[sym g] vars] (list ::decl (with-meta sym {:tag g}) (zero-of g)))) (into @first-of body)]))
 
 (defn- flatten-into-blocks
   "A goto into a block (queue 822, CR4b-Q20 (a)): Go's goto cannot enter a block, C's can. Each block between a goto's label
@@ -4196,7 +4234,7 @@
             body (if-let [z (:zret @*f*)] (into [(list ::decl (with-meta z {:tag ret-g}) (zero-of ret-g))] body) body)
             ;; its nested functions' addresses: each an address of this activation's, given back when it ends
             body (into (vec (mapcat (fn [a] (let [drop (list '.DropClosure 'P a)]
-                                             [(list ::decl a '(.NewClosure P)) (if (fault? "nested-stale") drop (list 'defer drop))])) (:closure-vars @*f*))) body)
+                                             [(list ::decl a '(.NewClosure P)) (cond (fault? "nested-stale") drop (fault? "nested-keep") (list 'set! '_ a) :else (list 'defer drop))])) (:closure-vars @*f*))) body)
             body (fill-closures (nest body))
             _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
@@ -4281,10 +4319,12 @@
                            (update :nested-fns (fnil into []) (conj (vec (:nested-fns st)) {:id id :va (:va x)}))
                            (assoc-in [:nested name :defined] true)
                            (update :closures assoc hole closure))))
-    (cond (not (contains? (:nested-called outer) name)) []
-          auto (into [(list 'set! sym hole)] by-addr)
-          self? (into [(list ::decl (with-meta sym {:tag g ::noinit true}) (list 'zero g)) (list 'set! sym hole)] by-addr)
-          :else (into [(list ::decl (decl-g! sym g) hole)] by-addr))))
+    ;; what sets the closure marked for hoist-decls, a statement or the variable declared
+    (let [sets (mapv #(vary-meta % assoc ::nested true) (cons (list 'set! sym hole) by-addr))]
+      (cond (not (contains? (:nested-called outer) name)) []
+            auto sets
+            self? (into [(list ::decl (with-meta sym {:tag g ::noinit true}) (list 'zero g))] sets)
+            :else (into [(list ::decl (vary-meta (decl-g! sym g) assoc ::nested true) hole)] (rest sets))))))
 
 (defn- go-func
   "The plain function's form, t first when it needs one."

@@ -1,6 +1,6 @@
 /* GNU's nested functions called through their addresses while several activations of their parent live (doc/core/SPEC.md §14.15,
    CR4b-Q35): each address calls the closure of the activation that took it, as gcc's trampoline. The judge is gcc 15.2 -O0's
-   output, cgo-nested-live.gcc, not ci's run alone. The raiser's faults nested-stale, nested-again and nested-keep break it. */
+   output, cgo-nested-live.gcc, not ci's run alone. The raiser's faults nested-stale and nested-keep break it. */
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,6 +127,27 @@ static int many(int n, thunk up) {
   return r + (get() & 1);
 }
 
+/* an address given back when its activation ends, by a return, a goto out or a longjmp: the next activation's is the same (the
+   review's control; the addresses compared, never called) */
+static jmp_buf back;
+static thunk ended(int how) {
+  __label__ out;
+  static thunk last;
+  int m = how;
+  int f(void) { m++; if (how == 1) goto out; if (how == 2) longjmp(back, 1); return m; }
+  last = f;
+  if (how) last();
+out:
+  return last;
+}
+static thunk jumped(int n) {
+  static thunk last;
+  int f(void) { return n; }
+  last = f;
+  if (setjmp(back) == 0) ended(2);
+  return last;
+}
+
 int main(void) {
   printf("live %d %d\n", live(1, 0), live(4, 0));
   for (int k = 0; k <= 10; k++) printf(" %d", man(k, one, minus, minus, one, zero));
@@ -141,5 +162,8 @@ int main(void) {
   printf(" %d\n", sorts);
   printf("many %d\n", many(3000, zero));
   for (int i = 0, r = 0; i < 3; i++) { r += many(100, zero); if (i == 2) printf("again %d\n", r); }
+  { thunk a = ended(0), b = ended(0), c = ended(1), d = ended(0); int n = 0;
+    for (int i = 0; i < 100000; i++) n += ended(i & 1) == a;
+    printf("ended %d %d %d %d %d\n", a == b, b == c, c == d, jumped(1) == jumped(2), n); }
   return 0;
 }

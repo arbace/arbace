@@ -1,5 +1,5 @@
 /* A goto out of a nested function (GNU's nonlocal goto, doc/core/SPEC.md §14.15, CR4b-Q36) and a varargs nested function. The judge
-   is gcc 15.2 -O0's output, cgo-nested-out.gcc. The raiser's faults exit-label and exit-mark break it. */
+   is gcc 15.2 -O0's output, cgo-nested-out.gcc. The raiser's faults exit-label, exit-mark and nested-first break it. */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +123,57 @@ dbl: x *= 2; goto *tab[*p++ - 'a'];
 end: return x;
 }
 
+/* a definition jumped past: the function is in scope at the label all the same, called by its name and by its address */
+typedef int (*fun)(int);
+static int call(fun f, int x) { return f(x); }
+static int past(int n) {
+  int s = n;
+  if (n > 2) goto l;
+  s += 10;
+  int g(int x) { return s * x; }
+  s += call(g, 2) + g(1);
+l:
+  return s + call(g, 3) * 100 + g(3);
+}
+static int cases(int n) {
+  int s = n;
+  switch (n) {
+  case 0: s = 5; int g(int x) { return x + s; } s += call(g, 1); break;
+  case 1: s += call(g, 100); break;
+  default: s += g(1000);
+  }
+  return s;
+}
+static int left(int n) {
+  __label__ out;
+  int s = 0;
+  void j(int k) { s += k; goto out; }
+  if (n) j(n);
+  int g(int x) { return x * 2 + s; }
+  s += g(1);
+out:
+  return s * 100 + call(g, 7) + g(1);
+}
+static int around(int n) { /* one that calls itself, in a loop's block a goto enters again; its own nested one jumped past */
+  int s = 0, i = 0;
+again:
+  if (i & 1) goto in;
+  {
+    int down(int k) {
+      if (k > 3) goto small;
+      int half(int m) { return m / 2 + n; }
+      k += half(4);
+    small:
+      return k <= 0 ? half(k) : down(k - 4) + 1;
+    }
+    s += 1;
+  in:
+    s = s * 7 + down(i) + call(down, 9);
+  }
+  if (++i < 4) goto again;
+  return s;
+}
+
 int main(void) {
   printf("leaves");
   for (int i = 0; i < 16; i += 5) printf(" %d", leaves(i));
@@ -134,6 +185,10 @@ int main(void) {
   printf("kept %d %d\n", kept(5), kept(7));
   printf("various %d\n", various(5));
   printf("threaded %d\n", threaded("ababbac"));
+  printf("past %d %d\n", past(1), past(5));
+  printf("cases %d %d %d\n", cases(0), cases(1), cases(2));
+  printf("left %d %d\n", left(0), left(3));
+  printf("around %d\n", around(1));
   long n = 0;
   for (int i = 0; i < 20000; i++) n += leaves(1) + which(2, 0);
   printf("often %ld\n", n);

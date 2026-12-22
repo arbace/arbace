@@ -87,6 +87,29 @@ static long only_sized(void *x, int n) {
   return (long)(sizeof e / sizeof *e * 100 + sizeof a + sizeof *p);
 }
 
+/* aligned above the C stack's 16 bytes: a VLA by its specifier and by its type, in a loop, after a label; a structure by a
+   member; alloca. Each the address's remainder, 0 */
+#define OFF(p, n) ((int)((unsigned long)(p) % (n)))
+static int aligned(int n) {
+  char pad[n];
+  _Alignas(128) char v[n];
+  typedef struct { _Alignas(64) int x; } wide;
+  wide w[n];
+  struct s { char c[n]; _Alignas(64) int i; } a, b[2];
+  char *room = __builtin_alloca_with_align(n, 512), *odd = __builtin_alloca(n);
+  int s = 0, k = 0;
+  pad[0] = v[n - 1] = a.c[n - 1] = room[n - 1] = odd[n - 1] = 1;
+  w[n - 1].x = b[1].i = a.i = 2;
+  for (int i = 0; i < 3; i++) { _Alignas(256) int in[n + i]; in[n + i - 1] = i; s = s * 7 + OFF(in, 256) + in[n + i - 1]; }
+again:;
+  __attribute__((aligned(32))) short late[n + k];
+  late[n + k - 1] = k;
+  s += OFF(late, 32) * 100 + late[n + k - 1];
+  if (++k < 4) goto again;
+  return OFF(v, 128) + OFF(w, 64) + OFF(&a, 64) + OFF(&a.i, 64) + OFF(&b[1], 64) + OFF(room, 64) + OFF(odd, 16) + s * 1000 + pad[0] + v[n - 1] + a.c[n - 1] + w[n - 1].x
+         + b[1].i;
+}
+
 int main(void) {
   char x[4][9] = {"abcdefgh", "ABCDEFGH", "zyxwvuts", "ZYXWVUTS"}, y[36];
   printf("after %ld %ld\n", after(5), after(8));
@@ -99,5 +122,6 @@ int main(void) {
   printf("passes %d\n", passes(6));
   printf("empty %d\n", empty(9));
   { char room[8]; printf("only sized %ld\n", only_sized(room, 7)); }
+  printf("aligned"); for (int n = 1; n < 80; n += 13) printf(" %d", aligned(n)); puts("");
   return 0;
 }
