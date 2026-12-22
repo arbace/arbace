@@ -1,0 +1,120 @@
+# CR11-O24 (b)'s judge (doc/core/SPEC.md §23.13, CR11-O29 (a)), sourced by bin/core-kernel (its $root, $work) for
+# `bin/core-kernel ocaml-o24-sample [duo]`: OCaml's effects on the core's own fibers (CORE_OCAML_FIBERS=core,
+# go/arbace/coreocaml/fx.ae) held equal to oi's, a second implementation of the one-shot and Unhandled rules beside oi's.
+#
+# The rows: the o24 program (test/core/kernel/ocaml_o24.ae, the Lambda of ocaml_o24.ml: every case at the sample's size) and the
+# effects program (ocaml_run_fx.ae, §23.9's), each with the stdlib's 71 units on the evaluator (ocaml_lib), run three ways: oi
+# alone, the evaluator on oi's fibers (CORE_OCAML_FIBERS=oi) and on the core's (=core). Each run is judged on stdout and stderr
+# apart against oi's (and o24's stdout against ocaml_o24.out, oi's recorded), its status 0, its unit and every unit of its run
+# on the evaluator (no `oi NAME ...` line in its log, CR11-O23 (a)), and the core's runs' log beginning `fibers core` (the switch
+# reached the run). The controls, each a run that must fail as named (CORE_OCAML_FX_CONTROL, fx.ae's mutants):
+#   one-shot   a continuation resumed twice let through (the take does not empty it): o24's output differs from oi's
+#   unhandled  a perform with no handler returns unit: o24's output differs
+#   switch     CORE_OCAML_FIBERS=bogus: refused, status 125
+#   fibers-oi  the one-shot mutant under CORE_OCAML_FIBERS=oi: equal (the mutant reaches the core's fibers alone)
+# `duo` adds §36's pilot on the core's fibers: bin/core-kernel bound-sample duo with CORE_OCAML_FIBERS=core (an OCaml handler
+# around a call into Scheme whose callback performs: Effect.Unhandled at the perform, duo.expect's line), and its control
+# CORE_OCAML_FX_CONTROL=callback (the core's fiber left visible in a callback from C): duo.expect must then fail.
+
+# o24_run EXE LIB DIR UNIT UNITS FIBERS OUT [CONTROL]: one run, stdout OUT.stdout and stderr OUT.stderr apart; UNITS empty: oi
+# alone. Every CORE_OCAML_* of the caller's environment unset first (CR11-O28 (a)). Prints the status.
+o24_run() {
+  local exe=$1 lib=$2 d=$3 u=$4 units=$5 fibers=$6 out=$7 control=${8:-} st=0 v
+  local -a clean=() setv=()
+  for v in $(compgen -e | grep '^CORE_OCAML_'); do clean+=(-u "$v"); done
+  [ -n "$units" ] && setv=(CORE_OCAML_UNITS="$units" CORE_OCAML_LOG="$out.log" CORE_OCAML_FIBERS="$fibers")
+  [ -n "$control" ] && setv+=(CORE_OCAML_FX_CONTROL="$control")
+  rm -f "$out.log"
+  (cd "$d" && ulimit -t "${OCAML_RUN_TIMEOUT:-120}" && env "${clean[@]}" "${setv[@]}" GOMEMLIMIT="${OI_GOMEMLIMIT:-1500MiB}" \
+     timeout $((4 * ${OCAML_RUN_TIMEOUT:-120})) "$exe" run "$lib" "$u.ae" -- < /dev/null > "$out.stdout" 2> "$out.stderr") || st=$?
+  echo "$st"
+}
+
+# o24_judge OUT REF FIBERS UNIT ST: "same", or what differs from the reference run REF (stdout, stderr, status 0), the units left to
+# oi, the switch's line
+o24_judge() {
+  local out=$1 ref=$2 fibers=$3 u=$4 st=$5 why= c
+  [ "$st" = 0 ] || why="status $st"
+  for c in stdout stderr; do
+    cmp -s "$out.$c" "$ref.$c" || why="${why:+$why; }$c: $(wc -c < "$out.$c") bytes, oi's $(wc -c < "$ref.$c")"
+  done
+  if [ -n "$fibers" ]; then
+    grep -qx "core $u" "$out.log" 2>/dev/null || why="${why:+$why; }its unit not on the evaluator"
+    grep -q '^oi ' "$out.log" 2>/dev/null && why="${why:+$why; }$(grep -c '^oi ' "$out.log") units on oi: $(grep '^oi ' "$out.log" | head -1)"
+    if [ "$fibers" = core ]; then
+      [ "$(head -1 "$out.log" 2>/dev/null)" = "fibers core" ] || why="${why:+$why; }no 'fibers core' line: the switch did not reach the run"
+    else
+      grep -qx 'fibers core' "$out.log" 2>/dev/null && why="${why:+$why; }a 'fibers core' line under CORE_OCAML_FIBERS=$fibers"
+    fi
+  fi
+  echo "${why:-same}"
+}
+
+run_ocaml_o24_sample() {
+  local w=$work/ocaml-o24-sample exe lib fails=0 row nm ae u d st r fb ctl expect part duo=
+  for part in "$@"; do
+    case $part in duo) duo=1 ;; *) echo "core-kernel ocaml-o24-sample: [duo]" >&2; return 2 ;; esac
+  done
+  lib=${OI_DIR:-$root/.tmp/oi}/lib
+  rm -rf "${w:?}"; mkdir -p "$w/rows"
+  exe=${CORE_OCAML_EXE:-$root/.tmp/core-ocaml/oicore}
+  [ -n "${CORE_OCAML_EXE:-}" ] || "$root/bin/lib/core/ocaml-build" --ensure || return 1
+  ocaml_lib "$w" || return 1
+  : > "$w/rows/lower.in"
+  for row in o24:ocaml_o24:Ocaml_o24 fx:ocaml_run_fx:Ocaml_run_fx; do
+    IFS=: read -r nm ae u <<< "$row"; mkdir -p "$w/rows/$nm"; cp "$root/test/core/kernel/$ae.ae" "$w/rows/$nm/$u.ae"
+    printf '%s\t%s\t%s\n' "$u" "$w/rows/$nm/$u.ae" "$w/rows/$nm/$u.core" >> "$w/rows/lower.in"
+  done
+  (cd "$root" && arbace_tool -m arbace.kernel.ocaml lower-list "$w/rows/lower.in" "$w/rows/units.raw") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) > /dev/null || return 1
+  cut -f1-5 "$w/rows/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/rows/lowered.units"
+  echo "core.ocaml o24-sample: $(date -u +%FT%TZ), load $(cut -d' ' -f1-3 /proc/loadavg)"
+  for row in o24:Ocaml_o24 fx:Ocaml_run_fx; do
+    IFS=: read -r nm u <<< "$row"; d=$w/rows/$nm
+    { grep -v "^$u	" "$w/lib.list"; awk -F'\t' -v u="$u" '$1 == u' "$w/rows/lowered.units"; } > "$d/units.list"
+    st=$(o24_run "$exe" "$lib" "$d" "$u" "" "" "$d/oi")
+    if [ "$st" != 0 ]; then echo "   FAIL $nm: oi's own run, status $st"; fails=$((fails + 1)); continue; fi
+    if [ "$nm" = o24 ] && ! cmp -s "$d/oi.stdout" "$root/test/core/kernel/ocaml_o24.out"; then
+      echo "   FAIL $nm: oi's run is not test/core/kernel/ocaml_o24.out"; fails=$((fails + 1))
+    fi
+    for fb in oi core; do
+      st=$(o24_run "$exe" "$lib" "$d" "$u" "$d/units.list" "$fb" "$d/core-$fb")
+      r=$(o24_judge "$d/core-$fb" "$d/oi" "$fb" "$u" "$st")
+      if [ "$r" = same ]; then
+        echo "   ok   $nm on the $fb fibers: $(wc -l < "$d/core-$fb.stdout") lines, oi's stdout and stderr, status 0, $(grep -c '^core ' "$d/core-$fb.log") units on the evaluator, none on oi"
+      else echo "   FAIL $nm on the $fb fibers: $r"; fails=$((fails + 1)); fi
+    done
+  done
+  # the controls, on o24's row
+  d=$w/rows/o24
+  for ctl in one-shot:core:differs unhandled:core:differs bogus-switch:bogus:125 one-shot-on-oi:oi:same; do
+    IFS=: read -r nm fb expect <<< "$ctl"
+    local cv=${nm%-on-oi}; [ "$nm" = bogus-switch ] && cv=
+    st=$(o24_run "$exe" "$lib" "$d" Ocaml_o24 "$d/units.list" "$fb" "$d/ctl-$nm" "$cv")
+    case $expect in
+      differs)
+        r=$(o24_judge "$d/ctl-$nm" "$d/oi" "$fb" Ocaml_o24 "$st")
+        if [ "$r" = same ]; then echo "   FAIL control $nm: the mutant's run equals oi's"; fails=$((fails + 1))
+        elif ! grep -qx 'core Ocaml_o24' "$d/ctl-$nm.log" 2>/dev/null; then echo "   FAIL control $nm: its unit not on the evaluator"; fails=$((fails + 1))
+        else echo "   ok   control $nm: found ($(echo "$r" | head -c 120); $(diff "$d/oi.stdout" "$d/ctl-$nm.stdout" | grep '^[<>]' | head -1 | cut -c1-70)$(head -c 70 "$d/ctl-$nm.stderr" | tr '\n' ' '))"; fi ;;
+      125)
+        if [ "$st" = 125 ] && grep -q 'CORE_OCAML_FIBERS=bogus' "$d/ctl-$nm.stderr"; then echo "   ok   control $nm: refused, status 125: $(head -1 "$d/ctl-$nm.stderr")"
+        else echo "   FAIL control $nm: status $st, not refused"; fails=$((fails + 1)); fi ;;
+      same)
+        r=$(o24_judge "$d/ctl-$nm" "$d/oi" "$fb" Ocaml_o24 "$st")
+        if [ "$r" = same ]; then echo "   ok   control $nm: the mutant does not reach oi's fibers (equal)"
+        else echo "   FAIL control $nm: $r"; fails=$((fails + 1)); fi ;;
+    esac
+  done
+  if [ -n "$duo" ]; then
+    # §36's pilot on the core's fibers, then its callback control (the core's fiber visible in a callback: duo.expect fails)
+    echo "core.ocaml o24-sample duo: $(date -u +%FT%TZ)"
+    if env CORE_OCAML_FIBERS=core "$root/bin/lib/core/bound-sample" duo > "$w/duo.out" 2>&1; then
+      echo "   ok   duo on the core's fibers: $(grep -c '^   ok' "$w/duo.out") ok lines, $(tail -1 "$w/duo.out")"
+    else echo "   FAIL duo on the core's fibers:"; grep 'FAIL' "$w/duo.out" | head -5; fails=$((fails + 1)); fi
+    if env CORE_OCAML_FIBERS=core CORE_OCAML_FX_CONTROL=callback "$root/bin/lib/core/bound-sample" duo > "$w/duo-callback.out" 2>&1; then
+      echo "   FAIL control callback: duo passed with the core's fiber visible in a callback"; fails=$((fails + 1))
+    else echo "   ok   control callback: found: $(grep 'FAIL' "$w/duo-callback.out" | head -1 | cut -c1-150)"; fi
+  fi
+  echo "core.ocaml o24-sample: 2 programs, 3 ways each; 4 controls$([ -n "$duo" ] && echo ", duo and its callback control"); $fails failed"
+  [ $fails = 0 ]
+}
