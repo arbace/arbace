@@ -1150,6 +1150,70 @@
       (doseq [[i x] (map-indexed vector forms) :when (k/op? x)] (walk (str i " " (k/op-name x)) x nil)))
     [(vec problems) @checks]))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; C's sequence points (SPEC.md §11.2, CR4a Q2 (a), ruled 2026-12-16): the order of a block is the form's, and the definitions
+;; mark the operations C sequences (test/core/cstruct.edn's :sequenced); the lowering takes ci's order (CS31 (a))
+
+(def sequenced-forms
+  "C's forms with a sequence point inside them (6.5.13-6.5.17, 6.5.2.2p10; GNU's ?: as ?:), as test/core/cstruct.edn's :forms
+  name them, and the mark the operation that raises one must carry: :regions (the operand, a sequence point, the regions in
+  order) or :call (callee and arguments unsequenced among themselves, a sequence point, the call)."
+  {'and :regions 'or :regions 'comma :regions "? with three operands" :regions "? with two operands" :regions
+   'c/call :call "a call of a function by its name" :call "a call through a pointer" :call
+   "a call of a builtin (__builtin_*, gcc's)" :call})
+
+(defn- fixed-operands
+  "A definition's operands before any [:optional ...] or [:rest ...] role: the count C evaluates before its sequence point."
+  [d]
+  (count (take-while keyword? (:operands d))))
+
+(defn sequenced-problems
+  "The marks of a table {:ops [...]} against sequenced-forms: every operation raised from a sequenced form carries its mark;
+  a mark is :regions or :call, on an operation of such a form; :regions with its regions defined, :call with no region."
+  [table]
+  (vec (for [o (:ops table)
+             :let [nm (str (:name o)) want (set (keep sequenced-forms (let [f (:forms o)] (if (string? f) [f] f))))
+                   m (:sequenced o)]
+             p [(when (> (count want) 1) (str nm ": its forms are sequenced two ways, " (k/pr-data want)))
+                (when (and (seq want) (not= m (first want)))
+                  (str nm ": raised from a sequenced form (" (k/pr-data (first want)) "), its :sequenced " (k/pr-data m)))
+                (when (and m (not (#{:regions :call} m))) (str nm ": :sequenced " (k/pr-data m) ", not :regions or :call"))
+                (when (and m (empty? want)) (str nm ": :sequenced " (k/pr-data m) " on no sequenced form"))
+                (when (and (= m :regions) (empty? (:regions o))) (str nm ": :sequenced :regions with no region"))
+                (when (and (= m :call) (seq (:regions o))) (str nm ": :sequenced :call with regions"))]
+             :when p]
+         p)))
+
+(def ^:private seq-tables (java.util.concurrent.ConcurrentHashMap.))
+
+(defn seq-defs
+  "test/core/cstruct.edn's marked definitions by name, {NAME DEF}, of the checkout at ROOT (read once)."
+  [^String root]
+  (or (.get seq-tables root)
+      (let [t (first (k/read-forms (slurp (str root "/test/core/cstruct.edn"))))
+            m (into {} (for [o (:ops t) :when (:sequenced o)] [(str (:name o)) o]))]
+        (.put seq-tables root m)
+        m)))
+
+(defn sequence-problems
+  "A unit's operations against their marks (the judge's, after judge 5): an operation marked :regions has its definition's
+  operands alone (what C evaluates before the sequence point) and its regions (what it evaluates after, each as the form
+  says); one marked :call has no region. A later operand evaluated before the sequence point, as an operand, is refused."
+  [marked {:keys [forms]}]
+  (vec (for [[path o] (k/all-ops forms)
+             :let [d (marked (str (k/op-name o)))]
+             :when d
+             :let [n (count (nth o 3)) rs (:regions (k/op-opts o)) fixed (fixed-operands d)]
+             p [(when (and (= :regions (:sequenced d)) (> n fixed))
+                  (str "sequence: " path " " (k/op-name o) ": " n " operands, its definition's " fixed
+                       ": a later operand evaluated before C's sequence point"))
+                (when (and (= :regions (:sequenced d)) (empty? rs))
+                  (str "sequence: " path " " (k/op-name o) ": no region after C's sequence point"))
+                (when (and (= :call (:sequenced d)) (seq rs))
+                  (str "sequence: " path " " (k/op-name o) ": a call with regions"))]
+             :when p]
+         p)))
+
 (defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
 
 (defn linked-text
@@ -1226,7 +1290,8 @@
    [:line-changed "a form's line changed in its metadata" "print back"]
    [:layout-changed "a tag's layout changed (its record's :size, 8 more)" "lower"]
    [:conv-dropped "an implicit conversion dropped (its consumer given its operand)" "type:"]
-   [:ids-swapped "two operations' ids swapped" "ids"]])
+   [:ids-swapped "two operations' ids swapped" "ids"]
+   [:seq-hoisted "a && or ||'s second operand hoisted before its sequence point (its first region's operations before it, the value an operand)" "sequence:"]])
 
 (defn- first-match-replace [^String s re f]
   (let [m (re-matcher re s)]
@@ -1251,7 +1316,15 @@
                                                               (vec (concat (subvec ops 0 i)
                                                                            (for [o (subvec ops (inc i))]
                                                                              (if (k/op? o) (op-with o (mapv #(if (= % from) to %) (nth o 3)) (:regions (k/op-opts o))) o)))))))))
-      :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
+      :seq-hoisted (fu (fn [forms] (edit-first forms #(and ('#{scf.and scf.or} (k/op-name %)) (seq (:regions (k/op-opts %))))
+                                                (fn [ops i] (let [op (ops i) [r & more] (:regions (k/op-opts op))
+                                                                  rops (vec (k/block-ops (second r)))
+                                                                  y (peek rops)]
+                                                              (when-not (= 'scf.yield (k/op-name y)) (refuse "control: the region ends in no scf.yield"))
+                                                              (vec (concat (subvec ops 0 i) (pop rops)
+                                                                           [(op-with op (conj (vec (nth op 3)) (first (nth y 3))) (vec more))]
+                                                                           (subvec ops (inc i)))))))))
+            :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
       :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
       :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
                                            #(str (.group ^java.util.regex.Matcher % 1) (+ 8 (Long/parseLong (.group ^java.util.regex.Matcher % 2)))))
@@ -1268,12 +1341,15 @@
         _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
         text (mutate (:control (meta tus)) (k/print-unit u))
         back (k/read-unit text)
-        [tps checks] (if (seq (:problems back)) [[] 0] (type-problems back))]
+        [tps checks] (if (seq (:problems back)) [[] 0] (type-problems back))
+        ;; C's sequence points (Q2 (a)): the marks of the checkout's table (the judge's root, as units-judged's)
+        sps (if (seq (:problems back)) [] (sequence-problems (seq-defs (or (System/getenv "ARBACE_ROOT") ".")) back))]
     (when census (.put census :type-checks checks))
     (cond
       (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
       (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
       (seq tps) [:fail (str (first tps) (when (next tps) (str " (and " (dec (count tps)) " more)"))) text]
+      (seq sps) [:fail (str (first sps) (when (next sps) (str " (and " (dec (count sps)) " more)"))) text]
       :else
       (let [lowered (try (lower back)
                          (catch arbace.lang.ExceptionInfo e
@@ -1361,7 +1437,8 @@
   (first (k/read-forms (slurp (str root "/test/core/cstruct.edn")))))
 
 (defn defs-problems
-  "The table against a census {NAME COUNT}: an emitted operation it does not define; candidates.edn's names."
+  "The table against a census {NAME COUNT}: an emitted operation it does not define; candidates.edn's names; the marks of C's
+  sequenced operations (sequenced-problems)."
   [^String root census]
   (let [d (defs root)
         names (set (map (comp str :name) (:ops d)))
@@ -1369,7 +1446,9 @@
     (vec (concat
            (for [nm (sort (map #(if (keyword? %) (name %) (str %)) (keys census))) :when (and (re-find #"\." nm) (not (names nm)))]
              (str nm ": emitted, not in test/core/cstruct.edn"))
-           (for [o (:ops d) c (:candidates o) :when (not (cands c))] (str (:name o) ": candidate " c " is not in candidates.edn"))))))
+           (for [o (:ops d) c (:candidates o) :when (not (cands c))] (str (:name o) ": candidate " c " is not in candidates.edn"))
+           ;; C's sequenced operations marked (Q2 (a))
+           (sequenced-problems d)))))
 
 (defn- add-census! [^HashMap tot cen]
   (doseq [[kk c] cen :let [kk (if (keyword? kk) (name kk) (str kk))]] (.put tot kk (+ (long (or (.get tot kk) 0)) (long c)))))
@@ -1503,6 +1582,15 @@
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
      ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
+     ;; C's sequence points (Q2 (a)): the table's marks, and its control (scf.and's mark removed: refused by name)
+     (let [d (defs root) sp (sequenced-problems d)
+           cp (sequenced-problems (update d :ops (fn [os] (mapv #(if (= 'scf.and (:name %)) (dissoc % :sequenced) %) os))))
+           marked (filter :sequenced (:ops d))]
+       ["sequence marks" (and (empty? sp) (= 1 (count cp)) (str/includes? (first cp) "scf.and"))
+        (if (seq sp)
+          (str/join "; " (take 5 sp))
+          (str (count marked) " operations marked (" (str/join " " (map #(str (:name %) " " (k/pr-data (:sequenced %))) marked))
+               "), each sequenced form's; the control, scf.and's mark removed: " (or (first cp) "not refused")))])
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
     (when (units-on?)
       (let [reg ((requiring-resolve 'arbace.kernel.enc/registry) root)

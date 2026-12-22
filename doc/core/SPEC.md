@@ -675,8 +675,13 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
 - **Values** follow §10.3's first rule: a value is used once, in the block that defines it, by the operation that consumes
   its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
   operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
-  unspecified (6.5p3). The definitions do not yet mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
-  sequence point); the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
+  unspecified (6.5p3). The definitions mark C's sequenced operations with `:sequenced` (cstruct-seq-1222): `:regions` on
+  `scf.and`, `scf.or`, `scf.if` (`?:` among its forms), `scf.elvis` and `scf.comma` (the operand, a sequence point, then the
+  regions in order, each only as the form says); `:call` on `core.call`, `core.call-indirect` and `core.builtin` (callee and
+  arguments unsequenced among themselves, a sequence point, the call). No mark: the operands unsequenced, the form's order
+  recorded only. The lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does. Who reads
+  the marks: the table's check (`sequenced-problems`: every operation raised from a sequenced form carries its mark) and
+  the judge's sixth step (§11.5).
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -768,6 +773,11 @@ For a program, in order:
    says, after the explicit conversions: an arithmetic operation's operands and result one type, a store's value the
    place's unqualified type, a call's arguments the callee's parameter types or promoted. The checker's types end every
    chain.
+6. **C's sequence points** (Q2 (a)): an operation marked `:sequenced :regions` has its definition's operands alone, what C
+   evaluates before the sequence point, and its regions; one marked `:call` has no region (`sequence-problems`, after 5).
+   Its control, `seq-hoisted`: a `&&` or `||` whose second operand is hoisted before it, its region's operations before the
+   operation and their value an operand, refused by `sequence:`. `cstruct-sample`'s row `sequence marks` checks the table,
+   and its control removes `scf.and`'s mark.
 
 The ids follow creation order (`k/assign-ids` over the stripped forms gives the same forms), and the unit read back holds as
 a later version of the raised one (`k/succession-problems`). The census counts operations by family where they stand (§7),
@@ -882,7 +892,8 @@ options stay below as they were put.
   - an assignment's, an initializer's and a return's value, to the place's, the object's and the function's type;
   - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
   A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
-  `chk/promote`, since the checker types only the whole form. C's sequenced operations are not marked yet (Q2).
+  `chk/promote`, since the checker types only the whole form. C's sequenced operations are marked (Q2, §11.2's values;
+  cstruct-seq-1222).
 - **The lowering to the flat dialect (slice 3).** The lowered units go on two ways.
   - Without musl (the sample, built as `CI_NO_MUSL=1 bin/ci nodes` built `c-sample.nodes`): the node program is the
     committed `c-sample.nodes` byte for byte, and CR2's raising of it (`arbace.kernel.c/raise`) is the committed
