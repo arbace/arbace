@@ -778,3 +778,16 @@ mutants caught. CR8-J1 to CR8-J15 and the review's five questions are built as r
 duo and trio ran at the branch's tip on arm64 (rc 0) and run again with the four-world program on cr8-py-1222's merged head. Two process notes: one
 commit of the branch has no trailers (1377f1ec9), one is a cherry-pick of main's 618ecb402 (328445b4f). Next: Python as the fourth world; records,
 options, results and handles inside types (cr8-types-1222).
+
+## 2026-12-22 13:18 UTC: c2r-line-1222 lands, with the kernel's first ten files
+
+c2r-line-1222 (9940f7786) with k3-first10-1222 (22a0c24a0); doc/core/SPEC.md §15: C to Rust in one line again. k3-first10-1222: ten of Linux 7.3.8's own files
+(the string, number and command line functions, the ring buffer behind printk, e820, the early page tables) printed as Rust, each a kernel object in
+place of the C one, and booting together; the kernel's texts and the boot's scripts are in the kernel-demo repository, not here. Item 423: va_copy and
+va_list parameters by one rule, each parameter's adjusted type. Item 480: 40 red rows of c2r-sample after the merge, cured (29 refused as an empty asm
+template though the asm was lowered; a GNU nested function's definition that hides a file-scope object, taken as gcc takes it; two fixtures changed
+by their point). Item 482: a fixture that does not translate fails the sample unless its refusal is recorded, and a pinned refusal that translates fails
+too, three planted controls. The non-author review found nothing that makes a translation wrong. rustc 1.99.1 at its pin over the 18 rows whose texts are
+new: every build, debug and -O, equal to ci's run; gcc 15.2.0's answers as predicted. D1 to D5 are built as recommended, not ruled. Left: the whole
+sample is rc 1 by c2r-ldouble.c and c2r-complex.c, where gcc says ci is right and c2r wrong (item 481, c2r-481-1222). Owed: c2r-objects-judge,
+c2r-sample whole, c2r over the corpora, rustc on two new fixtures. The boot path's other 13 files follow with k3-path-1222 and k3-boot-1222.
