@@ -1,4 +1,4 @@
-; The intrinsics queue 867 adds to the direct emission (doc/core/SPEC.md §13.12): llvm.frexp and llvm.is.fpclass (C++'s
+; The intrinsics queue 867 adds to the direct emission (doc/core/SPEC.md §13.13): llvm.frexp and llvm.is.fpclass (C++'s
 ; runtime library, cpp.runtime.library, 820-eh-7), llvm.returnaddress (torture's 20010122-1, 20030811-1) and the saturating add
 ; and sub (torture's pr80421 at -O2). The base's emission refuses the module (direct/intrinsic). Each value is a constant or a
 ; bit pattern (x86_fp80's by bitcast of an i80), every operation at run time. is.fpclass is asked each of LangRef's ten classes

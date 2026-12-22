@@ -122,12 +122,18 @@ shim_build_scene() {
   echo "$out"
 }
 
-# shim_run OUTDIR MODE ARGS...: one run of the driver: OUTDIR/{out,err,status}
+# shim_run OUTDIR MODE ARGS...: one run of the driver: OUTDIR/{out,err,status}; with shim_aot set (the core's twin of the
+# driver, bin/lib/core/js-shim: queue 881) its AOT counts' line (`jsi aot: ...`) is taken out of err (the whole in err.all) and
+# its counts written to OUTDIR/counts (INTERP-STATIC<TAB>INTERP-DYNAMIC<TAB>UNIT); jsi's own driver prints no such line
 shim_run() {
   local o=$1 st=0; shift
   mkdir -p "$o"
   (ulimit -v 4194304; exec timeout "${JSI_SHIM_TIMEOUT:-600}" "$(shim_exe)" "$@") > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
+  if [ -n "${shim_aot:-}" ]; then
+    mv "$o/err" "$o/err.all"; grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+    sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+  fi
 }
 
 shim_clean() { head -1 "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
@@ -151,10 +157,17 @@ shim_own_run() {
 # shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
 # another program's, for the controls; EXTRA: more of the driver's options); a row
 shim_own() {
-  local n=$1 wd=$root/test/wasm/js/${2:-$1} o st want msg
+  local n=$1 wd=$root/test/wasm/js/${2:-$1} o msg
   shift; [ $# -gt 0 ] && shift
   o=$work/runs/$n${1:+-ctl}
   msg=$(shim_own_run "$n" "$o" "$@") || { printf 'js/%s\tfail\t%s\n' "$n" "$msg"; return; }
+  shim_own_judge "$n" "$wd" "$o"
+}
+
+# shim_own_judge NAME WANT-DIR OUTDIR: the row of NAME's run in OUTDIR judged against WANT-DIR's statement (also called by
+# bin/lib/core/js-shim for the core's twin)
+shim_own_judge() {
+  local n=$1 wd=$2 o=$3 st want
   st=$(cat "$o/status")
   want=0; [ -f "$wd/want.status" ] && want=$(cat "$wd/want.status")
   if [ "$st" != "$want" ]; then
@@ -179,6 +192,13 @@ shim_test() {
   exe=$(shim_build_test) || { printf 'js/syscall_js\tfail\t%s\n' "$exe"; return; }
   o=$work/runs/syscall_js; rm -rf "$o"
   shim_run "$o" node "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" -test.v -test.count=1
+  shim_test_judge "$o"
+}
+
+# shim_test_judge OUTDIR: the rows of syscall/js's run in OUTDIR, a row a test and one for the binary (also called by
+# bin/lib/core/js-shim for the core's twin)
+shim_test_judge() {
+  local o=$1 st
   st=$(cat "$o/status")
   awk '/^--- PASS: Test/ { printf "js/syscall_js/%s\tpass\t\n", $3 }
        /^--- SKIP: Test/ { printf "js/syscall_js/%s\tskip\tskipped by the test\n", $3 }
@@ -202,6 +222,13 @@ shim_scene() {
   ln -s "$root/wasm/web/index.html" "$pg/index.html"; ln -s "$glue" "$pg/arbace.js"; ln -s "$exe" "$pg/arbace.wasm"
   frames=$(sed -n 's/^{:frames \([0-9]*\).*/\1/p' "$d/expected/frames.edn")
   shim_run "$o" page --frames "$frames" --input "$d/$input" --record "$o/frames.edn" "$@" "$pg"
+  shim_scene_judge "$o" "$shift"
+}
+
+# shim_scene_judge OUTDIR SHIFT: the scene's row of the run in OUTDIR, its frames judged by test/wasm/frames.ae against wai's
+# statements shifted by SHIFT (also called by bin/lib/core/js-shim for the core's twin)
+shim_scene_judge() {
+  local o=$1 shift=$2 d=$root/test/wasm/js/scene st
   st=$(cat "$o/status")
   [ "$st" = 0 ] || { printf 'js/scene\tfail\tstatus %s: %s\n' "$st" "$(grep -m1 . "$o/err" | cut -c1-160 | tr '\t"\\' '  /')"; return; }
   cmp -s "$o/out" "$d/want.out" || { printf 'js/scene\tfail\tstandard output differs from want.out\n'; return; }
