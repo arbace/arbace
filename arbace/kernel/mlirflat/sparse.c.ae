@@ -1,0 +1,599 @@
+(in-ns 'c.arbace.kernel.mlirflat-sparse) (c/file "mlirflat_sparse.c" :std :gnu23)
+;; The storage of sparse tensors under arbace.kernel.mlirflat's lowering (doc/core/SPEC.md §35.8): a tensor whose type carries a
+;; #sparse_tensor.encoding is a pointer to a struct sp, its levels' positions and coordinates and its values laid out as
+;; mlir/include/mlir/ExecutionEngine/SparseTensor/Storage.h lays them out at llvmorg-23.1.5 (Apache-2.0 WITH LLVM-exception,
+;; LICENSE.md): fromCOO, appendCrd and finalizeSegment are ports, by way of mliri's (go/arbace/mliri/sparse.ae), whose answers are the
+;; reference. Positions and coordinates are held at 64 bits; the encoding's widths show where they are read and printed.
+;; The encoding ENC, a static table of longs the lowering writes: 0 the dimensions, 1 the levels, 2 posWidth, 3 crdWidth, 4 the
+;; element's kind (0 a signed integer, 1 an unsigned one, 2 f32, 3 f64, 4 a narrower float), 5 its bits, 6 whether it is complex, 7..11
+;; a narrower float's format (rt.c.ae); from 16 on, nine a level: its format (0 dense, 1 batch, 2 compressed, 3 loose_compressed, 4
+;; singleton, 5 structured), unique, ordered, soa, N, M, and its expression: the dimension, the operator (0, 1 floordiv, 2 mod), K.
+;; C forms written by hand, printed by repr/c.
+
+(c/declare calloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long m])
+(c/declare free ^void [^{:tag (* void)} p])
+(c/declare abort ^void [void])
+(c/declare memcpy ^{:tag (* void)} [^{:tag (* void)} d ^{:tag (* (const void))} s ^unsigned-long n])
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stdout)
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stderr)
+(c/declare fprintf ^int [^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} fmt &])
+(c/declare fputs ^int [^{:tag (* (const char))} s ^{:tag (* (struct _IO_FILE))} f])
+(c/declare exit ^void [^int st])
+(c/declare fopen ^{:tag (* (struct _IO_FILE))} [^{:tag (* (const char))} nm ^{:tag (* (const char))} mode])
+(c/declare fclose ^int [^{:tag (* (struct _IO_FILE))} f])
+(c/declare fgets ^{:tag (* char)} [^{:tag (* char)} b ^int n ^{:tag (* (struct _IO_FILE))} f])
+(c/declare fscanf ^int [^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} fmt &])
+(c/declare sscanf ^int [^{:tag (* (const char))} s ^{:tag (* (const char))} fmt &])
+(c/declare strstr ^{:tag (* char)} [^{:tag (* (const char))} a ^{:tag (* (const char))} b])
+(c/declare strtoul ^unsigned-long [^{:tag (* (const char))} s ^{:tag (* (* char))} e ^int base])
+(c/declare strtod ^double [^{:tag (* (const char))} s ^{:tag (* (* char))} e])
+(c/declare tolower ^int [^int c])
+(c/declare mlirflat_put ^unsigned-long [^double x ^int p ^int mn ^int mx ^int bits ^int nf ^int mode])
+(c/declare printI64 ^void [^long x])
+(c/declare printU64 ^void [^unsigned-long x])
+(c/declare printF32 ^void [^float x])
+(c/declare printF64 ^void [^double x])
+(c/declare mlirflat_get ^double [^unsigned-long b ^int p ^int mn ^int mx ^int bits ^int nf])
+
+;; a growing array of longs, and one of bytes
+(c/struct vec [^{:tag (* unsigned-long)} a ^unsigned-long n ^unsigned-long cap])
+(c/struct buf [^{:tag (* char)} a ^unsigned-long n ^unsigned-long cap])
+(c/struct sp [^{:tag (* (const long))} enc ^long es ^{:tag (* unsigned-long)} ds ^{:tag (* unsigned-long)} ls
+              ^{:tag (* (struct vec))} pos ^{:tag (* (struct vec))} crd ^{:tag (struct buf)} vals
+              ^{:tag (struct vec)} ents                                  ; each stored value's level coordinates, in storage order
+              ^{:tag (struct vec)} pl ^{:tag (struct buf)} pv ^long np   ; entries not yet stored: their coordinates and values
+              ^long fresh ^long raw ^long dirty
+              ^long nb ^long batches ^{:tag (* unsigned-long)} posb ^{:tag (* unsigned-long)} crdb ^unsigned-long valb])
+
+(c/declare mlirflat_sp_seal ^void [^{:tag (* (struct sp))} s])
+(c/defn ^:static fail ^void [^{:tag (* (const char))} s] (fputs s stderr) (fputs "\n" stderr) (abort))
+(c/defn ^:static zalloc ^{:tag (* void)} [^unsigned-long n]
+  (let [^{:tag (* void)} p (calloc (? (== n 0) 1 n) 1)] (when (== p nil) (abort)) (return p)))
+(c/defn ^:static push ^void [^{:tag (* (struct vec))} v ^unsigned-long x]
+  (when (== (-> v n) (-> v cap))
+    (let [^unsigned-long c (? (== (-> v cap) 0) 16 (* 2 (-> v cap)))
+          ^{:tag (* unsigned-long)} a (zalloc (* c 8))]
+      (when (!= (-> v n) 0) (memcpy a (-> v a) (* 8 (-> v n))) (free (-> v a)))
+      (set! (-> v a) a) (set! (-> v cap) c)))
+  (set! (aget (-> v a) (-> v n)) x)
+  (set! (-> v n) + 1))
+;; N bytes more, zero or X's
+(c/defn ^:static put ^{:tag (* char)} [^{:tag (* (struct buf))} v ^{:tag (* (const void))} x ^unsigned-long n]
+  (when (> (+ (-> v n) n) (-> v cap))
+    (let [^unsigned-long c (+ (* 2 (-> v cap)) n 64)
+          ^{:tag (* char)} a (zalloc c)]
+      (when (!= (-> v n) 0) (memcpy a (-> v a) (-> v n)) (free (-> v a)))
+      (set! (-> v a) a) (set! (-> v cap) c)))
+  (let [^{:tag (* char)} d (+ (-> v a) (-> v n))]
+    (when (!= x nil) (memcpy d x n))
+    (set! (-> v n) + n)
+    (return d)))
+
+(c/defn ^:static lv ^{:tag (* (const long))} [^{:tag (* (const long))} e ^long l] (return (+ e 16 (* 9 l))))
+(c/defn ^:static to_lvl ^void [^{:tag (* (const long))} e ^{:tag (* (const unsigned-long))} dc ^{:tag (* unsigned-long)} lc]
+  (for [^long l 0] (< l (aget e 1)) (pre-inc! l)
+    (let [^{:tag (* (const long))} v (lv e l) ^unsigned-long c (aget dc (aget v 6))]
+      (set! (aget lc l) (? (== (aget v 7) 0) c (? (== (aget v 7) 1) (/ c (conv unsigned-long (aget v 8))) (% c (conv unsigned-long (aget v 8)))))))))
+(c/defn ^:static to_dim ^void [^{:tag (* (const long))} e ^{:tag (* (const unsigned-long))} lc ^{:tag (* unsigned-long)} dc]
+  (for [^long d 0] (< d (aget e 0)) (pre-inc! d) (set! (aget dc d) 0))
+  (for [^long l 0] (< l (aget e 1)) (pre-inc! l)
+    (let [^{:tag (* (const long))} v (lv e l)]
+      (set! (aget dc (aget v 6)) + (* (aget lc l) (? (== (aget v 7) 1) (conv unsigned-long (aget v 8)) 1))))))
+
+;; an empty tensor of the encoding E, its values of ES bytes, its dimensions DIMS; entries are added raw until the first seal
+(c/defn mlirflat_sp_new ^{:tag (* (struct sp))} [^{:tag (* (const long))} e ^long es ^{:tag (* (const unsigned-long))} dims ^long fresh]
+  (let [^{:tag (* (struct sp))} s (zalloc (sizeof-type (struct sp)))
+        ^long n (aget e 1)]
+    (set! (-> s enc) e) (set! (-> s es) es) (set! (-> s fresh) fresh) (set! (-> s raw) 1) (set! (-> s dirty) 1)
+    (set! (-> s ds) (zalloc (* 8 (+ (aget e 0) 1)))) (set! (-> s ls) (zalloc (* 8 (+ n 1))))
+    (set! (-> s pos) (zalloc (* (+ n 1) (sizeof-type (struct vec))))) (set! (-> s crd) (zalloc (* (+ n 1) (sizeof-type (struct vec)))))
+    (set! (-> s posb) (zalloc (* 8 (+ n 1)))) (set! (-> s crdb) (zalloc (* 8 (+ n 1))))
+    (for [^long d 0] (< d (aget e 0)) (pre-inc! d) (set! (aget (-> s ds) d) (aget dims d)))
+    (set! (-> s batches) 1)
+    (for [^long l 0] (< l n) (pre-inc! l)
+      (let [^{:tag (* (const long))} v (lv e l) ^unsigned-long d (aget dims (aget v 6))]
+        (set! (aget (-> s ls) l) (? (== (aget v 7) 0) d (? (== (aget v 7) 1) (/ d (conv unsigned-long (aget v 8))) (conv unsigned-long (aget v 8)))))
+        (when (and (== (aget v 0) 1) (== (-> s nb) l)) (set! (-> s nb) + 1) (set! (-> s batches) * (conv long (aget (-> s ls) l))))))
+    (return s)))
+(c/defn mlirflat_sp_add ^void [^{:tag (* (struct sp))} s ^{:tag (* (const unsigned-long))} dc ^{:tag (* (const void))} v]
+  (let [(c/var ^{:tag (array 16 unsigned-long)} lc)]
+    (to_lvl (-> s enc) dc lc)
+    (for [^long l 0] (< l (aget (-> s enc) 1)) (pre-inc! l) (push (addr (-> s pl)) (aget lc l)))
+    (put (addr (-> s pv)) v (-> s es))
+    (set! (-> s np) + 1) (set! (-> s dirty) 1)))
+
+;; tensor.insert: a tensor inserted into is no longer one being made
+(c/defn mlirflat_sp_insert ^void [^{:tag (* (struct sp))} s ^{:tag (* (const unsigned-long))} dc ^{:tag (* (const void))} v]
+  (mlirflat_sp_seal s) (set! (-> s fresh) 0) (mlirflat_sp_add s dc v))
+
+;; ---- the storage from entries in level order (Storage.h's fromCOO)
+(c/declare ^:static finalize ^void [^{:tag (* (struct sp))} s ^long l ^unsigned-long full ^unsigned-long count])
+(c/defn ^:static append_crd ^void [^{:tag (* (struct sp))} s ^long l ^unsigned-long full ^unsigned-long c]
+  (when (> (aget (lv (-> s enc) l) 0) 1) (push (+ (-> s crd) l) c) (return))
+  (when (== c full) (return))
+  (when (< c full) (fail "sparse_tensor: a coordinate at a dense level already filled"))
+  (if (== (+ l 1) (aget (-> s enc) 1)) (put (addr (-> s vals)) nil (* (- c full) (conv unsigned-long (-> s es)))) (finalize s (+ l 1) 0 (- c full))))
+(c/defn ^:static finalize ^void [^{:tag (* (struct sp))} s ^long l ^unsigned-long full ^unsigned-long count]
+  (when (== count 0) (return))
+  (let [^long k (aget (lv (-> s enc) l) 0) ^unsigned-long p (-> (+ (-> s crd) l) n)]
+    (cond (== k 2) (for [^unsigned-long i 0] (< i count) (pre-inc! i) (push (+ (-> s pos) l) p))
+          (== k 3) (for [^unsigned-long i 0] (< i (* 2 count)) (pre-inc! i) (push (+ (-> s pos) l) p))
+          (< k 2) (let [^unsigned-long sz (aget (-> s ls) l)]
+                    (when (< sz full) (fail "sparse_tensor: a dense level's segment overfull"))
+                    (set! count * (- sz full))
+                    (if (== (+ l 1) (aget (-> s enc) 1)) (put (addr (-> s vals)) nil (* count (conv unsigned-long (-> s es)))) (finalize s (+ l 1) 0 count))))))
+(c/defn ^:static from_coo ^void [^{:tag (* (struct sp))} s ^{:tag (* (const unsigned-long))} el ^{:tag (* (const char))} ev ^{:tag (* (const long))} ix ^long lo ^long hi ^long l]
+  (let [^long n (aget (-> s enc) 1) ^unsigned-long full 0]
+    (when (== l n) (put (addr (-> s vals)) (+ ev (* (aget ix lo) (-> s es))) (-> s es)) (return))
+    (while (< lo hi)
+      (let [^unsigned-long c (aget el (+ (* (aget ix lo) n) l)) ^long seg (+ lo 1)]
+        (when (aget (lv (-> s enc) l) 1) (while (and (< seg hi) (== (aget el (+ (* (aget ix seg) n) l)) c)) (set! seg + 1)))
+        (append_crd s l full c)
+        (set! full (+ c 1))
+        (from_coo s el ev ix lo seg (+ l 1))
+        (set! lo seg)))
+    (finalize s l full 1)))
+(c/defn ^:static cmp_l ^int [^{:tag (* (const unsigned-long))} a ^{:tag (* (const unsigned-long))} b ^long n]
+  (for [^long i 0] (< i n) (pre-inc! i) (when (!= (aget a i) (aget b i)) (return (? (< (aget a i) (aget b i)) -1 1))))
+  (return 0))
+;; the permutation IX sorted by the level coordinates EL, stable
+(c/defn ^:static msort ^void [^{:tag (* (const unsigned-long))} el ^long n ^{:tag (* long)} ix ^{:tag (* long)} tmp ^long lo ^long hi]
+  (when (< (- hi lo) 2) (return))
+  (let [^long mid (/ (+ lo hi) 2)]
+    (msort el n ix tmp lo mid) (msort el n ix tmp mid hi)
+    (let [^long i lo ^long j mid ^long k lo]
+      (while (< k hi)
+        (if (or (>= j hi) (and (< i mid) (<= (cmp_l (+ el (* n (aget ix i))) (+ el (* n (aget ix j))) n) 0)))
+          (do (set! (aget tmp k) (aget ix i)) (set! i + 1))
+          (do (set! (aget tmp k) (aget ix j)) (set! j + 1)))
+        (set! k + 1))
+      (for [^long q lo] (< q hi) (pre-inc! q) (set! (aget ix q) (aget tmp q))))))
+;; the stored values' level coordinates, by a walk of the levels
+(c/defn ^:static walk ^void [^{:tag (* (struct sp))} s ^long l ^unsigned-long p ^{:tag (* unsigned-long)} lc ^unsigned-long b]
+  (let [^long n (aget (-> s enc) 1)]
+    (when (== l n) (for [^long i 0] (< i n) (pre-inc! i) (push (addr (-> s ents)) (aget lc i))) (return))
+    (let [^{:tag (* (const long))} v (lv (-> s enc) l) ^long k (aget v 0)
+          ^{:tag (* unsigned-long)} ps (+ (-> (+ (-> s pos) l) a) (* b (aget (-> s posb) l)))
+          ^{:tag (* unsigned-long)} cs (+ (-> (+ (-> s crd) l) a) (* b (aget (-> s crdb) l)))
+          ^unsigned-long lo 0 ^unsigned-long hi 0]
+      (when (< k 2)
+        (for [^unsigned-long c 0] (< c (aget (-> s ls) l)) (pre-inc! c) (set! (aget lc l) c) (walk s (+ l 1) (+ (* p (aget (-> s ls) l)) c) lc b))
+        (return))
+      (cond (== k 2) (do (set! lo (aget ps p)) (set! hi (aget ps (+ p 1))))
+            (== k 3) (do (set! lo (aget ps (* 2 p))) (set! hi (aget ps (+ (* 2 p) 1))))
+            (== k 4) (do (set! lo p) (set! hi (+ p 1)))
+            :else (do (set! lo (* p (conv unsigned-long (aget v 4)))) (set! hi (+ lo (conv unsigned-long (aget v 4))))
+                      (let [^unsigned-long m (? (== (-> s nb) 0) (-> (+ (-> s crd) l) n) (aget (-> s crdb) l))] (when (> hi m) (set! hi m)))))
+      (for [^unsigned-long q lo] (< q hi) (pre-inc! q) (set! (aget lc l) (aget cs q)) (walk s (+ l 1) q lc b)))))
+(c/defn ^:static index_entries ^void [^{:tag (* (struct sp))} s]
+  (let [(c/var ^{:tag (array 16 unsigned-long)} lc)]
+    (set! (-> (addr (-> s ents)) n) 0)
+    (for [^long b 0] (< b (-> s batches)) (pre-inc! b)
+      (let [^unsigned-long r (conv unsigned-long b)]
+        (for [^long l (- (-> s nb) 1)] (>= l 0) (pre-dec! l) (set! (aget lc l) (% r (aget (-> s ls) l))) (set! r / (aget (-> s ls) l)))
+        (walk s (-> s nb) 0 lc (conv unsigned-long b))))
+    (set! (-> s dirty) 0) (set! (-> s raw) 0)))
+
+;; the entries waiting stored: into an empty tensor each of them, into another each at its coordinates, the last of one place
+(c/defn mlirflat_sp_seal ^void [^{:tag (* (struct sp))} s]
+  (when (not (-> s dirty)) (return))
+  (let [^long n (aget (-> s enc) 1) ^long es (-> s es)
+        ^{:tag (struct vec)} el (-> s pl) ^{:tag (struct buf)} ev (-> s pv) ^long m (-> s np)]
+    (when (not (-> s raw))
+      ;; the stored ones, then the new, each in the place of an equal one before it
+      (let [^long old (/ (conv long (-> (addr (-> s ents)) n)) n)
+            ^{:tag (struct vec)} nl (-> s ents) ^{:tag (struct buf)} nv (-> s vals)]
+        (for [^long i 0] (< i m) (pre-inc! i)
+          (let [^{:tag (* unsigned-long)} x (+ (-> (addr el) a) (* i n)) ^long at -1]
+            (for [^long j (- old 1)] (>= j 0) (pre-dec! j) (when (== (cmp_l (+ (-> (addr nl) a) (* j n)) x n) 0) (set! at j) (break)))
+            (if (>= at 0) (memcpy (+ (-> (addr nv) a) (* at es)) (+ (-> (addr ev) a) (* i es)) es)
+                (do (for [^long l 0] (< l n) (pre-inc! l) (push (addr nl) (aget x l)))
+                    (put (addr nv) (+ (-> (addr ev) a) (* i es)) es) (set! old + 1)))))
+        (set! el nl) (set! ev nv) (set! m old)))
+    (let [^{:tag (* long)} ix (zalloc (* 8 (+ m 1))) ^{:tag (* long)} tmp (zalloc (* 8 (+ m 1))) ^int ordered 1]
+      (for [^long i 0] (< i m) (pre-inc! i) (set! (aget ix i) i))
+      (for [^long l 0] (< l n) (pre-inc! l) (when (not (aget (lv (-> s enc) l) 2)) (set! ordered 0)))
+      (when ordered (msort (-> (addr el) a) n ix tmp 0 m))
+      (let [(c/var ^{:tag (struct buf)} zb) (c/var ^{:tag (struct vec)} zv)]
+        (set! (-> (addr zb) a) nil) (set! (-> (addr zb) n) 0) (set! (-> (addr zb) cap) 0)
+        (set! (-> (addr zv) a) nil) (set! (-> (addr zv) n) 0) (set! (-> (addr zv) cap) 0)
+        (set! (-> s vals) zb) (set! (-> s ents) zv) (set! (-> s pl) zv) (set! (-> s pv) zb) (set! (-> s np) 0)
+        (for [^long l 0] (< l n) (pre-inc! l) (set! (aget (-> s pos) l) zv) (set! (aget (-> s crd) l) zv)))
+      ;; each batch built alone, its positions its own; every batch of the same lengths (the codegen's batch levels assume it)
+      (for [^long b 0] (< b (-> s batches)) (pre-inc! b)
+        (let [^long k 0]
+          (for [^long i 0] (< i m) (pre-inc! i)
+            (let [^unsigned-long key 0]
+              (for [^long l 0] (< l (-> s nb)) (pre-inc! l) (set! key (+ (* key (aget (-> s ls) l)) (aget (-> (addr el) a) (+ (* n (aget ix i)) l)))))
+              (when (== key (conv unsigned-long b)) (set! (aget tmp k) (aget ix i)) (set! k + 1))))
+          (let [^{:tag (* (struct vec))} pp (-> s pos) ^{:tag (* (struct vec))} cc (-> s crd) ^unsigned-long v0 (-> (addr (-> s vals)) n)
+                ^{:tag (* (struct vec))} np (zalloc (* (+ n 1) (sizeof-type (struct vec)))) ^{:tag (* (struct vec))} nc (zalloc (* (+ n 1) (sizeof-type (struct vec))))]
+            (set! (-> s pos) np) (set! (-> s crd) nc)
+            (for [^long l 0] (< l n) (pre-inc! l) (let [^long f (aget (lv (-> s enc) l) 0)] (when (or (== f 2) (== f 3)) (push (+ np l) 0))))
+            (from_coo s (-> (addr el) a) (-> (addr ev) a) tmp 0 k (-> s nb))
+            (for [^long l 0] (< l n) (pre-inc! l)
+              (if (== b 0) (do (set! (aget (-> s posb) l) (-> (+ np l) n)) (set! (aget (-> s crdb) l) (-> (+ nc l) n)))
+                  (when (or (!= (aget (-> s posb) l) (-> (+ np l) n)) (!= (aget (-> s crdb) l) (-> (+ nc l) n))) (fail "sparse_tensor: batches of different sizes")))
+              (for [^unsigned-long i 0] (< i (-> (+ np l) n)) (pre-inc! i) (push (+ pp l) (aget (-> (+ np l) a) i)))
+              (for [^unsigned-long i 0] (< i (-> (+ nc l) n)) (pre-inc! i) (push (+ cc l) (aget (-> (+ nc l) a) i))))
+            (set! (-> s pos) pp) (set! (-> s crd) cc)
+            (let [^unsigned-long got (/ (- (-> (addr (-> s vals)) n) v0) (conv unsigned-long es))]
+              (if (== b 0) (set! (-> s valb) got) (when (!= got (-> s valb)) (fail "sparse_tensor: batches of different sizes")))))))
+      (free ix) (free tmp))
+    (index_entries s)))
+
+;; ---- what the lowered code reads
+(c/defn mlirflat_sp_fresh ^long [^{:tag (* (struct sp))} s] (return (-> s fresh)))
+(c/defn mlirflat_sp_count ^long [^{:tag (* (struct sp))} s] (mlirflat_sp_seal s) (return (/ (conv long (-> (addr (-> s vals)) n)) (-> s es))))
+(c/defn mlirflat_sp_dim ^unsigned-long [^{:tag (* (struct sp))} s ^long d] (return (aget (-> s ds) d)))
+(c/defn mlirflat_sp_lvl ^unsigned-long [^{:tag (* (struct sp))} s ^long l] (return (aget (-> s ls) l)))
+;; the K-th stored value's dimension coordinates into DC, and its address
+(c/defn mlirflat_sp_at ^{:tag (* char)} [^{:tag (* (struct sp))} s ^long k ^{:tag (* unsigned-long)} dc]
+  (to_dim (-> s enc) (+ (-> (addr (-> s ents)) a) (* k (aget (-> s enc) 1))) dc)
+  (return (+ (-> (addr (-> s vals)) a) (* k (-> s es)))))
+;; the address of the value stored at the dimension coordinates DC, or 0: the last of equal ones
+(c/defn mlirflat_sp_find ^{:tag (* char)} [^{:tag (* (struct sp))} s ^{:tag (* (const unsigned-long))} dc]
+  (mlirflat_sp_seal s)
+  (let [(c/var ^{:tag (array 16 unsigned-long)} lc)
+        ^long n (aget (-> s enc) 1) ^{:tag (* unsigned-long)} e (-> (addr (-> s ents)) a) ^long m (/ (conv long (-> (addr (-> s vals)) n)) (-> s es)) ^int ordered 1]
+    (to_lvl (-> s enc) dc lc)
+    (for [^long l 0] (< l n) (pre-inc! l) (when (not (aget (lv (-> s enc) l) 2)) (set! ordered 0)))
+    (if ordered
+      (let [^long lo 0 ^long hi m]
+        (while (< lo hi) (let [^long mid (/ (+ lo hi) 2)] (if (<= (cmp_l (+ e (* mid n)) lc n) 0) (set! lo (+ mid 1)) (set! hi mid))))
+        (when (and (> lo 0) (== (cmp_l (+ e (* (- lo 1) n)) lc n) 0)) (return (+ (-> (addr (-> s vals)) a) (* (- lo 1) (-> s es))))))
+      (for [^long i (- m 1)] (>= i 0) (pre-dec! i) (when (== (cmp_l (+ e (* i n)) lc n) 0) (return (+ (-> (addr (-> s vals)) a) (* i (-> s es)))))))
+    (return nil)))
+;; the elements of a level's positions (WHAT 0) or coordinates (1), or of the values (2); copied into D, W bytes each
+(c/defn mlirflat_sp_len ^long [^{:tag (* (struct sp))} s ^int what ^long l]
+  (mlirflat_sp_seal s)
+  (return (? (== what 2) (/ (conv long (-> (addr (-> s vals)) n)) (-> s es)) (conv long (-> (+ (? (== what 0) (-> s pos) (-> s crd)) l) n)))))
+(c/defn mlirflat_sp_copy ^void [^{:tag (* (struct sp))} s ^int what ^long l ^{:tag (* char)} d ^long w]
+  (let [^long n (mlirflat_sp_len s what l)]
+    (if (== what 2) (when (> n 0) (memcpy d (-> (addr (-> s vals)) a) (* n (-> s es))))
+        (let [^{:tag (* unsigned-long)} a (-> (+ (? (== what 0) (-> s pos) (-> s crd)) l) a)]
+          (for [^long i 0] (< i n) (pre-inc! i) (memcpy (+ d (* i w)) (+ a i) w))))))
+;; the same storage under another encoding's maps
+(c/defn mlirflat_sp_remap ^{:tag (* (struct sp))} [^{:tag (* (struct sp))} s ^{:tag (* (const long))} e]
+  (mlirflat_sp_seal s)
+  (let [^{:tag (* (struct sp))} c (zalloc (sizeof-type (struct sp)))]
+    (memcpy c s (sizeof-type (struct sp)))
+    (set! (-> c enc) e) (set! (-> c ds) (zalloc (* 8 (+ (aget e 0) 1))))
+    (for [^long l 0] (< l (aget e 1)) (pre-inc! l)
+      (let [^{:tag (* (const long))} v (lv e l)]
+        (when (< (aget v 7) 2) (set! (aget (-> c ds) (aget v 6)) (* (aget (-> s ls) l) (? (== (aget v 7) 1) (conv unsigned-long (aget v 8)) 1))))))
+    (return c)))
+
+;; ---- sparse_tensor.print, as PrintRewriter (SparseTensorRewriting.cpp) lowers it to vector.print
+(c/defn ^:static put_scalar ^void [^{:tag (* (const long))} e ^{:tag (* (const char))} a]
+  (let [^long k (aget e 4) ^long w (aget e 5) ^long b (? (<= w 8) 1 (? (<= w 16) 2 (? (<= w 32) 4 8)))]
+    (cond (== k 2) (let [(c/var ^float f)] (memcpy (addr f) a 4) (printF32 f))
+          (== k 3) (let [(c/var ^double d)] (memcpy (addr d) a 8) (printF64 d))
+          :else (let [^unsigned-long x 0]
+                  (memcpy (addr x) a b)
+                  (cond (== k 4) (printF64 (mlirflat_get x (conv int (aget e 7)) (conv int (aget e 8)) (conv int (aget e 9)) (conv int (aget e 10)) (conv int (aget e 11))))
+                        (== k 1) (printU64 x)
+                        :else (printI64 (>> (conv long (<< x (- 64 w))) (- 64 w))))))))
+(c/defn ^:static put_crd ^void [^unsigned-long x ^long w]
+  (if (== w 0) (printU64 x) (printI64 (>> (conv long (<< x (- 64 w))) (- 64 w)))))
+;; a field's segments in the batches' brackets: WHAT 0 the positions of level L, 1 the coordinates of the levels L up to END, 2 the values
+(c/defn ^:static nested ^void [^{:tag (* (struct sp))} s ^long d ^{:tag (* long)} b ^int what ^long l ^long end]
+  (fputs "( " stdout)
+  (if (< d (-> s nb))
+    (for [^unsigned-long i 0] (< i (aget (-> s ls) d)) (pre-inc! i) (nested s (+ d 1) b what l end))
+    (let [^unsigned-long bb (conv unsigned-long (aget b 0)) ^{:tag (* (const long))} e (-> s enc)]
+      (cond (== what 2)
+            (for [^unsigned-long i 0] (< i (-> s valb)) (pre-inc! i)
+              (let [^{:tag (* char)} a (+ (-> (addr (-> s vals)) a) (* (+ (* bb (-> s valb)) i) (conv unsigned-long (-> s es))))]
+                (when (!= i 0) (fputs ", " stdout))
+                (if (aget e 6) (do (fputs "( " stdout) (put_scalar e a) (fputs ", " stdout) (put_scalar e (+ a (/ (-> s es) 2))) (fputs " )" stdout)) (put_scalar e a))))
+            :else
+            (let [^{:tag (* unsigned-long)} per (? (== what 0) (-> s posb) (-> s crdb)) ^{:tag (* (struct vec))} f (? (== what 0) (-> s pos) (-> s crd))]
+              (for [^unsigned-long i 0] (< i (aget per l)) (pre-inc! i)
+                (for [^long q l] (< q end) (pre-inc! q)
+                  (when (or (!= i 0) (!= q l)) (fputs ", " stdout))
+                  (put_crd (aget (-> (+ f q) a) (+ (* bb (aget per q)) i)) (aget e (? (== what 0) 2 3)))))))
+      (set! (aget b 0) + 1)))
+  (fputs " )" stdout))
+(c/defn ^:static sizes ^void [^{:tag (* (const char))} nm ^{:tag (* unsigned-long)} a ^long n]
+  (fputs nm stdout)
+  (for [^long i 0] (< i n) (pre-inc! i) (fprintf stdout (? (== i 0) "%lu" ", %lu") (aget a i)))
+  (fputs " )\n" stdout))
+(c/defn mlirflat_sp_print ^void [^{:tag (* (struct sp))} s]
+  (mlirflat_sp_seal s)
+  (let [^{:tag (* (const long))} e (-> s enc) ^long n (aget e 1) ^long l 0 ^long b 0]
+    (fprintf stdout "---- Sparse Tensor ----\nnse = %lu\n" (-> s valb))
+    (sizes "dim = ( " (-> s ds) (aget e 0))
+    (sizes "lvl = ( " (-> s ls) n)
+    (while (< l n)
+      (let [^{:tag (* (const long))} v (lv e l) ^long k (aget v 0) ^long end (+ l 1)]
+        (when (or (== k 2) (== k 3))
+          (fprintf stdout "pos[%ld] : " l) (set! b 0) (nested s 0 (addr b) 0 l (+ l 1)) (fputs "\n" stdout)
+          (while (and (< end n) (== (aget (lv e end) 0) 4)) (set! end + 1)))
+        (when (> k 1)
+          ;; an array of structures: a COO segment's coordinates interleaved
+          (let [^int aos (and (> end (+ l 1)) (not (aget (lv e (+ l 1)) 3)))]
+            (fprintf stdout "crd[%ld] : " l) (set! b 0) (nested s 0 (addr b) 1 l (? aos end (+ l 1))) (fputs "\n" stdout)
+            (when aos (set! l end) (continue))))
+        (set! l + 1)))
+    (fputs "values : " stdout) (set! b 0) (nested s 0 (addr b) 2 0 0) (fputs "\n----\n" stdout)))
+
+;; ---- a kernel's sparse output: its entries by coordinates, in the order they come, each stored before or written by it
+(c/struct ws [^{:tag (* (struct sp))} s ^{:tag (struct vec)} e ^{:tag (struct buf)} v ^{:tag (* long)} h ^unsigned-long cap])
+(c/defn ^:static hash ^unsigned-long [^{:tag (* (const unsigned-long))} dc ^long n]
+  (let [^unsigned-long x 1469598103934665603]
+    (for [^long i 0] (< i n) (pre-inc! i) (set! x (* (bit-xor x (aget dc i)) 1099511628211)) (set! x (bit-xor x (>> x 29))))
+    (return x)))
+;; an entry is n coordinates and its flags (1 stored before, 2 written); the slot's place in H, 0 an empty one
+(c/defn ^:static probe ^unsigned-long [^{:tag (* (struct ws))} w ^{:tag (* (const unsigned-long))} dc]
+  (let [^long n (aget (-> (-> w s) enc) 0) ^unsigned-long i (bit-and (hash dc n) (- (-> w cap) 1))]
+    (while (and (!= (aget (-> w h) i) 0) (!= (cmp_l (+ (-> (addr (-> w e)) a) (* (- (aget (-> w h) i) 1) (+ n 1))) dc n) 0)) (set! i (bit-and (+ i 1) (- (-> w cap) 1))))
+    (return i)))
+(c/defn ^:static enter ^{:tag (* char)} [^{:tag (* (struct ws))} w ^{:tag (* (const unsigned-long))} dc ^unsigned-long flag]
+  (let [^long n (aget (-> (-> w s) enc) 0) ^unsigned-long i (probe w dc) ^long at (- (aget (-> w h) i) 1) ^long es (-> (-> w s) es)]
+    (when (< at 0)
+      (set! at (/ (conv long (-> (addr (-> w e)) n)) (+ n 1)))
+      (for [^long d 0] (< d n) (pre-inc! d) (push (addr (-> w e)) (aget dc d)))
+      (push (addr (-> w e)) 0) (put (addr (-> w v)) nil es)
+      (set! (aget (-> w h) i) (+ at 1))
+      (when (> (* 2 (conv unsigned-long at)) (-> w cap))
+        (free (-> w h)) (set! (-> w cap) * 2) (set! (-> w h) (zalloc (* 8 (-> w cap))))
+        (for [^long q 0] (<= q at) (pre-inc! q) (set! (aget (-> w h) (probe w (+ (-> (addr (-> w e)) a) (* q (+ n 1))))) (+ q 1)))))
+    (set! (aget (-> (addr (-> w e)) a) (+ (* at (+ n 1)) n)) bit-or flag)
+    (return (+ (-> (addr (-> w v)) a) (* at es)))))
+(c/defn mlirflat_ws_new ^{:tag (* (struct ws))} [^{:tag (* (struct sp))} s]
+  (let [^{:tag (* (struct ws))} w (zalloc (sizeof-type (struct ws))) (c/var ^{:tag (array 16 unsigned-long)} dc)]
+    (set! (-> w s) s) (set! (-> w cap) 64) (set! (-> w h) (zalloc (* 8 64)))
+    (when (not (-> s fresh))
+      (let [^long n (mlirflat_sp_count s)]
+        (for [^long k 0] (< k n) (pre-inc! k) (let [^{:tag (* char)} v (mlirflat_sp_at s k dc)] (memcpy (enter w dc 1) v (-> s es))))))
+    (return w)))
+;; the flags of the entry at DC, its value's address in OUT: 0 when there is none
+(c/defn mlirflat_ws_find ^unsigned-long [^{:tag (* (struct ws))} w ^{:tag (* (const unsigned-long))} dc ^{:tag (* (* char))} out]
+  (let [^long n (aget (-> (-> w s) enc) 0) ^long at (- (aget (-> w h) (probe w dc)) 1)]
+    (set! (aget out 0) nil)
+    (when (< at 0) (return 0))
+    (set! (aget out 0) (+ (-> (addr (-> w v)) a) (* at (-> (-> w s) es))))
+    (return (aget (-> (addr (-> w e)) a) (+ (* at (+ n 1)) n)))))
+(c/defn mlirflat_ws_put ^{:tag (* char)} [^{:tag (* (struct ws))} w ^{:tag (* (const unsigned-long))} dc] (return (enter w dc 2)))
+(c/defn mlirflat_ws_done ^{:tag (* (struct sp))} [^{:tag (* (struct ws))} w ^{:tag (* (const long))} enc]
+  (let [^long n (aget (-> (-> w s) enc) 0) ^{:tag (* (struct sp))} r (mlirflat_sp_new enc (-> (-> w s) es) (-> (-> w s) ds) 0) ^long m (/ (conv long (-> (addr (-> w e)) n)) (+ n 1))]
+    (for [^long k 0] (< k m) (pre-inc! k) (mlirflat_sp_add r (+ (-> (addr (-> w e)) a) (* k (+ n 1))) (+ (-> (addr (-> w v)) a) (* k (-> (-> w s) es)))))
+    (mlirflat_sp_seal r)
+    (return r)))
+
+;; ---- sparse_tensor.assemble and .disassemble: the levels' buffers taken as the storage's fields, their lengths from the positions
+(c/defn ^:static rd_u ^unsigned-long [^{:tag (* (const char))} p ^long w] (let [^unsigned-long x 0] (memcpy (addr x) p (conv unsigned-long w)) (return x)))
+;; BUFS holds a buffer's address, its elements and an element's bytes, NB buffers, the values last
+(c/defn mlirflat_sp_assemble ^{:tag (* (struct sp))} [^{:tag (* (const long))} e ^long es ^{:tag (* (const unsigned-long))} dims ^{:tag (* (const unsigned-long))} bufs ^long nbuf]
+  (let [^{:tag (* (struct sp))} s (mlirflat_sp_new e es dims 0) ^long n (aget e 1) ^{:tag (* (const unsigned-long))} vb (+ bufs (* 3 (- nbuf 1)))]
+    (for [^long b 0] (< b (-> s batches)) (pre-inc! b)
+      (let [^long k 0 ^unsigned-long parent 1 ^long l (-> s nb)]
+        (while (< l n)
+          (let [^{:tag (* (const long))} v (lv e l) ^long f (aget v 0) ^long end (+ l 1) ^unsigned-long cnt parent]
+            (when (or (== f 2) (== f 3))
+              (when (>= k (- nbuf 1)) (fail "sparse_tensor.assemble: too few level buffers"))
+              (while (and (< end n) (== (aget (lv e end) 0) 4)) (set! end + 1))
+              (let [^{:tag (* (const unsigned-long))} t (+ bufs (* 3 k)) ^unsigned-long per (/ (aget t 1) (conv unsigned-long (-> s batches))) ^unsigned-long np (? (== f 3) (* 2 parent) (+ parent 1))]
+                (when (< per np) (fail "sparse_tensor.assemble: a positions buffer too short"))
+                (for [^unsigned-long i 0] (< i np) (pre-inc! i)
+                  (set! cnt (rd_u (+ (conv (* (const char)) (aget t 0)) (* (+ (* (conv unsigned-long b) per) i) (aget t 2))) (conv long (aget t 2))))
+                  (push (+ (-> s pos) l) cnt))
+                (set! (aget (-> s posb) l) np) (set! k + 1)))
+            (cond (== f 0) (set! cnt (* parent (aget (-> s ls) l)))
+                  (== f 5) (set! cnt (* parent (conv unsigned-long (aget v 4)) (/ (aget (-> s ls) l) (conv unsigned-long (aget v 5))))))
+            (when (> f 1)
+              (when (>= k (- nbuf 1)) (fail "sparse_tensor.assemble: too few level buffers"))
+              (when (or (== end (+ l 1)) (aget (lv e (+ l 1)) 3)) (set! end (+ l 1)))
+              (let [^{:tag (* (const unsigned-long))} t (+ bufs (* 3 k)) ^unsigned-long per (/ (aget t 1) (conv unsigned-long (-> s batches))) ^unsigned-long w (conv unsigned-long (- end l))]
+                (when (< per (* cnt w)) (fail "sparse_tensor.assemble: a coordinates buffer too short"))
+                (for [^long q l] (< q end) (pre-inc! q)
+                  (for [^unsigned-long i 0] (< i cnt) (pre-inc! i)
+                    (push (+ (-> s crd) q) (rd_u (+ (conv (* (const char)) (aget t 0)) (* (+ (* (conv unsigned-long b) per) (* i w) (conv unsigned-long (- q l))) (aget t 2))) (conv long (aget t 2)))))
+                  (set! (aget (-> s crdb) q) cnt))
+                (set! k + 1) (set! l end) (set! parent cnt) (continue)))
+            (set! parent cnt) (set! l + 1)))
+        (when (!= k (- nbuf 1)) (fail "sparse_tensor.assemble: more level buffers than fields"))
+        (let [^unsigned-long per (/ (aget vb 1) (conv unsigned-long (-> s batches)))]
+          (when (< per parent) (fail "sparse_tensor.assemble: the values buffer too short"))
+          (put (addr (-> s vals)) (+ (conv (* (const char)) (aget vb 0)) (* (conv unsigned-long b) per (conv unsigned-long es))) (* parent (conv unsigned-long es)))
+          (set! (-> s valb) parent))))
+    (index_entries s)
+    (return s)))
+;; the K-th field copied into D, W bytes an element, CAP elements there: its length
+(c/defn mlirflat_sp_field ^long [^{:tag (* (struct sp))} s ^long k ^{:tag (* char)} d ^long w ^long cap]
+  (let [^long n (aget (-> s enc) 1) ^long l 0]
+    (while (< l n)
+      (let [^long f (aget (lv (-> s enc) l) 0) ^long end (+ l 1)]
+        (when (or (== f 2) (== f 3))
+          (while (and (< end n) (== (aget (lv (-> s enc) end) 0) 4)) (set! end + 1))
+          (when (== k 0)
+            (when (< cap (mlirflat_sp_len s 0 l)) (fail "sparse_tensor.disassemble: an output buffer too short"))
+            (mlirflat_sp_copy s 0 l d w) (return (mlirflat_sp_len s 0 l)))
+          (set! k - 1))
+        (when (> f 1)
+          (when (or (== end (+ l 1)) (aget (lv (-> s enc) (+ l 1)) 3)) (set! end (+ l 1)))
+          (when (== k 0)
+            (let [^long m (mlirflat_sp_len s 1 l) ^long g (- end l)]
+              (when (< cap (* m g)) (fail "sparse_tensor.disassemble: an output buffer too short"))
+              (for [^long q 0] (< q g) (pre-inc! q)
+                (for [^long i 0] (< i m) (pre-inc! i) (memcpy (+ d (* (+ (* i g) q) w)) (+ (-> (+ (-> s crd) l q) a) i) (conv unsigned-long w))))
+              (return (* m g))))
+          (set! k - 1) (set! l end) (continue))
+        (set! l + 1)))
+    (fail "sparse_tensor.disassemble: more level buffers than fields")
+    (return 0)))
+
+;; ---- sparse_tensor.new: SparseTensorReader (File.cpp, File.h): Matrix Market's coordinate matrices, the extended FROSTT format
+(c/defn ^:static bad_file ^void [^{:tag (* (const char))} s ^{:tag (* (const char))} f] (fprintf stderr "%s %s\n" s f) (exit 1))
+(c/defn ^:static next_line ^{:tag (* char)} [^{:tag (* char)} b ^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} nm]
+  (when (== (fgets b 1025 f) nil) (bad_file "Cannot read next line of" nm)) (return b))
+(c/defn ^:static word ^int [^{:tag (* (const char))} a ^{:tag (* (const char))} b]
+  (while (and (!= (aget a 0) 0) (== (tolower (conv int (aget a 0))) (conv int (aget b 0)))) (set! a + 1) (set! b + 1))
+  (return (and (== (aget a 0) 0) (== (aget b 0) 0))))
+(c/defn ^:static from_double ^void [^{:tag (* (const long))} e ^double x ^{:tag (* char)} d ^long w]
+  (cond (== (aget e 4) 2) (let [^float y (conv float x)] (memcpy d (addr y) 4))
+        (== (aget e 4) 3) (memcpy d (addr x) 8)
+        :else (let [^unsigned-long y (? (== (aget e 4) 4)
+                                        (mlirflat_put x (conv int (aget e 7)) (conv int (aget e 8)) (conv int (aget e 9)) (conv int (aget e 10)) (conv int (aget e 11)) 0)
+                                        (>> (<< (conv unsigned-long (conv long x)) (- 64 (aget e 5))) (- 64 (aget e 5))))]
+                (memcpy d (addr y) (conv unsigned-long w)))))
+(c/defn mlirflat_sp_read ^{:tag (* (struct sp))} [^{:tag (* (const long))} e ^long es ^{:tag (* (const long))} shape ^{:tag (* (const char))} nm]
+  (let [(c/var ^{:tag (array 1025 char)} ln) (c/var ^{:tag (array 5 (array 64 char))} h) (c/var ^{:tag (array 32 unsigned-long)} dc) (c/var ^{:tag (array 2 double)} v) (c/var ^{:tag (array 16 char)} o)
+        (c/var ^{:tag (* char)} p) ^long rank 0 ^unsigned-long nse 0 ^int kind 0
+        ^{:tag (* (struct _IO_FILE))} f (fopen nm "r")]
+    (when (== f nil) (bad_file "Cannot find file" nm))
+    (cond (!= (strstr nm ".mtx") nil)
+          (do (when (!= (fscanf f "%63s %63s %63s %63s %63s\n" (aget h 0) (aget h 1) (aget h 2) (aget h 3) (aget h 4)) 5) (bad_file "Corrupt header in" nm))
+              (cond (word (aget h 3) "pattern") (set! kind 1) (word (aget h 3) "real") (set! kind 2) (word (aget h 3) "integer") (set! kind 3) (word (aget h 3) "complex") (set! kind 4)
+                    :else (bad_file "Unexpected header field value in" nm))
+              (when (not (and (word (aget h 0) "%%matrixmarket") (word (aget h 1) "matrix") (word (aget h 2) "coordinate") (or (word (aget h 4) "general") (word (aget h 4) "symmetric"))))
+                (bad_file "Cannot find a general sparse matrix in" nm))
+              (do-while (== (aget ln 0) 37) (next_line ln f nm))
+              (set! rank 2)
+              (when (!= (sscanf ln "%lu%lu%lu\n" (addr (aget dc 0)) (addr (aget dc 1)) (addr nse)) 3) (bad_file "Cannot find size in" nm)))
+          (!= (strstr nm ".tns") nil)
+          (do (do-while (== (aget ln 0) 35) (next_line ln f nm))
+              (when (or (!= (sscanf ln "%lu%lu\n" (addr rank) (addr nse)) 2) (> rank 16)) (bad_file "Cannot find metadata in" nm))
+              (for [^long d 0] (< d rank) (pre-inc! d) (when (!= (fscanf f "%lu" (addr (aget dc d))) 1) (bad_file "Cannot find dimension size" nm)))
+              (next_line ln f nm) (set! kind 3))
+          :else (bad_file "Unknown format" nm))
+    (when (or (and (== kind 3) (aget e 6)) (and (== kind 2) (or (< (aget e 4) 2) (aget e 6))) (and (== kind 4) (not (aget e 6)))) (bad_file "Tensor element type not compatible with values in file" nm))
+    (when (!= rank (aget e 0)) (bad_file "Rank mismatch in" nm))
+    (for [^long d 0] (< d rank) (pre-inc! d) (when (and (>= (aget shape d) 0) (!= (conv unsigned-long (aget shape d)) (aget dc d))) (bad_file "Dimension size mismatch in" nm)))
+    (let [^{:tag (* (struct sp))} s (mlirflat_sp_new e es dc 0)]
+      (for [^unsigned-long k 0] (< k nse) (pre-inc! k)
+        (set! p (next_line ln f nm))
+        (for [^long d 0] (< d rank) (pre-inc! d) (set! (aget dc d) (- (strtoul p (addr p) 10) 1)))
+        (set! (aget v 0) 1.0) (set! (aget v 1) 1.0)
+        (when (!= kind 1) (set! (aget v 0) (strtod p (addr p))) (when (aget e 6) (set! (aget v 1) (strtod p (addr p)))))
+        (if (aget e 6) (do (from_double e (aget v 0) o (/ es 2)) (from_double e (aget v 1) (+ (addr (aget o 0)) (/ es 2)) (/ es 2))) (from_double e (aget v 0) o es))
+        (mlirflat_sp_add s dc o))
+      (fclose f) (mlirflat_sp_seal s)
+      (return s))))
+
+;; ---- sparse_tensor.sort, as SparseBufferRewriting.cpp generates it: T holds N's tuples' and the jointly sorted buffers' addresses,
+;; strides in bytes and elements' bytes; the first is xy, tuples of STRIDE elements compared at PERM's NP places
+(c/struct sorter [^{:tag (* (const unsigned-long))} t ^long nt ^long stride ^{:tag (* (const long))} perm ^long np])
+(c/defn ^:static cell ^{:tag (* char)} [^{:tag (* (const (struct sorter)))} s ^long b ^long i]
+  (return (+ (conv (* char) (aget (-> s t) (* 3 b))) (* i (conv long (aget (-> s t) (+ (* 3 b) 1)))))))
+(c/defn ^:static less ^int [^{:tag (* (const (struct sorter)))} s ^long i ^long j]
+  (for [^long k 0] (< k (-> s np)) (pre-inc! k)
+    (let [^long w (conv long (aget (-> s t) 2)) ^unsigned-long a (rd_u (cell s 0 (+ (* i (-> s stride)) (aget (-> s perm) k))) w) ^unsigned-long b (rd_u (cell s 0 (+ (* j (-> s stride)) (aget (-> s perm) k))) w)]
+      (when (!= a b) (return (< a b)))))
+  (return 0))
+(c/defn ^:static swap1 ^void [^{:tag (* char)} a ^{:tag (* char)} b ^unsigned-long w]
+  (let [(c/var ^{:tag (array 16 char)} x)] (memcpy x a w) (memcpy a b w) (memcpy b x w)))
+(c/defn ^:static swap ^void [^{:tag (* (const (struct sorter)))} s ^long i ^long j]
+  (when (== i j) (return))
+  (for [^long k 0] (< k (-> s stride)) (pre-inc! k) (swap1 (cell s 0 (+ (* i (-> s stride)) k)) (cell s 0 (+ (* j (-> s stride)) k)) (aget (-> s t) 2)))
+  (for [^long b 1] (< b (-> s nt)) (pre-inc! b) (swap1 (cell s b i) (cell s b j) (aget (-> s t) (+ (* 3 b) 2)))))
+(c/defn ^:static cts ^int [^{:tag (* (const (struct sorter)))} s ^long a ^long b] (when (less s b a) (swap s b a) (return 1)) (return 0))
+(c/defn ^:static ins3 ^void [^{:tag (* (const (struct sorter)))} s ^long a ^long b ^long c] (when (cts s b c) (cts s a b)))
+(c/defn ^:static ins4 ^void [^{:tag (* (const (struct sorter)))} s ^long a ^long b ^long c ^long d] (when (cts s c d) (ins3 s a b c)))
+(c/defn ^:static sort3 ^void [^{:tag (* (const (struct sorter)))} s ^long a ^long b ^long c] (cts s a b) (ins3 s a b c))
+(c/defn ^:static partition ^long [^{:tag (* (const (struct sorter)))} s ^long lo ^long hi]
+  (let [^long p (/ (+ lo hi) 2) ^long i lo ^long j (- hi 1)]
+    (if (< (- (+ j 1) i) 1000) (sort3 s i p j)
+        (let [^long a (/ (+ i j 1) 2) ^long b (/ (+ p j 1) 2)]
+          (sort3 s i a p) (ins4 s i a p b) (when (cts s b j) (ins4 s i a p b))))
+    (while 1
+      (while (less s i p) (set! i + 1))
+      (let [^int ieq (and (not (less s i p)) (not (less s p i)))]
+        (while (less s p j) (set! j - 1))
+        (let [^int jeq (and (not (less s j p)) (not (less s p j)))]
+          (when (>= i j) (return (+ j 1)))
+          (swap s i j)
+          (cond (== i p) (set! p j) (== j p) (set! p i))
+          (when (and ieq jeq) (set! i + 1) (set! j - 1)))))))
+(c/defn ^:static shift_down ^void [^{:tag (* (const (struct sorter)))} s ^long first ^long start ^long n]
+  (when (< n 2) (return))
+  (let [^long child (- start first) ^long t (/ (- n 2) 2) ^long ci 0]
+    (when (< t child) (return))
+    (while 1
+      (set! child (+ (* 2 child) 1)) (set! ci (+ child first))
+      (when (and (< (+ child 1) n) (less s ci (+ ci 1))) (set! child + 1) (set! ci + 1))
+      (when (not (less s start ci)) (return))
+      (swap s start ci) (set! start ci)
+      (when (< t child) (return)))))
+(c/defn ^:static heap_sort ^void [^{:tag (* (const (struct sorter)))} s ^long lo ^long hi]
+  (let [^long n (- hi lo)]
+    (when (< n 2) (return))
+    (for [^long k (/ (- n 2) 2)] (>= k 0) (pre-dec! k) (shift_down s lo (+ lo k) n))
+    (for [^long l n] (> l 1) (pre-dec! l) (swap s lo (- (+ lo l) 1)) (shift_down s lo lo (- l 1)))))
+;; each element after the last of those not greater, the ones between moved up by one
+(c/defn ^:static insertion_sort ^void [^{:tag (* (const (struct sorter)))} s ^long lo ^long hi]
+  (for [^long i (+ lo 1)] (< i hi) (pre-inc! i)
+    (let [^long a lo ^long b i]
+      (while (< a b) (let [^long mid (/ (+ a b) 2)] (if (less s i mid) (set! b mid) (set! a (+ mid 1)))))
+      (for [^long j i] (> j a) (pre-dec! j) (swap s j (- j 1))))))
+(c/defn ^:static quick_sort ^void [^{:tag (* (const (struct sorter)))} s ^long lo ^long hi ^int hybrid ^long depth]
+  (while (< (+ lo 1) hi)
+    (when hybrid
+      (when (<= (- hi lo) 30) (insertion_sort s lo hi) (return))
+      (when (<= (- depth 1) 0) (heap_sort s lo hi) (return)))
+    (let [^long p (partition s lo hi)]
+      (set! depth - 1)
+      (when (<= (- hi lo) 2) (return))
+      (if (<= (- p lo) (- hi p)) (do (when (!= p lo) (quick_sort s lo p hybrid depth)) (set! lo p))
+          (do (when (!= p hi) (quick_sort s p hi hybrid depth)) (set! hi p))))))
+(c/defn mlirflat_sp_sort ^void [^long n ^long alg ^{:tag (* (const unsigned-long))} t ^long nt ^{:tag (* (const long))} perm ^long np ^long stride]
+  (let [(c/var ^{:tag (struct sorter)} s)]
+    (set! (-> (addr s) t) t) (set! (-> (addr s) nt) nt) (set! (-> (addr s) perm) perm) (set! (-> (addr s) np) np) (set! (-> (addr s) stride) stride)
+    (cond (== alg 0) (let [^long d 0 ^unsigned-long m (conv unsigned-long n)] (while (!= m 0) (set! d + 1) (set! m >> 1)) (quick_sort (addr s) 0 n 1 d))
+          (== alg 1) (insertion_sort (addr s) 0 n)
+          (== alg 2) (quick_sort (addr s) 0 n 0 0)
+          :else (heap_sort (addr s) 0 n))))
+;; sparse_tensor.push_back: N copies of the value at V after the SIZE elements of a buffer of CAP, one twice as large until they fit
+(c/defn mlirflat_sp_push ^{:tag (* char)} [^unsigned-long size ^{:tag (* char)} a ^{:tag (* unsigned-long)} cap ^unsigned-long n ^{:tag (* (const char))} v ^long es ^long inbounds]
+  (let [^unsigned-long c (aget cap 0)]
+    (when (and (not inbounds) (> (+ size n) c))
+      (do-while (and (!= n 1) (> (+ size n) c)) (set! c * 2))
+      (let [^{:tag (* char)} b (zalloc (* c (conv unsigned-long es)))] (memcpy b a (* (aget cap 0) (conv unsigned-long es))) (set! a b) (set! (aget cap 0) c)))
+    (for [^unsigned-long i size] (< i (+ size n)) (pre-inc! i) (memcpy (+ a (* i (conv unsigned-long es))) v (conv unsigned-long es)))
+    (return a)))
+(c/defn mlirflat_no_tensor ^void [^unsigned-long k] (fprintf stderr "Environment variable TENSOR%lu is not set\n" k) (exit 1))
+
+;; ---- CRunnerUtils.cpp's generator (rtsrand, rtrand, rtdrand, shuffle), as mliri has it: std::mt19937, and libstdc++'s
+;; uniform_int_distribution below 2^32; the shuffle a Fisher-Yates by it (std::shuffle's draws are the library's own)
+(c/struct mt [^{:tag (array 624 unsigned-int)} x ^int i])
+(c/struct strided1 [^{:tag (* char)} base ^{:tag (* char)} data ^long offset ^long size ^long stride])
+(c/defn rtsrand ^{:tag (* (struct mt))} [^unsigned-long seed]
+  (let [^{:tag (* (struct mt))} g (zalloc (sizeof-type (struct mt)))]
+    (set! (aget (-> g x) 0) (conv unsigned-int seed))
+    (for [^int i 1] (< i 624) (pre-inc! i)
+      (set! (aget (-> g x) i) (+ (* 1812433253 (bit-xor (aget (-> g x) (- i 1)) (>> (aget (-> g x) (- i 1)) 30))) (conv unsigned-int i))))
+    (set! (-> g i) 624)
+    (return g)))
+(c/defn ^:static mt_next ^unsigned-int [^{:tag (* (struct mt))} g]
+  (when (>= (-> g i) 624)
+    (for [^int k 0] (< k 624) (pre-inc! k)
+      (let [^unsigned-int y (bit-or (bit-and (aget (-> g x) k) 2147483648) (bit-and (aget (-> g x) (% (+ k 1) 624)) 2147483647))
+            ^unsigned-int v (bit-xor (aget (-> g x) (% (+ k 397) 624)) (>> y 1))]
+        (when (!= (bit-and y 1) 0) (set! v (bit-xor v 2567483615)))
+        (set! (aget (-> g x) k) v)))
+    (set! (-> g i) 0))
+  (let [^unsigned-int y (aget (-> g x) (-> g i))]
+    (set! (-> g i) + 1)
+    (set! y (bit-xor y (>> y 11)))
+    (set! y (bit-xor y (bit-and (<< y 7) 2636928640)))
+    (set! y (bit-xor y (bit-and (<< y 15) 4022730752)))
+    (return (bit-xor y (>> y 18)))))
+(c/defn rtrand ^unsigned-long [^{:tag (* (struct mt))} g ^unsigned-long m]
+  (if (< m 4294967295)
+    (let [^unsigned-long r (+ m 1) ^unsigned-long p (* (conv unsigned-long (mt_next g)) r) ^unsigned-long low (bit-and p 4294967295)]
+      (when (< low r)
+        (let [^unsigned-long th (% (- 4294967296 r) r)]
+          (while (< low th) (set! p (* (conv unsigned-long (mt_next g)) r)) (set! low (bit-and p 4294967295)))))
+      (return (>> p 32)))
+    (while 1
+      (let [^unsigned-long hi (mt_next g) ^unsigned-long v (bit-or (<< hi 32) (mt_next g))]
+        (when (<= v m) (return v)))))
+  (return 0))
+(c/defn rtdrand ^void [^{:tag (* (struct mt))} g] (free g))
+(c/defn _mlir_ciface_shuffle ^void [^{:tag (* (struct strided1))} m ^{:tag (* (struct mt))} g]
+  (let [^{:tag (* long)} a (+ (conv (* long) (-> m data)) (-> m offset)) ^long st (-> m stride)]
+    (for [^long i 0] (< i (-> m size)) (pre-inc! i) (set! (aget a (* i st)) i))
+    (for [^long i (- (-> m size) 1)] (> i 0) (pre-dec! i)
+      (let [^long j (conv long (rtrand g (conv unsigned-long i))) ^long x (aget a (* i st))]
+        (set! (aget a (* i st)) (aget a (* j st))) (set! (aget a (* j st)) x)))))
