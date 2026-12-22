@@ -1,6 +1,6 @@
 ;; Arbace's own script for the second step of Wasm on the flat dialect (doc/core/SPEC.md §22.13): tail calls, 64-bit addresses and
 ;; grown storage, what the testsuite does not reach. A script of bin/core-kernel wasm-flat --controls: wasm-flat-controls.txt names
-;; its rows more#K. Its native run is also held to a number of the evaluator's steps (more-steps there).
+;; its rows more#K. Its native run is also held to a number of accesses left to the evaluator (more-accesses there).
 
 ;; a memory and a table of no size, the first storage the program asks the layer for
 (module $E
