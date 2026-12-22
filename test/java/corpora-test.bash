@@ -5,7 +5,8 @@
 # those corpora whole (a test of theirs without a row is missing; the other corpora's tests are not), --record keeping
 # the other corpora's lines; a --list run is partial (DIR/partial); java.check/plan --list selects by id. The
 # checkout's bin/ and test/java/ are copied into a scratch root first. Also (JB6, queue 643) java.check's TestNG.dirs and
-# JUnit.dirs over a fabricated suite, with two mutants as its negative controls. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
+# JUnit.dirs over a fabricated suite, with two mutants as its negative controls, and java.check's descriptions over a commented-out
+# description (the user's ruling of 2026-12-18), with a mutant. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
 set -u
 src=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
@@ -118,12 +119,67 @@ c/T5 [["test" ""]]'
 fd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/fd.ae" "$s" 2>&1 | grep -v '^Reflection warning'; }
 got=$(fd "$root/test")
 if [ "$got" = "$want" ]; then ok "TestNG.dirs and JUnit.dirs: framework tests by the nearest TEST.properties, their package roots"; else no "TestNG.dirs and JUnit.dirs: $got"; fi
+# each control's mutant one line of check.ae changed (a sed that fails, or changes nothing or more, is no mutant: until
+# java-javac-1220 no-default's unescaped ( made sed -E fail, its empty mutant "failing" for no reason), and its run a
+# reading of the five files that differs from the wanted one (java.check loaded and run: no error in place of a line)
 for m in 'own-dir|s/\(io\/file pdir /(io\/file (.getParentFile f) /' \
-         'no-default|s/\["run" (str fw " "/["norun" (str fw " "/'; do
-  mkdir -p "$t/mut/java"; sed -E "${m#*|}" "$root/test/java/check.ae" > "$t/mut/java/check.ae"
-  if cmp -s "$t/mut/java/check.ae" "$root/test/java/check.ae"; then no "the control ${m%%|*}: the mutant is the original"
-  elif [ "$(fd "$t/mut")" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails"; else no "the control ${m%%|*}: the mutant passes"; fi
+         'no-default|s/\["run" \(str fw " "/["norun" (str fw " "/'; do
+  mkdir -p "$t/mut/java"
+  if ! sed -E "${m#*|}" "$root/test/java/check.ae" > "$t/mut/java/check.ae" 2> "$t/mut/sed.err"; then
+    no "the control ${m%%|*}: no mutant, sed failed: $(cat "$t/mut/sed.err")"; continue
+  fi
+  nd=$(diff "$root/test/java/check.ae" "$t/mut/java/check.ae" | grep -c '^>')
+  got_m=$(fd "$t/mut")
+  ran=$(printf '%s\n' "$got_m" | grep -cE '^(a/p/T1|b/tck/x/T2|a/n/T3|a/p/T4|c/T5) \[\["test" ""\]')
+  if [ "$nd" != 1 ]; then no "the control ${m%%|*}: the mutant changes $nd lines, not one"
+  elif [ "$ran" != 5 ]; then no "the control ${m%%|*}: the mutant did not run: $(printf '%s\n' "$got_m" | head -2 | tr '\n' '|')"
+  elif [ "$got_m" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails ($(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got_m") | grep -c '^>') of 5 readings differ)"
+  else no "the control ${m%%|*}: the mutant passes"; fi
 done
+
+# 9. the descriptions' comments (the user's ruling of 2026-12-18): a // line comment is no block comment's opening, so a
+# commented-out description (///* ... // */, as jdk26u's langtools/tools/javac/policy/test1/Test1b.java's) is none, and a /*
+# after code on a line, or a // inside a block comment, is read as before; then its negative control, the parser's regex of
+# before on a mutant of the copied check.ae, which must read the commented-out descriptions too
+cat > "$t/desc.java" <<'JAVA'
+/*
+ * @test 1
+ * @run main T a
+ */
+// These would be descriptions if uncommented
+///*
+// * @test 2
+// * @run main T b
+// */
+class T { int x; /* @test 3
+ * @summary after code // not a line comment inside a block
+ * @run main T c */ }
+JAVA
+cat > "$t/desc.ae" <<'AE'
+(require 'java.check)
+(doseq [d (@#'java.check/descriptions (slurp (first *command-line-args*)))] (println (pr-str d)))
+AE
+want='[["test" "1"] ["run" "main T a"]]
+[["test" "3"] ["summary" "after code // not a line comment inside a block"] ["run" "main T c"]]'
+dd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/desc.ae" "$t/desc.java" 2>&1 | grep -v '^Reflection warning'; }
+got=$(dd "$root/test")
+if [ "$got" = "$want" ]; then ok "descriptions: a // line comment opens no block comment (Test1b.java's commented-out @test)"; else no "descriptions: $got"; fi
+# its mutant guarded as §8's (java-javac-1220's fix round, the review's L4): sed's status, exactly one line changed, and a
+# run that read the commented-out description (the regex reads it as [["test" "2 // *"] ...: java.check loaded and run, no
+# error in place of it)
+mkdir -p "$t/mutd/java"
+if ! sed -E 's/\(for \[c \(block-comments text\)/(for [c (re-seq #"(?s)\/\\*.*?\\*\/" text)/' "$root/test/java/check.ae" \
+     > "$t/mutd/java/check.ae" 2> "$t/mutd/sed.err"; then
+  no "the control regex: no mutant, sed failed: $(cat "$t/mutd/sed.err")"
+else
+  nd=$(diff "$root/test/java/check.ae" "$t/mutd/java/check.ae" | grep -c '^>')
+  got_m=$(dd "$t/mutd")
+  if [ "$nd" != 1 ]; then no "the control regex: the mutant changes $nd lines, not one"
+  elif ! printf '%s\n' "$got_m" | grep -qF '[["test" "2 '; then
+    no "the control regex: the mutant did not read the commented-out description: $(printf '%s\n' "$got_m" | head -2 | tr '\n' '|')"
+  elif [ "$got_m" != "$want" ]; then ok "the control regex: the mutant fails (it reads the commented-out description)"
+  else no "the control regex: the mutant passes"; fi
+fi
 
 echo "$((n - bad)) of $n passed"
 [ "$bad" = 0 ]

@@ -23,3 +23,10 @@ same test:
 - sso-typedef.c: the attribute after a typedef's declarator, `typedef struct S T __attribute__ ((scalar_storage_order
   ("big-endian")));` (gcc's handler gives the TYPE_DECL's structure type the order; gcc's answer owed, 0 expected), the same
   refusal.
+
+After-tag 429 (the user's ruling of 2026-12-22 07:26 UTC: refuse only `"big-endian"`), the same test's controls, built (not
+refused): `"little-endian"` is x86-64's own order, gcc's handler sets no reverse order and the program is gcc's without it.
+
+- sso-little.c: `scalar_storage_order ("little-endian")` on a structure's definition after the keyword and as
+  `[[gnu::scalar_storage_order ("little-endian")]]`, the first byte of each read (0 expected from gcc, as on any x86-64 order).
+- sso-little-typedef.c: the attribute after a typedef's declarator of a structure, sso-typedef.c's with the other order.

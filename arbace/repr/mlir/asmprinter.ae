@@ -11,7 +11,8 @@
   printFloatValue prints it (arbace.repr.mlir.apfloat), affine maps and sets as AffineExpr.cpp builds them
   (arbace.repr.mlir.affine-simplify), memref's identity layout and default memory space dropped. `mlir-opt` is the
   tool arbace.mlir.lit runs for mlir-opt's RUN lines without a pass. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
-  (:require [arbace.string :as str]
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.builtin :as b]
@@ -85,14 +86,15 @@
   [forms]
   (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
         tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
-        sub (fn sub [x]
-              (cond (and (seq? x) (= 'attr-alias (first x)) (contains? defs (second x))) (sub (defs (second x)))
-                    (and (seq? x) (= 'type-alias (first x)) (contains? tdefs (second x))) (sub (tdefs (second x)))
-                    (seq? x) (with-meta (apply list (map sub x)) (meta x))
-                    (vector? x) (mapv sub x)
-                    (map? x) (into {} (map (fn [[k v]] [k (sub v)])) x)
-                    :else x))]
-    (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] (sub x)))))
+        value-of (fn [a] ((if (= 'type-alias (first a)) tdefs defs) (second a)))
+        ;; lex/expand-aliases (task 876, after-tag 219: a chain of wraps recursed here, StackOverflowError by 6,000): an
+        ;; opaque body's aliases expanded too (193's review, finding 5)
+        sub (fn [x] (l/expand-aliases x value-of identity
+                                      (fn [y exp] (pr/opaque-aliases-expanded
+                                                   y (fn [h nm] (let [a (list h nm)]
+                                                                  (when (some? (value-of a))
+                                                                    (let [v (exp a)] (if (= h 'type-alias) (pr/type-str v) (pr/attr-str v))))))))))]
+    (vec (sub (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] x))))))
 
 (defn module-of
   "parseSourceFileForTool's top level (mlir/lib/Tools/ParseUtilities.h, Parser.h constructContainerOpForParserIfNecessary):

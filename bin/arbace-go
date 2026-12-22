@@ -1085,6 +1085,15 @@ EOF
   printf '%s\n' "(in-ns 'jl)" '(defclass ^:public B' '  (field ^:public ^int n)' \
     '  (constructor ^:public [this ^int n] (set! (.-n this) n))' '  (method ^:public ^:static name ^String [] "B"))' \
     > "$t/jl/jl/B.ae"
+  # item 344 (doc/VENDOR-NOTES.md, hand change 42): public static methods of non-public classes, a top-level one and
+  # a nested one, called directly from another namespace
+  mkdir -p "$t/jn/jn"
+  printf '(ns jn)\n(load "jn/B")\n(load "jn/Outer")\n' > "$t/jn/jn.ae"
+  printf '%s\n' "(in-ns 'jn)" '(defclass B' '  (method ^:public ^:static four ^int [] 4)' \
+    '  (method ^:public ^:static twice ^long [^long x] (* 2 x))' '  (method ^:public ^:static twice ^String [^String s] (java-str s s)))' \
+    > "$t/jn/jn/B.ae"
+  printf '%s\n' "(in-ns 'jn)" '(defclass ^:public Outer' '  (defclass ^:static In' '    (method ^:public ^:static five ^int [] 5)))' \
+    > "$t/jn/jn/Outer.ae"
   printf '(+ 1 2)\n(* *1 10)\n(defn twice\n  "Doubles x."\n  [x]\n  (* 2 x))\n(twice 21)\n(doc twice)\n(/ 1 0)\n(class *e)\n(ex-message *e)\n[*1 *2 *3]\n"multi\nline"\n' \
     > "$t/repl.in"
   cat > "$t/repl.expected" <<'EOF'
@@ -1138,6 +1147,10 @@ EOF
       "$(ARBACE_PATH=$t/dr run "$a" -e '(require (quote dr.fns)) (prn (read-string "[#dr.ae/tag 1 #dr.clj/tag 2]"))' 2>&1)"
     check "Java forms: a class of a later file of the package (the source lookup)" "B 3" \
       "$(ARBACE_PATH=$t/jl run "$a" -e '(require (quote jl)) (print (jl.A/run))' 2>&1)"
+    # the evaluated def (StaticMethodExpr.eval), the compiled resolved calls (CodeHostStatic) and an overload chosen
+    # when it runs (CodeHostStaticReflect): each through Reflector, which threw a NullPointerException before
+    check "Java forms: public static methods of non-public classes, called directly" "4 4 4 5 4" \
+      "$(ARBACE_PATH=$t/jn run "$a" -e '(require (quote jn)) (def d (jn.B/four))' -e '(print (. jn.B four) (jn.B/four) d (jn.Outer$In/five) (jn.B/twice (identity 2)))' 2>&1)"
     check "the REPL's exit status at end of input" "0" "$st"
     # an embedded namespace is loaded once, as the JVM initializes an AOT-compiled one's class
     # once (doc/go/BOX-NOTES.md, S2): a require of arbace.core keeps its protocols' interfaces
@@ -1147,6 +1160,16 @@ EOF
     check "an error's exit status" "1" "$st"
     check "an error's message" "Divide by zero" "$(grep -o 'Divide by zero' "$t/err.txt" | head -1)"
     check "stdin as a script (-)" "6" "$(echo '(println (* 2 3))' | run "$a" - 2>&1)"
+    # the readers' nesting bound (doc/VENDOR-NOTES.md, hand change 40; queue 829): a text past LispReader/MAX_NEST,
+    # 1,000,000 deep among them, refused by name and the process alive (without the bound: Go's fatal stack overflow); a
+    # syntax-quoted form just inside it read, printed and evaluated
+    check "the readers' nesting bound (test/clojure/reader-nest.ae)" "reader-nest: 48 passed, 0 failed" \
+      "$(run "$a" "$root/test/clojure/reader-nest.ae" 2>&1 | tail -1)"
+    # the printers' nesting bound (hand change 41; queue 835): pr-str and pprint print a form at the readers' bound byte
+    # for byte and refuse one level past it, 1,000,000 deep among them, by name, the process alive (without the bound:
+    # Go's fatal stack overflow); pprint at the bound in seconds
+    check "the printers' nesting bound (test/clojure/print-nest.ae)" "print-nest: 81 passed, 0 failed" \
+      "$(run "$a" "$root/test/clojure/print-nest.ae" 2>&1 | tail -1)"
     # goi (doc/go/GOI-SPEC.md, GR1): Arbace calling compiled Go through the table of compiled
     # packages, against expected values written by hand
     run "$a" "$root/test/goi/calls.ae" > "$t/goi.txt" 2>&1; st=$?

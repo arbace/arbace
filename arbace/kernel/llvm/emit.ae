@@ -68,6 +68,17 @@
 
 (def ^:dynamic *types* nil)
 (def ^:dynamic *globals* nil) ; LLVM name -> {:kind :fn|:var :key :name :size :align :type}
+;; blockaddress and indirectbr (queue 867, the lowering's LL6): a block's address a token, a small integer distinct for each
+;; (function, block) of the module, numbered from 1 in the order the module's globals and then its defines name them
+(def ^:dynamic *blockaddrs* nil) ; {[FUNCTION-NAME LABEL] TOKEN}
+
+(defn- block-tokens
+  "The module's blockaddress tokens (*blockaddrs*'s)."
+  [forms]
+  (let [bs (for [k ['llvm/global 'llvm/define] f forms :when (= k (first f))
+                 x (tree-seq coll? seq f) :when (and (seq? x) (= 'blockaddress (first x)))]
+             [(lower/gname-str (second x)) (nth x 2)])]
+    (reduce (fn [m b] (if (contains? m b) m (assoc m b (inc (count m))))) {} bs)))
 
 (defn- int-bits [t] (when (symbol? t) (when-let [[_ n] (re-matches #"i([0-9]+)" (name t))] (Long/parseLong n))))
 (defn- named-t? [t] (or (and (symbol? t) (str/starts-with? (name t) "%")) (and (seq? t) (= (first t) '%))))
@@ -324,7 +335,7 @@
                       [:obj (second fa) (+ (long (nth fa 2)) (* (if (= h 'add) 1 -1) (.longValue ^BigInteger (second fb))))]
                       :else (no :const "the constant " (pr-str v))))
         (dso_local_equivalent no_cfi) (fold (second v) t)
-        blockaddress (no :indirectbr "a blockaddress")
+        blockaddress (let [[_ f l] v] [:int (biginteger (or (get *blockaddrs* [(gname f) l]) (no :indirectbr "a blockaddress of no token " (pr-str v))))])
         asm (no :asm "inline assembly")
         (no :const "the constant " (pr-str v))))
     :else (no :const "the constant " (pr-str v))))
@@ -391,7 +402,9 @@
 
 (defn- scratch! [] (or (:scratch @*fn*) (let [o (frame-alloc! 8 8)] (swap! *fn* assoc :scratch o) o)))
 
-(declare vconst!)
+(declare vconst! rt-const)
+(declare ^:dynamic *eh-mutant*)
+(def ^:private rt-const-heads '#{ptrtoint trunc zext sext add sub mul and or xor shl lshr ashr})
 
 (defn- opnd
   "The node of an operand v of type t: a slot's read, a constant, an address."
@@ -413,12 +426,19 @@
                             (byte-stores b relocs n (fn [^long o] (if (zero? o) (list 'fp off) (list 'adds (list 'fp off) (list 'i o) 1))))))
             (list 'fp off)))
     :else
-    (let [r (fold v t)]
+    (let [w (int-bits t)
+          ;; an integer constant expression that folds to no static value (an address truncated by ptrtoint, and what is
+          ;; computed from it): computed where it is used (queue 867, the lowering's C expression)
+          r (try (fold v t)
+                 (catch arbace.lang.ExceptionInfo e
+                   (if (and (= :const (:direct/class (ex-data e))) w (<= (long w) 64) (seq? v) (rt-const-heads (first v))) :direct/runtime (throw e))))]
+      (if (= r :direct/runtime)
+        (rt-const v t)
       (case (first r)
         :int (if-let [w (int-bits t)] (list 'i (wrap-int (second r) w)) (list 'i (s64 (second r))))
         :float (do (when-not (#{'float 'double} t) (no :type "a floating constant of type " t)) (list 'f (second r)))
         :obj (obj-node (second r) (nth r 2))
-        :fn (list 'fa (fn-ref (second r)))))))
+        :fn (list 'fa (fn-ref (second r))))))))
 
 (defn- ival [v t] (when-not (= :i (cls t)) (no :type "an integer operand of type " t)) (opnd v t))
 (defn- tval [[t & more]] (opnd (last more) t))
@@ -475,7 +495,19 @@
   ^long [t]
   (if (= t 'x86_fp80) 10 (quot (+ (long (int-bits t)) 7) 8)))
 
+(defn- odd-store-size
+  "The store size of an integer of at most 64 bits whose store size is not its container's (i24: 3 of 4, i40: 5 of 8), else nil
+  (queue 867: such an integer is loaded and stored by those bytes only, the lowering's store-bytes)."
+  [t]
+  (let [w (int-bits t)]
+    (when (and w (<= (long w) 64))
+      (let [ss (quot (+ (long w) 7) 8)] (when (not= ss (case (ct w) "u8" 1 "u16" 2 "u32" 4 8)) ss)))))
+
 (defn- load-node [t a]
+  (if-let [ss (odd-store-size t)]
+    ;; its bytes into a zeroed frame temporary, read at its container's type and wrapped to its width
+    (let [tmp (frame-alloc! 8 8) w (int-bits t)]
+      (norm w (list 'ld (ct w) (list 'seq [(list 'ei (list 'zero (list 'fp tmp) 8)) (list 'ei (list 'copy (list 'fp tmp) a ss))] (list 'fp tmp)))))
   (if-let [ty (wty t)]
     ;; a wide load reads LLVM's store size: Wide's own size when it is that (i128, i256, i576), else those bytes into a zeroed
     ;; frame temporary (i65: 9 bytes, i129: 17), as the lowering's store-bytes; an x86_fp80's long double read whole (the
@@ -487,11 +519,16 @@
           (wmask (int-bits t) (list 'wld ty (list 'seq [(list 'ei (list 'zero (list 'fp tmp) n)) (list 'ei (list 'copy (list 'fp tmp) a ss))]
                                                   (list 'fp tmp)))))))
     (let [[mt w] (mem-type t)]
-      (if (#{"f32" "f64"} mt) (list 'fld mt a) (cond->> (list 'ld mt a) w (norm w))))))
+      (if (#{"f32" "f64"} mt) (list 'fld mt a) (cond->> (list 'ld mt a) w (norm w)))))))
 
 (defn- store-enode
   "The effect node of a store of v of type t at a (a wide value's: a sequence)."
   [t a v]
+  (if-let [ss (odd-store-size t)]
+    ;; its container's value in a frame temporary, its store size's bytes copied (queue 867)
+    (let [tmp (frame-alloc! 8 8)]
+      (list 'ei (list 'seq [(list 'ei (list 'st (ct (int-bits t)) (list 'fp tmp) v))]
+                      (list 'copy a (list 'fp tmp) (if (= *eh-mutant* :odd-container) (case (ct (int-bits t)) "u32" 4 8) ss)))))
   (if-let [ty (wty t)]
     ;; a wide store writes LLVM's store size: through a frame temporary when it is less than Wide's (an x86_fp80's 10 bytes of
     ;; long double's 16, so the 6 bytes after it are left as they were)
@@ -501,7 +538,7 @@
         (let [tmp (frame-alloc! n 16)]
           (list 'ei (list 'seq [(list 'ew (list 'wst ty (list 'fp tmp) v))] (list 'copy a (list 'fp tmp) ss))))))
     (let [[mt] (mem-type t)]
-      (if (#{"f32" "f64"} mt) (list 'ef (list 'fst mt a v)) (list 'ei (list 'st mt a v))))))
+      (if (#{"f32" "f64"} mt) (list 'ef (list 'fst mt a v)) (list 'ei (list 'st mt a v)))))))
 
 (defn- store-stmt [t a v] (list 'x (store-enode t a v)))
 
@@ -645,6 +682,19 @@
 
 (defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
 
+(defn- rt-const
+  "An integer constant expression of type t computed at run time (queue 867): ptrtoint of an address to fewer than 64 bits, the
+  casts and the integer operators over it, each operand as opnd gives it."
+  [v t]
+  (let [h (first v) [_ args] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest v))]
+    (case h
+      ptrtoint (let [[t1 x t2] args] (if (= *eh-mutant* :ptrtoint-whole) (opnd x t1) (norm (int-bits t2) (opnd x t1))))
+      (trunc zext sext) (let [[t1 x t2] args] (when-not (and (int-bits t1) (<= (long (int-bits t1)) 64)) (no :const "the constant " (pr-str v)))
+                          (cast-node h t1 (opnd x t1) t2))
+      (let [[t1 a b] args w (int-bits t1)]
+        (when-not (and w (<= (long w) 64)) (no :const "the constant " (pr-str v)))
+        (int-binop h w (opnd a t1) (opnd b t1))))))
+
 (defn- arg-node [[t & more]]
   (let [v (last more)]
     (if-let [bt (byval-type more)]
@@ -741,6 +791,46 @@
 
 (declare typeid)
 
+(defn- fpclass
+  "llvm.is.fpclass (queue 867, SPEC.md §13.13) of the value e of type t: [:pre-value [STMT] NODE], the value's bits stored in
+  a frame temporary (a float's as a float, x86_fp80's as x87's 10 bytes) and its class read from them as LangRef's test mask m
+  asks (bit 0 signaling NaN, 1 quiet NaN, 2 to 5 negative infinity, normal, subnormal, zero, 6 to 9 the positive ones in the
+  reverse order). x86_fp80's as LLVM's APFloat reads x87's encoding: a NaN also an unnormal (an exponent neither 0 nor the
+  maximum and no integer bit), a pseudo-denormal (exponent 0, integer bit set) normal."
+  [t e ^long m]
+  (let [p (list 'fp (frame-alloc! 16 16))
+        u (fn [^long n] (list 'i n))
+        bin (fn [op a b] (list 'bin op "u64" a b))
+        eq (fn [a b] (list 'cmp "eq" "u64" a b))
+        ne (fn [a b] (list 'cmp "ne" "u64" a b))
+        both (fn [a b] (list 'and a b))
+        [pre ex frac quiet sign emax intbit]
+        (case t
+          float (let [b (list 'ld "u32" p)]
+                  [(list 'x (list 'ef (list 'fst "f32" p e))) (bin "and" (bin "shr" b (u 23)) (u 255)) (bin "and" b (u 0x7fffff))
+                   (bin "and" b (u 0x400000)) (bin "shr" b (u 31)) 255 nil])
+          double (let [b (list 'ld "u64" p)]
+                   [(list 'x (list 'ef (list 'fst "f64" p e))) (bin "and" (bin "shr" b (u 52)) (u 0x7ff)) (bin "and" b (u 0xfffffffffffff))
+                    (bin "and" b (u (bit-shift-left 1 51))) (bin "shr" b (u 63)) 0x7ff nil])
+          x86_fp80 (let [mant (list 'ld "u64" p) se (list 'ld "u16" (list 'adds p '(i 8) 1))]
+                     [(list 'x (list 'ew (list 'wst "q80" p e))) (bin "and" se (u 0x7fff)) mant
+                      (bin "and" mant (u (bit-shift-left 1 62))) (bin "shr" se (u 15)) 0x7fff (bin "shr" mant (u 63))]))
+        e0 (eq ex (u 0)) emx (eq ex (u emax)) mid (both (ne ex (u 0)) (ne ex (u emax)))
+        [zero sub inf nan norm]
+        (if intbit
+          [(both e0 (eq frac (u 0)))
+           (both e0 (both (ne frac (u 0)) (eq intbit (u 0))))
+           (both emx (eq frac (u Long/MIN_VALUE)))
+           (list 'or (both emx (ne frac (u Long/MIN_VALUE))) (both mid (eq intbit (u 0))))
+           (both (ne intbit (u 0)) (list 'or mid e0))]
+          [(both e0 (eq frac (u 0))) (both e0 (ne frac (u 0))) (both emx (eq frac (u 0))) (both emx (ne frac (u 0))) mid])
+        neg (ne sign (u 0)) pos (eq sign (u 0))
+        signed (fn [c ^long nb ^long pb] (case [(bit-test m nb) (bit-test m pb)] [true true] [c] [true false] [(both c neg)] [false true] [(both c pos)] []))
+        [sig qui] (if (= *eh-mutant* :fpclass-quiet) [ne eq] [eq ne])
+        terms (concat (case (bit-and m 3) 3 [nan] 1 [(both nan (sig quiet (u 0)))] 2 [(both nan (qui quiet (u 0)))] [])
+                      (signed inf 2 9) (signed norm 3 8) (signed sub 4 7) (signed zero 5 6))]
+    [:pre-value [pre] (if (seq terms) (reduce (fn [acc x] (list 'or acc x)) terms) '(i 0))]))
+
 (defn- intrinsic
   "An intrinsic call: [:value NODE] (its result), [:stmts [STMT ...]] or refused."
   [^String nm args rt]
@@ -809,7 +899,40 @@
       [:stmts (if-let [d (:dyn @*fn*)]
                 [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) (list 'ai (a 0))]))]
                 [])]
+      ;; queue 867 (SPEC.md §13.13): the IR's SysV va_list as the lowering keeps it for ci (arbace.cpp.lower's LL6): va_start
+      ;; writes gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg takes the overflow path),
+      ;; overflow_arg_area ci's own va_list (the frame's first variadic slot: vastart) and reg_save_area none; va_copy its 24
+      ;; bytes; va_end nothing
+      (re-matches #"llvm\.va_start.*" nm)
+      (let [ap (a 0) at (fn [^long o] (list 'adds ap (list 'i o) 1))]
+        [:stmts [(list 'x (list 'ei (list 'st "u32" ap '(i 48)))) (list 'x (list 'ei (list 'st "u32" (at 4) '(i 176))))
+                 (list 'x (list 'vastart (if (= *eh-mutant* :va-overflow-at-0) ap (at 8)))) (list 'x (list 'ei (list 'st "p" (at 16) '(i 0))))]])
+      (re-matches #"llvm\.va_copy.*" nm) [:stmts [(list 'x (list 'ei (list 'copy (a 0) (a 1) 24)))]]
+      (re-matches #"llvm\.va_end.*" nm) [:stmts []]
       (re-matches #"llvm\.va_.*" nm) (no :va nm)
+      ;; queue 867: the lowering's __builtin_return_address, which ci answers 0 at every level (the builder's)
+      (re-matches #"llvm\.returnaddress.*" nm) [:value '(i 0)]
+      ;; queue 867: frexp by libm's (musl's frexpf, frexp, frexpl), the exponent's field zeroed first (LLVM leaves it
+      ;; unspecified for an infinity or a NaN, where musl does not write it)
+      (re-matches #"llvm\.frexp\.(f32|f64|f80)\.i32" nm)
+      [:frexp (str "frexp" ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2))) (arg-node (nth args 0))]
+      (re-matches #"llvm\.is\.fpclass\.(f32|f64|f80)" nm) (fpclass (first (nth args 0)) (a 0) (long (peek (nth args 1))))
+      ;; queue 867: the saturating add and sub (LangRef's "Saturation Arithmetic Intrinsics", the lowering's LL6): the wrapped
+      ;; result, or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign)
+      (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
+            r (int-binop (symbol op) wd x y)
+            neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
+            half (.shiftLeft BigInteger/ONE (int (dec wd)))]
+        [:value (case (str sg op)
+                  "uadd" (if (= *eh-mutant* :sat-wraps) r (list 'if (list 'cmp "lt" (ct wd) r x) (list 'i (wrap-int -1 wd)) r))
+                  "usub" (list 'if (list 'cmp "lt" (ct wd) x y) '(i 0) r)
+                  (let [ovf (neg? (if (= op "add")
+                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r)))
+                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r)))))]
+                    (list 'if ovf
+                          (list 'if (neg? (sx wd x)) (list 'i (wrap-int (.negate half) wd)) (list 'i (wrap-int (.subtract half BigInteger/ONE) wd)))
+                          r)))])
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
       (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
             _ (when (> wd 64) (no :wide nm))
@@ -848,7 +971,12 @@
 ;; the controls' mutants (llvm-direct's eh fixtures; never bound by a check that records): :no-flag-test (no test of the flag
 ;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped); after 820's review
 ;; (M1): :filter-admits (a filter never rejects), :reverse-clauses (a landing pad's clauses asked last first),
-;; :externals-nounwind (a call of a declared function taken as nounwind)
+;; :externals-nounwind (a call of a declared function taken as nounwind); queue 867's (SPEC.md §13.13), on its fixtures:
+;; :fpclass-quiet (a NaN's quiet bit read inverted), :frexp-no-exp (the exponent written over the fraction's field),
+;; :sat-wraps (uadd.sat not saturated), :va-overflow-at-0 (ci's va_list written at the va_list's start), :vlist-struct (a v*
+;; function given the va_list's address), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
+;; address truncated by ptrtoint kept whole), :odd-container (an i24's or i40's store writing its container's bytes),
+;; :layout-any (another data layout taken whatever the module observes)
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1091,6 +1219,11 @@
         (case kind
           :fields (let [[_ off] (if res (slot res) (new-place! rt)) [ft] (rest (resolve-t rt)) [_ o1] (struct-offs (rest (resolve-t rt)) false)]
                     [(store-stmt ft (list 'fp off) (first r)) (list 'x (list 'ei (list 'st "u8" (list 'fp (+ (long off) (long o1))) (second r))))])
+          ;; frexp (queue 867): the fraction by libm's function into field 0, the exponent written by it at field 1
+          :frexp (let [[_ off] (if res (slot res) (new-place! rt)) fts (rest (resolve-t rt)) [_ o1] (struct-offs fts false)
+                       ea (list 'fp (if (= *eh-mutant* :frexp-no-exp) off (+ (long off) (long o1))))]
+                   [(list 'x (list 'ei (list 'st "u32" ea '(i 0))))
+                    (store-stmt (first fts) (list 'fp off) (call-of (first fts) (list 'fnref (lib-ref r)) [pv (list 'ai ea)]))])
           :stmts r
           :pre-value (conj (vec r) (value-stmt res pv (cls rt)))
           :value [(value-stmt res r (if (= rt 'void) :i (cls rt)))]))
@@ -1101,7 +1234,13 @@
                      (local? callee) (ival callee 'ptr)
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
-            as (mapv arg-node args)]
+            as (mapv arg-node args)
+            ;; a va_list passed to libc's v* functions (queue 867, the lowering's va-list-args for ci): its overflow_arg_area, ci's
+            ;; own va_list
+            vi (when (and gn (not= *eh-mutant* :vlist-struct) (= 'llvm/declare (first (:form (get *globals* gn))))) (get lower/va-list-args gn))
+            as (if (and vi (< (long vi) (count as)))
+                 (let [[t & more] (nth args vi)] (assoc as vi (list 'ai (list 'ld "p" (list 'adds (opnd (last more) t) '(i 8) 1)))))
+                 as)]
         (cond
           (and (not= rt 'void) (agg? rt))
           ;; an aggregate result: the callee copies it to the caller's place (ci's sret, its frame offset)
@@ -1193,7 +1332,11 @@
       fcmp (let [[t a b] args] (when-not (or (= t 'x86_fp80) (= :f (cls t))) (no :type h " on " t)) (setv (fcmp-node (last fl) t (opnd a t) (opnd b t))))
       (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args] (cls t1) (cls t2) (setv (cast-node h t1 (opnd v t1) t2)))
-      alloca (let [[t] args [s a] (size-align t) cnt (:count o) al (max (long a) (long (or (:align o) 1)))]
+      alloca (let [[t] args [s a] (size-align t)
+                   ;; a place va_start or va_copy writes (queue 867, the lowering's small-tails): at least x86-64's va_list, 24 bytes
+                   ;; aligned 8 (IR written for lli's interpreter allocates one pointer)
+                   [s a] (if (contains? (:va-areas @*fn*) res) [(max 24 (long s)) (max 8 (long a))] [s a])
+                   cnt (:count o) al (max (long a) (long (or (:align o) 1)))]
                (if (or (not (:entry @*fn*)) (and cnt (not (integer? (peek cnt)))))
                  ;; a dynamic alloca (the lowering's): from the chain of cx$dyn_alloc (the layer's) in a function that
                  ;; restores, else on ci's C stack (the builder's __builtin_alloca_with_align)
@@ -1267,7 +1410,10 @@
                          (list 'do [(list 'x (list 'ei (list 'st mt p (opnd nv vt))))]))]))
       landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
-      va_arg (no :va "va_arg")
+      ;; va_arg (queue 867, the lowering's LL6 for ci): from the IR's SysV va_list's overflow_arg_area (ci's va_list, at 8), the
+      ;; next slot, the area advanced by the size rounded to 8 (ci's vaarg)
+      va_arg (let [[_ [pt p] t] x a (list 'vaarg (list 'adds (opnd p pt) '(i 8) 1) (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))]
+               (setv (if (agg? t) a (load-node t a))))
       (no :instruction "the instruction " h)))))
 
 (defn- cl-replace
@@ -1318,7 +1464,11 @@
                  (conj (vec (for [[_ cv b] cs] (list 'when (list 'cmp "eq" (ct w) e (list 'i (wrap-int cv w))) (list 'do (edge b)))))
                        (list 'do (edge d)))))
       unreachable [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]
-      indirectbr (no :indirectbr "indirectbr")
+      ;; indirectbr (queue 867): a jump to the destination whose token the address is, else a trap (LangRef: undefined)
+      indirectbr (let [[_ t p ls] x e (ival p t)]
+                   (conj (vec (for [l (distinct ls) :let [tok (get *blockaddrs* [(:name @*fn*) l])] :when tok]
+                                (list 'when (list 'cmp "eq" "u64" e (list 'i (if (= *eh-mutant* :indirectbr-next) (inc (long tok)) tok))) (list 'do (edge l)))))
+                         (list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))))
       ;; resume (queue 820): the exception raised again (cx$resume of its field 0), then the dummy return
       resume (let [[_ t v] x a (opnd v t) [o0] (struct-offs (rest (resolve-t t)) false)]
                (into [(list 'x (rt-call "cx$resume" 'ecall [(list 'ai (list 'ld "p" (if (zero? (long o0)) a (list 'adds a (list 'i o0) 1))))]))]
@@ -1346,7 +1496,7 @@
       extractelement (vec-et (first (first args)))
       insertelement (first (first args))
       shufflevector (list 'vector (vec-n (first (nth args 2))) (vec-et (first (first args))))
-      va_arg (no :va "va_arg")
+      va_arg (nth x 2)
       invoke (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
       (no :instruction "the result of " h))))
 
@@ -1380,7 +1530,18 @@
                                  (map dbg-free (:body o))))
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
-    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt})]
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt :name (gname (second f))
+                          ;; the locals passed to llvm.va_start or llvm.va_copy (queue 867)
+                          :va-areas (set (for [b blocks x (nnext b)
+                                               :let [x (if (= (first x) '=) (nth x 2) x)]
+                                               :when (and (seq? x) (= 'call (first x)))
+                                               :let [cs (vec (rest x))
+                                                     i (first (keep-indexed (fn [i e] (when (and (symbol? e) (re-find #"^llvm\.va_(start|copy)" (name e))) i)) cs))]
+                                               :when i
+                                               arg (first (filter vector? (subvec cs (inc (long i)))))
+                                               :let [v (peek arg)]
+                                               :when (local? v)]
+                                           v))})]
       ;; a function that restores the stack: its chain's head, a frame place set to none at entry (the lowering's cx$dyn)
       (when (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (nnext b))) blocks)
         ;; (the chain's cx$dyn_alloc and cx$dyn_restore are the personality-free layer's, none.c.ae's: neither eh.c.ae nor C++'s
@@ -1541,13 +1702,22 @@
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands}, the builder's shape. Refuses with
   {:direct/class CLASS}."
   [forms]
-  (let [dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
-        _ (when (and dl (not= dl expected-layout)) (no :datalayout "the data layout " dl))
+  (let [;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
+        forms (if (some #(and (seq? %) (= 'target (first %)) (string? (second %))) (tree-seq coll? seq forms))
+                (try (mapv @#'lower/target-types-out forms)
+                     (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
+                forms)
+        types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
+        dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        ;; another data layout: refused unless the module observes nothing the two lay out otherwise (queue 867, the lowering's
+        ;; layout-neutral? for ci, small-tails)
+        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any)
+                     (not (try (@#'lower/layout-neutral? forms types dl)
+                               (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
+            (no :datalayout "the data layout " dl))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (no :asm "module asm"))
-        _ (when (some #(= (first %) 'llvm/alias) forms) (no :alias "an alias"))
-        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))
-        types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))]
-    (binding [*types* types *fr* (new-frag)]
+        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
+    (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
       (let [globals (into {}
                           (for [f forms
                                 :when (#{'llvm/global 'llvm/declare 'llvm/define} (first f))
@@ -1563,6 +1733,17 @@
                                       :align (max (long al) (long (or (:align o) 1))) :tls (boolean (:thread-local o)) :form f})
                                    {:kind :fn :key key :name (if static c key) :form f
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
+            ;; a function's alias (queue 867, the lowering's: an alias of a variable or an expression refused, as it refuses it):
+            ;; its function candidate the builder's for a declaration with the alias attribute, its calls by its own name
+            globals (into globals
+                          (for [f forms :when (= (first f) 'llvm/alias)
+                                :let [s (gname (second f)) [_ _ t tv] f o (opts-of (drop 4 f))
+                                      tg (when (vector? tv) (peek tv)) ts (when (global-ref? tg) (gname tg)) ti (get globals ts)]]
+                            (do (when-not (and (seq? t) (= 'fn (first t)) ti (= :fn (:kind ti)))
+                                  (no :alias "an alias of a variable or an expression"))
+                                (let [static (#{:internal :private} (:linkage o)) [c asm] (c-name s) key (if static [:self c] (or asm c))]
+                                  [s {:kind :fn :key key :name (if static c key) :form f :alias-of ts
+                                      :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))}]))))
             pending {:kind :var :key "cx$pending" :size 4 :align 4}
             uncaught {:kind :fn :key "cx$uncaught" :name "cx$uncaught"}
             globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})
@@ -1598,6 +1779,10 @@
                              :item (item #(let [id (fn-ph [:self nm] nm)]
                                             (list 'code id 0 0 0 0 0 []
                                                   (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref s)) [])) (pend-check)]))))}))
+                aliases (vec (for [f forms :when (= (first f) 'llvm/alias)
+                                   :let [{:keys [key name weak alias-of]} (get globals (gname (second f))) ti (get globals alias-of)]]
+                               (array-map :k key :weak weak :alias (first (c-name alias-of)) :fn true
+                                          :e (array-map :k key :name name) :te (array-map :k (:key ti) :name (:name ti)))))
                 ctors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_ctors")))
                 dtors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_dtors")))
                 ctor-defs (vec (map-indexed (fn [i [s]] (wrapper "ctor" i s)) ctors))
@@ -1627,7 +1812,7 @@
             ;; builder's (after-tag 44, queue 833)
             (with-meta
               {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-               :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}
+               :fcands (vec (concat defs aliases ctor-defs dtor-defs (when main-def [main-def])))}
               {:c-keys (into {} (for [[s {:keys [key form]}] globals
                                       :when (and form (= key s) (second (c-name s)))]
                                   [key (first (c-name s))]))})))))))

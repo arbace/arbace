@@ -61,13 +61,7 @@
     {:unknown true}))
 
 (defn- resolve-alias [c x]
-  (loop [x x n 0]
-    (if (and (seq? x) (< n 64))
-      (case (first x)
-        type-alias (if-let [v (get (:type-aliases c) (second x))] (recur v (inc n)) x)
-        attr-alias (if-let [v (get (:attr-aliases c) (second x))] (recur v (inc n)) x)
-        x)
-      x)))
+  (l/alias-end x nil (fn [a] (get (if (= 'type-alias (first a)) (:type-aliases c) (:attr-aliases c)) (second a))) nil))
 
 (defn- unique-form
   "The spellings MLIR's uniquing makes one object: a StridedLayoutAttr's offset 0 written or not (AttributeParser.cpp,
@@ -95,11 +89,19 @@
   "A type or attribute with every alias replaced by its value, throughout, and the spellings MLIR uniques to one object made
   one (unique-form): two spellings of a type through aliases or defaults are the same object."
   [c x]
-  (let [x (resolve-alias c x)]
-    (cond (seq? x) (unique-form (with-meta (apply list (map #(canon c %) x)) (meta x)))
-          (vector? x) (mapv #(canon c %) x)
-          (map? x) (into {} (map (fn [[k v]] [k (canon c v)])) x)
-          :else x)))
+  ;; the expansion lex/expand-aliases' (task 876, after-tag 220: this walk recursed a level an alias and kept no memo), its
+  ;; shared parts made one once
+  (let [value-of (fn [a] (get (if (= 'type-alias (first a)) (:type-aliases c) (:attr-aliases c)) (second a)))
+        done (java.util.IdentityHashMap.)
+        u (fn u [x]
+            (if (or (seq? x) (vector? x) (map? x))
+              (or (.get done x)
+                  (let [r (cond (seq? x) (unique-form (with-meta (apply list (map u x)) (meta x)))
+                                (vector? x) (mapv u x)
+                                :else (into {} (map (fn [[k v]] [k (u v)])) x))]
+                    (.put done x r) r))
+              x))]
+    (u (l/expand-aliases x value-of identity))))
 
 (defn- loc-value
   "A location form (aliases followed) as a diagnostic's location: {:file :line :col} for its first FileLineColLoc

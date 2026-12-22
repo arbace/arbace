@@ -8,7 +8,8 @@
   ordinal among the module's LEB128 reads, which `encode` makes in the same order), the empty sections, the local
   declarations' grouping when it is not the canonical one and the element and data segments' flags when another
   encoding than the canonical one was chosen. A malformed module throws ex-info {:wasm/malformed MESSAGE :at POS}."
-  (:require [arbace.repr.wasm.ops :as ops]))
+  (:require [arbace.repr.wasm.lex :as lex]
+            [arbace.repr.wasm.ops :as ops]))
 
 (set! *warn-on-reflection* true)
 
@@ -34,11 +35,11 @@
   (into {} (for [[_ _ n k] ops/rows :when (= k :none)] [(symbol n) (list (symbol n))])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the reader: {:b bytes :p longs [pos ordinal end] :w ArrayList of [ordinal width]}
+;; the reader: {:b bytes :p longs [pos ordinal end data-count-needed open-levels] :w ArrayList of [ordinal width]}
 
 (defn- malformed [msg ^long at] (throw (ex-info (str msg " (at byte " at ")") {:wasm/malformed msg :at at})))
 
-(defn- reader [^bytes b] {:b b :p (long-array [0 0 (alength b) 0]) :w (java.util.ArrayList.)})
+(defn- reader [^bytes b] {:b b :p (long-array [0 0 (alength b) 0 0]) :w (java.util.ArrayList.)})
 
 (defn- pos ^long [r] (aget ^longs (:p r) 0))
 (defn- end ^long [r] (aget ^longs (:p r) 2))
@@ -293,25 +294,50 @@
                         t (fn [n? h] (if n? (list 'ref 'null h) (list 'ref h)))]
                     (list nm l (t (= 1 (bit-and flags 1)) h1) (t (= 2 (bit-and flags 2)) h2))))))
 
+(defn- deeper!
+  "after-tag 167 (queue 857): the instructions one level deeper, a structured instruction's body (block, loop, if, try_table,
+  try) opened at byte AT: past lex/*max-nest* (REPR_WASM_MAX_NEST, 1,000, the text reader's bound), the refusal :nest by
+  name, ex-data {:wasm/refused :nest :depth D :max-nest M :at AT} (never a :wasm/malformed: the module is well formed). instr
+  and instrs recurse a level each, 3 evaluated calls (doc/wasm/SPEC.md §4): 1,000,000 nested blocks died of the
+  evaluator's StackOverflowError, and a compiled decoder would die of Go's."
+  [r ^long at]
+  (let [^longs p (:p r) d (inc (aget p 4))]
+    (when (> d (long lex/*max-nest*))
+      (throw (ex-info (str "wasm: the instructions nest " d " deep at byte " at ", past MAX-NEST (" lex/*max-nest* ")")
+                      {:wasm/refused :nest :depth d :max-nest lex/*max-nest* :at at})))
+    (aset p 4 d)
+    nil))
+
+(defn- shallower! "The level deeper! opened given back." [r] (let [^longs p (:p r)] (aset p 4 (dec (aget p 4))) nil))
+
+(defmacro ^:private level
+  "BODY a level deeper (deeper!), the level given back when BODY returns. No finally: nothing in decode catches an
+  exception thrown inside an instruction and reads on, so a refusal or a malformed module ends the decode, its reader with
+  it (decode makes a reader a module)."
+  [r at & body]
+  `(let [r# ~r] (deeper! r# ~at) (let [x# (do ~@body)] (shallower! r#) x#)))
+
 (defn- instr [r]
   (let [at (pos r) op (u8 r)]
     (case op
-      0x02 (let [bt (blocktype r) body (instrs r)] (end! r) (list 'block bt body))
-      0x03 (let [bt (blocktype r) body (instrs r)] (end! r) (list 'loop bt body))
-      0x04 (let [bt (blocktype r) then (instrs r)]
-             (if (= 0x05 (peek8 r))
-               (do (u8 r) (let [els (instrs r)] (end! r) (list 'if bt then els)))
-               (do (end! r) (list 'if bt then))))
-      0x1f (let [bt (blocktype r) cs (vec-of r catch-clause) body (instrs r)] (end! r) (list 'try_table bt cs body))
+      0x02 (level r at (let [bt (blocktype r) body (instrs r)] (end! r) (list 'block bt body)))
+      0x03 (level r at (let [bt (blocktype r) body (instrs r)] (end! r) (list 'loop bt body)))
+      0x04 (level r at
+             (let [bt (blocktype r) then (instrs r)]
+               (if (= 0x05 (peek8 r))
+                 (do (u8 r) (let [els (instrs r)] (end! r) (list 'if bt then els)))
+                 (do (end! r) (list 'if bt then)))))
+      0x1f (level r at (let [bt (blocktype r) cs (vec-of r catch-clause) body (instrs r)] (end! r) (list 'try_table bt cs body)))
       ;; the legacy exceptions (WA8; the spec's legacy/ documents): try, its catch and catch_all clauses or its delegate, rethrow
-      0x06 (let [bt (blocktype r) body (instrs r)]
-             (if (= 0x18 (peek8 r))
-               (do (u8 r) (list 'try bt body (list 'delegate (u32 r))))
-               (loop [hs (transient [])]
-                 (case (int (peek8 r))
-                   0x07 (do (u8 r) (let [t (u32 r) es (instrs r)] (recur (conj! hs (list 'catch t es)))))
-                   0x19 (do (u8 r) (let [es (instrs r)] (end! r) (list 'try bt body (persistent! (conj! hs (list 'catch_all es))))))
-                   (do (end! r) (list 'try bt body (persistent! hs)))))))
+      0x06 (level r at
+             (let [bt (blocktype r) body (instrs r)]
+               (if (= 0x18 (peek8 r))
+                 (do (u8 r) (list 'try bt body (list 'delegate (u32 r))))
+                 (loop [hs (transient [])]
+                   (case (int (peek8 r))
+                     0x07 (do (u8 r) (let [t (u32 r) es (instrs r)] (recur (conj! hs (list 'catch t es)))))
+                     0x19 (do (u8 r) (let [es (instrs r)] (end! r) (list 'try bt body (persistent! (conj! hs (list 'catch_all es))))))
+                     (do (end! r) (list 'try bt body (persistent! hs))))))))
       0x09 (list 'rethrow (u32 r))
       (0x07 0x19) (malformed "misplaced CATCH opcode" at)
       0x18 (malformed "misplaced DELEGATE opcode" at)

@@ -5350,6 +5350,14 @@ Arbace computes std's StableCrateIds itself; Cargo's source taken from the pinne
   `cargo-meta units`; what the unit graph does not write is given there: every unit's trim-paths (`-Ztrim-paths` with the
   profile's `TRIM_PATHS=all`, build scripts' too) and panic_abort's profile rustflags (`-Cpanic=abort`, library/Cargo.toml's
   `[profile.release.package.panic_abort]`). No host path in it.
+- **The unit graph's JSON reader** (`cargo-meta`'s `read-json`; queue 847, after-tag 74 and 152): arrays and objects nested
+  deeper than `*json-max-nest*`, 1,000 (`REPR_RUST_JSON_MAX_NEST` another: decimal digits naming 1 to 2^63-1, anything else
+  refused naming the variable at the namespace's load), are refused by name, an ex-info "cargo-meta: JSON nests D deep at I,
+  past read-json's bound max-nest (M)" with `{:at :depth :max-nest}`, as j2g's metadata reader (queue 841); unbounded, the
+  evaluated reader stopped at the evaluator's StackOverflowError and a compiled one would die of Go's. Cargo's unit graph
+  (format 1) nests 5 deep at most (the graph, `units`, a unit, its `target`/`profile`/`dependencies`, a target's `kind` or a
+  dependency): a margin of 200 times. Held by `bin/rust-front json-bounds` (`test/rust/front/json_bounds_test.ae`, seconds),
+  which `bin/rust-front essential` (the step rust-front-essential) runs.
 - **`bin/rsi std-build --units`** (the oracle tier, by hand): the same build with Cargo's unit graph and `-v` (each unit's
   `-C metadata`, `metadata.txt`). **`bin/rust-front std-crates --units`**: that build in `.tmp/rust-front/std-units`, the
   description written, each computed `-C metadata` held to cargo's. **`bin/rust-front std-crates --native`** (no cargo, no

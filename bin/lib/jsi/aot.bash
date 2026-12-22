@@ -62,6 +62,8 @@ jsi_aot_module_locked() {
   local pm=$1 m=$2 f
   [ "$(cat "$m/go.mod" 2>/dev/null)" = "$(printf 'module arbace\n\ngo 1.27')" ] || printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod" || return 1
   if ! [ -L "$m/js" ] || [ "$(readlink "$m/js")" != "$pm/js" ]; then rm -rf "$m/js" && ln -s "$pm/js" "$m/js" || return 1; fi
+  # queue 675: musl's libm port, whose pow arbace/js/jsmath calls
+  if ! [ -L "$m/libm" ] || [ "$(readlink "$m/libm")" != "$pm/libm" ]; then rm -rf "$m/libm" && ln -s "$pm/libm" "$m/libm" || return 1; fi
   rm -rf "$m/aotjsi.new"; mkdir -p "$m/aotjsi.new" || return 1
   for f in "$pm"/jsi/*.go; do
     sed -e '0,/^package main$/s//package aotjsi/' -e 's/^func main() {$/func Main() {/' "$f" > "$m/aotjsi.new/$(basename "$f")" || return 1
@@ -132,7 +134,7 @@ jsi_aot_own() {
   done
   case $work in /*) ;; *) work=$PWD/$work ;; esac
   t0=$(date -u +%s)
-  rm -rf "$work"; mkdir -p "$work"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work"
   jsi_aot_module || return 1
   q=$(jscorp_quickjs_root)
   : > "$work/list.tsv"
@@ -322,7 +324,7 @@ jsi_aot_check() {
   [ "$free0" -ge $((10 * 1024 * 1024)) ] || { echo "jsi check --aot: $((free0 / 1024 / 1024)) GiB free, 10 needed" >&2; return 1; }
   jsi_aot_module || return 1
   t262=$(jscorp_root test262)
-  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/s"
   jsi_check_plan "$t262" > "$work/plan.tsv"
   if [ -n "$only" ]; then
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&

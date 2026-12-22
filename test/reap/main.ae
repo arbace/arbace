@@ -261,7 +261,8 @@
                        [corpus files] (get m sec)
                        [f v] (sort-by key files)]
                    (cond-> (entry (str (name corpus) sep f) :known
-                                  (str (name (:class v)) ": " (str/replace (str (get texts (:class v))) #"\s+" " ")))
+                                  ;; a class {:levels [...] :what TEXT} (the round trip's, queue 871's decision (e)): its :what
+                                  (str (name (:class v)) ": " (str/replace (str (let [t (get texts (:class v))] (if (map? t) (:what t) t))) #"\s+" " ")))
                      (:time-dependent v) (assoc :time-dependent true)
                      ;; (the user, 2026-11-22: a rejection's recorded error, judged by own-verdicts against the file's own test)
                      (:error v) (assoc :known (select-keys v [:class :error :message])))))
@@ -382,10 +383,17 @@
                             (count passes) " passes with the original's class files byte for byte, " k
                             " with class files that differ by what the forms do not record"))))))
 
+(defn- roundtrip-known
+  "bin/repr-go roundtrip's known file as {[KIND PATH] [{LEVEL STATUS} REASON]}: each entry's level -> status map (queue 871's
+  decision (f), the user 2026-12-21: [KIND \"PATH\" {LEVEL STATUS ...} \"reason\"], results.edn's shape); an entry with a vector
+  of levels, the form before (its :LEVEL a failure, :LEVEL/error an error), names no status and excuses nothing (decision (b);
+  the check fails on it), as the check reads it (bin/lib/repr-go/check's known_levels)"
+  [rows]
+  (into {} (for [[kind p lvls why] rows :when (map? lvls)] [[kind p] [lvls why]])))
+
 (defmethod read-source :roundtrip [src]
   (let [r (read-edn (:file src))
-        known (into {} (for [[kind p lvls why] (when (:known src) (:known (read-edn (:known src))))]
-                         [[kind p] [(set lvls) why]]))
+        known (roundtrip-known (when (:known src) (:known (read-edn (:known src)))))
         rows (:results r)
         np (for [[kind p st first-line] rows
                  :let [bad (filter #(not= :pass (get st %)) (:levels r))]
@@ -393,7 +401,9 @@
              (let [lv (str/join "," (map name bad))
                    [klv why] (known [kind p])]
                (cond
-                 (and klv (every? klv bad)) (entry (str (name kind) " " p) :known (str lv ": " why))
+                 ;; a known entry excuses its levels at the status it names (F10: [:tree/error] was read as the level
+                 ;; :tree/error, its entry classed :fail)
+                 (and klv (every? #(= (get klv %) (get st %)) bad)) (entry (str (name kind) " " p) :known (str lv ": " why))
                  (some #(#{:fail :error :differ} (get st %)) bad) (entry (str (name kind) " " p) :fail (str lv ": " first-line))
                  (every? #(= :skip (get st %)) bad) (entry (str (name kind) " " p) :skip (str lv ": " first-line))
                  ;; a status the round trip does not write (or a level missing) is no skip, which
@@ -401,10 +411,18 @@
                  :else (entry (str (name kind) " " p) :unknown
                               (str lv ": the status " (str/join "," (map #(pr-str (get st %)) bad)) ": " first-line)))))]
     {:pass (- (count rows) (count np)) :entries (vec np)
+     ;; the judges census (doc/JUDGES-CENSUS.md): a record with rows and no level judged none of them, every row a pass
+     :results-problems (when (and (seq rows) (empty? (:levels r)))
+                         [(str (:name src) ": " (:file src) " has " (count rows) " rows and no level: nothing was judged")])
      :detail (str (str/join ", " (map name (:levels r))) " levels; " (pr-str (:config r)))}))
 
 (defmethod read-source :text-known [src]
-  {:pass nil :entries (vec (for [[p why] (sort-by key (read-edn (:file src)))] (entry p :known (str "text: " why))))
+  ;; queue 871's decision (f): a row {:status S :reason R}, known with its reason R; a bare reason, the form before, names no
+  ;; status and excuses nothing (the text level fails on it): a :fail entry
+  {:pass nil :entries (vec (for [[p why] (sort-by key (read-edn (:file src)))]
+                             (if (map? why)
+                               (entry p :known (str "text: " (name (:status why)) ": " (:reason why)))
+                               (entry p :fail (str "text: a known row with no status (a bare reason): " why)))))
    :detail "the known file only: the level's passing files are not recorded"})
 
 (defn- scheme-entries
@@ -446,7 +464,7 @@
 (defmethod read-source :corpus-known [src]
   ;; A round trip's known file (bin/repr-rust roundtrip's test/rust/roundtrip-CORPUS[-LEVEL]-known.edn, bin/repr-haskell roundtrip's
   ;; test/haskell/roundtrip-CORPUS[-LEVEL]-known.edn: a map from a file, crate, program or PKG/FILE module to
-  ;; the reason it differs; the passes are not recorded, the round trip passes every other unit of the corpus): each
+  ;; the reason it differs, or since queue 871 {:status S :reason R}; the passes are not recorded, the round trip passes every other unit of the corpus): each
   ;; :parts entry {:corpus CORPUS-FILE :known KNOWN-FILE}, the units of the corpus (:count :files, the files of its crates;
   ;; :ifaces, the crates rustdoc documents; :programs, the behaviour level's; :hs-modules, Haskell's modules) less the known file's. A case is
   ;; "CORPUS KEY" of the result :known, its reason "LEVEL: REASON" (:level, the source's).
@@ -467,7 +485,9 @@
                       ks (filter #(keep? (key %)) (sort-by (comp str key) (read-edn known)))]
                   {:total total
                    :entries (for [[k why] ks]
-                              (entry (str (if (= :hs-modules (:count src)) (str "ghc-" (:ghc c)) (:name c)) " " k) :known (str (:level src) ": " (str/replace (str why) #"\s+" " "))))}))]
+                              (entry (str (if (= :hs-modules (:count src)) (str "ghc-" (:ghc c)) (:name c)) " " k) :known
+                                     ;; queue 871: a row {:status S :reason R} (the status it expects), its reason R
+                                     (str (:level src) ": " (str/replace (str (if (map? why) (:reason why) why)) #"\s+" " "))))}))]
     {:pass (- (reduce + (map :total parts)) (count (mapcat :entries parts)))
      :entries (vec (mapcat :entries parts))
      :detail (str (str/join ", " (map #(format "%,d" (long (:total %))) parts)) " " (name (:count src)) " in the corpora")}))
@@ -1787,9 +1807,42 @@
                   (when (seq (chk {:cases 3 :pass 2 :passes good})) ["case-list: a record whose passes are the list less its non-passes must hold"])
                   (when (empty? (chk {:cases 3 :pass 2 :passes (sha256-hex "t1\n")})) ["case-list: a :passes digest that is not the list less its non-passes must be a problem"])
                   (when (empty? (chk {:cases 4 :pass 3 :passes good})) ["case-list: a part of another count than the list must be a problem"]))
-                 (finally (.delete lf)))))]
+                 (finally (.delete lf))))
+             ;; the judges census (doc/JUDGES-CENSUS.md): a round trip's record with rows and no level must be a problem
+             (let [rf (java.io.File/createTempFile "reap-rt" ".edn")
+                   rt (fn [levels] (spit rf (pr-str {:levels levels :results [[:file "a" {:text :pass} ""]]}))
+                        (:results-problems (read-source {:name "rt" :reader :roundtrip :file (.getPath rf)})))]
+               (try
+                 (concat
+                  (when (seq (rt [:text])) ["roundtrip: a record whose rows pass their levels must hold"])
+                  (when (empty? (rt [])) ["roundtrip: a record with rows and no level must be a problem"]))
+                 (finally (.delete rf))))
+             ;; queue 871, F10 and decision (f) (the user, 2026-12-21): bin/repr-go roundtrip's known entries name a status per level,
+             ;; {LEVEL STATUS}; a level known at another status, or an entry in the form before (a vector of levels), excuses nothing;
+             ;; the text level's known rows {:status S :reason R}, a bare reason a failure
+             (let [tf (fn [x] (let [f (java.io.File/createTempFile "reap-go" ".edn")] (spit f (pr-str x)) (.getPath f)))
+                   res (tf {:levels [:tree :export :code]
+                            :results [[:package "p1" {:tree :error :export :pass :code :pass} "x"]
+                                      [:package "p2" {:tree :fail :export :pass :code :pass} "y"]
+                                      [:package "p3" {:tree :fail :export :pass :code :pass} "z"]
+                                      [:package "p4" {:tree :pass :export :pass :code :pass} ""]]})
+                   kn (tf {:known [[:package "p1" {:tree :error} "r1"] [:package "p2" {:tree :error} "r2"] [:package "p3" [:tree] "r3"]]})
+                   tk (tf {"src/a.go" {:status :missing :reason "not printed"} "src/b.go" "a bare reason"})
+                   by (fn [rd] (into {} (map (juxt :id :result) (:entries rd))))]
+               (try
+                 (let [rt (by (read-source {:reader :roundtrip :file res :known kn}))
+                       tx (read-source {:reader :text-known :file tk})]
+                   (concat
+                    (when-not (= :known (rt "package p1")) [(str "roundtrip: p1's tree known as {:tree :error}, an error, must be :known, not " (rt "package p1"))])
+                    (when-not (= :fail (rt "package p2")) [(str "roundtrip: p2's tree known as an error, now a failure, must be :fail, not " (rt "package p2"))])
+                    (when-not (= :fail (rt "package p3")) [(str "roundtrip: p3's entry in the form before ([:tree]) must excuse nothing, not " (rt "package p3"))])
+                    (when-not (= [["src/a.go" :known "text: missing: not printed"] ["src/b.go" :fail]]
+                                 (mapv (fn [e] (if (= :known (:result e)) [(:id e) :known (:reason e)] [(:id e) (:result e)])) (:entries tx)))
+                      [(str "text-known: a row's reason, a bare reason a failure: " (pr-str (:entries tx)))])))
+                 (catch Throwable t [(str "roundtrip and text-known readers: " t)])
+                 (finally (doseq [f [res kn tk]] (.delete (java.io.File. ^String f)))))))]
     (doseq [b bad] (println "reap self-test: FAIL" b))
-    (when (empty? bad) (println "reap self-test: ok (19 cases)"))
+    (when (empty? bad) (println "reap self-test: ok (25 cases)"))
     (empty? bad)))
 
 (defn -main [& args]

@@ -37,6 +37,12 @@
 #                                                    in a class of test/wasm/divergences-wast.edn, the controls of
 #                                                    test/wasm/controls-wast.txt failing; WORK .tmp/repr-wasm/wast
 #   bin/repr-wasm divergences [RESULTS]              the results' non-passes judged against the classes (none unclassed)
+#   bin/repr-wasm bounds                             queue 847: the text reader's nesting bound, 857: the binary decoder's and the
+#                                                    printer's (test/wasm/bounds_test.ae: the lists and each kind of instruction,
+#                                                    text, binary and printed, 50 deep read and 51 refused under a bound
+#                                                    of 50, 600 side by side, 1,000,000 lists refused, REPR_WASM_MAX_NEST
+#                                                    validated in process and through the environment, the bound lifted the
+#                                                    controls); seconds, run by the step wasm-essential
 #   bin/repr-wasm ops gen|check                      the instruction table arbace/repr/wasm/ops.ae from the spec's pin
 #                                                    (interpreter/binary/decode.ml, interpreter/text/lexer.mll; test/wasm/gen_ops.ae):
 #                                                    gen writes it, check regenerates it and compares byte for byte, then checks every
@@ -219,13 +225,30 @@ case ${1:-} in
     done < "$root/test/wasm/controls-wast.txt"
     ids=; [ -n "$only" ] || ids="testsuite print msg"
     if [ -n "$only" ]; then
-      # a partial run: judged on its scripts' rows alone
-      arbace_tool -e "(let [run (set (map #(first (arbace.string/split (first %) #\"#\")) (read-string (str \"[\" (slurp \"$work/rows.edn\") \"]\")))) old (read-string (slurp \"$root/test/wasm/wast-results.edn\"))] (spit \"$work/old.edn\" (pr-str (vec (filter #(run (first (arbace.string/split (first %) #\"#\"))) old)))))"
-      judge wast "$work/old.edn" "$work/rows.edn" "$root/test/wasm/divergences-wast.edn" "" "" || fails=$((fails + 1))
+      # a partial run: judged on its list's scripts (queue 871, rule 2: each with its rows, their recorded rows run)
+      REPR_WASM_ONLY_SCRIPTS=$only judge wast "$root/test/wasm/wast-results.edn" "$work/rows.edn" "$root/test/wasm/divergences-wast.edn" "" "" ||
+        fails=$((fails + 1))
     else
       judge wast "$root/test/wasm/wast-results.edn" "$work/rows.edn" "$root/test/wasm/divergences-wast.edn" "${record:-}" "$ids" || fails=$((fails + 1))
     fi
     [ $fails = 0 ] ;;
+  bounds)
+    st=0
+    arbace_tool -p "$root/test" -m wasm.bounds-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' || st=1
+    # the variable through the environment: abc and 0 refused by name at the namespace's load, 20 taken
+    for v in abc 0 20; do
+      rc=0; out=$(REPR_WASM_MAX_NEST=$v arbace_tool -p "$root/test" -m wasm.bounds-test bound 2>&1) || rc=$?
+      case $v in
+        20) want='repr-wasm bounds: the bound 20' ;;
+        *) want="REPR_WASM_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not \"$v\"" ;;
+      esac
+      if { [ $v = 20 ] && [ $rc = 0 ]; } || { [ $v != 20 ] && [ $rc != 0 ]; }; then
+        if grep -q -F -e "$want" <<< "$out"; then echo "ok   REPR_WASM_MAX_NEST=$v through the environment"; continue; fi
+      fi
+      echo "FAIL REPR_WASM_MAX_NEST=$v through the environment (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | head -3)"; st=1
+    done
+    if [ $st = 0 ]; then echo "repr-wasm bounds: the environment's 3 cases, 0 failing"; else echo "repr-wasm bounds: FAIL"; fi
+    [ $st = 0 ] ;;
   divergences)
     r=${2:-$results}
     judge roundtrip "$r" "$r" "$classes" "" "" ;;

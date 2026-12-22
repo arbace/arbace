@@ -1,0 +1,173 @@
+;; The definition-hash survey's census (doc/DEFINITION-HASH-SURVEY.md, "Measured"): reads every top-level form of
+;; the files named on the command line (or in a list file, @FILE), each as Arbace's reader reads it in its own
+;; namespace, and prints one line per top-level form:
+;;   FILE \t NS \t INDEX \t HEAD \t NAME \t LINE \t END-LINE \t HASH \t MACRO? \t REFS (space-separated ns/name)
+;; HASH: SHA-256 of the form printed with its metadata, positions (:line :column :end-line :end-column :file)
+;; removed, gensym-free as read (auto-gensyms of syntax-quote renamed by order within the form).
+;; REFS: the symbols the form names, resolved syntactically (an estimate: locals not tracked).
+;; Light: reads text only, loads nothing of the files.
+(ns dhs.census
+  (:require [arbace.string :as str]))
+
+(def pos-keys [:line :column :end-line :end-column :file :source])
+
+(defn strip [x]
+  (let [m (meta x)
+        m2 (when m (not-empty (apply dissoc m pos-keys)))
+        x2 (cond
+             (map-entry? x) x
+             (seq? x) (apply list (map strip x))
+             (vector? x) (mapv strip x)
+             (map? x) (into (empty x) (map (fn [[k v]] [(strip k) (strip v)]) x))
+             (set? x) (into (empty x) (map strip x))
+             :else x)]
+    (if (instance? arbace.lang.IObj x2) (with-meta x2 m2) x2)))
+
+;; auto-gensyms (foo__1234__auto__) and reader gensyms (p__1234#, G__1234) renamed by order of appearance
+(defn degensym [form]
+  (let [seen (atom {})
+        rn (fn [s]
+             (let [n (name s)]
+               (if-let [[_ base] (or (re-matches #"(.*)__\d+__auto__" n) (re-matches #"(p\d*|rest)__\d+#?" n)
+                                     (re-matches #"(G)__\d+" n))]
+                 (or (@seen s) (let [s2 (symbol (namespace s) (str base "__g" (count @seen)))] (swap! seen assoc s s2) s2))
+                 s)))
+        w (fn w [x]
+            (let [m (meta x)
+                  x2 (cond
+                       (symbol? x) (rn x)
+                       (seq? x) (apply list (map w x))
+                       (vector? x) (mapv w x)
+                       (map? x) (into (empty x) (map (fn [[k v]] [(w k) (w v)]) x))
+                       (set? x) (into (empty x) (map w x))
+                       :else x)]
+              (if (and m (instance? arbace.lang.IObj x2)) (with-meta x2 m) x2)))]
+    (w form)))
+
+(defn sha [^String s]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        bs (.digest md (.getBytes s "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and (int %) 0xff)) bs))))
+
+(defn norm-text [form]
+  (binding [*print-meta* true *print-length* nil *print-level* nil *print-namespace-maps* false]
+    (pr-str (degensym (strip form)))))
+
+(defn file-forms
+  "The top-level forms of text, read in namespace ns-sym (created when absent; arbace.core referred). [form line end-line]"
+  [text]
+  (let [rdr (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. text))
+        eof (Object.)]
+    (loop [acc []]
+      (let [f (try (read {:eof eof :read-cond :allow} rdr)
+                   (catch Throwable e (binding [*out* *err*] (println "census: read error" (.getMessage e))) eof))]
+        (if (identical? f eof)
+          acc
+          (recur (conj acc [f (:line (meta f)) (.getLineNumber rdr)])))))))
+
+(defn ns-of-form [f]
+  (when (seq? f)
+    (cond
+      (= 'ns (first f)) (second f)
+      (and (= 'in-ns (first f)) (seq? (second f))) (second (second f))
+      :else nil)))
+
+(defn setup-ns!
+  "Prepares namespace n for reading forms of its file: created, arbace.core referred, aliases of its ns form."
+  [n nsform]
+  (let [the (create-ns n)]
+    (binding [*ns* the]
+      (when-not (find-ns 'arbace.core) nil)
+      (try (refer 'arbace.core) (catch Throwable _ nil))
+      (when (and (seq? nsform) (= 'ns (first nsform)))
+        (doseq [clause (filter seq? (drop 2 nsform))
+                :when (#{:require :use} (first clause))
+                spec (rest clause)
+                :when (vector? spec)
+                :let [lib (first spec) opts (apply hash-map (rest spec))]
+                :when (symbol? lib)]
+          (create-ns lib)
+          (when-let [a (:as opts)] (try (alias a lib) (catch Throwable _ nil)))
+          (when-let [a (:as-alias opts)] (try (alias a lib) (catch Throwable _ nil))))))
+    the))
+
+(def def-heads-extra #{"defprotocol" "defrecord" "deftype" "definterface" "defmulti" "defmethod"})
+
+(defn def-name [f]
+  (when (and (seq? f) (symbol? (first f)))
+    (let [h (name (first f))]
+      (cond
+        (= h "defmethod") (str (second f) " " (pr-str (strip (nth f 2 nil))))
+        (and (str/starts-with? h "def") (symbol? (second f))) (str (second f))
+        (#{"extend-protocol" "extend-type" "extend"} h) (str h " " (pr-str (strip (second f))))
+        :else nil))))
+
+(defn head-of [f]
+  (cond (seq? f) (let [h (first f)] (if (symbol? h) (str h) (str "(" (type h) ")")))
+        :else (str "<" (some-> f type .getSimpleName) ">")))
+
+(defn syms-in [form]
+  (let [acc (transient #{})]
+    (letfn [(w [x]
+              (cond
+                (symbol? x) (conj! acc x)
+                (seq? x) (doseq [y x] (w y))
+                (vector? x) (doseq [y x] (w y))
+                (map? x) (doseq [[k v] x] (w k) (w v))
+                (set? x) (doseq [y x] (w y))
+                :else nil))]
+      (w form))
+    (persistent! acc)))
+
+(defn sig-of
+  "The link interface of a definition: its name's metadata and, for a defn, its parameter vectors with their tags."
+  [f]
+  (when (and (seq? f) (symbol? (second f)))
+    (let [h (name (first f))
+          nm (second f)
+          body (drop 2 f)
+          body (if (string? (first body)) (rest body) body)
+          am (when (map? (first body)) (first body))
+          body (if am (rest body) body)
+          params (cond (vector? (first body)) [(first body)]
+                       (#{"defn" "defn-" "defmacro" "definline"} h) (vec (keep #(when (and (seq? %) (vector? (first %))) (first %)) body))
+                       :else nil)
+          cm (meta nm)
+          constv (when (and (= h "def") (:const cm)) (first body))]
+      (sha (norm-text [h cm am params constv])))))
+
+(defn -main [& args]
+  (let [files (mapcat (fn [a] (if (str/starts-with? a "@") (remove str/blank? (str/split-lines (slurp (subs a 1)))) [a])) args)]
+    (doseq [path files]
+      (let [text (slurp path)
+            rdr (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. text))
+            eof (Object.)]
+        (binding [*ns* (create-ns 'dhs.scratch) *read-eval* false]
+          (loop [i 0 cur nil]
+            (let [f (try (read {:eof eof :read-cond :allow} rdr)
+                         (catch Throwable e (binding [*out* *err*] (println "census: read error" path (.getMessage e))) eof))]
+              (when-not (identical? f eof)
+                (let [n (ns-of-form f)
+                      cur (if n (do (set! *ns* (setup-ns! n f)) n) (or cur (ns-name *ns*)))
+                      _ (when (and (seq? f) (= 'alias (first f)) (seq? (nth f 1 nil)) (seq? (nth f 2 nil)))
+                          (create-ns (second (nth f 2)))
+                          (try (alias (second (nth f 1)) (second (nth f 2))) (catch Throwable _ nil)))
+                      line (:line (meta f))
+                      end (.getLineNumber rdr)
+                      nm (def-name f)
+                      macro? (and (seq? f) (#{'defmacro 'definline} (first f)))
+                      refs (->> (syms-in f)
+                                (keep (fn [s]
+                                        (if-let [q (namespace s)]
+                                          (let [a (get (ns-aliases *ns*) (symbol q))]
+                                            (str (if a (ns-name a) q) "/" (name s)))
+                                          (let [v (try (ns-resolve *ns* s) (catch Throwable _ nil))]
+                                            (if (var? v)
+                                              (str (ns-name (.-ns ^arbace.lang.Var v)) "/" (.-sym ^arbace.lang.Var v))
+                                              (str cur "/" s))))))
+                                distinct sort)]
+                  (println (str/join "\t" [path cur i (head-of f) (or nm "") line end (sha (norm-text f)) (if macro? 1 0) (or (sig-of f) "")
+                                           (str/join " " refs)]))
+                  (recur (inc i) cur))))))))))
+
+(apply -main *command-line-args*)

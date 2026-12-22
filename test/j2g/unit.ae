@@ -1653,6 +1653,64 @@
     (check "unnamed package: control: u/Named, its file's in-ns, is u/Named"
            (w/with-world world (and (a/decl "u/Named") (nil? (a/decl "Named")))))))
 
+;; Item 335 (the user's ruling, 2026-12-21, "\"\" as SPEC §4.1"): since item 324 repr/java writes a file of the unnamed package
+;; with the forms' marker (in-ns '_), and arbace.classes gives its classes the package "", Java's own answer
+;; (Class.getPackageName), where it gave them the package _ (_.Caller): `_` is the forms' marker only. The fixture
+;; test/j2g/unit/unnamed-marker, written by hand: Caller, Callee and Callee$Inner of the unnamed package, Caller reaching
+;; Callee's package-private method and Inner's package-private field, Callee a later form of the file (the source lookup's
+;; file being loaded, analyze/declares-top?). Loaded twice: by j2g's world (its names, world/top-names, are
+;; arbace.classes', analyze/ns-class-name; and a variant's, world/read-variants, over test/j2g/unit/unnamed-marker-variant)
+;; and at the REPL (load-file: the classes defined, their names and packages).
+
+(defn test-unnamed-package-marker []
+  (let [dir "test/j2g/unit/unnamed-marker"
+        e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root dir :tree true}] :variant-files []))
+        ;; nil where Caller is not declared by its simple name (the base: _/Caller), so that each check fails on its own
+        body (fn [cls nm] (w/with-world world (some (fn [[[n _] b]] (when (= n nm) b)) (some-> (a/decl cls) :state deref :bodies))))
+        calls (filter #(= :invoke (:op %)) (nodes-of (body "Caller" "run")))]
+    (check "unnamed marker: the namespace _ has the package \"\" (analyze/ns-package); control: j2g.unit's is j2g/unit"
+           (and (= "" (a/ns-package (create-ns '_))) (= "j2g/unit" (a/ns-package (the-ns 'j2g.unit))))
+           (pr-str [(a/ns-package (create-ns '_)) (a/ns-package (the-ns 'j2g.unit))]))
+    (check "unnamed marker: j2g's world declares Caller, Callee and Callee$Inner by their simple names, nothing failed"
+           (and (w/with-world world (and (a/decl "Caller") (a/decl "Callee") (a/decl "Callee$Inner")
+                                         (nil? (a/decl "_/Caller")) (nil? (a/decl "_/Callee"))))
+                (empty? (:failed world)))
+           (pr-str (:failed world)))
+    (check "unnamed marker: j2g's world names its top-level classes as arbace.classes does (world/top-names): Caller and Callee from source"
+           (and (= #{"Caller" "Callee"} (set (:tops world))) ((:from-source world) "Callee$Inner"))
+           (pr-str (:tops world)))
+    (check "unnamed marker: a variant file in the marker names its class as arbace.classes does (world/read-variants): Caller"
+           (= ["Caller"] (keys (w/read-variants [(io/file "test/j2g/unit/unnamed-marker-variant/Caller.ae")])))
+           (pr-str (keys (w/read-variants [(io/file "test/j2g/unit/unnamed-marker-variant/Caller.ae")]))))
+    (check "unnamed marker: Caller's Callee.twice(20) resolves to the unnamed package's Callee"
+           (some #(and (= "Callee" (:owner %)) (= "twice" (:name %))) calls)
+           (pr-str (map #(select-keys % [:owner :name]) calls)))
+    (check "unnamed marker: package-private members are accessible in the unnamed package; control: not from package p"
+           (and (env/accessible? "Caller" {:owner "Callee" :flags 0})
+                (not (env/accessible? "p/Other" {:owner "Callee" :flags 0}))))
+    ;; at the REPL: the namespace _ made as a package's namespace file makes its own (ns p), then the file loaded
+    (let [r (try (binding [*ns* *ns*]
+                   (eval '(ns _))
+                   (load-file (str dir "/Caller.ae"))
+                   (let [c (ns-resolve '_ 'Caller) d (ns-resolve '_ 'Callee)]
+                     {:classes [c d (first (.getDeclaredClasses ^Class d))]
+                      :run (.invoke (.getMethod ^Class c "run" (make-array Class 0)) nil (object-array 0))
+                      :for-name (try (Class/forName "Caller" false (.getClassLoader ^Class c)) (catch Throwable _ nil))}))
+                 (catch Throwable t {:error (str t)}))
+          cs (:classes r)]
+      (check "unnamed marker: at the REPL, getName gives the simple names: Caller, Callee, Callee$Inner"
+             (= ["Caller" "Callee" "Callee$Inner"] (map #(some-> ^Class % .getName) cs))
+             (pr-str (or (:error r) (map #(some-> ^Class % .getName) cs))))
+      (check "unnamed marker: at the REPL, getPackageName gives \"\", getPackage the package \"\""
+             (and (seq cs) (every? #(= "" (.getPackageName ^Class %)) cs)
+                  (every? #(= "" (some-> (.getPackage ^Class %) .getName)) cs))
+             (pr-str (or (:error r) (map #(vector (.getPackageName ^Class %) (some-> (.getPackage ^Class %) .getName)) cs))))
+      (check "unnamed marker: at the REPL, Caller.run() reaches Callee's package-private members: 42, and Class.forName finds Caller"
+             (and (= 42 (:run r)) (some? (:for-name r)) (identical? (first cs) (:for-name r)))
+             (pr-str (or (:error r) [(:run r) (:for-name r)]))))))
+
 ;; B2 (2026-11-15): an accessor of an inherited protected static (DigestMD5Base's nested classes calling
 ;; AbstractSaslImpl.traceOutput): j2g's unaccess gives the call of the declaring class, the one with a Go function
 
@@ -4120,6 +4178,169 @@
            (and (some #{"cl/Unseen"} (:T res)) (not-any? #(= "cl/Unseen" (first %)) (:reached res)) (not (contains? (:inst res) "cl/Unseen")))
            (pr-str (filter #(= "cl/Unseen" (first %)) (:reached res))))))
 
+;; 674: no fused multiply-add (J2G-SPEC §7.4, §13.5). gc fuses a product with an addition or subtraction on arm64 (FMADD,
+;; FMSUB, FNMADD, FNMSUB) even across statements (the Go spec's own example, "t = x*y; r = t + z", and through a local, a
+;; field, an array element or an inlined call), so j2g converts every float and double product to its own type, the
+;; conversion gc keeps as a rounding. The fixture test/j2g/fixtures/FxFma.ae (its results recorded on the frozen JVM in
+;; test/j2g/fixtures.edn, each shape 0.0 rounded and 2^-54 fused): every product in its Go forms is the operand of
+;; a (conv float64 ...) or (conv float32 ...). Control: the fixture has as many products as its Java multiplications (18).
+
+(defn- fma-products
+  "[product parent] of every two-operand (* x y) in Go form f; parent the list holding it (nil at the top)."
+  [f]
+  (letfn [(walk [x parent]
+            (concat (when (and (seq? x) (= '* (first x)) (= 3 (count x))) [[x parent]])
+                    (when (coll? x) (mapcat #(walk % (when (seq? x) x)) x))))]
+    (walk f nil)))
+
+(defn test-fma []
+  (let [n "j2g/fixtures/FxFma"
+        e (edge/read-edge "jdk/edge.edn")
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:files ["test/j2g/fixtures/FxFma.ae"]}] :variant-files []))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        forms (w/with-world world
+                (binding [m/*w* mw env/*declared* (:classes e)
+                          code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                  (try (let [ms (remove #(str/starts-with? (:name %) "<") (:methods (a/decl n)))]
+                         (binding [decls/*reached* (set (for [mm ms] [n (:name mm) (:desc mm)]))]
+                           (vec (for [mm (sort-by :name ms)] [(:name mm) (doall (decls/method-forms (m/pkg n) n mm))]))))
+                       (catch Throwable t {:threw (str t)}))))
+        prods (for [[mn f] (when (vector? forms) forms) [p parent] (fma-products f)] [mn p parent])
+        bare (remove (fn [[_ _ parent]] (and (seq? parent) (= 'conv (first parent)) ('#{float64 float32} (second parent))))
+                     prods)]
+    (when (System/getenv "J2G_UNIT_SHOW") (doseq [[mn f] (when (vector? forms) forms)] (prn mn f)))
+    (check "fma: the fixture analyzes, its methods translate" (and (empty? (:failed world)) (vector? forms) (seq forms))
+           (pr-str (:failed world) forms))
+    (check "fma: control: the fixture's 18 products are in its Go forms" (= 18 (count prods)) (pr-str (map first prods)))
+    (check "fma: every float and double product is converted to its own type (never fused)" (empty? bare)
+           (pr-str (map (juxt first second) bare)))))
+
+(defn test-read-json-bounds
+  "queue 841 (after-tag 66, J2G-SPEC §4.1, \"The metadata's JSON\"): meta/read-json's nesting bound and its linear
+  literals. At the bound an array and an object read; one level past, and 1,000,000 levels, are refused by name (an
+  ex-info with the depth and the bound; the process alive); a bound given as the second argument holds; a too-deep
+  metadata file is among data-metadata-roots' :errors. The literals: no subs call for them, counted through subs's var
+  when its calls are seen (an evaluated meta.ae), and 300,000 of them read within 10 s (linear: about a third of a
+  second on the VM's stage 0; the quadratic (subs s i) per literal took 6 s for 100,000 there, about a minute for
+  300,000, and could run out of memory)."
+  []
+  (let [bound (or (some-> (resolve 'arbace.j2g.meta/json-max-nest) deref) 1000)
+        arr (fn [k] (str (apply str (repeat k "[")) "1" (apply str (repeat k "]"))))
+        obj (fn [k] (str (apply str (repeat k "{\"a\":")) "1" (apply str (repeat k "}"))))
+        refusal (fn [thunk] (try (thunk) nil
+                                 (catch Throwable t (if (ex-data t) [(ex-data t) (.getMessage t)] [:other (.getName (class t))]))))
+        ;; arrays and objects in turn, k levels: [{"a":[{"a":...1...}]}]
+        mixed (fn [k] (str (apply str (map #(if (even? %) "[" "{\"a\":") (range k))) "1"
+                           (apply str (map #(if (even? %) "]" "}") (reverse (range k))))))
+        ;; a read that fails by its own check, never by an exception out of the test (841's review, L1)
+        read (fn [s] (try (meta/read-json s) (catch Throwable t [::threw (or (ex-data t) (.getName (class t)))])))
+        depth-of (fn [v] (loop [v v k 0] (cond (vector? v) (recur (first v) (inc k)) (map? v) (recur (get v "a") (inc k)) :else k)))]
+    (check "read-json: the bound is meta/json-max-nest, 1000 (J2G-SPEC §4.1)"
+           (= 1000 (some-> (resolve 'arbace.j2g.meta/json-max-nest) deref)))
+    (doseq [[what s] [["an array" (arr bound)] ["an object" (obj bound)] ["arrays and objects in turn" (mixed bound)]]]
+      (let [v (read s)]
+        (check (str "read-json: " what " at the bound reads") (= bound (depth-of v)) (pr-str (if (and (vector? v) (= ::threw (first v))) v (depth-of v))))))
+    ;; wide and shallow (841's review, M1): 1,801 arrays or objects opened in all, never more than 3 at once, read whole
+    ;; (a depth counted on each open and never given back on its close refuses them)
+    (let [wa (str "[" (str/join "," (repeat 600 "[[1]]")) "]")
+          wo (str "{" (str/join "," (map #(str "\"k" % "\":{\"a\":{\"a\":1}}") (range 600))) "}")
+          va (read wa) vo (read wo)]
+      (check "read-json: 600 arrays [[1]] side by side (1,801 opened, 3 deep) read whole"
+             (= (vec (repeat 600 [[1]])) va) (pr-str (if (vector? va) (take 2 va) va)))
+      (check "read-json: 600 objects {\"a\":{\"a\":1}} side by side (1,801 opened, 3 deep) read whole"
+             (= (into {} (map #(vector (str "k" %) {"a" {"a" 1}}) (range 600))) vo) (pr-str (if (map? vo) (count vo) vo))))
+    (doseq [[what k s] [["an array one past the bound" (inc bound) (arr (inc bound))]
+                        ["an object one past the bound" (inc bound) (obj (inc bound))]
+                        ["arrays and objects in turn one past the bound" (inc bound) (mixed (inc bound))]
+                        ["1,000,000 nested arrays" 1000000 (arr 1000000)]]]
+      (let [r (refusal #(meta/read-json s))]
+        (check (str "read-json: refused by name: " what)
+               (and (map? (first r)) (= (inc bound) (:depth (first r))) (= bound (:max-nest (first r)))
+                    (.contains ^String (second r) "past read-json's bound max-nest"))
+               (pr-str r))))
+    (check "read-json: a bound given: 3 levels at 3 read, at 2 refused"
+           (and (= [[[1]]] (try (meta/read-json "[[[1]]]" 3) (catch Throwable t (.getName (class t)))))
+                (= {:at 2 :depth 3 :max-nest 2} (first (refusal #(meta/read-json "[[[1]]]" 2)))))
+           (pr-str (refusal #(meta/read-json "[[[1]]]" 2))))
+    (let [md (meta/data-metadata-roots {"META-INF/native-image/x/reflect-config.json" (constantly (arr (inc bound)))})]
+      (check "read-json: a too-deep metadata file is an error naming the bound, not roots"
+             (and (empty? md) (= 1 (count (:errors (meta md))))
+                  (.contains ^String (second (first (:errors (meta md)))) "past read-json's bound"))
+             (pr-str (:errors (meta md)))))
+    ;; the literals by count: subs's calls while reading, through its var (an evaluated meta.ae's calls go through it;
+    ;; a compiled one's may not, which a \u escape shows: it is one subs, read before the literals' branches, so a
+    ;; count of 0 for it means nothing is seen and the time alone judges)
+    (let [calls (fn [text] (let [n (atom 0) subs0 subs]
+                             (with-redefs [subs (fn [& a] (swap! n inc) (apply subs0 a))] (meta/read-json text))
+                             @n))
+          seen? (= 1 (calls "[\"\\u0041\"]"))
+          lit (when seen? (calls (str "[" (str/join "," (take 3000 (cycle ["true" "false" "null"]))) "]")))]
+      (println (str "      (subs's calls " (if seen? (str "seen: 3,000 literals make " lit) "not seen (compiled): the time judges") ")"))
+      (check "read-json: no subs for a literal (3,000 of them, when subs's calls are seen)" (or (not seen?) (zero? lit))
+             (str lit " calls"))
+      ;; the time, unless the count found the literals quadratic already (a quadratic reader of 300,000 allocates
+      ;; tens of GB and may run out of memory)
+      (if (and seen? (pos? lit))
+        (check "read-json: 300,000 literals read within 10 s: not run, the count found subs per literal" false)
+        (let [k 300000
+              s (str "[" (str/join "," (take k (cycle ["true" "false" "null"]))) "]")
+              t0 (System/nanoTime)
+              v (deref (future (meta/read-json s)) 10000 :timeout)
+              secs (/ (- (System/nanoTime) t0) 1e9)]
+          (println (format "      (300,000 literals: %.2f s)" secs))
+          (check "read-json: 300,000 literals read within 10 s (in place, not (subs s i) each)"
+                 (and (vector? v) (= k (count v)) (= [true false nil] (subvec v 0 3)))
+                 (if (= v :timeout) "timed out after 10 s" (pr-str (if (vector? v) (count v) v)))))))))
+
+(defn test-read-json-escapes-numbers
+  "queue 856 (after-tag 154 and its addendum): meta/read-json refuses a \\ ending the text and a \\u escape without 4 hex
+  digits as \"JSON: ...\" at the escape's offset (they threw StringIndexOutOfBounds and NumberFormatException, which the
+  callers caught as any error), and a token of number characters that Java's parsers refuse likewise; it reads an integer
+  beyond Long's range as a BigInt, exactly (RFC 8259 §6; Clojure's data.json), and every integer in Long's range as a Long,
+  as before: Long/MAX_VALUE and MIN_VALUE Longs, one past each a BigInt."
+  []
+  (let [read (fn [s] (try (meta/read-json s)
+                          (catch Throwable t (if (ex-data t) [::refused (ex-data t) (.getMessage t)] [::threw (.getName (class t))]))))
+        refused? (fn [r at what] (and (vector? r) (= ::refused (first r)) (= {:at at} (second r))
+                                      (= (str "JSON: " what " at " at) (nth r 2))))]
+    (doseq [[s at what] [["\"a\\" 2 "an escape at the end of the text"]
+                         ["[\"\\" 2 "an escape at the end of the text"]
+                         ["\"\\u12\"" 1 "a \\u escape without 4 hex digits"]
+                         ["\"\\u12" 1 "a \\u escape without 4 hex digits"]
+                         ["[\"x\\u00G1\"]" 3 "a \\u escape without 4 hex digits"]
+                         ["\"\\u-123\"" 1 "a \\u escape without 4 hex digits"]
+                         ["\"\\u+123\"" 1 "a \\u escape without 4 hex digits"]
+                         ;; (three hex digits then a quote, an escape or the end: a check of 3 digits read the quote, the \ or nothing)
+                         ["\"\\u123\"" 1 "a \\u escape without 4 hex digits"]
+                         ["[\"\\u123\\n\"]" 2 "a \\u escape without 4 hex digits"]
+                         ["\"\\u123" 1 "a \\u escape without 4 hex digits"]
+                         ["[1-2]" 1 "a malformed number 1-2"]
+                         ["-" 0 "a malformed number -"]
+                         ["[1.2.3]" 1 "a malformed number 1.2.3"]]]
+      (let [r (read s)]
+        (check (str "read-json: " (pr-str s) " refused as \"JSON: " what " at " at "\"") (refused? r at what) (pr-str r))))
+    (check "read-json: a \\u escape of 4 hex digits reads" (= ["A\u00e9" "\uD83D"] (read "[\"\\u0041\\u00E9\",\"\\ud83d\"]"))
+           (pr-str (read "[\"\\u0041\\u00E9\",\"\\ud83d\"]")))
+    (let [big "123456789012345678901234567890123456789012"
+          v (read (str "[" big ",-" big "]"))]
+      (check "read-json: a 42-digit integer read exactly, a BigInt, and its negative"
+             (and (vector? v) (= [(bigint big) (- (bigint big))] v) (every? #(instance? arbace.lang.BigInt %) v)
+                  (= big (str (first v))))
+             (pr-str v)))
+    (doseq [[t want cls] [["9223372036854775807" Long/MAX_VALUE Long]
+                          ["9223372036854775808" (+ (bigint Long/MAX_VALUE) 1) arbace.lang.BigInt]
+                          ["-9223372036854775808" Long/MIN_VALUE Long]
+                          ["-9223372036854775809" (- (bigint Long/MIN_VALUE) 1) arbace.lang.BigInt]
+                          ["0" 0 Long] ["-17" -17 Long] ["1.5" 1.5 Double] ["-2e3" -2000.0 Double]]]
+      (let [v (read (str "{\"n\":" t "}"))
+            x (when (map? v) (get v "n"))]
+        (check (str "read-json: " t " read as a " (.getSimpleName ^Class cls) ", exactly")
+               (and (instance? cls x) (= want x) (= (str want) (str x)))
+               (pr-str v (some-> x class)))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -4165,6 +4386,8 @@
   (test-world-receiver-reflection)
   (test-inner-ctor-annotations)
   (test-program-meta)
+  (test-read-json-bounds)
+  (test-read-json-escapes-numbers)
   (test-reflective-sites)
   (test-roots-by)
   (test-roots-by-world)
@@ -4184,6 +4407,7 @@
   (test-outside-iface)
   (test-alloc)
   (test-unnamed-package)
+  (test-unnamed-package-marker)
   (test-inherited-static-accessor)
   (test-forname)
   (test-entries)
@@ -4201,6 +4425,7 @@
   (test-sealed)
   (test-b2j-forms)
   (test-class-literal)
+  (test-fma)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))

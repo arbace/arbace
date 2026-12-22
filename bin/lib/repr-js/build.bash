@@ -2,7 +2,7 @@
 # go/arbace/jsi, the command) printed by bin/build-go into a module and built by TamaGo's go alone, not into Arbace's
 # executable (as mliri's driver is, bin/lib/repr-mlir/eval.bash). Sourced by bin/repr-js's verbs after corpora.bash. Defines:
 #
-#   jsi_key     the SHA-256 of the forms and Go's VERSION (the shim's packages left out, JS7.3; the Bun host's, JS10.1; the WHATWG classes', JS10.6, the Bun host's alone so far)
+#   jsi_key     the SHA-256 of the forms and Go's VERSION (the shim's packages left out, JS7.3; the Bun host's, JS10.1; the WHATWG classes', JS10.6, the Bun host's alone so far; with go/arbace/libm since queue 675: musl's pow, which arbace/js/jsmath's Math.pow calls)
 #   jsi_build   .tmp/repr-js/jsi/jsi built when its key changed ($JSI_EXE: that executable instead); prints nothing
 #   jsi_exe     the executable's path
 #   jsi_wasm, jsi_wasm_build, jsi_wasm_link   jsi.wasm, jsi in the page (JS8.1, below)
@@ -17,7 +17,7 @@ jsi_exe() { echo "${JSI_EXE:-$jsi_dir/jsi}"; }
 
 jsi_key() {
   local goroot; goroot=$(jscorp_goroot)
-  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi.ae go/arbace/jsi -type f \
+  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi.ae go/arbace/jsi go/arbace/libm.ae go/arbace/libm -type f \
        -not -path "go/arbace/js/page/wasm*" -not -path "go/arbace/jsi/shim*" \
        -not -path "go/arbace/js/bun*" -not -path "go/arbace/jsi/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
@@ -45,6 +45,8 @@ jsi_build_locked() {
   # a tree of links without the shim's packages (JS7.3: WebAssembly's API over wai and the shim's driver, bin/lib/jsi/shim.bash's
   # build; JS10.1: the Bun host and its driver, bin/lib/jsi/bun.bash's): jsi never prints, compiles or keys wai or the Bun host
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/jsi.ae" "$src/go/arbace/"
+  # queue 675: musl's libm port, whose pow arbace/js/jsmath calls (V8's Math.pow)
+  ln -s "$root/go/arbace/libm.ae" "$root/go/arbace/libm" "$src/go/arbace/"
   cp -rs "$root/go/arbace/js" "$root/go/arbace/jsi" "$src/go/arbace/"
   rm -rf "$src/go/arbace/js/page/wasm" "$src/go/arbace/js/page/wasm.ae" "$src/go/arbace/jsi/shim" "$src/go/arbace/jsi/shim.ae" \
     "$src/go/arbace/js/bun" "$src/go/arbace/js/bun.ae" "$src/go/arbace/jsi/bun" "$src/go/arbace/jsi/bun.ae"

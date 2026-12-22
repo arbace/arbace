@@ -109,7 +109,7 @@ read_run() { # LEVEL RESULTS WORK MODES args...
   echo "repr-mlir $read_verb: $(wc -l < "$work/run.tsv") sections, $((SECONDS - t0)) s (the process with its start)"
   read_controls "$modes" "$work/all.tsv" "$controls" || fails=$((fails + $?))
   arbace_tool -e "(do (load-file \"$root/test/mlir/read_judge.ae\") nil)" \
-    -e "(mlir.read-judge/main \"repr-mlir $read_verb\" \"$level\" \"$results\" \"$work/rows.tsv\" \"$root/test/mlir/divergences-read.edn\" \"${record:-}\" \"${only:-}\")" ||
+    -e "(mlir.read-judge/main \"repr-mlir $read_verb\" \"$level\" \"$results\" \"$work/rows.tsv\" \"$root/test/mlir/divergences-read.edn\" \"${record:-}\" \"${only:-}\" \"$work/run.tsv\")" ||
     fails=$((fails + 1))
   if [ -n "$census" ]; then
     local rt=$root/.tmp/repr-mlir/rt/rows.tsv

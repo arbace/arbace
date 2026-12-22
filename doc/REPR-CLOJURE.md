@@ -107,6 +107,8 @@ source rewrite can:
 | divergence | rule |
 |---|---|
 | `reduce` without an init on an `IReduceInit`-only reducible | None: Arbace reduces what upstream rejects, so code that runs on Clojure runs the same. |
+| A text nested past 100,000 levels (hand change 40) | None: the reader refuses what upstream reads until its stack overflows; no source nests so deep. |
+| A form nested past 100,000 levels prints by refusal (hand change 41) | None: the printers refuse what upstream prints until its stack overflows; no source builds a form so deep. |
 | A multimethod's ambiguity message | None: only the message's wording differs. A test comparing the message must be edited. |
 | `bean` ignores explicit `BeanInfo` classes | None: this is what `bean` returns at run time, and nothing in the source names it. |
 | Optional modules (`java.sql`, `java.xml`, `java.desktop`) | None: this depended on the JVM's runtime image, not the source (on `arbace-for-java-26`; on main since S4 the namespaces are removed, VENDOR-NOTES.md, "Without the JVM"). |
@@ -139,6 +141,26 @@ where the Clojure reader's tokens and forms begin and end:
   tagged literals (`#inst "..."`);
 - metadata (`^`, `#^`), the quoting macros and tokens. A token runs until whitespace or a
   terminating macro character, as LispReader's do, so `a'b` and `foo#` are single tokens.
+
+The lexical reader is bounded by the reader's bound (queue 844, after-tag 70 and 71): each
+collection, quoting macro, metadata, `#` dispatch or reader conditional is a level, and past
+`text/max-nest` levels, LispReader's `MAX_NEST` (100,000; hand change 40 in
+doc/VENDOR-NOTES.md), it refuses with the reader's words, "Reading nests N deep, past the
+reader's bound MAX_NEST (100000)" and the line, the data `{:depth :max-nest :index :line}`. It
+counts at most as the reader does: the reader counts more on three shapes, so a text of them
+the reader refuses can still be scanned. A leaf macro (a string, `\c`, `#"`, `##`, `%`) is a
+level of the reader's and none of the scanner's; `#(` is two of the reader's and one of the
+scanner's; and a syntax-quote, one level here, counts five levels a level of the form it quotes
+in the reader (829's `SQ_LEVELS`). Before, a text nested past about 150,000 levels ended the
+compiled scanner by a goroutine stack overflow. Evaluated, as `bin/repr-clojure` loads the
+scanner, its stack holds a few thousand levels, so a file nested deeper ends in a
+`StackOverflowError` before the bound: that file's error, named, and the run goes on to the
+next (844's review, M2). `resolve-conditionals` and `list-spans` scan each form's end once (a
+memo for the call, an entry answering at its level or shallower), in place in the text, so a
+conditional nested in a conditional's branch, or a list's head past nested discarded forms,
+costs no more than its own text: each was scanned again at each level, quadratic in the
+nesting (stage 0: 10,000 nested conditionals in 121 s). The deepest text the round trips read
+nests 52 levels (arbace/; Clojure's tree 25, its suite 15, the libraries 17).
 
 `:reader-conditionals`, `:core-names` and `:security-manager` use it, to work on whole forms
 and on tokens outside strings and comments. `:rename` and `:proxy-methods` are regular

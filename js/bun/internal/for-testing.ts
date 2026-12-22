@@ -207,6 +207,46 @@ export const socketFaultInjection = {
 // fileSinkInternals.liveCount(): the FileSinks holding their resources (Bun's native FileSinks alive): the layer's sinks not yet
 // ended, closed or failed (bun/io.ts)
 export const fileSinkInternals = { liveCount: (): number => liveSinks() };
+
+// proxyInternals (queue 695; proxy.test.ts's "proxy resolution"): noProxyMatches(list, hostname, port), whether fetch's NO_PROXY
+// reading of list exempts the host on that port; proxyFor(env, url), the value of the variable fetch's environment proxy takes for
+// url under an environment of exactly env, or null; both fetch's own (the serve glue's, by fetch's hidden hooks). parseURL(href):
+// the userinfo, host and port of an HTTP client's URL as the test states them, without the URL standard's normalising: a scheme
+// starts the authority only when `://` follows it; the authority ends at /, ? or #, and at \ too for http, https, ws, wss, ftp
+// and file; the userinfo ends at its last @ and splits at its first :; the host keeps an IPv6 address's brackets, the port is
+// what follows the host's first :, as written. Nothing fetch reads goes through it: a request's URL is the URL standard's first.
+const fetchProxy = (): any => {
+  const f: any = (globalThis as any).Bun?.fetch ?? globalThis.fetch;
+  const hooks = f?.[Symbol.for("arbace.fetch.proxyInternals")];
+  if (!hooks) throw new Error("proxyInternals: fetch's hooks are not installed");
+  return hooks;
+};
+const specialSchemes = ["http", "https", "ws", "wss", "ftp", "file"];
+export const proxyInternals = {
+  noProxyMatches: (list: string, hostname: string, port: number): boolean => fetchProxy().noProxyMatches(list, hostname, port),
+  proxyFor: (env: Record<string, string>, url: string): string | null => fetchProxy().proxyFor(env, url),
+  parseURL(href: string): { username: string; password: string; hostname: string; port: string; pathname: string } {
+    const s = String(href);
+    const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(s);
+    const rest = m ? s.slice(m[0].length) : s;
+    const ends = m && specialSchemes.includes(m[1].toLowerCase()) ? /[\/?#\\]/ : /[\/?#]/;
+    const end = rest.search(ends);
+    const auth = end < 0 ? rest : rest.slice(0, end);
+    const tail = end < 0 ? "" : rest.slice(end);
+    const at = auth.lastIndexOf("@");
+    const info = at < 0 ? "" : auth.slice(0, at), hostport = auth.slice(at + 1);
+    const colon = info.indexOf(":");
+    const bracket = hostport.startsWith("[") ? hostport.indexOf("]") : -1;
+    const hostEnd = bracket >= 0 ? bracket + 1 : hostport.indexOf(":") < 0 ? hostport.length : hostport.indexOf(":");
+    return {
+      username: colon < 0 ? info : info.slice(0, colon),
+      password: colon < 0 ? "" : info.slice(colon + 1),
+      hostname: hostport.slice(0, hostEnd),
+      port: hostport[hostEnd] === ":" ? hostport.slice(hostEnd + 1) : "",
+      pathname: tail.replace(/[?#].*$/s, ""),
+    };
+  },
+};
 // subprocessInternals.closeStdinWriter(PROC): the pipe to a Bun.spawn child's stdin closed, as its end() would, whether the script
 // read proc.stdin or not (false when there is none open); injectStdioReadError breaks Bun's native pipe reader: refused
 export const subprocessInternals = {
@@ -389,7 +429,7 @@ const parkedHooks = Object.fromEntries(`
   isMemoryPressureWatcherInstalled isOperatingSystemMatch
   isolatedModuleCacheSourceType linearFifoOrderedRemoveProbe memoryPressurePsiFilter
   memoryPressurePsiTrigger memoryPressureWatcherHasOsBackend namedPipeInternals napiThreadsafeFunctionLiveCount
-  nativeFrameForTesting noOpForTesting npm_manifest_test_helpers patchInternals proxyInternals readTarball
+  nativeFrameForTesting noOpForTesting npm_manifest_test_helpers patchInternals readTarball
   semverIntersects setMaxMarkdownBlockBytesForTesting shellInternals sigactionLayout
   sourceHasLineStarts spawnThreadsForTesting sslCtxLiveCount structuredCloneAdvanced
   upgrade_test_helpers
@@ -417,6 +457,7 @@ export default {
   setSocketOptions,
   socketFaultInjection,
   fileSinkInternals,
+  proxyInternals,
   createSocketPair, subprocessInternals,
   highwayStringsForTesting,
   highlightJavaScript,

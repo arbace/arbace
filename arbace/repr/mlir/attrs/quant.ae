@@ -25,46 +25,51 @@
 (defn- int-type-width
   "An integer type's [width kind] (`i8` :signless, `si8` :signed, `ui8` :unsigned), nil for another type."
   [t]
+  (let [t (l/seen t)]
   (when (symbol? t)
     (when-let [[_ p w] (re-matches #"(i|si|ui)([0-9]+)" (name t))]
-      [(Long/parseLong w) ({"i" :signless "si" :signed "ui" :unsigned} p)])))
+      [(Long/parseLong w) ({"i" :signless "si" :signed "ui" :unsigned} p)]))))
 
 (def ^:private float-storage
   ;; BuiltinTypes.td's QuantStorageTypeInterface floats: width, default maximum
   {'f8E5M2 [8 57344] 'f8E4M3FN [8 448] 'f4E2M1FN [4 6]})
 
-(defn- float-width [t] (when (symbol? t) (get {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
-                                               'f8E5M2 8 'f8E4M3FN 8 'f8E4M3 8 'f4E2M1FN 4} t)))
+(defn- float-width [t] (when (symbol? (l/seen t)) (get {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
+                                               'f8E5M2 8 'f8E4M3FN 8 'f8E4M3 8 'f4E2M1FN 4} (l/seen t))))
 
-(defn- quantile? [t] (and (seq? t) (= 'dialect-type (first t)) (= "quant" (second t)) (= "quantile" (nth t 2))))
+(defn- quantile? [t] (let [t (l/seen t)] (and (seq? t) (= 'dialect-type (first t)) (= "quant" (second t)) (= "quantile" (nth t 2)))))
 
 (defn- storage-width ^long [t]
+  (let [t (l/seen t)]
   (cond (int-type-width t) (first (int-type-width t))
         (float-storage t) (first (float-storage t))
-        (quantile? t) (let [s (:storageType (nth t 3))] (long (or (first (int-type-width s)) (float-width s) 0)))
-        :else 0))
+        (quantile? t) (let [s (l/seen (:storageType (nth t 3)))] (long (or (first (int-type-width s)) (float-width s) 0)))
+        :else 0)))
 
 (defn- storage? [t] (boolean (or (int-type-width t) (float-storage t) (quantile? t))))
 
 (defn- default-signed? "shouldDefaultToSigned." [t]
+  (let [t (l/seen t)]
   (cond (int-type-width t) (not= :unsigned (second (int-type-width t)))
-        (quantile? t) (let [s (:storageType (nth t 3))] (if (int-type-width s) (= :signed (second (int-type-width s))) true))
-        :else true))
+        (quantile? t) (let [s (l/seen (:storageType (nth t 3)))] (if (int-type-width s) (= :signed (second (int-type-width s))) true))
+        :else true)))
 
 (defn- default-min ^long [t signed]
+  (let [t (l/seen t)]
   (cond (int-type-width t) (let [w (long (first (int-type-width t)))] (if signed (- (bit-shift-left 1 (dec w))) 0))
         (float-storage t) (- (long (second (float-storage t))))
         (quantile? t) (let [m (nth t 3)]
                         (or (:storageMin m) (if signed (- (bit-shift-left 1 (dec (storage-width t)))) 0)))
-        :else 0))
+        :else 0)))
 
 (defn- default-max ^long [t signed]
+  (let [t (l/seen t)]
   (cond (int-type-width t) (let [w (long (first (int-type-width t)))]
                              (if signed (dec (bit-shift-left 1 (dec w))) (if (= w 64) -1 (dec (bit-shift-left 1 w)))))
         (float-storage t) (long (second (float-storage t)))
         (quantile? t) (let [m (nth t 3)]
                         (or (:storageMax m) (if signed (dec (bit-shift-left 1 (dec (storage-width t)))) (dec (bit-shift-left 1 (storage-width t))))))
-        :else 0))
+        :else 0)))
 
 (defn- double-of
   "parseFloat(double&)'s value of a spelling (a hexadecimal literal the double's bits)."
@@ -83,11 +88,12 @@
   [p]
   (let [loc (a/cur p)]
     (if-let [t (a/parse-optional-type p)]
-      (do
-        (when-not (storage? t) (a/emit-error! p "illegal storage type prefix" loc))
-        (let [w (storage-width t)]
+      ;; the type looked at through its aliases, the form keeping it as written (task 876)
+      (let [st (l/seen t)]
+        (when-not (storage? st) (a/emit-error! p "illegal storage type prefix" loc))
+        (let [w (storage-width st)]
           (when (or (zero? w) (> w max-storage-bits)) (a/emit-error! p (str "illegal storage type size: " w) loc))
-          [t (default-signed? t)]))
+          [t (default-signed? st)]))
       (let [id (a/parse-keyword p)]
         (if (str/starts-with? id "u")
           (let [ws (subs id 1)]
@@ -221,12 +227,13 @@
 ;; range checks are the parser's own first (isScaleInExpressedTypeRange), and the counts and element types of the scales and
 ;; zero points hold by the parse's construction: neither can fail here.
 
-(defn- float-type? "isa<FloatType>." [t]
-  (boolean (and (symbol? t) (re-matches #"f[0-9]+|bf16|tf32|f[0-9]E[0-9]M[0-9][A-Z]*" (name t)))))
+(defn- float-type? "isa<FloatType>, through its aliases." [t]
+  (let [t (l/seen t)] (boolean (and (symbol? t) (re-matches #"f[0-9]+|bf16|tf32|f[0-9]E[0-9]M[0-9][A-Z]*" (name t))))))
 
 (defn- int-or-float-width "Type::getIntOrFloatBitWidth (nil: not an integer or float type)." [t]
-  (or (first (int-type-width t)) (float-width t)
-      (when (float-type? t) (Long/parseLong (second (re-matches #"f([0-9])E.*" (name t)))))))
+  (let [t (l/seen t)]
+    (or (first (int-type-width t)) (float-width t)
+        (when (float-type? t) (Long/parseLong (second (re-matches #"f([0-9])E.*" (name t))))))))
 
 (defn- quantized-invariants
   ;; :47-75: QuantizedType::verifyInvariants (the storage types all implement QuantStorageTypeInterface: the parser's
@@ -302,9 +309,12 @@
        ">"))
 
 (defn- storage-name
-  "QuantStorageTypeInterface::getStorageTypeName(isSigned)."
+  "QuantStorageTypeInterface::getStorageTypeName(isSigned). A storage type written through an alias, which the form keeps
+  (task 876), is printed as written, as the generic print writes it: its name from the width would read again as another
+  form (after-tag 218, the round trip's canonical print)."
   ^String [t signed]
-  (cond (= :signless (second (int-type-width t))) (str (if signed "i" "u") (first (int-type-width t)))
+  (cond (and (seq? t) (= 'type-alias (first t))) (a/type-text t)
+        (= :signless (second (int-type-width t))) (str (if signed "i" "u") (first (int-type-width t)))
         (quantile? t) (str "!quant." (quantile-text (nth t 3)))
         :else (a/type-text t)))
 

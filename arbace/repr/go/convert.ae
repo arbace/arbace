@@ -339,19 +339,20 @@
 
 (defn- spelled
   "x (a Lit or a literal list) with the source's spelling raw of a basic literal when the
-  printer would spell it otherwise (printed, a function of x giving its spelling; mode
-  :full)."
+  printer would spell it otherwise (printed, a function of x giving its spelling): a Lit's
+  :spell (its parent's :go/atext), a literal list's :go/text (mode :full's metadata; in mode
+  :lines public, WF-6-H1 (c))."
   [x raw printed]
-  (if-not *full*
-    x
-    (let [p (printed x)]
-      (cond
-        (= p raw) x
-        (lit/lit? x) (assoc x :spell raw)
-        :else (full-meta x {:go/text raw})))))
+  (let [p (printed x)]
+    (cond
+      (= p raw) x
+      (lit/lit? x) (assoc x :spell raw)
+      *full* (full-meta x {:go/text raw})
+      :else (vary-meta x assoc :go/text raw))))
 
 (defn- lit-spelling
-  "The printer's spelling of a literal of the forms (a Lit's value, or a literal list)."
+  "The printer's spelling of a literal of the forms (a Lit's value, or a literal list), from
+  the value alone (mode :full)."
   [x]
   (if (lit/lit? x)
     (let [v (:value x)]
@@ -364,6 +365,17 @@
       "rune" (ptext/go-rune (long (:value (second x))))
       "imaginary" (str (ptext/go-number (:value (second x))) "i")
       "byte-string" (ptext/go-byte-string (map :value (rest x))))))
+
+(defn- lines-spelling
+  "The printer's spelling of a numeric or rune literal of the forms in mode :lines (WF-6-H1
+  (c)): an integer as its text in the forms spells it (lit/go-radix-text: 0x, legacy octal,
+  8r as 0o, 2r as 0b), else as lit-spelling."
+  [x]
+  (let [num (fn [l] (or (lit/go-radix-text (:text l)) (ptext/go-number (:value l))))]
+    (cond
+      (and (lit/lit? x) (number? (:value x))) (num x)
+      (and (seq? x) (= "imaginary" (str (first x)))) (str (num (second x)) "i")
+      :else (lit-spelling x))))
 
 (defn basic-lit [n]
   (count-node! n)
@@ -379,7 +391,12 @@
                              (if (lit/lit? r) (lit-at l r p) (at (with-meta r nil) n l)))
                     "STRING" (let [r (lit/bytes-form (lit/string-bytes value))]
                                (if (lit/lit? r) (lit-at l r p) (at (with-meta r nil) n l))))
-                  (spelled value lit-spelling)))]
+                  ;; the spelling: mode :full's of every literal; mode :lines' of the
+                  ;; numeric and rune literals (WF-6-H1 (c)), a string's not kept
+                  (as-> x (cond
+                            *full* (spelled x value lit-spelling)
+                            (= kind "STRING") x
+                            :else (spelled x value lines-spelling)))))]
       (if *raw*
         ;; raw: a literal the forms cannot hold (6e5518446744) as its kind and text, for the
         ;; checker to report ("malformed constant")

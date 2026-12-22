@@ -74,20 +74,39 @@
 ;;; Integers
 
 (defn int-lit
-  "A Go integer literal's text as a Lit: the radix kept where Clojure has it (0x, 0 octal,
-  2r for binary), underscores dropped."
+  "A Go integer literal's text as a Lit: the radix kept as Clojure spells it, the spelling Go's
+  (go-radix-text, WF-6-H1 (c)): 0x or 0X with the digits' case, 0 for legacy octal, 8r (0O:
+  8R) for 0o, 2r (0B: 2R) for 0b; underscores dropped."
   [^String text]
   (let [t (str/replace text "_" "")
         lower (str/lower-case t)
+        r (fn [c] (if (= (str/lower-case c) c) "r" "R"))
         [ctext radix digits]
         (cond
           (str/starts-with? lower "0x") [t 16 (subs t 2)]
-          (str/starts-with? lower "0o") [(str "0" (subs t 2)) 8 (subs t 2)]
-          (str/starts-with? lower "0b") [(str "2r" (subs t 2)) 2 (subs t 2)]
+          (str/starts-with? lower "0o") [(str "8" (r (subs t 1 2)) (subs t 2)) 8 (subs t 2)]
+          (str/starts-with? lower "0b") [(str "2" (r (subs t 1 2)) (subs t 2)) 2 (subs t 2)]
           (and (str/starts-with? t "0") (> (count t) 1)) [t 8 (subs t 1)]
           :else [t 10 t])
         v (bigint (BigInteger. ^String digits (int radix)))]
     (lit ctext (if (< (.bitLength (biginteger v)) 64) (long v) v))))
+
+(defn go-radix-text
+  "The Go spelling of a Clojure integer token (its text in the forms) that spells a radix Go
+  has, its sign and N left out: 0x/0X hex as written, 0NNN legacy octal as written, 2r/2R as
+  0b/0B, 8r/8R as 0o/0O, 16r/16R as 0x/0X (WF-6-H1 (c)); nil for a decimal or another radix."
+  [^String t]
+  (let [t (if (or (str/starts-with? t "-") (str/starts-with? t "+")) (subs t 1) t)
+        t (if (str/ends-with? t "N") (subs t 0 (dec (count t))) t)]
+    (cond
+      (re-matches #"0[xX][0-9a-fA-F]+" t) t
+      (re-matches #"0[0-7]+" t) t
+      :else
+      (when-let [[_ radix rc digits] (re-matches #"(2|8|16)([rR])([0-9a-zA-Z]+)" t)]
+        (let [p ({"2" "b" "8" "o" "16" "x"} radix)
+              digit-ok (case radix "2" #"[01]+" "8" #"[0-7]+" "16" #"[0-9a-fA-F]+")]
+          (when (re-matches digit-ok digits)
+            (str "0" (if (= rc "R") (str/upper-case p) p) digits)))))))
 
 (defn integer-text
   "Decimal text of an integer value (long or BigInt), as the reader reads it back."
@@ -344,6 +363,32 @@
                      (pos? (.length run)) (conj (str run))
                      true (conj (bit-and 0xFF (long (aget bs (int i)))))))
             (recur (+ i (long w)) (.appendCodePoint run (int r)) parts)))))))
+
+(defn- spelling-value
+  "The value the reader gives a Go basic literal's text (not a string): a rune's code point,
+  an imaginary literal's inner value, a float's or an integer's value."
+  [^String text]
+  (let [lower (str/lower-case text)]
+    (cond
+      (str/starts-with? text "'") (rune-value text)
+      (str/ends-with? text "i") (:value (imag-inner text))
+      (if (str/starts-with? lower "0x")
+        (str/includes? lower "p")
+        (re-find #"[.e]" lower))
+      (:value (float-text-lit text))
+      :else (:value (int-lit text)))))
+
+(defn spelling-denotes?
+  "Whether the Go literal text s (a recorded spelling, :go/atext or :go/text) denotes v: a
+  non-negative number of the forms (an integer, float or imaginary literal's inner value) or a
+  character (a rune), compared as the reader would read s (WF-6-H1 (c))."
+  [^String s v]
+  (try
+    (cond
+      (char? v) (and (str/starts-with? s "'") (= (rune-value s) (long (int v))))
+      (number? v) (and (not (str/starts-with? s "'")) (= (spelling-value s) v))
+      :else false)
+    (catch Exception _ false)))
 
 (defn rune-form
   "A rune value (code point) as a character Lit, or (rune n) above the Basic Multilingual

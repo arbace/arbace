@@ -87,11 +87,28 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
 - `bin/lib/jsi/go-overlay/crypto/x509/parser.go` (JSS100 (a), the user 2026-12-13): `src/crypto/x509/parser.go`, Copyright The Go
   Authors, kept as Go text with its notice and patched (an IPv4-mapped IPv6 iPAddress SAN, and one of another length than 4 or 16,
   load as BoringSSL loads them; matching unchanged), given to the Bun driver's own go builds the same way; `parser.go.base.sha256`.
+- `bin/lib/jsi/go-overlay/crypto/rsa/fips.go` (queue 695, DECISION 695-5 (a), not ruled): `src/crypto/rsa/fips.go`, Copyright 2024
+  The Go Authors, kept as Go text with its notice and patched (SignPSS's SaltLength -23063 signs with an empty salt), given to the
+  Bun driver's own go builds the same way; `fips.go.base.sha256`.
 - `go/arbace/pytls.ae` and `go/arbace/pytls/` (the TLS stack under pyi's `_ssl`): Go's `src/crypto/tls` with its in-GOROOT
   dependencies (`src/vendor/golang.org/x/crypto`'s cryptobyte, chacha20poly1305, chacha20, internal/poly1305 and internal/alias;
   `src/crypto/internal/fips140/tls12` and `tls13`; `src/crypto/tls/internal/fips140tls`), patched (doc/python/pytls-vendor.md,
   pytls-vendor.diff) and converted. golang.org/x/crypto's LICENSE is the same text. The `arbace_*.go` files' new code is Arbace's,
   under the same license as the files it extends.
+- `go/arbace/gomath.ae`, `go/arbace/gomath/`, `go/arbace/gomath/cmplx.ae` and `go/arbace/gomath/cmplx/` (queue 675's slice 6,
+  674-Q4 (a): `math` and `math/cmplx` with no multiply-add fused, for scm's complex functions and mliri's `--complex-naive`): the
+  pure-Go functions of `src/math` (`asin.go`, `asinh.go`, `atan.go`, `atan2.go`, `atanh.go`, `exp.go`, `hypot.go`, `log.go`,
+  `log1p.go`, `pow.go`, `sin.go`, `sincos.go`, `sinh.go`, `trig_reduce.go`, `bits.go`'s constants) and of `src/math/cmplx`
+  (`abs.go`, `asin.go`, `conj.go`, `exp.go`, `isinf.go`, `isnan.go`, `log.go`, `phase.go`, `pow.go`, `sin.go`, `sqrt.go`,
+  `tan.go`), edited (the edits in each package's documentation: the assembly dispatch taken out, unused functions left out, every
+  floating-point product converted by `tools/fmacheck -w`) and converted by `bin/repr-go read --full`. `gomath/doc.go`'s text is
+  Arbace's, under the same license. Since slice 9 (675-M6 (d)) `go/arbace/gomath/` also holds `src/math`'s `acosh.go`, `cbrt.go`,
+  `erf.go`, `erfinv.go`, `expm1.go`, `gamma.go`, `j0.go`, `j1.go`, `jn.go`, `lgamma.go`, `log10.go`, `tan.go` and `tanh.go`, and
+  `asin.go`'s Acos and `exp.go`'s Exp2, edited the same way; and `go/arbace/gomath/gcamd64.ae` with `go/arbace/gomath/gcamd64/`,
+  goi's math: `exp.go` and `log.go` port `src/math/exp_amd64.s` (its method and constants from Naoki Shibata's SLEEF, which its
+  README places in the public domain, as the file's notice says) and `log_amd64.s` to Go, `acosh.go`, `asinh.go`, `erf.go`,
+  `erfinv.go`, `gamma.go`, `j0.go`, `j1.go`, `jn.go`, `lgamma.go`, `log10.go`, `pow.go`, `sinh.go` and `tanh.go` are gomath's
+  copies; `gcamd64/doc.go`'s and `gcamd64/gomath.go`'s text is Arbace's, under the same license.
 - Excerpts of Go's standard library in repr/go's cases, tests and spec: `test/repr/go/cases/s14_2_utf8.go`
   (`src/unicode/utf8/utf8.go`), `s14_3_sort.go` (`src/sort/sort.go`, `zsortinterface.go`), `s02_search.go` (`src/sort/search.go`),
   their converted `.ae` forms, `test/repr/go/convert/search.go` with the expected forms
@@ -1337,7 +1354,8 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   `bin/lib/repr-js/build.bash`, `read.bash`, `check.bash`, `test/js/features.edn`, `test/js/read-known.edn`,
   `test/js/read-results.edn`: Arbace's own (EPL 1.0), written after ECMA-262 (the 2026 edition and the 2027 draft at test262's
   pin) with acorn's design (github.com/acornjs/acorn, MIT License: a recursive descent whose cover grammars are reinterpreted, its
-  scope and destructuring records) as the model; no code copied, but for the ports of typescript-go below.
+  scope and destructuring records) as the model; no code copied, but for the ports of typescript-go below and what the Node.js
+  entry below names.
   `go/arbace/js/unicodeprops.ae` holds the General_Category and Script values and aliases of the Unicode Character Database
   17.0.0's `PropertyValueAliases.txt` as jdk26u carries it (Unicode License V3). `test/js/features.edn` names the features, titles
   and links of test262's `features.txt` at its pin (data). The tables `bin/jsi ucd gen` writes (`arbace/js/ucd.ae`:
@@ -1407,7 +1425,12 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   - `js/bun/node/trace_events.ts`: Tracing after `lib/trace_events.js`;
   - `js/bun/internal/mime.ts` after `lib/internal/mime.js`; `js/bun/internal/parse_args.ts`'s tokenize after
     `lib/internal/util/parse_args/parse_args.js`; `js/bun/internal/errors.ts`'s validateNumber and AbortError after
-    `lib/internal/validators.js` and `lib/internal/errors.js`.
+    `lib/internal/validators.js` and `lib/internal/errors.js`;
+  - `go/arbace/js/whatwg/99-install.ts`: URLSearchParams' inspection from `lib/internal/url.js`; `go/arbace/js/whatwg/04-encoding.ts`:
+    TextEncoderStream's and TextDecoderStream's inspection after `lib/internal/webstreams/encoding.js` and its `util.js`'s
+    customInspect. Those two, `src/string_decoder.cc`, `lib/internal/mime.js`, `lib/internal/util/parse_args/parse_args.js` and
+    `lib/trace_events.js` (files the pinned bun corpus lacks) were read at Node's v26.3.0 (`b7e6a5d37e7a`) through Sourcegraph's
+    public view, 2026-12-17.
   The rest of `js/bun/` and `go/arbace/js/bun/` was written after Bun's and Node's documentation and their observable behaviour, and is
   Arbace's own as far as the comparison of 2026-12-14 with the pinned corpus's sources found (by a script over every file, the close
   pairs read), but for what the Bun entry below names.
@@ -1438,7 +1461,10 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   print_github_annotation; `go/arbace/js/bun/load.ae`'s resolveMsg and its helpers follow `src/jsc/ResolveMessage.rs`,
   `go/arbace/js/bun/node.ae`'s layerESM `src/jsc/bindings/ModuleLoader.cpp`, `go/arbace/js/bun/sqlite/wrapper.ae`'s class Database
   `src/js/bun/sqlite.ts`, `go/arbace/js/bun/ccomp/ccomp.ae`'s nextIsFrame `src/runtime/node/zlib/NativeZstd.rs`, and
-  `js/bun/node/tls.ts`'s sniName and checkServerIdentity's host name guard `src/js/node/tls.ts`; each file's header says so. MIT
+  `js/bun/node/tls.ts`'s sniName and checkServerIdentity's host name guard `src/js/node/tls.ts`; each file's header says so. By the
+  same ruling (the user, 2026-12-17): `go/arbace/js/bun/serve.ae`'s noProxyMatches and inBlock (its glue's JavaScript) are ported
+  from `src/dotenv/no_proxy.rs` (matches, split_port, cidr_contains), and `go/arbace/js/whatwg/99-install.ts`'s sizeText from
+  `src/bun_core/fmt.rs` (SizeFormatter's Display); the comment above each says so. MIT
   License (Bun's LICENSE.md: "Bun itself is MIT-licensed"; it names no copyright holder) (text below, "Bun"). The Database's
   transactions are, through Bun's, better-sqlite3's (https://github.com/WiseLibs/better-sqlite3, `lib/methods/transaction.js`): MIT
   License, Copyright (c) 2017 Joshua Wise (the MIT License's text below, "Node.js", under that copyright line). text_diff's cleanup passes are diff-match-patch's (Copyright 2018 The diff-match-patch Authors): Apache License 2.0
@@ -1450,6 +1476,14 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   Copyright © WHATWG (Apple, Google, Mozilla, Microsoft) (text below, "The WHATWG Encoding Standard"). The decoders and encoder of
   `go/arbace/js/whatwg/encoding.ae` are Arbace's own, written from the standard's algorithms; to the extent they incorporate
   portions of the standard, those portions are under the BSD 3-Clause License, as the standard's `LICENSE` states (same section).
+- Math's functions as V8 computes them (queue 675): `go/arbace/js/jsmath.ae` and `go/arbace/js/jsmath/` (the package
+  `arbace/js/jsmath`). Its `atan.ae` ports llvm-libc's double `atan` and `atan2` (llvm-project's `libc` at `885e2a900ba0`, the pin
+  of Chromium 159.0.8154.58's DEPS: `src/__support/math/atan.h`, `atan2.h`, `atan_utils.h` with its table `ATAN_I`, and
+  `src/__support/FPUtil/double_double.h`, `multiply_add.h`, `nearest_integer.h`): Apache License 2.0 with LLVM Exceptions (text
+  below, "LLVM (clang)"). Its `jsmath.ae`'s `Acosh`, `Asinh` and `Atanh` port V8's `src/base/ieee754.cc` (v8 at
+  `f2f87d7723b08e31fde6cca9148937ce907309cf`, 15.9.128.52, the same DEPS' pin), which adapts fdlibm (fdlibm's notice kept in the
+  file's header), and its `Hypot` and `Pow` follow V8's `src/builtins/math.tq` and `src/numbers/ieee754.cc`: V8's BSD 3-Clause
+  License and fdlibm's notice (text below, "V8"). Its `cr.ae` (the correctly rounded functions, in math/big) is Arbace's own.
 
 ### Unicode Character Database 16.0.0 data (Unicode License V3)
 
@@ -2037,6 +2071,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+## V8: BSD 3-Clause License
+Covers the parts of `go/arbace/js/jsmath/` ported from V8 (https://chromium.googlesource.com/v8/v8 at
+`f2f87d7723b08e31fde6cca9148937ce907309cf`); the text of its `LICENSE`'s own terms, then its `LICENSE.fdlibm`, follow.
+
+Copyright 2014, the V8 project authors. All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of Google Inc. nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
 
 ## Node.js: MIT License
 The notice of Node's `lib/url.js` (https://github.com/nodejs/node), as Bun's `src/js/node/url.ts` carries it at the pinned bun

@@ -81,9 +81,14 @@ Six items, each an equal share (a sixth). Each is measured on the tree scored:
 2. **Every non-pass in a class**: every checked source's class counts sum to its non-passes (1 or 0; 0 with no checked
    cell). Pending classes are classed: they are printed with their count, not deducted.
 3. **Negative controls for its check families**: of the crop's cells' check sources (`:role :check`, not `:until`), the share
-   that a rule of `crops.edn`'s `:controls` covers. A rule names the sources by a regexp over the source's name, a control
-   file and a regexp its text must hold in the tree. The families are those of doc/GATE-SURVEY.md GTS81 (a) and its crops'
-   table ("Every check family", P and M).
+   that the judges census credits (P9, queue 891 (h), the user's "yes, after the tag", its rules confirmed as built on
+   2026-12-21; doc/JUDGES-CENSUS.md, "P9 built"):
+   a family is credited when a row of test/judges-census/census.edn holds it (its judge decides the family's verdicts) and
+   every row holding it caught each planted fault, or was equal and legitimately so, with one fault caught at least.
+   `crops.edn`'s `:controls` rules (a regexp over the source's name, a control file and a regexp its text must hold) no
+   longer credit: their files are printed beside. `--judge` holds the census's data to its table. Before P9 the item was
+   the share a `:controls` rule covered; the families are those of doc/GATE-SURVEY.md GTS81 (a) and its crops' table
+   ("Every check family", P and M).
 4. **Gate steps**: 0.5 for an essential step and 0.5 for a `--full` step in `test/gate/steps.edn`. A step only in a GT9
    fragment (`test/gate/crops/CROP.edn`, a merge's draft) counts half of that. The oracle tier (`:phase :oracle`) is listed
    but does not count. A crop's steps are the table's `:crops` entry and the step names `crops.edn`'s `:steps` matches.

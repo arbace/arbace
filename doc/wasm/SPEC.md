@@ -103,6 +103,15 @@ The name section (subsections 0, 1, 2: the module's, the functions', the locals'
 `:name` and `:local-names` when its encoding, from those names, is the original's byte for byte (with the layer's `:name-widths`);
 else it stays a `wasm/custom "name"`.
 
+The instructions' nesting is bounded as the text's is (queue 857, after-tag 167; §7): a structured instruction's body (block,
+loop, if and its else, try_table, the legacy try and its catches) is a level of `instrs`' and `instr`'s recursion, and past
+`lex/*max-nest*` (`REPR_WASM_MAX_NEST`, 1,000) the decoder refuses the module by name: an ex-info "wasm: the instructions nest D
+deep at byte P, past MAX-NEST (M)", ex-data `{:wasm/refused :nest :depth D :max-nest M :at P}`, P the structured instruction's
+opcode, never a `:wasm/malformed` (the module is well formed). A level costs the evaluated decoder 3 calls, so its stack
+(10,000) would hold some 3,330 levels, 3.33 times the bound; 1,000,000 nested blocks died of the evaluator's StackOverflowError
+before the bound and are refused in milliseconds. The bound only refuses: every module the essential checks decode (the
+essential scripts' modules, the wazero tree's and the Go-built ones) decodes and prints to the same forms and bytes as before.
+
 ## 5. Mode :full: the layer
 
 What the forms do not say and the binary does, so that the original prints back byte for byte:
@@ -126,6 +135,24 @@ them, the segments' flags the shortest that encode the form.
 (`bytes-differ`); the canonical encoding decoded again to the same items (`forms-differ`) and no layer (`canon-layer`). Results
 `test/wasm/roundtrip-results.edn`, classes `test/wasm/divergences-read.edn`, controls `test/wasm/controls.txt`.
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/wasm.bash` runs as the gate step `wasm-rt-judges` (test/gate/crops/wasm.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): `wast --only LIST` holds
+the run to LIST's scripts (test/wasm/judge.ae's REPR_WASM_ONLY_SCRIPTS): a listed script that wrote no row fails as
+`no line: testsuite/SCRIPT`, and its recorded rows are the run's, so a missing one is `recorded, not run` (until 871 the
+run's set was taken from its own rows); `roundtrip --only-list FILE` holds the run to FILE's ids (one recorded nowhere and
+not run: `no line: ID`); and a recorded non-pass keeps its result and class (the class of its recorded reason):
+another fails as `recorded as R C, now R2 C2` (every kind this judge serves: bin/wai's eval, go, aot and js records too). Two empty sides cannot meet: the judges compare in one process the module's bytes or
+text with its print, and an empty module has no magic (malformed). Planted cases: test/judges/wasm.bash.
+
 ## 7. The text format (WA2)
 
 `arbace.repr.wasm.lex` reads the text format's tokens (the specification's lexical grammar: keywords, `$id` and `$"..."`,
@@ -137,9 +164,23 @@ uses, an undefined function type appended to the types in the order of first use
 table's inline `(elem ...)` and a memory's inline `(data ...)`; the MVP's element and data spellings); the data count section added
 when a function uses `memory.init` or `data.drop`.
 
+The text's nesting is bounded (queue 847, after-tag 74): the S-expressions' lists (`read-sexps`, kept annotations included) and
+the instructions' levels (a block, loop, if, try or try_table, flat or folded, and a folded operand) nested deeper than
+`lex/*max-nest*`, 1,000, are refused by name: an ex-info "wasm: the lists nest D deep at char P, past MAX-NEST (M)" (or "the
+instructions"), ex-data `{:wasm/refused :nest :depth D :max-nest M :at P}`, never a malformed text's message. `REPR_WASM_MAX_NEST`
+names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the namespace's load. The
+testsuite nests 43 lists and 40 labels deep at most (loop.wast; 82 the two together), a margin of 12 times or more. The binary
+decoder bounds its instructions alike (§4). The wast tool rows a refusal as `refused: ...`, neither a crash nor a malformed
+module's rejection. Against the evaluated stack: 999 flat blocks pass the whole wast judge (read, validate, binary round trip,
+print and read back; 847's review). Held by `bin/repr-wasm bounds` (test/wasm/bounds_test.ae), which wasm-essential runs.
+
 `arbace.repr.wasm.print/module-text` prints items as canonical text: flat, numeric indices, explicit `(type N)` uses, every memarg's
 `offset=` and `align=`, floats in hexadecimal (exact), data as one string with `\hh` escapes. Custom sections, names and the data
-count section have no text here (`print-items`: what the text keeps).
+count section have no text here (`print-items`: what the text keeps). Its instructions are bounded as the readers' are (queue 857,
+after-tag 167): a structured instruction's bodies (an if's else and a try's catches each its own) nested past `lex/*max-nest*`
+are refused by name, "wasm: the printed instructions nest D deep, past MAX-NEST (M)", ex-data `{:wasm/refused :nest :depth D
+:max-nest M}`, rather than the evaluator's StackOverflowError (forms made by hand, 1,000,000 nested blocks); what the readers
+take prints (the same bound), and a level costs the evaluated printer 2 calls, 5 times the bound's room.
 
 ## 8. The testsuite (WA2)
 
