@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls]: Java compiled from the core, unit.java -> Go forms
+# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...]]: Java compiled from the core, unit.java -> Go forms
 # (arbace.kernel.javaemit; doc/core/SPEC.md §24.26, §24.27), nothing built.
 #   judge     each body of the packages (the default: test/core/kernel/java_probes' and the 8 jls programs' of test/java/core.txt;
 #             tNNNNN any of test/java/forms) as arbace.j2g writes it and as the core's emitter does, both in the normal form: the
@@ -7,6 +7,9 @@
 #   controls  each deliberate fault emit:WHAT of the emitter on packages p5k and t03209 must be found, in the body that has it
 #   mutants   judge, and of each equal body the mutants (a call lost, a constant one more, ...: arbace.kernel.javaemit-check's
 #             mutations) must each differ; the default p5k t03209 t03218 p738
+#   world     j2g's whole run over a small world, the packages' classes and no JDK's (every class a root), as it is and with the core's
+#             bodies (arbace.kernel.javaemit-j2g, J2G_CORE=all): no body left to j2g, and nothing but bodies different; then the
+#             control emit:frames (the lambdas' frame names lost), which it must find
 # Work in a new directory of .tmp a run. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -52,6 +55,30 @@ clinit j2g:  [:call "J_p5k_Kinds_Op_J_Init"]
 late-read in:   [:set
 CONTROLS
     ;;
-  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls]" >&2; exit 2 ;;
+  world)
+    [ $# -gt 0 ] || { for f in "$probes"/*.ae; do set -- "$@" "$(basename "$f" .ae)"; done; while read -r t; do set -- "$@" "$t"; done < <(grep '^t0' "$root/test/java/core.txt"); set -- "$@" p749; }
+    in=$work/in; mkdir -p "$in/jdk/internal/jrt"; roots=()
+    # what a serializable lambda's site calls
+    ln -s "$root/jdk/forms/jdk/internal/jrt.ae" "$in/jdk/internal/jrt.ae"
+    for f in "$root"/jdk/forms/jdk/internal/jrt/SerialLambdas*.ae; do ln -s "$f" "$in/jdk/internal/jrt/"; done
+    for p in "$@"; do
+      d=$probes; case $p in t0*) d=$root/test/java/forms/$p ;; p749) d=$root/test/core/kernel/java_emit ;; esac
+      ln -s "$d/$p" "$in/$p"; ln -s "$d/$p.ae" "$in/$p.ae"
+      for f in "$d/$p"/*.ae; do roots+=(--root "$p.$(basename "$f" .ae)"); done
+    done
+    run() { # NAME: j2g over the world into WORK/NAME (J2G_CORE, ARBACE_CORE_CONTROL the caller's)
+      (cd "$root" && arbace_tool -e "(do (require 'arbace.classes.analyze) (when (System/getenv \"J2G_CORE\") (require 'arbace.kernel.javaemit-j2g)) nil)" \
+         -m arbace.j2g.main --jvm-reflection --jdk "$in" --out "$work/$1" "${roots[@]}") > "$work/$1.log" 2>&1 || { echo "FAIL world: j2g ($1): $(tail -1 "$work/$1.log" | cut -c1-200)"; st=1; }
+      rm -rf "$work/$1/prog"
+    }
+    compare() { arbace_tool -m arbace.kernel.javaemit-j2g compare "$work/j2g/gen" "$work/$1/gen" > "$work/$1.txt" 2>&1; }
+    run j2g; J2G_CORE=all run core
+    grep "^j2g core: j2g's own" "$work/core.log" && { echo "FAIL world: bodies left to j2g"; st=1; }
+    if compare core; then echo "ok   world: $(tail -1 "$work/core.txt"); $(tail -1 "$work/core.log")"; else head -20 "$work/core.txt"; echo "FAIL world: $(tail -1 "$work/core.txt")"; st=1; fi
+    ARBACE_CORE_CONTROL=emit:frames J2G_CORE=all run frames
+    if compare frames; then echo "FAIL emit:frames: not found"; st=1
+    elif grep -q 'j2g_frames' "$work/frames.txt"; then echo "ok   emit:frames: $(grep -m1 'j2g_frames' "$work/frames.txt" | cut -c1-150)"
+    else echo "FAIL emit:frames: not by name: $(tail -1 "$work/frames.txt")"; st=1; fi ;;
+  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...]]" >&2; exit 2 ;;
 esac
 exit $st

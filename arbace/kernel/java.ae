@@ -1839,7 +1839,7 @@
   [n order]
   (let [d (a/decl n)
         caps (when (#{:local :anon} (:nesting d)) (:captures @(:state d)))
-        permits ((:permitted @originals) n order)
+        permits (when-let [o @originals] ((:permitted o) n order))
         ann (try (annot/class-data n :members true) (catch Exception _ nil))
         u (suid-of n d)
         syn (a/synthetic-lambdas n)]
@@ -1886,6 +1886,23 @@
     (when (and (seq (:clinit @(:state d))) (not (ctl? "clinit")))
       (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
         (add-entry! n "<clinit>()V" (second (clinit-region n)) nil)))))
+
+(defn lower-nest
+  "The text of the unit of the classes ns of one nest, analyzed without accessors and not defined (a whole program's, in
+  arbace.j2g's world: arbace.kernel.javaemit-j2g): each class's bodies, the lambdas' declarations, no class's own."
+  [root ns]
+  (let [chain (fn [n] (take-while #(and % (a/decl %)) (iterate #(:super (a/decl %)) n)))
+        laid (distinct (mapcat #(reverse (chain %)) ns))
+        fields (fn [n] {:fields (mapv (fn [f] {:name (:name f) :desc (:desc f) :flags (long (:flags f))}) (:fields (a/decl n)))})
+        d (fn [n] (let [d (a/decl n)]
+                    (cond-> (fields n)
+                      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
+                      (#{:local :anon} (:nesting d)) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) (:captures @(:state d)))))))
+        units (atom (sorted-map)) lambdas (atom [])]
+    (binding [*root* root *layouts* (layouts laid (into {} (map (juxt identity d)) laid)) *units* units *lambdas* lambdas]
+      (doseq [n ns] (lower-class! n))
+      (let [nest (nest-of (first ns))]
+        (judged nest (sort-by (juxt :class :key) (get @units nest)) {:classes [] :lambdas @lambdas})))))
 
 (defn- resolver
   "Names outside the compilation for its classes' making (arbace.kernel.javaklass's resolver): interp's registry, the world,

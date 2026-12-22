@@ -1142,12 +1142,19 @@
                                (when-not (= "V" (:t x)) (c/emit! (list 'return (conv (as x ret) ret r))))))
                          (run!* ops {:k :stmt :end true})))))))
         markers (c/lambda-markers {:fi fi :markers (map iname (:markers l))})]
-    {:x (list 'addr (list 'lit (c/adapter-sym fi markers) :Fn (list* 'fn tagged body))) :t (t/internal->desc fi) :nn true}))
+    {:x (list 'addr (list 'lit (c/adapter-sym fi markers)
+                          ;; the literal's Java frame (arbace.j2g.out/literal-frames): javac's lambda method, none for a reference
+                          :Fn (with-meta (list* 'fn tagged body)
+                                {:j2g/frame (cond (ctl? "frames") nil (:body l) {:class (iname (:host l)) :method (:body l)} :else {:elide true})})))
+     :t (t/internal->desc fi) :nn true}))
 
 (defn- closure! [{:keys [rg at]}]
   (let [l (or (get (:lambdas *e*) (:lambda at)) (refuse :lambda (:lambda at)))]
     (when (:serial l) (refuse :serializable-lambda (:lambda at)))
-    (adapter l (first rg))))
+    ;; an interface outside the world: j2g's stand-in for a part it lacks
+    (if (m/in-world? (iname (:iface l)))
+      (adapter l (first rg))
+      {:x (c/missing-expr (#'c/class-missing (iname (:iface l))) (t/internal->desc (iname (:iface l)))) :t (t/internal->desc (iname (:iface l)))})))
 
 (declare emitter)
 
@@ -1192,6 +1199,8 @@
 
 (defn- this-value [n] {:x (:this c/*f*) :t (t/internal->desc n) :nn true :node {:op :this-path :path [] :type (t/internal->desc n)}})
 
+(def ^:dynamic *guard* "Does a static method's body start with its class's initialization guard? false where the declarations write it." true)
+
 (defn- go-params [ps] (vec (for [i (range (count ps))] (c/fresh-raw (str "a" i)))))
 
 (defn- own-static?
@@ -1233,7 +1242,7 @@
                                (c/emit! (list 'defer (list (c/jsym "MonitorExit") lk)))
                                (run!* (:ops (first (:rg mon))) (if (= "V" ret) {:k :stmt} {:k :return})))
                              (run!* (:ops r) {:k :stmt :end true}))))
-                  guard (when (and static (entry-guard? n mm r) (not (ctl? "clinit"))) [(list (c/csym n "_Init"))])]
+                  guard (when (and *guard* static (entry-guard? n mm r) (not (ctl? "clinit"))) [(list (c/csym n "_Init"))])]
               [params (concat guard (d/ensure-terminated body (not= "V" ret)))])))))))
 
 (defn ctor

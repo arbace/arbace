@@ -1,0 +1,215 @@
+(ns arbace.kernel.javaemit-j2g
+  "arbace.j2g's run with the bodies of arbace.kernel.javaemit (CR9b-61, doc/core/SPEC.md §24.27): the declarations, the reach
+  and the files are j2g's, each reached method, constructor and static initializer of the chosen classes is written from the
+  unit.java of its nest, lowered from the very analysis j2g loads and read back from its text.
+
+  Nothing of arbace.j2g is edited: loaded before it (J2G_SOURCES=arbace.kernel.javaemit-j2g bin/j2g ...) with
+  J2G_CORE=all or a list of binary-name prefixes separated by commas, this namespace replaces the functions that translate a
+  body. J2G_CORE unset: nothing is changed. A body the emitter or the lowering refuses is j2g's own, printed by name (\"j2g
+  core: j2g's own CLASS.METHOD: WHY\") and counted in the last line; J2G_CORE_STRICT=1 makes it an error of its class.
+
+  -main: compare A B   what j2g wrote for one world (A, its gen/) beside what it wrote with the core's bodies (B): the same files,
+  the same forms but for functions' bodies, whose heads (name, parameters' types, result) are the same."
+  (:require [arbace.kernel.java :as j]
+            [arbace.kernel.javaemit :as je]
+            [arbace.string :as str]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.code :as c]
+            [arbace.j2g.decls :as d]
+            [arbace.j2g.main :as jm]
+            [arbace.j2g.world :as w]))
+
+(set! *warn-on-reflection* false)
+
+(def census "{[KIND WHAT] N}: the bodies written, by whom." (atom {}))
+
+(defonce ^:private originals (atom nil))
+(def ^:private units "{NEST delay-of-UNIT}" (atom {}))
+(def ^:private chosen (atom (constantly false)))
+
+(defn- nest-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+
+(defn- unit-of
+  "The unit of class n's nest, read back from its text: {:methods :lambdas} (arbace.kernel.javaemit/read-java-unit)."
+  [n]
+  (let [nest (nest-of n)
+        make (fn [] (je/read-java-unit (j/lower-nest "." (vec (filter #(and (= nest (nest-of %)) (not (:declared-only (a/decl %))) (not (:switch-holder (a/decl %))))
+                                                                      @(:order a/*unit*))))))]
+    @(get (swap! units (fn [m] (if (m nest) m (assoc m nest (delay (try (make) (catch Throwable e {:error e}))))))) nest)))
+
+(defn- why [^Throwable e]
+  (let [xs (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))]
+    (str (or (some #(some-> (:javaemit/refused (ex-data %)) name) xs) (.getName (class (last xs)))) ": " (.getMessage ^Throwable (last xs)))))
+
+(defn- core
+  "What f, of the region and the unit, gives for method key of class n; or [::own] where it is j2g's to write."
+  [n kind key f]
+  (if-not (@chosen n)
+    [::own]
+    (let [u (unit-of n) r (get-in u [:methods [n key]])
+          own (fn [w] (swap! census update [kind :j2g] (fnil inc 0))
+                (println (str "j2g core: j2g's own " (str/replace n "/" ".") "." key ": " w))
+                (when (System/getenv "J2G_CORE_STRICT") (throw (ex-info (str "the core's emitter: " w) {})))
+                [::own])]
+      (cond
+        (:error u) (own (why (:error u)))
+        (nil? r) (own "no region")
+        :else (try (let [x (binding [je/*regions* (:methods u) je/*guard* false] (f r (:lambdas u)))]
+                     (swap! census update [kind :core] (fnil inc 0)) x)
+                   (catch Throwable e (own (why e))))))))
+
+(defn- own? [x] (= [::own] x))
+
+(defn- renamed
+  "Statements body, its parameters from in place of to's, whose declarations stay."
+  [body from to]
+  (let [m (zipmap from to)]
+    (letfn [(w [x] (let [y (cond (symbol? x) (get m x x)
+                                 (seq? x) (apply list (map w x))
+                                 (vector? x) (mapv w x)
+                                 (map? x) (into {} (map (fn [[k v]] [(w k) (w v)])) x)
+                                 (set? x) (into #{} (map w) x)
+                                 :else x)]
+                     (if (and (some? (meta x)) (instance? arbace.lang.IObj y) (coll? x)) (with-meta y (meta x)) y)))]
+      (doall (map w body)))))
+
+(defn- method-code [orig pkg n m ab opts]
+  (let [x (core n :method (str (:name m) (:desc m)) #(je/method n m %1 %2))] (if (own? x) (orig pkg n m ab opts) x)))
+
+(defn- derived [orig pkg n mm ps]
+  ;; a record's equals, hashCode and toString are j2g's (CR9b-62), a member no body of the class's has too
+  (if (#{:record-object-method :outside-member} (:derived mm))
+    (orig pkg n mm ps)
+    (let [x (core n :derived (str (:name mm) (:desc mm)) #(je/method n mm %1 %2))]
+      (if (own? x) (orig pkg n mm ps) (renamed (second x) (first x) ps)))))
+
+(defn- ctors [orig pkg n mm]
+  (let [ctor? #(and (= 'go/method (first %)) (str/starts-with? (name (second %)) "Ctor"))]
+    (if-not (and (@chosen n) (d/reached? n mm))
+      (orig pkg n mm)
+      (let [x (core n :ctor (str "<init>" (:desc mm)) #(je/ctor n mm %1 %2))]
+        (if (own? x)
+          (orig pkg n mm)
+          ;; j2g's forms with a body it does not translate (one not reached: a stub), for the allocation function and the head
+          (doall (for [f (doall (binding [d/*reached* (disj d/*reached* [n "<init>" (:desc mm)])] (orig pkg n mm)))]
+                   (if-not (ctor? f)
+                     f
+                     (let [[h nm ps] f [mine body] x
+                           head (- (count ps) (count mine))]
+                       (with-meta (list* h nm (with-meta (into (vec (take head ps)) (map (fn [p q] (with-meta q (meta p))) (drop head ps) mine)) (meta ps)) body)
+                         (meta f)))))))))))
+
+(def ^:private ^:dynamic *clinit* "While a class's initializer is written: {:nodes IDENTITY-MAP :first NODE :body STATEMENTS}." nil)
+
+(defn- inits [orig pkg n]
+  (let [nodes (:clinit @(:state (a/decl n)))]
+    (if-not (and (@chosen n) (seq nodes) (contains? d/*reached* [n "<clinit>" "()V"]))
+      (orig pkg n)
+      (let [x (core n :clinit "<clinit>()V" #(je/clinit n %1 %2))]
+        (if (own? x)
+          (orig pkg n)
+          (binding [*clinit* {:nodes (let [m (java.util.IdentityHashMap.)] (doseq [nd nodes] (.put m nd true)) m) :first (first nodes) :body x}] (let [r (orig pkg n)] (doall r))))))))
+
+(defn- statement [orig nd]
+  (let [{:keys [^java.util.IdentityHashMap nodes first body]} *clinit*]
+    (cond
+      (or (nil? nodes) (not (.containsKey nodes nd))) (orig nd)
+      (identical? nd first) (run! c/emit! body))))
+
+(defn install!
+  "The emitter's bodies for the classes pred takes (internal names), in this process."
+  [pred]
+  (reset! chosen pred) (reset! units {}) (reset! census {})
+  (when-not @originals
+    (reset! originals true)
+    ;; the emitter's deliberate faults (ARBACE_CORE_CONTROL=emit:WHAT), as the judge has them
+    (when-let [x (System/getenv "ARBACE_CORE_CONTROL")] (when (str/starts-with? x "emit:") (alter-var-root #'je/*control* (constantly (subs x 5)))))
+    ;; the unit names a private member itself; j2g reads the member an accessor stands for all the same
+    (alter-var-root #'a/accessorize (constantly (fn [_ node] node)))
+    (alter-var-root #'a/*accessors* (constantly false))
+    (doseq [[v f] [[#'d/method-code-forms method-code] [#'d/derived-body derived] [#'d/ctor-forms ctors] [#'d/init-forms inits] [#'c/stmt! statement]]]
+      (alter-var-root v (fn [orig] (fn [& xs] (apply f orig xs)))))
+    (alter-var-root #'jm/run (fn [orig] (fn [opts] (let [r (orig opts)] (println (str "j2g core: " (pr-str (into (sorted-map) @census)))) r))))))
+
+(defn- literals
+  "{SYMBOL FORM} of the pooled literals of directory d's files."
+  [d]
+  (into {} (for [^java.io.File f (.listFiles (java.io.File. ^String d)) :when (re-find #"^j2g_strings.*\.ae$" (.getName f))
+                 x (w/read-forms f) :when (and (seq? x) (= 'go/var (first x)) (str/starts-with? (name (second x)) "Lit_"))]
+             [(second x) (vec (drop 2 x))])))
+
+(defn- shape
+  "Form x to compare: tags as data, literals (m) by what they are, a parameter by its type alone when head?."
+  [m x head?]
+  (letfn [(tag [s] (when-let [t (:tag (meta s))] (w t)))
+          (w [x] (cond (symbol? x) (let [t (tag x)] (cond-> (get m x x) t (vector t)))
+                       (seq? x) (into ['list] (map w) x)
+                       (vector? x) (cond-> (mapv w x) (:tag (meta x)) (vector (tag x)))
+                       :else x))]
+    (if head?
+      (let [[h nm ps] x] [h (w nm) (tag ps) (mapv tag ps)])
+      (w x))))
+
+(defn- go-name
+  "Function form f's name in a frame table's entry, after the package's: NAME or (*TYPE).NAME."
+  [f]
+  (let [[h nm ps] f]
+    (if (= 'go/method h) (let [t (:tag (meta (first ps)))] (str "(*" (if (seq? t) (second t) t) ")." nm)) (str nm))))
+
+(defn- frames
+  "The entries of a frame table's init form x, but for the function literals in the functions of cut."
+  [x cut]
+  (set (filter (fn [e] (not (cut (second (re-find #"\.([^/]+)\.func[0-9.]+$" (str (nth e 2)))))))
+               (filter #(and (seq? %) (= 'lit (first %)) (= '_ (second %))) (tree-seq coll? seq x)))))
+
+(defn compare-worlds
+  "The differences between what j2g (directory a) and j2g with the core's bodies (b) wrote for one world, as lines; and
+  {:same N, :body N, :lacking N, :helpers N}: the forms alike, the functions alike but for their bodies, those of them in which
+  j2g left out a call of a class the world lacks with its arguments, which the core evaluates first; and the helpers (a
+  conversion, a class's stand-in) only the core's bodies use, none unless there are such functions."
+  [a b]
+  (let [files (fn [d] (into (sorted-map) (for [^java.io.File f (file-seq (java.io.File. ^String d)) :when (str/ends-with? (.getName f) ".ae")]
+                                           [(subs (.getPath f) (inc (count d))) f])))
+        fa (files a) fb (files b) counts (atom {:same 0 :body 0 :lacking 0 :helpers 0})
+        lits (memoize literals)
+        lines (atom (vec (concat (for [k (keys fa) :when (not (fb k))] (str "only j2g's: " k)) (for [k (keys fb) :when (not (fa k))] (str "only the core's: " k)))))
+        both (for [[k f] fa :let [g (fb k)] :when (and g (not (re-find #"/j2g_strings[^/]*$" k)))] [k f g])
+        special? #(re-find #"/j2g_(up|cut|frames)\.ae$" (first %))
+        lacking (atom #{})
+        short (fn [x] (let [t (pr-str x)] (subs t 0 (min 300 (count t)))))
+        fn? #(and (seq? %) (#{'go/func 'go/method} (first %)) (not= 'init (second %)))]
+    (doseq [[k ^java.io.File f ^java.io.File g] (remove special? both)]
+      (let [ma (lits (.getParent f)) mb (lits (.getParent g)) xs (w/read-forms f) ys (w/read-forms g)]
+        (when (not= (count xs) (count ys)) (swap! lines conj (str k ": " (count xs) " forms, " (count ys))))
+        (doseq [[x y] (map vector xs ys)]
+          (cond
+            (= (shape ma x false) (shape mb y false)) (swap! counts update :same inc)
+            (and (fn? x) (fn? y) (= (shape ma x true) (shape mb y true)))
+            (do (swap! counts update :body inc)
+                (when (some #(and (symbol? %) (= "J2g_Missing" (name %))) (tree-seq coll? seq x))
+                  (swap! counts update :lacking inc) (swap! lacking conj (go-name x))))
+            :else (swap! lines conj (str k ":\n    j2g:  " (short x) "\n    core: " (short y)))))))
+    (doseq [[k f g] (filter special? both) :let [xs (w/read-forms f) ys (w/read-forms g)]]
+      (if (re-find #"frames" k)
+        (let [x (frames xs @lacking) y (frames ys @lacking)]
+          (doseq [e (remove y x)] (swap! lines conj (str k ": only j2g's: " (short e))))
+          (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e)))))
+        (let [x (set (map #(shape {} % false) xs)) y (set (map #(shape {} % false) ys)) more (count (remove x y))]
+          (doseq [e (remove y x)] (swap! lines conj (str k ": only j2g's: " (short e))))
+          (if (seq @lacking) (swap! counts update :helpers + more)
+              (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e))))))))
+    [@lines @counts]))
+
+(defn -main [& [cmd a b]]
+  (if (= "compare" cmd)
+    (let [[lines counts] (compare-worlds a b)]
+      (run! println lines)
+      (println (str "javaemit-j2g: " (count lines) " differences outside the bodies, " (pr-str counts)))
+      (flush)
+      (System/exit (if (and (empty? lines) (pos? (:body counts))) 0 1)))
+    (do (println "usage: arbace.kernel.javaemit-j2g compare OUT-J2G/gen OUT-CORE/gen") (System/exit 2))))
+
+(when-let [ps (System/getenv "J2G_CORE")]
+  (install! (if (= "all" ps)
+              (constantly true)
+              (let [ps (mapv #(str/replace (str/trim %) "." "/") (str/split ps #","))] (fn [^String n] (boolean (some #(.startsWith n ^String %) ps)))))))
