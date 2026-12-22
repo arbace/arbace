@@ -1,0 +1,48 @@
+(ns j2g.order-interp
+  "Java's order of evaluation on the interpreter (arbace.classes.interp) and on the core's evaluator (arbace.kernel.java over
+  arbace.kernel.corejrt, or its twin when the executable holds it): each class of test/j2g/fixtures/java/*.java, as its forms in
+  test/j2g/fixtures say it, its steps' answers beside the JVM's (java/NAME.out). j2g's own answers are bin/j2g-check order's.
+
+  The interpreter's nodes are the executable's (arbace.lang.Compiler$CF): run it on a build of the checkout, not on stage 0.
+
+  EXE -m j2g.order-interp ROOT [interp|core]...   (default both; exit 1 when a step differs or none ran)"
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import (java.io File)))
+
+(defn- wanted
+  "The recorded answers of class c: {step answer}, in the file's order."
+  [root c]
+  (into (array-map) (for [l (str/split (slurp (str root "/test/j2g/fixtures/java/" c ".out")) #"\n")] (str/split l #"\t" 2))))
+
+(defn- classes [root]
+  (sort (for [^File f (.listFiles (io/file root "test/j2g/fixtures/java")) :let [n (.getName f)] :when (str/ends-with? n ".out")]
+          (subs n 0 (- (count n) 4)))))
+
+(defn- answer [^Class k ^String step]
+  (try (arbace.lang.Reflector/invokeStaticMethod k step (object-array 0))
+       (catch Throwable t (str "THROWS " (or (.getCause t) t)))))
+
+(defn run
+  "The steps of every class on engine `on`: the number that differ, each printed; -1 when none ran."
+  [root on]
+  (when (= on "core")
+    (require 'arbace.kernel.java)
+    ((resolve 'arbace.kernel.java/install!) root))
+  (let [cs (classes root) ns' (create-ns 'j2g.fixtures) steps (atom 0) bad (atom 0)]
+    (binding [*ns* ns']
+      (refer 'arbace.core)
+      (doseq [c cs] (load-file (str root "/test/j2g/fixtures/" c ".ae"))))
+    (doseq [c cs [step want] (wanted root c)]
+      (let [got (answer (ns-resolve ns' (symbol c)) step)]
+        (swap! steps inc)
+        (when (not= got want)
+          (swap! bad inc)
+          (println (str "FAIL " on " " c "/" step ": " (pr-str got) ", java 26 " (pr-str want))))))
+    (println (str "order-interp: " on ": " (- @steps @bad) " of " @steps " steps as java 26"))
+    (if (zero? @steps) -1 @bad)))
+
+(defn -main [root & on]
+  (let [rs (mapv #(run root %) (or (seq on) ["interp" "core"]))]
+    (flush)
+    (System/exit (if (every? zero? rs) 0 1))))
