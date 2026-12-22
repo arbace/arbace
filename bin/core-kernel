@@ -394,8 +394,9 @@
 #                                         every Nth script), each module of their commands judged as wasm-sample judges one; rows
 #                                         in $work/wasm/rows.tsv (ID RESULT CLASS MS DETAIL), the operations' census beside them;
 #                                         every refusal counted and classed; --record (the whole testsuite only) writes
-#                                         test/core/kernel/wasm-results.edn, else the run is judged against it when it exists:
-#                                         no recorded pass may fail. GOMEMLIMIT (default 2GiB)
+#                                         test/core/kernel/wasm-results.edn; the whole testsuite is held to it, all of it,
+#                                         the refused counts included, and fails without it; a part (--only, --step) is judged
+#                                         against it when it exists: no recorded pass may fail. GOMEMLIMIT (default 2GiB)
 #        bin/core-kernel wasm --run [--only LIST] [--step N] [--from K] [--record]
 #                                         CR11's slice 2 (SPEC.md §22.6, bin/lib/core/wasm-run): the scripts (every Nth from the
 #                                         Kth) planned as bin/wai check plans them, every module lowered into a unit, each script
@@ -996,6 +997,24 @@ run_llvm_sample() {
 }
 
 # run_wasm [--only LIST] [--step N] [--record]: CR11's round trip over the spec testsuite's modules (SPEC.md §22)
+# wasm_record_body ROWS: the record's form of wasm's rows (ID VERDICT CLASS ...): the modules, :pass, :fail, :refused CLASS ->
+# count (the classes sorted), :failing the failures' ids in the rows' order
+wasm_record_body() {
+  awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+    END { printf "{:modules %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+          k = ""; for (x in c) k = k " " x; m = split(substr(k, 2), ks, " ")
+          for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }
+          for (i = 1; i <= m; i++) { printf "%s:%s %d", s, ks[i], c[ks[i]]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$1"
+}
+
+# wasm_record_hold BODY REC: a whole run's record BODY held to REC's (its lines but the comments); 1 naming why when REC is
+# missing or differs
+wasm_record_hold() {
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (its run with --record)"; return 1; }
+  local want; want=$(grep -v '^;;' "$2")
+  [ "$1" = "$want" ] || { echo "   FAIL the run's record is not ${2#$root/}'s: $(printf '%s' "$1" | tr '\n' ' ' | cut -c1-400)"; return 1; }
+}
+
 run_wasm() {
   local only= step=1 record= ww ts top
   while [ $# -gt 0 ]; do
@@ -1020,16 +1039,17 @@ run_wasm() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.wasm judge "$root" "$ww/rows.tsv" "$ww/list.tsv" "$step") 2> "$ww/stderr.log"
   local rc=$? rec=$root/test/core/kernel/wasm-results.edn
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$ww/stderr.log" >&2
-  [ -s "$ww/rows.tsv" ] || return 1
+  [ -s "$ww/rows.tsv" ] || { echo "   FAIL core.kernel wasm: no row judged ($ww/rows.tsv)"; return 1; }
   if [ -n "$record" ]; then
     { echo ';; CR11'"'"'s Wasm round trip over the spec testsuite (doc/core/SPEC.md §22; bin/core-kernel wasm --record): each module of'
       echo ';; each script'"'"'s commands lowered into a unit, printed, read back, checked and lifted back to the input'"'"'s bytes; every'
       echo ';; refusal counted by its class. Generated: :pass the modules equal, :refused CLASS -> count, :failing the failures'"'"' ids.'
-      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
-        END { printf "{:modules %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
-              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$ww/rows.tsv"
+      wasm_record_body "$ww/rows.tsv"
     } > "$rec"
     echo "core.kernel wasm: recorded test/core/kernel/wasm-results.edn"
+  elif [ -z "$only" ] && [ "$step" = 1 ]; then
+    # the whole testsuite held to the record, all of it, the refused counts included (core-steps-1222's P2, as js_record_hold)
+    wasm_record_hold "$(wasm_record_body "$ww/rows.tsv")" "$rec" || rc=1
   elif [ -f "$rec" ]; then
     # a module the record counts as passing must pass: the record's failures are its :failing ids
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$ww/rows.tsv" || rc=1
