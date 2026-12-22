@@ -9,7 +9,10 @@
 # - an option's value is never an operand (java-javac-1220's second round: the wrapper's option sets are javac's Option
 #   table's 45 names that take the next argument, a --NAME also as --NAME=VALUE, none left javac's req.arg): -h and -s
 #   served, javac's file manager's options the wrapper does not serve (-processorpath, -bootclasspath, ...) refused as
-#   "unsupported on Arbace", javac's other options (--module) handed to javac with their value.
+#   "unsupported on Arbace", javac's other options (--module) handed to javac with their value;
+# - an option javac does not know (Option.lookup's none) is javac's invalid flag in the command line's order, and an option
+#   javac's API refuses is reported once, as javac's command line reports it, its usage after (java-javac-1220's fix round:
+#   before it, "-foo // T.java" named "//", and "-foo T.java" printed "error: error: invalid flag: -foo" with no usage).
 # Its failing-first control is the tool before the ruling: "//" reached the file manager, whose PathFileObject refused the
 # directory with an uncaught IllegalArgumentException ("directories not supported", status 1), and before the second round
 # -h DIR's DIR was an operand. Run by bin/repr-java check (bin/lib/repr-java/check, step 6); writes only under TMPDIR.
@@ -79,6 +82,19 @@ then ok "module: status $st, javac's -m check"; else no "module: status $st, std
 # an option's value missing (javac's req.arg, its primary name)
 case_ no-value 2 "error: --class-path requires an argument
 $usage" T.java -cp
+
+# an option javac does not know: javac's invalid flag, judged before the arguments after it (Arguments.doProcessArgs)
+case_ unknown-first 2 "error: invalid flag: -foo
+$usage" -foo // T.java
+case_ unknown 2 "error: invalid flag: -foo
+$usage" -foo T.java
+[ ! -e out/T.class ] && ok "unknown: nothing compiled" || no "unknown: out/T.class written (javac stops at the command line)"
+# an argument starting with '-' that Option.SOURCEFILE matches is a source file (Option.lookup over every option)
+case_ dash-source 2 "error: file not found: -x.java
+$usage" -x.java
+# an option javac's API refuses (a bad value: Option.SOURCE's InvalidValueException): the error once, then the usage
+case_ api-refusal 2 "error: invalid source release: 99
+$usage" -source 99 T.java
 
 echo "javac-operands: $((n - bad)) of $n passed"
 [ "$bad" = 0 ]

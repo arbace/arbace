@@ -57,9 +57,11 @@ import jdk.internal.opt.CommandLine;
  * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, a .java operand that does not exist javac's
  * "file not found" and one that is no regular file javac's "not a file", each reported as javac's Arguments reports it,
  * its usage after (the user's ruling of 2026-12-18); an option's value is never an operand (OWN, UNSERVED, WITH_ARG:
- * javac's Option table); -s and -h are the file manager's source and header outputs, and javac's file manager's options
- * this command line does not serve are refused (unsupported on Arbace). The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad
- * command line.
+ * javac's Option table), and an option javac does not know (Option.lookup's none) is javac's invalid flag, judged in the
+ * command line's order as operands are; -s and -h are the file manager's source and header outputs, and javac's file
+ * manager's options this command line does not serve are refused (unsupported on Arbace). An option javac's API refuses
+ * is reported as javac's command line reports it: the error once, then the usage.
+ * The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad command line.
  */
 public final class Main {
     /*
@@ -130,6 +132,15 @@ public final class Main {
         err.println("use --help for a list of possible options");
         err.flush();
         return 2;
+    }
+
+    /**
+     * A message of javac's API without its "error: ": Arguments' errors in API mode carry the diagnostic formatter's
+     * prefix (Arguments.reportDiag: Log.localize, JavacMessages.getLocalizedString's diagFormatter; Option's
+     * InvalidValueException likewise, OptionHelper.newInvalidValueException), which javac's command line prints once.
+     */
+    static String unprefixed(String m) {
+        return m != null && m.startsWith("error: ") ? m.substring("error: ".length()) : m;
     }
 
     /** FSInfo.getCanonicalFile's path: the real one, else the absolute. */
@@ -228,7 +239,15 @@ public final class Main {
                     patches.add(new String[] {v.substring(0, peq), v.substring(peq + 1)});
                 }
                 default -> {
-                    if (a.startsWith("-")) {
+                    // javac's Arguments.doProcessArgs (jdk26u Arguments.java:371-411): an argument starting with '-' is
+                    // the first option of all that matches it (Option.lookup over getJavaCompilerOptions, every option,
+                    // Option.SOURCEFILE among them: "-x.java" is a source file); none is an invalid flag, the first
+                    // stopping the command line, before any later argument is judged
+                    Option o = a.startsWith("-") ? Option.lookup(a) : null;
+                    if (a.startsWith("-") && o == null) {
+                        return usage(err, "invalid flag: " + a);
+                    }
+                    if (a.startsWith("-") && o != Option.SOURCEFILE) {
                         if (WITH_ARG.contains(a) && !more) {
                             return usage(err, primary(a) + " requires an argument");
                         }
@@ -312,8 +331,17 @@ public final class Main {
         boolean compiledRan;
         Log log;
         JavaCompiler comp;
+        // javac's API's Arguments.init (errorMode ILLEGAL_ARGUMENT, jdk26u Arguments.java:250-262): an option it refuses
+        // (one outside its BASIC group, a bad value, --release's unsupported version) is javac's command line's
+        // Arguments.init error, printed once and followed by the usage (Arguments.java:194-205), status 2
+        final JavacTaskImpl task;
         try {
-            JavacTaskImpl task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts, classNames.isEmpty() ? null : classNames, units);
+            task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts,
+                    classNames.isEmpty() ? null : classNames, units);
+        } catch (IllegalArgumentException e) {
+            return usage(err, unprefixed(e.getMessage()));
+        }
+        try {
             // javac's Main.compile: the file manager given the context once the options are
             // processed ("reinit with options"), before they are validated
             Context context = task.getContext();
@@ -344,7 +372,8 @@ public final class Main {
             // the context's compiler (the task's cleanup closed it; its counts' printing needs the log alone)
             comp = JavaCompiler.instance(context);
         } catch (IllegalArgumentException | IllegalStateException e) {
-            err.println("error: " + e.getMessage());
+            // the API's Arguments.validate (errorMode ILLEGAL_STATE): javac's command line logs it, no usage
+            err.println("error: " + unprefixed(e.getMessage()));
             err.flush();
             return 2;
         }
