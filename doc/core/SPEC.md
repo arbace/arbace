@@ -22661,6 +22661,11 @@ second form of every construct; (c) regions as function literals given to jsi's 
 **DECISION MC-49: what checks the lowering.** (a) **Two checks apart from it, on what it produced**: what a wait keeps, read from the finished Go forms, and the slots kept in variables, asked of every
 operation again; (b) assertions inside the lowering, which share its mistakes. *Recommended: (a)*, after Haskell's `check-refs` (32.32).
 
+**DECISION MC-51: a function too large.** (a) **Past 3,000 blocks it stays on jsi's machine, named and counted, the rest of its unit compiled**; (b) no bound: the walk and Go's compiler take more than their share
+(2,551 blocks 70 s in all; 5,101 not in 150 s, Go alone 111 s and 5.7 GB); (c) its emission split over several Go functions, whose variables would then live in the frame or in a struct: a second form of every
+variable. *Recommended: (a)*, (c) when a program needs it: the largest function of `own` and of the slice of 32.42 has 78 blocks, `managed_js.js`'s 177 (`essential`'s were not
+counted).
+
 ### 32.42 As built (JavaScript)
 
 **The files.** `arbace/kernel/managedc/js.ae` the flattening and the target; `go/arbace/corejs/compiled.ae` registers a compiled unit under jsi's key; `go/arbace/js/rt/split.ae` what a compiled body
@@ -22679,8 +22684,9 @@ runs them on its coroutine; a split body's coroutine is entered by calling the b
 route of `:direct` (32.5's, designed): a `yield` or an `await` suspends only the function it is written in, so no frame of a callback, a getter or an iterator the engine closes stands between a body and its suspension; a
 wait in a function of the runtime that is no step is a fault by name. `iter.Pull` stays for the bodies jsi's machine and the evaluator run.
 
-**The checks.** `check-kept` reads the finished function: the variables live at each number it can be entered at, against what the wait of that number wrote and what the way in reads back, each from its own place; and
-no value waits at the start. `check-slots` asks every operation of a function whether it names, for a closure or in the frame, a slot kept in a variable. Neither uses what the lowering computed for itself. The faults
+**The checks.** `check-kept` reads the finished function: the variables live at each number it can be entered at, against what the wait of that number wrote and what the way in reads back, each from its own place
+and before the frame is emptied (`AOTTaken`); and no value waits at the start. `check-slots` asks every operation of a function whether it names, for a closure or in the frame, a slot kept in a variable
+(`js.arguments`' `:cells` are such names, though the table calls them numbers), and whether two pieces name one. Neither uses what the lowering computed for itself. The faults
 `lose-local`, `lose-value` and `lose-cell` are refused by them; `lose-local-run` is the first with the check taken away, and its program does not end.
 
 **The judge** (`managed-js`; every unit's functions attached or counted: `interp-static`):
@@ -22695,7 +22701,13 @@ No function of a compiled unit ran on jsi's machine in any of them, and each run
 from its log.
 
 **The faults** (`managed-js sample`, on `test/core/kernel/managed_js.js`), each found at the line named: `drop-edge` (bigmix), `skip-finally`, `value-first` (the order of `a[i()] = f()`), `no-tdz`, `one-cell` (a loop's
-`let` shared by its closures), `twice` (ToPrimitive twice), and the four above.
+`let` shared by its closures), `twice` (ToPrimitive twice), `lax-const` (an assignment to a constant dropped), `skip-close` (a pattern's iterator not closed at a generator's return), `skip-async-close` (nor `for
+await`'s at a throw), `keep-record` (`with`'s record kept by a throw), `lax-delete` (`delete o?.x`), and the four above. `taken-first` (the frame emptied before it is read), `const-slot` and `one-piece` are refused by the
+checks, the last on a unit of `managed-refused.edn`: jsi's lowering writes none that needs it.
+
+**What is left is said.** A unit refused, a source that does not parse, a function past MC-51's bound and an import that names no file are each a line of `managed-js`; the first three give status 1, the last is the
+program's own error as it runs. Builds at once wait
+for each other at `js-build`'s lock while their packages are in its module.
 
 **Speed** (`managed-js speed`, `managed_js_speed.js`, the least of 5, interleaved, load 27 to 32, milliseconds):
 

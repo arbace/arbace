@@ -271,9 +271,9 @@
       ;; the item waits in the cleanup's layout; its handler and its ways out take what is below it
       (with-cleanup! (assoc c :frame {:type :jump :outer ctx :id id :break exit})
         close!
-        (fn [c e] (if async
+        (fn [c e] (if (and async (not (mutant? "skip-async-close")))
                     (end-wait! c o e [r] (fn [[v]] (list 'rt/AOTAsyncClose 'ag 'f v 'rt/CtlThrow)))
-                    (throw-again! c e [r] (fn [[v]] [(list 'rt/AOTForOfClose 'ag 'f v 'rt/CtlThrow)]))))
+                    (throw-again! c e [r] (fn [[v]] (when-not async [(list 'rt/AOTForOfClose 'ag 'f v 'rt/CtlThrow)])))))
         (fn [in] (region! (assoc in :frame {:type :jump :outer in :id id :continue head}) body)))
       (jump! head)
       (open! exit ctx))))
@@ -339,7 +339,7 @@
               :code (fn [[v] [r]] [(list 'set! r (if with? (list 'rt/AOTWith 'ag 'f v) (list 'rt/AOTScope 'ag 'f (static o))))])})
     (let [c (assoc ctx :floor (count (st))) back! (fn [c] (op! c {:in [w] :quiet? true :code (fn [[r] _] [(list 'rt/AOTLeave 'f r)])}))]
       (with-cleanup! c (with-meta (fn [c] (back! c)) {:record? true})
-        (fn [c e] (back! c) (throw-again! c e [] (fn [_] nil)))
+        (fn [c e] (when-not (mutant? "keep-record") (back! c)) (throw-again! c e [] (fn [_] nil)))
         (fn [in] (region! in (first (:regions o)))))
       (back! c)
       (when (live?) (let [t (target (pop (st)))] (jump! t) (open! t ctx))))))
@@ -347,7 +347,7 @@
 (defn- guard! [ctx o]
   (let [x (static o) i (at o) end (fn [how] (list 'rt/AOTGuardExit 'ag 'f x how))]
     (with-cleanup! ctx
-      (fn [c] (op! c {:at i :in [] :raises? true :code (fn [_ _] [(end 'rt/CtlBreak)])}))
+      (fn [c] (when-not (mutant? "skip-close") (op! c {:at i :in [] :raises? true :code (fn [_ _] [(end 'rt/CtlBreak)])})))
       (fn [c e] (throw-again! c e [] (fn [_] [(end 'rt/CtlThrow)])))
       (fn [in] (region! in (first (:regions o)))))))
 
@@ -383,7 +383,9 @@
   (let [[a] (:args o) at* (:attrs o)]
     (case (short-name o)
       "const" (when-let [[r] (seq (wanted o))] (let [e (constant o)] (give! ctx r e)))
-      ("get-local" "set-local" "init-local") (if (local? (:slot at*)) (slot-op! ctx o) (leaf! ctx o))
+      ("get-local" "set-local" "init-local") (cond (local? (:slot at*)) (slot-op! ctx o)
+                                                (and (:const at*) (= "set-local" (short-name o)) (mutant? "lax-const")) nil
+                                                :else (leaf! ctx o))
       ("call" "eval") (call! ctx o)
       ("if" "cond") (choice! ctx a (first (:regions o)) (second (:regions o)) (first (:res o)))
       "and" (short! ctx o (fn [[x]] (list 'not (list 'rt/ToBoolean x))))
@@ -392,7 +394,7 @@
       "default" (short! ctx o (fn [[x]] (list '!= x '(conv rt/Value (lit rt/Undefined)))))
       "optional" (let [[r] (:res o) _ (used! [a]) lay (trimmed ctx) m (target (conj lay r)) none (target lay) e (target lay) in (assoc ctx :floor (count lay)) u (fresh :none)]
                    (cond! [a] (fn [[x]] (list 'rt/IsNullish x)) (to none) (to e))
-                   (open! none in) (give! in u (if (:delete at*) true '(lit rt/Undefined))) (jump! m {r u})
+                   (open! none in) (give! in u (if (and (:delete at*) (not (mutant? "lax-delete"))) true '(lit rt/Undefined))) (jump! m {r u})
                    (open! e in) (let [v (region! in (first (:regions o)))] (when (live?) (jump! m {r v})))
                    (open! m ctx))
       "loop" (loop! ctx o)
@@ -435,18 +437,26 @@
 (defn- all-ops "Every op of region R, PIECE the piece it is in: [PIECE OP]." [r piece n]
   (mapcat (fn [o] (cons [piece o] (mapcat #(all-ops % (if ('#{js.derived-return js.module-body} (:name o)) (swap! n inc) piece) n) (:regions o)))) (:ops r)))
 
+(defn- slot-names
+  "The slots op O names, [ATTRIBUTE SLOT], by its attributes' kinds in jsi's table; js.arguments' :cells are slots, which the table calls numbers."
+  [o]
+  (for [[ky {:keys [kind]}] (:attr-spec (spec o)) :let [v (get (:attrs o) ky)]
+        s (case kind :slot (when (some? v) [v]) :slots v :captures (keep (fn [[w s]] (when (= :cell w) s)) v) (when (= ['js.arguments :cells] [(:name o) ky]) v))]
+    [ky s]))
+
+(defn- variable? "Whether op O takes the slot its attribute KY names as a variable: any other needs it in the frame." [o ky]
+  (case (short-name o)
+    ("get-local" "set-local" "init-local") (and (or (not (:const (:attrs o))) (mutant? "const-slot")) (not (:bind-this (:attrs o))))
+    "block" (= ky :holes)
+    false))
+
 (defn- locals
   "The slots a function may keep in Go variables: named by nothing but js.get-local, js.set-local (not a constant's, not this), js.init-local and
   a block's :holes, all in one piece."
   [r]
   (let [seen (volatile! {}) not! (fn [s] (vswap! seen assoc s (if (mutant? "lose-cell") 0 :frame)))
-        note! (fn [piece s] (vswap! seen update s #(cond (nil? %) piece (= % piece) % :else :frame)))]
-    (doseq [[piece o] (all-ops r 0 (atom 0)) :let [a (:attrs o)] [ky {:keys [kind]}] (:attr-spec (spec o)) :let [v (get a ky)] :when (some? v)]
-      (case kind
-        :slot (if (and (#{"get-local" "set-local" "init-local"} (short-name o)) (not (:const a)) (not (:bind-this a))) (note! piece v) (not! v))
-        :slots (doseq [s v] (if (and (= 'js.block (:name o)) (= ky :holes)) (note! piece s) (not! s)))
-        :captures (doseq [[w s] v] (when (= :cell w) (not! s)))
-        nil))
+        note! (fn [piece s] (vswap! seen update s #(cond (nil? %) piece (or (= % piece) (mutant? "one-piece")) % :else :frame)))]
+    (doseq [[piece o] (all-ops r 0 (atom 0)) [ky s] (slot-names o)] (if (variable? o ky) (note! piece s) (not! s)))
     (set (keep (fn [[s p]] (when-not (= :frame p) s)) @seen))))
 
 (defn- function-target [kept]
@@ -462,6 +472,11 @@
 (defn- region-of "A piece as a rt.Region." [nm] (list 'fn '[^{:tag (* rt/Frame)} f ^rt/Value _] :results '[rt/Value rt/Ctl] (list 'return (list nm 'u 'f))))
 
 (declare check-kept check-slots)
+
+(def ^:private max-blocks
+  "The most blocks a function is compiled of (MC-51): the walk and Go's compiler take more than their share past it (2,551 blocks 70 s, 5,101 more
+  than 150 s and 5.7 GB). A larger one stays on jsi's machine, by name and counted, the rest of its unit compiled."
+  3000)
 
 (defn- piece!
   "Region R as a Go function of its own; HOW :value (its value is given) or :body. Its rt.Region."
@@ -479,6 +494,7 @@
                        (when (and (= :value how) (nil? v)) (refuse "a value region without a value"))
                        (shut! {:kind :return :in (if v [v] []) :pop 0 :value (fn [[x]] (list 'return (or x nil) 'rt/CtlNormal))}))))
                  (:blocks @s))
+        _ (when (> (count blocks) (long max-blocks)) (throw (ex-info (str (count blocks) " blocks, more than " max-blocks) {:js/large true})))
         waits? (pos? (long (:pc @s)))
         kept (if (and waits? (not (or (mutant? "lose-local") (mutant? "lose-local-run")))) (mapv lvar (sort (:local *f*))) [])
         t (function-target kept)
@@ -491,8 +507,8 @@
 
 (def ^:private suspending "The kinds of function jsi runs on a coroutine; a module's body may wait too." #{:generator :generator-method :async :async-arrow :async-method :async-generator :async-generator-method :module})
 
-(defn- function! "Js.func F, the package's I-th, compiled: the form of its rt.AOTBody." [i f]
-  (let [{:keys [kind regs sym] :as a} (:attrs f) r (first (:regions f)) state (atom {:pieces 0 :keep 0}) local (locals r)]
+(defn- function! "Js.func F, the package's I-th, compiled: the form of its rt.AOTBody, one without a :Body when it is left to jsi's machine." [i f]
+  (let [before @*p* {:keys [kind regs sym] :as a} (:attrs f) r (first (:regions f)) state (atom {:pieces 0 :keep 0}) local (locals r)]
     (binding [*f* {:nm (str "code" i) :kind kind :waits? (contains? suspending kind) :local local :state state
                    :doc (str sym (when (seq (:name a)) (str ", " (str/replace (kj/escape-lone (pr-str (:name a))) #"[\n\r]" " "))))}]
       (try
@@ -500,7 +516,11 @@
         (let [b (piece! r :body)]
           (list 'lit 'rt/AOTBody :Body b :Regs regs :Keep (:keep @state) :Split (contains? suspending kind)))
         (catch arbace.lang.ExceptionInfo e
-          (if (:core/managedc (ex-data e)) (refuse sym " (" (name (or kind :normal)) "): " (str/replace-first (.getMessage e) "managedc: " "")) (throw e)))))))
+          (when (:js/large (ex-data e)) (reset! *p* (update before :left conj [sym (name (or kind :normal)) (.getMessage e)])))
+          (cond
+            (:js/large (ex-data e)) (list 'lit 'rt/AOTBody :Regs regs)
+            (:core/managedc (ex-data e)) (refuse sym " (" (name (or kind :normal)) "): " (str/replace-first (.getMessage e) "managedc: " ""))
+            :else (throw e)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the check of what a wait keeps, on the finished forms (§32.41, MC-49)
@@ -548,23 +568,25 @@
       (doseq [[pc l] entries :when (not= 0 pc)]
         (when-let [v (first (sort-by str (get @live l #{})))]
           (refuse "the frame is not told of " v ", which the code of " nm " entered at " pc " reads"))
-        (let [back (->> (drop-while #(not (and (seq? %) (= 'label (first %)) (= l (second %)))) order) rest
-                        (take-while #(not (and (seq? %) (= 'goto (first %)))))
-                        (keep (fn [s] (when (and (seq? s) (= 'set! (first s)) (seq? (nth s 2)) (= 'rt/AOTKept (first (nth s 2)))) [(last (nth s 2)) (second s)]))))
-              given (get @wrote pc)]
+        (let [stub (->> (drop-while #(not (and (seq? %) (= 'label (first %)) (= l (second %)))) order) rest (take-while #(not (and (seq? %) (= 'goto (first %))))))
+              from-frame (fn [ss] (keep (fn [s] (when (and (seq? s) (= 'set! (first s)) (seq? (nth s 2)) (= 'rt/AOTKept (first (nth s 2)))) [(last (nth s 2)) (second s)])) ss))
+              back (from-frame stub) given (get @wrote pc)]
+          (when-let [[_ v] (first (from-frame (drop-while #(not= '(rt/AOTTaken f) %) stub)))]
+            (refuse nm " entered at " pc " takes " v " from the frame after it was emptied"))
           (when (nil? given) (refuse "internal: " nm " is entered at " pc ", where nothing leaves it"))
           (when-let [[i v] (first (filter (fn [[i v]] (not= v (get given i))) back))]
             (refuse nm " entered at " pc " takes " v " from the place of " (or (get given i) "nothing"))))))))
 
-(defn- named-slots "The slots op O names, by its attributes' kinds in jsi's table." [o]
-  (mapcat (fn [[ky {:keys [kind]}]] (let [v (get (:attrs o) ky)] (case kind :slot (when v [v]) :slots v :captures (keep (fn [[w s]] (when (= :cell w) s)) v) nil))) (:attr-spec (spec o))))
-
 (defn- check-slots
   "Function F's slots LOCAL, kept in Go variables, or a refusal: an operation that looks for one of them in the frame, or for a closure, would
-  not find it. Asked of every operation again, whatever chose the slots."
+  not find it, nor would one in another piece, a Go function of its own. Asked of every operation again, whatever chose the slots."
   [f local]
-  (doseq [[_ o] (all-ops (first (:regions f)) 0 (atom 0)) :when (not ('#{js.get-local js.set-local js.init-local js.block} (:name o))) s (named-slots o) :when (contains? local s)]
-    (refuse (:name o) " looks for the slot " s " in the frame, and it is kept in a variable")))
+  (reduce (fn [pieces [piece o ky s]]
+            (when-not (case (:name o) (js.get-local js.set-local js.init-local) (not (or (:const (:attrs o)) (:bind-this (:attrs o)))) js.block (= ky :holes) false)
+              (refuse (:name o) " looks for the slot " s " in the frame, and it is kept in a variable"))
+            (when-not (= piece (get pieces s piece)) (refuse (:name o) " looks for the slot " s " in a region entered later, and it is a variable of the function around it"))
+            (assoc pieces s piece))
+          {} (for [[piece o] (all-ops (first (:regions f)) 0 (atom 0)) [ky s] (slot-names o) :when (contains? local s)] [piece o ky s])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a unit
@@ -591,10 +613,11 @@
                   (catch arbace.lang.ExceptionInfo e (if (::jd/bad (ex-data e)) (refuse (.getMessage e)) (throw e))))]
     back))
 
-(defn- package-of "The declarations of unit U's package, KEY jsi's key of it and NAME its source's name: [DECLS FUNCTIONS]." [u ky nm]
-  (binding [*p* (atom {:ops [] :index {} :fields [] :consts {} :funcs []})]
+(defn- package-of "The declarations of unit U's package, KEY jsi's key of it and NAME its source's name: [DECLS FUNCTIONS LEFT], LEFT the
+  functions left to jsi's machine, [SYMBOL KIND WHY] each." [u ky nm]
+  (binding [*p* (atom {:ops [] :index {} :fields [] :consts {} :funcs [] :left []})]
     (let [n (atom 0) fs (mapv #(faulty (numbered % n)) (lifted u)) bodies (vec (map-indexed function! fs))
-          {:keys [ops fields funcs]} @*p*]
+          {:keys [ops fields funcs left]} @*p*]
       [(concat
          [(list 'go/type 'unit "unit is what the unit's functions share: its operations, their statics and the constants.\n"
                 (list* 'struct (tagged 'ops (list 'array (count ops) '(* ir/Op))) (map (fn [[f tag]] (tagged f tag)) fields)))]
@@ -603,7 +626,7 @@
                 (list* 'let '[u (addr (lit unit))]
                        (concat ['(copy (subslice (.-ops u) _) list)] (mapcat #(nth % 2) fields) [(list 'return (list* 'lit '(slice rt/AOTBody) bodies))])))
           (list 'go/func 'init [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies))])
-       (count fs)])))
+       (- (count fs) (count left)) left])))
 
 (defn- funcs-of "For a refusal's control: U, the forms of a script, compiled." [u]
   (package-of (assoc u :header {:source {:crop :js :goal :script :strictness :sloppy :key ""}}) "" ""))
@@ -621,9 +644,10 @@
   (let [out (volatile! nil) u (volatile! nil) w (why (fn [] (vreset! u (unit-of core)) (vreset! out (package-of @u (get-in @u [:header :source :key] "") source))))]
     (if w
       (println (str "refused\t" source "\t" goal "\t" (or (get-in @u [:header :source :key]) "-") "\t" (or (re-find #"js\.[a-z-]+" w) "-") "\t" (str/replace w #"[\t\n]" " ")))
-      (let [[decls n] @out nm (str "m" (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "")]}) 0 16)) path (str "arbace/jsmc/" nm)]
+      (let [[decls n left] @out nm (str "m" (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "")]}) 0 16)) path (str "arbace/jsmc/" nm)]
         (em/write-package! src path nm '[[corejs "arbace/corejs"] [ir "arbace/js/ir"] [rt "arbace/js/rt"]]
                            (str "generated by arbace.kernel.managedc.js from " (subs core (inc (.lastIndexOf ^String core "/"))) "; do not edit") decls)
+        (doseq [[sym kind text] left] (println (str "left\t" source "\t" goal "\t" sym " (" kind "): " text)))
         (println (str path "\t" n))))))
 
 (defn -main [& [cmd & args]]
@@ -640,8 +664,8 @@
                           0)
                  "census" (binding [*table* (table (first args))]
                             (reduce (fn [rc [source goal core]] (let [w (why #(package-of (unit-of core) "" ""))] (println (str source "\t" goal "\t" (or w "ok"))) (if w 1 rc))) 0 (lines (second args))))
-                 "refused" (binding [*table* (table (first args))] (mc/refusals (second args) :js funcs-of))
-                 (do (println "usage: arbace.kernel.managedc.js emit ROOT SRC LIST | main SRC LEFT PACKAGE... | census ROOT LIST | refused ROOT FILE") 2))
+                 "refused" (binding [*table* (table (first args))] (mc/refusals (second args) (keyword (nth args 2)) funcs-of))
+                 (do (println "usage: arbace.kernel.managedc.js emit ROOT SRC LIST | main SRC LEFT PACKAGE... | census ROOT LIST | refused ROOT FILE CROP") 2))
                (catch arbace.lang.ExceptionInfo e
                  (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
     (shutdown-agents)

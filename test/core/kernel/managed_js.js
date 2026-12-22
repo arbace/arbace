@@ -108,6 +108,16 @@ const took = () => log.splice(0).join(",");
   function w(o) { with (o) { a = b + 1; var v = a; } return [o.a, v, typeof a]; } say("with", w({ a: 1, b: 2 }));
   function s() { { function inner() { return 1; } } return inner(); } say("annexb", s(), Function("a", "return a * 2")(4));
 }
+// what leaves by a throw or a return: an assignment to a constant, a pattern's iterator closed as its generator is left, the record of a with put
+// back; and delete behind an optional chain that ends early (ECMA-262 §13.15.2, §8.6.2, §14.11.2, §13.5.1.2)
+{
+  say("const", (() => { const c = 1; try { c = note(2); } catch (e) { return [c, e.name]; } return "assigned"; })(), took());
+  const it = (n) => ({ [Symbol.iterator]: () => ({ next: () => ({ done: false }), return: () => { note("closed" + n); return {}; } }) });
+  const g = function* (n) { const [a = yield 1, b = yield 2] = it(n); return [a, b]; }; let i = g(1); i.next(); i.next(); say("pattern return", JSON.stringify(i.return(7)), took());
+  i = g(2); i.next(); try { i.throw(new Error("T")); } catch (e) { say("pattern throw", e.message, took()); } i = g(3); i.next(); i.next(); say("pattern end", JSON.stringify(i.next(5)), took());
+  function thrown(o) { var x = "outer"; try { with (o) { note(x); throw x; } } catch (e) { return [e, x]; } } say("with throw", thrown({ x: "inner" }), took());
+  const none = null; say("delete optional", delete none?.x, delete none?.x.y, delete { x: 1 }?.x);
+}
 // async: the order of the jobs, locals over an await, a rejection caught, finally, async generators, for await, using
 const order = []; const tick = (n) => new Promise((r) => r(n));
 async function as(n) { let s = 0; for (let i = 0; i < n; i++) { order.push("a" + i); s += i * (await tick(10)); } return s; }
@@ -124,6 +134,8 @@ async function all() {
   { await using a = ad(1), b = ad(2); note("body"); } say("await using", took());
   try { await using a = ad(3); throw new Error("T"); } catch (e) { say("await using throw", e.message, took()); }
   for await (const x of { [Symbol.asyncIterator]() { let i = 0; return { async next() { return { value: i, done: i++ > 3 }; }, async return() { note("R"); return {}; } }; } }) { try { if (x === 1) break; } finally { await tick(note("f" + x)); } } say("for await close", took());
+  const ai = (n) => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ value: n, done: false }), return: async () => { note("closing" + n); await null; note("closed" + n); return {}; } }) });
+  try { for await (const x of ai(1)) throw new Error("body" + x); } catch (e) { say("for await throw", e.message, took()); }
   say("jobs", order);
 }
 order.push("start"); all().then(() => say("done"), (e) => say("FAILED", e, e.stack)); order.push("sync"); Promise.resolve().then(() => order.push("job"));
