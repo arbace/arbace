@@ -68,6 +68,26 @@ rm "$w/aot.ae"; [ "$(fc)" != 0 ] && grep -q 'no committed compiled world' "$t/o"
 echo 'loaded: arbace.string' > "$t/log"; : > "$w/aot.ae"; ! "$r/bin/pyi-clib" forms-stamp "$w/aot.ae" "$t/log" > "$t/o" 2>&1 \
   && ok "forms-stamp: a log without the translator is refused" || no "forms-stamp without cf2g passed"
 sed -n '/^cmd_runtime() {/,/^    programs)/p' "$p" | grep -q '"$root/bin/pyi-clib" forms-check || rc=1' && ok "bin/pyi runtime check reports the stale worlds" || no "runtime check: no forms-check"
+# leftovers-1222 row 44: bin/pyi-clib aot's shortcut to a compiled world's committed forms (lib.conf's compiled=1) is taken when
+# they are of this node program (nodes.ae's SHA-256 on aot.ae's first line, as aot-forms writes it) and of this translator; it
+# looked for the digest of nodes.ae with the translator's sources, which no aot.ae carries, so it never matched. A stub repr-go
+# says which forms were printed: the committed ones, or the node program's (the long route, which the stub cannot finish)
+cw=$r/go/arbace/clib/cw; mkdir -p "$cw" "$r/tools/pyi/clib/cw"; echo compiled=1 > "$r/tools/pyi/clib/cw/lib.conf"
+echo aot-text > "$r/tools/pyi/clib/aot_text.ae"; echo c > "$r/arbace/c.ae"; echo '(nodes)' > "$cw/nodes.ae"
+printf '#!/bin/bash
+echo "$*" >> "%s"
+mkdir -p "$3"; : > "$3/prog.go"
+' "$t/repr-go.calls" > "$r/bin/repr-go"; chmod +x "$r/bin/repr-go"
+cws=$(sha256sum < "$cw/nodes.ae" | cut -c1-64)
+printf ';; Code generated (from go/arbace/clib/cw/nodes.ae, SHA-256 %s);
+(forms)
+' "$cws" > "$cw/aot.ae"
+echo 'loaded: arbace.c.cf2g' > "$t/log"; "$r/bin/pyi-clib" forms-stamp "$cw/aot.ae" "$t/log" tools/pyi/clib/aot_text.ae > "$t/o" 2>&1
+aot() { rm -rf "$t/aot-out" "$t/repr-go.calls"; "$r/bin/pyi-clib" aot cw "$t/aot-out" > "$t/o" 2>&1; echo "$? $(head -1 "$t/repr-go.calls" 2>/dev/null)"; }
+[ "$(aot)" = "0 print $cw/aot.ae $t/aot-out" ] && ok "pyi-clib aot: a compiled world's current committed forms printed, no translation" \
+  || no "pyi-clib aot: the committed forms not taken: $(aot) $(tail -2 "$t/o")"
+echo changed >> "$r/tools/pyi/clib/aot_text.ae"
+[ "$(aot | cut -d' ' -f3)" != "$cw/aot.ae" ] && ok "pyi-clib aot: a changed translator, the committed forms not taken" || no "pyi-clib aot: stale forms taken"
 for s in bin/pyi-clib bin/lib/jsi/ccomp.bash; do
   grep -q 'grep -q "SHA-256 $sha)" "[^"]*" && ! .*forms.stale' "$here/$s" && grep -q 'forms.stamp "' "$here/$s" \
     && ok "$s keeps a world only with a current translator, and stamps it" || no "$s: kept or stamp"
