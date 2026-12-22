@@ -1,6 +1,6 @@
 # needs-host
-# after-tag 263: an #embed line outside any initializer is kept whole, a directive of its own line (embed-line.ae, the programs of
-# test/cpp/selftest/embed/): one process, no corpus, no compiler.
+# after-tag 263: an #embed line outside any initializer is kept whole, a directive of its own line, and (243) one inside an attribute's
+# arguments too (embed-line.ae, the programs of test/cpp/selftest/embed/): one process, no corpus, no compiler.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"

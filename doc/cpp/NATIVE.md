@@ -475,6 +475,11 @@ text of directive lines alone is no item (the directives are placed as forms), t
 begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
 c-c++-common/cpp/embed-12.c passes again: 3,882 of the 3,890 recorded files pass (the eight rows below), every list held to its record
 by the own judge (2026-12-20/21, cpp-print-1220).
+An `#embed` line inside an attribute's arguments (after-tag 243, g++.dg cpp/embed-12.C, an essential file: `__attribute__((nonnull (`,
+the line, `)))`) makes its declaration a kept text, printed as written: each line once, whole and on its own line, the print read to the
+same forms. 872's e7663de48 made it so (the rule "in an attribute or a name"); at its parent 0ea4743cc the line was written in the middle
+of the attribute's line. Three later rules keep it text as well (a directive inside that no form places, the head rule's attributes,
+attrs-accounted): only the four off together bring the fault back. `test/cpp/selftest/embed/e6.cpp` holds it (2026-12-22).
 
 The eight `native-refused` rows (2026-12-20, cpp-print-1220): none of their headers is one the reader's target should provide and does
 not, so they stay. `arm_neon.h` (mangle-arm-crypto.C, arm-neon-1.C) and `arm_sve.h` (target-aarch64-1_a.C, _1_b.C) are AArch64's: g++'s
