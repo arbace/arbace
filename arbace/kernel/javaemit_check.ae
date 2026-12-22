@@ -16,6 +16,7 @@
             [arbace.j2g.jrt :as jrt]
             [arbace.j2g.main :as jm]
             [arbace.j2g.model :as m]
+            [arbace.j2g.names :as nm]
             [arbace.j2g.vh :as vh]))
 
 (set! *warn-on-reflection* false)
@@ -74,41 +75,73 @@
               (leaves? x) (conj out x)
               :else (recur more (conj out x)))))))
 
-(defn- numbered
-  "Steps with their results, variables and labels numbered in the order they appear: [STEPS ORDER]."
+(defn- read-steps
+  "Steps without the assignments of a variable nothing reads (N4)."
   [steps]
-  (let [ids (volatile! {}) order (volatile! []) n (volatile! -1)
+  (let [read? (set (keep #(when (and (vector? %) (= :var (first %))) (second %)) (tree-seq coll? seq steps)))
+        gone? (fn [x] (and (vector? x) (= :set (first x)) (symbol? (second x)) (not (read? (second x)))))]
+    (if (some gone? (tree-seq coll? seq steps))
+      (recur (live-steps ((fn w [y] (if (vector? y) (with-meta (into [] (comp (remove gone?) (map w)) y) (meta y)) y)) steps)))
+      steps)))
+
+(defn- numbered
+  "Steps with their results, variables and labels numbered in the order they appear, a read of a variable by the assignment that
+  reaches it (its step, or the loop, branch or block where several meet: a step's :in and :after): [STEPS ORDER]."
+  [steps]
+  (let [ids (volatile! {}) order (volatile! []) n (volatile! -1) entered (volatile! -1)
         nth! (fn [k] (or (@ids k) (let [i (count @order)] (vswap! order conj k) (vswap! ids assoc k [i]) [i])))]
     (letfn [(w [x]
               (cond (and (vector? x) (= :s (first x)) (integer? (second x))) [:s (get @ids [:step (second x)] :unreached)]
-                    (vector? x) (let [r (if (= :lp (first x)) x (mapv w x))]
-                                  (when-let [i (:id (meta x))] (vswap! ids assoc [:step i] (vswap! n inc)))
+                    ;; a version no step kept is no other's
+                    (and (vector? x) (= :var (first x))) [:var (w (second x)) (let [k (nth x 2)] (if (= :init k) k (or (@ids [:version k]) (gensym "unreached"))))]
+                    (vector? x) (let [{:keys [id in after]} (meta x) e (when id (vswap! entered inc))
+                                      _ (when in (vswap! ids assoc [:version in] [:in e]))
+                                      r (if (= :lp (first x)) x (mapv w x))]
+                                  (when id (vswap! ids assoc [:step id] (vswap! n inc) [:version id] [:set @n]))
+                                  (when after (vswap! ids assoc [:version after] [:after e]))
                                   r)
                     (symbol? x) [:v (first (nth! x))]
                     (and (keyword? x) (re-matches #"L\d+" (name x))) [:l (first (nth! x))]
                     :else x))]
       [(w steps) @order])))
 
+(declare normal*)
+
 (defn normal
   "Function body forms (its parameters' symbols params, lits {SYMBOL STRING}) as {:steps [...] :types [GO-TYPE ...]}: the steps, and
   the Go types of the variables in their order. as?: with :check-order a receiver's null check is its call's (JLS 15.12.4.4), as j2g's
   nested one, which Go evaluates before the arguments, is not."
   [params forms lits & [as?]]
-  (let [counts (assigned forms)
+  ;; a local that is read before its one assignment, or assigned in an inner block, is a variable: again with it as one
+  (loop [real #{}]
+    (let [r (normal* params forms lits as? real)]
+      (if (symbol? r) (recur (conj real r)) r))))
+
+(defn- normal*
+  "normal, the locals real variables though assigned once; or the symbol of another that is one."
+  [params forms lits as? real]
+  (let [again (volatile! nil) counts (assigned forms)
         env (atom (into {'t [:this] 'this [:this]} (map-indexed (fn [i p] [p [:p i]]) params)))
-        n (atom -1) vars (atom {}) vtypes (atom {}) sets (atom {})
+        n (atom -1) vars (atom {}) vtypes (atom {}) at (atom {})
         ^:dynamic out (atom (atom []))
-        step! (fn [s] (let [i (swap! n inc)] (swap! @out conj (with-meta s {:id i})) [:s i]))
+        step! (fn [s & [m]] (let [i (swap! n inc)] (when (#{:set :inc} (first s)) (swap! at assoc (second s) i)) (swap! @out conj (with-meta s (assoc m :id i))) [:s i]))
+        ;; the variables fs assign have a new version, its name
+        meet! (fn [fs] (let [k (gensym "v")] (doseq [[x _] (assigned fs) :when (contains? @vars x)] (swap! at assoc x k)) k))
+        ;; the versions after ways [VERSIONS STEPS] that part and meet: of those that arrive, a new one where they differ
+        join! (fn [ways] (let [k (gensym "v") ws (or (seq (for [[a ss] ways :when (not (and (seq ss) (leaves? (peek ss))))] a)) [(ffirst ways)])]
+                           (reset! at (into {} (for [x (set (mapcat keys ws)) :let [vs (set (map #(get % x) ws))]] [x (if (next vs) k (first vs))])))
+                           k))
         nonnull (atom #{[:this]}) tested (atom #{})
         nm (fn [s] (if (symbol? s) (name s) s))]
     (letfn [(sub [f] (let [o @out b (atom [])] (reset! out b) (f) (reset! out o) @b))
-            (stmts [fs] (sub #(block fs)))
+            (stmts [fs] (let [nn @nonnull ss (sub #(block fs))] (reset! nonnull nn) ss))
             (nn! [v] (swap! nonnull conj v) v)
             (label [l] l)
             (sym [s]
               (let [k (name s)]
-                (cond (contains? @vars s) [:var (@vars s) (get @sets s 0)]
-                      (contains? @env s) (@env s)
+                (cond (contains? @vars s) [:var (@vars s) (get @at s :init)]
+                      (contains? @env s) (let [v (@env s)] (if (and (vector? v) (= ::later (first v))) (do (vreset! again s) nil) v))
+                      (vector? (lits (symbol k))) (nn! (step! [:get-static (lits (symbol k))]))
                       (contains? lits s) (nn! [:str (lits s)])
                       (contains? lits (symbol k)) (nn! [:str (lits (symbol k))])
                       (re-matches #".*(_class|_init)|Prim_\w+|J2g_AssertionsDisabled|(?:Pos|Neg)?(?:Inf|Zero|NaN)\d\d" k) (nn! [:g k])
@@ -130,6 +163,10 @@
                 (symbol? x) (sym x)
                 (seq? x) (form x)
                 :else [:form (pr-str x)]))
+            ;; an atomic field's address, no read of it
+            (place [x] (cond (and (seq? x) (str/starts-with? (nm (first x)) ".-F_")) [:field (nm (first x)) (expr (second x))]
+                             (symbol? x) [:static (name x)]
+                             :else (expr x)))
             (form [[h & as :as x]]
               (cond
                 (seq? h)
@@ -148,18 +185,19 @@
                                     :else [:conv (pr-str ty) v]))
                 (= h 'not) (nots (expr (first as)))
                 (= h '!=) (nots (form (list* '== as)))
-                (= h '==) (let [[a b] (exprs as)] (if (nil? a) [:== b a] [:== a b]))
+                (= h '==) (let [[a b] (exprs as) [a b] (if (nil? a) [b a] [a b])] (if (and (nil? b) (contains? @nonnull a)) false [:== a b]))
                 ('#{and or} h) (logic (keyword h) as)
                 ('#{< > <= >= + - * << >> bit-and bit-or bit-xor bit-not bit-and-not} h) (into [(keyword h)] (exprs as))
                 ('#{/ %} h) (let [v (exprs as)] (step! (into [(keyword h)] v)))
                 (= h 'aget) (step! (into [:aget] (exprs as)))
                 (= h 'len) (step! [:len (expr (first as))])
                 (= h 'addr) (expr (first as))
-                (= h 'lit) (if (some #{:Fn} as)
-                             (let [[_ ps & body] (second (drop-while #(not= :Fn %) as))]
+                (= h 'lit) (if-let [x (when (some #{:Fn} as) (second (drop-while #(not= :Fn %) as)))]
+                             (if (symbol? x) (nn! (step! [:closure-of (nm (first as)) (expr x)]))
+                             (let [[_ ps & body] x]
                                (nn! (step! [:closure (nm (first as)) (count ps)
                                             (do (doseq [[i p] (map-indexed vector ps)] (swap! env assoc p [:lp i]))
-                                                (stmts body))])))
+                                                (stmts body))]))))
                              (into [:lit (pr-str (first as))] (exprs (rest as))))
                 (= h 'fn) (let [[ps & body] as]
                             (nn! (step! [:function (count ps) (do (doseq [[i p] (map-indexed vector ps)] (swap! env assoc p [:lp i])) (stmts body))])))
@@ -168,7 +206,8 @@
                 (= h 'values) (into [:values] (exprs as))
                 (= h '.Ref) (expr (first as))
                 (= h '.-A) [:array-of (expr (first as))]
-                (= h '.Load) (step! [:load (expr (first as))])
+                (= h '.Load) (step! [:load (place (first as))])
+                (and (= h '.Store) (= 2 (count as))) (let [p (place (first as)) v (expr (second as))] (step! [:store p v]))
                 :else
                 (let [s (nm h)]
                   (cond
@@ -197,9 +236,9 @@
                 (doseq [r results] (swap! env assoc r [:result (name r)]))
                 (if (and (empty? as) (= 1 (count body)) (= 'return (first (first body))) (empty? results))
                   (expr (second (first body)))
-                  (step! [:literal (count results) (stmts body)]))))
+                  (let [ss (stmts body)] (step! [:literal (count results) ss] {:after (meet! body)})))))
             ;; a declaration without a value is no step
-            (var! [s init] (swap! vars assoc s s) (swap! vtypes assoc s (pr-str (:tag (meta s)))) (when-not (= init ::zero) (step! [:set s init]) (swap! sets update s (fnil inc 0))))
+            (var! [s init] (swap! vars assoc s s) (swap! vtypes assoc s (pr-str (:tag (meta s)))) (when-not (= init ::zero) (step! [:set s init])))
             (bind [s init]
               (cond (and (seq? s) (= 'values (first s)))
                     (let [v (expr init)] (doseq [[i x] (map-indexed vector (rest s))] (swap! env assoc x [:r v i])))
@@ -209,12 +248,13 @@
                           v (if (and (pos? c) (contains? #{nil false 0 0.0} v)) ::zero v)]
                       (cond (zero? c) (swap! env assoc s (if (= v ::zero) nil v))
                             ;; declared, then assigned at one place: that value (N1), where it is used
-                            (and (= 1 c) (or (= v ::zero) (nil? v))) (swap! env assoc s ::later)
+                            (and (= 1 c) (not (real s)) (or (= v ::zero) (nil? v))) (swap! env assoc s [::later @out])
                             :else (var! s v)))))
             (assign [p v]
               (cond (= '_ p) nil
-                    (symbol? p) (cond (contains? @vars p) (do (swap! sets update p (fnil inc 0)) (step! [:set (@vars p) v]))
-                                      (= ::later (get @env p)) (swap! env assoc p v)
+                    (symbol? p) (cond (contains? @vars p) (step! [:set (@vars p) v])
+                                      (let [e (get @env p)] (and (vector? e) (= ::later (first e))))
+                                      (if (identical? @out (second (get @env p))) (swap! env assoc p v) (vreset! again p))
                                       :else (step! [:put-static (name p) v]))
                     (seq? p) (let [f (nm (first p))] (step! (into [:put f] (conj (exprs (rest p)) v))))
                     :else (step! [:put (pr-str p) v])))
@@ -225,15 +265,19 @@
               (cond (true? c) (block th)
                     (false? c) (block el)
                     (and (vector? c) (= :not (first c))) (branch (second c) el th)
-                    :else (let [t0 @tested
+                    :else (let [t0 @tested at0 @at
                                 _ (when (and (vector? c) (= :pure (first c)) (str/ends-with? (second c) "_InstanceOf"))
                                     (swap! tested conj [(subs (second c) 0 (- (count (second c)) 11)) (nth c 2)]))
-                                a (stmts th) _ (reset! tested t0) b (stmts el)] (when (or (seq a) (seq b)) (step! [:if c a b])))))
+                                a (stmts th) _ (reset! tested t0) at1 @at _ (reset! at at0) b (stmts el)]
+                            (when (or (seq a) (seq b))
+                              (step! [:if c a b] {:after (join! [[at1 a] [@at b]])})
+                              ;; past a null test whose arm left, the value is not null
+                              (when (and (vector? c) (= :== (first c)) (nil? (nth c 2)) (seq a) (leaves? (peek a))) (nn! (second c)))))))
             (body-of [x] (if (and (seq? x) (= 'do (first x))) (rest x) [x]))
             (conds [cs] (when-let [[c b & more] (seq cs)]
                           (if (or (= c true) (= c :else)) (block (body-of b))
-                              (let [v (expr c) x (stmts (body-of b)) y (sub #(conds more))]
-                                (when (or (seq x) (seq y)) (step! [:if v x y]))))))
+                              (let [v (expr c) at0 @at x (stmts (body-of b)) at1 @at _ (reset! at at0) y (sub #(conds more))]
+                                (when (or (seq x) (seq y)) (step! [:if v x y] {:after (join! [[at1 x] [@at y]])}))))))
             (stmt [x]
               (if-not (seq? x)
                 (expr x)
@@ -242,35 +286,41 @@
                     do (block as)
                     let (do (doseq [[s i] (partition 2 (first as))] (bind s i)) (block (rest as)))
                     set! (let [[p v] as]
-                           (if (and (seq? p) (= 'values (first p)))
+                           (if (and (= '_ p) (symbol? v)) nil (if (and (seq? p) (= 'values (first p)))
                              (let [vs (exprs (rest v))] (doseq [[q w] (map vector (rest p) vs)] (assign q w)))
                              (if (and (seq? p) (not= 'aget (first p)))
                                (let [f (nm (first p)) o (expr (second p)) w (expr v)] (step! [:put f o w]))
-                               (assign p (expr v)))))
+                               (assign p (expr v))))))
                     aset (step! (into [:aset] (exprs as)))
                     if (branch (expr (first as)) (body-of (second as)) (if (nnext as) (body-of (nth as 2)) []))
                     when (branch (expr (first as)) (rest as) [])
                     cond (conds as)
                     label (let [[l b] as k (label l)]
                             (if (and (seq? b) (= 'switch (first b)) (= 'default (first (second b))))
-                              (step! [:block k (stmts (rest (second b)))])
+                              (let [ss (stmts (rest (second b)))]
+                                (if (some #(= [:break l] %) (tree-seq coll? seq ss)) (step! [:block k ss] {:after (meet! [b])}) (step! [:block k ss])))
                               (step! [:labelled k (stmts [b])])))
-                    while (let [c (volatile! nil) ss (sub #(vreset! c (expr (first as))))] (step! [:while ss @c (stmts (rest as))]))
-                    for (let [[_ c post & b] as cv (volatile! nil) cs (sub #(vreset! cv (expr c)))]
-                          (step! [:for cs @cv (stmts b) (stmts [post])]))
-                    inc! (do (swap! sets update (first as) (fnil inc 0)) (step! [:inc (get @vars (first as))]))
-                    switch (let [sel (expr (first as))]
-                             (step! [:switch sel (vec (for [b (rest as)]
-                                                        (if (= 'default (first b)) [:default (stmts (rest b))] [(vec (sort (second b))) (stmts (nnext b))])))]))
+                    while (let [in (meet! as) c (volatile! nil) ss (sub #(vreset! c (expr (first as)))) b (stmts (rest as))]
+                            (step! [:while ss @c b] {:in in :after (meet! as)}))
+                    for (let [in (meet! as) [_ c post & b] as cv (volatile! nil) cs (sub #(vreset! cv (expr c))) b (stmts b)]
+                          (step! [:for cs @cv b (stmts [post])] {:in in :after (meet! as)}))
+                    inc! (step! [:inc (get @vars (first as))])
+                    switch (let [sel (expr (first as)) at0 @at
+                                 arms (vec (for [b (rest as)]
+                                             (do (reset! at at0)
+                                                 (let [ss (stmts (if (= 'default (first b)) (rest b) (nnext b)))]
+                                                   [(if (= 'default (first b)) :default (vec (sort (second b)))) ss @at]))))]
+                             (step! [:switch sel (mapv #(subvec % 0 2) arms)]
+                                    {:after (join! (concat (map (fn [[_ ss a]] [a ss]) arms) (when-not (some #(= :default (first %)) arms) [[at0 []]])))}))
                     (break continue) (step! [(keyword h) (when (seq as) (label (first as)))])
                     return (step! (into [:return] (exprs as)))
                     panic (when-not (= "j2g: unreachable" (first as)) (step! [:panic (expr (first as))]))
                     defer (step! [:defer (sub #(expr (first as)))])
                     (expr x)))))]
-      (let [b (live-steps (stmts forms))
+      (let [b (read-steps (live-steps (stmts forms)))
             b (if (= [:return] (peek b)) (pop b) b)
             [steps order] (numbered b)]
-        {:steps steps :types (mapv @vtypes (filter symbol? order))}))))
+        (or @again {:steps steps :types (mapv @vtypes (filter symbol? order))})))))
 
 (defn- show [x] (let [s (pr-str x)] (if (> (count s) 230) (str (subs s 0 230) "...") s)))
 
@@ -322,12 +372,21 @@
   [f]
   (let [ps (nth f 2)] [(vec (remove '#{t this} ps)) (drop 3 f)]))
 
+(defn- constants
+  "The classes' Clojure constants' fields by what makes them (a var or a datum may have two): {SYMBOL [:clj INIT]}."
+  []
+  (into {} (for [n @(:order a/*unit*) [_ f] (some-> (a/decl n) :state deref :clj-consts)]
+             [(symbol (str (m/go-name n) "_" (nm/reserved-member (nm/munge-name (:name f))))) [:clj (dissoc (:init f) :kind)]])))
+
+(def ^:private ^:dynamic *dump* "Write the Go forms compared beside their verdict (JAVAEMIT_DUMP, a part of CLASS.METHOD)?" false)
+
 (defn- emitted [f & [as?]]
   (let [ps {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
     (binding [c/*pkgstate* ps
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
       (let [[params body] (f) body (vec body)]
-        (normal params body (into {} (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
+        (when *dump* (doseq [x body] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
+        (normal params body (into (constants) (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
 
 (defn- j2g-body
   "j2g's forms of method mm of class n."
@@ -348,7 +407,7 @@
 
 (def ^:private orders
   "The sets of what the judge may forgive by name (arbace.kernel.javaemit/*as-j2g*, and :check-order, the normal form's)."
-  (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] [:check-order :string-order :pattern-flag :label-equals]))
+  (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] [:check-order :string-order :pattern-flag :label-equals :direct-cast]))
 
 (defn- body! [unit n mm]
   (let [key (str (:name mm) (:desc mm)) r (get-in unit [:methods [n key]]) pkg (m/pkg n)]
@@ -360,11 +419,11 @@
                 ours (fn [as?] (binding [je/*as-j2g* as? je/*regions* (:methods unit)]
                                  (emitted #(case (:name mm) "<init>" (je/ctor n mm r (:lambdas unit)) "<clinit>" [[] (je/clinit n r (:lambdas unit))]
                                              (je/method n mm r (:lambdas unit))) as?)))
-                x (theirs #{}) y (ours #{})]
+                [x y] (binding [*dump* (when-let [d (System/getenv "JAVAEMIT_DUMP")] (str/includes? (str n "." key) d))] [(theirs #{}) (ours #{})])]
             (if-let [e (:error x)]
               (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
               ;; equal; equal but for the named orders (the fewest); else the first difference beside them
-              (let [as? (first (filter #(nil? (difference (:steps (theirs %)) (:steps (ours %)))) (for [n (range 5) x orders :when (= n (count x))] x)))
+              (let [as? (first (filter #(nil? (difference (:steps (theirs %)) (:steps (ours %)))) (for [n (range 6) x orders :when (= n (count x))] x)))
                     all (last (sort-by count orders))]
                 (cond
                   (nil? as?)

@@ -34,6 +34,8 @@
 ;; - :string-order: an operand of a concatenation is converted when it is evaluated (JDK-8273914); j2g converts the ones it moved
 ;;   to temporaries after them all
 ;; - :pattern-flag: a record pattern's arm follows its last test; j2g sets a flag there and tests it after
+;; - :direct-cast: a method reference's argument is cast to the interface's instantiated type, then to the method's; j2g casts it
+;;   to the method's alone
 ;; - :label-equals: a pattern switch's constant label is asked equals of the selector (SwitchBootstraps); j2g asks the selector
 (def ^:dynamic *as-j2g* "What of j2g's to write in place of the unit's: a set of the names above (the judge's alone)." #{})
 
@@ -680,7 +682,8 @@
     obj.new
     (if-let [cn (:class at)]
       (if (str/includes? cn "$$Lambda/")
-          (set-val! r {:new (atom {}) :serial cn :of r :left (atom (count (:fields (get (:lambdas *e*) cn)))) :t OBJ})
+          (let [n (count (:fields (get (:lambdas *e*) cn))) o {:new (atom {}) :serial cn :of r :left (atom n) :t OBJ}]
+            (if (zero? n) (serial! o) (set-val! r o)))
           ;; its implicit fields, then its constructor's call, make one C_New_ (call!)
           (set-val! r {:new (atom {}) :class (iname cn) :t (t/internal->desc (iname cn))}))
       (let [[cn _] (split-member (:member at))
@@ -793,7 +796,10 @@
       :else
       (let [mm (find-method* ow nm desc)
             static? (= disp :static)
-            in (if (and (:label-equals *as-j2g*) (= ["java/lang/Object" "equals"] [ow nm]) (:label (val-of (first in)))) (reverse in) in)
+            in (if (and (:label-equals *as-j2g*) (= ["java/lang/Object" "equals"] [ow nm]) (:label (val-of (first in))))
+                 ;; the selector, not null here
+                 (do (set-val! (second in) (assoc (val-of (second in)) :nn true)) (reverse in))
+                 in)
             kind (if (and (= disp :special) mm (m/private? mm)) (if (env/interface? ow) :interface :virtual) disp)
             tv (when-not static? (val-of (first in)))
             od (t/internal->desc ow)
@@ -1088,7 +1094,7 @@
                  (c/with-block
                    (fn []
                      (doseq [[v s sp p] (map vector (take-last (count ps) (:args b)) syms ps (:params l))]
-                       (set-val! v (if (= sp p) {:x s :t p} (temp! {:x (conv s sp p) :t p}))))
+                       (set-val! v (if (or (= sp p) (and (nil? (:body l)) (:direct-cast *as-j2g*))) {:x s :t sp} (temp! {:x (conv s sp p) :t p}))))
                      ;; the value returned converted from the lambda's type to its interface's
                      (let [ops (:ops b) o (last ops)]
                        (if (and (= 'core.return (:op o)) (seq (:in o)) (not= "V" (get (:types *e*) (first (:in o)))))
