@@ -55,18 +55,23 @@ func openTrio(path string, coreC bool) (*trio, error) {
 	}
 	t := &trio{duo: d, t: corebound.NewTrio(w)}
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
-	t.ag = rt.NewAgent()
-	t.ag.M.DepthLimit = 40000
-	t.ag.M.StepLimit = 1 << 40
-	r := rt.NewRealm(t.ag)
-	t.ag.Realm = r
-	t.js = coreworlds.NewJS("js", t.ag, r)
+	t.newJS()
 	var j corebound.Managed = t.js
 	if os.Getenv("CORE_BOUND_CONTROL") == "swap-args" {
 		j = swappedJS{t.js}
 	}
 	d.j = t.t.Join(d.s, d.o, j)
 	return t, nil
+}
+
+// newJS is the JavaScript world on an agent of its own.
+func (t *trio) newJS() {
+	t.ag = rt.NewAgent()
+	t.ag.M.DepthLimit = 40000
+	t.ag.M.StepLimit = 1 << 40
+	r := rt.NewRealm(t.ag)
+	t.ag.Realm = r
+	t.js = coreworlds.NewJS("js", t.ag, r)
 }
 
 // initJS runs the JavaScript side's script, which defines functions only: its lowered unit (trio.core's) attached to jsi's
@@ -204,12 +209,12 @@ func runTrio(path, mode, facts string, controls bool) int {
 		if refused == "" {
 			refused = "none"
 		}
-		os.WriteFile(facts, []byte(fmt.Sprintf("mode %s\nc %s\nscheme %s\nocaml %s\njs %s\nfallbacks %d\nsi-forms %d\nsi-compiles %d\njs-machine %d\nrefused %s\nhandles-live %d\nlocks-held %v\n",
+		os.WriteFile(facts, []byte(fmt.Sprintf("mode %s\nc %s\nscheme %s\nocaml %s\njs %s\nfallbacks %d\nsi-forms %d\nsi-compiles %d\njs-machine %d\nrefused %s\nhandles-live %d\nin-flight %d\nlocks-held %v\n",
 			mode, of(d.coreC, "the flat unit on CR3's evaluator", "ci's node program"),
 			of(coreScheme, "the lowered unit on CR7's evaluator", "si's evaluator"),
 			of(d.coreOCaml, "the lowered unit on CR11's evaluator", "oi's compiler"),
 			of(t.coreJS, "the lowered unit on corejs's evaluator", "jsi's machine"),
-			fb, d.siForms, scm.Compiles-compiles0, ac.Static+ac.Dynamic, refused, d.b.Live(""), d.b.Held())), 0o644)
+			fb, d.siForms, scm.Compiles-compiles0, ac.Static+ac.Dynamic, refused, d.b.Live(""), d.b.InFlight(), d.b.Held())), 0o644)
 	}
 	if controls && !t.controls() {
 		return 1
@@ -224,6 +229,11 @@ func dumpTrio(path, scmOut, jsOut string) bool {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return false
 	}
+	return t.dump(scmOut, jsOut)
+}
+
+// dump writes the program's Scheme side's dump and its JavaScript side's IR.
+func (t *trio) dump(scmOut, jsOut string) bool {
 	if !writeDump(t.text, t.root, scmOut) {
 		return false
 	}
