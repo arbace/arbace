@@ -4369,7 +4369,14 @@ program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its
 `arbace.kernel.c2r.idiom` (`arbace/kernel/c2r/idiom.ae`) counts §15.6's measures on Rust forms alone (doc/rust/SPEC.md): c2r's
 (translate-program's or translate-pair's `:forms`) or any file repr/rust's native reader reads (`-main files`). It prints
 nothing and changes no c2r printing. The definitions below are the namespace's; three functions counted by hand by them are
-`test/core/k2/idiom/hand.rs` with `hand.edn`, the lint's cases `lint.rs` with `lint.edn`.
+`test/core/k2/idiom/hand.rs` with `hand.edn`, the lint's cases `lint.rs` with `lint.edn`, and §15.6.3 lists the rest.
+
+**The reader's path** (review F1, F1b). repr/rust's converter gives a literal, a keyword (a field's name) or a string (an
+ABI's `"C"`) as its literal record (`arbace.repr.rust.syntax.Lit`, the value with its line); the reader's forms pass once
+through `plain`, which makes each record its value everywhere in the tree, as c2r's own forms and the text round trip give
+them, and a record left anywhere fails the read by its class's name (`records-left`). Every rule below then reads one kind of
+form. The verb counts each program on both paths, c2r's forms and their printed text read back, and the two must agree
+(§15.6.3).
 
 **A function** is an `fn` item with a body, at any depth of `mod`s (an `impl`'s too), named by its module path (`tu/f`,
 `c2r_rt/sdiv_i32`); a foreign function (an extern block's) is no function, only a callee. It is unsafe when `unsafe` stands
@@ -4394,13 +4401,16 @@ block: edition 2024's `unsafe_op_in_unsafe_fn`, so the share counts operations, 
 share** is operations inside unsafe over operations, and unsafe fns over functions.
 
 **An unsafe operation** (Rust's E0133 kinds, read off the forms): a deref `(* e)` of a raw-typed e, except one standing directly
-under `&raw const` or `&raw mut` (`&raw const *p`); a use of a `static mut`'s name (read or written, a member's too) except
-the name itself directly under `&raw const` or `&raw mut` (`&raw const S`; `&raw const S.f` is one); a call of a function declared `unsafe fn` in the file or of a foreign
-function (not `safe fn`); a call of core's `ptr::read write copy copy_nonoverlapping write_bytes read_volatile
+under `&raw const` or `&raw mut` (`&raw const *p`); a use of a `static mut`'s name, or of an extern block's static (rustc's
+"use of extern static"), read or written, a member's too, except the name itself directly under `&raw const` or `&raw mut`
+(`&raw const S`, `&raw const EXT`; `&raw const S.f` and `&raw const SA[1]` are one); `core::ptr::addr_of!(P)` and
+`addr_of_mut!(P)` are `&raw const P` and `&raw mut P`; a call of a function declared `unsafe fn` in the file (an `impl`'s
+method too, by its name) or of a foreign function (not `safe fn`); a call of core's `ptr::read write copy copy_nonoverlapping write_bytes read_volatile
 write_volatile read_unaligned write_unaligned swap replace drop_in_place`, `mem::transmute zeroed`,
 `hint::unreachable_unchecked`; a method `read write read_unaligned write_unaligned read_volatile write_volatile add sub
 offset byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to copy_from_nonoverlapping
-copy_to_nonoverlapping write_bytes replace drop_in_place` on a raw-typed receiver; a read of a member of a union-typed value
+copy_to_nonoverlapping write_bytes replace drop_in_place swap` on a raw-typed receiver (`swap` on any other receiver is the
+atomics', safe); `next_arg` on any receiver (`VaList`'s, rustc's E0133); a read of a member of a union-typed value
 (a plain `=`'s write to the member, or to a place under it reached by fields alone, and `&raw` of the member itself are none; `&raw` of a place under it, by a field or an index,
 reads it; with an
 index anywhere between the member and the write, and under a compound assignment, the member is read); `asm!`. **Under `&raw`, as the pinned rustc 1.99.1 (58cf8f9c3,
@@ -4416,13 +4426,22 @@ between is E0133, access to union field (`u.b[1] = 7`, `u.b[i] = 7`, `w.u.s.p[i]
 rustc answered** (main's run of `raw.rs`, 2026-12-22): only the member itself is clean (`&raw mut u.i`); any projection under
 it is E0133, access to union field, a field as an index (`&raw mut u.b[1]`, `&raw mut u.b[i]`, `&raw mut u.s.f`,
 `&raw mut u.s.p[i]`), unlike a plain `=`. Each is a row of
-`test/core/k2/idiom/lint.rs` with rustc's answer beside it. **Of unknown safety**: a call whose callee is none of the file's functions, no
+`test/core/k2/idiom/lint.rs` with rustc's answer beside it. A union's member is found through a reference too (`u: &mut U`:
+the record looked up through `&` and `&mut`, review F5), as rustc's own probes `rustc-raw.rs`, `rustc-more.rs` and
+`rustc-union-index-write.rs` show, copied unchanged with its answers beside them. **The review's questions, as the same rustc
+answered** (main's run, 2026-12-22, of `idiom-q.rs`, `idiom-q-bare.rs` and `idiom-q-refs.rs`, copied unchanged as
+`rustc-q.rs`, `rustc-q-bare.rs`, `rustc-q-refs.rs` with rustc's answers in their `.edn`): `VaList`'s `next_arg` is unsafe and a
+method of the file's own `impl` safe by its signature (Q2); `&raw const *s.p` clean, `&raw const *(*q).h` E0133 (Q3);
+`addr_of!(S)` and `addr_of_mut!(S)` clean, `addr_of!((*p).f)` E0133 (Q4); a non-mut extern static's use E0133, `&raw const
+EXT` clean, a `safe fn` clean, `labs` unsafe (Q5); a union member's method (`u.a.wrapping_add(1)`, `u.b.len()`) E0133 (Q6);
+`*p += 1` and `u.a += 1` unsafe (Q7); `&raw const SA[1]`, `&raw mut SA[i]` E0133 (Q8); `p.swap(q)` and `p.add(1)` on a raw
+pointer E0133 (Q9). **Of unknown safety**: a call whose callee is none of the file's functions, no
 foreign function and none of core's paths named above or `ptr::null_mut null`, `mem::size_of align_of swap`,
 `sync::atomic::fence compiler_fence`, `hint::black_box` (a function pointer's call: c2r's `Some(g) => unsafe { g(..) }`); a
 deref of an untyped operand; a method outside the safe set (the `wrapping_*`, `rotate_*`, `swap_bytes`, `reverse_bits`,
 `clone`, `abs`, `wrapping_offset`, `wrapping_byte_add/sub`, `is_null`, `addr`, `cast cast_mut cast_const`, the bit counts,
 the atomics' `load store fetch_* swap compare_exchange`, `to_bits from_bits`) on a receiver that is no primitive (untyped, or
-of a type the file does not say, as c2r's `VaList` and its `next_arg`; fixture `uu_method`, Option's `unwrap_unchecked`). A
+of a type the file does not say and no method of the file's own `impl`; fixture `uu_method`, Option's `unwrap_unchecked`). A
 primitive's method (an integer's, a float's, `bool`'s, `char`'s) is safe, but for the unchecked ones (`unchecked_*`,
 `*_unchecked`), unsafe operations (fixtures `prim_unchecked`, `prim_safe`). An unsafe operation in no unsafe block is
 **bare** (in an unsafe fn: rustc's `unsafe_op_in_unsafe_fn`; in a safe one: E0133).
@@ -4435,9 +4454,16 @@ and `union` items); `(:lit v T)` T; `true`, `false` bool; `(as e T)` T; `(&raw m
 operand's (a shift its left's); unary `-` and `!` the operand's; an assignment `()`; `(:index a i)` a's element; a call the
 callee's return type (the file's functions and foreign functions; `ptr::null_mut::<T>()` `(*mut T)`, `null` `(*const T)`,
 `mem::size_of` and `align_of` usize); a method of the same-type set above the receiver's, `read*` its pointee, `write*` `()`;
-a block's its tail's. Unsuffixed literals are untyped (Rust infers them). **Raw** is `(*mut T)` or `(*const T)`.
+a block's its tail's; a function without `-> T` returns `()`, so its call is typed `()` (review F6); `add sub offset byte_add
+byte_sub byte_offset` on a raw receiver the receiver's type (`*p.add(1)` a raw pointer's deref, rustc's q9); a method of the
+file's own `impl` its return type. A match arm's and a `for`'s pattern names are bound untyped for the arm or the body (they
+shadow an outer name: `Some(x) => x as i64`, review F9). Unsuffixed literals are untyped (Rust infers them). An unsuffixed
+negative literal (`-1`, `-0.5`) is one literal atom on both paths (repr/rust's reader and c2r fold it), no operation; `-1i32`
+is the negation of the literal `1i32`, one operation typed i32, as `-x` is (review F7; `text.rs`'s `neg_lit`, `neg_suffixed`).
+**Raw** is `(*mut T)` or `(*const T)`.
 
-**The raw-pointer share**: operations of a raw type over operations; parameters, locals (a `let` binding a name, `x` or
+**The raw-pointer share**: operations of a raw type over operations; parameters (a C-variadic definition's `c2r_va: ...` one,
+of no raw type, review F12), locals (a `let` binding a name, `x` or
 `(mut x)`; patterns of `match` and `for` not) and statics (every `static` item, an extern block's too) of a raw type over all.
 
 **Statics, labels, dispatch**: `static mut`s over statics; `as` casts; labelled blocks `(do 'L ...)` and loops (`loop`, `while`,
@@ -4461,14 +4487,19 @@ some mains). Decided V, shown U: c2r takes `&raw mut` of its own temporaries or 
 
 **The lint** (§15.6's census of six rules, recorded beside clippy's counts and never claimed equal to them), each a finding
 with its form:
-1. **unused-unsafe** (rustc's `unused_unsafe`): an `unsafe` block holding no unsafe operation and none of unknown safety (an
-   operation of an inner block counts for every block around it);
+1. **unused-unsafe** (rustc's `unused_unsafe`, as rustc 1.99.1's unsafety check builds it, review F8 and Q1): an unsafe
+   operation, or one of unknown safety, credits its innermost `unsafe` block alone. A block no operation credits is a finding,
+   and the used blocks within it are passed to its parent; a used block makes each used block within it a finding ("nested
+   under this `unsafe` block") and is itself one of its parent's. So `unsafe { let a = *p; a + unsafe { g() } }` finds the
+   inner block, `unsafe { unsafe { g() } }` the outer (`rustc-q.rs`'s q1 rows; `shapes.rs`'s `nested_two`);
 2. **same-cast** (clippy's `unnecessary_cast`): `(as e T)` whose operand's type is T (an unsuffixed literal untyped, never);
 3. **unused-label** (rustc's `unused_labels`): a labelled block or loop whose label no `break` or `continue` inside it names;
-4. **zero-ptr** (clippy's `zero_ptr`): `(as 0 T)` or `(as (:lit 0 X) T)`, T raw;
+4. **zero-ptr** (clippy's `zero_ptr`): `(as 0 T)` or `(as (:lit 0 X) T)`, in parentheses too (`(0) as *mut T`), T raw;
 5. **needless-return** (clippy's `needless_return`): a `return` in the body's tail position: its last form (through a
    `(:semi ...)`), through unlabelled blocks, unsafe blocks, `if`'s branches and `match`'s arms;
-6. **static-mut-ref** (rustc's `static_mut_refs`): `(& p)` or `(&mut p)` whose place stands on a `static mut`.
+6. **static-mut-ref** (rustc's `static_mut_refs`, as rustc 1.99.1 answered `rustc-q-refs.rs`): `(& p)` or `(&mut p)` whose
+   place stands on a `static mut` by fields alone (`&S`, `&SP.f`, `&(S)`; `&SA[1]`, an index, none), and a method call whose
+   receiver is such a place of a type no primitive and no raw pointer (the autoref: `SA.len()`, `SA.iter()`).
 
 #### 15.6.3 The fixtures, the verb and the record (k2-idiom-1222)
 
@@ -4479,23 +4510,50 @@ finding), and one holding only `&raw const S`, `&raw mut S`, `&raw const *p`, a 
 (each empty: a finding); the writes under a union member (`ui_index`, `ui_var_index`, `ui_nested`, `ui_compound`, `ui_raw`
 no finding, `ui_field`, `ui_direct` a finding); `&raw mut` under a union member (`raw_u_index`, `raw_u_var_index`,
 `raw_u_field`, `raw_u_nested_index`: each an unsafe operation, no finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
-one (no finding), and one holding only a primitive's safe one (a finding). The
-verb counts them first; every count must agree, and each of sixteen mutants (`*fault*`: a chain counted once, an unsafe fn's
-body counted inside unsafe, the receiver's type not carried through `wrapping_add`, a typed receiver's method taken as
-safe, and one a rule: a static mut's use not
-an unsafe operation, a union's member read none, an index under a written union member no read, a projection under `&raw`'s union member no read, `asm!` none, a deref directly under `&raw` unsafe, a static's field under
-`&raw` safe, a cast's type compared by its head alone, `continue` no use of a label, any literal a zero pointer, any
-return needless, `&raw mut S` a reference) must fail a row.
+one (no finding), and one holding only a primitive's safe one (a finding). rustc's own probes, copied unchanged with rustc 1.99.1's answers
+beside them (§15.6.1): `rustc-raw.rs`, `rustc-more.rs`, `rustc-union-index-write.rs` (through `u: &mut U`), `rustc-q.rs`,
+`rustc-q-bare.rs` (the same operations in a block and in none), `rustc-q-refs.rs` (static_mut_refs). The review's hand counts
+`rv-mine.rs` and `rv-mine2.rs`, copied unchanged, the round's rulings applied and named. `text.rs`: rows read from text
+(an `extern "C" fn`, `bool`'s same-cast, field names, `p as *mut [u8; 8]`, a function pointer's cast, `(0) as *mut T`, a unit
+call, a variadic parameter, `-1` and `-1i32`, two shadowing patterns). `shapes.rs`: a shape each for the review's F4 (a bare
+operation, rung U, c2r's `(&raw mut S).write((&raw const S).read()..)`, a match arm's and an unsafe block's tail return,
+`&mut S`, a `safe fn` callee, a raw static, a labelled `loop { match }` with no `continue`, an untyped and a typed cast, two
+used blocks in an empty one). The verb counts them first; every count must agree (426), the reader's check must name a
+planted record, and each of 41 mutants (`*fault*`) must fail a row:
+- the first rounds' sixteen: a chain counted once, an unsafe fn's body counted inside unsafe, the receiver's type not carried
+  through `wrapping_add`, a typed receiver's method taken as safe, a static mut's use not an unsafe operation, a union's
+  member read none, an index under a written union member no read, a projection under `&raw`'s union member no read, `asm!`
+  none, a deref directly under `&raw` unsafe, a static's field under `&raw` safe, a cast's type compared by its head alone,
+  `continue` no use of a label, any literal a zero pointer, any return needless, `&raw mut S` a reference;
+- the review's twelve, by their names (mu1-mu12, `.tmp/rv-idm/mut/`): no operation bare, no own address, a cast typed as its
+  operand, a raw pointer's `read` and `write` safe, any labelled `loop { match }` a dispatch, a match's arms never a tail, no
+  raw static, nothing untyped, a `safe fn` unsafe, static-mut-ref on `&` alone, every enclosing block credited (mu11's
+  inverse: its innermost credit is now the rule), a tail through `unsafe` never;
+- this round's thirteen: no plain pass, no reference peeled, a unit call untyped, no variadic parameter, `addr_of!` a value,
+  an extern static safe, a raw `swap` safe, `add` untyped, `next_arg` unknown, the own `impl`'s methods unknown,
+  static-mut-ref through an index, no autoref finding, the patterns' names unbound.
 
-**The verb and its record** (IDM-D1). `bin/core-kernel c2r-idiom [--record] [--only LIST] [--jobs N]` (`bin/lib/core/c2r-idiom`):
+**The verb and its record** (IDM-D1). `bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]`
+(`bin/lib/core/c2r-idiom`):
 the fixtures, then c2r's own fixtures (`test/core/kernel/c2r-*.c` but the `.main.c` harnesses, each pair as c2r-sample takes
 it: c2r-sample's fixtures and four more, abort-plain, controls, tu-dupdef, tu-weak) and cgo-sample.txt's programs (c2r-sample's
 corpus part), each read, raised and translated by c2r's translate-program or translate-pair (no rust-front, no run: c2r's
-first stage only) and counted. Rows: `$work/c2r-idiom/fns.tsv` a function, `programs.tsv` a program; the record
-`test/core/kernel/c2r-idiom.edn` a program a line with its corpus's and the total's sums. Against the record (IDM-D4): a
-program whose operations inside unsafe, bare unsafe operations, unsafe fns, raw-pointer items (operations, parameters,
-locals, statics), static muts or lint findings rose **fails** (more unsafe than recorded); one that fell, or whose other
-counts changed, or a program new or gone, prints its difference and **asks for a new record** (`--record`), not failing.
+first stage only) and counted twice: on c2r's forms, and on their text (c2r's printer, `$work/c2r-idiom/rs/`) read back by
+repr/rust's reader through `plain`; a function's count differing between the two, or a record left in c2r's forms, makes the
+program an **error** by name (its control: a count planted on one side is named). Rows: `$work/c2r-idiom/fns.tsv` a
+function, `programs.tsv` a program; the record `test/core/kernel/c2r-idiom.edn` a program a line with its corpus's and the
+total's sums. Against the record (IDM-D4, main's rulings 2026-12-22 on the review's F2 and F3): each count of a program is
+judged on its own, and a rise of any of operations inside unsafe, unsafe operations, bare ones, unsafe blocks, unsafe fns,
+raw-pointer operations, parameters, locals and statics (each part), static muts, or any one lint rule's findings **fails**
+(more unsafe than recorded); sums are only printed. A program whose state leaves `ok`, an error, or a recorded program
+missing from the run **fails by name**, and `--record` refuses to write while one does unless each is named (`--accept
+ID`). A program whose counts fell, or whose other counts changed, or a program new, prints its difference and **asks for a
+new record** (`--record`), not failing. `--record` writes nothing when the fixtures or the judge's controls fail (F11). A
+slice that raises a count on purpose makes the record again in its own commit and says why. `--only LIST` judges its
+programs alone against the record and says so; with `--record` it writes their lines alone, the record's others kept and
+its sums made again, so a slice that moves only its own programs remakes only their lines. The judge's controls, each a record planted against the
+run: one operation inside unsafe fewer fails, one more asks; a raw part risen under the same sum fails; a lint rule risen
+under the same total fails; ok to error, ok to not-yet, a program missing each fail by name; a part of one program passes.
 
 **Measured** (the record's run, 2026-12-22, c2r at main 6d4f5aed2): 147 programs, 111 translated; 975 functions (413
 c2r's helpers); shown rungs S/V/U/D 114/359/79/10, decided S/V/U/D/C/refused/not yet 131/413/81/10/23/67/5; 19,268
@@ -4541,6 +4599,21 @@ record of them would need cgo-sample's gc builds, the main host's.)
 - **IDM-D6, helpers.** (a) Counted among functions, operations and every share (they are the crate's Rust), the rungs of the
   forms over C's functions alone; (b) left out of every count (the shares C's functions' alone). *Recommended and taken: (a)*,
   the helpers' count printed beside.
+
+**The review's LOW findings** (rv-k2-idiom, 2026-12-22), each built or named:
+- **F8, nesting** (built): unused-unsafe credits the innermost block, rustc's rule (§15.6.2, rustc's q1 answers). c2r prints no
+  nested `unsafe` blocks today (none in the record's texts), so the record is the same under either rule; the rule matters for
+  a file read from text.
+- **F9, the shapes where idiom and rustc or clippy could disagree** (built, each a row): a raw pointer's `swap` (Q9), a
+  non-mut extern static's use (Q5), `addr_of!` (Q4), the own `impl`'s methods (Q2), the autoref of a static mut (refs),
+  `(0) as *mut T`, a pattern shadowing a typed name, `add`/`sub`/`offset` typed as their raw receiver (q9's `p.add(1)`).
+  Left: a static's name in a pattern (`Some(S) =>`) is rustc's E0530, no program, not modelled.
+- **F12, the variadic parameter** (built): `c2r_va: ...` is a parameter, of no raw type (§15.6.1).
+- **F13, records by bare name** (named, not built): the file's structs and unions are found by their name without the
+  module, so two of one name in two modules would share one record. In the record's 111 texts no struct or union with
+  fields stands in a module and no name is printed twice in one file (c2r prints them at the crate root; c2r_rt's tuple
+  struct `Align64` the one record in a module), so the fix (a module path at every field lookup) waits for a unit that
+  needs it.
 
 **Not now** (K2-Q10 (a)'s oracle part): rustfmt's and clippy's pins need a download; the apks and the command are in the
 slice's report for the main host to fetch by hand (`tools/rsdump/rustc-apks.sha256`, beside rustc's).

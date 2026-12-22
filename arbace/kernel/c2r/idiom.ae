@@ -880,6 +880,15 @@
                          [(str/join "," (for [[k v] (:lint r) :when (pos? (long v))] (str (name k) "=" v)))
                           (str/join "; " (map (fn [[k w]] (str (name k) " " (clip w))) (:findings r)))])))
 
+(defn sums
+  "The record's sums of programs (ID -> counts): {:corpora {CORPUS counts} :total counts}, each with its programs and those
+  translated."
+  [programs]
+  (let [strip (fn [c] (dissoc c :corpus :state))
+        corpora (reduce (fn [m [_ c]] (update m (:corpus c) #(add-counts (or % {}) (assoc (strip c) :programs 1 :translated (if (= "ok" (:state c)) 1 0)))))
+                        (sorted-map) programs)]
+    {:corpora corpora :total (reduce add-counts {} (vals corpora))}))
+
 (defn two-path-diffs
   "c2r's forms' counts (a) against its printed text's read back (b): a line a difference (a function only in one, a count of
   a function, the statics), none when the two paths agree (review F1's two-path row). The findings' text is not compared."
@@ -939,10 +948,7 @@
                                       (if counts
                                         (program-counts counts reached rungs why)
                                         (when reached (select-keys (program-counts {:fns []} reached rungs why) [:rungs]))))]))
-          strip (fn [c] (dissoc c :corpus :state))
-          corpora (reduce (fn [m [_ c]] (update m (:corpus c) #(add-counts (or % {}) (assoc (strip c) :programs 1 :translated (if (= "ok" (:state c)) 1 0)))))
-                          (sorted-map) programs)
-          total (reduce add-counts {} (vals corpora))]
+          {:keys [corpora total]} (sums programs)]
       (spit (str out "/fns.tsv")
             (str "ID\tFN\tKIND\tC2R\tFORMS\tOPS\tIN-UNSAFE\tUNSAFE-OPS\tBARE\tRAW-OPS\tUNTYPED\tPARAMS\tRAW-PARAMS\tLOCALS\tRAW-LOCALS\tCASTS\tLABELS\tGOTO-BLOCKS\tGOTO-LOOPS\tDISPATCH\tLINT\tFINDINGS\n"
                  (apply str (for [{:keys [id counts reached rungs]} rs :when counts
@@ -1006,13 +1012,19 @@
             refused (remove accept hard)
             ;; F11: no record from a run whose fixtures or controls fail, or with a program failing by name not accepted
             why-not (cond (not record?) nil
-                          part "an --only run"
+                          (and part (nil? rec)) "no record to write an --only run's programs into"
                           (not fx) "the fixtures fail"
                           (not jc) "the judge's controls fail"
                           (seq refused) (str "program(s) failing by name: " (str/join " " refused) " (--accept ID each, if meant)"))]
         (doseq [l lines] (println l))
         (if (and record? (not why-not))
-          (do (spit recf text) (println "   wrote" recf))
+          (if part
+            ;; a part's programs written alone: their lines replaced (or added), every other line as recorded, the sums again
+            (let [ps (into (sorted-map) (merge (:programs rec) programs))]
+              (spit recf (record-text (assoc (sums ps) :programs ps)))
+              (println (format "   wrote %s: the %d program(s) of --only %s, the record's %d other(s) kept" recf (count programs) part
+                               (count (remove (set (keys programs)) (keys (:programs rec)))))))
+            (do (spit recf text) (println "   wrote" recf)))
           (when why-not (println "   FAIL --record refused:" why-not)))
         (println (format "core.kernel c2r-idiom: %d programs, %d translated; fixtures %s; the judge's controls %s; record %s"
                          (count programs) (long (:translated total 0)) (if fx "ok" "FAIL") (if jc "ok" "FAIL")
