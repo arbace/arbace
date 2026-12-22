@@ -13,7 +13,11 @@
    -march=rv64gc -mabi=lp64d -S) to the same bits; the x87 rows are confirmed by gcc 15.2's run on x86-64 (bin/ci
    record-ref --corpus ci-run --only, the main host). Not tested: a signaling NaN converted to or from _Float16, at run
    time or folded, which gcc quiets (real.cc's real_convert 2849-2853, soft-fp's __truncdfhf2 and __extendhfdf2) and ci
-   keeps signaling, as it does for float since queue 522. Checks itself against those bits; a difference returns 1. Its
+   keeps signaling, as it does for float since queue 522. Checks itself against those bits; a difference returns 1.
+   After-tag 451 (gcc 15.2's run on x86-64, main 2026-12-22T07:49Z, the queue's data/ciself/answers-amd64.txt): the row
+   h 7d01 + h 7e02, two NaN operands, gives 7e02 at -O0 and 7f01 at -O2: which operand's NaN survives follows the order gcc gives
+   the operands, and C leaves it open, so the row takes either operand's NaN quieted (7f01 or 7e02) and
+   still refuses any other bits, the default NaN 7e00 among them. ci's 7f01 is the first operand's, as its output shows. Its
    output:
      nansf16("")                7d00
      nanf16("")                 7e00
@@ -90,6 +94,14 @@ static void h(const char *what, _Float16 v, unsigned want) {
   memcpy(&u, &v, 2);
   printf("%-26s %04x\n", what, u);
   if (u != want) bad = 1;
+}
+
+/* either of two bits: a result whose NaN operand gcc's order chooses (after-tag 451) */
+static void h2(const char *what, _Float16 v, unsigned want, unsigned alt) {
+  unsigned short u;
+  memcpy(&u, &v, 2);
+  printf("%-26s %04x\n", what, u);
+  if (u != want && u != alt) bad = 1;
 }
 
 /* long double: x87's sign and exponent (16 bits), then its 64-bit significand */
@@ -175,7 +187,7 @@ int main(void) {
   h("1 + h 7d01", (_Float16)1 + hb(0x7d01), 0x7f01);
   h("h fd01 * 2", hb(0xfd01) * (_Float16)2, 0xff01);
   h("h 7e05 - 1", hb(0x7e05) - (_Float16)1, 0x7e05);
-  h("h 7d01 + h 7e02", hb(0x7d01) + hb(0x7e02), 0x7f01);
+  h2("h 7d01 + h 7e02", hb(0x7d01) + hb(0x7e02), 0x7f01, 0x7e02);
   h("h 7d01 / h 7d02", hb(0x7d01) / hb(0x7d02), 0x7f01);
   l("ldexpl(1,-16382)", ldexpl(one, -16382 + e0), 0x0001, 0x8000000000000000ul);
   l("ldexpl(1-2^-63,-16382)", ldexpl(0x1.fffffffffffffffcp-1L + z, -16382 + e0), 0x0000, 0x7ffffffffffffffful);

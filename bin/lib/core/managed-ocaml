@@ -8,6 +8,7 @@
 #                                                       MO_MUTANT=NAME the same in the files' units, not the library's
 #   managed-ocaml lib                                   the library's packages alone
 #   managed-ocaml census                                each unit of the library: compiled, or refused by name (nothing built)
+#   managed-ocaml gen | check                           the evaluator's list of attributes (go/arbace/coreocaml/attrs.ae) written, or judged
 #   managed-ocaml sample                                the fixtures against their recorded outputs, the mutants of §32.12 each found
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -15,6 +16,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/host.bash"
 . "$root/bin/lib/core/ocaml-run"
+. "$root/bin/lib/core/ns-closure"
 mow=$root/.tmp/core-mcocaml oi=${OI_DIR:-$root/.tmp/oi}; mod=$mow/mod
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 mo_tool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
@@ -47,10 +49,14 @@ mo_print() {
 
 # mo_lib: the library's units lowered (bin/lib/core/ocaml-run's ocaml_lib) and compiled, once for their text and the compiler
 mo_lib() {
-  local w=$mow/lib k
+  local w=$mow/lib k exe
   mkdir -p "$w"; ocaml_lib "$w" || exit 1
   awk -F'\t' '$2 == "-"' "$w/lib.list" | grep . && mo_die "units of the library the lowering refuses"
-  k=$(mo_key arbace/kernel/managedc.ae arbace/kernel/managedc arbace/kernel/control.ae .tmp/core-ocaml/lib/key)${MANAGEDC_MUTANT:-}
+  # what the compiler and the printer load, the tables they read, the lowered units (the review's K1)
+  exe=$(arbace_host_exe); mkdir -p "$w"
+  ns_closure_files "$exe" "$root" arbace.kernel.managedc.ocaml arbace.build.go > "$w/closure" || mo_die "no closure of the compiler"
+  printf '%s\n' test/core/{flat,cstruct,managed,control,cr11}.edn bin/build-go bin/repr-go .tmp/core-ocaml/lib/key >> "$w/closure"
+  k=$(ns_closure_digest "$exe" "$root" "$w/closure")${MANAGEDC_MUTANT:-}
   [ "$(cat "$w/key" 2>&1)" = "$k" ] && return 0
   rm -rf "$w/key" "$w/src" "$w/print" "$mod/mcocaml"
   cut -f1,2 "$w/lib.list" > "$w/list"
@@ -92,6 +98,7 @@ mo_program() {
   echo "built $out ($(tail -1 "$w/program.log"))"
 }
 
+case ${1:-} in gen|check) mo_tool arbace.kernel.managedc.ocaml "$1" "$root"; exit ;; esac
 [ -s "$oi/lib/order.txt" ] && [ -d "$oi/stdlib-native-build" ] || mo_die "$oi/lib missing (bin/oi stdlib)"
 case ${1:-} in
   lib) mo_runtime; mo_lib; mo_go ./mcocaml/...; echo "managed-ocaml: $(wc -l < "$mow/lib/list") units of the library compiled"; exit ;;
@@ -100,24 +107,30 @@ case ${1:-} in
   sample)
     # judged against oi's interpreter (bin/oi build) on the same dump, stdout and stderr in one text
     d=$root/test/core/kernel bad=0; mkdir -p "$mow/run"
+    mo_tool arbace.kernel.managedc.ocaml check "$root" || bad=1
     mo_tool arbace.kernel.managedc.ocaml refused "$root" "$d/managed-refused.edn" || bad=1
-    for f in ocaml_sample.ml ocaml_run_fx.ml managed_ocaml.ml; do
-      n=${f%.ml} st=0; "$0" -g -o "$mow/bin/s_$n" "$d/$f" > "$mow/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: $(tail -1 "$mow/run/$n.log")"; continue; }
+    # a unit of another library (unix's) not given as a file: refused when the program is put together
+    rm -rf "$mow/run/other"; mkdir -p "$mow/run/other/src"; printf 'Prog\tkey\tStdlib Unix\n' > "$mow/run/other/src/Prog.unit"; printf 'Stdlib\tkey\t\n' > "$mow/run/other/src/Stdlib.unit"
+    st=0; mo_tool arbace.kernel.managedc.ocaml program "$root" "$mow/run/other/src" arbace/mcocaml arbace/mcprog/x "$oi/lib/order.txt" "$mow/run/other/src" Prog > "$mow/run/other/log" 2>&1 || st=$?
+    if [ "$st" = 3 ] && grep -q "the program needs Unix" "$mow/run/other/log"; then echo "   ok   $(tail -1 "$mow/run/other/log")"; else bad=1; echo "   FAIL a unit of another library: status $st"; fi
+    for f in ocaml_sample.ml ocaml_run_fx.ml managed_ocaml.ml managed_ocaml_exits.ae; do
+      n=${f%.*} st=0; "$0" -g -o "$mow/bin/s_$n" "$d/$f" > "$mow/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: $(tail -1 "$mow/run/$n.log")"; continue; }
       u=$(echo "${n:0:1}" | tr a-z A-Z)${n:1}; (cd "$mow/work/p_s_$n" && timeout 60 "$oi/bin/oi" run "$oi/lib" "$u.ae" --) > "$mow/run/$n.oi" 2>&1 < /dev/null || true
       GOMEMLIMIT=2GiB timeout 60 "$mow/bin/s_$n" > "$mow/run/$n.out" 2>&1 < /dev/null || st=$?
       if [ "$st" = 0 ] && cmp -s "$mow/run/$n.out" "$mow/run/$n.oi"; then echo "   ok   $n compiled: oi's output"; else bad=1; echo "   FAIL $n compiled: status $st, its output not oi's"; fi
       rm -f "$mow/bin/s_$n"
     done
     # each fault in the program's own unit alone: the library's packages stay the clean compiler's (their key holds the mutant)
-    for m in plain-tail no-slot one-turn no-exit one-const; do
-      st=0; MO_MUTANT=$m "$0" -g -o "$mow/bin/s_mutant" "$d/managed_ocaml.ml" > "$mow/run/$m.log" 2>&1 || { bad=1; echo "   FAIL mutant $m: not built: $(tail -1 "$mow/run/$m.log")"; continue; }
+    for m in plain-tail no-slot late-enter slot-kept one-turn try-tail no-exit one-const; do
+      x=managed_ocaml.ml; [ $m != slot-kept ] || x=managed_ocaml_exits.ae
+      st=0; MO_MUTANT=$m "$0" -g -o "$mow/bin/s_mutant" "$d/$x" > "$mow/run/$m.log" 2>&1 || { bad=1; echo "   FAIL mutant $m: not built: $(tail -1 "$mow/run/$m.log")"; continue; }
       GOMEMLIMIT=2GiB timeout 60 "$mow/bin/s_mutant" > "$mow/run/$m.out" 2>&1 < /dev/null || st=$?
-      if [ "$st" = 0 ] && cmp -s "$mow/run/$m.out" "$mow/run/managed_ocaml.oi"; then bad=1; echo "   FAIL mutant $m not found"
-      else echo "   ok   mutant $m found: status $st, $( { diff "$mow/run/$m.out" "$mow/run/managed_ocaml.oi" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
+      if [ "$st" = 0 ] && cmp -s "$mow/run/$m.out" "$mow/run/${x%.*}.oi"; then bad=1; echo "   FAIL mutant $m not found"
+      else echo "   ok   mutant $m found: status $st, $( { diff "$mow/run/$m.out" "$mow/run/${x%.*}.oi" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
     done
     rm -f "$mow/bin/s_mutant"
     [ "$bad" = 0 ] || { echo "managed-ocaml sample: failed"; exit 1; }
-    echo "managed-ocaml sample: the refusals, 3 programs, 5 mutants"; exit ;;
+    echo "managed-ocaml sample: the refusals, 4 programs, 8 mutants"; exit ;;
 esac
 out="" debug=""
 while [ $# -gt 1 ]; do case $1 in -o) out=$2; shift 2 ;; -g) debug=--debug; shift ;; *) break ;; esac; done

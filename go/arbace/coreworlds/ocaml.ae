@@ -1,0 +1,205 @@
+;; coreworlds: OCaml's world at the boundary between managed worlds (doc/core/SPEC.md §36), over oi's machine.
+(in-ns 'go.arbace.coreworlds)
+
+(go/file "ocaml.go"
+  :imports [[fmt "fmt"] [corebound "arbace/corebound"] [oi "arbace/oi"]])
+
+(go/type OCaml "OCaml is an OCaml world: its thread is the one that called out last (the main one, or a fiber's), of its one domain
+(§36.8).\n"
+  (struct ^string name ^{:tag (* oi/Thread)} Th ^{:tag (* corebound/Join)} j))
+
+(go/func NewOCaml "NewOCaml is the OCaml world name.\n" ^{:tag (* OCaml)} [^string name] (addr (lit OCaml :name name)))
+
+(go/method Name ^string [^{:tag (* OCaml)} o] (.-name o))
+
+(go/method Ends "Ends is whether r ends the program: sys_exit, or the runtime's fatal error.\n" ^bool [^{:tag (* OCaml)} o ^any r]
+  (when [(values _ ok) (assert (* oi/ExitSignal) r)] ok
+    (return true))
+  (let [(values _ ok) (assert (* oi/FatalError) r)]
+    ok))
+
+(go/const [^string ForeignName "arbace.foreign"])
+
+(go/method raise "raise raises t in OCaml: the exception itself when OCaml raised it, else the exception the program registered as
+arbace.foreign, of (world, text, error): Callback.register_exception's way, as a C stub raises.\n"
+  [^{:tag (* OCaml)} o ^{:tag (* corebound/Thrown)} t]
+  (when (== (.-World t) (.-name o))
+    (panic (addr (lit oi/Exn :V (.-V t) :Re true))))
+  (let [(values v ok) (oi/NamedValue ForeignName)]
+    (when (not ok)
+      (panic (addr (lit corebound/Internal :Op "bound.world" :World (.-name o) :R (+ "no exception registered as " ForeignName " for: " (.Error t))))))
+    (let [c v
+          f (addr (lit foreign :t t))]
+      (when [(values b isb) (assert (* oi/Block) v)] (and isb (== (.-Tag b) 0))
+        (set! c (aget (.-F b) 0)))
+      (let [b (oi/NewBlock 0 c (oi/Str (.-World t)) (oi/Str (.-Msg t)) (addr (lit oi/Custom :Name "_foreign" :V f)))]
+        (set! (.-of f) b)
+        (oi/Raise b)))))
+
+(go/method thrown "thrown is the exception v out of OCaml as an error of the boundary's.\n"
+  ^{:tag (* corebound/Thrown)} [^{:tag (* OCaml)} o ^{:tag oi/Value} v]
+  (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (len (.-F b)) 4))
+    (when [(values c ok2) (assert (* oi/Custom) (aget (.-F b) 3))] ok2
+      (when [(values f ok3) (assert (* foreign) (.-V c))] (and ok3 (== (.-of f) (conv any b)))
+        (return (.-t f)))))
+  (addr (lit corebound/Thrown :World (.-name o) :V v :Msg (oi/FormatException v))))
+
+(go/method run "run runs f for the thread th: an error of the boundary's or of another world's is raised in OCaml; any other panic
+goes on. Another thread of OCaml's than the one that called out last (a domain's, a system thread; a fiber counts as the thread it
+runs on) is refused: the worlds it would enter have one thread (§36.8).\n"
+  [^{:tag (* OCaml)} o ^string op ^{:tag (* oi/Thread)} th ^{:tag (func [] [any])} f] :results [^any res]
+  (let [prev (.-Th o)]
+    ;; the thread checked before anything is armed (review Q3): a world with free threads must not touch o.Th from another
+    ;; thread; the trap is raised in OCaml, on the calling thread, as the boundary's
+    (when (or (== prev nil) (!= (.Root th) (.Root prev)))
+      (.raise o (corebound/TrapOf (addr (lit corebound/Trap :Op op
+                                              :Msg (fmt/Sprintf "called from another thread of %s (domain %d): the boundary has one thread" (.-name o) (.-ID (.-Dom th))))))))
+    (defer ((fn []
+              (set! (.-Th o) prev)
+              (when [r (recover)] (!= r nil)
+                (let [t (corebound/TrapOf r)]
+                  (when (== t nil)
+                    (panic r))
+                  (.raise o t))))))
+    (set! (.-Th o) th)
+    (f)))
+
+(go/method Install [^{:tag (* OCaml)} o ^{:tag (* corebound/Join)} j ^{:tag (* corebound/Import)} im]
+  (set! (.-j o) j)
+  (oi/RegisterExt (.-Name im)
+    (fn ^{:tag oi/Value} [^{:tag (* oi/Thread)} th ^{:tag (slice oi/Value)} a]
+      ;; a function of no parameters takes unit
+      (when (== (len (.-P im)) 0)
+        (set! a nil))
+      (let [r (.run o (+ "bound.import " (.-Name im)) th (fn [] :results [any] (return (.Do j im a))))]
+        (when (== (len (.-R im)) 0)
+          (return oi/Unit))
+        r))))
+
+(go/method Named "Named is the function the program registered as name (Callback.register's).\n" ^any [^{:tag (* OCaml)} o ^string op ^string name]
+  (let [(values v ok) (oi/NamedValue name)]
+    (when (not ok)
+      (corebound/Wrong op "the world %s registered no %s" (.-name o) name))
+    v))
+
+(go/method Call "Call calls the closure f for the call e: an exception it does not catch is the call's error. It runs on no effect
+handler (oi's ApplyCallback, OCaml 5's rule for a callback from C): an effect whose handler is outside the call is
+Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds another world's frames (§36.6).\n"
+  [^{:tag (* OCaml)} o ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
+  (let [th (.-Th o)]
+    (when (== th nil)
+      (corebound/Wrong "bound.world" "the world %s has not started" (.-name o)))
+    (when (== (len args) 0)
+      (set! args (lit (slice any) oi/Unit)))
+    (let [(values v ex) (oi/RunTry (fn ^{:tag oi/Value} [^{:tag (* oi/Frame)} fr] (.ApplyCallback th f args)) (addr (lit oi/Frame :Th th)))]
+      (when (!= ex nil)
+        (return nil (.thrown o (.-V ex))))
+      (return v nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(go/func refOf "refOf is the reference the closure v holds, nil for OCaml's own.\n" ^{:tag (* corebound/Ref)} [^any v]
+  (when [(values c ok) (assert (* oi/Closure) v)] (and ok (!= (.-Native c) nil) (== (len (.-Env c)) 1))
+    (when [(values r ok2) (assert (* corebound/Ref) (aget (.-Env c) 0))] ok2
+      (return r)))
+  nil)
+
+(go/method Lift ^any [^{:tag (* OCaml)} o ^string op ^{:tag (* corebound/Itype)} t ^any v]
+  (switch (.-K t)
+    (case ["int"]
+      (when [(values n ok) (assert int v)] ok
+        (return (corebound/LowerInt op (.-Text t) (conv int64 n) (.-Bits t) (.-Signed t)))))
+    (case ["bool"]
+      (when [(values n ok) (assert int v)] (and ok (or (== n 0) (== n 1)))
+        (return (== n 1))))
+    (case ["float"]
+      (when [(values f ok) (assert float64 v)] ok
+        (return f)))
+    ;; OCaml's strings are bytes: read as WTF-8 here, a lone surrogate the receiving world's matter (§20.6)
+    (case ["string"]
+      (when [(values x ok) (assert (* oi/Bytes) v)] ok
+        (return (corebound/LiftString op (.-name o) "wtf8" (.-B x)))))
+    (case ["bytes"]
+      (when [(values x ok) (assert (* oi/Bytes) v)] ok
+        (return (append (lit (slice byte)) (spread (.-B x))))))
+    ;; a cyclic list is no list (§36.2): a slow pointer at half the pace meets the fast one, as scm.ListSlice's (review F1)
+    (case ["list"]
+      (let [out (lit (slice any))
+            l v
+            slow v
+            n 0]
+        (while true
+          (when [(values z ok) (assert int l)] (and ok (== z 0))
+            (return out))
+          (let [(values b ok) (assert (* oi/Block) l)]
+            (when (or (not ok) (!= (len (.-F b)) 2))
+              (break))
+            (set! out (append out (.Lift o op (aget (.-A t) 0) (aget (.-F b) 0))))
+            (set! l (aget (.-F b) 1))
+            (set! n (+ n 1))
+            (when (== (% n 2) 0)
+              (set! slow (aget (.-F (assert (* oi/Block) slow)) 1)))
+            (when (== l slow)
+              (break))))))
+    (case ["tuple"]
+      (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (len (.-F b)) (len (.-A t))))
+        (let [out (make (slice any) (len (.-F b)))]
+          (range [i y (.-F b)]
+            (aset out i (.Lift o op (aget (.-A t) i) y)))
+          (return out))))
+    (case ["fn"]
+      (when [r (refOf v)] (!= r nil)
+        (return (.At r op t)))
+      (when [(values _ ok) (assert (* oi/Closure) v)] ok
+        (return (addr (lit corebound/Ref :Home o :F v :T t)))))
+    (case ["own" "borrow"]
+      (when [(values c ok) (assert (* oi/Custom) v)] ok
+        (when [(values h ok2) (assert corebound/Handle (.-V c))] ok2
+          (return h)))))
+  (corebound/NoValue op t (.-name o) (oi/Describe v))
+  (return nil))
+
+(go/method Lower ^any [^{:tag (* OCaml)} o ^string op ^{:tag (* corebound/Itype)} t ^any x]
+  (switch (.-K t)
+    (case ["int"]
+      (let [n (assert int64 x)]
+        (when (or (< n oi/MinInt) (> n oi/MaxInt))
+          (corebound/Wrong op "%d has no int of %s, whose int has 63 bits" n (.-name o)))
+        (return (oi/BoxInt (conv int n)))))
+    (case ["bool"] (return (oi/Bool (assert bool x))))
+    (case ["float"] (return x))
+    (case ["string"] (return (oi/Str (assert string x))))
+    (case ["bytes"] (return (addr (lit oi/Bytes :B (append (lit (slice byte)) (spread (assert (slice byte) x)))))))
+    (case ["list"]
+      (let [xs (assert (slice any) x)
+            out (make (slice oi/Value) (len xs))]
+        (range [i y xs]
+          (aset out i (.Lower o op (aget (.-A t) 0) y)))
+        (return (oi/List (spread out)))))
+    (case ["tuple"]
+      (let [xs (assert (slice any) x)
+            out (make (slice oi/Value) (len xs))]
+        (range [i y xs]
+          (aset out i (.Lower o op (aget (.-A t) i) y)))
+        (return (oi/Tuple (spread out)))))
+    ;; the closure's environment holds the reference: the collector sees it from the closure alone (§36.4)
+    (case ["fn"]
+      (let [r (assert (* corebound/Ref) x)]
+        (when (== (.-Home r) (conv corebound/Managed o))
+          (return (.-F r)))
+        (let [n (len (.-A t))
+              c (oi/NativeFn (max n 1)
+                  (fn ^{:tag oi/Value} [^{:tag (* oi/Thread)} th ^{:tag (slice oi/Value)} a]
+                    (when (== n 0)
+                      (set! a nil))
+                    (let [v (.run o (+ "bound.fn " (.-Text t)) th (fn [] :results [any] (return (.CallRef (.-j o) r o a))))]
+                      (when (== (len (.-R t)) 0)
+                        (return oi/Unit))
+                      v)))]
+          (set! (.-Env c) (lit (slice oi/Value) r))
+          (return c))))
+    (case ["own" "borrow"]
+      (return (addr (lit oi/Custom :Name "_handle" :V x)))))
+  (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name o))
+  (return nil))

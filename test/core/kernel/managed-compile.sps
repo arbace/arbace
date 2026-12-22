@@ -25,6 +25,16 @@
 (show (guard (c (#t (cons (condition-message c) (condition-irritants c)))) (letrec ([a (lambda () b)] [b (a)]) b)))
 ;; a variable read before and after a call that writes it (no-order)
 (let ([x 1]) (define (bump) (set! x (+ x 1)) x) (show (list x (bump) x)))
+;; two procedures of one letrec, each calling the other in tail position (known-any, slot-shift); a named let that keeps its turns' values
+(letrec ([e? (lambda (n) (if (= n 0) #t (o? (- n 1))))] [o? (lambda (n) (if (= n 0) #f (e? (- n 1))))]) (show (e? 3) (o? 3)))
+(show (map (lambda (t) (t)) (let loop ([i 0] [acc '()]) (if (= i 3) (reverse acc) (loop (+ i 1) (cons (lambda () (* i i)) acc))))))
+;; two values where one is due, from a call that waits (no-single)
+(define (two n) (if (= n 0) (values 1 2) (two (- n 1))))
+(show (guard (c (#t 'err)) (list 1 (two 1))))
+;; a wind entered again by its continuation: the before a second time
+(let ([k2 #f] [n 0])
+  (dynamic-wind (lambda () (show "in " n)) (lambda () (call/cc (lambda (k) (set! k2 k))) (set! n (+ n 1))) (lambda () (show "out " n)))
+  (when (< n 3) (k2 #f)))
 ;; 10^7 calls in tail position between two procedures: no frame waits (tail-push)
 (define (ping n) (if (= n 0) 'done (pong (- n 1))))
 (define (pong n) (if (= n 0) 'done (ping (- n 1))))

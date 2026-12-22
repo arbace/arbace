@@ -156,19 +156,31 @@
 (def ^:private attrs
   "The attributes an operation of OCaml's lowering takes here (§32.8). Those that change nothing on oi's machine are in it too: names,
   the layouts and kinds oi's values carry themselves (:shape, :kind, :params, :ret, :vk, :unbox), a store's barrier (:value, :init),
-  wrapping integers."
-  '{core.call-indirect {:apply #{:curried} :via #{:prim}} core.const #{:value :datum :char} core.fn-ref #{:prim} core.nop #{:discard}
-    dc.abort #{:raise :tag} dc.prompt {:tag #{"ocaml"} :name :any} lazy.force #{:non-thunk :reentry :tag-var}
+  wrapping integers. A set beside a name is what it may be here. The evaluator's loader reads the same names (attrs-text, MC-14)."
+  '{core.call-indirect {:apply #{:curried} :via #{:prim}} core.const #{:value :datum :char} core.fn-ref #{:prim} core.nop #{:discard} core.return #{} scf.yield #{}
+    dc.abort {:raise #{:raise :reraise :raise_notrace} :tag #{"ocaml"}} dc.prompt {:tag #{"ocaml"} :name :any}
+    lazy.force {:non-thunk #{:identity} :reentry #{:raise} :tag-var :any}
     lazy.thunk {:prim #{"makelazyblock"}} num.cmp #{:op :ty} num.conv #{:from :ty} num.float #{:op :ty}
     num.int {:op :any :ty :any :imm :any :raise :any :overflow #{"wrap"}}
-    obj.array-get #{:kind :raise :unsafe} obj.array-set #{:kind :raise :unsafe} obj.array-len #{:kind} obj.box #{:box :unbox}
-    obj.closure {:apply #{:curried} :clauses :any :params :any :ret :any} obj.eq #{:not :ocaml} obj.field #{:field}
-    obj.get #{:computed :field :float :imm} obj.is #{:immediate} obj.new #{:tag :mutable :shape} obj.send #{:kind}
-    obj.set #{:computed :field :float :init :value} obj.tag #{:ocaml}
+    obj.array-get {:kind :any :raise :any :unsafe #{true}} obj.array-set {:kind :any :raise :any :unsafe #{true}} obj.array-len #{:kind} obj.box #{:box :unbox}
+    obj.closure {:apply #{:curried} :clauses :any :params :any :ret :any} obj.eq {:not #{true} :ocaml #{true}} obj.field #{:field}
+    obj.get {:computed #{true} :field :any :float #{true} :imm #{true}} obj.is {:immediate #{true}} obj.new #{:tag :mutable :shape} obj.send #{:kind}
+    obj.set {:computed #{true} :field :any :float #{true} :init :any :value :any} obj.tag {:ocaml #{true}}
     place.cell #{:letrec :mutlet :name :rec :unassigned :vk} place.cell-get #{:var} place.cell-set #{:init}
-    scf.and #{:truth} scf.or #{:truth} scf.if #{:truth} scf.block #{:label :vars} scf.break #{:label} scf.loop #{:for :while :name}
-    scf.scope #{:let :name :vk :ifused} scf.switch #{:on :cases :consts :blocks :default :numconsts :numblocks}
+    scf.and {:truth #{:ocaml}} scf.or {:truth #{:ocaml}} scf.if {:truth #{:ocaml}} scf.block #{:label :vars} scf.break #{:label} scf.loop {:for #{:to :downto} :while #{true} :name :any}
+    scf.scope #{:let :name :vk :ifused} scf.switch {:on #{:ocaml :string} :cases :any :consts :any :blocks :any :default #{true} :numconsts :any :numblocks :any}
     unit.global-get #{:name :local} unit.global-set #{:name :local} unit.ocaml #{:meta :module :required :size}})
+
+(def attrs-file "go/arbace/coreocaml/attrs.ae")
+
+(defn- attrs-text "The attributes' names as the evaluator's loader reads them (go/arbace/coreocaml's read.ae); it judges their values itself." ^String []
+  (str ";; coreocaml: the attributes each operation takes (doc/core/SPEC.md §32.8, MC-14), generated from arbace/kernel/managedc/ocaml.ae by\n"
+       ";; `bin/core-kernel managed-compile ocaml gen`; do not edit.\n"
+       "(in-ns 'go.arbace.coreocaml) (go/file \"attrs.go\")\n\n"
+       "(go/var \"opAttrs is the attributes each operation takes; the loader refuses another.\\n\" [opAttrs (lit (map string (slice string))"
+       (apply str (for [[op as] (sort-by (comp str key) attrs)]
+                    (str "\n  [" (pr-str (str op)) " (lit (slice string)" (apply str (map #(str " " (pr-str (name %))) (sort (if (map? as) (keys as) as)))) ")]")))
+       ")])\n"))
 
 (def target
   {:name "ocaml"
@@ -295,8 +307,12 @@
                                                 (println (str nm "\t" (or why "ok"))) (if why (inc (long n)) n)))
                                             0 (lines (first args)))]
                             (if (zero? (long bad)) 0 1))
+                 "gen" (do (spit (str root "/" attrs-file) (attrs-text)) (println "wrote" attrs-file) 0)
+                 "check" (let [f (java.io.File. (str root "/" attrs-file)) ok (and (.exists f) (= (attrs-text) (slurp f)))]
+                           (println (str "   " (if ok "ok   " "FAIL ") attrs-file ": the generator's text byte for byte"))
+                           (if ok 0 1))
                  "refused" (let [defs (ctl/defs root)] (mc/refusals (first args) :ocaml (fn [u] (doall (unit-decls defs (first (filter k/op? (:forms u))) "U" [])))))
-                 (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT SRC PREFIX LIST | program ROOT SRC LIBS PATH ORDER UNITS PROG | census ROOT LIST | refused ROOT FILE") 2))
+                 (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT SRC PREFIX LIST | program ROOT SRC LIBS PATH ORDER UNITS PROG | census ROOT LIST | gen ROOT | check ROOT | refused ROOT FILE") 2))
                (catch arbace.lang.ExceptionInfo e
                  (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
     (shutdown-agents)
