@@ -14467,6 +14467,8 @@ the switch is on, so a core row whose log lacks it fails):
 | `ocaml-run-sample` (12:37:03Z-12:37:40Z) | 3 programs, 13 controls, 0 failed; speed 1.07x (oi's fibers, the default) |
 | §23.14's guard over the merge's own builds (main's a8bec7934 merged at 0aa4adfbd; its driver and ocaml_o24.ae compiled without the guard, `CORE_OCAML_EXE`, `O24_MC_EXE`; failing first, 12:47:54Z) | 2 failed: left-to-oi not refused (status 2, `Fatal error: exception Stdlib.Effect.Unhandled(Ocaml_o24.Yield(1))`: the unit's perform on oi's fibers, its handler on the core's), compiled not refused (status 0, the switch ignored); every other row as before |
 | at 45586cdcb (the guard): `ocaml-o24-sample duo` (12:48:24Z-13:01:16Z), `ocaml-run-sample` (-13:01:40Z), run-judging-test (-13:02:03Z), core-kernel-help-test | every row and control as above; left-to-oi and compiled refused by name, status 125, and each let through by the mutant `mixed` (status 2 and 0); compiled o24 without the switch ocaml_o24.out's; duo on the core's fibers and its callback control held; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-fibers-env and main's hs-aot-fn); core-kernel-help-test ok |
+| the review's round over 352fd08ef's driver (`CORE_OCAML_EXE`, failing first, 13:24:49Z) | 4 failed: unh on oi's fibers and on the core's (`Raised by primitive operation at unknown location`; the core's also without the perform's frame), bt on the core's (`Called from Backtrace_effects ... line 41` and the continuation's `line 20` gone), compiled o24 (the old program's build, without `stale`); run-judging-test over 352fd08ef's bin/lib/core (13:24:55Z): `FAIL ocaml-row-class: a guarded run gave absent`; the narrowed one-shot mutant on the old o24 program (without `stale`): equal to oi's, not found |
+| at c08e0b4fc (the round's fixes): `ocaml-o24-sample duo` (13:30:31Z-13:32:51Z), `ocaml-run-sample` (-13:33:32Z), run-judging-test (-13:34:18Z) | 0 failed: o24, fx, unh and bt equal three ways (bt the test's .reference, status 2); callstack-stop and perform-call found, one-shot found as a wrong answer (`stale ... k1 100 already resumed` changed); the earlier controls and the guard's as before; duo's core mode held, its callback control found; ocaml-run-sample 3 programs, 14 controls, 0 failed; run-judging-test ok (ocaml-row-class's two new checks among it) |
 
 The default stays oi's (CR11-O29 (a)): the switch flips when the main host's 36 effects programs (§23.9's set) run equal
 both ways, `CORE_OCAML_FIBERS=core bin/core-kernel ocaml --run --only LIST` against the record (ocaml-run's `ocaml_one`
@@ -14511,6 +14513,32 @@ is on the evaluator alone with no list, and a driver with neither list nor compi
 Judged by `ocaml-o24-sample`'s rows `left-to-oi` (o24's row, its unit left out of the list) and `compiled` (ocaml_o24.ae
 compiled by bin/lib/core/managed-ocaml, its run without the switch ocaml_o24.out's first), each refused by name, and each let
 through by the mutant `CORE_OCAML_FX_CONTROL=mixed` (fibersAlone off); both failing first on the merge's own builds (below).
+
+*The non-author review's round (at 352fd08ef: equal on every semantic probe; four findings).*
+- **F1, `Printexc.get_callstack` in a core fiber:** oi's caml_get_current_callstack (go/arbace/oi/ext_sys.ae) followed only oi's
+  fibers' parents; it now follows a core fiber's thread to the thread that ran it last (`Thread.Twin`'s `TwinParent`, `oi.Root`'s
+  chain).
+- **F2, a continuation's callstack at its perform:** only runstack, resume and reperform are applied as oi's compiler applies
+  them (`effectCall`, oi.EffectFn's three); perform and the four externals are primitives (`leafOp`, leafWith over an
+  implementation given: fx.ae's `fxOp` in place of oi's PrimOp), their event's slot in flight at the suspension, as oi's. With it,
+  an external's and an effects' primitive's event is a primitive's (load.ae's `primKind`): Effect.Unhandled raised at a perform is
+  "Raised by primitive operation at" the perform, where the evaluator, on oi's fibers too, gave "at unknown location" and the
+  perform as a caller.
+- **The judge's rows for both:** `bt`, OCaml's testsuite/tests/backtrace/backtrace_effects.ml from the pinned corpus typed with
+  `--debug` and run with `OCAMLRUNPARAM=b=1` (the judge's runs take a row's OCAMLRUNPARAM, every other one unset), its .reference
+  and status 2 three ways; `unh`, test/core/kernel/ocaml_o24_unhandled.ml (Unhandled at the top, through a handler, uncaught), its
+  .out. Controls `callstack-stop` (oi.TwinCallstackStop, F1's walk stopped) and `perform-call` (perform as effectCall, F2), each
+  found.
+- **F3, the flip's class of a guarded row:** ocaml-run's `ocaml_row_class` classes a run whose log begins `fibers core`, has `oi`
+  lines and no `oi UNIT` line `lib-CLASS`, "refused under CORE_OCAML_FIBERS=core before its unit loaded (status 125)" (main's
+  choice of the review's first option); run-judging-test's ocaml-row-class case holds it, and the same log without the switch's
+  line still `absent`.
+- **F4, the one-shot judge:** ocaml_o24.ml's `stale` case (the first continuation resumed again while its fiber waits at its
+  second perform: Continuation_already_resumed by the take's rule alone), and the `one-shot` control narrowed to the take (a stack
+  whose region ended still refused): found as a wrong answer, where the old control was found only as a crash.
+- **Not done:** a line when the switch is set and the run is on oi's fibers alone. coreocaml's init in a driver with no units list cannot
+  tell whether the run will take the evaluator (boundrun's duo in its core mode) or not (its composed mode, its fallback
+  controls), and a line on stderr would break duo.expect's composed mode under the switch. The judge's duo line now names its core mode alone as the core's.
 
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
