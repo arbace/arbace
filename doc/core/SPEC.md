@@ -3053,8 +3053,9 @@ complex value or its size 72 functions, a nested function 19, a VLA whose addres
     where C's rounds each product and sum to float (`arithf` in the fixture differs in its last bits), and a `complex128`
     product's sums may be fused on arm64. Go's **`/`** is not: `complex128div` scales the divisor and has rules of its own for
     infinities and NaNs. `complex128_mul` and `complex128_div` are ci's formulas, each step rounded.
-    **Where ci and gcc part.** The brief supposed Annex G's recovery in `carith`: it has none (gcc's `__muldc3` and `__divdc3`
-    turn some NaN results into infinities; `build.ae` names the difference `complex-edge`). cgo follows ci, its judge.
+    Corrected by §14.15 (CR4b-Q38): this section said that ci and gcc part only in Annex G's recovery. They parted in more: the
+    quotient's method, a real operand made complex, `++`, a constant product's rounding, the operands' order. Both have gcc's
+    bits since c-complex-1222 (doc/c/SPEC.md §11.2) and §14.15.
 31. **CR4b-Q31, a case label inside a block; a statement or declaration before the first label.** (a) A Go switch whose every
     clause is a `goto`, beside the body, each case label a Go label; the blocks the labels stand in are opened by the rule of
     CR4b-Q20 and Q21 and the declarations hoisted, as for a C goto. A switch Go can say stays as it was; (b) the body's blocks
@@ -3103,16 +3104,110 @@ a goto out of a nested function 4 (920501-7, nestfunc-5, nestfunc-6, pr24135: ci
 variable size) 3 (20040308-1, 20070919-1, align-nest); a query of no constant 2 (20041218-2, pr22061-3); an array of no length 1
 (pr22061-1), a VLA of variable elements 1 (pr22061-4), a VLA of an inner block beside a goto 1 (pr43220).
 
-**Found in `arbace/c`** (not changed: `build.ae`'s; the raiser follows C here, and the fixtures leave the first three out):
-
-- a postfix `z++` or `z--` of a complex object has the object's new value, not its old (`incdec` saves the address, not the
-  bytes);
-- `z ?: w` of a complex is refused ("GNU ?: of a non-integer");
-- a function named only in a VLA's size, `char text[strlen (s) + 1]`, is not linked ("undefined function strlen");
-- `++` and `--` add a complex 1, so an imaginary part of -0 becomes +0, where gcc steps the real part alone (cgo follows ci).
+**Found in `arbace/c`**, all four since cured: a postfix `z++` of a complex object had its new value; `z ?: w` of a complex was
+refused; a function named only in a VLA's size was not linked; `++` and `--` added a complex 1, so an imaginary -0 became +0.
 
 **Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record` (medce-1's
 `foo` leaves M: `:case-in-nested-block` 1 → 0); `bin/core-kernel cgo --jobs 4 --record`.
+
+### 14.15 As built (cr4b-last-1222, 2026-12-22): a nested function's address, the last constructs, complex arithmetic as gcc's
+
+What the review of §14.14's slice found, and what that slice left refused. The judge is gcc 15.2's own output here, where ci and cgo
+share a rule: a fixture `FILE.c` with a `FILE.gcc` beside it must print that from both (`cgo_gcc`, bin/lib/core/cgo), and C's fixtures
+of its complex arithmetic (test/c/judge/complex-*-run.c, doc/c/SPEC.md §11.2) check gcc's bits themselves.
+
+**A nested function's address** (CR4b-Q35), wrong in ci, in its AOT and in cgo alike: each kept one static chain a nested function,
+set when an address was taken, so an address taken in one activation and called after another had taken its own ran over the other's
+variables (`live (1, 0)`: gcc 21, both 11). gcc gives each activation a trampoline.
+
+- ci (`arbace/c/build.ae`): the chain is a hidden first argument, passed by a direct call (`chain-to`) and by the call of an address. A
+  function with nested ones whose address it takes has 32 bytes a nested function in its frame (`nested-addr`: a mark, the code
+  address, the frame's base, the chain's place among the arguments), and the address is that place's. A call of an address outside the
+  code (`FuncAt`, go/arbace/ci/prog.ae) reads the mark there and adds the chain. So two takings in one activation compare equal, two
+  activations' do not, and once the frame is gone the mark is, unless nothing has written there since (gcc's too).
+- cgo: the parent's activation makes an address for each nested function it names as a value, `mid := P.NewClosure()`, and
+  `P.SetClosure(mid, ...)` where the function's definition stands; a deferred `P.DropClosure(mid)` ends it with the activation,
+  however that ends (a `return`, a longjmp's or a goto's panic, `exit`). The addresses are no memory's (from 0x700000000000).
+
+**A goto out of a nested function** (CR4b-Q36). The parent runs its body within `exit.Run(t, body)`, a loop: a nested function's
+`goto` panics `exit.To(N)`, which Run catches when it is its own, and the body starts again with a switch to label N. `ci.Exit` is go/arbace/ci/aot.ae's.
+ci itself had the stack pointer wrong after one: it went back to where the function's entry had it, above a VLA still alive, whose
+room the next call took. The jump's buffer takes the pointer again after each VLA and `alloca` (`goto-marks`).
+
+**Structures of variable size** (CR4b-Q37): `dyn-size!` evaluates a definition's sizes where it stands, as build.ae's `elab`: the
+offset of each member after the VLA and the whole size in variables; the object in room of its own (`vla-room`), copied by its
+bytes; `sizeof` of the type, of an object and of an array of them. A VLA of VLAs has the same rule, a descriptor of its sizes
+carried by its place and by the pointers decayed from it.
+
+**A VLA in a statement expression**: the block's last value is taken into a variable before the room is given back. An inner
+block's VLA beside a goto that neither leaves nor enters the block (pr43220) is plain too.
+
+**Complex arithmetic** (CR4b-Q38), as doc/c/SPEC.md §11.2 has the rule: a real operand stays real (`cx-operand`, `cx-mixed`), so
+`z + 1.0`, `1.0 - z`, `++z` keep an imaginary -0; `NAME_mul` recovers Annex G's infinities; `NAME_div` has gcc's bits (a float's in
+float64, a wider one's by Smith's scaled method); a product or quotient of constants folded with each part rounded once (the
+checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gcc's order where it reads a variable last
+(`cx-late?`). An imaginary constant of a wider format is its decimal rounded once.
+
+**Wrong Go found**, each before this slice too:
+
+- `s += 10 * middle (i)`, `middle` a nested function that changes `s`: Go leaves open whether `s` is read before the call, and gc
+  reads it first. The call's value stands in a variable of its own when a call can change the target.
+- A call of `setjmp` in a function otherwise plain: its frame is gone when `longjmp` comes. Refused by name (`census/setjmp-names`).
+- `void *tab[] = {&&a, &&b}` and every automatic array its initializer counts was left machine, "a value of type nil": since b170aa205
+  the checker marks the counted type (`:c/counted`), and the raiser did not know the mark (`uncounted`).
+- `int v[n] = {}` of a VLA in room of its own was not cleared (by reading; `cgo-var-struct.c`'s `empty`).
+
+- A `va_list` parameter or object: `va_start` wrote the cursor alone and a plain function read it alone. Since after-tag 276 the
+  unit gives the tag of 24 bytes; the raiser refused it ("a va_list of no place"), and writes and reads its fields now.
+- A nested function that is a constructor or destructor: the start code calls it by its id, where cgo printed a panic
+  (`test/c/run/ctor-nested.c`). Its outermost function stays machine.
+
+**Decisions CR4b-Q35 to Q38, none ruled**, each built on its recommendation:
+
+35. **CR4b-Q35, what a nested function's address is.** gcc 15.2 -O0 makes a trampoline an activation, always: two activations'
+    addresses differ, and a call after the parent returned faults. At -O1 and above a nested function that names nothing of its parent
+    has a plain address: the same in every activation, and callable after (gcc's manual: "you should be safe"). (a) An address an
+    activation, always, as -O0; (b) a plain address when it needs no chain, as -O1. *Recommended and taken: (a)*: ci's reference is
+    gcc at -O0 throughout, and one rule for all. A program that calls one after its parent returned, naming nothing of it, works
+    under gcc -O1 and not here.
+36. **CR4b-Q36, a goto out of a nested function in Go.** (a) A panic the parent's activation catches, the body run again from the
+    label: only a function so left pays; (b) ci's setjmp and longjmp: the function machine. *Recommended and taken: (a)*.
+37. **CR4b-Q37, an object of a structure of variable size.** (a) Room on the C stack with its offsets in Go variables, as ci has it;
+    (b) a Go slice of its bytes when no address leaves it: a second form for a construct this rare. *Recommended and taken: (a)*.
+38. **CR4b-Q38, where the complex functions stand.** (a) Printed in the package, only those it uses, as §14.14's; (b) in `arbace/ci`,
+    one copy, float64's and float32's alone (a struct of parts is the package's own type). *Recommended and taken: (a)*: the
+    package reads by itself.
+
+**Refused by name still**, each with its reason: `setjmp` and its kin (a Go function's frame cannot be entered again); a VLA's size
+of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
+`int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
+(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
+`goto *` in a nested function to its parent's label; a nested constructor (above); a `_Float16` value.
+
+**Found in gcc 15.2** (ci and cgo part from it, and the fixture leaves it out): `__real__ a[i++] -= 9` adds 2 to `i` at -O0 and at
+-O2; `__real__ a[i++] = 9` adds 1. C evaluates a compound assignment's left operand once, and so do ci and cgo.
+
+**The fixtures**, each in `cgo-sample`, plain functions of all, ci's and the Go run gcc's own output (`FILE.gcc`; C's judges
+check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since it prints addresses' differences):
+
+| fixture | plain | faults, each refused by the run |
+|---|---|---|
+| `cgo-nested-live.c` | 14 / 15 (`longjumps`: `setjmp`) | `nested-stale` |
+| `cgo-nested-out.c` | 11 / 11 | `exit-label`, `exit-mark` |
+| `cgo-var-struct.c` | 10 / 10 | `var-offset`, `var-copy` |
+| `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
+| `cgo-complex.c` | 29 / 29 | §14.14's four, `cx-real` |
+| `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
+| `complex-const-run.c`, `complex-order-run.c` | 4 / 4, 17 / 17 | `cx-fold`, `cx-late` |
+| `complex-elvis-run.c`, `complex-postfix-run.c`, `complex-mixed-run.c` | 5 / 5, 9 / 9, 4 / 5 (`_Float16`) | |
+
+**Mutants**, each once: in ci, the chain's place of a nested function that returns a struct (`nested-addr`) and `goto-marks` left
+out, both refused by gcc's output; in cgo, the call's value not taken first (`s += 10 * middle (i)`), refused by the run, and
+`uncounted` left out, by a function left machine. An address never given back (`DropClosure` left out) has no fixture: nothing
+prints it.
+
+**Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
+`bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
