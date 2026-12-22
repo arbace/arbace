@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --links] [NS ...]: core to Java forms (CR9-2 (a);
+# bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --beyond | --links | --run DIR [STAGE ...]] [NS ...]: core to Java forms (CR9-2 (a);
 # doc/core/SPEC.md §33). Each namespace (by default those of test/core/cljemit.edn) lowered onto the core (arbace.kernel.clojure,
 # with its facts), its unit printed and read back, compiled to Java forms by arbace.kernel.cljemit, and every form's code and
 # classes judged equal to those c2j's emitter makes of the same analyzed form, in the judge's normal form
@@ -8,7 +8,13 @@
 # --show NAME: both codes of the forms of the one NS defining NAME. --record: the record's lines.
 # --forms OUT: c2j's run over what the NSs load, those NSs compiled through the core, its forms into OUT (§33.6). ARBACE_C2J_CORE=1
 #   takes every source from the core, ARBACE_C2J_CORE= none (c2j's own run, to compare the links with).
+# --beyond: the namespaces of other crops test/core/cljemit.edn names, judged as the census's (5 min).
 # --links [NS ...]: c2j's own run and the core's over what the NSs load (test/core/clojure/linkcycle's), every link site compared (§33.9).
+# --run DIR [STAGE ...]: arbace.core and what it loads, walk, set, string, zip and the fixtures cr9.forms and cr9.records compiled into a Go program twice, c2j's units (DIR/c2j)
+#   and the core's (DIR/core), both run (doc/core/SPEC.md §33.12). The stages, each alone or all in turn: emit (c2j's run, 2.5 min and 3.5 GiB), j2g
+#   (6 min, 7.5 GiB), forms (the two's Go forms compared), build (Go's, 16 min and 11.4 GiB until jrt and lang are in its cache, then a minute), check (both programs over the oracle's recorded cases of
+#   Clojure's tests, test/core/clojure/run/zip.ae, and calls.ae's calls of the fixtures, against the tools' host evaluating them), mutant (the core's program with one function's body wrong, which check must fail).
+#   j2g and build take ARBACE_HEAVY_CMD's lock; RUN_SIDES (c2j core) names one side.
 # --program DIR TEST: a program for bin/arbace-go --build-program DIR: the one NS's source as core-emit.NAME and its upstream test
 #   file TEST (.clj) run by its -main; the command it prints builds it, that source from the core (§33.6).
 set -uo pipefail
@@ -16,7 +22,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 export GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-6GiB} ARBACE_AOT_ROOT=$root
-usage() { echo "usage: bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --links] [NS ...]" >&2; exit 2; }
+usage() { echo "usage: bin/core-kernel clojure-emit [--record | --show NAME | --forms OUT | --program DIR TEST | --beyond | --links | --run DIR [STAGE ...]] [NS ...]" >&2; exit 2; }
 check() { arbace_tool -p "$root/test/core/clojure" -m arbace.kernel.cljemit-check "$1" "$root" "${@:2}"; }
 
 # forms OUT NS...: c2j's run as bin/lib/program.bash's host_compile makes it, the NSs through the core
@@ -69,6 +75,108 @@ links() {
   return $st
 }
 
+# run_tree W: of c2j's tree W/all, the program's namespaces into W/aot, and the main package into W/main
+run_tree() {
+  local w=$1 n m=$1/main/go/arbace/cmd imp= res= pk=" " f st
+  for n in $run_sources; do pk="${pk}aot_${n//\//_} "; done
+  { printf '{'; grep -oE '"[^"]+" "[^"]+"' "$w/all/packages.edn" | awk -v pk="$pk" 'index(pk, " " substr($2, 2, length($2) - 2) " ") {printf "%s%s", c, $0; c = ", "}'; printf '}\n'; } > "$w/aot/packages.edn"
+  cp "$w/all/arbace.ae" "$w/aot/" 2>/dev/null
+  st=" $(grep -oE '"[^"]+" "' "$w/aot/packages.edn" | tr -d '" ' | sed 's/^/aot_/' | tr / _ | tr '\n' ' ')"
+  for f in "$w"/all/arbace/*.ae; do
+    n=$(basename "$f" .ae); n=${n%.[0-9]*}
+    case $st in *" $n "*|*" ${n%__f[0-9]*} "*) cp "$f" "$w/aot/arbace/" ;; esac
+  done
+  mkdir -p "$m"; cp -r "$root/test/core/clojure/run/go/arbace/cmd/." "$m"
+  for n in $run_sources; do
+    imp="$imp [_ \"arbace/aot_${n//\//_}\"]" res="$res [\"res/$n.ae\" nil]" f=$root/$n.ae; [ -f "$f" ] || f=$root/test/core/clojure/$n.ae
+    # (a source is looked for, not read; repr/go reads each .ae of the program, and no #= in one: a fixture's goes)
+    mkdir -p "$m/cljrun/res/$(dirname "$n")" && case $n in cr9/*) sed 's/#=(/(/g' "$f" > "$m/cljrun/res/$n.ae" ;; *) cp "$f" "$m/cljrun/res/$n.ae" ;; esac || return 1
+  done
+  sed -i "s|NAMESPACES|$imp|" "$m/cljrun/main.ae"; sed -i "s|RESOURCES|$res|" "$m/cljrun.ae"
+}
+
+# run_cases_on PROG FORMS...: the oracle's recorded cases on PROG
+run_cases_on() { local p=$1 f=; shift; f=$(printf ",$root/test/oracle/expected/forms/%s.edn" "$@"); RUN_CASES=${f#,} timeout 300 "$p" "$root/test/core/clojure/run/cases.ae" 2>&1; }
+
+# run_check PROG NAME CALLS: the oracle's recorded cases, zip's test and the fixtures' calls on PROG; CALLS: the calls' lines, evaluated
+run_check() {
+  local st=0 o
+  o=$(run_cases_on "$1" $run_cases) || st=1
+  printf '%s\n' "$o" | tail -"${RUN_TAIL:-8}" | sed "s/^/$2: /"
+  [ "$(printf '%s\n' "$o" | tail -1)" = "cases: 223 of 223" ] || st=1
+  o=$(timeout 300 "$1" "$root/test/core/clojure/run/zip.ae" 2>&1) || st=1
+  printf '%s\n' "$o" | sed "s/^/$2: /" | head -5
+  [ "$(printf '%s\n' "$o" | tail -1)" = "zip: 24 of 24" ] || st=1
+  timeout 300 "$1" "$root/test/core/clojure/run/calls.ae" > "$1.calls" 2>&1 || st=1
+  if [ -s "$3" ] && cmp -s "$3" "$1.calls"; then echo "$2: $(tail -1 "$1.calls"), as evaluated"
+  else echo "$2: calls: FAILED: other lines than evaluated ($3, $1.calls)"; diff "$3" "$1.calls" | head -"${RUN_TAIL:-8}" | cut -c1-300; st=1; fi
+  [ $st = 0 ] && echo "$2: ok" || echo "$2: FAILED"
+  return $st
+}
+
+# run_mutant DIR: the core's program with test/core/clojure/run/mutant.edn's function, Go's build alone: Clojure's test of walk must
+# fail on it, and pass on the program itself
+run_mutant() {
+  local w=$1/core o
+  . "$root/bin/lib/repr-go-host.bash"; o=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  (cd "$root" && HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-12} heavy_run bin/build-go --line-file --print-cache "$1/print-cache" --work "$w/work-mutant" -o "$w/prog-mutant" --overlay "$o" \
+     --root "$root/x509roots" --mutant "$root/test/core/clojure/run/mutant.edn" --main arbace/cmd/cljrun "$w/j2g/prog") > "$w/mutant.log" 2>&1 \
+    || { tail -5 "$w/mutant.log"; echo "run: FAILED: the mutant's build ($w/mutant.log)"; return 1; }
+  [ "$(run_cases_on "$w/prog" harvest/clojure_walk | tail -1)" = "cases: 8 of 8" ] || { echo "mutant: FAILED: the program itself fails the test"; return 1; }
+  # a program that does not start proves nothing: the function's case must be the only one to fail
+  o=$(run_cases_on "$w/prog-mutant" harvest/clojure_walk); printf '%s\n' "$o" | sed 's/^/mutant: /' | head -5
+  if [ "$(printf '%s\n' "$o" | tail -1)" = "cases: 7 of 8" ] && printf '%s\n' "$o" | grep -q "^cases: .*stringify-keys"; then echo "mutant: caught"; return 0; fi
+  echo "mutant: MISSED"; return 1
+}
+
+# run DIR STAGE...: §33.12's two programs
+run_nss="arbace.walk arbace.set arbace.string arbace.zip cr9.forms cr9.records"
+# what they load of the source: arbace.core and its files, and no tool of the run that compiles them
+run_sources="$(printf 'arbace/%s ' core core/protocols core_bean core_classes core_deftype core_print core_proxy genclass gvec instant java/io set string uuid walk zip)cr9/forms cr9/records"
+# the oracle's records of Clojure's tests of them (its driver needs reflection the program does not hold: test/core/clojure/run/cases.ae)
+run_cases="harvest/clojure_walk harvest/clojure_set harvest/string"
+run() {
+  local dir=$1 st=0 s x w sw exe n m res imp pk; shift
+  mkdir -p "$dir" && dir=$(cd "$dir" && pwd) || return 1
+  . "$root/bin/lib/host.bash"; . "$root/bin/lib/heavy.bash"; exe=$(arbace_host_exe) || return 1
+  [ $# -gt 0 ] || set -- emit j2g forms build check mutant
+  for s in "$@"; do
+    echo "== run: $s"
+    case $s in
+      emit) for x in ${RUN_SIDES:-c2j core}; do w=$dir/$x; rm -rf "$w"; mkdir -p "$w/aot/arbace"
+          sw=; [ $x = c2j ] || sw=arbace/,cr9/
+          (cd "$root" && GOGC=${GOGC:-200} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH=$root/test/core/clojure:$root \
+             LINKS_NSS="$run_nss" LINKS_SOURCES= LINKS_OUT=$w/all ARBACE_PREPARE=$dir/image ARBACE_C2J_CORE=$sw "$exe" "$root/test/core/clojure/links.ae") > "$w/emit.log" 2>&1 \
+            || { grep -v '^image:' "$w/emit.log" | tail -5; echo "run: FAILED: $x's emission ($w/emit.log)"; return 1; }
+          grep '^aot: \|^links: ' "$w/emit.log" | sed "s/^/$x: /"
+          run_tree "$w" || return 1
+        done ;;
+      j2g) for x in ${RUN_SIDES:-c2j core}; do w=$dir/$x; local roots=()
+          for n in $run_sources; do roots+=(--root "${n//\//.}__init"); done
+          rm -rf "$w/j2g"
+          (cd "$root" && J2G_MEM=1 J2G_WINDOW=512 J2G_STREAM=1 GOMAXPROCS=${RUN_PROCS:-6} J2G_JOBS=${RUN_PROCS:-6} GOMEMLIMIT=7GiB HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-9} heavy_run bin/j2g \
+             --lang --jdk jdk/forms --input "$w/aot" --root arbace.lang.RT --root 'arbace.lang.Compiler#loadFile' --root 'java.util.Properties#setProperty' \
+             "${roots[@]}" --main "$w/main" --out "$w/j2g") > "$w/j2g.log" 2>&1 || { tail -3 "$w/j2g.log"; echo "run: FAILED: $x's j2g ($w/j2g.log)"; return 1; }
+          # a class j2g cannot analyze is made a stub, and the run goes on: a failure here, named
+          if grep -q '^ :analysis-failures \[\]' "$w/j2g/report.edn"; then echo "$x: every class translated"
+          else echo "$x: FAILED: classes not translated: $(grep -oE '"arbace/[^" ]*" "analysis: [^"]*' "$w/j2g/report.edn" | sort -u | head -5)"; st=1; fi
+        done ;;
+      forms) GOFORMS_KNOWN=$root/test/core/clojure/run/goforms.edn GOFORMS_A=$dir/c2j/j2g/prog GOFORMS_B=$dir/core/j2g/prog arbace_tool "$root/test/core/clojure/run/goforms.ae" || st=1 ;;
+      build) . "$root/bin/lib/repr-go-host.bash"; x=$(cd "$root" && ARBACE_HOST_EXE=$exe bin/jrt overlay | tail -1) || return 1
+        for n in ${RUN_SIDES:-c2j core}; do w=$dir/$n; rm -rf "$w/work"
+          (cd "$root" && HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-12} heavy_run bin/build-go --line-file --print-cache "$dir/print-cache" --work "$w/work" -o "$w/prog" --overlay "$x" \
+             --root "$root/x509roots" --main arbace/cmd/cljrun "$w/j2g/prog") > "$w/build.log" 2>&1 || { tail -5 "$w/build.log"; echo "run: FAILED: $n's build ($w/build.log)"; return 1; }
+          echo "$n: $(wc -c < "$w/prog") bytes"
+        done ;;
+      check) arbace_tool -p "$root/test/core/clojure" "$root/test/core/clojure/run/calls.ae" > "$dir/calls.host" 2>&1 || { tail -3 "$dir/calls.host"; echo "run: FAILED: the calls evaluated"; st=1; }
+        for x in ${RUN_SIDES:-c2j core}; do run_check "$dir/$x/prog" "$x" "$dir/calls.host" || st=1; done ;;
+      mutant) run_mutant "$dir" || st=1 ;;
+      *) echo "clojure-emit: --run has no stage $s" >&2; return 2 ;;
+    esac
+  done
+  return $st
+}
+
 # program DIR TEST NS
 program() {
   local dir=$1 test=$2 ns=$3 n f
@@ -95,6 +203,8 @@ case ${1:-} in
   --record) shift; check record "$@"; exit ;;
   --show) [ $# -ge 3 ] || usage; check show "$3" "$2"; exit ;;
   --forms) [ $# -ge 3 ] || usage; shift; forms "$@"; exit ;;
+  --run) [ $# -ge 2 ] || usage; shift; run "$@"; exit ;;
+  --beyond) check beyond; exit ;;
   --links) shift; links "$@"; exit ;;
   --program) [ $# = 4 ] || usage; shift; program "$@"; exit ;;
   --*) usage ;;

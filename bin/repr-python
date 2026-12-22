@@ -4,6 +4,7 @@
 # only reads data (test/python/*.ae), the oracle (CPython 3.14.10 at its pin, isolated: -I -S -B) runs tools/pydump's scripts,
 # which read the corpora's files as data and never import them.
 #
+#   bin/repr-python pins --tree    the tarball's tree alone, from REPR_PYTHON_SRC or a checkout's copy, never the network
 #   bin/repr-python pins --fetch   the CPython 3.14.10 tarball into .tmp/repr-python/src/ (downloaded once, through a
 #                                  temporary name, checked by its SHA-256 and SHA-512 from test/python/corpora.edn) and
 #                                  extracted into .tmp/repr-python/Python-3.14.10; the site-packages apks of
@@ -236,7 +237,8 @@ main_root() { local m=${root%%/.tmp/gate-clean/*}; echo "${m%%/.tmp/worktrees/*}
 
 # fetch URL OUT SRC-NAME: through a temporary name, so that a failed download leaves no file (queue 152's lesson); from
 # REPR_PYTHON_SRC/SRC-NAME when there, else (GTS212 (a), queue 212: bin/gate drops REPR_PYTHON_SRC, and the clean run has
-# no network) the main checkout's copy at OUT's own path under it, else the network; the callers check the pins after
+# no network) the main checkout's copy at OUT's own path under it, else the network; the callers check the pins after.
+# With REPR_PYTHON_OFFLINE set (pins --tree) never the network: refused, naming the file and where it is fetched
 fetch() {
   local url=$1 out=$2 name m; name=$(basename "$out"); m=$(main_root)
   mkdir -p "$(dirname "$out")"
@@ -244,6 +246,8 @@ fetch() {
     cp "$REPR_PYTHON_SRC/$3" "$out.part.$$"
   elif [ "$m" != "$root" ] && [ -f "$m/${out#"$root"/}" ]; then
     cp "$m/${out#"$root"/}" "$out.part.$$"
+  elif [ -n "${REPR_PYTHON_OFFLINE:-}" ]; then
+    die "$out (pinned) is not on this host, and a program's run fetches nothing: bin/repr-python pins --fetch downloads it from $url (or REPR_PYTHON_SRC=DIR holding $3)"
   else
     curl -fsSL -m 600 -o "$out.part.$$" "$url" || { rm -f "$out.part.$$"; die "download failed: $url"; }
   fi
@@ -568,13 +572,18 @@ corpus_base() { # ID -> the base directory and the arguments of corpus.py
 }
 
 # --only-list FILE (queue 201, PY10's R1): a partial run, the files of FILE (CORPUS/NAME a line) of each corpus; only_filter
-# keeps a corpus's listed files in its list (none: the corpus is not run)
 ONLY=""
+# keeps a corpus's listed files in its list (none: the corpus is not run, status 1). fail-open-3-1222: a listed name of the
+# corpus its list lacks (a file gone or renamed, a stale subset) was dropped unsaid; each is a `FAILED ID/NAME` line, status 2
 only_filter() { # LIST ID
   [ -n "$ONLY" ] || return 0
-  local t="$1.all"; mv "$1" "$t"
+  local t="$1.all" stray; mv "$1" "$t"
   grep -v '^#' "$ONLY" | sed -n "s|^$2/||p" | LC_ALL=C sort -u > "$1.names"
   grep -Fxf "$1.names" "$t" > "$1" || true
+  stray=$(grep -vxFf "$t" "$1.names" || true)
+  if [ -n "$stray" ]; then
+    echo "FAIL --only-list: $(printf '%s\n' "$stray" | wc -l) names of $2 not in its list"; printf '%s\n' "$stray" | sed "s|^|FAILED $2/|"; return 2
+  fi
   [ -s "$1" ]
 }
 
@@ -661,7 +670,7 @@ roundtrip_one() {
   rm -rf "$d"; mkdir -p "$d"
   STAGES="$d/stages.txt"; : > "$STAGES"
   pyrec_list "$base" "${args[@]}" > "$d/list"
-  only_filter "$d/list" "$id" || { echo "roundtrip $id: no file of --only-list"; return 0; }
+  only_filter "$d/list" "$id" || { [ $? = 2 ] && return 1; echo "roundtrip $id: no file of --only-list"; return 0; }
   # the originals' dumps (queue 240): in records mode the native reader's (REPR_PYTHON_RT_ORIG=native, the default there: the
   # round trip is each file's own verdict, level 1 the native reader's forms of the original against its forms of the print,
   # level 4 the print's bytes against the original's; no record consumed, the reader's conformance being parse-check's), else
@@ -870,7 +879,7 @@ lex_one() { # ID BASE LIST
   local id=$1 base=$2 list=$3 d="$LEX/$1" rc=0 mode
   mode=$(lex_ref_mode) || exit 2
   rm -rf "$d/ref" "$d/out"; mkdir -p "$d"
-  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { echo "lex-check $id: no file of --only-list"; return 0; }; fi
+  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { [ $? = 2 ] && return 1; echo "lex-check $id: no file of --only-list"; return 0; }; fi
   echo "lex-check $id: the reference: $([ "$mode" = own ] && echo "CPython's C tokenizer on Arbace's C (own)" || echo "CPython's tokens ($PYREC_MODE)")"
   if [ "$mode" = own ]; then
     own_tokdump "$base" "$list" "$d/ref" || { echo "lex-check $id: FAILED: no reference (the C tokenizer's harness, above)"; return 1; }
@@ -1002,7 +1011,7 @@ parse_one() { # ID BASE LIST
   local id=$1 base=$2 list=$3 d="$PARSE/$1" rc=0 mode
   mode=$(parse_ref_mode) || exit 2
   rm -rf "$d/ref" "$d/out"; mkdir -p "$d"
-  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { echo "parse-check $id: no file of --only-list"; return 0; }; fi
+  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { [ $? = 2 ] && return 1; echo "parse-check $id: no file of --only-list"; return 0; }; fi
   echo "parse-check $id: the reference: $([ "$mode" = own ] && echo "CPython's parser on Arbace's C (own)" || echo "CPython's trees ($PYREC_MODE)")"
   if [ "$mode" = own ]; then
     own_treedump "$base" "$list" "$d/ref" || { echo "parse-check $id: FAILED: no reference (the C parser's harness, above)"; return 1; }
@@ -1157,8 +1166,10 @@ cmd_records() {
   local rp="$root/bin/repr-python" pyi="$root/bin/pyi" o=() t0=$SECONDS
   # record: every verb stages into one directory, packed once at the end (a corpus's pack made once, not once a verb)
   if [ "$mode" = record ]; then export PYREC_STAGE="$WORK/records-stage.$$" PYREC_DEFER_FLUSH=1; rm -rf "$PYREC_STAGE"; fi
+  # fail-open-3-1222: a verb's non-zero exit counted only when its log held one of the markers below; any non-zero exit counts
   run() { echo "== records $mode: $*"; REPR_PYTHON_ORACLE=$mode "$@" > "$WORK/records-$mode.log" 2>&1 || {
-            grep -q '^pyrec\|^UNRECORDED\|^STALE\|^REFUSED\|FAILED' "$WORK/records-$mode.log" && rc=1; true; }
+            rc=1; grep -q '^pyrec\|^UNRECORDED\|^STALE\|^REFUSED\|FAILED' "$WORK/records-$mode.log" \
+              || echo "FAIL records $mode: $* exited non-zero ($(grep -v '^\s*$' "$WORK/records-$mode.log" | tail -1 | head -c 200))"; true; }
           grep '^verify\|^oracle: packed\|^pyrec\|UNRECORDED\|STALE\|REFUSED' "$WORK/records-$mode.log" || true; }
   for id in "${ids[@]}"; do
     o=()
@@ -1232,6 +1243,8 @@ case "${1:-}" in
   pins)
     case "${2:-}" in
       --fetch) cmd_fetch ;;
+      # the tarball's tree alone, from what this host holds, never the network (bin/pyi run, repl and python)
+      --tree) REPR_PYTHON_OFFLINE=1 fetch_tarball ;;
       --count) cmd_count ;;
       --check) case ${3:-} in --oracle) ;; *) pins_files_only=1 ;; esac; cmd_check ;;
       *) sed -n '2,90p' "$0"; exit 2 ;;

@@ -27,7 +27,7 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -1483,7 +1483,11 @@
         (nest-shape! shape (fn [ix] (set-lane! r (lin ix shape) (reduce (fn [a b] (list 'and a b)) (map (fn [x s] (lt? "i64" x s)) ix sizes))))))
     r))
 (defop vector.create_mask [o] (result1! o (mask-of! (first (:outs o)) (nodes-of (:args o)))))
-(defop vector.constant_mask [o] (result1! o (mask-of! (first (:outs o)) (map (fn [n d] (i (if (vector? d) (* (long n) (vscale)) n))) (int-list (attr o :mask_dim_sizes)) (second (first (:outs o)))))))
+(defop vector.constant_mask [o]
+  ;; a size a dimension, a scalable one's times the vscale; a 0-d mask's one size with no dimension beside it (mlir-mask-1222: walked
+  ;; beside the dimensions it was lost, the mask all on; the mutant :mask-0d walks it so)
+  (let [t (first (:outs o)) ns (int-list (attr o :mask_dim_sizes)) ds (second t)]
+    (result1! o (mask-of! t (if (and (empty? ds) (not= *mutant* :mask-0d)) (map i ns) (map (fn [n d] (i (if (vector? d) (* (long n) (vscale)) n))) ns ds))))))
 
 (defn- take-mask! "vector.mask's mask for the operation it masks, or nil." [] (when *mask* (reset! (:used *mask*) true) (:mask *mask*)))
 (defn- masked! [mk ix f] (if mk (when! (mask-lane mk ix) f) (f)))

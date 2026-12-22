@@ -996,3 +996,178 @@ The user ruled (three rounds of questions, 16:01 to 16:29 UTC), each as recommen
 
 core-steps-essential-r2-1222 (b78c28e69): core-control and the Scheme, Wasm, OCaml, Go, Python and JavaScript samples are essential; CLAUDE.md and doc/LAYOUT.md name them. bin/gate --plan simulates 8:06 of wall time; these steps have never passed in a gate, so their own times count as 0 there.
 spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document and the code apart, 21 are corrected, one was the audit's error, and one stays open: the heading of doc/core/SPEC.md §12.8 says FL7 to FL11 were ruled on 12-16, and no record of that ruling was found.
+
+## 2026-12-22 16:48 UTC: the dialects flat and scf take their new versions
+
+Two landings of today had changed a dialect's definitions with its version unchanged, so `bin/core-kernel enc dialects` failed on main: flat by C's atomics (56826617d, the entry of 15:01) and scf by the cleanup scope of the kernel slices (967ecb54f). flat is 5 and scf 12 now
+(test/core/dialects.edn), and the check passes. Keys that hold a dialect's version move; every record over them is owed at the final head already. The local landing script runs the check from now on. The first was found by the author of cr8-types-1222, the second by running the check.
+
+## 2026-12-22 16:57 UTC: cr12-regs2-1222 and rt-controls-1222 land
+
+cr12-regs2-1222 (bdb252b2e; doc/core/BACKEND-PILOT.md §32): the register allocator's second step, still switched off by default (by the user's word it becomes the default when the whole native sample passes at the final head): slow paths out of line, a compare joined to its branch, windows for writable slabs.
+On arm64 hardware the benchmark binary-trees went from 7,010 to 670 ms, 46 rows passed and 800 random programs gave the same results two ways. The non-author review found no wrong result on amd64 (239 new random programs, 948 runs; windows under threads, signals and longjmp) and three small gaps in the checks, closed: the registers' check now follows the leaf register, and
+two rules have tests that see them broken. One case the check cannot see is written down in §32. The slice also cures the templates' check, which failed on main for both processors since cr12-exe2-1222: an executable's own instruction forms are enumerated apart from the loader's, whose list did not grow. On the merged tree
+that check gives 4 judged, 0 failed, for each processor. core-native-sample and core-native-decode name bin/lib/core/regs among their inputs now. Owed at the final head: native-sample whole on both processors, off and loop. Merged later: the cure of arm64's float slots (mlir-native-1222).
+
+rt-controls-1222 (9232c112f): three negative controls of C's print round trip paired files of two corpora while each part of the step runs one, so they never judged anything. They judge now, each found on stage 0; two of them change the reference's own text by a stated edit, because their corpus has no honest partner. rotation-controls-test fails on a
+C control that no part can judge. One C++ control is paired again (not run). Not cured: C's :gcc-digest control and C++'s no-elide2-vs-io, which no step judges. Found by the review of the crops' steps (fail-open-1222).
+
+## 2026-12-22 17:03 UTC: fail-open-1222 and mlir-mask-1222 land
+
+fail-open-1222 (2233239e2; test/gate/fail-open-*-test.bash, 15 of them): gate steps of eleven crops could pass without judging anything: a listed test that the corpus lacks was dropped without a word, a run of no rows gave status 0, a control whose subject never ran was not missed. Each case fails by name now, with a small test of its own. No record changed. The
+non-author review found no right run that would now fail, and four more holes of the same kind, cured. The sweep behind it (its report is in the queue) lists others, which fail-open-2-1222 takes. The 15 tests pass on the merged tree; the changed steps have not run in a gate yet, so a wrong new refusal would show there first.
+
+mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
+program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.
+
+## 2026-12-22 17:09 UTC: dh-line-1222 lands: the definition hashes DH1 to DH4, all reuse off
+
+By the user's ruling of 16:01 UTC (the line merges now with every reuse off, its proofs right after the core plan's engineering). dh-line-1222 (2c673eab2; doc/DEFINITION-HASH-SURVEY.md, doc/go/BUILD.md) holds four slices: DH1, c2j's lines relative to each unit, so that an edit above a definition does not change its text; DH2, c2j's store of
+translated units (arbace/c2j/units.ae); DH3's joints with j2g's store, which is on main since this afternoon; DH4, a first build that may take both from the last one. Reviewed by non-authors: DH1 and DH4 on 12-20, DH2 and DH3 today, each with its fix round.
+
+What is off: ARBACE_FIRST_BUILD is `off` by default and neither store gets a directory, so none is opened; no script, step or Makefile sets them. What is on from now, and unproven as compiled Go: the relative lines, and temporaries numbered per unit instead of per namespace. In a sample of 7 namespaces with their closures 22 of 88 sources have the same bytes as
+before and 66 differ in those numbers alone; the Go program and its executable change with them. Emission takes 9 to 10% longer. gate_key and every step that reads c2j move.
+
+Alternatives: to wait for the proofs (the ruling of 12-20, replaced today), which would hold clj-build-1222 and the builds from the core behind about ten hours of builds. Checks here: the author's (units-test, line-shift-test, first-build-test, the host compile check over the five namespaces, the core's judge of Clojure's namespaces in 269 s) and
+on the merged tree the three small gate tests. Owed, in this order: the gate's build with everything off, the fixpoint, the essential gate, line-shift-test on the new executable, the whole tree before and after; then the stores cold and warm. The exact list is in the author's report (the queue, dh-line-1222.md).
+
+## 2026-12-22 17:15 UTC: mc-js-1222 lands: JavaScript compiled through the core, the fourth managed world
+
+mc-js-1222 (60c3cb6bb; doc/core/SPEC.md §32.33 to §32.43): `bin/core-kernel managed-compile js` lowers a program's units by jsi onto the core and compiles each function into Go forms, linked with jsi's own runtime: closures, generators, async functions and generators, for-await, `with` and `using` included. The builder jsi's own ahead-of-time route
+uses for generators was split from its machine (go/arbace/js/rt), so that both routes share it. On its list of 1,038 test262 runs 996 equal jsi's and 42 fail to parse as their tests expect, none differs; on 388 more, every 36th of generators, async and iteration, none differs. Nothing runs on jsi's machine without being named.
+
+The non-author review found no wrong result of the new route in about 130 programs and one MEDIUM fault of jsi's own, older than the slice, cured in its own commit with three cases: import() of a module whose evaluation is asynchronous. The other findings were gaps in tests, closed with eight mutants. MC-51, a proposal: a function over 3,000 blocks
+stays on jsi's machine, named and counted, the rest of its unit compiled (the largest function in the lists has 78). On the merged tree: the 15 programs of its own list equal, none on jsi's machine; jsi's own ahead-of-time list 15 of 15 with its 10 controls. Owed at the final head: `managed-compile js essential`, js-run's essential list, the
+gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
+
+With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
+
+## 2026-12-22 17:19 UTC: fail-open-2-1222 lands
+
+fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
+status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
+
+## 2026-12-22 17:37 UTC: fail-open-3-1222 lands: the sweep is done
+
+fail-open-3-1222 (87e8342f3): the rest of the sweep for gate steps that can pass without judging. A control whose subject the run holds, but whose dump, row or reason is missing, is `:unjudged` now and fails (C's tokens, parse and round trip); a listed name that the corpus does not hold is refused (C++'s diagnostics, OCaml, Python, goi, repr/go);
+a part that judged no file fails; the assembler's controls fail when a file of a corpus that ran whole is gone. One was a real hole: goi's annotations took the parsed forms of Go's sources whenever their directory existed, also those of an older reader or of a read that failed; they are reused only under a key now (the corpus, Go's version, the reader), so the
+first run after this reads them again. Read by the main session, a non-author; its seven tests pass on the merged tree. No crop's step has run whole with it: at the final head a control may show as :unjudged that was silently left until now, and that would be a finding, not a fault of the step.
+
+## 2026-12-22 17:48 UTC: c-flat-aot-1222 and clj-build-1222 land, both off by default
+
+c-flat-aot-1222 (8c06835d2; doc/core/SPEC.md §16.25 on, FL11 (a)): C's own ahead-of-time route can take its Go forms from the flat unit through flatc instead of the older translator cf2g: CI_AOT_ROUTE=flat, cf2g the default. The non-author review found no program whose forms differ between the two; its findings were in the frame: a run stopped early could leave its
+mark on another's (what a corpus's runs are is written among them now), bin/gate let the switch through (it drops it and seven others now), and a fallback to cf2g would not have been noticed (the number of functions flatc compiled is counted and required). The retirement of cf2g's expression cases (c-flat-aot-retire-1222) is built and does NOT land before six
+comparison runs over the C, C++, LLVM IR, Rust and Rust std corpora; the review found that its keys lacked arbace/kernel, cured there. No C++ or Rust program has been compared by both routes yet.
+
+clj-build-1222 (2ec149415; §33.9 and §33.10, doc/go/BUILD.md): with ARBACE_C2J_CORE=1 a build takes the Java forms of the namespaces that the core judges equal from the core's emitter, and c2j's store may keep them; off by default. The review found one stale answer when both switches are on (a call to a variable declared before its protocol asked the live
+variable, which no key holds): the analysis writes its answer on the call now. No namespace of the core's has run as compiled Go in a build; clj-run-1222, which did that for two programs by hand, follows. Owed before the switch goes on: that run, the whole tree's compile from the core cold and warm, the suites, the fixpoint.
+
+## 2026-12-22 17:56 UTC: cstruct-seq-1222 lands: C's sequenced operations are marked
+
+cstruct-seq-1222 (ba03dc1ef; doc/core/SPEC.md §11.2, §11.4, §11.5), CR4a's second open question: the structured unit's definitions (test/core/cstruct.edn) say of each operation that C17 sequences whether its regions run in order (&&, ||, ?:, GNU's ?:, the comma) or its operands before its body (a call), and the judge has a step that refuses a unit whose marked
+operation lost its regions. Only operators carry the mark: a statement's regions run in the order its definition gives. The flat unit has none: there the order is the order of the text, and the passes are held to it by their own judge. core is version 10, scf 13. The non-author review found the marks right and the step's reach smaller than the text said (now a
+table of ten mutants and which step refuses each), and one place where a call is no operation: inside the size of an array type in a type name, sizeof(int[f(1)]); a public function lists such leaves, for whoever computes facts over calls.
+
+With it three committed node programs of today's builder: c-sample.nodes (x86-64's va_list, 92e060fd1: `cstruct-sample` had failed on main since), ops.nodes and pass-sample.nodes (the numbered names of a function's statics, 549434149, found by building at that commit and its parent). On the merged tree: cstruct-sample passes; native-exe-sample's amd64 part, the
+new ops.nodes included, has no failing row. Owed: native-sample on amd64, the cstruct corpora with the new step.
+
+## 2026-12-22 18:04 UTC: core-prov-1222 and managed-steps-1222 land
+
+core-prov-1222 (b8b38a3ca; doc/core/SPEC.md §38), CRS13 (b): provenance across the core's stages. A unit that a pass has changed names the operations each new one replaces, back to the crop's form; an image or an executable built with --pc has a table beside it, and `bin/core-kernel where` answers for an address, a fault or a core file: the instruction, the flat operation,
+the structured one, the C form and its line. Without --pc nothing is written and the bytes are the same on both processors, with the allocator off, block and loop. The non-author review placed 33 faults against gcc's line table: 20 on gcc's line, 5 a line off (a form's line is where it begins), none wrong with a fresh table. It found that an old
+table of another image was believed (the table carries the image's SHA-256 now), and that the marks would have changed the allocator's code once merged (they are not items the passes see). Three more committed node programs that no longer were the builder's, native-shape, native-va and frame-sample, are made again, each cause named by commit in the report.
+Decisions CRS13-P1 to P7, built as recommended, not ruled. A gate step of its own, core-prov-sample.
+
+managed-steps-1222 (4e0ab3a2e): JavaScript's managed compiler has a gate step (five of its 17 mutants; the whole sample takes over ten minutes); the other four crops had theirs.
+
+On the merged tree, with cstruct-seq-1222: `prov sample` 86 rows, native-exe-sample 78 rows (before the join), both 0 failed. Owed: passes-sample, native-sample, the audits of the two new steps.
+
+## 2026-12-22 18:20 UTC: cr12-depth-1222 lands: one bound for the depth of calls, native or not
+
+cr12-depth-1222 (d194605c2; doc/core/BACKEND-PILOT.md §33): a function the native back end compiled did not count against the bound of the depth of calls (1<<18), so a deep recursion of native functions went past it and ended at the stack's own limit. Now every native frame counts, on both processors, and gives the evaluator's fault at the evaluator's
+depth; the C stack the image runs on is large enough for the bound. The non-author review found Go's own stack limit (1 GB by default, half of it usable for a doubling stack) reached before the bound where native code and the evaluator call each other: tools/flatrun and tools/boundrun raise it to 2 GB (debug.SetMaxStack), which costs up to 2.2 GB
+resident at the bound. On the merged tree, amd64: `native-sample --only depth` 53 judged, 0 failed; arm64 on the Mac the same count, and 13 of 54 failing with Go's default limit.
+
+One shape stays above it and is named in §33: calls of the evaluator inside nested loops, fatal by Go between 245,625 and 262,143 frames. Lowering the bound to 1<<17 would close it; the user decides. core-native-sample declares 4 GiB. Owed: the whole native-sample, amd64, at the final head.
+
+## 2026-12-22 18:36 UTC: core-imports-1222, cr8-py-1222 and cr8-hs-1222 land: five managed languages and C in one program
+
+core-imports-1222 (fa10bb21b; doc/core/SPEC.md §20.13): the core's packages do not import the crops' machines. pyi's executable links corebound and coreflat for _bz2, and by today the two had come to import Scheme's machine and the decoders of both processors, so pyi's AOT module no longer compiled. Now corebound's adapters are bzip2's alone, the boundary
+programs with a machine's side are the package go/arbace/coreunits, and the checks of native images are corecheck, which registers itself with coreflat: a program that does not link it refuses native functions and the evaluator runs them. test/gate/go-packages-test.bash holds the 19 fixed lists of Go packages closed under their imports. coreflat is
+declared as the hand-written package it is, so goi reads it from source again.
+
+cr8-py-1222 (982c81abe; §36.16 to §36.18): Python on its own frame machine as a world of a mixed program: Scheme, OCaml, JavaScript, Python and C (quartet). cr8-hs-1222 (22c06f13a; §36.25 to §36.27): Haskell on its graph machine, the fifth (quintet). Both were reviewed by a non-author and their findings fixed before.
+
+The new versions of the dialects that cstruct-seq-1222 brought (core 10, scf 13) had left the boundary units' recorded keys stale on main since its landing today: `bound-gen` made them again (keys alone changed), and the landing script now runs it and refuses a difference.
+
+On the merged tree: `bin/core-kernel bound` 109 judged, 0 failed; the build; trio, quartet and quintet with their sources made again byte for byte, each composed against its .expect, and every control refused. core-imports' own checks: the runtime's vet, the register allocator's rows on amd64 (55), arm64 decoded (59), the host compile check of
+arbace.kernel.bound. Haskell's and Python's programs are a step of their own, core-bound-worlds; core-bound's inputs name the worlds its build holds. core-prov-sample had landed in no row of the steps' :crops (costs-test); put in, and the landing script now runs that test. Owed: bound-sample's remaining programs at the final head, arm64 on the Mac, the two steps' audits.
+
+## 2026-12-22 18:53 UTC: shared-place-1222, clj-class-1222 and cfacts-1222's first two steps land
+
+shared-place-1222 (e70d66b61; doc/core/SPEC.md §20.7.1), CRS11 (a): a place in memory that two worlds of one program share, C and Go here (the merge's subject says Rust too: it is C and Go), under Go's memory model: a declaration in the boundary unit says the place's type and the accesses each world may make (load, store, read-modify-write, wait, wake), each sequentially consistent or, where the program means to race, plain; a checker refuses every other access on both sides, and
+litmus tests run the two evaluators at once and the same code compiled. Each test names its allowed outcomes and must show that the two sides overlapped, so that a run on one processor fails instead of passing by silence (the non-author review's finding, and its first version's void control is named in the report). `bound` is version 7.
+
+clj-class-1222 (61da70035; §24.28), CR9-9 (a): Clojure's deftype, reify and defrecord are classes of their own on the core's evaluators, with their interfaces, mutable fields, metadata and equality. The review's five findings are fixed; what the JVM answers is data (cr9/jvm-answers.edn), judged beside the
+reference where stage 0's closure compiler differs from the JVM. A fault outside the slice, asked of the user: a Character given for a ^long parameter is converted by c2j, the closure compiler and the core, where the frozen reference throws ClassCastException (run today).
+
+cfacts-1222 at c90971c46 (§15.7), K2-Q11 (a), steps 1 and 2: arbace.kernel.cfacts holds the facts about C that the two printers share (types and layout, constants, order of evaluation, control), moved out of cgo and its census with no change of behaviour: 65 programs raise to the same 321 files, the census of 327 torture programs is the same bytes. I compared the moved functions myself:
+the same but for docstrings, a class name written out and rec-of's second arity. c2r's own copies go in step 3.
+
+On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the classes' namespaces 0 failed; two of cgo-sample's programs, raised, built and run. Owed: shared run and ref on arm64, cgo-census, cgo-sample --controls, c2r-sample, core-clojure-emit and the whole clojure-sample list with the twin, the audits of core-bound and core-clojure-classes.
+
+## 2026-12-22 19:50 UTC: the user's rulings of the evening, on the core plan's open choices
+
+Asked and answered between 19:30 and 19:44 UTC; the plan's documents say "not ruled" at these places until their next edit, this entry counts.
+
+- K2-Q10 (a), the tools: rustfmt and clippy 1.99.1, Alpine's packages of edge main/x86_64, downloaded once, their signatures and checksums checked against Alpine's index of 2026-11-18, to be pinned beside rustc's and never installed; they judge the Rust that c2r prints, in the oracle tier (branch rust-tools-1222).
+- CS-volatile-6: `usize::is_power_of_two` joins the exported pack rust-c2r-core; then c2r's programs, like its modules, print volatile accesses.
+- A character given to a `^long`, a `^double` or a primitive field: ClassCastException, as the frozen reference throws. Today stage 0's closure compiler, c2j and the core all convert it (`((fn [^long x] x) \b)` is 98). To be cured in the three together after the goal and before the next seed, since c2j's text moves.
+- The depth's shape n (BACKEND-PILOT.md §33): the bound stays 1<<18, the shape stays named.
+- MC-50: no compiled route of its own for one-shot captures now; none of the 1,641 captures of 24 Scheme programs could take it. The design stays. This changes MC-4 (a) and CRS7 (b) to that extent.
+- RUNGS-BY-HAND.md §11: two pointers that may point to one object are printed as `&Cell<T>`, a fifth form, now; owned fields (Box) are a stage of their own later; the other questions as recommended.
+- The store of units: whole-program summaries come after the goal, after the final proofs and after the store is switched on.
+- The choices built as recommended and marked "not ruled" (about 200: FL7 to FL16, MC-51, CR8-*, CRS11-S*, CRS13-P*, CR6-S*, US-D*, IDM-D*, 226-D*, CS-volatile-1 to 8, PP1 to PP4, CLJE-*, J2G-O*, CR9-9-D*) are confirmed as built; each can be reopened.
+- The final proofs start on the user's word only; the new seed is made after the build, the fixpoint and the essential gate; whether there is a milestone tag is decided after the proofs.
+
+## 2026-12-22 19:54 UTC: cr8-mc-1222, c-volatile-1222, rungs-by-hand-1222 and the last of core-imports-1222 land
+
+cr8-mc-1222 (d02013415; doc/core/SPEC.md §36.22 to §36.24): the mixed programs with their Scheme, OCaml and Python sides compiled to Go, beside the runs on the evaluators: the same output, status and refusals, and a count of the functions each side ran compiled, held to a record, so that a side which fell back to its evaluator is found by the count (it was, once).
+JavaScript's sides stay on the evaluator and say so. The runtime's controls (cycles, handles, ends) hold with compiled closures.
+
+c-volatile-1222 (1e10d4051; §12.11, flat 6): a volatile access carries a mark from C's text to the flat unit, and every stage after keeps it: made once, in order, never merged or dropped by a pass; LLVM IR's volatile loads and stores are the same marks; c2r prints read_volatile and write_volatile in a module, a volatile bit-field by its whole unit (rustc had split it into bytes: 643 of
+3,000 reads torn, none now). The non-author review found three wrong results (anonymous members, the overflow builtins' read back, the torn bit-fields); each has a control now. c2r's programs, unlike its modules, still print plain accesses until the Rust core's pack holds one more function (CS-volatile-6, asked of the user), and an _Atomic access is refused by name.
+
+rungs-by-hand-1222 (20c68296a; doc/core/RUNGS-BY-HAND.md, test/core/kernel/rungs): eight C functions of the samples' shapes, each written by hand as the Rust and the Go a good programmer would keep, with references and slices in place of raw pointers; rustc 1.99.1 and Go's vet take all of them and each prints ci's output. Two printers are being written to reach them.
+
+core-imports-m-1222's last commit (cbcc265dc): a lazy module of Python, such as _bz2's clib/bzip2, is loaded from the checkout's source when the runtime is, where it used to come from the executable. The gate's shared input list of the flat back end (:core-flatrun) names go/arbace/corecheck too, a package of its own since 361d5ebee and compiled by that build; without it a change of the checks would have rerun nothing.
+
+On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the mixed programs on the evaluators, cross-built and compiled, every case held and every control refused; c2r-objects-judge with its mutants; three programs of c2r-sample (volatile, bit-fields, atomics) equal, the plain accesses of the control refused. Owed: the whole c-sample, native-sample, llvm-sample and c2r-sample, bound-sample on arm64, `bin/pyi-clib aot-forms ctypestest` made again. test/gate/go-packages-test.bash had been red on main since shared-place-1222: its build had no row there; it has one now, and each landing runs that test.
+
+## 2026-12-22 20:02 UTC: small-cures-1222 lands
+
+Four faults that other slices' authors had seen and left (bb049c846, a commit each; read by the main session as its reviewer), and one more at the landing:
+
+- A writer of a committed record whose tool is refused writes nothing now: `bin/clojure-tests --java-fixtures update` had written an empty `:host` and exited 0 with a stale javac tool; `bin/jrt-convert update`, `bin/javad vendor convert` and `bin/cppi runtime-build --update` had the same hole.
+- `bin/pyi run`, `repl` and `python` read no network: without CPython's tree they take it from what the host holds by pin, or refuse and name the fetch; before, they called curl and went on without the tree when that failed. The checks' verbs still fetch by pin.
+- The committed C worlds (ctypestest, brotli, zstdc, translated by cf2g) name in their second line the files of the translator that made them, with their digest; `bin/pyi-clib forms-check` (the full tier's pyi-runtime) names a world stale whose translator has changed. All three are stale today and are made again at the final head, so pyi-runtime is red until then.
+- Two of OCaml's helpers say which executable to export in a worktree without a stage 0.
+- `bin/jrt overlay`: a package that does not print keeps no overlay; the broken one had been written with its key and used from then on.
+
+On the merged tree: the five tests that hold these, 0 failed; each control fails with the scripts as they were. Choices as built: the verify verbs still take a stale tool as before (SC-1), the line lists the files loaded and not all of arbace/c (SC-2), the verdict sits in pyi-runtime (SC-3). Owed: the three worlds made again; pyi-runtime's loads taken again.
+
+## 2026-12-22 20:15 UTC: clj-run-1222 lands: Clojure compiled through the core, run
+
+clj-run-1222 (7004734a3; doc/core/SPEC.md §33.12, §33.3), CR9: the first namespaces of Clojure that go from the core to Java forms, through j2g and Go into an executable, and run. `bin/core-kernel clojure-emit --run` compiles arbace.core and what it loads, walk, set, string, zip and two namespaces of fixtures twice, from c2j's units and from the core's, 3,107 units from the core and none of c2j's; each program gives the 223 recorded cases of Clojure's own tests, zip's 24, and 330 calls of the fixtures as the tools' host evaluates them; a function made wrong is caught.
+
+The non-author review had found that no defrecord compiled at all (a method's value tied to a reference) and that the judge which compares the core's Java forms with c2j's let conversions, types and constants through: 16 pairs and 7 mutants more hold it now, 51 of 51 controls caught; the census of 39 namespaces and 17 beyond it stayed equal, 2,264 of 2,264 and 597 of 597 forms, once, before the last cure.
+
+The merge was clean in text and not in meaning: beside clj-class-1222 the evaluated constructors of a deftype went through Reflector, 1,539 of 5,279 probes of cr9.classes different. The merged tree's light check found it; `by-reflection-class?` asks c2j's own test in a build alone, with a control of three cases (evaluated, compiled by the build, only made by the build).
+
+On the merged tree (08ed060e0's main, by the author): cr9.classes 5,279 of 5,279 and cr9.final 455 of 455 probes; clojure-emit of cr9.records 42, cr9.forms 181, cr9.classes 34 of 34, cr9.final 4 of 5 with one refused by name. Named, not cured (§33.3): an Integer or a Float inside a constant, whose class the unit's text loses. Owed: the large namespaces of the C, C++ and LLVM crops under the stricter judge, the whole tree with ARBACE_C2J_CORE=1, `--run` from an empty Go cache.
+
+## 2026-12-22 20:16 UTC: goi-table-1222 lands: main builds again
+
+goi-table-1222 (b249d4d6a): a full build of main had stopped in its first step, goi's table, "no forms of arbace/cix86 for linux_amd64", since queue 766's commit 36f794579 had put arbace/cix86 on go/arbace/gotable.edn's list without `program-path?` (arbace/go/table.ae), which says which packages are read from go/. No build had been made since; j2g-order-1222's found it, 22 minutes in. `program-path?` names arbace/cix86 and the two packages it imports, arbace/x86i and arbace/emu.
+
+test/gate/go-packages-test.bash holds the whole list now, in seconds and without a build: each listed package and each it imports is one that program-path? names, a listed one has forms in every configuration or its reason to be left out; three controls. The generator was run on a short list (ci, cix86, crt) for linux/amd64, linux/arm64 and tamago/amd64; the whole list runs first in j2g-order-1222's build.

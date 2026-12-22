@@ -125,3 +125,30 @@ cppi_native_libs() { # CORPUS DIR
     *) echo "-lstdc++ -lm -latomic" ;;
   esac
 }
+
+# cppi_only_whole WORK ONLY CORPUS... (fail-open-1222): every id the --only list ONLY names (# comments dropped) is a program of
+# WORK/CORPUS/list.tsv, the run's plan; one the plan lacks (a corpus not run, g++'s :no-build, a program --sample skips, an id
+# the corpus no longer holds) fails by name, 1. bin/lib/cppi/check and check-aot's plan took the listed ids it found and dropped
+# the rest unsaid.
+cppi_only_whole() {
+  local work=$1 only=$2 c miss; shift 2
+  [ -n "$only" ] || return 0
+  # (main's review, finding 2: the plan read by getline, never as awk's first file, which an empty plan would make the --only list;
+  # an empty plan refused by name)
+  local plan="$work/only-plan.txt"
+  for c; do [ -f "$work/$c/list.tsv" ] && cut -f1 "$work/$c/list.tsv"; done > "$plan"
+  [ -s "$plan" ] || { echo "cppi check: --only $only: the run's plan is empty (no program of $* in WORK/CORPUS/list.tsv)" >&2; return 1; }
+  miss=$(awk -v plan="$plan" 'BEGIN { while ((getline l < plan) > 0) have[l] = 1 } { sub(/[ \t]*#.*/, "") } $0 != "" && !($0 in have)' "$only" | tr '\n' ' ')
+  [ -z "$miss" ] || { echo "cppi check: --only lists programs no corpus of the run plans: ${miss% }" >&2; return 1; }
+}
+
+# cppi_update_whole UNITS IR: runtime-build --update writes IR (test/cpp/runtime/ir.sha256's lines) only when it holds every unit
+# of UNITS (units.tsv). rt_ir returns 0 whatever clang or the records answered, and a unit of our route with no oracle IR has
+# no line: --update wrote the shorter record over the committed one (small-cures-1222).
+cppi_update_whole() {
+  local miss
+  [ -s "$1" ] || { echo "runtime-build --update: refused: no units ($1): the record is left as it was" >&2; return 1; }
+  miss=$(awk -v ir="$2" 'BEGIN { while ((getline l < ir) > 0) { sub(/^[0-9a-f]+  /, "", l); have[l] = 1 } }
+    { split($0, f, "\t"); if (!(f[1] in have)) print f[1] }' "$1")
+  [ -z "$miss" ] || { echo "runtime-build --update: refused: no oracle IR for $(wc -l <<< "$miss") unit(s), the record is left as it was: $(tr '\n' ' ' <<< "$miss")" >&2; return 1; }
+}

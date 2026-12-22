@@ -33,6 +33,11 @@ rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
 exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o" 2> /dev/null < /dev/null ) 2> /dev/null; }
+# exe_end CMD...: how CMD ended within 60 s: its status, or "timeout" by timeout's own line, not by 124, which a program may end with
+exe_end() {
+  local st; ( ulimit -c 0; timeout -v 60 "$@" < /dev/null > /dev/null 2> "$w/end.err" ) 2> /dev/null; st=$?
+  if [ $st = 124 ] && grep -q '^timeout: sending signal' "$w/end.err"; then echo timeout; else echo $st; fi
+}
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
 
@@ -60,7 +65,44 @@ exe/atom.nodes exe/atom.out 0
 exe/stacks.nodes exe/stacks.out 0
 exe/atomlv.nodes exe/atomlv.out 0
 exe/atomloop.nodes exe/atomloop.out 42 --regs loop
+exe/volsig.nodes exe/volsig.out 42 --regs loop
+exe/volov.nodes exe/volov.out 42 --regs loop
 ROWS
+# volsig.c after the core's passes: what a handler writes, a loop still reads (doc/core/SPEC.md §12.11); the control volatile-merge,
+# the passes before the mark, shares the first wait's read with the one before it, and the wait never ends
+arbace_tool -p "$root/test" -e "(do (require 'arbace.kernel.cstruct) (spit \"$w/volsig.core\" (arbace.kernel.cstruct/flat-text (slurp \"$d/exe/volsig.nodes\") \"volsig\")))" > "$w/volsig.log" 2>&1
+for m in "" volatile-merge; do
+  b=$w/volsig-pass$m
+  arbace_tool -m arbace.kernel.passes run "$root" "$w/volsig.core" "$b.core" ${m:+--mutate $m} >> "$w/volsig.log" 2>&1 && exe_tool build "$b.core" "$b" >> "$w/volsig.log"; st=$?
+  if [ $st != 0 ]; then row bad "volsig passed${m:+ by $m}: no executable: $(tail -1 "$w/volsig.log")"; continue; fi
+  ( ulimit -c 0; timeout 10 "$b" > "$b.out" 2> /dev/null < /dev/null ) 2> /dev/null; st=$?
+  if [ -z "$m" ]; then if [ $st = 42 ]; then row ok "volsig after the core's passes: status 42"; else row bad "volsig after the core's passes: status $st (124: a wait that never ends)"; fi
+  elif [ $st = 124 ]; then row ok "mutant $m: caught, a wait that never ends"; else row bad "mutant $m: status $st"; fi
+done
+# the control volov-read-back: the overflow's answer computed from the object read back, where the handler wrote meanwhile
+sed 's/(i2w "s128" "i32" (w2i "i32" "s128" (wld "s128" (fp 32))))/(i2w "s128" "i32" (ld "i32" (il 1)))/' "$d/exe/volov.nodes" > "$w/volov-back.nodes"
+exe_tool build "$w/volov-back.nodes" "$w/volov-back" > "$w/volov-back.log" 2>&1; ( ulimit -c 0; timeout 60 "$w/volov-back" ) > /dev/null 2>&1; st=$?
+if cmp -s "$d/exe/volov.nodes" "$w/volov-back.nodes"; then row bad "control volov-read-back: nothing changed"
+elif [ $st = 1 ] || [ $st = 2 ]; then row ok "control volov-read-back: caught, an overflow of 1 + 2 (status $st)"; else row bad "control volov-read-back: status $st"; fi
+# vollv.c built: each way C reads and writes a volatile object is as many marked nodes as its function's name says (L loads, S stores,
+# C copies, Z zeroings, counted by hand from the source); the control: the mark lost at the parts of a wide type alone
+vol_forms() {
+  awk '/^\(fn / { n = $3; gsub(/[")]/, "", n); name[$2] = n }
+       /^\(code / { s = name[$2]; if (s !~ /^([LSCZ][0-9])+_/) next
+         L = S = C = Z = 0; t = $0; N++
+         while (match(t, /\(vol \([a-z]+ /)) { k = substr(t, RSTART + 6, RLENGTH - 7); t = substr(t, RSTART + RLENGTH)
+           if (k == "copy") C++; else if (k == "zero") Z++; else if (k ~ /ld$/) L++; else S++ }
+         h = s; sub(/_.*/, "", h); w["L"] = w["S"] = w["C"] = w["Z"] = 0
+         for (i = 1; i < length(h); i += 2) w[substr(h, i, 1)] = substr(h, i + 1, 1)
+         if (w["L"] != L || w["S"] != S || w["C"] != C || w["Z"] != Z) { print s ": L" L "S" S "C" C "Z" Z; bad++ } }
+       END { print N " functions, " bad + 0 " wrong" }' "$1"
+}
+if CI_NO_MUSL=1 "$root/bin/ci" nodes -o "$w/vollv.nodes" "$d/exe/vollv.c" > "$w/vollv.log" 2>&1 && vol_forms "$w/vollv.nodes" > "$w/vollv.forms" && [ "$(cat "$w/vollv.forms")" = "109 functions, 0 wrong" ]
+then row ok "vollv.c: each access of a volatile object a marked node: $(cat "$w/vollv.forms")"
+else row bad "vollv.c: $(tail -1 "$w/vollv.log"); $(head -3 "$w/vollv.forms" | tr '\n' ';')"; fi
+sed 's/(vol (wld \("[a-z0-9]*"\) \((g [0-9]*)\)))/(wld \1 \2)/g' "$w/vollv.nodes" > "$w/vollv.lost"; vol_forms "$w/vollv.lost" > "$w/vollv.forms"
+if grep -q ", 0 wrong" "$w/vollv.forms"; then row bad "control: the wide loads' mark lost: passes"
+else row ok "control: the wide loads' mark lost: $(tail -1 "$w/vollv.forms")"; fi
 # atomlv.c built again: each way C writes and reads an _Atomic object is an atomic node (atomlv.ops, counted by hand from the source)
 atom_ops() {
   awk '/^\(fn / { n = $3; gsub(/[")]/, "", n); name[$2] = n }
@@ -148,8 +190,10 @@ stacks map-keep - mapped:
 ROWS
 exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
 if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
-exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; exe_run "$w/atom-clobber" "$w/atom-clobber.out"; st=$?
-if [ -e "$w/atom-clobber" ] && [ "$st" != 42 ]; then row ok "mutant atom-clobber: caught, status $st"; else row bad "mutant atom-clobber: status $st"; fi
+st=$(exe_end bash -c 'exit 124'); if [ "$st" = 124 ]; then row ok "a program's own status 124 is no timeout"; else row bad "a program's own status 124 taken for $st"; fi
+exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; st=$(exe_end "$w/atom-clobber")
+# its end reached with a wrong sum: 0 to 41, the parts of 42 that are right; a signal, a refusal or a timeout is another fault
+if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
@@ -158,7 +202,7 @@ fi
 # millions of turns take it minutes
 a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
 while read -r u o want arg fl; do
-  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
   b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
   # shellcheck disable=SC2086
   if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
@@ -189,10 +233,12 @@ exe/atom.nodes exe/atom.out 0 -
 exe/stacks.nodes exe/stacks.out 0 -
 exe/atomlv.nodes exe/atomlv.out 0 -
 exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
+exe/volsig.nodes exe/volsig.out 42 - --regs loop
+exe/volov.nodes exe/volov.out 42 - --regs loop
 ROWS
 b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
 # shellcheck disable=SC2086
-( ulimit -c 0; timeout 60 $a64 "$b" < /dev/null > /dev/null 2>&1 ) 2> /dev/null; st=$?
-if [ -e "$b" ] && [ "$st" != 42 ]; then row ok "arm64 mutant atom-clobber: caught, status $st"; else row bad "arm64 mutant atom-clobber: status $st"; fi
+st=$(exe_end $a64 "$b")
+if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
 echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

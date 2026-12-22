@@ -52,7 +52,7 @@
   "The table's row of a table operation (its name, classes and attributes), nil for the others."
   [nm ocls rcls as]
   (let [cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
-                      (by-sig [nm ocls rcls (set (keys as))]))]
+                      (by-sig [nm ocls rcls (c/sig-keys nm as)]))]
     (when (= 1 (count cands)) (first cands))))
 
 (def ^:dynamic ^java.util.HashMap *vals* nil) ; value name -> its expression, defined and not yet used
@@ -105,12 +105,30 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the translation state and cf2g's rules (temporaries, stability, branches)
 
-(def ^:dynamic *pkg* nil)   ; the program's state (an atom): :wtypes, :wconsts, :compiled, :tls
+(def ^:dynamic *pkg* nil)   ; the program's state (an atom): :wtypes, :wconsts, :compiled, :tls, :pre-fns
 (def ^:dynamic *fn* nil)    ; the function's (an atom): :vars [[sym type]], :n
 (def ^:dynamic *scope* nil) ; the label scope (an atom): :defs, :used, :codes, :sj
 (def ^:dynamic *jumps* nil) ; the innermost {:brk kw :cont kw}
 (def ^:dynamic *lret* :Lret)
 (def ^:dynamic *in-sj* false)
+;; A library unit's functions (arbace.kernel.flataot/translate-unit; cf2g's translate-unit, RES34): a function or a static of
+;; its fragment is a placeholder ?fL or ?sL, resolved at run time through the unit package's relocation tables R and S.
+;; {:direct {L GO-NAME}}: the unit's own static functions, called directly.
+(def ^:dynamic *reloc* nil)
+
+(defn- placeholder
+  "[f L] or [s L] (the kind a char) of a fragment's placeholder symbol ?fL or ?sL, else nil."
+  [x]
+  (when (symbol? x)
+    (let [^String s (name x)]
+      (when (and (> (count s) 2) (= \? (.charAt s 0)) (#{\f \s} (.charAt s 1)))
+        [(.charAt s 1) (Long/parseLong (subs s 2))]))))
+
+(defn- ref-expr "A function's id or a static's index: its number, or in *reloc* the relocation table's entry." [x]
+  (if-let [[kc l] (placeholder x)]
+    (do (when-not *reloc* (refuse :flatc-unit "an unresolved placeholder " x))
+        (list 'aget (if (= kc \f) 'R 'S) l))
+    (lng x)))
 
 (defn- fresh! [prefix type]
   (let [n (:n (swap! *fn* update :n inc))
@@ -217,8 +235,11 @@
       ($i $f $w) (nth ops (second h))
       $wt (wtype! (a (second h)))
       $wconst (wconst! (wtype! (a (nth h 1))) (nm (a (nth h 2))))
-      $global (let [r (lng (a (second h)))]
-                (if (contains? (:tls @*pkg*) r) (list (list 'ci/IStatic 'P r) 'fr) (list 'aget 'G r)))
+      ;; a thread-local static the running thread's own (cf2g's g: a library unit's knows them once Bind ran, its gs)
+      $global (let [x (a (second h)) r (ref-expr x)]
+                (cond (contains? (:tls @*pkg*) r) (list (list 'ci/IStatic 'P r) 'fr)
+                      (= \s (first (placeholder x))) (list 'gs 't (second (placeholder x)))
+                      :else (list 'aget 'G r)))
       $slot (symbol (str (name (second h)) (lng (a (nth h 2)))))
       $M 'M $t 't $fr 'fr $base 'base $vaa 'vaa
       (refuse :flatc-body "no hole " (pr-str h)))))
@@ -274,11 +295,14 @@
 (defn- compile-body
   "A table operation compiled by its kind's body: its operands compiled in order (cf2g's seqx), then the body. [stmts expr]."
   [e]
-  (let [[kd _ _ fields] (:row e)
-        ocls (vec (remove vector? fields))
-        [s ops] (seqx (mapv (fn [k x] [k (cx x)]) ocls (:in e)))
-        body (resolved-body kd (:attrs e))]
-    (go-tail body e ops {} (vec s))))
+  (let [[kd _ _ fields] (:row e)]
+    (if (and (= kd 'fa) (placeholder (:fn (:attrs e))))
+      ;; a relocated function's address is known when the unit is bound, so not by the body's static arithmetic
+      [[] (list '+ 4194304 (list '* 16 (ref-expr (:fn (:attrs e)))))]
+      (let [ocls (vec (remove vector? fields))
+            [s ops] (seqx (mapv (fn [k x] [k (cx x)]) ocls (:in e)))
+            body (resolved-body kd (:attrs e))]
+        (go-tail body e ops {} (vec s))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions: each gives [stmts expr]
@@ -321,7 +345,8 @@
   (let [direct? (= 'core.call (:name e))
         as (:attrs e)
         in (:in e)
-        static (when direct? (lng (:fn as)))
+        pl (when direct? (placeholder (:fn as)))
+        static (when (and direct? (not pl)) (lng (:fn as)))
         [sc ce] (if direct? [[] nil] (bind :i (cx (first in))))
         vs (if direct? in (rest in))
         cls (if direct? (:ocls e) (rest (:ocls e)))
@@ -357,6 +382,9 @@
         argv (apply list 'lit '(slice ci/Arg) lits)
         argv (if pack (list 'ci/Pack 'fr argv) argv)
         call (cond
+               (and pl (get (:direct *reloc*) (second pl))) (list (get (:direct *reloc*) (second pl)) 't argv)
+               pl (list '.Call 'P 't (list 'aget 'F (ref-expr (:fn as))) argv)
+               (and static (get (:pre-fns @*pkg*) static)) (list (get (:pre-fns @*pkg*) static) 't argv)
                (and static (contains? (:compiled @*pkg*) static)) (list (symbol (str "cf" static)) 't argv)
                static (list '.Call 'P 't (list 'aget 'F static) argv)
                :else (list '.CallAddr 'P 't (list 'conv 'uint64 ce) argv))]
@@ -617,12 +645,12 @@
     (first roots)))
 
 (defn- code-fn
-  "core.code: the Go function cfID and its Code variable CCID."
-  [op]
+  "core.code: the Go function cfID and its Code variable CCID (a library unit's item: the name given, its id the relocation's)."
+  [op & [gname]]
   (let [as (:attrs (k/op-opts op))
-        id (lng (:fn as))
-        fname (symbol (str "cf" id))
-        cname (symbol (str "CC" id))
+        id (ref-expr (:fn as))
+        fname (symbol (or gname (str "cf" id)))
+        cname (symbol (str "CC" (or gname id)))
         params (:params as)]
     (binding [*fn* (atom {:vars [] :n 0}) *scope* (new-scope) *lret* :Lret *in-sj* false *jumps* nil *vals* (java.util.HashMap.)]
       (let [plits (mapv param-lit params)
@@ -648,11 +676,11 @@
                       body))]))))
 
 (defn- init-fn
-  "unit.init: the Go function inN, a ci.GoStmt of the program's Inits."
-  [n op]
+  "unit.init: the Go function inN (or the name given: a library unit's), a ci.GoStmt of the program's Inits."
+  [n op & [gname]]
   (let [as (:attrs (k/op-opts op))
         [ni nf] (if (contains? as :ni) [(lng (:ni as)) (lng (:nf as))] [0 0])
-        fname (symbol (str "in" n))]
+        fname (symbol (or gname (str "in" n)))]
     (binding [*fn* (atom {:vars [] :n 0}) *scope* (new-scope) *lret* :Lret *in-sj* false *jumps* nil *vals* (java.util.HashMap.)]
       (let [ss (finish-scope (conj (vec (stmt (code-root op))) (deflabel! :Lret)))
             vars (concat (slot-vars ni nf) (:vars @*fn*) (when (:sj @*fn*) [['retd 'bool]]))
@@ -668,6 +696,49 @@
 (defn- text-of [cmds]
   (binding [*print-length* nil *print-level* nil]
     (let [sb (StringBuilder.)] (doseq [c cmds] (.append sb (pr-str c)) (.append sb "\n")) (str sb))))
+
+;; The package's variables of wide types and constants the functions compiled so far name.
+(defn- wide-vars [st]
+  (concat (for [[sym [n s f]] (:wtypes st)] (list 'go/var sym (if f (list 'lit 'crt/WType :N n :Signed s f true) (list 'lit 'crt/WType :N n :Signed s))))
+          (for [[sym t text] (:wconsts st)] (list 'go/var sym (list 'ci/MustWide t text)))))
+
+(defn- raise-item
+  "A code or init command raised into the unit's operation (its ids from 1: no other operation refers to them)."
+  [cmd]
+  (binding [c/*ids* (volatile! 1)]
+    (try (c/raise-command cmd nil)
+         (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) (refuse :raise (.getMessage e)) (throw e))))))
+
+(def ^:dynamic *made*
+  "Where a caller counts what this compiler made: an atom, set to {:fns N :inits N} by each compile-functions (a package's last
+  call is the package's). A route that wrote its Go another way leaves it as it was." nil)
+
+(defn compile-functions
+  "The Go forms of a node program's code and init commands `items`, [COMMAND GO-NAME] each (GO-NAME nil: cfID, inN), each raised into
+  the flat dialect and compiled in one package's state, without the package around them (arbace.kernel.flataot's, the C crop's
+  AOT, whose layout is cf2g's): {:decls [FORMS or nil, one an item] :vars FORMS}, the vars the wide types' and constants'.
+  opts: :tls the thread-local statics, :compiled the functions called as cfID, :pre-fns {ID GO-NAME} those of another package,
+  :reloc a library unit's {:direct {L GO-NAME}}, and :refused (fn [INDEX EX]) called for an item refused (:flatc/refused CLASS, a
+  node the raising does not take :raise), whose forms are then nil; none: the refusal thrown."
+  [items {:keys [tls compiled pre-fns reloc refused]}]
+  (let [ninit (volatile! -1)]
+    (binding [*resolved* (atom {})
+              *reloc* reloc
+              *pkg* (atom {:wtypes (sorted-map) :wconsts [] :tls (set tls) :compiled (set compiled) :pre-fns pre-fns})]
+      (let [decls (vec (map-indexed
+                        (fn [i [cmd gname]]
+                          (try (let [op (raise-item cmd)]
+                                 (if (= 'core.code (k/op-name op))
+                                   (code-fn op gname)
+                                   [(init-fn (vswap! ninit inc) op gname)]))
+                               (catch arbace.lang.ExceptionInfo e
+                                 (if (and refused (:flatc/refused (ex-data e))) (do (refused i e) nil) (throw e)))))
+                        items))]
+        (when *made*
+          (let [code? (fn [[cmd]] (if (= 'op (first cmd)) (= 'core.code (k/op-name cmd)) (= "code" (nm (first cmd)))))
+                n (frequencies (for [[x d] (map vector items decls) :when d] (if (code? x) :fns :inits)))]
+            (reset! *made* {:fns (:fns n 0) :inits (:inits n 0)})))
+        {:decls decls :vars (vec (wide-vars @*pkg*))}))))
 
 (defn compile-unit
   "The Go forms of a unit's commands as the package pkg (path PATH; a main package when pkg is main): [forms {:functions n}].
@@ -707,8 +778,6 @@
                                    :init [(list 'set! '(.-Inits p) (list 'append '(.-Inits p) (list 'lit 'ci/Init :S (list 'conv 'ci/GoStmt (symbol (str "in" (vswap! ninit2 inc)))))))]))
                                steps))
             st @*pkg*
-            wvars (for [[sym [n s f]] (:wtypes st)] (list 'go/var sym (if f (list 'lit 'crt/WType :N n :Signed s f true) (list 'lit 'crt/WType :N n :Signed s))))
-            wcs (for [[sym t text] (:wconsts st)] (list 'go/var sym (list 'ci/MustWide t text)))
             main? (= "main" (str pkg))
             entry (when main? (list 'go/func 'main [] (list 'Main '(subslice os/Args 1))))
             run (list 'go/func 'Main [(with-meta 'args {:tag '(slice string)})]
@@ -731,7 +800,7 @@
                   '(go/var ^{:tag (* crt/Mem)} M)
                   '(go/var ^{:tag (slice (* ci/Func))} F)
                   '(go/var ^{:tag (slice int64)} G)]
-                 wvars wcs data-vars decls
+                 (wide-vars st) data-vars decls
                  [run] (when entry [entry]))]
         [(vec out) {:functions (count (:compiled st))}]))))
 
@@ -750,10 +819,10 @@
                 :else x)]
     (if (instance? arbace.lang.IObj y) (with-meta y m2) y)))
 
-(defn- forms-text "Forms printed with their metadata (the tags the Go forms carry), the reader's places left out." ^String [forms]
+(defn forms-text "Forms printed with their metadata (the tags the Go forms carry), the reader's places left out." ^String [forms]
   (binding [*print-meta* true *print-length* nil *print-level* nil] (pr-str (strip-loc forms))))
 
-(defn- first-diff [^String a ^String b]
+(defn first-diff [^String a ^String b]
   (let [n (min (count a) (count b))
         i (loop [i 0] (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))]
     (str "at character " i ": cf2g's " (pr-str (subs a (max 0 (- i 40)) (min (count a) (+ i 60))))
