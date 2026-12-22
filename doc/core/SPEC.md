@@ -2672,6 +2672,20 @@ c-sample's units).
 references by id between them; records and objects keep their program-wide numbers, `(d/rec N)`, `(d/obj N)`, CR6-P5), and its
 link unit `unit.link {:units [NAME ...]}` their order; `link-top` gives the program back, byte for byte.
 
+**CR4a's judge per program** (`arbace.kernel.units/judge-top`, branch cr6-cr4a-1217): a program's raised unit split per
+top-level operation; every unit a kernel unit; the units' text read back the same units and printed again the same bytes; the
+units and their link encoded to one `.aeb` (in memory: no file is written, CR6-P12) and decoded, each section checked against
+its by-name key and the index against its digest, to the same forms; **the decoded units linked by `link-top` to the program's
+unit, printed byte for byte**. `bin/core-kernel cstruct --units`, `cstruct-musl --units` and `cstruct-sample --units` run it on
+every program that passes its own judges (`arbace.kernel.cstruct/units-judged`, CR6-P11): a failing or missing split makes the
+program's row fail (`units: WHY`), a program that does not pass keeps its verdict, and the census sums `:units-units`,
+`:units-aeb`, `:units-text` and `:units-ms` over the passing rows. Its controls (`top-controls`, in `bin/core-kernel units` and
+`cstruct-sample --units`): a unit dropped from the decoded units ("which no unit is"), a byte of a unit's section changed in the
+`.aeb` ("do not hash to its by-name key"), the link's first and last units swapped ("the decoded units linked, printed, other
+bytes"), each a failing judge; and in `cstruct-sample --units` the wiring's own, c-sample judged whole with a unit dropped, a
+failing row `units: ...`. CR4a's units name no other unit (records and objects are numbers, CR6-P5), so their content keys are
+their own.
+
 **How a rebuild finds its units.** A stage S with the key of its own code K(S) keeps a store from `(S, K(S), key(U))` to its
 output for U (CR6-P8 for where). Given a program's index, S looks every unit up,
 rebuilds those missing, and runs its whole-program step (the link, which numbers functions and statics, the program's order of
@@ -2808,7 +2822,8 @@ flat and CR4a units, the store and the judges. The verbs:
   `dialects`.
 - `bin/core-kernel units` (`sample`, also the default run's): c-sample split, its units' text `c-sample-units.core` byte for
   byte, linked back, encoded and decoded, lowered per unit and linked to `c-sample.nodes` byte for byte; one edit (twice's
-  constant) moving one unit by name; c-sample's C raised by CR4a, split per top-level operation and linked back; six controls.
+  constant) moving one unit by name; c-sample's C raised by CR4a and judged per unit (`judge-top`); eight controls (four of
+  the flat path's, four of CR4a's).
   `units programs DIR...` judges every raised `CORE` with its `NODES` the same way; `units rebuild CORE NODES [STORE]` measures
   the store; `units split CORE`, `units link UNITS`.
 - `bin/core-kernel c --units` (the env `CORE_KERNEL_UNITS=1`): each program CR2 passes also judged as `units programs` judges
@@ -3029,12 +3044,26 @@ The checks at the head (09:47:45 UTC): `bin/core-kernel enc` 59 checks, 0 failed
 `c-sample-units.core`), 2 pairs, 46 controls, 0 failed (0.4 s); `units` 10 judged, 0 failed (4.1 s); `c-sample` 20 judged, 0
 failed (2.3 s); `cstruct-sample` 13 rows, 0 failed (4.4 s).
 
+**CR4a's judge per program, a light slice** (branch cr6-cr4a-1217; this host, two threads; 10:06 to 10:24 UTC):
+
+| run | programs | verdicts | units | units' text | `.aeb` | wall | the judge's own |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `cstruct --corpus benchmarksgame` | 29 | 29 pass | | | | 149 s, 2.74 GB | |
+| `cstruct --corpus benchmarksgame --units` | 29 | 29 pass, the same 35,834 operations | 443 | 10,124,484 | 2,885,221 (28.5%) | 232 s, 2.68 GB | 87.9 s |
+| `cstruct-musl 40` (every 40th source) | 34 | 34 pass | | | | 62 s, 1.27 GB | |
+| `cstruct-musl --units 40` | 34 | 34 pass, the rows the same (`cstruct-musl.tsv`'s ID, verdict, reason, operations) | 737 | 10,886,366 | 3,370,728 (31.0%) | 138 s, 1.42 GB | |
+
+Every program's judge per unit passes; no verdict moves. A first `--units` run shared `c --units`' variable and ran CR2's flat
+judge per unit inside judge 4's linked half too (each program with musl linked, about 55 s a program); it was stopped, and
+the flags are now apart (CR6-P11).
+
 **For the main host** (heavy):
 - `bin/heavy-lock bin/core-kernel c --record --units`: C's run corpora's flat units, each CR2 passes also split, linked, encoded
   and lowered per unit in the run (about 1.25 to 1.5 h on 4 threads without `--units`, §10.5; `--units` adds about 55 s of one
   thread a program as measured here, so the run's own record without it first is the safer order).
-- `bin/heavy-lock bin/core-kernel cstruct` and `bin/heavy-lock bin/core-kernel cstruct-musl`: CR4a's units are judged on the
-  sample only; a corpus judge per program (split-top, link-top, `.aeb`) is the next slice, then these runs.
+- `bin/heavy-lock bin/core-kernel cstruct --units` and `bin/heavy-lock bin/core-kernel cstruct-musl --units`: CR4a's judge per
+  program over the whole corpora and musl's 1,330 sources (below, the slices: about 3 s of one thread a program, 8.7 s a MB of
+  units' text; musl's whole run about 50 minutes of one thread more than without, so about 12 minutes on 4).
 - The per-unit rebuild over a whole corpus (`bin/core-kernel units rebuild` per program, the store shared, CR6-P8 (b)): the
   share of units another program already lowered.
 - After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that embeds `arbace.kernel.enc` (a gate build).
@@ -3112,3 +3141,22 @@ and the comments before a form are the form's predecessor's layer.
 - (a) **As above**, the whole file one unit `[:file]` when the lexer's count of forms is not the reader's (no file of the trees).
 - (b) A form's leading comments its own (the text split at the last newline before its first token).
 - *Recommended and carried: (a)*: simpler, exact; (b) if a stage reads a form's comments as its documentation.
+
+**DECISION CR6-P11: how CR4a's judge per program is switched on.**
+- (a) **A flag, `--units`, on `cstruct`, `cstruct-musl` and `cstruct-sample`** (the env `CORE_KERNEL_CSTRUCT_UNITS`), apart from
+  `c --units` (`CORE_KERNEL_UNITS`): the runs' records and times stay as they were without it; a run with it fails a row whose
+  split fails.
+- (b) Always on in the cstruct runs: no flag to forget; every run about 1.5 times as long (the benchmarksgame slice: 232 s
+  against 149 s).
+- (c) One flag for both paths: `cstruct --units` then runs CR2's flat judge per unit inside judge 4's linked half as well, on
+  each program linked with musl (about 55 s a program).
+- *Recommended and carried: (a)*, (b) once the main host's whole run has measured it.
+
+**DECISION CR6-P12: what CR4a's judge encodes.**
+- (a) **One `.aeb` a program, in memory**, its units' sections and its link: the judge's bytes are never written; a store of
+  CR4a's units waits for a stage that uses them.
+- (b) One `.aeb` a unit: a section per file, the link apart; more files, the same bytes per unit.
+- (c) (a) written beside the run's rows (`$work/cstruct/aeb/ID.aeb`): the encoded corpus kept for CR10's readers, its disk the
+  units' (about 30% of their text).
+- *Recommended and carried: (a).*
+
