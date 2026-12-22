@@ -83,8 +83,9 @@
 #                                 repr/go's sources, and read again when it changes) each interpreted by bin/goi run against
 #                                 gc's build and run of the original (RPS12, since REAP2; until
 #                                 then of the forms printed), as Go's test driver builds it (GOPATH
-#                                 mode, in its directory; cached in .tmp/goi-check/gcref, by the
-#                                 original's, the arguments' and the toolchain's hashes): exit status, standard
+#                                 mode, in its directory, for the host's arch; cached in .tmp/goi-check/gcref, by the
+#                                 original's, the arguments' and the toolchain's hashes and an arch not amd64, an exec-format
+#                                 failure never: gcref_*, item 412): exit status, standard
 #                                 output, standard error to the goroutines' traces (skip when gc's
 #                                 own run does not pass the test: a status not 0, or output other
 #                                 than the golden .out); and its
@@ -370,6 +371,38 @@ run_exe() {
   echo "$exe"
 }
 
+# gc's reference of a run program, the arch it is built for (after-tag items 285, 412), gc_ref's here and wai's gorun_ref's
+# (bin/lib/wai/go-run.bash takes these definitions from this text, as it takes stderr_head and run_env: one key for both;
+# here rather than in a library of bin/lib/ so that the gate's inputs of goi and wai-go, which name bin/goi, cover them):
+#   gcref_arch         the GOARCH gc's reference is built for: the host's (uname -m; else `go env GOHOSTARCH` of $goroot), or
+#                      GCREF_GOARCH's (the fixtures' exec-format case, test/wasm/gcref-test.bash). A linux/amd64 reference
+#                      cannot be executed on the arm64 host (status 126, "Exec format error")
+#   gcref_goarch_env   the GOARCH word of gc's environment, with amd64's GOAMD64=v1
+#   gcref_key_arch     the key's arch line: nothing for amd64 (its key stays the one goi's and the main host's stores hold),
+#                      "goarch: ARCH" for another
+#   gcref_noexec REF   status 0 when the reference REF (its exit, err.raw) holds no verdict: gc's program could not be executed
+#                      here (status 126, or the shell's "cannot execute binary file" / ENOEXEC's "Exec format error"). Such a
+#                      reference is never cached, and a cached one is not taken
+gcref_arch() {
+  [ -z "${GCREF_GOARCH:-}" ] || { echo "$GCREF_GOARCH"; return 0; }
+  case $(uname -m) in x86_64|amd64) echo amd64 ;; aarch64|arm64) echo arm64 ;; *) env GOROOT="$goroot" "$goroot/bin/go" env GOHOSTARCH ;; esac
+}
+
+gcref_goarch_env() {
+  local a; a=$(gcref_arch)
+  echo GOARCH="$a"
+  [ "$a" != amd64 ] || echo GOAMD64=v1
+}
+
+gcref_key_arch() {
+  local a; a=$(gcref_arch)
+  [ "$a" = amd64 ] || echo "goarch: $a"
+}
+
+gcref_noexec() {
+  { [ -f "$1/exit" ] && [ "$(cat "$1/exit")" = 126 ]; } || grep -qs 'cannot execute binary file\|Exec format error' "$1/err.raw"
+}
+
 # gc_env: Go's environment for gc's builds of printed forms (TamaGo's go1.27.1, GOPATH mode)
 gc_env() {
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GO111MODULE=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
@@ -538,11 +571,14 @@ gc_ref() {
   [ ${#files[@]} -gt 0 ] || files=("$(basename "$p")")
   key=$( { cat "$goroot/VERSION"; for x in "${files[@]}"; do echo "$x"; cat "$(dirname "$g")/$x"; done
            echo "flags:"; printf '%s\n' ${bflags[@]+"${bflags[@]}"}; echo "args:"; printf '%s\n' ${args[@]+"${args[@]}"}
-           declare -f stderr_head run_env; } | sha256sum | cut -c1-24)
+           declare -f stderr_head run_env
+           # the arch (item 412): linux/amd64's key as before, another's holds it (gcref_key_arch)
+           gcref_key_arch; } | sha256sum | cut -c1-24)
   ref=$gcwork/gcref/$key
-  [ -f "$ref/exit" ] && return 0
+  [ -f "$ref/exit" ] && ! gcref_noexec "$ref" && return 0
   rt=$ref.tmp.$$; rm -rf "$rt"; mkdir -p "$rt"
-  if ! (cd "$(dirname "$g")" && env $(gc_env) "$goroot/bin/go" build ${bflags[@]+"${bflags[@]}"} -o "$rt/exe" "${files[@]}") > "$rt/build.log" 2>&1; then
+  # built for the host's arch (item 412: a linux/amd64 reference cannot be executed on the arm64 host)
+  if ! (cd "$(dirname "$g")" && env $(gc_env) $(gcref_goarch_env) "$goroot/bin/go" build ${bflags[@]+"${bflags[@]}"} -o "$rt/exe" "${files[@]}") > "$rt/build.log" 2>&1; then
     printf '%s\terror\tgc reference: the original'"'"'s build failed: %s\n' "$p" "$(head -1 "$rt/build.log" | cut -c1-200)"; rm -rf "$rt"; return 1
   fi
   gst=0; (cd "$goroot/test" && export $(run_env) && limited $((tmo * 3)) "$rt/exe" ${args[@]+"${args[@]}"} > "$rt/out" 2> "$rt/err.raw" < "$empty") || gst=$?
@@ -550,12 +586,19 @@ gc_ref() {
   case $gst in 124|137|152) rm -rf "$rt"; printf '%s\terror\tgc reference: the original timed out\n' "$p"; return 1 ;; esac
   stderr_head "$rt/err.raw" > "$rt/err"
   echo $gst > "$rt/exit"
+  # an exec-format failure is no verdict (item 412): never cached, the program an error row
+  if gcref_noexec "$rt"; then
+    printf '%s\terror\tgc reference: the original cannot be executed here (linux/%s, status %s): %s\n' "$p" "$(gcref_arch)" "$gst" \
+      "$(head -1 "$rt/err.raw" | sed "s|$rt/||" | cut -c1-160 | tr '\t' ' ')"; rm -rf "$rt"; return 1
+  fi
   if [ -f "$goroot/test/${p%.go}.out" ]; then
     if cat "$rt/out" "$rt/err.raw" | cmp -s - "$goroot/test/${p%.go}.out"; then echo ok; else echo differs; fi > "$rt/golden"
   else
     echo none > "$rt/golden"
   fi
   rm -f "$rt/exe"
+  # a cached entry with no verdict (an older run's exec-format failure) is replaced
+  if [ -d "$ref" ] && gcref_noexec "$ref"; then rm -rf "${ref:?}"; fi
   ref_commit "$rt" "$ref" exit
 }
 
@@ -1553,7 +1596,7 @@ check() {
     fi
   fi
   echo "== goi check: $(wc -l < "$list") programs, $jobs at a time" >&2
-  export -f cover_env cover_settle forms_rel no_forms_row limited limited_cpu program_tmo ref_commit action_parse check_one check_dir check_err check_err_gc check_err_aot run_verdict dir_verdict syn_verdict err_verdict err_aot_verdict controls_of action_of action_words gc_ref gc_ref_fails aot_build aot_dir_root stderr_head gc_env run_env
+  export -f cover_env cover_settle forms_rel no_forms_row limited limited_cpu program_tmo ref_commit action_parse check_one check_dir check_err check_err_gc check_err_aot run_verdict dir_verdict syn_verdict err_verdict err_aot_verdict controls_of action_of action_words gc_ref gc_ref_fails aot_build aot_dir_root stderr_head gc_env run_env gcref_arch gcref_goarch_env gcref_key_arch gcref_noexec
   export root goroot rexe hexe cforms cfull dforms cwork gcwork empty aot eforms efull edumps etsv gocmp gocmp_key esyntax eraw
   local t0=$SECONDS
   rm -rf "$cwork"/fail-once.*
