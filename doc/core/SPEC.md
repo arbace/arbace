@@ -22520,7 +22520,8 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
   and `py-recursion`: with pyi's own limit of 1,000 the chain ends at `RecursionError`), five fallbacks counted, ten of the
   runtime: `cycle-collected` (a Python closure and a Scheme one), `cycle-held` and `cycle-dropped` (a cycle through an own handle,
   before and after Python drops it), `other-thread`, `no-baton-py`, `no-baton-ref`, `exit-through-py`, `first-end`,
-  `error-out-of-py`, `after-end`. With `trio` 72 seconds on a host at load 35; `duo` not run again.
+  `error-out-of-py`, `after-end`. With `duo` and
+  `trio`, both as expected on the head merged with JavaScript's fixes, 1m30.946s on a host at load 33.
 - **Different from the design** (§36.16):
   - Python's own `SystemExit` that comes back through another world's frames into Python is raised there as **itself**, not as a
     `ForeignExit`; the end is kept all the same, so a handler that catches it does not stop it.
