@@ -27099,14 +27099,15 @@ registers are empty, and the precision the control word asks for.
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
-`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, over the operands of §42.3 (what
-LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs it; a register its record by name). The floats wait for A6's
-words, merged with A7's (§45).
+`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
+registers, 124 (§47.5), over the operands of §42.3 (what LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs
+it; a register its record by name).
 
 ### 47.1 The state
 
-- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, and the flags `N Z C V`. `W0` to `W30`
-  and `WSP` are views of their X register whose write clears the upper half; `XZR` and `WZR` read 0 and drop a write.
+- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, Q0 to Q31 (`u128`), and the flags `N Z
+  C V`. `W0` to `W30` and `WSP` are views of their X register whose write clears the upper half; `D0` to `D31` and `S0` to `S31` are the
+  low 64 and 32 bits of their Q register, and a write of either clears the rest of it; `XZR` and `WZR` read 0 and drop a write.
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
@@ -27129,7 +27130,7 @@ words, merged with A7's (§45).
 | ldxr, stxr, ldxp, stxp | `reserve-load` and `reserve-store`, of `u128` for an X pair (`lo`, `hi`, `join`) and of `u64` for a W pair |
 | LSE's ld<op>, swp, cas | `rmw` (`ldclr` an `and` with `not`, the signed and unsigned max and min by the type) and `cas`; A acquire, L release, AL `seq_cst` as RISC-V's aqrl; the old value zero-extended into Rt |
 | dmb, dsb | by the option: of loads an acquire fence, of stores a release one (stronger than they ask), else `seq_cst` |
-| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; §40's cure will give adr and the literal a place (`:to`) and leave adrp a number |
+| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; on the unit adr and the literal hold a place (`:to`, §42.2) and adrp a number |
 
 `run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
 the type. The exclusive pairs are not run: the statements hold no reservation.
@@ -27139,17 +27140,23 @@ the type. The exclusive pairs are not run: the statements hold no reservation.
 `bin/core-kernel asm-arm64-meaning [V N SEED [RECORD ...]]` (`arbace.kernel.asm.arm64-judge`, A7's judge's shape) gives every record of the
 table V choices of operands and N states from a seed, and runs each three ways: **by the statements, by this processor, by a64i**. It
 writes one static executable, a block a state: X28 points at the state's slot (and is never an operand), the block loads the slot's
-registers, NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a literal reaches it), runs the instruction, and
-stores what it left into the same slot, which the end writes out. Compared: the registers, NZCV, TPIDR_EL0, the memory and whether control
-went to the target. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
+registers, Q0 to Q31 (ldr and str of Q, 16 bytes each), NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a
+literal reaches it), runs the instruction, and stores what it left into the same slot, which the end writes out. Compared: the registers,
+the Q registers whole, NZCV, TPIDR_EL0, the memory and whether control went to the target. A float operand's Q register holds, in its low
+bits, a float of the instruction's width: an edge (zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with
+payloads, the least and greatest subnormals and normals, the integers' bounds and their neighbours), a number of any size, one near 1 of a
+whole significand (where a product and a sum round apart), or any bits; the rest of the register any bits. A float's load finds such
+values in memory. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
 the address falls in the state's memory, SP 16-aligned when it is the base and an atomic access aligned to its size; a branch through a
 register goes to the block's tail; `cas` finds its compared value in memory half the time.
 
 - `brk` and `udf` run in an executable of their own, and the signal is compared (SIGTRAP, SIGILL).
-- **Controls**: ten faults put in the table, each of which the processor must contradict, in the cell named where one is: C after a
+- **Controls**: sixteen faults put in the table, each of which the processor must contradict, in the cell named where one is: C after a
   subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its opposite, ror
   taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken unsigned, bl's link
-  its own address, a quotient by 0 left at the dividend.
+  its own address, a quotient by 0 left at the dividend; and six of the floats: a NaN operand's payload lost (the default NaN for it), fmadd
+  rounded twice, fcmp's unordered given as less, fcvtzs without its saturation, an S write that keeps the rest of its Q register, frintm to
+  nearest. Each has 128 states (V 4, N 32), and each differs in 6 or more.
 - Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
@@ -27166,3 +27173,26 @@ differ from the statements in none**; `brk` and `udf` end with their signals on 
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
+| CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
+| CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
+| CRS23-A8-B11 | fcvtzs and fcvtzu saturate, and give 0 for a NaN, in the row | the word's value out of range | `ftoi` is defined in range only (§45.1) |
+
+### 47.5 The floats
+
+124 records: fmov (register, between general and float registers, immediate), fadd, fsub, fmul, fnmul, fdiv, fsqrt, fmadd, fmsub, fnmadd,
+fnmsub, fneg, fabs, fmax, fmin, fmaxnm, fminnm, fcmp and fcmpe (with a register or 0), fccmp and fccmpe, fcsel, fcvt between S and D,
+scvtf and ucvtf of W and X, fcvtzs and fcvtzu to W and X, frint N, Z, M, P, A, I and X, and the loads and stores of S and D (unsigned
+offset, unscaled, register offset, before and after, pairs, the literal). Half precision (FEAT_FP16) and the vector forms have no rows.
+
+- **Which NaN** (the Arm ARM's FPProcessNaNs, FPCR.DN 0): a signalling NaN operand first, made quiet, then a quiet one, in the operands'
+  order; a NaN of no NaN operand is the default one, positive (0x7fc00000, 0x7ff8000000000000). fmadd's addend comes first, and a quiet
+  addend with infinity times zero gives the default NaN. fmsub, fnmadd and fnmsub negate their operands before (a NaN's sign too), fnmul its
+  product after. fcvt keeps a NaN's sign and the fraction's top bits, made quiet. fsqrt, frint propagate the operand made quiet.
+- **fmax and fmin** put -0 below +0; fmaxnm and fminnm let a quiet NaN give way to the other operand unless it is a quiet NaN too.
+- **fcmp**: NZCV 1000 less, 0110 equal, 0010 greater, 0011 unordered; fccmp the same under its condition, else its immediate.
+- **Conversions**: scvtf and ucvtf `itof` of the signed or unsigned W or X; fcvtzs and fcvtzu towards zero, a NaN 0, out of range the
+  nearest bound; fcvt `fcv`. fmov's immediate imm8 a:b:cdefgh is the sign a, the exponent NOT(b):b...b:cd and the fraction efgh.
+- **frint**: N, I and X `rint` (I and X in FPCR's mode, nearest even); M `floor` (`rint`, less 1 where that is above), P its mirror, Z
+  `floor` of the magnitude with the sign put back, A `rint` of the magnitude plus 1 where it rounded a tie down; a zero keeps its sign.

@@ -18,7 +18,7 @@
 (set! *unchecked-math* true)
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the layout: a slot is X0..X30 (X28 the slot's own address), SP, NZCV, TPIDR_EL0, the mark that control did not go away, 256 bytes of
+;; the layout: a slot is X0..X30 (X28 the slot's own address), SP, NZCV, TPIDR_EL0, the mark that control did not go away, Q0..Q31 (16-aligned), 256 bytes of
 ;; memory. The memory every address points into is at scratch, a page below the code, so that a literal's load reaches it
 
 (def ^:private xs '[X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 FP LR])
@@ -32,7 +32,8 @@
 (def ^:private nzcv-at 256)
 (def ^:private tpidr-at 264)
 (def ^:private goes-at 272)
-(def ^:private mem-at 280)
+(def ^:private q-at 288)
+(def ^:private mem-at 800)
 (def ^:private mem-size 256)
 (def ^:private slot-size (+ (long mem-at) (long mem-size)))
 (def ^:private NZCV 55824)
@@ -43,15 +44,18 @@
 (defn- mov-wide "X = N, a number of 32 bits." [x n] (words (enc "MOVZXi" x (bit-and (long n) 0xffff) 0) (enc "MOVKXi" x x (bit-and (bit-shift-right (long n) 16) 0xffff) 16)))
 (defn- ldr [x off] (enc "LDRXui" x 'X28 (quot (long off) 8)))
 (defn- str' [x off] (enc "STRXui" x 'X28 (quot (long off) 8)))
+(def ^:private qs (mapv #(symbol (str "Q" %)) (range 32)))
+(defn- q-loads [] (apply concat (for [[i q] (map-indexed vector qs)] (enc "LDRQui" q 'X28 (+ (quot (long q-at) 16) (long i))))))
+(defn- q-stores [] (apply concat (for [[i q] (map-indexed vector qs)] (enc "STRQui" q 'X28 (+ (quot (long q-at) 16) (long i))))))
 
 (defn- head "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
   (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
-         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
+         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0) (q-loads)
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
 (defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
 (defn- tail "The state saved into the slot." []
-  (words (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
+  (words (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i)))) (q-stores)
          (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
          (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
@@ -74,16 +78,43 @@
 (def ^:private memory-records
   #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)")
 (defn- memory? [insn] (and (re-find memory-records insn) (not (re-find #"l$" insn))))
-(defn- literal? [insn] (boolean (re-find #"^LDR(W|X|SW)l$" insn)))
+(defn- literal? [insn] (boolean (re-find #"^LDR(W|X|SW|S|D)l$" insn)))
 (defn- exact-place? "Accesses that must be aligned to their size: the atomic ones." [insn] (boolean (re-find #"^(LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)" insn)))
 (defn- access-size
   "The bytes an access moves: a pair's both, a single access's by its record's name."
   [insn]
   (let [size {"B" 1 "BB" 1 "SB" 1 "H" 2 "HH" 2 "SH" 2 "W" 4 "SW" 4 "X" 8}]
-    (cond (re-find #"^(LD|ST)P(W|SW)" insn) 8 (re-find #"^(LD|ST)PX" insn) 16
+    (cond (re-find #"^(LD|ST)P(W|SW|S)(i|pre|post)$" insn) 8 (re-find #"^(LD|ST)P(X|D)(i|pre|post)$" insn) 16
           :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
                   (size s)
-                  (size (subs insn (dec (count insn))))))))
+                  (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
+                    ({"S" 4 "D" 8} s)
+                    (size (subs insn (dec (count insn)))))))))
+
+;; floats at their edges, as bits: zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with payloads, the
+;; least subnormal and the greatest, the least normal and the greatest, the integers' bounds and their neighbours
+(def ^:private f64-edges
+  [0 Long/MIN_VALUE 0x3ff0000000000000 -0x4010000000000000 0x7ff0000000000000 -0x10000000000000 0x7ff8000000000001 0x7ff0000000000001
+   -0x7ff5432 -0xfffffffffff00 1 0x000fffffffffffff 0x0010000000000000 0x7fefffffffffffff 0x3fe0000000000000 0x3ff8000000000000
+   0x4004000000000000 -0x4020000000000000 -0x4008000000000000 0x41e0000000000000 0x41dfffffffe00000 -0x3e20000000000000 -0x3e1fffffffe00000
+   0x41f0000000000000 0x43e0000000000000 -0x3c20000000000000 0x43f0000000000000 0x432fffffffffffff 0x3fdfffffffffffff 0x7ff8000000000000])
+(def ^:private f32-edges
+  [0 0x80000000 0x3f800000 0xbf800000 0x7f800000 0xff800000 0x7fc00001 0x7f800001 0xffc00abc 0xff800123 1 0x007fffff 0x00800000 0x7f7fffff
+   0x3f000000 0x3fc00000 0x40200000 0xbf000000 0xbfc00000 0x4f000000 0xcf000000 0x4effffff 0x4f800000 0x5f000000 0xdf000000 0x5f800000
+   0x4affffff 0x3effffff 0x7fc00000])
+(defn- float-bits "A float of W bits: an edge, a number of some size, one near 1 of a whole significand (a sum and a product round apart), or
+  any bits." [^Random r w]
+  (case (.nextInt r 6)
+    0 (pick r (if (= 32 w) f32-edges f64-edges))
+    1 (let [x (* (- (.nextDouble r) 0.5) (Math/pow 2.0 (- (.nextInt r 140) 70)))]
+        (if (= 32 w) (bit-and 0xffffffff (long (Float/floatToRawIntBits (float x)))) (Double/doubleToRawLongBits x)))
+    (2 3 4) (let [x (* (if (.nextBoolean r) -1.0 1.0) (+ 1.0 (.nextDouble r)) (Math/pow 2.0 (- (.nextInt r 5) 2)))]
+        (if (= 32 w) (bit-and 0xffffffff (long (Float/floatToRawIntBits (float x)))) (Double/doubleToRawLongBits x)))
+    (if (= 32 w) (bit-and 0xffffffff (.nextLong r)) (.nextLong r))))
+(defn- vector-bits "A Q register's 128 bits: a float of one of the widths WS (none: any) in the low bits, any above." [^Random r ws]
+  (let [u (fn [v] (.and (biginteger v) (biginteger 18446744073709551615N))) hi (.nextLong r)
+        lo (case (long (or (when (seq ws) (pick r (vec ws))) 0)) 32 (bit-or (bit-shift-left (.nextLong r) 32) (long (float-bits r 32))) 64 (float-bits r 64) (.nextLong r))]
+    (.or (.shiftLeft ^BigInteger (u hi) 64) ^BigInteger (u lo))))
 (defn- unit "An access's unit, for a scaled offset." [insn] (if (re-find #"^(LD|ST)P" insn) (quot (long (access-size insn)) 2) (access-size insn)))
 
 (defn- immediate [^Random r insn ty]
@@ -108,6 +139,7 @@
       "arith_extendlsl64" (bit-or 0x18 (if (.nextBoolean r) 0x20 0) (.nextInt r 5))
       "barrier_op" (pick r [1 2 3 5 6 7 9 10 11 13 14 15])
       "imm0_127" (.nextInt r 128)
+      ("fpimm32" "fpimm64") (.nextInt r 256)
       ("am_b_target" "am_bl_target" "am_brcond" "am_tbrcond") :target
       "am_ldrlit" 0
       "adrlabel" (- (.nextInt r 2000000) 1000000)
@@ -158,11 +190,14 @@
   [t ^Random r {:keys [insn ops to]}]
   (let [named (slot-of insn ops)
         rs (into {} (for [x kept] [x (number r)]))
-        rs (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r))
+        ws (set (keep #(cond (re-find #"^FPR32" (str (class-of (:type %)))) 32 (re-find #"^FPR64" (str (class-of (:type %)))) 64) (d/slots-of insn)))
+        rs (into (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r)) (for [q qs] [q (vector-bits r ws)]))
         bs (byte-array mem-size)
         _ (.nextBytes r bs)
         bb (.order (ByteBuffer/wrap bs) ByteOrder/LITTLE_ENDIAN)
         _ (dotimes [i 32] (when (zero? (.nextInt r 3)) (.putLong bb (int (* 8 i)) (long (number r)))))
+        ;; a float's load finds floats at their edges
+        _ (when (seq ws) (dotimes [i 32] (when (zero? (.nextInt r 2)) (.putLong bb (int (* 8 i)) (long (if (ws 64) (float-bits r 64) (bit-or (bit-shift-left (long (float-bits r 32)) 32) (long (float-bits r 32)))))))))
         size (long (or (access-size insn) 1))
         rs (cond
              (memory? insn)
@@ -257,7 +292,8 @@
       (.putLong data (long (get s 'SP)))
       (.putLong data (reduce (fn [v [f b]] (bit-or (long v) (bit-shift-left (long (get s f)) (long b)))) 0 (map vector flags [31 30 29 28])))
       (.putLong data (long (get s 'TPIDR_EL0)))
-      (.putLong data 1)
+      (.putLong data 1) (.putLong data 0)
+      (doseq [q qs :let [v (biginteger (get s q))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64))))
       (.put data ^bytes (:memory s)))
     (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
     (doseq [v [2 183]] (.putShort h (short v)))
@@ -276,19 +312,25 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the comparison
 
+(defn- u128 "Two longs, the low first, as 128 bits." [lo hi]
+  (let [u (fn [v] (.and (biginteger v) (biginteger 18446744073709551615N)))] (.or (.shiftLeft ^BigInteger (u hi) 64) ^BigInteger (u lo))))
+(defn- bits128 [v] (.and (biginteger v) (.subtract (.shiftLeft BigInteger/ONE 128) BigInteger/ONE)))
+(defn- hex128 [v] (if (= :undefined v) v (str "0x" (.toString ^BigInteger (bits128 v) 16))))
 (defn- read-state [^ByteBuffer b n]
   (let [p (* (long n) (long slot-size))]
     (when (<= (+ p (long slot-size)) (.capacity b))
       (let [fl (.getLong b (int (+ p (long nzcv-at)))) mm (byte-array mem-size)]
         (dotimes [i mem-size] (aset mm i (.get b (int (+ p (long mem-at) i)))))
-        (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
+        (into (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
                      (map vector flags (map #(if (bit-test fl %) 1 0) [31 30 29 28])))
                'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at))))
-               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)))))
+               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)
+              (for [[i q] (map-indexed vector qs) :let [at (+ p (long q-at) (* 16 (long i)))]] [q (u128 (.getLong b (int at)) (.getLong b (int (+ at 8))))]))))))
 (defn- differs "The cells the statements E and the state GOT give otherwise: [[CELL STATEMENTS GOT] ...]." [e got]
   (if (nil? got) [[:nothing]]
       (let [mm ^bytes (:memory got) bs (:bytes e)]
         (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+                     (for [q qs :let [w (get e q)] :when (not (or (= :undefined w) (= (bits128 w) (bits128 (get got q)))))] [q (hex128 w) (hex128 (get got q))])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
                      (take 2 (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
                                [(+ (long scratch) (long i)) w g])))))))
@@ -340,11 +382,20 @@
      ["writeback" "a post-index's base moved before the access" ["LDRXpost"] #(assoc-in % [:rows "LDRXpost" 0 :body 1] '(set t (ld T (add u64 b k)))) nil]
      ["sign" "ldrsw's word taken unsigned" ["LDRSWui"] #(assoc-in % [:rows "LDRSWui" 0 :params 'T] 'u32) nil]
      ["link" "bl's return address its own" ["BL"] #(assoc-in % [:rows "BL" 0 :body 0] '(set LR pc)) 'LR]
-     ["quotient" "a quotient by 0 left at the dividend" ["UDIVXr"] (definition 'udiv '(if (eq T b 0) a (div T a b))) nil]]))
+     ["quotient" "a quotient by 0 left at the dividend" ["UDIVXr"] (definition 'udiv '(if (eq T b 0) a (div T a b))) nil]
+     ;; the floats'
+     ["payload" "a NaN operand's payload lost: the default NaN for it" ["FADDDrr" "FMULSrr"] (definition 'quiet '(dnan U)) nil]
+     ["fma-twice" "fmadd rounded twice, the product and then the sum" ["FMADDDrrr"] #(assoc-in % [:rows "FMADDDrrr" 0 :body 2] '(let r (fadd F (fmul F y m) x))) nil]
+     ["unordered" "fcmp's unordered given as less" ["FCMPDrr"]
+      (definition 'fcmp '(seq (set N (or u8 (flt F a b) (or u8 (nan? F a) (nan? F b)))) (set Z (feq F a b))
+                              (set C (xor u8 (or u8 (flt F a b) (or u8 (nan? F a) (nan? F b))) 1)) (set V 0))) 'V]
+     ["saturation" "fcvtzs without its saturation" ["FCVTZSUXDr"] (definition 'to-int '(if (nan? F a) 0 (ftoi T F a))) nil]
+     ["upper" "an S write keeps the rest of its Q register" ["FADDSrr"] (fn [t] (reduce #((view %2 :keep) %1) t (map #(symbol (str "S" %)) (range 32)))) nil]
+     ["floor" "frintm to nearest" ["FRINTMDr"] (definition 'floor '(rint F a)) nil]]))
 
 (defn controls "[[NAME WHAT OK DETAIL] ...]: each mutant judged by the processor alone, which must differ, in the cell named." [t opts]
   (vec (for [[nm what insns change cell] mutants
-             :let [{:keys [bad none states]} (judge (change t) (assoc opts :insns insns :v 4 :n 16 :seed 1 :a64i nil :traps? false))
+             :let [{:keys [bad none states]} (judge (change t) (assoc opts :insns insns :v 4 :n 32 :seed 1 :a64i nil :traps? false))
                    cells (set (for [[_ _ _ dd] bad [c] dd] c))]]
          [nm what (and (empty? none) (seq bad) (or (nil? cell) (contains? cells cell)))
           (str (count bad) " of " states " states differ, in " (k/pr-data (vec (take 6 (sort-by str cells)))) (when (seq none) (str "; none: " (k/pr-data none))))])))
