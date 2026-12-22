@@ -15529,7 +15529,8 @@ variables' initializers (`unit.go {:var true}`'s regions, built by goi from its 
 their instances (a call of one names its callee, the type arguments only in the surface), and every function the evaluator
 refuses (an operation or a shape it does not take, a type the package does not spell once, CR11-G19). A row of the run is
 `core` when every function of the program is the evaluator's; the variables' initializers are counted beside.
-(Since §28.9, A1 of 2026-12-22: generic functions and their instances are the evaluator's too.)
+(Since §28.9, A1 of 2026-12-22: generic functions and their instances are the evaluator's too; since §28.11, the package
+variables' initializers.)
 
 ### 28.2 The run (`bin/core-kernel go --run`) and the verdicts (CR11-G22)
 
@@ -15855,6 +15856,18 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
 - **shape** (rename, interface/convert): left. Both are the lowering's (slice 1): `(go/id "true")`, an identifier spelled as
   a predeclared name it shadows, which the lowering refuses as a value; its binding positions and the lift's take of it are
   a slice-1 change of their own.
+
+- **The package variables' initializers (CR11-G21 (b)).** goi's `build-inits` is held: each var-init tree of the
+  program's package takes its values from the unit's `unit.go {:var true}` operation of its line (each region a value, read
+  as an expression region; goi's tree of one variable of `var a, b = 1, "two"` the region of its name's place in the
+  declaration, read from the surface as a location; a call of several values one region, the checker's one node), compiled
+  by the evaluator as a function's expressions (`boxed` targets, CR11-G25 (b)); goi keeps its initialization order, frames and
+  files. The log: `core var LINE`, or `goi var LINE var-init CLASS WHY` (goi's tree kept); a declaration of no value logs
+  nothing (nothing runs). A row is `core` as before (CR11-G21 (a)'s count): the initializers goi keeps are counted beside,
+  `var-init`. Fixture: go_more_sample's `var late = early * 2` and `var early, scaled = 31, pt{1, 2}.sum() * 10` (the order
+  goi's, the values the unit's); control: 31 made 32 (`32 64 30`); the mutants (the hook removed: the control's initializer
+  goi's; every variable given its declaration's first region: the sample's output differs) caught. go_sample's `var a, b = 1,
+  "two"` is now the evaluator's too (its run: 9 functions and 1 declaration's initializers).
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 

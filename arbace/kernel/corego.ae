@@ -12,11 +12,13 @@
   declarations, a table by Go's spelling, CR11-G13). A generic function's or method's instance (goi's build-instance, also
   held) is the evaluator's too (SPEC §28.9, CR11-G26 (b)): its generic body compiled once (its type parameters among the
   types), instantiated per type-argument list by goi's inst-tree, a call of one naming its instance by the unit's :targs. A
-  function the evaluator does not take (an operation it refuses, a package variable's initializer, a value an interface
+  package variable's initializer (goi's build-inits, held) is the evaluator's from its unit.go {:var true} regions (CR11-G21
+  (b), SPEC §28.11). A function or an initializer the evaluator does not take (an operation it refuses, a value an interface
   target takes that the unit does not box: CR11-G25 (b), SPEC §28.10) is goi's, logged with its class (CR11-G21).
 
   -main ROOT NS UNIT [ARG...]: bin/goi run's program mode (arbace.go.run's -main ROOT NS ARG...) with the unit's functions on
-  the evaluator; CORE_GO_LOG, when set, gets a line a function: \"core NAME LINE\" or \"goi NAME LINE CLASS WHY\"."
+  the evaluator; CORE_GO_LOG, when set, gets a line a function: \"core NAME LINE\" or \"goi NAME LINE CLASS WHY\", and a line
+  a package variables' declaration: \"core var LINE\" or \"goi var LINE var-init CLASS WHY\"."
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
             [arbace.kernel.go :as kg]
@@ -1240,6 +1242,67 @@
               (orig x targs nm)
               (do (log-once! "core" fnm line) code))))))))
 
+(defn- var-names
+  "The names a unit.go {:var true} op declares, in order: its surface's (go/var NAMES ...), read for where each name's value
+  is (its region), as a location (CR11-G15)."
+  [v]
+  (let [strip (fn [x] (if (and (seq? x) (= 'core.go/meta (first x))) (nth x 2) x))
+        f (strip (:form (attrs v)))
+        nf (when (and (seq? f) (= 'go/var (first f))) (strip (second f)))]
+    (cond (symbol? nf) [(name nf)]
+          (and (seq? nf) (= 'values (first nf))) (mapv #(let [y (strip %)] (when (symbol? y) (name y))) (rest nf))
+          :else [])))
+
+(defn- compile-init
+  "The value nodes of a package variable's initializer from its unit.go {:var true} op v (one region a value, or one region
+  of a call of several values), for goi's var-init tree tr (its :lhs, its checked :rhs: its types), or refused. goi's tree
+  of one variable of a declaration of several values takes its region (var a, b = 1, \"two\": a's the first)."
+  [tr v]
+  (let [rgs (regions v)
+        rgs (if (and (= 1 (count (:lhs tr))) (> (count rgs) 1))
+              (let [i (.indexOf ^java.util.List (var-names v) (e/o (first (:lhs tr)) :name))]
+                (when (neg? i) (refuse :shape "a variable " (e/o (first (:lhs tr)) :name) " its declaration does not name"))
+                [(nth rgs i)])
+              rgs)]
+    (binding [*env* (volatile! {})
+              *local-types* (:types (local-ix {:body (:rhs tr)}))
+              *own-types* nil *local-sels* nil *decl-types* nil *rtypes* nil
+              *f* (assoc (facts v) :lang122 (lang122? (:lang (:unit @state))))]
+      (let [xs (mapv region-yield rgs)
+            lhs (:lhs tr)
+            xs (spread-tuples xs)]
+        (when-not (or (= (count xs) (count lhs)) (and (= 1 (count rgs)) (= 1 (count (:rhs tr)))))
+          (refuse :shape "an initializer of " (count rgs) " values for " (count lhs) " variables"))
+        (if (and (= 1 (count rgs)) (> (count lhs) 1))
+          ;; a call of several values: the checker's one node, its results the variables'
+          [(let [c (region-yield (first rgs))] (if (= ::tuple (:op c)) (refuse :shape "a boxed initializer of several values") c))]
+          (mapv (fn [x o] (boxed x (e/o o :type))) xs lhs))))))
+
+(defn- core-inits
+  "goi's var-init trees inits (its build-inits'), each of the program's package with its value compiled by the evaluator from
+  the unit's unit.go {:var true} op of its line (CR11-G21 (b), SPEC §28.11): logged core var LINE, or goi's tree kept, logged
+  goi var LINE var-init CLASS."
+  [inits]
+  (let [u (:unit @state)
+        by-line (group-by #(form-line (attrs %)) (:vars u))]
+    (vec (for [tr inits]
+           (let [x (first (:lhs tr)) line (or (:line tr) (some-> x (e/o :line)))
+                 vs (get by-line line)]
+             (cond
+               (or (nil? u) (not (e/obj? x)) (not= (e/o x :pkg) (:path u)) (not (contains? tr :rhs))) tr
+               (not= 1 (count vs)) (do (swap! state update :inits conj line)
+                                       (log-once! "goi" "var" line "var-init" (if (empty? vs) "absent" "ambiguous")) tr)
+               :else
+               (let [_ (swap! state update :inits conj line)
+                     r (try (binding [*ix* (:ix @state)] (compile-init tr (first vs)))
+                            (catch arbace.lang.ExceptionInfo ex
+                              (if-let [c (::refuse (ex-data ex))]
+                                (do (log-once! "goi" "var" line "var-init" (name c) (str/replace (or (.getMessage ex) "") #"\s+" " ")) nil)
+                                (throw ex))))]
+                 (if r
+                   (do (log-once! "core" "var" line) (assoc tr :rhs r))
+                   tr))))))))
+
 (defn- unused-generic!
   "A generic function or method of the unit no instance was built of (none runs): its body compiled by the evaluator all the
   same, logged core (with \"uninstantiated\") or goi's class."
@@ -1254,7 +1317,7 @@
         lp (System/getenv "CORE_GO_LOG")
         u (try (read-unit (slurp unit))
                (catch arbace.lang.ExceptionInfo ex (binding [*out* *err*] (println "corego:" (.getMessage ex))) nil))]
-    (reset! state {:unit u :ix (new-ix) :built #{} :generic (IdentityHashMap.)
+    (reset! state {:unit u :ix (new-ix) :built #{} :inits #{} :generic (IdentityHashMap.)
                    :log (when (and lp (not= "" lp)) (java.io.FileWriter. ^String lp true))})
     (when-not u (log! "goi" "*" 0 "unit" "the unit does not read"))
     ;; each package goi defines: its checked trees in the tables
@@ -1275,6 +1338,8 @@
     (alter-var-root #'b/build-func (fn [f] (fn [tree] (core-build f tree))))
     ;; each instance of a generic function or method goi builds: its body the evaluator's (SPEC §28.9)
     (alter-var-root #'b/build-instance (fn [f] (fn [x targs nm] (core-instance f x targs nm))))
+    ;; the package variables' initializers: their values the evaluator's (CR11-G21 (b), SPEC §28.11)
+    (alter-var-root #'b/build-inits (fn [f] (fn [inits cell-of] (f (core-inits inits) cell-of))))
     ;; goi's liveness plan made of the evaluator's tree as of goi's (CR11-G20 (b)): the plan reads the objects' identities,
     ;; which the tree keeps (a tree it cannot read has no plan, goi's own rule)
     ;; before the program runs: the unit's functions goi built none of (a generic function's, its instances goi's)
@@ -1289,6 +1354,9 @@
                                              (log! "goi" fnm line "generic" "an instance goi built of its own checked tree")
                                              (unused-generic! fnm line t (first fs)))
                                            (log! "goi" fnm line "generic" "a generic function's or method's body goi built no instance of")))
-                                       (doseq [v (:vars u)] (log! "goi" "var" (form-line (attrs v)) "var-init" "-")))
+                                       ;; an initializer goi built none of (no var-init tree asked: a variable of no value is none)
+                                       (doseq [v (:vars u) :let [l (form-line (attrs v))]
+                                               :when (and (seq (regions v)) (not (contains? (:inits @state) l)))]
+                                         (log! "goi" "var" l "var-init" "-")))
                                      (apply f nm xs))))
     (apply run/-main root ns-name more)))
