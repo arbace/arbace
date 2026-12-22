@@ -110,6 +110,7 @@
 (showw ((primitive js_opt_succ) '(41)))
 (showw ((primitive js_opt_succ) '()))
 (show (caught (lambda () ((primitive js_opt_succ) 5))))
+(show (caught (lambda () ((primitive js_opt_succ) '(1 2)))))
 (showw ((primitive ml_opt_opt) '()))
 (showw ((primitive ml_opt_opt) '(())))
 (showw ((primitive ml_opt_opt) '((1))))
@@ -132,10 +133,12 @@
 (show (caught (lambda () ((primitive ml_point_move) '((x . 1) (label . "a") (y . 2))))))
 (show (caught (lambda () ((primitive ml_point_move) '((x . 1) (x . 2) (label . "a"))))))
 (show (caught (lambda () ((primitive ml_point_move) '(x 1)))))
+(show (caught (lambda () ((primitive ml_point_move) ((primitive list) ((primitive cons) ((primitive gensym) "x") 1) '(label . "a"))))))
 (showw ((primitive ml_greet) '((name . "Bo"))))
 (showw ((primitive ml_vec_scale) '((a . 0.5) (b . 1.0))))
 ;; several results: Scheme's values (CR8-T9)
 (define scm_divmod (lambda (a b) ((primitive values) ((primitive quotient) a b) ((primitive remainder) a b))))
+(define scm_three (lambda (a b) ((primitive values) a b 3)))
 (define scm_one_value (lambda (a) a))
 ((primitive js_rows_results))
 (showw ((primitive call-with-values) (lambda () ((primitive ml_divmod) 7 2)) (primitive list)))
@@ -158,6 +161,7 @@
 ((primitive drop_cell) ((primitive car) cs))
 ((primitive drop_cell) ((primitive car) ((primitive cdr) cs)))
 (show (caught (lambda () ((primitive ml_cells_sum) cs))))
+(show ((primitive ml_cells_freed)))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

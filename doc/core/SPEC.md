@@ -23861,7 +23861,7 @@ is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world s
 
 - `u64`: Scheme's exact integer, a bignum past int64; OCaml's int, never negative, so 2^62 and past are the trap at OCaml's lower;
   JavaScript's as `s64`'s (CR8-J1), never negative, a Number back, so past 2^53 − 1 the trap at JavaScript's lower.
-- `f32`: a flonum, a float, a Number, each of which is exactly a float32's value (NaN and the infinities are); any other value the
+- `f32`: a flonum, a float, a Number, each of which is exactly a float32's value (the infinities are, and a NaN whose payload a float32 holds, R3; the worlds' own NaN crosses, CR8-T20); any other value the
   trap at the lift: `0.1` is no f32, `Math.fround(0.1)` is; 2^128 is past the largest finite float32, no f32 and not Infinity.
 - `char`: Scheme's character; OCaml's int that is a scalar value, `Uchar.t`'s representation; JavaScript's string of one code
   point (one unit that is no surrogate, or a pair). A surrogate, a value past 0x10FFFF, a string of two code points or none: the
@@ -23878,7 +23878,7 @@ its own type, so its traps are its type's.
   (`arbace.kernel.bound/world-forms`, a world's types it has no form for).
 - Scheme has no form of its own for any of them: an option is a list of none or one (`()` or `(v)`, so some none is `(())`), a
   result a pair `(ok . v)` or `(err . e)`, an enum a symbol, its case's name.
-- An object of known keys (CR8-T8) is an ordinary object (no array, function, Proxy, handle, or object with an internal slot) whose
+- An object of known keys (CR8-T8) is an ordinary object of class Object (no array, function, Proxy, handle, Error, or other object with an internal slot: R2) whose
   own string-keyed properties are read without running code: an own key of another name the trap; a key it lacks the trap; an
   accessor the trap; a key on its prototype is not its own, so it lacks it; a symbol-keyed property is not read. A new object is
   made at the lower, `Object.prototype` its prototype, its keys in the type's order.
@@ -23925,7 +23925,7 @@ handle of a resource the callee does not live with are refused by the check.
   when it is called, so where a handle's resource lives is not the adapter's to know (CR8-T11).
 - **The dialect `bound`** is at version 7: `bound.handle`'s `:op` has `:each` and `:keep` (test/core/bound.edn).
 
-### 36.20 Decisions (CR8-T1 to CR8-T11), not ruled: what is built carries the recommended option
+### 36.20 Decisions (CR8-T1 to CR8-T11, CR8-T19, CR8-T20), not ruled: what is built carries the recommended option
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -23995,6 +23995,32 @@ handle of a resource the callee does not live with are refused by the check.
   caller), so each handle's home is known when it crosses.
 - *Recommended: (a)* until a program needs it; (b) is the way when one does.
 
+**DECISION CR8-T19: one object twice as own handles in one call's result** (the review's R6).
+- Inside another type each object of the callee's resource in a result is a new own handle (`:each`), as `:new` makes one at a
+  signature's top. So one object twice in one result, `[c; c]`, would be two own handles of it, and where its resource has a
+  drop, the drop would run twice, on an object its home freed once.
+- (a) The trap where the resource has a drop (`bound.resource`'s `:drop`; `Join.Dropped`): `ocaml gave one object of cell twice
+  as own handles: its drop would run twice`, the handles made before it freed unhanded (T10). A resource with no drop, or a
+  counted one (a drop that releases one count, none in this boundary today), takes both. (b) One handle for both, the second
+  `:each` finding the first: an own handle is one owner's, and a result that holds it twice would hand it out twice. (c) Always
+  two handles, the home's affair, as at the top level.
+- At a signature's top each call's `:new` stays a handle of its own: a world that hands one object out in two calls hands out
+  two own handles, which the boundary cannot see without keeping every object it ever made a handle of.
+- *Recommended: (a).*
+
+**DECISION CR8-T20: which NaN is the ordinary one at an f32** (R3 as built).
+- Main's ruling on R3: a NaN whose payload a float32 can hold crosses with it, any other is the trap, and the ordinary NaNs fit.
+  Built so, the ordinary NaN did not fit: the worlds' own NaN constant is a quiet NaN of payload 1 (`0x7FF8000000000001`): Go's
+  `math.NaN()`, which jsi's `NaN` is, and OCaml's `Stdlib.nan` since 5.1. A float32 has 29 fewer payload bits, so trio's
+  `scm_f32_neg(NaN)` was the trap.
+- (a) A quiet NaN of payload 1, of either sign, is the ordinary NaN: it crosses as float32's quiet NaN of payload 0 (what the
+  conversion gives); any other NaN a float32 cannot hold is the trap. (b) Every NaN crosses, its payload cut (T2 as first built,
+  the review's R3). (c) Per world: JavaScript's NaNs are one value to its code (ECMA-262 §6.1.6.1), so any of JavaScript's crosses;
+  the others' strictly, which leaves OCaml's `nan` the trap.
+- *Recommended: (a).* The runtimes' constant is what "the ordinary NaN" is in practice, and a payload a program set on purpose
+  (`Int64.float_of_bits`') is still never lost silently. JavaScript holds no other: jsi reads every NaN of a typed array as its
+  one NaN.
+
 ### 36.21 As built (2026-12-22, arm64, stage 0)
 
 - **What crosses now**: every interface type of §36.2's table between any two of Scheme, OCaml and JavaScript, both ways; refused
@@ -24024,4 +24050,17 @@ handle of a resource the callee does not live with are refused by the check.
   keeping a failed call's new handles, `:each` taking a handle back unchecked (no liveness check, no lend), `:keep` not marking.
 - **Different from the design**: an own handle lent back where a list of borrows is due is lent as the own handle it is (counted
   in its cell's lends, so its drop is the trap during the call), as at a signature's top.
+- **Fixed after the review** (cr8-types-1222's non-author review, R1-R6), each with a row of `trio` that failed first or proves a
+  rule no row proved, and a mutant:
+  - R1, rows for what the code did right untested: Scheme's `(1 2)` at `(option s64)`, three values of Scheme's where two are
+    due, ill-typed OCaml's pair where an option is due (each the trap; the review's mutants `scm-option-cdr-ignored`,
+    `scm-results-extra`, `ocaml-option-tag-unchecked` caught now).
+  - R2, JavaScript's object of known keys is of class Object: an Error with own keys `x` and `label` is no record.
+  - R3, an f32's NaN: one whose payload a float32 cannot hold (OCaml's `Int64.float_of_bits 0x7FF8000000000002L`) is the trap; the ordinary
+    NaN crosses (CR8-T20 on which NaN is the ordinary one).
+  - R4, OCaml's record of floats is a float array only: ill-typed OCaml's block of two floats is the trap.
+  - R5, Scheme's record's field names are interned symbols: a gensym named `x` is the trap, as at an enum's lift.
+  - R6, T10's "the home's drop is not run" proved: `cell` has a drop now, `ml_cell_free`, counted; at the end
+    `ml_cells_freed` is 7, the `drop_cell`s, none of the six handles made and freed unhanded; one cell twice in one result is
+    the trap (T19).
 

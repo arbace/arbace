@@ -59,6 +59,9 @@ let () = register "ml_guard" (fun (f : int -> int) x ->
 let () = register "ml_u64_succ" (fun (n : int) -> n + 1)
 let () = register "ml_f32_half" (fun (x : float) -> x /. 2.)
 let () = register "ml_f32_third" (fun (x : float) -> x /. 3.)
+(* a NaN of payload 1, Stdlib's nan (Go's math.NaN() too), or of payload 2, which no float32 holds (R3, CR8-T20) *)
+external float_of_bits : int64 -> float = "caml_int64_float_of_bits"
+let () = register "ml_nan" (fun (p : int) -> if p = 1 then float_of_bits 0x7FF8000000000001L else float_of_bits 0x7FF8000000000002L)
 let () = register "ml_char_succ" (fun (c : int) -> c + 1)
 
 (* option, result and enum: OCaml's own option and result (Stdlib's result, which duo-stdlib does not hold, written as it is
@@ -77,6 +80,9 @@ type point = { x : int; label : string }
 let () = register "ml_point_move" (fun (p : point) -> { x = p.x + 1; label = p.label ^ "'" })
 type vec = { a : float; b : float }
 let () = register "ml_vec_scale" (fun (v : vec) -> { a = v.a *. 2.; b = v.b *. 2. })
+(* ill-typed OCaml (magic): a block of two boxed floats where a record of floats, a float array, is due; a pair where an option is *)
+let () = register "ml_vec_bad" (fun (_ : int) -> (magic (1.5, 2.5) : vec))
+let () = register "ml_opt_bad" (fun (n : int) -> (magic (n, n) : int option))
 type person = { name : string; nick : string option }
 let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.name | Some n -> n)
 
@@ -86,6 +92,12 @@ let () = register "ml_apply2" (fun (f : int -> int * int) (x : int) -> let (a, b
 
 (* a handle inside another type: cell, a resource of OCaml's, handed out in a list, an option, a tuple and a record *)
 type cell = { mutable v : int }
+(* cell's drop, counted: what a drop_cell runs, never a handle the boundary made and freed unhanded (T10) *)
+let freed = ref 0
+let () = register "ml_cell_free" (fun (_ : cell) -> freed := !freed + 1)
+let () = register "ml_cells_freed" (fun () -> !freed)
+(* one cell twice in one result: two own handles of one object, whose drop would run twice (T19) *)
+let () = register "ml_cells_twice" (fun (_ : int) -> let c = { v = 1 } in [c; c])
 let rec cells k n = if k = n + 1 then [] else { v = k } :: cells (k + 1) n
 let () = register "ml_cells" (fun (n : int) -> cells 1 n)
 let rec cells_sum l = match l with [] -> 0 | c :: r -> c.v + cells_sum r

@@ -6,7 +6,7 @@
 (in-ns 'go.arbace.corebound)
 
 (go/file "managed.go"
-  :imports [[fmt "fmt"] [math "math"]])
+  :imports [[fmt "fmt"] [math "math"] [reflect "reflect"]])
 
 (go/type Itype "Itype is an interface type (§20.2, §36.2) as the adapters name it: its kind K (int, u64, bool, float, f32, char, string,
 bytes, list, tuple, option, result, enum, record, results, fn, own, borrow), its text, an integer's bits and sign, a list's or an option's
@@ -57,11 +57,13 @@ managed one with the caller's own values (its adapter converts them).\n"
 
 (go/type Join "Join is a boundary with managed worlds: the worlds by name, the world each resource lives in, the locks a call
 between them holds, and how many calls into managed worlds may nest (each holds Go's stack, §36.7).\n"
-  (struct ^{:tag (* Boundary)} B ^int Max ^{:tag (map string Managed)} worlds ^{:tag (map string string)} res ^{:tag (slice string)} locks))
+  (struct ^{:tag (* Boundary)} B ^int Max ^{:tag (map string Managed)} worlds ^{:tag (map string string)} res ^{:tag (slice string)} locks
+          ^{:tag (map string bool)} drops))
 
 (go/func NewJoin "NewJoin joins the worlds ws at the boundary b; the boundary's Ends any of theirs.\n"
   ^{:tag (* Join)} [^{:tag (* Boundary)} b ^{:tag (slice string)} locks ^{:tag (slice Managed)} ws]
-  (let [j (addr (lit Join :B b :Max 10000 :worlds (make (map string Managed)) :res (make (map string string)) :locks locks))]
+  (let [j (addr (lit Join :B b :Max 10000 :worlds (make (map string Managed)) :res (make (map string string)) :locks locks
+                     :drops (make (map string bool))))]
     (range [_ w ws]
       (aset (.-worlds j) (.Name w) w))
     (set! (.-Ends b) (fn [^any r] :results [bool]
@@ -79,6 +81,15 @@ between them holds, and how many calls into managed worlds may nest (each holds 
 
 (go/method Declare "Declare declares the managed resource res of world world.\n" [^{:tag (* Join)} j ^string res ^string world]
   (aset (.-res j) res world))
+
+(go/method Dropped "Dropped declares that the managed resource res has a drop (its :drop, §36.3): two own handles of one object of it
+in one call's result are the trap (T19).\n" [^{:tag (* Join)} j ^string res]
+  (aset (.-drops j) res true))
+
+(go/func sameObj "sameObj is whether a and b are one object: equal and of a comparable type (a value of another, a slice's, never).\n"
+  ^bool [^any a ^any b]
+  (let [ta (reflect/TypeOf a)]
+    (and (!= ta nil) (.Comparable ta) (== ta (reflect/TypeOf b)) (== a b))))
 
 (go/method Install "Install gives each world its imports, and the flat world the managed worlds' exports.\n"
   [^{:tag (* Join)} j ^{:tag (slice (* Import))} ims ^{:tag (slice (* Export))} exs]
@@ -174,6 +185,11 @@ returns (Leave): a borrow and a lent own handle by the call's frame, a new own h
               (trap op "%s gave a handle where its own object of %s is due" who (.-Res t)))
             (case [Native]
               (when (and result (== home to) (== (.-K t) "own"))
+                ;; one object twice as own handles in one result: two drops of it to come, where its resource has a drop (T19)
+                (when (aget (.-drops j) (.-Res t))
+                  (range [_ h0 (.-news e)]
+                    (when (sameObj (.-obj (aget (.-cells b) (.Index h0))) (.-V x))
+                      (trap op "%s gave one object of %s twice as own handles: its drop would run twice" to (.-Res t)))))
                 (let [h (.New b (.-Res t) (.-V x) 0 0)]
                   (set! (.-news e) (append (.-news e) h))
                   (return h)))
@@ -306,11 +322,14 @@ else).\n"
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the scalars of §36.19: what every world checks the same way
 
-(go/func F32 "F32 is f as the interface value of an f32 (§36.19): f must be exactly a float32's value (NaN and the infinities are),
-ok false else; no rounding.\n"
+(go/func F32 "F32 is f as the interface value of an f32 (§36.19): f must be exactly a float32's value (the infinities are; a NaN
+whose payload a float32 holds, R3), ok false else; no rounding, no payload lost. The worlds' own NaN, a quiet NaN of payload 1
+(Go's math.NaN(), which jsi's NaN is; OCaml's Stdlib nan), is the ordinary NaN: it crosses as float32's quiet NaN, its sign kept
+(CR8-T20).\n"
   [^float64 f] :results [float32 bool]
   (let [g (conv float32 f)]
-    (when (or (== (conv float64 g) f) (math/IsNaN f))
+    (when (or (== (conv float64 g) f) (== (math/Float64bits (conv float64 g)) (math/Float64bits f))
+              (== (bit-and (math/Float64bits f) 0x7FFFFFFFFFFFFFFF) 0x7FF8000000000001))
       (return g true))
     (return 0 false)))
 

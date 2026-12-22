@@ -164,6 +164,9 @@ function js_rows_scalars() {
   show(text(ml_char_succ("a")));
   show(caught(() => ml_char_succ("\uD7FF")));
   show(caught(() => ml_char_succ("\u{10FFFF}")));
+  show(caught(() => ml_nan(2)));
+  show(ml_nan(1));
+  show(ml_f32_half(NaN));
 }
 
 // option, result, enum: an option undefined (or null) or the value, a result {tag, val}, an enum its case's name (CR8-T4 to
@@ -179,6 +182,7 @@ function js_rows_variants() {
   show(text(ml_opt_succ(41)));
   show(text(ml_opt_succ(undefined)));
   show(caught(() => ml_opt_succ("x")));
+  show(caught(() => ml_opt_bad(1)));
   show(text(ml_safe_div(7, 2)));
   show(text(ml_safe_div(1, 0)));
   show(text(ml_res_flip({ tag: "ok", val: 5 })));
@@ -206,6 +210,8 @@ function js_rows_records() {
   show(caught(() => ml_point_move({ x: 1, label: "a", y: 2 })));
   show(caught(() => ml_point_move({ x: 1, get label() { return "a"; } })));
   show(caught(() => ml_point_move(new Map())));
+  const err = new Error(); delete err.stack; err.x = 1; err.label = "e";
+  show(caught(() => ml_point_move(err)));
   show(text(ml_vec_scale({ a: 1.5, b: -2 })));
   show(ml_greet({ name: "Ada", nick: "A" }));
   show(ml_greet({ name: "Ada" }));
@@ -213,6 +219,7 @@ function js_rows_records() {
   show(caught(() => ml_greet({ nick: "A" })));
   class P { constructor() { this.x = 3; this.label = "c"; } }
   show(text(scm_point_move(new P())));
+  show(caught(() => ml_vec_bad(0)));
 }
 
 // several results: an Array of them (CR8-T9)
@@ -224,6 +231,7 @@ function js_rows_results() {
   show(ml_apply2(x => [x, x * x], 3));
   show(caught(() => ml_apply2(x => [x], 3)));
   show(caught(() => scm_one_value(1)));
+  show(caught(() => scm_three(1, 2)));
 }
 
 // a handle inside another type (§36.19): OCaml's cells handed out in a list, an option, a tuple and a record; Scheme's tallies
@@ -248,6 +256,7 @@ function js_rows_handles() {
   drop_cell(r.c);
   show(scm_lend_tallies());
   show(caught(() => scm_tally_add(keptTally, 1)));
+  show(caught(() => ml_cells_twice(0)));
 }
 
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)
