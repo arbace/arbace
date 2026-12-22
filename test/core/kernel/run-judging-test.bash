@@ -23,6 +23,8 @@
 #                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's)
 #   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key;
 #                (after-tag item 1) the key is the lowering's loaded closure's (ns-closure): a file in it moves it, one outside not
+#   streams      (after-tag item 2) ocaml-run's ocaml_pair and go-run's go_pair: each row run apart first, merged once more only
+#                when a side wrote to both streams; every fixture judged as the merged runs and the channels apart judged it before
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -479,11 +481,72 @@ case_ocaml_lib_key() {
   [ -n "$k2" ] && [ "$k4" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k4 $k2)"
 }
 
+# streams (after-tag item 2, O26's doubled cost): ocaml-run's ocaml_pair and go-run's go_pair run each side apart first (stdout
+# and stderr each a file) and once more merged only when a side wrote to both; the row judged as 794c's runs judged it (merged,
+# with ocaml_channels' or go_channels' runs apart after an equal one), here beside it on a fake executable that counts its runs:
+# out (stdout alone on both sides: equal, one run a side), both (stdout and stderr on both, alike: equal, merged once more),
+# swap (one line, stdout on oi's side and stderr on the evaluator's: equal merged, different apart), order (stdout and stderr
+# alike apart, interleaved otherwise: different merged, which only the merged runs show)
+case_streams() {
+  local d=$T/streams crop k exe got want nr no
+  mkdir -p "$d"
+  declare -F ocaml_pair > /dev/null && declare -F go_pair > /dev/null || { bad "streams: no ocaml_pair or go_pair in $lib"; return; }
+  cat > "$d/fake" <<'FAKE'
+#!/bin/sh
+# the evaluator's side: ocaml's with CORE_OCAML_UNITS, go's run as -m arbace.kernel.corego; one line a run in $FAKE_COUNT
+side=ref; [ -n "${CORE_OCAML_UNITS:-}" ] && side=core; [ "${2:-}" = arbace.kernel.corego ] && side=core
+echo "$side" >> "$FAKE_COUNT"
+[ "$side" = core ] && [ -n "${CORE_OCAML_LOG:-}${CORE_GO_LOG:-}" ] && echo "core Main" >> "${CORE_OCAML_LOG:-$CORE_GO_LOG}"
+case $FAKE_KIND:$side in
+  out:*) echo one; echo two ;;
+  both:*) echo out1; echo err1 >&2; echo out2 ;;
+  swap:core) echo one >&2 ;; swap:ref) echo one ;;
+  order:core) echo err1 >&2; echo out1 ;; order:ref) echo out1; echo err1 >&2 ;;
+esac
+exit 0
+FAKE
+  chmod +x "$d/fake"
+  # judge DIR CS OS CSA OSA REF: 794c's rule, merged equal (the status and the stream, hence the own verdicts) and then apart
+  judge() { if [ "$2" = "$3" ] && cmp -s "$1/core.out" "$1/$6.out"; then
+              [ "$(if [ "$6" = oi ]; then ocaml_apart_diff "$1" "$4" "$5"; else go_apart_diff "$1" "$4" "$5"; fi)" = same ] && echo equal || echo different-apart
+            else echo different-merged; fi; }
+  for crop in ocaml go; do
+    for k in out both swap order; do
+      local n=$d/$crop-$k o=$d/$crop-$k-old cs os csa osa cb ob m r
+      mkdir -p "$n" "$o"; : > "$n/count"; : > "$o/count"
+      if [ $crop = ocaml ]; then
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count ocaml_pair "$d/fake" "$d" "$n" Main "$d/units" 5 1)"
+        got="$(judge "$n" "$cs" "$os" "$csa" "$osa" oi) $(wc -l < "$n/count")"
+        # before: the merged runs, then ocaml_channels on an equal one
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_one "$d/fake" "$d" "$o" Main "$d/units" "$o/core.out" 5); cs=${r%% *}
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_one "$d/fake" "$d" "$o" Main "" "$o/oi.out" 5); os=${r%% *}
+        if [ "$cs" = "$os" ] && cmp -s "$o/core.out" "$o/oi.out"; then
+          [ "$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_channels "$d/fake" "$d" "$o" Main "$d/units" 5)" = same ] && want=equal || want=different-apart
+        else want=different-merged; fi
+      else
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count go_pair "$d/fake" "$d" go.test.x "$d/unit.core" "$n" 5 1)"
+        got="$(judge "$n" "$cs" "$os" "$csa" "$osa" goi) $(wc -l < "$n/count")"
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count go_one "$d/fake" "$d" go.test.x "$d/unit.core" "$o/core.out" 5); cs=${r%% *}
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count go_one "$d/fake" "$d" go.test.x "" "$o/goi.out" 5); os=${r%% *}
+        if [ "$cs" = "$os" ] && cmp -s "$o/core.out" "$o/goi.out"; then
+          [ "$(FAKE_KIND=$k FAKE_COUNT=$o/count go_channels "$d/fake" "$d" go.test.x "$d/unit.core" "$o" 5)" = same ] && want=equal || want=different-apart
+        else want=different-merged; fi
+      fi
+      case $k in out|swap) nr=2 ;; *) nr=4 ;; esac
+      no=$(wc -l < "$o/count")
+      if [ "$got" = "$want $nr" ] && [ -s "$n/core.$( [ $crop = ocaml ] && echo log || echo out.log)" ]; then
+        ok "streams: $crop $k judged $want as before, in $nr runs (before $no)"
+      else bad "streams: $crop $k: judged and runs '$got', before '$want', want $nr runs (the row's log kept: $(ls "$n" | tr '\n' ' '))"; fi
+    done
+  done
+}
+
 case_fallbacks
 for f in ocaml-run go-run; do load $f; done
 case_ocaml_fallbacks
 case_ocaml_row_class
 case_ocaml_lib_key
+case_streams
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records
 [ $fail = 0 ] && echo "run-judging-test: ok" || echo "run-judging-test: FAILED"
