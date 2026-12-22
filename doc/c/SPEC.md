@@ -1129,7 +1129,7 @@ decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds de
 what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
 `dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
 inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
-unit carries). gcc's table is test/c/judge/dead-code/ (137 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+unit carries). gcc's table is test/c/judge/dead-code/ (145 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1494,14 +1494,35 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
     whose destination is the address of one of the function's own labels into a plain edge (tree-cfgcleanup.cc:276-318, "a
     computed goto which has a compile-time determinable destination"). ci reached every label whose address is taken; dead-forms
     now, when the function has computed gotos and each names one of its own labels (none in a nested function), takes each as a
-    goto of its label and the addresses as reaching nothing. A function with no computed goto at all (gcc's make_edges then makes
-    no dispatcher, by the same reading) and one with a computed goto whose destination is not known stay as before: the first is
-    a probe (no answer), the second reaches every such label (`link-134`'s control).
-  `c.judge-test/dead-code-link` holds the fourteen with gcc's and clang's answers (clang 23 keeps eight of them at -O0, nine
-  differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
+    goto of its label and the addresses as reaching nothing. A function with a computed goto whose destination is not known stays as
+    before: it reaches every such label (data/c433's q18, kept; `link-134`'s control). **And with no computed goto at all**
+    (gcc 15.2's answer data/c433 q17, dropped at -O0 and -O2, clang 23 alike: `b`'s address taken in a static initializer, `b:
+    und (1);` reached by no jump): make_edges collects no block for the dispatcher (tree-cfg.cc:986-989, ab_edge_goto empty),
+    handle_abnormal_edges returns before it creates one (tree-cfg.cc:756-764, "If there are none, return early"), so no edge
+    reaches the forced label and tree-cfgcleanup.cc:988-999 deletes its block. dead-forms reads it so: a label's address taken
+    reaches nothing unless a computed goto whose destination is not known is there (one in a nested function counts as not
+    known); a plain goto reaches it as any label (`link-134`'s control).
+  `c.judge-test/dead-code-link` holds the nineteen (data/c134's fourteen, data/c433's five) with gcc's and clang's answers
+  (clang 23 keeps twelve of them at -O0, nine differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
   fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
-  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's table has no such row, and the VM's
-  .tmp/for-main/c433/ asks gcc (q15, q16, with q17 to q19 beside them).
+  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's answers (data/c433) put it in the table
+  too: q15, and q16 under a folded index, kept.
+  **Item 442** (decision 86, gcc 15.2's answers data/c442, main's run of 2026-12-22: q01 to q03 dropped at -O0 and -O2, q04 to
+  q07 kept at -O0; clang 23 keeps all seven at -O0, never followed). **A case label outside the range of the controlling
+  expression's own type is no case.** The C front end keeps the switch's type before promotion (SWITCH_STMT_TYPE, the
+  SWITCH_EXPR's type), and c_add_case_label converts each case's value to the promoted type. gimplify_switch_expr reads that
+  type as the index type (gimplify.cc:2970-2972) and preprocess_case_label_vec_for_gimple (gimple.cc:3314-3400; gimplify.cc:3022)
+  removes a value below its minimum or above its maximum, and a range wholly outside it, and clips a range that overlaps it
+  (`case 250 ... 300` of an `unsigned char` is 250 ... 255). The label stays in the body, so its code is still reached by
+  fall-through or a goto; only the switch's edge to it is gone. dead-forms reads it so (`switch-range`, `case-outside?`): for
+  an index of type `_Bool`, `char`, `signed char`, `unsigned char`, `short` or `unsigned short` (narrower than its promoted
+  type; neither a bit-field, whose own type gcc gives its width, nor an enumeration: no answer), a case whose values, converted to
+  the promoted type, lie wholly outside the type's range does not take the switch's edge. Dead-code's q20 to q22 (data/c442's q01
+  to q03: `case 2` of a `_Bool`, `case 300` of an `unsigned char`, `case -1` of `(unsigned char) n`); `link-134` holds the live
+  controls: the other case of the same switch (data/c442's q07), the clipped range, fall-through and a goto to the label's
+  code, and an `int` or `unsigned` index (the case's value converted to it, in range). data/c442's q04 confirms ci's
+  `*cfv-off*` reading at -O0 (gcc -O2 drops it); convert_single_case_switch (tree-cfgcleanup.cc:84-123) adds no drop at -O0
+  (q05, q06 kept). `*dead-trace*`'s `:case-outside` records each label where it decides.
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
@@ -1812,7 +1833,10 @@ gcc's (test/c/judge/refused-227/sso-little.c and sso-little-typedef.c, the contr
 error, stays refused (not ruled: the recommendation of after-tag 429's author, since the ruling names only the two orders). The
 torture tests that write the big-endian order (pr86659-1.c, pr87623.c) passed only because their checks don't observe the byte
 order; their four rows (eval and AOT) are the class `scalar-storage-order` (test/c/divergences.edn, deferred). pr86659-2.c,
-which writes `"little-endian"`, is `:pass` at eval and AOT again. Building the order is after the tag. `_Pragma` was another
+which writes `"little-endian"`, is `:pass` at eval and AOT again. The pragma likewise since the user's ruling of 2026-12-22
+09:08 UTC (after-tag 461): `#pragma scalar_storage_order little-endian` is built, as `default` (queue 870), and `big-endian`
+refused by name (test/c/judge/refused-227/pragma-little.c, gcc 15.2 0, the queue's data/c429). gcc 15.2 answered the attribute's
+controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. `_Pragma` was another
 (`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
 by name.
 
@@ -2665,7 +2689,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
-| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default` and, since after-tag 461, `little-endian`), whose effects gcc's program depends on, is refused by name since queue 870 |
 | the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag); `"little-endian"`, x86-64's own order, built since after-tag 429 (the user, 2026-12-22 07:26 UTC) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 

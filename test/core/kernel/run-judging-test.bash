@@ -21,7 +21,13 @@
 #                by row and class (794c)
 #   ocaml-row-class (queue 794c) ocaml-run's ocaml_row_class: a run that left a library unit to oi is lib-CLASS, never core;
 #                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's)
-#   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key
+#   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key;
+#                (after-tag item 1) the key is the lowering's loaded closure's (ns-closure): a file in it moves it, one outside not
+#   streams      (after-tag item 2) ocaml-run's ocaml_pair and go-run's go_pair: each row run apart first, merged once more only
+#                when a side wrote to both streams; every fixture judged as the merged runs and the channels apart judged it before;
+#                (review R1) one side alone writing both streams makes the merged runs too
+#   streams-decided (review R2) ocaml_pair and go_pair make no merged runs for a row they cannot change, though both sides wrote
+#                to both streams: both sides past the limit (a timeout), the evaluator's log not its own (a refused row)
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -448,17 +454,131 @@ case_ocaml_row_class() {
   got=$(ocaml_row_class "$d/lowered" Main p "$d/raw" | cut -f1); [ "$got" = effects ] && ok "ocaml-row-class: its unit refused by the lowering: the lowering's class" || bad "ocaml-row-class: a lowering's refusal gave $got"
 }
 
-# ocaml-lib-key (queue 794c, the review's L3): the library cache's key moves with the tool host and a unit's name
+# ocaml-lib-key (queue 794c, the review's L3; after-tag item 1): the library cache's key moves with the tool host and a unit's
+# name, and it is the lowering's loaded closure's (bin/lib/core/ns-closure): in a scratch checkout of arbace.kernel.ocaml's
+# closure, the key is the digest of exactly ns_closure_files' list (recomputed here apart), an edit to arbace/kernel/control.ae (in
+# the closure, not in the hand list before) moves it, and an edit to arbace/kernel/haskell.ae (outside it) does not
 case_ocaml_lib_key() {
-  local d=$T/ocaml-lib-key k0 k1 k2
+  local d=$T/ocaml-lib-key kr=$T/ocaml-lib-key/root exe k0 k1 k2 k3 k4 want
   mkdir -p "$d/oi/lib"
   declare -F ocaml_lib_key > /dev/null || { bad "ocaml-lib-key: no ocaml_lib_key in $lib/ocaml-run"; return; }
+  exe=$(. "$here/bin/lib/host.bash"; arbace_host_exe 2> /dev/null) || { bad "ocaml-lib-key: no tools host"; return; }
+  mkdir -p "$kr/bin" "$kr/arbace/kernel"; cp -r "$here/bin/lib" "$kr/bin/lib"; cp "$lib"/* "$kr/bin/lib/core/"; : > "$kr/VERSION"
+  (cd "$here" && . bin/lib/core/ns-closure && ns_closure_files "$exe" "$here" arbace.kernel.ocaml) > "$d/files" || { bad "ocaml-lib-key: no closure"; return; }
+  (cd "$here" && tar -cf - -T "$d/files") | tar -xf - -C "$kr"; cp "$here/arbace/kernel/haskell.ae" "$kr/arbace/kernel/"
   printf 'A\nB\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/A.ae"; echo same > "$d/oi/lib/B.ae"; echo C > "$d/oi/lib/C.ae"
-  printf '#!/bin/sh\n# host1\n' > "$d/host1"; printf '#!/bin/sh\n# host2\n' > "$d/host2"; chmod +x "$d/host1" "$d/host2"
-  k0=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key); k1=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host2 ocaml_lib_key)
-  printf 'A\nC\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/C.ae"; k2=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key)
+  # two tool hosts: the same executable run, other bytes
+  printf '#!/bin/sh\n# host1\nexec %s "$@"\n' "$exe" > "$d/host1"; printf '#!/bin/sh\n# host2\nexec %s "$@"\n' "$exe" > "$d/host2"; chmod +x "$d/host1" "$d/host2"
+  key() { (root=$kr; OI_DIR=$d/oi ARBACE_HOST_EXE=$d/${1:-host1} ocaml_lib_key); }
+  k0=$(key); k1=$(key host2)
+  want=$( { printf 'closure %s\n' "$(. "$here/bin/lib/core/ns-closure"; ns_closure_digest "$d/host1" "$kr" "$d/files")"
+            printf 'A %s\nB %s\n' "$(sha256sum < "$d/oi/lib/A.ae" | cut -c1-64)" "$(sha256sum < "$d/oi/lib/B.ae" | cut -c1-64)"; } | sha256sum | cut -c1-64)
+  echo ';; an edit' >> "$kr/arbace/kernel/haskell.ae"; k3=$(key)
+  echo ';; an edit' >> "$kr/arbace/kernel/control.ae"; k4=$(key)
+  printf 'A\nC\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/C.ae"; k2=$(key)
+  [ -n "$k0" ] && [ "$k0" = "$want" ] && ok "ocaml-lib-key: the key is the closure's $(wc -l < "$d/files") files' digest (ns_closure_files, arbace/kernel/control.ae among them), the host's and the units'" \
+    || bad "ocaml-lib-key: the key is not the closure's ($k0, the closure's $want)"
   [ -n "$k0" ] && [ "$k0" != "$k1" ] && ok "ocaml-lib-key: another tool host, another key" || bad "ocaml-lib-key: the host left the key ($k0 $k1)"
-  [ -n "$k2" ] && [ "$k0" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k0 $k2)"
+  [ -n "$k3" ] && [ "$k0" = "$k3" ] && ok "ocaml-lib-key: an edit outside the closure (arbace/kernel/haskell.ae) leaves the key" || bad "ocaml-lib-key: a file outside the closure moved the key ($k0 $k3)"
+  [ -n "$k4" ] && [ "$k3" != "$k4" ] && ok "ocaml-lib-key: an edit to arbace/kernel/control.ae (in the closure) moves the key" || bad "ocaml-lib-key: an edit in the closure left the key ($k3 $k4)"
+  [ -n "$k2" ] && [ "$k4" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k4 $k2)"
+}
+
+# streams (after-tag item 2, O26's doubled cost): ocaml-run's ocaml_pair and go-run's go_pair run each side apart first (stdout
+# and stderr each a file) and once more merged only when a side wrote to both; the row judged as 794c's runs judged it (merged,
+# with ocaml_channels' or go_channels' runs apart after an equal one), here beside it on a fake executable that counts its runs:
+# out (stdout alone on both sides: equal, one run a side), both (stdout and stderr on both, alike: equal, merged once more),
+# swap (one line, stdout on oi's side and stderr on the evaluator's: equal merged, different apart), order (stdout and stderr
+# alike apart, interleaved otherwise: different merged, which only the merged runs show), half (review R1: oi's or goi's side alone
+# writes both streams, out1, err1 to stderr, out2, the evaluator's the three lines to stdout: merged once more, different apart;
+# a condition reading the evaluator's side alone takes stdout then stderr for oi's merged stream, different merged in 2 runs)
+case_streams() {
+  local d=$T/streams crop k exe got want nr no
+  mkdir -p "$d"
+  declare -F ocaml_pair > /dev/null && declare -F go_pair > /dev/null || { bad "streams: no ocaml_pair or go_pair in $lib"; return; }
+  cat > "$d/fake" <<'FAKE'
+#!/bin/sh
+# the evaluator's side: ocaml's with CORE_OCAML_UNITS, go's run as -m arbace.kernel.corego; one line a run in $FAKE_COUNT
+side=ref; [ -n "${CORE_OCAML_UNITS:-}" ] && side=core; [ "${2:-}" = arbace.kernel.corego ] && side=core
+echo "$side" >> "$FAKE_COUNT"
+[ "$side" = core ] && [ -n "${CORE_OCAML_LOG:-}${CORE_GO_LOG:-}" ] && echo "core Main" >> "${CORE_OCAML_LOG:-$CORE_GO_LOG}"
+case $FAKE_KIND:$side in
+  out:*) echo one; echo two ;;
+  both:*) echo out1; echo err1 >&2; echo out2 ;;
+  swap:core) echo one >&2 ;; swap:ref) echo one ;;
+  order:core) echo err1 >&2; echo out1 ;; order:ref) echo out1; echo err1 >&2 ;;
+  half:core) echo out1; echo err1; echo out2 ;; half:ref) echo out1; echo err1 >&2; echo out2 ;;
+esac
+exit 0
+FAKE
+  chmod +x "$d/fake"
+  # judge DIR CS OS CSA OSA REF: 794c's rule, merged equal (the status and the stream, hence the own verdicts) and then apart
+  judge() { if [ "$2" = "$3" ] && cmp -s "$1/core.out" "$1/$6.out"; then
+              [ "$(if [ "$6" = oi ]; then ocaml_apart_diff "$1" "$4" "$5"; else go_apart_diff "$1" "$4" "$5"; fi)" = same ] && echo equal || echo different-apart
+            else echo different-merged; fi; }
+  for crop in ocaml go; do
+    for k in out both swap order half; do
+      local n=$d/$crop-$k o=$d/$crop-$k-old cs os csa osa cb ob m r
+      mkdir -p "$n" "$o"; : > "$n/count"; : > "$o/count"
+      if [ $crop = ocaml ]; then
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count ocaml_pair "$d/fake" "$d" "$n" Main "$d/units" 5 1)"
+        got="$(judge "$n" "$cs" "$os" "$csa" "$osa" oi) $(wc -l < "$n/count")"
+        # before: the merged runs, then ocaml_channels on an equal one
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_one "$d/fake" "$d" "$o" Main "$d/units" "$o/core.out" 5); cs=${r%% *}
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_one "$d/fake" "$d" "$o" Main "" "$o/oi.out" 5); os=${r%% *}
+        if [ "$cs" = "$os" ] && cmp -s "$o/core.out" "$o/oi.out"; then
+          [ "$(FAKE_KIND=$k FAKE_COUNT=$o/count ocaml_channels "$d/fake" "$d" "$o" Main "$d/units" 5)" = same ] && want=equal || want=different-apart
+        else want=different-merged; fi
+      else
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count go_pair "$d/fake" "$d" go.test.x "$d/unit.core" "$n" 5 1)"
+        got="$(judge "$n" "$cs" "$os" "$csa" "$osa" goi) $(wc -l < "$n/count")"
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count go_one "$d/fake" "$d" go.test.x "$d/unit.core" "$o/core.out" 5); cs=${r%% *}
+        r=$(FAKE_KIND=$k FAKE_COUNT=$o/count go_one "$d/fake" "$d" go.test.x "" "$o/goi.out" 5); os=${r%% *}
+        if [ "$cs" = "$os" ] && cmp -s "$o/core.out" "$o/goi.out"; then
+          [ "$(FAKE_KIND=$k FAKE_COUNT=$o/count go_channels "$d/fake" "$d" go.test.x "$d/unit.core" "$o" 5)" = same ] && want=equal || want=different-apart
+        else want=different-merged; fi
+      fi
+      case $k in out|swap) nr=2 ;; *) nr=4 ;; esac
+      no=$(wc -l < "$o/count")
+      if [ "$got" = "$want $nr" ] && [ -s "$n/core.$( [ $crop = ocaml ] && echo log || echo out.log)" ]; then
+        ok "streams: $crop $k judged $want as before, in $nr runs (before $no)"
+      else bad "streams: $crop $k: judged and runs '$got', before '$want', want $nr runs (the row's log kept: $(ls "$n" | tr '\n' ' '))"; fi
+    done
+  done
+}
+
+# streams-decided (review R2): a row both sides of which wrote to both streams runs merged once more only when that can change it:
+# not when both sides ran past the limit (slow: the row a timeout), nor when the evaluator's log makes it refused (nolog: no log,
+# ocaml_row_class's nolog, go_log_class's no-log); each judged by its two runs apart alone, no merged run (before, four runs)
+case_streams_decided() {
+  local d=$T/streams-decided crop k n got cs os csa osa cb ob m
+  mkdir -p "$d"; : > "$d/raw"
+  declare -F ocaml_pair > /dev/null && declare -F go_pair > /dev/null || { bad "streams-decided: no ocaml_pair or go_pair in $lib"; return; }
+  cat > "$d/fake" <<'FAKE'
+#!/bin/sh
+# both sides write to both streams; slow then runs past its CPU limit, nolog's evaluator writes no log
+side=ref; [ -n "${CORE_OCAML_UNITS:-}" ] && side=core; [ "${2:-}" = arbace.kernel.corego ] && side=core
+echo "$side" >> "$FAKE_COUNT"
+[ "$side" = core ] && [ "$FAKE_KIND" != nolog ] && [ -n "${CORE_OCAML_LOG:-}${CORE_GO_LOG:-}" ] && echo "core Main" >> "${CORE_OCAML_LOG:-$CORE_GO_LOG}"
+echo out1; echo err1 >&2
+[ "$FAKE_KIND" = slow ] && while :; do :; done
+exit 0
+FAKE
+  chmod +x "$d/fake"
+  for crop in ocaml go; do
+    for k in slow nolog; do
+      n=$d/$crop-$k; mkdir -p "$n"; : > "$n/count"
+      if [ $crop = ocaml ]; then
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count ocaml_pair "$d/fake" "$d" "$n" Main "$d/units" 1 1 p "$d/raw")"
+      else
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count go_pair "$d/fake" "$d" go.test.x "$d/unit.core" "$n" 1 1)"
+      fi
+      got="$m $(wc -l < "$n/count")"
+      if [ "$got" = "0 2" ] && { [ $k = nolog ] || { [ "$csa" = limit ] && [ "$osa" = limit ]; }; }; then
+        ok "streams-decided: $crop $k: no merged run, its two runs apart alone (statuses $csa $osa)"
+      else bad "streams-decided: $crop $k: merged $m in $(wc -l < "$n/count") runs, statuses apart $csa $osa (want no merged run, 2 runs)"; fi
+    done
+  done
 }
 
 case_fallbacks
@@ -466,6 +586,8 @@ for f in ocaml-run go-run; do load $f; done
 case_ocaml_fallbacks
 case_ocaml_row_class
 case_ocaml_lib_key
+case_streams
+case_streams_decided
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records
 [ $fail = 0 ] && echo "run-judging-test: ok" || echo "run-judging-test: FAILED"

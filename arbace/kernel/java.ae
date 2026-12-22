@@ -4,8 +4,10 @@
   arbace.classes.interp turns into its CF nodes, lowered into the managed dialect (§18), the control dialect (§19) and
   CR9b's additions, and run by the evaluator over jrt's machine (arbace.kernel.corejrt's Java unit, load-java-unit).
 
-  CR9b-1 (a), the eval level first: the classes are still interp's (define!, make-klass, vtable!, the host's Dyn); a
-  method's body, a constructor's, a class's <clinit>, a lambda's and the derived bodies (bridges, a record's members, an
+  CR9b-1 (b), the eval level: the classes are the core's own (§24.22), made by arbace.kernel.javaklass from the
+  declarations the nest's unit carries (:classes, :lambdas), over the host's Klass and Dyn; interp's (define!, make-klass,
+  vtable!) are the oracle, taken with ARBACE_CORE_KLASS=interp and for a compilation holding a kind not made, counted
+  ([:klass KIND], [:interp NAME]). A method's body, a constructor's, a class's <clinit>, a lambda's and the derived bodies (bridges, a record's members, an
   enum's values, valueOf and $values) are lowered here, each a region of its class's unit (CR9b-2 (a): one `unit.java` a
   nest, its regions its methods), judged (printed, read back, printed again, the control checker), loaded by corejrt; the
   interpreter's Meth then runs a CF$VarInvoke of the region's function, its arguments the frame's parameters. install!
@@ -30,18 +32,24 @@
     special call (CR9b-16), of a class of the world obj.new {:member \"C/<init>\"};
   - switch scf.switch on an i32, a string's and an enum's by the label's index composed of equals calls, a pattern's by a
     chain of obj.is and the guards (CR9b-9 (a)); java-str a StringBuilder's appends (CR9b-11 (a), CR9b-19);
-  - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
-    calling the closure.
+  - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), :lambda its class's name, the class made at the site's
+    first run, its method calling the closure;
+  - Arbace's Clojure in a Java form's body (A10, §24.21): a Clojure var's value unit.global-get :dynamic, its call
+    core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)), a Clojure fn passed for a
+    functional interface interp's FiAdapter: obj.is, then the host's adaptFn for an IFn, else obj.cast (CR9b-49 (a)).
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
-  lambda or method reference is interp's (its class's fields the captured values, its body a region of the unit taking
+  lambda or method reference is an obj.new of its class (the class's fields the captured values, its body a region of the unit taking
   them: CR9b-24 (b), queue 738), so that it serializes."
   (:require [arbace.kernel :as k]
             [arbace.kernel.corejrt :as cj]
+            [arbace.kernel.javaklass :as jk]
             [arbace.kernel.clojure :as kc]
             [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
             [arbace.classes.analyze :as a]
+            [arbace.classes.annot :as annot]
+            [arbace.classes.suid :as suid]
             [arbace.classes.interp :as interp])
   (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Local Compiler$CF$VarInvoke
                         Compiler$CF$Rt Compiler$CF$Host Compiler$CF$CallI)))
@@ -124,6 +132,11 @@
 ;; queue 802 (CR9b-42's frames, SPEC §24.16):
 ;;   lines     no call's :loc (CR9b-46): the Java frames' lines unknown (-1) at core, as before (p802's Frames probe; t06142
 ;;             t06143 once jrt drops the core's frames, CR9b-45)
+;; A10 (the last refusals, SPEC §24.21; each found by its probe, test/core/kernel/java_probes/a10var and a10fi):
+;;   fi-adapter  an IFn never adapted to the functional interface, cast (FiFn: the run stops at a ClassCastException)
+;;   var-deref-root  a Clojure var's value its root, not its thread binding (VarCall's "bound" line)
+;;   var-invoke-root  a call of a Clojure var's function its root's, not its thread binding's (VarCall's "op" line)
+;;   clj-const-string  a Clojure constant (a keyword, a quoted datum) its printed text, a String (VarCall's "const" line)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -353,7 +366,12 @@
   (or (some-> (:pats env) deref (get id))
       (when-not (ctl? "outer-pats") (some #(get @% id) (:outer-pats env)))))
 
-(defn- class-info [n] (some-> (interp/klass n) .-info))
+(def ^:dynamic *layouts*
+  "internal name -> the field layout of a class of the compilation being lowered (layouts', from its declaration), nil where
+  interp's Klasses are read (its *klasses*)."
+  nil)
+
+(defn- class-info [n] (or (get *layouts* n) (some-> (interp/klass n) .-info)))
 
 (defn- field-name
   "The name of class n's field at index idx (interp's: its superclasses' fields first, so idx counts from their number;
@@ -706,7 +724,15 @@
       (let [cv (clj-const (or (:owner f) owner) fname)]
         (if (instance? arbace.lang.Var cv)
           (emit! 'core.const [] :attrs {:var (str (.-ns ^arbace.lang.Var cv) "/" (.-sym ^arbace.lang.Var cv))})
-          (refuse :get-static "a Clojure constant " fname)))
+          ;; A10 (SPEC §24.21, CR9b-50 (a)): a keyword, a quoted datum, a regex... in a Java form's body (the analyzer's
+          ;; clj-constant, read at class initialization, interp's konst of it) the core's constant of its printed text,
+          ;; read once at load; a value whose text does not read back to the same text refused, as before
+          (let [text (binding [*print-meta* true] (pr-str cv))]
+            (if (= text (try (binding [*print-meta* true *read-eval* false] (pr-str (read-string text))) (catch Exception _ nil)))
+              (if (ctl? "clj-const-string")
+                (emit! 'core.const [] :attrs {:datum (pr-str text)})
+                (emit! 'core.const [] :attrs {:datum text}))
+              (refuse :get-static "a Clojure constant " fname)))))
       (= fname "$assertionsDisabled") (const! "Z" true)
       :else (emit! 'obj.get [] :attrs (cond-> {:member (member owner fname) :desc ty :static true}
                                         (bit-test (or (:flags f) 0) 6) (assoc :volatile true))))))
@@ -733,13 +759,15 @@
 (defmethod lower* :var-deref [env an]
   (let [f (:field an) v (clj-const (:owner f) (:name f))]
     (if (instance? arbace.lang.Var v)
-      (emit! 'unit.global-get [] :attrs {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v)) :dynamic true})
+      (emit! 'unit.global-get [] :attrs (cond-> {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v))}
+                                          (not (ctl? "var-deref-root")) (assoc :dynamic true)))
       (refuse :var-deref "no var for " (:name f)))))
 
 (defmethod lower* :var-invoke [env an]
   (let [f (:field an) v (clj-const (:owner f) (:name f))]
     (if (instance? arbace.lang.Var v)
-      (let [fv (emit! 'unit.global-get [] :attrs {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v)) :dynamic true})
+      (let [fv (emit! 'unit.global-get [] :attrs (cond-> {:name (str (.-ns ^arbace.lang.Var v) "/" (.-sym ^arbace.lang.Var v))}
+                                                    (not (ctl? "var-invoke-root")) (assoc :dynamic true)))
             vs (mapv #(coerce env % "Ljava/lang/Object;") (:args an))]
         (emit! 'core.call-indirect (into [fv] vs)))
       (refuse :var-invoke "no var for " (:name f)))))
@@ -960,11 +988,20 @@
 (defonce ^:private lambda-klasses (atom {}))
 (defonce ^:private lambda-ids (atom 0))
 
-(def ^:private dispatch-var
-  "The var whose root each lambda class's method calls: the closure (its object's field 0), then the SAM's arguments."
-  (let [v (arbace.lang.Var/create)]
-    (.bindRoot v (fn [clo & args] (apply clo args)))
-    v))
+(defn- apply-closure "What each lambda class's method calls: the closure (its object's field 0), then the SAM's arguments."
+  [clo & args] (apply clo args))
+
+(def ^:private host-fns
+  "The functions of the core's classes the host calls (arbace.kernel.javaklass's resolver): made here, as apply-closure is, so
+  that their frames are this namespace's (coreNamespaces, CR9b-45)."
+  {:apply apply-closure
+   :serial-new (fn [k plan] (fn [] (Compiler$CF$Rt/serialNew k plan)))
+   :factory (fn [make] (fn [caps] (make caps)))
+   :replace (fn [replaced] (fn [this] (replaced this)))
+   :stub (fn [message] (fn [& _] (throw (UnsupportedOperationException. ^String message))))})
+
+(def ^:private dispatch-var "The var of apply-closure, for interp's lambda classes."
+  (doto (arbace.lang.Var/create) (.bindRoot apply-closure)))
 
 (defn- tc [d] (interp/tc d))
 
@@ -991,33 +1028,68 @@
       (object-array [(.-cls k) "writeReplace" (make-array Class 0) Object (int 0x12)
                      (fn [this] (refuse-at-run! :serializable-lambda (str "a serializable " (name (:op an)) " written: its captures are a frame's copy")))]))))
 
-(defn- lambda-klass!
-  "The lambda's class (interp's new-lambda-klass, named Outer$$Lambda/N as interp names it), its SAM's method running the
-  closure in its object's one field with the arguments of types ps, its result of type ret: its id in the unit."
-  [env an ps ret lname]
-  (when (and (:serializable an) (ctl? "serializable")) (refuse (:op an) "a serializable lambda (JCS169's SerializedLambda)"))
-  (let [k (#'interp/new-lambda-klass (:class env) (:fi an) (#'interp/lambda-markers an) 1)
+(defn- interp-lambda-klass!
+  "The lambda's class by interp (new-lambda-klass, named Outer$$Lambda/N; lambda-done!): its objects' fields of types cts,
+  its SAM's method calling var v's function with them, then the arguments of types ps; its result of type ret."
+  [env an cts ps ret lname v]
+  (let [k (#'interp/new-lambda-klass (:class env) (:fi an) (#'interp/lambda-markers an) (count cts))
         sam (:sam an)
         mt (Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
-        nr (atom 1) np (atom 0)
+        nr (atom 0) np (atom 0)
         slot (fn [d] (case (interp/kind d) (\J \D) (let [i @np] (swap! np inc) i) (let [i @nr] (swap! nr inc) i)))
-        pslots (mapv slot ps)
-        id (str (swap! lambda-ids inc))]
+        cslots (mapv slot cts)
+        pslots (mapv slot ps)]
     (when lname (set! (.-lambdaName k) lname))
     (set! (.-ret mt) (char (tc ret)))
+    (set! (.-cslots mt) (int-array cslots))
+    (set! (.-ctypes mt) (char-array (map tc cts)))
     (set! (.-pslots mt) (int-array pslots))
     (set! (.-ptypes mt) (char-array (map tc ps)))
-    (set! (.-cslots mt) (int-array [0]))
-    (set! (.-ctypes mt) (char-array [\L]))
     (set! (.-nr mt) (int @nr))
     (set! (.-np mt) (int @np))
-    (set! (.-body mt) (Compiler$CF$VarInvoke. dispatch-var
-                                              (interp/nodes (cons (Compiler$CF$Local. \L (int 0))
-                                                                  (map (fn [p s] (Compiler$CF$Local. (char (tc p)) (int s))) ps pslots)))))
+    (set! (.-body mt) (Compiler$CF$VarInvoke. v (interp/nodes (map (fn [d sl] (Compiler$CF$Local. (char (tc d)) (int sl)))
+                                                                   (concat cts ps) (concat cslots pslots)))))
     (#'interp/lambda-done! k mt (:bridges sam))
-    (when (:serializable an) (serial-refusal! k an))
-    (swap! lambda-klasses assoc id k)
-    id))
+    k))
+
+(def ^:dynamic *lambdas*
+  "The compilation's lambda classes' declarations (arbace.kernel.javaklass's), an atom of [DECL ...]; nil where interp makes
+  them, at lowering."
+  nil)
+
+(def judge
+  "nil, or arbace.kernel.javaklass-check's functions, called with the oracle's class (interp's) beside the core's own."
+  (atom nil))
+
+(defn- lambda-decl!
+  "The declaration of a lambda's class, named as interp names it (N counts the sites of the class whose code makes it), noted
+  for the unit; more its further entries. Its name."
+  [env an ps ret lname more]
+  (let [host (cname (:class env)) sam (:sam an)
+        nm (str host "$$Lambda/" (inc (count (filter #(= host (:host %)) @*lambdas*))))
+        ms (mapv cname (#'interp/lambda-markers an))]
+    (swap! *lambdas* conj (merge (cond-> {:name nm :host host :iface (cname (:fi an)) :sam [(:name sam) (:desc sam)]
+                                          :params (vec ps) :ret ret}
+                                   (seq ms) (assoc :markers ms)
+                                   (seq (:bridges sam)) (assoc :bridges (vec (:bridges sam)))
+                                   lname (assoc :body lname))
+                                 more))
+    nm))
+
+(defn- lambda-klass!
+  "The lambda's class: its declaration in the unit (made at the site's first run, §24.22), or interp's, its SAM's method
+  running the closure in its object's one field with the arguments of types ps, its result of type ret: its id in the unit."
+  [env an ps ret lname]
+  (when (and (:serializable an) (ctl? "serializable")) (refuse (:op an) "a serializable lambda (JCS169's SerializedLambda)"))
+  (let [made (fn [] (interp-lambda-klass! env an ["Ljava/lang/Object;"] ps ret lname dispatch-var))]
+    (if (and *lambdas* (not (:serializable an)))
+      (let [nm (lambda-decl! env an ps ret lname nil)]
+        (when-let [j @judge] ((:lambda j) nm made))
+        nm)
+      (let [k (made) id (str (swap! lambda-ids inc))]
+        (when (:serializable an) (serial-refusal! k an))
+        (swap! lambda-klasses assoc id k)
+        id))))
 
 (declare fn-region add-entry! mutables)
 
@@ -1037,29 +1109,18 @@
   (the captured values', then the parameters') gives its value; impl the SerializedLambda's [kind class name signature]."
   [env an vals cts ps ret lname impl body-fn]
   (let [n (count vals)
-        k (#'interp/new-lambda-klass (:class env) (:fi an) (#'interp/lambda-markers an) n)
-        sam (:sam an)
-        mt (Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
-        nr (atom 0) np (atom 0)
-        slot (fn [d] (case (interp/kind d) (\J \D) (let [i @np] (swap! np inc) i) (let [i @nr] (swap! nr inc) i)))
-        cslots (mapv slot cts)
-        pslots (mapv slot ps)
         v (arbace.lang.Var/create)
-        cn (str (cname (:class env)) "$$SerialLambda" (swap! lambda-ids inc))
-        key (str (or lname "ref") "$" (subs cn (inc (.lastIndexOf cn "$"))) (t/method-desc (concat cts ps) ret))]
-    (when lname (set! (.-lambdaName k) lname))
-    (set! (.-ret mt) (char (tc ret)))
-    (set! (.-cslots mt) (int-array cslots))
-    (set! (.-ctypes mt) (char-array (map tc cts)))
-    (set! (.-pslots mt) (int-array pslots))
-    (set! (.-ptypes mt) (char-array (map tc ps)))
-    (set! (.-nr mt) (int @nr))
-    (set! (.-np mt) (int @np))
-    (set! (.-body mt) (Compiler$CF$VarInvoke. v (interp/nodes (map (fn [d sl] (Compiler$CF$Local. (char (tc d)) (int sl)))
-                                                                   (concat cts ps) (concat cslots pslots)))))
-    (#'interp/lambda-done! k mt (:bridges sam))
-    (#'interp/serial-lambda! k an n impl)
-    (swap! serial-klasses assoc (iname cn) k)
+        made (fn [] (doto (interp-lambda-klass! env an cts ps ret lname v) (as-> k (#'interp/serial-lambda! k an n impl))))
+        own (when *lambdas* (str (cname (:class env)) "$$Lambda/" (inc (count (filter #(= (cname (:class env)) (:host %)) @*lambdas*)))))
+        cn (or own (str (cname (:class env)) "$$SerialLambda" (swap! lambda-ids inc)))
+        key (str (or lname "ref") "$" (subs cn (inc (max (.lastIndexOf cn "$") (.lastIndexOf cn "/")))) (t/method-desc (concat cts ps) ret))]
+    (if own
+      (do (lambda-decl! env an ps ret lname
+                        {:fields (vec cts)
+                         :serial {:region key :capturing (cname (:class an)) :kind (nth impl 0) :class (nth impl 1) :name (nth impl 2)
+                                  :desc (nth impl 3) :inst-desc (:inst-desc an)}})
+          (when-let [j @judge] ((:lambda j) own made)))
+      (swap! serial-klasses assoc (iname cn) (made)))
     ;; the implementation: a function of its own (no frame of the enclosing one), its env's locals the captured values
     (let [cargs (vec (repeatedly n fresh))
           pargs (vec (repeatedly (count ps) fresh))
@@ -1069,7 +1130,7 @@
       (add-entry! (:class env) key r v))
     (let [o (emit! 'obj.new [] :attrs {:class cn})]
       (doseq [[i x] (map-indexed vector vals)]
-        (emit! 'obj.set [o x] :attrs {:member (member (iname cn) (str "#" i))}))
+        (emit! 'obj.set [o x] :attrs {:member (str cn "/#" i)}))
       o)))
 
 (defn- serial? [an] (and (:serializable an) (not (ctl? "serial-refuse")) (not (ctl? "serializable"))))
@@ -1139,7 +1200,22 @@
             r (fn-region env iret args (fn [_] (body recv args)))]
         (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :ref (str (cname owner) "/" name)} :regions [r])))))
 
-(defmethod lower* :fi-adapter [env an] (refuse :fi-adapter "a Clojure fn as a functional interface"))
+(defmethod lower* :fi-adapter [env an]
+  ;; A10 (SPEC §24.21, CR9b-49 (a)): a Clojure fn passed for a functional interface (Compiler's FISupport adapter, the
+  ;; analyzer's :fi-adapter, made in a Clojure fn's body only), as interp's CF$FiAdapter runs it: an object of the
+  ;; interface as it is; an IFn adapted by the host's adaptFn (Rt/HOST's, Reflector.boxArg: the interface's adapter);
+  ;; anything else cast (nil passes, another object ClassCastException through the host's checkCast)
+  (let [c (desc-cname (:type an))
+        v (lower env (:expr an))]
+    (if! (emit! 'obj.is [v] :attrs {:class c})
+         (fn [] v)
+         (fn [] (if! (if (ctl? "fi-adapter") (false!) (emit! 'obj.is [v] :attrs {:class "arbace.lang.IFn"}))
+                     (fn [] (let [h (emit! 'obj.get [] :attrs {:member "arbace.lang.Compiler$CF$Rt/HOST"
+                                                               :desc "Larbace/lang/Compiler$CF$Host;" :static true})
+                                  k (emit! 'core.const [] :attrs {:class c})]
+                              (call! [h k v] "arbace.lang.Compiler$CF$Host/adaptFn"
+                                     "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" :virtual)))
+                     (fn [] (cast! v (:type an))))))))
 (defmethod lower* :assert [env an]
   ;; queue 718 (CR9b-25 (a)): javac's shape, the class's $assertionsDisabled read (obj.get :static), the test, an
   ;; AssertionError thrown; the world answers the flag as interp's AssertOn does (assertions off, as the JVM's default,
@@ -1196,23 +1272,34 @@
 
 (defn- has? [flags f] (not (zero? (bit-and (or flags 0) f))))
 
-(defn- base-env [k d m body-forms]
-  {:class (:name d) :locals {} :mutables (mutables body-forms) :klass k})
+(defn- base-env [d body-forms]
+  {:class (:name d) :locals {} :mutables (mutables body-forms)})
 
-(defn- trivial-super? [k cn] (#'interp/trivial-super? k cn))
+(defn- fn-class?
+  "Is d a Clojure fn's class whose objects are CF$FnObj (interp's make-klass: CDR15 (a))?"
+  [d]
+  (boolean (and (:clojure-fn (:meta d))
+                (#{(t/lang-class "AFunction") (t/lang-class "RestFn")} (:super d))
+                (not (some #(str/starts-with? % (t/lang-class "IFn$")) (:interfaces d))))))
+
+(defn- trivial-super?
+  "Is cn a superclass of class d whose constructor does not run: Object, Record, a fn class's (interp's trivial-super?)?"
+  [d cn]
+  (or (#{"java/lang/Object" "java/lang/Record"} cn)
+      (and (fn-class? d) (#{(t/lang-class "AFunction") (t/lang-class "RestFn")} cn))))
 
 (defn- ctor-region
   "A constructor's region (interp's build-method! for <init>): the receiver, an enum's name and ordinal, the parameters;
   the prologue, the super or this call (an obj.call :special, the superclass's implicit fields set first), the instance
   initializers after a super call, the body, a record's fields at the end."
-  [^Compiler$CF$Klass k d m ab]
+  [d m ab]
   (let [n (:name d)
         enum? (or (= :enum (:kind d)) (:enum-body d))
         this (fresh)
         eargs (when enum? [(fresh) (fresh)])
         params (:params ab)
         pargs (vec (repeatedly (count params) fresh))
-        env0 (base-env k d m [(:prologue ab) (:call ab) (:body ab) (:init @(:state d))])
+        env0 (base-env d [(:prologue ab) (:call ab) (:body ab) (:init @(:state d))])
         inits (fn [env] (when (:calls-super ab) (doseq [x (:init @(:state d))] (lower env x))))
         call-site
         (fn [env call]
@@ -1222,15 +1309,14 @@
             (do (call! (into [this] eargs) "java.lang.Enum/<init>" "(Ljava/lang/String;I)V" :special)
                 (inits env))
             (:anon-args call)
-            (let [sk (.-sup k) cn (:class call) cdesc (:desc (:ctor call))
+            (let [sinfo (class-info (:super d)) cn (:class call) cdesc (:desc (:ctor call))
                   vs (concat eargs (map #(local-val env %) params))]
               (cond
-                sk (do (when (= :local (:nesting (a/decl cn)))
-                         (let [sinfo (.-info sk)]
-                           (doseq [b (:captures sinfo) :let [i (get (:capture-index sinfo) (:id b))] :when i]
-                             (emit! 'obj.set [this (local-val env b)] :attrs {:member (member cn (field-name cn i))}))))
-                       (call! (into [this] vs) (member cn "<init>") cdesc :special))
-                (trivial-super? k cn) nil
+                sinfo (do (when (= :local (:nesting (a/decl cn)))
+                            (doseq [b (:captures sinfo) :let [i (get (:capture-index sinfo) (:id b))] :when i]
+                              (emit! 'obj.set [this (local-val env b)] :attrs {:member (member cn (field-name cn i))})))
+                          (call! (into [this] vs) (member cn "<init>") cdesc :special))
+                (trivial-super? d cn) nil
                 :else (call! (into [this] vs) (member cn "<init>") cdesc :special))
               (inits env))
             (= :this (:kind call))
@@ -1248,7 +1334,7 @@
                     (doseq [b (:captures sinfo) :let [i (get (:capture-index sinfo) (:id b))] :when i]
                       (emit! 'obj.set [this (local-val env b)] :attrs {:member (member cn (field-name cn i))})))))
               (cond
-                (trivial-super? k cn) nil
+                (trivial-super? d cn) nil
                 :else (call! (into [this] (arg-vals env (:args call) cdesc)) (member cn "<init>") cdesc :special))
               (inits env))))]
     [(concat ["Ljava/lang/Object;"] (when enum? ["Ljava/lang/String;" "I"]) (map :type params))
@@ -1314,7 +1400,7 @@
 (defn- derived-region
   "A derived method's region (interp's derived-body): a bridge, a record's accessor or object method, an enum's values,
   valueOf or $values."
-  [^Compiler$CF$Klass k d m static?]
+  [d m static?]
   (let [[bps br] (t/parse-method-desc (:desc m))
         this (when-not static? (fresh))
         pargs (vec (repeatedly (count bps) fresh))
@@ -1322,7 +1408,7 @@
         self-desc (t/internal->desc n)]
     (count! [:derived (:derived m)] :lowered)
     [(concat (when this ["Ljava/lang/Object;"]) bps)
-     (fn-region (assoc (base-env k d m nil) :this this) br (vec (concat (when this [this]) pargs))
+     (fn-region (assoc (base-env d nil) :this this) br (vec (concat (when this [this]) pargs))
                 (fn [env]
                   (case (:derived m)
                     :bridge
@@ -1351,7 +1437,7 @@
 
 (defn- method-region
   "Method m's region (interp's build-method!): [PARAM-TYPES REGION], the receiver's type first unless static."
-  [^Compiler$CF$Klass k d m]
+  [d m]
   (let [st @(:state d)
         ab (get (:bodies st) [(:name m) (:desc m)])
         static? (has? (:flags m) 0x0008)
@@ -1359,13 +1445,13 @@
         [ps _] (t/parse-method-desc (:desc m))
         ret (if (= "<init>" (:name m)) "V" (:ret m))]
     (cond
-      (= "<init>" (:name m)) (do (count! :ctor :lowered) (ctor-region k d m ab))
-      (:derived m) (derived-region k d m static?)
+      (= "<init>" (:name m)) (do (count! :ctor :lowered) (ctor-region d m ab))
+      (:derived m) (derived-region d m static?)
       :else
       (let [this (when-not static? (fresh))
             params (when ab (:params ab))
             pargs (vec (repeatedly (count ps) fresh))
-            env0 (assoc (base-env k d m (:body ab)) :this this)
+            env0 (assoc (base-env d (:body ab)) :this this)
             lock (fn [env f] (if (and sync? (not (ctl? "monitor")))
                                (let [_ (count! [:method :synchronized] :lowered)
                                      l (if static? (emit! 'core.const [] :attrs {:class (cname (:name d))}) this)]
@@ -1385,10 +1471,10 @@
                         (= "V" ret) (lock env (fn [] nil))
                         :else (refuse :method (str "method " (:name m) (:desc m) " of " (:name d) " has no body")))))]))))
 
-(defn- clinit-region [^Compiler$CF$Klass k n]
+(defn- clinit-region [n]
   (let [d (a/decl n) nodes* (:clinit @(:state d))]
     (count! :clinit :lowered)
-    [[] (fn-region (base-env k d nil nodes*) "V" [] (fn [env] (doseq [x nodes*] (lower env x)) nil))]))
+    [[] (fn-region (base-env d nodes*) "V" [] (fn [env] (doseq [x nodes*] (lower env x)) nil))]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the world: interp's classes, resolved at a step's first run
@@ -1548,8 +1634,25 @@
     (fn [clo] (let [o (.alloc h k)] (.setField h o (int 0) clo) o))))
 
 (def world
-  "The world of a Java unit: interp's classes (CR9b-1 (a)), corejrt's :world."
+  "The world of a Java unit: the classes of interp's registry (interp's own, CR9b-1 (a), and arbace.kernel.javaklass's,
+  CR9b-51), corejrt's :world."
   {:call world-call :alloc world-alloc :new world-new :get world-get :set world-set :class world-class :lambda world-lambda})
+
+(defn- world-of
+  "world for units whose lambdas' classes are the core's own: made {CLASS-NAME delay-of-Klass}, a class made at its site's
+  first run (§24.22), a serializable one's objects made and filled as a class's."
+  [made]
+  (let [h (host)
+        own (fn ^Compiler$CF$Klass [n] (some-> (get @made n) deref))]
+    (assoc world
+           :lambda (fn [a] (let [k (or (own (:lambda a)) (throw (ex-info (str "corejrt: no lambda class " (:lambda a)) {})))]
+                             (fn [clo] (let [o (.alloc h k)] (.setField h o (int 0) clo) o))))
+           :alloc (fn [cn] (if-let [k (own cn)] (fn [] (.alloc h k)) (world-alloc cn)))
+           :set (fn [a]
+                  (let [^String m (:member a) i (.lastIndexOf m "/#")]
+                    (if-let [k (when (pos? i) (own (subs m 0 i)))]
+                      (let [j (Integer/parseInt (subs m (+ i 2)))] (fn [o v] (.setField h o (int j) v)))
+                      (world-set a)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; units: one a nest (CR9b-2 (a)), judged, loaded, run through the Meths' bodies
@@ -1560,9 +1663,12 @@
 
 (defn- nest-of [n] (first (str/split n #"\$")))
 
-(defn- unit-text [nest entries]
+(defn- unit-text
+  "The unit of nest's text: entries' regions; own its classes' and lambdas' declarations ({:classes :lambdas}, nil where
+  interp made them)."
+  [nest entries own]
   (let [u (mk-op [] 'unit.java [] :regions (mapv :region entries)
-                 :attrs {:name (cname nest) :methods (mapv (fn [e] [(cname (:class e)) (:key e)]) entries)})
+                 :attrs (merge {:name (cname nest) :methods (mapv (fn [e] [(cname (:class e)) (:key e)]) entries)} own))
         [fs nid] (k/assign-ids [kc/any-alias u] 1)]
     (k/print-unit {:header {:next-id nid :source {:crop :java :class (cname nest)}} :forms (vec fs)})))
 
@@ -1573,38 +1679,57 @@
            (when-let [n (find-ns 'arbace.kernel.corejrt-go)]
              (some-> (ns-resolve n 'load-java-unit) deref)))))
 
-(defn- load-entries!
-  "The regions of entries (each {:class :key :region :var}) as one unit of nest: judged, loaded (by the twin's
-  load-java-unit when the executable has it, else corejrt.ae's; SPEC §24.9), each var bound to its region's function."
-  [nest entries]
-  (let [t (unit-text nest entries)]
+(defonce ^:private unit-count (atom 0))
+
+(defn- write-unit!
+  "Unit text t of nest, of the process's definition number n, written to the directory ARBACE_CORE_UNITS names, when set: the
+  files' names in the order of the definitions."
+  [n nest t]
+  (when-let [dir (System/getenv "ARBACE_CORE_UNITS")]
+    (spit (format "%s/%05d.%s.core" dir n (str/replace nest "/" ".")) t)))
+
+(defn- judged
+  "The text of nest's unit, judged by the kernel."
+  [nest entries own]
+  (let [t (unit-text nest entries own)]
     (when-let [p (kc/judge-unit *root* t)]
       (throw (ex-info (str "core: the unit of " nest " judged: " p) {})))
-    (when-let [dir (System/getenv "ARBACE_CORE_UNITS")]
-      (spit (str dir "/" (str/replace nest "/" ".") "." (System/identityHashCode entries) ".core") t))
-    (census!)
-    (let [lu ((or @twin-load-java cj/load-java-unit) *root* t world)]
-      (doseq [[e f] (map vector entries (:fns lu))]
-        ;; a CF$VarInvoke calls the var's function with the frame's values, one argument each
-        (.bindRoot ^arbace.lang.Var (:var e) (fn [& xs] (f (object-array xs))))))))
+    t))
 
-(defn- install-body!
-  "Meth mt's frame for parameters of types ps (the receiver's first unless static) and its body a CF$VarInvoke of a new
-  var's function with them: the var."
-  [^Compiler$CF$Meth mt static? ps]
-  (let [nr (atom 0) np (atom 0)
-        slot (fn [d] (case (interp/kind d) (\J \D) (let [i @np] (swap! np inc) i) (let [i @nr] (swap! nr inc) i)))
-        slots (mapv slot ps)
-        v (arbace.lang.Var/create)
-        pts (if static? ps (rest ps))
-        pss (if static? slots (rest slots))]
-    (set! (.-self mt) (int (if static? -1 (first slots))))
-    (set! (.-pslots mt) (int-array pss))
-    (set! (.-ptypes mt) (char-array (map tc pts)))
-    (set! (.-nr mt) (int @nr))
-    (set! (.-np mt) (int @np))
-    (set! (.-body mt) (Compiler$CF$VarInvoke. v (interp/nodes (map (fn [p s] (Compiler$CF$Local. (char (tc p)) (int s))) ps slots))))
-    v))
+(defn- entry-fn
+  "What a Meth's body calls for a region's function f ((fn [^objects args] value)): made here (as apply-closure), so that
+  its frame is arbace.kernel.java's, which jrt drops between two Java frames (coreNamespaces, CR9b-45)."
+  [f]
+  (fn [& xs] (f (object-array xs))))
+
+(defn- load-unit [t w] ((or @twin-load-java cj/load-java-unit) *root* t w))
+
+(defn- load-entries!
+  "The regions of entries (each {:class :key :region :var}) as one unit of nest, its classes interp's: judged, loaded (by the
+  twin's load-java-unit when the executable has it, else corejrt.ae's; SPEC §24.9), each var bound to its region's function."
+  [nest entries]
+  (let [t (judged nest entries nil)]
+    (write-unit! (swap! unit-count inc) nest t)
+    (census!)
+    (doseq [[e f] (map vector entries (:fns (load-unit t world)))]
+      (.bindRoot ^arbace.lang.Var (:var e) (entry-fn f)))))
+
+(defn load-units!
+  "One compilation's units ts (texts), their classes made from their declarations alone (arbace.kernel.javaklass, no use of
+  interp's define!), names resolved by resolve, each class in the registry (interp/registry, CR9b-51): {:ks {INTERNAL-NAME
+  Klass} :lambda (fn [CLASS-NAME] Klass)}."
+  [ts resolve]
+  (let [made (atom {})
+        us (mapv #(load-unit % (world-of made)) ts)
+        regions (into {} (for [u us [m f] (map vector (:methods u) (:fns u))] [m (entry-fn f)]))
+        resolve (merge resolve host-fns)
+        ks (jk/define-classes! (vec (mapcat :classes us)) regions resolve)
+        cx {:ks ks :resolve resolve}]
+    (reset! made (into {} (for [u us l (:lambdas u)
+                                :let [site (volatile! nil) k (delay (jk/lambda-klass cx l regions @site))]]
+                            (do (when (:serial l) (vreset! site (jk/register-lambda! cx l k))) [(:name l) k]))))
+    (swap! interp/registry merge ks)
+    {:ks ks :lambda (fn [n] (deref (get @made n)))}))
 
 (defn- add-entry!
   "Region r of class n under key: loaded at the end of the definition (define!), or now when the body is built later."
@@ -1619,26 +1744,35 @@
   [n]
   (Compiler$CF$Rt/sourceFile (cname n)))
 
+(def ^:dynamic *oracle*
+  "True while interp makes the classes a judge compares the core's with: their bodies are not lowered."
+  false)
+
+(defn- stub-body [] (Compiler$CF$VarInvoke. (arbace.lang.Var/create) (interp/nodes [])))
+
 (defn build-method!
   "interp's build-method! on the core: Meth mt of method entry m of class k (declaration d) lowered, its body the region's."
   [^Compiler$CF$Klass k d m ^Compiler$CF$Meth mt]
+  (if *oracle*
+   (set! (.-body mt) (stub-body))
   (binding [env/*compile-set* (atom (:compile-set (.-info k)))
             interp/*klasses* (:klasses (.-info k))
             *n* (volatile! 0)
             *java-file* (source-file (:name d))
             *line* nil]
     (let [static? (has? (:flags m) 0x0008)
-          [ps r] (method-region k d m)
-          v (install-body! mt (and static? (not= "<init>" (:name m))) ps)]
-      (add-entry! (:name d) (str (:name m) (:desc m)) r v))))
+          [ps r] (method-region d m)
+          v (jk/install-body! mt (and static? (not= "<init>" (:name m))) ps)]
+      (add-entry! (:name d) (str (:name m) (:desc m)) r v)))))
 
 (defn clinit!
   "interp's clinit! on the core: class k's (internal name n) static initializers as a region, its clinit node a
   CF$VarInvoke of it; built at the class's initialization when it names a sibling not defined yet (interp's pending)."
   [^Compiler$CF$Klass k n]
   (let [nodes* (when-not (ctl? "clinit") (:clinit @(:state (a/decl n))))]
-    (when (seq nodes*)
-      (let [build (fn [] (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil] (second (clinit-region k n))))
+    (when (and *oracle* (seq nodes*)) (set! (.-clinit k) (stub-body)))
+    (when (and (seq nodes*) (not *oracle*))
+      (let [build (fn [] (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil] (second (clinit-region n))))
             r (try (build) (catch Throwable e (if (interp/pending? e) nil (throw e))))]
         (if r
           (let [v (arbace.lang.Var/create)]
@@ -1654,28 +1788,190 @@
             (set! (.-builder mt)
                   (fn [mt]
                     (binding [env/*compile-set* (atom (:compile-set cs)) interp/*klasses* (:klasses cs)]
-                      (let [r (build) v (install-body! mt true [])]
+                      (let [r (build) v (jk/install-body! mt true [])]
                         (add-entry! n "<clinit>()V" r v)))))
             (set! (.-clinit k) (Compiler$CF$CallI. \V mt nil (interp/nodes [])))))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the core's own definition of a compilation (CR9b-1 (b), §24.22): the front end's analysis (interp/analyze-forms), each class
+;; its declaration as data, each body a region, a unit a nest, the classes made when the units load (load-units!)
+
 (defonce ^:private originals (atom nil))
 
+(defn- layouts
+  "The field layouts of classes ns (supertypes first): {NAME {:fields :field-index :captures :capture-index :nfields}}, an
+  object's fields the superclasses' first, then the declared, this$0 and the captured values' (interp's layout!)."
+  [ns decls]
+  (reduce (fn [acc n]
+            (let [d (a/decl n) sup (:super d)
+                  base (or (:nfields (get acc sup)) (some-> (interp/klass sup) .-nfields) 0)
+                  caps (when (#{:local :anon} (:nesting d)) (vec (:captures @(:state d))))
+                  fs (jk/instance-fields (decls n))
+                  own (- (count fs) (count caps))]
+              (assoc acc n {:fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs)
+                            :field-index (into {} (map-indexed (fn [i [nm _]] [nm (+ base i)]) fs))
+                            :captures caps
+                            :capture-index (into {} (map-indexed (fn [i b] [(:id b) (+ base own i)]) caps))
+                            :nfields (+ base (count fs))})))
+          {} ns))
+
+(defn- const-datum
+  "Constant variable field f's value as a declaration's datum (arbace.kernel.javaklass), or nil."
+  [f]
+  (let [c (when (:const f) (env/const-value f)) ds (:desc f)]
+    (cond
+      (nil? c) nil
+      (#{"F" "D"} ds) (str (double (if (char? c) (int c) c)))
+      (t/prim? ds) (cond (char? c) (long (int c)) (boolean? c) (if c 1 0) :else (long c))
+      :else c)))
+
+(defn- suid-of
+  "The default serialVersionUID of class n when it is Serializable and declares none (interp's serial-uid!)."
+  [n d]
+  (when-not (or (fn-class? d) (#{:enum :record} (:kind d)) (:enum-body d)
+                (some #(and (= "serialVersionUID" (:name %)) (has? (:flags %) 0x0008)) (:fields d))
+                (not (env/assignable? (t/internal->desc n) "Ljava/io/Serializable;")))
+    (long (suid/default-suid n))))
+
+(defn- class-decl
+  "Class n of the compilation (its classes order) as a declaration, data alone (arbace.kernel.javaklass says its keys). The
+  lambda$m$N methods and the attributes are the analysis's when it is done."
+  [n order]
+  (let [d (a/decl n)
+        caps (when (#{:local :anon} (:nesting d)) (:captures @(:state d)))
+        permits ((:permitted @originals) n order)
+        ann (try (annot/class-data n :members true) (catch Exception _ nil))
+        u (suid-of n d)
+        syn (a/synthetic-lambdas n)]
+    (cond-> {:name (cname n) :kind (:kind d) :flags (long (:flags d)) :interfaces (mapv cname (:interfaces d))
+             :fields (mapv (fn [f] (let [c (const-datum f)]
+                                     (cond-> {:name (:name f) :desc (:desc f) :flags (long (:flags f))} (some? c) (assoc :const c))))
+                           (:fields d))
+             :methods (mapv (fn [m] {:name (:name m) :desc (:desc m) :flags (long (:flags m))}) (:methods d))}
+      (:super d) (assoc :super (cname (:super d)))
+      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
+      (seq caps) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) caps))
+      (:enum-body d) (assoc :enum-body true)
+      (fn-class? d) (assoc :fn true)
+      (= :member (:nesting d)) (assoc :member [(cname (:outer d)) (str (:simple d))])
+      permits (assoc :permits (mapv cname permits))
+      u (assoc :suid u)
+      ann (assoc :annotations ann)
+      (seq syn) (assoc :synthetic (vec syn)))))
+
+(defn klass-kind "Declaration d's kind, for the counts: its nesting and its kind." [n]
+  (let [d (a/decl n)] (cond (:enum-body d) :enum-body (fn-class? d) :clojure-fn (= :class (:kind d :class)) (or (:nesting d) :top) :else (:kind d))))
+
+(defn- unbuilt
+  "Why class n's declaration is not one the core makes a class of, a keyword, or nil: a constant of a class but String, or
+  the control klass-refuse:KIND."
+  [n]
+  (cond
+    (ctl? (str "klass-refuse:" (name (klass-kind n)))) (klass-kind n)
+    (some #(let [c (const-datum %)] (not (or (nil? c) (number? c) (string? c)))) (:fields (a/decl n))) :constant))
+
+(defn- lower-class!
+  "Class n's bodies lowered, each an entry of its nest's unit: its methods', its constructors' (interp's order, a HashMap's:
+  the lambdas' numbers follow it), its initializer's."
+  [n]
+  (let [d (a/decl n) ms (java.util.HashMap.) cs (java.util.HashMap.)]
+    (doseq [m (:methods d)] (if (= "<init>" (:name m)) (.put cs (:desc m) m) (.put ms (str (:name m) (:desc m)) m)))
+    (doseq [[_ m] (concat ms cs) :when (not (has? (:flags m) 0x0400))]
+      (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
+        (let [[ps r] (method-region d m)
+              ks #(mapv interp/tc %)]
+          (when-not (= (ks ps) (ks (jk/frame-types d m)))
+            (throw (ex-info (str "core: the region of " n "." (:name m) (:desc m) " takes " (vec ps)) {})))
+          (add-entry! n (str (:name m) (:desc m)) r nil))))
+    (when (and (seq (:clinit @(:state d))) (not (ctl? "clinit")))
+      (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil]
+        (add-entry! n "<clinit>()V" (second (clinit-region n)) nil)))))
+
+(defn- resolver
+  "Names outside the compilation for its classes' making (arbace.kernel.javaklass's resolver): interp's registry, the world,
+  a sibling a later form of the do defines pending (SPEC §9.2 of doc/classes)."
+  [cs]
+  {:klass interp/klass
+   :class interp/desc->class
+   :sig (fn [d]
+          (try (binding [env/*compile-set* (atom cs) interp/*eager* true] (interp/desc->class d))
+               (catch Throwable e
+                 (if (interp/pending? e) [:pending (:arbace.classes.interp/pending (ex-data e))] (throw e)))))})
+
+(defn- define-own!
+  "interp's define!, the classes the core's own: [[BINARY-NAME Class] ...] of the top-level classes; or {:unbuilt [[NAME KIND]
+  ...]} when a class of the compilation is of a kind the core does not make (all of it then interp's, by name)."
+  [ns forms siblings]
+  (binding [env/*compile-set* (atom {})
+            a/*unit* {:order (atom []) :counters (atom {}) :switch-maps (atom {}) :switch-holders (atom {})
+                      :source-tried (atom #{}) :assert-holders (atom {}) :holder-first (atom {})}]
+    (with-redefs [a/accessorize (fn [_ node] node)]
+      (binding [a/*accessors* false]
+        (let [names (interp/analyze-forms ns forms siblings)
+              order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
+              no (vec (keep (fn [n] (when-let [u (unbuilt n)] [n u])) order))]
+          (if (seq no)
+            {:unbuilt no}
+            (let [decls (into {} (for [n order] [n (class-decl n order)]))
+                  units (atom (sorted-map)) lambdas (atom [])]
+              (binding [*layouts* (layouts (#'a/supertypes-first order) decls) *units* units *lambdas* lambdas]
+                (doseq [n order] (lower-class! n)))
+              (let [nests (group-by nest-of order)
+                    n (swap! unit-count inc)
+                    ts (vec (for [nest (distinct (map nest-of order))
+                                  :let [cs (set (map cname (nests nest)))
+                                        ls (vec (filter #(cs (:host %)) @lambdas))
+                                        t (judged nest (sort-by (juxt :class :key) (get @units nest))
+                                                  (cond-> {:classes (mapv decls (nests nest))} (seq ls) (assoc :lambdas ls)))]]
+                              (do (write-unit! n nest t) t)))
+                    _ (census!)
+                    {:keys [ks lambda]} (load-units! ts (resolver @env/*compile-set*))]
+                (doseq [c order]
+                  (count! [:klass (klass-kind c)] :core)
+                  (swap! env/defined assoc c (assoc (a/decl c) :class (.-cls ^Compiler$CF$Klass (ks c)) :loader nil)))
+                (jk/republish! ks)
+                (doseq [c order] (#'interp/republish! c ks))
+                (when-let [j @judge] ((:classes j) (mapv (fn [c] [(klass-kind c) (decls c) (ks c)]) order) @lambdas lambda))
+                (mapv (fn [c] [(cname c) (.-cls ^Compiler$CF$Klass (ks c))]) names)))))))))
+
+(defn- define-interp!
+  "interp's define! with the bodies on the core (CR9b-1 (a)): the oracle's classes, or a kind's the core does not make."
+  [ns forms siblings]
+  (let [units (atom (sorted-map))
+        r (binding [*units* units] ((:define @originals) ns forms siblings))]
+    (doseq [[nest es] @units] (load-entries! nest (sort-by (juxt :class :key) es)))
+    r))
+
+(def ^:private interp-klass?
+  "ARBACE_CORE_KLASS=interp: every class interp's, as before CR9b-1 (b)."
+  (= "interp" (System/getenv "ARBACE_CORE_KLASS")))
+
+(defn define!
+  "interp's define! on the core."
+  [ns forms siblings]
+  (if interp-klass?
+    (define-interp! ns forms siblings)
+    (do
+      (when-let [j @judge]
+        (binding [*oracle* true] ((:oracle j) #((:define @originals) ns forms siblings))))
+      (let [r (define-own! ns forms siblings)]
+        (if-let [no (:unbuilt r)]
+          (do (doseq [[n why] no] (count! [:klass why] [:interp n]))
+              (let [r (define-interp! ns forms siblings)]
+                (jk/republish! (into {} (for [[n _] r :let [c (iname n) k (interp/klass c)] :when k] [c k])))
+                r))
+          r)))))
+
 (defn install!
-  "The core in place of interp's bodies (the `core` level): interp's build-method!, clinit! and define! replaced, the
-  units judged and loaded at each definition's end; ROOT the checkout (the core's tables). A stage 0 whose host lacks
+  "The core in place of interp's bodies and classes (the `core` level): interp's build-method!, clinit! and define! replaced,
+  the units judged and loaded at each definition's end; ROOT the checkout (the core's tables). A stage 0 whose host lacks
   JBS54's permits (the seed's runtime) has interp's permitted answer nil (CR9b-17)."
   [root]
   (alter-var-root #'*root* (constantly root))
   (when-not @originals
-    (reset! originals {:define @#'interp/define!})
-    (when-not (some #(= "permits" (.getName ^java.lang.reflect.Method %)) (.getMethods (class (host))))
+    (reset! originals {:define @#'interp/define! :permitted @#'interp/permitted})
+    (when-not @jk/permits?
       (alter-var-root #'interp/permitted (constantly (fn [& _] nil))))
     (alter-var-root #'interp/build-method! (constantly build-method!))
     (alter-var-root #'interp/clinit! (constantly clinit!))
-    (let [orig (:define @originals)]
-      (alter-var-root #'interp/define!
-                      (constantly (fn [ns forms siblings]
-                                    (let [units (atom (sorted-map))
-                                          r (binding [*units* units] (orig ns forms siblings))]
-                                      (doseq [[nest es] @units] (load-entries! nest (sort-by (juxt :class :key) es)))
-                                      r)))))))
+    (alter-var-root #'interp/define! (constantly define!))))

@@ -564,3 +564,110 @@ after. 371 branches whose tips were in main were deleted (312 on mac, 59 here; n
 c-items-429-1222 (190ce5dbc, item 429, the user's ruling of 07:26 UTC): `scalar_storage_order("little-endian")` is taken, only "big-endian"
 refused; pr86659-2.c passes at eval and AOT again. Reviewed by a non-author (by reading: the rule, the four rows and the counts agree).
 `#pragma scalar_storage_order little-endian` is still refused: item 461, ruled, next on the Mac. Scores and matrix recorded again.
+
+## 2026-12-22 10:25 UTC: core-wasm-floats-1222 lands
+
+core-wasm-floats-1222 (93e7a255d, doc/core/SPEC.md §22.8): Wasm's floats, bulk memory and tables as the core evaluator's own steps. The
+non-author review's five findings are in it: NaN results by the standard's deterministic profile in one definition (CR11-W19 (c), the user,
+2026-12-22), the evaluator judged by the exact canonical NaN while wai keeps the spec's patterns (CR11-W32, not ruled), a record
+refused when `own` refuses, and the rows that killed surviving mutants. On amd64 here: 318 assertions, 314 equal, 4 `det-nan` (wai's
+NaN bits, #234 to #237; three on arm64), 0 different, 21 controls. Owed: the testsuite's `--record`.
+
+## 2026-12-22 11:09 UTC: core-lower-last-1222 lands
+
+core-lower-last-1222 (9c54e9251, the Mac's A10 with A3; doc/core/SPEC.md §24.21): the last refusals of the Java lowering are gone: a Clojure
+fn passed for a functional interface (fi-adapter, through the host's one adapter object), Clojure vars and constants in a Java
+form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
+fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
+p776 on the compiled twin.
+
+## 2026-12-22 11:12 UTC: cr8-managed-1222 lands
+
+cr8-managed-1222 (30cacfa55, doc/core/SPEC.md §36): two managed worlds in one program call each other through the core's boundary, C the
+third: Scheme and OCaml each implement one interface (corebound.Managed), an adapter per signature lifts and lowers the values, an
+error comes home with its identity, borrowed handles are counted, a continuation that would cross is refused. The program is
+test/core/bound/duo. The non-author review (item 489) had one finding, fixed: a cyclic list at the lift ended the process out of memory;
+it is the trap now, its text bounded at 160 bytes. `bin/core-kernel bound` at the merged head: 49 judged, 0 failed. CR8-M12 to M21 are built
+as recommended, not ruled. JavaScript's world is next (cr8-js-1222, the Mac).
+
+## 2026-12-22 11:13 UTC: wasm-flat-1222 lands
+
+wasm-flat-1222 (8dccfeb8f, doc/core/SPEC.md §22.10 to §22.12): a Wasm module lowered to the core's flat dialect, run by the core's evaluator and by
+the native templates: 17 of the testsuite's scripts, 8,721 verdicts equal to wai's record, evaluated and native, on amd64 and on arm64 (the
+Mac). The non-author review (item 488) found one fault, a memory window kept over a call that re-enters the module through a table and
+grows its memory (a wrong trap, or a write into freed memory); fixed by the conservative rule (any import may reach any function), with
+the review's two modules as rows and three new mutants. A cycle of calls across modules is counted at wai's depth (CR11-W30). Owed:
+`wasm-flat --controls` on arm64, the 10 other scripts on the fix.
+
+## 2026-12-22 11:15 UTC: a correction to wasm-flat-1222's landing
+
+wasm-flat-1222 landed (c98ad8b24) with core-kernel-help-test failing: the new verb wasm-flat was missing from bin/core-kernel's no-verb
+message. The test had been run before the landing and its result not read. Fixed here; the landing script now runs it and refuses.
+
+## 2026-12-22 11:19 UTC: clj-emit-1222 lands
+
+clj-emit-1222 (2c440e0eb, doc/core/SPEC.md §33): a Clojure unit lowered to the core is written out again as c2j's Java forms
+(arbace.kernel.cljemit; `bin/core-kernel clojure-emit`, --forms and --program), judged form by form against c2j's own over 35 namespaces.
+The non-author review (item 487) found an unbound local in a protocol call's fallback branch, calls to a compiled interface's methods
+without c2j's isDyn guard, and that the judge could not see the second, its reference being compiled outside a build's context. The judge
+was repaired first (the build's classes and events; five pairs of different meaning it took as equal are controls now), then the
+emitter: 1,999 of 2,000 forms equal, one refused by name (cr9.sample's sorted set), none different (1,990 of 1,991 by the old judge). Link
+sites of functions deeper than a definition's root (F3) follow on clj-build-1222. CLJE-1 to 9 are built as recommended, not ruled. Nothing
+calls the emitter by default.
+
+## 2026-12-22 11:20 UTC: cr9b-klass-1222 lands
+
+cr9b-klass-1222 (2666b9011, doc/core/SPEC.md §24.22 to §24.25; the program unit's version 17): the classes of Java forms run by the core are
+made by its own unit (arbace.kernel.javaklass: members, enums, records, lambdas, serialization) and no longer by interp. Judged against
+interp's: 163 classes, 0 different. The non-author review (item 490) had four findings, fixed: a serializable lambda registered only when its
+site had run (its class is still made late), the judge blind to sealed lists, enum constants and that registration, a frame of the
+unit's own on a deserialization's stack, and a merge conflict. Owed: the control klass:permits and run 3 on the gate's executable (stage 0
+has no `permits`).
+
+## 2026-12-22 11:31 UTC: core-passes2-1222 lands
+
+core-passes2-1222 (283742f31, doc/core/SPEC.md §34.9 to §34.13): three more passes over the flat dialect, off by default: `promote` (a place of the
+frame that nothing else names becomes a slot), `cse`, and `inline` for leaves whose traps the call rules out. Judged by passes-sample: 43
+programs, 0 bad. The non-author review (item 492) found that a function's frame was dropped while a call still wrote its struct result
+there; one predicate now says what names a frame, for the escape count and for the size (§34.9's table, each entry with its row), and
+the review's programs and mutants are in the sample. PS7 to PS10 are built as recommended, not ruled. Owed: `flat --passes all` and `native
+--passes all` over the corpora, LIST8 and TORTURE62 with the corrected pass, arm64, a gate row.
+
+## 2026-12-22 11:38 UTC: core-run-keys-1222 lands
+
+core-run-keys-1222 (19294c4f6; after-tag items 1 and 2, CR11's open items 7 and 8; doc/core/SPEC.md §31.7): the library cache of `ocaml --run` is
+keyed by the closure of files arbace.kernel.ocaml loads, as every other core driver's (the hand list lacked arbace/kernel/control.ae);
+`ocaml --run` and `go --run` judge each row's two streams apart first, and run it merged only when a side wrote to both. The non-author
+review (item 494) had two findings, fixed: a merged run is no longer made for a timed out or refused row, and a fixture where one side
+alone writes both streams. run-judging-test at the merged head: ok. Not built, open: CR11-O-D-key (a check of the namespaces a lowering
+loaded against the key's closure, for OCaml as for Python and Haskell; recommended, later).
+
+## 2026-12-22 11:40 UTC: core-go-generics-1222 lands
+
+core-go-generics-1222 (1604637d5; doc/core/SPEC.md §28.9 to §28.11): on the core's Go evaluator now run generic functions and generic
+types' methods (one builder an instance), the conversions of several values written by the lowering (CR11-G25 (b)), method expressions,
+package unsafe's builtins, ranges over functions, composite literals of a type parameter's core type, and package variables'
+initializers (CR11-G21 (b)): about 617 of the 628 generic rows. The non-author review (item 496) found two wrong outputs, fixed: a type
+parameter's spelling won over an inner type of the same name, and two blank variables of one line took one initializer; both are now
+refused by name and their function or initializer stays goi's. A new sample, go_refuse_sample, names the functions the evaluator must
+refuse. go-run-sample on the Mac at the tip: 6 programs, 31 controls, 0 failed; run-judging-test at the merged head: ok. CR11-G26 (b) is
+built as recommended, not ruled. Owed: go-run-sample once at the merged head, and the records of `go --run`.
+
+## 2026-12-22 11:41 UTC: the C line lands: items 442, 451, 461, 478, 493 and c-complex-1222
+
+Four branches, landed as one:
+
+- c-items-433-1222 (6f2897b99, item 442), read by a non-author.
+- c-complex-1222 (db815cd46; doc/c/SPEC.md): ci's complex arithmetic as gcc 15.2's: a real operand stays real, products and quotients by
+  Annex G, a complex constant's value folded as gcc folds it (a zero's sign kept), the operands of a complex operation evaluated in gcc's
+  order, and GNU's `a ?: b` of a complex, floating or wide operand. Reviewed, the findings fixed. Open for the user: a plain scalar
+  operation's operand order (gcc's differs from ci's left to right; recommended: follow gcc, a slice of its own).
+- c-items-461-1222 (971488900): `#pragma scalar_storage_order little-endian` built, as the attribute's (429); a NaN of either operand
+  taken for f16-x87-edges.c's sum of two NaNs (451); `bin/ci check --judge --record` with no run to judge refused, nothing written (478).
+- judge-record-493-1222 (420b5a325): the same refusal in C++'s judge.
+
+bin/ci judge-test over the merged head: its 179 tests in five processes. A script of mine for the split left out bin/ci's sysroot, so
+c23-constants read the host's headers and failed; run again with bin/ci's own setup it passes, with the seven new tests and
+anon-statics-reproducible, whose list this landing updates (the folded product has one temporary, not seven): 124 assertions, 0 failed.
+The other tests passed under the host's headers, which is weaker; the whole judge-test runs once more in the gate after the core plan.
+Owed: `bin/cppi check --corpus samples`, then `--judge --record` (the record unchanged), and C's records at the final head.
