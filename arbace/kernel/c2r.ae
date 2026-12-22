@@ -2882,12 +2882,17 @@
         sel (if (some? (:c x)) (lit-form (:c x) t) (:e x))
         ;; K3-S7, an object alone: a switch on a constant (`switch (sizeof(*(p)))`, the kernel's xchg by size) its one live group,
         ;; as gcc drops the others: their asm statements hold operands of another size, which no assembler takes
-        live (when (and (:object *p*) (integer? (:c x)) clean (not (fault? "switch-dead"))
+        live (when (and (:object *p*) (integer? (:c x)) (not (fault? "switch-dead"))
                         (every? (fn [ps] (every? #(or (= :default %) (integer? %) (and (seq? %) (= :lit (first %)))) ps)) pats)
                         (not-any? #(= "cf.label" (oname %)) (tree-seq (constantly true) (fn [o] (mapcat region-ops (regions o))) op)))
                (let [at (fn [f] (first (keep-indexed (fn [i ps] (when (some f ps) i)) pats)))
-                     i (or (at #(= sel %)) (at #(= :default %)))]
-                 [(when i (second (groups i)))]))]
+                     i (or (at #(= sel %)) (at #(= :default %)))
+                     ;; a case's block ending in its break (`case 4: { ..; break; }`) ends it; one that falls through goes on
+                     ends? (fn ends? [body] (or (jump-end? body)
+                                                (let [y (last body)]
+                                                  (and y (= "scf.scope" (oname y)) (ends? (region-ops (last (regions y))))))))]
+                 [(when i (loop [bs (map second (drop i groups)) acc []]
+                            (cond (empty? bs) acc (ends? (first bs)) (into acc (first bs)) :else (recur (rest bs) (into acc (first bs))))))]))]
     (binding [*frames* (conj *frames* {:kind :switch :break S})]
       (if live
         (let [body (first live) stmts (block-stmts (if (= "scf.break" (some-> (last body) oname)) (butlast body) (or body [])))]

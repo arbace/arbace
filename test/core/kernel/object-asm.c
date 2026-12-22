@@ -78,7 +78,7 @@ int top(struct cell *c) { return hi(&c->count); }
 extern void no_such_size(void);
 #define XCHG(p, v) ({ __typeof__(*(p)) old_ = (v); \
     switch (sizeof(*(p))) { \
-    case 1: asm volatile("xchgb %b0, %1" : "+q" (old_), "+m" (*(p)) : : "memory"); break; \
+    case 1: { char b_ = old_; asm volatile("xchgb %b0, %1" : "+q" (b_), "+m" (*(p)) : : "memory"); break; } \
     case 2: asm volatile("xchgw %0, %1" : "+r" (old_), "+m" (*(p)) : : "memory"); break; \
     case 4: asm volatile("xchgl %0, %1" : "+r" (old_), "+m" (*(p)) : : "memory"); break; \
     default: no_such_size(); } old_; })
