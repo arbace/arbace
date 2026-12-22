@@ -246,20 +246,28 @@
       (:fns o) (as-> o (let [fns (mapv #(shape-op infn %) (:fns o))] (assoc o :fns fns :rs (vec (mapcat :rs fns))))))))
 
 (defn- shape-protos
-  "ops with a protocol fn's calls as clj.proto (in a fn's code: a top-level form is analyzed with no call sites)."
+  "ops with a protocol fn's calls as clj.proto (in a fn's code: a top-level form is analyzed with no call sites): its operand the
+  target, its region the code of the other arguments (:clojure.args), which each of its two calls runs after the target is looked at."
   [ops]
   (let [defs (into {} (for [o ops :when (:r o)] [(:r o) o]))
-        gone (HashSet.)
-        ops (mapv (fn [o]
-                    (or (when (= 'core.call-indirect (:op o))
-                          (let [f (defs (first (:in o))) g (if (= 'obj.cast (:op f)) (defs (first (:in f))) f)]
-                            (when (= 'unit.global-get (:op g))
-                              (when-let [pv (proto-var (:name (:a g)) (dec (count (:in o))))]
-                                (.add gone (:r g)) (when-not (identical? f g) (.add gone (:r f)))
-                                (assoc o :op 'clj.proto :in (vec (rest (:in o))) :a {:proto pv :dynamic (:dynamic (:a g))})))))
-                        o))
-                  ops)]
-    (filterv #(not (and (:r %) (.contains gone (:r %)))) ops)))
+        call (fn [o]
+               (when (= 'core.call-indirect (:op o))
+                 (let [f (defs (first (:in o))) g (if (= 'obj.cast (:op f)) (defs (first (:in f))) f)]
+                   (when (= 'unit.global-get (:op g))
+                     (when-let [pv (proto-var (:name (:a g)) (dec (count (:in o))))] [pv g (when-not (identical? f g) f)])))))]
+    (loop [i (dec (count ops)) ops (vec ops)]
+      (if (neg? i)
+        ops
+        (let [o (ops i)]
+          (if-let [[pv g f] (call o)]
+            (let [gone #{(:r g) (:r f)} j (- i (long (:clojure.args (:a o) 0)))
+                  [_ x & args] (:in o)
+                  live (fn [os] (vec (remove #(and (:r %) (gone (:r %))) os)))
+                  o' (assoc o :op 'clj.proto :in [x] :a {:proto pv :dynamic (:dynamic (:a g))}
+                              :rs [{:args [] :names {} :ops (conj (live (subvec ops j i)) {:op 'scf.yield :in (vec args) :a {} :rs []})}])
+                  before (live (subvec ops 0 j))]
+              (recur (dec (count before)) (into (conj before o') (subvec ops (inc i)))))
+            (recur (dec i) ops)))))))
 
 (defn- fold-constants
   "ops with a constant's value built by operations (:clojure.const, CR9-67) one core.const of the value they build."
@@ -287,7 +295,7 @@
                  ops)))))
 
 (defn- shape-ops [infn ops]
-  (let [ops (fold-constants (vec ops)) n (count ops)]
+  (let [ops (fold-constants (cond-> (vec ops) infn shape-protos)) n (count ops)]
     (loop [i 0 out []]
       (if (< i n)
         (let [o (ops i) a (get ops (+ i 1)) b (get ops (+ i 2))
@@ -299,7 +307,7 @@
                           [(assoc o :op 'clj.take) (+ i 3)])
                         [o (inc i)])]
           (recur (long j) (conj out (shape-op infn c))))
-        (if infn (shape-protos out) out)))))
+        out))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the representation types and the uses
@@ -359,6 +367,7 @@
                                                 ;; the key its hash (its int) is made of: by its name (emit-case)
                                                 (let [d (.get defs (first in))] (when (case-key-op? d) (use blk (first (:in d)))))
                                                 (doseq [x rs] (blk-ops x r loop)))
+                                   clj.proto (do (all "L") (put r "L") (blk-ops (first rs) nil nil))
                                    obj.closure (do (put r "L") (doseq [x rs] (doseq [v (:args x)] (put v "L")) (blk-ops x nil nil)))
                                    clj.letfn (do (run! walk (:pre a)) (doseq [c (:cells a)] (.put home c blk)) (run! walk (:fns o)))
                                    (do (all "L") (put r "L") (doseq [x rs] (blk-ops x nil nil))))))]
@@ -797,7 +806,7 @@
                 :members (@#'e/deep (concat (for [[v x] fields] (list 'field (tag (fsym v) (ty v x))))
                                            [ctor] (map line ms)
                                            [(list 'field (with-meta 'fn-class {:public true :static true :tag 'java.lang.Class}))]))})))
-    {:name cname :form (list* 'new (symbol cname) (for [[_ x] fields] (:form x))) :fields (into {} (for [[v] fields] [v (fsym v)]))}))
+    {:name cname :form (list* 'new (symbol cname) (for [[_ x] fields] (entry-form ctx x))) :fields (into {} (for [[v] fields] [v (fsym v)]))}))
 
 (defn- fn-wrap
   "The fn of code object body, of class cname (c2j's fn-wrap: a Compiler$AOTFn or AOTRestFn, its class made on the first use)."
@@ -893,13 +902,20 @@
                          (list* '.invoke fc (map :form args)))
               "L" true))
       clj.proto
-      (let [{[x & args] :xs} (take-ops ctx st in) [v ^Class on ^java.lang.reflect.Method m] (:proto a)
-            g (gs ctx "target-") c (@#'e/const-field ctx v 'arbace.lang.Var)]
+      (let [{[x] :xs} (take-ops ctx st in) [v ^Class on ^java.lang.reflect.Method m] (:proto a)
+            g (gs ctx "target-") c (@#'e/const-field ctx v 'arbace.lang.Var)
+            ;; what is called, cls's, before the arguments' code: by a name where that code is not in the call
+            call (fn [callee cls f]
+                   (let [st (volatile! []) ops (:ops (first rs))]
+                     (doseq [p (pop ops)] (emit-op ctx st p))
+                     (let [args (:xs (take-ops ctx st (:in (peek ops)))) callee (list 'cast cls callee)
+                           s (when (seq @st) (with-meta (gs ctx "callee-") {:tag cls})) form (f (or s callee) args)]
+                       (block-form (if s (into [{:form callee :bound true :sym s}] @st) @st) form))))]
         (push ctx st o
               (list 'let [(tag g "L") (:form x)]
                     (list 'if (list 'and (list 'instance? (e/type-sym on) g) (list 'not (list 'arbace.lang.Compiler$AOT/isDyn g)))
-                          (e/instance-call-form m (list 'cast (e/type-sym on) g) (arg-forms ctx args (.getParameterTypes m) false))
-                          (list* '.invoke (list 'cast 'arbace.lang.IFn (list (if (:dynamic a) '.get '.getRawRoot) c)) g (map :form args))))
+                          (call g (e/type-sym on) (fn [x args] (e/instance-call-form m x (arg-forms ctx args (.getParameterTypes m) false))))
+                          (call (list (if (:dynamic a) '.get '.getRawRoot) c) 'arbace.lang.IFn (fn [x args] (list* '.invoke x g (map :form args))))))
               "L" true))
       obj.call (emit-call ctx st o)
       obj.new (let [ps (mapv desc-class (first (desc-parts (:desc a)))) {:keys [xs]} (take-ops ctx st in ps) c (class-named (:class a))]

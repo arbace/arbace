@@ -247,6 +247,8 @@
   [^Class p]
   (and (.isInterface p) (some? (arbace.lang.Compiler$AST/fiMethod p))))
 
+(def ^:private widened #{[Integer/TYPE Long/TYPE] [Float/TYPE Double/TYPE]})
+
 (defn- typed-arg
   "Argument x as parameter type p (c2j's typed-args, MethodExpr.emitTypedArgs)."
   [env x ^Class p]
@@ -261,6 +263,8 @@
       (and (= pc Double/TYPE) (= p Float/TYPE)) (conv l pc p)
       ;; a char's expression tagged int (.indexOf's): widened, as c2j's typed-args gives it (its node's type the tag's)
       (and (= pc Character/TYPE) (= p Integer/TYPE) (= p (:prim (node x)))) (conv l pc p)
+      ;; a call by reflection typed int (float) given as a long (double): unboxed as its type, then widened, as c2j's
+      (and (nil? pc) (widened [(:prim (node x)) p])) (conv (unbox-arg (box l) (:prim (node x)) (:unchecked env)) (:prim (node x)) p)
       (.isPrimitive p) (unbox-arg (box l) p (:unchecked env))
       :else (let [jc (:class (node x))]
               (when (and (fi-param? p) (not (and jc (.isAssignableFrom p jc))))
@@ -303,6 +307,14 @@
       (let [[o v] (box (lower env (first xs)))]
         (if (terminated? v) [(into ops o) none] (recur (next xs) (into ops o) (conj vs v))))
       [ops vs])))
+
+(defn- proto-args
+  "The attributes of the call n of a protocol's fn: :clojure.args, how many operations before it are the code of its arguments after
+  the target (ops, all its arguments' code), which compiled code runs after its look at the target (InvokeExpr); {} for any other."
+  [env n ops]
+  (if-not (and *facts* (next (:args n)) (let [f (node (:fexpr n))] (and (= "var" (:op f)) (:protocol (meta (:var f))))))
+    {}
+    (let [save @*n* k (count ((box (lower env (first (:args n)))) 0))] (vreset! *n* save) {:clojure.args (- (count ops) k)})))
 
 (defn- obj-array
   "[OPS VALUE] an Object[] (or c's array) of the expressions xs, each a reference."
@@ -841,7 +853,7 @@
                          [fo fv] (if (empty? ao) [fo fv]
                                    (let [[o r] (op1 'obj.cast [fv] {:class "arbace.lang.IFn"})] [(into fo o) r]))]
                      (if (terminated? vs) [(into fo ao) none nil]
-                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) {})] [(-> fo (into ao) (into o)) r nil])))))
+                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) (proto-args env n ao))] [(-> fo (into ao) (into o)) r nil])))))
       "keyword-invoke" (let [[ok kv] (const (:k (node (:kw n))))]
                          (then (box (lower env (:target n)))
                                (fn [t] (let [[o r] (op1 'obj.call [kv t] {:member "arbace.lang.Keyword/invoke" :desc "(Ljava/lang/Object;)Ljava/lang/Object;"

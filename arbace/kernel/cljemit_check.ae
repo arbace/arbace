@@ -14,6 +14,7 @@
         makes itself, a method named by its cast target or by its class, a cast that cannot fail (a constant of the class, a new
         array of the type)
     N6  try's two parts: catches inside finally
+    N7  a loop nothing turns is a let
   The lines the two put on their steps are compared beside, not in the verdict.
 
   -main census ROOT OUT NS ...   each namespace's forms judged; OUT/census.edn, a line a namespace; exit 1 when a form that is not in
@@ -100,6 +101,9 @@
       (let [t (nf S (first xs))] (if (= t none) none (recur (rest xs) t)))
       t)))
 
+(defn- recurs? "Does a loop's body turn it (a recur in it and in no loop inside)?" [f]
+  (and (seq? f) (not= 'loop (first f)) (or (= 'recur (first f)) (some #(if (vector? %) (some recurs? %) (recurs? %)) (rest f)))))
+
 (defn- vals-nf "The forms xs' terms, in order." [S xs] (mapv #(nf S %) xs))
 
 (defn- bind [S s t] (assoc-in S [:env s] t))
@@ -164,6 +168,8 @@
                  zero [:num (:op attrs) (:ty attrs) [(first as) [:lit (if (= "f64" (:ty attrs)) 0.0 0)]]]
                  (= "trap" (:overflow attrs)) (step S f :num (:op attrs) (:ty attrs) as)
                  :else [:num (:op attrs) (:ty attrs) as]))
+      ;; a class compiled code cannot name: the constant it is in the unit, wherever it is looked up (N3)
+      (and (= m "classForNameNonLoading") (= :lit (ffirst as))) [:class (second (first as))]
       :else (step S f :static (str c) m ts as))))
 
 (defn- new-code
@@ -210,11 +216,15 @@
 
 (defn- uncast "A cast's object." [S t] (get @(:under S) t t))
 
+(defn- box-static "A static field's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5)." [place t]
+  (let [k (klass (namespace place)) ty (when (and k (not= "fn-class" (name place))) (.getType (.getField ^Class k (name place)))) b (when (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
+    (if b [:box ('{boolean "java.lang.Boolean" long "java.lang.Long" int "java.lang.Integer" double "java.lang.Double"} b) t] t)))
+
 (defn- set-nf [S f [_ place x]]
   (cond
     (and (symbol? place) (nil? (namespace place)))
     (let [t (nf S x)] (step S f :set (get (:env S) place) t) t)
-    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (uncast S t))))
+    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (box-static place (uncast S t)))))
     (= 'this (second place)) (let [t (nf S x)] (step S f :set-captured (get (:caps S) (first place)) t) t)
     :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t) (uncast S t))))))
 
@@ -265,13 +275,16 @@
                     (seq-nf S body))))
           if (let [[c a b] as] (branch S f c #(nf % a) #(nf % b)))
           when (branch S f (first as) #(seq-nf % (rest as)) (fn [_] [:lit nil]))
-          loop (let [[bs & body] as
+          loop (if-not (recurs? (last as))
+                 ;; no turn: a let (N7)
+                 (nf S (with-meta (apply list 'let as) (meta f)))
+                 (let [[bs & body] as
                      ;; a later init reads an earlier local: its init's value
                      inits (loop [bs (partition 2 bs) S S acc []] (if-let [[[s x] & more] (seq bs)] (let [t (nf S x)] (recur more (bind S s t) (conj acc t))) acc))
                      vs (mapv (fn [_] (vswap! (:n S) inc)) inits)
                      S' (reduce (fn [S [[s] v]] (bind S s [:v (:lvl S) v])) S (map vector (partition 2 bs) vs))]
                  (if (some #{none} inits) none
-                   (step S f :loop (mapv (fn [[s]] (str (:tag (meta s)))) (partition 2 bs)) inits (block S' #(seq-nf % body)))))
+                   (step S f :loop (mapv (fn [[s]] (str (:tag (meta s)))) (partition 2 bs)) inits (block S' #(seq-nf % body))))))
           recur (let [ts (vals-nf S as)] (when-not (some #{none} ts) (step S f :recur ts)) none)
           throw (let [t (nf S (first as))] (when-not (= t none) (step S f :throw t)) none)
           try (try-nf S f)
@@ -379,7 +392,7 @@
                             (merge (if d {:verdict :differs :why (d 0) :path (d 1) :a (d 2) :b (d 3)} {:verdict :equal})
                                    {:lines (count (:lines a)) :lines-equal (count (filter (fn [[k v]] (= v (get (:lines b) k))) (:lines a)))})))
                         (when keep {:ref ref :out out}))))))
-           (for [[i head cls] (:refused (:attrs (k/op-opts op)))] {:i i :head head :verdict :refused :why (str "lower " cls)})))))
+           (for [[i head cls] (:refused (:attrs (k/op-opts op))) :when (or (nil? only) (only head))] {:i i :head head :verdict :refused :why (str "lower " cls)})))))
 
 (defn- summary [ns-sym rs]
   (let [n (fn [v] (count (filter #(= v (:verdict %)) rs)))]
