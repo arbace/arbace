@@ -21,14 +21,15 @@
 # corpus, both lists: the main host's) writes test/core/kernel/ocaml-run-results.edn; without it a run is judged against the record when it exists (no recorded equal may
 # turn different).
 
-# ocaml_lib_key: the library cache's key (queue 794c, the review's L3): the lowering's sources (arbace/kernel/ocaml.ae and
-# what it requires: kernel.ae, string.ae, walk.ae), the tool host that runs it (its executable's digest), and each unit's name
-# with its dump's digest, in order.txt's order
+# ocaml_lib_key: the library cache's key (queue 794c, the review's L3): the lowering's loaded closure and the tool host that runs it
+# (bin/lib/core/ns-closure, as python-run's key: §31.7; OCAML_LIB_FILES the closure's files), and each unit's name with its dump's
+# digest, in order.txt's order
+OCAML_LIB_FILES=$root/.tmp/core-ocaml/closure.txt
 ocaml_lib_key() {
   local oi=${OI_DIR:-$root/.tmp/oi} exe u
-  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
-  { for u in kernel/ocaml.ae kernel.ae string.ae walk.ae; do printf '%s %s\n' "$u" "$(sha256sum < "$root/arbace/$u" | cut -c1-64)"; done
-    printf 'host %s\n' "$(sha256sum < "$exe" | cut -c1-64)"
+  . "$root/bin/lib/host.bash"; . "$root/bin/lib/core/ns-closure"; exe=$(arbace_host_exe) || return 1
+  mkdir -p "$root/.tmp/core-ocaml"; ns_closure_files "$exe" "$root" arbace.kernel.ocaml > "$OCAML_LIB_FILES" || return 1
+  { ns_closure_digest "$exe" "$root" "$OCAML_LIB_FILES"
     while read -r u; do printf '%s %s\n' "$u" "$(sha256sum < "$oi/lib/$u.ae" | cut -c1-64)"; done < "$oi/lib/order.txt"; } | sha256sum | cut -c1-64
 }
 
@@ -41,8 +42,13 @@ ocaml_lib() {
   if [ "$(cat "$l/key" 2>/dev/null)" != "$key" ]; then
     rm -rf "${l:?}"; mkdir -p "$l"
     while read -r u; do printf '%s\t%s\t%s\n' "$u" "$oi/lib/$u.ae" "$l/$u.core"; done < "$oi/lib/order.txt" > "$l/lower.in"
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} CORE_OCAML_LOADED="$l/loaded" arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
       || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$l/lower.err" >&2; return 1; }
+    # the lowering loaded nothing its key does not cover: a namespace beyond the closure fails, the store removed
+    local extra; extra=$(ns_closure_extra "$root" "$OCAML_LIB_FILES" "$l/loaded" | tr '\n' ' ')
+    if [ ! -s "$l/loaded" ] || [ -n "$extra" ]; then
+      echo "core-kernel ocaml: the lowering loaded ${extra:-an unknown closure (no $l/loaded)}outside its key (ocaml_lib_key)" >&2; rm -rf "${l:?}"; return 1
+    fi
     printf '%s\n' "$key" > "$l/key"
   fi
   cut -f1-5 "$l/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/lib.list"

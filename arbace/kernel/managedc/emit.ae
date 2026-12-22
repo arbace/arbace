@@ -9,7 +9,7 @@
 
 (def mutants
   "The faults a control may put in the compiler (§32.9)."
-  #{"drop-live" "reuse-frame" "tail-push" "wind-plain" "unchecked" "no-order" "any-attr" "plain-tail" "no-slot"})
+  #{"drop-live" "reuse-frame" "tail-push" "wind-plain" "unchecked" "no-order" "any-attr" "plain-tail" "no-slot" "one-turn" "no-exit" "one-const"})
 
 (def ^:dynamic *mutant* "The control's fault, or nil." nil)
 (defn mutant? [nm] (= nm *mutant*))
@@ -81,15 +81,19 @@
 (defn do-form [stmts] (let [b (block stmts)] (if (= 1 (count b)) (first b) (list* 'do b))))
 
 (defn free-vars
-  "The walk's variables the forms of a body use and do not bind, in order of first use."
+  "The walk's variables the forms of a body use and do not bind, in order of first use. What binds: a let, a for's and an if's first
+  vector (a target may be a (values ...)), a function's parameters."
   [forms]
   (let [used (atom []) seen (atom #{}) bound (atom #{})]
-    (letfn [(walk [x]
+    (letfn [(bind [x] (cond (symbol? x) (swap! bound conj x) (coll? x) (run! bind x) :else nil))
+            (walk [x]
               (cond
                 (symbol? x) (when (and (var-name? x) (not (@seen x))) (swap! seen conj x) (swap! used conj x))
-                (and (seq? x) (= 'let (first x)))
-                (do (doseq [[l r] (partition 2 (second x))] (walk r) (swap! bound conj l))
+                (and (seq? x) (contains? '#{let for if} (first x)) (vector? (second x)))
+                (do (doseq [[l r] (partition 2 (second x))] (walk r) (bind l))
                     (run! walk (nnext x)))
+                (and (seq? x) (= 'fn (first x)))
+                (do (bind (second x)) (run! walk (nnext x)))
                 (or (seq? x) (vector? x)) (run! walk x)
                 :else nil))]
       (run! walk forms))

@@ -69,7 +69,7 @@
 (defn- const [at]
   (if (contains? at :datum)
     ;; a block of its own, as each of a unit's constants is
-    (memo! [:datum (:id (meta at)) (:datum at)] "k" value (list 'co/Datum (k/pr-data (:datum at))))
+    (memo! [:datum (when-not (mutant? "one-const") (:id (meta at))) (:datum at)] "k" value (list 'co/Datum (k/pr-data (:datum at))))
     (memo! [:int (:value at)] "k" value (list 'oi/BoxInt (or (:value at) (refuse "a core.const of no :value or :datum"))))))
 
 (defn- unwrapped "E without the call of HEAD around it, or nil." [head e] (when (and (seq? e) (= head (first e))) (last e)))
@@ -165,10 +165,10 @@
     obj.closure {:apply #{:curried} :clauses :any :params :any :ret :any} obj.eq #{:not :ocaml} obj.field #{:field}
     obj.get #{:computed :field :float :imm} obj.is #{:immediate} obj.new #{:tag :mutable :shape} obj.send #{:kind}
     obj.set #{:computed :field :float :init :value} obj.tag #{:ocaml}
-    place.cell #{:letrec :mutlet :name :rec :unassigned :vk} place.cell-set #{:init}
+    place.cell #{:letrec :mutlet :name :rec :unassigned :vk} place.cell-get #{:var} place.cell-set #{:init}
     scf.and #{:truth} scf.or #{:truth} scf.if #{:truth} scf.block #{:label :vars} scf.break #{:label} scf.loop #{:for :while :name}
-    scf.scope #{:let :name :vk} scf.switch #{:on :cases :consts :blocks :default :numconsts :numblocks}
-    unit.global-get #{:name} unit.global-set #{:name} unit.ocaml #{:meta :module :required :size}})
+    scf.scope #{:let :name :vk :ifused} scf.switch #{:on :cases :consts :blocks :default :numconsts :numblocks}
+    unit.global-get #{:name :local} unit.global-set #{:name :local} unit.ocaml #{:meta :module :required :size}})
 
 (def target
   {:name "ocaml"
@@ -279,8 +279,9 @@
     (println (str "managedc: " (count prog) " units over " (count lib) " of the library's"))))
 
 (defn -main [& [cmd root & args]]
-  (let [rc (binding [em/*mutant* (System/getenv "MANAGEDC_MUTANT")]
+  (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
              (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
                (case cmd
                  "emit" (let [[src prefix lst] args defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/ocaml.ae"]) rows (lines lst)]
                           (doseq [[nm core] rows] (emit-unit defs dig src prefix nm core))
@@ -294,7 +295,8 @@
                                                 (println (str nm "\t" (or why "ok"))) (if why (inc (long n)) n)))
                                             0 (lines (first args)))]
                             (if (zero? (long bad)) 0 1))
-                 (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT SRC PREFIX LIST | program ROOT SRC LIBS PATH ORDER UNITS PROG | census ROOT LIST") 2))
+                 "refused" (let [defs (ctl/defs root)] (mc/refusals (first args) :ocaml (fn [u] (doall (unit-decls defs (first (filter k/op? (:forms u))) "U" [])))))
+                 (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT SRC PREFIX LIST | program ROOT SRC LIBS PATH ORDER UNITS PROG | census ROOT LIST | refused ROOT FILE") 2))
                (catch arbace.lang.ExceptionInfo e
                  (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
     (shutdown-agents)

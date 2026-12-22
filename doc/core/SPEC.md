@@ -17323,10 +17323,10 @@ whose value is its function's is a transfer alone.
 - The walk is one: at a control point it asks the strategy. `:direct` binds the call's value and goes on in the same function, no
   `kN`; loops, ifs and lets are the same code. A unit with a `:multi` capture under a `:direct` target is refused by name.
 - Under `:direct` a closure is Go's own closure over Go's variables and a cell is a Go variable, so `env` is Go's; a parameter is copied
-  out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself is a
-  Go call: OCaml's loops through several functions need `:direct`'s calls to ask the crop's trampoline (oi's `TailCall`), **not
-  built**.
-- **How the one-shot route enters** (designed, **not built**: a capture under `:direct` is refused by name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
+  out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself
+  is the crop's trampoline's (`:tail-call`, 32.12).
+- **How the one-shot route enters** (designed, **not built**, and OCaml did not need it: 32.12; a capture under `:direct` is refused by
+  name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
   captures are all `:one` compiles to `coremanaged`'s pooled coroutine with the region as its body; a prompt whose region captures
   nothing (an exception handler) needs none and is the crop's try. The measured bounds are §19.3's.
 - **The general `dc.*`** (Scheme's pilot has them on the heap): a prompt a marked frame, a capture the frames down to it, an abort the
@@ -17358,7 +17358,12 @@ waits for a measure that shows Go's build, not ours, is the cost.
 
 - A capture across a Go primitive's callback: the machine's own rule at run time (§19.3), unchanged.
 - What the dumper refuses (`:refused`), as `arbace.scheme.aot`.
-- An operation or an attribute no row and no hand-written case takes: `managedc: no rule for OP`, never skipped.
+- An operation no row and no hand-written case takes, and an attribute the operation's rule does not take: `no rule for OP of the
+  attribute K`, never skipped. The attributes are lists (`managedc.table`: a row's are its holes' and its `:when`, a hand-written
+  case's `hand-attrs`), a target's own where its lowering writes others (`:attrs`); the evaluator's loader reads the same lists,
+  generated, and refuses the same (until the review's F1, 2026-12-22, both skipped them: `obj.eq :not` was compiled and
+  evaluated as `obj.eq`). A list says that the attribute is known, not that each value of it is: a value is checked where it is read, or by the
+  target's list. OCaml's evaluator (`coreocaml`) has no such lists.
 - A capture under `:direct`; a loop, a block or a closure of several clauses under a strategy that has no case for it.
 - A `:tail true` call that does not stand in tail position, a value used where its definition does not reach, a unit the control
   checker faults (§19.2, §19.3).
@@ -17451,8 +17456,99 @@ The pilot (base 685f11276; amd64; the host shared with other agents' runs, so th
   read as text (racket/base's 4.5 MB: 9 s to read, 7 s for its key, 7 s to compile, on namespaces the host evaluates).
 - **OCaml** (the interface's test): `ocaml_sample.core` (24 kinds of operation Scheme's units do not hold: exceptions with a
   handler, loops, blocks, switches, boxed arithmetic, arrays, methods) is emitted whole under `:direct` and accepted by Go's
-  compiler over oi; it is **not run**. What it cost: 190 lines of target, and the walk's cases Scheme does not use (lets by name,
-  `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler). What a running OCaml lacks: the one-shot route at
-  prompts, the trampoline of 32.5, oi's backtrace events, and a compiled unit's registration in place of its dump.
+  compiler over oi; the pilot did not run it (32.12 does). What it cost: 190 lines of target, and the walk's cases Scheme does not use
+  (lets by name, `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler).
 - **Not built**: `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
   `:frames` (refused; Python and JavaScript have them, Scheme's loops are calls).
+
+### 32.12 OCaml, the second crop
+
+An OCaml program is compiled through the core whole: each unit of it, and each of the stdlib's it needs, is typed (its Lambda), lowered
+(§23), emitted under `:direct` as a Go package, and linked over oi's machine (`go/arbace/oi`) by a main of its own.
+`bin/core-kernel managed-compile ocaml FILE.ml` (`bin/lib/core/managed-ocaml`) builds one; output and status are oi's. No unit is
+interpreted: one that is not compiled is refused when the program is linked, and `Main` ends before it starts if one is not registered.
+
+- **A compiled unit in place of its dump.** oi's linker reads a dump for the unit's name, its size, what it requires and which globals
+  its code names, and takes its code from `Program.Compile`. The package's `init` registers the first (`coreocaml.Register`, a
+  `CompUnit`), and `coreocaml.Main` puts the package's `run` where `Compile` asks for code (`oi.TwinCompile`). oi's linker then orders,
+  checks and runs the units as it does an interpreted program's. Constants, primitives and events are set up when the unit
+  runs, not in Go's `init`: they need the program.
+- **Tail calls.** Go's stack may grow by OCaml's depth, not by its loops. A call in tail position of its function returns oi's mark
+  with callee and arguments in the thread (`Thread.TailTo`), and the call that waits makes it (`Thread.land`), as for oi's own native closures; a function's tail
+  call of itself is a jump. Inside a `try`'s body no call is a tail call, as in OCaml.
+- **Known calls.** A closure of up to four parameters that is called with exactly that many is a Go function in a Go variable, and
+  oi's closure is made of it (`co.Fn1` to `Fn4`); an exact call takes the variable (`Thread.Call1` to `Call4`): no closure is opened and no slice of
+  arguments made. A letrec's cell has such a variable beside it. A tail call of a known function still goes by the trampoline.
+- **Exceptions.** A prompt with a handler is `oi.RunTry` over the region as a Go function. A break to a block around the `try` (a static
+  catch left from inside) sets a mark in that function's frame, returns, and is made after the `try`; through two, twice.
+- **Backtraces.** An operation's `:loc` event becomes a slot of oi's debugging information, entered and left where §23.7's evaluator does:
+  a call's once its arguments are evaluated (before them from four on), a region's around the region, a raise's with the raise. The walk asks the
+  target for an operation's slot (`:slot`) and knows only that a slot is entered (`:enter`), left (`:leave`), and never for a tail call.
+- **Effects.** CR11's lowering has `perform`, `runstack`, `resume` and `reperform` as primitives of oi's, not as `dc.*` operations, and oi's
+  fibers (a goroutine a stack) are already one-shot captures of Go's stack. So the one-shot route is a call: `perform` waits on Go's stack like any
+  primitive, the three others are closures of oi applied, so that a handler's resume in tail position is a tail call.
+  32.5's coroutines at a prompt are not used.
+- **Refused by name**: a unit of another library than the stdlib that is not given as a file, a `dc.capture`, a prompt without a
+  handler, an attribute 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
+
+### 32.13 What the interface had to change for a second crop
+
+The question of the slice, for Python and Haskell. The walk's middle (analysis, order, regions, blocks, switches) stayed; **of
+32.3's entries, the four about calls and closures did not carry over and are now asked differently under `:direct`**:
+
+| what 32.3 said | what a running second crop needed |
+|---|---|
+| `call` is one entry, a transfer or a value | two: `:call` (its value, with an event's slot) and `:tail-call` (nothing waits). Whether a call is a tail call is the walk's to know, and under `:direct` it is so only in the function's own Go function, not in a `try`'s |
+| `closure` is made of a lambda and an environment | the walk also decides **which closures are known** and hands the target a Go function and its calls (`:known`, `:go-type`, `:go-fn`, `:go-box`, `:call-known`): the one entry a target cannot supply alone, as it needs every use of the closure |
+| `fn-ref`, `prim` take the primitive's attributes | they need the **operation** (its event, what uses its result, whether it is in tail position); so do `:own`, `:force`, `:raise`. The walk passes it, located (`:info`, `:user`, `:tail`, `:debug`) |
+| nothing about debugging | `:slot`, `:enter`, `:leave`. An event's place in the order of evaluation is semantics: a backtrace prints it |
+| `const` is keyed by its text | by its operation when the crop can compare blocks by identity (`==`) |
+| the table's attributes are the operation's | each target lists its own (`:attrs`): two lowerings write different attributes on one operation |
+
+`:state`, `:truth`, `undef`, `global-*`, `tick` and `:rt` held as written. `push`, `return` with several values, `env`, `single`, `checked`,
+`capture` and `wind` were not tested: OCaml has no use of them.
+
+- **For Python**: it is `:frames`, so it needs Scheme's half and OCaml's `:slot` (a traceback's line is an event). Its two missing entries are still
+  `:unwind :result` and a test that is a control point (32.11); neither crop exercised them. Its calls take keywords and a star, so
+  `core.call-indirect`'s attribute list will be its own.
+- **For Haskell**: also `:frames`; known calls matter most there (an exact call of a known function), and the analysis (`called-exactly?`) is
+  the walk's and does not depend on the strategy, but the typed function it leads to is built for `:direct` alone.
+- **For both**: an operation's attributes and a call's position should be given to the target from the start.
+
+### 32.14 The controls
+
+`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects) and `managed_ocaml` compiled, their stdout, stderr
+and status against oi's interpreter on the same dumps; then `managed_ocaml` with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `plain-tail` | a tail call is a plain call | two functions in turn, 3 * 10^6 calls |
+| `no-slot` | no event is entered | the backtraces |
+| `one-turn` | the parameters of a self tail call are one variable for all turns | the closures of four turns |
+| `no-exit` | a break out of a `try` is not made after it | `match` with an `exception` case |
+| `one-const` | constants of equal text are one block | `==` of two functions' lists |
+
+`bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
+`any-attr` compiles it.
+
+### 32.15 Decisions (not ruled; what is built carries the recommendation)
+
+**DECISION MC-10: the one-shot route of OCaml.** (a) **oi's fibers, the effects' primitives called**; (b) `dc.*` operations and 32.5's coroutines at a
+prompt: the lowering of §23.9 redone, and compiled code could not share a handler with code oi interprets. *Recommended: (a).*
+
+**DECISION MC-11: a tail call under `:direct`.** (a) **Always by the crop's trampoline, but for a function's call of itself**; (b) a Go call
+where the callee is known not to loop: faster, and it needs an analysis of the call graph to be right. *Recommended: (a)*, (b) when a
+measure asks for it.
+
+**DECISION MC-12: known calls.** (a) **The walk finds them and the target gives a typed function up to `:known` parameters**; (b) every
+call through the crop's closure: a slice and a test a call. *Recommended: (a).*
+
+**DECISION MC-13: the library.** (a) **Its units compiled as the program's are, packages kept by a key, registered in place of their
+dumps**; (b) the library on oi's interpreter: each unit a silent fallback, and most of a program's time in it. *Recommended: (a).*
+
+**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list**; (b) refused by the compiler alone: the
+evaluator then stays the judge of what it does not read. *Recommended: (a).*
+
+### 32.16 As built (OCaml)
+
+@@ASBUILT@@

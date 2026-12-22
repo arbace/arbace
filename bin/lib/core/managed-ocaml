@@ -4,7 +4,8 @@
 # each unit to a Go package, the stdlib's units it needs too, printed by repr/go and built by TamaGo's go (CGO_ENABLED=0) over oi's
 # machine into .tmp/core-mcocaml/bin/NAME. Nothing runs on oi's compiler or the core's evaluator: a unit not compiled ends the build.
 # The library: .tmp/oi/lib (bin/oi stdlib), its units compiled once for their text and the compiler.
-#   managed-ocaml [-o OUT] FILE.ml|UNIT.ae [FILE...]   built, the files' units in that order; MANAGEDC_MUTANT=NAME a control's fault
+#   managed-ocaml [-g] [-o OUT] FILE.ml|UNIT.ae [FILE...]   built (-g: with debugging events), the files' units in that order; MANAGEDC_MUTANT=NAME a control's fault,
+#                                                       MO_MUTANT=NAME the same in the files' units, not the library's
 #   managed-ocaml lib                                   the library's packages alone
 #   managed-ocaml census                                each unit of the library: compiled, or refused by name (nothing built)
 #   managed-ocaml sample                                the fixtures against their recorded outputs, the mutants of §32.12 each found
@@ -12,6 +13,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
 . "$root/bin/lib/core/ocaml-run"
 mow=$root/.tmp/core-mcocaml oi=${OI_DIR:-$root/.tmp/oi}; mod=$mow/mod
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
@@ -67,9 +69,10 @@ mo_program() {
   rm -rf "$w" "$out" "${mod:?}/mcprog/$n"; mkdir -p "$w"
   for f; do
     b=$(basename "${f%.*}"); u=$(echo "${b:0:1}" | tr a-z A-Z)${b:1}
+    [[ $u =~ ^[A-Z][A-Za-z0-9_]*$ ]] || mo_die "$f: $b is no unit's name"
     if [ "${f##*.}" = ml ]; then
       cp "$f" "$w/$b.ml"
-      (cd "$w" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify \
+      (cd "$w" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify $debug \
          --stdlib "$oi/stdlib-native-build" --file "$b.ml" "$b.ml" > "$u.ae" 2> typer.err) || mo_die "$f is not typed" "$w/typer.err"
     else cp "$f" "$w/$u.ae"; fi
     printf '%s\t%s\t%s\n' "$u" "$w/$u.ae" "$w/$u.core" >> "$w/lower.in"
@@ -78,7 +81,7 @@ mo_program() {
   done
   mo_tool arbace.kernel.ocaml lower-list "$w/lower.in" "$w/units.raw" > "$w/lower.log" 2>&1 || mo_die "not lowered" "$w/lower.log"
   awk -F'\t' '$2 == "-"' "$w/units.raw" | grep . >&2 && exit 3
-  mkdir -p "$w/src"; mo_emit "$w" "arbace/mcprog/$n"
+  mkdir -p "$w/src"; MANAGEDC_MUTANT=${MO_MUTANT:-${MANAGEDC_MUTANT:-}} mo_emit "$w" "arbace/mcprog/$n"
   cp "$mow/lib/src/"*.unit "$w/src/"
   mo_tool arbace.kernel.managedc.ocaml program "$root" "$w/src" arbace/mcocaml "arbace/mcprog/$n" "$oi/lib/order.txt" "$w/src" "$progs" > "$w/program.log" 2>&1 \
     || mo_die "no program" "$w/program.log"
@@ -94,10 +97,32 @@ case ${1:-} in
   lib) mo_runtime; mo_lib; mo_go ./mcocaml/...; echo "managed-ocaml: $(wc -l < "$mow/lib/list") units of the library compiled"; exit ;;
   census) mkdir -p "$mow/lib"; ocaml_lib "$mow/lib"; cut -f1,2 "$mow/lib/lib.list" > "$mow/lib/list"
           mo_tool arbace.kernel.managedc.ocaml census "$root" "$mow/lib/list"; exit ;;
+  sample)
+    # judged against oi's interpreter (bin/oi build) on the same dump, stdout and stderr in one text
+    d=$root/test/core/kernel bad=0; mkdir -p "$mow/run"
+    mo_tool arbace.kernel.managedc.ocaml refused "$root" "$d/managed-refused.edn" || bad=1
+    for f in ocaml_sample.ml ocaml_run_fx.ml managed_ocaml.ml; do
+      n=${f%.ml} st=0; "$0" -g -o "$mow/bin/s_$n" "$d/$f" > "$mow/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: $(tail -1 "$mow/run/$n.log")"; continue; }
+      u=$(echo "${n:0:1}" | tr a-z A-Z)${n:1}; (cd "$mow/work/p_s_$n" && timeout 60 "$oi/bin/oi" run "$oi/lib" "$u.ae" --) > "$mow/run/$n.oi" 2>&1 < /dev/null || true
+      GOMEMLIMIT=2GiB timeout 60 "$mow/bin/s_$n" > "$mow/run/$n.out" 2>&1 < /dev/null || st=$?
+      if [ "$st" = 0 ] && cmp -s "$mow/run/$n.out" "$mow/run/$n.oi"; then echo "   ok   $n compiled: oi's output"; else bad=1; echo "   FAIL $n compiled: status $st, its output not oi's"; fi
+      rm -f "$mow/bin/s_$n"
+    done
+    # each fault in the program's own unit alone: the library's packages stay the clean compiler's (their key holds the mutant)
+    for m in plain-tail no-slot one-turn no-exit one-const; do
+      st=0; MO_MUTANT=$m "$0" -g -o "$mow/bin/s_mutant" "$d/managed_ocaml.ml" > "$mow/run/$m.log" 2>&1 || { bad=1; echo "   FAIL mutant $m: not built: $(tail -1 "$mow/run/$m.log")"; continue; }
+      GOMEMLIMIT=2GiB timeout 60 "$mow/bin/s_mutant" > "$mow/run/$m.out" 2>&1 < /dev/null || st=$?
+      if [ "$st" = 0 ] && cmp -s "$mow/run/$m.out" "$mow/run/managed_ocaml.oi"; then bad=1; echo "   FAIL mutant $m not found"
+      else echo "   ok   mutant $m found: status $st, $( { diff "$mow/run/$m.out" "$mow/run/managed_ocaml.oi" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
+    done
+    rm -f "$mow/bin/s_mutant"
+    [ "$bad" = 0 ] || { echo "managed-ocaml sample: failed"; exit 1; }
+    echo "managed-ocaml sample: the refusals, 3 programs, 5 mutants"; exit ;;
 esac
-out=
-[ "${1:-}" = -o ] && { out=$2; shift 2; }
+out="" debug=""
+while [ $# -gt 1 ]; do case $1 in -o) out=$2; shift 2 ;; -g) debug=--debug; shift ;; *) break ;; esac; done
 [ $# -ge 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
 b=$(basename "${!#}"); out=${out:-$mow/bin/${b%.*}}
+case $out in /*) ;; *) out=$PWD/$out ;; esac
 mo_runtime; mo_lib
 mo_program "$out" "$@"
