@@ -26537,6 +26537,10 @@ decoder runs under.
 the places and a second the displacements. Each encoding is decoded again and must give the same record and operands: an immediate its
 field does not hold, or a displacement out of range, is refused by name, never cut to the field. A record is never made shorter or longer.
 
+**Data among instructions.** Where the object format marks it (the mapping symbols `$x` and `$d` of RISC-V's and arm64's ELF; the instruction
+set's `:marks true`), the bytes marked as data are `unit.asm {:data ...}` items, cut at symbols and at relocations. Without a mark every
+byte of a code section is taken for an instruction, and one that decodes to none is refused (`decode`).
+
 **Refused by name**, the section never lowered in part: a function, or a target, inside an instruction (`function`, `mid-instruction`); a
 relocation past the section's end (`reloc`); a crop with no instruction set here (`crop`).
 
@@ -26546,7 +26550,7 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 |---|---|
 | the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
 | `:insn`, `:ops`, `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value: each instruction set's own; RISC-V has none, amd64 needs one (A2) |
-| the instruction set's map: `:decode :encode :flow :target :imm :reloc-target` | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
+| the instruction set's map: `:name :arch :decode :encode :flow :target :imm :reloc-target`, and `:marks` where its objects mark data | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
 | the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
 
 **To add an instruction set**: `arbace/kernel/asm/ISA.ae` with `isa`, a line in `isas`, and a fixture
@@ -26556,4 +26560,28 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 
 `bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
 operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
-judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
+judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit, `asm fixture CROP FILE` its code sections as a
+fixture.
+
+| fixture | holds |
+|---|---|
+| `asm-riscv64-sum128` | the design's example: one function, a loop, a branch out of it |
+| `asm-riscv64-mixed` | `asm-riscv64-mixed.s` assembled by Arbace's assembler: calls and jumps between functions, compressed and full records, data among instructions |
+| `asm-riscv64-relax` | the same source with `+relax`: the branches and calls carry relocations |
+
+The 19 controls change one thing each in the unit's text (a register, an immediate, a record, two successors swapped, a relocation dropped, a
+mapping symbol, ...) and each must fail for the reason it names.
+
+**Measured** (2026-12-22, stage 0, one process): newlib's rv64gc libc.a (651 members; the pinned riscv-none-elf-gcc 16.2.0's lp64d archive), 1,739 sections and
+89,589 instructions, every one equal, none refused: 4 min 31 s, 1.2 GiB; test/asm/rv64i's 44 linked programs, 45 sections and 9,003
+instructions, every one equal.
+
+### 40.4 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A1-B1 | an operand is a bare symbol, integer or `:target` | `{:reg X12}` maps | the record's operand classes already say which it is; units half the size |
+| CRS23-A1-B2 | an operand under a relocation keeps the number its bytes hold | a symbolic operand in its place | the bytes come back without knowing each relocation's field; the symbol is on `:relocs` |
+| CRS23-A1-B3 | every encoding is decoded again | trust the encoder | an immediate cut to its field would otherwise be another instruction, silently |
+| CRS23-A1-B4 | data is what the mapping symbols say | guess from what decodes | a `.word 0` decodes as an instruction (`C_UNIMP`) |
+| CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
