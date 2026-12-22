@@ -16,7 +16,7 @@
 #                                         go/arbace/clib/zstd, the same build) translated by cf2g (ccomp-aot.ae, tools/pyi/clib/aot_forms.ae
 #                                         for this package) into the Go forms go/arbace/js/bun/NAME/aot.ae and aot/prog.ae (package
 #                                         arbace/js/bun/NAME/aot, whose init registers its setup with arbace/clib under NAME); kept by the node
-#                                         program's SHA-256 (the forms' first line); about 1 minute, 12 and 13 MB of forms. NAME is brotli or zstdc
+#                                         program's SHA-256 (the forms' first line) and the translator's (the second, bin/pyi-clib forms-check); about 1 minute, 12 and 13 MB of forms. NAME is brotli or zstdc
 # Out of every key: bin/lib/jsi/ is the crop's script library.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -34,12 +34,13 @@ if [ "$cmd" = aot ]; then
   esac
   out=$root/go/arbace/js/bun/$lib
   sha=$(sha256sum < "$nodes" | cut -c1-64)
-  if [ -f "$out/aot.ae" ] && grep -q "SHA-256 $sha)" "$out/aot.ae"; then echo "go/arbace/js/bun/$lib/aot is the compiled world of $sha: kept"; exit 0; fi
+  if [ -f "$out/aot.ae" ] && grep -q "SHA-256 $sha)" "$out/aot.ae" && ! "$root/bin/pyi-clib" forms-stale "$out/aot.ae" > /dev/null; then echo "go/arbace/js/bun/$lib/aot is the compiled world of $sha: kept"; exit 0; fi
   t=$root/.tmp/jsi-ccomp/$lib-aot
   rm -rf "${t:?}" "${out:?}/aot" "${out:?}/aot.ae"; mkdir -p "$t"
   ARBACE_PATH="$root" "$root/bin/repr-go" print "$manifest" "$t/go" > "$t/print.log" 2>&1 || { cat "$t/print.log" >&2; die "the node program of $lib does not print"; }
   arbace_tool "$root/tools/pyi/clib/aot_text.ae" nodes "$t/go/nodes.go" "$t/aot.nodes" || die "the node program's text of $lib"
   (cd "$root" && arbace_tool "$here/ccomp-aot.ae" "$t/aot.nodes" "$out" "$lib" "$sha") > "$t/forms.log" 2>&1 || { cat "$t/forms.log" >&2; die "cf2g refused $lib"; }
+  "$root/bin/pyi-clib" forms-stamp "$out/aot.ae" "$t/forms.log" bin/lib/jsi/ccomp-aot.ae tools/pyi/clib/aot_text.ae
   rm -rf "${t:?}"
   echo "go/arbace/js/bun/$lib/aot built (node program $sha)"
   exit 0

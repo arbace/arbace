@@ -10,6 +10,7 @@ import (
 
 	"arbace/corebound"
 	"arbace/coreocaml"
+	"arbace/coreunits"
 	"arbace/coreworlds"
 	"arbace/oi"
 	"arbace/scm"
@@ -19,7 +20,7 @@ import (
 type duo struct {
 	text, root string
 	b          *corebound.Boundary
-	x          *corebound.Duo
+	x          *coreunits.Duo
 	j          *corebound.Join
 	s          *coreworlds.Scheme
 	o          *coreworlds.OCaml
@@ -51,7 +52,7 @@ func openDuo(path string, coreC bool) (*duo, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.x = corebound.NewDuo(w)
+	d.x = coreunits.NewDuo(w)
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
 	var s corebound.Managed = d.s
 	if os.Getenv("CORE_BOUND_CONTROL") == "swap-args" {
@@ -77,7 +78,10 @@ func (d *duo) initOCaml(core bool) (st int) {
 		return 70
 	}
 	var code *oi.Code
-	if core {
+	leftElsewhere("ocaml", core && ocamlCompiled())
+	if core && ocamlCompiled() {
+		code, err = coreocaml.Compiled(p, u)
+	} else if core {
 		code, err = coreocaml.Load(p, u, []byte(unitOf(d.text, ":ocaml")))
 	} else {
 		code, err = p.Compile(u)
@@ -215,6 +219,9 @@ func watched(mk func() any, keep func(any)) bool {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (d *duo) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return d.speed(n)
+	}
 	d.s.M = d.s.Main
 	ok := true
 	row := func(name string, good bool, detail string) {

@@ -57,6 +57,7 @@ go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/
 arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
 go/arbace/corewasm.ae go/arbace/corewasm/x.ae go/arbace/coreocaml.ae go/arbace/coreocaml/x.ae go/arbace/coreworlds.ae go/arbace/coreworlds/x.ae go/arbace/corepy.ae go/arbace/corepy/x.ae
 go/arbace/corehs.ae go/arbace/corehs/x.ae go/arbace/hscompiled.ae go/arbace/hscompiled/x.ae
+go/arbace/coreunits.ae go/arbace/coreunits/x.ae go/arbace/corecheck.ae go/arbace/corecheck/x.ae
 bin/lib/rv64i/x bin/lib/rv64i/go-check.bash bin/lib/rv64i-torture/cc-wrap arbace/asm/riscv64/torture.ae arbace/asm/riscv64/torture_run.ae
 arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
@@ -233,8 +234,10 @@ for p in $crops; do
   if grep -qF "\"$q\"" <<< "$cr"; then ok "the audit's crop-rules name $q"; else bad "the audit's crop-rules do not name $q"; fi
 done
 # queue 808: each rule names a path of the list, by name (the count below then only confirms it)
+# (no pipe into grep -q: it leaves at the first match, and under pipefail the writer's SIGPIPE is then the pipe's failure)
+bare=$(sed 's/\*$//' <<< "$crops")
 for q in $(echo "$cr" | grep -o '"![^"]*"' | tr -d '"'); do
-  if echo "$crops" | sed 's/\*$//' | grep -qxF "${q#!}"; then ok "arbace_crop_paths names the audit's rule $q"
+  if grep -qxF "${q#!}" <<< "$bare"; then ok "arbace_crop_paths names the audit's rule $q"
   else bad "arbace_crop_paths does not name the audit's rule $q"; fi
 done
 [ "$(echo "$cr" | grep -o '"![^"]*"' | wc -l)" = "$(echo "$crops" | wc -l)" ] && ok "the audit's crop-rules are the list, no more" \
