@@ -11,6 +11,9 @@
 #  P4 core-java-klass: a skip under the gate (GATE_OUT set) fails unless the step's CORE_KERNEL_SKIPS lists it (klass_skip)
 #  P5 core-bound: the step names the worlds; bound-sample's bound_worlds_whole fails a world without its .expect and an .expect
 #     without its part
+#  F5 the managed compilers: managed-compile makes si's module itself (bin/si aot-module) and builds under si's lock;
+#     managed-ocaml makes oi's library and driver itself and holds their locks shared; managed-python holds pycore's
+#     build lock shared; a failed make fails the build
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -110,6 +113,38 @@ bound_worlds_whole "$here/test/core/bound" "$bw" > "$t/o" && ok "P5: the checkou
 c=$(grep -E '^   :cmd "bin/core-kernel bound && bin/core-kernel bound-sample ' "$here/test/gate/steps.edn"); miss=
 for w in $bw; do [[ " ${c%\"} " == *" $w "* ]] || miss+=" $w"; done
 [ -n "$c" ] && [ -z "$miss" ] && ok "P5: core-bound's command names every world" || no "P5: core-bound's command lacks:${miss:- its command}"
+
+# ---- F5: the managed compilers make the other crops' builds they use, and hold their locks
+fr5=$t/f5; mkdir -p "$fr5/bin" "$fr5/si/aot/mod" "$fr5/oi/bin" "$fr5/mow"
+cat > "$fr5/bin/si" <<'S'
+#!/bin/bash
+echo "si $*" >> "$(dirname "$0")/../calls"
+[ "$1" = aot-module ] && [ -z "${STUB_FAIL:-}" ] || exit 1
+mkdir -p "$(dirname "$0")/../si/aot/mod/scmaot/psyntax"; : > "$(dirname "$0")/../si/aot/mod/go.mod"
+S
+cat > "$fr5/bin/oi" <<'S'
+#!/bin/bash
+echo "oi $*" >> "$(dirname "$0")/../calls"; [ -z "${STUB_FAIL:-}" ]
+S
+chmod +x "$fr5/bin/si" "$fr5/bin/oi"
+eval "$(fn mc_aot_module "$here/bin/lib/core/managed-compile")"
+held() { ! flock -n -x "$1" true; }   # another process cannot take LOCK exclusive
+( root=$fr5 aot_mod=$fr5/si/aot/mod light_dir=$fr5/si; mc_aot_module; [ -f "$aot_mod/go.mod" ] && held "$light_dir/si.lock" ) \
+  && grep -qx 'si aot-module' "$fr5/calls" && ok "F5: managed-compile makes si's module itself (bin/si aot-module) and builds under si's lock" \
+  || no "F5: managed-compile's module: $(cat "$fr5/calls" 2>&1)"
+rm -rf "$fr5/si/aot/mod" "$fr5/calls"; mkdir -p "$fr5/si/aot/mod"
+( root=$fr5 aot_mod=$fr5/si/aot/mod light_dir=$fr5/si; export STUB_FAIL=1; mc_aot_module ) > /dev/null 2>&1 \
+  && no "F5: a failed bin/si aot-module passed" || ok "F5: a failed bin/si aot-module fails the build"
+eval "$(fn mo_oi "$here/bin/lib/core/managed-ocaml")"
+mo_die() { echo "managed-ocaml: $1"; exit 1; }
+rm -f "$fr5/calls"
+( root=$fr5 oi=$fr5/oi mow=$fr5/mow; unset MO_OI_HELD; mo_oi driver; held "$oi/stdlib.lock" && held "$oi/bin/oi.lock" ) \
+  && [ "$(cat "$fr5/calls")" = "$(printf 'oi stdlib\noi build')" ] && ok "F5: managed-ocaml's sample makes oi's library and driver itself and holds their locks" \
+  || no "F5: managed-ocaml's oi: $(cat "$fr5/calls" 2>&1)"
+( root=$fr5 oi=$fr5/oi mow=$fr5/mow; export STUB_FAIL=1; unset MO_OI_HELD; mo_oi driver ) > /dev/null 2>&1 \
+  && no "F5: a failed bin/oi passed" || ok "F5: a failed bin/oi stdlib or build fails managed-ocaml"
+awk '/py_env$/ { e = NR } /flock -s 5/ && e && NR > e { f = 1 } END { exit !f }' "$here/bin/lib/core/managed-python" \
+  && ok "F5: managed-python holds pycore's build lock shared after python-build --ensure" || no "F5: managed-python takes no lock on pycore's module"
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
