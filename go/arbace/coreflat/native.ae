@@ -1,6 +1,6 @@
 ;; coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image (arbace.kernel.native's: each accepted code command's
 ;; machine code, arm64's words with their forms or amd64's instructions with their forms and MCInst texts, and its exit table)
-;; checked at a function's first entry by the ISA's check (check_a64.go: a64i's decoder against the forms' own lowering;
+;; checked at a function's first entry by the ISA's check (arbace/corecheck's, registered here: check_a64.go: a64i's decoder against the forms' own lowering;
 ;; check_x86.go: x86i's decoder against the matcher's texts, the boundary set, the polls), mapped in process (native_linux.go),
 ;; and run as the command's body over CR3's frame: every exit of the code (a call, a trap's test, a memory access outside the
 ;; windows, a return of a value) runs the evaluator's own step of the operation, then the code resumes. A command the image
@@ -68,6 +68,36 @@
     ^{:tag int :doc "by is the caller at whose first entry the function was checked, -1 when at its own from Go.\n"} by
     ^{:tag string :doc "why is its check's refusal, \"\" when it passed.\n"} why
     ^{:tag int64 :doc "Firsts counts its armed native entries (0 or 1): a first entry by a native call that came to Go for its callees.\n"} Firsts))
+
+(go/type x86Ins "x86Ins is an amd64 image's instruction: its offset, length, form and the matcher's MCInst text (CR12-A8 (a)).\n" (struct
+    ^{:tag int} Off
+    ^{:tag int} Len
+    ^{:tag string} Form
+    ^{:tag string} Text))
+
+(go/type x86Stats "x86Stats counts what checkX86 checked in a function.\n" (struct
+    ^{:tag int} Insts
+    ^{:tag int} Bytes
+    ^{:tag int} Branches
+    ^{:tag int} Polls
+    ^{:tag int} EntryPolls
+    ^{:tag int} Leas
+    ^{:tag int} Resumes
+    ^{:tag int} Jumps))
+
+(go/type ^:alias NativeFn "NativeFn is nativeFn, and X86Stats x86Stats, for the checks outside the package (arbace/corecheck).\n" nativeFn)
+(go/type ^:alias X86Stats x86Stats)
+
+(go/var ^{:tag (func [(* nativeFn)] [string]) :doc "CheckA64 is the check of an arm64 image's function, its refusal or \"\", arbace/corecheck's (its init sets it): nil in a program that\ndoes not link it, whose images are then refused, never run unchecked.\n"} CheckA64)
+
+(go/var ^{:tag (func [(* nativeFn)] [string x86Stats]) :doc "CheckX86 is amd64's, with what it counted.\n"} CheckX86)
+
+(go/const unlinked "check: no check of native images is linked (arbace/corecheck)")
+
+(go/func checkX86 "checkX86 is CheckX86, a refusal when none is linked.\n" [^{:tag (* nativeFn)} f] :results [string x86Stats]
+  (when (== CheckX86 nil)
+    (return unlinked (lit x86Stats)))
+  (return (CheckX86 f)))
 
 (go/type NativeImage "NativeImage is a native image: its functions by index, and the report's lines (a function's verdict a line).\n" (struct
     ^{:tag (map int (* nativeFn))} Fns
@@ -212,16 +242,13 @@
             (return nil (fmt/Errorf "native: line %d: %q" (+ i 2) l))))))
     (return im nil)))
 
-(go/method check "check is the ISA's check of the function (check_a64.go, check_x86.go): its refusal, \"\" when it passed.\n" ^string [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+(go/method check "check is the ISA's check of the function (arbace/corecheck's check_a64.go, check_x86.go): its refusal, \"\" when it passed.\n" ^string [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
   (when (== (.-ISA im) "amd64")
     (let [(values why _) (checkX86 f)]
       (return why)))
-  (let [why (checkWords f)]
-    (when (== why "")
-      (set! why (checkPolls f)))
-    (when (== why "")
-      (set! why (checkResumes f)))
-    (return why)))
+  (when (== CheckA64 nil)
+    (return unlinked))
+  (return (CheckA64 f)))
 
 (go/method CheckAll "CheckAll checks every function of the image by its ISA's check without mapping or running it (tools/flatrun\n--native-check: amd64's images checked on any host, CR12-A8): one line a refused function, then the counts.\n" ^string [^{:tag (* NativeImage)} im]
   (let [ids (make (slice int) 0 (len (.-Fns im)))
@@ -892,6 +919,8 @@
     ^{:tag int} spare))
 
 (go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six, then the depth's budget:\ncr12-depth-1222); both image checks refuse code that reaches past them.\n"} ctxWords 36)
+
+(go/const ^{:doc "CtxWords is ctxWords, for the checks outside the package (arbace/corecheck).\n"} CtxWords ctxWords)
 
 (go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
   (switch i

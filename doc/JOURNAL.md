@@ -1089,3 +1089,29 @@ depth; the C stack the image runs on is large enough for the bound. The non-auth
 resident at the bound. On the merged tree, amd64: `native-sample --only depth` 53 judged, 0 failed; arm64 on the Mac the same count, and 13 of 54 failing with Go's default limit.
 
 One shape stays above it and is named in §33: calls of the evaluator inside nested loops, fatal by Go between 245,625 and 262,143 frames. Lowering the bound to 1<<17 would close it; the user decides. core-native-sample declares 4 GiB. Owed: the whole native-sample, amd64, at the final head.
+
+## 2026-12-22 18:36 UTC: core-imports-1222, cr8-py-1222 and cr8-hs-1222 land: five managed languages and C in one program
+
+core-imports-1222 (fa10bb21b; doc/core/SPEC.md §20.13): the core's packages do not import the crops' machines. pyi's executable links corebound and coreflat for _bz2, and by today the two had come to import Scheme's machine and the decoders of both processors, so pyi's AOT module no longer compiled. Now corebound's adapters are bzip2's alone, the boundary
+programs with a machine's side are the package go/arbace/coreunits, and the checks of native images are corecheck, which registers itself with coreflat: a program that does not link it refuses native functions and the evaluator runs them. test/gate/go-packages-test.bash holds the 19 fixed lists of Go packages closed under their imports. coreflat is
+declared as the hand-written package it is, so goi reads it from source again.
+
+cr8-py-1222 (982c81abe; §36.16 to §36.18): Python on its own frame machine as a world of a mixed program: Scheme, OCaml, JavaScript, Python and C (quartet). cr8-hs-1222 (22c06f13a; §36.25 to §36.27): Haskell on its graph machine, the fifth (quintet). Both were reviewed by a non-author and their findings fixed before.
+
+The new versions of the dialects that cstruct-seq-1222 brought (core 10, scf 13) had left the boundary units' recorded keys stale on main since its landing today: `bound-gen` made them again (keys alone changed), and the landing script now runs it and refuses a difference.
+
+On the merged tree: `bin/core-kernel bound` 109 judged, 0 failed; the build; trio, quartet and quintet with their sources made again byte for byte, each composed against its .expect, and every control refused. core-imports' own checks: the runtime's vet, the register allocator's rows on amd64 (55), arm64 decoded (59), the host compile check of
+arbace.kernel.bound. Haskell's and Python's programs are a step of their own, core-bound-worlds; core-bound's inputs name the worlds its build holds. core-prov-sample had landed in no row of the steps' :crops (costs-test); put in, and the landing script now runs that test. Owed: bound-sample's remaining programs at the final head, arm64 on the Mac, the two steps' audits.
+
+## 2026-12-22 18:53 UTC: shared-place-1222, clj-class-1222 and cfacts-1222's first two steps land
+
+shared-place-1222 (e70d66b61; doc/core/SPEC.md §20.7.1), CRS11 (a): a place in memory that two worlds of one program share, C and Go here (the merge's subject says Rust too: it is C and Go), under Go's memory model: a declaration in the boundary unit says the place's type and the accesses each world may make (load, store, read-modify-write, wait, wake), each sequentially consistent or, where the program means to race, plain; a checker refuses every other access on both sides, and
+litmus tests run the two evaluators at once and the same code compiled. Each test names its allowed outcomes and must show that the two sides overlapped, so that a run on one processor fails instead of passing by silence (the non-author review's finding, and its first version's void control is named in the report). `bound` is version 7.
+
+clj-class-1222 (61da70035; §24.28), CR9-9 (a): Clojure's deftype, reify and defrecord are classes of their own on the core's evaluators, with their interfaces, mutable fields, metadata and equality. The review's five findings are fixed; what the JVM answers is data (cr9/jvm-answers.edn), judged beside the
+reference where stage 0's closure compiler differs from the JVM. A fault outside the slice, asked of the user: a Character given for a ^long parameter is converted by c2j, the closure compiler and the core, where the frozen reference throws ClassCastException (run today).
+
+cfacts-1222 at c90971c46 (§15.7), K2-Q11 (a), steps 1 and 2: arbace.kernel.cfacts holds the facts about C that the two printers share (types and layout, constants, order of evaluation, control), moved out of cgo and its census with no change of behaviour: 65 programs raise to the same 321 files, the census of 327 torture programs is the same bytes. I compared the moved functions myself:
+the same but for docstrings, a class name written out and rec-of's second arity. c2r's own copies go in step 3.
+
+On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the classes' namespaces 0 failed; two of cgo-sample's programs, raised, built and run. Owed: shared run and ref on arm64, cgo-census, cgo-sample --controls, c2r-sample, core-clojure-emit and the whole clojure-sample list with the twin, the audits of core-bound and core-clojure-classes.
