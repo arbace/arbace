@@ -893,3 +893,22 @@ output kept the output's old values where nothing is stored (MLIR fills it with 
 three smaller. All fixed with mutants. Five of the faults were mliri's too, the MLIR crop's own interpreter, shown by its old driver and cured apart (7f6a5a99c): the 118 runs of the corpus those rules reach print the
 same before and after, so no record is expected to move. 1,203 counts programs lowered, not passed: 242 have been run and match their records, 961 nobody has run. The slice's decisions are built as
 recommended, not ruled. Owed at the final head: every lowered run (about 2 to 2.5 hours), the sample whole (57 lines, 20 controls), mliri's eval and AOT checks. Next: the lowered programs as native code (mlir-native-1222).
+
+## 2026-12-22 14:35 UTC: mc-haskell-1222 lands
+
+mc-haskell-1222 (6d2474f0f; doc/core/SPEC.md §32.30 to §32.32): Haskell is the fourth crop the core's managed compiler compiles: STG's closures, the library's and the program's,
+written as Go over hsi's machine (its trampoline, updates, exceptions, scheduler and collector called, not copied). hsi's 50 judge programs, compiled, are equal to their records: 8,465 closures entered,
+all compiled. The non-author review found one HIGH (a global named only by the code of a closure with no free values was unknown to the collector: a false "blocked indefinitely in an MVar operation",
+a global IORef silently back at its first value) and one MEDIUM (a literal shared by nested closures refused with an internal error), both fixed: the references are a
+fixpoint over every definition, and a separate check refuses the build when an entry's code reaches a global it does not list. MC-30 to MC-35 are built as recommended, not ruled. Three
+mutants of the reviewer's that the author's rows miss get their fixtures in a follow-up (mc-haskell-c-1222). Owed at the final head: the 50-program judge (the emitted text changed with the fixes), the testsuite and the
+corpora, go-build, j2g-edge, arm64. The shared walk changed: three Scheme units' and OCaml's emitted text is byte for byte as before; Python's was not compared (owed: `managed-compile python sample`).
+
+## 2026-12-22 14:37 UTC: cr4b-complex-1222 and cr4b-last-1222 land
+
+cr4b-last-1222 (4eff99649, with cr4b-complex-1222; doc/core/SPEC.md §14.14 and after): C to Go printed from the core (CR4b) refuses almost nothing more. Complex arithmetic as gcc's; GNU nested functions, their
+addresses, a goto out of one, variadic ones; structures of a variable size; variable-length arrays in statement expressions; labels in blocks. Of the nine fixtures' 159 functions 157 are plain Go, 2 left to the
+machine by name. The non-author review found one HIGH, on main too: a value that is a constant but carries statements (`(f(), 1)`) lost them; cured once, at the single exit of every operation; c2r had the same for long double,
+complex and string constants, cured too. In 2,586 corpus files the shape stands in 7 programs and was wrong in one (string-opt-5). Three MEDIUM and the LOW ones fixed, but for three forms ci refuses. The runs equal ci's, and gcc
+15.2.0's where recorded; three older fixtures were run again at the tip, rc 0. The C reader takes `__imag__ (C)(e)` now, so musl's forms are read and published again. The slices' decisions (CR4b-Q30 to Q38) are built as
+recommended, not ruled. Owed at the final head: cgo-sample and c2r-sample whole with their controls, cgo over the corpora, bin/repr-c's parse, print and round trips.

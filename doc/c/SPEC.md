@@ -2381,11 +2381,14 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   `0.1Li` was 0.1's double (`imaginary-cv`).
 - **GNU's `a ?: b`** of a complex, floating or wide operand (complex-elvis-run): evaluated once, tested as its own type (a complex
   by either part), converted to the result's type. It was refused by name.
-- **The operands' order** (complex-order-run; C leaves it open, ci keeps gcc's -O0 order, §13.3): the left operand is read before the
-  right one is evaluated, `G * setg (z)` with G's old value. One exception is gcc's own (fold-const.cc's tree_swap_operands_p, a
-  variable last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and
-  `!=` of two complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are
-  read first. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+- **The operands' order** (complex-order-run; C leaves it open, §13.3): ci and cgo read the left operand before the right one is
+  evaluated, `G * setg (z)` with G's old value, with one exception, gcc's own (fold-const.cc's tree_swap_operands_p, a variable
+  last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and `!=` of two
+  complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are read first.
+  That is gcc's -O0 order for these forms, not for all: a unary operator before the variable (`-G + setg (5)`, `+G + setg (5)`,
+  `-(-G) + setg (5)`, which gcc folds to an operation of G itself) and a local a nested function changes (`l - set (5)`, `l / set (5)`)
+  gcc reads last, ours first; and `setg (5) / -G` has an imaginary part of +0 in gcc (its sign likely moved to the dividend: not
+  established), of -0 here. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
   operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
 - **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
   2050 as gcc's, not 2048).
@@ -2395,8 +2398,8 @@ judge test of `bin/ci judge-test`, test/c/judge/):
 Not gcc's yet: a chain of `_Complex _Float16` operations, which gcc evaluates in `_Complex float` until a conversion or an
 assignment (`h * g + h`), rounds each operation's parts to _Float16 here (complex-1); a constant product gcc
 folds within a longer chain, `1.1i * 2.2i * z`, or behind a comma's effect, `(i++, 1.1i) * 2.2i`, is computed at run time
-(complex-2). cgo's (branch cr4b-complex-1222) and c2r's own complex arithmetic (doc/core/SPEC.md §15.16's
-818-D2) prints the formulas ci had (complex-3).
+(complex-2). c2r's own complex arithmetic (doc/core/SPEC.md §15.16's 818-D2) prints the formulas ci had (complex-3); cgo's
+follows the rule above (doc/core/SPEC.md §14.15).
 
 ## 12. The memory model
 
@@ -2701,7 +2704,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 
 | construct | why out |
 |---|---|
-| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function, the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
+| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
 | inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |

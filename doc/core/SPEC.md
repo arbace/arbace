@@ -2223,7 +2223,8 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
   label not the function's own); a call of setjmp (`setjmp`, `_setjmp`,
   `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_apply*`, `__builtin_return`,
   `__builtin_va_arg_pack*`, `__builtin_setjmp`, `__builtin_longjmp`; since queue 822 alloca and a frame's or a return address
-  are not, CR4b-Q18 and Q19); an `scf.case` or `scf.default` whose parent is not its `scf.switch` (a case in a nested block); a
+  are not, CR4b-Q18 and Q19); an `scf.case` or `scf.default` whose parent is not its `scf.switch` (a case in a nested block; since
+  CR4b-Q31 only when a block between the two does not open); a
   `cf.br` whose `cf.label` stands in a C block not enclosing it that is not an `scf.if`'s branch or a plain block (a let
   scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations;
   since queue 822, CR4b-Q20 and Q21, an if's or a plain block, and a loop whose init declares nothing, is opened into the
@@ -3007,6 +3008,226 @@ pr43784, pr65401, pr89369); 20020320-1 (nil in arithmetic); builtin-constant. Ea
 
 **The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
 --record`.
+
+### 14.14 As built (cr4b-complex-1222, 2026-12-22): complex values, labels in a switch's blocks, nested functions, frame room
+
+The reasons §14.13 refused by name, largest first. The count before is §14.13's second table (the whole list, 1,632 programs): a
+complex value or its size 72 functions, a nested function 19, a VLA whose address leaves it and an object aligned past the frame
+13, an aggregate read whole 7 (5 of them complex), a case label inside a block 1 by the census (medce-1's `foo`).
+
+**What was built**, `arbace/kernel/cgo.ae`:
+
+- **Complex values** (CR4b-Q30): `cx-info` and the functions after it. Two parts a value: arithmetic, `==` and `!=`, truth,
+  conversions (real, integer, `_Bool`, between complex types), `~`, `__real__` and `__imag__` of a value and as places (a
+  local's, a member's, an element's, a pointer's), `++`, `--` and compound assignment, constants folded, in arrays, structs and
+  unions, statics, passed and returned (through ci as bytes, a variable argument too), hoisted past a goto.
+- **A switch Go's cannot say** (CR4b-Q31): `switch-jumps`. The census's `:case-in-nested-block` stays for a label inside a block
+  that does not open (`openable?`: a loop whose init declares).
+- **Nested functions** (CR4b-Q32): `nested-fn`, `nested-declare`, `fn-addr`.
+- **A VLA whose address leaves it** (CR4b-Q33): `vla-room`, `vla-exits`. **An object aligned past 16 bytes** (CR4b-Q34):
+  `frame-addr`. A VLA's size may name a file's object (`file-object`) or a `for`'s variable.
+- A stored `x = x` (an empty asm's `x` in and out) is a read, `_ = x`: 20061220-1's functions, plain now, held it as vet's
+  finding.
+
+**Wrong Go found**, each at 685f11276 too:
+
+- An element of an array a call can change, read beside that call. `table[1] * 100 + grow()` printed as it stands read the
+  element after `grow` had changed it (Go leaves that order open, and gc reads after the call), where ci reads it first; a scalar
+  static was already read into a temporary (`:gread?`), an array's element was not. `shared?` covers both, and a local a nested
+  function names. Fixture `cgo-nested.c`'s `beside` (plain at 685f11276, its line of output wrong there), fault `array-read`.
+- A file's object named by a machine function only in a VLA's size was a Go variable all the same, and the machine function read
+  its copy in crt, 0: `static-refs` counts the size's names. Fixture `cgo-frame-room.c`'s `within`, mutant `vla-names`.
+- An index written before its array, `n[q]` of a pointer: Go that does not build (pr22061-1). The index's value is scaled,
+  whichever side it stands. Fixture `cgo-frame-room.c`'s `leaves`.
+- By reading: a VLA's size naming a `for`'s own variable was refused, or took an outer object of that name; `loop-stmts` keeps the
+  loop's names in scope. Fixture `cgo-frame-room.c`'s `inner`, mutant `for-name` (the refusal; the outer name has no fixture).
+
+**Decisions CR4b-Q30 to Q34, none ruled**, each built on its recommendation:
+
+30. **CR4b-Q30, a complex value's shape in Go.** (a) `_Complex double` is `complex128` and `_Complex float` `complex64`, with Go's
+    own operators where they give C's bits and a printed function where they do not; every other complex (an integer's, a long
+    double's) a Go struct `cplx_int32 {re, im}` with a function an operation; (b) a struct for all: one rule, and none of Go's
+    `z + w`, `real(z)`, `z != 0`; (c) Go's operators throughout: not C's bits. *Recommended and taken: (a)*. Go's `+`, `-`, unary
+    `-`, `==`, `real`, `imag`, `complex` and `complex128(z)` work a part at a time (`cmd/compile/internal/ssagen/ssa.go`, read at
+    the pinned toolchain), so they are C's. Go's **`*`** is not: a `complex64` product is computed in float64 and rounded once,
+    where C's rounds each product and sum to float (`arithf` in the fixture differs in its last bits), and a `complex128`
+    product's sums may be fused on arm64. Go's **`/`** is not: `complex128div` scales the divisor and has rules of its own for
+    infinities and NaNs. `complex128_mul` and `complex128_div` are ci's formulas, each step rounded.
+    Corrected by §14.15 (CR4b-Q38): this section said that ci and gcc part only in Annex G's recovery. They parted in more: the
+    quotient's method, a real operand made complex, `++`, a constant product's rounding, the operands' order. Both have gcc's
+    bits since c-complex-1222 (doc/c/SPEC.md §11.2) and §14.15.
+31. **CR4b-Q31, a case label inside a block; a statement or declaration before the first label.** (a) A Go switch whose every
+    clause is a `goto`, beside the body, each case label a Go label; the blocks the labels stand in are opened by the rule of
+    CR4b-Q20 and Q21 and the declarations hoisted, as for a C goto. A switch Go can say stays as it was; (b) the body's blocks
+    duplicated a label: no gotos, the code multiplied; (c) left machine. *Recommended and taken: (a)*.
+32. **CR4b-Q32, GNU's nested functions.** (a) A closure in the variable of its name, declared where the definition stands (`var`
+    first when it calls itself or an `auto` declaration names it), over the parent's Go variables; its own C frame, when it has
+    one, entered by the builder's code of its unique name; the parent's frame objects reached by the parent's base. It takes the
+    thread when its outermost function does; (b) its address: ci's code address, its Native calling the package variable
+    `nestedID`, which each taking of the address sets to the closure, as ci's builder stores the static chain. *Recommended and
+    taken: (a) and (b)*. An escaping address is so no reason to refuse: called after its parent returned it is undefined in GNU C.
+    Refused by name: a goto out of one (ci's longjmp), a varargs one, one used before its definition through `auto`, two of one
+    name in a function, a `goto *` beside one.
+33. **CR4b-Q33, a VLA whose address leaves it.** (a) ci's room on the thread's C stack at ci's address: `ci.AllocaT` in the
+    function's outermost block, freed when the function returns; `ci.VlaAllocAt` after a label, since a jump may pass the
+    declaration again (20040811-1, a million times); in an inner block the stack pointer kept at the block's start and put back
+    at its end, `break` and `continue`. A `sizeof` of it is a variable set at the declaration; (b) the outermost block's alone.
+    *Recommended and taken: (a)*. Refused by name: one of an inner block in a function with a goto, one in a statement
+    expression whose value is used, one of variable elements.
+34. **CR4b-Q34, an object aligned past the frame's 16 bytes.** (a) Its room is the builder's (its size and the alignment less 16)
+    and its address rounded up where it is used, `(base+31)&^31`; (b) the rounded address in a variable. *Recommended and taken:
+    (a)*, the builder's own node.
+
+**The fixtures** (each in `cgo-sample`, its faults in `cgo-controls`), plain functions at 685f11276 and after, each run ci's
+unless said:
+
+| fixture | before | after | faults |
+|---|---|---|---|
+| `cgo-complex.c` | 2 / 27 | 27 / 27 | `cx-go-mul`, `cx-part`, `cx-div-int`, `cx-truth` |
+| `cgo-case-block.c` | 2 / 7 | 7 / 7 | `case-default` |
+| `cgo-nested.c` | 4 / 11, the run wrong (`beside`) | 11 / 11 | `nested-stale`, `array-read` |
+| `cgo-frame-room.c` | 4 / 10, the run wrong (`inner`, `within`) | 9 / 10 (`within` by name) | `vla-room`, `vla-exit`, `align-up` |
+
+**Mutants of the raiser** (each once, over its fixture). Refused by the run, whose output differs from ci's: `incdec-minus` (`--`
+adds), `conj-both` (`~` negates both parts), `div-abs` (the integer division's formula), `break-inner` (a loop's `break` taken for
+the switch's), `nested-base` (a nested function reaches its parent's frame by its own base), `captured-none` (a captured local not
+read before the call), `align-range` (the room of an aligned object given out again), `vla-names`, `vla-again` (a VLA passed again
+never freed), `continue-kept` (nor at a `continue`). By Go's compiler: `nested-thread` (the thread not passed). By a function
+left machine: `dead-case` (a label in a dead `if`), `for-name`. Four of them passed the first fixtures (`div-abs`, `dead-case`,
+`nested-thread`, `align-range`) and `vla-again` the first of its own; the fixtures were made to see them.
+
+**On the corpus.** The whole list was not run (Owed). 55 of gcc.c-torture/execute's programs with a complex value, a nested
+function, a VLA or an alignment, raised, built and run while this was built: 137 of their 153 functions plain, every Go run ci's
+or the program's own verdict. 22 of them were raised after the last VLA rules, the other 33 before. The functions left, by name:
+a goto out of a nested function 4 (920501-7, nestfunc-5, nestfunc-6, pr24135: ci's longjmp), a computed goto beside one 3
+(920721-4, comp-goto-2, pr71494), a varargs one 1 (nest-stdar-1); an object the C frame's builder does not place (a struct of
+variable size) 3 (20040308-1, 20070919-1, align-nest); a query of no constant 2 (20041218-2, pr22061-3); an array of no length 1
+(pr22061-1), a VLA of variable elements 1 (pr22061-4), a VLA of an inner block beside a goto 1 (pr43220).
+
+**Found in `arbace/c`**, all four since cured: a postfix `z++` of a complex object had its new value; `z ?: w` of a complex was
+refused; a function named only in a VLA's size was not linked; `++` and `--` added a complex 1, so an imaginary -0 became +0.
+
+**Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record` (medce-1's
+`foo` leaves M: `:case-in-nested-block` 1 → 0); `bin/core-kernel cgo --jobs 4 --record`.
+
+### 14.15 As built (cr4b-last-1222, 2026-12-22): a nested function's address, the last constructs, complex arithmetic as gcc's
+
+What the review of §14.14's slice found, and what that slice left refused. The judge is gcc 15.2's own output here, where ci and cgo
+share a rule: a fixture `FILE.c` with a `FILE.gcc` beside it must print that from both (`cgo_gcc`, bin/lib/core/cgo), and C's fixtures
+of its complex arithmetic (test/c/judge/complex-*-run.c, doc/c/SPEC.md §11.2) check gcc's bits themselves.
+
+**A nested function's address** (CR4b-Q35), wrong in ci, in its AOT and in cgo alike: each kept one static chain a nested function,
+set when an address was taken, so an address taken in one activation and called after another had taken its own ran over the other's
+variables (`live (1, 0)`: gcc 21, both 11). gcc gives each activation a trampoline.
+
+- ci (`arbace/c/build.ae`): the chain is a hidden first argument, passed by a direct call (`chain-to`) and by the call of an address. A
+  function with nested ones whose address it takes has 32 bytes a nested function in its frame (`nested-addr`: a mark, the code
+  address, the frame's base, the chain's place among the arguments), and the address is that place's. A call of an address outside the
+  code (`FuncAt`, go/arbace/ci/prog.ae) reads the mark there and adds the chain. So two takings in one activation compare equal, two
+  activations' do not, and once the frame is gone the mark is, unless nothing has written there since (gcc's too).
+- cgo: the parent's activation makes an address for each nested function it names as a value, `mid := P.NewClosure()`, and
+  `P.SetClosure(mid, ...)` where the function's definition stands; a deferred `P.DropClosure(mid)` ends it with the activation,
+  however that ends (a `return`, a longjmp's or a goto's panic, `exit`). The addresses are no memory's (from 0x700000000000).
+
+**A goto out of a nested function** (CR4b-Q36). The parent runs its body within `exit.Run(t, body)`, a loop: a nested function's
+`goto` panics `exit.To(N)`, which Run catches when it is its own, and the body starts again with a switch to label N. `ci.Exit` is go/arbace/ci/aot.ae's.
+ci itself had the stack pointer wrong after one: it went back to where the function's entry had it, above a VLA still alive, whose
+room the next call took. The jump's buffer takes the pointer again after each VLA and `alloca` (`goto-marks`).
+
+**Structures of variable size** (CR4b-Q37): `dyn-size!` evaluates a definition's sizes where it stands, as build.ae's `elab`: the
+offset of each member after the VLA and the whole size in variables; the object in room of its own (`vla-room`), copied by its
+bytes; `sizeof` of the type, of an object and of an array of them. A VLA of VLAs has the same rule, a descriptor of its sizes
+carried by its place and by the pointers decayed from it.
+
+**A VLA in a statement expression**: the block's last value is taken into a variable before the room is given back. An inner
+block's VLA beside a goto that neither leaves nor enters the block (pr43220) is plain too.
+
+**Complex arithmetic** (CR4b-Q38), as doc/c/SPEC.md §11.2 has the rule: a real operand stays real (`cx-operand`, `cx-mixed`), so
+`z + 1.0`, `1.0 - z`, `++z` keep an imaginary -0; `NAME_mul` recovers Annex G's infinities; `NAME_div` has gcc's bits (a float's in
+float64, a wider one's by Smith's scaled method); a product or quotient of constants folded with each part rounded once (the
+checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gcc's order where it reads a variable last
+(`cx-late?`). An imaginary constant of a wider format is its decimal rounded once.
+
+**Wrong Go found**, each before this slice too:
+
+- `s += 10 * middle (i)`, `middle` a nested function that changes `s`: Go leaves open whether `s` is read before the call, and gc
+  reads it first. The call's value stands in a variable of its own when a call can change the target.
+- A call of `setjmp` in a function otherwise plain: its frame is gone when `longjmp` comes. Refused by name (`census/setjmp-names`).
+- `void *tab[] = {&&a, &&b}` and every automatic array its initializer counts was left machine, "a value of type nil": since b170aa205
+  the checker marks the counted type (`:c/counted`), and the raiser did not know the mark (`uncounted`).
+- `int v[n] = {}` of a VLA in room of its own was not cleared (by reading; `cgo-var-struct.c`'s `empty`).
+
+- A `va_list` parameter or object: `va_start` wrote the cursor alone and a plain function read it alone. Since after-tag 276 the
+  unit gives the tag of 24 bytes; the raiser refused it ("a va_list of no place"), and writes and reads its fields now.
+- A nested function that is a constructor or destructor: the start code calls it by its id, where cgo printed a panic
+  (`test/c/run/ctor-nested.c`). Its outermost function stays machine.
+
+**The review's round** (2026-12-22; four faults, the first in every earlier cgo too):
+
+- **An effect beside a constant was lost**: `(in (), 2.0) * 3.0` never called `in`, `(i++, 2) * 3` left `i`. A folded value has no
+  statements, and conversions, folds, unary operators and comparisons took the constant alone. `settled`, at the one exit of every
+  operation (`op-value`), makes such a value no constant: its statements, then a variable of it. So no rule that asks for a
+  constant can lose one, `r + (i++, 1i)` among them, whose Go did not build. A scan of the text of the 15 C lists' 2,586 files (no
+  macro expanded, no run) finds a constant after an effect in 12 places of 7 programs, one of them an operand of a fold:
+  string-opt-5's `foo + (x++, 6)`.
+  c2r had the same fault for a long double's, a complex's and a string's constant alone (`block-expr` dropped the others'); cured,
+  `test/core/kernel/c2r-effects.c`. wasmflat and the Wasm lowering (`arbace/kernel/wasmflat.ae`, `wasm.ae`) have no such value: a
+  constant there is an operation of its own, an effect another.
+- **A jump past a nested function's definition** left its closure unset. gcc makes the chain and the trampoline at the function's
+  entry: where gotos hoist the declarations (`hoist-decls`), what sets a closure stands before the body.
+- **Alignment above 16** of a VLA, an object of variable size and `__builtin_alloca_with_align`: the room is that much larger and
+  its address rounded up (`room-size`, `room-addr`), as ci's `vla-alloc`.
+- `-D + f ()` of a real `D` took `-D` for a variable gcc reads last (`cx-late?`); ci and cgo read it first now.
+- The reader took `__imag__ (T) (e)` for a compound literal: the operand of `__real__` and `__imag__` is a cast-expression, as gcc's.
+
+**Decisions CR4b-Q35 to Q38, none ruled**, each built on its recommendation:
+
+35. **CR4b-Q35, what a nested function's address is.** gcc 15.2 -O0 makes a trampoline an activation, always: two activations'
+    addresses differ, and a call after the parent returned faults. At -O1 and above a nested function that names nothing of its parent
+    has a plain address: the same in every activation, and callable after (gcc's manual: "you should be safe"). (a) An address an
+    activation, always, as -O0; (b) a plain address when it needs no chain, as -O1. *Recommended and taken: (a)*: ci's reference is
+    gcc at -O0 throughout, and one rule for all. A program that calls one after its parent returned, naming nothing of it, works
+    under gcc -O1 and not here.
+36. **CR4b-Q36, a goto out of a nested function in Go.** (a) A panic the parent's activation catches, the body run again from the
+    label: only a function so left pays; (b) ci's setjmp and longjmp: the function machine. *Recommended and taken: (a)*.
+37. **CR4b-Q37, an object of a structure of variable size.** (a) Room on the C stack with its offsets in Go variables, as ci has it;
+    (b) a Go slice of its bytes when no address leaves it: a second form for a construct this rare. *Recommended and taken: (a)*.
+38. **CR4b-Q38, where the complex functions stand.** (a) Printed in the package, only those it uses, as §14.14's; (b) in `arbace/ci`,
+    one copy, float64's and float32's alone (a struct of parts is the package's own type). *Recommended and taken: (a)*: the
+    package reads by itself.
+
+**Refused by name still**, each with its reason: `setjmp` and its kin (a Go function's frame cannot be entered again); a VLA's size
+of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
+`int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
+(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
+`goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
+a `_Float16` value, not taken up here.
+
+**Found in gcc 15.2** (ci and cgo part from it, and the fixture leaves it out): `__real__ a[i++] -= 9` adds 2 to `i` at -O0 and at
+-O2; `__real__ a[i++] = 9` adds 1. C evaluates a compound assignment's left operand once, and so do ci and cgo.
+
+**The fixtures**, each in `cgo-sample`, plain functions of all, ci's and the Go run gcc's own output (`FILE.gcc`; C's judges
+check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since it prints addresses' differences):
+
+| fixture | plain | faults, each refused by the run |
+|---|---|---|
+| `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
+| `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
+| `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
+| `cgo-effects.c` | 38 / 38 | `const-effect` |
+| `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
+| `cgo-complex.c` | 32 / 32 | §14.14's four, `cx-real` |
+| `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
+| `complex-const-run.c`, `complex-order-run.c` | 4 / 4, 17 / 17 | `cx-fold`, `cx-late` |
+| `complex-elvis-run.c`, `complex-postfix-run.c`, `complex-mixed-run.c` | 5 / 5, 9 / 9, 4 / 5 (`_Float16`) | |
+
+**Mutants**, each once: in ci, the chain's place of a nested function that returns a struct (`nested-addr`) and `goto-marks` left
+out, both refused by gcc's output; in cgo, the call's value not taken first (`s += 10 * middle (i)`), refused by the run, and
+`uncounted` left out, by a function left machine. An address never given back (`DropClosure` left out) is the fault `nested-keep`:
+`cgo-nested-live.c`'s `ended` compares successive activations' addresses.
+
+**Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
+`bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
@@ -21558,6 +21779,189 @@ amd64; the host shared with other agents' runs (load about 28 to 45).
 - **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with a code object
   the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
 - **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
+
+### 32.30 Haskell, the fourth crop: the strategy (before the code)
+
+(§32.20 on is Python's, written at the same time.) A Haskell program is compiled through the core as Scheme's and OCaml's are: its
+modules' units (§27), and the library closures it needs, become Go packages linked over hsi's machine (`go/arbace/hs`). hsi's
+trampoline, frames, blackholes, exceptions, STM, scheduler, primops and collector stay the runtime; what is compiled is the code
+between them. The evaluator (§27.9) runs closures that walk an operation tree and keep hsi's frame of slots; a compiled function
+keeps its values in Go variables and gives the machine a frame only where it waits.
+
+- **Frames.** `:frames` (§32.4): a function is split where it waits. The frame it leaves is hsi's own case frame, its environment
+  the live values and no other, its code the continuation. A frame is copied when it is captured (`control0#`, a frozen thunk), and
+  a continuation reads its frame into Go variables before anything else, so it can be entered twice.
+- **Thunks.** A `lazy.thunk` is hsi's `Thunk` over a compiled function of its free values; `lazy.force` is hsi's `Machine.Enter`:
+  the blackhole set, `<<loop>>` raised or another thread waited for, the update frame pushed (or squeezed), the update made when the
+  value returns. `:update false` and `:single true` go in the closure's code word, where hsi reads them. None of it is written again.
+- **Evaluated or not.** GHC tags a pointer to an evaluated value; here the value's own Go type says it. A force tests in line whether
+  the value is an unevaluated thunk, and when it is not goes on at once: no frame, no call of the machine.
+- **Calls.** A callee known in its module and given as many arguments as it has parameters is a call of its Go function, free values
+  and arguments its Go parameters: no closure opened, no slice made. The analysis is the walk's (`called-exactly?`); under `:frames`
+  the function it leads to is new. Such a call is a tail call, or its caller's frame has been pushed: Go's stack grows by the
+  chain of tail calls alone, which a depth and the slice's budget bound; beyond them the call goes back to the trampoline as an entry
+  and its arguments. Any other callee is hsi's own `AotApp` (`stg_ap`'s counterpart: a selector on an evaluated dictionary, exact,
+  a partial application, too many arguments).
+- **Unboxed values and tuples.** A value's representation (a binder's `REP`, an operation's `:ty`, a literal's) gives its Go type:
+  `int64`, `uint64`, `float64`, `float32`, else `any`. An unboxed tuple is so many Go variables. They are put in an interface only
+  where the machine holds them: a frame, a closure, a constructor, a returned value.
+- **Join points.** A join point nothing waits in is a Go block or loop; one with a control point inside is a Go function of its
+  parameters and the values live in it. A group of recursive ones is one function with a number for which.
+- **What stays a call.** Exceptions, masks, STM, MVars, threads, delays, weak pointers, arrays, bytes, foreign calls: hsi's primops
+  and foreign calls, each through the node hsi's own compiler makes of the STG form (MC-34). Compiled in line are the operations on
+  64-bit integers and doubles that are one Go operator.
+
+**What a program does not pay.** The evaluator reads each closure's bytes by an index (42 ms to register its 46,000 lines, CR11-H42)
+and lifts and generates each closure it enters. A compiled program reads no unit and no index: that cost is none. It still pays what
+hsi's own compiled programs pay: hsi's loader, its images, and a check of each entered closure's tree against the one compiled (MC-31).
+
+**The order of work.** (1) the walk's changes, each a commit; (2) the target and its runtime; (3) one program's own modules; (4) the
+library closures the judged programs enter; (5) the mutants; (6) the judge and the speed.
+
+**The mutants**, each to be found by a fixture: `no-update` (a thunk's value not written back), `no-blackhole` (a re-entered thunk not
+seen), `known-arity` (a known call taken with another count of arguments), `strict-lazy` (a strict case's scrutinee not evaluated),
+`catch-twice` (a handler's frame popped twice).
+
+### 32.31 Decisions (Haskell; not ruled; what is built carries the recommendation)
+
+**DECISION MC-30: what a waiting function's frame holds.** (a) the live values, in a case frame of its own (recommended); (b) hsi's
+layout, every binder in the slot hsi's compiler gave it, as hsi's AOT and the evaluator have it. (b) keeps hsi's liveness tables as they
+are and forces each value through memory and an interface. (a) needs one thing of hsi, a frame whose every slot is live, told to the
+collector with the globals its code names.
+
+**DECISION MC-31: how compiled code reaches the loader.** (a) hsi's AOT registry, as hsi's generated packages and the evaluator use
+it: hsi loads a module's image and, when a closure is first entered, puts the compiled code in its place (recommended first); (b) a
+module table of its own, no image read. (b) saves the images' load as well, and must then make what the loader makes: constructors,
+static pointers, constant applicative forms, the native `BigNat` functions. (a) is the stage that holds; (b) comes after.
+
+**DECISION MC-32: where the runtime's half lives.** It needs hsi's unexported names (a primop's node, a frame's liveness). (a) a file of
+package `hs` kept beside the target and added to the driver's copy of hsi's packages, as §27.9's driver adds one to hsi's command
+(recommended): hsi's own forms and its keys do not move; (b) in `go/arbace/hs`.
+
+**DECISION MC-33: which library closures are compiled.** (a) those the judged programs enter, listed by hsi's own record of entered
+closures (recommended); (b) all that a program can reach: 6,399 definitions of 147 modules for the essential list's programs (measured
+2026-12-22 over the pinned -O2 pack), of which most are never entered. In either a closure entered and not compiled is a fallback:
+hsi's list names it, and the judge counts the run refused, never equal (as §27.15 does).
+
+**DECISION MC-34: primops and foreign calls.** (a) the node hsi's compiler makes of the STG form, run on the operands (recommended): its
+argument orders, its result conversions and its C resolution are hsi's; (b) each primop's Go function called by name.
+
+**DECISION MC-35: a known callee in another module.** (a) through the global and its call site, as any call hsi does not know (built);
+(b) the callee's Go function called directly, its package imported. (b) needs the packages in an order: the modules' definitions form
+cycles (one of 472 definitions over 36 modules, measured 2026-12-22), so packages would follow the cycles, not the modules. *Recommended:
+(a) now*, (b) when a program's profile shows the global's cost.
+
+### 32.32 As built (Haskell)
+
+**The files.** `arbace/kernel/managedc/haskell.ae` the target; `go/arbace/hscompiled` its runtime half, one file of package `hs`
+(MC-32); `bin/lib/core/managed-haskell` the driver, `bin/core-kernel managed-compile haskell ...`. No file of `go/arbace/hs` changed.
+
+**What the walk gained** (`arbace/kernel/managedc.ae`; a target without the new keys gets the text it got before, compared byte for
+byte on Scheme's and OCaml's fixtures):
+
+- `:type-of` and `:cast`: a value has a Go type, a branch's variable and a continuation's parameters theirs, and an operation may have
+  several results (`:ret-many`): unboxed tuples.
+- `:function`, `:close`, `:enter`: a closure is a Go function of its free values, then its parameters. `known-callee` finds it at a call:
+  the closure itself, a recursive let's cell that always holds it, or a global of the module set once, given as many arguments as it has
+  parameters. A self tail call is a turn of a Go loop while the slice allows one (`:turn`).
+- `:enter-join`: a join point a control point stands in is a Go function of its parameters and of the values live in it. §32.30 said a
+  recursive group would be one function with a number for which; each is a function of its own, and one that jumps to itself loops.
+- `:op`, `:point?`, `:takes`, `:constant?`: a crop's own operations with their own rules, asked before the walk's tables.
+
+**A closure of the program** `f`: the Go function `fN(m, free..., params...)`; `fNe(m, env)`, which reads them from a slice of slots and
+drops the slice's hold on them; the machine's code of it, `fNn`, whose liveness is its slot count and whose globals are those it
+reaches ("The collector's references", below). A
+continuation has the same three, its slots the live values. What the machine enters (a thunk, an unknown call, a caught exception's
+handler) comes by `fNe`; a known call goes to `fN`.
+
+**The collector's references.** hsi's collector decides two things by the globals a closure's code names: whether a thread is blocked for
+good, and which constant applicative forms may go back to unevaluated when the heap is past its floor. Compiled code gives them with its
+entry or its frame (`MCEntry`, `MCCont`), so one missing is a wrong answer and no crash: a global `MVar` taken for dead, a global
+`IORef` at its first value again. They are read from the graph of the package's definitions, functions and package variables alike
+(`definitions`), joined to a fixpoint (`all-refs`), a top-level function counted by its own global. The first rule followed the
+functions' names only: a closure without free values is a variable `F<n>` made once, its code named by that variable's definition and by
+no function's, and the review of 2026-12-22 found its globals missing in both cases. `check-refs` then reads the finished
+declarations, without `all-refs`' sets: from each entry's code through whatever is named, as far as the next function that has an entry,
+whose references must be among this one's. A global not given is refused with its name and the way to it, and so is a package variable of
+no known definition, so another kind of variable cannot be missed in silence.
+
+**Go's stack.** `m.MCGo` lets a known call run on it when the chain is under 100 deep, the slice has budget and the machine's own
+stack is within its limit; else its slots are filled and the trampoline runs it. So preemption, stack overflow and `<<loop>>` stay hsi's.
+
+**A force** is `hs.MCVal(x)`: the value and no thunk (an indirection followed), or the thunk to enter. The first case goes on in the same
+Go function.
+
+**A primitive** is one Go operator (58 of them: `operators`), else hsi's node (MC-34). Its kind is asked of hsi's own tables
+(`MC_PRIMKINDS=1`): of the 145 that hsi calls transitions, those on raw memory give their value at once and are run so; a node taken for
+a value that transfers after all ends the run (`MCEval`). `minDouble#` and its three like are given their literal operand as a
+literal, not a slot: hsi's compiler puts it second, as GHC's code generator does, and the order decides a NaN's and a zero's result
+(`primops-double` found it).
+
+**`Char#`.** STG gives it the word's representation and its literals are ints: a case label takes its scrutinee's Go type, and it
+compares as a word (`primops-int` found it: `chr#` of a negative number is above every character). An operator on literals alone puts
+one in a variable: Go refuses a constant expression that overflows (`haskell_managed` found it). A constant that
+is a case's scrutinee stays one in the case's sides, for the closures made there write it again rather than hold it (a string literal
+bound by a case was refused, "no value for", until the review found it).
+
+**Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
+module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
+
+**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half a line for each compiled one
+installed (`MC_INSTALLED`). A run whose counts differ is judged `refused fallback`, whatever it printed.
+
+**The refusals** (`test/core/kernel/managed-refused.edn`, `:haskell`): six units, one a message. An operation that names its
+primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
+
+**The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
+`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed` and `haskell_globals` against hsi's interpreter; then a fault in the
+compiler, in the program's own modules, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `no-update` | a thunk's value is not written back | `runtime-laziness`: "shared" traced twice |
+| `no-blackhole` | the thunk being entered is not marked | `Deadlock`: no `<<loop>>` |
+| `known-arity` | a known callee called with another count of arguments | `haskell_managed`: a call with too few arguments, one with too many |
+| `strict-lazy` | a strict case goes on without its scrutinee's value | `haskell_managed`: a thunk in a strict case |
+| `catch-twice` | the frame under a returning `catch#` is popped with it | `haskell_managed`: a print waiting under a `catch#` |
+| `name-refs` | the collector's references by the functions' names alone | `haskell_globals`: refused by `check-refs`, at the build |
+| `lose-refs` | the same, unchecked | `haskell_globals`: the thread "blocked indefinitely", the `IORef` 0 |
+| `lose-const` | a case's constant scrutinee no longer one | `haskell_managed`: refused, "no value for" |
+
+`haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
+that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
+collection's floor at 1 MB (`HSI_CAF_FLOOR_MB`, 1024 by default). Under `lose-refs` the `IORef` reads 0 at that floor and 5 at the
+default one, so it is the collection that lost it (2026-12-22, 14:20 UTC).
+
+Two of these were at first found by nothing or by a wrong reason: no program's own module had a strict case of a thunk outside tail
+position, and `known-arity` made Go that did not build, which the harness took for a find because an earlier run's files were still there.
+The fixture is the answer to the first; a fixture's outputs are now removed before its build.
+
+**The judge** (2026-12-22, 12:15 to 12:35 UTC, amd64, load 26 to 32; `managed-compile haskell judge`): the 50 samples and synthetic
+programs of the essential list, each its own executable, **50 equal to their records, 8,465 closures entered and every one compiled**;
+22.6 s for all the runs, hsi's interpreter 23.5 s (most is start-up; the two were not run at one time). The library: 2,005 closures of
+94 modules, one build for all. Before the last fixes (10:36 UTC) the compiler was asked for all 3,100 closures of 213 modules that 57
+programs of the packs enter: none refused, 46 s, 1.3 GB.
+
+**The speed** (12:37 to 12:41 UTC, load 25 to 32; the least user and system seconds of three rounds in turn; hsi's own AOT over the same
+closures and driver, without a profile):
+
+| program | hsi's interpreter | hsi's AOT | compiled | against the interpreter | against hsi's AOT |
+|---|---|---|---|---|---|
+| `samples/Nfib` | 7.69 | 5.10 | **4.79** | 1.61x | 1.06x |
+| `synthetic/runtime-deep` | 15.59 | 23.13 | **4.13** | 3.8x | 5.6x |
+| `samples/StmBlock` | 2.27 | 1.62 | **1.40** | 1.62x | 1.16x |
+| `samples/Hello` (start-up) | 0.11 | 0.13 | 0.11 | | |
+
+The evaluator was not run again: §27.15 has it at 1.01x hsi's interpreter on Nfib. Hello starts as hsi's bare driver does, so the
+evaluator's fixed cost (42 ms for the index, CR11-H42) is not there, and a program's packages add nothing seen at 10 ms.
+
+**What bounds it.** Nfib is an -O0 program: each arithmetic step goes through a dictionary (`AotCallG`) and makes thunks, so most of its
+time is hsi's machine and Go's allocator. A known call into another module still goes through the global: the next step for the speed.
+
+**Not built**: a program that needs no loader or image (MC-31 (b)); library closures no listed program enters (a new program's are
+added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
+worktree); arm64, not run.
+
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
