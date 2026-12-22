@@ -25,6 +25,11 @@ static struct { int __anon_0; struct { int b; }; } an = {4, {5}};
 static int f_n(void) { return 7; }
 static int fs(void) { static int n = 1; int STR_3 = n++; return STR_3; }
 static int fs_n(void) { return 8; }
+/* parts of made names that join alike: a's __b__c and a__b's __c, f_a's b and f_a_b's; two `n` of one function */
+struct a { struct { unsigned q : 3; } __b__c; struct { unsigned q : 5; } _r_; };
+struct a__b { struct { unsigned q : 4; } __c; };
+static int h(void) { static int a_b = 1; a_b++; { static int n = 5; n++; a_b += n; } { static int n = 7; n--; a_b += n; } return a_b; }
+static int h_a(void) { static int b = 10; b++; return b; }
 int main(void)
 {
   struct S s = {1, 2, 3, 4}; s.x += 2; s.set_x++; s._bf0++; s._pad0--; printf("%d %d %d %d\n", s.x, s.set_x, s._bf0, s._pad0);
@@ -35,5 +40,7 @@ int main(void)
   v4 a = {1, 2, 3, 4}, b = a + a; struct VecI32x4 w = {9}; printf("%d %d %d\n", b[2], vec_i32x4_add(1), w.a);
   printf("%d %d %d %d\n", anon_.q, an.__anon_0, an.b, lb(1));
   printf("%d %d %d %d\n", fs(), fs(), f_n(), fs_n());
+  struct a x = {{6}, {30}}; struct a__b y = {{14}}; x.__b__c.q++; x._r_.q++; y.__c.q++;
+  printf("%d %d %d %d %d %d\n", x.__b__c.q, x._r_.q, y.__c.q, h(), h_a(), h());
   return 0;
 }

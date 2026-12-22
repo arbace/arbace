@@ -3688,7 +3688,7 @@ no hoisting into statements as Go needs.
   type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct c2r_Vec_T { v: [T; L] }` (`c2r_Vec_i32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
   align_of == N && offset_of!(VecT, v) == 0`; a vector is a Rust value, passed, returned, copied and held in structs, unions
-  and statics as one. Each operator is a safe helper printed once a program, `fn c2r_vec_i32x4_add(c2r_a: c2r_Vec_i32x4, ..)
+  and statics as one. Each operator is a safe helper printed once a program, `fn c2r_vec_i32x4__add(c2r_a: c2r_Vec_i32x4, ..)
   -> c2r_Vec_i32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
   `wrapping_*` (ci computes them in the promoted type and truncates: the same bits); `/` and `%` `c2r_rt`'s `sdiv`, `srem`,
   `udiv`, `urem` on the promoted lanes (`c2r_rt::sdiv_i32(a.v[i] as i32, b.v[i] as i32) as i8`: SIGFPE on a zero divisor
@@ -6240,10 +6240,12 @@ hold for the whole text:
    local of one name `c2r_l_NAME_N`. `part-name`, a C name inside a made one, is one-to-one by itself (the labels `x$` and
    `c2r_u_x_24_` were both `'go_c2r_u_x_24_`, of which rustc only warns).
 2. *A name c2r makes is in the prefix `c2r_`*, which no C name is printed with but as above. A declared one is made by one function,
-   `own-name`, c2r_KIND_PARTS: the string statics `c2r_str_N`, the accessors `c2r_get_S_f` and `c2r_set_S_f`, the vector helpers
-   `c2r_vec_..`, the types `c2r_Vec_T` and `c2r_Cplx_T`, a block static's and a captured object's `c2r_static_F_NAME`, the fields
+   `own-name`, c2r_KIND_PART__PART: the string statics `c2r_str_N`, the accessors `c2r_get_S__f` and `c2r_set_S__f`, the vector helpers
+   `c2r_vec_T__OP`, the types `c2r_Vec_T` and `c2r_Cplx_T`, a block static's and a captured object's `c2r_static_F__NAME`, the fields
    `c2r_bf_N` and `c2r_pad_N`, a record without its C name `c2r_tag_..` (untagged; a second one of a tag; `struct i32`, a type the
-   text writes); two made alike take `_`, compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
+   text writes). Each part goes through `part-name` in own-name itself, and one that begins or ends with `_` or holds `__`, the
+   separator, has its length before it (`4q__bf0`), so a made name is one-to-one of its parts, whatever the order a unit meets them in;
+   where the parts are one (two block statics `n` of one function) the second takes `2x`. Names are compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
 
 What is not a declared name of the text, and why it meets none of C's: labels are a namespace of their own, C's `'go_NAME`, c2r's
 `'l1`, `'c2`, `'d`; the dispatch tier's own states are keywords where C's labels are strings (`$1` was both, and a state never
@@ -6253,8 +6255,8 @@ rust-name prints it; the shims' symbols `c2r_stmt_U_..`, `c2r_asm_U_..`, `c2r_im
 path's hash, and gcc or the linker refuses a second definition; a weak function's body is the symbol `NAME.c2r_weak`; section names are C's
 own; the TU's module `tu` shares its namespace with the tags alone, and `struct tu` is c2r_tag_tu.
 
-`stray-name` holds the class: each name a text declares (item, parameter, `let`, member, label) is in the prefix or is a C name of the
-unit's, else the program is refused c2r-shape, `(names)`. rustc's run in the judge denies `unused_labels` and
+`stray-name` holds the class: each name a text declares (item, parameter, `let`, member, label) is `[A-Za-z0-9_]+`, bare, and in the prefix or
+a C name of the unit's, else the program is refused c2r-shape, `(names)`. rustc's run in the judge denies `unused_labels` and
 `unreachable_patterns` and refuses the warning of a label shadowed, which is no lint.
 
 A symbol of another object is printed under its Rust name with `#[link_name = "NAME"]` where the two differ, an external
@@ -6268,7 +6270,7 @@ images of images, with prefixes, suffixes and C23's characters): no two of one i
 printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-names-own.c, c2r-names-chars.c, c2r-tu-names.c, cgo-c-names.c,
 c2r-names-labels.c;
 controls `names-suffix` (the old map, in both raisers), `names-own` (the prefix left out: stray-name), `part-prefix`, `own-label`,
-`own-suffix`, `names-extern`, `names-export`.
+`own-suffix`, `part-raw` (a raw `$`), `names-extern`, `names-export`.
 
 ### 15.25 What did not build, link or answer (c2r-left-1222)
 

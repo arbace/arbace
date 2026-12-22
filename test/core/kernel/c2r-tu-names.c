@@ -12,4 +12,5 @@ extern int None_(int);
 int read_it(int *p) { int k; *p = (k = c2r_t1++) + None(2) + None_(2); return k; }
 __attribute__((weak)) int hook(int x) { return x + 1; }
 int __c2r_weak_hook(int x) { return x + 2; }
-int hooked(int x) { return hook(x) * 10; }
+__attribute__((weak)) int h$(int x) { return x + 5; }
+int hooked(int x) { return hook(x) * 10 + h$(0); }

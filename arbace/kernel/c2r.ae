@@ -39,7 +39,7 @@
       values, initialized by member in order, the rest zero;
     - bit-fields (§15.3, KDS §4.1): each run of them (their bytes, merged where they overlap or touch) a `c2r_bf_N: [u8; N]` at
       the checker's byte offset, `c2r_pad_N: [u8; N]` for the gaps and to the size, #[repr(C, align(A))] where the declared
-      types align the struct beyond its fields; a field read `c2r_get_S_f(x.c2r_bf_N)` and written `x.c2r_bf_N = c2r_set_S_f(x.c2r_bf_N, v)`,
+      types align the struct beyond its fields; a field read `c2r_get_S__f(x.c2r_bf_N)` and written `x.c2r_bf_N = c2r_set_S__f(x.c2r_bf_N, v)`,
       pure accessors on the run's bytes by value (little-endian, masked, a signed field sign-extended; no reference), an
       assignment's or update's value the field read back; a constant initializer packed at translation, another through the
       setters; gcc's N-bit fields under CR4b's usage rule (cgo's nbit-uses!), a union's bit-field not yet;
@@ -275,10 +275,9 @@
       false)))
 
 (defn- anon-parent
-  "The record holding record k as a member: [KEY SUFFIX], an anonymous member's its name (anon-names: `__anon_0`), a named
-  member's `__` and its name (`struct {..} pos;` in dev: `dev__pos`, 817), or nil."
+  "The record holding record k as a member: [KEY MEMBER], or nil."
   [k]
-  (some (fn [[k0 rec]] (some (fn [m] (when (= k (first (rec-of (ct (:t m))))) [k0 (if (:anon m) (:name m) (str "__" (:name m)))]))
+  (some (fn [[k0 rec]] (some (fn [m] (when (= k (first (rec-of (ct (:t m))))) [k0 m]))
                              (:members rec)))
         (sort-by key (:recs *p*))))
 
@@ -307,19 +306,20 @@
        "}" (pr-str (mapv #(get rec %) [:packed :align :max-align :min-align]))))
 
 (defn- struct-base
-  "A record's name before Rust's spelling, from the C definition alone, the same in every unit that defines it (816's review,
-  L6; K3-S1's TUs share their headers' types): its tag; else the typedef naming it (`typedef struct {..} T` is T); else a
-  member's type its container's name and field (`outer__anon_0`, nested `outer__anon_0__anon_1`, a named member's
-  `dev__pos`); else (an untagged record no typedef or member holds: `struct {..} x;`, a cast's) anon_ and 8 hex digits of its
-  content's hash (rec-sig), never the checker's key, which counts the records the unit read before."
+  "What a record is named by, from the C definition alone, the same in every unit that defines it (816's review, L6; K3-S1's TUs
+  share their headers' types), [KIND PARTS] for own-name: [\"tag\" [TAG]]; else [\"type\" [T]], the typedef naming it
+  (`typedef struct {..} T`); else a member's type its container's parts and the member's name, an anonymous one's number
+  (`struct {..} pos;` in dev: c2r_tag_dev__pos); else (an untagged record no typedef or member holds: `struct {..} x;`, a cast's)
+  [\"anon\" [H]], 8 hex digits of its content's hash (rec-sig), never the checker's key, which counts the records the unit read before."
   [k rec]
-  (or (some-> (:tag rec) str)
-      ;; C2R_FAULT tu-key-name: the checker's key's name (anonK), as before L6
-      (when (fault? "tu-key-name") (str "anon" k))
-      (get (:tdnames *p*) k)
-      (when-let [[k0 f] (anon-parent k)]
-        (str (or (some-> (get @(:snames *p*) k0) str (str/replace #"^r#" "")) (struct-base k0 (get (:recs *p*) k0))) f))
-      (str "anon_" (subs (sha256-hex (rec-sig rec)) 0 8))))
+  (or (when-let [t (:tag rec)] ["tag" [(str t)]])
+      ;; C2R_FAULT tu-key-name: the checker's key's name, as before L6
+      (when (fault? "tu-key-name") ["anon" [(str "k" k)]])
+      (when-let [t (get (:tdnames *p*) k)] ["type" [(str t)]])
+      (when-let [[k0 m] (anon-parent k)]
+        (let [[kind ps] (struct-base k0 (get (:recs *p*) k0))]
+          [kind (conj ps (if (:anon m) (Long/parseLong (subs (:name m) 7)) (str (:name m))))]))
+      ["anon" [(subs (sha256-hex (rec-sig rec)) 0 8)]]))
 
 (defn- c-sig
   "Record k's C content, independent of every name c2r gives (K3-S1's names judge): a tag, else its kind and members, a
@@ -350,11 +350,11 @@
                                ;; the types the text writes bare: a tag of one's name (`struct u8`) would be every u8's
                                (when-not (fault? "names-own") bare-types)
                                (when-not (:tag rec) (for [[k2 r2] (:recs *p*) :when (and (not= k2 k) (:tag r2))] (rust-name (str (:tag r2))))))))
-            base (struct-base k rec) y (rust-name base)
+            [kind ps] (struct-base k rec) y (when-not (next ps) (rust-name (first ps)))
             ;; its tag or its typedef's name, C's; one c2r makes (an untagged record's, a second record of a tag) its own
             nm (if (and (not (fault? "tu-key-name")) (or (:tag rec) (get (:tdnames *p*) k)) (not (contains? taken (bare y))))
                  y
-                 (own-name "tag" [(str/replace base #"^c2r_tag_" "")] (vals @(:snames *p*))))]
+                 (own-name kind ps (vals @(:snames *p*))))]
         (swap! (:snames *p*) assoc k nm)
         nm)))
 
@@ -687,20 +687,21 @@
   (get-in @(:sbits *p*) [k nm]))
 
 (defn- acc-name
-  "A bit-field accessor's name: c2r_get_S_f, c2r_set_S_f, one an accessor (c2r_get_S_T_f is S_T's f or S's T_f: the second takes `_`)."
+  "A bit-field accessor's name: c2r_get_S__f, c2r_set_S__f, one an accessor."
   [sname f w]
   (let [k [(str sname) (str f) w]]
     (or (get @(:accs *p*) k)
-        (let [y (own-name w [sname (part-name f)] (vals @(:accs *p*)))] (swap! (:accs *p*) assoc k y) y))))
+        (let [y (own-name w [(symbol (str sname)) (str f)] (vals @(:accs *p*)))] (swap! (:accs *p*) assoc k y) y))))
 
 (defn- stray-name
-  "The first name FORMS declare (an item, a parameter, a `let`, a member, a label) that is neither in c2r's own prefix nor a C name of
+  "The first name FORMS declare (an item, a parameter, a `let`, a member, a label) that is no name of Rust's (a part of it raw: `h$`), or neither in c2r's own prefix nor a C name of
   the unit's (NAMES, bare): one c2r made outside own-name, which C could write too; else nil. rust-name being one-to-one, two
   declared names of one spelling are then one C name, never C's and c2r's. A label is C's 'go_NAME or one of c2r's own shapes."
   [forms names]
-  (let [ok? (fn [s] (let [b (bare s)] (or (str/starts-with? b "c2r_") (str/starts-with? b "_c2r_") (contains? names b) (contains? #{"_" "main"} b))))
+  (let [ok? (fn [s] (let [b (bare s)] (and (re-matches #"[A-Za-z0-9_]+" b)
+                                          (or (str/starts-with? b "c2r_") (str/starts-with? b "_c2r_") (contains? names b) (contains? #{"_" "main"} b)))))
         bound (fn [p] (let [p (if (and (seq? p) (= :has (first p))) (second p) p)] (if (and (seq? p) (= 'mut (first p))) (second p) p)))
-        lab? (fn [l] (boolean (re-matches #"go_.*|[a-z][0-9]+|d" (str l))))]
+        lab? (fn [l] (boolean (re-matches #"go_[A-Za-z0-9_]*|[a-z][0-9]+|d" (str l))))]
     (first
      (for [f forms :when (seq? f)
            x (tree-seq coll? seq f) :when (and (seq? x) (seq x))
@@ -741,8 +742,8 @@
     (fault? "acc-names") (walk/postwalk-replace {'c2r_b 'b 'c2r_v 'v 'c2r_c 'c 'c2r_w 'w})))
 
 (defn- bit-accessors*
-  "A bit-field's pure accessors (§15.3, KDS §4.1): `c2r_get_S_f(c2r_b: [u8; N]) -> T`, its bits gathered from the run's bytes
-  (little-endian), shifted, masked and, signed, sign-extended; `c2r_set_S_f(c2r_b: [u8; N], v: T) -> [u8; N]`, the run with the low
+  "A bit-field's pure accessors (§15.3, KDS §4.1): `c2r_get_S__f(c2r_b: [u8; N]) -> T`, its bits gathered from the run's bytes
+  (little-endian), shifted, masked and, signed, sign-extended; `c2r_set_S__f(c2r_b: [u8; N], v: T) -> [u8; N]`, the run with the low
   bits of v put in place and every other bit kept. No reference: the run is passed and returned by value. The parameters and
   locals named c2r_b, c2r_v, c2r_c and c2r_w, names no C program's can be (rust-name's c2r_c_): item 481's last commit (main's
   re-check, finding 5: `static _Bool b;` beside a bit-field, rustc's E0530 on b, v, c and w). C2R_FAULT acc-names: b, v, c
@@ -777,8 +778,8 @@
              ['c2r_c]))]))
 
 (defn- unit-accessors
-  "A bit-field's accessors a volatile access uses (SPEC §12.11), pure too: `c2r_vget_S_f(c2r_w: U) -> T` of the unit read once, and
-  `c2r_vset_S_f(c2r_v: T, w: U) -> U` the unit with v's low bits in place, v first: C reads the unit after the value (6.5.17.2p3)."
+  "A bit-field's accessors a volatile access uses (SPEC §12.11), pure too: `c2r_vget_S__f(c2r_w: U) -> T` of the unit read once, and
+  `c2r_vset_S__f(c2r_v: T, w: U) -> U` the unit with v's low bits in place, v first: C reads the unit after the value (6.5.17.2p3)."
   [sname f {:keys [bits r signed unit]}]
   (let [{:keys [w pos u]} unit wb (* 8 (long w)) bits (long bits) pos (long pos)
         iu (get '{u8 i8 u16 i16 u32 i32 u64 i64} u)
@@ -1762,7 +1763,7 @@
 (defn- bare "A Rust name's text without r#." [s] (str/replace (str s) #"^r#" ""))
 
 (defn- part-name
-  "A C name as a part of a name c2r makes (c2r_static_FUNCTION_NAME, c2r_get_S_NAME, 'go_LABEL, c2r_stmt_U_FUNCTION_N), one-to-one by itself, as
+  "A C name as a part of a name c2r makes (c2r_static_FUNCTION__NAME, c2r_get_S__NAME, 'go_LABEL, c2r_stmt_U_FUNCTION_N), one-to-one by itself, as
   rust-name: itself, ascii-name's, or c2r_c_NAME in c2r's own prefix (the labels `x$` and `c2r_u_x_24_` were both 'go_c2r_u_x_24_,
   and rustc only warns of a label shadowed). C2R_FAULT part-prefix: without the prefix's rule."
   [n]
@@ -1772,15 +1773,29 @@
           (and (re-find #"^_?c2r_" n) (not (fault? "part-prefix"))) (str "c2r_c_" n)
           :else n)))
 
+(defn- made-part
+  "A part of a made name as own-name writes it, one-to-one: a C name (a string) by part-name, a Rust name (a symbol: a record's)
+  bare, a number itself; one that begins or ends with `_` or holds `__`, own-name's separator, with its length before it, `NNq_PART`
+  (no C name begins with a digit). C2R_FAULT part-raw: the C name as it is."
+  [p]
+  (let [s (cond (number? p) (str p) (symbol? p) (bare p) (fault? "part-raw") (str p) :else (part-name p))]
+    (if (or (fault? "part-raw") (not (re-find #"^_|_$|__" s))) s (str (count s) "q_" s))))
+
 (defn- own-name
   "The one maker of a name of c2r's own that a declaration takes (a string's static, an accessor, a helper, a vector's type, a block
-  static, an untagged record, a bit-field's run): c2r_KIND_PARTS, in the prefix no C name is printed with but as c2r_c_NAME, c2r_u_NAME
-  or c2r_l_NAME (so KIND is none of c, u, l); `_` added until none of TAKEN, the names made in its scope, compared bare.
-  (fresh!'s temporaries are of the prefix too, a letter and a number.) C2R_FAULT names-own: no prefix."
+  static, a weak function's body, an untagged record, a bit-field's run): c2r_KIND_PART__PART, in the prefix no C name is printed with
+  but as c2r_c_NAME, c2r_u_NAME or c2r_l_NAME (so KIND is none of c, u, l). Of the parts alone (made-part), whatever the unit's
+  order; a record's own made name among them is its kind and parts. Where the parts are one (two block statics `n` of a function) the
+  second takes one more, `2x`: none of TAKEN. (fresh!'s temporaries are of the prefix too, a letter and a number.)
+  C2R_FAULT names-own: no prefix."
   [kind parts taken]
-  (let [taken (set (map bare taken))]
-    (loop [b (str (if (fault? "names-own") "" "c2r_") kind "_" (str/join "_" (map bare parts)))]
-      (if (contains? taken b) (recur (str b "_")) (symbol b)))))
+  (let [taken (set (map bare taken)) made (:made *p*)
+        ps (vec (mapcat #(or (when (and made (symbol? %)) (get @made (str %))) [(made-part %)]) parts))
+        mk (fn [ps] (str (if (fault? "names-own") "" "c2r_") kind "_" (str/join "__" ps)))
+        ps (loop [i 2 c ps] (if (contains? taken (mk c)) (recur (inc i) (conj ps (str i "x"))) c))
+        nm (mk ps)]
+    (when made (swap! made assoc nm (into [kind] ps)))
+    (symbol nm)))
 
 (defn- ext-name "The Rust name of the C symbol NM another object defines (extern-forms: a #[link_name] where it is another)." [nm]
   (if (fault? "names-extern") (symbol nm) (rust-name nm)))
@@ -5598,7 +5613,7 @@
   [shape object ga]
   (boolean (and object (weak-printed? shape ga) (not (fault? "weak-own")) (not (fault? "attr-weak-nomangle")))))
 
-(defn- weak-item "The Rust name of a weak-own? function's body." [nm] (symbol (str "c2r_weak_" nm)))
+(defn- weak-item "The Rust name of a weak-own? function's body." [nm] (own-name "weak" [(str nm)] nil))
 
 (defn- symbol-attr
   "queue 831's fix round (H1): the attribute naming an external definition's symbol: #[unsafe(no_mangle)], or for a weak one
@@ -6606,7 +6621,7 @@
         fcaps (let [used (atom #{})]
                 (into {} (for [[top caps] (sort-by key (:fcaps nf))]
                            [top (into {} (for [[v {:keys [owner name] :as cp}] (sort-by (comp str key) caps)]
-                                           (let [y (own-name "static" [(get rname owner owner) (part-name name)] @used)]
+                                           (let [y (own-name "static" [(str owner) (str name)] @used)]
                                              (swap! used conj (str y))
                                              [v (assoc cp :sym y)])))])))
         ;; a nested function's name another's (864-D5 as the user ruled it, 2026-12-21), a map name -> :lib or :name: a
@@ -6641,14 +6656,14 @@
                           [(second f) [:escape (str "a variable length array of " (second f) " returned by it: used after the function returns it reads a dead frame (undefined in C)")]]
                           [f [:escape (str "an alloca block of " f (if (= k :return) " returned by it" " stored outside its locals")
                                            ": used after the function returns it reads a dead frame (undefined in C)")]])))
-        ;; every block-scope static's name, before any function is translated (777's M4): c2r_static_FUNCTION_NAME
+        ;; every block-scope static's name, before any function is translated (777's M4): c2r_static_FUNCTION__NAME
         bsnames (let [used (atom (set (for [[_ caps] fcaps [_ c] caps] (str (:sym c)))))]
                   (into {} (for [t tus [o ps] (#'census/walk t)
                                  :let [a (attrs o)]
                                  :when (and (= "place.local" (oname o)) (get-in a [:c.res :m :static]) (not (extern-obj? (:c.res a))))
                                  :let [f (some-> (last (filter #(= "unit.defn" (oname %)) ps)) attrs (get-in [:c.sub [1] :name]))
                                        nm (or (:c.name a) (:name (:c.res a)))
-                                       y (own-name "static" [(get rname f f) (part-name nm)] @used)]]
+                                       y (own-name "static" [(str f) (str nm)] @used)]]
                              (do (swap! used conj (str y)) [(first (results o)) y]))))
         ;; every C name of the unit's as printed, bare: a declared name outside c2r's prefix is one of them (stray-name)
         cnames (set (concat (map bare (vals rname))
@@ -6673,7 +6688,7 @@
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
@@ -6880,7 +6895,7 @@
             ;; the names the text declares: c2r's own in its prefix, any other C's (stray-name)
             why (if-let [n (stray-name (concat (when (vector? tforms) tforms) aforms strforms (when (vector? sforms) sforms) bforms
                                                (for [[_ r] printed] (apply list 'rs/fn (:fname r) (:ps r) (:tail r)))) cnames)]
-                  (assoc why "(names)" ["c2r-shape" (str "the name " n ", made by c2r outside its own prefix")]) why)
+                  (assoc why "(names)" ["c2r-shape" (str "the name " n ", made by c2r outside its own prefix or no name of Rust's")]) why)
             ;; (K3-S7: a unit of data alone, a table's, in the TU shape has its objects)
             ok (and (or (seq fns) (and shape (seq ext-vars) (not (fault? "data-unit")))) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted

@@ -4,7 +4,7 @@
 /* c2r-mutant: volatile-bytes */
 /* c2r-text: core::ptr::read_volatile( */
 /* c2r-text: core::ptr::write_volatile( */
-/* c2r-text: c2r_vget_S_ready(core::ptr::read_volatile( */
+/* c2r-text: c2r_vget_S__ready(core::ptr::read_volatile( */
 /* c2r-text: core::ptr::write_volatile(c2r_p */
 /* c2r-no-text: S_set_ready(core::ptr::read_volatile( */
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
