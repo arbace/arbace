@@ -990,6 +990,47 @@
                 rec (ceil-half (* 1.1 rec)))]
     {:gib g :declared decl :recorded rec :under under}))
 
+;; ---- the memory budget (the user's ruling of 2026-12-15; doc/GATE-SURVEY.md, "As built: the memory floor")
+
+(defn mem-budget
+  "the gate's memory budget in GiB, GATE_MEM_BUDGET_GIB (bin/gate exports it from bin/lib/mem-floor.bash's floor, never from
+  the live MemTotal), or nil when unset or not a number (the planner called alone: no refusal)"
+  []
+  (when-let [b (System/getenv "GATE_MEM_BUDGET_GIB")]
+    (try (let [x (Double/parseDouble (str/trim b))] (when (pos? x) x)) (catch Throwable _ nil))))
+
+(def ^:private may-run
+  "the decisions under which a step may run in this gate (a refusal's subject); skip, covered, night, absent, none do not"
+  #{"run" "after" "build" "always"})
+
+(defn over-budget
+  "the decided steps that may run and declare more :mem-gib than BUDGET (GiB): a step no host of the floor can hold,
+  refused at plan time (ruling 2 of 2026-12-15) rather than started and killed hours into a run. [{:name :decision :gib}]"
+  [decided budget]
+  (when budget
+    (vec (for [{:keys [name decision step]} decided
+               :let [g (:mem-gib step)]
+               :when (and (may-run decision) (number? g) (> (double g) (double budget)))]
+           {:name name :decision decision :gib g}))))
+
+(declare gib-text)
+
+(defn budget-check
+  "every step of ROOT's table (GATE_STEPS's) and every part (with GATE_ALL_PARTS=1 the clean-only ones too), as a clean run
+  plans them (each one run), against the budget (GATE_MEM_BUDGET_GIB): the declarations a clean run's plan would refuse,
+  and a parted step's own figure beside its parts'. Prints each over the budget, exit 1; none: one line, exit 0; no
+  budget: exit 2. Reads the table alone (no stage 0's plan, no store)"
+  [root]
+  (let [budget (or (mem-budget) (do (println "gate plan budget-check: GATE_MEM_BUDGET_GIB is not set") (System/exit 2)))
+        {:keys [steps]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))
+        whole (for [s steps :when (:parts s)] {:name (str (:name s) " (the step's own, its parts beside)") :decision "run" :step s})
+        each (for [s (expand-parts steps)] {:name (str (:name s)) :decision "run" :step s})
+        over (over-budget (concat each whole) budget)]
+    (doseq [{:keys [name gib]} over]
+      (println (str "   REFUSED  " name ": declares :mem-gib " (gib-text gib) " GiB, over the budget of " (gib-text budget) " GiB")))
+    (println (str "gate plan budget-check: " (count each) " steps and parts, " (count over) " over the budget of " (gib-text budget) " GiB"))
+    (System/exit (if (seq over) 1 0))))
+
 (defn- gib-text [x]
   (when x (let [r (Math/round (* 10.0 (double x)))] (if (zero? (mod r 10)) (str (quot r 10)) (str (/ r 10.0))))))
 
@@ -1221,6 +1262,18 @@
                                                                  (:name x)))))
                                   (assoc d :decision "none" :why "not needed: no step that runs needs it"))
                          d)))]
+    ;; the memory budget (the user's ruling of 2026-12-15): a step that may run and declares more than the budget is refused
+    ;; here, at plan time, before anything runs (no plan.tsv: bin/gate fails with this plan's output)
+    (let [budget (mem-budget)
+          over (over-budget decided budget)]
+      (when (seq over)
+        (println (str "gate plan: REFUSED: " (count over) " step(s) declare more memory than the budget, "
+                      (gib-text budget) " GiB (GATE_MEM_BUDGET_GIB; by default bin/lib/mem-floor.bash's floor less 4, the most"
+                      " the host guarantees a run):"))
+        (doseq [{:keys [name decision gib]} over]
+          (println (str "   REFUSED  " name ": declares :mem-gib " (gib-text gib) " GiB (test/gate/steps.edn), over the budget of "
+                        (gib-text budget) " GiB (decision " decision "); declare its measured peak plus a margin, or split it")))
+        (System/exit 1)))
     (spit (str logs "/plan.tsv")
           (apply str
                  (for [{:keys [step name decision key why budget kind admit]} decided
@@ -1345,5 +1398,6 @@
                    (boolean (some #{"--weekly"} more))))
     "rotation-status" (let [[_ root store & more] args] (rotation-status root store more))
     "why" (let [[_ root logs store nm] args] (why root logs store nm))
-    (do (println "usage: gate.plan plan ROOT LOGS STORE MODE [--rerun] [--night N|--rotation subset] [--weekly] | why ROOT LOGS STORE NAME | rotation-status ROOT STORE")
+    "budget-check" (budget-check (second args))
+    (do (println "usage: gate.plan plan ROOT LOGS STORE MODE [--rerun] [--night N|--rotation subset] [--weekly] | why ROOT LOGS STORE NAME | rotation-status ROOT STORE | budget-check ROOT")
         (System/exit 2))))

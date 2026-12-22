@@ -5349,3 +5349,147 @@ What the rule does not see: a product an earlier step left in `.tmp/` for a late
 and fail, never pass wrongly), and a file that is not there when a step asks for it, unless it came since. The record still means: every
 step passed in a fresh clone with empty caches, audited, and nothing it read has changed since but what the table names.
 `test/gate/clean-only-test.bash` holds every rule beside its control.
+
+## As built: the memory floor (branch `gate-mem-1217`, 2026-12-17; the user's rulings of 2026-12-15)
+
+The cause. This VM's MemTotal and MemAvailable follow its host's auto-balloon governor (`nr_balloon_pages` in
+/proc/vmstat): on 2026-12-15 MemTotal went 56 → 40 → 32 → 28 GiB within a run. GG5's second clean run capped its group
+at MemTotal less 2 GiB, a watcher moving the cap with the balloon, and `javad-build` was killed at 12:14 UTC by a cap of
+about 27 GiB against its 40 declared; `bin/gate`'s own budget was likewise MemTotal less 4 (`GATE_MEM_RESERVE_GIB`),
+`bin/gate-lane`'s too, and `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` MemTotal. The host now keeps a RAM floor of 56 GiB for
+the VM (`ram_floor_mib`, deployed 18:04 UTC with a restart), the only memory guaranteed; the third run pinned its cap at
+54 GiB and `GATE_MEM_BUDGET_GIB=52` by hand (`.tmp/gg3/run-gg5.bash`).
+
+**One number** (ruling 1). `bin/lib/mem-floor.bash` holds it: `mem_floor_gib` 56 (`ARBACE_MEM_FLOOR_GIB` for another host:
+the Mac, a test), `mem_budget_gib` the floor less 4, 52 (`GATE_MEM_BUDGET_GIB` when given), `mem_all_gib` the floor less 2,
+54. `bin/gate` computes the budget from it for every run and plan and exports it (the lanes', the clean run's, handed to the
+clone whatever its mode, and the planner's refusal below); `bin/gate-lane`'s default budget is the library's;
+`bin/heavy-lock`'s `all` is 54 GiB (its cap of its own: GM-1 (b), below). `GATE_MEM_RESERVE_GIB` is gone. The clean record's `:host` names the floor and the budget
+beside `:mem-kib`, the MemTotal seen at the end (a record of the balloon's state, never a size).
+
+Live memory still read, each deciding only whether to wait now or logging: `bin/heavy-lock`'s admission of a job beside
+other holders and its backfill (MemAvailable less 2 GiB less the holders' unreached need), `bin/gate-lane`'s free mode (the
+essential memory lane and `--concurrent`'s free rule: MemAvailable less the margin), the sampler's `mem.tsv` and the
+summary's lowest MemAvailable, `--plan`'s simulation of the free rule, the record's `:mem-kib`, `bin/night`'s opening line,
+and the tools' own GOMEMLIMIT defaults (`bin/lib/repr-rust/gomem.bash`, `bin/rust-front`: a quarter of MemAvailable within
+1800-4500 MiB, capped by `bin/gate-policy mem` at the step's admission under the gate). A balloon that shrinks makes them
+wait or start smaller; none of them sizes a cap or a budget. `test/gate/mem-floor-test.bash` holds it: the library's
+figures and overrides, `bin/gate-lane`'s budget, `bin/heavy-lock`'s `all` on a scratch lock (54 GiB whatever MemTotal is),
+and a scan of `bin/gate`, `bin/gate-lane`, `bin/heavy-lock` and `bin/lib/gate-run.bash` in which every MemTotal and
+MemAvailable read is one of the classes above (its control: a copy of `bin/gate-lane` with the old budget is found).
+
+**`all` capped by the lock** (the user's ruling GM-1 (b) of 2026-12-17). `bin/heavy-lock` holds a job of `HEAVY_MEM_GIB=all`
+(`bin/gate --concurrent`'s whole run, the clean run's among them) in a cgroup of its own, `arbace-lock/TICKET` as every
+capped job's, with `memory.max` exactly `mem_all_gib` (the floor less 2, 54 GiB; never a percentage of it), `memory.oom.group`
+0 (a process past the cap is killed by the kernel, never the whole job: a clean run's step fails and the run goes on) and
+`pids.max` `HEAVY_LOCK_ALL_PIDS` (40000; `+pids` enabled in `arbace-lock`'s subtree). That is what `.tmp/gg3/run-gg5.bash`'s
+own group `arbace-capped/gg5` did around GG5's clean runs, now unnecessary: a clean run is `bin/gate --full --clean
+--concurrent`, the lock its group. It refuses an `all` job (status 2, before its ticket) on a host whose MemTotal is below
+the cap (`HEAVY_LOCK_MEMTOTAL_KIB`, its stand-in): a check whether to start, never a size (`run-gg5.bash` refused below 56;
+the cap is the figure that matters, and a guest at the floor shows a MemTotal a little below 56, its kernel's reserve);
+without the controllers (`HEAVY_LOCK_CGROUP=0`, another host) it runs uncapped and says so. A counted `oom_kill` or a
+`pids.events` max is reported at the end, the job's status kept. `all` still runs alone, now explicitly (a mark
+`LOCK.queue/.a-TICKET` beside the state, whose format stays the older versions'): its ticket is never admitted beside a
+holder, and no ticket beside a holder of `all`, whatever the memory (before, with no cgroup, the 100% rule let 54 GiB fit
+beside a small holder on a host with 56 GiB available). The other jobs' groups are as before (125% of the declaration,
+`oom.group` 1). The tools inside take no lock (`ARBACE_HEAVY_HELD=1`) and so make no group: the lanes' run stays in the cap.
+`HEAVY_LOCK_CGROUP_ROOT` names the cgroup root (default `/sys/fs/cgroup`) for the tests. `test/gate/heavy-lock-test.bash`'s
+case 15 holds it on a fake root (plain files): 54 GiB exactly, `oom.group` 0, `pids.max` 40000, `+pids` in the parent; 18 GiB
+at a floor of 20 and `HEAVY_LOCK_ALL_PIDS` 500; a faked `oom_kill` reported, the job's status kept; refused at a MemTotal of
+53 GiB; uncapped with a word at `HEAVY_LOCK_CGROUP=0`; a 24 GiB job's group as before; `all` alone both ways with 100 GiB
+available (the control, `HEAVY_LOCK_TEST_OLD_ALL` naming the version before, runs it beside both ways); and on the real
+kernel, at a floor of 3, a 2 GiB process killed in a 1 GiB cap while the job's shell goes on. The test's cgroups (cases 2b,
+8, 12 and 15) are its own since: a parent `/sys/fs/cgroup/arbace-lock-test-PID` (`+memory +pids`, removed at its end), never
+the host's `arbace-lock/` where the live jobs' groups are.
+
+**Refusal at plan time** (ruling 2). The planner (`test/gate/plan.ae`'s `over-budget`, with the budget `bin/gate` exports)
+refuses a step whose decision lets it run (run, after, build, always) and whose `:mem-gib` exceeds the budget: `gate plan:
+REFUSED: N step(s) ...` and a `REFUSED  NAME: declares :mem-gib G GiB (test/gate/steps.edn), over the budget of B GiB
+(decision D)` line each, exit 1, no `plan.tsv`, so `bin/gate` stops with "no plan" before its first step (the second
+clean run spent 355 min before the step that could not fit). A step skipped on its pass is not refused (it does not run);
+the planner called without `GATE_MEM_BUDGET_GIB` (its tests) refuses nothing. The refusal reads the declaration, not the
+admission: a step admitted above the budget by 1.1 x an old pass's peak (the larger of the two, GDS13 (a)) still runs,
+alone when nothing else fits, as before. `gate.plan budget-check ROOT` checks the whole table, every step and part with
+`GATE_ALL_PARTS=1` and each parted step's own figure, as a clean run plans them (each one runs).
+
+The declarations over the budget, corrected first (the evidence in each step's comment):
+
+| step | was | now | evidence |
+|---|---|---|---|
+| `java-compiled` | 58 | 41 | j2g's `GOMEMLIMIT` 36GiB (`bin/j2g`, the user 2026-12-10) plus 5 GiB, the least that keeps j2g's limit (`bin/j2g` caps it at the declaration less 5); 35.8 GiB in GG5's third clean run (`240e8b5ee`), 35.6-36.0 in the store's five passes since 2026-12-11 (19.7 in arbace-reaps-4-crops-v1's record, under j2g's 20GiB then). Three passes of 2026-11-17..20 reached 44.6-52.0 GiB (tree peaks, none since): the planner admits it by 1.1 x 52.0 until the store's prune drops them |
+| `java-interp` (the step's own; its parts declare 3-16) | 53 | 16 | the parts' largest, jdk-run's 16 (15.8 GiB in the store's passes; 0.9-6.3 in the third clean run); the whole level's 47.7 GiB of arbace-reaps-3-crops-v2 (one process then) passed over by `test/gate/mem-since.edn`'s new entry (the parts in place by `59f546ada`) |
+
+`test/gate/admit-test.bash` holds it: at a budget of 8 a step declaring 8 is admitted; at 7.5 it is refused, named with its
+declaration and the budget, no `plan.tsv`, a 2 GiB step beside it not named; skipped on its pass it is not refused; no
+budget, nothing refused; `test/gate/steps.edn` within the default budget, all 594 steps and parts; its control, the table
+with the two old figures put back, refused at 52 naming exactly those two. `test/gate/lanes-test.bash`'s mem-check holds the
+new figures to the committed clean records.
+
+**Resumable failed clean runs** (ruling 3). What existed: GT7's fix round, `bin/gate --clean --tag TAG --only
+STEP,...|failed|changed`, reruns steps against the record `test/gate/clean-TAG.edn` and merges (each step's `:run`, an index
+of `:runs`); a check that fails does not stop a clean run, which writes its record (`:status :failed`) at its end. What was
+missing: a run that stopped before its end (a build or a pre-step failed: `bin/gate` exits at once; the plan refused;
+`--only`'s selection refused; a signal) wrote no record, so its passes were lost (GG5's second run: 11 passed steps, no
+record, no `--only`). Now the inner gate's EXIT trap (beside the sampler's end) calls `clean_stop`: when the record is not
+written yet it writes it, `:status :failed`, `:stopped "the run stopped (exit N | by a signal) before its end, DATE; the
+steps not in :steps never ran"`, each step so far with its outcome (a measure a step did not leave is `nil`, where the
+record had an empty value that misread the map), and under `--only` merges it into the base as the normal end does
+(`clean_write`, called once from either place; `gate.clean merge` carries a run's `:stopped` into its `:runs` entry). The
+launcher copies it to `test/gate/clean-TAG.edn` as before and names the next step, `bin/gate [--full] --clean --tag TAG
+--only failed`, which stays the user's word. That selection is unchanged: the steps that did not pass clean with their
+audit ok and those the record lacks (every step after the stop), closed over `:uses`, the builds the selected checks need
+made fresh in the new clone (a build is never resumed: the clone is fresh), every other check skipped on its clean pass
+and the run refused when one of them changed since; the merged record names the run each pass came from (`:run`). A
+SIGKILL (the cgroup's OOM killer on the gate's shell, the host's reboot) still leaves no record. `test/gate/clean-resume-test.bash`
+runs `bin/gate`'s clean-record block (between its markers) and its EXIT trap on fabricated logs: a run stopped by a signal
+after c0 passed and c1 failed (its record :failed and :stopped, c2 absent, missing measures nil; the control: the old trap
+writes nothing), `--only failed` on it (c1 and c2 with their builds rerun, c0 skipped; c0 changed since: refused), the
+rerun's normal end merged (:passed, c0 at run 0, the rest at run 1, run 0 :stopped), and a stopped `--only` run merged too.
+
+**A failed build does not end a clean run** (the user's ruling GM-3 (b) of 2026-12-17). Before, `bin/gate`'s builds loop (every
+`:kind :build` step, in the plan's order, before the checks: go-build, javac-tool, javad-build, cpp-runtime, cpp-ppref,
+pyi-aot-runtime) exited at the first failed build, and ruling 3's trap wrote a record with every check missing, so `--only
+failed` reran the whole table. Now, in the clean run (`GATE_CLEAN_INNER`; the ordinary gate still stops at once, where a
+fast failure is the point), the loop says `the clean run goes on past NAME` and goes on: the later builds, then every phase's
+checks, as planned. What ties a step to a build is the plan's NEEDS column (`:needs` and the producers of its `:uses`):
+`run_one`'s need check, the one that already held a failed check's consumers, writes `notrun NAME` for a step whose need did
+not pass, a build behind a build too (javad-build behind javac-tool), and the steps behind those in turn. The record names
+it: a `:not-run` step carries `:behind "NAME"`, the step it waited on. The checks that need nothing that failed run and are
+recorded as ever. The second plan (GT5's, after the builds) keeps the first one when it fails past a failed build (the
+clean run reruns every check; its keys only name the passes) and stops the run otherwise, as before. Stage 0 and the other
+pre-steps still end the run (the planner and every tool run on stage 0). `--only failed` on such a record selects the
+`:not-run` checks with the builds they need, and since GM-3 (b) `gate.clean`'s builds are closed over the builds' own
+`:needs` (before, a selection whose checks needed javad-build alone made javad-build and declared javac-tool `none`, so that
+javad-build was not run behind it; `--only c3` in the test, with the old `clean.ae`: `none b2`, `run b3`). Ties by `:hosts`
+alone are not followed: in the tiers a clean run runs, every step on `:gate`, `:prog`, `:javac`, `:javac-prog` or `:javad`
+declares the build in its `:needs` closure; the five that do not (`j2g-edge-jvm`, `javac-edge-jvm`, `javac-classes`,
+`oracle-go-jvm`, `repr-java-suite-jvm`) are the oracle tier's. `test/gate/clean-resume-test.bash` 6-8 runs the builds block
+(between its markers) with the runner library's `run_one`, `report` and `step` on a fabricated plan: b2 fails, b3 a build
+on b2, c0 and c2 on b1, c1 on b2, c3 on b3: c0 and c2 run and pass, b3 and c1 `:not-run :behind "b2"`, c3 behind b3, the
+record `:failed` and not `:stopped`; the control, the loop as it was, stops at b2 with no check run; `--only failed` on that
+record makes b2 and b3 (not b1) and reruns c1 and c3 alone; `--only c3` makes b2 with b3.
+
+**The review of 2026-12-17** (`.tmp/keep/REVIEW-tools-1217.md` in the main checkout, G1-G3 and two older items). (G1) A
+signal to the clean run's whole process group (TERM from a supervisor, HUP when a session drops) killed the launcher, the
+outer `bin/gate` running `inner gate | tee`, with no trap: the inner gate's stop record never reached
+`test/gate/clean-TAG.edn` nor its logs `SHA.logs`, and under HUP the inner trap died of SIGPIPE writing to the dead tee.
+Now `clean_inner_run` (the clean-record block): the launcher notes TERM, HUP and INT (bash runs its trap once the pipeline
+ends) and goes on to its copies; tee ignores the three and SIGPIPE; `clean_stop` ignores SIGPIPE (the record written
+first). A run so stopped copies its record and logs but publishes nothing (`clean_may_publish`, the user's ruling of
+2026-12-17: its passes, rotation runs and executables stay in the kept clone). (G2) A stopped `--only` run that reran a producer merged its new pass and kept the base pass of a consumer it had
+not reached, so the merge could say `:passed` with that consumer never run against the new output. `gate.clean merge` now
+reads the run's plan (`clean_write` passes its logs): a base pass the run did not rerun whose `:uses` name a producer it ran
+(to a pass or a failure) becomes `:not-run` at this run with `:stale {:passed-at RUN :producers [P]}`, and `--only failed`
+reruns it. (G3) An `ARBACE_MEM_FLOOR_GIB` that is not a whole number (`28G`, `28.5`) printed the default 56 with status 0
+through `mem_budget_gib` and `mem_all_gib`; both fail now (also under `GATE_MEM_BUDGET_GIB`), and `bin/gate` (before
+anything), `bin/gate-lane` and heavy-lock's `all` refuse with status 2. The older items: a clean run stopped by a signal to
+the inner gate's PID alone left its background chains and their steps running (the big lock's slot and tee's pipe held);
+`clean_stop` now sends TERM to the inner gate's living descendants. heavy-lock's `exit 143` trap skipped the removal of the
+job's cgroup; the signal is now noted and the group removed before 143. Tests: `clean-resume-test.bash` 9 (TERM, HUP and
+INT to a stand-in inner gate's group: the launcher goes on and copies; the old pipeline copies nothing), 10 (the chains;
+control without the kill), 11 (the stale consumer; control: the merge without the plan says `:passed`);
+`mem-floor-test.bash` (six checks); `heavy-lock-test.bash` 16 (TERM and HUP on a fake root; `HEAVY_LOCK_TEST_OLD_SIG`, the
+version before, leaves the group; `HEAVY_LOCK_TEST_CGROUP=0` makes no cgroup of the test's own). `bin/gate-tests` sets
+`HEAVY_LOCK_TEST_CGROUP=0` only when another holder of the host's big lock is active (the user's ruling of 2026-12-17), found
+read-only from the lock's tickets: a ticket whose state names a slot and whose process lives at its start time, the run's own
+ancestors left out; a caller's value stands (`test/gate/heavy-holders-test.bash`).
