@@ -18,6 +18,9 @@
                                    attribute value that changes a translation's meaning (variant-universe), how often it
                                    stands inside a function the raiser made plain (CGO-TSV: bin/core-kernel cgo-sample's
                                    cgo.tsv; LIST its list.tsv), and what never does; CGO_OPS_TABLE=FILE writes the counts
+  -main ptrs ROOT LIST [THREADS]   the pointer parameters of the list's programs (arbace.kernel.cfacts/pointer-params, §15.7.1), one
+                                   that defines main read as the whole program: by shape, by first cause, the borrows forbidden;
+                                   CGO_CENSUS_FNS=FILE a row a parameter: PROGRAM FUNCTION PARAMETER SHAPE-OR-CAUSE BORROW
   CGO_CENSUS_FNS=FILE writes a row per function: PROGRAM FUNCTION RUNG OPERATIONS CAUSES; CGO_CENSUS_EDN=FILE the census as
   a record (record-text; CGO_CENSUS_LISTS the lists it names), bin/core-kernel cgo-census's."
   (:require [arbace.kernel :as k]
@@ -117,11 +120,11 @@
                             (pr-str [id (vec (for [f (:functions c)] (into [(:name f) (:rung f)] (causes f))))])))
          "]}\n")))
 
-(defn- run-one [h opts ^String base ^String path ^String id]
+(defn- run-one [h opts ^String base ^String path ^String id facts]
   (try
     (let [t (cs/read-tu h opts base path)]
       (if (= :ok (:status t))
-        [id :ok (census (cs/raise [t] id))]
+        [id :ok (facts (cs/raise [t] id))]
         [id (str (name (:status t)) ": " (:message t)) nil]))
     (catch Throwable e [id (str "throw: " (.getName (class e)) ": " (.getMessage e)) nil])))
 
@@ -316,6 +319,28 @@
     (when-let [f (System/getenv "CGO_OPS_TABLE")]
       (spit f (apply str (for [[[o v] n] (sort-by (comp vec first) (:variants tot))] (str o "\t" v "\t" n "\n")))))))
 
+(defn- pointers
+  "A program's pointer parameters: whole when it defines main."
+  [u]
+  (let [ps (facts/pointer-params u {:whole? (boolean (some #(= "main" (:name %)) (map facts/defn-info (facts/defns-of u))))})]
+    (mapv #(select-keys % [:fn :name :shape :cause :borrow :null :length]) ps)))
+
+(defn- report-pointers! [rows]
+  (let [ps (mapcat #(nth % 2) rows) shaped (filter :shape ps) n (count ps)
+        top (fn [m] (str/join ", " (for [[kk c] (sort-by (fn [[kk c]] [(- (long c)) (str kk)]) m)] (str (name kk) " " c))))]
+    (doseq [[id st c] rows :when (nil? c)] (println (str "   " id ": " st)))
+    (println (str "pointer parameters: " (count rows) " programs (" (count (remove #(nth % 2) rows)) " not raised), " n " parameters, "
+                  (count shaped) " with a shape (" (pct (count shaped) n) "), " (count (remove :borrow shaped)) " of them Rust's to borrow ("
+                  (pct (count (remove :borrow shaped)) n) "); null " (count (filter :null shaped)) ", a length parameter " (count (filter :length shaped))))
+    (println (str "   shapes: " (top (frequencies (map :shape shaped)))))
+    (println (str "   causes: " (top (frequencies (map (comp first :cause) (filter :cause ps))))))
+    (println (str "   borrow forbidden: " (top (frequencies (map (comp first :borrow) (filter :borrow shaped))))))
+    (println (str "   sources: " (top (frequencies (for [p ps :let [[kk why] (:cause p)] :when (= :source kk)] why)))))
+    (when-let [f (System/getenv "CGO_CENSUS_FNS")]
+      (spit f (apply str (for [[id _ c] rows p c]
+                           (str id "\t" (:fn p) "\t" (:name p) "\t" (if (:shape p) (name (:shape p)) (str "- " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:cause p)))))
+                                "\t" (str/join " " (map #(if (keyword? %) (name %) (str %)) (:borrow p))) "\n")))))))
+
 (defn -main [& args]
   (when (= "ops" (first args))
     (let [[_ root list cgo-tsv threads] args]
@@ -324,19 +349,20 @@
   (let [[verb root & more] args
         h (host/load-host (str root "/test/c/host"))
         rows (case verb
-               "files" (mapv #(run-one h [] root % %) more)
-               "list" (let [[list threads] more
+               "files" (mapv #(run-one h [] root % % census) more)
+               ("list" "ptrs") (let [[list threads] more
                             lines (vec (remove str/blank? (str/split-lines (slurp list))))
                             jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
                                                           opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
-                                        #(run-one h opts base rdn id)))
+                                        #(run-one h opts base rdn id (if (= verb "ptrs") pointers census))))
                             q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector jobs)))
                             out (java.util.concurrent.ConcurrentHashMap.)
                             ws (doall (for [_ (range (Long/parseLong (or threads "1")))]
                                         (future (loop [] (when-let [[i j] (.poll q)] (.put out i (j)) (recur))))))]
                         (doseq [w ws] @w)
                         (mapv #(.get out %) (range (count jobs))))
-               (do (println "census: files ROOT FILE... | list ROOT LIST [THREADS]") (System/exit 2)))]
+               (do (println "census: files ROOT FILE... | list|ptrs|ops ROOT LIST ...") (System/exit 2)))]
+    (when (= verb "ptrs") (report-pointers! rows) (System/exit 0))
     (when-let [f (System/getenv "CGO_CENSUS_FNS")] (fn-rows! f rows))
     (when-let [f (System/getenv "CGO_CENSUS_EDN")] (spit f (record-text rows (or (System/getenv "CGO_CENSUS_LISTS") "-"))))
     (report! rows)
