@@ -47,7 +47,8 @@
 (defn- datum-type [d] (if (= 'rubbish (first d)) (rep-type (last d)) (lit-type (first d) value)))
 
 (def ^:private operators
-  "The primops that are one Go operator on Go values: NAME -> [OPERANDS' TYPES RESULT FORM-OF], a comparison's result :test."
+  "The primops that are one Go operator on Go values: NAME -> [OPERANDS' TYPES RESULT FORM-OF], a comparison's result :test. A Char#
+  compares as a word (chr# of a negative Int# is above every character), as hsi's and GHC's do."
   (let [i 'int64 w 'uint64 d 'float64
         bin (fn [s] (fn [a b] (list s a b)))
         fl (fn [s] (fn [a b] (list 'conv 'float64 (list s a b))))
@@ -65,7 +66,7 @@
            "narrow8Word#" [[w] w (to 'uint8 w)] "narrow16Word#" [[w] w (to 'uint16 w)] "narrow32Word#" [[w] w (to 'uint32 w)]
            "narrow8Int#" [[i] i (to 'int8 i)] "narrow16Int#" [[i] i (to 'int16 i)] "narrow32Int#" [[i] i (to 'int32 i)]}
           (concat (for [[n s] cmp [h t] {"#" i "##" d}] [(str n h) [[t t] :test (bin s)]])
-                  (for [[n s] cmp2 [h t] {"Word" w "Char" i "Addr" w}] [(str n h "#") [[t t] :test (bin s)]])))))
+                  (for [[n s] cmp2 h ["Word" "Char" "Addr"] :let [t w]] [(str n h "#") [[t t] :test (bin s)]])))))
 
 (defn- operator "The row of operation O when it is one Go operator, or nil." [o] (operators (:primop (:attrs o))))
 
@@ -120,6 +121,8 @@
 (defn- as-type "Expression E of Go type FROM as TO." [e from to]
   (cond (= from to) e
         (= to value) (list 'conv value e)
+        ;; a literal of the other sign: Go's constants do not wrap
+        (and (seq? e) (= 'conv (first e)) (contains? '#{int64 uint64} to) (integer? (last e)) (neg? (last e))) (as-type (list 'conv value e) value to)
         (= from value) (case to int64 (list 'hs/AotI e) uint64 (list 'hs/AotW e) float64 (list 'hs/AotD e) float32 (list 'hs/MCF e))
         (and (contains? '#{int64 uint64} from) (contains? '#{int64 uint64} to)) (list 'conv to e)
         :else (refuse "a value of the Go type " from " where " to " is due")))
@@ -311,6 +314,9 @@
 
 (defn- operator-op [[ts r f] o env rst k]
   (let [[ss es _ env] (mc/take-args env (:args o) :value)
+        ;; literals alone would be a constant expression, whose overflow Go refuses: the first of them a variable
+        lit? (fn [e] (and (seq? e) (= 'conv (first e)) (number? (last e))))
+        [ss es] (if (every? lit? es) (let [s (em/fresh "t")] [(conj ss [:bind s (first es)]) (into [s] (rest es))]) [ss es])
         e (apply f (map (fn [e v t] (as-type e (type-of v) t)) es (:args o) ts))]
     (into ss (mc/give (mc/next-k o rst k) (if (= :test r) {:e (list 'hs/B2I64 e) :cls :pure :ty 'int64 :test e} {:e e :cls :pure :ty r}) env))))
 
@@ -510,16 +516,28 @@
                  :when (or (not= 'rec (first f)) (some #(contains? nms (top-name %)) (rest f)))]
              f)))))
 
-(defn- closure-refs "The globals the code of function NM names, through what is made or jumped to in it: a top-level function by its own global." [refs tops nm]
-  (loop [seen #{} todo [nm] gs (sorted-set)]
-    (if (empty? todo)
-      gs
-      (let [n (peek todo) todo (pop todo)]
-        (if (seen n) (recur seen todo gs)
-          (let [syms (atom #{}) _ ((fn w [x] (cond (symbol? x) (swap! syms conj x) (coll? x) (run! w x))) (refs n))
-                base (fn [s] (let [^String t (name s)] (cond (contains? refs s) s (and (re-find #"^[fkj]\d+[nlc]$" t)) (symbol (subs t 0 (dec (count t)))))))
-                fs (keep base @syms)]
-            (recur (conj seen n) (into todo (remove tops fs)) (into (into gs (filter #(re-find #"^G\d+$" (str %)) @syms)) (keep tops fs)))))))))
+(defn- all-refs
+  "NAME -> the globals the code of each function of REFS (NAME -> its body) names, through what is made or jumped to in it: a top-level
+  function (TOPS, NAME -> its global) by its own global. Each body is read once; the sets are joined callees first, again until none grows
+  (a loop's functions reach each other)."
+  [refs tops]
+  (let [direct (into {} (for [[n body] refs]
+                          (let [syms (java.util.HashSet.) _ ((fn w [x] (cond (symbol? x) (.add syms x) (coll? x) (run! w x) :else nil)) body)
+                                base (fn [s] (let [^String t (name s)] (cond (contains? refs s) s (and (re-find #"^[fkj]\d+[nlc]$" t)) (symbol (subs t 0 (dec (count t)))))))
+                                fs (set (keep base syms))]
+                            [n [(into (set (filter #(re-find #"^G\d+$" (name %)) syms)) (keep tops fs)) (vec (remove tops fs))]])))
+        ;; a depth-first walk's order of leaving, its stack [NAME CALLEES-LEFT]
+        order (loop [todo (seq (keys direct)) stack () seen #{} out []]
+                (cond (seq stack) (let [[n cs] (first stack)]
+                                    (cond (empty? cs) (recur todo (rest stack) seen (conj out n))
+                                          (seen (first cs)) (recur todo (conj (rest stack) [n (rest cs)]) seen out)
+                                          :else (let [c (first cs)] (recur todo (conj (rest stack) [n (rest cs)] [c (second (direct c))]) (conj seen c) out))))
+                      (empty? todo) out
+                      (seen (first todo)) (recur (rest todo) stack seen out)
+                      :else (let [n (first todo)] (recur (rest todo) (conj stack [n (second (direct n))]) (conj seen n) out))))]
+    (loop [sets (into {} (map (fn [[n [gs]]] [n gs]) direct))]
+      (let [more (reduce (fn [m n] (assoc m n (reduce into (m n) (map m (second (direct n)))))) sets order)]
+        (if (every? (fn [n] (= (count (sets n)) (count (more n)))) order) more (recur more))))))
 
 (defn unit-decls
   "Unit operation RAW (a unit.haskell) of module MK as its package's declarations: the closures SHAPES names ({NAME SHAPE}), each
@@ -545,7 +563,8 @@
               _ (doseq [c (:conts @em/*u*)] ((:cont target) c (get-in @em/*u* [:cont-uses (:name c)])))
               tg (into {} (map (fn [[nm f]] [f (global nm)]) done))
               {:keys [decls setups entries lambdas statics refs]} @em/*u*
-              entry (fn [[nm s form]] (list 'set! s (concat form (closure-refs refs (dissoc tg nm) nm))))]
+              globals (all-refs refs tg)
+              entry (fn [[nm s form]] (list 'set! s (concat form (sort-by str (globals nm)))))]
           (concat ['(go/var ^{:tag (* hs/MCScope)} C) '(go/var ^bool ready)] decls
                   [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] setups (map entry entries) lambdas statics))
                    (list* 'go/func 'init []
