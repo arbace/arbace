@@ -12788,6 +12788,7 @@ namespaces):
   shape-dependent.
 - *Recommended: (b).* corejrt.ae is the reference evaluator on the tools' host, the twin the core's runtime; (a) costs a build
   and widens every evaluated program's limit for one test of the set.
+- *Ruled (b)* (the user, 2026-12-18 about 13:55 UTC, the queue's tasks/ANSWERS.md). Built in §24.20.
 
 ### 24.15 Review 776 of queue 738: the recursion cap, the read's key, the classes' evidence (branch cr9b-phase3-738-1218 from 97af08d26, this host: arm64, stage 0, light runs)
 
@@ -13707,6 +13708,67 @@ Not 823's (after the tag): a proxy of Object implementing an interface that decl
 - 801's `.tmp/801/probe0.ae` on it: M3's row equal on the runtime side;
 - `bin/core-kernel corejrt-build`, then `bin/core-kernel clojure-sample arbace.pprint arbace.core.server` with the twin;
 - §24.16's and §24.17's lists.
+
+### 24.20 The twin's Java-call counter (CR9b-44 (b), branch core-twin-depth-1222 from 685f11276; this host: arm64, no build)
+
+**The rule.** go/arbace/corejrt/java.ae's `jfn.invoke`, the one way into a Java region on the twin (a method's region through
+`jentry`, a closure's clause through `jlam`), is a Java call of its thread. The thread's state is a `jthread` (an `int32` depth)
+held in a jrt `ThreadLocal` of the twin's own (`javaThreads`: jrt's Thread keeps the value in its own map, read by the thread
+itself only). The seed's jrt, which the twin links (corejrt-build), has no field to spare on its Thread, so a field there would
+wait for a re-seed. A call at depth `d` (the calls running on the thread) with `d >= javaDepthCap` raises StackOverflowError
+before its frame is made; otherwise the depth goes up by one and a deferred `leave` gives it back on every exit: a return, a
+throw (a Java exception is a Go panic), a refusal. Interp throws when a frame's depth `d + 1 > Rt/MAX_DEPTH`
+(arbace/lang/Compiler.ae, `Thr.acquire` and Frame's constructor); `javaDepthCap` is `maxJavaDepth`, 10000, the same bound:
+the outermost call is 1, as interp's main frame is, so Deep2's `probe` stops at 9998 when this counter is what answers. A
+thread's depth starts at 0, as interp's `Thr` does. corejrt.ae is unchanged: its depth stays the evaluator's (CR9b-44 (b)).
+
+**What answers first on stage 0's twin (read, not run: the twin is the main host's to build).** Between two Java calls the twin
+still passes through two other counters, so today its own counter should not be the first to throw:
+- arbace.kernel.java's world call (`world-call`'s fn) calls interp's `Meth.invoke`, which makes the frame at `Thr.depth + 1`
+  and raises `Thr.depth` while the body runs (the seed's lang/Compiler.go: `Compiler_CF_Meth.Invoke_O_O1__O`, Frame's
+  constructor `if depth > 10000`). So interp's own counter counts each Java call of the core, on corejrt.ae and on the twin, at
+  the same depth as this one. Review 776's "`Meth.invoke` from outside does no depth check" does not hold at 685f11276 nor in
+  the seed;
+- that fn and load-entries!' `(fn [& xs] ...)` (the Meth's body, a `CF$VarInvoke`) are evaluated Clojure on stage 0, two
+  `EvalState.depth` steps a Java call (corejrt.ae's other five, the steps and regions, are Go on the twin). The evaluator's
+  `Evaluator/MAX_DEPTH` (10000) is then reached near Java depth (10000 − c) / 2, about 5000, before either 10000 counter.
+So the twin's deep recursion today is most likely an evaluator StackOverflowError near 5000 Java calls, not a fatal Go stack
+overflow. The twin's counter is its own bound for when those hops leave the path (CR9b-1 (b)'s classes made by the evaluator,
+arbace.kernel.java compiled into an executable), and the control below shows it answering.
+
+**DECISION CR9b-48: how the twin's counter is shown to answer, while two other counters answer first.**
+- (a) **A control, `ARBACE_CORE_CONTROL=java-depth`:** the twin's cap 100 instead of 10000, read once when the package starts
+  (`javaDepthCap`, set from `depthCap` at the package's initialization; no data race with threads that run Java). One twin build
+  serves the rule and its control.
+- (b) A source mutant (maxJavaDepth 100), a second corejrt-build each time it is checked.
+- (c) No control: the counter is checked when the hops leave the path.
+- *Recommended: (a)*, built.
+
+**The probe.** test/core/kernel/java_probes/p776/DeepAgain (its forms written by hand in the shape read gives Deep2's): `probe`
+recurses to its StackOverflowError three times on one thread, each caught in `depthOf`, one call below main, and main prints
+the three depths. Every call that threw must give its depth back, or the second `depthOf` starts deeper than the first. At
+interp on stage 0 (08:02:43–08:06:15 UTC, status 0): "first 9997 second 9997 third 9997", DeepAgain.out; at `core` on stage 0
+(corejrt.ae, 08:06:15–08:07:55 UTC, status 0): "first 1424 second 1424 third 1424", DeepAgain.core.out (Deep2's 1425 less the one
+call of `depthOf`: the evaluator's depth, given back each time).
+
+**Checked here:** the forms printed by `bin/repr-go print --layout lines --no-line-directives go/arbace/corejrt.ae` (the
+command corejrt-build runs), and the printed package parsed by the pinned toolchain's gofmt (`gofmt -e -l`: no syntax error).
+Not type-checked: the package's imports are the seed's jrt and lang, whose compile is the main host's (more than 8 GiB). The
+calls it makes were read in the seed's printed jrt instead: `ThreadLocal_New() *ThreadLocal`, `Get__O() any`,
+`Set_O__V(any)`, `StackOverflowError_New() *StackOverflowError`.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; the command of §24.12's probes, `p=$PWD/test/core/kernel/java_probes`,
+`ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae --core
+$PWD --load files $p p776.NAME`):
+1. DeepAgain, Deep2 and Deep3 under `ARBACE_CORE_CONTROL=java-depth` (the twin's counter at 100): "first 97 second 97 third
+   97"; "main max 98 null" and "thread max 98"; "expr max 98" and "locals max 98". Under the same control with
+   `ARBACE_CORE_TWIN=off` (corejrt.ae; the control is the twin's): the `.core.out` files.
+2. Deep2, Deep3, DeepShape and DeepAgain with no control: interp's `.out` (9998, 9998, "0 a Java call", 9997 three times)
+   is what the ruling aims at; by the reading above the twin gives an evaluator overflow near 5000 instead (DeepShape: "2 a
+   Java call" in both shapes), every line still a caught StackOverflowError and no fatal Go error. Each output recorded as
+   NAME.twin.out beside the others.
+3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
+   its frames (CR9b-47: the twin keeps the seed's frames) fail it.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
