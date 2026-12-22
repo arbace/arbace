@@ -14,7 +14,7 @@
 
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--andor-hold] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy]
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
@@ -48,7 +48,9 @@
                           --bits-unsigned extracts every bit-field unsigned, a signed one too (a control: the judge must
                           reject); --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a
                           control: the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e
-                          to the function's first label (a control: the judge must reject); --x87-trunc rounds the long double
+                          to the function's first label (a control: the judge must reject); --andor-hold keeps an scf.and's or
+                          scf.or's left temporary held across its right side, the allocator off (mlir-native-1222, a control: a
+                          function whose right side is a call of a long double is refused on amd64); --x87-trunc rounds the long double
                           routines' results toward zero (queue 737: crt rounds to nearest even; a control: the judge must
                           reject); --wide-nocarry adds and subtracts the limbs of a value of more than 128 bits without their
                           carries (queue 737, a control: the judge must reject); --x87-any-mode leaves out the long double
@@ -91,8 +93,13 @@
                           --regs (BACKEND-PILOT.md §30, CR12-P104) block keeps a value read once in its block in a register across
                           exits, loop also each loop's slots, off neither (CORE_KERNEL_REGS the default); its controls, the judge must reject each:
                           --regs-no-store the registers not stored before a step, --regs-no-load not loaded after a call, --regs-no-reload after a step,
+                          --regs-no-freload the float ones not, --regs-no-step not stored before an operation that is always its step,
+                          --regs-no-lend a call given no register of its loop's (it is refused: too few temporaries),
                           --regs-share two slots in one register, --regs-edge a yield resuming past its loads, --regs-jump a goto
-                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register;
+                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register,
+                          --regs-no-leaf and --regs-no-leaf-edge the register only a loop without calls has (it is the arena's top elsewhere)
+                          not loaded after a step and after a yield, --regs-retarget-any a value still read made in the variable's register
+                          alone, --regs-fuse-far a compare joined to a branch another operation stands before;
                           --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
                           --bits-smear (CR12-P57's) a leading-zero count's last step left out, --bits-step (a path's control)
                           ci's bit natives called as before;
@@ -254,6 +261,9 @@
 (def ^:dynamic *bits-sign* true) ; a signed bit-field's signed extraction (false: emit --bits-unsigned, a control: every field unsigned)
 (def ^:dynamic *vla-sp* true) ; a VLA's or alloca's new stack pointer stored (false: emit --no-vla-sp, a control)
 (def ^:dynamic *igoto-cmp* true) ; goto *e's comparisons (false: emit --igoto-first, a control: every goto *e to the first label)
+(def ^:dynamic *andor-free* true) ; scf.and's and scf.or's left temporary free in the right side's region, the allocator off, as an
+                                  ; executable's (false: emit --andor-hold, a control of mlir-native-1222: held across it, as before, a
+                                  ; deep right side refused; an executable's still free)
 (def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 (def ^:dynamic *slow* nil) ; the operation's slow exit's label (an atom, made on first use)
 (def ^:dynamic *ffree* nil)   ; the free float temporaries (an atom)
@@ -289,13 +299,18 @@
 (def ^:dynamic *regs-mode* (regs-of (or (System/getenv "CORE_KERNEL_REGS") "off")))
                                ; emit --regs, or where nothing says it CORE_KERNEL_REGS: off (every slot in memory, P7 (b)'s held values), block (values held across exits
                                ; within a block), loop (and each loop's slots in registers)
-(def ^:dynamic *regs-mutants* #{}) ; its controls (emit --regs-no-store, -no-load (after a call), -no-reload (after a step), -share, -edge, -jump, -alias): the judge must reject
+(def ^:dynamic *regs-mutants* #{}) ; its controls (emit --regs-no-store, -no-load (after a call), -no-reload (after a step), -share, -edge, -jump, -alias, -cc): the judge must reject
 (def ^:dynamic *rmap* nil)     ; the mapping where the emission stands (arbace.kernel.native.regs), nil every slot in memory
 (def ^:dynamic *rplan* nil)    ; the function's mappings (regs/plan)
 (def ^:dynamic *rentries* nil) ; an atom: a label a poll goes back to -> the label of the loads before it, where the yield resumes
 (def ^:dynamic *dead* #{})     ; the values nothing reads
 (def ^:dynamic *steady* #{})   ; the held values that are a variable's register while it is in one (regs/steady)
 (def ^:dynamic *held* nil)     ; the values held where the table operation being emitted began (its slow path stores them)
+(def ^:dynamic *fused* #{})    ; the conditions the next operation alone tests: their compare's flags are kept, not a value (regs/fused)
+(def ^:dynamic *cold* nil)     ; an atom, the code laid out after the function's body (cold!): {:items [...] :from ITEMS-BEFORE-IT}; nil it stays in line
+(def ^:dynamic *origins* nil)  ; an atom: a value, or a variable's [:slot K] -> the window its address was made in (origin!)
+(def ^:dynamic *window* nil)   ; the window tried first by the access being emitted, an index into the ISA's; nil the heap's
+(def ^:dynamic *cold-span* 100000) ; how many items code may stay from its cold paths (arm64's conditional branches reach 2^18 words)
 (def ^:dynamic *cond* nil)     ; [VALUE HELD]: the condition of the control operation being emitted, held in a register
 (defn regs? [] (not= :off *regs-mode*))
 (defn mapped "The register of the integer slot, nil when it is in memory." [slot] (when *rmap* (get (:i *rmap*) slot)))
@@ -348,6 +363,80 @@
 (defn frelease! [r] (swap! *ffree* conj r))
 
 (defn slow-label! [] (or @*slow* (reset! *slow* (label!))))
+
+(declare b!)
+(defn cold!
+  "(f)'s code, a path rarely run, out of the way of the code around it: after the function's body, with the allocator. It ends in a
+  jump or an exit, and a label that comes after it in the code is defined after it. Without the allocator it stays where it is."
+  [f]
+  (if *cold*
+    (let [items (atom [])]
+      (binding [*items* items] (f))
+      (swap! *cold* update :items into @items))
+    (f)))
+
+(defn- cold-flush!
+  "The cold code so far laid out here."
+  []
+  (let [items (:items @*cold*)] (swap! *items* into items) (reset! *cold* {:items [] :from (count @*items*)})))
+
+(defn- drop-falls!
+  "The jumps to what follows them (only labels between) left out of the function's items: an if with nothing after its first region
+  ends in one, and a call whose slow path moved to the cold code."
+  []
+  (let [items @*items* n (count items)]
+    (reset! *items* (vec (keep-indexed (fn [i [kd l f :as it]]
+                                         (when-not (and (= :br kd) ('#{jmp b} (first (f 'T)))
+                                                        (loop [j (inc (long i))]
+                                                          (let [[k m] (when (< j n) (nth items j))]
+                                                            (and (= :label k) (or (= m l) (recur (inc j)))))))
+                                           it))
+                                       items)))))
+
+(defn- cold-near!
+  "Before the label end, where the code goes on: the cold code laid out here, jumped over, once it is too far from its first branch."
+  [end]
+  (when (and *cold* (seq (:items @*cold*)) (> (+ (count (:items @*cold*)) (- (count @*items*) (long (:from @*cold*)))) (long *cold-span*)))
+    (b! end)
+    (cold-flush!)))
+
+(defn- address-origin
+  "The window (0 the stack's, 1 the data's) the address x of a resolved body was made in, as far as this function's own code shows:
+  from a frame's or a static's address, through arithmetic and variables; nil for one it was given or loaded. args: the
+  operation's operands. It only orders an access's tests: a wrong one costs time, never a result."
+  [x args as]
+  (cond
+    (flat/hole? x) (case (str (first x))
+                     "$global" 1 ("$base" "$vaa") 0
+                     "$i" (get @*origins* (nth args (second x) nil))
+                     "$slot" (get @*origins* [:slot (get as (flat/hole-key x))])
+                     nil)
+    (and (seq? x) (.startsWith (str (first x)) ".")) nil
+    (seq? x) (some #(address-origin % args as) (rest x))
+    :else nil))
+
+(def ^:private access-heads '#{.Load8 .Load16 .Load32 .Load64 .Store8 .Store16 .Store32 .Store64 .LoadF32 .LoadF64 .StoreF32 .StoreF64})
+(defn- access-address "The address expression of the first access in the resolved body x." [x]
+  (when (seq? x) (if (access-heads (first x)) (nth x 2) (some access-address (rest x)))))
+
+(defn- origin! "The origin of the operation's result, or of the variable it sets, kept for the accesses after it." [body res args as]
+  (let [o (address-origin body args as)]
+    (when res (swap! *origins* assoc res o))
+    ((fn set-in [x] (when (seq? x) (if (and (= 'set! (first x)) (flat/hole? (second x)))
+                                     (swap! *origins* assoc [:slot (get as (flat/hole-key (second x)))] (address-origin (nth x 2) args as))
+                                     (doseq [y (rest x)] (set-in y)))))
+     body)))
+
+(def spare-windows
+  "The context's words [BASE LIMIT DELTA] of the two spare windows (BACKEND-PILOT.md §32): the writable slabs that lost the data's or
+  the heap's window last, asked by the allocator's cold code alone."
+  [[29 30 31] [32 33 34]])
+
+(defn windows-first
+  "The ISA's windows ([the stack's, the data's, the heap's]) in the order an access tries them: the address's own when this function
+  made it (*window*), else the heap's, where most pointers a function is given or loads point."
+  [ws]
+  (let [i (or *window* 2)] (into [(nth ws i)] (keep-indexed (fn [j w] (when (not= i j) w)) ws))))
 
 (declare max-inline)
 (defn max-aggregate
@@ -418,6 +507,17 @@
        (doseq [[s r] (in-order (:i m)) :when (keep? :i s)] (slot-ld! r s))
        (when-let [xs (seq (for [[s x] (in-order (:f m)) :when (keep? :f s)] [x s]))] ((isa :fslots!) :ld xs))))))
 
+(defn- but-leaf "The slots of the mapping m to load but the one in the leaf register, for the controls." [m]
+  (let [leaf (set (:leaf (isa :regs)))] (fn [cls s] (not (and (= :i cls) (leaf (get (:i m) s)))))))
+
+(defn- reload-regs!
+  "After a step: the slots into their registers again, but for the controls."
+  []
+  (when-not (:no-reload *regs-mutants*)
+    (load-regs! *rmap* (cond (:no-freload *regs-mutants*) (fn [cls _] (= :i cls))
+                             (:no-leaf *regs-mutants*) (but-leaf *rmap*)
+                             :else (constantly true)))))
+
 (defn- transition!
   "From the mapping a to the mapping b: what moves is stored, then loaded; a slot in the same register in both stays there."
   [a b]
@@ -430,11 +530,19 @@
       (load-regs! b moves))))
 
 (defn- with-mem!
-  "(f), an operation that reads and writes the frame itself or changes every register (a call): the mapped slots in memory."
+  "(f), an operation that reads and writes the frame itself or changes every register (a call): the mapped slots in memory, and their
+  registers f's own to use as temporaries (G8: an aggregate argument needs six); its result goes to its slot, since they are loaded again."
   [f]
   (if-not *rmap*
     (f)
-    (let [r (do (store-regs!) (binding [*rmap* nil] (f)))]
+    (let [m *rmap*
+          lent (fn [all rs] (if (:no-lend *regs-mutants*) [] (filterv (set all) (distinct (vals rs)))))
+          is (lent (isa :temps) (:i m)) fs (lent (isa :ftemps) (:f m))
+          back! (fn [free rs] (swap! free #(filterv (complement (set rs)) %)))
+          r (do (store-regs!)
+                (swap! *free* into is) (swap! *ffree* into fs)
+                (binding [*rmap* nil *pendable* #{}] (f)))]
+      (back! *free* is) (back! *ffree* fs)
       (when-not (:no-load *regs-mutants*) (load-regs!))
       r)))
 
@@ -451,7 +559,7 @@
     (let [stub (label!)]
       (b! l)
       (deflabel! stub)
-      (load-regs!)
+      (if (:no-leaf-edge *regs-mutants*) (load-regs! *rmap* (but-leaf *rmap*)) (load-regs!))
       (swap! *rentries* assoc l stub))))
 
 (defn room?
@@ -646,10 +754,12 @@
 
 (defn- let-go! "The register of the held value h free again (a variable's own stays the region's)." [h] (cond (:var h) nil (:r h) (release! (:r h)) (:d h) (frelease! (:d h))))
 
+(declare cold-step!)
 (defn finish-op!
   "After an operation's native code: its slow exit, when it used one, to its evaluator step, resuming after it."
   [op]
   (when-let [slow @*slow*]
+    (if *cold* (cold-step! op slow)
     (let [end (label!) resume (if (and (regs?) (not *exe*)) (label!) end)]
       (b! end)
       (deflabel! slow)
@@ -662,13 +772,34 @@
         (exit! (new-exit! :step op resume)))
       (when-not (= resume end)
         (deflabel! resume)
-        (when-not (:no-reload *regs-mutants*) (load-regs!))
+        (reload-regs!)
         (binding [*rmap* nil]
           (doseq [[v h] @*pending*]
             (cond (:var h) nil ; loaded above, with the mapping
                   (:r h) (slot-ld! (:r h) (slot-of v))
                   (:d h) ((isa :fslots!) :ld [[(:d h) (get *fregs* v)]])))))
-      (deflabel! end))))
+      (deflabel! end)))))
+
+(defn- cold-step!
+  "finish-op!'s slow exit out of line: the held values and the region's slots stored, the step, then what is in registers loaded and
+  the jump back; with nothing to load Go resumes where the code goes on."
+  [op slow]
+  (let [end (label!)
+        loads (remove (comp :var val) (filter (fn [[_ h]] (or (:r h) (:d h))) @*pending*)) ; a variable's own comes with the mapping
+        resume (if (or *rmap* (seq loads)) (label!) end)]
+    (cold! (fn []
+             (deflabel! slow)
+             (held-stores! *held*)
+             (when-not (:no-store *regs-mutants*) (store-regs!))
+             (exit! (new-exit! :step op resume))
+             (when-not (= resume end)
+               (deflabel! resume)
+               (reload-regs!)
+               (binding [*rmap* nil]
+                 (doseq [[v h] loads] (if (:r h) (slot-ld! (:r h) (slot-of v)) ((isa :fslots!) :ld [[(:d h) (get *fregs* v)]]))))
+               (b! end))))
+    (cold-near! end)
+    (deflabel! end)))
 
 ;; CR12-P75: a kind's body with its macros expanded, once a body and a macro table (a control's mutation rebinds either)
 (def ^:private expansions (atom {}))
@@ -693,6 +824,23 @@
 
 (def ^:dynamic *give* true) ; an operation without a slow path takes its held operands' registers over
 
+(defn- statement-of
+  "The resolved body x whose value nothing reads, as the statement it is made of when it binds one value, does one thing with it and
+  answers it (a variable's assignment, a store): the value then goes straight there. x itself when it is another's."
+  [x]
+  (let [[h _ bound body] (when (and (seq? x) ('#{let-stable let-bind} (first x))) x)
+        [v ex] (when h bound)
+        [t st r] (when (seq? body) body)]
+    (if (and h (= 'then t) (= 3 (count body)) (= r v) (seq? st)
+             (= 1 ((fn n [y] (cond (= y v) 1 (coll? y) (reduce + 0 (map n y)) :else 0)) st)))
+      ((fn put [y] (cond (= y v) ex (seq? y) (apply list (map put y)) :else y)) st)
+      x)))
+
+(defn fuse!
+  "The condition res left in the flags by (f), the ISA's reading of its compare: held as {:cc COND}; nil when (f) made none."
+  [res f]
+  (when-let [[cc] (f)] (swap! *pending* assoc res {:cc cc}) true))
+
 (defn- table-op! [op opts]
   (let [opname (k/op-name op)
         as (or (:attrs opts) {})
@@ -703,14 +851,19 @@
     (when-not (*accepted* kd) (refuse opname kd "outside the template set"))
     (let [body (try (flat/resolve-statics (expanded kd) (fn [h] (hole-attr as h)))
                     (catch Exception x (refuse opname kd (.getMessage x))))
+          st (if (and (regs?) (not-any? #{:w} (cons rcls ocls)) (first (nth op 1)) (dead? (first (nth op 1)))) (statement-of body) body)
+          alone (not (identical? st body))
+          body st
           held (if *pending* @*pending* {})
           give (and (regs?) *give* (not (slow-body? body)) (not (.startsWith (name kd) "vla")))
           given (set (when give (keep-indexed (fn [i a] (let [h (get held a)] (when (and h (not (:var h)) (not (:c h)) (reads-once? body i)) a))) (nth op 3))))
           e {:as as :in (mapv (fn [a] (or (when-let [h (get held a)] (if (given a) (assoc h :give true) h)) (when-let [f (get *fregs* a)] [:f f]) (when-let [w (get *wregs* a)] [:w w])
                                           (slot-of a)))
                               (nth op 3))}
-          [res] (nth op 1)]
-      (binding [*slow* (atom nil) *held* held]
+          [res] (when-not alone (nth op 1))]
+      (binding [*slow* (atom nil) *held* held
+                *window* (when *origins* (when-let [a (access-address body)] (address-origin a (nth op 3) as)))]
+        (when *origins* (origin! body res (nth op 3) as))
         (try
           ;; the ISA's reading of the body, its result into its register (P7 (b): or held)
           ((isa :table-body!) kd as body e res rcls)
@@ -736,20 +889,22 @@
   "The operation run as its evaluator step (CR12-P6 (b), BACKEND-PILOT.md §15): an exit resuming after it."
   [op why]
   (swap! *steps* conj why)
-  (when (regs?) (spill-all!) (when-not (or *exe* (:no-store *regs-mutants*)) (store-regs!)))
+  (when (regs?) (spill-all!) (when-not (or *exe* (:no-store *regs-mutants*) (:no-step *regs-mutants*)) (store-regs!)))
   (if *exe*
     ((isa :refused!)) ; no executable is written with one (arbace.kernel.native.exe)
-    (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end) (when (and (regs?) (not (:no-reload *regs-mutants*))) (load-regs!)))))
+    (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end) (when (regs?) (reload-regs!)))))
 
 (defn- attempt
   "(f), or when it is refused its state taken back and its refusal the value."
   [f]
-  (let [items @*items* exits @*exits* free @*free* ffree @*ffree* defined @*defined* ist (some-> *isa-state* deref) pending @*pending*]
+  (let [items @*items* exits @*exits* free @*free* ffree @*ffree* defined @*defined* ist (some-> *isa-state* deref) pending @*pending*
+        cold (some-> *cold* deref)]
     (try (f) nil
          (catch arbace.lang.ExceptionInfo x
            (when-not (:native/op (ex-data x)) (throw x))
            (reset! *items* items) (reset! *exits* exits) (reset! *free* free) (reset! *ffree* ffree) (reset! *defined* defined)
            (reset! *pending* pending)
+           (when *cold* (reset! *cold* cold))
            (when *isa-state* (reset! *isa-state* ist))
            x))))
 
@@ -829,6 +984,17 @@
 (defn- cond-place "Where the condition v of a control operation is: held, or its slot." [v] (if (and *cond* (= v (first *cond*))) (second *cond*) (slot-of v)))
 (defn- done-reg! [[r own]] (when own (release! r)))
 
+(def ^:private inverse-cond
+  "A condition's negation (A64's names), of an integer's and of a float's flags: the unordered case on the other side with it."
+  {"eq" "ne" "ne" "eq" "lt" "ge" "ge" "lt" "le" "gt" "gt" "le" "lo" "hs" "hs" "lo" "ls" "hi" "hi" "ls" "mi" "pl" "pl" "mi"})
+(defn- test!
+  "To the label l when the condition at the place p (cond-place, a value region's) is want, else on: by the flags its compare left
+  (:cc, *fused*), or by its register."
+  [p l want]
+  (if-let [cc (:cc p)]
+    (bcond! (if (= want (not (:cc *regs-mutants*))) cc (inverse-cond cc)) l)
+    (let [[r :as c] (val-reg! p)] (if want (cbnz! r l) (cbz! r l)) (done-reg! c))))
+
 (defn- to-slot! [from to] (let [[r :as v] (val-reg! from)] (slot-st! r to) (done-reg! v)))
 
 
@@ -897,8 +1063,8 @@
   [opname rs res args]
   (let [to (vslot-of res)]
     (if (= 'scf.if opname)
-      (let [els (label!) end (label!) [r :as c] (val-reg! (cond-place (first args)))]
-        (cbz! r els) (done-reg! c)
+      (let [els (label!) end (label!)]
+        (test! (cond-place (first args)) els false)
         (copy-v! opname (value-region-v! opname (rs 0)) to) (b! end)
         (deflabel! els) (copy-v! opname (value-region-v! opname (rs 1)) to)
         (deflabel! end))
@@ -1025,13 +1191,13 @@
     (case opname
       scf.scope (stmts! (rs 0))
       scf.if (if res
-               (let [els (label!) end (label!) [r :as c] (val-reg! (cond-place (first args)))]
-                 (cbz! r els) (done-reg! c)
+               (let [els (label!) end (label!)]
+                 (test! (cond-place (first args)) els false)
                  (to-slot! (value-region! opname (rs 0)) (slot-of res)) (b! end)
                  (deflabel! els) (to-slot! (value-region! opname (rs 1)) (slot-of res))
                  (deflabel! end))
-               (let [els (label!) end (label!) [r :as c] (val-reg! (cond-place (first args)))]
-                 (cbz! r els) (done-reg! c)
+               (let [els (label!) end (label!)]
+                 (test! (cond-place (first args)) els false)
                  (stmts! (rs 0)) (b! end)
                  (deflabel! els)
                  (when (and (= 2 (count rs)) (seq (region-ops (rs 1)))) (stmts! (rs 1)))
@@ -1039,25 +1205,29 @@
       (scf.and scf.or)
       (if (regs?)
         (let [yes (label!) no (label!) end (label!)
-              test! (fn [p] (let [[r :as c] (val-reg! p)] (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes)) (done-reg! c)))
+              test! (fn [p] (if (= opname 'scf.and) (test! p no false) (test! p yes true)))
               put! (fn [x] (if-let [q (mapped (slot-of res))] (mov-imm! q x) (let [r (alloc!)] (mov-imm! r x) (slot-st! r (slot-of res)) (release! r))))]
           (test! (cond-place (first args)))
           (test! (value-region! opname (rs 0)))
           (if (= opname 'scf.and) (do (put! 1) (b! end) (deflabel! no) (put! 0)) (do (put! 0) (b! end) (deflabel! yes) (put! 1)))
           (deflabel! end))
-                       (let [yes (label!) no (label!) end (label!) r (alloc!)]
+                       (let [yes (label!) no (label!) end (label!) r (alloc!) free (or *exe* *andor-free*)]
                          (slot-ld! r (slot-of (first args)))
                          (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
                          ;; (an executable's region has every temporary: a call in it has no step to fall back on)
-                         (when *exe* (release! r))
+                         ;; (the allocator off, mlir-native-1222, SPEC §35.11: nor the loader's, where amd64's call of a long double
+                         ;; argument takes all six, musl's isnan of a float or a double, whose macro's long double arm is a call;
+                         ;; emit --andor-hold keeps r held across the region as before, an executable's aside: a control, such a
+                         ;; function refused.) r is dead in the region, whose value is its yield's slot (value-region! spills)
+                         (when free (release! r))
                          (let [y (value-region! opname (rs 0))]
-                           (when *exe* (swap! *free* (fn [l] (apply list (remove #{r} l))))) ; r itself again
+                           (when free (swap! *free* (fn [l] (apply list (remove #{r} l))))) ; r itself again
                            (slot-ld! r y)
-                           (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes)))
-                         (if (= opname 'scf.and) (b! yes) (b! no))
-                         (deflabel! yes) (mov-imm! r 1) (slot-st! r (slot-of res)) (b! end)
-                         (deflabel! no) (mov-imm! r 0) (slot-st! r (slot-of res))
-                         (deflabel! end) (release! r)))
+                           (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
+                           (if (= opname 'scf.and) (b! yes) (b! no))
+                           (deflabel! yes) (mov-imm! r 1) (slot-st! r (slot-of res)) (b! end)
+                           (deflabel! no) (mov-imm! r 0) (slot-st! r (slot-of res))
+                           (deflabel! end) (release! r))))
       scf.elvis (let [other (label!) end (label!) [r :as c] (val-reg! (cond-place (first args)))]
                   (cbz! r other) (slot-st! r (slot-of res)) (b! end)
                   (deflabel! other) (done-reg! c)
@@ -1076,7 +1246,7 @@
                  (when (seq (region-ops rst)) (binding [*jumps* {} *in-value* true] (doseq [o (region-ops rst)] (op! o)) (spill-all!)))
                  (deflabel! cnd)
                  (if has-c
-                   (let [[r :as c] (val-reg! (value-region! opname rc))] (cbnz! r top) (done-reg! c))
+                   (test! (value-region! opname rc) top true)
                    (b! top))
                  (deflabel! brk)))
       scf.switch (let [brk (label!) [r :as c] (val-reg! (cond-place (first args))) t (alloc!)
@@ -1377,11 +1547,14 @@
           (do (when indirect (deflabel! nomatch) ((isa :jump-ptr!) (slot-of fp)))
               ;; the arena or the C stack exhausted (CR12-P69)
               (deflabel! slow) (trap! :segv))
-          (do (deflabel! slow)
-              (exit! (new-exit! :step op end cut)))))
+          ;; (the last candidate's test failed comes here: no more than a fall into the slow path while that was next)
+          (do (when (and *cold* indirect (<= (count cands) max-icands)) (b! slow))
+              (cold! #(do (deflabel! slow)
+                          (exit! (new-exit! :step op end cut)))))))
       (if *exe*
         ((isa :jump-ptr!) (slot-of fp))
         (exit! (new-exit! :step op end cut))))
+    (cold-near! end)
     (deflabel! end)
     (when (and cut *cuts*)
       (swap! *cuts* conj (str opname ": " left " of " (count all) " candidates left out; the " (count cands) " taken: "
@@ -1453,13 +1626,19 @@
                                          (some-> (get *natives* (lng (:fn as))) bit-body))))
         (and (empty? (:regions opts)) (boolean (some #{:w} (cons rc oc)))))))
 
+(defn- fuse-op?
+  "Whether the operation is a compare whose flags may be its result: an integer's, a float's, a truth value's."
+  [o]
+  (when (held-op? o)
+    (let [opts (k/op-opts o) [oc rc] (op-sig opts)] (contains? '#{cmp fcmp lnot ftest} (first (kind-of (k/op-name o) oc rc (or (:attrs opts) {})))))))
+
 (defn- plan-of
-  "The function's register plan: [HELD DEAD STEADY PLAN], by *regs-mode*; *regs* and *fregs* bound."
+  "The function's register plan: [HELD DEAD FUSED STEADY PLAN], by *regs-mode*; *regs* and *fregs* bound."
   [rs]
   (let [us (regs/uses rs)
         held (regs/held rs us held-op? (fn [o] (= :i (second (op-sig (k/op-opts o))))))
         dead (set (for [o (walk-ops rs) :let [[v] (nth o 1)] :when (and v (not (us v)))] v))]
-    [held dead
+    [held dead (if (:no-fuse *regs-mutants*) #{} (regs/fused rs held fuse-op? (:fuse-far *regs-mutants*)))
      (regs/steady rs held
                   (fn [o] (let [{:keys [reads]} (slots-of o held dead) as (:attrs (k/op-opts o))]
                             (when (and (:slot as) (empty? (nth o 3)) (= 1 (count reads))) (first reads))))
@@ -1678,8 +1857,10 @@
                       {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*regs* regs *fregs* fregs]
-    (let [[held dead steady rplan] (when (regs?) (plan-of rs))]
-    (binding [*steady* (or steady #{}) *rplan* rplan *rmap* nil *rentries* (atom {}) *dead* (or dead #{}) *cond* nil *held* nil
+    (let [[held dead fused steady rplan] (when (regs?) (plan-of rs))]
+    (binding [*fused* (or fused #{}) *cold* (when (and (regs?) (not *exe*)) (atom {:items [] :from 0}))
+              *origins* (when (and (regs?) (not *exe*)) (atom {}))
+              *steady* (or steady #{}) *rplan* rplan *rmap* nil *rentries* (atom {}) *dead* (or dead #{}) *cond* nil *held* nil
               *items* (atom []) *nlab* (atom 0) *free* (atom (isa :temps)) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when (or *regvals* (regs?)) (atom {})) *pendable* (cond (regs?) held *regvals* (pendable rs) :else #{})
@@ -1695,6 +1876,7 @@
           (region! (:body rplan) #(stmts! (rs 0)))
           (return! :next nil))
         ;; the ISA's code after the body: arm64's runtime routines its sites call (queue 737)
+        (when *cold* (cold-flush!) (drop-falls!))
         (when-let [ep (get *isa* :epilogue!)] (ep))
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
@@ -1837,7 +2019,9 @@
   (when-let [w (when-not (System/getenv "ARBACE_NATIVE_STORE") (get *isa* :warm))] (k/in-thread w))
   (let [u @unit]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
+    (when-let [w (seq (remove accepted without))] (throw (ex-info (str "emit: --without " (first w) ": no kind of the template set") {})))
     (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
+      (when-let [f (seq (remove (set (map second (:rows st))) *refuse-fns*))] (throw (ex-info (str "emit: --refuse " (first f) ": no function of the unit") {})))
       (spit image text)
       (spit (str image ".tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (str/replace (str why) #"[\t\n]" " ") "\n"))))
       st)))
@@ -1845,8 +2029,8 @@
 ;; emit's flags, each named once here: a flag of none of these is refused by name (check-flags!), so that a mistyped one is never the
 ;; default's image in silence
 (def ^:private switch-flags
-  #{"--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
-    "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--x87-trunc"
+  #{"--cold-near" "--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
+    "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--andor-hold" "--x87-trunc"
     "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact"})
 (def ^:private control-flags {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store})
 (def ^:private abi-flags
@@ -1874,20 +2058,26 @@
    "--bits-smear" :bits-smear "--bits-step" :bits-step})
 (def ^:private regs-flags
   {"--regs-no-store" :no-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
-   "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias})
+   "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc
+   ;; a path's control, not a mutant: no compare joined to its branch
+   "--regs-no-fuse" :no-fuse "--regs-no-lend" :no-lend
+   "--regs-no-freload" :no-freload "--regs-no-step" :no-step
+   "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 
 (defn- check-flags!
-  "Refuses by name an argument of command that is none of its flags, and a flag of values without its value."
+  "Refuses by name an argument of command that is none of its flags, a flag of values without its value, and one
+  given twice."
   [command flags values args]
-  (loop [[a v & more :as as] (seq args)]
+  (loop [[a v & more :as as] (seq args) seen #{}]
     (when as
       (cond
+        (seen a) (throw (ex-info (str command ": " a " given twice") {}))
         (values a) (if (or (nil? v) (str/starts-with? v "--"))
                      (throw (ex-info (str command ": " a " without its value") {}))
-                     (recur (seq more)))
-        (flags a) (recur (next as))
+                     (recur (seq more) (conj seen a)))
+        (flags a) (recur (next as) (conj seen a))
         :else (throw (ex-info (str command ": no flag " a) {}))))))
 
 (defn- opt [more k] (some (fn [[a b]] (when (= k a) b)) (partition 2 1 more)))
@@ -1910,12 +2100,15 @@
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
+                              *andor-free* (not (some #{"--andor-hold"} more))
                               *wcarry* (not (some #{"--wide-nocarry"} more)) *sj-entry* (not (some #{"--sj-after"} more))
                               *wdiv-sign* (not (some #{"--wdiv-nosign"} more))
                               *x87-mode* (not (some #{"--x87-any-mode"} more)) *x87-inexact* (not (some #{"--x87-no-inexact"} more))
                               *controls* (set (keep control-flags more))
                               *abi-mutants* (set (keep abi-flags more))
                               *store-cut* (opt more "--store-cut")
+                              ;; a path's control, not a mutant: the cold code laid out within the function, every few hundred items
+                              *cold-span* (if (some #{"--cold-near"} more) 300 *cold-span*)
                               *regs-mode* (regs-mode more)
                               *regs-mutants* (set (keep regs-flags more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
@@ -1961,12 +2154,12 @@
     ;; the templates' test (queue 745; arm64's, queue 756): every form the ISA's emitter can produce, from its source, one
     ;; function each (amd64's by its table's :templates, arm64's by arbace.kernel.native.arm64-templates)
     "templates" (let [[_ src image & more] args
-                      _ (check-flags! "templates" #{} #{"--isa"} more)
+                      _ (check-flags! "templates" #{"--exe"} #{"--isa"} more) ; --exe: the forms an executable's emitter alone has
                       isa-name (or (opt more "--isa") "amd64")
                       [text st] ((if (= "arm64" isa-name)
                                    @(requiring-resolve 'arbace.kernel.native.arm64-templates/templates)
                                    ((isa-table isa-name) :templates))
-                                 (slurp src))]
+                                 (slurp src) (boolean (some #{"--exe"} more)))]
                   (spit image text)
                   (println (str "core.kernel native templates (" isa-name "): " (:sites st) " sites, " (:forms st) " forms, "
                                 (:unencodable st) " not encodable (the enumeration's over-approximation), " (:functions st)
@@ -1976,5 +2169,5 @@
                   (System/exit (if (seq (:unresolved st)) 1 0)))
     (do (println (str "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--refuse F,...] [--store-cut PART] [--regs off|block|loop]"
                   (apply str (map #(str " [" % "]") (sort emit-flags)))
-                  " | emit-list DIR LIST [--isa arm64|amd64] [--regs off|block|loop] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]"))
+                  " | emit-list DIR LIST [--isa arm64|amd64] [--regs off|block|loop] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64] [--exe]"))
         (System/exit 2))))

@@ -241,6 +241,10 @@ export HSI_MEM_CAPS=${HSI_MEM_CAPS:-}
 # wall_cap's); a cap below HSI_TIMEOUT, or a profiled run (HSI_CPUPROFILE_DIR), keeps HSI_TIMEOUT
 export HSI_CPU_CAPS=${HSI_CPU_CAPS-$(hsi_cpu_caps)}
 
+# (fail-open-1222) hsi_planned PLAN ID: ID is a program of PLAN; hsi_noline PLAN OUT: the planned ids with no line in OUT
+hsi_planned() { awk -F'\037' -v i="$2" '$1 == i {f = 1} END {exit !f}' "$1"; }
+hsi_noline() { cut -d$'\037' -f1 "$1" | while read -r i; do grep -qF "{:id \"$i\" " "$2" || printf ' %s' "$i"; done; }
+
 # the plan: ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND, separated by U+001F ("-" for none): bin/lib/hsi/plan.bash's
 # hsi_plan_corpus (queue 732: the core's haskell --run plans with the same code)
 plan=$work/plan.txt
@@ -248,6 +252,10 @@ plan=$work/plan.txt
 for c in ${corpora//,/ }; do hsi_plan_corpus "$c" "$plan" "$work" || exit $?; done
 if [ -n "$only" ]; then
   awk -F'\037' -v o="$only" 'index(o, "," $1 ",")' "$plan" > "$plan.only"; mv "$plan.only" "$plan"
+  # (fail-open-1222) every id --only names is planned: one in no corpus of the run fails by name (the filter dropped it unsaid,
+  # and only a plan of none failed)
+  miss=$(tr ',' '\n' <<< "$only" | grep . | while read -r i; do hsi_planned "$plan" "$i" || printf ' %s' "$i"; done)
+  [ -z "$miss" ] || { echo "hsi check: --only names programs no corpus of the run ($corpora) plans:$miss" >&2; exit 1; }
 fi
 [ -s "$plan" ] || { echo "hsi check: 0 programs planned (corpora: $corpora${only:+, --only}): a corpus missing under $root/.tmp/hsi, or --only matching none" >&2; exit 1; }
 echo "== hsi check: $(wc -l < "$plan") programs, $jobs at a time" >&2
@@ -813,6 +821,9 @@ out=$work/results.edn
   cat "$work"/res/* | sort
 } > "$out"
 total=$(grep -c '^{' "$out" || true)
+# (fail-open-1222) every planned program has its line: one whose run wrote none (its job died) is no line of the judgment below
+noline=$(hsi_noline "$plan" "$out")
+[ -z "$noline" ] || echo "hsi check: planned, with no line in this run:$noline"
 for r in pass threaded-way fail hsi skipped no-dump no-ref unrecorded oracle-pending dumped; do
   echo "hsi check: $r $(grep -c ":result :$r" "$out" || true)"
 done
@@ -827,7 +838,7 @@ echo "hsi check: $total programs ($out)"
 # every program that does not pass in a class of test/haskell/divergences.edn (by its :ids), with the result the class
 # records (its :results, and for :hsi its :message's text in hsi's message; review 189, F6): a classed program whose
 # result changed kind is in no class
-unclassed=0
+unclassed=0; [ -z "$noline" ] || unclassed=$(wc -w <<< "$noline")
 # hs-pkgs-1122 (the main session's application of the user's HES101 rule, 2026-11-22): a class keyed on GHC's recorded verdict,
 # not on ids: ref_status ID, the program's status in the reference ($ref); verdict_class FILE STATUS, CLASS<TAB>RESULTS-or-OUTCOMES
 # <TAB>MESSAGE of FILE's first class whose :ref-statuses holds STATUS (divergences.edn's :ghc-no-finish: the reference's kill at
@@ -955,7 +966,12 @@ cbad=0 cran=0
 while read -r subj refid over; do
   case $subj in ''|\#*) continue ;; esac
   o=$work/out/${subj//\//_}
-  [ -f "$o.stdout" ] || { echo "hsi check: control $subj not run"; continue; }
+  if [ ! -f "$o.stdout" ]; then
+    # (fail-open-1222) a subject the run planned and did not run fails the controls; one outside the plan is not run, as before
+    if hsi_planned "$plan" "$subj"; then echo "hsi check: control $subj planned and not run"; cbad=1
+    else echo "hsi check: control $subj not run"; fi
+    continue
+  fi
   cran=$((cran + 1))
   rl=$(grep -F "{:id \"$refid\" " "$ref" || true)
   rst=$(sed -n 's/.* :status \([^ ]*\) .*/\1/p' <<< "$rl"); rso=$(sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p' <<< "$rl")

@@ -6,7 +6,8 @@
   function the shared half calls through the ISA's table), a binding destructured from one of the file's tables any of its
   leaves; the ISA's spec (*spec*) gives its own heads (its registers', immediates' and mnemonics' constructors, each unknown
   its representatives), its widths and which immediates its instructions take. The enumeration over-approximates: a form
-  the ISA's encoder refuses is not a template, and is only counted.")
+  the ISA's encoder refuses is not a template, and is only counted. The source has two emitters, by its tests of *exe*: the
+  loader's images' and an executable's (§27). Each enumeration is of one of them (*as-exe*): a branch the other takes is not read.")
 
 (set! *warn-on-reflection* true)
 
@@ -20,6 +21,37 @@
   BOOL)}."
   {})
 
+(def ^:dynamic *as-exe* "Whether the emitter enumerated is an executable's (*exe* set), not a loader's image's." false)
+
+(defn- truth
+  "What the test x is in the emitter enumerated: true, false, or nil when *exe* does not settle it."
+  [x env]
+  (cond (= '*exe* x) *as-exe*
+        (symbol? x) (let [b (env x)] (when (= :let (:kind b)) (truth (:init b) (:env b))))
+        (seq? x) (let [ts (map #(truth % env) (rest x))]
+                   (case (first x)
+                     not (when (some? (first ts)) (not (first ts)))
+                     and (cond (some false? ts) false (every? true? ts) true)
+                     or (cond (some true? ts) true (every? false? ts) false)
+                     nil))))
+
+(defn- settle
+  "x without the branches the emitter enumerated never takes: the one it does take, for a test *exe* settles."
+  [x env]
+  (if-not (and (seq? x) ('#{if if-not when when-not cond} (first x)))
+    x
+    (let [[h c & more] x
+          t (truth c env)
+          t (if (and (some? t) ('#{if-not when-not} h)) (not t) t)]
+      (cond
+        (= 'cond h) (let [ps (reduce (fn [out [c e]] (case (truth c env) false out true (reduced (conj out [:else e])) (conj out [c e])))
+                                     [] (partition 2 (rest x)))]
+                      (if (= :else (ffirst ps)) (recur (second (first ps)) env) (with-meta (apply list 'cond (mapcat identity ps)) (meta x))))
+        (nil? t) x
+        ('#{if if-not} h) (recur (if t (first more) (second more)) env)
+        t (apply list 'do more)
+        :else nil))))
+
 (defn read-all
   "The forms of the source src, with their lines."
   [^String src]
@@ -31,7 +63,8 @@
 (defn walk
   "The source's sites (ins! and br!), calls and references to functions as values, into the atoms of acc."
   [x env top ctl acc]
-  (let [ids (:ids acc)
+  (let [x (settle x env)
+        ids (:ids acc)
         bind (fn [env b v] (if (symbol? b)
                              (assoc env b (assoc v :id (swap! ids inc)))
                              (reduce (fn [env s] (assoc env s {:kind :opaque :from (:init v) :id (swap! ids inc)})) env (syms b))))
@@ -62,7 +95,7 @@
           (defn defn-) (let [[nm & more] as
                              more (drop-while #(or (string? %) (map? %)) more)]
                          ;; ^:exe: a function an executable's emission alone calls (§27): no image of the loader's has its forms
-                         (when-not (:exe (meta nm)) (fn-form [:global nm] more {})))
+                         (when (or *as-exe* (not (:exe (meta nm)))) (fn-form [:global nm] more {})))
           (fn fn*) (fn-form nil as env)
           (let loop when-let if-let)
           (let [[bs & body] as
@@ -83,7 +116,8 @@
           (let [ctl (or ctl (and ('#{when if} h) (some (:ctl-syms *spec* #{}) (syms (first as)))))]
             (cond
               (= 'ins! h) (swap! (:sites acc) conj {:form (first as) :env env :line (:line (meta x)) :ctl ctl})
-              (= 'br! h) (swap! (:sites acc) conj {:br (second as) :env env :line (:line (meta x)) :ctl ctl}))
+              ;; (rel!: a branch the linker resolves, an executable's)
+              ('#{br! rel!} h) (swap! (:sites acc) conj {:br (second as) :env env :line (:line (meta x)) :ctl ctl}))
             (when (symbol? h)
               (let [b (env h)]
                 (swap! (:calls acc) conj {:key (if (= :localfn (:kind b)) (:key b) [:global h]) :args (vec as) :env env})))
@@ -100,7 +134,7 @@
 (defn arg-vals
   "The values an argument may carry to a parameter: literal registers, numbers and strings, :? any other."
   [x env ctx]
-  (cond
+  (let [x (settle x env)] (cond
     (or (number? x) (string? x)) #{x}
     (nil? x) #{}
     (symbol? x) (let [b (env x)]
@@ -109,9 +143,9 @@
                     :param (param-dom ctx (:key b) (:idx b))
                     #{:?}))
     (and (seq? x) (= 'quote (first x)) (symbol? (second x))) #{(second x)}
-    (and (seq? x) ('#{if when when-not or} (first x)))
-    (reduce into #{} (map #(arg-vals % env ctx) (case (first x) if (drop 2 x) (when when-not) [(last x)] (rest x))))
-    :else (or (when-let [f (:arg *spec*)] (f x env ctx)) #{:?})))
+    (and (seq? x) ('#{if when when-not or do} (first x)))
+    (reduce into #{} (map #(arg-vals % env ctx) (case (first x) if (drop 2 x) (when when-not do) [(last x)] (rest x))))
+    :else (or (when-let [f (:arg *spec*)] (f x env ctx)) #{:?}))))
 
 (defn param-dom [ctx key idx]
   (let [memo (:memo ctx) k [key idx]]
@@ -124,7 +158,7 @@
             (swap! memo assoc k d)
             d)))))
 
-(def ^:private generic-ctors '#{quote if when when-not or list + - * inc dec})
+(def ^:private generic-ctors '#{quote if when when-not do or list + - * inc dec})
 
 (defn roots
   "The bindings x's value depends on, after the lets substituted: {ID {:b BINDING :width BOOL}}."
@@ -140,7 +174,8 @@
                       (and (= :let (:kind b)) (or (not (seq? (:init b))) (ctors (first (:init b)))))
                       (visit (:init b) (:env b) w)
                       :else (swap! out update (:id b) (fn [o] {:b b :width (or (:width o) w)})))))
-            (visit [x env w]
+            (visit [x0 env w]
+             (let [x (settle x0 env)]
               (cond (symbol? x) (root! x env w)
                     (and (seq? x) (= 'quote (first x))) nil
                     (seq? x) (let [[h & as] x
@@ -155,7 +190,7 @@
                                  (do (visit (first as) env true) (doseq [a (rest as)] (visit a env w)))
                                  (doseq [a as] (visit a env w))))
                     (coll? x) (doseq [a (if (map? x) (vals x) x)] (visit a env w))
-                    :else nil))]
+                    :else nil)))]
       (visit x env false))
     @out))
 
@@ -164,7 +199,8 @@
 (defn ev
   "x's possible values with the roots assigned (asg, by binding id): a vector."
   [x asg env]
-  (let [ev* #(ev % asg env)
+  (let [x (settle x env)
+        ev* #(ev % asg env)
         hook (:ev *spec*)]
     (or
       (when hook (hook x asg env ev))
@@ -182,7 +218,7 @@
           (case h
             quote [(first as)]
             if (into (ev* (second as)) (if (> (count as) 2) (ev* (nth as 2)) [nil]))
-            (when when-not) (ev* (last as))
+            (when when-not do) (ev* (last as))
             or (vec (mapcat ev* as))
             list (vec (for [c (cart (map ev* as))] (apply list c)))
             (+ - * inc dec) (vec (for [c (cart (map ev* as))]
@@ -226,10 +262,10 @@
                         (vector? x) (mapv #(subst % t) x) :else x))
 
 (defn enumerate
-  "The source src's sites and forms under the spec: {:sites N :forms [[[KIND FORM] SITE] ...] (each form once, at its first
+  "The source src's sites and forms under the spec, the loader's images' emitter's or (as-exe) an executable's: {:sites N :forms [[[KIND FORM] SITE] ...] (each form once, at its first
   site) :unresolved [LINE ...] :per [{:forms :unresolved :site} ...]}."
-  [^String src spec]
-  (binding [*spec* spec]
+  [^String src spec as-exe]
+  (binding [*spec* spec *as-exe* as-exe]
     (let [acc {:ids (atom 0) :sites (atom []) :calls (atom []) :refs (atom #{}) :defs (atom {})}
           _ (doseq [x (read-all src)] (walk x {} (when (seq? x) (second x)) false acc))
           ctx {:calls @(:calls acc) :refs @(:refs acc) :defs @(:defs acc) :memo (atom {})}
@@ -240,3 +276,12 @@
                         (array-map) per)]
       {:sites (count sites) :forms (vec forms) :per per
        :unresolved (vec (sort (keep #(when (:unresolved %) (:line (:site %))) per)))})))
+
+(defn enumerate-image
+  "What a templates' image holds, as enumerate gives it: the loader's images' forms, or (own) those an executable's emitter alone has."
+  [src spec own]
+  (let [l (enumerate src spec false)]
+    (if-not own
+      l
+      (let [e (enumerate src spec true) has (set (map first (:forms l)))]
+        (assoc e :forms (vec (remove (comp has first) (:forms e))))))))

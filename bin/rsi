@@ -497,6 +497,29 @@ runtime_build() { # bin/rsi runtime-build [OUT] [--jobs N] [--ci]: std's IR lowe
   sha256sum < "$out/lowered.key.txt" | cut -d' ' -f1 > "$out/lowered.key"
 }
 
+# rsi_cb_left_check OUT [IR] (fail-open-1222): every compiler_builtins unit OUT/ci/cb-src left unlowered has a refusal (its lower.refused)
+# and module asm in its IR (global_asm!, which repr/llvm does not read: probestack's, EVAL.md §9), its evidence; any other, or one the
+# lowering died on (no refusal), fails by name. Until now lower-list's status was dropped and every unlowered unit went to
+# OUT/ci/cb/left.tsv, the key written after, so a lowering that failed whole was taken and kept
+rsi_cb_left_check() {
+  local c=$1/ci/cb-src u ll d bad=0 n=0
+  # (main's review, finding 4: an IR tree with a compiler_builtins directory plans its units; none planned, or none lowered, fails)
+  if [ ! -s "$c/lower.tsv" ]; then
+    [ -n "${2:-}" ] && [ -d "$2/compiler_builtins" ] || return 0
+    echo "runtime-ci: compiler_builtins: $2/compiler_builtins holds no unit (.ll) to lower" >&2; return 1
+  fi
+  while IFS=$'\t' read -r u ll d; do
+    if [ -f "$d/lowered.c" ]; then n=$((n + 1)); continue; fi
+    if [ ! -s "$d/lower.refused" ]; then echo "runtime-ci: compiler_builtins' $u: not lowered and no refusal (the lowering died: $c/lower.log)" >&2; bad=1
+    elif ! grep -q '^module asm' "$ll"; then echo "runtime-ci: compiler_builtins' $u: refused ($(head -1 "$d/lower.refused" | cut -c1-160)), its IR has no module asm" >&2; bad=1
+    # (main's review, finding 4: the refusal must be the module asm's own, not any other a module-asm unit met first)
+    elif ! grep -qiE 'module asm|inline-asm|global_asm' "$d/lower.refused"; then
+      echo "runtime-ci: compiler_builtins' $u: refused for another reason than its module asm ($(head -1 "$d/lower.refused" | cut -c1-160))" >&2; bad=1; fi
+  done < "$c/lower.tsv"
+  [ $n -gt 0 ] || { echo "runtime-ci: compiler_builtins: no unit lowered ($c/lower.log)" >&2; bad=1; }
+  return $bad
+}
+
 runtime_ci() { # runtime_ci [OUT]: OUT/ci (RE4, EVAL.md §9): std's lowered units and the layer read by repr/c as ci's library
   # (OUT/ci/std), ci's ports (test/rust/runtime/ci/*.c, OUT/ci/ports), made again when its key (OUT's key, the reader's
   # sources and options: arbace/rust/run.ae's marked part, repr/c, the C target ARBACE_C_HOST (c/target), the ports) changed; runtime-build first when OUT
@@ -537,6 +560,7 @@ runtime_ci() { # runtime_ci [OUT]: OUT/ci (RE4, EVAL.md §9): std's lowered unit
     while IFS=$'\t' read -r u _ d; do
       if [ -f "$d/lowered.c" ]; then printf '%s\t%s\n' "$u" "$d/lowered.c" >> "$out/ci/cb/list.tsv"; else printf '%s\t%s\n' "$u" "$(cut -c1-200 "$d/lower.refused" 2>"$TMPDIR/rsi-cb.err")" >> "$out/ci/cb/left.tsv"; fi
     done < "$out/ci/cb-src/lower.tsv"
+    rsi_cb_left_check "$out" "$sb/ir" || exit 1
     [ ! -s "$out/ci/cb-src/lower.tsv" ] || (cd "$root" && GOMEMLIMIT=${RSI_CI_MEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)} arbace_tool -m arbace.rust.run read-lib "$out/ci/cb" "$out/ci/cb/list.tsv" "${RSI_JOBS:-4}") > "$out/ci/cb/read.log" 2>&1 \
       || { grep -v -E 'Reflection|recur arg|Auto-boxing' "$out/ci/cb/read.log" | tail -5 >&2; exit 1; }
     echo "$k" > "$out/ci/key"; rm -f "$out/ci/pending"
