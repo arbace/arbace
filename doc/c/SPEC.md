@@ -340,7 +340,8 @@ whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not defi
 declares T, calls it or neither, is refused by the checker when it compiles or builds (`compile`, `results`), at the alias's
 line, with gcc's message: `'A' aliased to undefined symbol 'T'` (gcc's handle_alias_pairs, cgraphunit.cc:1567; clang: "alias
 must point to a defined variable or function"). gcc gives that message for a T the unit declares and calls too, not
-:1583's "aliased to external symbol" its source reads (alias-external-target.c, line 6).
+:1583's "aliased to external symbol" its source reads (alias-external-target.c, line 6). A T that is itself a function's alias
+is a symbol the unit has (alias-chain.c): it is refused, if at all, as that alias.
 
 ## 5. Types
 
