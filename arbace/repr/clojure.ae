@@ -164,6 +164,13 @@
   {:read {:plan plan :text translate-text :refine (fn [p _ _ _] p)}
    :print {:plan print-plan :text print-text :refine print-refine}})
 
+(defn- overflow-message
+  "A file's error when its text nests deeper than the scanner's stack holds (844's review, M2):
+  evaluated, as bin/repr-clojure loads it, a few thousand levels, before text/max-nest; the
+  file's error, the run going on to the next file."
+  [^Throwable e]
+  (str "the text nests deeper than the scanner's stack holds (" (.getName (class e)) ")"))
+
 (defn- files
   "[root-dir relative-path] of every file under src (a file: its directory and its name)."
   [^File src]
@@ -211,6 +218,10 @@
                       (catch Exception e
                         (swap! stats update :errors inc)
                         (binding [*out* *err*] (println "repr-clojure: error in" (str f) "-" (ex-message e)))
+                        nil)
+                      (catch StackOverflowError e
+                        (swap! stats update :errors inc)
+                        (binding [*out* *err*] (println "repr-clojure: error in" (str f) "-" (overflow-message e)))
                         nil))]
            (when r
              (swap! stats update (if (= s r) :unchanged :translated) inc)
@@ -261,7 +272,8 @@
                           p (if s (refine p0 (name-of rel) sibs s) p0)]
                       [rel x p (when (:kind p)
                                  (try (translate-text s p rel (:skip opts #{}))
-                                      (catch Exception e {:error (ex-message e)})))]))
+                                      (catch Exception e {:error (ex-message e)})
+                                      (catch StackOverflowError e {:error (overflow-message e)})))]))
                   t))))
 
 (defn- first-difference [^String a ^String b]
