@@ -17669,14 +17669,15 @@ then the libraries' (hs_libidx's, the 20 packages): for samples/Classes 45,855 l
 each given to hs.AOTRegister with its shape, whether the run enters it or not.
 
 **Measured first** (the register of 710c62691 cut into its steps in a test of corehs's printed package, not kept: one fresh
-process a sample, as `init` meets it, a small heap; Classes's index; 5 samples, ms):
+process a sample, as `init` meets it, a small heap; Classes's index; 5 samples, ms; each column one run of its own, its rows the
+same samples, 710c62691's by its steps, the built one by its parse and its registration):
 
 | step | 710c62691 | built |
 |---|---|---|
 | the index read (os/ReadFile) | 0.8-0.9 | 0.8-1.0 |
 | its lines and fields: strings/Split twice over the text (the mod pass, the fn pass), a slice of fields a line | 4.3-6.1 + 5.7-8.5 | one pass, `parseIndex` |
 | the shapes: fmt/Sscanf `0x%x`, 45,004 calls | **25.8-29.2** | (in the pass) |
-| (the parse in all) | 36.6-53.6 | **5.5-8.3** |
+| (the parse in all) | 35.9-42.4 | **5.5-8.3** |
 | the closures (strings/Cut, the module looked up, a `closure` and its `install` method value) | 2.0-2.3 | unchanged |
 | hs's table (45,004 inserts into `aotTable`) | 3.0-4.1 | unchanged |
 | register in all | **41.7-48.8** (45.5 MB allocated, 2 collections) | **12.6-14.7** |
