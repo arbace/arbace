@@ -96,11 +96,15 @@
         (and (seq? p) (= 'mut (first p)) (= 2 (count p))) (pat-name (second p))
         :else nil))
 
-(defn- fields "A brace group's fields {KEYWORD TYPE} (mods* :name T)." [b]
+(defn- fields
+  "A brace group's fields {KEYWORD TYPE} (mods* :name T); a name as c2r gives it (a keyword) or as repr/rust's reader does (its
+  literal record, arbace.repr.rust.syntax.Lit, around the keyword)."
+  [b]
   (loop [xs (rest b) out {}]
-    (cond (empty? xs) out
-          (keyword? (first xs)) (recur (drop 2 xs) (assoc out (first xs) (second xs)))
-          :else (recur (rest xs) out))))
+    (let [k (first xs) k (if (and (map? k) (keyword? (:value k))) (:value k) k)]
+      (cond (empty? xs) out
+            (keyword? k) (recur (drop 2 xs) (assoc out k (second xs)))
+            :else (recur (rest xs) out)))))
 
 (defn- sym-key "A path symbol as a key: core.ptr/null_mut is \"core/ptr/null_mut\", f is \"f\"." [s]
   (if (namespace s) (str (str/replace (namespace s) "." "/") "/" (name s)) (name s)))
@@ -274,15 +278,17 @@
   "A place under an address operator (raw?: &raw const or &raw mut; else & or &mut, or an assignment's left side): the rules
   rustc 1.99.1 (58cf8f9c3, edition 2024) answered 12-22. Directly under &raw a static mut's name or one deref of a raw pointer
   is no unsafe operation; with a field or an index between (proj?), each is (`&raw const S.f`, `&raw const (*p).f`); a union
-  member under &raw is no read. Indexes are walked as values."
+  member under &raw is no read; under an assignment's `=` a union member reached by fields alone is no read, one with an
+  index between is (`u.b[1] = 7` E0133, asked 12-22). Indexes are walked as values."
   [ctx x raw? & [proj?]]
   (cond (symbol? x) (name-type ctx x (and raw? (not proj?)) raw?)
         (and (seq? x) (= :paren (first x))) (ex-place ctx (second x) raw? proj?)
         (and (seq? x) (= '. (first x)))
         (let [t (ex-place ctx (second x) raw? true)]
           (reduce (fn [t f] (let [[ft u] (field-type ctx t f)] (when (and u (not raw?) (not (:lhs ctx))) (unsafe-op! ctx :union)) ft)) t (drop 2 x)))
+        ;; an index under an assignment's union member: the member read (rustc 1.99.1: `u.b[1] = 7` E0133, `u.s.f = 7` clean)
         (and (seq? x) (= :index (first x)))
-        (let [t (ex-place ctx (second x) raw? true)]
+        (let [t (ex-place (if (and (not raw?) (not (fault? :union-index))) (dissoc ctx :lhs) ctx) (second x) raw? true)]
           (ex (dissoc ctx :lhs) (nth x 2))
           (op! ctx (when (vector? t) (first t))))
         ;; `&raw const *p`: the deref an operation, no unsafe one (rustc: an `unsafe` block around it is unnecessary)
@@ -565,7 +571,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the fixtures: counts written by hand, and the mutants
 
-(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :method-unknown :unused-unsafe :union-read :asm :raw-deref :raw-static-field
+(def ^:private mutants [:op-chain :unsafe-fn-body :raw-method :method-unknown :unused-unsafe :union-read :union-index :asm :raw-deref :raw-static-field
                         :same-cast :unused-label :zero-ptr :needless-return :static-mut-ref])
 
 (defn- fixture-rows

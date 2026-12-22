@@ -4253,12 +4253,17 @@ write_volatile read_unaligned write_unaligned swap replace drop_in_place`, `mem:
 `hint::unreachable_unchecked`; a method `read write read_unaligned write_unaligned read_volatile write_volatile add sub
 offset byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to copy_from_nonoverlapping
 copy_to_nonoverlapping write_bytes replace drop_in_place` on a raw-typed receiver; a read of a member of a union-typed value
-(a write `(= (. u f) v)` and `&raw` of a member are none); `asm!`. **Under `&raw`, as the pinned rustc 1.99.1 (58cf8f9c3,
+(a plain `=`'s write to the member, or to a place under it reached by fields alone, and `&raw` of a member are none; with an
+index anywhere between the member and the write, and under a compound assignment, the member is read); `asm!`. **Under `&raw`, as the pinned rustc 1.99.1 (58cf8f9c3,
 edition 2024) answered** (main's run, 2026-12-22, of the slice's probes: E0133 outside `unsafe`, `deny(unused_unsafe)` inside):
 directly under `&raw`, a static mut's name or one deref of a raw pointer is safe (`&raw const S`, `&raw mut S`,
 `&raw const *p`: clean, and `unsafe { &raw const *p }` an unnecessary block); with a field or an index between, it is unsafe
 (`&raw const Q.f` E0133, use of mutable static; `&raw const (*p).f`, `&raw const (*p).a[1]`, `&raw mut (*p).i` E0133,
-dereference of raw pointer); a union member's read is E0133, its write and `&raw mut u.i` clean. Each is a row of
+dereference of raw pointer); a union member's read is E0133, its write and `&raw mut u.i` clean. **A write under a union
+member, as the same rustc answered** (main's run of the probe `union-index-write.rs` and four more, 2026-12-22): a place
+reached from the member by fields alone is clean (`u.s.f = 7`, `u.a = 7`: `unsafe` around either unused); an index anywhere
+between is E0133, access to union field (`u.b[1] = 7`, `u.b[i] = 7`, `w.u.s.p[i] = 7`); a compound assignment is E0133
+(`u.b[1] += 7`); through a raw pointer the block is needed (`(*u).b[1] = 7`). Each is a row of
 `test/core/k2/idiom/lint.rs` with rustc's answer beside it. **Of unknown safety**: a call whose callee is none of the file's functions, no
 foreign function and none of core's paths named above or `ptr::null_mut null`, `mem::size_of align_of swap`,
 `sync::atomic::fence compiler_fence`, `hint::black_box` (a function pointer's call: c2r's `Some(g) => unsafe { g(..) }`); a
@@ -4319,12 +4324,13 @@ with its form:
 hand with each operation's reason (`hand.edn`), and the program's sums; `lint.rs` a positive and a negative case a rule, and rustc's rows of unused-unsafe: a block holding only a union's member
 read, only `asm!`, only `&raw const Q.f`, `&raw const (*p).f` or `&raw const (*p).a[1]` (each an unsafe operation, no
 finding), and one holding only `&raw const S`, `&raw mut S`, `&raw const *p`, a union member's write or `&raw mut u.a`
-(each empty: a finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
+(each empty: a finding); the writes under a union member (`ui_index`, `ui_var_index`, `ui_nested`, `ui_compound`, `ui_raw`
+no finding, `ui_field`, `ui_direct` a finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
 one (no finding), and one holding only a primitive's safe one (a finding). The
-verb counts them first; every count must agree, and each of fourteen mutants (`*fault*`: a chain counted once, an unsafe fn's
+verb counts them first; every count must agree, and each of fifteen mutants (`*fault*`: a chain counted once, an unsafe fn's
 body counted inside unsafe, the receiver's type not carried through `wrapping_add`, a typed receiver's method taken as
 safe, and one a rule: a static mut's use not
-an unsafe operation, a union's member read none, `asm!` none, a deref directly under `&raw` unsafe, a static's field under
+an unsafe operation, a union's member read none, an index under a written union member no read, `asm!` none, a deref directly under `&raw` unsafe, a static's field under
 `&raw` safe, a cast's type compared by its head alone, `continue` no use of a label, any literal a zero pointer, any
 return needless, `&raw mut S` a reference) must fail a row.
 

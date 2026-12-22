@@ -14,6 +14,24 @@ union U {
     a: i32,
     b: u32,
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct In {
+    f: i32,
+    p: [i32; 2],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V {
+    a: i32,
+    b: [i32; 2],
+    s: In,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct W {
+    u: V,
+}
 fn uu_pos(x: i32) -> i32 {
     unsafe { x.wrapping_add(1) }
 }
@@ -62,6 +80,33 @@ fn union_write() -> U {
 }
 fn union_raw(mut u: U) -> *mut i32 {
     unsafe { &raw mut u.a }
+}
+fn ui_index(mut v: V) -> V {
+    unsafe { v.b[1] = 7 }
+    v
+}
+fn ui_field(mut v: V) -> V {
+    unsafe { v.s.f = 7 }
+    v
+}
+fn ui_compound(mut v: V) -> V {
+    unsafe { v.b[1] += 7 }
+    v
+}
+fn ui_var_index(mut v: V, i: usize) -> V {
+    unsafe { v.b[i] = 7 }
+    v
+}
+fn ui_nested(mut w: W, i: usize) -> W {
+    unsafe { w.u.s.p[i] = 7 }
+    w
+}
+fn ui_direct(mut v: V) -> V {
+    unsafe { v.a = 7 }
+    v
+}
+fn ui_raw(v: *mut V) {
+    unsafe { (*v).b[1] = 7 }
 }
 fn sc_pos(x: i32) -> i32 {
     x as i32
