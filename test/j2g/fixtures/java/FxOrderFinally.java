@@ -40,8 +40,17 @@ public class FxOrderFinally {
     for (int i = 0; i < 3; i++) { try { if (i == 1) continue; if (i == 2) throw new IllegalStateException(); } catch (IllegalStateException e) { p("c" + i); continue; } p(i); } return end();
   }
   public static String tForEach() { for (int v : new int[] {5, 6, 7}) { try { if (v == 6) continue; p("b"); } finally { p(v); } p("a"); } return end(); }
+  static class Words implements Iterable<String> {
+    public java.util.Iterator<String> iterator() {
+      return new java.util.Iterator<String>() {
+        int at = 0;
+        public boolean hasNext() { return at < 3; }
+        public String next() { return "xyz".substring(at++, at); }
+      };
+    }
+  }
   public static String tForEachList() {
-    for (String v : java.util.Arrays.asList("x", "y", "z")) { try { if (v.equals("y")) continue; p("b"); } finally { p(v); } p("a"); } return end();
+    for (String v : new Words()) { try { if (v.equals("y")) continue; p("b"); } finally { p(v); } p("a"); } return end();
   }
   public static String tWhile() { int i = 0; while (i < 3) { i++; try { if (i == 2) continue; p("b"); } finally { p(i); } p("a"); } return end(); }
   public static String tDoWhile() { int i = 0; do { i++; try { if (i == 2) continue; p("b"); } finally { p(i); } p("a"); } while (i < 3); return end(); }
