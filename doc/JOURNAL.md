@@ -1171,3 +1171,13 @@ On the merged tree (08ed060e0's main, by the author): cr9.classes 5,279 of 5,279
 goi-table-1222 (b249d4d6a): a full build of main had stopped in its first step, goi's table, "no forms of arbace/cix86 for linux_amd64", since queue 766's commit 36f794579 had put arbace/cix86 on go/arbace/gotable.edn's list without `program-path?` (arbace/go/table.ae), which says which packages are read from go/. No build had been made since; j2g-order-1222's found it, 22 minutes in. `program-path?` names arbace/cix86 and the two packages it imports, arbace/x86i and arbace/emu.
 
 test/gate/go-packages-test.bash holds the whole list now, in seconds and without a build: each listed package and each it imports is one that program-path? names, a listed one has forms in every configuration or its reason to be left out; three controls. The generator was run on a short list (ci, cix86, crt) for linux/amd64, linux/arm64 and tamago/amd64; the whole list runs first in j2g-order-1222's build.
+
+## 2026-12-22 20:40 UTC: llvm-red-1222 lands: the core's full steps that had gone red
+
+llvm-red-1222 (0701395aa; the report in this host's .tmp/gg3/burst-1222/reports/llvm-red-1222.md). The :full steps of the core run in no light check, so what other branches changed under them had not been seen. llvm-sample's five red rows and ten other steps were run, each red row traced to its cause:
+
+- **One fault of the code:** `arbace.c.build/ci-natives` lacked `__arbace_goto_mark` (since f44a938f8), so C's link refused programs that need it. The list stays a copy held to ci's sources by llvm-sample's row: an executable that embeds arbace.c.build carries no sources of ci.
+- **Rows gone stale:** hole-renamed named a frame size; c-unresolved.c held an alias that the checker refuses since item 281; regs-far.core held a comment, which the byte check of committed units does not take; the inventory lacked CvF64 and CtlSuspend; attach's deep reply came from a reader that has a bound now, so the server's control verb makes it; go-run-sample's controls ended at 5 s of CPU on a loaded host; core-ocaml-run-sample needed another step's build in a fresh worktree; passes-sample judged the three mutants of the origin log, which change no program (core-prov-sample judges them).
+- **Records made again:** core-wasm, core-js, core-js-run, core-js-run-hosts. core-js has one unit more and, over the units it had, 335 operations fewer than on 2026-12-18: not attributed; every unit is still printed back to jsi's own bytes.
+
+llvm-sample: 33 rows, 0 failed. Owed once at the final head: passes-sample, and the four records' check runs. Not decided: whether core-kernel check, cstruct-sample and llvm-sample join the essential gate, so that this is seen within a day (the user's).
