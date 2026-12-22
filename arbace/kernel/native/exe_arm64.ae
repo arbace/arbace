@@ -8,7 +8,7 @@
             [arbace.kernel.native :as n :refer [refuse lng ins! label! deflabel! br! slot-st! slot-ld! return! env-cur-base env-lo
                                                 env-arena-lim env-fslots env-wslots env-fflags env-round env-tls record-words]]
             [arbace.kernel.native.arm64 :as a64]
-            [arbace.kernel.native.exe :as exe :refer [*mutants* *target* *soft* *threads* env-ff-word env-rm-word env-main-lo env-main-hi env-map ctx-words]]))
+            [arbace.kernel.native.exe :as exe :refer [*mutants* *target* *soft* *threads* env-ff-word env-rm-word env-main-lo env-main-hi env-map env-map-size env-arena-end ctx-words]]))
 
 (set! *warn-on-reflection* true)
 
@@ -24,6 +24,7 @@
 (defn- cbz! [r l] (jump! 'cbz l (X r)))
 (defn- cbnz! [r l] (jump! 'cbnz l (X r)))
 (def ^:private mov! n/mov-imm!)
+(defn- reserve! "The arena's end in xR less exe/arena-reserve." [r] (i! (list 'sub (X r) (X r) (imm (quot (long exe/arena-reserve) 4096)) '(shift lsl (imm 12)))))
 (defn- svc! [nr] (mov! 8 nr) (i! '(svc (imm 0))))
 
 (def ^:private refused '(hlt (imm 1))) ; a refused operation's place, which no executable may hold undeclared
@@ -89,8 +90,9 @@
                   (i! (list 'ldr (X 16) (m 6) (imm 8)) (list 'str (X 16) (m 5) (imm 8)) (list 'sub (X 7) (X 7) (imm 1)))
                   (cbnz! 7 l)
                   (when-not (:no-red-zone *mutants*) (mov! 16 exe/red-zone) (i! (list 'add (X 27) (X 27) (X 16))))
-                  (i! (list 'add (X 16) (X 27) (imm 32)) (list 'ldr (X 17) (ctx env-arena-lim)) (list 'cmp (X 16) (X 17)))
+                  (i! (list 'add (X 16) (X 27) (imm 32)) (list 'ldr (X 17) (ctx env-arena-end)) (list 'cmp (X 16) (X 17)))
                   (cc! "hi" big)
+                  (i! (list 'str (X 17) (ctx env-arena-lim)))
                   (i! (list 'str (X 0) (m 27)) (list 'str (X 1) (m 27 8)) (list 'movz (X 17) (imm 1)) (list 'str (X 17) (m 27 16))
                       (list 'mov (X 20) (X 27)) (list 'mov (X 27) (X 16)))
                   (doseq [w [env-fslots env-wslots]] (i! (list 'str (X 20) (ctx w))))
@@ -162,11 +164,15 @@
     (trap! :segv)))
 
 (def ^:private sys-write 1)
+(declare thread-exit!)
 (defn- syscall!
   "x86-64's system call of the number in the slot k and its arguments after it (0 past those given)."
-  [k]
+  [k n]
   (when (:sys-skew *mutants*)
     (let [l (label!)] (arg! 0 k) (i! (list 'cmp (X 0) (imm sys-write))) (cc! "ne" l) (mov! 0 2) (slot-st! 0 k) (deflabel! l)))
+  (when (and *threads* (= 0 k) (= 1 n))
+    ;; a thread's last call, exit: exe's syscall!
+    (let [l (label!)] (arg! 0 0) (i! (list 'cmp (X 0) (imm 60))) (cc! "ne" l) (arg! 24 1) (thread-exit!) (deflabel! l)))
   (call-c! "sys_x86" k))
 
 (defn- atomic!
@@ -230,6 +236,7 @@
       (i! (list 'ldr (X 17) (ctx env-main-lo)) (list 'cmp (X 6) (X 17))) (cc! "lo" l)
       (i! (list 'ldr (X 16) (ctx env-main-hi)) (list 'cmp (X 6) (X 16))) (cc! "hi" l)
       (i! (list 'str (X 17) (ctx env-lo)))
+      (i! (list 'ldr (X 16) (ctx env-arena-end))) (reserve! 16) (i! (list 'str (X 16) (ctx env-arena-lim)))
       (deflabel! l)
       (i! (list 'add SP (X 6) (imm 0))))
     (when-not (:sj-floats *mutants*) (part! 6 40) (i! (list 'str (X 6) (ctx env-fslots))))
@@ -271,39 +278,58 @@
   (let [l (label!)]
     (i! (list 'ldr (X 0) (ctx env-map)))
     (cbz! 0 l)
-    (mov! 1 exe/thread-arena) (svc! 215)
+    (when-not (:map-keep *mutants*) (i! (list 'ldr (X 1) (ctx env-map-size))) (svc! 215))
     (deflabel! l)
     (i! (list 'mov (X 0) (X 24))) (svc! 93)))
 (defn- unmapself! [] (arg! 0 0) (arg! 1 1) (svc! 215) (mov! 24 0) (thread-exit!))
 
 (defn- clone!
-  "exe's clone!: x23 the thread's mapping. The kernel's order here is flags, stack, ptid, tls, ctid."
+  "exe's clone!: x23 the thread's mapping, x24 its size, x25 its stack's lowest address or 0. The kernel's order here is flags,
+  stack, ptid, tls, ctid."
   []
-  (let [{:keys [starts tls-at tls-size]} *threads* child (label!) done (label!) keep (label!) fail (label!)
-        tls0 (exe/align-up (* 8 (long ctx-words)) 64) arena0 (exe/align-up (+ (long tls0) (long tls-size)) 64)
+  (let [{:keys [starts tls-at tls-size tls-align]} *threads* child (label!) done (label!) keep (label!) fail (label!)
+        again (label!) got (label!) sized (label!) mine (label!) bound (label!)
+        [tls0 arena0] (exe/thread-places tls-size tls-align)
         at! (fn [r off] (mov! r off) (i! (list 'add (X r) (X 23) (X r))))
         w (fn [k r] (i! (list 'str (X r) (m 23 (* 8 (long k))))))
-        unmap! (fn [] (i! (list 'mov (X 0) (X 23))) (mov! 1 exe/thread-arena) (svc! 215))]
-    (mov! 0 0) (mov! 1 exe/thread-arena) (mov! 2 3) (mov! 3 0x4022) (mov! 4 -1) (mov! 5 0) (svc! 222)
-    (i! (list 'cmn (X 0) (imm 4095))) (cc! "hs" done)
+        unmap! (fn [] (i! (list 'mov (X 0) (X 23)) (list 'ldr (X 1) (m 23 (* 8 (long env-map-size))))) (svc! 215))]
+    (mov! 25 0) (mov! 24 exe/thread-arena)
+    (arg! 6 2) (jump! 'tbz sized (X 6) (imm 19))
+    (i! (list 'ldr (X 7) (m 21 8)) (list 'ldr (X 6) (m 7 exe/pthread-stack))) (arg! 5 1)
+    (i! (list 'sub (X 5) (X 6) (X 5)) (list 'lsr (X 5) (X 5) (imm 12))) (cbnz! 5 sized)
+    (i! (list 'ldr (X 5) (m 7 exe/pthread-stack-size)))
+    (when-not (:stack-any *mutants*) (i! (list 'sub (X 25) (X 6) (X 5))))
+    (when-not (:arena-fixed *mutants*)
+      (i! (list 'lsl (X 5) (X 5) (imm exe/arena-ratio-bits)) (list 'cmp (X 5) (X 24)) (list 'csel (X 24) (X 5) (X 24) 'hs)))
+    (deflabel! sized)
+    (deflabel! again)
+    (mov! 0 0) (i! (list 'mov (X 1) (X 24))) (mov! 2 3) (mov! 3 0x4022) (mov! 4 -1) (mov! 5 0) (svc! 222)
+    (i! (list 'cmn (X 0) (imm 4095))) (cc! "lo" got)
+    ;; a refused one halved, down to the least
+    (mov! 6 exe/thread-arena)
+    (i! (list 'cmp (X 24) (X 6))) (cc! "ls" done)
+    (i! (list 'lsr (X 24) (X 24) (imm 1)) (list 'cmp (X 24) (X 6)) (list 'csel (X 24) (X 24) (X 6) 'hs))
+    (jump! 'b again)
+    (deflabel! got)
     (i! (list 'mov (X 23) (X 0)))
     (when (pos? (long tls-size))
       (at! 16 tls0) (mov! 17 (+ (long tls-at) (long tls-size))) (mov! 0 tls-size)
       (n/rt-call! "rt.memmove"))
-    (at! 5 exe/thread-arena) (w env-arena-lim 5)
+    (i! (list 'add (X 5) (X 23) (X 24))) (w env-arena-end 5) (when-not (:no-reserve *mutants*) (reserve! 5)) (w env-arena-lim 5)
     (at! 5 arena0) (w env-fslots 5) (w env-wslots 5)
     (at! 6 (* 8 (long env-ff-word))) (w env-fflags 6) (at! 6 (* 8 (long env-rm-word))) (w env-round 6)
     (doseq [k [env-ff-word env-rm-word]] (i! (list 'ldr (X 6) (ctx k))) (w k 6))
     (at! 6 tls0) (mov! 7 tls-at) (i! (list 'sub (X 6) (X 6) (X 7)))
     (when (:tls-shared *mutants*) (i! (list 'ldr (X 6) (ctx env-tls))))
-    (w env-tls 6) (w env-map 23)
-    (arg! 6 1) (i! (list 'and (X 6) (X 6) (imm -16))) (w env-main-hi 6) (mov! 7 4096) (w env-lo 7) (w env-main-lo 7)
+    (w env-tls 6) (w env-map-size 24)
+    (arg! 6 2) (jump! 'tbnz mine (X 6) (imm 14)) (w env-map 23) (deflabel! mine)
+    (arg! 6 1) (i! (list 'and (X 6) (X 6) (imm -16))) (w env-main-hi 6) (i! (list 'mov (X 7) (X 25))) (cbnz! 7 bound) (mov! 7 4096) (deflabel! bound) (w env-lo 7) (w env-main-lo 7)
     (arg! 6 0) (i! (list 'str (X 6) (m 5))) (arg! 6 3) (i! (list 'str (X 6) (m 5 8)))
     (arg! 0 2) (i! (list 'ldr (X 1) (m 23 (* 8 (long env-main-hi)))) (list 'ldr (X 2) (m 21)) (list 'ldr (X 3) (m 21 8)) (list 'ldr (X 4) (m 21 16)))
     (svc! 220)
     (cbz! 0 child)
     (jump! 'tbnz fail (X 0) (imm 63))
-    (arg! 6 2) (jump! 'tbz done (X 6) (imm 14))
+    (arg! 6 2) (jump! 'tbnz fail (X 6) (imm 14)) (jump! 'tbnz done (X 6) (imm 8))
     (deflabel! fail)
     (i! (list 'mov (X 24) (X 0))) (unmap!) (i! (list 'mov (X 0) (X 24)))
     (deflabel! done)
@@ -326,7 +352,7 @@
 (def natives
   "exe's natives for arm64, each [PARAMETERS RESULT-CLASS-OR-nil BODY SLOTS]."
   (merge
-   (into {} (for [k (range 7)] [(str "__syscall" k) [(inc (long k)) :i #(syscall! 0) 9]]))
+   (into {} (for [k (range 7)] [(str "__syscall" k) [(inc (long k)) :i #(syscall! 0 k) 9]]))
    (into {} (for [s ["setjmp" "_setjmp" "__builtin_setjmp"]] [s [1 :i #(setjmp! false)]]))
    (into {} (for [s ["sigsetjmp" "__sigsetjmp"]]
               [s [2 :i #(let [l (label!)] (arg! 0 1) (jump! 'cbz l (W 0)) (arg! 5 0) (mask-call! 0 true) (setjmp! true) (deflabel! l) (setjmp! false))]]))
@@ -344,7 +370,7 @@
     "__restore_rt" [0 nil #(trap! :segv)] "__restore" [0 nil #(trap! :segv)]
     ;; the instruction: c/exe/arm64.c's
     "__svc" [7 :i #(do (doseq [r (range 6)] (arg! r (inc (long r)))) (arg! 8 0) (i! '(svc (imm 0))) (ret! 0))]
-    "vfork" [0 :i #(do (mov! 0 57) (slot-st! 0 0) (syscall! 0)) 9]
+    "vfork" [0 :i #(do (mov! 0 57) (slot-st! 0 0) (syscall! 0 0)) 9]
     "a_cas" [3 :i #(cas! 4)] "a_cas_p" [3 :i #(cas! 8)]
     "a_swap" [2 :i #(do (atomic! 4 (fn [R] (i! (list 'mov (R 2) (R 1))))) (sext!) (ret! 0))]
     "a_fetch_add" [2 :i #(do (atomic! 4 (fn [R] (i! (list 'add (R 2) (R 3) (R 1))))) (sext!) (ret! 0))]
@@ -382,7 +408,7 @@
                         (deflabel! set)
                         (round!) (i! (list 'mov (X 0) (X 1))) (set-flags!) (zero!))]
     "__ci_fmt_fp" [:fmt :i #(do (mov! 0 -1) (ret! 0))]
-    "syscall_cp_asm" [8 :i #(syscall! 1) 9] "__syscall_cp_asm" [8 :i #(syscall! 1) 9]}))
+    "syscall_cp_asm" [8 :i #(syscall! 1 6) 9] "__syscall_cp_asm" [8 :i #(syscall! 1 6) 9]}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the start (§27.3)
@@ -422,9 +448,10 @@
       (i! (list 'lsr (X 1) (X 1) (imm 1))) (mov! 2 exe/arena-least) (i! (list 'cmp (X 1) (X 2))) (cc! "hs" again))
     (stop! "no memory for this executable's arena (a limit on the address space, or on what may be committed)")
     (deflabel! got)
-    (i! (list 'add (X 2) (X 0) (X 1)) (list 'str (X 2) (ctx env-arena-lim)) (list 'mov (X 20) (X 0)) (list 'add (X 27) (X 0) (imm 64))
+    (i! (list 'add (X 2) (X 0) (X 1)) (list 'str (X 2) (ctx env-arena-end)) (list 'mov (X 20) (X 0)) (list 'add (X 27) (X 0) (imm 64))
         (list 'str (X 20) (ctx env-fslots)) (list 'str (X 20) (ctx env-wslots))
         (list 'add (X 21) SP (imm 0)) (list 'str (X 21) (ctx env-cur-base)) (list 'str (X 21) (ctx env-main-hi)))
+    (reserve! 2) (i! (list 'str (X 2) (ctx env-arena-lim)))
     (mov! 0 exe/stack-size)
     (i! (list 'sub (X 0) (X 21) (X 0)) (list 'str (X 0) (ctx env-lo)) (list 'str (X 0) (ctx env-main-lo))
         (list 'add (X 0) (X 19) (imm (* 8 (long env-ff-word)))) (list 'str (X 0) (ctx env-fflags))

@@ -17,7 +17,8 @@
                           division's signs), sj-floats (longjmp leaves the float slots), flags-crt and round-crt (the SSE unit's
                           flags, its rounding), de-segv (a division's fault); §29's: no-sse3, vdso, jump-any, arena-once, no-red-zone, sig-keep,
                           stub-skew (the finished file's check), sj-mask, tls-shared, pack-skew, soft-env; the finished
-                          file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store
+                          file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store;
+                          tls-64, stack-any, arena-fixed, map-keep, no-reserve
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED
   -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY"
   (:require [arbace.asm.elf :as elf]
@@ -53,16 +54,30 @@
   "The bytes above the arena's top that the code interrupted by a signal may be using: a call's record and arguments before the
   top moves, a returned frame still read. No frame is larger (n/callee-frame)."
   0x100000)
-(def thread-arena "A thread's own arena, its context and its thread-locals before it (§29.2)." 0x4000000)
+(def arena-reserve
+  "The arena's end that no call but a handler's reaches, so that a handler has room when the arena itself is what ran out: the
+  interrupted code's red-zone and as much for the handler (§31.4)."
+  0x200000)
+(def thread-arena
+  "The least mapping of a thread: its context, its thread-locals and its arena (§29.2). A thread whose stack's size is known has
+  arena-ratio times that size, as the main thread's arena is to its stack, halved while the system refuses (§31.4)."
+  0x4000000)
+(def arena-ratio-bits 7)
+;; musl 1.2.6's struct pthread, which __clone gets as the thread's pointer: its stack's top and size (c's x86-64 unit on both machines)
+(def pthread-stack 88)
+(def pthread-stack-size 96)
 
 ;; the context's words past the emitter's (native.ae): a thread's two words of crt's (FFlags, RoundMode), its C stack's own
-;; bounds (env-lo is the running stack's: an alternate one in a handler), its mapping's address (0: the main thread)
+;; bounds (env-lo is the running stack's: an alternate one in a handler), its mapping's address (0: the main thread, or a vfork's child)
 (def env-ff-word 30)
 (def env-rm-word 31)
 (def env-main-lo 32)
 (def env-main-hi 33)
 (def env-map 34)
-(def ctx-words 35)
+(def env-arena-end 35) ; the arena's end, env-arena-lim arena-reserve before it (the end itself in a handler)
+(def env-map-size 36)
+(def env-t0 37) ; __clone's own, the new stack's lowest address or 0
+(def ctx-words 38)
 (def stack-size "ci's C stack (go/arbace/crt/mem.ae): the kernel's own stack, RSP its pointer (§29.1)." 0x800000)
 
 (defn align-up ^long [^long a ^long n] (* n (quot (+ a (dec n)) n)))
@@ -78,7 +93,7 @@
       (let [e (max dn dend) t0 (align-up e page)
             [m t] (reduce (fn [[m t] [id size al]] (let [p (align-up (long t) (long al))] [(assoc m id p) (+ p (max 1 (long size)))])) [m t0] tls)
             t1 (if (seq tls) (align-up (long t) 16) e)]
-        {:statics m :data-end (if (seq tls) (+ (long t1) (- (long t1) t0)) t1) :rodata-end rn :tls-at t0 :tls-size (if (seq tls) (- (long t1) t0) 0) :tls (set (map first tls))})
+        {:statics m :data-end (if (seq tls) (+ (long t1) (- (long t1) t0)) t1) :rodata-end rn :tls-at t0 :tls-size (if (seq tls) (- (long t1) t0) 0) :tls-align (reduce max 64 (map peek tls)) :tls (set (map first tls))})
       (let [a (:attrs (k/op-opts x))]
         (case (str (k/op-name x))
           "flat.static"
@@ -232,12 +247,12 @@
                       '(addq (reg rcx) (imm 1)) (list 'cmpq (R 'rcx) (imm ctx-words)))
                   (jcc! "b" l)
                   (when-not (:no-red-zone *mutants*) (i! (list 'addq (R 'r12) (imm red-zone))))
-                  (i! '(leaq (reg rcx) (mem {:base r12 :disp 32})) (list 'cmpq (R 'rcx) (ctx env-arena-lim)))
+                  (i! '(leaq (reg rcx) (mem {:base r12 :disp 32})) (list 'movq (R 'rax) (ctx env-arena-end)) '(cmpq (reg rcx) (reg rax)))
                   (jcc! "a" big)
                   (i! '(movq (mem {:base r12}) (reg rdi)) '(movq (mem {:base r12 :disp 8}) (reg rsi)) '(movq (mem {:base r12 :disp 16}) (reg rdx))
                       '(movq (reg rsi) (reg r12)) '(movq (reg r12) (reg rcx)))
                   (doseq [w [env-fslots env-wslots]] (i! (list 'movq (ctx w) (R 'rsi))))
-                  (i! (list 'movq (ctx env-cur-base) (R 'rsp)) (list 'movq (ctx env-ff-word) (imm 0)) (list 'movq (ctx env-rm-word) (imm 0))
+                  (i! (list 'movq (ctx env-arena-lim) (R 'rax)) (list 'movq (ctx env-cur-base) (R 'rsp)) (list 'movq (ctx env-ff-word) (imm 0)) (list 'movq (ctx env-rm-word) (imm 0))
                       '(movq (reg rcx) (mem {:base rdx :disp 16})) '(movq (reg rax) (reg rsp)) '(subq (reg rax) (reg rcx))
                       '(cmpq (reg rax) (mem {:base rdx :disp 32})))
                   (jcc! "ae" own)
@@ -278,7 +293,14 @@
   (i! (lk (list mn (M 'rdx) (R (if (= 8 w) 'rcx 'ecx)))))
   (ret!))
 
-(def ^:dynamic *threads* nil) ; when the program reaches __clone: {:starts [[FID FRAME] ...] :tls-at A :tls-size N}
+(def ^:dynamic *threads* nil) ; when the program reaches __clone: {:starts [[FID FRAME] ...] :tls-at A :tls-size N :tls-align N}
+
+(defn thread-places
+  "A thread's mapping's places: its thread-locals', aligned as the most aligned of them, and its arena's."
+  [tls-size tls-align]
+  (when (> (long tls-align) (long page)) (refuse "flat.static" nil "a thread-local object aligned to more than a page, in a program with threads"))
+  (let [tls0 (align-up (* 8 (long ctx-words)) (if (:tls-64 *mutants*) 64 (long tls-align)))]
+    [tls0 (align-up (+ tls0 (long tls-size)) 64)]))
 
 (defn- thread-exit!
   "exit(RDI) of the running thread, its own mapping (none: the main thread's, or a child's) unmapped before: no memory is read
@@ -287,7 +309,7 @@
   (let [l (label!)]
     (i! '(movq (reg r15) (reg rdi)) (list 'movq (R 'rdi) (ctx env-map)) '(testq (reg rdi) (reg rdi)))
     (jcc! "e" l)
-    (i! (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg eax) (imm 11)) '(syscall))
+    (when-not (:map-keep *mutants*) (i! (list 'movq (R 'rsi) (ctx env-map-size)) '(movl (reg eax) (imm 11)) '(syscall)))
     (deflabel! l)
     (i! '(movq (reg rdi) (reg r15)) '(movl (reg eax) (imm 60)) '(syscall))))
 
@@ -301,31 +323,59 @@
 (defn- clone!
   "musl's __clone(fn, stack, flags, arg, ptid, tls, ctid) (§29.2): the thread's mapping (its context, its thread-locals'
   copy, its arena; the last three arguments in its variadic area), the system call, and in the child the call of fn, found by its address among the functions the program takes
-  the address of (P62), then exit. A failure's mapping, and a vfork child's when it is gone, are unmapped."
+  the address of (P62), then exit. The mapping is unmapped by the thread's exit, and here after a failure, when a vfork's
+  child is gone, and when the child has a memory of its own. pthread_create's thread (CLONE_SETTLS, its struct pthread's stack
+  the one given) has its bound from there, and its arena by its size (R13); of another only its guard page is known."
   []
-  (let [{:keys [starts tls-at tls-size]} *threads* child (label!) done (label!) keep (label!) fail (label!)
-        tls0 (align-up (* 8 (long ctx-words)) 64) arena0 (align-up (+ tls0 (long tls-size)) 64)]
-    (i! '(movq (reg r15) (reg rsi)) '(xorl (reg edi) (reg edi)) (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg edx) (imm 3))
+  (let [{:keys [starts tls-at tls-size tls-align]} *threads* child (label!) done (label!) keep (label!) fail (label!)
+        again (label!) got (label!) sized (label!) known (label!) mine (label!)
+        [tls0 arena0] (thread-places tls-size tls-align)]
+    ;; R13 the mapping's size, R14 the stack's lowest address or 0
+    (i! '(xorl (reg r14d) (reg r14d)) (list 'movl (R 'r13d) (imm thread-arena)))
+    (arg! 'rcx 2) (i! '(testl (reg ecx) (imm 0x80000)))
+    (jcc! "e" sized)
+    (i! (list 'movq (R 'rax) (ctx env-cur-base)) '(movq (reg rdx) (mem {:base rax :disp 8}))
+        (list 'movq (R 'rcx) (M 'rdx pthread-stack)) '(movq (reg rax) (reg rcx)))
+    (arg! 'r8 1) (i! '(subq (reg rax) (reg r8)) '(cmpq (reg rax) (imm 4096)))
+    (jcc! "a" sized)
+    (i! (list 'movq (R 'rax) (M 'rdx pthread-stack-size)))
+    (when-not (:stack-any *mutants*) (i! '(movq (reg r14) (reg rcx)) '(subq (reg r14) (reg rax))))
+    (when-not (:arena-fixed *mutants*)
+      (i! (list 'shlq (R 'rax) (imm arena-ratio-bits)) '(cmpq (reg rax) (reg r13))) (jcc! "b" sized) (i! '(movq (reg r13) (reg rax))))
+    (deflabel! sized)
+    (i! '(movq (reg r15) (reg rsi)) (list 'movq (ctx env-t0) (R 'r14)))
+    (deflabel! again)
+    (i! '(xorl (reg edi) (reg edi)) '(movq (reg rsi) (reg r13)) '(movl (reg edx) (imm 3))
         '(movl (reg r10d) (imm 0x4022)) '(movq (reg r8) (imm -1)) '(xorl (reg r9d) (reg r9d)) '(movl (reg eax) (imm 9)) '(syscall)
-        '(movq (reg rsi) (reg r15)) '(cmpq (reg rax) (imm -4096)))
-    (jcc! "a" done)
-    (i! '(movq (reg r14) (reg rax)))
+        '(cmpq (reg rax) (imm -4096)))
+    (jcc! "be" got)
+    ;; a refused one halved, down to the least
+    (i! '(movq (reg rcx) (reg r13)) '(shrq (reg r13) (imm 1)) (list 'cmpq (R 'rcx) (imm thread-arena)))
+    (jcc! "a" known)
+    (i! '(movq (reg rsi) (reg r15))) (br! done (fn [t] (list 'jmp (list 'mem {:disp t}))))
+    (deflabel! known)
+    (i! (list 'cmpq (R 'r13) (imm thread-arena))) (jcc! "ae" again)
+    (i! (list 'movl (R 'r13d) (imm thread-arena))) (br! again (fn [t] (list 'jmp (list 'mem {:disp t}))))
+    (deflabel! got)
+    (i! '(movq (reg rsi) (reg r15)) '(movq (reg r14) (reg rax)))
     (when (pos? (long tls-size))
       (i! (list 'leaq (R 'rax) (M 'r14 tls0))) (n/mov-imm! 'rdx (+ (long tls-at) (long tls-size))) (n/mov-imm! 'rcx tls-size)
       ;; the bytes as the initializers left them, kept after the thread-locals by _start
       ((n/*isa* :rt-call!) "rt.memmove"))
     ;; the child's context
     (let [w (fn [k r] (i! (list 'movq (M 'r14 (* 8 (long k))) (R r))))]
-      (i! (list 'leaq (R 'rax) (M 'r14 thread-arena))) (w env-arena-lim 'rax)
+      (i! '(leaq (reg rax) (mem {:base r14 :index r13 :scale 1 :disp 0}))) (w env-arena-end 'rax) (i! (list 'subq (R 'rax) (imm (if (:no-reserve *mutants*) 0 arena-reserve)))) (w env-arena-lim 'rax)
       (i! (list 'leaq (R 'rax) (M 'r14 arena0))) (w env-fslots 'rax) (w env-wslots 'rax)
       (i! (list 'leaq (R 'rax) (M 'r14 (* 8 (long env-ff-word))))) (w env-fflags 'rax)
       (i! (list 'leaq (R 'rax) (M 'r14 (* 8 (long env-rm-word))))) (w env-round 'rax)
       (doseq [k [env-ff-word env-rm-word]] (i! (list 'movq (R 'rax) (ctx k))) (w k 'rax))
       (i! (list 'leaq (R 'rax) (M 'r14 tls0))) (n/mov-imm! 'rcx tls-at) (i! '(subq (reg rax) (reg rcx)))
       (when (:tls-shared *mutants*) (i! (list 'movq (R 'rax) (ctx env-tls))))
-      (w env-tls 'rax) (w env-map 'r14)
-      ;; its stack: from the address given down to its guard, which is musl's
-      (arg! 'rax 1) (i! '(andq (reg rax) (imm -16))) (w env-main-hi 'rax) (i! '(movl (reg eax) (imm 4096))) (w env-lo 'rax) (w env-main-lo 'rax)
+      (w env-tls 'rax) (w env-map-size 'r13)
+      ;; a vfork's child leaves the mapping to its parent, which waits for its end
+      (arg! 'rcx 2) (i! '(testl (reg ecx) (imm 0x4000))) (jcc! "ne" mine) (w env-map 'r14) (deflabel! mine)
+      (arg! 'rax 1) (i! '(andq (reg rax) (imm -16))) (w env-main-hi 'rax)
+      (let [l (label!)] (i! (list 'movq (R 'rax) (ctx env-t0)) '(testq (reg rax) (reg rax))) (jcc! "ne" l) (i! '(movl (reg eax) (imm 4096))) (deflabel! l)) (w env-lo 'rax) (w env-main-lo 'rax)
       ;; fn and arg in the child's first slots
       (arg! 'rax 0) (i! (list 'movq (M 'r14 arena0) (R 'rax))) (arg! 'rax 3) (i! (list 'movq (M 'r14 (+ arena0 8)) (R 'rax))))
     (arg! 'rdi 2) (i! (list 'movq (R 'rax) (ctx env-cur-base)) '(movq (reg rdx) (mem {:base rax})) '(movq (reg r8) (mem {:base rax :disp 8})) '(movq (reg r10) (mem {:base rax :disp 16})))
@@ -333,9 +383,9 @@
     (jcc! "e" child)
     (i! '(movq (reg rsi) (reg r15)))
     (jcc! "s" fail)
-    (arg! 'rcx 2) (i! '(testl (reg ecx) (imm 0x4000))) (jcc! "e" done)
+    (arg! 'rcx 2) (i! '(andl (reg ecx) (imm 0x4100)) '(cmpl (reg ecx) (imm 0x100))) (jcc! "e" done)
     (deflabel! fail)
-    (i! '(movq (reg r13) (reg rax)) '(movq (reg rdi) (reg r14)) (list 'movl (R 'esi) (imm thread-arena)) '(movl (reg eax) (imm 11)) '(syscall)
+    (i! '(movq (reg r13) (reg rax)) '(movq (reg rdi) (reg r14)) (list 'movq (R 'rsi) (M 'r14 (* 8 (long env-map-size)))) '(movl (reg eax) (imm 11)) '(syscall)
         '(movq (reg rax) (reg r13)) '(movq (reg rsi) (reg r15)))
     (deflabel! done)
     (ret! :rax)
@@ -429,7 +479,8 @@
     (let [l (label!)]
       (i! (list 'movq (R 'rcx) (M 'rdx 24)) (list 'cmpq (R 'rcx) (ctx env-main-lo))) (jcc! "b" l)
       (i! (list 'cmpq (R 'rcx) (ctx env-main-hi))) (jcc! "a" l)
-      (i! (list 'movq (R 'r8) (ctx env-main-lo)) (list 'movq (ctx env-lo) (R 'r8)))
+      (i! (list 'movq (R 'r8) (ctx env-main-lo)) (list 'movq (ctx env-lo) (R 'r8))
+          (list 'movq (R 'r8) (ctx env-arena-end)) (list 'subq (R 'r8) (imm arena-reserve)) (list 'movq (ctx env-arena-lim) (R 'r8)))
       (deflabel! l)
       (i! '(movq (reg rsp) (reg rcx))))
     (when-not (:sj-floats *mutants*) (part! 40) (i! (list 'movq (ctx env-fslots) (R 'rcx))))
@@ -712,7 +763,8 @@
         (jcc! "ae" again))
       (stop! "no memory for this executable's arena (a limit on the address space, or on what may be committed)")
       (deflabel! got)
-      (i! '(leaq (reg rcx) (mem {:base rax :index rsi :scale 1 :disp 0})) (list 'movq (ctx env-arena-lim) (R 'rcx))
+      (i! '(leaq (reg rcx) (mem {:base rax :index rsi :scale 1 :disp 0})) (list 'movq (ctx env-arena-end) (R 'rcx))
+          (list 'subq (R 'rcx) (imm arena-reserve)) (list 'movq (ctx env-arena-lim) (R 'rcx))
           '(movq (reg rsi) (reg rax)) (list 'leaq (R 'r12) (M 'rax 64))
           (list 'movq (ctx env-fslots) (R 'rsi)) (list 'movq (ctx env-wslots) (R 'rsi)))
       ;; the C stack is the kernel's
@@ -969,7 +1021,7 @@
                                                                                   (every? #(= :i (first %)) (:params c)) (ok (count (:params c))))] [f c])))
             handlers (when (some natives-in ["__restore_rt" "__restore"]) (ints #(<= (long %) 3)))]
         (binding [n/*callees* frames
-                  *threads* (when (natives-in "__clone") {:starts (ints #(= 1 %)) :tls-at (:tls-at lay) :tls-size (:tls-size lay)})]
+                  *threads* (when (natives-in "__clone") {:starts (ints #(= 1 %)) :tls-at (:tls-at lay) :tls-size (:tls-size lay) :tls-align (:tls-align lay)})]
           (let [refused (atom [])
                 refuse! (fn [f why] (swap! refused conj [((:names p) f) why]) nil)
                 ;; musl's cancellation finds the thread's place among the labels of its own assembly (__cp_begin), which no
@@ -1183,7 +1235,7 @@
         clean #(str/replace (str %) #"[\t\n]" " ")]
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :soft-env
-                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store}
+                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :tls-64 :stack-any :arena-fixed :map-keep :no-reserve}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
