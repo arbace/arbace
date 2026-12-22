@@ -26326,10 +26326,12 @@ everywhere.
 
 **The review's round** (2026-12-22, a non-author's on arm64, where `quintet` passes in both runs): no wrong value found.
 - What is one object (CR8-T19) was too wide: two values `Tag shared` over one immutable list were refused as one. Now as §36.28 says, with `ml_tags`'s six
-  cases as rows; three mutants of the old test had passed every row, so `one-object` compares twelve pairs.
+  cases as rows; three mutants of the old test had passed every row, so `one-object` compares twelve pairs. Eleven mutants of the new test, the ranges and OCaml's unit are
+  caught, seven by the two runtime controls alone, and so are the two of the first round that were run again.
 - Haskell's enum lift had no range check, which the other worlds' have. It and a result's tag have one now, and `carrier-shape` holds them, a tuple's length, and OCaml's unit,
   which is 0 only: none can be reached from a program, since the edge makes every carrier (near-equivalent mutants before).
-- `quintet-tuple-five`; Haskell's counters in a list, and in a record's option and result, given to Scheme and Python, lent back and dropped.
+- `quintet-tuple-five`; Haskell's counters in a list, and in a record's option and result, given to Scheme and Python, lent back and dropped:
+  179 rows, those of this round written before their first run and as it gave them; 21 runtime controls; `bin/core-kernel bound`: 121 judged, 0 failed.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
