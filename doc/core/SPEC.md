@@ -21776,6 +21776,10 @@ The gate step (designed, not added, as §29.16's): `bin/core-kernel js-run-shim`
 bin/lib/core/js-shim, test/wasm/js-run.txt, test/wasm/js, test/js/shim-results.edn, wasm/web/arbace.js, wasm/demo and the
 record; about a minute here and under 4 GiB a run.
 
+**Three rows more** (js-shim-cure-1222, 2026-12-22): js/fs, js/node-api and js/wasm-api (doc/js/SPEC.md §16.2) are in the corpus, so
+48 rows; the units of node-api's script and wasm-api's module are lowered beside the glue's. The twin has not run them yet: until
+`bin/core-kernel js-run-shim --record`, its record holds the 45 above and the verb fails on the three rows it lacks.
+
 ## 30. CR11's coverage accounting and the run steps (queues 743, 754)
 
 Queue 743 (branch cr11-coverage-743-1218, the review of 2026-12-18) made each run slice's `equal` prove that the evaluator ran:
