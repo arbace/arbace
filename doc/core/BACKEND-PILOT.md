@@ -2819,10 +2819,10 @@ double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 7
 - native-ldconv.out moves: its pseudo-infinity, pseudo-NaNs, unnormal and pseudo-zero; its four hashes are chained, so all
   four lines, and the status, 50 to 22. Its num.conv steps 114 to 106 (the unnormal's 8, inline now); its eleven controls
   still differ from it.
-- **Decisions, not ruled** (crt's one rule applied where gcc's bytes do not yet answer): since `qun` reads an unsupported
-  encoding as the indefinite, the conversions to long and unsigned long give the integer indefinite (fistp's, as the SDM
-  says), to __int128 the negative saturation with FE_INVALID, and to _Float128 and _Float16 the default NaN with FE_INVALID.
-  The last two are libgcc's software conversions (__fixxfti, __extendxftf2, __truncxfhf2), whose answer for these
+- **CR12-P? (x87u-1), not ruled** (crt's one rule applied where gcc's bytes do not yet answer): since `qun` reads an unsupported
+  encoding as the indefinite, its conversion to __int128 gives the negative saturation with FE_INVALID, and to _Float128 and
+  _Float16 the default NaN with FE_INVALID (the conversions to the other integers gcc answered since: item 465 below).
+  These are libgcc's software conversions (__fixxfti, __extendxftf2, __truncxfhf2), whose answer for these
   encodings is owed: the probe .tmp/for-main/x87u/x87u2.c in this worktree, with crt's answers before and after.
   *Recommended: the one rule, as built*, until gcc's bytes say otherwise; a difference would be fixed in crt's Conv, which
   no native template copies.
@@ -2833,6 +2833,47 @@ written after yields alone escaped the stress: native-wlstack's new case e (fe: 
 loaded and returned) with `--native-wlheap off` was caught 0 of 4 by 685f11276's flatrun with the stress, 4 of 4 now.
 moveStack now runs after a yield's Gosched and in a wide copy before its copy back (go/arbace/coreflat/native.ae, its call
 sites only). native-sample: a probe row for e, `wlstack-moved` over five cases, `control wlheap-off` over cases a and e.
+
+**Item 454 widened (main, after cr12-x87-1222's amd64 slice; gcc 15.2's answers in the queue's data/x87a): three more cases,
+x87's 80-bit format alone** (binary128 stays libgcc soft-fp's). The branch merged 892's line 9 (c-reconcile-1222, c687c5a8e)
+first, so these sit on the reconciled NaN model (qprop, qnanconv).
+- *An unsupported operand in + - * /*: the indefinite with FE_INVALID, whatever the other operand (a NaN too). qprop's x87
+  rule (an operand with its integer bit clear, the default NaN) covers every unsupported encoding once qun calls each a NaN.
+- *Two NaNs of equal significands and opposite signs*: the positive one, every operation, both orders. qprop takes it
+  (the reconcile's x87 tie); 685f11276's qnanop took soft-fp's operand rule (ffff in four rows). test/c/run/pending/x87-nan-tie.c,
+  answered (data/x87a's tie-answers-amd64.txt, 7fff in all eight rows), moved into ci-run's corpus as a self-checking program
+  (`ci-run verdict: exit 0`, its expected bits gcc's), with its control in test/c/selfcheck-mutants.tsv (soft-fp's sign
+  expected: it must fail).
+- *Tininess after rounding*: `fpackt` detects it after rounding for x87's results (qpk) and x87's narrowings (fbits: double,
+  float, _Float16): a result below the smallest normal that rounds, with the exponent unbounded, to the smallest normal is not
+  tiny, FE_INEXACT alone (Intel's SDM vol. 1, §4.9.1.5's x87 behaviour, gcc's bytes). crt's x87 fast path (xround) already did
+  this at nearest; the slow path (directed modes, denormal operands) and the narrowings raised FE_UNDERFLOW too. binary128's
+  `fpack` is unchanged (soft-fp's tininess as before).
+- **CR12-P? (x87u-2), not ruled**: x87's narrowing to _Float16 takes the same tininess after rounding (fbits serves the
+  three formats; gcc's bytes answer double and float only). Recommended: as built, the x87 source's rule; the alternative,
+  _Float16 before rounding, would need fbits told the target apart.
+- The native code takes these cases as crt's steps (the arithmetic off its fast paths, a narrowing to a subnormal-range value),
+  so no template changed; arm64's native run of the probe equals the evaluator's.
+- The fixture test/core/kernel/native-x87a.{c,nodes,core,out}: data/x87a's x87a.c (16 x 16 operands through + - * /, eight
+  narrowings), its .out gcc's 2072 lines. The evaluator and arm64's native code give them; 685f11276's flatrun differs on 842.
+  Probe row status 0, arm64's bound num.conv 12 (the narrowings' steps). Each case's control is a mutated crt (scratch
+  flatruns, .tmp/x87u/mutants.sh in the branch's worktree): the tie as soft-fp's, the unsupported operand as its NaN, and
+  tininess before rounding, each must move native-x87a's lines (§23.9's run, below); the tie's also
+  test/c/selfcheck-mutants.tsv's line for x87-nan-tie.c.
+
+**Item 465 (review of cr12-entry-1222 and cr12-x87-1222, M1): the conversions to integers.** gcc 15.2's -O0 code on x86-64
+(the queue's data/rv-cr12e, x87fix.c and answers-amd64.txt) converts every unsupported encoding to the integer indefinite at
+every width: (unsigned long) and (long) 8000000000000000, (int) 80000000, (short) 8000, (unsigned int) and (unsigned char)
+their 64- and 16-bit fistp's low bits, 0; a pseudo-denormal 0. crt's Fist and FistU64 give it since item 454 (qun's
+indefinite NaN); before it a positive pseudo-infinity's (unsigned long) was 0 (the +infinity's path) and an unnormal or a
+pseudo-zero its value (685f11276: 11 of the fixture's 84 lines). arm64's template (gen-x87-fix) took an unnormal and a
+pseudo-zero as values; it sends them to the indefinite now (the exponent not 0 nor all ones and the integer bit clear),
+control `--ldfix-unsup-value` (10 lines differ). gen-x87-int (crt's Uint64) gives such an encoding 0, as qtrunc of a NaN;
+no fixture reaches it. The fixture test/core/kernel/native-x87fix.{c,nodes,core,out}: x87fix.c, its .out gcc's cvt lines;
+its inv lines (FE_INVALID after each conversion) are printed for gcc alone. amd64's template is main's (cr12-x87-1222).
+- *Not built, for main*: gcc raises FE_INVALID on every conversion to an integer that is out of range, a NaN or unsupported;
+  ci raises none for any of the three types (float and double: ci's cvtt64 and cvtt32 in go/arbace/ci/expr.ae, f2i; long
+  double: crt's Fist and FistU64), so long double follows the others here, and the flag is one item for all three.
 
 **Item 452**: §23.5, the rulings of 2026-12-22 05:28 UTC.
 
