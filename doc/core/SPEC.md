@@ -26524,6 +26524,9 @@ decoder runs under.
 - **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
   left out when 0. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
   successors then come from the relocation's symbol.
+- **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
+  (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
+  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4).
 - **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back does not read it.
 - **A block starts** at a function, at a place some instruction of the section goes to, and after an instruction that ends a block. A
   call does not end one.
@@ -26549,7 +26552,7 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 | fixed (A2, A3 and A5 build on it) | may move |
 |---|---|
 | the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
-| `:insn`, `:ops`, `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value: each instruction set's own; RISC-V has none, amd64 needs one (A2) |
+| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
 | the instruction set's map: `:name :arch :decode :encode :flow :target :imm :reloc-target`, and `:marks` where its objects mark data | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
 | the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
 
@@ -26585,3 +26588,78 @@ instructions, every one equal.
 | CRS23-A1-B3 | every encoding is decoded again | trust the encoder | an immediate cut to its field would otherwise be another instruction, silently |
 | CRS23-A1-B4 | data is what the mapping symbols say | guess from what decodes | a `.word 0` decodes as an instruction (`C_UNIMP`) |
 | CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
+
+## 41. amd64 in the machine dialect (CRS23 A2)
+
+§40's dialect with x86-64's table (asm/amd64/table.edn), decoder and encoder: `arbace/kernel/asm/amd64.ae`, 64-bit mode alone, no `:arch`.
+What follows is amd64's own: how its operands read, and the values of `:mods` and `:enc`.
+
+### 41.1 The operands, as the table lists them
+
+- **A memory operand is five**: base, scale, index, displacement, segment, `[RDI 1 nil 0 nil]`; a displacement relative to the next
+  instruction has the base `RIP` and stays the plain number (§40.2). An index `RIZ` is a SIB byte with no index.
+- **A tied operand stands twice**: `ADD64ri8 [RDI RDI 8]`, the result and the source. Two that differ are refused (`encode`).
+- **A condition is a number**, x86's own (`JCC_1 [:target 4]` is `je`); the target is always operand 0.
+- **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
+  their own, so a size never moves.
+
+### 41.2 `:mods`: the prefixes with a meaning
+
+| modifier | when it stands |
+|---|---|
+| `:lock` | the prefix `f0` |
+| `:rep`, `:repne` | `f3`, `f2`, where no record takes them in |
+| `:addr32` | `67`, where no operand is a 32-bit register: an address with neither base nor index is then not sign-extended; on a call it does nothing |
+| `:data16` | `66`, where no record takes it in: `66 d9 /6` stores 14 bytes, not 28; an AMD machine reads a near branch with it otherwise than Intel's |
+| `:fs`, `:gs` | a segment no operand names (`maskmovdqu`'s, whose address no operand is) |
+| `:notrack` | `3e` before an indirect branch |
+
+They are the decoder's own flags and, beside them, every prefix of these that the encoder's answer does not hold. So the error is on one
+side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
+REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
+
+**A leading `lock`, `rep` or `repne` belongs to the instruction after it**, though LLVM's decoder reads some of them as instructions of their
+own (`f0` always, `f2` and `f3` before a `lock` or an exchange). `LOCK_PREFIX`, `REP_PREFIX` and `REPNE_PREFIX` stand alone only where they cannot
+be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded bytes, the
+section's end). Level 2 refuses such a one, or reads it with the instruction it falls into.
+
+### 41.3 `:enc`: the encoder's choice
+
+A map, left out when the encoder's own answer is the bytes; the least that gives them otherwise.
+
+| key | is |
+|---|---|
+| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
+| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
+| `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+| `:reg` | 1 to 7: the ModRM byte's reg field where the record reads none (`setcc`, `nop`) and it is not 0 |
+
+Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
+says another register, or a `:prefix` that says a modifier, is refused too.
+
+Of 60,000 strings of random bytes that begin with prefixes or escapes, 11 are refused so and the rest come back (18,522 of them as bytes that
+are no instruction). The 11: the ignored low bits of `lfence`, `mfence` and `sfence`; `mov` between AL and an absolute address under `67`,
+where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. No compiler or
+assembler writes these.
+
+### 41.4 The judge
+
+`bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
+...]`, CHANGE a replacement in the unit's text or a byte of the section).
+
+| fixture | holds |
+|---|---|
+| `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
+| `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
+| `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+
+@@CORPORA@@
+### 41.5 Decisions (built as recommended, not ruled)
+
+| | decision | instead of |
+|---|---|---|
+| CRS23-A2-B1 | `:enc` is a map of the parts that differ | the whole instruction's bytes: simpler, but it would say everything twice |
+| CRS23-A2-B2 | `:mods`, a key of `mach.insn` for every instruction set, for what has a meaning (the main session's choice) | the decoder's flags inside `:enc`, where a reader of the operation would miss them |
+| CRS23-A2-B3 | A leading `lock` is joined to its instruction, and taken apart only where something goes between | an instruction of its own always, as LLVM has it: an atomic would be two operations |
+| CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |
+| CRS23-A2-B5 | A prefix that may have a meaning is a modifier, even where it has none | a list of the records where it has: smaller units, but an omission would be silent |
