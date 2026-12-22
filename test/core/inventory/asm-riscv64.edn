@@ -1,0 +1,163 @@
+;; CR0.4: asm-riscv64's inventory (doc/core/PLAN.md section 2; the format is test/core/inventory.ae's docstring).
+;;
+;; The table is generated from llvm-project 23.1.5's RISCV TableGen as one record per encoding (3122 records: ADD, ADDI, ADDW,
+;; AMOADD_W_AQRL, FADD_S_INX, VLE8_V ...). The records are the heads, classified by regular expressions over their names, which LLVM
+;; builds as the mnemonic with its format, aq and rl bits, and register-file suffixes (_INX, _IN32X: the Zfinx forms in x registers).
+;; The standard extensions (I, M, A, F, D, Q, H, Zb*, Zk*, V, Zvk*, Zicsr, Zifencei, Zicond, Zacas, Zfa, ...) are classified by
+;; family; the vendor extensions the table carries (CORE-V CV_, Qualcomm QC_ and QK_, T-Head TH_, SiFive SF_, Andes NDS_, Esperanto AIF_,
+;; MIPS_, SpacemiT SMT_), the draft P extension, and CHERI's Y are coarser (a handful of patterns each, by what they do: load, store,
+;; branch, SIMD, arithmetic), because no emulator or program of the repository uses them. Levels:
+;;   :instructions   the 3122 records of asm/riscv64/table.edn's :insns, as patterns; the patterns are disjoint (a family that shares
+;;                   records with an earlier one is written as its complement with a negative lookahead; read the broad ones as
+;;                   "the family, except what the patterns above it take"). The compressed instructions (C_*, Zcmp CM_*) are :front: rv64i
+;;                   expands each to its 32-bit equivalent (CompressPats), so they have no semantics of their own
+;;   :pseudos        the table's assembler pseudo-instructions (PseudoLI, PseudoCALL ...), :front: expanded before encoding
+;;   :directives     the assembler's directives (arbace/asm/obj.ae's and riscv64's own), 73 heads
+;;   :items          the file's items beyond instructions (the reader's forms)
+;; rv64i has no operation set of its own: its Op constants (go/arbace/rv64i/inst.ae, 174 of them) are the table's records by name
+;; (OpADD is ADD, the aq and rl variants of an atomic together), so it implements a subset of :instructions: RV64GC (I, M, A, F, D, C,
+;; Zicsr, Zifencei), 174 of the 3122 records (the rest: Zb*, Zk*, V, H, Q, the vendor extensions, ... are SIGILL, classed in
+;; test/asm/divergences-rv64i.edn). No separate level for it.
+;; Not levels: the operand grammar (registers and ABI names, relocation operators %hi %lo %pcrel_hi %tprel_add, Plan 9 and GNU
+;; spellings) is the printer's, kept by the forms (doc/asm/SPEC.md).
+;;
+;; Memory model: RVWMO, a weak model: ordinary accesses are reordered unless ordered by dependencies, the aq and rl bits of the
+;; A extension's LR, SC and AMOs, or FENCE; Ztso (not in the table's use here) would be TSO. :concurrency :rvwmo, a value D1
+;; added (the user, 2026-12-15; CR0.4 had left the axis off). LR and SC are the load-reserved and store-conditional pair; the AMOs and
+;; Zacas's AMOCAS are the single instructions.
+;; Flags: none. The integer compares are SLT* into a register and the compare-and-branch instructions BEQ ... BGEU branch directly on
+;; two registers; there is no flags register, no carry, no overflow flag (a carry is an SLTU of the sum), and division by zero and the
+;; overflowing quotient are defined results rather than traps.
+
+{:crop :asm-riscv64
+ :levels
+ [{:level :instructions
+   :doc "the instruction table's records: asm/riscv64/table.edn's :insns keys, one per encoding (LLVM's names)"
+   :universe {:edn "asm/riscv64/table.edn" :path [:insns] :take :keys}
+   :entries
+   [[#"ADD|ADDI|ADDIW|ADDW|SUB|SUBW|AND|ANDI|OR|ORI|XOR|XORI|SLL|SLLI|SLLIW|SLLW|SRL|SRLI|SRLIW|SRLW|SRA|SRAI|SRAIW|SRAW|ADD_UW|SLLI_UW|SH[123]ADD(?:_UW)?|ANDN|ORN|XNOR|MIN|MINU|MAX|MAXU|CLMUL|CLMULH|CLMULR" :core [num/int] {:numerics :wrap} "integer arithmetic, logic and shifts on x registers (I, Zba, Zbb, Zbc); no flags: wrapping, the result in a register only"]
+    [#"MUL|MULH|MULHSU|MULHU|MULW" :core [num/int] {:numerics :wrap} "M: multiplication, the high half of the product for MULH*"]
+    [#"DIV|DIVU|DIVW|DIVUW|REM|REMU|REMW|REMUW" :core [num/int] {:numerics :wrap :undefined :defined-result} "M: division by zero and the overflow case are defined results (all ones, the dividend), never a trap, unlike x86 and arm64 (no flags either)"]
+    ["LUI" :core [core/const] {:state :value} "a 20-bit constant into the upper bits"]
+    ["AUIPC" :core [flat/offset] {:memory :flat :state :value} "pc plus an upper immediate: the address of a pc-relative symbol, a reference reaching the linker as a relocation"]
+    [#"SLT|SLTI|SLTIU|SLTU" :core [num/cmp] {:state :value} "a comparison giving 0 or 1 in a register: RISC-V has no flags"]
+    [#"CZERO_EQZ|CZERO_NEZ" :core [core/select] {:state :value} "Zicond: a value or zero by a condition, without a branch"]
+    [#"CLZ|CLZW|CTZ|CTZW|CPOP|CPOPW|ROL|ROLW|ROR|RORI|RORIW|RORW|REV8_RV32|REV8_RV64|BREV8|ORC_B|BCLR|BCLRI|BEXT|BEXTI|BINV|BINVI|BSET|BSETI|XPERM4|XPERM8|CLS|CLSW|REV_RV32|REV_RV64|REV16_RV64|ZIP_RV32|UNZIP_RV32|PACK|PACKH|PACKW" :core [num/bits] "Zbb, Zbs, Zbkb, Zbkx: counts, rotations, single-bit operations, byte and bit reversal, packing and permutation"]
+    [#"SEXT_B|SEXT_H|ZEXT_H_RV32|ZEXT_H_RV64" :core [num/conv] "sign and zero extension of a narrow value"]
+    [#"LB|LBU|LH|LHU|LW|LWU|LD|LD_RV32|FL[WDHQ]" :core [flat/load] {:state :place-read :memory :flat} "loads, zero or sign extending; a misaligned access is the platform's choice (RVA23: legal)"]
+    [#"SB|SH|SW|SD|SD_RV32|FS[WDHQ]" :core [flat/store] {:state :place-write :memory :flat}]
+    [#"L[BHWD]_(?:AQ|AQRL)|S[BHWD]_(?:RL|AQRL)" :core [conc/atomic] {:state :place-rmw :memory :flat :concurrency :rvwmo} "Zalasr: a load-acquire or store-release: an ordered access, one instruction"]
+    [#"LR_[WD](?:_AQ|_RL|_AQRL)?" :core [conc/atomic] {:state :place-read :memory :flat :concurrency :rvwmo} "load-reserved: reads and registers a reservation (RVWMO, aq/rl orderings; not C11 orders)"]
+    [#"SC_[WD](?:_AQ|_RL|_AQRL)?" :core [conc/atomic] {:state :place-rmw :memory :flat :concurrency :rvwmo} "store-conditional: writes iff the reservation holds, a status in rd (0 = stored); the reservation pair is the LL/SC, no compare-and-swap in hardware"]
+    [#"AMO(?:ADD|AND|OR|XOR|SWAP|MIN|MAX|MINU|MAXU)_[BHWD](?:_AQ|_RL|_AQRL)?" :core [conc/atomic] {:state :place-rmw :memory :flat :concurrency :rvwmo} "A, Zabha: an atomic read-modify-write, the old value in rd; aq and rl bits are the ordering"]
+    [#"AMOCAS_.*" :core [conc/atomic place/cas] {:state :place-rmw :memory :flat :concurrency :rvwmo} "Zacas: compare-and-swap, 128 bit for Q, a register pair for D on RV32"]
+    [#"SSAMOSWAP_.*" :core [conc/atomic] {:state :place-rmw :memory :flat :concurrency :rvwmo} "Zicfiss: a swap on the shadow stack"]
+    [#"SSPUSH|SSPOPCHK|SSRDP" :core [flat/store flat/load core/trap] {:memory :stack} "Zicfiss shadow stack: push the return address, pop and trap when it differs from the link register, read the shadow-stack pointer"]
+    [#"BEQ|BNE|BLT|BGE|BLTU|BGEU|BEQI|BNEI" :core [cf/cond-br num/cmp] {:control :unstructured} "compare-and-branch in one instruction: the comparison of two registers is the branch, no flags register"]
+    ["JAL" :core [cf/br core/call] {:control :unstructured :dispatch :direct} "a pc-relative jump saving the return address in rd: a call when rd is ra, a plain jump when x0"]
+    ["JALR" :core [cf/indirect-br core/call-indirect core/return] {:control :unstructured :dispatch :indirect} "a jump to a register plus an offset: an indirect call, a return (ra, x0) or a computed jump"]
+    ["ECALL" :core [mach/syscall] {:state :io} "the environment call: Linux's system call by a7"]
+    [#"EBREAK|UNIMP" :core [core/trap] {:control :trap}]
+    [#"FENCE|FENCE_TSO" :core [conc/fence] {:concurrency :rvwmo} "orders memory accesses by predecessor and successor sets (RVWMO has no implicit ordering beyond dependencies)"]
+    ["FENCE_I" :core [conc/fence mach/fetch] {:memory :flat :concurrency :rvwmo} "Zifencei: the instruction stream made to see earlier stores"]
+    [#"CSRR[WSC]I?" :core [mach/special] {:state :place-rmw} "Zicsr: a control and status register read and modified atomically (fcsr, cycle, time, instret at user level)"]
+    [#"MRET|SRET|DRET|MNRET|WFI|SFENCE_VMA|SFENCE_INVAL_IR|SFENCE_W_INVAL|SINVAL_VMA|HFENCE_GVMA|HFENCE_VVMA|HINVAL_GVMA|HINVAL_VVMA" :core [mach/special] "privileged: return from a trap level, wait for an interrupt, address-translation fences"]
+    [#"HLVX?_(?:B|BU|H|HU|W|WU|D)" :core [flat/load mach/special] {:state :place-read :memory :flat} "H: a load with the guest's translation (HLVX: execute permission)"]
+    [#"HSV_[BHWD]" :core [flat/store mach/special] {:state :place-write :memory :flat} "H: a store with the guest's translation"]
+    [#"CBO_CLEAN|CBO_FLUSH|CBO_INVAL|CBO_ZERO" :core [core/hint flat/copy] {:memory :flat} "Zicbom, Zicboz: cache-block maintenance; CBO_ZERO writes a block of zeros"]
+    [#"PREFETCH_[IRW]" :core [core/hint] "Zicbop: a prefetch, no architectural effect"]
+    [#"WRS_NTO|WRS_STO" :core [conc/wait] "Zawrs: wait on a reservation set, bounded"]
+    [#"MOP_RR?_\d+" :core [core/hint] "Zimop: may-be-operation: writes zero to rd unless a later extension defines it (control-flow integrity labels)"]
+    [#"C_.*" :front "a 16-bit encoding of a base instruction: the assembler and rv64i expand it to its 32-bit equivalent (CompressPats), no semantics of its own"]
+    [#"CM_PUSH|CM_POP|CM_POPRET|CM_POPRETZ" :front "Zcmp: a prologue or epilogue as one 16-bit instruction expanding to a run of stores or loads, an sp adjustment and a return"]
+    [#"CM_MVA01S|CM_MVSA01" :front "Zcmp: a pair of register moves in one 16-bit instruction"]
+    [#"CM_JT|CM_JALT" :core [cf/indirect-br] {:control :unstructured :dispatch :indirect} "Zcmt: a jump through a table of targets"]
+    [#"F(?:ADD|SUB|MUL|DIV)_[SDHQ](?:_INX|_IN32X)?" :core [num/float num/fp-env] {:numerics :ieee} "rm in the instruction (or dynamic in frm); the exception flags accrue in fflags"]
+    [#"FSQRT_[SDHQ](?:_INX|_IN32X)?|FM(?:IN|AX)M?_[SDHQ](?:_INX|_IN32X)?|FSGNJN?_[SDHQ](?:_INX|_IN32X)?|FSGNJX_[SDHQ](?:_INX|_IN32X)?|FROUND(?:NX)?_[SDHQ]|FCLASS_[SDHQ](?:_INX|_IN32X)?|FM(?:ADD|SUB)_[SDHQ](?:_INX|_IN32X)?|FNM(?:ADD|SUB)_[SDHQ](?:_INX|_IN32X)?" :core [num/math num/fp-env] {:numerics :ieee} "square root, fused multiply-add (one rounding), min and max (NaN rules of 2019: FMIN returns the number; Zfa FMINM propagates NaN), sign injection, rounding to integral, classification"]
+    [#"F(?:EQ|LT|LE)_[SDHQ](?:_INX|_IN32X)?|FLEQ_[SDHQ]|FLTQ_[SDHQ]" :core [num/cmp num/fp-env] {:numerics :ieee :state :value} "compares into an x register; FEQ is quiet, FLT and FLE signal on NaN; no flags register"]
+    [#"FCVT_.*|FCVTMOD_W_D" :core [num/conv num/fp-env] {:numerics :ieee} "conversions between formats and between integers and floats; out of range saturates (RISC-V) where x86 returns the indefinite value"]
+    [#"FMV_.*|FMVH_.*|FMVP_.*" :core [num/conv] {:numerics :ieee} "a raw bit move between an x and an f register (reinterpret), no conversion"]
+    [#"FLI_[SDHQ]" :core [core/const] {:state :value} "Zfa: one of 32 floating point constants"]
+    [#"AES32.*|AES64.*|SHA256.*|SHA512.*|SM3P[01]|SM4ED|SM4KS" :core [num/crypto] "Zk: the round steps of AES, SHA-2, SM3 and SM4 as instructions"]
+    [#"VL[A-Z0-9_]*" :core [flat/load num/vector] {:state :place-read :memory :flat :numerics :scalable-vector} "vector loads: unit-stride, strided, indexed (ordered or not), segment and whole-register forms, fault-only-first (FF)"]
+    [#"VS(?:E\d+|SE\d+|OXEI\d+|UXEI\d+|M|\dR|SSEG\d.*|SEG\d.*|OXSEG.*|UXSEG.*)_V" :core [flat/store num/vector] {:state :place-write :memory :flat :numerics :scalable-vector} "vector stores, the forms of the loads"]
+    [#"VSETVLI|VSETIVLI|VSETVL" :core [mach/special num/vector] {:numerics :scalable-vector} "sets vl and vtype (the vector length and the element type): the machine's vector configuration, a CSR state every vector instruction reads"]
+    [#"VAES[A-Z0-9_]*|VSHA2[A-Z0-9_]*|VSM[34][A-Z0-9_]*|VGHSH_V[VS]|VGMUL_V[VS]|VCLMULH?_V[VX]" :core [num/crypto num/vector] {:numerics :scalable-vector} "Zvk: vector AES, SHA-2, SM3, SM4, GCM multiplication"]
+    [#"V(?!L|SE\d|SSE\d|SSEG|SSSEG|SEG|SOXEI|SUXEI|SOXSEG|SUXSEG|SM_V|S\dR_V|SETI?VLI?_?|SETVL$|SHA2|SM[34]|AES|GHSH|GMUL|CLMUL)[A-Z0-9_]*" :core [num/vector] {:numerics :scalable-vector} "lane-wise integer, fixed-point, floating point, mask, permute and reduction operations under vl, vtype and a mask"]
+    [#"PM(?:SEQ|SLT|SLTU)_[A-Z]+|MSEQ|MSLTU?" :core [num/vector num/cmp] {:numerics :vector :state :value} "P (draft): lane-wise compares in an x register, a mask of ones as the result"]
+    [#"P(?!REFETCH_|ACK|M(?:SEQ|SLT|SLTU)_)[A-Z0-9_]*|AADDU?|ABSW?|ADDD|SUBD|ASUBU?|MACC[A-Z0-9_]*|MERGE|MHRACC[A-Z0-9_]*|MHACC[A-Z0-9_]*|MQ[A-Z0-9_]*|MULHR[A-Z0-9_]*|MULH(?:SU)?_H[01]|MULQR?|MUL[SU]*_[HW]\d+|MUL_[HW]\d+|MVMN?|NCLIP[A-Z]*|NSR[A-Z]*|SADDU?|SATI_RV\d+|USATI_RV\d+|SHAR?|SHLR?|SLX|SRX|SRARI_RV\d+|SSH1SADD|SSHAR?|SSHLR?|SSLAI|SSUBU?|UNZIP(?:8|16)H?P|ZIP(?:8|16)H?P|W(?:ADD|SUB|MACC|MUL|SLA|SLL|ZIP)[A-Z0-9]*" :core [num/vector num/int] {:numerics :vector} "P (draft, HasStdExtP): SIMD inside an x register: lanes of 8, 16 or 32 bits (D forms: a register pair), saturating, averaging, widening, narrowing-with-clip and multiply-accumulate forms; no flags, saturation reported in vxsat"]
+    [#"Y(?:ADD|ADDI|ADDRW|AMASK|BASER|BLD|BNDSRW|BNDSW|BNDSWI|EQ|LENR|MV|PERMC|PERMR|SS|SUNSEAL|TAGR|TOPR|TYPER)|SRLIY|PACKY" :core [mach/capability] {:memory :flat} "CHERI Y: a capability register operation (bounds, permissions, tag, sealing, an address); a capability is a tagged pointer with bounds the hardware checks"]
+    ["SCTRCLR" :core [mach/special] "Smctr: clears the control-transfer records"]
+    [#"CV_L(?:B|BU|H|HU|W)_r[ri](?:_inc)?|CV_ELW" :core [flat/load] {:state :place-read :memory :flat} "CORE-V XCVmem: a load with a register or immediate offset, optionally post-incrementing the base"]
+    [#"CV_S[BHW]_r[ri](?:_inc)?" :core [flat/store] {:state :place-write :memory :flat} "CORE-V XCVmem: a store, optionally post-incrementing the base"]
+    [#"CV_BEQIMM|CV_BNEIMM" :core [cf/cond-br num/cmp] {:control :unstructured} "CORE-V XCVbi: compare with an immediate and branch"]
+    [#"CV_[A-Z0-9]+_(?:SC_|SCI_)?[BH]|CV_[A-Z0-9]+_[A-Z0-9]*_(?:SC_|SCI_)[BH]|CV_CPLX[A-Z0-9_]*|CV_SUBROTMJ[A-Z0-9_]*|CV_SHUFFLE[A-Z0-9_]*|CV_PACK|CV_PACK_H|CV_(?:ADD|SUB)_DIV\d" :core [num/vector num/int] {:numerics :vector} "CORE-V XCVsimd: SIMD inside an x register in bytes or half words (SC: a scalar operand, SCI: an immediate)"]
+    [#"(?!(?:CV_L(?:B|BU|H|HU|W)_r[ri](?:_inc)?|CV_ELW|CV_BEQIMM|CV_BNEIMM|CV_[A-Z0-9]+_(?:SC_|SCI_)?[BH]|CV_[A-Z0-9]+_[A-Z0-9]*_(?:SC_|SCI_)[BH]|CV_CPLX[A-Z0-9_]*|CV_SUBROTMJ[A-Z0-9_]*|CV_SHUFFLE[A-Z0-9_]*|CV_PACK|CV_PACK_H|CV_(?:ADD|SUB)_DIV\d)$)(?:CV_[A-Z0-9]+)" :core [num/int] {:numerics :wrap} "CORE-V XCValu, XCVmac, XCVbitmanip: scalar arithmetic with saturation, clipping, rounding shifts, multiply-accumulate, bit field and counting operations"]
+    [#"TH_(?:DCACHE|ICACHE|L2CACHE|SFENCE|SYNC)[A-Z0-9_]*" :core [mach/special conc/fence] {:concurrency :rvwmo} "T-Head XTheadCmo and XTheadSync: cache maintenance and synchronisation"]
+    [#"TH_V[A-Z0-9_]*" :core [num/vector] {:numerics :vector} "T-Head XTheadVdot: vector dot product"]
+    [#"(?!(?:TH_(?:DCACHE|ICACHE|L2CACHE|SFENCE|SYNC)[A-Z0-9_]*)$)(?:TH_(?:L|FL)[A-Z0-9_]*)" :core [flat/load] {:state :place-read :memory :flat} "T-Head XTheadMemIdx, XTheadFMemIdx, XTheadMemPair: loads with an indexed or updating address, a pair"]
+    [#"(?!(?:TH_(?:DCACHE|ICACHE|L2CACHE|SFENCE|SYNC)[A-Z0-9_]*)$)(?:TH_(?:S|FS)[A-Z0-9_]*)" :core [flat/store] {:state :place-write :memory :flat} "T-Head: stores with an indexed or updating address, a pair"]
+    [#"(?!(?:TH_(?:DCACHE|ICACHE|L2CACHE|SFENCE|SYNC)[A-Z0-9_]*|TH_V[A-Z0-9_]*|TH_(?:L|FL)[A-Z0-9_]*|TH_(?:S|FS)[A-Z0-9_]*)$)(?:TH_[A-Z0-9_]*)" :core [num/int] {:numerics :wrap} "T-Head XTheadBb, XTheadBa, XTheadMac, XTheadCondMov: bit manipulation, address arithmetic, multiply-accumulate, conditional move"]
+    [#"QK_[A-Z0-9_]*|QC_C_[A-Z0-9_]*|QC_CM_[A-Z0-9_]*" :front "Qualcomm Xqc*, Xqk*: a 16-bit compressed encoding of an Xqci instruction or a run of them, expanded by the assembler"]
+    [#"QC_E_B[A-Z0-9_]*|QC_B[A-Z0-9_]*" :core [cf/cond-br num/cmp] {:control :unstructured} "Qualcomm Xqcibi: compare with an immediate and branch"]
+    [#"QC_(?:E_)?L[BHW][A-Z]*|QC_LR[A-Z]*|QC_LWM[I]?" :core [flat/load] {:state :place-read :memory :flat} "Qualcomm Xqcilo, Xqcisls: loads with a long immediate or scaled register offset"]
+    [#"QC_(?:E_)?S[BHW]|QC_SR[A-Z]+|QC_SWM[I]?" :core [flat/store] {:state :place-write :memory :flat} "Qualcomm: stores with a long immediate or scaled register offset"]
+    [#"QC_(?:MV|SELECT|LI)[A-Z0-9]*" :core [core/select num/cmp] {:state :value} "Qualcomm Xqcicm, Xqcics, Xqcili: a conditional move or select by a comparison with a register or immediate (flagless), or a long immediate"]
+    [#"(?!(?:QK_[A-Z0-9_]*|QC_C_[A-Z0-9_]*|QC_CM_[A-Z0-9_]*|QC_E_B[A-Z0-9_]*|QC_B[A-Z0-9_]*|QC_(?:E_)?L[BHW][A-Z]*|QC_LR[A-Z]*|QC_LWM[I]?|QC_(?:E_)?S[BHW]|QC_SR[A-Z]+|QC_SWM[I]?|QC_(?:MV|SELECT|LI)[A-Z0-9]*)$)(?:QC_[A-Z0-9_]*)" :core [num/int num/bits] {:numerics :wrap} "Qualcomm Xqcia*, Xqcibm, Xqcisync, Xqciint: saturating and wrapping arithmetic, bit-field insert and extract, normalisation, shift-add, synchronisation and interrupt control"]
+    [#"SF_V(?:L|S)TE\d+" :core [flat/load flat/store num/vector] {:memory :flat :numerics :vector} "SiFive matrix extension: tile loads and stores"]
+    [#"SF_(?:CDISCARD|CFLUSH|CEASE)[A-Z0-9_]*" :core [mach/special] "SiFive: cache discard and flush, cease"]
+    [#"(?!(?:SF_V(?:L|S)TE\d+|SF_(?:CDISCARD|CFLUSH|CEASE)[A-Z0-9_]*)$)(?:SF_[A-Z0-9a-z_]*)" :core [num/vector] {:numerics :vector} "SiFive vector coprocessor interface (VCIX), matrix multiply-accumulate and quantisation: custom vector operations"]
+    [#"NDS_B[A-Z0-9_]*" :core [cf/cond-br num/cmp] {:control :unstructured} "Andes: a compare with a constant (BEQC, BNEC) or a bit (BBC, BBS) and branch"]
+    [#"NDS_L[A-Z0-9]*GP" :core [flat/load] {:state :place-read :memory :flat} "Andes: a load relative to the global pointer"]
+    [#"NDS_S[A-Z0-9]*GP" :core [flat/store] {:state :place-write :memory :flat} "Andes: a store relative to the global pointer"]
+    [#"NDS_V[A-Z0-9_]*|NDS_FCVT[A-Z0-9_]*" :core [num/vector num/conv] {:numerics :vector} "Andes: vector conversions and dot products with bfloat16, int4 and int8"]
+    [#"(?!(?:NDS_B[A-Z0-9_]*|NDS_L[A-Z0-9]*GP|NDS_S[A-Z0-9]*GP|NDS_V[A-Z0-9_]*|NDS_FCVT[A-Z0-9_]*)$)(?:NDS_[A-Z0-9_]*)" :core [num/int num/bits] {:numerics :wrap} "Andes: address arithmetic (LEA), bit-field, find-first-byte and the GP-relative add"]
+    [#"MIPS_(?:LWP|LDP)" :core [flat/load] {:state :place-read :memory :flat} "MIPS: a load of a pair of registers"]
+    [#"MIPS_(?:SWP|SDP)" :core [flat/store] {:state :place-write :memory :flat} "MIPS: a store of a pair of registers"]
+    [#"MIPS_(?:PAUSE|EHB|IHB|PREF)" :core [core/hint] "MIPS: spin-wait and barrier hints, a prefetch"]
+    ["MIPS_CCMOV" :core [core/select] {:state :value} "MIPS: a conditional move"]
+    [#"SMT_[A-Z0-9_]*" :core [num/vector] {:numerics :vector} "SpacemiT: matrix dot-product accumulate (vmadot) on int8 and int4"]
+    [#"AIF_F?AMO[A-Z0-9_]*" :core [conc/atomic] {:state :place-rmw :memory :flat :numerics :vector :concurrency :rvwmo} "Esperanto ET-SoC AI Foundry: atomic read-modify-write, scalar or vector, local or global"]
+    [#"AIF_F(?:G|LW|LQ|L)[A-Z0-9_]*|AIF_FL[A-Z0-9_]*" :core [flat/load num/vector] {:state :place-read :memory :flat :numerics :vector} "AIF: vector loads and gathers"]
+    [#"AIF_FSC[A-Z0-9_]*|AIF_FS[WQ][A-Z0-9_]*" :core [flat/store num/vector] {:state :place-write :memory :flat :numerics :vector} "AIF: vector stores and scatters"]
+    [#"(?!(?:AIF_F?AMO[A-Z0-9_]*|AIF_F(?:G|LW|LQ|L)[A-Z0-9_]*|AIF_FL[A-Z0-9_]*|AIF_FSC[A-Z0-9_]*|AIF_FS[WQ][A-Z0-9_]*)$)(?:AIF_[A-Z0-9_]*)" :core [num/vector num/float] {:numerics :vector} "AIF: packed single-precision and integer vector arithmetic, conversions, masks and graphics operations on the 256-bit vector unit"]]}
+
+  {:level :pseudos
+   :doc "the table's assembler pseudo-instructions: asm/riscv64/table.edn's :pseudos keys"
+   :universe {:edn "asm/riscv64/table.edn" :path [:pseudos] :take :keys}
+   :entries
+   [[#"Pseudo.*" :front "an assembler pseudo-instruction expanded before encoding: li (a constant by lui, addi and shifts), la and lla (an address by auipc and addi or a GOT load), call and tail (auipc and jalr), loads and stores of a symbol (auipc and the access), the vector compare pseudos, and the Qualcomm and CORE-V access pseudos: the front's, with the relocations the linker resolves"]]}
+
+  {:level :directives
+   :doc "the assembler's directives: the heads of the generic directive dispatch (arbace/asm/obj.ae) and the architecture's own (arbace/asm/riscv64/obj.ae), what the object writer takes of the forms (asm/NAME ARGS...) the reader makes"
+   :universe [{:case "arbace/asm/obj.ae" :fn directive! :on [(if (= own :unhandled) h "\u0000handled")]} {:case "arbace/asm/riscv64/obj.ae" :fn directive :on [h]}]
+   :entries
+   [["\u0000handled" :syntax "the head the directive dispatch gives a directive an architecture or a format took by itself"]
+    [#"byte|short|value|2byte|word|hword|long|int|4byte|quad|8byte|dword|half|single|float|double|uleb128|sleb128|base64" :core [core/const] {:state :value :memory :layout :strings :bytes} "bytes of data laid into the current section; the width in the name (.byte 1, .short, .word, .long, .quad 8); a symbol's address inside is a relocation"]
+    [#"ascii|asciz|string" :core [str/const] {:state :value :strings :bytes} ".ascii, .asciz and .string: bytes, the last two with a NUL"]
+    [#"zero|skip|space|fill" :core [core/const] {:state :value :memory :layout} "zero bytes or a fill pattern of a stated size: .zero, .skip, .space, .fill"]
+    [#"text|data|bss|rodata|tdata|tbss|section|pushsection|popsection|previous|subsection" :core [unit/section] {:linking :symbols} "a named section made or entered (a stack of them for .pushsection), flags and type attributes"]
+    [#"globl|global|weak|local|hidden|protected|internal|type|size|comm|lcomm|variant_cc" :core [unit/symbol] {:linking :symbols} "a symbol's binding, visibility, type or size; .comm and .lcomm declare a common or local-common object"]
+    [#"set|equ|=" :core [core/const] {:state :value :linking :symbols} "a symbol given an expression's value at assembly time (.set, .equ, =): a constant of the unit, resolved by the assembler"]
+    ["reloc" :core [unit/reloc] {:linking :symbols} "a relocation written by hand: a type, an offset and a symbol"]
+    [#"align|balign|p2align|balignw|balignl|p2alignw|p2alignl|org|even|prefalign" :syntax "layout only: an alignment, an origin or padding with no-ops decides where the next bytes go, not what they mean"]
+    [#"file|ident|addrsig|addrsig_sym|loc|cfi_sections|attribute" :syntax "information for tools, no run-time semantics: file name, ident string, line table, unwind and address-significance tables, build attributes"]
+    ["option" :syntax "a mode of the assembler: the syntax read (Intel or AT&T), the code size (16, 32, 64 bits), the target extensions enabled, the compressed-instruction option; it changes how later text is encoded, never a value"]
+    ["insn" :core [core/const] {:state :value :memory :layout} "an instruction given as its encoding: bytes laid into code (.insn, .inst); the decoder reads them back as the instruction they are"]]}
+
+  {:level :items
+   :doc "the items of a file beyond instructions: labels, assignments, macros and preprocessor lines, as the reader makes them (doc/asm/SPEC.md section 4)"
+   :universe [{:list ["asm/unit" "asm/label" "asm/=" "asm/==" "asm/invoke" "asm/cpp-line" "asm/cpp-invoke" "asm/unread" "asm/reg-alias" "asm/layer" "asm/directive"] :reason "gnu.ae's item-text dispatches by cond on the head, with no table; the heads are those of its branches and of the reader (doc/asm/SPEC.md section 4)"} {:def "arbace/repr/asm/gnu.ae" :name blocks :take :keys}]
+   :entries
+   [["asm/unit" :syntax "the header form: the architecture and the syntax of the text; no semantics"]
+    ["asm/label" :core [unit/symbol flat/global] {:linking :symbols :memory :flat} "a symbol defined at the current place of the current section: a name for an address"]
+    ["asm/=" :core [core/const] {:state :value :linking :symbols} "a symbol given the value of an expression (one assignment, redefinable)"]
+    ["asm/==" :core [core/const] {:state :value :linking :symbols} "a symbol given the value of an expression once (the .equiv form)"]
+    ["asm/invoke" :front "a macro invocation by name: expanded by the assembler before encoding"]
+    ["asm/cpp-line" :front "a line of the C preprocessor (#include, #define, #if) kept as text: resolved before assembly"]
+    ["asm/cpp-invoke" :front "a use of a preprocessor macro as a statement: expanded before assembly"]
+    ["asm/unread" :syntax "text the reader keeps unparsed, so that the printer gives it back byte for byte"]
+    ["asm/reg-alias" :front "a register given another name (.req): a name resolution"]
+    ["asm/layer" :syntax "the layer of the mode :full: the bytes of the text the forms print to, for the round trip"]
+    ["asm/directive" :front "the reader's generic form of a directive it does not name: its NAME is looked up in the directives"]
+    [#"macro|rept|rep|irp|irpc|irpw" :front "a block directive whose body is text, expanded (repeated, or bound to a name) by the assembler before encoding"]]}]}

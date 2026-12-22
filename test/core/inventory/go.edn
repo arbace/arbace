@@ -1,0 +1,327 @@
+;; CR0.4's Go inventory (doc/core/PLAN.md §2.3). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Go is held at three representations and one set of operations, all from the crop's own sources:
+;;  - Go's forms (doc/go/SPEC.md; §13.5 lists about 107 reserved heads). Their universe is the consumers' dispatch, not the SPEC's
+;;    spans (which mix statements, expressions, types and prose): the printer's (arbace/repr/go/print_code.ae: top-decl, expr1's case
+;;    with the operator tables binary-ops and unary-ops, type-expr's case) and the checker's (arbace/go/check/code_stmt.ae's stmt*
+;;    for statements, code_call.ae's builtin-call for the builtins). Levels: :decls, :statements, :expressions, :builtins, :types.
+;;    Statements and builtins come from the checker, which takes every head (the printer's print-stmt folds some into simple-stmt).
+;;  - goi's node program: the checked nodes arbace/go/build.ae turns into typed closures (:op of each checker node): :nodes-expr from
+;;    ex*'s case, :nodes-stmt from stmt*'s. It is goi's lowered representation, the one the semantics sit in.
+;;  - goi's operations: the node factories go/arbace/goi/registry.ae registers by name (generated, test/goi/gen_nodes.ae), one per
+;;    operator, width and operand shape; the families by patterns, the rest by name (:ops).
+;; Not levels: goi's natives (natives.ae, 92 Go functions answering GoInterp's Java natives: the glue of jrt and goi, no Go semantics),
+;; chan.ae (its node factories are in :ops: GoStmt, MakeChan, Select, ...) and ops.ae (the same factories' bodies).
+;; Four lists, the weakest universe, name heads the dispatch reaches by cond branches and not by case keys (reasons on each).
+;;
+;; How Go lands on the candidates: goroutines conc/spawn, channels and select conc/chan and conc/select (the Go memory model);
+;; defer dc/finally, panic dc/throw, recover a proposed dc/recover (it is valid only in a deferred call, and stops the panic: no
+;; candidate was near); interfaces disp/by-type over obj/box'd values; slices a proposed obj/slice (a view the vocabulary lacks),
+;; maps a proposed obj/map, pointers to variables, fields and elements a proposed place/ref (an interior reference to a place: obj/
+;; has no reference to a place, only to objects); strings immutable UTF-8 bytes (str/ with the proposed str/concat, str/compare and
+;; str/slice); integers wrap, floats IEEE, division by zero and bounds a panic (:undefined :defined-or-trap).
+
+{:crop :go
+ :levels
+ [{:level :decls
+   :doc "a package's top-level forms: the printer's top-decl, and the forms add-form of print.ae takes before them"
+   :universe [{:case "arbace/repr/go/print_code.ae" :fn top-decl :on [(op f)]}
+              {:list ["go/package" "go/file" "ns" "in-ns" "load"]
+               :reason "print.ae's add-form is a cond on the head, not a case: the package and file heads and the namespace forms"}]
+   :entries
+   [["go/package" :core [unit/module] {:linking :closed-world} "a package: its name and options"]
+    ["go/file" :core [unit/module] {:linking :closed-world} "a file of a package: its imports"]
+    [#"ns|in-ns|load" :syntax "the Arbace namespace forms a Go file sits in, and load's file list"]
+    ["go/func" :core [core/func] {:dispatch :direct :typing :structural} "a function; a generic one is instantiated by the front"]
+    ["go/method" :core [core/func obj/class] {:dispatch :interface :typing :structural}
+     "a method of a named type; entered in its method set (itable), called directly or through an interface"]
+    ["go/type" :front {:typing :structural} "a type declaration: names a type, generic or alias; the run-time descriptor is built from it (TNamed ...)"]
+    ["go/const" :front "a constant: untyped constants are folded by the front (arbitrary precision), iota resolved"]
+    ["go/var" :core [unit/var place/cell] {:linking :closed-world :state :place-write}
+     "a package variable, initialized in dependency order by the package's init"]]}
+
+  {:level :statements
+   :doc "Go's statement heads: the checker's stmt* (code_stmt.ae), and the clause heads inside switch and select"
+   :universe [{:case "arbace/go/check/code_stmt.ae" :fn stmt* :on [h]}
+              {:list ["case" "default"] :reason "the clauses of switch, type-switch and select are read inside their statements, not by stmt*"}]
+   :entries
+   [["let" :core [place/cell place/set] {:state :place-write :evaluation :order-specified}
+    "a := or var binding: a cell when captured or addressed, a frame slot otherwise; the right sides evaluated in the spec's order"]
+    ["let-type" :front "a local type declaration"]
+    ["set!" :core [place/set] {:state :place-write :evaluation :order-specified}
+     "assignment; the operands of a tuple assignment evaluated first, left to right, then assigned; set! with an operator reads and writes (not atomic)"]
+    ["aset" :core [obj/array-set obj/map obj/slice] {:state :place-write :evaluation :order-specified} "an element, slice element or map entry written; a map entry creates the key"]
+    ["inc!" :core [place/get place/set num/int] {:numerics :wrap :state :place-write}]
+    ["dec!" :core [place/get place/set num/int] {:numerics :wrap :state :place-write}]
+    [">!" :core [conc/chan] {:concurrency :go-mm :control :threads} "a send: blocks until a receiver or buffer room; a panic on a closed channel"]
+    ["go" :core [conc/spawn] {:control :threads :concurrency :go-mm} "a goroutine: the call's function and arguments evaluated now, the call run by a new goroutine"]
+    ["defer" :core [dc/finally] {:control :defer}
+     "the call's function and arguments evaluated now, the call run on every exit of the function, last in first out; with recover, one dc/try over the body"]
+    ["return" :core [core/return core/tuple] "several results as a tuple; named results are cells a deferred call may change after the return statement ran"]
+    ["break" :core [scf/break] {:control :structured} "optionally to a label"]
+    ["continue" :core [scf/continue] {:control :structured}]
+    ["goto" :core [cf/br] {:control :unstructured} "within a function, not into a block or over a declaration"]
+    ["fallthrough" :core [scf/switch] {:control :structured} "an attribute of the switch clause: control to the next clause's body"]
+    ["label" :core [scf/block] {:control :structured} "names a statement for break, continue and goto"]
+    ["do" :core [scf/scope] {:control :structured} "a block"]
+    [#"if|when|cond" :core [scf/if] {:control :structured :evaluation :order-specified}
+     "if with an init statement; when is if without else, cond an else-if chain"]
+    ["switch" :core [scf/switch] {:control :structured} "cases tried top to bottom, an expression or a bare condition per case, an init statement; fallthrough an attribute"]
+    ["type-switch" :core [obj/is scf/switch] {:control :structured :dispatch :interface :typing :structural}
+     "cases by dynamic type (several types a case, nil a case), binding the value at the case's type"]
+    ["select" :core [conc/select] {:concurrency :go-mm :control :structured}
+     "the ready channel operations of all cases, one chosen at random; default when none is ready"]
+    [#"case|default" :syntax "a clause of switch, type-switch or select: classified with its statement"]
+    [#"for|while" :core [scf/loop] {:control :structured} "for with init, condition and post; Go 1.22: a loop variable is a new cell each iteration"]
+    ["range" :core [scf/loop] {:control :structured}
+     "over an integer, array, pointer to array, slice, string (runes: UTF-8 decoded), map (random order), channel, or a function (iterator: a yield closure running the body)"]
+    ["go/directive" :syntax "a //go: directive kept as a form"]]}
+
+  {:level :expressions
+   :doc "Go's expression heads: the printer's expr1 case, the binary and unary operators of its tables, and the cond branches the dispatch reaches by spelling"
+   :universe [{:case "arbace/repr/go/print_code.ae" :fn expr1 :on [o]}
+              {:def "arbace/repr/go/print_code.ae" :name binary-ops :take :keys}
+              {:def "arbace/repr/go/print_code.ae" :name unary-ops :take :keys}
+              {:list ["literal" ".-field" ".method" "call"]
+               :reason "expr1's cond branches after its case: a literal (nil, boolean, number, string), a selector (.-NAME x), a method call (.NAME recv args), a call (f args)"}]
+   :entries
+   [["lit" :core [core/tuple obj/array-new obj/slice obj/map] {:state :value :typing :structural}
+     "a composite literal: a struct or array value (tuple), a slice (backed by a new array), a map; &T{} adds place/ref"]
+    ["conv" :core [num/conv str/transcode obj/box] {:typing :structural}
+     "T(x): numeric (truncate, extend, float-int with Go's saturation left to the platform), string from rune, bytes or runes and back, slice to array, named types by underlying type (nothing at run time)"]
+    ["assert" :core [obj/cast obj/is] {:dispatch :interface :typing :structural}
+     "x.(T): an interface to a concrete type or another interface; a panic, or the two-value form (value, ok)"]
+    ["aget" :core [obj/array-get str/index obj/map place/get] {:state :place-read :undefined :defined-or-trap} "an index of an array, slice, string or map; out of range a panic"]
+    ["subslice" :core [obj/slice str/slice] {:state :value :undefined :defined-or-trap} "a[lo:hi:max]: a view sharing the elements; a string's substring shares the bytes"]
+    ["inst" :front {:typing :structural} "a generic function or type instantiated; the front instantiates (shapes in goi)"]
+    ["method-expr" :core [core/fn-ref] {:dispatch :direct} "T.Method as a function taking the receiver first"]
+    ["fn" :core [obj/closure] {:memory :managed} "a function literal: captured variables are shared cells"]
+    ["rune" :core [core/const] {:state :value} "a rune literal: an int32 constant"]
+    ["imaginary" :core [core/const num/complex] {:state :value :numerics :complex}]
+    ["byte-string" :core [str/const] {:state :value :strings :utf-8} "a string literal of bytes, not validated"]
+    ["go/call" :core [core/call] {:dispatch :direct} "a call of a name that spells a reserved head"]
+    ["go/id" :syntax "a name that spells a reserved head"]
+    ["values" :core [core/tuple] {:state :value} "several values: a multi-value return or call's results, assigned together"]
+    ["spread" :core [obj/slice core/varargs] "x... : a slice passed as the variadic parameter, or appended"]
+    ["zero" :core [core/const] {:state :value} "the zero value of a type, by the type: the memory is cleared"]
+    ["make" :core [obj/slice obj/map conc/chan] {:memory :managed} "see the builtin; the printer takes it as a call spelled by its name"]
+    ["new" :core [place/cell] {:memory :managed} "see the builtin"]
+    ["literal" :core [core/const str/const] {:state :value :strings :utf-8} "nil, a boolean, an integer, float or string constant (the front folds constants exactly)"]
+    [".-field" :core [obj/get place/get] {:state :place-read} "a selector: a field, through a pointer too; a package member or a method value is resolved by the front"]
+    [".method" :core [core/call disp/by-type] {:dispatch #{:direct :interface}} "a method call: a concrete receiver (direct, the receiver addressed or copied by the method's kind) or an interface (by dynamic type)"]
+    ["call" :core [core/call core/call-indirect] {:dispatch #{:direct :indirect} :evaluation :order-specified} "a call of a function or a function value; the arguments evaluated left to right, a multi-value call spread"]
+    [#"\+|-" :core [num/int num/float num/complex str/concat] {:numerics #{:wrap :ieee :complex} :strings :utf-8 :evaluation :order-specified}
+     "binary or unary: integers wrap at the type's width, floats IEEE, complex componentwise; + on strings concatenates"]
+    [#"\*|/|%|<<|>>|bit-and|bit-or|bit-xor|bit-and-not" :core [num/int num/float num/complex] {:numerics #{:wrap :ieee :complex} :undefined :defined-or-trap}
+     "division and remainder by zero panic, the minimum integer divided by -1 wraps; a shift past the width gives 0 or the sign; * unary is deref (below, with deref)"]
+    [#"==|!=" :core [num/cmp obj/equal] {:numerics :ieee :dispatch :interface}
+     "comparison of numbers, strings, pointers, channels, interfaces (dynamic types, then values; a panic for an uncomparable one), structs and arrays fieldwise"]
+    [#"<|<=|>|>=" :core [num/cmp str/compare] {:numerics :ieee} "ordered numbers and strings (bytewise)"]
+    [#"and|or" :core [scf/if] {:control :structured :evaluation :order-specified} "short-circuit"]
+    [#"not|bit-not" :core [num/int] {:numerics :wrap}]
+    ["addr" :core [place/ref] {:memory :managed} "&x of a variable (it escapes to a cell), &s.f, &a[i], or &T{}: an interior reference to a place"]
+    ["deref" :core [place/get] {:state :place-read :undefined :defined-or-trap} "*p: a nil pointer panics"]
+    ["<!" :core [conc/chan] {:concurrency :go-mm :control :threads} "a receive: blocks; the two-value form reports a closed channel"]]}
+
+  {:level :builtins
+   :doc "Go's built-in functions and package unsafe's: the checker's builtin-call case"
+   :universe {:case "arbace/go/check/code_call.ae" :fn builtin-call :on [nm]}
+   :entries
+   [[#"len|cap" :core [obj/array-len str/length obj/slice obj/map conc/chan] {:state :value} "of an array, slice, string, map or channel: the language's, by the type"]
+    ["append" :core [obj/slice obj/array-copy obj/array-new] {:memory :managed}
+     "writes in place within the capacity (the elements are shared with other slices), else a new array of grown capacity: aliasing is part of the semantics"]
+    ["copy" :core [obj/array-copy] {:memory :managed :state :place-write} "min(len) elements, overlapping allowed; a string source"]
+    ["delete" :core [obj/map] {:state :place-write}]
+    ["clear" :core [obj/map obj/slice] {:state :place-write} "a map emptied, a slice's elements zeroed"]
+    ["close" :core [conc/chan] {:concurrency :go-mm} "a panic on a nil or closed channel"]
+    ["complex" :core [num/complex] {:numerics :complex}]
+    [#"real|imag" :core [num/complex] {:numerics :complex}]
+    ["make" :core [obj/slice obj/map conc/chan] {:memory :managed} "a slice (length, capacity), a map (size hint), a channel (buffer)"]
+    ["new" :core [place/cell] {:memory :managed} "a zeroed variable; a pointer to it"]
+    ["panic" :core [dc/throw] {:control :exceptions} "unwinds, running deferred calls; an uncaught one ends the program with status 2"]
+    ["recover" :core [dc/recover] {:control :exceptions} "stops the panic in flight, only when called directly by a deferred function"]
+    [#"print|println" :library {:state :io} "writes to standard error, unformatted: no semantics beyond the call"]
+    [#"min|max" :core [num/math str/compare core/select] {:numerics :ieee} "ordered types; floats: NaN propagates, -0 below +0"]
+    [#"Sizeof|Alignof|Offsetof" :front {:memory :layout} "unsafe: constants of the type's layout, resolved by the front (a constant unless the type is a type parameter)"]
+    ["Add" :core [flat/offset] {:memory :manual-in-managed} "unsafe.Add: pointer arithmetic on an unsafe.Pointer: a pointer into managed memory, kept alive by the collector"]
+    [#"Slice|SliceData|String|StringData" :core [obj/slice str/slice] {:memory :manual-in-managed} "unsafe: a slice or string over memory a pointer addresses"]]}
+
+  {:level :types
+   :doc "Go's type forms: the printer's type-expr case, and a type's name"
+   :universe [{:case "arbace/repr/go/print_code.ae" :fn type-expr :on [o]}
+              {:list ["type name"] :reason "type-expr's symbol branch before its case: a named type or a type parameter"}]
+   :entries
+   [["*" :core [type/ref] {:memory :managed :typing :structural} "a pointer: to a variable, field or element (an interior reference); unsafe.Pointer in the flat sense"]
+    ["slice" :core [type/ref] {:memory :managed} "a view type: (array, offset, length, capacity)"]
+    ["array" :core [type/array] {:typing :structural :memory :layout} "a value type: copied on assignment"]
+    ["map" :core [type/ref] {:memory :managed}]
+    ["chan" :core [type/ref] {:memory :managed :concurrency :go-mm} "with a direction"]
+    ["func" :core [type/fn] "a function type, several results"]
+    ["struct" :core [type/struct] {:typing :structural :memory :layout} "a value type: fields in order, embedded fields promote their methods (front), tags"]
+    ["interface" :core [type/any] {:typing :structural :dispatch :interface} "a method set, or a constraint (union, ~T): satisfied structurally"]
+    ["|" :front {:typing :structural} "a union of a constraint interface: checked by the front"]
+    ["tilde" :front {:typing :structural} "~T: all types with the underlying type T"]
+    ["inst" :front {:typing :structural} "a generic type instantiated"]
+    ["go/id" :syntax "a name that spells a reserved head"]
+    ["type name" :front {:typing :structural} "resolved: its descriptor (a named type, a type parameter's shape) is built at run time"]]}
+
+  {:level :nodes-expr
+   :doc "goi's checked expression nodes (the :op of arbace/go/build.ae's ex*), what goi builds typed closures from"
+   :universe {:case "arbace/go/build.ae" :fn ex* :on [(:op n)]}
+   :entries
+   [[#"mini|node|selrecv" :syntax "a node built before (a frame slot's, a pre-made closure, a select case's received value)"]
+    ["local" :core [place/get] {:state :place-read} "a variable: a frame slot, or a cell when captured or addressed"]
+    ["global" :core [unit/var place/get] {:state :place-read :linking :closed-world}]
+    ["func" :core [core/fn-ref] {:dispatch :direct}]
+    ["nil" :core [core/const] {:state :value} "the zero value of a pointer, slice, map, channel, function or interface"]
+    ["unary" :core [num/int num/float num/complex] {:numerics #{:wrap :ieee :complex}}]
+    ["binary" :core [num/int num/float num/complex num/cmp str/concat str/compare scf/if obj/equal] {:numerics #{:wrap :ieee :complex} :evaluation :order-specified}
+     "by operand type: the factory is chosen by operator, width and signedness (the :ops level)"]
+    ["paren" :syntax]
+    ["conv" :core [num/conv str/transcode obj/slice obj/array-copy] "the factory chosen by the types: Cv, Fto, StrFrom..., SliceToArray"]
+    ["convert-iface" :core [obj/box] {:dispatch :interface :typing :structural} "a value stored in an interface: its dynamic type and the value"]
+    ["field" :core [obj/get place/get] {:state :place-read} "a struct field, through a pointer too (a nil pointer panics)"]
+    ["index" :core [obj/array-get str/index place/get] {:state :place-read :undefined :defined-or-trap}]
+    ["map-index" :core [obj/map] {:state :place-read} "the zero value for an absent key; the two-value form reports presence"]
+    ["slice" :core [obj/slice str/slice] {:state :value} "a slice of a slice, array (addressable), pointer to array or string"]
+    ["addr" :core [place/ref] {:memory :managed}]
+    ["deref" :core [place/get] {:state :place-read :undefined :defined-or-trap}]
+    ["lit" :core [core/tuple obj/array-new obj/slice obj/map place/ref] {:state :value}]
+    ["fn" :core [obj/closure] {:memory :managed}]
+    ["call" :core [core/call core/call-indirect disp/by-type bound/foreign-call dc/throw obj/slice] {:evaluation :order-specified :dispatch #{:direct :indirect :interface}}
+     "a call of a function, a function value, an interface method or a compiled package's function; also the builtins (:kind :builtin) and conversions of types"]
+    ["result" :core [core/tuple] {:state :value} "one result of a call of several, kept in a temporary"]
+    ["method" :core [obj/closure core/call] {:dispatch :direct :memory :managed} "x.M as a value: the receiver bound (copied) now"]
+    ["iface-method" :core [obj/closure disp/by-type] {:dispatch :interface} "i.M as a value or a call: the method found by the dynamic type, a nil interface panics"]
+    ["method-expr" :core [core/fn-ref] {:dispatch :direct}]
+    ["assert" :core [obj/cast obj/is] {:dispatch :interface :typing :structural}]
+    ["recv" :core [conc/chan] {:concurrency :go-mm :control :threads}]
+    ["invalid" :front "an operand the checker left invalid without an error: a type of an unlisted package"]]}
+
+  {:level :nodes-stmt
+   :doc "goi's checked statement nodes (the :op of arbace/go/build.ae's stmt*)"
+   :universe {:case "arbace/go/build.ae" :fn stmt* :on [(:op n)]}
+   :entries
+   [["block" :core [scf/scope] {:control :structured}]
+    ["decl" :core [place/cell place/set] {:state :place-write} "a variable declared, zeroed or initialized"]
+    ["expr" :syntax "an expression for its effect (a call)"]
+    ["assign" :core [place/set] {:state :place-write :evaluation :order-specified} "operands and index expressions first, then the stores, left to right"]
+    ["op-assign" :core [place/get place/set num/int] {:state :place-write :numerics :wrap} "the place evaluated once (SetC), read and written: not atomic"]
+    ["incdec" :core [place/get place/set num/int] {:numerics :wrap :state :place-write}]
+    ["return" :core [core/return core/tuple] "results copied to the caller's slots; deferred calls run after"]
+    ["if" :core [scf/if] {:control :structured}]
+    ["for" :core [scf/loop] {:control :structured} "with per-iteration cells for captured variables"]
+    ["range" :core [scf/loop] {:control :structured}]
+    ["switch" :core [scf/switch] {:control :structured}]
+    ["label" :core [scf/block] {:control :structured}]
+    ["break" :core [scf/break] {:control :structured}]
+    ["continue" :core [scf/continue] {:control :structured}]
+    ["goto" :core [cf/br] {:control :unstructured}]
+    ["fallthrough" :core [scf/switch] {:control :structured}]
+    ["defer" :core [dc/finally] {:control :defer} "the deferred call and its arguments saved in the frame, run on exit"]
+    ["directive" :syntax]
+    ["local-type" :front "a local type declaration: a descriptor made when the statement runs"]
+    ["go" :core [conc/spawn] {:control :threads :concurrency :go-mm}]
+    ["send" :core [conc/chan] {:concurrency :go-mm :control :threads}]
+    ["select" :core [conc/select] {:concurrency :go-mm :control :structured}]
+    ["type-switch" :core [obj/is scf/switch] {:control :structured :dispatch :interface}]]}
+
+  {:level :ops
+   :doc "goi's node factories (go/arbace/goi/registry.ae's ops, generated): an operation per operator, width and operand shape; suffixes: I8..I64 and I signed integers, U8..U64, U and UP (uintptr) unsigned, K a constant right operand, LK and LL fused local operands, F, S, R, B, T the value kinds (float, string, reference, bool, none)"
+   :universe {:calls ["go/arbace/goi/registry.ae"] :heads [aset] :arg 2 :match {1 ops}}
+   :entries
+   [;; numbers
+    [#"(Add|Sub|Mul|Div|Rem|And|Or|Xor|AndNot)K?(I8|I16|I32|I64|I|U8|U16|U32|U64|U|UP)" :core [num/int] {:numerics :wrap :undefined :defined-or-trap}
+     "an integer operation at a width, wrapping (conv to the width after the 64-bit operation); Div and Rem panic on zero"]
+    [#"(Add|Sub|Mul)L[KL]64" :core [num/int] {:numerics :wrap} "a fused operation on locals, a superinstruction: no semantics of its own"]
+    [#"(Shl|Shr)U?(I8|I16|I32|I64|I|U8|U16|U32|U64|U|UP)" :core [num/int] {:numerics :wrap} "a shift by a signed or (U) unsigned count; past the width 0 or the sign, a negative count panics"]
+    [#"(Neg|Compl)(I8|I16|I32|I64|I|U8|U16|U32|U64|U|UP)" :core [num/int] {:numerics :wrap}]
+    [#"(Cv|Fto|SatFto)(I8|I16|I32|I64|I|U8|U16|U32|U64|U|UP)|SatA64FtoU32|[IU]toF(32|64)|Cv(F32|C64|C128)|BI|IB" :core [num/conv] {:numerics #{:wrap :ieee}}
+     "a conversion: truncate or extend to the width, integer to float, float to integer (the Sat forms: the platform's saturation, amd64 and arm64 differ)"]
+    [#"(Eq|Ne|Lt|Le|Gt|Ge)(K|LK|LL)?[IU]" :core [num/cmp] "an integer comparison, signed or unsigned, with a constant or fused operands"]
+    [#"(Eq|Ne|Lt|Le|Gt|Ge)F" :core [num/cmp] {:numerics :ieee} "NaN compares false (true for !=)"]
+    [#"(Add|Sub|Mul|Div)K?F(32|64)" :core [num/float] {:numerics :ieee}]
+    [#"NegF" :core [num/float] {:numerics :ieee}]
+    [#"(Add|Sub|Mul|Div)C(64|128)|NegC(64|128)|ComplexR|RealF|ImagF" :core [num/complex] {:numerics :complex}]
+    [#"MinMax[IF]" :core [num/math core/select] {:numerics :ieee}]
+    ;; strings
+    [#"ConcatS" :core [str/concat] {:strings :utf-8}]
+    [#"(Eq|Ne|Lt|Le|Gt|Ge)S|MinMaxS" :core [str/compare] {:strings :utf-8} "bytewise"]
+    [#"ConstS|ConstSB" :core [str/const] {:strings :utf-8}]
+    ["LenS" :core [str/length] {:strings :utf-8} "bytes, not runes"]
+    ["IndexS" :core [str/index] {:strings :utf-8 :undefined :defined-or-trap} "a byte; out of range a panic"]
+    ["SliceString" :core [str/slice] {:strings :utf-8}]
+    [#"StrFromRune|StrFromBytes|StrFromRunes|BytesFromStr|RunesFromStr" :core [str/transcode] {:strings :utf-8} "UTF-8 encoded or decoded; an invalid sequence becomes U+FFFD"]
+    ;; booleans, constants
+    ["NotB" :core [num/int] "boolean not"]
+    [#"AndB|OrB" :core [scf/if] {:control :structured :evaluation :order-specified} "short-circuit"]
+    [#"Const[IFRB]|ZeroR" :core [core/const] {:state :value}]
+    ;; variables and places
+    [#"Local[IFSRB]|Arg[IFSR]|LoadI|LoadF|LoadS|LoadR|DerefR|EpiCell" :core [place/get] {:state :place-read} "a frame slot, an argument, a place through its address, a named result's cell"]
+    [#"Set[IFSR]|Store[IFSR]|SetC|MapSet|CopyP|ZeroP|Assign" :core [place/set] {:state :place-write :evaluation :order-specified} "a slot or place written; Assign: all places evaluated, then the stores"]
+    [#"NewCell|NewCellInit|NewCellCopy|BoxP|NewR|ProCell[IFSR]|ProNewCell|ProZeroR|RenewCells" :core [place/cell] {:memory :managed}
+     "a cell for a variable that is captured or addressed; a fresh one for each iteration of a loop variable"]
+    [#"CellP|GlobalP|FieldP|DerefP|DerefWrapP|AddrOf|SliceElemP|ArrayElemP|IdxSlot|IdxStore|AtSlot|AtCell|AtPlace|AnySlot|AnyCell|AnyPlace|IdxNewCell|AtNewCell|AnyNewCell|LitP|GlobalPtr|VarP"
+     :core [place/ref] {:memory :managed}
+     "the address of a place, or a place designated by a path (variable, field, element, dereference): the interior reference Go's pointers are; a nil pointer panics"]
+    ["ArgSlice" :core [core/varargs] "the variadic parameter: a slice of the rest"]
+    ;; calls and functions
+    [#"Call[IFSRT]" :core [core/call] {:dispatch :direct}]
+    [#"CallValue[IFSRT]" :core [core/call-indirect] {:dispatch :indirect}]
+    [#"CallIface[IFSRT]" :core [disp/by-type] {:dispatch :interface} "the method of the receiver's dynamic type"]
+    [#"MakeClosure|MethodValue|IfaceMethodValue" :core [obj/closure] {:memory :managed}]
+    ["FuncValue" :core [core/fn-ref]]
+    ["NewCode" :core [core/func]]
+    ["resCopies" :syntax "a helper computing the result copies of a call"]
+    ;; control
+    ["Nop" :syntax]
+    [#"Seq|SeqL|Then[IFSRBT]" :core [scf/seq] {:evaluation :order-specified}]
+    [#"Expr[IFSRTB]|StmtT" :syntax "an expression for its effect, a statement as a node without value"]
+    ["Jump" :core [scf/break cf/br] "a break, continue or goto as a control code returned up the nested closures"]
+    ["If" :core [scf/if] {:control :structured}]
+    ["For" :core [scf/loop] {:control :structured}]
+    [#"Range(Int|Slice|Array|PtrArray|String|Map)" :core [scf/loop obj/array-get obj/map str/index] {:control :structured} "the range expression evaluated once (arrays copied); a map in random order, a string by runes"]
+    ["RangeChan" :core [scf/loop conc/chan] {:control :structured :concurrency :go-mm}]
+    ["RangeFunc" :core [scf/loop core/call-indirect dc/abort] {:control :structured}
+     "an iterator called with a yield closure that runs the body; break, return and goto out of the body unwind through the iterator (a prompt around it), a panic if yield is called after the loop ended"]
+    [#"NewCase|Switch" :core [scf/switch] {:control :structured}]
+    [#"NewTCase|TypeSwitch" :core [obj/is scf/switch] {:control :structured :dispatch :interface}]
+    ;; panics and defers
+    ["Defer" :core [dc/finally] {:control :defer}]
+    [#"Recover|DeferredRecover" :core [dc/recover] {:control :exceptions} "DeferredRecover: recover called directly by the deferred call"]
+    [#"Panic|ErrorCall|NonNilR" :core [dc/throw] {:control :exceptions :undefined :defined-or-trap} "a panic with a value; a nil dereference, a bad assertion or an error's call the runtime's panics"]
+    ;; maps
+    [#"MapGet[IFSR]|MapGet2|Delete|LenMap|MakeMap|ClearMap|LitMap" :core [obj/map] {:memory :managed} "a map: key equality by the key type, iteration order unspecified (random); a nil map reads empty and panics on write"]
+    ;; slices and arrays
+    [#"LenSlice|CapSlice|MakeSlice|MakeSliceOf|LitSlice|SliceSlice|SliceArray|SliceToArray|SliceToArrayPtr" :core [obj/slice] {:memory :managed} "a slice: a view (array, offset, length, capacity); reslicing aliases"]
+    [#"Append|AppendSpread|AppendString" :core [obj/slice obj/array-copy] {:memory :managed}]
+    [#"Copy|CopyString|ClearSlice" :core [obj/array-copy] {:memory :managed :state :place-write}]
+    ;; interfaces and types
+    [#"Iface[IFSR]" :core [obj/box] {:dispatch :interface :typing :structural} "a value stored in an interface with its dynamic type"]
+    [#"Assert[IFSR]|Assert2" :core [obj/cast obj/is] {:dispatch :interface}]
+    [#"EqR|NeR|IsNilR" :core [obj/equal] {:dispatch :interface} "interface, pointer, channel, function (nil only) equality"]
+    ["ConvR" :core [num/conv] {:typing :structural} "a conversion between types of the same underlying type, by reflection: nothing but the type changes"]
+    [#"T(Basic|Iface|Ptr|Slice|Array|Map|Chan|Func|Struct|Named|SetUnder|Shape|NamedIface|SetMethods|MethodsSet|SetIfaceMethods)" :core [obj/class] {:memory :managed :typing :structural}
+     "a run-time type descriptor made (reflect's), its method set entered: a type exists at run time as a value"]
+    [#"FieldOff|FieldType|ElemSize|ElemType" :core [type/struct] {:memory :layout} "a descriptor's layout read: a field's offset and type, an element's size and type"]
+    ;; channels, goroutines
+    ["GoStmt" :core [conc/spawn] {:control :threads :concurrency :go-mm}]
+    [#"MakeChan|Send|Recv[IFSR]|Recv2|Close|LenChan|CapChan" :core [conc/chan] {:concurrency :go-mm}]
+    [#"NewSelCase|Select" :core [conc/select] {:concurrency :go-mm}]
+    ;; unsafe
+    [#"PtrToUnsafe|UnsafeToPtr" :core [flat/int-ptr] {:memory :pointer-into-managed} "unsafe.Pointer and a typed pointer: the same Go pointer, retyped"]
+    [#"UnsafeToUintptr|UintptrToUnsafe" :core [flat/ptr-int flat/int-ptr] {:memory :manual-in-managed} "the address as an integer: the collector does not follow it"]
+    [#"UnsafeAdd|UnsafeSlice|UnsafeSliceData|UnsafeString|UnsafeStringData" :core [flat/offset obj/slice] {:memory :manual-in-managed}]
+    ;; the boundary with compiled Go (goi's table) and the program
+    [#"MemR|FromMemR|MemberValue|CallCompiled|CallCompiledValue|CompiledDispatch[IFSRT]|BoundCompiled|TCompiled|InterpCallable|CallInterp|InterpMethodCallable|EmbedFS"
+     :core [bound/foreign-call] {:dispatch :direct}
+     "a value in Go's memory layout and compiled functions called (reflect's Call), compiled code calling interpreted functions: the boundary of goi and gc's compiled packages"]
+    [#"NewGlobal|FuncCell|SetCode" :core [unit/var] {:linking :late-bound} "a package variable or function cell, redefinable at the REPL"]
+    ["RunProgram" :core [unit/init] {:linking :closed-world} "the packages' initializations in order, then main; exit status 2 after an uncaught panic"]
+    ["SetOSArgs" :library "os.Args"]
+    ["SetDepthLimit" :library "the interpreter's recursion limit, a stack overflow reported as gc's"]
+    ["Print" :library {:state :io}]
+    ["PrintArg" :library "an argument of the print builtin, by kind"]
+    ;; bookkeeping: frames, lines, liveness
+    [#"CodeFrame|CodeLineDirs|CodeWrapper|FrameFn|FuncSource|AtLine[RI]" :syntax "traces: a function's frame name, file and lines for panics and runtime.Caller, //line directives, wrappers hidden"]
+    [#"ClearSlots|KillR|KillS" :core [core/hint] "liveness: a slot cleared after its last use so the collector does not retain it; no meaning to the program"]]}]}

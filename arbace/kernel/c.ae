@@ -1,0 +1,1205 @@
+(ns arbace.kernel.c
+  "The flat dialect by raising (doc/core/SPEC.md §10; doc/core/PLAN.md, CR2): C's node program (arbace.c.build's output, the
+  data go/arbace/ci's Loader takes) raised into a kernel unit, one operation a top-level command, its code in SSA form with the
+  node classes as representation types (I i64, F f64, W !flat.wide), and lowered back to the commands, whose text
+  (arbace.c.build/program-text) must be the node program's byte for byte.
+
+  The representation (SPEC.md §10.2):
+  - a unit per node program, its header's :source naming the program; each command one top-level operation, its location the
+    command's line of the node text;
+  - an expression node one operation with one result, its operand nodes' operations before it in ci's order of evaluation (left
+    to right; a call's callee, then its arguments right to left), each value used once; a node evaluated only under a condition,
+    or as a sequence, in a region ending in scf.yield;
+  - an expression evaluated for its effect (ci's ei, ef, ew) is its operation with its result unused; a statement of an effect
+    (ci's x) is the effect in a statement's place;
+  - the node's fields that are not nodes (operators, ci's types, sizes, slots, label codes) are attributes, the class the type.
+
+  -main c ROOT WORK LIST THREADS [--record] [--only]
+                        each program of LIST (lines ID BASE STD ARGS READNAME, as bin/ci check's list.tsv) read, checked, linked
+                        with musl and built into its node program as ci's check builds it, then raised, printed, read back,
+                        printed again, lowered and printed by program-text; the rows into WORK/c.tsv, the counts against
+                        test/core/kernel/c-results.edn (--record writes it; --only: a subset, no record compared)
+  -main sample ROOT     the committed sample test/core/kernel/c-sample.nodes raised to c-sample.core byte for byte and lowered
+                        back, the definitions test/core/flat.edn against the raising's table, and the negative controls
+                        (test/core/kernel/c-controls.edn) on the sample; exit 1 when one fails
+  -main raise NODES [NAME]   the node program's unit on stdout (NAME: the program's, by default the file's without .nodes)
+  -main lower CORE           the unit's node program on stdout"
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the classes as representation types (CRS8 (b))
+
+(def I 'i64)
+(def F 'f64)
+(def W (list 'dialect-type "flat" "wide" {}))
+(def class-type {:i I :f F :w W})
+(defn- type-class [t] (cond (= t I) :i (= t F) :f (= t W) :w :else nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the node kinds raised by the table: KIND CLASS OP FIELDS [FIXED]. CLASS: :i :f :w (a value of that class), :e (an effect, no
+;; result), :s (a statement). FIELDS, the node's elements after its head in order: [:attr K] a field kept as the attribute K, :i
+;; :f :w an operand node of that class. FIXED: attributes the kind implies (an operator the node's head names).
+
+(def kinds
+  '[[i    :i core.const [[:attr :value]]]
+    [f    :f core.const [[:attr :bits]]]
+    [w    :w core.const [[:attr :ty] [:attr :value]]]
+    [il   :i place.get [[:attr :slot]]]
+    [fl   :f place.get [[:attr :slot]]]
+    [is   :i place.set [[:attr :slot] :i]]
+    [fs   :f place.set [[:attr :slot] :f]]
+    [fp   :i flat.frame [[:attr :offset]]]
+    [g    :i flat.global [[:attr :static]]]
+    [fa   :i core.fn-ref [[:attr :fn]]]
+    [ld   :i flat.load [[:attr :ty] :i]]
+    [fld  :f flat.load [[:attr :ty] :i]]
+    [wld  :w flat.load [[:attr :ty] :i]]
+    [st   :i flat.store [[:attr :ty] :i :i]]
+    [fst  :f flat.store [[:attr :ty] :i :f]]
+    [wst  :w flat.store [[:attr :ty] :i :w]]
+    [bld  :i flat.load-bits [[:attr :ty] :i [:attr :offset] [:attr :width] [:attr :signed]]]
+    [wbld :w flat.load-bits [[:attr :ty] :i [:attr :offset] [:attr :width]]]
+    [bst  :i flat.store-bits [[:attr :ty] :i :i [:attr :offset] [:attr :width] [:attr :signed]]]
+    [wbst :w flat.store-bits [[:attr :ty] :i :w [:attr :offset] [:attr :width]]]
+    [copy :i flat.copy [:i :i [:attr :size]]]
+    [zero :i flat.zero [:i [:attr :size]]]
+    [adds :i flat.offset [:i :i [:attr :scale]]]
+    [pdiff :i flat.ptr-diff [:i :i [:attr :size]]]
+    [alloca :i flat.stack-alloc [:i]]
+    [vlarestore :i flat.vla-restore [[:attr :slot]]]
+    [vlamark :i flat.vla-mark [[:attr :slot] [:attr :last]]]
+    [vlalloc :i flat.vla-alloc [[:attr :start] [:attr :end] [:attr :last] :i]]
+    [cv   :i num.conv [[:attr :ty] :i]]
+    [f2i  :i num.conv [[:attr :ty] :f]]
+    [i2f  :f num.conv [[:attr :ty] [:attr :f32] :i]]
+    [r32  :f num.conv [:f] {:round "f32"}]
+    [r16  :f num.conv [:f] {:round "f16"}]
+    [w2i  :i num.conv [[:attr :ty] [:attr :from] :w]]
+    [w2f  :f num.conv [[:attr :from] [:attr :mode] :w]]
+    [i2w  :w num.conv [[:attr :ty] [:attr :from] :i]]
+    [w2w  :w num.conv [[:attr :ty] [:attr :from] :w]]
+    [f2w  :w num.conv [[:attr :ty] :f]]
+    [bin  :i num.int [[:attr :op] [:attr :ty] :i :i]]
+    [wbin :w num.int [[:attr :op] [:attr :ty] :w :w]]
+    [wsh  :w num.int [[:attr :op] [:attr :ty] :w :i]]
+    [neg  :i num.int [[:attr :ty] :i] {:op "neg"}]
+    [bnot :i num.int [[:attr :ty] :i] {:op "bnot"}]
+    [wneg :w num.int [[:attr :ty] :w] {:op "neg"}]
+    [wnot :w num.int [[:attr :ty] :w] {:op "bnot"}]
+    [fbin :f num.float [[:attr :op] [:attr :f32] :f :f]]
+    [fneg :f num.float [:f] {:op "neg"}]
+    [cmp  :i num.cmp [[:attr :op] [:attr :ty] :i :i]]
+    [wcmp :i num.cmp [[:attr :op] [:attr :ty] :w :w]]
+    [fcmp :i num.cmp [[:attr :op] :f :f]]
+    [lnot :i num.not [:i]]
+    [ftest :i num.truth [:f]]
+    [wtest :i num.truth [[:attr :ty] :w]]
+    [va   :i core.va-addr []]
+    [vplen :i core.va-pack-len []]
+    [vaarg :i core.va-arg [:i [:attr :size]]]
+    [labaddr :i core.label-addr [[:attr :label]]]
+    [trap :i core.trap [[:attr :message]]]
+    [vastart :e core.va-start [:i]]
+    [nop  :e core.nop []]
+    [lab  :s cf.label [[:attr :label]]]
+    [jmp  :s cf.br [[:attr :label]]]
+    [igoto :s cf.indirect-br [:i]]])
+
+(def special-kinds
+  "The node kinds raised by hand (regions, calls, returns, the commands), by the operation each becomes; with them the wrappers
+  ci's loader takes that become no operation of their own: an effect of a class (ei, ef, ew: its operation's result unused),
+  a statement of an effect (x), a call's arguments by class (ai, af, aw, am, apack: its operands and
+  :args), a parameter by class (pi, pf, pm, pw: the entry block's arguments and :params)."
+  '{scf.and [and] scf.or [or] scf.elvis [elvis] scf.if [if fif wif when] scf.seq [seq fseq wseq ei ef ew]
+    scf.stmt-expr [sx fsx] core.call [call fcall wcall ecall ai af aw am apack]
+    core.call-indirect [call fcall wcall ecall ai af aw am apack] scf.scope [do x] scf.loop [loop]
+    core.return [ret reti retf retw retm] scf.switch [sw] dc.capture [sj] dc.prompt [sjbody] scf.yield []
+    core.func [fn native] core.code [code pi pf pm pw] mach.fetch [mcode] flat.static [static] flat.static-alias [alias]
+    flat.static-at [at] unit.fn-alias [fnalias] flat.data [data] unit.init [init] unit.entry [entry start]})
+
+(def ^:private by-kind (into {} (for [[kd :as e] kinds] [kd e])))
+
+(defn- attr-keys [fields fixed] (into (set (keys fixed)) (for [f fields :when (vector? f)] (second f))))
+
+(def ^:private by-sig
+  "The table's entries by what an operation shows: [OP OPERAND-CLASSES RESULT-CLASS ATTR-KEYS] -> [ENTRY ...]."
+  (group-by (fn [[_ cls op fields fixed]]
+              [op (vec (remove vector? fields)) (when (#{:i :f :w} cls) cls) (attr-keys fields fixed)])
+            kinds))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; raising
+
+(def ^:dynamic ^ArrayList *ops* nil)     ; the current block's operations
+(def ^:dynamic ^HashMap *types* nil)     ; value name -> type, for the operations' :type
+(def ^:dynamic *n* nil)                  ; the next value name's number, a volatile
+(def ^:dynamic *ids* nil)                ; the unit's next operation id, a volatile
+
+(defn- next-id! [] (let [i (long @*ids*)] (vreset! *ids* (inc i)) i))
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/raise true})))
+
+(defn- fresh [] (let [i (long @*n*)] (vreset! *n* (inc i)) (symbol (str "%" i))))
+
+(defn mk-op
+  "An operation's form, its keys in the kernel's order (SPEC.md §3), each present only when it holds something."
+  [results nm operands & {:keys [regions attrs type loc id]}]
+  (apply list (concat ['op results nm operands]
+                      (when (seq regions) [:regions regions])
+                      (when (seq attrs) [:attrs attrs])
+                      (when type [:type type])
+                      (when loc [:loc loc])
+                      (when id [:id id]))))
+
+(defn- emit!
+  "An operation appended to the current block: its id taken (after its operands' operations', before its regions'), its
+  regions made by regions-fn, its result (of type rt, nil: none) named and returned. The ids follow the text's order, an
+  operation before its regions' blocks, a block before its operations (SPEC.md §6, as k/assign-ids gives them)."
+  [nm operands attrs rt & [regions-fn]]
+  (let [id (next-id!)
+        regions (when regions-fn (regions-fn))
+        r (when rt (fresh))
+        ts (mapv #(.get *types* %) operands)
+        ty (when (or (seq operands) rt) (list 'fn ts (if rt [rt] [])))]
+    (when r (.put *types* r rt))
+    (.add *ops* (mk-op (if r [r] []) nm operands :regions regions :attrs attrs :type ty :id id))
+    r))
+
+(defn mk-block
+  "A block's form, (block NAME ARGS :id ID OP ...) (SPEC.md §4; the user's ruling of 2026-12-15: blocks take ids from the unit's
+  id space): NAME nil, every block the raising makes its region's only one. id: taken before its operations' (next-id!)."
+  [id args ops]
+  (apply list 'block nil args :id id ops))
+
+(defn block-args "A block's arguments." [b] (nth b 2))
+(def block-ops k/block-ops)
+
+(defn- in-region
+  "A region of one block holding what f emits; f's value, when it gives one, yielded."
+  [f]
+  (let [id (next-id!) ops (ArrayList.)]
+    (binding [*ops* ops]
+      (when-let [v (f)] (emit! 'scf.yield [v] nil nil)))
+    (list 'region (mk-block id [] (vec ops)))))
+
+(def ^:private empty-region (list 'region))
+
+(declare raise-v raise-e raise-s)
+
+(defn- shape! [x n]
+  (when-not (and (seq? x) (= n (count x))) (refuse "a node of no shape this raising knows: " (k/pr-data x))))
+
+(defn- raise-table [[kd cls op fields fixed] x]
+  (shape! x (inc (count fields)))
+  (let [[attrs operands]
+        (reduce (fn [[as os] [f v]]
+                  (if (vector? f) [(assoc as (second f) v) os] [as (conj os (raise-v f v))]))
+                [(or fixed {}) []]
+                (map vector fields (rest x)))]
+    (emit! op operands attrs (class-type cls))))
+
+(defn- raise-call
+  "(KIND CALLEE [ARG ...] [SRET SOFF]): the callee first, then the arguments right to left (ci's order, CS31 (a))."
+  [cls x]
+  (when-not (and (seq? x) (<= 3 (count x)) (vector? (nth x 2))) (refuse "a call of no shape this raising knows: " (k/pr-data x)))
+  (let [callee (nth x 1)
+        direct? (and (seq? callee) (= 'fnref (first callee)))
+        _ (when direct? (shape! callee 2))
+        cv (when-not direct? (raise-v :i callee))
+        args (nth x 2)
+        names (reduce (fn [m i]
+                        (let [a (nth args i)]
+                          (when-not (seq? a) (refuse "a call's argument of no shape: " (k/pr-data a)))
+                          (case (first a)
+                            ai (do (shape! a 2) (assoc m i (raise-v :i (nth a 1))))
+                            af (do (shape! a 2) (assoc m i (raise-v :f (nth a 1))))
+                            aw (do (shape! a 2) (assoc m i (raise-v :w (nth a 1))))
+                            am (do (shape! a 3) (assoc m i (raise-v :i (nth a 1))))
+                            apack (do (shape! a 1) m)
+                            (refuse "a call's argument of no kind: " (k/pr-data a)))))
+                      {} (reverse (range (count args))))
+        marks (mapv (fn [a] (case (first a) am [:m (nth a 2)] apack :pack nil)) args)
+        attrs (cond-> {}
+                direct? (assoc :fn (second callee))
+                (some some? marks) (assoc :args marks)
+                (> (count x) 3) (assoc :sret (vec (drop 3 x))))
+        operands (vec (concat (when cv [cv]) (keep #(get names %) (range (count args)))))]
+    (emit! (if direct? 'core.call 'core.call-indirect) operands attrs (class-type cls))))
+
+(defn- head [x] (when (seq? x) (first x)))
+
+(defn raise-v
+  "A node of class cls (:i :f :w) raised: its operations emitted, its value's name returned."
+  [cls x]
+  (let [h (head x)]
+    (if-let [[_ kc :as e] (by-kind h)]
+      (if (= kc cls) (raise-table e x) (refuse "a node of class " (name kc) " where ci's loader takes " (name cls) ": " (k/pr-data x)))
+      (case h
+        (and or) (do (when-not (= cls :i) (refuse "a node of class i where ci's loader takes " (name cls)))
+                     (shape! x 3)
+                     (let [a (raise-v :i (nth x 1))]
+                       (emit! (if (= h 'and) 'scf.and 'scf.or) [a] nil I (fn [] [(in-region #(raise-v :i (nth x 2)))]))))
+        elvis (do (when-not (= cls :i) (refuse "a node of class i where ci's loader takes " (name cls)))
+                  (shape! x 3)
+                  (let [a (raise-v :i (nth x 1))]
+                    (emit! 'scf.elvis [a] nil I (fn [] [(in-region #(raise-v :i (nth x 2)))]))))
+        (if fif wif) (do (when-not (= cls ({'if :i 'fif :f 'wif :w} h)) (refuse "a node of another class: " (k/pr-data x)))
+                         (shape! x 4)
+                         (let [c (raise-v :i (nth x 1))]
+                           (emit! 'scf.if [c] nil (class-type cls)
+                                  (fn [] [(in-region #(raise-v cls (nth x 2))) (in-region #(raise-v cls (nth x 3)))]))))
+        (seq fseq wseq) (do (when-not (= cls ({'seq :i 'fseq :f 'wseq :w} h)) (refuse "a node of another class: " (k/pr-data x)))
+                            (shape! x 3)
+                            (when-not (vector? (nth x 1)) (refuse "a sequence's effects are not a vector: " (k/pr-data x)))
+                            (emit! 'scf.seq [] nil (class-type cls)
+                                   (fn [] [(in-region #(do (run! raise-e (nth x 1)) (raise-v cls (nth x 2))))])))
+        (sx fsx) (do (when-not (= cls ({'sx :i 'fsx :f} h)) (refuse "a node of another class: " (k/pr-data x)))
+                     (shape! x 3)
+                     (emit! 'scf.stmt-expr [] nil (class-type cls) (fn [] [(in-region #(do (raise-s (nth x 1)) (raise-v cls (nth x 2))))])))
+        (call fcall wcall) (do (when-not (= cls ({'call :i 'fcall :f 'wcall :w} h)) (refuse "a node of another class: " (k/pr-data x)))
+                               (raise-call cls x))
+        (refuse "a node of no kind ci's loader takes as " (name cls) ": " (k/pr-data x))))))
+
+(defn raise-e
+  "An effect node (ci's E) raised."
+  [x]
+  (let [h (head x)]
+    (case h
+      ei (do (shape! x 2) (raise-v :i (nth x 1)))
+      ef (do (shape! x 2) (raise-v :f (nth x 1)))
+      ew (do (shape! x 2) (raise-v :w (nth x 1)))
+      ecall (raise-call nil x)
+      (vastart nop) (raise-table (by-kind h) x)
+      ;; ci's loader takes an integer node as an effect too; the builder always wraps it (ei), and the raising keeps no mark for
+      ;; the bare one
+      (refuse "an effect of no kind the raising keeps (a bare node as an effect?): " (k/pr-data x))))
+  nil)
+
+(defn raise-s
+  "A statement node (ci's S) raised."
+  [x]
+  (let [h (head x)]
+    (case h
+      x (do (shape! x 2) (raise-e (nth x 1)))
+      do (do (shape! x 2)
+             (when-not (vector? (nth x 1)) (refuse "a do's statements are not a vector: " (k/pr-data x)))
+             (emit! 'scf.scope [] nil nil (fn [] [(in-region #(do (run! raise-s (nth x 1)) nil))])))
+      when (do (when-not (and (seq? x) (#{3 4} (count x))) (refuse "a when of no shape: " (k/pr-data x)))
+               (let [c (raise-v :i (nth x 1))]
+                 (emit! 'scf.if [c] nil nil
+                        (fn [] (cond-> [(in-region #(do (raise-s (nth x 2)) nil))]
+                                 (= 4 (count x)) (conj (if (nil? (nth x 3)) empty-region (in-region #(do (raise-s (nth x 3)) nil)))))))))
+      loop (do (shape! x 5)
+               (let [[_ c step body post] x]
+                 (emit! 'scf.loop [] {:post post} nil
+                        (fn [] [(if (nil? c) empty-region (in-region #(raise-v :i c)))
+                                (if (nil? step) empty-region (in-region #(do (raise-e step) nil)))
+                                (in-region #(do (raise-s body) nil))]))))
+      ret (case (int (count x))
+            1 (emit! 'core.return [] nil nil)
+            2 (let [r (nth x 1)]
+                (case (head r)
+                  reti (do (shape! r 2) (emit! 'core.return [(raise-v :i (nth r 1))] nil nil))
+                  retf (do (shape! r 2) (emit! 'core.return [(raise-v :f (nth r 1))] nil nil))
+                  retw (do (shape! r 2) (emit! 'core.return [(raise-v :w (nth r 1))] nil nil))
+                  retm (do (shape! r 4) (emit! 'core.return [(raise-v :i (nth r 1))] {:slot (nth r 2) :size (nth r 3)} nil))
+                  (refuse "a return of no kind: " (k/pr-data r))))
+            (refuse "a ret of no shape: " (k/pr-data x)))
+      sw (do (shape! x 6)
+             (let [[_ e u cases dflt body] x
+                   v (raise-v :i e)]
+               (emit! 'scf.switch [v] {:unsigned u :cases cases :default dflt} nil (fn [] [(in-region #(do (raise-s body) nil))]))))
+      sj (do (shape! x 3) (emit! 'dc.capture [] {:label (nth x 1)} nil (fn [] [(in-region #(do (raise-s (nth x 2)) nil))])))
+      sjbody (do (shape! x 2) (emit! 'dc.prompt [] nil nil (fn [] [(in-region #(do (raise-s (nth x 1)) nil))])))
+      (if-let [[_ kc :as e] (by-kind h)]
+        (if (= kc :s) (raise-table e x) (refuse "a node in a statement's place that is not a statement: " (k/pr-data x)))
+        (refuse "a statement of no kind ci's loader takes: " (k/pr-data x)))))
+  nil)
+
+(def ^:private param-type '{pi i64 pf f64 pm i64 pw (dialect-type "flat" "wide" {})})
+
+(defn- raise-params
+  "A code command's parameters: the entry block's arguments (their classes) and their bindings, the attribute :params."
+  [ps]
+  (when-not (vector? ps) (refuse "a code command's parameters are not a vector: " (k/pr-data ps)))
+  [(vec (map-indexed (fn [i p] [(symbol (str "%a" i)) (or (param-type (head p)) (refuse "a parameter of no kind: " (k/pr-data p)))]) ps))
+   (mapv (fn [p]
+           (case (head p)
+             pi (do (shape! p 2) [:slot (nth p 1)])
+             pf (do (shape! p 3) [:slot (nth p 1) (nth p 2)])
+             pm (do (shape! p 4) [:mem (nth p 1) (nth p 2) (nth p 3)])
+             pw (do (shape! p 3) [:mem (nth p 1) (nth p 2)])))
+         ps)])
+
+(defn raise-command
+  "A top-level command raised into one operation (its location loc), with the operations of its code."
+  [c loc]
+  (binding [*types* (HashMap.) *n* (volatile! 0)]
+    (let [h (head c)
+          n (if (seq? c) (int (count c)) (int 0))
+          top (fn [nm attrs & [regions-fn]]
+                (let [id (next-id!)] (mk-op [] nm [] :regions (when regions-fn (regions-fn)) :attrs attrs :loc loc :id id)))
+          stmt-region (fn [s] (fn [] [(in-region #(do (raise-s s) nil))]))
+          bad #(refuse "a command of no shape this raising knows: " (k/pr-data c))]
+      (case h
+        fn (if (= n 3) (top 'core.func {:fn (nth c 1) :sym_name (nth c 2)}) (bad))
+        native (if (= n 4) (top 'core.func {:fn (nth c 1) :sym_name (nth c 2) :native (nth c 3)}) (bad))
+        mcode (if (= n 7)
+                (top 'mach.fetch {:fn (nth c 1) :sym_name (nth c 2) :text (nth c 3) :offset (nth c 4) :ret (nth c 5) :params (nth c 6)})
+                (bad))
+        static (case n
+                 5 (top 'flat.static {:static (nth c 1) :size (nth c 2) :align (nth c 3) :ro (nth c 4)})
+                 6 (top 'flat.static {:static (nth c 1) :size (nth c 2) :align (nth c 3) :ro (nth c 4) :name (nth c 5)})
+                 (bad))
+        alias (if (= n 4) (top 'flat.static-alias {:static (nth c 1) :of (nth c 2) :offset (nth c 3)}) (bad))
+        at (if (= n 3) (top 'flat.static-at {:static (nth c 1) :address (nth c 2)}) (bad))
+        fnalias (if (= n 3) (top 'unit.fn-alias {:fn (nth c 1) :to (nth c 2)}) (bad))
+        data (if (= n 4) (top 'flat.data {:static (nth c 1) :offset (nth c 2) :bytes (nth c 3)}) (bad))
+        code (if (= n 9)
+               (let [[_ id ni nf frame variadic retf32 ps body] c
+                     [args binds] (raise-params ps)]
+                 (top 'core.code {:fn id :ni ni :nf nf :frame frame :variadic variadic :ret-f32 retf32 :params binds}
+                      (fn [] (let [bid (next-id!) ops (ArrayList.)]
+                               (binding [*ops* ops] (raise-s body))
+                               [(list 'region (mk-block bid args (vec ops)))]))))
+               (bad))
+        init (case n
+               2 (top 'unit.init nil (stmt-region (nth c 1)))
+               4 (top 'unit.init {:ni (nth c 1) :nf (nth c 2)} (stmt-region (nth c 3)))
+               (bad))
+        entry (if (= n 2) (top 'unit.entry {:fn (nth c 1)}) (bad))
+        start (if (= n 3) (top 'unit.entry {:start (nth c 1) :fn (nth c 2)}) (bad))
+        (refuse "a command of no kind ci's loader takes: " (k/pr-data c))))))
+
+(defn raise
+  "A node program's commands as a unit, every operation given an id in the text's order (SPEC.md §6), each command's location
+  its line in the node text `file`. source: the header's :source."
+  [cmds ^String file source]
+  (binding [*ids* (volatile! 1)]
+    (let [forms (vec (map-indexed (fn [i c] (raise-command c (list 'file-loc file (inc (long i)) 1))) cmds))]
+      {:header (cond-> {:next-id @*ids*} source (assoc :source source)) :forms forms})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lowering
+
+(def ^:dynamic ^java.util.IdentityHashMap *opts* nil) ; operation -> its keys' map, made once while lowering
+
+(defn- opts "An operation's keys after its operands as a map (k/op-opts), made once an operation." [op]
+  (if-let [^java.util.IdentityHashMap m *opts*]
+    (or (.get m op) (let [o (k/op-opts op)] (.put m op o) o))
+    (k/op-opts op)))
+
+(defn- bad [& msg] (throw (ex-info (apply str msg) {:core/lower true})))
+
+(defn- regions-of [op] (:regions (opts op)))
+(defn- block-of
+  "A region's one block's operations (nil for an empty region). Only a code command's block has arguments (its parameters): an
+  argument of another block would be a value no node holds, so it is refused."
+  [op r]
+  (let [bs (rest r)]
+    (cond (empty? bs) nil
+          (= 1 (count bs)) (let [b (first bs)]
+                             (when (and (seq (nth b 2)) (not= 'core.code (k/op-name op)))
+                               (bad (k/op-name op) " (id " (:id (opts op)) "): its block has arguments " (k/pr-data (nth b 2))
+                                    ": only a code command's block has (its parameters)"))
+                             (block-ops b))
+          :else (bad (k/op-name op) ": a region of more than one block"))))
+
+(def ^:dynamic ^HashMap *vals* nil)   ; value name -> [node type], defined and not yet used
+(def ^:dynamic ^HashMap *defined* nil) ; value name -> type, every value defined so far (to say "used twice")
+(def ^:dynamic ^ArrayList *pending* nil) ; the current block's values defined and not yet used, in the order defined: a stack,
+                                         ; with a barrier {:after "NAME (id N)"} above them at each operation with no result
+
+(defn- ci-order
+  "An operation's operands in the order ci evaluates them, which the raising emitted them in: left to right, except a call's,
+  the callee first and then its arguments right to left (CS31 (a))."
+  [op]
+  (let [vs (nth op 3)]
+    (case (k/op-name op)
+      core.call (vec (reverse vs))
+      core.call-indirect (vec (cons (first vs) (reverse (rest vs))))
+      vs)))
+
+(defn- take-stack!
+  "The stack discipline (SPEC.md §10.4): an operation's operands are the values last pending in its block, in ci's order, so
+  that each value is used where ci evaluates its node. A value of another block, operands under another pending value, or an
+  operand pending under an operation with no result (a barrier), are refused; they are popped."
+  [op]
+  (let [want (ci-order op)
+        n (count want)
+        size (.size *pending*)]
+    (doseq [v want]
+      (when (and (.containsKey *vals* v) (not (.contains *pending* v)))
+        (bad (k/op-name op) " (id " (:id (opts op)) "): the value " v " is defined in another block: a value is used in its own block")))
+    (when (pos? n)
+      (let [top (when (<= n size) (vec (.subList *pending* (- size n) size)))
+            ok? (and (apply distinct? want) (every? #(.containsKey *vals* %) want))]
+        ;; an operation with no result (a statement, an effect: a label, a jump, a call whose value is unused, a scope) is a
+        ;; whole node of its own, evaluated after every value pending under it: none of those is an operand of a later operation
+        (when ok?
+          (let [lo (apply min (map #(.indexOf *pending* %) want))]
+            (when-let [b (first (filter map? (.subList *pending* lo size)))]
+              (bad (k/op-name op) " (id " (:id (opts op)) "): its operand " (.get *pending* lo) " is pending under " (:after b)
+                   ", an operation with no result, which ci evaluates after it: a value is used before its block's next operation with no result"))))
+        ;; a value used twice or not defined is take-val!'s to name
+        (when (and ok? (not= top want))
+          (bad (k/op-name op) " (id " (:id (opts op)) "): its operands " (k/pr-data want)
+               " are not the last values pending in its block, in ci's order (pending "
+               (k/pr-data (vec (take-last (max n 3) (vec *pending*)))) ")"))
+        (when (= top want) (.clear (.subList *pending* (- size n) size)))))))
+
+(defn- take-val!
+  "The node of the value named v, which the operation uses as an operand declared of type t."
+  [op v t]
+  (let [e (.get *vals* v)]
+    (cond
+      e (do (when-not (= t (second e))
+              (bad (k/op-name op) " (id " (:id (opts op)) "): its operand " v " is declared " (k/pr-data t)
+                   ", not its definition's type " (k/pr-data (second e))))
+            (.remove *vals* v)
+            (first e))
+      (.containsKey *defined* v) (bad (k/op-name op) " (id " (:id (opts op)) "): the value " v " used twice")
+      :else (bad (k/op-name op) " (id " (:id (opts op)) "): the value " v " is not defined before it"))))
+
+(defn- sig
+  "An operation's signature from its :type: [OPERAND-TYPES RESULT-TYPE-OR-NIL]."
+  [op]
+  (let [[_ results _ operands] op
+        t (:type (opts op))]
+    (if (and (empty? operands) (empty? results))
+      (do (when t (bad (k/op-name op) ": a :type with no operand or result")) [[] nil])
+      (do (when-not (and (seq? t) (= 'fn (first t)) (= 3 (count t)) (vector? (nth t 1)) (vector? (nth t 2))
+                         (= (count operands) (count (nth t 1))) (= (count results) (count (nth t 2))) (<= (count results) 1))
+            (bad (k/op-name op) " (id " (:id (opts op)) "): its :type is not (fn [OPERAND-TYPES] [RESULT-TYPE]) of its operands and results"))
+          [(nth t 1) (first (nth t 2))]))))
+
+(declare lower-op)
+
+(defn- lower-block
+  "A block's operations lowered: {:roots [[KIND NODE] ...] :yield NODE}; KIND :stmt, :effect (a value unused, or an effect
+  operation) or :val (an unused value's node and type)."
+  [ops]
+  (binding [*pending* (ArrayList.)]
+  (let [roots (ArrayList.)
+        yielded (volatile! nil)]
+    (doseq [[i op] (map-indexed vector ops)]
+      (when-not (k/op? op) (bad "not an operation in a block: " (k/pr-data op)))
+      (when @yielded (bad "an operation after scf.yield"))
+      (if (= 'scf.yield (k/op-name op))
+        (let [[ts _] (sig op)
+              [_ _ _ operands] op]
+          (when-not (= 1 (count operands)) (bad "scf.yield yields one value"))
+          (take-stack! op)
+          (vreset! yielded (take-val! op (first operands) (first ts))))
+        (let [[ts rt] (sig op)
+              [_ results] op
+              [kind node] (lower-op op ts rt)]
+          (if (seq results)
+            (let [r (first results)]
+              (when (.containsKey *defined* r) (bad (k/op-name op) ": the value " r " defined twice"))
+              (.put *defined* r rt)
+              (.put *vals* r [node rt])
+              (.add *pending* r)
+              (.add roots [:val r]))
+            (do (.add *pending* {:after (str (k/op-name op) " (id " (:id (opts op)) ")")})
+                (.add roots [kind node]))))))
+    {:roots (vec (for [[kind x :as e] roots
+                       :when (or (not= :val kind) (.containsKey *vals* x))]
+                   (if (= :val kind)
+                     (let [[node t] (.get *vals* x)] (.remove *vals* x) [:val node t])
+                     e)))
+     :yield @yielded})))
+
+(defn- as-effect
+  "A root in an effect's place: an unused value of a class wrapped as ci's ei, ef or ew."
+  [[kind node t]]
+  (case kind
+    :val (list ({:i 'ei :f 'ef :w 'ew} (type-class t)) node)
+    :effect node
+    (bad "a statement in an effect's place: " (k/pr-data node))))
+
+(defn- as-stmt [[kind :as r]] (if (= kind :stmt) (second r) (list 'x (as-effect r))))
+
+(defn- stmts-of "A region of statements: its roots as statements." [op r]
+  (let [{:keys [roots yield]} (lower-block (block-of op r))]
+    (when yield (bad (k/op-name op) ": a statement region yields"))
+    (mapv as-stmt roots)))
+
+(defn- one-stmt [op r]
+  (let [ss (stmts-of op r)]
+    (when-not (= 1 (count ss)) (bad (k/op-name op) " (id " (:id (opts op)) "): a region of " (count ss) " statements, not one"))
+    (first ss)))
+
+(defn- value-of "A region that yields a value, with no other root." [op r]
+  (let [{:keys [roots yield]} (lower-block (block-of op r))]
+    (when (seq roots) (bad (k/op-name op) " (id " (:id (opts op)) "): a value region with an effect"))
+    (when (nil? yield) (bad (k/op-name op) " (id " (:id (opts op)) "): a value region without scf.yield"))
+    yield))
+
+(defn- attrs! "The operation's attributes, which must have exactly the keys ks." [op ks]
+  (let [as (or (:attrs (opts op)) {})]
+    (when-not (= (set ks) (set (keys as)))
+      (bad (k/op-name op) " (id " (:id (opts op)) "): attributes " (k/pr-data (sort (keys as))) ", not " (k/pr-data (sort ks))))
+    as))
+
+(defn- nregions! [op ns]
+  (let [rs (regions-of op)]
+    (when-not (some #(= % (count rs)) ns) (bad (k/op-name op) " (id " (:id (opts op)) "): " (count rs) " regions"))
+    rs))
+
+(defn- operands-of [op ts] (take-stack! op) (mapv (fn [v t] (take-val! op v t)) (nth op 3) ts))
+
+(defn- lower-table [op ts rt]
+  (let [as (or (:attrs (opts op)) {})
+        key [(k/op-name op) (mapv type-class ts) (type-class rt) (set (keys as))]
+        cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (by-sig key))]
+    (when (some nil? (second key)) (bad (k/op-name op) " (id " (:id as) "): an operand of no class"))
+    (when (and rt (nil? (type-class rt))) (bad (k/op-name op) ": a result of no class " (k/pr-data rt)))
+    (when (seq (regions-of op)) (bad (k/op-name op) ": regions"))
+    (if-not (= 1 (count cands))
+      (bad (k/op-name op) " (id " (:id (opts op)) "): no node kind has this operation's name, classes and attributes "
+           (k/pr-data (vec (rest key))))
+      (let [[kd cls _ fields] (first cands)
+            vs (operands-of op ts)
+            node (loop [fs fields vs vs out [kd]]
+                   (if-let [f (first fs)]
+                     (if (vector? f) (recur (rest fs) vs (conj out (get as (second f)))) (recur (rest fs) (rest vs) (conj out (first vs))))
+                     (apply list out)))]
+        [(case cls :s :stmt :e :effect :value) node]))))
+
+(defn- lower-call [op ts rt]
+  (let [direct? (= 'core.call (k/op-name op))
+        as (attrs! op (cond-> (if direct? #{:fn} #{}) (:args (:attrs (opts op))) (conj :args) (:sret (:attrs (opts op))) (conj :sret)))
+        vs (operands-of op ts)
+        [callee vs ts] (if direct? [(list 'fnref (:fn as)) vs ts] [(first vs) (rest vs) (rest ts)])
+        marks (or (:args as) (vec (repeat (count vs) nil)))
+        _ (when-not (vector? marks) (bad "core.call: :args is a vector"))
+        args (loop [ms marks vs vs ts ts out []]
+               (if (empty? ms)
+                 (do (when (seq vs) (bad (k/op-name op) " (id " (:id (opts op)) "): more operands than arguments")) out)
+                 (let [m (first ms)]
+                   (cond
+                     (= :pack m) (recur (rest ms) vs ts (conj out (list 'apack)))
+                     (empty? vs) (bad (k/op-name op) " (id " (:id (opts op)) "): fewer operands than arguments")
+                     (and (vector? m) (= :m (first m)) (= 2 (count m)))
+                     (do (when-not (= I (first ts)) (bad (k/op-name op) ": a memory argument not of class i"))
+                         (recur (rest ms) (rest vs) (rest ts) (conj out (list 'am (first vs) (second m)))))
+                     (nil? m) (recur (rest ms) (rest vs) (rest ts)
+                                     (conj out (list ({:i 'ai :f 'af :w 'aw} (type-class (first ts))) (first vs))))
+                     :else (bad (k/op-name op) ": an argument's mark of no kind " (k/pr-data m))))))
+        hd (if rt ({:i 'call :f 'fcall :w 'wcall} (type-class rt)) 'ecall)]
+    (when (and (not direct?) (not= I (first (nth (sig op) 0)))) (bad "core.call-indirect: a callee not of class i"))
+    [(if rt :value :effect) (apply list (concat [hd callee args] (:sret as)))]))
+
+(def ^:private special-arity
+  "The operations lowered by hand and how many operands each takes (the table's take as many as their fields' operands; a
+  call's are its arguments'): an operand more would be a value no node holds."
+  '{scf.and #{1} scf.or #{1} scf.elvis #{1} scf.if #{1} scf.switch #{1} core.return #{0 1}
+    scf.seq #{0} scf.stmt-expr #{0} scf.scope #{0} scf.loop #{0} dc.capture #{0} dc.prompt #{0}})
+
+(defn lower-op
+  "An operation lowered to its node: [KIND NODE], KIND :value (it has a result), :effect or :stmt."
+  [op ts rt]
+  (let [nm (k/op-name op)
+        id (:id (opts op))
+        need-class (fn [c] (when-not (= c (type-class rt)) (bad nm " (id " id "): a result of another class " (k/pr-data rt))))]
+    (when-let [allowed (special-arity nm)]
+      (when-not (allowed (count (nth op 3)))
+        (bad nm " (id " id "): " (count (nth op 3)) " operands, not " (str/join " or " (sort allowed)))))
+    (case nm
+      (scf.and scf.or) (do (need-class :i) (attrs! op #{}) (let [[r] (nregions! op [1]) [a] (operands-of op ts)]
+                                                           [:value (list (if (= nm 'scf.and) 'and 'or) a (value-of op r))]))
+      scf.elvis (do (need-class :i) (attrs! op #{}) (let [[r] (nregions! op [1]) [a] (operands-of op ts)] [:value (list 'elvis a (value-of op r))]))
+      scf.if (do (attrs! op #{})
+                 (let [[c] (operands-of op ts)]
+                   (when-not (= [I] ts) (bad nm " (id " id "): a condition not of class i"))
+                   (if rt
+                     (let [[a b] (nregions! op [2])]
+                       [:value (list ({:i 'if :f 'fif :w 'wif} (or (type-class rt) (bad nm ": a result of no class"))) c (value-of op a) (value-of op b))])
+                     (let [[a b :as rs] (nregions! op [1 2])]
+                       [:stmt (apply list (concat ['when c (one-stmt op a)]
+                                                  (when (= 2 (count rs)) [(if (empty? (rest b)) nil (one-stmt op b))])))]))))
+      scf.seq (do (attrs! op #{})
+                  (when-not rt (bad nm ": no result"))
+                  (let [[r] (nregions! op [1]) {:keys [roots yield]} (lower-block (block-of op r))]
+                    (when (nil? yield) (bad nm " (id " id "): no scf.yield"))
+                    [:value (list ({:i 'seq :f 'fseq :w 'wseq} (type-class rt)) (mapv as-effect roots) yield)]))
+      scf.stmt-expr (do (attrs! op #{})
+                        (when-not (#{:i :f} (type-class rt)) (bad nm ": a result of class i or f"))
+                        (let [[r] (nregions! op [1]) {:keys [roots yield]} (lower-block (block-of op r))]
+                          (when-not (and yield (= 1 (count roots))) (bad nm " (id " id "): not one statement and a yield"))
+                          [:value (list ({:i 'sx :f 'fsx} (type-class rt)) (as-stmt (first roots)) yield)]))
+      (core.call core.call-indirect) (lower-call op ts rt)
+      scf.scope (do (attrs! op #{}) (let [[r] (nregions! op [1])] [:stmt (list 'do (stmts-of op r))]))
+      scf.loop (let [as (attrs! op #{:post}) [c s b] (nregions! op [3])]
+                 [:stmt (list 'loop
+                              (when (seq (rest c)) (value-of op c))
+                              (when (seq (rest s))
+                                (let [{:keys [roots yield]} (lower-block (block-of op s))]
+                                  (when (or yield (not= 1 (count roots))) (bad nm " (id " id "): a step of not one effect"))
+                                  (as-effect (first roots))))
+                              (one-stmt op b)
+                              (:post as))])
+      core.return (let [as (or (:attrs (opts op)) {}) vs (operands-of op ts)]
+                    (cond
+                      (empty? vs) (do (attrs! op #{}) [:stmt (list 'ret)])
+                      (seq as) (do (attrs! op #{:slot :size}) (when-not (= [I] ts) (bad nm ": retm's operand not of class i"))
+                                   [:stmt (list 'ret (list 'retm (first vs) (:slot as) (:size as)))])
+                      :else [:stmt (list 'ret (list ({:i 'reti :f 'retf :w 'retw} (type-class (first ts))) (first vs)))]))
+      scf.switch (let [as (attrs! op #{:unsigned :cases :default}) [r] (nregions! op [1]) [v] (operands-of op ts)]
+                   [:stmt (list 'sw v (:unsigned as) (:cases as) (:default as) (one-stmt op r))])
+      dc.capture (let [as (attrs! op #{:label}) [r] (nregions! op [1])] [:stmt (list 'sj (:label as) (one-stmt op r))])
+      dc.prompt (do (attrs! op #{}) (let [[r] (nregions! op [1])] [:stmt (list 'sjbody (one-stmt op r))]))
+      (lower-table op ts rt))))
+
+(defn- lower-params [op args binds]
+  (when-not (and (vector? binds) (= (count args) (count binds))) (bad "core.code: :params is not one binding a parameter"))
+  (mapv (fn [[_ t] b]
+          (let [c (type-class t)]
+            (cond
+              (and (= c :i) (= :slot (first b)) (= 2 (count b))) (list 'pi (nth b 1))
+              (and (= c :f) (= :slot (first b)) (= 3 (count b))) (list 'pf (nth b 1) (nth b 2))
+              (and (= c :i) (= :mem (first b)) (= 4 (count b))) (list 'pm (nth b 1) (nth b 2) (nth b 3))
+              (and (= c :w) (= :mem (first b)) (= 3 (count b))) (list 'pw (nth b 1) (nth b 2))
+              :else (bad "core.code (id " (:id (opts op)) "): a parameter " (k/pr-data t) " bound by " (k/pr-data b)))))
+        args binds))
+
+(defn lower-command
+  "A top-level operation lowered to its command."
+  [op]
+  (binding [*vals* (HashMap.) *defined* (HashMap.)]
+    (let [nm (k/op-name op)
+          as (or (:attrs (opts op)) {})
+          id (:id (opts op))
+          ks (set (keys as))
+          want (fn [& kss] (when-not (some #(= ks (set %)) kss)
+                             (bad nm " (id " id "): attributes " (k/pr-data (sort ks)) ", not " (str/join " or " (map #(k/pr-data (vec %)) kss)))))
+          stmt (fn [r] (one-stmt op r))
+          _ (when-not (and (= [] (nth op 1)) (= [] (nth op 3)))
+              (bad nm " (id " id "): a command's operation has no operand or result"))
+          c (case nm
+              core.func (do (want [:fn :sym_name] [:fn :sym_name :native]) (nregions! op [0])
+                            (if (contains? as :native) (list 'native (:fn as) (:sym_name as) (:native as)) (list 'fn (:fn as) (:sym_name as))))
+              mach.fetch (do (want [:fn :sym_name :text :offset :ret :params]) (nregions! op [0])
+                             (list 'mcode (:fn as) (:sym_name as) (:text as) (:offset as) (:ret as) (:params as)))
+              flat.static (do (want [:static :size :align :ro] [:static :size :align :ro :name]) (nregions! op [0])
+                              (apply list (concat ['static (:static as) (:size as) (:align as) (:ro as)] (when (contains? as :name) [(:name as)]))))
+              flat.static-alias (do (want [:static :of :offset]) (nregions! op [0]) (list 'alias (:static as) (:of as) (:offset as)))
+              flat.static-at (do (want [:static :address]) (nregions! op [0]) (list 'at (:static as) (:address as)))
+              unit.fn-alias (do (want [:fn :to]) (nregions! op [0]) (list 'fnalias (:fn as) (:to as)))
+              flat.data (do (want [:static :offset :bytes]) (nregions! op [0]) (list 'data (:static as) (:offset as) (:bytes as)))
+              unit.entry (do (want [:fn] [:fn :start]) (nregions! op [0])
+                             (if (contains? as :start) (list 'start (:start as) (:fn as)) (list 'entry (:fn as))))
+              unit.init (let [[r] (nregions! op [1])]
+                          (want [] [:ni :nf])
+                          (if (empty? as) (list 'init (stmt r)) (list 'init (:ni as) (:nf as) (stmt r))))
+              core.code (let [[r] (nregions! op [1])
+                              _ (want [:fn :ni :nf :frame :variadic :ret-f32 :params])
+                              bs (rest r)
+                              _ (when-not (= 1 (count bs)) (bad "core.code (id " id "): a region of one block"))
+                              args (block-args (first bs))]
+                          (doseq [[a t] args] (.put *defined* a t))
+                          (list 'code (:fn as) (:ni as) (:nf as) (:frame as) (:variadic as) (:ret-f32 as)
+                                (lower-params op args (:params as)) (stmt r)))
+              (bad "a top-level operation of no command: " nm " (id " id ")"))]
+      (when (seq *vals*) (bad nm " (id " id "): values left: " (k/pr-data (vec (keys *vals*)))))
+      c)))
+
+(defn lower
+  "A unit's commands, each top-level operation one, its location's line its place."
+  [{:keys [forms]}]
+  (binding [*opts* (java.util.IdentityHashMap.)]
+  (vec (map-indexed (fn [i op]
+                      (when-not (k/op? op) (bad "form " i ": not an operation"))
+                      (let [loc (:loc (opts op))]
+                        (when-not (and (seq? loc) (= 'file-loc (first loc)) (= (inc (long i)) (nth loc 2 nil)))
+                          (bad (k/op-name op) " (id " (:id (opts op)) "): its location is not the command's line " (inc (long i)) ": " (k/pr-data loc))))
+                      (lower-command op))
+                    forms))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn program-text
+  "arbace.c.build's program-text (the crop's: a command a line, as ci's Parse reads it)."
+  ^String [cmds]
+  ((requiring-resolve 'arbace.c.build/program-text) cmds))
+
+(defn read-program "arbace.c.build's read-program." [^String text] ((requiring-resolve 'arbace.c.build/read-program) text))
+
+(defn- first-diff-line [^String a ^String b]
+  (let [as (str/split-lines a) bs (str/split-lines b)]
+    (or (first (keep-indexed (fn [i [x y]] (when-not (= x y) (inc (long i)))) (map vector as bs)))
+        (inc (min (count as) (count bs))))))
+
+(def controls
+  "The negative controls on a node program's unit text (SPEC.md §10.4): a mutation, and what the judge's rejection must say."
+  [[:renamed "an operation renamed" "lower: num.intx"]
+   [:attr-dropped "an attribute dropped" "no node kind has this operation's name, classes and attributes"]
+   [:type-changed "an operand's declared type changed" "not its definition's type"]
+   [:class-changed "a value's class changed (its result's type)" "no node kind has this operation's name, classes and attributes"]
+   [:command-dropped "a command's operation dropped" "its location is not the command's line"]
+   [:used-twice "a value used twice" "used twice"]
+   [:next-id "the header's :next-id lowered to 1" "is not below :next-id"]
+   [:spacing "a space added" "unit: printed again, other bytes"]
+   [:nodes-changed "the node text changed by a byte after the round trip" "nodes: other bytes"]
+   [:reordered "two operations of a block swapped, a leaf's value used later moved above the operation before it (the review's (A))"
+    "are not the last values pending in its block, in ci's order"]
+   [:hoisted "a loop condition's first operation, a leaf, moved out of its region before the loop (the review's (B))"
+    "is defined in another block"]
+   [:barrier "a leaf whose value the next operation uses moved above the operation with no result before it (queue 665's (C1): a frame address above a label)"
+    "an operation with no result, which ci evaluates after it"]])
+
+(defn- lift-leaf
+  "The text with the first operation of one line, no result and no operand (a label, a jump without arguments: queue 665's
+  (C1)) that a leaf (no operand) follows whose value the next line uses, swapped with that leaf: the leaf then stands before
+  the operation ci evaluates before it. An operation with operands (a call whose result is unused) is not a site: its operands
+  pending, the stack order's judge would reject the swap before the barrier's."
+  ^String [^String t]
+  (let [ls (vec (str/split t #"\n" -1))
+        re0 #"^(\s*)\(op \[\] \S+ \[\](?: [^\n]*)?\)$"
+        re1 #"^(\s*)\(op \[(%\d+)\] \S+ \[\] [^\n]*\)$"
+        re2 #"^(\s*)\(op \[[^\]]*\] \S+ \[([^\]]*)\] [^\n]*\)$"
+        i (first (for [i (range (- (count ls) 2))
+                       :let [a (re-find re0 (ls i)) b (re-find re1 (ls (inc i))) c (re-find re2 (ls (+ i 2)))]
+                       :when (and a b c (= (second a) (second b) (second c))
+                                  (some #{(nth b 2)} (str/split (nth c 2) #" ")))]
+                   i))]
+    (if i (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) t)))
+
+(defn- swap-leaf
+  "The text with the first pair of adjacent operations of one block swapped where the second is a leaf (no operand) whose
+  value a later line uses and the first has a result: the leaf then stands before the operation ci evaluates before it."
+  ^String [^String t]
+  (let [ls (vec (str/split t #"\n" -1))
+        re1 #"^(\s*)\(op \[(%\d+)\] \S+ \[[^\]]*\] [^\n]*\)$"
+        re2 #"^(\s*)\(op \[(%\d+)\] \S+ \[\] [^\n]*\)$"
+        i (first (for [i (range (dec (count ls)))
+                       :let [a (re-find re1 (ls i)) b (re-find re2 (ls (inc i)))]
+                       :when (and a b (= (second a) (second b))
+                                  (some #(re-find (re-pattern (str "\\[[^\\]]*" (nth b 2) "[\\] ]")) %) (subvec ls (+ i 2))))]
+                   i))]
+    (if i (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) t)))
+
+(defn- hoist-leaf
+  "The unit with the first scf.loop whose condition region's block begins with a leaf (no operand, one result) changed: that
+  operation moved out, before the loop in the loop's block."
+  ^String [^String t]
+  (let [u (k/read-unit t)
+        done (volatile! false)
+        with-pairs (fn [x n pairs tail] (apply list (concat (take n x) (mapcat identity pairs) tail)))
+        leaf? (fn [o] (and (k/op? o) (= 1 (count (nth o 1))) (empty? (nth o 3)) (not (:regions (k/op-opts o)))))
+        cond-leaf (fn [o] (when (= 'scf.loop (k/op-name o))
+                            (let [b (second (first (:regions (k/op-opts o))))]
+                              (when (and (seq? b) (leaf? (first (k/block-ops b)))) (first (k/block-ops b))))))]
+    (letfn [(walk-op [o]
+              (if-let [rs (:regions (k/op-opts o))]
+                (with-pairs o 4 (for [[kk v] (k/op-pairs o)] [kk (if (= kk :regions) (mapv walk-region v) v)]) nil)
+                o))
+            (walk-region [r] (apply list 'region (map walk-block (rest r))))
+            (walk-block [b]
+              (with-pairs b 3 (k/block-pairs b)
+                (vec (mapcat (fn [o]
+                               (if-let [l (and (not @done) (cond-leaf o))]
+                                 (do (vreset! done true)
+                                     (let [rs (:regions (k/op-opts o))
+                                           b0 (second (first rs))
+                                           b0' (with-pairs b0 3 (k/block-pairs b0) (rest (k/block-ops b0)))
+                                           o' (with-pairs o 4 (for [[kk v] (k/op-pairs o)]
+                                                                [kk (if (= kk :regions) (assoc rs 0 (list 'region b0')) v)]) nil)]
+                                       [l (walk-op o')]))
+                                 [(walk-op o)]))
+                             (k/block-ops b)))))]
+      (let [fs (mapv #(if (k/op? %) (walk-op %) %) (:forms u))]
+        (if @done (k/print-unit {:header (:header u) :forms fs}) t)))))
+
+(defn- mutate ^String [kind ^String t]
+  (case kind
+    :renamed (str/replace-first t #"\(op (\[%\d+\]) num\.int " "(op $1 num.intx ")
+    :attr-dropped (str/replace-first t #"( :attrs \{:op \"[a-z]+\") :ty \"[a-z0-9]+\"\}" "$1}")
+    :type-changed (str/replace-first t #"(core\.return \[%\d+\] :type \(fn \[)i64" "$1f64")
+    :class-changed (str/replace-first t #"(\(op \[%\d+\] core\.const \[\] :attrs \{:value -?\d+\} :type \(fn \[\] \[)i64" "$1f64")
+    :command-dropped (str/replace-first t #"\n\(op \[\] core\.func [^\n]*\n" "\n")
+    :used-twice (let [m (re-find #"\(op \[%\d+\] num\.int \[(%\d+) (%\d+)\]" t)]
+                  (if m (str/replace-first t (re-pattern (java.util.regex.Pattern/quote (first m)))
+                                           (str/replace (first m) (str (nth m 2) "]") (str (nth m 1) "]")))
+                      t))
+    :next-id (str/replace-first t #"\{:next-id \d+" "{:next-id 1")
+    :spacing (str/replace-first t "(op " "(op  ")
+    :reordered (swap-leaf t)
+    :hoisted (hoist-leaf t)
+    :barrier (lift-leaf t)
+    t))
+
+(defn control-site?
+  "Whether a control's mutation changes a node program's raised unit (a program without the control's site leaves the text
+  as it is, and the control falls to the next program). :nodes-changed changes the lowered text, which every program has."
+  [^String text ^String file source kind]
+  (or (= kind :nodes-changed)
+      (let [u (try (raise (read-program text) file source)
+                   (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) nil (throw e))))]
+        (boolean (when u (let [t (k/print-unit u)] (not= t (mutate kind t))))))))
+
+(def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands
+
+(defn one-unit-problems
+  "A run's units against the rule that no stage splits a unit before D3 (the user, 2026-12-15; CRS21): each program raised into
+  exactly one unit, whose :source names it, and no two units of the run with one :source (two children of one program without
+  :parent would each hold as a later version of it while giving the same new id: the kernel's refusal of :parent catches only
+  a split that declares itself). runs: [[PROGRAM-ID [SOURCE ...]] ...], the sources of each program's units."
+  [runs]
+  (let [owners (reduce (fn [m [id srcs]] (reduce #(update %1 %2 (fnil conj []) id) m srcs)) {} runs)]
+    (vec (concat
+           (for [[id srcs] runs :when (not= 1 (count srcs))] (str "one unit a program: " id " raised into " (count srcs) " units"))
+           (for [[id srcs] runs src srcs :when (not= src {:crop :c :nodes id})]
+             (str "one unit a program: " id "'s unit has :source " (k/pr-data src)))
+           (for [[src ids] (sort-by (comp str key) owners) :when (< 1 (count ids))]
+             (str "one unit a program: " (count ids) " units share :source " (k/pr-data src) " (" (str/join ", " ids) ")"))))))
+
+(def unit-controls
+  "The rule's negative controls: a run changed one way, rejected with the message named."
+  [[:two-units "a program raised into two units, both with its :source" "raised into 2 units"]
+   [:shared-source "a second program's unit given the first's :source" "units share :source"]])
+
+(defn unit-control
+  "A run's [[ID SOURCES] ...] changed by a unit control's kind (it needs two programs for :shared-source)."
+  [kind runs]
+  (case kind
+    :two-units (update-in (vec runs) [0 1] #(vec (concat % %)))
+    :shared-source (assoc-in (vec runs) [1 1] (get-in (vec runs) [0 1]))))
+
+(defn holds-place?
+  "Whether an operation's regions hold a place operation where they stand (SPEC.md §7, as arbace.kernel.mlir/holds-place?): an
+  operation of its regions defined as a place operation or not defined, or such an operation in the regions of a recursive one
+  among them; a command (a definition) and a value operation's regions not entered."
+  [defs op]
+  (boolean
+    (some (fn [o] (let [d (get defs (str (k/op-name o)))]
+                    (cond (nil? d) true
+                          (:definition d) false
+                          (= :place (:family d)) true
+                          (:recursive d) (holds-place? defs o)
+                          :else false)))
+          (for [r (:regions (k/op-opts op)) b (rest r) o (k/block-ops b) :when (k/op? o)] o))))
+
+(defn judge
+  "A node program's text judged: [:pass \"\" {OP-NAME COUNT} COMMANDS HELD SOURCES] or [:fail WHY], HELD {OP-NAME COUNT} the
+  recursive operations whose regions hold a place operation (by *defs*; {} when unbound), SOURCES the :source of each unit the
+  program was raised into (one). With a control's kind, its mutation."
+  ([^String text ^String file source] (judge text file source nil))
+  ([^String text ^String file source kind]
+   (let [cmds (read-program text)
+         u (try (raise cmds file source) (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) {:refused (.getMessage e)} (throw e))))]
+     (if (:refused u)
+       [:fail (str "raise: " (:refused u))]
+       (let [t (mutate kind (k/print-unit u))
+             u2 (k/read-unit t)]
+         (cond
+           (seq (:problems u2)) [:fail (str "unit: " (first (:problems u2)))]
+           (and (nil? kind) (not= (:header u) (:header u2))) [:fail "unit: read back, another header"]
+           (and (nil? kind) (not= (:forms u) (:forms u2))) [:fail "unit: read back, other forms"]
+           (not= t (k/print-unit u2)) [:fail "unit: printed again, other bytes"]
+           :else
+           (let [c2 (try (lower u2) (catch arbace.lang.ExceptionInfo e (if (:core/lower (ex-data e)) {:error (.getMessage e)} (throw e))))]
+             (if (map? c2)
+               [:fail (str "lower: " (:error c2))]
+               (let [t2 (program-text c2)
+                     t2 (if (= kind :nodes-changed) (str t2 "\n") t2)]
+                 (if (= text t2)
+                   (let [ops (map second (k/all-ops (:forms u2)))
+                         nm #(str (k/op-name %))]
+                     [:pass "" (frequencies (map nm ops)) (count cmds)
+                      (if-let [ds *defs*]
+                        (frequencies (for [op ops :let [d (get ds (nm op))] :when (and (:recursive d) (holds-place? ds op))] (nm op)))
+                        {})
+                      [(:source (:header u2))]])
+                   [:fail (str "nodes: other bytes, from line " (first-diff-line text t2))]))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the definitions (test/core/flat.edn) against the raising
+
+(defn defs [root] (first (k/read-forms (slurp (str root "/test/core/flat.edn")))))
+
+(defn emitted-ops
+  "Every operation the raising emits, with the node kinds each comes from: {OP [KIND ...]}."
+  []
+  (merge-with (comp vec distinct concat)
+              (reduce (fn [m [kd _ op]] (update m op (fnil conj []) kd)) {} kinds)
+              special-kinds))
+
+(defn loader-kinds
+  "The node kinds of ci's loader, as the inventory reads them (test/core/inventory/c.edn's :nodes level; core.inventory on
+  ARBACE_PATH's test/)."
+  [root]
+  (let [inv ((requiring-resolve 'core.inventory/read-one) (str root "/test/core/inventory/c.edn"))
+        lv (first (filter #(= :nodes (:level %)) (:levels inv)))
+        [hs ps] ((requiring-resolve 'core.inventory/level-heads) root lv)]
+    (when (seq ps) (throw (ex-info (str "the inventory's :nodes universe: " (first ps)) {})))
+    (set (map (comp symbol str) hs))))
+
+(defn defs-problems
+  "test/core/flat.edn against the raising's table: every emitted operation defined, with the node kinds it comes from; every
+  definition emitted; every node kind of ci's loader (the inventory's universe) raised; families and effects in SPEC.md §7's
+  shape."
+  [root]
+  (let [d (defs root)
+        ops (:ops d)
+        by (into {} (for [o ops] [(:name o) o]))
+        em (emitted-ops)
+        all-kinds (set (concat (map first kinds) (mapcat val special-kinds)))
+        loader (loader-kinds root)
+        cands (:ops (first (k/read-forms (slurp (str root "/test/core/candidates.edn")))))]
+    (vec (concat
+           (for [[op ks] em :when (not (by op))] (str "flat.edn: " op " is emitted (from " (str/join " " ks) ") and not defined"))
+           (for [o ops :when (not (contains? em (:name o)))] (str "flat.edn: " (:name o) " is defined and not emitted"))
+           (for [o ops :when (and (contains? em (:name o)) (not= (set (em (:name o))) (set (:kinds o))))]
+             (str "flat.edn: " (:name o) "'s :kinds " (k/pr-data (:kinds o)) ", the raising's " (k/pr-data (em (:name o)))))
+           (for [kd (sort (map str loader)) :when (not (all-kinds (symbol kd)))] (str "ci's loader's kind " kd " is not raised"))
+           (for [kd (sort (map str all-kinds)) :when (not (loader (symbol kd)))] (str "the raising's kind " kd " is not ci's loader's"))
+           (for [o ops
+                 p (concat
+                     (when-not (#{:value :place} (:family o)) [(str (:name o) ": :family is :value or :place")])
+                     (when (= :place (:family o))
+                       (let [e (:effects o)]
+                         (when-not (or (= :unknown e)
+                                       (and (vector? e) (seq e)
+                                            (every? (fn [x] (and (vector? x) (<= 3 (count x) 4) (#{:read :write :alloc :free} (x 0))
+                                                                 (keyword? (x 1))
+                                                                 (or (= :op (x 2))
+                                                                     (and (vector? (x 2)) (#{:operand :result} (first (x 2))) (integer? (second (x 2)))))
+                                                                 (or (= 3 (count x)) (and (map? (x 3)) (every? #{:full :stage} (keys (x 3)))))))
+                                                    e)))
+                           [(str (:name o) ": :effects is :unknown or [[KIND RESOURCE ON (OPTS)] ...]")])))
+                     (when (and (= :value (:family o)) (contains? o :effects)) [(str (:name o) ": a value operation with :effects")])
+                     (for [c (:candidates o) :when (not (contains? cands c))] (str (:name o) ": candidate " c " is not in candidates.edn")))]
+             p)))))
+
+(defn defs-by-name [root] (into {} (for [o (:ops (defs root))] [(str (:name o)) o])))
+
+(defn census-by-family
+  "The operations of a census {NAME COUNT} by their family where they stand: {[FAMILY RULE] COUNT}, RULE :definition (a
+  command), :none, :recursive, :effects, :unknown; a recursive operation [:place :recursive] where its regions hold a place
+  operation (HELD {NAME COUNT}, judge's), [:value :recursive] where they do not (SPEC.md §7)."
+  [root census held]
+  (let [by (defs-by-name root)
+        rule (fn [o] (cond (nil? o) [:place :undefined]
+                           (:definition o) [(:family o) :definition]
+                           (= :value (:family o)) [:value (if (:recursive o) :recursive :none)]
+                           (= :unknown (:effects o)) [:place :unknown]
+                           :else [:place :effects]))
+        rows (for [[nm c] census
+                   :let [h (long (get held nm 0))]
+                   row (if (pos? h)
+                         (cond-> [[[:place :recursive] h]] (< h (long c)) (conj [(rule (by nm)) (- (long c) h)]))
+                         [[(rule (by nm)) c]])]
+               row)]
+    (into (sorted-map) (reduce (fn [m [kk c]] (update m kk (fnil + 0) c)) {} rows))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn check-sample
+  "The committed sample: c-sample.nodes raised to c-sample.core byte for byte, judged; the definitions; the controls on the
+  sample's unit. [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [dir (str root "/test/core/kernel/")
+        text (slurp (str dir "c-sample.nodes"))
+        src {:crop :c :nodes "c-sample"}
+        u (raise (read-program text) "c-sample.nodes" src)
+        core (k/print-unit u)
+        ;; the raising gives ids as it makes the operations and blocks: the kernel's creation order (SPEC.md §6), as
+        ;; k/assign-ids gives them to the same forms without ids
+        [again n] (k/assign-ids (k/strip-ids (:forms u)) 1)
+        order? (and (= again (:forms u)) (= n (:next-id (:header u))))
+        want (slurp (str dir "c-sample.core"))
+        [v why ops _ held srcs] (binding [*defs* (defs-by-name root)] (judge text "c-sample.nodes" src))
+        ;; the unit rule on a run of two programs: the sample, and the sample again under another name
+        [_ _ _ _ _ srcs2] (judge text "c-sample-2.nodes" {:crop :c :nodes "c-sample-2"})
+        runs [["c-sample" srcs] ["c-sample-2" srcs2]]
+        up (one-unit-problems runs)
+        dp (defs-problems root)]
+    (vec (concat
+           [[:sample "c-sample.core" (= core want) (if (= core want) "the raising's text, byte for byte" (str "differs from the raising's text at line " (first-diff-line want core)))]
+            [:sample "ids" order? (if order? "given in the kernel's creation order, as k/assign-ids gives them" "not in the kernel's creation order")]
+            (let [sp (k/succession-problems u (k/read-unit core))]
+              [:sample "succession" (empty? sp) (if (seq sp) (str/join "; " (take 3 sp)) "the unit read back holds as a later version of the raised one (k/succession-problems)")])
+            [:sample "c-sample.nodes" (= v :pass)
+             (if (= v :pass)
+               (str "raised, printed, read back, lowered: the node text byte for byte; by family where they stand "
+                    (k/pr-data (census-by-family root ops held)))
+               why)]
+            [:defs "test/core/flat.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp)) "every emitted operation defined, every definition emitted, every kind of ci's loader covered")]]
+           [[:sample "one unit a program" (empty? up) (if (seq up) (str/join "; " up) "two programs judged: one unit each, each its own :source")]]
+           (for [[kind _ expect] controls]
+             (let [[cv cwhy] (judge text "c-sample.nodes" src kind)]
+               [:control (name kind) (and (= cv :fail) (str/includes? cwhy expect)) (str (name cv) ": " cwhy)]))
+           (for [[kind _ expect] unit-controls]
+             (let [ps (one-unit-problems (unit-control kind runs))]
+               [:control (name kind) (boolean (some #(str/includes? % expect) ps)) (if (seq ps) (str "fail: " (first ps)) "passed")]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the corpus run
+
+(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn run-list
+  "Each program of the list built as ci's check builds it and judged: [[ID RESULT REASON OPS COMMANDS MS] ...]. RESULT :pass,
+  :fail, or the build's status (read-error, read-refused, check-error, refused, build-error) as a keyword."
+  [root lines threads]
+  (let [run-read (requiring-resolve 'arbace.c.run/read-unit)
+        run-nodes (requiring-resolve 'arbace.c.run/nodes)
+        musl-var (requiring-resolve 'arbace.c.run/*musl*)
+        h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        ds (defs-by-name root)
+        ;; keyed by the line's index, not its id: a list that names a program twice keeps both rows, so that the unit rule sees
+        ;; two units of one :source
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        workers (doall
+                  (for [_ (range threads)]
+                    (future
+                      (loop []
+                        (when-let [[idx ^String l] (.poll q)]
+                          (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                t0 (System/currentTimeMillis)
+                                r (try
+                                    (let [u (run-read h opts base rdn)]
+                                      (if (not= :ok (:status u))
+                                        [(:status u) (str (:message u))]
+                                        (let [n (with-bindings {musl-var lib} (run-nodes [u]))]
+                                          (if (not= :ok (:status n))
+                                            [:refused (str (name (:class n)) ": " (:message n))]
+                                            (let [t1 (System/currentTimeMillis)
+                                                  r (binding [*defs* ds] (judge (:text n) (str id ".nodes") {:crop :c :nodes id}))]
+                                              (conj (vec (take 2 r)) (nth r 2 {}) (nth r 3 0) (- t1 t0) (nth r 4 {}) (nth r 5 [])))))))
+                                    (catch Throwable e [:build-error (str (.getName (class e)) ": " (.getMessage e))]))
+                                ms (- (System/currentTimeMillis) t0)
+                                [res why ops ncmd bms held srcs] r]
+                            (.put out idx [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {}) (or srcs [])]))
+                          (recur))))))]
+    (doseq [w workers] @w)
+    (vec (sort-by first (map #(.get out %) (range (count lines)))))))
+
+(defn summary [root rows]
+  (let [pass (filter #(= :pass (second %)) rows)
+        census (apply merge-with + {} (map #(nth % 3) pass))
+        held (apply merge-with + {} (map #(nth % 7 {}) pass))]
+    {:programs (count rows)
+     :results (into (sorted-map) (frequencies (map second rows)))
+     :commands (reduce + 0 (map #(nth % 4) (filter #(= :pass (second %)) rows)))
+     :operations (reduce + 0 (vals census))
+     :ops (into (sorted-map) (for [[n c] census] [(symbol n) c]))
+     :families (census-by-family root census held)}))
+
+(defn- record-text ^String [m]
+  (str ";; The flat dialect by raising over C's run corpora (doc/core/SPEC.md §10; bin/core-kernel c --record): each program built\n"
+       ";; into its node program as ci's check builds it (musl's parts linked), raised into a unit, printed, read back, printed\n"
+       ";; again, lowered and printed by arbace.c.build/program-text: :pass when the node text is byte for byte the original; a\n"
+       ";; program ci does not build counted by its build's status. The passing programs' commands and operations, by operation\n"
+       ";; and by family (test/core/flat.edn). Generated; read with the Clojure reader.\n"
+       "{:programs " (:programs m) "\n"
+       " :results " (k/pr-data (:results m)) "\n"
+       " :commands " (:commands m) " :operations " (:operations m) "\n"
+       " :families {" (str/join "\n             " (for [[kk v] (:families m)] (str (k/pr-data kk) " " v))) "}\n"
+       " :ops {" (str/join "\n       " (for [[kk v] (:ops m)] (str kk " " v))) "}}\n"))
+
+(defn -main [& args]
+  (case (first args)
+    "c" (let [[_ root work list threads & more] args
+              record? (some #{"--record"} more)
+              only? (some #{"--only"} more)
+              lines (vec (remove str/blank? (str/split-lines (slurp list))))
+              t0 (System/currentTimeMillis)
+              rows (run-list root lines (Long/parseLong threads))
+              secs (quot (- (System/currentTimeMillis) t0) 1000)
+              m (summary root rows)
+              rec-path (str root "/test/core/kernel/c-results.edn")
+              missing? (and (not (or record? only?)) (not (.exists (java.io.File. rec-path))))
+              rec (when-not (or record? only? missing?) (first (k/read-forms (slurp rec-path))))
+              ;; the controls on the first three passing programs where each has its site (rebuilt: the text is not kept);
+              ;; a program without a control's site (its mutation leaves the text as it is) gives way to the next
+              pass-lines (let [ok (set (map first (filter #(= :pass (second %)) rows)))]
+                           (filter #(ok (first (str/split % #"\t"))) lines))
+              ;; one unit a program (until D3): every passing program's units, and the rule's controls on the first two
+              runs (vec (for [r rows :when (= :pass (second r))] [(first r) (nth r 8 [])]))
+              unit-ps (one-unit-problems runs)
+              unit-ctl (when (<= 2 (count runs))
+                         (vec (for [[kind _ expect] unit-controls
+                                    :let [ps (one-unit-problems (unit-control kind (take 2 runs)))]]
+                                [(str (ffirst runs) ", " (first (second runs))) kind (boolean (some #(str/includes? % expect) ps))
+                                 (if (seq ps) (str "fail: " (first ps)) "passed")])))
+              ctl-rows (when (seq pass-lines)
+                         (let [run-read (requiring-resolve 'arbace.c.run/read-unit)
+                               run-nodes (requiring-resolve 'arbace.c.run/nodes)
+                               musl-var (requiring-resolve 'arbace.c.run/*musl*)
+                               h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+                               lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+                               ;; read-program and program-text's namespace loaded here, before the workers: the host interns
+                               ;; a namespace's vars before it binds them, and resolve takes no lock (see arbace.kernel.flatc)
+                               _ (require 'arbace.c.build)
+                               ;; each program built once, when a control first needs it; the first three built at once
+                               ids (vec (map #(first (str/split % #"\t")) pass-lines))
+                               texts (into {} (for [l pass-lines]
+                                                (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                                      opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]
+                                                  [id (delay (:text (with-bindings {musl-var lib} (run-nodes [(run-read h opts base rdn)]))))])))
+                               _ (doseq [f (doall (for [id (take 3 ids)] (future @(texts id))))] @f)
+                               ;; each control's programs: the first three passing ones with its site
+                               picks (into {} (map deref (doall (for [[kind :as c] controls]
+                                                                  (future [kind (vec (take 3 (filter #(control-site? @(texts %) (str % ".nodes") {:crop :c :nodes %} kind) ids)))])))))
+                               pos (zipmap ids (range))
+                               jobs (vec (sort-by (fn [[id [kind]]] [(pos id) (.indexOf ^java.util.List (mapv first controls) kind)])
+                                                  (for [[kind :as c] controls id (picks kind)] [id c])))
+                               none (vec (for [[kind] controls :when (empty? (picks kind))]
+                                           [(str (count ids) " passing programs") kind false "no program has its site"]))
+                               q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (range (count jobs)))
+                               res (java.util.concurrent.ConcurrentHashMap.)]
+                           ;; the controls judged on `threads` workers
+                           (doseq [w (doall (for [_ (range (Long/parseLong threads))]
+                                              (future (loop []
+                                                        (when-let [i (.poll q)]
+                                                          (let [[id [kind _ expect]] (jobs i)
+                                                                [v why] (judge @(texts id) (str id ".nodes") {:crop :c :nodes id} kind)]
+                                                            (.put res i [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))
+                                                          (recur))))))]
+                             @w)
+                           (-> (vec unit-ctl) (into (map #(.get res %) (range (count jobs)))) (into none))))]
+          (spit (str work "/c.tsv")
+                (apply str (for [[id r why ops ncmd ms bms] rows]
+                             (str id "\t" (name r) "\t" (tsv-esc why) "\t" ncmd "\t" (reduce + 0 (vals ops)) "\t" bms "\t" ms "\n"))))
+          (doseq [[id r why] rows :when (= :fail r)] (println (str "   FAIL " id ": " why)))
+          (println (str "core.kernel c: " (:programs m) " programs, " (str/join ", " (for [[r n] (:results m)] (str n " " (name r))))
+                        "; " (:commands m) " commands, " (:operations m) " operations; " secs " s"))
+          (doseq [[kk v] (:families m)] (println (str "   " (k/pr-data kk) " " v)))
+          (if record?
+            (do (spit rec-path (record-text m)) (println (str "core.kernel c: recorded " rec-path)))
+            (cond
+              missing? (println (str "   MISSING " rec-path ": bin/core-kernel c --record writes it at the proof run"))
+              rec (doseq [kk (sort (set (concat (keys m) (keys rec)))) :when (not= (get m kk) (get rec kk))]
+                (println (str "   DIFFERS " kk ": the record " (k/pr-data (get rec kk)) ", the run " (k/pr-data (get m kk)))))))
+          (doseq [p unit-ps] (println (str "   FAIL " p)))
+          (doseq [[id kind ok d] ctl-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ": " d)))
+          (println (str "core.kernel c controls: " (count (remove #(nth % 2) ctl-rows)) " failed of " (count ctl-rows)))
+          (when (or (some #(= :fail (second %)) rows) (seq unit-ps) missing? (and rec (not= m rec)) (empty? ctl-rows) (some #(not (nth % 2)) ctl-rows))
+            (System/exit 1)))
+    "sample" (let [rs (check-sample (second args))
+                   bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.kernel c sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "raise" (let [[_ f nm] args
+                  nm (or nm (str/replace (.getName (java.io.File. ^String f)) #"\.nodes$" ""))]
+              (print (k/print-unit (raise (read-program (slurp f)) (str nm ".nodes") {:crop :c :nodes nm})))
+              (flush))
+    "lower" (let [u (k/read-unit (slurp (second args)))]
+              (if (seq (:problems u))
+                (do (doseq [p (:problems u)] (binding [*out* *err*] (println p))) (System/exit 1))
+                (do (print (program-text (lower u))) (flush))))
+    (do (println "usage: arbace.kernel.c c ROOT WORK LIST THREADS [--record] [--only] | sample ROOT | raise NODES [NAME] | lower CORE")
+        (System/exit 2))))

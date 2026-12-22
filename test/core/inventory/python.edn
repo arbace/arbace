@@ -1,0 +1,267 @@
+;; CR0.4: Python's inventory (doc/core/PLAN.md §2). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Four levels:
+;;  - forms: the 88 heads of the crop's forms (doc/python/SPEC.md §13: Parser/Python.asdl's constructors, plus str-concat and
+;;    python/error). The universe is convert.ae's known-heads, the set the reader's cleaning accepts; the printer's `case`
+;;    forms (print.ae's expr, stmt, pattern) are not whole (comprehension, arguments, arg, keyword, alias, withitem,
+;;    match-case, except-handler, the type parameters, formatted-value and interpolation are printed by helpers that destructure
+;;    without a case), and the SPEC's checklist mixes in operators and contexts, which are atoms here (+, floor-div, is-not,
+;;    in ...): the operators of bin-op, bool-op, unary-op, compare and aug-assign are fields of those heads, classified with them.
+;;  - ir: pyi's IR operations (go/arbace/py/ops.ae's const block, one Op constant each, plus numOps; bin/pyi's runtime check
+;;    requires them to be arbace.python.ir/ops's keys, a map of closures a :def universe cannot evaluate). Heads are the Go
+;;    names, OpLoadFast for :load-fast. call-intrinsic's NAME argument (arbace/python/compile.ae: typevar, typealias,
+;;    assertion-error ...) is data of one operation, not a head.
+;;  - builtin-functions: the builtins module's functions, every RegisterBuiltin call of go/arbace/py (builtins.ae, builtins_exec.ae,
+;;    builtins_anext.ae, builtins_io.ae, class.ae, format.ae, import.ae, lazyimport.ae).
+;;  - builtin-types: the types of the runtime's registry (NewBuiltinType) that bind in `builtins` or that the core types need,
+;;    from the files of the language's own object model (not the stdlib modules' types).
+;; The hundreds of stdlib modules (go/arbace/py/builtins_*.ae but builtins_iter and builtins_anext, and the _io, _sre, sys,
+;; interp*, zlib files) are :library as a whole and have no level: they register module functions and types on top of the
+;; object model, they add no operation of the language's semantics.
+;;
+;; The object model, decided once. Every operator, attribute access, subscript, call, iteration and context manager goes through
+;; the object's TYPE: a lookup of a dunder method on type(x)'s MRO, through descriptors, with reflected fallbacks and a
+;; __getattr__ hook. That is obj/send (a message answered by the object's own representation), axis :dispatch :by-name, and not
+;; disp/by-type: there is no static interface or protocol set to dispatch by, the set of types and methods is open and mutable at
+;; run time (a class attribute assigned after the fact changes every instance). Where both operands are numbers the operation is
+;; num/generic, which is obj/send's fast path with the tower int -> float -> complex; the descriptor protocol is obj/send itself.
+;; Heads that only run through the type's slots say so in their entry once, then are listed with obj/send.
+;;
+;; Axes of the whole crop (given on the heads they touch): :typing :dynamic, :memory :managed (reference counting's moment is
+;; not observable except through __del__: :finalization), :numerics :arbitrary-precision for int, :strings :code-points,
+;; :concurrency :global-lock (the GIL), :undefined :no-ub, :linking :executed-imports.
+
+{:crop :python
+ :levels
+ [{:level :forms
+   :doc "the crop's forms: Parser/Python.asdl's constructors as heads (doc/python/SPEC.md §13), convert.ae's known-heads"
+   :universe {:def "arbace/repr/python/convert.ae" :name known-heads}
+   :entries
+   [;; modules
+    ["python/module" :core [unit/module unit/init] {:linking :executed-imports}
+     "a module's body is code run at import, in the module's own namespace dict: its definitions are the run's effects, not declarations"]
+    ["python/interactive" :front {:linking :run-time-code} "the REPL's one statement; an expression statement prints through sys.displayhook (print-expr)"]
+    ["python/expression" :front {:linking :run-time-code} "eval's root: the body's value is the result"]
+    ["python/function-type" :syntax "a type comment's signature (# type: (int) -> str): read, never run"]
+    ["python/error" :syntax "the reader's error node (SPEC §12): carries a message and position, no semantics"]
+    ["type-ignore" :syntax "a # type: ignore comment"]
+    ;; statements
+    [#"function-def|async-function-def" :core [core/func obj/closure core/params core/call-indirect] {:evaluation :strict :memory :managed}
+     "the def statement runs: it evaluates defaults, annotations and decorators at definition time, makes the function object (closure over cells), calls each decorator on it and binds the name. A body with yield is a generator function, async def a coroutine function: the flags are the code object's (compile.ae)"]
+    ["class-def" :core [obj/class scf/scope core/call-indirect place/set] {:memory :managed :dispatch :by-name}
+     "the class body is code run at definition time in a fresh namespace; the namespace is then given to the metaclass (type) as a call: type(name, bases, ns), with __prepare__, __init_subclass__, __set_name__ and the MRO's C3 linearisation as run-time work"]
+    ["return" :core [core/return]]
+    ["delete" :core [place/set obj/send] {:state :place-write}
+     "del x unbinds a variable (a cell or a dict entry: an unbound marker), del x.a and del x[i] are __delattr__ and __delitem__"]
+    ["assign" :core [place/set obj/send scf/seq] {:state :place-write :evaluation :order-specified}
+     "targets assigned left to right after the value; an attribute or subscript target is __setattr__ or __setitem__; a tuple or list target unpacks through the iteration protocol"]
+    ["aug-assign" :core [place/get place/set num/generic obj/send] {:state :place-rmw :dispatch :by-name}
+     "x += y is __iadd__ first, then __add__ and __radd__: in place for a mutable object, a rebinding for an immutable"]
+    ["ann-assign" :core [place/set obj/send] {:state :place-write}
+     "an annotation is evaluated (lazily under PEP 649) and stored in __annotations__ for a module or class; for a local it is only a hint"]
+    ["type-alias" :core [lazy/thunk obj/new place/set] {:evaluation :explicit-laziness}
+     "type X = ... makes a TypeAliasType whose value is a thunk evaluated on first access"]
+    [#"for|async-for" :core [scf/iterate scf/loop] {:control #{:structured :generators} :evaluation :explicit-laziness}
+     "for calls iter() once and next() each turn, ending on StopIteration; async for awaits __anext__ (dc/suspend); the else clause runs when the loop ends without break"]
+    ["while" :core [scf/loop] {:control :structured}]
+    ["if" :core [scf/if] {:control :structured} "truth is __bool__ then __len__ of the type: ToBool"]
+    [#"with|async-with" :core [dc/try dc/finally obj/send] {:control #{:exceptions :defer} :dispatch :by-name}
+     "__enter__ then the body, then __exit__(type, value, tb) on every exit; a true result of __exit__ suppresses the exception: more than a finally"]
+    ["match" :core [scf/switch obj/is obj/send] {:control :structured}
+     "structural pattern matching: cases tried in order; a class pattern calls isinstance and reads __match_args__ and attributes, a mapping and a sequence pattern test the abstract kind"]
+    ["raise" :core [dc/throw] {:control :exceptions} "raise, raise e, raise e from c: the cause and context chain and the traceback are the unwinder's"]
+    [#"try|try-star" :core [dc/try dc/finally obj/is] {:control #{:exceptions :defer}}
+     "handlers matched by isinstance of the exception against each type in order; except* splits an ExceptionGroup and re-raises the rest"]
+    ["assert" :core [scf/if dc/throw] {:control :exceptions} "removed under -O"]
+    [#"import|import-from" :core [unit/import unit/init place/set] {:linking :executed-imports}
+     "importing runs the module's body the first time (sys.modules is the cache), through finders and loaders that are Python code; from-import reads an attribute of the module or imports a submodule; :lazy (3.15) defers it"]
+    [#"global|nonlocal" :front "scope declarations: scope.ae resolves each name to a global, a cell or a free variable before the code is made"]
+    ["expr" :core [scf/seq] "an expression for its effect; in an interactive module its value is printed"]
+    ["pass" :syntax]
+    ["break" :core [scf/break] {:control :structured}]
+    ["continue" :core [scf/continue] {:control :structured}]
+    ;; expressions
+    ["bool-op" :core [scf/if] {:control :structured :evaluation :order-specified}
+     "and and or short-circuit and yield an operand, not a bool"]
+    ["named-expr" :core [place/set] {:state :place-write} ":= binds in the enclosing function scope, past a comprehension"]
+    [#"bin-op|unary-op" :core [num/generic obj/send] {:dispatch :by-name :numerics :arbitrary-precision :typing :dynamic}
+     "an operator is a slot call on the type, with the reflected operand's slot tried on NotImplemented; int is arbitrary precision (num/big), float IEEE, a / on ints true division"]
+    ["lambda" :core [core/func obj/closure core/params] {:memory :managed}]
+    ["if-exp" :core [scf/if] {:control :structured}]
+    ["dict" :core [obj/new obj/send] {:memory :managed} "an insertion-ordered hash table; ** entries merge"]
+    ["set" :core [obj/new obj/send] {:memory :managed}]
+    ["list" :core [obj/array-new] {:memory :managed} "a growable array, mutable"]
+    ["tuple" :core [core/tuple] {:state :value} "an immutable sequence, hashable when its elements are"]
+    [#"list-comp|set-comp|dict-comp" :core [scf/scope scf/loop scf/iterate obj/new] {:control :structured}
+     "an inlined scope since PEP 709, the target variables local to the comprehension"]
+    ["generator-exp" :core [dc/suspend core/func scf/iterate] {:control :generators :evaluation :explicit-laziness}
+     "a generator over its own scope: yields lazily"]
+    ["await" :core [dc/suspend] {:control :generators}]
+    ["yield" :core [dc/suspend] {:control :generators} "yields a value and receives the sent one; throw and close resume it with an exception"]
+    ["yield-from" :core [dc/suspend scf/iterate] {:control :generators} "delegation: sends and throws pass through to the sub-iterator, its return value is the expression's"]
+    ["compare" :core [num/cmp obj/send scf/if] {:dispatch :by-name :evaluation :order-specified}
+     "a chain a < b < c evaluates b once and short-circuits; == and < are rich-comparison slots with reflection; is is obj/eq, in is __contains__ (or iteration)"]
+    ["call" :core [core/call-indirect core/params obj/send] {:dispatch :by-name :evaluation :order-specified}
+     "a call through the type's __call__; positional, keyword, *args and **kwargs bound to the callee's signature (core/params)"]
+    [#"formatted-value|interpolation" :core [obj/send str/transcode] {:dispatch :by-name} "format(value, spec) is __format__; a conversion (!r !s !a) is repr, str or ascii"]
+    [#"joined-str|template-str" :core [str/concat] {:strings :code-points}]
+    ["int" :core [num/big core/const] {:numerics :arbitrary-precision :state :value}]
+    ["float" :core [num/float core/const] {:numerics :ieee :state :value}]
+    ["imag" :core [num/complex core/const] {:numerics :complex :state :value}]
+    [#"str|bytes" :core [str/const] {:strings #{:code-points :bytes} :state :value} "str is code points (lone surrogates allowed, WTF-8 in pyi); bytes is a byte string"]
+    ["const" :core [core/const] {:state :value} "None, True, False, Ellipsis"]
+    ["str-concat" :front "adjacent string literals joined at compile time (SPEC §3.3); the printer keeps the parts"]
+    ["attribute" :core [obj/send] {:dispatch :by-name :state :place-read}
+     "type(x).__getattribute__: data descriptors on the type's MRO, then the instance dict, then non-data descriptors and class attributes, then __getattr__; functions are descriptors that bind (a method is made at the access)"]
+    ["subscript" :core [obj/send] {:dispatch :by-name :state :place-read} "__getitem__, __setitem__, __delitem__ by context; also __class_getitem__ on a class"]
+    ["starred" :core [core/varargs] "*x in a call, a display or a target"]
+    ["name" :core [place/get unit/var] {:state :place-read :linking :late-bound}
+     "a local (fast), a cell, a global, or a builtin, resolved by scope.ae; a class body's names are dict lookups (load-name)"]
+    ["slice" :core [obj/new] {:state :value}]
+    ;; auxiliary nodes
+    ["comprehension" :core [scf/loop scf/iterate] {:control :structured} "one for-clause with its ifs"]
+    ["except-handler" :core [dc/try obj/is] {:control :exceptions} "binds the exception to its name and unbinds it at the end of the handler"]
+    ["arguments" :core [core/params core/varargs] {:evaluation :strict}
+     "positional-only, normal, *args, keyword-only, **kwargs, with defaults evaluated at def time"]
+    ["arg" :core [core/params]]
+    ["keyword" :core [core/params]]
+    ["alias" :core [unit/import] {:linking :executed-imports} "a name taken from a module, optionally renamed"]
+    ["withitem" :core [obj/send] "the context manager and its optional target"]
+    ["match-case" :core [scf/switch] {:control :structured}]
+    ["match-value" :core [num/cmp obj/send] "equality against a value"]
+    ["match-singleton" :core [obj/eq] "is None, True, False"]
+    [#"match-sequence|match-mapping|match-class" :core [obj/is obj/send] {:dispatch :by-name}
+     "tests the abstract kind (collections.abc flags on the type, not isinstance of an ABC) and reads items or attributes"]
+    ["match-star" :core [place/set]]
+    ["match-as" :core [place/set scf/if] "a capture or a wildcard"]
+    ["match-or" :core [scf/if]]
+    [#"type-var|param-spec|type-var-tuple" :core [obj/new lazy/thunk] {:evaluation :explicit-laziness}
+     "PEP 695: the bound and the default are evaluated lazily"]]}
+
+  {:level :ir
+   :doc "pyi's IR operations (arbace/python/ir.ae ops; go/arbace/py/ops.ae): a stack machine over code objects, the frame machine's dispatch loop"
+   :universe {:consts "go/arbace/py/ops.ae"}
+   :entries
+   [[#"OpNop|OpPop|OpCopy|OpSwap" :syntax "stack machine plumbing: no semantics once the stack is made values (SSA)"]
+    ["numOps" :syntax "the count of operations, the table's size"]
+    ["OpConst" :core [core/const] {:state :value}]
+    [#"OpLoadFast|OpStoreFast|OpDeleteFast|OpLoadFastAndClear" :core [place/get place/set] {:state #{:place-read :place-write}}
+     "a local of the frame: a slot, unbound until assigned (UnboundLocalError)"]
+    [#"OpLoadDeref|OpStoreDeref|OpDeleteDeref|OpLoadCellAndClear|OpStoreCell" :core [place/cell place/get place/set] {:state #{:place-read :place-write}}
+     "a cell: a variable captured by a nested function (nonlocal), shared with the closure"]
+    ["OpLoadClosure" :core [obj/closure] {:memory :managed} "the cell itself, for a nested function's closure tuple"]
+    [#"OpLoadGlobal|OpStoreGlobal|OpDeleteGlobal" :core [unit/var place/get place/set] {:linking :late-bound :state #{:place-read :place-write}}
+     "a module's global dict entry, then builtins: names bound late, rebindable from anywhere"]
+    [#"OpLoadName|OpStoreName|OpDeleteName|OpLoadDictOrGlobal|OpLoadDictOrDeref|OpLoadLocals" :core [obj/send unit/var] {:linking :late-bound :dispatch :by-name}
+     "a class body's or module's namespace is a mapping (any mapping for a metaclass's __prepare__): lookups by name"]
+    ["OpLoadBuildClass" :core [core/fn-ref] "__build_class__, the builtin that runs a class body and calls the metaclass"]
+    [#"OpBinary|OpInplace|OpUnary" :core [num/generic obj/send] {:dispatch :by-name :numerics :arbitrary-precision :typing :dynamic}
+     "an operator's slot on the type, reflected fallback, NotImplemented"]
+    ["OpNot" :core [core/select] {:state :value} "not x: the truth value negated"]
+    ["OpToBool" :core [obj/send] {:dispatch :by-name} "__bool__ then __len__"]
+    ["OpCompare" :core [num/cmp obj/send] {:dispatch :by-name}]
+    ["OpIs" :core [obj/eq] {:state :value}]
+    ["OpContains" :core [obj/send] {:dispatch :by-name} "__contains__, else iteration, else __getitem__ with integers"]
+    ["OpBuildTuple" :core [core/tuple] {:state :value}]
+    [#"OpBuildList|OpBuildSet|OpBuildMap|OpBuildSlice" :core [obj/new obj/array-new] {:memory :managed}]
+    [#"OpListAppend|OpSetAdd|OpMapAdd|OpListExtend|OpSetUpdate|OpDictUpdate|OpDictMerge" :core [obj/send place/set] {:state :place-write :dispatch :by-name}
+     "a comprehension's or a display's accumulation; dict-merge rejects a duplicate keyword (TypeError)"]
+    ["OpListToTuple" :core [core/tuple] {:state :value}]
+    [#"OpUnpackSequence|OpUnpackEx" :core [scf/iterate core/tuple] {:evaluation :explicit-laziness}
+     "iterates the right side exactly, with a count check (ValueError); unpack-ex collects the rest into a list"]
+    [#"OpLoadAttr|OpStoreAttr|OpDeleteAttr" :core [obj/send] {:dispatch :by-name :state #{:place-read :place-write}}
+     "__getattribute__ with the descriptor protocol (data descriptors, instance dict, non-data descriptors, __getattr__ fallback), __setattr__ and __delattr__ likewise; no inline cache in pyi"]
+    [#"OpSubscr|OpStoreSubscr|OpDeleteSubscr" :core [obj/send] {:dispatch :by-name :state #{:place-read :place-write}}]
+    [#"OpCall|OpCallEx" :core [core/call-indirect core/params] {:dispatch :indirect :evaluation :order-specified}
+     "the callable's type's __call__ (a function, a bound method, a class: type.__call__ runs __new__ then __init__); arguments bound to the signature, keywords by name"]
+    ["OpCallIntrinsic" :core [core/call] {:dispatch :direct} "a runtime helper named in the argument (typevar, typealias, assertion-error ...)"]
+    ["OpMakeFunction" :core [core/func obj/closure] {:memory :managed} "a function object from a code constant, with defaults, annotations, the closure tuple"]
+    ["OpJump" :core [cf/br] {:control :unstructured}]
+    [#"OpJumpIfFalse|OpJumpIfTrue|OpJumpIfNone|OpJumpIfNotNone" :core [cf/cond-br] {:control :unstructured}]
+    [#"OpGetIter|OpForIter" :core [scf/iterate] {:evaluation :explicit-laziness :dispatch :by-name}
+     "iter(x), next(it); the end is StopIteration, caught and turned into the jump"]
+    [#"OpGetAiter|OpGetAnext|OpGetAwaitable|OpEndAsyncFor" :core [dc/suspend] {:control :generators}
+     "async iteration and awaiting: __aiter__, __anext__ and __await__ give an awaitable that is run by the event loop"]
+    [#"OpGetYieldFromIter|OpYieldFrom|OpYieldValue" :core [dc/suspend] {:control :generators}
+     "the generator's frame suspended; send, throw and close resume it"]
+    ["OpReturn" :core [core/return]]
+    [#"OpRaise|OpReraise" :core [dc/throw] {:control :exceptions} "attaches the traceback and the context chain"]
+    [#"OpPushExcInfo|OpPopExcept" :core [dc/try] {:control :exceptions} "the exception being handled (sys.exc_info), saved and restored"]
+    [#"OpCheckExcMatch|OpCheckEgMatch|OpPrepReraiseStar" :core [obj/is dc/try] {:control :exceptions} "isinstance against the handler's type (or tuple); except* splits an ExceptionGroup"]
+    [#"OpWithEnter|OpAsyncWithEnter|OpWithExcept" :core [obj/send dc/try dc/finally] {:control #{:exceptions :defer} :dispatch :by-name}
+     "__enter__ (__aenter__) with the bound __exit__ kept; with-except calls it with the exception, a true result suppresses it"]
+    [#"OpImportName|OpImportFrom|OpImportStar" :core [unit/import unit/init] {:linking :executed-imports}]
+    ["OpFormat" :core [obj/send str/transcode] {:dispatch :by-name} "__format__ with a conversion"]
+    [#"OpBuildString|OpBuildTemplate|OpBuildInterpolation" :core [str/concat obj/new] {:strings :code-points}]
+    [#"OpMatchClass|OpMatchMapping|OpMatchSequence|OpMatchKeys|OpGetLen|OpCopyDictWithoutKeys" :core [obj/is obj/send] {:dispatch :by-name}
+     "the pattern matcher's tests: the abstract kind by type flags, __match_args__, keys of a mapping, a length"]
+    ["OpSetupAnnotations" :core [obj/new place/set] {:state :place-write} "makes __annotations__ in a module or class namespace"]
+    ["OpPrintExpr" :core [sys/call] {:state :io} "sys.displayhook, the interactive mode's"]
+    ["OpExitInitCheck" :core [obj/is dc/throw] {:control :exceptions} "__init__ must return None (TypeError)"]]}
+
+  {:level :builtin-functions
+   :doc "the builtins module's functions: every RegisterBuiltin of go/arbace/py (the language's own, not the stdlib modules')"
+   :universe {:calls ["go/arbace/py/*.ae"] :heads [RegisterBuiltin] :arg 1 :exclude "_test\\.ae$"}
+   :entries
+   [[#"getattr|hasattr|setattr|delattr|vars|dir" :core [obj/send] {:dispatch :by-name :state #{:place-read :place-write}}
+     "the attribute protocol as functions: the same lookup as the attribute form, by a computed name; dir and vars read __dict__ and __dir__"]
+    [#"isinstance|issubclass" :core [obj/is] {:typing :dynamic :dispatch :by-name}
+     "type(cls).__instancecheck__ and __subclasscheck__ (ABCs make them open), the MRO's membership otherwise"]
+    ["callable" :core [obj/is] {:typing :dynamic} "whether the type has __call__"]
+    ["id" :core [obj/identity-hash] {:state :value} "an object's identity as an int"]
+    ["hash" :core [obj/send] {:dispatch :by-name} "__hash__"]
+    [#"iter|next" :core [scf/iterate] {:evaluation :explicit-laziness :dispatch :by-name}
+     "the iteration protocol as functions: __iter__ (or __getitem__ from 0), __next__, with a default for next"]
+    [#"aiter|anext" :core [dc/suspend] {:control :generators} "__aiter__, __anext__ giving an awaitable"]
+    [#"len|abs|divmod|pow|round|repr|ascii|format" :core [obj/send] {:dispatch :by-name :numerics :arbitrary-precision}
+     "a call of a slot on the type (__len__, __abs__, __divmod__, __pow__, __round__, __repr__, __format__): the function only checks and dispatches"]
+    ["__build_class__" :core [obj/class core/call-indirect] {:memory :managed}
+     "runs the class body as a function over a namespace made by the metaclass's __prepare__, then calls the metaclass"]
+    ["__import__" :core [unit/import unit/init] {:linking :executed-imports} "the import statement's function: sys.modules, finders and loaders, the module's body run"]
+    ["__lazy_import__" :core [unit/import lazy/thunk] {:linking :executed-imports :evaluation :explicit-laziness} "PEP 810's lazy import: a proxy that imports when first used"]
+    [#"exec|eval|compile" :core [core/eval] {:linking :run-time-code}
+     "exec and eval run source or a code object in given namespaces; compile makes the code object: the front of the crop run at run time"]
+    [#"globals|locals" :core [obj/send] {:dispatch :by-name :linking :late-bound} "the frame's namespace as a mapping: a live dict for globals, a snapshot or proxy for locals"]
+    [#"print|input|open|breakpoint" :library {:state :io} "I/O over sys.stdout, sys.stdin and the io module; breakpoint calls sys.breakpointhook"]
+    [#"min|max|sum|any|all|sorted|bin|oct|hex|chr|ord" :library "built on iteration and the numeric and string protocols: not operations"]]}
+
+  {:level :builtin-types
+   :doc "the registry's types of the language's own object model (NewBuiltinType in go/arbace/py): object and type, the data types, functions, descriptors, generators, frames, exceptions, iterators; no stdlib module's types"
+   :universe {:calls ["go/arbace/py/abstract.ae" "go/arbace/py/attr.ae" "go/arbace/py/bytearray.ae" "go/arbace/py/bytes.ae"
+                      "go/arbace/py/complex.ae" "go/arbace/py/containers.ae" "go/arbace/py/core.ae" "go/arbace/py/coro.ae"
+                      "go/arbace/py/descr.ae" "go/arbace/py/dict.ae" "go/arbace/py/exc.ae" "go/arbace/py/excgroup.ae"
+                      "go/arbace/py/float.ae" "go/arbace/py/frame.ae" "go/arbace/py/frozendict.ae" "go/arbace/py/func.ae"
+                      "go/arbace/py/gen.ae" "go/arbace/py/int.ae" "go/arbace/py/iterreduce.ae" "go/arbace/py/memoryview.ae"
+                      "go/arbace/py/namespace.ae" "go/arbace/py/range.ae" "go/arbace/py/sentinel.ae" "go/arbace/py/set.ae"
+                      "go/arbace/py/slice.ae" "go/arbace/py/str.ae" "go/arbace/py/tbobj.ae" "go/arbace/py/typing.ae"
+                      "go/arbace/py/builtins_iter.ae" "go/arbace/py/builtins_anext.ae"]
+              :heads [NewBuiltinType] :arg 1}
+   :entries
+   [["object" :core [obj/class obj/new] {:memory :managed :dispatch :by-name} "the root of every MRO: default __getattribute__, __setattr__, __eq__, __hash__, __new__, __init__"]
+    ["type" :core [obj/class obj/tag obj/send] {:dispatch :by-name :typing :dynamic}
+     "the class of classes: type(x) is the tag, type(name, bases, ns) makes a class; its __call__, __getattribute__ for classes and the C3 MRO are the object model"]
+    ["super" :core [obj/send] {:dispatch :by-name} "a proxy that looks an attribute up in the MRO past a class: cooperative multiple inheritance; zero-argument super reads the frame's __class__ cell and first argument"]
+    [#"property|classmethod|staticmethod|member_descriptor|getset_descriptor|wrapper_descriptor|method_descriptor|classmethod_descriptor|method|method-wrapper|builtin_function_or_method|function|mappingproxy"
+     :core [obj/closure obj/send] {:dispatch :by-name :memory :managed}
+     "the descriptor protocol's types: __get__, __set__, __delete__ on the attribute's class: a function's __get__ makes the bound method; property, slots (member_descriptor) and the slot wrappers are descriptors"]
+    [#"generator|coroutine|coroutine_wrapper|async_generator|async_generator_asend|async_generator_athrow|anext_awaitable"
+     :core [dc/suspend dc/prompt] {:control :generators} "a suspended frame as an object: send, throw, close, and __await__ for awaiting"]
+    [#"frame|code|cell|traceback" :core [obj/new] {:memory :managed :state :value}
+     "a frame, a code object, a closure cell, a traceback: values the interpreter shows to the program"]
+    ["BaseException" :core [obj/class dc/throw] {:control :exceptions} "the base of the raised objects: args, __traceback__, __cause__, __context__, __suppress_context__, notes"]
+    [#"BaseExceptionGroup|ExceptionGroup" :core [dc/try] {:control :exceptions} "a group of exceptions split by except*"]
+    [#".*(Error|Warning|Exit|Interrupt|Iteration|Exception)" :library {:control :exceptions} "the exception classes: ordinary subclasses, raised by the runtime and by programs"]
+    ["int" :core [num/big] {:numerics :arbitrary-precision :state :value}]
+    ["bool" :core [core/const] {:state :value} "a subclass of int with two instances"]
+    ["float" :core [num/float] {:numerics :ieee :state :value}]
+    ["complex" :core [num/complex] {:numerics :complex :state :value}]
+    [#"str|bytes|bytearray|memoryview" :core [str/const] {:strings #{:code-points :bytes} :state :value} "str is code points; bytes immutable, bytearray and memoryview over a buffer"]
+    ["tuple" :core [core/tuple] {:state :value}]
+    ["list" :core [obj/array-new] {:memory :managed}]
+    [#"dict|frozendict|set|frozenset|SimpleNamespace" :core [obj/new] {:memory :managed} "hash tables and sets; the hash and equality protocols are __hash__ and __eq__"]
+    [#"range|slice" :core [obj/new] {:state :value}]
+    [#"NoneType|NotImplementedType|ellipsis|sentinel|NoDefaultType" :core [core/const] {:state :value} "singletons"]
+    [#"module|TypeVar|TypeVarTuple|ParamSpec|ParamSpecArgs|ParamSpecKwargs|TypeAliasType|GenericAlias|Union|Template|Interpolation|_UnpackAlias|_ConstEvaluator"
+     :library "typing's runtime objects and the module type: data built by the language"]
+    [#"enumerate|zip|map|filter|reversed|callable_iterator|iterator|.*iterator|dict_keys|dict_values|dict_items|memory_iterator|FrameLocalsProxy|EncodingMap"
+     :library {:evaluation :explicit-laziness} "iterators and views: lazy objects over the iteration protocol"]]}]}

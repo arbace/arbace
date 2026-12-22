@@ -96,6 +96,9 @@ arbace_crop_paths=(
   # interpreter's Go forms (go/arbace/js, go/arbace/jsi) and the scripts' libraries; js/, test/js/ and doc/js/ are outside every key already
   arbace/repr/js.ae 'arbace/repr/js/*' arbace/js.ae 'arbace/js/*' go/arbace/js.ae 'go/arbace/js/*' go/arbace/jsi.ae 'go/arbace/jsi/*'
   'bin/lib/repr-js/*' 'bin/lib/jsi/*'
+  # the core's kernel (doc/core/SPEC.md, CR1): arbace.kernel and arbace.kernel.*, evaluated from the checkout by bin/core-kernel,
+  # no executable's until a stage embeds them
+  arbace/kernel.ae 'arbace/kernel/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone

@@ -12,6 +12,9 @@ the four new rows of §1.1's table, and the word "crop" below. The rest of the s
 CRS2, CRS3 and CRS6; nothing in it is decided. Added 2026-12-14 (the user's request): "The program as a graph: what go-whim
 measured", the last section, an input to CRS2, CRS13, CRS16, CRS20 and CRS21; nothing in it is decided either.
 
+The plan made from this survey (the user's request, 2026-12-15): doc/core/PLAN.md, its first stage CR0 (CRS22 (a)) started
+beside GG5's clean run.
+
 Base: branch `core-survey-1208` from `main` `24aeb29ac`. The work was reading and light counting (`wc -l`, `grep`):
 
 - CLAUDE.md, every crop's SPEC.md and survey (doc/go, doc/c, doc/C23-SURVEY.md, doc/cpp, doc/llvm, doc/rust, doc/scheme,
@@ -1023,8 +1026,43 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
   them, and the core's design (and the kernel-demo's c2r) borrows the shape without bending MLIR's forms toward the core.
 - **The crops:** MLIR, JavaScript and JVM class files all count as crops, even though MLIR's concepts serve the core as a first
   approximation. MLIR keeps its REAP row and its crops-score entry.
-- CRS3-CRS24 stay open, recommendations only. The refocus on the core comes after the crops and the kernel-demo, at the "great
+- CRS3-CRS24 stay open, recommendations only (but CRS22, below). The refocus on the core comes after the crops and the kernel-demo, at the "great
   milestone" (the user's sequence, §1).
+
+## Decided (the user, 2026-12-15)
+
+- **CRS22 (a):** the semantic inventory now, as data, beside GG5's clean run ("its first step is light, we could start it beside the
+  clean run"). It is CR0 of doc/core/PLAN.md, the plan made from this survey the same day. The other questions stay open; the plan
+  brings them to the user in four batches, each before the stage that needs it.
+- **D1, after CR0's report (doc/core/INVENTORY.md; the user: "The inventory is absolutely marvellous. Ask the decidables,
+  please"), every recommendation taken:**
+  - **CRS3 (b):** two memory worlds with explicit boundary operations, managed objects on Go's heap and flat memory as address
+    spaces with layout; lifetime an attribute of allocation.
+  - **CRS8 (b):** representation types checked by the core; source types carried as attributes, for printers and transpilation;
+    each crop's own checker stays the judge of its type system.
+  - **CRS9 (b):** every core operation has one defined result or traps; overflow behaviour part of the operation; the UB-licensing
+    flags checked by the evaluator's checked mode and ignored by the compiler.
+  - **CRS13 (b):** core operations carry locations and go-whim's stable ids, a pass recording the ids it supersedes back to the
+    crop's form; the crop forms stay the source of truth, and only transpiled or rewritten code prints from the core.
+  - **The kernel's two families** ("Values immutable, places explicit", 2026-12-13): value operations pure, place operations
+    effects with a declared ordering under the crop's memory model; places erased by optimisations where proved safe.
+  - **The vocabulary** (INVENTORY.md §3-§5): the 32 proposals adopted, `mach/intrinsic` and `mach/target-op` merged, `place/ref`
+    widened to the flat world; the axes' missing values added; the transcendentals a candidate of their own,
+    `num/transcendental`, their result defined by a named libm.
+- **D2, before CR2 (the user, 2026-12-15, in two dialogs), every recommendation taken:**
+  - **CRS23 (a):** the flat hub first (C, then LLVM IR, C++ and Rust on its node program), then Scheme, then Clojure and Java, then
+    OCaml, Python, Go, Wasm and Haskell, the assembly crops last.
+  - **CRS17 (c):** one evaluator built from staged definitions, each core operation defined once and generating the evaluator's
+    node and the compiler's template; checked per test against each crop's machine, which stays its crop's oracle and, once the
+    core passes its records, leaves the hot path as the reference.
+  - **CRS18 (a) now, (c) as the horizon:** one emitter, core → Go forms, gc below it, replacing the crops' emitters progressively;
+    the own native back end one more template set over the same operations.
+  - **CRS14 (c) now, (b) as the aim, with CRS15:** pairwise translators written as core passes, sharing the core's goto
+    structuring, integer semantics, layout and naming; the first pairs C → Rust (c2r, the kernel-demo's K2), then C → Go as the
+    core's own test, then Java → Go made idiomatic; idiom measured per corpus (Rust's share of `unsafe` and raw pointers, Go's
+    `gofmt` and `vet`).
+  - **K2's timing** (doc/core/PLAN.md §5): the structured flat dialect is raised right after CR2 (CR4a), and c2r is written over
+    it as core passes from its first line, beside CR3; nothing of c2r is written over C forms to be ported later.
 
 ## Futamura's lessons for the core (the user's request, 2026-12-12)
 
