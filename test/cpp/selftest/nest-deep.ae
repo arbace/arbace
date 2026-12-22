@@ -1,0 +1,35 @@
+;; queue 855 (test/cpp/selftest/nest-deep.sh, the default bound): rtcheck's deep-shapes' slow paths, nested classes,
+;; function-pointer parameter lists, template argument lists and if-statements, 1,990 levels deep (660 classes, in 1,330 namespaces;
+;; 995 function pointers, two levels each) read and converted (read-cpp-native: no
+;; refusal, no throwable) and printed (print-cpp), and 2,010 deep refused by name (:nest-limit); NEST_DEEP_ONLY names some of the
+;; paths. Prints a line a case with its time; exits 1 when one does not behave. Read with the Clojure reader.
+(ns cpp-selftest-nest-deep
+  (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.parse :as ps] [arbace.repr.cpp.rtcheck :as rt] [arbace.string :as str]))
+(let [[w] *command-line-args*
+      bad (atom 0)
+      ok (fn [good what detail] (println (str (if good "ok   " "BAD  ") what (when-not good (str ": " detail)))) (flush) (when-not good (swap! bad inc)))
+      rd (fn [^String nm ^String text]
+           (spit (str w "/" nm) text)
+           ;; on a thread of its own, as the round trip's reads (each starts at the evaluator's depth 0)
+           (let [fu (future (try (rc/read-cpp-native (str w "/" nm) nm "c++17" [])
+                                 (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))})))
+                 r (deref fu 1800000 ::late)]
+             (if (= r ::late) (do (future-cancel fu) {:thrown "not done in 1,800 s"}) r)))
+      show (fn [r] (pr-str (select-keys r [:refused :message :thrown])))]
+  (ok (= 2000 ps/*max-nest*) "the bound is the default 2,000" ps/*max-nest*)
+  ;; NEST_DEEP_ONLY: the paths named (comma-separated), else all four
+  (doseq [[what f] (sort (second (rt/deep-shapes)))
+          :when (let [o (System/getenv "NEST_DEEP_ONLY")] (or (empty? o) (some #{what} (str/split o #","))))]
+    (let [nm (str/replace what " " "-")
+          t0 (System/nanoTime)
+          r (rd (str nm "-1990.cpp") (f 1990))
+          t1 (System/nanoTime)
+          r1 (rd (str nm "-2010.cpp") (f 2010))
+          t2 (System/nanoTime)]
+      (ok (and (:forms r) (not (:refused r)) (not (:thrown r))) (format "%s: 1,990 deep read and converted (%.1f s)" what (/ (- t1 t0) 1e9)) (show r))
+      (when (:forms r)
+        (let [p (deref (future (try (rc/print-cpp (:file-form r) (:forms r)) nil (catch Throwable t (str (.getName (class t)) ": " (.getMessage t))))))]
+          (ok (nil? p) (str what ": 1,990 deep printed") p)))
+      (ok (= :nest-limit (:refused r1)) (format "%s: 2,010 deep refused by name (%.1f s)" what (/ (- t2 t1) 1e9)) (show r1))))
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))
