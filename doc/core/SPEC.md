@@ -12938,7 +12938,8 @@ arbace.math runs on the evaluator over jrt's machine with the same verdicts. Wha
   - `dc.prompt {:tag "jvm"}` with its handler region and `dc.abort {:tag "jvm"}` carrying a throwable (CR9-7, CR9-15): the
     prompt is the runtime's try, any throwable of the region (a runtime exception, a member's, an abort) caught and its handler
     run at the prompt, after the region's frames are gone, so a throw in it goes further out; `dc.wind` (`:reenter false`) a
-    try-finally. An abort of a value that is no throwable raises jrt's ClassCastException, as compiled code's cast.
+    try-finally. A `scf.continue` out of its body gives its values, computed at the continue, to the loop's arguments after the after
+    region has run, which reads the turn's own. An abort of a value that is no throwable raises jrt's ClassCastException, as compiled code's cast.
   - `obj.closure {:clauses :class :self}` (CR9-9): an `IFn` of the runtime (a variadic fn of the evaluator), the clause chosen
     by the arguments' count (a fixed arity before the variadic one; a rest parameter a seq or nil, an infinite one not
     realized); a wrong count raises ArityException naming the fn by its `:class` demunged, as compiled code's.
