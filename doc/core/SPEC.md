@@ -17724,6 +17724,28 @@ because this worktree has the testsuite's tree), refused cover:nocore on both si
 c_hash, bin/lib/hsi/check does), so `--c c.nodes` names no file; untouched here, a finding for its own slice. run-judging-test: 68
 ok.
 
+**Fixed (review)** (the non-author review of 09d3f7c78, 2026-12-22, each failing first at the commit before it):
+- **F1, no testsuite program's C built by haskell-run.** Merge dbc67951f wrote `[ "$(cat c.ok)" != "${c_hash:-}" ]` into
+  hsi_run_native (its parent 71aaeab67 had `[ ! -f c.ok ]`), and only bin/lib/hsi/check set c_hash: haskell-run's empty c_hash
+  equalled the missing c.ok (hs_prep removes the program's directory), no C node program was made, and ffi014 and conc040 failed
+  on both sides (`c.nodes: no such file`). bin/lib/hsi/plan.bash's `hsi_c_hash` is check's expression byte for byte (check's
+  c.ok unchanged); check and hs_env set c_hash from it, and hsi_run_native builds whenever c_hash is empty. Control: the sample's
+  two testsuite programs, refused cover:nocore at 09d3f7c78 (rc 1), now equal (100 and 119 closures on the core).
+- **L1, the control's reference engaged.** index-register also reads `0x1fz` by `CORE_HASKELL_REGISTER=sscanf` and requires
+  status 0 and `m:A f 0x1f f /u/a.core`; a mutant whose sscanf branch calls parseIndex passed the control before, now FAIL (the
+  reference not engaged: status 125).
+- **O2, the `\\` operators' keys in Go's quoted spelling.** hs_units and hs_libidx copied hsi aot's `hs.AOTRegister(%q, ...)`
+  keys with sed, so the 8 closures of `\\` (Data.OldList; Data.Set, Map, IntSet and IntMap.Internal, IntMap's `\\1` and
+  `\\_$spoly_go`, `\\_$spoly_go1`) were indexed as `.../\\\\` where hsi's aotKey asks for `.../\\`: never served. `hs_aot_fn`
+  unquotes `\\` and `\"` (as hs_cix does names) and leaves out, by name, a key with any other escape; the libraries' index's key
+  prefix is `libidx-4` (the index made again once: its text differs from libidx-3's in exactly those 8 lines). Controls:
+  run-judging-test's **hs-aot-fn** (no hs_aot_fn before: FAIL; a mutant without the unescape: FAIL) and index-register's check
+  that Data.OldList's `\\` is registered as hsi spells it (FAIL on the index made before, ok on the same index unquoted). No
+  sample program enters a `\\` operator, so no run shows it served.
+- **The nit**: the table's columns each from one run (the parse's row of 710c62691 was another run's).
+- After: haskell-run-sample at 36e9daa68 (11:44:51-11:52:23 UTC): 11 programs equal (ffi014 and conc040 among them), 0
+  fallbacks, 26 controls, 0 failed, Nfib 0.89x, rc 0; run-judging-test 69 ok, rc 0.
+
 ### 27.23 Decisions H42's follow-up adds (CR11-H43), not taken: what is built carries the recommended option
 
 **DECISION CR11-H43: the index's registration.**
