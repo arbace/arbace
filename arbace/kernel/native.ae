@@ -20,7 +20,7 @@
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
                          [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid]
                          [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew]
-                         [--ldext-nan-quiet] [--ldext-special-sign]
+                         [--ldext-nan-quiet] [--ldext-special-sign] [--store-cut PART]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -77,6 +77,8 @@
                           set, --ldcvt-special-sign its zeros', infinities' and NaNs' sign dropped, --ldext-sub-skew a
                           subnormal double to a long double one binade high, --ldext-nan-quiet no FE_INVALID for a
                           signaling NaN there, --ldext-special-sign its zeros', infinities' and NaNs' sign dropped;
+                          --store-cut PART (emitter, flags or context) that part left out of the keys of ARBACE_NATIVE_STORE's
+                          functions (CR12-P76's: ARBACE_NATIVE_STORE_CHECK=1 must refuse a stale one, native-entry's);
                           --alias-name a natively called frame's index after a call always its function's own, not the
                           alias's it was called by (CR12-P52, native-entry's);
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
@@ -100,6 +102,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
+            [arbace.kernel.native.store :as store]
             [arbace.string :as str])
   (:import (java.util IdentityHashMap)))
 
@@ -1173,6 +1176,8 @@
 
 (def ^:dynamic *fn-opts* nil) ; nil, or IdentityHashMap core.code form -> its operations' op-opts (k/*op-opts*), kept between passes
 
+(def ^:dynamic *store-cut* nil) ; a part of the store's keys left out (emit --store-cut PART, the controls of CR12-P76)
+
 (defn- on-fn
   "(f), with the options of the function x's operations made once (k/*op-opts*). One thread at a time has a function."
   [x f]
@@ -1288,6 +1293,30 @@
             {:text (str "refused " fid " " fname " " (str/replace why #"\n" " ") "\n") :refused-by o :rows [[fid fname "refused" why]]})
           (throw e))))))
 
+(def ^:private context-vars
+  "The dynamic vars the store's keys hold by the function (context-of), not as flags: what the unit's passes decided, and the ISA's
+  table, whose name and sources the key has."
+  '#{*isa* *fn-opts* *callees* *wrets* *fnrefs* *aliased* *store-cut*})
+
+(defn- context-of
+  "What the emission of the function x reads of its unit beside its form, by index: of itself, of each function it calls, and when it
+  calls through a pointer of every function the unit takes the address of."
+  [x fid fname]
+  (let [ops (walk-ops (:regions (k/op-opts x)))
+        of (fn [f] [f (get *callees* f) (get *wrets* f)])
+        calls (sort (distinct (for [o ops :when (= 'core.call (k/op-name o)) :let [f (:fn (:attrs (k/op-opts o)))] :when (number? f)] (lng f))))]
+    [fid fname (contains? *aliased* fid) (of fid) (mapv of calls)
+     (when (some (fn [o] (= 'core.call-indirect (k/op-name o))) ops) (mapv of (sort *fnrefs*)))]))
+
+(defn- store-here
+  "The store the environment names (CR12-P76), or nil."
+  []
+  (when-let [st (store/open (:name *isa*) ['arbace.kernel.native (symbol (str "arbace.kernel.native." (:name *isa*)))] context-vars
+                            ((get *isa* :data (constantly []))) *store-cut*)]
+    (when-not (and (identical? flat/*bodies* flat/bodies) (identical? flat/*body-macros* flat/body-macros))
+      (throw (ex-info "ARBACE_NATIVE_STORE: the bodies are a control's, not the table's: no store" {})))
+    st))
+
 (defn emit-unit
   "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]. Its
   functions are emitted side by side (each-fn), the text theirs in the unit's order whatever the number of threads."
@@ -1304,12 +1333,17 @@
             refs-of (fn [x] (vec (for [o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))] (lng (:fn (:attrs (k/op-opts o)))))))
             fnrefs (-> #{} (into (mapcat refs-of) (remove (fn [x] (= 'core.code (k/op-name x))) forms))
                        (into cat (each-fn refs-of (constantly 0) cs)))
-            fs (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
-                         *fnrefs* fnrefs]
-                 (each-fn (fn [x] (let [fid (lng (:fn (:attrs (k/op-opts x))))] (emit-fn x fid (str (get names fid fid)))))
-                          ;; its operations, which the passes before have asked for
-                          (fn [x] (.size ^IdentityHashMap (.get by-fn x)))
-                          cs))
+            [st fs] (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
+                              *fnrefs* fnrefs]
+                      ;; opened inside every binding of the unit's, so that a var bound here is a flag of the keys if not context-vars'
+                      (let [st (store-here)]
+                        [st (each-fn (fn [x] (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
+                                               (if st
+                                                 (store/through st x (context-of x fid fname) #(emit-fn x fid fname))
+                                                 (emit-fn x fid fname))))
+                                     ;; its operations, which the passes before have asked for
+                                     (fn [x] (.size ^IdentityHashMap (.get by-fn x)))
+                                     cs)]))
             native (remove :refused-by fs) steps (mapcat :steps native)
             sb (StringBuilder. (str (isa :header) "\n"))]
         ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
@@ -1320,13 +1354,15 @@
          {:accepted (count native) :refused (- (count fs) (count native)) :by-op (frequencies (keep :refused-by fs))
           :rows (into [] (mapcat :rows) fs) :words (reduce + 0 (map :words native))
           :steps (count steps) :steps-by-op (frequencies (map (fn [why] (first (str/split why #"[ :]" 2))) steps))
-          :cuts (reduce + 0 (map (comp count :cuts) native))}]))))
+          :cuts (reduce + 0 (map (comp count :cuts) native))
+          :store (when st (store/report st))}]))))
 
-(defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts]}]
+(defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts store]}]
   (str accepted " units native (" words " " (isa :unit) "), " refused " refused"
        (when (seq by-op) (str "; refused by operation: " (str/join ", " (for [[o n] (sort-by (comp - val) by-op)] (str o " " n)))))
        (when (pos? steps) (str "; " steps " operations their steps: " (str/join ", " (for [[o n] (sort-by (comp - val) steps-by-op)] (str o " " n)))))
-       (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))))
+       (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))
+       (when store (str "; " store))))
 
 (defn- reading "The unit's file read by a thread of its own: a delay." [unit] (k/in-thread #(k/read-unit (slurp unit))))
 
@@ -1334,8 +1370,8 @@
   "The unit's file, its reading begun (reading), emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its
   stats."
   [unit image without]
-  ;; the ISA's encoder's table, read beside the unit
-  (when-let [w (get *isa* :warm)] (k/in-thread w))
+  ;; the ISA's encoder's table, read beside the unit (with a store, when a function needs it)
+  (when-let [w (when-not (System/getenv "ARBACE_NATIVE_STORE") (get *isa* :warm))] (k/in-thread w))
   (let [u @unit]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
     (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
@@ -1380,6 +1416,7 @@
                                                         "--ldcvt-nan-raw" :ldcvt-nan-raw "--ldcvt-special-sign" :ldcvt-special-sign
                                                         "--ldext-sub-skew" :ldext-sub-skew "--ldext-nan-quiet" :ldext-nan-quiet
                                                         "--ldext-special-sign" :ldext-special-sign} more))
+                              *store-cut* (opt more "--store-cut")
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1424,5 +1461,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--store-cut PART] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))

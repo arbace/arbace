@@ -165,7 +165,7 @@
 #                                         idiom per corpus; test/core/kernel/c2r-results-ARCH.edn (--record); the corpus driver
 #                                         (bin/lib/core/corpus-driver: shards, rows, --resume, crash isolation) cgo's. --jobs
 #                                         (default 2): the raiser's threads and the runs; C2R_SHARD (default 20), GOMEMLIMIT
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -187,6 +187,7 @@
 #                                         area made as before, --native-wlheap off, arm64's);
 #                                         native-entry and native-map (first entries and the
 #                                         memory windows, §25: --only entry runs their rows alone); the
+#                                         emission's store (§28.4: --only store runs its rows alone); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -1083,6 +1084,49 @@ nat_entry_rows() {
   done
 }
 
+# nat_store_rows DIR NW ISA: the emission's store of functions (CR12-P76, doc/core/BACKEND-PILOT.md §28.4; native-sample --only store
+# runs these alone), over native-entry.core. `store`: cold and warm the storeless image, every function kept the second time; `store
+# edited`: a callee's frame grown, the storeless image of the edited unit, only the functions that read it emitted; `store broken`: a
+# file cut short, counted and emitted again. The controls: a part of the key left out (--store-cut), an entry gone stale by that
+# part must be refused by the check that emits each kept function again (ARBACE_NATIVE_STORE_CHECK=1): context (the edited
+# unit), flags (--no-regs), emitter (the context's word of a call's function moved in native.ae).
+nat_store_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-entry.core r why part ed=$2/store-edited.core
+  nat_store_n=0 nat_store_bad=0
+  nat_store_say() { nat_store_n=$((nat_store_n + 1)); if [ -z "$why" ]; then echo "   ok   $1"; else echo "   FAIL ${1%%:*}: ${why#; }" | cut -c1-600; nat_store_bad=$((nat_store_bad + 1)); fi; }
+  # STORE CORE OUT FLAG...: emitted through the store, its summary's store part or its error
+  nat_store_emit() {
+    local s=$1 c=$2 o=$3; shift 3
+    ARBACE_NATIVE_STORE=$nw/$s arbace_tool -m arbace.kernel.native emit "$c" "$nw/$o" --isa $isa "$@" 2>&1 | grep -o 'store: [^;]*\|the store.s .*' | head -1
+  }
+  sed 's/^\(\] :attrs {:fn 1 :frame \)0 /\164 /' "$core" > "$ed"
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/store-0.img" --isa $isa > /dev/null && arbace_tool -m arbace.kernel.native emit "$ed" "$nw/store-e0.img" --isa $isa > /dev/null || return 1
+  why=; cmp -s "$core" "$ed" && why="the edited unit is the unit"
+  r="$(nat_store_emit store "$core" store-1.img)|$(nat_store_emit store "$core" store-2.img)"
+  [ "$r" = "store: 0 kept, 23 emitted|store: 23 kept, 0 emitted" ] || why="$why; $r"
+  cmp -s "$nw/store-0.img" "$nw/store-1.img" && cmp -s "$nw/store-0.img" "$nw/store-2.img" && cmp -s "$nw/store-0.img.tsv" "$nw/store-2.img.tsv" || why="$why; not the storeless image"
+  nat_store_say "store: native-entry cold and warm the storeless image: ${r/|/, then }"
+  r=$(ARBACE_NATIVE_STORE_CHECK=1 nat_store_emit store "$ed" store-e.img); why=
+  cmp -s "$nw/store-e0.img" "$nw/store-e.img" || why="$why; not the storeless image of the edited unit"
+  [[ "$r" =~ ^store:\ ([0-9]+)\ kept\ .*,\ ([0-9]+)\ emitted$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -gt 1 ] || why="$why; $r"
+  nat_store_say "store edited: a callee's frame grown: $r"
+  part=$(find "$nw/store" -type f | LC_ALL=C sort | head -1); head -c 200 "$part" > "$part.cut" && mv "$part.cut" "$part"; why=
+  r="$(nat_store_emit store "$core" store-3.img)|$(nat_store_emit store "$ed" store-4.img)"
+  [[ "$r" = *"1 of them broken files"* ]] && cmp -s "$nw/store-0.img" "$nw/store-3.img" && cmp -s "$nw/store-e0.img" "$nw/store-4.img" || why="$r, or not the storeless images"
+  nat_store_say "store broken: a file cut short emitted again: ${r/|/, then }"
+  mkdir -p "$nw/store-mut/arbace/kernel"; sed 's/^(def env-cur-fn 19)$/(def env-cur-fn 18)/' "$root/arbace/kernel/native.ae" > "$nw/store-mut/arbace/kernel/native.ae"
+  for part in context flags emitter; do
+    nat_store_emit "store-$part" "$core" store-c.img --store-cut $part > /dev/null
+    case $part in
+      context) r=$(ARBACE_NATIVE_STORE_CHECK=1 nat_store_emit "store-$part" "$ed" store-c.img --store-cut $part) ;;
+      flags) r=$(ARBACE_NATIVE_STORE_CHECK=1 nat_store_emit "store-$part" "$core" store-c.img --store-cut $part --no-regs) ;;
+      emitter) r=$(ARBACE_NATIVE_STORE_CHECK=1 ARBACE_NATIVE_STORE=$nw/store-$part ARBACE_PATH=$nw/store-mut:$root "$(arbace_host_exe)" -m arbace.kernel.native emit "$core" "$nw/store-c.img" --isa $isa --store-cut $part 2>&1 | grep -o 'store: [^;]*\|the store.s .*' | head -1) ;;
+    esac
+    why=; [[ "$r" = "the store's "*" is not the function's emission"* ]] || why="a stale function taken: $r"
+    nat_store_say "control store-cut $part: a stale function refused: $(cut -c1-24 <<< "$r")...${r##*emission}"
+  done
+}
+
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
 # sample with each trap's argument and both benchmarks), the trap runs' trap function native; the controls: num.int out of the
 # template set (its units refused by name, the run the evaluator's), a word changed (the decoder refuses its function, the run
@@ -1093,14 +1137,18 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) shift; run_native_decode "$isa" "$@"; return ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || { echo "core-kernel native-sample: --only entry" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || { echo "core-kernel native-sample: --only entry|store" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store]" >&2; return 2 ;;
     esac
   done
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad
+  if [ "$only" = store ]; then
+    nat_store_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the store alone: $nat_store_n judged, $nat_store_bad failed"; [ $nat_store_bad = 0 ]; return
+  fi
   if [ -n "$only" ]; then
     nat_entry_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, first entries alone: $nat_entry_n judged, $nat_entry_bad failed"; [ $nat_entry_bad = 0 ]; return
@@ -1742,6 +1790,9 @@ EOF8
   # first entries (CR12-P44 (c), §25)
   nat_entry_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_entry_n)); bad=$((bad + nat_entry_bad))
+  # the emission's store (CR12-P76, §28.4)
+  nat_store_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_store_n)); bad=$((bad + nat_store_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
