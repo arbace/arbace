@@ -264,6 +264,286 @@ the recoveries after the first error; `recover_fn_ptr_with_generics`'s finer cas
 (the message is the same in every branch, they decide only whether the error is returned or emitted, which
 matters inside a speculative parse); `recover_raw_ref_call_args`; the text-direction lints (warnings).
 
+## What the dump costs (queue 861, after-tag 185, 2026-12-20)
+
+Until 861 the dump verb needed about 10 KB of memory a token: stdarch's arm_shared/neon/generated.rs (557,487 tokens)
+took 6.58 GB, and 36,000 small functions (648,001 tokens, 1.67 MB) ran out of memory under `ulimit -v` 8 GiB.
+
+**Where it went.** The base's dump by stage, evaluated on stage 0 (arm64): the live heap each stage adds (after a
+collection, everything before it still held) and the process's peak RSS in the stage. The namespaces themselves hold
+about 455 MB. The files are the first items of neon/generated.rs, and the first of the small functions.
+
+| file | tokens | tokens, live | tree, live | facts, live | `out`'s forms, live | text, live | peak in `out` | peak in the text |
+|---|---|---|---|---|---|---|---|---|
+| neon | 24,963 | 18 MB | 11 MB | 0 | 61 MB | 6 MB | 740 MB | 917 MB |
+| neon | 49,923 | 43 MB | 49 MB | 0 | 141 MB | 11 MB | 929 MB | 1,347 MB |
+| neon | 99,868 | 142 MB | 67 MB | 36 MB | 348 MB | 23 MB | 1,373 MB | 2,142 MB |
+| neon | 199,888 | 184 MB | 221 MB | 53 MB | 720 MB | 46 MB | 2,155 MB | 3,233 MB |
+| functions | 24,985 | 21 MB | 53 MB | 0 | 37 MB | 5 MB | 821 MB | 898 MB |
+| functions | 49,987 | 49 MB | 147 MB | 0 | 133 MB | 9 MB | 1,142 MB | 1,344 MB |
+| functions | 99,991 | 147 MB | 223 MB | 0 | 266 MB | 19 MB | 1,517 MB | 2,092 MB |
+| functions | 199,999 | 179 MB | 491 MB | 0 | 650 MB | 38 MB | 2,470 MB | 3,327 MB |
+
+At 200,000 tokens that is about 1 KB a token for the tokens, 1.2 to 2.6 KB for the parsed tree, and 3.4 to 3.8 KB for the
+same tree as forms. Printing the forms and joining them allocates about 1.5 GB more at the peak, while all of that is held.
+
+**Now** (`arbace.repr.rust.native/dump-file`) neither the forms nor the text is made, and the tree is never held whole:
+- `write-out` writes a value of the parser as `pr-str` of `out`'s form would be, straight to the file.
+- `parse-file` takes a sink, which gets the crate's attributes and then each top-level item as it is parsed. The verb
+  walks the item for its facts, writes it and drops it. The Crate's `:items` are then `[]`.
+- The facts (`rsdump/mac-exprs`, `rsdump/meta`) come after the tree in the dump, so they are written to two files beside
+  it and appended at the end.
+- The dump has its own name only when it is whole: it is written as `FILE.edn.PID-N.part` (the process, its count of such
+  files), the facts as `.PID-N.mac-exprs` and `.PID-N.meta`, and renamed at its end. So jobs dumping one file at once do not
+  meet, and a write that fails leaves the earlier dump as it was. A job deletes its own files, also when it fails. What a
+  killed job left is deleted by the next one that writes into that directory: every such file whose process is no longer alive
+  (`sweep!`). The round trip's own directories are made anew each run.
+- The facts parse macro arguments as expressions, and most such errors mean only "not expressions". The walk now runs
+  inside the file's parse, so it runs with the file's error lists unbound (`*errs*`, `*stash*`, `*late*`).
+- The re-parse budget's sum runs across the items as before. A refusal met at an early item waits for the parse's end,
+  since a parse error anywhere in the file comes first.
+- `dump-forms` still gives the forms, for `native-check`, `native-errors` and the tests. Those still cost what the
+  table says.
+
+| file | before | now |
+|---|---|---|
+| neon/generated.rs, 557,487 tokens, a dump of 67 MB | 6.58 GB, 39 s | 1.56 GB, 26 s |
+| 36,000 functions, 648,001 tokens, 65 MB | out of memory | 1.56 GB, 43 s |
+| its first 11,111 functions, 199,999 tokens | 2.98 GB, 18 s | 1.08 GB, 15 s |
+
+The dumps are the base's byte for byte where the base makes one: these, and by SHA-256 the essential round trip's 8
+files and 200 drawn at random from rust-src and rustc's sources, also with `--full`. What is left is the tokens, about 1 KB each, held to
+the end because the parser looks ahead in them, and the collector's headroom over what is live (`GOGC` 200). These are peak
+RSS: under `ulimit -v`, which counts the address space stage 0 reserves, neon/generated.rs needs 3.5 GiB.
+
+**Not bounded:** one top-level item is still held whole as a tree, so a file that is a single module gains only the
+forms and the text: 199,999 tokens of functions inside one `mod a { }` take 2.12 GB.
+
+**The trees verb** without `--depths` (`native-check --trees`) writes an indentation quadratic in the nesting. It made
+that text in memory and ran out at 5.5 GB on `m!(` nested 9,990 deep. `write-file-trees` writes it as it is made: 1.35 GB
+of text (1,350,334,401 bytes) at a peak of 1.03 GB RSS, in 3 s to a digest. Its hash is that of the `--depths` text (2 MB)
+with each number replaced by as many blanks, and the trees of the same 208 files, in both formats, are the base's.
+
+**A verb that dies** (861's review, F1). The trees verb opened `FILE.tree` and `FILE.lines` before it read, so one that ran
+out of memory left both empty. The round trip ignores the verb's exit code (xargs gives 123 for a rejected file and for a
+death alike), and its judge took two empty trees for equal. Both ends hold now:
+- `trees-file` writes the two texts under other names, as the dump's, and renames them when both are whole, the tree last. A
+  dead verb leaves no tree, which the judge reports as `:no-original` or `:not-printed`.
+- `compare-file` refuses an empty tree, and empty or missing lines, on either side, the other's included, as
+  `:original-empty` or `:printed-empty`. `compare-crate` (the interface level) refuses an empty JSON the same way.
+
+**The checks** (test/rust/dump_memory_test.ae, run by bounds-test.bash):
+- the verb's file is `dump-forms`' forms printed, on texts of every kind, with the tokens, as an expression file, rejected
+  and deep, with macro arguments that are not expressions, and nothing else is left beside it;
+- the budget's refusal runs across the items and gives way to a later parse error;
+- the sink's items are not kept;
+- the trees' texts are the expected ones, in both formats;
+- under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions, the dump of one macro call of 150,000 tokens and the
+  indented trees of `m!(` 3,000 deep are written. The controls, the same made whole as before 861, run out of memory;
+- four jobs dump one file at once, and a dead process's files are removed where a living one's are kept;
+- the judges refuse what a dead verb leaves;
+- under a file-size limit the dump's file, one of its side files and the tree's text are each refused: the verb fails, the
+  earlier output stays, nothing is left beside it.
+
+## The nesting bound (queue 845, after-tag 72, 2026-12-20)
+
+rustc's parser has no depth bound: it grows its stack (`ensure_sufficient_stack`). Before 845 the native reader had none either.
+- `stk/ensure-sufficient-stack` (RUST-NOTES.md, RCD1) moves a deep recursion onto a new thread at each red zone, so nothing
+  stopped a deep text.
+- 20,000 nested parentheses read in 1.5 s. 1,000,000 ran out of memory: Go's "fatal error: out of memory", rc 2, after 26 s
+  under 8 GiB.
+- The tree texts were worse. 20,000 parentheses in rsdump's format (indentation quadratic in the depth) ran out of memory
+  at a 2.4 GB string; 829's survey measured over 240 s.
+
+**The bound is now explicit** (built as recommended, not ruled):
+- **The parser** counts its levels in `P`'s field `lv`. Snapshots never restore it: `restore!` copies `n` and `o` only.
+  - `deep` wraps every recursion of the parser. It adds a level (`nest!`), runs the body under
+    `stk/ensure-sufficient-stack`, and gives the level back in a `finally`, however the body ends.
+  - One past `arbace.repr.rust.stack/*max-nest*`, the parse is refused by name: `the parse nests beyond MAX-NEST (10000)`.
+    The refusal is an ex-info with `:rust-nest` and the `:diag` the native reader reports (`rsdump/error`). It is not a
+    parse error a snapshot could cancel: `attempt` and `on-err` catch only `perr`.
+- **The lexer** refuses one open delimiter more than the bound, in `token-trees` and in `tree-error` (its error path,
+  which lexes the file again and recurses on each open delimiter): `the delimiters nest beyond MAX-NEST (10000)`, a
+  lexer's error with `:diag`. Because the whole file is lexed before the parse, a text that nests delimiters past the
+  bound is refused before the parser runs.
+- **`REPR_RUST_MAX_NEST`** names another bound. Its value must be decimal digits naming 1 to 2^63-1; any other value
+  (`abc`, empty, `1e3`, `" 1000"`, 20 digits, 0, -5) is refused by name when `arbace.repr.rust.stack` loads:
+  `repr/rust: REPR_RUST_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not "abc"`. This is the form
+  of repr/llvm's `REPR_LLVM_MAX_NEST` (queue 842).
+
+**What is counted.** A call graph of the parser's top-level functions (parse.ae, parse/expr.ae, parse/pat.ae and
+parse/item.ae as one namespace) was scanned for cycles. Every cycle passes one of these thirteen:
+- **The seven rustc wraps** (where RCD1 put the red zone): `parse-expr-assoc-after-attrs`, `parse-expr-prefix`,
+  `parse-expr-else`'s `if`, `parse-block-common`, `parse-pat-with-range-pat`, `parse-ty-common` and `parse-item-common`.
+- **Six more**, so that no cycle avoids a count:
+  - `parse-expr-res`: an attribute's value, `#[a = #[a = ...] 1] 1`, recurses through `parse-outer-attrs`, `parse-attr-args`
+    and `parse-expr`;
+  - `parse-stmt-without-recovery`: a const generic argument's block, `a::<{ a::<{ ... }> }>`, and `.match` arms;
+  - `parse-angle-args`: generic arguments;
+  - `parse-use-tree`: `use a::{a::{...}}`;
+  - `parse-generic-params`: `for<...>` binders inside generic parameters;
+  - `parse-trait-bound` (845's fix round), for uniformity: the call graph's cycle through `parse-remaining-bounds`
+    (`dyn (A + dyn (A + ...))`) is reached by no text. From edition 2018 the first nested `dyn` stops the parse
+    ("invalid `dyn` keyword"). In edition 2015 `dyn(...)` is a path's parenthesized arguments, counted in
+    `parse-ty-common`: 12 deep is refused under a bound of 50 with this count or without it.
+- **The self-references left are bounded otherwise:** `diag` (arities), `pat-range-end-start?` (two tokens of lookahead at
+  most), `parse-item-kind` (one retry).
+- **The walks over a parsed tree** run under `stk/ensure-sufficient-stack` now, their depth that of the tree, so within the
+  bound: `could-be-never-pattern?`, `cond-check`, `make-all-value-bindings-mutable` and `maybe-recover-from-bad-qpath`'s
+  `to-ty?`. Before 845, 9,990 nested `&` patterns overflowed the evaluator in `could-be-never-pattern?`'s walk, at the base
+  too.
+- **Two recursions outside the parser** run under it too (845's fix round): the lexer's error path (`tree-error`'s
+  `open-delim` and `trees`, one level an open delimiter) and the native reader's meta-item parse (`meta-item-from-tokens`
+  with `meta-list`, one level a nested list, `#[a(a(...))]`). Before, 5,000 unclosed `(` and a meta item 5,000 deep gave
+  "native reader failed: java.lang.StackOverflowError" instead of rustc's error or a read, at the base too.
+- **The levels at nesting n:** parentheses 3n + 6, unary operators n + 6, an else-if chain n + 8, blocks 4n - 2, closures
+  3n + 6, an attribute's value n + 6, patterns n + 4, generic types 2n + 2, references, function pointer types and use trees
+  n + 2, modules n + 1.
+
+**The value, 10,000.** The deepest real inputs, measured with the parser's own count (`nest!` instrumented) over 5,903 files:
+- rust-src's library/ (2,976 files, the round trip's rustc-1.99.1 corpus and the rest of library/), hashbrown 0.17.1 and libc
+  0.2.189 of the crate set, test/rust/ (rust-front's programs and samples), and the K2 line's Rust printed by c2r
+  (.tmp/r9, .tmp/core-kernel, .tmp/831b; 2,300 files). The deepest are 272 levels (c2r's p749.rs, p750.rs and p907.rs, 68
+  delimiters) and 98 in library/ (vendor/wasip2's proxy.rs).
+- rustc's UI suite (not on the host): its three deep files, fetched by hand from rust-lang/rust at commit 58cf8f9c3 for the
+  count only, not from the pinned UI tarball. expr/if/expr-stack-overflow.rs nests 5,213 levels, associated-consts/issue-93775.rs 2,002, and
+  parser/survive-peano-lesson-queue.rs 6,016 levels and 2,005 delimiters. All three round trip today (RCD1, 2026-11-22).
+- **These floors are unverified** until they are measured from the pinned UI tarball. Taking them as they stand, the bound
+  must be above 6,016. 10,000 (repr/scheme's bound, queue 829) is 1.66 times the peano file and 37 times
+  anything outside that suite's three stack tests. The alternative, 100,000 (the Lisp readers'), would admit 20,000
+  nested parentheses.
+
+**`ensure-sufficient-stack` stays.** 10,000 levels are more evaluated calls than the evaluator's `MAX_DEPTH` (about
+10,000) at any slope, so the red zone is still needed below the bound. Each counted site runs under it, the five new ones
+included.
+
+**The read path past the parser (queue 851).** Before 851 the converter (`arbace.repr.rust`'s read-dump) and the walks
+after it overflowed the evaluator on trees the parser accepts, each reported as the file's error
+(`java.lang.StackOverflowError`), the process alive: 3,330 parentheses (`print-expr` through `implicit-parens`, which prints
+the file), 9,990 unary operators, method calls, index or try expressions and casts (`exterior-struct-lit?`,
+`leading-labeled-loop?`), 9,990 use trees (`use-tree`), and 9,990 `&`, tuple and slice patterns, generic, reference, array,
+tuple and function pointer types, and modules (`write-form`, the forms' text); a binary chain of 9,990 operands read in
+205 s (quadratic: the chain's re-splice, the printer's leftmost-operand walks) and 9,990 function pointer types in 146 s
+(`src-text` cut each span from the whole file's code points). Each recursion of the converter, the printer, the forms'
+writer and reader check (`write-form`, `write-flat`, `form-text-flat`, `data-of`, `first-diff`) and the full layout's
+`decorate` and walks now runs under the red zone; the printer's three predicates `shape` asks at every level
+(`exterior-struct-lit?`, `trailing-brace?`, `leading-labeled-loop?`) are memoized per printer by identity; and every shape
+above reads back equal, tree and text, within 32 s at its deepest under the bound. Attribute values remain: `#[a = #[a = 1]
+1] 1` prints as `#[a = 1] 1` at any depth, a converter bug of its own (named, not fixed here; after-tag 184): the forms
+already lack the inner attribute, `(let _ (:attr a = 1) 1)`, at the base too.
+The mutants (851, its review and fix round; a red zone turned into `do`, the read path's cases run): of 851's 38, 16 are
+caught, 13 by the stack (`print-expr`, `exterior-struct-lit?`, `trailing-brace?`, `leading-labeled-loop?`, `print-use-tree`,
+`use-tree`, `write-form`, the writer's `first-diff` and the walk in `spanned-forms` by a shape's overflow; `data-of`,
+`form-text-flat`, `decorate` and `close-last` by the 20,000-deep walks) and 3 by time (the memo off, the whole-chain splice
+back, the old `cut`), and 22 survive: 20 red zones, `fx-n` (a speed change) and a `for-written?` rewrite since removed.
+`print-meta`, `print-pat` and `print-path` are among the 20: their 128-180 s were the machine's load (about 19); unloaded,
+with each removed, generic types 4,999 read in 4.7 s, patterns 9,990 in 2.8 s and meta lists 9,990 in 4.4 s. The review's
+shapes now catch four of the 20 (`print-block`, `rewrite`, `ty-trailing-brace-mac?`, `write-flat`, each an overflow), and
+the fix round's walk catches native `first-diff`'s, a new red zone. Of the other 16, `prec-of`, `shape` and
+`leading-attrs` (through `:noparen`, once around a form), `print-ty` and `print-pat` (an arity dispatch), `print-path`,
+`print-generic-param`, `print-variant` and `print-bounds` are equivalent at the bound; `print-generic-args`, `print-meta`,
+`break-line` and the walk in `token-entries` are driven, but no shape tried overflows them; `token-list` (no caller) and
+`leading-labeled?` (its own only caller) are dead code, their red zones kept. The last of the 16, the walk in
+`full-entries`, and `meta-inner`, a red zone of the fix round's, are needed: the lexer bounds the delimiters apart from the
+parser's levels, so the two nestings add up, and a meta list 9,990 deep on an expression under 3,000 unary operators reads
+back equal in the full layout and overflows with either removed (the fix round's review; a case since).
+A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
+bound they are refused by name.
+
+**Nested macro calls: a re-parse budget, not the bound (queue 850, after-tag 164).** Their total is bounded by the
+re-parse budget, not by the bound. The dump's facts (`facts`, the helper's Facts visitor) parse every macro call's
+arguments again with a parser of their own (`mac-args`, at level 0), a nested call's inside its caller's.
+`rsdump/mac-exprs` then writes each call's arguments whole, nested calls' token streams included, as the helper does. So
+the output grows with the square of the macro nesting, while the parse and the bound see one level a call: the re-parse
+itself is linear (a call's parser takes each nested call's arguments as one token tree, and parses them again only at
+that call), and the square is what `rsdump/mac-exprs` writes. Before 850, at b88f4294c, evaluated, with every form
+printed:
+
+| `m!(` nested | Time | Printed | Peak RSS | Result |
+|---|---|---|---|---|
+| 250 | 1.3 s | 8.4 M characters | 1.3 GB | read |
+| 500 | 5.0 s | 34 M characters | 2.8 GB | read |
+| 1,000 | 21 s | 137 M characters | 6.3 GB | read |
+| 1,500 | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+| 2,000 (6 KB) | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+
+A level count carried into the re-parse would not have bounded it: 2,000 calls are a few thousand levels, within the
+bound. Instead, the walk sums the tokens of every argument stream it parses again (a nested call's tokens counted at
+each call that holds them), which are the tokens the dump writes: the budget bounds the output, not the parse. Past the
+budget, before the next re-parse, the file is refused by name: `the macro calls' arguments are parsed again past the
+budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data `:rust-mac-budget`). The sum is per file read,
+across its items and inline modules; an out-of-line `mod x;` is a file of its own, read with a budget of its own. The
+converter (`bin/repr-rust read`'s second half) reports it under a label of its own, `the native reader's re-parse
+budget refused the file: error: ...`, not as the helper's failure, so the round trip never takes it for rustc's own
+rejection (850's fix round).
+- **The budget** is 100,000 tokens or four times the file's tokens, the larger.
+- **The deepest real inputs** (the 5,172 files of the bound's scan still on disk: rust-src's library/, hashbrown, libc,
+  test/rust/, the K2 line's c2r output) re-parse at most 29,437 tokens (stdarch's aarch64 neon/generated.rs) and at most
+  1.12 times their own tokens (std/tests/seq-compare.rs). rustc's compiler sources (the corpus rustc-1.99.1-compiler,
+  2,184 files under usr/src/rustc, scanned in 850's review and again in its fix round, the same) re-parse at most 3,700
+  tokens (rustc_mir_build/src/thir/print.rs) and at most 0.96 times their own (rustc_feature/src/accepted.rs), 0 errors.
+- **The 4× term's two edges** (850's review, M2; decision 80, the user, 2026-12-20: the budget stays at 4×, both edges
+  documented):
+  - a file mostly inside 5 or more nested paren or bracket macros is refused however shallow: a 268 KB data table,
+    `vec![` nested 5 deep around 40,000 elements (80,030 tokens), is refused past its budget of 320,120 tokens, which
+    the reader read in 15.2 s at 3.73 GB before it had the bound (history: no reader since 850 reads it); 4 levels read in
+    9.1 s at 1.10 GB;
+  - the budget scales with the file, so a large file admits about its own memory again in nesting: 8,800 small
+    functions (about 150,000 tokens) read at 1.06 GB, a 540-deep `m!(` alone is refused under the floor, and the two
+    together are admitted under 4× and read at 1.22 GB (peak RSS since 861; 3.03, 2.68 and 5.34 GB before it).
+  - The alternatives decision 80 did not take: 8× (up to 8 levels spanning the file, more memory admitted), or an
+    absolute cap, `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the
+    real maximum, 29,437, far inside it).
+- **The cost at the edge:** `m!(` nested 220 deep reads in 2.3 s and 0.81 GB peak RSS, everything printed. The 2,000-deep
+  and 9,990-deep files are refused in about a second, stage 0's start included (the dump verb's whole process, wall
+  time: `m!(` 2,000 deep 1.00 s at 0.78 GB peak RSS, and five functions each of `m!(` 200 deep 0.96 s at 0.80 GB, in
+  850's fix-round review; 1.2 to 1.5 s at 0.76 to 0.81 GB for these, `vec![` 2,000 deep and `m!(` 9,990 deep in its
+  small round), at about the peak RSS of any small file on stage 0, also under `ulimit -v 3 GiB`; stage 0 does not
+  start under 2 GiB.
+- The trees verb parses no macro arguments again. At 2,000 deep it reads in 1.5 s and 0.85 GB peak RSS; its text is
+  quadratic in the depth, as for any nesting.
+
+**The checks.** test/rust/bounds-test.bash (test/rust/bounds_test.ae) is run by rust-read-essential:
+- the edges under a bound of 50: 50 open delimiters read and 51 are refused; an else-if chain 50 levels deep reads and
+  51 is refused;
+- every kind past the bound refused by name, by the parser or by the lexer;
+- the balance: each counted function entered 200 times side by side reads under the bound of 50, and so do 200 `try`
+  blocks, whose speculative parse fails three levels down (`deep`'s `finally`);
+- at the default bound, 20,000 and 1,000,000 parentheses and 200,000 unary operators refused within 60 s (well under
+  2 s here), and the two deepest real shapes read, as do 9,990 nested `&` patterns and `if` and `if let` conditions of
+  20,000 `&&` operands (the walks);
+- within the default bound, the recursions outside the counted ones (the fix round): `let mut` over 9,990 `&` patterns
+  and 9,990 slice patterns before `::` give rustc's parse errors, 9,990 unclosed `(` and 9,990 `(` then `]` the lexer's,
+  and a meta item 9,990 deep reads;
+- `dyn (A + dyn (...))` in edition 2015, 49 deep under a bound of 50 and 9,900 deep at the default, refused by name
+  (through `parse-ty-common`: removing `parse-trait-bound`'s count is an equivalent mutant);
+- every parser refusal's level one past the bound (the bound checked before the descent);
+- the trees verb names the parser's refusal as the dump verb does: `rsdump/error error: the parse nests beyond MAX-NEST
+  (10000)`;
+- the macro calls' re-parse budget: the dumps of `m!(` and `vec![` nested 2,000 deep and `m!(` 9,990 deep refused by
+  name within 60 s; under a budget of 99, a call of 99 argument tokens reads and of 101 is refused, and under 98, the 99
+  are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it), one
+  item of `m!(` nested 12 deep (276 tokens) reads and two such items are refused, at the top level or each in a module
+  of its own (the sum the file's, not an item's or a module's: 850's fix round and its small round), and the converter
+  reports the refusal under its own label; a negative control with the budget lifted (a fourth, beside the bound's
+  three named last);
+- `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
+- the read path at the default bound (851): 3,330 parentheses, 4,999 generic types and 9,990 of each of sixteen other
+  shapes dumped, converted, written, checked, printed and compared as the round trip compares, the trees equal within 120 s
+  each; 9,990 unary operators, patterns and modules in the full layout (the text equal), and 9,990 unary operators and
+  4,999 generic types in the pretty layout (the trees equal); the shapes that drive the red zones no case above reaches
+  (851's review, each an overflow at the base and with that red zone alone removed): a let-else 3,330 deep
+  (`print-block`), 9,990 `&` types and 9,990 `!` each beside one parenthesis (`rewrite`, which runs only when the
+  parenthesis log is not empty), casts to 9,990 `&` and 9,990 `*const` types (`ty-trailing-brace-mac?`) and 9,990 calls
+  of a call (`write-flat`); a meta list 9,990 deep on an item, and one on an expression under 3,000 unary operators in the
+  full layout (`meta-inner`, the walk in `full-entries`); the walks over forms (the writer's `data-of` and
+  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`) on forms 20,000 deep, and the check verb's
+  `first-diff` 5,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes. The author's
+  run of them after the other cases in one process, at a load of about 19, took 5 to 30 times longer; the review's, at a
+  load of 7 to 10, ran at the usual speed (casts 8.5 s, assignments 8.2 s, binary operators 26.1 s after 845's 61 cases),
+  so no slowdown reproduces and the separate process is kept only as harmless;
+- three negative controls (the bound lifted).
+
 ## Checks (2026-11-04)
 
 - Unicode (`bin/rust-unicode probe`, `probe all`): boundaries, 3,774 characters: start 2,312 and continue

@@ -333,6 +333,13 @@ public class FileManager extends BaseFileManager {
     List<File> sourcePath;
     List<File> classPath;
     File classOutput;
+    /**
+     * -s and -h (java-javac-1220's second round: javac's file manager's SOURCE_OUTPUT and NATIVE_HEADER_OUTPUT, one
+     * directory each, not per module), or null: a generated source then goes where CLASS_OUTPUT's does (sourceOutput),
+     * and no header is written (javac's JavaCompiler asks hasLocation).
+     */
+    File sourceOutputDir;
+    File headerOutputDir;
     final Map<String, ModuleLoc> system = new LinkedHashMap<>();
     final Map<String, ModuleLoc> patches = new LinkedHashMap<>();
     final Map<String, ModuleLoc> sourceModules = new LinkedHashMap<>();
@@ -423,10 +430,26 @@ public class FileManager extends BaseFileManager {
         return l;
     }
 
-    /** The class output file of a location: -d, or a module's directory below it. */
+    /** -s: SOURCE_OUTPUT's directory, or null. */
+    public void setSourceOutput(File dir) {
+        sourceOutputDir = dir;
+    }
+
+    /** -h: NATIVE_HEADER_OUTPUT's directory, or null. */
+    public void setHeaderOutput(File dir) {
+        headerOutputDir = dir;
+    }
+
+    /** The output directory of a location: -d, -s or -h, or a module's directory below -d. */
     File outputDir(Location location) {
         if (location == StandardLocation.CLASS_OUTPUT && classOutput != null && !multiModule) {
             return classOutput;
+        }
+        if (location == StandardLocation.SOURCE_OUTPUT && sourceOutputDir != null && !multiModule) {
+            return sourceOutputDir;
+        }
+        if (location == StandardLocation.NATIVE_HEADER_OUTPUT && headerOutputDir != null && !multiModule) {
+            return headerOutputDir;
         }
         if (location instanceof ModuleLoc m && m.outer == StandardLocation.CLASS_OUTPUT) {
             return m.dirs.get(0);
@@ -450,6 +473,12 @@ public class FileManager extends BaseFileManager {
         }
         if (location == StandardLocation.CLASS_OUTPUT) {
             return classOutput == null || multiModule ? List.of() : List.of(classOutput);
+        }
+        if (location == StandardLocation.SOURCE_OUTPUT) {
+            return sourceOutputDir == null || multiModule ? List.of() : List.of(sourceOutputDir);
+        }
+        if (location == StandardLocation.NATIVE_HEADER_OUTPUT) {
+            return headerOutputDir == null || multiModule ? List.of() : List.of(headerOutputDir);
         }
         if (location == StandardLocation.PLATFORM_CLASS_PATH) {
             // queue 549: the platform's classes, as javac's default boot class path of a modular
@@ -603,6 +632,12 @@ public class FileManager extends BaseFileManager {
         if (location == StandardLocation.CLASS_OUTPUT) {
             return classOutput != null;
         }
+        if (location == StandardLocation.SOURCE_OUTPUT) {
+            return sourceOutputDir != null;
+        }
+        if (location == StandardLocation.NATIVE_HEADER_OUTPUT) {
+            return headerOutputDir != null;
+        }
         if (location == StandardLocation.SYSTEM_MODULES) {
             return !system.isEmpty();
         }
@@ -677,12 +712,12 @@ public class FileManager extends BaseFileManager {
     }
 
     /**
-     * The location whose directory an output goes to: SOURCE_OUTPUT's (no -s on Arbace) is CLASS_OUTPUT's, else the
+     * The location whose directory an output goes to: SOURCE_OUTPUT's without -s is CLASS_OUTPUT's, else the
      * current directory, as javac's own JavacFileManager.getFileForOutput puts a generated source (an annotation
-     * processor's Filer: JCS51).
+     * processor's Filer: JCS51); with -s its own directory.
      */
-    static Location sourceOutput(Location location) {
-        return location == StandardLocation.SOURCE_OUTPUT ? StandardLocation.CLASS_OUTPUT : location;
+    Location sourceOutput(Location location) {
+        return location == StandardLocation.SOURCE_OUTPUT && sourceOutputDir == null ? StandardLocation.CLASS_OUTPUT : location;
     }
 
     static String relative(String packageName, String relativeName) {
