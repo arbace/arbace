@@ -1,8 +1,9 @@
 (ns arbace.attach.server
   "CR10's server (doc/core/SPEC.md §17): `-m arbace.attach.server CROP` writes its hello on the standard output, then answers
   each request frame of its standard input with one reply frame, until the input ends. The crop's verbs are its namespace's
-  (arbace.attach.c, arbace.attach.mlir, arbace.attach.scheme, arbace.attach.asm, arbace.attach.wasm, arbace.attach.llvm, arbace.attach.jvm: `verbs`, a map from verb to function of the request's map);
-  :ping is every crop's; the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7); :garble
+  (arbace.attach.c, arbace.attach.mlir, arbace.attach.scheme, arbace.attach.asm, arbace.attach.wasm, arbace.attach.llvm, arbace.attach.jvm,
+  arbace.attach.cpp: `verbs`, a map from verb to function of the request's map);
+  :ping is every crop's; the controls (:sleep, :truncate, :garble, :exit, :sorted) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7); :garble
   with :of REQUEST garbles the reply to a request of the crop's own (a corrupted frame of its forms, queue 740). Nothing but frames is
   written to the standard output: the crop's own printing goes to the standard error."
   (:require [arbace.attach :as at]
@@ -10,7 +11,7 @@
 
 (set! *warn-on-reflection* true)
 
-(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs :asm 'arbace.attach.asm/verbs :wasm 'arbace.attach.wasm/verbs :llvm 'arbace.attach.llvm/verbs :jvm 'arbace.attach.jvm/verbs})
+(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs :asm 'arbace.attach.asm/verbs :wasm 'arbace.attach.wasm/verbs :llvm 'arbace.attach.llvm/verbs :jvm 'arbace.attach.jvm/verbs :cpp 'arbace.attach.cpp/verbs})
 
 (defn- controls? [] (= "1" (System/getenv "ARBACE_ATTACH_CONTROLS")))
 
@@ -64,18 +65,18 @@
                 id (:id head)
                 verb (:verb head)
                 args (cond-> (dissoc head :id :verb) (some? v) (assoc :value v))
-                reply (fn [h v]
-                        ;; a value or an exception's data that does not encode: the reply says so, the server goes on
-                        (let [b (try (msg :reply (assoc h :id id) v)
-                                     (catch Throwable e
-                                       (msg :reply {:id id :status :thrown :class (.getName (class e))
-                                                    :message (str "the reply does not encode: " (unencodable e v)
-                                                                  (when (= :thrown (:status h)) (str "; the verb threw: " (:message h))))} nil)))]
-                          (at/write-frame! out b)))]
+                ;; a value or an exception's data that does not encode: the reply says so, the server goes on
+                reply-bytes (fn [h v]
+                              (try (msg :reply (assoc h :id id) v)
+                                   (catch Throwable e
+                                     (msg :reply {:id id :status :thrown :class (.getName (class e))
+                                                  :message (str "the reply does not encode: " (unencodable e v)
+                                                                (when (= :thrown (:status h)) (str "; the verb threw: " (:message h))))} nil))))
+                reply (fn [h v] (at/write-frame! out (reply-bytes h v)))]
             (cond
               (not= kind :request) (reply {:status :thrown :message (str "a " (name kind) ", not a request") :class "protocol"} nil)
               (= verb :ping) (reply {:status :ok} :pong)
-              (#{:sleep :truncate :garble :exit} verb)
+              (#{:sleep :truncate :garble :exit :sorted} verb)
               (if-not (controls?)
                 (reply {:status :unknown-verb} nil)
                 (case verb
@@ -93,11 +94,18 @@
                                         (try [{:status :ok} ((or (verbs (:verb of)) (throw (ex-info (str "the server has no verb " (:verb of)) {}))) (dissoc of :verb))]
                                              (catch Throwable e [(thrown-head e) nil]))
                                         [{:status :ok} :pong])
-                                ^bytes b (msg :reply (assoc h :id id) v)
+                                ;; a reply that does not encode garbled as its refusal is (queue 784b: it killed the server)
+                                ^bytes b (reply-bytes h v)
                                 i (- (alength b) 3)]
                             (aset-byte b i (unchecked-byte (bit-xor 0x01 (long (aget b i)))))
                             (at/write-frame! out b))
-                  :exit (System/exit 3)))
+                  :exit (System/exit 3)
+                  ;; CR10-A15 (a)'s control: a reply that holds a sorted set, which the reply's encoding refuses by name; with
+                  ;; :shape, a sorted map in a symbol's or a vector's metadata (queue 784c)
+                  :sorted (reply {:status :ok} {:forms [(case (:shape args)
+                                                          :symbol-meta (with-meta 'f {:m (sorted-map 2 "b" 1 "a")})
+                                                          :vector-meta (with-meta [1] {:m (sorted-map 2 "b" 1 "a")})
+                                                          (sorted-set 3 1 2))]})))
               (contains? verbs verb)
               (let [t0 (System/nanoTime)
                     r (try [:ok ((verbs verb) args)] (catch Throwable e [:thrown e]))

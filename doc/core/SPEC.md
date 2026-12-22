@@ -4001,6 +4001,7 @@ one size; LLVM went first, its corpus whole on the VM, seven eighths of the JVM'
 | Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
 | JVM | test/jvm/corpora.edn's: the frozen jar's 5781 class files and the essential pack's 321 (bytecode-check, java-jls, javac's samples) here; the platform (27598) and javac's classes (10564) are builds (bin/javac-vendor) | 6102 of 44264 class files | 15.9 MB (the jar) | all here |
 | LLVM | llvm-project 23.1.5's llvm/test, 44893 .ll files (bin/llvm-corpus extract), repr/llvm's lists of them, its probes and hand-written modules, and the pinned pack rt (test/llvm/ir/rt.tar.xz); the split-file sections not made here | 44893 files | 732 MB | the lists whole (2211 modules), llvm/test every 10th (4490) |
+| C++ (queue 760) | test/cpp/corpora.edn's corpora read in place from gcc 15.2.0's tarball (pp-check's lists): g++.dg 18066, g++.old-deja 3229, c-c++-common 3251, libstdc++'s testsuite 9725; and test/cpp/samples (9) | 34280 files | 45.5 MB | g++.dg, g++.old-deja and c-c++-common whole (24546 files), libstdc++'s testsuite every 40th (244), the samples |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
 run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
@@ -4012,8 +4013,9 @@ corpus CROP SPEC MODE`.
 `enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
 apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
-JVM's layouts); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's binary encoder with
-the layer (a script's commands each), the JVM's class file, as hex, and the text crops' `:print` with the layer. The values and
+JVM's layouts, C++'s unit text); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
+and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`). The values and
 texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
 not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
 its printer there.
@@ -4027,13 +4029,16 @@ its printer there.
   list made a vector; a form's metadata dropped, or added where it has none; a double's sign flipped; a long made one more; a
   string made longer; a keyword renamed), each fed to `same` against the value and each refused; at least three must apply.
 - `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
-  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM): some sample's attached value
+  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM, and for C++, whose forms hold
+  no map but their metadata, C's layout's `meta-str` writing a form's metadata in its map's order, its flags and entries
+  unsorted, queue 773): some sample's attached value
   must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
 - `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
   (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
   (11:15:40) all three the same, each attached value encoded back to its file.
-- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
+- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
+  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773).
 - `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
@@ -4128,7 +4133,8 @@ attach corpus`, whose reads go through `read`.
   layout prints them); its text reads back to the same items and layer and encodes to the same bytes (checked on the sample
   module). **Unlike Scheme's fix this changes the text bin/repr-wasm read writes** (the key order of a map whose keys were not
   sorted: `{:mut false, :type f64}` where it was `{:type f64, :mut false}`); no `.ae` of Wasm's is recorded in the tree, and the
-  round trip compares forms read back, not texts, so no record moves. For the user's ruling with CR10-A15.
+  round trip compares forms read back, not texts, so no record moves. Ruled with CR10-A15 (a) (the user, 2026-12-18): the printers
+  sort.
 - **The samples** (`attach check`, 08:09:45-08:10:24 UTC): CR11's `test/core/kernel/wasm-sample.wast` (`:read-wast`, 5 module
   commands), its first module encoded into `.tmp/attach-check/wasm-sample.wasm` (`:read`, `:full`, 31 items: no `.wasm` module is
   in the tree), a 17-byte file that is not a module (refused both ways, `magic header not detected` with `{:wasm/malformed ... :at
@@ -4139,8 +4145,8 @@ attach corpus`, whose reads go through `read`.
   their 8274 module commands (the read level's rows, all of them): **293 the same both ways**. In process 17.0 s (17 scripts a
   second); attached 24.5 s (12 a second; the server's reader 16.4 s of it); the server's start-up 1252 ms; the server's peak 977
   MiB, the client's 993 MiB.
-- **A wrong pass, found by review 769b (H1), and its fix:** the reader holds a function's local names in a sorted map
-  (`binary.ae`'s `apply-names`); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
+- **A wrong pass, found by review 769b (H1), and its fix:** the reader held a function's local names in a sorted map
+  (`binary.ae`'s `apply-names`; since queue 784 an array map in index order, CR10-A15 (a)); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
   and 10 as `(10 2)`) or, past eight, a hash map. The value is `=` and judged the same, but `names-of` wrote the name section in
   the map's order, so the attached value encoded back to other bytes than the file's; nothing compared an attached value's print
   with the input. `names-of` now writes each function's local names in index order (`index-order`), whatever the map's kind.
@@ -4183,7 +4189,8 @@ attach corpus`, whose reads go through `read`.
 - **CR10-A15 a third time:** repr/jvm's `.ae` writer (`arbace.repr.jvm/layout`) printed a map's entries in their order;
   `emit-flat` now prints them sorted by key (`{:access 0x0021 :interfaces [] :super 4 :this 2}` where it was `{:access 0x0021
   :this 2 :super 4 :interfaces []}`). The text reads back to the same forms (repr/jvm's round trip and its unit tests compare forms
-  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). For the user's ruling with CR10-A15.
+  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). Ruled with CR10-A15 (a) (the user, 2026-12-18): the
+  printers sort.
 - **The samples** (`attach check`, 08:32:28-08:33:33 UTC): test/jvm/fixtures/J.ae printed into `.tmp/attach-check/J.class`, read
   in each mode, and from a jar (`J.jar!J.class`, `:symbolic`); a file that is no class file (refused both ways, `repr/jvm: constant
   pool tag 32 at entry 1` with `{:tag 32}`); four printed both ways the same, the `:full` and symbolic ones the original bytes; the
@@ -4198,9 +4205,190 @@ attach corpus`, whose reads go through `read`.
 - **Owed:** the platform's 27598 class files and javac's 10564 (javac-baseline, javac-jdk, javac-java.base: `bin/javac-vendor`
   builds them; javac's tool executable is a build); and the symbolic mode over the corpora (here on the samples only).
 
+#### C++ (repr/cpp's native reader, queue 760)
+
+- **The reader:** repr/cpp's native reader (`arbace.repr.cpp/read-cpp-native`, CX11: the shared preprocessor in C++ mode and the
+  native parser, no oracle), the reader of repr/cpp's own round trip (`bin/repr-cpp roundtrip --judge own`); the oracle's route
+  (`read-cpp` over tools/cxxdump's dump of clang's AST) stays out, a host toolchain's output (CR10-A24).
+- **The verbs:** `:read` `{:path :main :std :args :full}`: the file at `:path` read under the name `:main` (`__FILE__`'s, relative
+  to the directory the path ends in; absent, the path), at the standard `:std` (absent, gnu++17, as `bin/repr-cpp read`), with the
+  compiler options `:args` (`-D`, `-U`, `-I`, `-iquote` ...; absent, none), `:full` mode `:full` (each form's text and the file's
+  head kept as metadata, so that the print is the original's bytes). Its value is read-cpp-native's map, `{:ns :file-form :forms
+  :texts :native}` (`:native` the parser's declines and the preprocessor's errors), or `{:refused CLASS :message M}`; a file the
+  preprocessor cannot open throws, both ways. A path, not a text: the preprocessor opens the file and its quoted headers by name
+  (as C's `:read`). `:print` `{:file-form :forms}`: the unit's C++ text (`arbace.repr.cpp/print-cpp`: the original's bytes when the
+  file form says `:positions :full`, else mode `:lines`).
+- **The headers:** libstdc++'s, gcc's and clang's include directories are the tree `bin/lib/repr-cpp/sysroot.bash` makes from the
+  pinned gcc-15.2.0 tarball (`test/cpp/corpora.edn` `[:pins :gcc-15.2.0 :sha256]`, 438fd996...d25e24e, the one repr-c pins) and
+  the pinned llvm-project-23.1.5 tarball (`[:pins :llvmorg-23.1.5 :sha256]`, fb50b1ea...8d06a6e, clang's resource directory,
+  P20 (b)), with musl 1.2.6's headers beside: an extraction and a derivation on stage 0, no compiler. `ARBACE_C_SYSROOT` names
+  it; `bin/core-kernel attach corpus cpp` sets it (`cpp_sysroot`), and the server inherits it with the current directory, whose
+  `cpp/target/host` the reader reads (CR10-A25). The APKBUILD pin (`:alpine-clang23`) is the oracle's provenance, not read.
+- **No order to fix:** C++'s `.ae` writer is C's layout (`arbace.repr.cpp/unit-text`), maps sorted (CR10-A15 holds); the judge's
+  `.ae` text is that unit text, the forms' and the file form's metadata included through CR6's difference and encoding. The
+  forms hold no map but their metadata, which C's layout's `meta-str` writes sorted (its flags, then its entries): the
+  `cpp canon-removed` control undoes that sort (queue 773).
+- **The samples** (`attach check`, 11:14:35-11:15:27 UTC, its last run; CR10-A26): test/cpp/samples' `classes.cpp` (`:full`, 10 forms),
+  `decls.cpp` (17), `vexing.cpp` with `-DN=2 -iquote test/cpp/samples` (`:full`, 3) and `auto.cpp` at gnu++17 (`:full`, 4), the
+  tree's samples that include no header; a file that is not there (thrown both ways, its path); four printed both ways the same,
+  the three `:full` ones the original text byte for byte; the control refused, `:malformed`, at byte 514, in 71 ms. 62 judged, 0
+  failed (55 before). Under 740's judge (queue 773, 760 merged onto ec50708de; 11:59:14-12:00:12 UTC): 90 judged, 0 failed, C++'s
+  ten rows the five samples, `cpp print`, `cpp printed back` (the three `:full` samples, in process and attached, the file's
+  bytes), `cpp garbled-forms` (at byte 514, 86 ms), `cpp judge controls` (sample 1's value changed five ways of the six, no
+  double in it, each refused) and `cpp canon-removed` (`meta-str`'s order undone: 2 of the 5 samples refused, sample 1 first,
+  the `.ae` texts differ).
+- **The corpora** (`bin/core-kernel attach corpus cpp cpp:LIST,... both 1`, mode `:full`: each file read as the round trip's own
+  judge reads it at level 5, under its name, its modelled options and `-iquote` its directory, a coroutines file below C++20 at
+  C++20 (CR10-A27); the lists `bin/lib/repr-cpp/pp-check --corpus C --sample N --lists-only` makes, `bin/cppi list samples`;
+  the gcc tarball's testsuites extracted by pp-check into `.tmp/cpp-gcc`; stage 0, GOMAXPROCS=4):
+
+| list (its files, bytes) | when (UTC) | files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| test/cpp/samples (9) and gxx-dg-essential (33), 22 KB | 11:15:27-11:15:52 | 42 (212 forms) | 42 | 9.3 s, 4.5 a second | 9.8 s, 4.3 a second (9.5 s) | 2527 ms | 1960, 1959 MiB |
+| gxx-old-deja-every-10, 134 KB | 09:22:04-09:23:18 | 323 (1343 forms) | 323 | 43.1 s, 7.5 a second | 22.5 s, 14.4 a second (20.9 s) | 2964 ms | 1540, 1743 MiB |
+| c-c++-common-every-10, 462 KB | 09:23:18-09:24:19 | 326 (2954 forms) | 326 | 23.5 s, 13.9 a second | 25.9 s, 12.6 a second (22.9 s) | 3385 ms | 1266, 1272 MiB |
+| gxx-dg-every-10, 1.1 MB | 09:24:19-09:29:30 | 1807 (9810 forms) | 1807 | 184.4 s, 9.8 a second | 107.5 s, 16.8 a second (98.1 s) | 2861 ms | 3047, 3095 MiB |
+| libstdcxx-testsuite-every-40 (each test includes libstdc++'s headers), 515 KB | 09:29:30-09:59:28 | 244 (1593 forms) | 244 | 1355.5 s, 0.2 a second | 432.0 s, 0.6 a second (429.2 s) | 2407 ms | 3044, 3101 MiB |
+| gxx-old-deja whole, 1.6 MB | 09:37:09-09:54:43 | 3229 (14352 forms; 2 thrown) | 3227, then 3229 (below) | 702.0 s, 4.6 a second | 312.0 s, 10.4 a second (291.0 s) | 4311 ms | 2468, 2749 MiB |
+| c-c++-common whole, 4.8 MB | 09:54:43-10:04:12 | 3251 (28500 forms; 5 thrown) | 3251 | 241.2 s, 13.5 a second | 267.8 s, 12.1 a second (234.5 s) | 3701 ms | 2670, 2631 MiB |
+| gxx-dg whole but 3, in three parts at once, 12.6 MB | 10:47:16-11:12:05 | 18063 (107460 forms; 4 thrown) | 18063 | 1627.2 s, 11.1 a second | 1739.6 s, 10.4 a second (1582.8 s) | 2988-3280 ms | 3319, 3312 MiB |
+| gxx-dg's parse/limits-initializer1.C (a 262144-term initializer), its deadline 600 s | 11:08:25-11:14:16 | 1 (20 forms) | 1 | 154.6 s | 162.3 s (144.1 s) | 4554 ms | 3161, 3167 MiB |
+
+  **24799 files read (of the 34280), every one the same both ways (=, CR6's difference, the encodings and the `.ae` texts byte
+  for byte), but two of g++.dg on which the reader overflows its stack, the same way both ways (below).** The first five rows
+  are the own round trip's recorded lists (`test/repr/cpp/roundtrip-results/own/`: the gate's cpp-essential, cpp-roundtrip and
+  cpp-roundtrip-dg parts; gxx-modules' lists are the dg check's, not pp-check's, and not read here); the whole corpora are pp-check's `--sample 1` lists. In process is the slower side where the headers are read: each
+  file is read in process first, which fills the header-skim cache (`.tmp/repr-cpp/skim-cache`, keyed by the headers' contents)
+  that the attached read then finds (libstdcxx-testsuite's 5.6 s a file against 1.8 s); the values are the same either way, as
+  the corpus shows. From 09:37 to 09:59 two runs went at once (libstdcxx-testsuite-every-40 beside gxx-old-deja whole, then
+  c-c++-common whole): their times are not comparable with the others'.
+- **The finding, and its fix (the judge):** gxx-old-deja's whole run judged 2 files "not =", on which the reader throws a
+  NullPointerException: `g++.oliva/ctor1.C` (a dg-error's `A() : x;`, the parser's `skip-balanced!` past the last token, from
+  `fn-body`) and `g++.pt/memtemp19.C` (`template S::operator int();`, an explicit instantiation of a conversion template:
+  `arbace.repr.cpp.convert/decl-forms`'s `vary-meta` of nil). Both ways the same exception, but the judge took its message, nil
+  in process, while the server's reply writes a message-less exception by its printed form (`arbace.attach.server/thrown-head`,
+  "java.lang.NullPointerException"). `arbace.attach.check/thrown` now takes the message as the server writes it; the two files
+  then judged the same both ways (09:56:58-09:57:08). The two exceptions are repr/cpp's own, outside its recorded lists (the own
+  round trip's old-deja sampling holds neither), for repr/cpp's next task.
+- **The reader's crashes and its slowest file (gxx-dg whole):** the first whole run (10:04:12-10:24:05) ended with the client's
+  process: Go's `fatal error: stack overflow` (a goroutine's 1 GB) in an in-process read, which no handler catches. Read attached
+  alone (`attached` mode, the list in three parts, 10:27:20-10:46:08, 18066 items), the server died on two files and the client
+  refused each `:died` and attached again: `cpp0x/nsdmi-union6.C` (a union holding an array of itself; `arbace.repr.cpp.sema`'s
+  `implicit-list` and `sub-elem` without end) and `cpp2a/paren-init38.C` (a derived aggregate initialized from its base); each
+  read in a process of its own dies the same (exit status 2, `goroutine stack exceeds 1000000000-byte limit`, 10:47:24-10:47:37).
+  The same crash both ways, judged by hand: a process's death is no value to compare. A third, `parse/limits-initializer1.C`,
+  went past the attachment's deadline (120 s, `ARBACE_ATTACH_DEADLINE_MS`): it reads in 146 s in process, and both ways the same
+  under a deadline of 600 s (the row above). The gxx-dg row is the rest. The crashes are repr/cpp's (the own round trip's
+  gxx-dg-every-10 holds neither file), for its next task; `REPR_CPP_FILE_SECONDS` (300 s) is the round trip's own bound.
+- **The judge's control (C++, by hand, 11:16:01):** classes.cpp's `:full` read against itself with its forms' texts dropped
+  (`=` still) is refused by CR6's difference (`[:forms 0] "metadata on one side only"`), and with one item's text a byte longer
+  (`[:forms 0 :meta :c/text] ...`): the texts are judged, not only the forms.
+- **The VM's headers:** cpp/target/libraries.sha256 takes 26 headers from the host's packages at recorded digests; on the VM (arm64)
+  6 differ (linux-headers' asm/ and linux/types.h, linux/random.h, which libstdc++'s src/c++11/random.cc reaches) and are left
+  out of the tree, as sysroot.bash says: a file that reads them finds them absent on both paths alike; the main host (amd64) has
+  them at their digests.
+- **Again under 740's stricter judge (queue 773, 760 merged onto ec50708de, 2026-12-18 UTC):** the same lists, stage 0,
+  GOMAXPROCS=4, at most three runs at once; `same` now also compares C++'s printed outputs (`prints`). gxx-dg whole but the
+  three below, in three parts at once (12:01:12-12:26:14): 18063 files (107460 forms; 4 thrown), 18063 the same both ways;
+  gxx-old-deja whole (12:25:34-12:39:03): 3229 (14352 forms; 2 thrown, ctor1.C's and memtemp19.C's NullPointerException), 3229
+  the same; c-c++-common whole (12:25:34-12:32:37): 3251 (28500 forms; 5 thrown), 3251 the same; libstdcxx-testsuite-every-40
+  (12:28:08-12:51:02): 244 (1593 forms), 244 the same; `parse/limits-initializer1.C` under a deadline of 600 s (12:34:12-12:38:02):
+  the same both ways (96.6 s in process, 110.0 s attached). **No file's verdict moved: 24788 the same both ways.**
+  `cpp0x/nsdmi-union6.C` and `cpp2a/paren-init38.C` read attached alone (12:40:21-12:40:32): the server dies on each (exit
+  status 2), as before. Queue 771's fixes of the five files (`cpp-crashes-771-1218`) are not on this branch: here the five
+  behave as in 760's run.
+- **Owed:** libstdc++'s testsuite whole (9725 files: about 20 h both ways on one thread at the VM's 7.4 s a file, the headers'
+  reads); the two crashes and the two exceptions, again once repr/cpp's next task fixes the reader; gxx-modules' lists (the dg check's);
+  C++'s compiled server program (§17.9: `bin/heavy-lock bin/core-kernel attach build cpp`) and `attach check` and the corpora
+  against it.
+
+#### CR10-A15 (a) enforced (queue 784)
+
+The user ruled CR10-A15 (a) with its sorted-map clause on 2026-12-18: readers hand no sorted map or sorted set across the pipe,
+and the printers sort. Queue 784 enforces it, on 773's tip (760's C++ merged onto 740's fixed tip).
+
+**The refusal.** `arbace.attach/encode-message`, the one encoder of every message both ways, refuses a sorted map or a sorted set
+in a message's head or value (`refuse-sorted`): a search without recursion (a collection's members, a map's keys and values,
+the metadata of any value that has it, a symbol's included), then the path of the first one, found with the object (`sorted-path`
+gives both, so the path is never read back: queue 784c), `a sorted map in the reply's value at [:forms 0 5 :function_type 1 0 3 :mem_layout 3
+:attrs]: CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector
+of pairs` (`ex-data` `{:attach/sorted PATH}`). On the client it is thrown before the request is written (the attachment kept);
+on the server the reply says it (`the reply does not encode: ...`, §17.11's M5 path), so a reader that builds one is a judged
+difference in every corpus, never a pass: in mode `both` by the judge, and in mode `attached` too, where the pipe's refusal (a
+request's sorted map, a reply that does not encode) is counted failed, `the pipe refused: ...`, not as a reader's own throw (queue
+784c: with f172136cf's xegpu reader and the review's one-item list, rc 0 and "1 thrown, 0 failed" before, 17:16:21 UTC; rc 1,
+"1 refused, 1 failed" after, 17:16:29); in `attach check` too (queue 784b): every read and request of a row through the
+attachment is taken as its outcome, so a refused reply is one judged FAIL naming the path (`one side threw: the reply does not
+encode: a sorted map ... at PATH`) and the rows after it still run, and the server garbles a refused reply as it sends one.
+With f172136cf's xegpu reader, `attach check` stopped at the MLIR sample (962350483, 14:58:52-14:59:09 UTC: rc 1, no row
+judged); now it judges 92 rows, `read-samples.mlir` and its print failing at section 10 with the path (15:01:22-15:02:12; with
+f172136cf's Wasm reader as well, 92 judged, 10 failed, each naming its path, 15:04:13-15:05:06). The check is CR10's, not CR6's: CR6's other users (the kernel's units, the records)
+keep encoding what they encode.
+
+**The controls** (`attach check`): `sorted-request`, a request whose value holds `{:a [(sorted-map 2 "b" 1 "a")]}`, refused
+naming `[:a 0]`, then a `:ping` on the same attachment answered; `sorted-reply`, the server's control verb `:sorted` (under
+`ARBACE_ATTACH_CONTROLS`, as the other controls) replying `{:forms [(sorted-set 3 1 2)]}`, refused naming `[:forms 0]`, then a
+`:ping` answered. Queue 784c (review of 784): `sorted-request-meta`, a sorted map in a symbol's metadata and in a vector's, each
+refused at `[0 :meta :m]`; `sorted-request-path`, maps whose key is `:meta` (`{:meta [{:a (sorted-map 2 1)}]}`, `{:meta {:m
+...}}`), each refused by name at its path (962350483 read the path back, as metadata, and threw a ClassCastException or named a
+set); `sorted-reply-meta`, `:sorted` with `:shape :symbol-meta` and `:vector-meta`, refused at `[:forms 0 :meta :m]`, a `:ping`
+answered after each. With only f172136cf's `arbace/attach.ae` (17:12:39-17:13:45 UTC) all five fail for the meaningful reason:
+`sorted-request: not refused: :pong`, `sorted-reply: not refused: {:forms [#{1 3 2}]}` (the set's order already changed in
+transit), the metadata and path rows not refused (95 judged, 5 failed); with 88932328f's (17:11:26-17:12:39) the symbol's
+metadata not refused, request and reply, and the `:meta` key a ClassCastException (95 judged, 3 failed); at this commit all
+pass. Each crop's `garbled-forms` row now asks for `unit [:forms]` in the refusal, so a garbled refusal's reply (`unit
+[:reply]`, Wasm's with f172136cf's reader) fails it (it passed before, 17:14:03).
+
+**The audit** (every attached reader: C's and MLIR's (681), Scheme's, assembly's, Wasm's, LLVM's, the JVM's, C++'s): the
+readers' namespaces searched for `sorted-map`, `sorted-map-by`, `sorted-set` and `(sorted ...)`, each hit followed to whether it
+reaches what the reader hands over; then the refusal run over `attach check` and each crop's light corpora (below), which would
+refuse any that was missed.
+
+| reader | field | before | after |
+|---|---|---|---|
+| Wasm (`arbace.repr.wasm.binary`, `:read`) | a function's `:local-names` (`apply-names`) | a sorted map, index to name | an array map in index order (`ordered-map`); the encoder writes the name section in index order whatever the map's order (`index-order`, review 769b's H1) |
+| Wasm (`:read` with `:full`) | the layer's `:widths` (`widths-of`) | a sorted map, a LEB128 width to its ordinals | an array map in width order; the writer reads it as `{ordinal width}` |
+| Wasm (`:read` with `:full`) | the layer's `:flags` | a sorted map by the keys' `str` | an array map in that order; the encoder looks each key up |
+| MLIR (`arbace.repr.mlir.attrs.xegpu`, `:read-section`) | `#xegpu.mem_layout`'s `{:attrs ...}` | a sorted map, a key's name to its attribute | an array map sorted by name; its printer sorts (`sort-by key`) |
+
+Each new map is an array map in the sorted map's order, so the in-process value prints with `pr-str` as before and every recorded
+text is unmoved; what crosses is any map, its printers sorting. The searches' other hits are the checkers', the tables' and the
+reports' (repr/c's and repr/cpp's checks, `arbace.mlir.ods`, `preds`, `corpus`, ...), or local to a reader and handed over as a
+vector (C's `sys-changes`, C++'s aggregate `slots`, MLIR's sparse-tensor `comps`); Scheme's, assembly's, LLVM's, the JVM's and
+C++'s readers build none. Wasm's case was found by the refusal itself: `attach check` stopped at its first run on the
+`wasm print` request, `a sorted map in the request's head at [:forms 1 2 :local-names]`. MLIR's: `test/mlir/corpus-tier.tsv`
+holds no xegpu section, so `attach check` reads a new MLIR sample, a function whose argument's type carries `#xegpu.mem_layout<stride
+= [1, 32], block = [16, 16]>`, and the corpus `list:` of the seven sections of llvm-project 23.1.5's `mlir/test` that write a
+`mem_layout` (Dialect/XeGPU's `ops.mlir`, `invalid.mlir`, `sg-to-lane-distribute*.mlir`, Conversion/XeGPUToXeVM's
+`loadstore_matrix.mlir`): with f172136cf's xegpu reader and the refusal all seven are refused attached (14:01:14-14:01:25 UTC),
+with the change all seven the same both ways.
+
+**attach check** (14:01:37-14:02:27 UTC): 92 judged, 0 failed (f172136cf's: 90, 14:04:01-14:04:52). The rows that move: the two
+controls, new; `read-samples.mlir`, 11 sections where it was 10 (the xegpu sample); `stale-program` and `stale-server`, the C
+crop's key (its sources changed). Every other row's text is the same, the print rows' character counts and `printed back` rows
+included: the printed outputs are byte for byte as they were.
+
+**The corpora** (`bin/core-kernel attach corpus CROP SPEC both STEP`, stage 0, GOMAXPROCS=4, GOMEMLIMIT=6GiB, at most three at once
+beside other queues' runs; 2026-12-18 UTC), each the same count as its last run under the judge:
+
+| crop: corpus | when | items | the same both ways | last run |
+|---|---|---:|---:|---|
+| Scheme: the 17 corpora and the probes | 14:06:07-14:08:54 | 1583 (110981 forms) | 1583 | 1583 (740) |
+| assembly amd64, arm64, riscv64 (740's lists) | 14:08:54-14:13:59 | 810, 437, 807 | 810, 437, 807 | the same (740) |
+| Wasm: the testsuite's 293 scripts | 14:13:59-14:15:52 | 293 (8274 commands) | 293 | 293 (740) |
+| LLVM: repr/llvm's lists and the pack rt; llvm/test every 10th | 14:06:07-14:14:07 | 2211; 4490 | 2211; 4490 | the same (740) |
+| the JVM: the essential pack; the frozen jar | 14:14:07-14:27:14 | 321; 5781 | 321; 5781 | the same (740) |
+| C++: gxx-dg every 10th (pp-check's `--sample 10` list; the reader unchanged, so a sample) | 14:06:21-14:10:31 | 1807 (9810 forms) | 1807 | 1807 (773) |
+| C: torture-execute every 10th, torture-compile every 40th, the mirror every 10th, musl every 20th | 14:10:36-14:16:01 | 168, 45, 11, 67 | 168, 45, 11, 67 | the same (681) |
+| MLIR: the core tier every 40th; whole; the xegpu sections | 14:16:01-14:27:50 | 234; 9343 (8779 forms, 564 errors); 7 | 234; 9343; 7 | 234 (681); whole, first here |
+
+No row moves: every item of every corpus reads the same both ways under the refusal, so after the conversions no reader hands a
+sorted map there.
+
 #### Where 740 stops, and the readers after it
 
-Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The others, by what each needs:
+Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
+others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
   on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted), Rust's (arbace.repr.rust.native;
   its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
@@ -4208,6 +4396,9 @@ Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The o
   CRS19), so its slices are the next task's, each with its corpus extracted first.
 - **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
   15.2.0's tarball (bin/lib/repr-cpp/sysroot.bash), which is not here (nor are assembly's a64-libgcc files, the same tarball).
+  *Corrected by queue 760:* the tarball was on the VM by 09:00 UTC, at repr-cpp's pin (the main checkout's `.tmp/c1/gcc/`, where
+  sysroot.bash looks, sha256 438fd996...d25e24e, repr-c's pin too), and llvm-project 23.1.5's (`.tmp/llvm/`, the tree's other
+  tarball) at its pin; C++ is attached below. Assembly's a64-libgcc files are now readable here too.
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
   Java checks' tests) are here, and its reads are evaluated too.
@@ -4227,7 +4418,11 @@ bin/repr-wasm corpus build                                                      
 bin/llvm-corpus scan                                                            # the split-file sections, then llvm/test whole
 bin/core-kernel attach corpus llvm llvm:SRC:LISTS both 1
 bin/core-kernel attach corpus jvm classes:PLATFORM,JAVAC-CLASSES,... both 1     # after bin/javac-vendor
-for c in scheme asm wasm llvm jvm; do bin/heavy-lock bin/core-kernel attach build $c; done
+for c in gxx-dg gxx-old-deja c-c++-common libstdcxx-testsuite; do                # C++'s whole corpora (queue 760)
+  REPR_CPP_CHECK_WORK=.tmp/attach-cpp/$c bin/lib/repr-cpp/pp-check --corpus $c --sample 1 --lists-only
+  bin/core-kernel attach corpus cpp cpp:$PWD/.tmp/attach-cpp/$c/$c/roundtrip.list both 1
+done
+for c in scheme asm wasm llvm jvm cpp; do bin/heavy-lock bin/core-kernel attach build $c; done
 ```
 
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
@@ -4250,11 +4445,16 @@ reader's; a printer that prints a map in its own order prints the two differentl
 - (c) CR6 keeps an array map's order (a container change, every encoded file's bytes).
 - *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
   Assembly's (C's layout) sorts already; Wasm's did not and now does (a change of the text bin/repr-wasm read writes, §17.11's
-  Wasm), so (a) asks the user's ruling for Wasm's writer as well as Scheme's.
-- **Open, for the user (review 769b's H1):** (a) holds for printers, not for a value's consumers: where a reader builds a sorted
-  map, its order is information CR6 does not keep (Wasm's `:local-names`). Wasm's encoder now sorts what it writes (§17.11's
-  Wasm), so no record depends on the ruling; the clause to add is the user's: (d) readers give no sorted maps, or their consumers
-  sort; or (c) above, CR6 keeps an array map's or a sorted map's order.
+  Wasm), as the JVM's.
+- Review 769b's H1 found that (a) held for printers but not for a value's consumers: where a reader builds a sorted map, its
+  order is information CR6 does not keep (Wasm's `:local-names`). The clause it asked for: (d) readers give no sorted maps, or
+  (c) CR6 keeps an array map's or a sorted map's order.
+- **Ruled: (a), with its sorted-map clause (the user, 2026-12-18).** The rule: **a reader hands no sorted map and no sorted set
+  across the pipe**; it hands a plain map, whose printers sort, or a vector of pairs, so that nothing a consumer makes of a value
+  depends on an order CR6 does not keep. **The printers sort map entries** (Wasm's `canon` and its encoder's `index-order`,
+  repr/jvm's `entries`, C's layout, Scheme's layer's fixed keys). It is enforced (queue 784, §17.11's "CR10-A15 (a) enforced"):
+  `arbace.attach/encode-message` refuses a sorted map or set in a message's head or value by name, with its path
+  (`refuse-sorted`), on both sides of the pipe.
 
 **DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
 `:forms` a unit of its own and keeps every other key in the head.
@@ -4308,6 +4508,46 @@ options) and the reader's recovery come from the corpus's list (a test's RUN lin
 - (c) A bytes tag in CR6.
 - *Recommended: (a)* (a class file is kilobytes); (b) if a printer's output is large. Carried: (a). (Wasm's printer here is the
   canonical text; its binary encoder, when attached, the same rule.)
+
+#### Decisions 760 adds (CR10-A24 onwards)
+
+**DECISION CR10-A24: C++'s reader, which route.** repr/cpp reads a file two ways: from tools/cxxdump's dump of clang's AST (the
+oracle's route, `read-cpp`) or natively (`read-cpp-native`, CX11: the shared preprocessor and the native parser, whose tree is
+clang's AST's shape, converted alike).
+- (a) **The native reader alone**: Arbace's own reader, a file in and CR6's values out, the one the round trip's own judge reads
+  with (CP243 (a)); no host toolchain at read time.
+- (b) Both, the request naming the route: the dump route's input is a host toolchain's output, so its server would convert the
+  oracle tier's dumps, not read C++ (CR10-A14 (c)).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A25: the headers and the target a read depends on.** The native reader reads the headers' tree that
+`ARBACE_C_SYSROOT` names (repr/c's preprocessor reads the variable) and Arbace's C++ target `cpp/target/host` relative to the
+current directory (`arbace.repr.cpp.host/gxx-dir`; `REPR_CPP_HOST`, `REPR_CPP_TARGET` others), not a request's argument.
+- (a) **The server inherits them from its client** (ProcessBuilder's environment and directory, as every server does): `bin/core-
+  kernel attach corpus cpp` makes the tree (`cpp_sysroot`) and runs from the checkout's root, `attach check` too; both paths of a
+  read see one tree, so the judge compares like with like. A REPL that attaches C++ sets them as the command does.
+- (b) The request names the tree (`:sysroot`) and the server binds it: repr/c's preprocessor reads an environment variable, not a
+  binding, so this changes repr/c (a dynamic variable beside the variable), every C and C++ read's code path.
+- (c) The server makes the tree itself at its start: the tarballs then a condition of every attachment, also of one that reads no
+  header.
+- *Recommended: (a)*, the departure from CR10-A12's rule (the request names every setting) stated: the tree is the environment
+  of both paths, not a setting of one read; (b) when a client attaches C++ from another directory or with another tree than
+  its own. Carried: (a).
+
+**DECISION CR10-A26: C++'s samples in attach check.**
+- (a) **The tree's samples that include no header** (test/cpp/samples' classes, decls, vexing, auto): the gate's core-attach step
+  needs neither tarball (gcc's 101 MB, llvm-project's 179 MB) and stays seconds; the headers' reads are the corpora's proof.
+- (b) A sample with `<iostream>` (test/cpp/samples/io.cpp: 368455 tokens, 19 s, 1.9 GB on the VM), the step then needing both
+  tarballs and the tree.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A27: C++'s corpora, which reads.**
+- (a) **Mode `:full`, as the own judge's level 5 reads** (the forms with each item's text and the file's head as metadata, which
+  the judge compares through CR6's difference and encoding): mode `:lines`' forms are the same forms (`=`) without that
+  metadata, and its file form the same less `:positions :full` (checked on classes.cpp, io.cpp and g++.dg's DRs/dr188.C), so one
+  read proves both.
+- (b) Both modes, each file twice: twice the time for no form `:full` lacks.
+- *Recommended: (a).* Carried.
 
 ## 18. The managed dialect (CR7)
 

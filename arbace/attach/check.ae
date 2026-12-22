@@ -7,7 +7,8 @@
                         ways the same; C's REPL reading its header through the attachment; the judge's controls (a real value
                         mutated, a writer's map order undone, Wasm's H1); the negative controls (a killed server, a
                         truncated reply, a version mismatch, a stale program and a current one, a stale server, a request past
-                        its deadline, a garbled reply, a server that exits mid-request, a request after a failure, a control
+                        its deadline, a garbled reply, a server that exits mid-request, a sorted map handed across either way
+                        (CR10-A15 (a)), a request after a failure, a control
                         verb with the controls off), each refused with its class and message within its bound
   key CROP              the crop's key (CR10-A10): its sources' SHA-256, a compiled program's store key and build key
   corpus CROP SPEC MODE [STEP]
@@ -17,7 +18,8 @@
                         assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists), Wasm's wast:DIR (the
                         testsuite's scripts, each read whole by :read-wast; the commands read counted), LLVM's
                         llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC), the JVM's classes:DIR,JAR,...
-                        (the class files under each directory and in each jar); every
+                        (the class files under each directory and in each jar), C++'s cpp:LIST,... (repr/cpp's round trip
+                        lists, each file read natively in mode :full as the own judge reads it); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -52,7 +54,8 @@
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout)."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout), C++'s (the unit's,
+  repr/c's layout)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -70,6 +73,8 @@
    :llvm (fn [a] (when (and (map? a) (:forms a))
                    (str ((requiring-resolve 'arbace.repr.llvm/module-text) "llvm.attached" (:forms a))
                         (when (:layer a) ((requiring-resolve 'arbace.repr.llvm.full/layer-text) (:layer a))))))
+   ;; C++'s: the unit's .ae text (arbace.repr.cpp/unit-text, C's layout, as bin/repr-cpp read writes it)
+   :cpp (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.cpp/unit-text) a)))
    ;; the JVM's: each form's layout (arbace.repr.jvm/layout)
    :jvm (fn [a] (when (and (map? a) (:forms a)) (apply str (map (requiring-resolve 'arbace.repr.jvm/layout) (:forms a)))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
@@ -102,8 +107,9 @@
   "Each crop's printer of a read's value, for the judge (review 769b's M1): what the crop's own printer makes of the value, so
   that a difference no value comparison sees (a map's order or kind that a printer depends on) is seen in its output. Wasm's
   binary encoder (arbace.repr.wasm.binary/encode, with the layer; a script's commands each), as hex; the JVM's class file (its
-  :print), as hex; the text crops' :print with the layer. A crop absent here (C's, MLIR's: their samples print both ways in
-  attach check) is judged without."
+  :print), as hex; the text crops' :print with the layer; C++'s :print of the file form and the forms (queue 773: mode
+  :full's original text, the file form saying so, else mode :lines). A crop absent here (C's, MLIR's: their samples print both
+  ways in attach check) is judged without."
   {:wasm (fn [v] (when (and (map? v) (vector? (:forms v)))
                    (let [encode (requiring-resolve 'arbace.repr.wasm.binary/encode)
                          e (fn [items layer] (printing #(hex (encode items layer))))
@@ -115,14 +121,19 @@
                   (printing #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)}))))
    :scheme (text-print :scheme)
    :asm (text-print :asm)
-   :llvm (text-print :llvm)})
+   :llvm (text-print :llvm)
+   :cpp (fn [v] (when (and (map? v) (:file-form v))
+                  (printing #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))))})
 
 (defn- same
   "nil when the two values are the same, else why not: CR6's difference (kinds, values and metadata at every depth, a double by
   its bits: = without its NaN, review 769b's L2); since queue 740 their CR6 encodings byte for byte, and the crop's .ae texts
   byte for byte where it has one; since review 769b the crop's printed outputs of both values (prints)."
   [crop a b]
-  (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
+  (or (let [t? #(and (vector? %) (= :thrown (first %)))]
+        ;; one side refused (a reply that does not encode, a sorted map refused by name with its path, CR10-A15 (a)): its message
+        (when (not= (t? a) (t? b)) (str "one side threw: " (second (if (t? a) a b)))))
+      (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
       (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
       (when-let [t (ae-texts crop)]
         (when-not (= (t a) (t b)) "the .ae texts differ"))
@@ -144,8 +155,15 @@
 (defn- kill9 [pid]
   (.waitFor (.start (ProcessBuilder. ^java.util.List ["kill" "-9" (str pid)]))))
 
+(declare controls*)
+
 (defn controls
-  "[[NAME OK DETAIL] ...]."
+  "[[NAME OK DETAIL] ...] (an element that is a list of rows spliced in)."
+  []
+  (mapcat #(if (string? (first %)) [%] %) (controls*)))
+
+(defn- controls*
+  "The controls' rows, an element a row or a list of rows."
   []
   (let [row (fn [nm [cls msg t] want-cls ^String want-msg bound]
               [nm (and (= cls want-cls) (str/includes? (str msg) want-msg) (< (long t) (long bound)))
@@ -180,6 +198,48 @@
      (do (at/attach :c {:env ctl-env})
          (row "garbled-thrown" (refusal #(at/request :c {:verb :garble :of {:verb :read :path "test/core/kernel/no-such-file.c" :base (at/root)}}))
               :malformed "do not hash to its by-name key" 5000))
+     ;; CR10-A15 (a), the user 2026-12-18: a sorted map handed across, refused by name with its path, the attachment kept
+     (do (at/attach :c {:env ctl-env})
+         (let [t0 (System/nanoTime)
+               r (try [:value (at/request :c {:verb :ping :value {:a [(sorted-map 2 "b" 1 "a")]}})] (catch arbace.lang.ExceptionInfo e [:refused e]))
+               t (ms t0)
+               ^Throwable e (when (= :refused (first r)) (second r))
+               after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+           ["sorted-request" (and e (= [:a 0] (:attach/sorted (ex-data e))) (str/includes? (.getMessage e) "a sorted map in the request's value at [:a 0]")
+                                  (= :pong after) (< t 5000))
+            (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) "; then " (pr-str after) " (" t " ms)")]))
+     ;; queue 784c: a sorted map in a symbol's metadata and in a vector's, each refused at [0 :meta :m]; a map whose key is :meta
+     ;; (its path once read back as metadata): each refused by name, the attachment kept
+     (let [one (fn [v path]
+                 (let [r (try [:value (at/request :c {:verb :ping :value [v]})] (catch Throwable e [:refused e]))
+                       ^Throwable e (when (= :refused (first r)) (second r))]
+                   [(boolean (and (instance? arbace.lang.ExceptionInfo e) (= path (:attach/sorted (ex-data e)))
+                                  (str/includes? (.getMessage e) (str "a sorted map in the request's value at " (pr-str path)))))
+                    (if e (str (when-not (instance? arbace.lang.ExceptionInfo e) (str (.getName (class e)) ": ")) (.getMessage e)) (str "not refused: " (pr-str (second r))))]))
+           t0 (System/nanoTime)
+           rs [(one (with-meta 'f {:m (sorted-map 2 "b" 1 "a")}) [0 :meta :m]) (one (with-meta [1] {:m (sorted-map 2 "b" 1 "a")}) [0 :meta :m])]
+           rk [(one {:meta [{:a (sorted-map 2 1)}]} [0 :meta 0 :a]) (one {:meta {:m (sorted-map 2 1 1 2)}} [0 :meta :m])]
+           t (ms t0)
+           after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+       (list ["sorted-request-meta" (and (every? first rs) (= :pong after) (< t 5000))
+              (str "a symbol's metadata: " (second (first rs)) "; a vector's: " (second (second rs)) "; then " (pr-str after) " (" t " ms)")]
+             ["sorted-request-path" (and (every? first rk) (= :pong after))
+              (str "a map's key :meta: " (second (first rk)) "; " (second (second rk)))]))
+     ;; the reply's: a sorted set, then a sorted map in a symbol's and in a vector's metadata; the attachment kept after each
+     (let [one (fn [shape ^String want]
+                 (let [r (try [:value (at/request :c (cond-> {:verb :sorted} shape (assoc :shape shape)))] (catch arbace.lang.ExceptionInfo e [:refused e]))
+                       ^Throwable e (when (= :refused (first r)) (second r))
+                       after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+                   [(boolean (and e (str/includes? (.getMessage e) want) (= :pong after)))
+                    (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) "; then " (pr-str after))]))
+           t0 (System/nanoTime)
+           r0 (one nil "the reply does not encode: a sorted set in the reply's value at [:forms 0]")
+           rs [(one :symbol-meta "the reply does not encode: a sorted map in the reply's value at [:forms 0 :meta :m]")
+               (one :vector-meta "the reply does not encode: a sorted map in the reply's value at [:forms 0 :meta :m]")]
+           t (ms t0)]
+       (list ["sorted-reply" (and (first r0) (< t 15000)) (str (second r0) " (" t " ms, the three)")]
+             ["sorted-reply-meta" (and (every? first rs) (< t 15000))
+              (str "a symbol's metadata: " (second (first rs)) "; a vector's: " (second (second rs)))]))
      (do (at/attach :c {:env ctl-env})
          (row "exit-mid-request" (refusal #(at/request :c {:verb :exit})) :died "exit status 3" 5000))
      (row "after-a-failure" (refusal #(at/request :c {:verb :ping})) :detached "closed after a failure (died)" 1000)
@@ -208,8 +268,10 @@
   (let [c-args {:path "test/core/kernel/c-sample.c" :base root}
         c-local (at/read :c c-args)
         h (at/attach :c)
-        c-rem (at/read :c c-args)
-        c-print (at/request :c {:verb :print :file-form (:file-form c-local) :forms (:forms c-local)})
+        ;; every read and request through the attachment taken as its outcome (queue 784b): a refused reply a judged row, not the
+        ;; check's end
+        c-rem (outcome #(at/read :c c-args))
+        c-print (outcome #(at/request :c {:verb :print :file-form (:file-form c-local) :forms (:forms c-local)}))
         bad-args {:path "test/core/kernel/no-such-file.c" :base root}
         e-local (outcome #(at/read :c bad-args))
         _ (at/detach :c)
@@ -221,7 +283,7 @@
         inc! (requiring-resolve 'arbace.c.repl/include!)
         units (requiring-resolve 'arbace.c.repl/units)
         _ (reset! @units {})
-        _ (inc! "<stddef.h>" 'c.attach-a)
+        _ (outcome #(inc! "<stddef.h>" 'c.attach-a))
         id1 (:id (get @at/attachments :c))
         u-rem (get @@units 'c.attach-a)
         _ (at/detach :c)
@@ -229,30 +291,40 @@
         u-loc (get @@units 'c.attach-b)
         _ (reset! @units {})
         ;; MLIR's samples, each section both ways
-        secs (mlir-sections (str root "/test/mlir/read-samples.mlir"))
+        ;; and xegpu's mem_layout, whose reader built a sorted map (queue 784, CR10-A15 (a)): its keys out of order in the text
+        secs (conj (mlir-sections (str root "/test/mlir/read-samples.mlir"))
+                   "func.func @f(%arg0: !xegpu.mem_desc<32x64xf16, #xegpu.mem_layout<stride = [1, 32], block = [16, 16]>>) {\n  return\n}\n")
         m-loc (mapv #(at/read :mlir {:text %}) secs)
         mh (at/attach :mlir)
-        m-rem (mapv #(at/read :mlir {:text %}) secs)
+        m-rem (mapv #(outcome (fn [] (at/read :mlir {:text %}))) secs)
         m-bad (keep-indexed (fn [i [a b]] (when-let [w (same :mlir a b)] [i w])) (map vector m-loc m-rem))
-        m-pr (every? true? (for [r m-loc :when (:forms r)]
-                             (= (at/request :mlir {:verb :print-section :forms (:forms r)})
-                                ((requiring-resolve 'arbace.attach.mlir/print-local) {:forms (:forms r)}))))
-        m-full (every? true? (for [[r s] (map vector m-loc secs) :when (:forms r)]
-                               (= s (at/request :mlir {:verb :print-section :forms (:forms r) :layer (:layer r)}))))]
+        ;; [I ATTACHED] of each section whose print differs (the generic print both ways; with its layer, the section's text)
+        m-pr (vec (keep-indexed (fn [i r] (when (:forms r)
+                                            (let [x (outcome #(at/request :mlir {:verb :print-section :forms (:forms r)}))]
+                                              (when-not (= x ((requiring-resolve 'arbace.attach.mlir/print-local) {:forms (:forms r)})) [i x]))))
+                                m-loc))
+        m-full (vec (keep-indexed (fn [i [r s]] (when (:forms r)
+                                                  (let [x (outcome #(at/request :mlir {:verb :print-section :forms (:forms r) :layer (:layer r)}))]
+                                                    (when-not (= s x) [i x]))))
+                                  (map vector m-loc secs)))]
     (at/detach :mlir)
     [["c-sample.c" (nil? (same :c c-local c-rem))
       (str "read in process and through the server: " (or (same :c c-local c-rem) "the same value, metadata included, the .ae texts byte for byte")
            "; the server started in " (:start-ms h) " ms")]
      ["c-sample.c print" (= c-print ((requiring-resolve 'arbace.repr.c/print-c) (:file-form c-local) (:forms c-local)))
-      (str "the printer both ways: " (count c-print) " characters, the same")]
+      (if (string? c-print)
+        (str "the printer both ways: " (count c-print) " characters" (if (= c-print ((requiring-resolve 'arbace.repr.c/print-c) (:file-form c-local) (:forms c-local))) ", the same" ", NOT the same"))
+        (str "the print through the attachment: " (pr-str c-print)))]
      ["an error" (and (= e-local e-loc2) (= e-loc2 e-rem))
       (str "a file that does not exist, both ways: " (pr-str e-rem))]
      ["C's REPL" (and (= 1 (- (long id1) (long id0))) (= u-rem u-loc) (seq (:units u-rem)))
       (str "(c/include \"<stddef.h>\") through the attachment: request " id1 ", the unit the in-process one (" (count (:units u-rem)) " header unit)")]
      ["read-samples.mlir" (empty? m-bad)
       (str (count secs) " sections both ways: " (if (seq m-bad) (pr-str (first m-bad)) "the same values") "; the server started in " (:start-ms mh) " ms")]
-     ["read-samples.mlir print" (and m-pr m-full)
-      (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte")]]))
+     ["read-samples.mlir print" (and (empty? m-pr) (empty? m-full))
+      (if-let [[i x] (first (concat m-pr m-full))]
+        (str "section " i "'s print differs: " (pr-str x))
+        (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte"))]]))
 
 (def crop-samples
   "The crops attached since queue 740 (doc/core/SPEC.md §17.11): each one's samples, read arguments with paths under the root,
@@ -290,7 +362,14 @@
    ;; the JVM's: a fixture class file of the tree in each mode and in a jar, a file that is no class file
    :jvm [{:path ".tmp/attach-check/J.class"} {:path ".tmp/attach-check/J.class" :mode :symbolic} {:path ".tmp/attach-check/J.class" :mode :bare}
          {:jar ".tmp/attach-check/J.jar" :entry "J.class" :mode :symbolic}
-         {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]})
+         {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]
+   ;; C++'s (queue 760): the tree's samples that include no header (the headers' tree is the corpus's, CR10-A25), at their round
+   ;; trip's standard, with :full and without, with an option; a file that is not there (thrown both ways)
+   :cpp [{:path "test/cpp/samples/classes.cpp" :main "classes.cpp" :std "c++23" :full true}
+         {:path "test/cpp/samples/decls.cpp" :main "decls.cpp" :std "c++23"}
+         {:path "test/cpp/samples/vexing.cpp" :main "vexing.cpp" :std "c++23" :args ["-DN=2" "-iquote" "test/cpp/samples"] :full true}
+         {:path "test/cpp/samples/auto.cpp" :main "auto.cpp" :std "gnu++17" :full true}
+         {:path "test/cpp/samples/absent.cpp" :main "absent.cpp" :std "c++23"}]})
 
 (defn- write-bytes [^String path ^bytes b]
   (.mkdirs (.getParentFile (java.io.File. path)))
@@ -333,7 +412,8 @@
   "[PRINTED ORIGINAL] of a sample's value v read with args a, where the crop prints a read back to its input (review 769b's H1:
   the attached value, not only the in-process one): Wasm's binary module read with :full encoded (arbace.repr.wasm.binary/encode)
   against the file's bytes, the JVM's class file printed (but the bare forms') against its bytes, as hex; a text crop's forms
-  printed with their layer against the text. nil where there is none; a printer that throws gives its message."
+  printed with their layer against the text; C++'s mode :full read printed (its file form saying :positions :full) against
+  the file's bytes (Latin-1, a character a byte; queue 773). nil where there is none; a printer that throws gives its message."
   [crop a v]
   (let [p printing
         file (fn [] (hex ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))]
@@ -343,6 +423,9 @@
                          [(p #(hex ((requiring-resolve 'arbace.repr.wasm.binary/encode) (:forms v) (:layer v)))) (file)])
         (= crop :jvm) (when-not (= :bare (:mode a))
                         [(p #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)})) (file)])
+        (= crop :cpp) (when (and (:full a) (:file-form v))
+                        [(p #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))
+                         ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a))])
         (layer-prints crop) (when (:layer v)
                               [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
                                (or (:text a) (slurp (:path a)))])))))
@@ -382,15 +465,28 @@
 (def unordered
   "Each crop's .ae writer with CR10-A15's map order undone, for the canon-removed control (review 769b's M2): [VAR MAKE], MAKE
   of the var's function its stand-in. Scheme's layer's fixed keys (layer-str) printed as pr-str prints them; Wasm's canon the
-  identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order."
+  identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order; C++'s, whose
+  forms hold no map but their metadata, C's layout's metadata (meta-str: its flags and entries sorted) in the map's order (queue
+  773; the :line and :column left out, a flag or a symbol tag written alone, as meta-str writes them)."
   (let [layout (fn [orig]
                  (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
-                   (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))]
+                   (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))
+        meta-order (fn [_]
+                     (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
+                       (fn [m]
+                         (let [m (dissoc m :line :column)
+                               tag (:tag m)
+                               simple (and (symbol? tag) (empty? (dissoc (meta tag) :line)))]
+                           (apply str (for [[k y] m]
+                                        (cond (true? y) (str "^" k " ")
+                                              (and simple (= k :tag)) (str "^" (@v y) " ")
+                                              :else (str "^{" (@v k) " " (@v y) "} "))))))))]
     {:scheme ['arbace.repr.scheme.full/layer-str (fn [_] pr-str)]
      :wasm ['arbace.repr.wasm/canon (fn [_] identity)]
      :jvm ['arbace.repr.jvm/entries (fn [_] seq)]
      :asm ['arbace.repr.c.layout/form-str layout]
-     :llvm ['arbace.repr.c.layout/form-str layout]}))
+     :llvm ['arbace.repr.c.layout/form-str layout]
+     :cpp ['arbace.repr.c.layout/meta-str meta-order]}))
 
 (defn- undone
   "f called with the var sym names bound to (make its-function) (with-redefs-fn): a fix undone, for a control."
@@ -441,12 +537,14 @@
         pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
         prints (vec (for [[a v] (map vector args local)
                           :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
-                      (let [pa (cond-> (select-keys v [:forms :layer :dialect]) (not (layer-prints crop)) (dissoc :layer))
-                            r (at/request crop (assoc pa :verb :print))]
+                      (let [pa (cond-> (select-keys v [:forms :layer :dialect :file-form]) (not (layer-prints crop)) (dissoc :layer))
+                            r (outcome #(at/request crop (assoc pa :verb :print)))]
                         [(= r (pl pa))
                          (cond (= :bare (:mode a)) true   ; the JVM's bare forms set the producer's choices aside: other bytes
                                (= crop :jvm) (= r (.formatHex (java.util.HexFormat/of) ^bytes ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))
                                (:layer pa) (= r (or (:text a) (slurp (:path a))))
+                               ;; C++'s mode :full: the file form says so, its print the original's bytes (Latin-1, one character a byte)
+                               (and (= crop :cpp) (:full a)) (= r ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a)))
                                :else true)
                          (count r)])))
         backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
@@ -454,7 +552,8 @@
         _ (at/detach crop)
         ctl (do (at/attach crop {:env ctl-env})
                 (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (update (first args) :verb (fn [v] (or v (at/read-verbs crop))))}))]
-                  [(and (= cls :malformed) (str/includes? (str msg) "do not hash to its by-name key") (< (long t) 60000))
+                  ;; the forms' unit garbled, not a refusal's reply (queue 784c)
+                  [(and (= cls :malformed) (str/includes? (str msg) "unit [:forms]'s bytes do not hash to its by-name key") (< (long t) 60000))
                    (str (if cls (str (name cls) ": " msg) (str "not refused: " (pr-str msg))) " (" t " ms)")]))
         nm (name crop)]
     (at/detach crop)
@@ -465,9 +564,9 @@
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
+        (str (count (filter first prints)) " of " (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
-      (when (or (#{:wasm :jvm} crop) (layer-prints crop))
+      (when (or (#{:wasm :jvm :cpp} crop) (layer-prints crop))
        [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
@@ -556,6 +655,31 @@
     (vec (for [[n p] rows :when (not (str/starts-with? p "split/"))]
            {:id n :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
 
+(defn- cpp-items
+  "C++'s round trip lists (comma-separated; bin/repr-cpp's gxx.list format, NAME STD G++'S-ARGS PATH MODELLED-ARGS tab-separated, as
+  bin/lib/repr-cpp/pp-check --lists-only writes LISTS/CORPUS/roundtrip.list), each file read as the round trip's own judge reads it
+  (arbace.repr.cpp.rtcheck/run, REPR_CPP_JUDGE=own): natively, under its name, the modelled options and -iquote its directory, in
+  mode :full (level 5's read, the forms with their texts); a file of g++.dg/coroutines or given -fcoroutines below C++20 at
+  C++20, as bin/lib/repr-cpp/roundtrip makes its list. The id CORPUS/NAME (the list's directory the corpus; a name already under
+  it kept, samples/x.cpp), as the round trip's records name them; a file in two lists read once."
+  [^String lists]
+  (let [seen (java.util.HashSet.)]
+    (vec (for [l (str/split lists #",")
+               :let [corpus (.getName (.getParentFile (.getAbsoluteFile (java.io.File. ^String l))))]
+               r (str/split-lines (slurp l))
+               :when (and (not (str/blank? r)) (not (str/starts-with? r "#")))
+               :let [[nm std gargs path cargs] (str/split r #"\t" -1)
+                     y (str/replace std #"^(gnu|c)\+\+" "")
+                     std (if (and (or (str/starts-with? nm "coroutines/") (str/includes? (str " " gargs " ") " -fcoroutines "))
+                                  (#{"98" "03" "11" "14" "17"} y))
+                           (if (str/starts-with? std "gnu") "gnu++20" "c++20")
+                           std)
+                     id (if (str/starts-with? nm (str corpus "/")) nm (str corpus "/" nm))]
+               :when (.add seen id)]
+           {:id id :args {:path path :main nm :std std :full true
+                          :args (into (vec (remove str/blank? (str/split (or cargs "") #"\s+")))
+                                      ["-iquote" (str (.getParent (java.io.File. ^String path)))])}}))))
+
 (defn- class-items
   "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
   .class entry, by sorted name), each read in :full (repr/jvm's round trip's mode)."
@@ -591,6 +715,7 @@
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
                     (str/starts-with? spec "wast:") (wast-items (subs spec 5))
                     (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
+                    (str/starts-with? spec "cpp:") (cpp-items (subs spec 4))
                     (str/starts-with? spec "classes:") (class-items (subs spec 8))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
@@ -618,13 +743,18 @@
                                           (do (swap! restarts inc)
                                               (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
                                               (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
-                                          (thrown e))))]
+                                          ;; the pipe's refusal (a request's sorted map, a reply that does not encode): a failure
+                                          ;; in every mode, never a reader's own refusal (queue 784c)
+                                          (if (or (:attach/sorted (ex-data e)) (str/starts-with? (str (.getMessage e)) "the reply does not encode"))
+                                            [:refused (.getMessage e)]
+                                            (thrown e)))))]
                            (swap! tr + (ms t0))
                            (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
                            v))
             _ (swap! kinds update (kind-of (if rem? b a)) (fnil inc 0))
             _ (let [v (if rem? b a)] (when (and (map? v) (vector? (:forms v))) (swap! nforms + (count (:forms v)))))
             why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
+                      (and (vector? b) (= :refused (first b))) (str "the pipe refused: " (second b))
                       both? (same crop a b))]
         (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))))
     (when rem? (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0))) (at/detach crop))
