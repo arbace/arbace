@@ -1,0 +1,66 @@
+#!/bin/bash
+# Programs of the core's managed and control dialects compiled ahead of time (doc/core/SPEC.md §32, arbace.kernel.managedc and its
+# target for Scheme): FILE.sps dumped by si's light driver and lowered (arbace.kernel.scheme), or a unit UNIT.core as it is, to Go
+# forms, printed by repr/go into the module si's AOT builds in (.tmp/si/aot/mod: arbace/scm and psyntax's package as bin/si aot
+# leaves them, arbace/coremanaged beside them) and built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-managedc/bin/NAME.
+#   managed-compile [--keep] [--lib DIR]... [-o OUT] FILE.sps|UNIT.core   built; MANAGEDC_MUTANT=NAME a control's fault
+#   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+mcw=$root/.tmp/core-managedc light_dir=$root/.tmp/si aot_mod=$root/.tmp/si/aot/mod
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+mc_tool() { arbace_tool -m arbace.kernel.managedc.scheme "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
+
+# mc_module: arbace/coremanaged's Go in the module, by the digest of its forms; the module itself is bin/si aot's
+mc_module() {
+  [ -f "$aot_mod/go.mod" ] && [ -d "$aot_mod/scmaot/psyntax" ] \
+    || { echo "managed-compile: no module $aot_mod: run bin/si aot on a program first" >&2; exit 2; }
+  local k; k=$(cd "$root" && find go/arbace/coremanaged.ae go/arbace/coremanaged -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)
+  [ "$(cat "$aot_mod/coremanaged/key" 2>&1)" = "$k" ] && return 0
+  rm -rf "$aot_mod/coremanaged"; mkdir -p "$aot_mod/coremanaged" "$mcw/log"
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/coremanaged.ae" "$aot_mod/coremanaged" > "$mcw/log/print-coremanaged" 2>&1 \
+    || { tail -5 "$mcw/log/print-coremanaged" >&2; exit 1; }
+  printf '%s\n' "$k" > "$aot_mod/coremanaged/key"
+}
+
+case ${1:-} in
+  gen|check) mc_tool "$1" "$root"; exit ;;
+  census) shift; mc_tool census "$root" "$@"; exit ;;
+esac
+keep="" out="" libs=()
+while [ $# -gt 1 ]; do
+  case $1 in
+    --keep) keep=1; shift ;;
+    --lib) libs+=("$(cd "$2" && pwd)"); shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ $# = 1 ] && [ -f "$1" ] || { echo "usage: bin/core-kernel managed-compile [--keep] [--lib DIR]... [-o OUT] FILE.sps|UNIT.core | gen | check | census UNIT.core..." >&2; exit 2; }
+f=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+pkg=m_$(basename "${out:-${f%.*}}" | tr -c 'A-Za-z0-9\n' '_')
+out=${out:-$mcw/bin/$pkg}
+w=$mcw/work/$pkg log=$mcw/log/$pkg
+mkdir -p "$mcw/bin" "$mcw/log"; rm -rf "$w" "$out" "${aot_mod:?}/scmaot/$pkg"; mkdir -p "$w"
+mc_module
+core=$f
+if [ "${f##*.}" != core ]; then
+  largs=(); for l in ${libs[@]+"${libs[@]}"}; do largs+=(--lib "$l"); done
+  : > "$light_dir/empty.in"
+  (cd "$(dirname "$f")" && GOMEMLIMIT=${SI_GOMEMLIMIT:-1500MiB} "$light_dir/si-light" --pp "$light_dir/psyntax.pp.ss" ${largs[@]+"${largs[@]}"} \
+     --aot-dump "$w/dump" "$(basename "$f")" < "$light_dir/empty.in" > "$log.dump" 2>&1) || { st=$?; cat "$log.dump" >&2; exit "$st"; }
+  core=$w/unit.core
+  arbace_tool -m arbace.kernel.scheme lower "$w/dump" > "$core" 2> "$log.lower" || { tail -3 "$log.lower" >&2; exit 1; }
+fi
+mc_tool program "$root" "$core" "$w/src" "$pkg" "$(basename "$f")" ${libs[@]+"${libs[@]}"} > "$log.compile" 2>&1 || { st=$?; tail -20 "$log.compile" >&2; exit "$st"; }
+"$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$log.print" 2>&1 || { tail -5 "$log.print" >&2; exit 1; }
+mkdir -p "$aot_mod/scmaot/$pkg"; cp -r "$w/print/mod/scmaot/$pkg/." "$aot_mod/scmaot/$pkg/"
+st=0
+(cd "$aot_mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
+   GOCACHE="${SI_AOT_GOCACHE:-$root/.tmp/si/aot/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} "$goroot/bin/go" build -p 2 -trimpath -o "$out" "./scmaot/$pkg/prog") \
+  > "$log.build" 2>&1 || st=$?
+[ "$st" = 0 ] || { head -20 "$log.build" >&2; exit "$st"; }
+[ -n "$keep" ] || rm -rf "$w" "${aot_mod:?}/scmaot/$pkg"
+echo "built $out ($(tail -1 "$log.compile"))"

@@ -1,0 +1,61 @@
+;; coremanaged: what the compiled code calls (doc/core/SPEC.md §32; arbace.kernel.managedc prints Go forms over it): the control
+;; dialect's general operations on the machine's heap frames, the evaluator's own functions with a compiled region in place of a
+;; loaded one, and the walk's tests. An operation without control effects is the table's (table.ae). A caller has pushed the
+;; frame that waits for the operation's value; each function ends in the machine's protocol: a value and true for the frames, or
+;; a transfer.
+(in-ns 'go.arbace.coremanaged)
+
+(go/file "compiled.go"
+  :imports [[scm "arbace/scm"]])
+
+(go/func CellOf "CellOf is v as a cell.\n" ^{:tag (* Cell)} [^any v] (cellOf v))
+
+(go/func IsSelf "IsSelf is whether f is the closure of l whose frame is e: a tail call of f from a body on e is that body run again.\n"
+  ^bool [^any f ^{:tag (* scm/Lambda)} l ^{:tag (* scm/Env)} e]
+  (let [(values p ok) (assert (* scm/Closure) f)]
+    (and ok (== (.-L p) l) (== (.-E p) (.-Up e)))))
+
+(go/func PushPrompt "PushPrompt is dc.prompt's frame of tag: the region's value passes it.\n" [^{:tag (* scm/M)} m ^string tag]
+  (.PushK m promptFrame nil (addr (lit promptMark :tag tag :w (.-W m) :h (.-H m))) nil))
+
+(go/func Capture "Capture is dc.capture's continuation: the machine's frames down to the nearest prompt of tag.\n"
+  ^any [^{:tag (* scm/M)} m ^string tag ^bool one]
+  (capture m (findPrompt (.Frames m) tag) one))
+
+(go/func AbortTop "AbortTop is dc.abort to tag, its region the frame pushed last: that frame run on the prompt.\n"
+  [^{:tag (* scm/M)} m ^string tag] :results [any bool]
+  (return (abortTop m (findPrompt (.-Next (.Frames m)) tag))))
+
+(go/func AbortResume "AbortResume is a dc.abort to tag whose region resumes k with vals at once: one transfer, as the evaluator's.\n"
+  [^{:tag (* scm/M)} m ^string tag ^any k ^{:tag (slice any)} vals] :results [any bool]
+  (let [p (findPrompt (.Frames m) tag)
+        pm (assert (* promptMark) (.-A p))]
+    (return (resumeK m (useCont k) vals p (.-w pm) (.-h pm)))))
+
+(go/func Resume "Resume is dc.resume of k with vals on the machine's frames.\n"
+  [^{:tag (* scm/M)} m ^any k ^{:tag (slice any)} vals] :results [any bool]
+  (return (resumeK m (useCont k) vals (.Frames m) (.-W m) (.-H m))))
+
+(go/func Spread "Spread is vals and list v's elements (dc.resume's :spread).\n" ^{:tag (slice any)} [^{:tag (slice any)} vals ^any v]
+  (let [(values xs ok) (scm/ListSlice v)]
+    (when (not ok)
+      (trap "dc.resume :spread of a value that is no list"))
+    (append vals (spread xs))))
+
+(go/func Force "Force is lazy.force of v: a written thunk's value, a value that is no thunk itself (a trap when strict), else its code\nrun, the thunk written unless a force within wrote it.\n"
+  [^{:tag (* scm/M)} m ^any v ^bool strict] :results [any bool]
+  (let [(values p ok) (assert (* scm/Promise) v)]
+    (when (not ok)
+      (when strict
+        (trap "lazy.force of a value that is no thunk"))
+      (return v true))
+    (when (.-Done p)
+      (return (.-V p) true))
+    (.PushK m forceFrame nil p nil)
+    (return (.Apply m (.-V p) nil))))
+
+(go/type Prompted "Prompted is a form's code N run under the machine's own prompt, as RunForm's (a unit whose control operations name it).\n"
+  (struct ^{:tag scm/Node} N))
+(go/method Run [^{:tag (* Prompted)} p ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} e] :results [any bool]
+  (PushPrompt m "scheme")
+  (return (.Enter m (.-N p) e)))

@@ -1,0 +1,299 @@
+(ns arbace.kernel.managedc.scheme
+  "The managed dialect's compiler for Scheme (doc/core/SPEC.md §32.5): the target over si's machine (go/arbace/scm), and the
+  packages of a program: each unit.scheme one Go package, as arbace.scheme.aot's, whose tables of primitives it reads.
+
+    program ROOT CORE SRC PKG FILE LIB...   CORE's units (arbace.kernel.scheme lower's) as the packages arbace/scmaot/PKG/lib/NAME
+                                            and arbace/scmaot/PKG/prog under SRC/go/; FILE for (command-line), LIB for eval
+    gen ROOT | check ROOT                   the evaluator's half of the table written, or compared
+    census ROOT CORE...                     each unit compiled and not written: its count of packages, or what refuses it"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [decl! fresh init! memo! mutant? refuse setup! tagged]]
+            [arbace.kernel.managedc.table :as tb]
+            [arbace.kernel.munits :as mu]
+            [arbace.scheme.aot :as aot]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private m-param (tagged 'm '(* scm/M)))
+(def ^:private env-type '(* scm/Env))
+(def ^:private slice-any '(slice any))
+(defn- any-slice [xs] (list* 'lit slice-any xs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; names of the unit's package
+
+(defn- prim-sym [nm] (memo! [:prim nm] "p" '(* scm/Prim) (list 'scm/PrimProc nm)))
+(defn- pval-sym [nm] (memo! [:pval nm] "v" 'any (list 'scm/PrimValue nm)))
+(defn- shared-loc [nm] (memo! [:shared nm] "s" '(* scm/Loc) (list '.LocOf 'm (list 'scm/Intern nm)) true))
+
+(defn- loc [{nm :name uid :uid}]
+  (if uid (memo! [:own uid] "G" '(* scm/Loc) (list 'scm/AotLoc 'm nm uid) true) (shared-loc nm)))
+
+(defn- fn-ref [{[kind nm] :prim}]
+  (case kind
+    ("pp" "pc") [(prim-sym nm) :pure]
+    "pv" [(pval-sym nm) :pure]
+    "pl" [(list 'scm/GlobalRef (shared-loc nm)) :call]
+    "pm" [(list 'scm/MissingPrim nm) :call]
+    (refuse "no rule for a core.fn-ref of kind " (pr-str kind))))
+
+(defn- prim
+  "Plain primitive AT applied to the expressions ES, or nil: a control primitive, or operands it does not take (the machine raises
+  si's error)."
+  [{[kind nm mn mx impl] :prim} es single?]
+  (let [n (count es)]
+    (when (and (= "pp" kind) (>= n (long mn)) (or (neg? (long mx)) (<= n (long mx))))
+      (let [[h with-prim?] (get @#'aot/fast-prims [nm n])
+            has? #(str/includes? impl %)
+            p (prim-sym nm)
+            c (cond h (list* h (concat es (when with-prim? [p])))
+                    (and (= n 1) (has? "1")) (list* (list '.-F1 p) es)
+                    (and (= n 2) (has? "2")) (list* (list '.-F2 p) es)
+                    (and (= n 3) (has? "3")) (list* (list '.-F3 p) es)
+                    (has? "n") (list (list '.-Fn p) (any-slice es))
+                    :else (list 'scm/ApplyPrim p (any-slice es)))]
+        (if (and single? (not (contains? @#'aot/single-prims nm))) (list 'scm/SingleV c) c)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; code: a clause is a scm.Node, a continuation a function pushed as a frame
+
+(defn- node! [b ev body]
+  (decl! (list 'go/type b '(struct)))
+  (decl! (list* 'go/method 'Run [(tagged 'n (list '* b)) m-param (tagged ev env-type)] :results '[any bool] body)))
+
+(defn- lambda! [lam clauses]
+  (decl! (list 'go/var (tagged lam '(* scm/Lambda))))
+  (init! (list 'set! lam
+               (list 'addr (list 'lit 'scm/Lambda :Clauses
+                                 (list* 'lit '(slice (* scm/Clause))
+                                        (for [{:keys [req rest body]} clauses]
+                                          (list 'addr (list 'lit 'scm/Clause :Req req :Rest rest :Body (list 'addr (list 'lit body)))))))))))
+
+(defn- kind-of [s] (case (first (name s)) \e :env \c :cell :value))
+(def ^:private kind-type {:env env-type :cell '(* cm/Cell) :value 'any})
+
+(defn- frame-parts "The live values of a frame: [the environment in K.E, the value in K.A, the rest in K.V]." [live]
+  (let [e1 (first (filter #(= :env (kind-of %)) live))
+        a1 (first (remove #(= :env (kind-of %)) live))]
+    [e1 a1 (vec (remove #{e1 a1} live))]))
+
+(defn- frame-name [c] (symbol (str (:name c) "f")))
+
+(defn- push [{:keys [name live] :as c}]
+  (if (empty? live)
+    (list '.PushGo 'm name)
+    (let [[e1 a1 more] (frame-parts live)
+          a1 (if (mutant? "drop-live") nil a1)]
+      (list '.PushK 'm (frame-name c) e1 a1 (when (seq more) (any-slice more))))))
+
+(defn- cont! [{:keys [name param live body] :as c} uses]
+  (decl! (list* 'go/func name (into [m-param (tagged param 'any)] (map #(tagged % (kind-type (kind-of %))) live)) :results '[any bool] body))
+  (when (and (contains? uses :push) (seq live))
+    (let [[e1 a1 more] (frame-parts live)
+          at (fn [s x] (if (= :value (kind-of s)) x (list 'assert (kind-type (kind-of s)) x)))
+          arg (fn [s] (cond (= s e1) '(.-E k)
+                            (= s a1) (at s '(.-A k))
+                            :else (at s (list 'aget '(.-V k) (.indexOf ^java.util.List more s)))))]
+      (decl! (list 'go/func (frame-name c) [m-param (tagged 'v 'any) (tagged 'k '(* scm/K))] :results '[any bool]
+                   (list 'return (list* name 'm 'v (map arg live))))))))
+
+(defn- env-new [up es]
+  (if (<= 1 (count es) 3) (list* (symbol (str "scm/Frame" (count es))) up es) (list* 'scm/Frame up es)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; control
+
+(defn- call [f as]
+  (list 'return (if (<= (count as) 4) (list* (symbol (str ".Apply" (count as))) 'm f as) (list '.Apply 'm f (any-slice as)))))
+
+(defn- capture-idiom
+  "call/cc's capture (arbace.kernel.scheme's lowering of it): the continuation as a procedure that aborts to the prompt and
+  resumes with its arguments, given to a procedure: a scm.Cont, whose application is exactly that."
+  [{:keys [attrs regs]}]
+  (let [{[kk] :params [c a y & more] :ops} (first regs)
+        [ab yb] (:ops (first (:regs c)))
+        [rs yr] (:ops (first (:regs ab)))
+        [_ & vs] (:args rs)]
+    (when (and (= "scheme" (:tag attrs)) (= :multi (:shots attrs)) (empty? more)
+               (= 'obj.closure (:op c)) (:continuation (:attrs c)) (= [[0 true]] (:clauses (:attrs c)))
+               (= 'core.call-indirect (:op a)) (= 2 (count (:args a))) (= (first (:res c)) (second (:args a)))
+               (contains? '#{scf.yield core.return} (:op y)) (= (:res a) (:args y))
+               (= 'dc.abort (:op ab)) (= "scheme" (:tag (:attrs ab)))
+               (= 'dc.resume (:op rs)) (:spread (:attrs rs)) (= [kk] (vec (take 1 (:args rs)))) (= vs (:params (first (:regs c)))))
+      {:callee (first (:args a))
+       :value '(addr (lit scm/Cont :K (.Frames m) :W (.-W m) :H (.-H m)))})))
+
+(defn- tag! "The machine's own tag: its prompt is each form's (cm/Prompted)." [{:keys [tag]}]
+  (when (= "scheme" tag) (swap! em/*u* assoc :prompted true))
+  tag)
+
+(defn- vals-expr [vs spread?]
+  (if spread? (list 'cm/Spread (any-slice (butlast vs)) (last vs)) (any-slice vs)))
+
+(defn- wind [at fs]
+  (let [[b t a] (map (fn [[f given?]] (if (and given? (:prim at)) (list 'scm/ArgProc (:prim at) f) f)) fs)
+        step (fn [body] (list '.PushGo 'm (list* 'fn [m-param (tagged 'v 'any)] :results '[any bool] body)))]
+    (if (mutant? "wind-plain")
+      (let [f1 (fresh "t") f2 (fresh "t") f3 (fresh "t")]
+        [[:bind f1 b] [:bind f2 t] [:bind f3 a]
+         (step [(list '.PushGo 'm (list 'fn [m-param (tagged 'w 'any)] :results '[any bool]
+                                        (list '.PushGo 'm '(fn [^{:tag (* scm/M)} m ^any x] :results [any bool] (return w true)))
+                                        (list 'return (list '.Apply0 'm f3))))
+                (list 'return (list '.Apply0 'm f2))])
+         (list 'return (list '.Apply0 'm f1))])
+      [(list 'return (list '.DynamicWind 'm b t a))])))
+
+(def target
+  {:name "scheme"
+   :strategy :frames
+   :rt '{undef scm/Unspec global scm/GlobalRef unassigned scm/Unbound checked scm/RefChecked eq scm/Eq promise scm/Promise}
+   :value 'any :env env-type :state 'm
+   :ret (fn [e] [(list 'return e true)])
+   ;; no :truth is the machine's own, as the evaluator takes it (managed-oneshot.core)
+   :truth (fn [kind e] (when-not (contains? #{:scheme nil} kind) (refuse "no rule for the truth " (pr-str kind))) (list 'scm/Truthy e))
+   :const (fn [at] (list 'aget 'K (:k at)))
+   :fn-ref fn-ref :lazy-ref? (fn [at] (contains? #{"pp" "pc"} (first (:prim at)))) :prim prim :loc loc
+   :env-slot (fn [e i] (list 'aget (list '.-V e) i)) :env-up (fn [e] (list '.-Up e))
+   :env-new env-new :env-cells (fn [up n] (list 'scm/NewEnv n up))
+   :clause node! :lambda lambda!
+   :closure (fn [lam e] (list 'addr (list 'lit 'scm/Closure :L lam :E e)))
+   :call call :push push :cont cont!
+   :single (fn [e] (list 'scm/Single e))
+   :is-self (fn [f lam e] (list 'cm/IsSelf f lam e)) :tick '(scm/WatchdogTick)
+   :capture capture-idiom
+   :wind wind
+   :thunk (fn [_ f] (list 'addr (list 'lit 'scm/Promise :V f)))
+   :force (fn [at e] (list 'return (list 'cm/Force 'm e (not (contains? at :non-thunk)))))
+   :prompt (fn [at] (list 'cm/PushPrompt 'm (:tag at)))
+   :capture-k (fn [at] (list 'cm/Capture 'm (tag! at) (= :one (:shots at))))
+   :abort (fn [at] (list 'return (list 'cm/AbortTop 'm (tag! at))))
+   :abort-resume (fn [at kv vs spread?] (list 'return (list 'cm/AbortResume 'm (tag! at) kv (vals-expr vs spread?))))
+   :resume (fn [kv vs spread?] (list 'return (list 'cm/Resume 'm kv (vals-expr vs spread?))))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit's package
+
+(defn- unit-ops [u] (filter #(= 'unit.scheme (k/op-name %)) (:forms u)))
+(defn- attrs-of [o] (or (:attrs (k/op-opts o)) {}))
+
+(defn- ref-kinds "The kinds of the primitives unit operation O refers to." [o]
+  (set (keep (fn [[_ x]] (when (= 'core.fn-ref (k/op-name x)) (first (:prim (attrs-of x))))) (k/all-ops [o]))))
+
+(defn- unit-decls
+  "Unit operation O as its package's declarations: K, the code, init, setup, Run; Visit and Install of a library EVAL? sees."
+  [defs o eval?]
+  (let [{:keys [decls inits setups tops prompted attrs]} (mc/compile-op target defs o)
+        {:keys [consts info visit late forms refused]} attrs
+        _ (when refused (refuse "the dumper refused " (pr-str (:name attrs)) ": " refused))
+        [fs vs] (split-at (or forms (count tops)) tops)
+        run (fn [b] (let [n (list 'addr (list 'lit b))]
+                      (list '.Exec 'm (if prompted (list 'addr (list 'lit 'cm/Prompted :N n)) n) nil)))
+        installed? (and eval? info)]
+    (when-not consts (refuse "a unit.scheme without its constants' text"))
+    (concat
+      [(list 'go/var (tagged 'K slice-any))]
+      decls
+      [(list* 'go/func 'init []
+              (list 'set! 'K (list 'scm/ReadAOT (str/join "\n" consts)))
+              (list 'when (list '!= '(len K) (count consts)) '(panic "managedc: the constants do not read back"))
+              inits)
+       (list* 'go/func 'setup [m-param] (concat (when late [(list 'scm/ReadLate 'K late)]) setups))
+       (list* 'go/func 'Run "Run runs the unit's forms on machine m.\n" [m-param] '(setup m) (map run fs))]
+      (when installed?
+        [(list* 'go/func 'Visit "Visit runs the library's visit code (its macros' transformers) on machine m.\n" [m-param] (map run vs))
+         (list 'go/func 'Install "Install installs the library in psyntax (SCS30), after Run.\n" [m-param]
+               (list 'scm/InstallAOTLibrary 'm (list 'aget 'K info) (if (pos? (long (or visit 0))) 'Visit nil)))]))))
+
+(defn- digest "The compiler's namespaces and the tables they read, as a digest." [root]
+  (mu/forms-key {:forms (map #(slurp (str root "/" %))
+                             (into ["arbace/kernel/managedc.ae" "arbace/kernel/managedc/emit.ae" "arbace/kernel/managedc/table.ae"
+                                    "arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae"] ctl/tables))}))
+
+(defn unit-key
+  "What unit operation O's package is made from (§32.7): the operation without its ids, its values numbered from its own least, the
+  target, the compiler's digest."
+  [dig o]
+  (let [f (k/strip-ids [o])]
+    (mu/forms-key {:forms [(mu/shift-values f (- (mu/value-base f))) (:name target) dig (or em/*mutant* "")]})))
+
+(def ^:private mangle @#'aot/mangle)
+
+(defn- main-func [{:keys [r7rs exp-sign]} file libpath psyntax? libs]
+  (list 'go/func 'main []
+        (list 'set! 'scm/CommandLine (list 'append (list 'lit '(slice string) file) '(spread (subslice os/Args 1))))
+        '(scm/GCTune)
+        (list 'set! 'scm/R7RS (boolean r7rs))
+        (list 'set! 'scm/R7RSExpSign (boolean exp-sign))
+        '(when (!= (os/Getenv "SI_CPUPROFILE") "")
+           (let [(values f err) (os/Create (os/Getenv "SI_CPUPROFILE"))]
+             (when (== err nil)
+               (pprof/StartCPUProfile f)
+               (set! scm/AtExit (fn [] (pprof/StopCPUProfile))))))
+        (list 'let ['m '(scm/NewM)
+                    'status (list 'scm/Report
+                                  (list* 'fn []
+                                         (concat (when psyntax? ['(psyntax/Boot m) (list '.SetLibraryPath 'm (list* 'lit '(slice string) libpath))])
+                                                 (for [[nm] libs] (list (symbol nm "Run") 'm))
+                                                 (when psyntax? (for [[nm info] libs :when info] (list (symbol nm "Install") 'm)))
+                                                 ['(Run m)])))]
+              '(when (!= scm/AtExit nil) (scm/AtExit))
+              '(os/Exit status))))
+
+(defn- program-packages
+  "Unit U's packages: [[PATH NAME IMPORTS HEAD DECLS] ...], its libraries' then the program's; an eval links psyntax's (the AOT's)."
+  [root defs u pkg file libpath]
+  (let [ops (unit-ops u) dig (digest root)
+        dump (attrs-of (first (filter #(= 'unit.scheme-dump (k/op-name %)) (:forms u))))
+        psyntax? (boolean (some #(or (:late (attrs-of %)) (contains? (ref-kinds %) "pl")) ops))
+        names (reduce (fn [out o] (let [b (mangle (:name (attrs-of o)))] (conj out (if (some #{b} out) (str b "_" (count out)) b)))) [] (butlast ops))
+        path-of #(str "arbace/scmaot/" pkg "/lib/" %)
+        head #(str "generated by arbace.kernel.managedc from unit " (unit-key dig %) "; do not edit")
+        imports (fn [ds] (if (some #(re-find #"\bcm/" (pr-str %)) ds) '[^:alias [cm "arbace/coremanaged"] [scm "arbace/scm"]] '[[scm "arbace/scm"]]))
+        libs (vec (for [[o nm] (map vector (butlast ops) names)]
+                    (let [ds (unit-decls defs o psyntax?)] [(path-of nm) nm (imports ds) (head o) ds])))
+        ds (unit-decls defs (last ops) false)]
+    (when (empty? ops) (refuse "no unit.scheme"))
+    {:psyntax psyntax?
+     :packages (conj libs [(str "arbace/scmaot/" pkg "/prog") "main"
+                           (-> '[[os "os"] [pprof "runtime/pprof"]] (into (imports ds))
+                               (into (when psyntax? '[[psyntax "arbace/scmaot/psyntax"]]))
+                               (into (for [nm names] [(symbol nm) (path-of nm)])))
+                           (head (last ops))
+                           (concat ds [(main-func dump file libpath psyntax?
+                                                  (map (fn [nm o] [nm (:info (attrs-of o))]) names (butlast ops)))])])}))
+
+(defn- checked "FILE's unit, the control checker's problems refused (§19.2, §19.3)." [defs file]
+  (let [u (k/read-unit (slurp file))]
+    (when-let [p (first (ctl/unit-problems defs u))] (refuse p))
+    u))
+
+(defn -main [& [cmd root & args]]
+  (let [rc (try
+             (binding [em/*mutant* (System/getenv "MANAGEDC_MUTANT")]
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "program" (let [[core src pkg file & libpath] args
+                                 defs (ctl/defs root)
+                                 {:keys [packages psyntax]} (program-packages root defs (checked defs core) pkg file libpath)]
+                             (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))
+                             (println "managedc:" (count packages) "packages;" (if psyntax "psyntax linked" "no psyntax"))
+                             0)
+                 "gen" (do (spit (str root "/" tb/table-file) (tb/table-text (:rt target))) (println "wrote" tb/table-file) 0)
+                 "check" (let [rs (tb/check root (:rt target))]
+                           (doseq [[n ok d] rs] (println (str "   " (if ok "ok   " "FAIL ") n ": " d)))
+                           (if (every? second rs) 0 1))
+                 "census" (let [defs (ctl/defs root)
+                                rs (doall (for [f args]
+                                            (let [r (try (str "ok\t" (count (:packages (program-packages root defs (checked defs f) "p" f nil))))
+                                                         (catch arbace.lang.ExceptionInfo e (str "refused\t" (.getMessage e))))]
+                                              (println (str f "\t" r)) r)))]
+                            (println (str "managedc census: " (count rs) " programs, " (count (filter #(str/starts-with? % "refused") rs)) " refused"))
+                            0)
+                 (do (println "usage: arbace.kernel.managedc.scheme program ROOT CORE SRC PKG FILE LIB... | gen ROOT | check ROOT | census ROOT CORE...") 2)))
+             (catch arbace.lang.ExceptionInfo e
+               (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e))))]
+    (shutdown-agents)
+    (System/exit rc)))
