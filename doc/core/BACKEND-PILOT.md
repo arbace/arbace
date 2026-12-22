@@ -1,0 +1,1259 @@
+# CR12's pilot: the flat dialect's integer subset to arm64 machine code, loaded in process (queue 682)
+
+Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
+written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
+recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review, §14.1 P9 (a) as built). The branch merges only
+on the user's ruling.
+
+The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
+(SPEC.md §10) from the assembly crops' encoders, loaded in process (wazero's method), judged per test against CR3's evaluator
+(SPEC.md §12). With staged definitions it is a third template set over the same operations, not a third implementation (the
+survey's "Futamura's lessons"; SPEC.md §12.1, "the own back end's (CR12): a third reading of the same bodies"; FL1 (c), FL7 (c)).
+
+## 1. What the pilot is for
+
+One question per part, each answered by a run on this host (arm64, Alpine Linux, the pinned go1.27.1 of TamaGo, `CGO_ENABLED=0`):
+
+1. Can Arbace put machine code in its own process and call it, with no cgo and with what its Go forms can carry?
+2. Can the code come from the asm crop's encoder, each word checked by the crop's own decoder?
+3. Can the templates be a reading of CR3's bodies (`arbace.kernel.flat/bodies`), not a new definition of each operation?
+4. Can the native code be judged per test against CR3's evaluator, with every trap the evaluator's error, and every unit it
+   cannot take run by the evaluator?
+5. What does it buy, measured against the evaluator and the compiler's Go (SPEC.md §12.5)?
+
+The scope is the task's: the flat dialect's integer and control operations (arithmetic, compare, branch, call, load and store on
+the unit's frame and a byte array), one unit at a time (CR6's unit, SPEC.md §16.8: one command; here a `core.code`), arm64 on
+Linux only. Anything else is refused by name and the unit runs on CR3's evaluator.
+
+## 2. Prior art: wazero's method
+
+Read at https://github.com/tetratelabs/wazero, commit 403749ff39e0dfbbee107d16f784595c16dfcae2 (2026-12-07), cloned into
+`.ref/wazero` (a reading; nothing vendored). Its optimizing compiler `wazevo` has an amd64 and an arm64 back end
+(`internal/engine/wazevo/backend/isa/{amd64,arm64}`).
+
+- **The code region** (`internal/platform/mmap_linux.go`, `mmapCodeSegment`; `mmap_unix.go`, `MprotectCodeSegment`): an anonymous
+  private mapping, `PROT_READ|PROT_WRITE` (huge pages when the size matches one), the code copied in, then `mprotect` to
+  `PROT_READ|PROT_EXEC`. No cgo: `golang.org/x/sys/unix`'s `Mmap` and `Mprotect`, which are Go's raw system calls. **No
+  instruction-cache maintenance** anywhere in the engine or the platform layer (searched: no `ic ivau`, no `dc cvau`, no flush):
+  it relies on Linux, whose arm64 `set_pte_at` path makes the caches coherent (`__sync_icache_dcache`) when a user page first
+  becomes executable, which the `mprotect` of a freshly written mapping is.
+- **Go to native** (`backend/isa/arm64/abi_entry_arm64.s`, `entrypoint`; `abi_entry_arm64.go`): an assembly trampoline in Go's
+  ABI0 (arguments on the stack): it loads the preamble's and the function's addresses, the execution context and the module
+  context into registers and jumps to a compiled preamble (`abi_entry_preamble.go`, `CompileEntryPreamble`), which moves the
+  parameters from a `[]uint64` into the function's registers, switches to a Go-allocated stack, and calls the function. amd64 the
+  same (`backend/isa/amd64/abi_entry_amd64.s`).
+- **Native to Go and back** (`wazevoapi/exitcode.go`; `call_engine.go`, `callWithStack`): the native code never calls Go. It
+  stores an exit code (`ExitCodeCallGoFunction`, `ExitCodeGrowStack`, `ExitCodeIntegerDivisionByZero`, ...) and the return address
+  in its execution context and returns to the trampoline; Go's loop switches on the code, does the work (a host function, the
+  stack's growth, a trap's error), and re-enters at the saved address by a second trampoline, `afterGoFunctionCallEntrypoint`.
+- **Traps** (`backend/isa/arm64/lower_instr.go`, `exitIfNot`, `lowerExitWithCode`): every trap is an explicit test and an exit
+  with its code (a division's zero divisor, its overflow, a bounds check, an unreachable), never a hardware fault, so no signal
+  handler of Go's ever sees a PC outside Go's code.
+- **The encoder** (`backend/isa/arm64/instr_encoding.go`): wazero's own, tested against expected words
+  (`instr_encoding_test.go`); no decoder.
+- License: Apache-2.0 (its `LICENSE`).
+
+## 3. What Arbace already has
+
+- **The asm crop's arm64 encoder** (`arbace.repr.asm.arm64.enc`, doc/asm/SPEC.md §12; AR2): an instruction form of arm64's GNU
+  syntax (`(add (reg x9) (reg x9) (imm 4))`, `(ldr (reg x9) (mem (reg x20) (imm 16)))`) to its 32-bit word by the table generated
+  from Go's `golang.org/x/arch/arm64/arm64asm`, judged against llvm-mc's encodings (`test/asm/encode-results-arm64.edn`). A
+  symbolic operand is a fixup (its field left zero); a numeric PC-relative operand (`(b (imm -8))`, `(cbz (reg x9) (imm 12))`,
+  `(adr (reg x17) (imm -40))`) is encoded as the offset from the instruction, so one function's code needs no relocation when its
+  branches are numeric. Measured on stage 0: the 23 instructions the pilot needs encode (the table loads in 0.35 s).
+- **Its decoder and its form lowering** (go/arbace/a64i: `Decode(word, pc)`, `FromForm(text, pc)`, `Inst.Key`): the two inputs of
+  a64i's one machine, which `arbace.asm.arm64.objrt` already compares word for word (an object's word decoded, its source form
+  lowered, the same `Key`). The pilot's check of every word is that comparison.
+- **The linker** (`arbace.asm.link`, ELF, Mach-O, COFF): not needed for a unit loaded in process. A function's code here is
+  position independent (PC-relative branches inside it, no other reference), and what it reaches of the program (its frame's
+  slots, the frame's base, the statics' table, the memory) comes through one context pointer.
+- **CR3's evaluator** (go/arbace/coreflat): a value is a register, which is a slot of the frame (`ci.Frame.I` past the function's
+  own); each operation is a step: an effect closure (`ci.E`) or a statement (`ci.Stmt`). A native unit can keep the same frame
+  and, wherever it cannot go on, hand one operation to the evaluator's own step for it, then go on.
+- **CR3's bodies** (`arbace.kernel.flat/bodies`): each value and effect kind's Go forms with staged choices; `expand` and
+  `resolve-statics` give, for one operation's attributes, a body whose holes are the operands (`($i 0)`), the frame's parts
+  (`($slot :i :slot)`, `($base)`, `($global :static)`, `($M)`) and Go's operators and crt's and ci's helpers
+  (`(conv int64 (conv int32 (+ ($i 0) ($i 1))))`, `(ci/SDiv ($i 0) ($i 1) -2147483648)`, `(.Load32 ($M) (conv uint64 ($i 0)))`).
+  The compiler (`arbace.kernel.flatc`) reads them as Go; the evaluator's generator stages them into closures. A third reading
+  translates the same resolved forms into arm64 instructions: Go's operators and the named helpers each a small template; a head
+  the reading does not know is a refusal by name.
+
+**What Arbace's Go forms cannot carry: an assembly file.** A package's forms (`go/package ... :files [...]`) list `.go` files only,
+`bin/repr-go print` writes `.go` files only, and goi refuses assembly (`arbace/go/run.ae`, `no-assembly!`: "assembly ... out of
+scope"). Go's own runtime's `.s` files come from TamaGo's GOROOT, never through the forms (`overlay/go` patches `.go` files only).
+So a wazero-style trampoline could only live outside the forms: in a plain Go directory such as `tools/flatrun` (built by `go
+build`, which would assemble a `.s` beside `main.go`), not in Arbace's printed packages. CR12-P2 below.
+
+**Go's register convention** (the pinned toolchain's `src/cmd/compile/abi-internal.md`, "arm64 architecture"): R0-R15 carry
+arguments and results; R16-R17 and R19-R25 are permanent scratch registers, R27 scratch, R26 the closure context (scratch after the
+call); R18 is reserved and never used; R28 is the goroutine, R29 the frame pointer, R30 the link register, RSP the stack pointer,
+all four the callee's to keep. A Go call through a function value whose code pointer is the native code therefore needs nothing
+from the code but: take its one argument in R0, give its result in R0, keep R18, R28, R29, R30 and RSP, never touch the Go
+stack, and return by `ret`. Such a leaf needs no assembly on Go's side.
+
+## 4. The calling convention (the leaf)
+
+- **Go calls a native function** through a Go function value of type `func(env uintptr) uint64`, built over the code's address
+  (a funcval whose first word is the entry), one argument: the address of the call's context, a `[]uint64` on Go's heap.
+- **The context** (`env`, 16 words): the frame's slots (`&fr.I[0]`), the frame's base (`fr.Base`), the statics' table
+  (`&P.Statics[0]`), four memory windows (the stack's slab, the data's, the heap's, the read-only data's: each its guest base, its
+  limit, and the host's delta so that a guest address plus the delta is the host's), and the resume offset. Go fills it at every
+  entry, so a window moved by Go between two entries (the heap grown by a call) is seen.
+- **The native code is a leaf**: it calls nothing, keeps nothing on the stack, uses x0-x17 and x19-x25 (x18, x26-x30 and SP
+  untouched), and keeps no value in a register across an exit: every value lives in its frame slot, CR3's register (SPEC.md
+  §12.2).
+- **Exits**: the code returns an exit code in x0: 0 the body's end (ci's `CNext`), 1 a return of no value or a jump to the return
+  (`CReturn`), N ≥ 2 the exit table's entry N: the operation (by its index in the function's operations in pre-order) whose
+  evaluator step Go runs, and for a step that is not a return, the offset at which the code resumes. Go's loop: run the step,
+  store the resume offset, call the code again; its prologue reloads the context and branches to the offset.
+- **A call** (`core.call`, `core.call-indirect`) is an exit: Go runs the evaluator's call step (the arguments read from their
+  registers, ci's `Call`, the result written to the call's register), then resumes the native code. So a native function calls
+  any function, native or evaluated, recursion included, and a `longjmp`, an `exit`, a fault or a signal of the callee unwinds
+  through Go frames only: no native frame is ever on the stack while Go runs.
+
+## 5. Traps
+
+The native code never faults: every trap of CR3's numerics (SPEC.md §12.4) is a test and an exit to the evaluator's step of the
+same operation, which raises the evaluator's error exactly as the evaluator does (its fault, its message, its signal handler).
+
+- **Division** (`ci/SDiv`, `ci/SRem`, `ci/UDiv`, `ci/URem`): a zero divisor (after the width's mask), or the width's minimum
+  divided by -1, exits; the evaluator's step then raises SIGFPE ("integer division by zero", "integer overflow").
+- **Memory**: a load or a store whose address falls outside the windows (the stack's, the data's, the heap's; a load also the
+  read-only data's), or within 7 bytes of a window's end, exits; the evaluator's step does the access through crt, which raises
+  SIGSEGV where crt does, or simply does it (an address of another slab, a mapped file). A store never goes to the read-only
+  window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
+- **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
+
+## 6. Where the templates come from
+
+Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static
+choices taken by the operation's attributes (`flat/resolve-statics`, the compiler's way, attributes constants), and the resolved
+Go forms translated by a fixed reading of Go's integer operators and the helpers they name, with Go's types tracked (a value is
+held in an x register canonically for its Go type: an `int32` sign-extended, a `uint32` zero-extended, ...):
+
+| body form | arm64 |
+|---|---|
+| `($i N)`, `($slot :i :K)`, `($n :K)`, `($base)`, `($global :K)` | `ldr` from the slots (x20), a constant (`movz`/`movn`/`movk`), x21, `ldr` from the statics (x22) |
+| `+ - * bit-and bit-or bit-xor bit-not`, unary `-` | `add sub mul and orr eor mvn neg`, then the result's type made canonical |
+| `<< >>` | `lsl`, `asr` (a signed type) or `lsr` (unsigned), by register or immediate |
+| `conv T` | `sxtb sxth sxtw`, `uxtb uxth`, `mov w, w` (to uint32), nothing to a 64-bit type |
+| `== != < <= > >=`, `ci/B`, `ci/Bool` | `cmp` and `cset` (signed or unsigned conditions by the operands' type) |
+| `ci/SDiv ci/SRem ci/UDiv ci/URem`, `/ %` by a constant | the trap's tests and the exit (§5), `sdiv`/`udiv`, `msub` |
+| `.Load8/16/32/64 ($M) A`, `.Store8/16/32/64 ($M) A V` | the windows' tests (§5), `ldrb ldrh ldr`/`strb strh str` with the window's delta as a register offset |
+| `let-stable let-bind then effect set!` | a temporary, the statements in order, `str` to the slot |
+
+The control operations (`scf.*`, `cf.label`, `cf.br`, `core.return`, the calls) are the back end's own, as they are the
+evaluator's and the compiler's own (SPEC.md §12.1, "what the bodies do not hold"): `flatc`'s rules (a loop's top, continue and
+break labels; a switch's dispatch; jump codes 0-3 and labels from 16) as branches.
+
+## 7. Per-unit fallback
+
+A unit (one `core.code`) is accepted whole or refused whole. The emitter refuses it with the first operation it cannot take, by
+the operation's name and kind (`flat.copy (copy)`, `num.float (fbin)`, `cf.indirect-br`, `core.return of class f`, `cf.br out of
+a value region`, ...), and records it; the loader runs a refused unit on CR3's evaluator, so a program is always run whole, its
+accepted units natively and the rest evaluated, all over one frame layout. The loader also refuses a unit whose words its decoder
+does not take back to the intended forms, and runs it evaluated.
+
+## 8. Decisions (CR12-P1 to CR12-P8; none ruled; CR12-P9 in §14)
+
+> **CR12-P1. The code region.** (a) `syscall.Mmap` anonymous RW, the code copied, `syscall.Mprotect` to RX, nothing more:
+> wazero's method, relying on Linux's coherence when a user page first becomes executable; (b) as (a), plus the architecture's
+> maintenance (`dc cvau`, `dsb ish`, `ic ivau`, `dsb ish`, `isb` over the code's lines) run once by a small routine at the region's
+> start before the first call; (c) a region kept writable and executable (W^X broken; refused by hardened kernels).
+> **Recommendation: (a)**, with (b) added the day a region is written twice (a redefinition at the REPL, a code cache), where
+> the kernel's first-exec coherence no longer covers it. **Carried: (a).**
+
+> **CR12-P2. The calling convention.** (a) a restricted leaf called through a Go function value (§4): no assembly, Go's
+> ABIInternal on arm64 as the pinned toolchain documents it, one argument and one result in R0; checked at load by a self-test
+> (a two-instruction function that returns its argument plus one); (b) a wazero-style trampoline in a `.s` file, which Arbace's
+> Go forms cannot carry (§3): it would live in `tools/flatrun` beside `main.go`, outside the printed packages; (c) extend
+> Arbace's Go forms to carry assembly (`go/package :s-files`, printed by repr/go, refused by goi as now), then (b) inside the
+> forms. **Recommendation: (a) for the pilot and while the code is a leaf**; (c) when the back end needs its own stack frames
+> (native calls between native functions, register arguments), since the ABIInternal dependency then grows beyond R0.
+> **Carried: (a).**
+
+> **CR12-P3. Where the templates come from.** (a) a third reading of CR3's resolved bodies (§6): Go's operators and named
+> helpers translated to arm64, a head it does not know refused by name; (b) a third column of `defnode`'s table, written by
+> hand per kind in arm64 forms; (c) the bodies rewritten in the kernel's own forms (FL1 (c)), all three readings generated from
+> them. **Recommendation: (a)** (one definition, F7's lesson; the reading is ~30 Go heads, not 60 kinds), (c) as the horizon
+> named by FL1 and FL7. **Carried: (a).**
+
+> **CR12-P4. The encoder.** (a) the asm crop's (`arbace.repr.asm.arm64.enc`), on the tools' host, ahead of time: the emitter
+> writes a native image (words and their forms) that the loader maps; each word checked at load by a64i's decoder against the
+> form's own lowering; (b) a new encoder in Go inside the loader (wazero's way: a JIT at load time, no tools' host needed);
+> (c) the crop's encoder ported to Go forms. **Recommendation: (a)** (the encoder judged by llvm-mc's records, the decoder by its
+> own, no third copy of A64's encodings); (b) or (c) when emission must happen at the REPL without the tools' host.
+> **Carried: (a).**
+
+> **CR12-P5. Traps.** (a) no hardware trap: explicit tests and an exit to the evaluator's step of the same operation, which
+> raises the evaluator's error (§5); (b) let the hardware fault (a load from an unmapped host address) and turn the signal into
+> the evaluator's error in a handler: Go's handler throws on a fault at a PC outside Go's code, so it needs `signal.Notify`
+> tricks or cgo, and a guest address is not a host address here anyway. **Recommendation: (a).** **Carried: (a).**
+
+> **CR12-P6. Per-unit fallback, or per operation.** (a) a unit is native whole or evaluated whole (the task's); (b) every
+> operation outside the subset an exit to its evaluator step, so every unit runs natively with holes; (c) (a) now, (b) once the
+> exits are counted per test and their cost known. **Recommendation: (c)**: the exit to an evaluator step is already the
+> pilot's mechanism for calls and traps, so (b) is a small change; counted first. **Carried: (a).**
+
+> **CR12-P7. Values: slots or registers.** (a) every value in its frame slot (CR3's register), loaded and stored around each
+> operation: an exit needs nothing saved; (b) values in machine registers within an operation's tree (the single-use values of
+> §10.3, as flatc rebuilds trees), spilled to their slots only before an exit. **Recommendation: (a) for the pilot**, (b) as
+> the first speed step after it. **Carried: (a).**
+
+> **CR12-P8. Where the pilot lives.** (a) the emitter `arbace.kernel.native` (Clojure, the tools' host), the loader and runner
+> in `go/arbace/coreflat` (its `native` files, linux/arm64 only, a stub elsewhere), `tools/flatrun --native IMAGE`, the verbs
+> `bin/core-kernel native-sample` and `native`; (b) a package of its own (`go/arbace/corenative`) beside coreflat. **Recommendation:
+> (a)** (the native body is a coreflat body: it reuses the evaluator's steps and frame), (b) once it has a second ISA.
+> **Carried: (a).**
+
+## 9. As built
+
+The pilot is commit dbe2ca87a's (on cr12-pilot-682-1217); its parts:
+
+- **The emitter**, `arbace/kernel/native.ae` (`arbace.kernel.native`, the tools' host). For each `core.code` command of a unit it
+  reads CR3's resolved bodies (`flat/expand`, `flat/resolve-statics`: the third reading of CR12-P3) and compiles them as typed
+  expression trees into A64 forms. The forms are encoded by the asm crop's `arbace.repr.asm.arm64.enc/encode` ahead of time
+  (CR12-P4). The image is text: a header `arbace-native 1 arm64`, then a function's `fn FID nI NWORDS BODYOFF NEXITS NAME`, its
+  words `w HEX FORM` and its exits `x CODE KIND OPIDX RESUME OPNAME`. A refused unit is written `refused FID NAME WHY`.
+  `IMAGE.tsv` holds a row a unit: native, or refused with its operation and reason. Verbs: `emit UNIT IMAGE [--without
+  KIND,...]`, `emit-list DIR LIST`, and `mutate word|semantic IMAGE OUT` (the controls).
+- **The loader and runner**, `go/arbace/coreflat/native.ae` (platform-neutral) with `native_linux_arm64.ae` (mmap, mprotect and
+  the func value) and `native_other.ae` (stubs: everything is refused, so the evaluator runs it). `coreflat/load.ae` records
+  each op's step while it builds a unit that has native code, then wraps that unit's body in `nativeBody`. The words are
+  checked by a64i's decoder when the function is first entered: `Decode(word, pc)` must equal `FromForm(form, pc)` by `Key()`.
+  This departs from CR12-P4's "at load": a program's library units (musl's, about 140 a program) are never entered, so
+  checking them at load would cost time for nothing. A function that fails the check runs on the evaluator, and the report
+  says why.
+- **The call.** `Prepare` maps every function's words in one region (rounded up to 64 KiB, written RW, then mprotect RX; no
+  icache flush, as wazero, CR12-P1). Before any function is called, a self-test `add x0, x0, #1; ret` must return 42 for 41.
+  A function is entered through `func(uintptr) uint64` over a funcval whose pc is the code's address (CR12-P2): no cgo and no
+  assembly. The argument (x0) is the context, 16 words on the Go stack: frame slots, frame Base, statics, the four memory
+  windows (stack, data, heap: read and write; read-only data: loads only), and word 15, the resume offset. The result (x0) is
+  the exit code: 0 is the evaluator's CNext, 1 is CReturn, N ≥ 2 is exit N-2. The prologue loads the context into
+  registers: x19 to x25 and x5 to x7, x12 to x14. x16 and x17 are scratch, and the temporaries come from x1 to x4, x8 to x11
+  and x15. In native-sample's image the registers are x0, x5 to x14, x16, x17 and x19 to x25 and nothing else. The code never
+  touches x18, x26 to x30 or sp, and every register it does touch is scratch under ABIInternal (abi-internal.md, arm64), so
+  nothing needs saving and the function returns by `ret` through the caller's x30.
+- **Exits.** An exit is an op whose step the evaluator runs: a call, a trap test that failed, or an access outside a window.
+  The runner calls the step's `E` (or, for a return of class i, its `S`), then re-enters at the exit's resume offset. Because
+  every value lives in its frame slot (CR12-P7 (a)), nothing needs saving. After a call, the windows are set again (the heap
+  may have moved).
+- **flatrun.** `--native IMAGE [--native-report FILE]`. The report has a row a function: native, refused, or refused-load,
+  with its words, exits, entries, and exit counts by op.
+- **bin/core-kernel.** `native-sample` (the samples and the controls, §11) and `native [--only LIST] [--corpus C,...]` (C's run
+  corpora, built and raised by `arbace.kernel.flat units`, emitted, each program run on the evaluator and natively under four
+  times its budget). The second writes `native.tsv` and `refused.tsv` (refused units by operation and reason). Two threads by
+  default.
+- `bin/lib/core/flat-build` adds a64i to flatrun's packages.
+
+**What it accepts.** Class i values only (int64 slots; sub-word types by canonical conversions). Kinds: `i il is fp g fa labaddr
+ld st adds pdiff cv bin neg bnot cmp lnot nop`. That covers constants, locals' and globals' addresses, loads and stores of 1, 2,
+4 and 8 bytes through the windows, pointer arithmetic, conversions, `+ - * & | ^ << >>` signed and unsigned, division and
+remainder (a zero divisor, or MIN / -1 for signed, exits to the evaluator's step, which raises the trap), comparisons and
+logical not. Control: `scf.scope if and or elvis seq stmt-expr loop switch`, `cf.label`, `cf.br` (jump codes 0 to 3 and labels),
+`core.return` (of class i or void), and `core.call` / `core.call-indirect` as exits.
+
+**What it refuses, by name.** Operations outside the template set (`flat.zero`, `flat.copy`, `flat.load-bits`, `flat.store-bits`,
+`flat.vla-mark`, `core.va-start`, `core.va-arg`, ...). Values of class f or w (floats, long doubles, wide). `cf.indirect-br`,
+`dc.capture`, `dc.prompt`, TLS statics, aggregate returns, and control inside a value region. A refused unit runs on CR3's
+evaluator (CR12-P6 (a)).
+
+## 10. Results
+
+Every native run is judged against CR3's evaluator on the same unit: status, the sha256 of stdout, its length, and the fault
+line must all be equal.
+
+- **The samples** (`bin/core-kernel native-sample`, 13:41:01 UTC): 15 judged, 0 failed.
+  - c-sample: 1 of 4 units native (`twice`); `main`, `make` and `sum` refused (flat.vla-mark, flat.zero, core.va-start); status
+    18, as the evaluator's.
+  - native-sample: 13 of 13 units native (3991 words), with status 72 and no argument. Each trap argument matches the
+    evaluator's fault line: d, division by zero, 136; o, INT_MIN / -1, 136; s, a store through null, 139; l, a load from
+    0x7f00000000, 139. The benchmarks match too: k, 39; b, 12. In each trap run, `trap` was entered natively and its trap was
+    the evaluator's step (num.int, num.int, flat.store, flat.load).
+- **CR2's eight programs** (§10.5's: benchmarksgame/binary-trees.c, ci-run/atomic-gcc.c, compcert/fft.c,
+  gcc-bitint-run/gcc.dg/bitint-122.c, gcc-c23-run/gcc.dg/c23-float-7a.c, mir/lacc/long-double-load.c,
+  tcc-tests2/85_asm-outside-function.c, torture-execute/20000112-1.c), 13:29:51 to 13:31:02 UTC: 8 of 8 as the evaluator.
+  binary-trees exits 139, as on the evaluator; the others exit 0. 1597 units native, 1152 refused. In fft, musl's `memset` ran
+  natively 1028 times and `memcpy`, `__fwritex` and `out` 8 times each.
+- **torture-execute, a sample** (every 25th of ref-gcc15.edn's, 62 programs), 13:34:16 to 13:38:43 UTC: 62 of 62 as the
+  evaluator. 8490 units native, 207 refused. 894 units were entered natively, 148,811 entries and 223,253 exits in all; none
+  was refused at load.
+- **CR4a's programs** (after the review, `bin/core-kernel native --cstruct --corpus ci-run`, 13:47:05 to 13:51:33 UTC, two
+  threads). These are SPEC.md §11.8's: `test/c/run`'s 23 programs.
+  - Each is judged by cstruct's judge, linked with musl. Its lowered node program is raised by CR2 (`arbace.kernel.cstruct
+    lowered`, added for this), so the flat unit run is the one CR4a's lowering gives, not the one ci's builder gives (the
+    two are equal only after the static names are normalized).
+  - 23 of 23 pass the judge, and all 23 run natively with the evaluator's status, output and fault line: 20 exit 0;
+    ptr-sub-unsigned.c 3, signal-sync.c 136, thread-abort.c 134, as the evaluator.
+  - 4909 units native, 3512 refused: place.get of class f 2298, flat.load of class w 913, flat.zero 180, core.va-arg 44,
+    core.va-start 30, flat.vla-mark 27, core.const of class f 8, core.const of class w 2, flat.load of class f 2, num.conv of
+    class w 2, core.call of class f 1, core.va-pack-len 1. musl's units are counted once a program.
+  - 684 units entered natively: 53,506 entries and 56,844 exits. None was refused at load.
+  - CR4a's sample, c-sample.c, is in `native-sample` above. cstruct-sample proves its lowering gives the committed
+    `c-sample.core` byte for byte.
+  - CR4a's regression cases, `cstruct-cases.c`, have no `main` (a library unit judged by its fragment), so there is nothing of
+    theirs to run.
+- **Units refused, by operation.** The eight programs: place.get of class f 753, flat.load of class w 295, flat.zero 56,
+  flat.load-bits 11, core.va-arg 10, core.va-start 5, flat.vla-mark 5, core.const of class f 4, num.conv of class w 4,
+  flat.load of class f 2, flat.store-bits 2, num.conv of class f 2, scf.if of class f 2, scf.seq of class f 1. The refusals of
+  musl's float helpers (`__DOUBLE_BITS`, `__isless`, ...) are counted once a program. torture-execute's 62: flat.zero 132,
+  place.get of class f 40, flat.load of class w 12, flat.load-bits 7, core.const of class f 4, flat.store-bits 3,
+  core.va-arg 2, core.va-start 2, cf.indirect-br 1, core.call of class f 1, core.return of an aggregate 1, flat.copy 1.
+  `flat.zero` (a local aggregate's zeroing) is the first template to add; floats are the second.
+
+## 11. Controls
+
+All three are in `bin/core-kernel native-sample`.
+
+- **An unsupported op.** `emit --without bin` removes num.int from the template set. 12 of the 13 units are refused, each by
+  `num.int (bin)` and by nothing else; the run is the evaluator's (status 72).
+- **A wrong encoding.** `mutate word` flips bit 0 of the first function's second word (the prologue's `ldr x20, [x19]` becomes
+  `ldr x21, [x19]`) and keeps the form. The decoder refuses it: `classify refused-load decode: word 1 f9400275 is not its form
+  (ldr (reg x20) (mem (reg x19) (imm 0)))`, with both Keys. classify runs on the evaluator, the rest natively, and the status
+  is the evaluator's.
+- **A wrong but well-formed encoding.** `mutate semantic` makes the first `mul` an `add`, both its word and its form, so the
+  decoder takes it. The judge must reject the run: status 108 against the evaluator's 72. This shows that the decoder
+  catches only a word that does not match its form; meaning is the judge's.
+- **A trap is the evaluator's error.** The four trap runs of §10 have the evaluator's fault lines, and the report shows each
+  trap went through the native function's exit.
+
+## 12. Speed
+
+native-sample's two benchmarks: `k`, `kernel(4000)` (sieve and hash loops, no call), and `b`, `bench(2000)` (the same loops with a
+`mix` call in the innermost and `fib(12)` every round). Each was run 7 times by `.tmp/n682/bench.sh` in four ways: ci's
+interpreter over the nodes, CR3's evaluator over the unit, the evaluator with `--native`, and flatc's compiled Go
+(`arbace.kernel.flatc compile`, built with the pinned go1.27.1, CGO_ENABLED=0). Wall seconds, 2026-12-17 13:39:52 to 13:40:40
+UTC, on 8 cores with load 11.85 to 7.99 (other agents' work):
+
+| benchmark | ci | the evaluator | native | compiled Go |
+|---|---|---|---|---|
+| k: median (min to max) | 1.39 (1.31 to 1.78) | 2.31 (1.84 to 2.73) | **0.20** (0.19 to 0.20) | 0.06 (0.06 to 0.07) |
+| b: median (min to max) | 0.77 (0.74 to 1.16) | 1.34 (1.31 to 1.36) | **0.52** (0.51 to 0.53) | 0.07 (0.07 to 0.07) |
+
+An earlier set (13:31:18 to 13:32:04 UTC, load 5.17 to 4.28) agrees: k 1.88 / 0.22 / 0.08, b 1.57 / 0.56 / 0.07 (the
+evaluator, native and Go). Each figure includes the start: about 0.02 s to load the unit, and 0.04 s with the image.
+
+- Without calls (k), native code is about 10 times the evaluator's speed and about 3 times slower than compiled Go. The gap to
+  Go is CR12-P7 (a): every value goes through its slot.
+- With a call in the innermost loop (b), it is only 2.6 times the evaluator's speed. Each call is an exit: about 2 million
+  `mix` calls, each a return to Go, the evaluator's call step, a frame, and a native re-entry. Native calls within the unit
+  (a frame of the pilot's own) are the step that closes this gap.
+
+## 13. What I recommend keeping
+
+- Keep the convention (CR12-P2 (a)): a leaf through a Go func value, the context in x0, the exit code in x0, and every
+  irregular case exiting to the evaluator's own step. It needs no cgo and no assembly, and it made every trap the evaluator's
+  error without a signal handler. The garbage collector is safe with it: the context is on the goroutine's stack and holds
+  only addresses of memory the Go side keeps alive. But **native code cannot be preempted**: a loop with no exit holds up
+  every stop-the-world, and so the whole program, until it ends (§14, CR12-P9). P9 (a), ruled and built (§14.1), adds a
+  poll on every back edge: native code yields to Go every 16384 back edges, and a GC beside it waits as it would beside Go
+  code. This sentence corrects the first version of
+  §13, which said the convention "survives Go's GC" and stopped there.
+- Keep the encoder ahead of time with the decoder's check at first entry (CR12-P4, amended in §9). The mutation controls show
+  what it catches and what it cannot.
+- Keep the third reading of CR3's bodies (CR12-P3). The templates come from the same table as the evaluator and flatc; the
+  pilot added no op's semantics of its own.
+- Next, in this order: `flat.zero` and `flat.copy` as templates; native calls within the unit; values in registers within a
+  tree (CR12-P7 (b)); floats (class f). Per-operation fallback (CR12-P6 (b)) once refusals by operation are this table's size.
+- Do not vendor wazero: its method is what was used, but none of its code is needed.
+
+## 14. After the review: preemption (CR12-P9)
+
+The review's point (the coordinator, 2026-12-17) holds. I read the runtime at the pin, TamaGo's go1.27.1
+(`/root/tamago-go`, pinned by `seed/goroot.sha256`):
+
+- `runtime/preempt.go`, `isAsyncSafePoint`: `f := findfunc(pc); if !f.valid() { // Not Go code. return false, 0 }`. Code
+  the program mapped itself has no entry in the module's function table, so no PC inside it is a safe point.
+- `runtime/signal_unix.go`, `doSigPreempt`: injects `asyncPreempt` only when `isAsyncSafePoint` says so. Otherwise it only
+  acknowledges the signal (`preemptGen`, `signalPending`), and the goroutine runs on.
+- `runtime/proc.go`, `stopTheWorldWithSema`: waits for every P to stop, `notetsleep` of 100 µs then `preemptall()` again,
+  with no bound. A P running native code never stops, so the GC's stop-the-world, and with it every other goroutine, waits
+  until the native code returns to Go. The pilot's code returns to Go only at an exit (a call, a trap, a window miss, the
+  return), so a native loop with none of them inside runs to its end unpreemptible.
+
+**The probe**, `tools/nativeprobe/main.go` (stdlib only, CGO_ENABLED=0, built with the pinned go). One goroutine runs a
+countdown of 8×10⁹ iterations (`subs x0, x0, #1; b.ne; ret`), mapped as the pilot maps its code and called through a func
+value. The main goroutine allocates 1 MiB and calls `runtime.GC()` every 20 ms, timing each call. A third goroutine ticks every
+millisecond and records its longest gap. The control runs the same countdown as a Go loop. Three runs of each, 2026-12-17
+13:48:09 to 13:48:24 UTC, 8 cores, load 3.91 to 4.32:
+
+| mode | the loop | GCs during it | the longest GC | the ticker's longest gap |
+|---|---|---|---|---|
+| native | 2.555, 2.549, 2.554 s | 1, 1, 1 | 2.535, 2.529, 2.533 s | 2.534, 2.530, 2.533 s |
+| go (control) | 2.542, 2.615, 2.558 s | 115, 114, 115 | 0.011, 0.021, 0.018 s | 0.005, 0.010, 0.006 s |
+
+With native code running, the one `runtime.GC()` begun during the loop lasts as long as the loop, and the ticker stands still
+for the same time: the whole program stops. The Go loop is preempted by signal and nothing waits more than about 20 ms.
+
+Today no unit is at risk inside flatrun: it is a process of its own, run under the judge's budget (`timeout`), and a hung
+run is a timeout like the evaluator's. In-process use by anything else (a REPL, a server, the tools' host) is a different
+case.
+
+> **CR12-P9. Preemption of native code.** (a) **A back-edge poll**: a countdown in a register (or a context word), decremented
+> on each loop's back edge. At zero it exits to Go with a yield code; the runner calls `runtime.Gosched()` (a safe point) and
+> resumes at the back edge. This is Go's own behaviour before 1.14. wazero does the same when asked: with
+> `WithCloseOnContextDone` (`ensureTermination`), `internal/engine/wazevo/frontend/lower.go` (at 403749ff39e0, the `loop`
+> opcode) inserts at each loop header a call that exits to Go with `ExitCodeCheckModuleExitCode`. `call_engine.go` handles that
+> code in Go, "not native code ... because native code cannot be preempted". RATIONALE.md, "Why it's safe to execute
+> runtime-generated machine codes against async Goroutine preemption", states the same unpreemptibility. wazero exits at every
+> iteration; a countdown exits every N-th. Cost: a `subs` and a `b.eq` a back edge, plus one exit code. (b) **As first built**: native code only in processes of
+> its own (flatrun), under an outside deadline, with the stall accepted there. **Recommendation: (a)**, before native code runs
+> anywhere but a process of its own. **Ruled (the user, 2026-12-17): (a), required before native code runs outside a process
+> of its own; built (§14.1).**
+
+### 14.1 P9 (a) as built
+
+The user ruled CR12-P1 to P8 as carried, with P6 (b) and P7 (b) as the next steps and wazero not vendored, and CR12-P9 (a). It
+is built in five commits after 35ad4551f: 720646e8b (the templates), 7dafbd825 (the Go side), a199ef283 (native-sample's rows),
+79562e036 (the budget), and this record.
+
+- **The templates** (`arbace.kernel.native`). A branch to a label already laid out is a back edge. This covers scf.loop's
+  `b top` and its `cbnz r, top`, and a `cf.br` (a goto) or a switch's case jumping backwards. Every back edge goes through
+  `back-edge!`:
+
+  ```
+  subs x26, x26, #1
+  b.ne TARGET            ; the back edge, taken while the countdown is not zero
+  movz x0, #YIELD        ; zero: a yield exit, its table entry `x YIELD yield -1 TARGET yield`
+  ret
+  ```
+
+  A conditional back edge becomes its inverse condition branching over that sequence. So every backward branch of a function
+  is a poll's `b.ne`. The prologue loads x26 from the context's new word 16. x26 is scratch under ABIInternal (the closure
+  context on a call, scratch in a body). native-sample's image grew from 4119 to 4223 words (2.5 %).
+- **The Go side** (`go/arbace/coreflat/native.ae`). `pollBudget` is a constant in one place (16384, below), and
+  `PollBudget` is the variable each entry sets the context's word 16 from. A yield exit runs no step: Go counts it, calls
+  `runtime.Gosched()`, and re-enters at the exit's resume offset (the back edge's target). Values live in their slots
+  (P7 (a)), so the prologue's reload is all a resume needs. A call's exit resets the countdown: a loop with a call in it
+  returns to Go every iteration anyway.
+- **runtime.Gosched is needed.** Returning to Go alone is not enough. Between the yield and the re-entry, Go runs a few
+  instructions and calls no function with a stack check, so neither the synchronous check (`stackguard0`) nor a preemption
+  signal finds the goroutine there: the signal lands in the native code almost every time. `--native-yield return`
+  (Gosched left out) stalls like the code without the poll (below).
+- **The loader's check** (`checkPolls`, after the decoder's `checkWords`, at a function's first entry). Every direct branch
+  with an offset ≤ 0 must be a `b.ne`: preceded by `subs x26, x26, #1`, followed by `movz x0, #CODE` and `ret`, CODE a yield
+  exit resuming at the branch's target. The decoder alone cannot catch a missing poll, because a bare backward branch is a
+  well-formed word that matches its form. But the forms are the words (checkWords ran first), so a check over the forms is a
+  check over the words. A function that fails the check is refused at load and runs on the evaluator.
+- **flatrun:**
+  - `--gc-probe` runs, beside the program, a goroutine allocating 1 MiB and calling `runtime.GC()` every 20 ms (timing
+    each), and a 1 ms ticker (keeping its longest gap); it writes them on the standard error.
+  - `--native-poll-budget N` sets `PollBudget`. 2^64-1 never reaches zero: the same code with no yield, the control.
+  - `--native-yield return|gosched` selects how a yield returns (the comparison above).
+- **native-sample.c's `p`.** `kernel(50000)`: the sieve and hash loops, no call, about 2.5 s natively. It is run natively
+  only (the evaluator would take about 25 s).
+
+**The budget, by measurement** (`.tmp/n682/budget.txt`, `budget-p.txt`; 2026-12-17 14:07:34 to 14:09:50 UTC, load 2.86 to
+4.41). The kernel's loop runs about 9 ns per back edge natively (k: 1209 yields in about 0.17 s at 16384).
+
+| budget | a yield every | k (ms, median of 9) | p beside GC: mean GC (3 runs) | the longest GC |
+|---|---|---|---|---|
+| 4096 | 35 µs | 240 (10 ms resolution, 9 runs) | 1.0 ms | 0.002 s |
+| 16384 | 140 µs | 219 | 1.7 ms | 0.008 s |
+| 65536 | 560 µs | 217 | 4.4 ms | 0.009 s |
+| 262144 | 2.3 ms | 210 (10 ms resolution, 5 runs) | 14 ms | 0.022 s |
+| no yield (2^64-1) | never | 215 | (stall) | 2.4 s |
+| before the poll (35ad4551f) | | 210 | (stall) | |
+
+The mean GC beside the loop is about 8 intervals, since `runtime.GC()` meets the goroutine several times (its stop-the-worlds
+and the stack scan, which suspends the goroutine). **16384** gives a yield every 140 µs at this loop (about 35 µs at a 2 ns
+back edge), inside the 10 µs to 1 ms aimed at. Its mean GC (1.7 ms) is at the Go control's (ci, the same `p` interpreted:
+1.0 to 1.5 ms). Its cost is within 2 % of 65536's.
+
+**The probe with the poll** (`.tmp/n682/probe-p9.txt`, 14:10:07 to 14:10:38 UTC, load 2.94 to 3.03; three runs each):
+
+| mode | GCs during the run | the longest GC | the ticker's longest gap |
+|---|---|---|---|
+| native, poll at 16384 | 115, 117, 118 | 0.009, 0.013, 0.012 s | 0.006, 0.004, 0.005 s |
+| native, yield without Gosched | 2, 2, 2 | 2.403, 2.287, 2.480 s | 2.403, 1.343, 2.220 s |
+| native, the countdown never at zero (the control) | 2, 2, 2 | 2.415, 2.424, 2.401 s | 2.413, 2.424, 2.400 s |
+| Go loop (nativeprobe go) | 122, 121, 119 | 0.018, 0.015, 0.016 s | 0.008, 0.006, 0.007 s |
+
+With the poll, the longest GC and the ticker's gap are those of the Go control. Without it, the stall is the loop's length.
+native-sample runs the first and the third as its `probe poll` row (with the poll the longest GC under 0.25 s, without it
+over 1 s).
+
+**The cost** (native-sample's benchmarks, before = 35ad4551f's emitter and loader, after = HEAD's, 9 runs each interleaved,
+milliseconds by `date +%s%N`, 14:10:56 to 14:11:12 UTC, load 3.21 to 3.57):
+
+| benchmark | before: median (min to max) | after: median (min to max) |
+|---|---|---|
+| k (loops, no call) | 208 (202 to 211) | 219 (216 to 223), +5 % |
+| b (a call in the innermost loop) | 666 (638 to 705) | 666 (614 to 710), 0 % |
+
+`/usr/bin/time`'s 7 runs (14:10:38 to 14:10:50 UTC, load 2.87 to 2.95) agree: k 0.20 against 0.22 s, b 0.61 against
+0.65 s, within its spread.
+
+**The proof:**
+- **native-sample** (14:11:18 UTC): 17 judged, 0 failed. The 15 rows of §10 and §11, plus two:
+  - `control no-poll`: `emit --no-poll` writes the back edges bare. The loader refuses the 6 functions with loops (main,
+    loops, gotos, arrays, bench, kernel: `poll: word 612 (b (imm -224)), a back edge to 2224, without its poll`), and the run
+    is the evaluator's.
+  - `probe poll`: with the poll, 118 GCs, the longest 0.003 s; without, 2 GCs, the longest 2.512 s.
+- **The torture slice** (the 62, every 25th) and **CR4a's 23** were rerun with the poll at 65536 (13:58:34 to 14:07:00
+  UTC): 62 of 62 and 23 of 23 as the evaluator, the rows of §10 unchanged, none refused at load, no yield (no loop there
+  reaches 65536 back edges in one entry). Both were rerun at 16384 (14:11:44 to 14:19:37 UTC): 62 of 62 and 23 of 23 again,
+the rows (status, native and refused units) identical to §10's, none refused at load, no yield.
+- **check** (8 samples, 46 controls), **enc** (60 checks) and **flat-sample** (5 judged): 0 failed (14:11:15 to 14:11:35
+  UTC).
+
+> **CR12-P10. The countdown across exits.** (a) Each entry sets the countdown again (as built). A loop with a call or another
+> exit in each iteration returns to Go every iteration, so it needs no yield, and the counter is reset by each exit. (b) The
+> countdown carried in the context across exits, so yields count back edges per stint in Go. **Recommendation: (a)**: every
+> exit is already a return to Go, and a call's step runs Go code with stack checks, so it is a safe point of its own.
+> **Carried: (a).**
+
+## 15. Phase 2 (queue 686): templates, native calls, per-operation fallback, registers, floats
+
+Queue 686 took the pilot on in four steps, each committed and proved before the next, on cr12-p2-686-1217 from 4b81bd312:
+a34ca6f5c (step 1a), 46ff763ff (step 1b), d9ef1d681 (step 2), 1835a010c (step 3), b4f63a7f7 and c0333feaf (step 4). The
+proof of each is the same as §10's and §14.1's: every native run equal to CR3's evaluator (status, the sha256 of stdout,
+its length, the fault line) on native-sample, CR2's eight programs, the torture slice (every 25th, 62 programs) and CR4a's
+23 (`native --cstruct --corpus ci-run`), two threads. The corpus runs ran from a snapshot of each commit (`git archive`),
+so the worktree could change meanwhile.
+
+### 15.1 Step 1a: flat.copy and flat.zero
+
+- **Templates.** A copy or a zeroing of a constant size up to `max-inline` (256 bytes) is emitted inline, unrolled, in pieces
+  of 16 (ldp and stp), 8, 4, 2 and 1 bytes. There is no loop, so there is nothing to poll.
+- **The address checks.** Each range is checked whole against one window (`host-range!`: the window that holds its first
+  byte must hold its last). A copy's source may also be in the read-only window.
+- **The slow path.** A larger size, a range that crosses windows, or a copy whose destination overlaps its source forward
+  (`d - s - 1 < n - 1`, unsigned) exits to the operation's evaluator step.
+- **native-sample.c's `aggs`** zeroes 16, 40, 320 and 21 bytes and copies 16 and 40 bytes (one from read-only data), 21 bytes
+  to a global, and 320 bytes. It also copies with overlap both ways: `buf+5 ← buf` is the step, `buf+30 ← buf+39` is inline.
+- **Controls.** A wrong `stp` and a wrong `ldp` (the word changed, its form kept) are each refused by the decoder.
+- **The proof** (15:20 to 15:34 UTC):
+
+  | run | as the evaluator | units native | refused (§10 before) |
+  |---|---|---|---|
+  | native-sample | 20 judged, 0 failed | | |
+  | the eight | 8 of 8 | 1621 | 1128 (1152) |
+  | torture's 62 | 62 of 62 | 8618 | 79 (207) |
+  | CR4a's 23 | 23 of 23 | 4989 | 3432 (3512) |
+
+### 15.2 Step 1b: native calls within a unit
+
+A `core.call` to a function of the same unit can branch to that function's native entry instead of exiting to Go for the
+evaluator's call step.
+
+- **The arena.** Native frames live in an arena of 1<<20 words (8 MiB) that Go allocates once (`arenaTop`, global). Each
+  frame is a record of 6 words followed by the callee's integer slots. The record holds the return address, the caller's x20
+  (slots) and x21 (base), the caller's fid, the caller's C stack pointer, and a spare word.
+- **x27 is the arena's top.** x27 is scratch under ABIInternal (the assembler's temporary). The context grows to 26 words:
+  - 17 to 19: the current frame's slots, base and fid;
+  - 20 and 21: the arena's top and limit;
+  - 22 and 23: the C stack's pointer and its lowest address;
+  - 24: the address of `fntab`, the native entries by function;
+  - 25: the float slots, added by step 4.
+- **The call.** The caller checks three things and takes the slow path (the evaluator's call step, nothing changed) if any
+  fails:
+  - the arena has room for the callee (limit 0, or no room);
+  - the C stack has room for the callee's frame;
+  - the callee's entry in `fntab` is not 0.
+
+  Then it writes the arguments and the record above the top, sets the context's words 17 to 22 to the callee's, and branches
+  (`br x16`).
+- **When fntab gets an entry.** Go fills a function's entry only after its first entry from Go has passed `checkWords` (the
+  decoder) and `checkPolls`. So no word runs unchecked: a function is always entered from Go first.
+- **The native entry** begins with a poll (below). It then zeroes the locals that are not parameters and falls into the body.
+- **Returns.** `return!` compares x20 with the context's word 0, the slots of the frame Go entered. Equal means a return to
+  Go, as before. Otherwise it is a native return: the result in x0, the caller's registers restored from the record, and a
+  branch to the return address.
+- **Which functions are callable natively.** A function with a value of class f or w, float slots or an aggregate return gets
+  no native entry: a natively called frame has integer slots only. A call to such a function is the evaluator's call step.
+- **Exits from a nested frame** (a trap, a step, a yield). The Go side builds the nested ci.Frames over the arena
+  (`nativeFrames`: I over the arena's words, Base, VA, and the caller chain up to the frame Go entered). Then the step's
+  fault trace and its effects are the evaluator's: `trap < main` in the trap rows. Before a step, t.Top and t.SP are the
+  nested frame's; after it, the context's SP is t's.
+- **Threads.** Native calls are off once the program starts a thread (`Sched != nil`: the arena is global). A call exit
+  then sets the context's word 21 to 0, and every later call takes the slow path.
+- **Recursion depth.** A natively called frame does not count in `t.Depth`. Deep recursion runs out of the arena (8 MiB) or
+  of the C stack first, then continues through the evaluator's call step, which counts it.
+- **Flags.** `flatrun --native-calls off` turns native calls off (the calls-off rows). `emit --no-ncall` emits the calls as
+  before. `emit --no-entry-poll` leaves out the entry's poll, a control.
+- **native-sample.** `trap` is called twice in each trap run: the first call is Go's (it checks the function), so the trap is
+  met in a natively called frame (`1 nested`, the fault line the evaluator's). In `b`, `mix` and `fib` are entered from Go
+  once each and called natively from then on.
+- **Controls:**
+  - `sub (reg x27) (reg x20)` (the native return's arena pop) and `str (reg x27) (mem (reg x19) (imm 160))` (the context's
+    store) wrong: each refused by the decoder;
+  - `emit --no-entry-poll`: 12 functions refused by `checkPolls` (the native entry without its poll);
+  - calls-off: `-` and `b` with every call the evaluator's step, as the evaluator.
+- **The proof** (15:30 to 15:47 UTC): native-sample 26 judged, 0 failed. The eight, 8 of 8 (1621 native, 1128 refused);
+  torture's 62, 62 of 62 (8618, 79); CR4a's 23, 23 of 23 (4989, 3432). The units are step 1a's, since a native call changes
+  how a unit runs, not whether it is native.
+
+> **CR12-P11. The poll's guarantee across a native call.** A loop that calls a function natively makes no exit, so P10 (a)'s
+> reset at each exit no longer covers it, and a recursion with no loop has no back edge at all. (a) Each native entry begins
+> with a poll (`subs x26; b.ne; movz x0, #YIELD; ret`, the yield resuming just after it), checked by `checkPolls` like a back
+> edge: recursion and call-heavy loops yield. (b) The countdown carried in x26 into the callee and back, never reset by a
+> native call: a loop with a call in it counts its back edges and its callees' together. (c) Both. **Recommendation: (c)**: (a)
+> alone would reset nothing and (b) alone leaves recursion without a poll, and each costs one `subs` and one `b.ne` per call.
+> The guarantee is then the same as P9 (a)'s: at most `PollBudget` back edges or native entries between two polls that reach
+> Go. **Carried: (c).**
+
+> **CR12-P12. The arena and threads.** (a) One arena for the process, native calls off once a thread starts (as built). (b) An
+> arena per thread (ci's T), carried in the context, so threaded programs call natively too. (c) Native frames on the C stack
+> (ci's, the guest's), with no arena. **Recommendation: (a)** while no threaded program in the corpora needs the speed; (b) is
+> small once the threads' corpora are measured. (c) would mix host words into the guest's memory, which the windows' checks
+> keep apart. **Carried: (a).**
+
+**Speed** (native-sample's k and b, `.tmp/p2/bench/step1.txt`, 9 runs each interleaved, medians in ms, 15:32 UTC, load 4.6
+to 5.2):
+
+| benchmark | the evaluator | native, calls as steps (`--no-ncall`) | native, calls native | flatc's Go |
+|---|---|---|---|---|
+| k (loops, no call) | 1864 | 220 | 225 | 73 |
+| b (a call in the innermost loop) | 1531 | 680 | 133 | 77 |
+
+b's call is now a branch and a record: 5.1 times faster, within 1.7 times of Go.
+
+### 15.3 Step 2: per-operation fallback (CR12-P6 (b))
+
+- **A refused table operation becomes its step.** A table operation the templates refuse (outside the template set, an
+  attribute not handled, or a value of class f or w) becomes an exit to its evaluator step. The function stays native. The
+  operation's partial code is rolled back first: the items, the exits, the free temporaries and the defined labels are
+  restored. A call of class f or w is its call step.
+- **A return of class f or w, or of an aggregate,** is the return step. Such functions are never callable natively, so the
+  frame is always Go's.
+- **What is still refused whole:** control (scf.if, scf.seq or a switch whose value is of class f or w), cf.indirect-br, and
+  the ops of §9's special set with a value outside the subset.
+- **The loader.** `nF` and `nW` are no longer refused in a frame Go entered (only a function with a native entry must have
+  none). The wide registers are held through wbody's enter and leave, as the evaluator holds them.
+- **Reports.** `IMAGE.tsv` gets a row `FID NAME step WHY` per operation run as its step. `bin/core-kernel native` writes
+  `steps.tsv` and prints the steps by operation.
+- **Controls.** `emit --no-fallback` restores P6 (a): the `unsupported` control (`--without bin`) refuses its units whole
+  again. The new `fallback` row: the same `--without bin` with the fallback on leaves every unit native, its 193 num.int
+  operations their steps, as the evaluator.
+- **The refusals shrink:**
+
+  | run | units native | refused, P6 (a) (step 1b) | refused, P6 (b) | steps in native units | still refused, by operation |
+  |---|---|---|---|---|---|
+  | c-sample | 4 | 3 of 4 | 0 | 25 | |
+  | the eight | 2731 | 1128 | 18 | 15472 | scf.seq of class f 7, of class w 6, scf.if of class f 5 |
+  | torture's 62 | 8686 | 79 | 11 | 930 | scf.if of class f 8, scf.seq of class f 2, cf.indirect-br 1 |
+  | CR4a's 23 | 8366 | 3432 | 55 | 47490 | scf.seq of class w 26, of class f 24, scf.if of class f 2, of class w 2, dc.prompt 1 |
+
+  The steps by operation, the eight's: place.get of class f 4844, core.call of class f 2804, flat.load of class w 2225,
+  num.conv of class f 1434, core.call of class w 1400, num.conv of class w 932, num.cmp of class f 485, place.set of class f
+  303, num.float 231, num.cmp of class w 230, flat.store of class f 132, flat.load of class f 114. Floats are most of them,
+  which is why step 4 comes next.
+- **The cost of a step.** The eight ran in 7.1 s natively against the evaluator's 5.3 (step 1b: 5.6 and 5.5), and CR4a's
+  23 in 3.6 s against 1.6 (step 1b: 2.8 and 1.6). A unit that
+  was evaluated whole is now native with many exits, and an exit costs more than the evaluator's own dispatch of the same
+  operation (§15.5's f benchmark: the floats as steps take 490 ms, the evaluator 258). Per-operation fallback is what lets
+  every unit enter; the templates are what make it pay.
+- **The proof:** native-sample 27 judged, 0 failed (15:38 UTC). The eight, 8 of 8 (15:47 to 15:48 UTC); torture's 62, 62 of
+  62 (16:06 to 16:10 UTC); CR4a's 23, 23 of 23 (16:10 to 16:16 UTC).
+
+> **CR12-P13. What a step may stand for.** (a) Any table operation, and a call or a return of any class (as built): every
+> unit runs, and the step counts say where the templates should go next. (b) As (a), with a threshold: a function whose
+> steps, counted on a first run, exceed some share of its operations is refused whole, so the evaluator runs it without the
+> exits' cost. (c) Control of class f or w as steps too (a value region evaluated by Go). **Recommendation: (a)** now, with
+> (b) measured once the float and wide templates are in (most steps are theirs). (c) would split a value region between two
+> executors and is not worth it while the floats' templates cover them. **Carried: (a).**
+
+### 15.4 Step 3: values in registers within a block (CR12-P7 (b))
+
+- **Which values are held.** A value is held in a register when it is defined by a table operation of class i and used once,
+  by a table operation of the same block (`pendable`). Its defining operation leaves it in a register (`*pending*`), or as a
+  constant folded into its user's immediate, instead of storing it to its slot. At most 4 registers are held at once (the
+  temporaries are 9). An operation with a slow path never holds its own result: its step would write the slot.
+- **Spills.** Held values go to their slots:
+  - before a table operation whose code has an exit (its slow path, or its step: the step reads its operands' slots, and Go
+    keeps no register across an exit); the spill is placed at the start of that operation's code;
+  - before control (`spill-all!`), at a label, a call, a return, a block's end and a value region's end.
+
+  So every exit still finds every value in its slot, P7 (a)'s invariant, and the resume needs nothing more than the
+  prologue's reload.
+- **Flags.** `emit --no-regs` keeps P7 (a). `emit --no-spill` leaves the spills out, a control.
+- **Controls.** With `--no-spill`, native-sample's plain run and its `l` are both rejected by the judge. A step reads a stale
+  slot, so the spills are load-bearing.
+- **Speed** (`.tmp/p2/bench/step3.txt`, 9 runs interleaved, medians in ms, 15:41:35 to 15:42:14 UTC, load 3.2 to 4.5):
+
+  | benchmark | the evaluator | P7 (a) | P7 (b) | flatc's Go |
+  |---|---|---|---|---|
+  | k | 1874 | 219 | 113 | 70 |
+  | b | 1782 | 135 | 89 | 80 |
+
+  native-sample's image shrank from 7632 to 6343 words. k is within 1.6 times of Go, b within 1.1.
+- **The proof:** native-sample 28 judged, 0 failed (15:43 UTC). The corpora, 16:16:42 to 16:31:02 UTC: the eight 8 of 8, torture's 62 62 of
+  62, CR4a's 23 23 of 23 as the evaluator, the units native and refused step 2's (2731 and 18, 8686 and 11, 8366 and 55).
+
+> **CR12-P14. Values across exits.** (a) Held values spilled before any exit (as built): an exit's cost is unchanged and Go
+> needs no map. (b) Values kept in registers across exits, each exit's table entry carrying a map (register → slot) that Go
+> applies before the step and reverses after it, as a JIT's deoptimization map. (c) Values across blocks too (a register
+> allocator over the function). **Recommendation: (a)**: k and b are already within 1.6 and 1.1 times of Go, and (b) and (c)
+> pay off only where exits are rare inside hot blocks, which the templates of step 4 and the wide class decide first.
+> **Carried: (a).**
+
+### 15.5 Step 4: floats (class f)
+
+- **Registers.** A float value lives in d16 to d23 (s16 to s23 for a float32 between two roundings). These are scratch under
+  ABIInternal (abi-internal.md: F16 to F31). A constant is materialized through x16 and `fmov`.
+- **Slots.** The frame's float slots (Go's `fr.F`) are reached through the context's word 25, the address of the frame Go
+  entered. Only that frame can have float values (§15.2), so one word is enough.
+- **Templates.** These are the resolved bodies of §6, read a third time with the float heads added:
+  - kinds `f`, `fl`, `fs`, `fld`, `fst`, `i2f`, `f2i`, `r32`, `fbin`, `fneg`, `fcmp`, `ftest`;
+  - instructions `fadd` and the like, `fneg`, `fcmp`, `fcvt` (both ways), `scvtf`, `ucvtf`, `fcvtzs`, `fmov`, and
+    `ldr`/`str` of s and d registers through the same windows as the integer accesses.
+
+  A table operation of class f runs its templates with the fallback on or off. Control of class f (scf.if, scf.seq) is
+  still refused, and a value of class f is never held in a register across operations (P7 (b) holds class i only).
+- **What stays the evaluator's.** Two cases are exits to the operation's step, so the evaluator's semantics are kept exactly:
+  - **A NaN result** of an operation that crt looks at (`FAdd`, `FSub`, `FMul` and `FDiv`; `F32ToF64` and `F64ToF32`, which
+    keep a signaling NaN signaling). The test is `fcmp d, d` then `b.vs`. The step does the operation again in Go, so
+    crt's `FFlags` (FE_INVALID) and the NaN's bits are the evaluator's.
+  - **A conversion to an integer out of the range where A64's `fcvtzs` and x86's `cvttsd2si` agree** (ci's F2I follows
+    gcc's -O0 x86-64 code, SPEC §13.1). That range is [-2^63, 2^63) for the 64-bit types and u32, and (-2^31-1, 2^31) for
+    the narrower ones. A NaN fails both tests (unordered). In range, `fcvtzs` truncates as Go's conversion does, and the
+    narrowing is the integer templates' `canon!`. `_Bool` is `fcmp d, #0; cset ne` (a NaN gives 1, as Go's `x != 0`).
+- **Comparisons** use the conditions that are false when the comparison is unordered: eq, ne, mi (<), ls (<=), gt, ge. Go's
+  float comparisons, and C's, give the same results.
+- **native-sample.c.** Two functions are added:
+  - `flts(int n)`: double and float arithmetic, conversions both ways (i32, i16, u8, u32, u64, i64, `_Bool` from a
+    double; i32 and i64 to float and double), comparisons, float and double arrays, a NaN (`zero / zero`), and conversions
+    out of range. The last are reached by the loop's growing values and by `1e30` and `1e19`: 74 steps, all of them
+    num.conv, plus the NaN's num.float.
+  - `fbench(int n)`, argument `f`: a float loop with no call.
+
+  native-sample's status is 26 with no argument, 40 with `f`.
+- **Controls.** A wrong `fmul`, `fcvtzs`, `scvtf` and `fcvt` (each word changed, its form kept): each refused by a64i's
+  decoder at its function's first entry, and the run is the evaluator's. `emit --no-poll` now refuses flts and fbench as well
+  (9 functions).
+- **Speed** (`.tmp/p2/bench/step4.txt`, 9 runs interleaved, medians in ms, 16:11:13 to 16:11:57 UTC, load 3.5 to 4.2). "Floats
+  as steps" is the same emitter with the float kinds removed (`emit --without f,fl,fs,fld,fst,i2f,f2i,r32,fbin,fneg,fcmp,ftest`),
+  that is step 3:
+
+  | benchmark | the evaluator | floats as steps | float templates | flatc's Go |
+  |---|---|---|---|---|
+  | f (fbench(2000)) | 258 | 490 | 84 | 31 |
+  | k | 1925 | 114 | 114 | 70 |
+  | b | 1484 | 88 | 90 | 77 |
+
+  f is 3.1 times faster than the evaluator and 2.7 times slower than Go. With no register held across float operations,
+  each value goes through its slot. P7 (b) for class f is the next gain there.
+- **The proof:** native-sample 34 judged, 0 failed (16:09 UTC). It has 16 of 16 units native, and c-sample's 4 of 4 with 20
+  operations their steps (25 before). The corpora, 16:31:14 to 16:44:40 UTC: the eight 8 of 8, torture's 62 62 of
+  62, CR4a's 23 23 of 23 as the evaluator. The units native and refused are step 2's. The operations run as steps in native
+  units fall from 15472 to 8804 (the eight), 930 to 457 (torture's 62) and 47490 to 28204 (CR4a's 23). What remains is
+  calls of class f and the wide class w (§15.6), plus num.conv of class f, the conversions between f and w. The eight ran
+  in 6.4 s natively against the evaluator's 8.4 in the same run: native ahead of the evaluator again, where step 2 and 3
+  were behind (7.1 against 5.3, 9.1 against 7.4). These are whole runs under a load of 3 to 6, so they show which way
+  things go and are not a measurement.
+
+> **CR12-P15. Floats' exceptional cases.** (a) A NaN result, and a conversion out of the range where A64 and x86 agree, are
+> their operation's step (as built): no FFlags bookkeeping and no x86 emulation in the templates. (b) The templates update
+> `FFlags` themselves (its address in the context) and emulate cvttsd2si's integer indefinite value (`0x8000...`) inline, so
+> no float operation ever exits. **Recommendation: (a)**: both cases are rare in real programs, and their semantics stay
+> written once, in crt and ci. **Carried: (a).**
+
+### 15.6 What arm64's set still lacks, and amd64
+
+After the four steps, the operations still run as steps or refused (the torture slice's and the eight's counts, step 2 and
+then step 4 in §15.7) are:
+
+- the wide class w (long double, `__int128`, `_BitInt` beyond 64): flat.load, num.conv, num.cmp, calls and returns;
+- bit-fields (flat.load-bits, flat.store-bits), va_arg and va_start, and the VLAs;
+- control of class f or w (scf.if, scf.seq), and cf.indirect-br;
+- native entries for functions with float values (the callee's float slots in the arena), and calls with float arguments or
+  results.
+
+> **CR12-P16. amd64.** (a) Later, when arm64's set is complete (the list above), so that amd64's templates are written once,
+> against a set that no longer moves. Its encoder (the asm crop's x86 encoder, judged by llvm-mc) and x86i's decoder are in
+> place, as arm64's were. (b) Now, in step with arm64, each template written twice as it is added. (c) Never: the pilot's
+> host is arm64, and the evaluator runs amd64. **Recommendation: (a)**: the conventions (the context, exits, the poll, native
+> calls, the arena) are now settled on arm64 and carry over. The wide class and the bit-fields are the last moving parts.
+> **Carried: (a).**
+
+### 15.7 The proofs
+
+Each run judges every program against CR3's evaluator (status, stdout's sha256 and length, the fault line). Two threads,
+from a snapshot of the commit. "steps" counts the operations run as their evaluator steps in native units, as emitted.
+
+| step (commit) | native-sample | the eight | torture's 62 | CR4a's 23 |
+|---|---|---|---|---|
+| §10 (before) | 15 judged | 8/8; 1597 native, 1152 refused | 62/62; 8490, 207 | 23/23; 4909, 3512 |
+| 1a (a34ca6f5c) | 20, 0 failed | 8/8; 1621, 1128 | 62/62; 8618, 79 | 23/23; 4989, 3432 |
+| 1b (46ff763ff) | 26, 0 failed | 8/8; 1621, 1128 | 62/62; 8618, 79 | 23/23; 4989, 3432 |
+| 2 (d9ef1d681) | 27, 0 failed | 8/8; 2731, 18; 15472 steps | 62/62; 8686, 11; 930 | 23/23; 8366, 55; 47490 |
+| 3 (1835a010c) | 28, 0 failed | 8/8; 2731, 18 | 62/62; 8686, 11 | 23/23; 8366, 55 |
+| 4 (c0333feaf) | 34, 0 failed | 8/8; 2731, 18; 8804 steps | 62/62; 8686, 11; 457 | 23/23; 8366, 55; 28204 |
+
+Times (UTC): 1a 15:25:15 to 15:34:25; 1b 15:37:04 to 15:46:56; 2 15:47 to 15:48 (the eight) and 16:06:44 to 16:16:17;
+3 16:16:42 to 16:31:02; 4 16:31:14 to 16:44:40. The logs and the tables (`*-native.tsv`, `*-refused.tsv`, `*-steps.tsv`,
+`*-reports.tsv`) are in the worktree's `.tmp/p2/proof-TAG/`.
+
+The core's checks at c0333feaf (16:12:19 to 16:12:37 UTC, `.tmp/p2/checks-*.log`), 0 failed in each:
+
+- check: 8 samples, 2 pairs, 46 controls;
+- enc: 60 checks;
+- units: 12 judged;
+- c-sample: 20 judged;
+- flat-sample: 5 judged;
+- flat-compile-sample: 4 judged;
+- cstruct-sample: 13 rows.
+
+## 16. Phase 3 (queue 692): arm64's set completed, as built
+
+Queue 692 completes §15.6's list on cr12-set-692-1217 from 38952e6bb (§15's tip), one commit an item, in the order of the
+steps each removes, measured first. At 38952e6bb (the same counts as §15.7's step 4) the operations run as steps were
+8804 (the eight), 457 (torture's 62) and 28204 (CR4a's 23): about 25,000 of the wide class w and of the conversions
+between f and w, 11,655 calls of class f, 582 of va_arg and va_start (and one va_pack_len), 131 of the bit-fields and 17
+of the VLAs and alloca. 82 units were refused by control of class f or w, one by cf.indirect-br and one by dc.prompt. The
+proof of each item is §15's: native-sample, the eight, the torture slice and CR4a's 23 judged against CR3's evaluator, two
+threads, from a snapshot of the commit; and the counts of refused units and steps before and after.
+
+At 405ace641 every item is native or refused with its reason (§16.9): the steps are 333, 10 and 1793 (long double's and
+`_Float128`'s arithmetic, wide types of more than 128 bits, two wide divisions, one va_pack_len), and the units refused 0,
+0 and 6 (five wide yields of more than 128 bits or of no known type, one setjmp). The review's finding (a native call could
+read past the entries' table) was fixed first, as its own commit (§16.3). The decisions are §16.11's, CR12-P17 to P24.
+
+### 16.1 The wide class w (225e8d1bd)
+
+- **Where a wide value lives.** crt's `Wide` is a Go slice (`[]uint64`), kept in coreflat's map `wfr` by frame; native code
+  can neither make nor store one. So the frame Go entered gets a native area (the context's word 26): three words a wide
+  register, its two limbs (the second 0 for one) and their count, 0 meaning that Go's register holds the value.
+- **Exits.** An exit whose step reads a wide register (the image's `x` line's `wIN,.../OUT`) has Go make a fresh value from
+  the area first (`wsyncIn`); one whose step writes one has Go copy it back after (`wsyncOut`; more than two limbs stay
+  Go's, count 0). So every step is the evaluator's own, on Go's values. A natively called frame has no wide register (a
+  function with one gets no native entry), so a nested exit with wide registers is a panic, never met.
+- **Templates** (kinds `w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f`), for every wide type of at most 128
+  bits: constants, loads and stores (ldp/stp or ldr/str by size, then crt's fix: the top limb's bits above N sign-extended
+  or cleared, sbfx/ubfx), and, or, xor, not, a floating type's negation (the sign bit) and truth; for `__int128` and
+  `_BitInt` up to 128 bits: add and sub (adds/adc, subs/sbc), mul (umulh and two madds), neg (negs/ngc), shifts by a value
+  or a constant (crt's: N or more gives 0 or the sign's fill; below 64 the `(x >> 1) >> ~c` trick), compares (cmp, sbcs),
+  conversions to and from the integers; long double's exact conversions (from an integer by clz; from a normal double, its
+  exponent rebased; to a double or a float when no bit is dropped, else the step).
+- **What stays the step.** The software floating formats' arithmetic, compares (crt's `CmpOp`) and roundings, division and
+  remainder, the decimal types, and the types of more than 128 bits (crt's limbs beyond the area).
+- **Calls of class w** are the call's exit, as a call of class i (their wide operands and result through the area): not
+  counted as steps.
+- **native-sample.c's `wides`**: `__int128` arithmetic, shifts, compares and conversions; `_BitInt(100)` and `unsigned
+  _BitInt(70)`; long double from doubles (normal, zero, a subnormal, an infinity, a NaN), negation, truth, compares and the
+  conversions both ways. It runs natively with 17 steps (division's, long double's arithmetic and compares, the conversions
+  not exact).
+- **Controls.** The wrong words of `adc`, `sbcs`, `umulh`, `sbfx`, `ngc`, `cneg` and `clz` (each refused by the decoder);
+  `emit --no-wsync` (the exits' wide lists left out: the steps read stale values, the judge rejects the run, status 136
+  against 32); `mutate semantic:adc` (a wide addition's `adc` made an `sbc`, word and form: the decoder takes it, the judge
+  rejects the run).
+- **Steps** (static, as emitted): the eight 8804 → 3208, torture's 62 457 → 220, CR4a's 23 28204 → 10593. The units native
+  and refused are unchanged.
+
+### 16.2 Native entries and calls with floats (a25717e5c)
+
+- **Callable.** A function with float parameters, float values or a float result now gets a native entry (`callee-frame`):
+  not variadic, no value of class w, no aggregate's return, its returns all of one class. Its float slots follow its
+  integer slots in the arena; the image's `fn` line gives their number (a ninth field), and the loader refuses the function
+  when its own count differs.
+- **The call.** A call of class f is a native call when the callee's parameters take the operands' classes and its returns
+  the result's. The caller copies the arguments into the callee's slots, a float from its own float slots into the callee's
+  (a `float` parameter rounded as ci's Call rounds it: `crt.F32ToF64(crt.F64ToF32 x)`), saves its own float slots (the
+  context's word 25) in the record's spare word and sets word 25 to the callee's. The callee's native entry zeroes its float
+  slots that are not parameters. The return puts the result's bits in x0 (rounded the same way for a function of RetF32) and
+  word 25 back from the record; the caller stores x0 into its result's float slot.
+- **The rounding.** `fcvt` twice, except for a NaN, whose bits are crt's (the sign, the exponent's ones, the payload's top 23
+  bits, the quiet bit when they are all 0): crt keeps a signaling NaN signaling, where `fcvt` would quiet it.
+- **Nested exits.** `nativeFrames` gives a natively called frame its float slots (`F` over the arena after `I`), so a step
+  in it reads and writes them as the evaluator does.
+- **Every other call** of class f (or w) is the call's exit, as a call of class i: not counted as a step.
+- **native-sample.c's `fcalls`**: `fmix(double, float, int)` calling `fhalf(float)` natively, `fq(double, double)` whose
+  `0 / 0` is its step in a natively called frame, and `fbits(float)` given a signaling NaN double: the evaluator's float is
+  `0x7f800001`, `fcvt`'s would be `0x7fc00001`.
+- **Controls.** `emit --f32-fcvt` (the rounding by `fcvt` alone): the judge rejects the run (status 119 against 118). The
+  wrong words of the record's float slots' store and load: each refused by the decoder.
+- **Steps:** the eight 3208 → 404, torture's 62 220 → 49, CR4a's 23 10593 → 1913.
+
+### 16.3 The review's finding: the native entries' table (ce57ec55e)
+
+An independent review of the back end (cr6-cr4a-1217 to cr12-p2-686-1217) found one high bug, fixed here before the next
+item, with a control.
+
+- **The bug.** The callees (`*callees*`) are decided before emission: every code whose frame qualifies. A callee the
+  emitter then refuses whole (cf.indirect-br, dc.prompt, a label outside the unit, an encoder's refusal; almost anything
+  under `--no-fallback` or `--without`) has no `fn` line. The loader sized `fntab` to the largest function of the image plus
+  one, and the call's sequence (`ldr x16, [x19, #192]; ldr x16, [x16, #8*fid]; cbz x16, slow; ... br x16`) has no bound: a
+  callee above every function of the image read past the table's end and branched to whatever word followed.
+- **The fix.** The image says how large the table must be: a `callees N` line after the header, N one more than the largest
+  callee. `Prepare` sizes `fntab` to the larger of N and the largest function plus one; an image with no such line gets no
+  table, so no native call (Run's arena limit stays 0). A callee refused whole keeps its entry 0, and every call to it takes
+  the slow path, as a callee not yet checked does.
+- **The alternatives.** (a) Size the table to the program's functions (`len(P.Funcs)`): the loader would need the program
+  at `Prepare`, and a unit's image would depend on what else is loaded. (b) Limit the callees to the functions emitted,
+  in two passes (emit, then emit again with the refused ones taken out): the calls to a refused callee would become plain
+  call exits, without the slow path's few words, at twice the emission's time. The header line is one pass and keeps the
+  image self-describing. The later items refuse fewer units but never none (a function can always be refused whole), so the
+  line stays needed.
+- **The control.** `test/core/kernel/native-oob.c`: `c0` calls 119 functions; `emit --refuse` (a new control flag: the
+  functions named refused whole, after the callees were decided) refuses all of them, many with indices above `c0`'s 65.
+  With the fix, `c0` runs natively, its 595 calls take the slow path, and the run is the evaluator's (status 80). The same
+  image (its `callees` line taken out) on the loader before the fix crashes in each of three runs (`SIGBUS`, pc `0x1`: a
+  word past the table).
+- **Also from the review.** A float value met by an integer template (`reg!` or `slot-ld!` on `[:f K]`) threw a Java error
+  out of the emitter; `op!` now makes it the operation's refusal. Natively called frames' value slots are not zeroed (§15.2:
+  the entry zeroes the locals that are not parameters), where ci's Call zeroes all NI slots: this holds because every value
+  register is written before it is read (coreflat's assign gives each value its own register, defined by its operation);
+  the float value slots of §16.2 the same. `arenaTop` is not restored when a panic unwinds through `nativeBody.Run`: safe,
+  it wastes arena until an outer activation returns (each sets `arenaTop` back to its base), and is left as is.
+
+### 16.4 Control of class f and w (4ca56bac5)
+
+- **As class i's.** scf.if, scf.seq and scf.stmt-expr with a result of class f or w are emitted as class i's (a branch on
+  the condition, the value regions' operations), and the yield is copied into the result's register by its class: a
+  float's slot through the context's word 25, a wide register's three words (its limbs and their count) through word 26.
+- **A wide yield's type.** The native area holds a value of at most 128 bits once it is written, natively or by an exit's
+  copy back; a value of more bits is Go's (its count 0), so copying the area's words would lose it. The emitter knows each
+  wide value's type from the operation that made it (its `:ty`) or from the yield it copied; a yield of more than 128 bits,
+  or of no known type (a call's result), is refused, its unit with it. scf.elvis of class f or w stays refused.
+- **native-sample.c's `fctl`**: double, float, long double, `__int128` and `unsigned _BitInt(100)` in compound
+  assignments (scf.seq) and conditionals (scf.if); long double's additions are steps, their yields copied after them.
+- **Controls.** `emit --no-ycopy` (the copies of class f and w left out): the judge rejects the run (status 15 against 19; since 405ace641 on `ctl`'s
+  XY, 0 against 3).
+  fctl now holds the image's first `adc`, so it reads the high limbs, and `mutate semantic:adc` stays rejected.
+- **Refused units:** the eight 18 → 0, torture's 62 11 → 1 (cf.indirect-br), CR4a's 23 55 → 6 (four yields of more than
+  128 bits, one of no known type, dc.prompt). The steps rise with the units now native, their own steps counted: 404 → 510,
+  49 → 49, 1913 → 2390.
+
+### 16.5 va_start and va_arg (c19a3e166)
+
+- **The varargs area.** ci's Call puts a variadic function's arguments above its frame: `fr.VA = base + the frame's size
+  rounded to 16`, the same in `nativeFrames`. The size is the code's `:frame`, known at emission, so `$vaa` is one `add` to
+  x21 (kinds `va` and `vastart`; va_start's store is the integer templates' `.Store64`).
+- **va_arg** (ci's `VaArgAt`): the va_list's word read, advanced by the argument's size rounded to 8 and written back, the
+  word read the argument's address: one window check for the 8 bytes (writable windows only; else the step), `ldr`, `add`,
+  `str`.
+- **What stays the step.** `core.va-pack-len` (`len(fr.VArgs)`, a Go slice's length: one in the three runs). A variadic
+  function still has no native entry (§15.2).
+- **native-sample.c's `vsum(int n, ...)`**: int, double and long long arguments read in a loop.
+- **Controls.** `emit --no-va-store` (va_arg's store left out: the same argument read again): the judge rejects the run
+  (status 13 against 45; since 405ace641 on `ctl`'s XV, 5 against 9). The wrong words of `$vaa`'s `add` and of va_arg's `str`: each refused by the decoder.
+
+### 16.6 Bit-fields (6dd2156c0)
+
+- **Templates** (kinds `bld` and `bst`, ci's `BitLoad` and `BitStore`) for a field inside its unit (offset plus width at
+  most the unit's bits; the unit's type i8 to u64). A load is the integer templates' load of the unit, then `sbfx` (a
+  signed field) or `ubfx` at the field's offset and width; a 64-bit field is the unit. A store checks the unit's bytes
+  against one writable window (else the step), loads the unit, inserts the value's low bits (`bfi`), stores the unit, and
+  gives the value stored as the field reads it (`sbfx` or `ubfx` at 0).
+- **What stays the step.** A packed field past its 64-bit unit (CS290 (a): its last bits in the next byte); none in the
+  three runs, since ci lays a packed field within its unit.
+- **native-sample.c's `bits`**: signed and unsigned fields of char, short, int and long long units read, written,
+  compared and assigned in expressions, a 64-bit field, a packed struct's fields.
+- **Controls.** `emit --bits-unsigned` (`ubfx` for a signed field too): the judge rejects the run (status 34 against 38; since 405ace641 on
+  `bitsneg`'s B, a field of -1 read as 15, against 127).
+  The wrong words of `bfi`, `sbfx` and `ubfx`: each refused by the decoder.
+
+### 16.7 VLAs and alloca (0bf335bd9)
+
+- **The C stack's pointer** is the context's word 22: t.SP at every exit (Go copies it each way around a step, §15.2), the
+  callee's base after a native call, the caller's back from the record. ci's `VlaMarkAt`, `VlaAllocAt`, `VlaRestore` and
+  `AllocaT` (kinds `vlamark`, `vlalloc`, `vlarestore`, `alloca`) are written over it as ci writes them over t.SP, their
+  slots the frame's.
+- **An allocation** rounds the size up to 16 (`add`, `and #-16`), takes it from the pointer (after VlaAllocAt's freeing of
+  the previous allocation when nothing was allocated since), and compares the result with the stack's lowest address
+  (word 23); below it, the step, taken before anything is written (the step raises ci's stack overflow). Then the slots
+  (start, end, latest) and word 22 are written.
+- **native-sample.c's `vlas`**: an `int a[i]` each iteration of a loop, an alloca beside it, the array read after the
+  alloca's bytes are written.
+- **Controls.** `emit --no-vla-sp` (the pointer not moved by an allocation): the alloca overlaps the array, the judge
+  rejects the run (status 119 against 8; since 405ace641 on `ctl`'s XS, 7 against 1). The wrong words of word 22's store and of the size's rounding: each refused by
+  the decoder.
+
+### 16.8 GNU's goto *e, and setjmp's prompt (405ace641)
+
+- **cf.indirect-br** (ci's `IGoto`: the control code `e - crt.LabelBase`) compares the code with each label the function
+  defines (its `cf.label` operations) and branches to the one it names, a backward one through its poll (§14.1). A code
+  of no label of the function is the operation's evaluator step as a return: IGoto's control leaves the native body as it
+  leaves the evaluator's (out of the function's body to ci's Call). A function with one gets no native entry, so that
+  return is always to Go.
+- **dc.prompt and dc.capture** (ci's `SjBody` and `SjStmt`: setjmp and longjmp) stay refused, with the reason in the
+  image: a longjmp is a Go panic that `SjBody` recovers around its body, and a panic cannot pass the native code's frames
+  (the leaf convention, CR12-P2 (a): Go's unwinder does not know them). Their units are the evaluator's (one in CR4a).
+- **native-sample.c's `igo`**: three labels' addresses in an array, `goto *tab[i++ % 3]` and a goto back between.
+- **Controls.** `emit --igoto-first` (every goto *e to the function's first label): the judge rejects the run (`ctl`'s
+  XG, 0 against 111). The wrong word of the movz of crt.LabelBase, subtracted before the dispatch: refused by the decoder.
+
+### 16.9 The proofs
+
+As §15.7: every program judged against CR3's evaluator (status, stdout's sha256 and length, the fault line), two threads,
+from a snapshot of the commit; "units" native and refused, "steps" the operations run as their evaluator steps in native
+units, as emitted. Every run: 8/8, 62/62 and 23/23 as the evaluator, 0 differ.
+
+| item (commit) | native-sample | the eight | torture's 62 | CR4a's 23 |
+|---|---|---|---|---|
+| before (38952e6bb) | 34 judged | 2731, 18; 8804 steps | 8686, 11; 457 | 8366, 55; 28204 |
+| 1 class w (225e8d1bd) | 44, 0 failed | 2731, 18; 3208 | 8686, 11; 220 | 8366, 55; 10593 |
+| 2 float calls (a25717e5c) | 48, 0 failed | 2731, 18; 404 | 8686, 11; 49 | 8366, 55; 1913 |
+| the review's fix (ce57ec55e) | 49, 0 failed | 2731, 18; 404 | 8686, 11; 49 | 8366, 55; 1913 |
+| 3 control f, w (4ca56bac5) | 51, 0 failed | 2749, 0; 510 | 8696, 1; 49 | 8415, 6; 2390 |
+| 4 va (c19a3e166) | 55, 0 failed | 2749, 0; 405 | 8696, 1; 45 | 8415, 6; 1915 |
+| 5 bit-fields (6dd2156c0) | 59, 0 failed | 2749, 0; 348 | 8696, 1; 10 | 8415, 6; 1876 |
+| 6 VLAs, alloca (0bf335bd9) | 63, 0 failed | 2749, 0; 333 | 8696, 1; 10 | 8415, 6; 1793 |
+| 7 goto *e, setjmp (405ace641) | 66, 0 failed | 2749, 0; 333 | 8697, 0; 10 | 8415, 6; 1793 |
+
+Item 3 makes 73 units native that brought their own steps (so the steps rise before items 4 to 6 take them). Times (UTC):
+1 17:47:54 to 18:02:49; 2 18:20:11 to 18:35:30; the fix 18:41:11 to 18:56:31; 3 19:11:12 to 19:26:58; 4 19:41:02 to
+19:56:06; 5 20:08:10 to 20:23:32; 6 20:39:59 to 20:55:12; 7 21:20:35 to 21:36:11. The logs and tables are in the worktree's
+`.tmp/p3/proof-TAG/`.
+
+**What stays.** Refused: CR4a's 6 units, five by a wide yield of more than 128 bits or of no known type (CR12-P23) and one
+by dc.prompt (CR12-P22). The steps left at 405ace641: CR4a's 1793 are long double's and `_Float128`'s arithmetic, compares
+and conversions (1179: `.CmpOp` 796, mul 162, sub 89, add 88, to integer 44; CR12-P18), wide types of more than 128 bits
+(611), `ci/WDiv` (2) and va_pack_len (1; CR12-P24); the eight's 333 and torture's 10 are of the same kinds.
+
+The core's checks at 05429868c (21:44:35 to 21:44:55 UTC, the worktree's `.tmp/p3/checks-*.log`), 0 failed in each:
+check: 9 samples, 2 pairs, 46 controls; enc: 61 checks; units: 12 judged; c-sample: 20 judged; flat-sample: 5 judged;
+flat-compile-sample: 4 judged; cstruct-sample: 13 rows.
+
+**The controls added** (`bin/core-kernel native-sample`, 66 judged at 405ace641, against §15's 34). Semantic, each an
+`emit` flag that breaks one template and must be rejected by the judge: `--no-wsync` (the exits' wide registers),
+`--f32-fcvt` (a float parameter rounded by fcvt alone), `--no-ycopy` (class f and w yields), `--no-va-store` (va_arg's
+va_list), `--bits-unsigned` (signed fields), `--no-vla-sp` (the C stack's pointer), `--igoto-first` (goto *e), the
+`adc-sbc` mutation (the carries) and `--refuse` with `native-oob` (§16.3); since 405ace641 each runs native-sample's
+`ctl` (argument X and a letter) or `bitsneg` (B), so the judge sees one template's result and not the run's 7-bit checksum,
+which a wrong value may collide with. Of the decoder, one changed word in each new template (adc, sbcs, umulh, sbfx, ngc,
+cneg, clz; the record's float slots' store and load; va_start's area and va_arg's store; bfi and ubfx; the VLAs' pointer
+store and rounding; crt.LabelBase's movz), each refused at load with its function run on the evaluator. checkPolls
+covers every new function (the no-poll control lists 16 refused by the poll's check).
+
+### 16.10 Speed
+
+native-sample's five benchmarks at 05429868c: `k`, `b` and `f` as §15.5, and queue 692's `w` (`wbench(2000)`: `__int128`
+multiplies, adds, shifts and compares) and `c` (`cbench(2000)`: two million calls of `fstep(double, float)`). Four ways,
+interleaved, 7 runs each, by the worktree's `.tmp/p3/bench.sh`: CR3's evaluator; native with 38952e6bb's emitter (§15's
+tip: its image given the loader's float counts and a `callees` line, so today's loader takes it as §15's took it);
+native with 05429868c's; flatc's Go (`arbace.kernel.flatc compile`, built with the pinned go1.27.1, CGO_ENABLED=0).
+Milliseconds, median (min to max), 2026-12-17 21:41:41 to 21:42:53 UTC, pinned to 4 cores, load 2.13 to 2.89:
+
+| benchmark | the evaluator | native, 38952e6bb | native, 05429868c | flatc's Go |
+|---|---|---|---|---|
+| k | 1875 (1797 to 2392) | 127 (119 to 198) | **122** (120 to 174) | 69 (68 to 69) |
+| b | 1343 (1330 to 1389) | 95 (92 to 96) | **97** (96 to 100) | 75 (74 to 76) |
+| f | 249 (247 to 250) | 88 (86 to 88) | **91** (90 to 92) | 30 (30 to 32) |
+| w | 1912 (1905 to 2155) | 1920 (1906 to 2058) | **85** (83 to 88) | 918 (903 to 1168) |
+| c | 416 (409 to 432) | 339 (332 to 344) | **74** (73 to 75) | 36 (36 to 38) |
+
+Two earlier sets the same hour agree (21:37:24 and 21:40:19 UTC, `.tmp/p3/bench/speed*.txt`).
+
+- **w**: 22 times the evaluator's speed, and 11 times flatc's Go's, whose wide values are crt's slices, allocated by every
+  operation; natively they are two registers' limbs in the area (§16.1). At 38952e6bb wbench was refused (class w).
+- **c**: 5.6 times the evaluator's speed, 4.6 times 38952e6bb's, whose float calls were exits, each a return to Go; now
+  each is a native call (§16.2), within 2.1 times of Go.
+- **k, b, f**: within the noise to 3% of 38952e6bb's (b and f 2 and 3% slower, k as fast): probably the native call's added
+  work (the float slots' word saved and restored) and the entries' zeroing of their float slots; not measured apart.
+
+### 16.11 Decisions (CR12-P17 to CR12-P24; none ruled; each carried as recommended)
+
+> **CR12-P17. Where a wide value lives natively.** (a) A native area per activation, three words a register (its two
+> limbs and their count), Go's values made from it before a step that reads one and copied back after a step that writes
+> one (the exits' lists), as built; (b) every wide operation its step, the values Go's only (as before, 25,000 steps in
+> the three runs); (c) the native code calling crt's wide operations through Go (a call out of the leaf, which CR12-P2 (a)
+> excludes). **Recommendation: (a)**: the area and its lists are data in the context and the image, the same on amd64
+> (its templates read and write the same three words). **Carried: (a).**
+
+> **CR12-P18. The software floating formats' arithmetic** (long double as x87's 80 bits, `_Float128`, the decimal types).
+> (a) Their arithmetic, compares and roundings are their operation's step, crt's code once (as built; P15's rule: arm64
+> has no instruction that computes them); (b) inline templates emulating crt's rounding and flags; (c) per ISA: on amd64
+> the x87 instructions compute the 80-bit format natively, so P15 worded per ISA lets amd64 template what arm64 steps.
+> **Recommendation: (a) on arm64, (c) left open for amd64**: arm64's choice closes nothing there. **Carried: (a).**
+
+> **CR12-P19. A call's exit and the count of steps.** (a) A call that is not native (its callee has no native entry, or
+> does not take the operands' classes) is the call's exit, not counted as a step: the callee runs its own native code when
+> it has some, as a call of class i since §15.2 (as built for classes f and w); (b) such a call of class f or w counted as
+> a step, as §15.5 counted them. **Recommendation: (a)**: a step is an operation whose own work the evaluator does; a
+> call's work is the callee's. **Carried: (a).**
+
+> **CR12-P20. The native entries' table's bound** (§16.3). (a) The image's `callees` line, one pass (as built); (b) the
+> program's functions (`len(P.Funcs)`) at load; (c) two emission passes, the callees limited to the functions emitted.
+> **Recommendation: (a)**: the image stays self-describing and its loader independent of what else is loaded.
+> **Carried: (a).**
+
+> **CR12-P21. Long double's conversions.** (a) Native only when exact (from an integer, from a normal double; to a double
+> or a float when no bit is dropped), else the step (as built); (b) the rounding to nearest even written inline. **
+> Recommendation: (a)**: the inexact cases are rare and crt's rounding stays written once. **Carried: (a).**
+
+> **CR12-P22. setjmp and longjmp** (dc.prompt, dc.capture). (a) Refused, their units the evaluator's (as built); (b) a
+> native setjmp saving the native state (the context's frame words, the arena's top, the registers held) in the jmp_buf,
+> and longjmp an exit Go turns into a re-entry at the prompt; (c) as (a), but only the function with the prompt refused,
+> the unit's other functions native (already so: a refusal is per function). **Recommendation: (a)** until a corpus
+> needs (b) (one unit in CR4a). **Carried: (a).**
+
+> **CR12-P23. A wide yield of more than 128 bits, or of no known type.** (a) Refused, its unit the evaluator's (as built;
+> five units in CR4a); (b) a copy exit: Go copies the wide register (its value, of any size), counted as a step; (c) the
+> area widened to the largest wide type of the function. **Recommendation: (b)** when amd64's set is written, since the
+> exit is ISA-independent; (a) meanwhile. **Carried: (a).**
+
+> **CR12-P24. va_pack_len** (`core.va-pack-len`, `len` of the frame's `VArgs`, a Go slice). (a) Its step (as built: one
+> in CR4a's 23, none in the eight or torture); (b) the count stored in the native frame at a variadic function's entry
+> (the context's word, or a slot of the frame), read inline. **Recommendation: (a)** while one step is all it costs; (b)
+> is open to both ISAs alike, since the count is a word Go writes. **Carried: (a).**
+
+### 16.12 What it leaves to amd64
+
+arm64's set is complete as §15.6 listed it (A12 = P16 (a): amd64 may start), every item native or refused with its reason in
+the image. What queue 692 added is ISA-independent in its data and closes none of the brief's options
+(reports/691-cr12-amd64-brief.md, CR12-A1 to A12):
+
+- **The image and the context**: the `callees` line, the `fn` line's float slots, the exits' wide lists, the context's words
+  25 (float slots) and 26 (the wide area) and the record's sixth word are read by Go alone; amd64's templates use them as
+  they are. The area's three words a register suit two 64-bit limbs on either ISA (amd64: `add`/`adc`, `mul`'s RDX:RAX).
+- **Registers**: queue 692 adds no held value; P7 (b)'s cap stays 4 on arm64 and 3 on amd64.
+- **Floats** (P15 per ISA): the float parameter's rounding keeps crt's NaN bits by a test and an integer path, since A64's
+  fcvt quiets a signaling NaN; x86's cvtsd2ss quiets it too, so amd64 needs the same path. CR12-P18 leaves amd64 free to
+  compute long double natively with the x87 unit.
+- **What both refuse**: setjmp (CR12-P22) and the wide yields of more than 128 bits (CR12-P23) for the same reasons;
+  va_pack_len is a step on both (CR12-P24).
+
+## 17. CR12 on amd64 (queue 714): the shared split and the emitter, as built
+
+The brief (reports/691-cr12-amd64-brief.md) and the user's rulings (CR12-A1 to A12 as recommended; A2 with P7 (b)'s cap at 3;
+A7 (b) first; A12 = P16 (a)). Built on arm64 (the VM): everything amd64's code needs short of running it. What runs only on
+amd64 is in §17.6.
+
+### 17.1 The split (CR12-A11 (a); 6ec730841, b91a334d7)
+
+`arbace.kernel.native` is the ISA-neutral half: the table's kinds, the context's words, the state of a function's emission, the
+walk of the operations (control, the exits, P6 (b)'s fallback, P7 (b)'s held values, native calls' frames), the image's
+writer, `emit --isa arm64|amd64` and `mutate` (dispatching on the image's header). It calls the ISA's half through its table
+`isa` (`:b! :bcond! :cbz! :mov-imm! :slot-ld! :exit! :return! :table-body! :spill-forms :direct-call! :prologue! :igoto!
+:copy-f! :copy-w! :assemble :code-lines :mutate`, the temporaries and the header), loaded on first use:
+`arbace.kernel.native.arm64` (A64's templates, encoder and layout, moved unchanged) and `arbace.kernel.native.amd64`.
+
+The loader: `check_a64.go` (a64i's checks, moved), `check_x86.go` (§17.3), `native.go` the neutral half (the image's ISA from
+its header; `Prepare` refuses every function of an image of another ISA than GOARCH), `native_linux.go` for both ISAs
+(`linux && (arm64 || amd64)`, CR12-A10 (a): bytes mapped, the region's rest the ISA's fill, int3 on amd64), `native_other.go`
+elsewhere. The check files' names carry no GOARCH suffix, so both checks build on every host.
+
+The proof: arm64's images byte-identical with 727c28cc8's (native-sample, c-sample, native-oob, and the eight's, torture's 62
+and CR4a's 23 emit-list images: 96 images and their tables); native-sample 66 judged, 0 failed (23:02:06 to 23:03:41 UTC).
+The split went in as two commits: 6ec730841 holds only the loader file's rename (its `git add` failed on the old path and the
+commit went through with the staged rename alone), b91a334d7 the content.
+
+### 17.2 The emitter (CR12-A1 to A10)
+
+- **A1, the call.** Go's ABIInternal through a func value: the context in RAX, the exit code in RAX; RSP, RBP and R14 never
+  named, X15 only read (ucomisd's zero), DF never set. The self-test is `48 ff c0 c3` (inc rax; ret: 41 gives 42).
+- **A2, the registers.** RBX the context, RSI the slots, R13 the countdown, R12 the arena's top; RAX, RCX, RDX scratch (the
+  exit code, division's and a shift's implicit operands, a window's offset, a float slot's base); R8-R11, RDI, R15 the six
+  temporaries (R15 only in a `-buildmode=exe` executable: the check reads runtime/debug's build setting); X0-X7 the floats.
+  The frame's base (word 18), the statics (word 2), the windows (3-14) are memory operands. P7 (b)'s cap is 3.
+- **A3, the poll.** A back edge is `dec r13; jne T; mov eax, YIELD; ret` (`49 ff cd`, `0f 85 rel32`, `b8 imm32`, `c3`), the
+  yield resuming at T; the native entry's the same over its yield (`0f 85 06 00 00 00`), 15 bytes, resuming after it.
+- **A4, floats.** SSE2's legacy encodings: addsd, subsd, mulsd, divsd, ucomisd, cvt*, movsd, movq between the files.
+  A NaN result the evaluator looks at is its step (`ucomisd x, x; jp`); F2I is cvttsd2si with no steps (ci's F2I is x86's:
+  u64 and p by gcc's two-step sequence, `_Bool` by `ucomisd` with X15, setne or setp); fneg flips bit 63 through RAX; the
+  compares are ucomisd with `sete`&`setnp`, `setne`|`setp`, `seta`/`setae` (swapped for < and <=). A float parameter's
+  rounding keeps crt's NaN bits by queue 692's integer path (cvtsd2ss would quiet a signaling NaN). A u64 to a float:
+  gc's halving with the sticky bit for a value with its top bit set (one rounding).
+- **A5.** No red zone, no push, no call: a native call is a jump with its return address from a RIP-relative lea in the
+  record, its return `jmp *%rcx`.
+- **A6, division.** idiv runs only for a divisor neither 0 nor -1 (by -1: neg, the remainder 0; the minimum by -1 is ci's
+  trap's step, as on arm64), div only for a divisor not 0, with RDX zeroed: no #DE at a native PC.
+- **A7 (b), the encoding.** Each instruction by the asm crop's matcher and encoder (`arbace.asm.amd64.asm/assemble-one`), the
+  forms in its operand order; every branch in its long form (obj's relaxation, JCC_4 and JMP_4); every PC-relative operand
+  a fixup this namespace patches from its own one-pass layout (each size known before any offset). A fixup in any other
+  instruction is refused.
+- **A8, the check** (§17.3): each instruction's line is `i OFF HEX FORM | TEXT`, TEXT the matcher's MCInst as x86i's
+  `Inst.Text` writes it; the header `arbace-native 2 amd64`.
+- **A9, the boundary set** (§17.3).
+- **A10.** One `native_linux.go` for both ISAs; amd64's functions each at a 16-byte boundary, the gaps and the region's rest
+  `cc`.
+- **692's findings carried.** The `callees` line sizes the native entries' table (the image's, unchanged); the NaN path of
+  the float parameter's rounding; every case the templates do not cover is a refusal with its reason (a step by P6 (b)),
+  never an exception.
+
+**What amd64's first set refuses** (each its operation's step, P6 (b)): the wide class w (CR12-A13): its loads, stores,
+arithmetic, compares, conversions and constants. native-sample on amd64: 34 of 34 units native, 17155 instructions
+(84689 bytes), 253 operations their steps (arm64: 11, all of them wide operations arm64 steps too), every one of the wide
+class's kinds: wld 78, wbin 38, i2w 35, wst 32, w2i 19, wsh 17, wcmp 11, w 5, wneg 4, w2w 4, w2f 4, wtest 3, f2w 2, wnot 1. c-sample: 4 of 4, 1415 instructions, 12 steps; native-oob: 121 of 121,
+12860 instructions.
+
+### 17.3 The check on amd64 (check_x86.go)
+
+At a function's first entry (as a64i's on arm64) and, without mapping, by `flatrun --native-check IMAGE` on any host:
+
+1. **The sweep**: x86i's `Decode` at each recorded offset, from 0, each instruction where the previous ended; its length and
+   its `Text()` must be the image's, the sweep must end at the code's end.
+2. **The whitelist**: the templates' instructions by the matcher's name (no push, pop, call, std, syscall, loop, jrcxz,
+   VEX, EVEX, x87); no lock or rep prefix; no operand RSP, RBP or R14 in any width; XMM15 only in ucomisd; R15 only in an exe.
+3. **The boundary set**: every direct branch's target, every RIP-relative lea's target, the body's offset, every exit's
+   resume offset an instruction start; a backward branch only a poll's `jne` (`dec r13` before it, `mov eax, YIELD` and `ret`
+   after it, the yield resuming at its target); the native entry's 15-byte poll, its yield resuming after it; `jmp *%rcx`
+   alone, and only after the prologue's add, a native call's last context store or a native return's.
+
+The verb: `bin/core-kernel native-sample --isa amd64 --decode-only` (23:09:54 to 23:11:26 UTC, 34 judged, 0 failed). Every
+function of native-sample, c-sample and native-oob passes (34, 4, 121 functions; 2103, 248 and 972 direct branches, 49, 2
+and 1 back-edge polls, 27, 1 and 121 entry polls); the polls' bytes counted from the images (76, 3 and 122 polls). The
+controls, each refused by its own check: a word changed (the first function's second instruction, and one of each of 21
+templates' kinds: MOV64rm, MOV64mr, LEA64r, MULSDrr_Int, CVTTSD2SI64rr_Int, CVTSI642SDrr_Int, CVTSD2SSrr_Int,
+CVTSS2SDrr_Int, UCOMISDrr, MOVSDrm, MOVSDmr, IDIV64r, DIV64r, DEC64r, SHL64ri, SAR64ri, BTC64ri8, IMUL64rr, MOVSX64rr32,
+MOVZX32rm8, JMP64r: the ModRM's reg field changed, the text kept; the decoder reads another instruction or refuses it); a
+forward jump landing one byte into its target (boundary); the back edges without their poll (19 functions); the native
+entries without theirs (27); a store below RSP after each prologue's first instruction (`emit --red-zone`, 34); a write
+of R14 there (`emit --write-r14`, 34). The semantic control (`mutate semantic`: a body's first register add made a sub,
+same length) passes the check: its rejection is the judge's, on amd64.
+
+**Queue 745** (the review of 714 at db69be517). The whitelist gains MOV16mi (a zero fill's 2-byte piece, `movw $0`) and
+CMP64i32 (the overlap test of an inline copy of 129 to 256 bytes, `cmpq $imm32, %rax`, which the matcher gives its RAX form):
+either made its function refused at its first entry. The verb's templates row checks the whitelist against every form
+amd64.ae can emit, so that a template and the list cannot drift apart again: `arbace.kernel.native templates` reads the
+namespace's own source, evaluates each `ins!` and `br!` site with its unknowns enumerated (a register its literals and two
+temporaries, a let substituted, a parameter the values its callers pass, an immediate the values around each encoding's
+bounds inside the instruction's range, a width 1 to 8, a condition each one), encodes each form as the emitter does and
+writes it as one function. The check refuses none of them except its three controls (the red-zone's and write-r14's
+templates, and a `pushq`). At 745: 253 sites, 882 forms, each name of x86Allowed among them. The masks of `1 << 63`
+(amd64's store of a 63-bit field, the bodies' static `(- (<< 1 w) 1)` for a 63-bit type, wconst-limbs's high limb of a
+127-bit type on arm64) no longer use checked arithmetic, which threw. native-sample gains fill6, copy200, bits63 and
+wmask127, with the edges row.
+
+### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
+
+> **CR12-A13. The wide class in amd64's first set.** (a) Every wide operation its step on amd64 (refused by its template,
+> P6 (b)), the native area and the exits' lists unused there, as built; (b) amd64's wide templates now, on §16.1's area
+> (add/adc, sub/sbb, mul's RDX:RAX, the compares by limbs); (c) (b) with long double's arithmetic by x87 (P18 (c)).
+> **Recommendation: (a)** for this set: every template here is checked on arm64 by the decoder alone, and the wide class is
+> the largest set of templates whose results only a run judges; (b) next, on the main host, where its runs are. **Carried:
+> (a).**
+
+> **CR12-A14. The branches' form.** (a) Every branch long (JCC_4, JMP_4), a one-pass layout, the poll's bytes fixed, as
+> built; (b) short branches where they reach (layout to a fixpoint, as obj's relaxation). **Recommendation: (a)**: sizes
+> known before any offset, the poll a fixed 15 bytes the check matches; the cost is code size (about 4 bytes a branch).
+> **Carried: (a).**
+
+> **CR12-A15. The indirect jumps.** (a) Only `jmp *%rcx`, after one of three fixed instructions (the prologue's resume, a
+> native call's entry, a native return's address), checked by the loader, as built; (b) any register, the targets left to
+> the boundary set (which cannot see an indirect target). **Recommendation: (a)**: each indirect target comes from Go's
+> table, the image's resume offsets or the record, never from a value the code computes. **Carried: (a).**
+
+> **CR12-A16. amd64's semantic control.** (a) A body's first register add made a sub (the same length, so the layout and
+> every other check hold), as built; (b) arm64's mul made an add (imul r, r is 4 bytes, add r, r 3: the layout shifts and
+> the boundary check refuses it, no longer a semantic control). **Recommendation: (a).** **Carried: (a).**
+
+> **CR12-A17. The image's line for an instruction.** (a) `i OFF HEX FORM | TEXT` (offset, bytes, the matcher's form and
+> its MCInst text), header `arbace-native 2 amd64`, as built; (b) one byte stream per function with a table of forms.
+> **Recommendation: (a)**: the loader's check is per instruction and the line carries all it compares. **Carried: (a).**
+
+> **CR12-A18. R15.** (a) A temporary, the loader refusing an image naming it outside a `-buildmode=exe` executable
+> (runtime/debug's build setting), as built; (b) never used (five temporaries). **Recommendation: (a)** (A2's ruling).
+> **Carried: (a).**
+
+> **CR12-A19. Where amd64's check runs.** (a) At a function's first entry on amd64 and statically on any host by `flatrun
+> --native-check` (the same code), as built; (b) on amd64 alone. **Recommendation: (a)**: the VM checks every emitted
+> instruction without amd64. **Carried: (a).**
+
+### 17.5 Dialects
+
+No dialect's definitions changed (test/core/dialects.edn: flat.edn, cstruct.edn and the kernel's grammar untouched); no
+version raised.
+
+### 17.6 What runs only on amd64 (the main host)
+
+From a checkout of the branch on the x86_64 host (`bin/core-kernel`'s ISA is the host's, `CORE_KERNEL_ISA` another):
+
+- `bin/core-kernel native-sample`: native-sample and c-sample run natively against the evaluator (the division rows d and o
+  among them: A6's survival), with amd64's rows (§17.2's steps; no-wsync and adc-sbc are arm64's) and controls (21 wrong
+  words, add-sub, no-poll, no-entry-poll, the probe).
+- `bin/core-kernel native --only LIST8` (the eight, §16.9), `bin/core-kernel native --only TORTURE62` (every 25th of
+  ref-gcc15.edn's torture-execute), `bin/core-kernel native --cstruct --corpus ci-run` (CR4a's 23).
+- `bin/repr-asm x86i-decode-check` (x86i's decoder against the crop's).

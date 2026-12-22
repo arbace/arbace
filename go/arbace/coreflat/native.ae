@@ -1,0 +1,525 @@
+;; coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image (arbace.kernel.native's: each accepted code command's
+;; machine code, arm64's words with their forms or amd64's instructions with their forms and MCInst texts, and its exit table)
+;; checked at a function's first entry by the ISA's check (check_a64.go: a64i's decoder against the forms' own lowering;
+;; check_x86.go: x86i's decoder against the matcher's texts, the boundary set, the polls), mapped in process (native_linux.go),
+;; and run as the command's body over CR3's frame: every exit of the code (a call, a trap's test, a memory access outside the
+;; windows, a return of a value) runs the evaluator's own step of the operation, then the code resumes. A command the image
+;; refuses, or the loader cannot take, keeps the evaluator's body. This file is the ISA-neutral half (CR12-A11 (a)).
+(in-ns 'go.arbace.coreflat) (go/file "native.go" :doc "coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image checked by its ISA's decoder, mapped in process,\nits functions run as code commands' bodies over CR3's frame, each exit the evaluator's own step of the operation.\n" :imports [
+    [binary "encoding/binary"]
+    [hex "encoding/hex"]
+    [fmt "fmt"]
+    [runtime "runtime"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [unsafe "unsafe"]
+    [ci "arbace/ci"]
+    [crt "arbace/crt"]])
+
+(go/type entryFn "entryFn is a native function as Go calls it: the context's address in, the exit code out (BACKEND-PILOT.md §4).\n" (func [uintptr] [uint64]))
+
+(go/type nativeExit "nativeExit is an exit of a native function: its code, a return's or a step's, the operation's pre-order index and name,\nand the offset the code resumes at after a step.\n" (struct
+    ^{:tag int} Code
+    ^{:tag bool} Ret
+    ^{:tag int} Op
+    ^{:tag uint64} Resume
+    ^{:tag string} Name
+    ^{:tag bool} Call
+    ^{:tag bool :doc "Yield: a back edge's poll ran out (CR12-P9): no step; Go reaches a safe point and resumes the code.\n"} Yield
+    ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
+    ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut))
+
+(go/type nativeFn "nativeFn is one code command's native function: its index, its integer registers' count, the body's offset, its words\nand their forms, its exits; once mapped, its entry; its runs' counts.\n" (struct
+    ^{:tag int} Fn
+    ^{:tag int} NI
+    ^{:tag int} Body
+    ^{:tag (slice uint32)} Words
+    ^{:tag (slice string)} Forms
+    ^{:tag (slice nativeExit)} Exits
+    ^{:tag string} Name
+    ^{:tag uintptr} addr
+    ^{:tag entryFn} entry
+    ^{:tag int64} Entries
+    ^{:tag int64} Steps
+    ^{:tag int64} Yields
+    ^{:tag (slice int64)} counts
+    ^{:tag bool :doc "checked: its words checked by the decoder (at its first entry); bad: they failed, the evaluator runs it\n"} checked
+    ^{:tag bool} bad
+    ^{:tag int :doc "NEntry is the native entry's offset (a native call's callee starts there, BACKEND-PILOT.md §15), -1 for none.\n"} NEntry
+    ^{:tag int :doc "NF is the float slots of a natively called frame (queue 692: after its integer slots in the arena), -1 for none given.\n"} NF
+    ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
+    ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested
+    ^{:tag (slice byte) :doc "Code is an amd64 function's bytes (CR12-A11 (a): its instructions' lines in order).\n"} Code
+    ^{:tag (slice x86Ins) :doc "Insts are an amd64 function's instructions: offset, length, form, the matcher's MCInst text (CR12-A8 (a)).\n"} Insts))
+
+(go/type NativeImage "NativeImage is a native image: its functions by index, and the report's lines (a function's verdict a line).\n" (struct
+    ^{:tag (map int (* nativeFn))} Fns
+    ^{:tag (slice string)} Report
+    ^{:tag (slice (* nativeFn))} used
+    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab
+    ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 1) or amd64 (arbace-native 2, CR12-A11 (a)).\n"} ISA
+    ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
+
+(go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n8 MiB.\n"} arenaWords (<< 1 20))
+
+(go/var ^{:tag (slice uint64) :doc "arena is the native frames' stack (§15; the main thread's only: no native call once a second thread exists), made at\nthe first entry.\n"} arena)
+
+(go/var ^{:tag int :doc "arenaTop is the arena's first free word at Go's level: an activation (a native function entered from Go) starts there.\n"} arenaTop)
+
+(go/var ^{:tag bool :doc "NativeCalls: native calls within the unit (§15; tools/flatrun --native-calls off clears it: every call its evaluator\nstep, the comparison).\n"} NativeCalls true)
+
+(go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
+
+(go/const ^{:doc "pollBudget is the back edges a native function runs between two yields to Go (CR12-P9 (a), BACKEND-PILOT.md §14),\nchosen by measurement: at native-sample's kernel (about 9 ns a back edge) a yield every 140 µs (about 35 µs at 2 ns a back\nedge), a runtime.GC() beside it 1.7 ms on average against the poll's 4.4 ms at 65536, the loop 4 % slower than without\nthe poll (2 % the poll's instructions, 2 % the yields).\n"} pollBudget 16384)
+
+(go/var ^{:tag uint64 :doc "PollBudget is the countdown each entry starts from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
+
+(go/var ^{:tag bool :doc "YieldGosched: a yield calls runtime.Gosched (tools/flatrun --native-yield return clears it, the probe's\ncomparison).\n"} YieldGosched true)
+
+(go/func ParseNative "ParseNative reads a native image's text.\n" [^string text] :results [(* NativeImage) error]
+  (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn))) :callees -1))
+        ls (strings/Split text "\n")
+        ^{:tag (* nativeFn)} cur nil]
+    (cond
+      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 1 arm64")) (set! (.-ISA im) "arm64")
+      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 2 amd64")) (set! (.-ISA im) "amd64")
+      :else (return nil (fmt/Errorf "native: not an image of arm64 (arbace-native 1) or amd64 (arbace-native 2)")))
+    (range [i l (subslice ls 1)]
+      (let [fs (strings/Fields l)]
+        (when (== (len fs) 0)
+          (continue))
+        (switch (aget fs 0)
+          (case ["fn"]
+            (when (< (len fs) 7)
+              (return nil (fmt/Errorf "native: line %d: fn" (+ i 2))))
+            (let [(values fid _) (strconv/Atoi (aget fs 1))
+                  (values ni _) (strconv/Atoi (aget fs 2))
+                  (values body _) (strconv/Atoi (aget fs 4))]
+              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1 :NF -1)))
+              (when (>= (len fs) 8)
+                (let [(values ne _) (strconv/Atoi (aget fs 7))]
+                  (set! (.-NEntry cur) ne)))
+              (when (>= (len fs) 9)
+                (let [(values nf _) (strconv/Atoi (aget fs 8))]
+                  (set! (.-NF cur) nf)))))
+          (case ["i"]
+            ;; an amd64 instruction (CR12-A11 (a)): i OFF HEX FORM | TEXT
+            (let [bar (strings/Index l " | ")]
+              (when (or (== cur nil) (< (len fs) 4) (< bar 0) (!= (.-ISA im) "amd64"))
+                (return nil (fmt/Errorf "native: line %d: an instruction" (+ i 2))))
+              (let [(values off err) (strconv/Atoi (aget fs 1))
+                    (values b herr) (hex/DecodeString (aget fs 2))]
+                (when (or (!= err nil) (!= herr nil) (!= off (len (.-Code cur))) (== (len b) 0))
+                  (return nil (fmt/Errorf "native: line %d: an instruction" (+ i 2))))
+                (let [head (+ (len (aget fs 0)) (len (aget fs 1)) (len (aget fs 2)) 3)]
+                  (set! (.-Insts cur) (append (.-Insts cur) (lit x86Ins :Off off :Len (len b) :Form (subslice l head bar) :Text (subslice l (+ bar 3))))))
+                (set! (.-Code cur) (append (.-Code cur) (spread b))))))
+          (case ["w"]
+            (let [(values w err) (strconv/ParseUint (aget fs 1) 16 32)]
+              (when (or (!= err nil) (== cur nil) (!= (.-ISA im) "arm64"))
+                (return nil (fmt/Errorf "native: line %d: a word" (+ i 2))))
+              (set! (.-Words cur) (append (.-Words cur) (conv uint32 w)))
+              (set! (.-Forms cur) (append (.-Forms cur) (strings/Join (subslice fs 2) " ")))))
+          (case ["x"]
+            (when (or (< (len fs) 6) (== cur nil))
+              (return nil (fmt/Errorf "native: line %d: an exit" (+ i 2))))
+            (let [(values code _) (strconv/Atoi (aget fs 1))
+                  (values op _) (strconv/Atoi (aget fs 3))
+                  (values res _) (strconv/ParseInt (aget fs 4) 10 64)]
+              (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WOut -1)]
+                ;; the wide registers' lists (§16): w IN,IN.../OUT
+                (when (and (>= (len fs) 7) (strings/HasPrefix (aget fs 6) "w"))
+                  (let [io (strings/SplitN (subslice (aget fs 6) 1) "/" 2)]
+                    (when (!= (len io) 2)
+                      (return nil (fmt/Errorf "native: line %d: an exit's wide registers" (+ i 2))))
+                    (when (!= (aget io 0) "")
+                      (range [_ k (strings/Split (aget io 0) ",")]
+                        (let [(values n err) (strconv/Atoi k)]
+                          (when (!= err nil)
+                            (return nil (fmt/Errorf "native: line %d: an exit's wide registers" (+ i 2))))
+                          (set! (.-WIn x) (append (.-WIn x) n)))))
+                    (let [(values n err) (strconv/Atoi (aget io 1))]
+                      (when (!= err nil)
+                        (return nil (fmt/Errorf "native: line %d: an exit's wide registers" (+ i 2))))
+                      (set! (.-WOut x) n))))
+                (set! (.-Exits cur) (append (.-Exits cur) x)))))
+          (case ["end"]
+            (when (== cur nil)
+              (return nil (fmt/Errorf "native: line %d: end" (+ i 2))))
+            (aset (.-Fns im) (.-Fn cur) cur)
+            (set! cur nil))
+          (case ["callees"]
+            (let [(values n err) (strconv/Atoi (aget fs 1))]
+              (when (or (!= err nil) (< n 0) (> n (<< 1 24)))
+                (return nil (fmt/Errorf "native: line %d: callees" (+ i 2))))
+              (set! (.-callees im) n)))
+          (case ["refused"]
+            (set! (.-Report im) (append (.-Report im) (+ (aget fs 1) "\t" (aget fs 2) "\trefused\t" (strings/Join (subslice fs 3) " ")))))
+          (default
+            (return nil (fmt/Errorf "native: line %d: %q" (+ i 2) l))))))
+    (return im nil)))
+
+(go/method check "check is the ISA's check of the function (check_a64.go, check_x86.go): its refusal, \"\" when it passed.\n" ^string [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+  (when (== (.-ISA im) "amd64")
+    (let [(values why _) (checkX86 f)]
+      (return why)))
+  (let [why (checkWords f)]
+    (when (== why "")
+      (set! why (checkPolls f)))
+    (return why)))
+
+(go/method CheckAll "CheckAll checks every function of the image by its ISA's check without mapping or running it (tools/flatrun\n--native-check: amd64's images checked on any host, CR12-A8): one line a refused function, then the counts.\n" ^string [^{:tag (* NativeImage)} im]
+  (let [ids (make (slice int) 0 (len (.-Fns im)))
+        ^{:tag strings/Builder} b (zero strings/Builder)
+        ^x86Stats tot (zero x86Stats)
+        ok 0
+        bad 0
+        units 0]
+    (range [id _ (.-Fns im)]
+      (set! ids (append ids id)))
+    (sortInts ids)
+    (range [_ id ids]
+      (let [f (aget (.-Fns im) id)
+            why ""]
+        (if (== (.-ISA im) "amd64")
+          (let [(values w st) (checkX86 f)]
+            (set! why w)
+            (set! units (+ units (len (.-Insts f))))
+            (set! (.-Insts tot) (+ (.-Insts tot) (.-Insts st)))
+            (set! (.-Bytes tot) (+ (.-Bytes tot) (.-Bytes st)))
+            (set! (.-Branches tot) (+ (.-Branches tot) (.-Branches st)))
+            (set! (.-Polls tot) (+ (.-Polls tot) (.-Polls st)))
+            (set! (.-EntryPolls tot) (+ (.-EntryPolls tot) (.-EntryPolls st)))
+            (set! (.-Leas tot) (+ (.-Leas tot) (.-Leas st)))
+            (set! (.-Resumes tot) (+ (.-Resumes tot) (.-Resumes st)))
+            (set! (.-Jumps tot) (+ (.-Jumps tot) (.-Jumps st))))
+          (do
+            (set! why (.check im f))
+            (set! units (+ units (len (.-Words f))))))
+        (if (== why "")
+          (inc! ok)
+          (do
+            (inc! bad)
+            (.WriteString b (fmt/Sprintf "%d\t%s\trefused\t%s\n" (.-Fn f) (.-Name f) why))))))
+    (if (== (.-ISA im) "amd64")
+      (.WriteString b (fmt/Sprintf "native-check amd64: %d functions, %d passed, %d refused; %d instructions decoded (%d in passed functions, %d bytes): %d direct branches at instruction starts, %d back-edge polls, %d entry polls, %d rip-relative leas, %d resume offsets, %d indirect jumps\n" (len ids) ok bad units (.-Insts tot) (.-Bytes tot) (.-Branches tot) (.-Polls tot) (.-EntryPolls tot) (.-Leas tot) (.-Resumes tot) (.-Jumps tot)))
+      (.WriteString b (fmt/Sprintf "native-check arm64: %d functions, %d passed, %d refused; %d words\n" (len ids) ok bad units)))
+    (return (.String b))))
+
+(go/method refuse "refuse takes the function out of the image, its reason in the report.\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f ^string why]
+  (delete (.-Fns im) (.-Fn f))
+  (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-load\t%s" (.-Fn f) (.-Name f) why))))
+
+(go/method Prepare "Prepare maps every function's words in one region and checks the convention by a self-test (a function that fails\nis refused, the report says why); each function's words are checked by the decoder when it is first entered (nativeBody.Run).\n" [^{:tag (* NativeImage)} im]
+  (let [ids (make (slice int) 0 (len (.-Fns im)))]
+    (range [id _ (.-Fns im)]
+      (set! ids (append ids id)))
+    (sortInts ids)
+    ;; the native entries' table (§15): every function a native call names has its entry (queue 692's review: a callee refused
+    ;; whole has no fn line, its entry 0, its calls the slow path); with no callees line, none (no native call: Run checks the
+    ;; table's length)
+    (when (and (> (len ids) 0) (>= (.-callees im) 0))
+      (set! (.-fntab im) (make (slice uint64) (max (+ (aget ids (- (len ids) 1)) 1) (.-callees im)))))
+    ;; an image of another ISA than the host's: every function refused (CR12-A11 (a))
+    (when (!= (.-ISA im) runtime/GOARCH)
+      (range [_ id ids]
+        (.refuse im (aget (.-Fns im) id) (fmt/Sprintf "an image of %s on %s" (.-ISA im) runtime/GOARCH)))
+      (return))
+    ;; the self-test first: arm64's add x0, x0, #1; ret, amd64's inc rax; ret (CR12-A1 (a)); amd64's functions each at a
+    ;; 16-byte boundary, the gaps and the region's rest int3 (CR12-A10 (a))
+    (let [code (lit (slice byte) 0x00 0x04 0x00 0x91 0xc0 0x03 0x5f 0xd6)
+          fill (conv byte 0)
+          offs (make (map int int))]
+      (when (== (.-ISA im) "amd64")
+        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3))
+        (set! fill 0xcc))
+      (range [_ id ids]
+        (let [f (aget (.-Fns im) id)]
+          (when (== (.-ISA im) "amd64")
+            (for [k (bit-and (len code) 15)] (and (!= k 0) (< k 16)) (inc! k)
+              (set! code (append code fill))))
+          (aset offs id (len code))
+          (if (== (.-ISA im) "amd64")
+            (set! code (append code (spread (.-Code f))))
+            (range [_ w (.-Words f)]
+              (set! code (.AppendUint32 binary/LittleEndian code w))))))
+      (let [(values base err) (mapCode code fill)]
+        (when (!= err nil)
+          (range [_ id ids]
+            (when [f (aget (.-Fns im) id)] (!= f nil)
+              (.refuse im f (+ "map: " (.Error err)))))
+          (return))
+        (when [r ((entryAt base) 41)] (!= r 42)
+          (range [_ id ids]
+            (when [f (aget (.-Fns im) id)] (!= f nil)
+              (.refuse im f (fmt/Sprintf "the convention's self-test returned %d, not 42" r))))
+          (return))
+        (range [_ id ids]
+          (when [f (aget (.-Fns im) id)] (!= f nil)
+            (set! (.-addr f) (+ base (conv uintptr (aget offs id))))
+            (set! (.-entry f) (entryAt (.-addr f)))))))))
+
+(go/func sortInts [^{:tag (slice int)} a]
+  (for [i 1] (< i (len a)) (inc! i)
+    (for [j i] (and (> j 0) (< (aget a j) (aget a (- j 1)))) (dec! j)
+      (set! (values (aget a j) (aget a (- j 1))) (values (aget a (- j 1)) (aget a j))))))
+
+(go/method ReportText "ReportText is the report: a line a function (its index, name, verdict and detail), the native ones with their runs.\n" ^string [^{:tag (* NativeImage)} im]
+  (let [b (addr (lit strings/Builder))]
+    (range [_ l (.-Report im)]
+      (.WriteString b (+ l "\n")))
+    (range [_ f (.-used im)]
+      (when (.-bad f)
+        (continue))
+      (let [by (make (map string int64))
+            ks (lit (slice string))]
+        (range [i x (.-Exits f)]
+          (when (and (> (aget (.-counts f) i) 0) (not (.-Yield x)))
+            (let [kk (.-Name x)]
+              (when (.-Ret x)
+                (set! kk (+ kk "(ret)")))
+              (when [(values _ seen) (aget by kk)] (not seen)
+                (set! ks (append ks kk)))
+              (aset by kk (+ (aget by kk) (aget (.-counts f) i))))))
+        (let [d (lit (slice string))]
+          (range [_ kk ks]
+            (set! d (append d (fmt/Sprintf "%s %d" kk (aget by kk)))))
+          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f))))))
+    (return (.String b))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a code command's native body
+
+(go/func nativeOf "nativeOf is the code command o's native function in the image Native, nil when none.\n" ^{:tag (* nativeFn)} [^{:tag (* Op)} o]
+  (when (== Native nil)
+    (return nil))
+  (return (aget (.-Fns Native) (conv int (attrI o "fn")))))
+
+(go/func preorder "preorder is every operation of the regions in pre-order (an operation, then its regions'): the emitter's indices.\n" ^{:tag (slice (* Op))} [^{:tag (slice Region)} rs ^{:tag (slice (* Op))} out]
+  (range [_ r rs]
+    (range [_ b r]
+      (range [_ o b]
+        (set! out (append out o))
+        (set! out (preorder (.-Regions o) out)))))
+  (return out))
+
+(go/method attach "attach gives the code command o, whose body the evaluator's steps rec built, its native function f when the image\nhas one and its registers and exits agree; else the evaluator's body s stays.\n" ^ci/Stmt [^{:tag (* NativeImage)} im ^{:tag (* cmd)} c ^{:tag (* Op)} o ^{:tag (* nativeFn)} f ^ci/Stmt s]
+  ;; its integer registers must be the image's; with a native entry (§15) no wide register (§16: only the frame Go entered has
+  ;; them) and its float slots the image's (queue 692: a natively called frame's are in the arena after its integer slots)
+  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (+ (.-nf c) (.-nF c)) (.-NF f)) (!= (.-nW c) 0))))
+    (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d+%d f, %d w; the image's %d i, %d f" (.-nI c) (.-nf c) (.-nF c) (.-nW c) (.-NI f) (.-NF f)))
+    (return s))
+  (let [pre (preorder (.-Regions o) nil)
+        steps (make (slice step) (len pre))]
+    (range [_ x (.-Exits f)]
+      (when (.-Yield x)
+        (continue))
+      (when (or (< (.-Op x) 0) (>= (.-Op x) (len pre)) (!= (.-Name (aget pre (.-Op x))) (.-Name x)))
+        (.refuse im f (fmt/Sprintf "exit %d: operation %d is not %s" (.-Code x) (.-Op x) (.-Name x)))
+        (return s))
+      (let [(values st ok) (aget (.-rec c) (aget pre (.-Op x)))]
+        (when (or (not ok) (and (.-Ret x) (== (.-S st) nil)) (and (not (.-Ret x)) (== (.-E st) nil)))
+          (.refuse im f (fmt/Sprintf "exit %d: operation %d (%s) has no evaluator step of its kind" (.-Code x) (.-Op x) (.-Name x)))
+          (return s))
+        (aset steps (.-Op x) st)))
+    (set! (.-used im) (append (.-used im) f))
+    (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
+    (set! (.-body f) (addr (lit nativeBody :f f :steps steps :eval s)))
+    (when [(values wb ok) (assert (* wbody) s)] ok
+      (set! (.-wb (.-body f)) wb))
+    (return (.-body f))))
+
+(go/type nativeBody "nativeBody is a code command's body run natively: its function, the evaluator's steps its exits run, the evaluator's\nbody (a label's entry, never met: no jump enters a function from outside).\n" (struct
+    ^{:tag (* nativeFn)} f
+    ^{:tag (slice step)} steps
+    ^{:tag ci/Stmt} eval
+    ^{:tag (* wbody) :doc "wb is the evaluator's body when it holds wide registers: the native run holds them as it does (their operations' steps\nuse them).\n"} wb))
+
+(go/func window "window sets the context's window i (BACKEND-PILOT.md §4) to the slab s: its base, its limit (its length less 7: an access of\nup to 8 bytes at an offset below it is inside), the host's delta; empty (limit 0) for none, or a read-only slab when write.\n" [^{:tag (slice uint64)} env ^int i ^{:tag (* crt/Slab)} s ^bool write]
+  (let [k (+ 3 (* 3 i))]
+    (when (or (== s nil) (< (len (.-B s)) 8) (and write (.-RO s)))
+      (aset env k 0)
+      (aset env (+ k 1) 0)
+      (aset env (+ k 2) 0)
+      (return))
+    (aset env k (.-Base s))
+    (aset env (+ k 1) (conv uint64 (- (len (.-B s)) 7)))
+    (aset env (+ k 2) (- (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-B s) 0))))) (.-Base s)))))
+
+(go/func addrOf ^uint64 [^{:tag (* uint64)} p] (return (conv uint64 (conv uintptr (conv unsafe/Pointer p)))))
+
+(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function) to the frame Go entered, fr,\ninnermost first, each one's Caller the next; their slots (integer, then float) are the arena's, their bases and varargs\nareas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
+  (let [p (.-P (.-T fr))
+        slots (aget env 17)
+        base (aget env 18)
+        fid (aget env 19)
+        ^{:tag (* ci/Frame)} top nil
+        ^{:tag (* ci/Frame)} last nil]
+    (while (!= slots (aget env 0))
+      (let [cf (aget (.-Funcs p) (conv int fid))
+            nfr (addr (lit ci/Frame :Fn cf :T (.-T fr) :Base base :VA (+ base (bit-and-not (+ (.-FrameSize (.-Code cf)) 15) 15))))
+            rec (conv (* (array 6 uint64)) (conv unsafe/Pointer (conv uintptr (- slots 48))))]
+        (when (> (.-NI (.-Code cf)) 0)
+          (set! (.-I nfr) (unsafe/Slice (conv (* int64) (conv unsafe/Pointer (conv uintptr slots))) (.-NI (.-Code cf)))))
+        ;; its float slots after its integer slots (queue 692)
+        (when (> (.-NF (.-Code cf)) 0)
+          (set! (.-F nfr) (unsafe/Slice (conv (* float64) (conv unsafe/Pointer (conv uintptr (+ slots (conv uint64 (* 8 (.-NI (.-Code cf)))))))) (.-NF (.-Code cf)))))
+        (if (== last nil)
+          (set! top nfr)
+          (set! (.-Caller last) nfr))
+        (set! last nfr)
+        (set! slots (aget rec 1))
+        (set! base (aget rec 2))
+        (set! fid (aget rec 3))))
+    (when (== last nil)
+      (return fr))
+    (set! (.-Caller last) fr)
+    (return top)))
+
+(go/method Run ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr]
+  (let [f (.-f b)
+        t (.-T fr)
+        p (.-P t)
+        m (.-M p)
+        im Native
+        ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
+        ^{:tag (array 27 uint64)} env (zero (array 27 uint64))
+        ;; the wide registers' native area (§16): three words a register, its limbs and its count of limbs (0: Go's register)
+        ^{:tag (slice uint64)} wl nil]
+    (when (not (.-checked f))
+      (set! (.-checked f) true)
+      (let [why (.check im f)]
+        (when (!= why "")
+          (set! (.-bad f) true)
+          (.refuse im f why))
+        ;; checked: native calls may enter it (§15)
+        (when (and (== why "") (>= (.-NEntry f) 0) (< (.-Fn f) (len (.-fntab im))))
+          (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 (.-NEntry f)))))))
+    (when (.-bad f)
+      (return (.Run (.-eval b) fr)))
+    (when (!= (.-wb b) nil)
+      (.enter (.-wb b) fr)
+      (defer (.leave (.-wb b) fr))
+      (when (> (.-N (.-wb b)) 0)
+        (set! wl (make (slice uint64) (* 3 (.-N (.-wb b)))))
+        (aset env 26 (addrOf (addr (aget wl 0))))))
+    (inc! (.-Entries f))
+    (when (> (len (.-I fr)) 0)
+      (aset env 0 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-I fr) 0)))))))
+    (aset env 1 (.-Base fr))
+    ;; the float slots (queue 686, step 4: the float templates read and write the frame Go entered's)
+    (when (> (len (.-F fr)) 0)
+      (aset env 25 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-F fr) 0)))))))
+    (when (> (len (.-Statics p)) 0)
+      (aset env 2 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-Statics p) 0)))))))
+    (aset env 15 (conv uint64 (.-Body f)))
+    (windows (subslice env 0) m)
+    ;; the innermost frame, the activation's to begin with; the native calls' arena from its top at Go's level (§15)
+    (aset env 17 (aget env 0))
+    (aset env 18 (.-Base fr))
+    (aset env 19 (conv uint64 (.-Fn f)))
+    (aset env 22 (.-SP t))
+    (aset env 23 (.-Lo t))
+    (let [base arenaTop
+          ^{:tag uint64} a0 0]
+      (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- arenaWords 4096)))
+        (when (== arena nil)
+          (set! arena (make (slice uint64) arenaWords)))
+        (set! a0 (addrOf (addr (aget arena 0))))
+        (aset env 20 (+ a0 (conv uint64 (* 8 base))))
+        (aset env 21 (+ a0 (conv uint64 (* 8 arenaWords))))
+        (aset env 24 (addrOf (addr (aget (.-fntab im) 0)))))
+      (let [cur f]
+        (while true
+          (aset env 16 PollBudget)
+          (let [code ((.-entry cur) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))
+                nested (!= (aget env 17) (aget env 0))]
+            (runtime/KeepAlive fr)
+            (runtime/KeepAlive env)
+            (runtime/KeepAlive wl)
+            (set! cur f)
+            (when (or nested (!= (aget env 19) (conv uint64 (.-Fn f))))
+              (set! cur (aget (.-Fns im) (conv int (aget env 19))))
+              (when (or (== cur nil) (== (.-body cur) nil))
+                (panic (fmt/Sprintf "coreflat: native: an exit of function %d, not in the image" (aget env 19)))))
+            (when (or (== code 0) (== code 1))
+              (when nested
+                (panic "coreflat: native: a return to Go from a natively called frame"))
+              (when (!= a0 0)
+                (set! arenaTop base))
+              (if (== code 0)
+                (return ci/CNext)
+                (return ci/CReturn)))
+            (let [x (addr (aget (.-Exits cur) (- (conv int code) 2)))]
+              ;; a yield (CR12-P9): back in Go, a safe point; Gosched lets a stop-the-world or another goroutine in (§14: returning
+              ;; alone leaves too short a window in Go for the preemption signal to find)
+              (when (.-Yield x)
+                (inc! (.-Yields cur))
+                (when YieldGosched
+                  (runtime/Gosched))
+                (aset env 15 (.-Resume x))
+                (continue))
+              (let [st (aget (.-steps (.-body cur)) (.-Op x))
+                    sfr fr]
+                (when nested
+                  (set! sfr (nativeFrames (subslice env 0) fr))
+                  (inc! (.-Nested cur)))
+                (inc! (.-Steps cur))
+                (inc! (aget (.-counts cur) (- (conv int code) 2)))
+                ;; the evaluator's view of the innermost frame: its frame on top, the C stack's pointer, the arena's top for an
+                ;; activation the step makes
+                (set! (.-Top t) sfr)
+                (set! (.-SP t) (aget env 22))
+                (when (!= a0 0)
+                  (set! arenaTop (conv int (/ (- (aget env 20) a0) 8))))
+                ;; the step's wide operands from the native area (§16): only the frame Go entered has wide registers
+                (when (or (> (len (.-WIn x)) 0) (>= (.-WOut x) 0))
+                  (when nested
+                    (panic "coreflat: native: a wide register in a natively called frame"))
+                  (wsyncIn wl (wregs fr) (.-WIn x)))
+                (when (.-Ret x)
+                  (when (!= a0 0)
+                    (set! arenaTop base))
+                  (return (.Run (.-S st) fr)))
+                ((.-E st) sfr)
+                (when (>= (.-WOut x) 0)
+                  (wsyncOut wl (wregs fr) (.-WOut x)))
+                (aset env 22 (.-SP t))
+                (set! (.-Top t) fr)
+                ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
+                ;; second thread ends native calls (the arena is the main thread's)
+                (when (.-Call x)
+                  (windows (subslice env 0) m)
+                  (when (!= (.-Sched (.-Sys p)) nil)
+                    (aset env 21 0)))
+                (aset env 15 (.-Resume x))))))))
+    (return ci/CNext)))
+
+(go/func wsyncIn "wsyncIn makes each wide register of ks that the native code wrote (its count of limbs not 0) Go's, a fresh value from\nthe native area wl (§16).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^{:tag (slice int)} ks]
+  (range [_ k ks]
+    (let [n (conv int (aget wl (+ (* 3 k) 2)))]
+      (when (> n 0)
+        (let [w (make crt/Wide n)]
+          (copy w (subslice wl (* 3 k) (+ (* 3 k) n)))
+          (aset ws k w))))))
+
+(go/func wsyncOut "wsyncOut copies Go's wide register k into the native area wl (§16): its limbs, the second 0 for one, and their count;\n0 for none or more than two (Go's register is then the value).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^int k]
+  (let [w (aget ws k)
+        i (* 3 k)]
+    (if (or (== (len w) 0) (> (len w) 2))
+      (aset wl (+ i 2) 0)
+      (do
+        (aset wl i (aget w 0))
+        (aset wl (+ i 1) 0)
+        (when (== (len w) 2)
+          (aset wl (+ i 1) (aget w 1)))
+        (aset wl (+ i 2) (conv uint64 (len w)))))))
+
+(go/func windows "windows sets the context's four windows from the memory m: the stack's, the data's, the heap's, the read-only data's.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m]
+  (window env 0 (.-Stack m) true)
+  (window env 1 (.Slab m crt/Data) true)
+  (window env 2 (.Slab m crt/Heap) true)
+  (window env 3 (.-RO m) false))
+
+(go/method Enter ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr ^ci/Ctl l] (return (.Enter (.-eval b) fr l)))
+(go/method Has ^bool [^{:tag (* nativeBody)} b ^ci/Ctl l] (return (.Has (.-eval b) l)))
