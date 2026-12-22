@@ -12,7 +12,7 @@
     N4  a value with no effect that nothing uses (a do's constant, a captured value never read)
     N5  one operation, two spellings: a literal's box and the constant, the methods arbace.kernel.clojure's intrinsics table gives one num operation, a widening Java
         makes itself, a method named by its cast target or by its class, a cast that cannot fail (a constant of the class, a new
-        array of the type)
+        array of the type, a value cast to it before, a field declared of it), a boolean and its box
     N6  try's two parts: catches inside finally
     N7  a loop nothing turns is a let
   The lines the two put on their steps are compared beside, not in the verdict.
@@ -136,6 +136,7 @@
     :lit (or (nil? (second t)) (contains? '#{java.lang.String java.lang.CharSequence java.lang.Object java.lang.Comparable} ty))
     :const (let [k (klass (str ty))] (boolean (and k (instance? k (get @vals* t)))))
     :arr (= ty (second t))
+    :class (= ty (quote java.lang.Class))
     :box (= (str ty) (second t))
     false)))
 
@@ -236,8 +237,10 @@
     (= s 'this) [:this] (= s 'self) [:self (:this S)]
     (nil? (namespace s)) (const-of S s)
     (str/starts-with? (name s) "const-") (const-of S s)
+    (= s 'java.lang.Boolean/TRUE) [:lit true] (= s 'java.lang.Boolean/FALSE) [:lit false]
     (pure-statics s) [:lit s]
-    :else (step S s :get-static (str s))))
+    :else (let [t (step S s :get-static (str s)) k (klass (namespace s)) f (when (and k (not= "fn-class" (name s))) (.getField ^Class k (name s)))]
+            (when f (vswap! (:cast S) assoc t (.getName (.getType ^java.lang.reflect.Field f)))) t)))
 
 (defn- branch [S f test a b]
   (let [t (nf S test)]
@@ -294,7 +297,7 @@
           new (new-code S f as)
           cast (let [[c x] as t (nf S x)]
                  (cond (= t none) none
-                       (cannot-fail? t c) t
+                       (or (cannot-fail? t c) (= (str c) (class-of-term S t))) t
                        :else (let [v (step S f :cast (str c) t)] (vswap! (:cast S) assoc v (str c)) (vswap! (:under S) assoc v t) v)))
           instance? (let [t (nf S (second as))] (if (= t none) none [:is (str (first as)) t]))
           (long double) (nf S (first as))
@@ -419,7 +422,8 @@
                               (merge (if d {:verdict :differs :why (d 0) :path (d 1) :a (d 2) :b (d 3)} {:verdict :equal})
                                      {:lines (count (:lines a)) :lines-equal (count (filter (fn [[k v]] (= v (get (:lines b) k))) (:lines a)))})))
                           (when keep {:ref ref :out out}))))))
-           (for [[i head cls] (:refused (:attrs opts)) :when (want? head)] {:i i :head head :verdict :refused :why (str "lower " cls)})))))
+           (for [[[i head cls] msg] (map vector (:refused (:attrs opts)) (:refused-msgs unit)) :when (want? head)]
+             {:i i :head head :verdict :refused :why (str "lower " cls) :msg msg})))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls: a unit lowered wrongly, the difference named
@@ -498,6 +502,7 @@
                                   ", lines " (reduce + 0 (keep :lines-equal rs)) " of " (reduce + 0 (keep :lines rs))
                                   (if ok? "" (str " -- FAIL" (when (empty? bad) (str ", recorded " (pr-str (get want n)))))))))
                 (doseq [r bad] (println "  " (:verdict r) (:head r) "--" (:why r) (:path r)))
+                (when (and record (System/getenv "CLJEMIT_REFUSED")) (doseq [r rs :when (= :refused (:verdict r))] (println "   refused" (:head r) "--" (:msg r))))
                 (flush)
                 (and ok ok?)))
             true nss)))

@@ -827,8 +827,7 @@
       "static-method" (lower-static env n)
       "instance-method" (lower-instance env n)
       "static-field" (let [^java.lang.reflect.Field f (:field n)]
-                       (when-not f (refuse "lower: a static field by reflection"))
-                       (if (field-by-reflection? f)
+                       (if (or (nil? f) (field-by-reflection? f))
                          ;; c2j's field-ok? fails: Reflector.getStaticField (CR9-36, CR9-71)
                          (let [[oc c] (const (:c n)) [os s] (const (str (:fieldName n)))
                                [o r] (static-call "arbace.lang.Reflector/getStaticField" "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Object;" [c s])]
@@ -836,8 +835,8 @@
                          (op1 'obj.get [] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f)) :static true}
                               (ret-prim (.getType f)))))
       "instance-field" (let [^java.lang.reflect.Field f (:field n)]
-                         (when-not f (refuse "lower: an instance field by reflection"))
-                         (if (field-by-reflection? f)
+                         ;; no field resolved, or one c2j's field-ok? refuses: Reflector.invokeNoArgInstanceMember (CR9-36)
+                         (if (or (nil? f) (field-by-reflection? f))
                            (then (box (lower env (:target n)))
                                  (fn [t] (let [[os s] (const (str (:fieldName n))) [ob b] (const (boolean (:requireField n)) Boolean/TYPE)
                                                [o r] (static-call "arbace.lang.Reflector/invokeNoArgInstanceMember" "(Ljava/lang/Object;Ljava/lang/String;Z)Ljava/lang/Object;" [t s b])]
@@ -846,6 +845,20 @@
                                  (fn [t] (op1 'obj.get [t] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))}
                                               (ret-prim (.getType f)))))))
       "new" (lower-new env n)
+      ;; locking's: the evaluator's own calls, as c2j makes them (CR9-77); its value nil
+      ("monitor-enter" "monitor-exit")
+      (then (box (lower env (:target n)))
+            (fn [v] (static-call (str "arbace.lang.Compiler$Evaluator/" (if (= "monitor-enter" (:op n)) "monitorEnter" "monitorExit"))
+                                 "(Ljava/lang/Object;)V" [v] Void/TYPE)))
+      ;; the class imported into the namespace as it runs (ImportExpr)
+      "import"
+      (let [[o1 v] (op1 'obj.get [] {:member "arbace.lang.RT/CURRENT_NS" :desc "Larbace/lang/Var;" :static true})
+            [o2 ns] (op1 'obj.call [v] {:member "arbace.lang.Var/deref" :desc "()Ljava/lang/Object;" :dispatch :virtual})
+            [o3 ns] (op1 'obj.cast [ns] {:class "arbace.lang.Namespace"})
+            [o4 nm] (const (:c n))
+            [o5 c] (static-call "arbace.lang.RT/classForNameNonLoading" "(Ljava/lang/String;)Ljava/lang/Class;" [nm])
+            [o6 r] (op1 'obj.call [ns c] {:member "arbace.lang.Namespace/importClass" :desc "(Ljava/lang/Class;)Ljava/lang/Class;" :dispatch :virtual})]
+        [(-> [] (into o1) (into o2) (into o3) (into o4) (into o5) (into o6)) r nil])
       "invoke" (let [[fo fv] (box (lower env (:fexpr n)))]
                  (if (terminated? fv) [fo none nil]
                    (let [[ao vs] (boxed-args env (:args n))
@@ -933,7 +946,7 @@
   (when-let [nm (:thisName fnode)]
     (first (for [lb (keys (:locals mnode))
                  :let [b (node lb)]
-                 :when (and (= 0 (:idx b)) (= (str nm) (str (:name b))) (not (:isArg b)))]
+                 :when (and (= 0 (:idx b)) (= (munge (str nm)) (munge (str (:name b)))) (not (:isArg b)))]
              lb))))
 
 (defn- lower-method
