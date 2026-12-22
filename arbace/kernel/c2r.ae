@@ -6,7 +6,7 @@
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
   (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a wide type the printer meets c2r-wide, a VLA c2r-vla); a case in a nested
-  block, a jump out of a statement expression or a computed goto D; a variadic definition V, not yet (G6). Slice 3 prints S, V
+  block, a jump out of a statement expression or a computed goto D; a variadic definition V (round 10, below). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
   function's \"not yet\" with its cause:
     - C's integer types as Rust's fixed widths (char i8, or u8 under -funsigned-char; _Bool u8; long i64; __int128 i128), float
@@ -54,6 +54,10 @@
       ends a labelled block they break out of, one whose gotos come after it starts a labelled loop they continue, the
       region's declarations hoisted before it (an uninitialized one of a nested block too, in a loop: ci's slot keeps its
       value), cstruct's declaration scopes spliced into their C block;
+    - the dispatch tier D (§15.2, §15.3; d-plan, d-flat, d-body): a goto into a block, Duff's device, a computed goto, labels
+      whose regions cross, `let mut st: u32 = 0; 'd: loop { match st { .. } }` over the states the statements holding a C
+      label or a nested case are flattened into, the rest structured, every declaration hoisted (one name each), a label's
+      address its state number as a pointer; a function D only by a jump out of a statement expression printed structured;
     - arrays (`[T; N]`, `a[i as usize]`), zeroed or from a string literal (a wide one's units); a trailing array of no size or
       of size 0 `[T; 0]`, its value `[]`, reached through its address; initializers as ci's builder fills them (designators,
       braces elided: init-value); compound literals their value when only read, else a local of the enclosing C block set
@@ -65,7 +69,12 @@
     - direct calls (an unsafe fn's in its unsafe block), arguments bound right to left where ci's order shows, calls of musl
       through an `unsafe extern \"C\"` block made from the callee's prototype (a function called undeclared: its arguments'
       types; a noreturn one `-> !`), a string literal a private static `STR_n: [u8; N] = *b\"..\\0\"`, one a distinct
-      literal, its pointer `&raw const STR_n as *mut i8`.
+      literal, its pointer `&raw const STR_n as *mut i8`;
+    - variadics (round 10, §15.3): a variadic definition `unsafe extern \"C\" fn f(.., c2r_va: ...)`, a va_list object (by its
+      declared type's name: va_list and the typedefs of __builtin_va_list) a core::ffi::VaList, declared with no value; va_start
+      `ap = c2r_va.clone()`, va_copy `aq = ap.clone()`, va_end nothing (the drop), va_arg `ap.next_arg::<T>()` of a type
+      VaList reads (i32, u32, i64, u64, f64, a raw pointer), a va_list read as a value its clone (ci's va_list is one pointer,
+      copied); a va_list parameter (own or libc's: vprintf) a VaList; any other use refused, classed c2r-va.
   A function is S when it holds no unsafe block and calls only S functions, else V (an `unsafe fn`; the fixpoint over the call
   graph), U when census places it on P1; C's main is `#[unsafe(no_mangle)] pub [unsafe] extern \"C\" fn main(argc, argv) -> i32`.
 
@@ -142,6 +151,29 @@
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
 (defn- vec-t? "A GNU vector's Rust type ({:vec LANE :lanes L :size N :name S}, vec-type!)." [t] (and (map? t) (contains? t :vec)))
+(def ^:private va-t "A va_list object's Rust type, core::ffi::VaList (§15.3's variadics)." {:valist true})
+(defn- va-t? [t] (and (map? t) (contains? t :valist)))
+(defn- va-tag?
+  "Whether a declaration's type as written (a :tag, a prototype's parameter) names a va_list: __builtin_va_list or a typedef
+  of it (va-names: va_list, __gnuc_va_list, __isoc_va_list, the program's own). ci's va_list is `void *`: only its name tells."
+  [x]
+  (cond (and (seq? x) (= 'd/meta (first x))) (if-let [tg (:tag (nth x 2 nil))] (recur tg) (recur (second x)))
+        (symbol? x) (contains? (:va-names *p*) x)
+        :else false))
+(defn- va-proto
+  "A function type's parameters as written (its :proto; none for a function of no prototype, whose :proto is false)."
+  [ft]
+  (let [pr (:proto ft)] (if (sequential? pr) (vec pr) [])))
+(defn- va-names
+  "The unit's names of va_list: __builtin_va_list and the typedefs of it, to a fixpoint (stdarg's va_list and __gnuc_va_list,
+  stdio's __isoc_va_list, the program's own)."
+  [unit]
+  (let [tds (for [[_ o] (k/all-ops (:forms unit)) :when (= "type.typedef" (oname o))
+                  :let [f (un (:c.form (attrs o)))] :when (and (seq? f) (= 3 (count f)))]
+              [(un (second f)) (un (nth f 2))])]
+    (loop [s '#{__builtin_va_list}]
+      (let [s2 (into s (for [[n t] tds :when (and (symbol? n) (contains? s t))] n))]
+        (if (= s s2) s (recur s2))))))
 
 (defn- rec-of [t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) [(second r) (get (:recs *p*) (second r))])))
 
@@ -216,6 +248,7 @@
         (fnp-t? r) (list 'Option (fn-sig (:fnp r)))
         (struct-t? r) (:name r)
         (vec-t? r) (:name r)
+        (va-t? r) 'core.ffi/VaList
         :else r))
 
 (declare struct-members member-r)
@@ -452,6 +485,7 @@
   (cond
     (= 'bool (:t v)) (:e v)
     (vec-t? (:t v)) (machine! :vector "a vector as a condition")
+    (va-t? (:t v)) (machine! :va "a va_list as a condition")
     (ptr-t? (:t v)) (list '!= (list 'as (:e v) 'usize) 0)
     (fnp-t? (:t v)) (list 'match (:e v) (list '=> 'None false) (list '=> '_ true))
     (some? (:c v)) (if (zero? (double (:c v))) false true)
@@ -466,6 +500,8 @@
   ([v t bool-target]
    (let [c (const-of v) s (:t v)]
      (cond
+       ;; a va_list only as itself (§15.3's variadics): ci's pointer is no Rust value of another type
+       (or (va-t? s) (va-t? t)) (if (= s t) v (machine! :va "a va_list converted"))
        (:str v) (if (ptr-t? t) (str-ptr v t) (machine! :pointer "a string converted to no pointer"))
        (or (vec-t? s) (vec-t? t)) (conv-vec v s t)
        (and bool-target (or (ptr-t? s) (fnp-t? s))) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)}
@@ -803,9 +839,9 @@
 (def ^:private rust-words
   '#{as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self
      static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv
-     typeof unsized virtual yield try gen union safe raw main c2r_panic core std alloc})
+     typeof unsized virtual yield try gen union safe raw main c2r_panic core std alloc c2r_va})
 
-(def ^:private suffixed '#{self Self super crate main c2r_panic c2r_rt core std alloc _})
+(def ^:private suffixed '#{self Self super crate main c2r_panic c2r_rt core std alloc _ c2r_va})
 
 (defn- rust-name
   "A C name in Rust: a keyword a raw identifier (r#match), self, Self, super, crate and the crate's own names suffixed _ (§15.1)."
@@ -894,7 +930,8 @@
                       (when-not n (machine! :shape (str "no name for " pv)))
                       (if (contains? (:slocals @*f*) pv)
                         {:p (list '* (list '&raw 'mut n)) :sbase n :t (:c.type (attrs op)) :unsafe true :smut true}
-                        {:p n :t (:c.type (attrs op)) :local pv}))
+                        ;; a va_list object a VaList (§15.3's variadics)
+                        (cond-> {:p n :t (:c.type (attrs op)) :local pv} (contains? (:va @*f*) pv) (assoc :r va-t))))
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
                              (when-not (:file-scope e) (machine! :static (str "the block-scope static " nm)))
@@ -910,6 +947,7 @@
                                 ft (ct (or (:t e) (:c.type (attrs op))))
                                 own (contains? (:defined *p*) nm)]
                             (when (:variadic ft) (machine! :fn-pointer "a variadic function's address"))
+                            (when (some va-tag? (va-proto ft)) (machine! :va "the address of a function with a va_list parameter"))
                             (if own
                               (swap! (:taken *p*) conj nm)
                               (swap! (:externs *p*) assoc nm {:t ft :noreturn (boolean (:noreturn (:m e)))}))
@@ -980,13 +1018,17 @@
   (when (:fnval p) (machine! :shape "a function read"))
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
-    ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
-    {:e (cond (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
-              ;; a bit-field: its getter on its run's bytes (a copy)
-              (:bit p) (let [f (list (:get (:bit p)) (:p p))] (if (:unsafe p) (in-unsafe f) f))
-              (:unsafe p) (in-unsafe (:p p))
-              :else (:p p))
-     :t t :fx (:fx p)}))
+    (cond-> {:e (cond ;; a va_list read as a value: its clone, as ci copies its pointer (§15.3's variadics)
+                      (va-t? t) (list '.clone (:p p))
+                      ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
+                      (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
+                      ;; a bit-field: its getter on its run's bytes (a copy)
+                      (:bit p) (let [f (list (:get (:bit p)) (:p p))] (if (:unsafe p) (in-unsafe f) f))
+                      (:unsafe p) (in-unsafe (:p p))
+                      :else (:p p))
+             :t t :fx (:fx p)}
+      ;; its place kept for va_start, va_copy and va_arg
+      (va-t? t) (assoc :vaplace p))))
 
 (defn- block-expr "Statements then a value: one Rust block expression." [stmts v]
   (if (empty? stmts) v (assoc v :e (apply list 'do (concat stmts [(:e v)])) :c nil :fx true)))
@@ -1094,14 +1136,25 @@
   [t]
   (ty-form (scalar-t t)))
 
+(defn- va-params
+  "A callee's parameter types with each va_list's (by its prototype's name, va-tag?) :valist (§15.3's variadics)."
+  [ft params]
+  (let [pr (va-proto ft)]
+    (vec (map-indexed (fn [i p] (if (va-tag? (get pr i)) :valist p)) params))))
+
 (defn- arg-for
   "An argument value for a parameter of C type pt (nil: variadic)."
   [v pt]
   (cond
+    ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone, as ci passes its pointer
+    (= :valist pt) (if (va-t? (:t v)) (:e v) (machine! :va "a va_list parameter given no va_list"))
+    (and (nil? pt) (va-t? (:t v))) (machine! :va "a va_list passed to a variadic function's ...")
     (and (:str v) (nil? pt)) (:e (str-ptr v (str-type v)))
     (:fnval v) (:e (conv (dissoc v :fnval) (if pt (scalar-t pt) (:t v))))
     (and (nil? pt) (struct-t? (:t v))) (machine! :aggregate "a struct passed to a variadic function")
-    (nil? pt) (typed-lit (if (= 'bool (:t v)) (conv v 'i32) v))
+    ;; C2R_FAULT va-promote: a promotion's cast dropped (short to int, float to double), rustc's E0617 (G15)
+    (nil? pt) (let [e (typed-lit (if (= 'bool (:t v)) (conv v 'i32) v))]
+                (if (and (fault? "va-promote") (seq? e) (= 'as (first e)) (#{'i32 'f64} (nth e 2 nil))) (second e) e))
     (bool-c? pt) (:e (conv v 'u8 true))
     :else (:e (conv v (scalar-t pt)))))
 
@@ -1175,7 +1228,7 @@
         own (contains? (:defined *p*) cname)
         ;; a function of no prototype: its arguments as promoted, the extern block's parameters their types
         noproto (and (false? (:proto ft)) (empty? (:params ft)) (seq args) (not own))
-        params (if noproto nil (:params ft))
+        params (if noproto nil (va-params ft (:params ft)))
         var? (or (:variadic ft) noproto)
         _ (when (and (not var?) (not= (count params) (count args))) (machine! :call (str "a call of " cname " with " (count args) " arguments")))
         _ (when (and (not own) (= cname "main")) (machine! :call "main called"))
@@ -1407,6 +1460,20 @@
                                  "nand" (binary 'bit-xor (binary 'bit-and ov vv r) (lit (wrap-n -1 r) r) r)))))
                        r))))))))))
 
+(defn- va-arg-place
+  "va_arg (§15.3's variadics): the place `ap.next_arg::<T>()` of its va_list's VaList (unsafe, read once: its effect the list's
+  advance), T a type VaList reads (VaArgSafe: i32, u32, i64, u64, f64, a raw pointer). A narrower type (C's promotions make it
+  undefined), an aggregate, a function pointer, or a va_list not an own object (behind a pointer, in a struct, a static) is
+  refused, classed c2r-va."
+  [op v]
+  (let [p (or (:vaplace v) (machine! :va "va_arg of a va_list not an own object (behind a pointer, in a struct, a static)"))
+        t (:c.type (attrs op))
+        r (rtype t)]
+    (when-not (or (contains? '#{i32 u32 i64 u64 f64} r) (ptr-t? r))
+      (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers)")))
+    (mark-mut! p)
+    {:p (list (list :turbofish '.next_arg (ty-form r)) (:p p)) :t t :r r :unsafe true :rvalue true :fx true}))
+
 (declare overflow-value float-class)
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
@@ -1437,6 +1504,20 @@
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
+      ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
+      ;; va_end nothing (VaList's drop is va_end)
+      ("__builtin_va_start" "__builtin_c23_va_start")
+      (let [p (or (:vaplace (first args)) (machine! :va "va_start of a va_list not an own object"))]
+        (when-not (:variadic @*f*) (machine! :va "va_start outside a variadic definition"))
+        (mark-mut! p)
+        {:stmt (set-form p (list '.clone 'c2r_va))})
+      "__builtin_va_copy"
+      (let [[d x] args
+            p (or (:vaplace d) (machine! :va "va_copy to a va_list not an own object"))]
+        (when-not (va-t? (:t x)) (machine! :va "va_copy of no va_list"))
+        (mark-mut! p)
+        {:stmt (set-form p (:e x))})
+      "__builtin_va_end" (if (:vaplace (first args)) {:stmts [] :void true} (machine! :va "va_end of a va_list not an own object"))
       ;; GNU vectors' builtins (§15.3; ci's builder's CS320 (a))
       ("__builtin_shuffle" "__builtin_shufflevector") (vec-shuffle b args (rtype (:c.type (attrs op))))
       ("__builtin_ia32_cmplepd" "__builtin_ia32_cmpltpd" "__builtin_ia32_cmpeqpd" "__builtin_ia32_movmskpd" "__builtin_ia32_movmskps")
@@ -1594,7 +1675,10 @@
                             t (scalar-t (:c.type a))
                             sz (long (rsize (:ptr (:t x))))
                             d (list '- (list 'as (addr-form x) 'i64) (list 'as (addr-form y) 'i64))]
-                        {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)})
+                        ;; two labels' addresses (GNU's `&&a - &&b`, pr70460): their states' difference, constant
+                        (if (and (:lstate x) (:lstate y))
+                          (lit (quot (- (long (:lstate x)) (long (:lstate y))) sz) t)
+                          {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
       "core.call-indirect" (call-indirect op args)
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
@@ -1677,12 +1761,25 @@
       "scf.stmt-expr" (let [rs (regions op)
                             stmts (binding [*expr* false] (vec (mapcat #(block-stmts (region-ops %)) (butlast rs))))]
                         (if (seq (results op))
-                          (let [[s v] (value-of-region (last rs))] (block-expr (into stmts s) v))
+                          (let [[s v] (value-of-region (last rs))
+                                ;; its value a place (`({ int v = ..; v; })`) taken as a value (an operand of no place, `t +=
+                                ;; ({..})`: cstruct loads it nowhere): read
+                                pl #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
+                                     ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]}
+                                v (if (and (:p v) (not (contains? v :e)) (not (every? pl (get *cons* (first (results op))))))
+                                    (read-place v) v)]
+                            (block-expr (into stmts s) v))
                           {:stmts (into stmts (effect-region (last rs))) :void true}))
       "core.call" (call-value op args)
       "core.builtin" (builtin-value op args)
+      "core.va-arg" (va-arg-place op (first args))
       "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store p v true))
       "flat.update" (let [[p v] args] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p v true))
+      ;; a label's address (§15.2's D): its state number as a pointer, constant (a static's initializer may hold it)
+      "core.label-addr" (let [l (name (second (un (:c.form a))))
+                              s (or (get (:dlabels @*f*) l) (machine! :goto (str "the address of the label " l " outside the dispatch tier")))
+                              t (scalar-t (:c.type a))]
+                          {:e (list 'as (list :lit s 'usize) (ty-form t)) :t t :caddr true :lstate s})
       (machine! :operation n))))
 
 (defn- effect-region
@@ -1725,13 +1822,15 @@
 ;; statements
 
 (def ^:dynamic *frames* [])   ; enclosing jump targets, innermost last: {:kind :loop|:switch :break L :continue FORM-FN}
+                              ; (a statement flattened into the dispatch tier's states: :dbreak, its end's state label)
 
 (defn- jump [kind]
   (let [fr (last (filter #(or (= kind :break) (= :loop (:kind %))) *frames*))]
     (when-not fr (machine! :shape (str (name kind) " outside its statement")))
-    (if (= kind :break)
-      (list 'break (use-label! (:break fr)))
-      ((:continue fr)))))
+    (cond
+      (and (= kind :break) (:dbreak fr)) (list 'c2r$goto (:dbreak fr))
+      (= kind :break) (list 'break (use-label! (:break fr)))
+      :else ((:continue fr)))))
 
 (defn- terminates? "Whether control never leaves the statement form s." [s]
   (and (seq? s)
@@ -1874,17 +1973,25 @@
         (swap! *f* update :names assoc pv s)
         (swap! *f* update :slocals conj pv)
         s)
-      (let [s (rust-name nm)]
+      (let [s (rust-name nm)
+            ;; the dispatch tier hoists every declaration of its states to the function's head: one name each (§15.3)
+            s (if (:dispatch @*f*)
+                (let [taken (:dnames @*f*) u (loop [i 1 c s] (if (contains? taken c) (recur (inc i) (symbol (str s "_" i))) c))]
+                  (swap! *f* update :dnames conj u)
+                  u)
+                s)]
         (rtype (:c.type a))
         (swap! *f* update :names assoc pv s)
+        ;; a va_list local (§15.3's variadics): a VaList, mut (va_start and va_copy assign it, va_arg advances it)
+        (when (va-tag? (get-in a [:c.res :m :tag])) (swap! *f* update :va (fnil conj #{}) pv) (swap! *f* update :mut conj pv))
         s))))
 
 (defn- decl-stmt
   "A declared place's binding, {:pv :sym :type :init}; init the place.init's value (nil: zero)."
   [op init]
   (let [t (:c.type (attrs op))
-        r (rtype t)
         pv (first (results op))
+        r (if (contains? (:va @*f*) pv) va-t (rtype t))
         s (get (:names @*f*) pv)
         v (init-value t r init)]
     {:pv pv :sym s :type r :init v :noinit (nil? init)}))
@@ -1893,7 +2000,8 @@
   "A Rust type's zero (§15.3: an uninitialized object's value); an array of no element `[]` (rust-front refuses a zero-length
   repeat: G11)."
   [r]
-  (cond (and (vector? r) (zero? (long (nth r 2)))) []
+  (cond (va-t? r) nil   ; a VaList has none: declared with no value (va_start or va_copy sets it, as C)
+        (and (vector? r) (zero? (long (nth r 2)))) []
         (vector? r) (list :repeat (zero-form (second r)) (nth r 2))
         (or (ptr-t? r) (fnp-t? r)) (null-form r)
         (vec-t? r) (list (:name r) (list :braces :v (list :repeat (zero-form (:vec r)) (:lanes r))))
@@ -2116,7 +2224,9 @@
     :else (:e (conv init r (bool-c? t)))))
 
 (defn- let-form [{:keys [pv sym type init]}]
-  (list 'let (list :has (if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)) init))
+  (let [b (list :has (if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type))]
+    ;; a VaList with no value (zero-form's nil): `let mut ap: VaList;`
+    (if (and (nil? init) (va-t? type)) (list 'let b) (list 'let b init))))
 
 (defn- init-list
   "An initializer list's value: {:init-list VALUES :els ELEMENTS}, its elements in order with its designators among them
@@ -2196,8 +2306,14 @@
       ;; goto's tiers 1 and 2 (§15.2): a label a marker, a goto a c2r$goto, resolved by the block holding the label
       "cf.label" [[:label (name (second (un (:c.form a))))]]
       "cf.br" [(list 'c2r$goto (name (second (un (:c.form a)))))]
-      "cf.indirect-br" (machine! :goto (str n))
-      ("scf.case" "scf.default") (machine! :case-in-nested-block n)
+      ;; the dispatch tier (§15.2's D): a computed goto's pointer is its label's state number (core.label-addr), a case of a
+      ;; flattened switch its state's label (d-flat)
+      "cf.indirect-br" (if (:dispatch @*f*)
+                         [(list 'c2r$goto :indirect (:e (take-val (first (operands op)))))]
+                         (machine! :goto (str n)))
+      ("scf.case" "scf.default") (if-let [l (get (:dcases @*f*) (:id (k/op-opts op)))]
+                                   [[:label l]]
+                                   (machine! :case-in-nested-block n))
       ("unit.directive" "type.tag" "type.layout" "type.typedef" "unit.static-assert" "unit.declare" "core.hint") []
       "scf.yield" (machine! :shape "a yield as a statement")
       ;; an expression statement
@@ -2209,6 +2325,8 @@
           (:stmt v) [(:stmt v)]
           (:stmts v) (:stmts v)
           (:void v) [(:e v)]
+          ;; va_arg's value dropped (`va_arg(ap, int);`): read for its effect, the list's advance
+          (and (= n "core.va-arg") (:p v)) [(list :semi (:e (read-place v)))]
           ;; a value dropped: its statement ends in `;` (a block-like one too, and as a block's last)
           (:fx v) [(list :semi (:e v))]
           :else [])))))
@@ -2248,6 +2366,9 @@
         (vector? x) (mapv #(replace-goto % L f) x)
         :else x))
 
+(defn- d-label? "A state's label of the dispatch tier: a C label jumped to, or one of a flattened statement's ($N)." [L]
+  (boolean (and (:dispatch @*f*) (string? L) (or (str/starts-with? L "$") (contains? (:dlabels @*f*) L)))))
+
 (defn- resolve-labels
   "A block's labels resolved (goto's tiers 1 and 2): a label whose gotos all come before it ends a labelled block they break
   out of; one whose gotos all come after it starts a labelled loop they continue, to the last statement holding one. Labels in
@@ -2261,9 +2382,10 @@
             fwd (filterv #(< % i) js) bwd (filterv #(> % i) js)
             lbl (symbol (str "go_" L))]
         (cond
-          ;; no goto here: the label's gotos are the enclosing block's concern (a goto into a block: D, found at the end)
-          (empty? js) (recur items (inc i))
-          (and (seq fwd) (seq bwd)) (machine! :goto (str "the label " L " jumped to forward and backward (D)"))
+          ;; no goto here: the label's gotos are the enclosing block's concern (a goto into a block: D, found at the end); a
+          ;; state's label of the dispatch tier (d-body)
+          (or (empty? js) (d-label? L)) (recur items (inc i))
+          (and (seq fwd) (seq bwd)) (machine! :dispatch (str "the label " L " jumped to forward and backward (D)"))
           (seq fwd) (let [a (first fwd)
                           [pre region] (hoist (subvec items a i) false)
                           blk (apply list 'do (list 'quote lbl) (replace-goto region L (list 'break (list 'quote lbl))))]
@@ -2275,7 +2397,7 @@
                   (recur (vec (concat (subvec items 0 i) pre [lp] (subvec items (inc b)))) 0))))
       items)))
 
-(declare block-stmts*)
+(declare block-stmts* d-flat? d-flat)
 (defn- block-stmts
   "A block's operations as Rust statements: values kept pending for their consumers, the rest statements. A declaration
   leaves a marker its initializer fills ([:let D]: a let form once the function's mutability is known). A C block (not a
@@ -2326,7 +2448,7 @@
           (and (seq (results op)) (used? op))
           (swap! *env* assoc (first (results op))
                  (if (= n "core.init-list") (init-list op (mapv take-val (operands op))) (op-value op)))
-          :else (doseq [s (stmt-forms op)] (.add out s))))))
+          :else (doseq [s (if (d-flat? op) (d-flat op) (stmt-forms op))] (.add out s))))))
     ;; a declaration's scope spliced into its block leaves its labels to the block
     ((if spliced? identity resolve-labels)
      (vec (for [s out]
@@ -2345,6 +2467,159 @@
     (seq? x) (apply list (map finish-lets (remove gone? x)))
     (vector? x) (mapv finish-lets (remove gone? x))
     :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dispatch tier (§15.2's D, KDS §4.4's tier 3): the function's control as `let mut st: u32 = 0; 'd: loop { match st { ...
+;; } }`. The statements holding a state's entry (a C label jumped to, by goto or by address, or a case of a switch outside
+;; its own block: Duff's device) are flattened into a stream of statements, state labels ([:label L]) and jumps (c2r$goto);
+;; every other statement keeps its structured form (§15.2's control), a jump in it to a state `st = N; continue 'd`. The
+;; stream cut at its labels is the states; its declarations hoisted to the function's head (one name each, declare!), set
+;; where C initializes them, so a local of an inner C block lives across states (U's &raw mut unchanged).
+
+(defn- in-stmt-expr? [ps] (boolean (some #(= "scf.stmt-expr" (oname %)) ps)))
+
+(defn- d-plan
+  "A D function's states' entries: {:dlabels {C-LABEL N} (the C labels jumped to, numbered from 1 in the text's order: a
+  label's address is never null) :dflat #{OP-ID} (the statements holding one, flattened)}. A label inside a statement
+  expression stays its own (goto's tiers 1 and 2: no jump enters a statement expression)."
+  [op]
+  (let [;; a nested function's operations its own (GNU's nested functions: pr71494's test)
+        w (remove (fn [[_ ps]] (some #(= "unit.defn" (oname %)) (rest ps))) (#'census/walk op))
+        lname (fn [o] (name (second (un (:c.form (attrs o))))))
+        id (fn [o] (:id (k/op-opts o)))
+        targets (set (for [[o] w :when (#{"cf.br" "core.label-addr"} (oname o))] (lname o)))
+        ;; a goto to a label of the function a nested one stands in (GNU's nonlocal goto, pr51447): a jump out of a frame, as
+        ;; longjmp's, no state of this function
+        _ (when-let [l (first (remove (set (for [[o] w :when (= "cf.label" (oname o))] (lname o))) targets))]
+            (machine! :nonlocal-goto (str "a goto to the label " l " of an enclosing function")))
+        entries (for [[o ps] w :when (and (= "cf.label" (oname o)) (not (in-stmt-expr? ps)) (targets (lname o)))] [o ps])
+        cases (for [[o ps] w :when (#{"scf.case" "scf.default"} (oname o))
+                    :let [i (last (keep-indexed (fn [j p] (when (= "scf.switch" (oname p)) j)) ps))]
+                    :when (and i (< (long i) (dec (count ps))))]
+                (do (when (in-stmt-expr? (subvec ps i)) (machine! :shape "a case inside a statement expression"))
+                    (subvec ps i)))]
+    {:dlabels (into {} (map-indexed (fn [i [o]] [(lname o) (inc (long i))]) entries))
+     :dflat (set (concat (for [[_ ps] entries p (rest ps)] (id p)) (for [ps cases p ps] (id p))))}))
+
+(defn- d-flat? [op] (boolean (and (:dispatch @*f*) (contains? (:dflat @*f*) (:id (k/op-opts op))))))
+(defn- dlabel! [] (str "$" (:labels (swap! *f* update :labels inc))))
+
+(defn- owned-cases
+  "A switch's own cases in the text's order, at any depth (not a nested switch's)."
+  [sw]
+  (letfn [(go [o] (mapcat (fn [r] (mapcat (fn [x] (cond (#{"scf.case" "scf.default"} (oname x)) [x]
+                                                        (#{"scf.switch" "scf.stmt-expr"} (oname x)) []
+                                                        :else (go x)))
+                                          (region-ops r)))
+                          (regions o)))]
+    (vec (go sw))))
+
+(defn- d-test
+  "A condition's jump: to L when cv holds (when? true) or fails; a constant one a plain jump or nothing."
+  [cv when? L]
+  (if (some? (:c cv))
+    (when (= when? (not (zero? (double (:c cv))))) [(list 'c2r$goto L)])
+    [(list 'if (if when? (cnd cv) (list '! (cnd cv))) (list 'c2r$goto L))]))
+
+(defn- d-flat
+  "A statement holding a state's entry as the stream: its parts' statements between state labels and jumps."
+  [op]
+  (let [n (oname op) a (attrs op)]
+    (case n
+      "scf.scope" (block-stmts (region-ops (first (regions op))) (= 'let (un (:c.head a))))
+      "scf.if" (let [[c] (mapv take-val (operands op))
+                     [r1 r2] (regions op)
+                     Le (dlabel!) Lx (if r2 (dlabel!) Le)
+                     t (block-stmts (region-ops r1))
+                     e (when r2 (block-stmts (region-ops r2)))]
+                 (vec (concat (d-test c false Le) t (when r2 (concat [(list 'c2r$goto Lx) [:label Le]] e)) [[:label Lx]])))
+      "scf.for" (let [[ri rc rs rb] (regions op)
+                      do-while? (= 'do-while (un (:c.head a)))
+                      init (block-stmts (region-ops ri))
+                      Lt (dlabel!) Lc (dlabel!) Lb (dlabel!)
+                      [cstmts cv] (if (seq (region-ops rc)) (value-of-region rc) [[] nil])
+                      cv (or cv (lit 1 'i32))
+                      body (binding [*frames* (conj *frames* {:kind :loop :dbreak Lb :continue #(list 'c2r$goto Lc)})]
+                             (block-stmts (region-ops rb)))
+                      step (block-stmts (region-ops rs))]
+                  (vec (if do-while?
+                         (concat init [[:label Lt]] body [[:label Lc]] cstmts (d-test cv true Lt) [[:label Lb]])
+                         (concat init [[:label Lt]] cstmts (d-test cv false Lb) body [[:label Lc]] step [(list 'c2r$goto Lt) [:label Lb]]))))
+      "scf.switch" (let [[x] (mapv take-val (operands op))
+                         t (if (= 'bool (:t x)) 'i32 (:t x))
+                         x (to-int x t)
+                         _ (when-not (int-t? t) (machine! :type "a switch on no integer"))
+                         cases (owned-cases op)
+                         ls (mapv (fn [_] (dlabel!)) cases)
+                         Lb (dlabel!)
+                         _ (swap! *f* update :dcases into (map (fn [c l] [(:id (k/op-opts c)) l]) cases ls))
+                         pats (mapv #(first (case-pats [%] t)) cases)
+                         dflt (some (fn [[p l]] (when (= :default p) l)) (map vector pats ls))
+                         sel (if (some? (:c x)) (lit-form (:c x) t) (:e x))
+                         m (apply list 'match sel (concat (for [[p l] (map vector pats ls) :when (not= :default p)] (list '=> p (list 'c2r$goto l)))
+                                                          [(list '=> '_ (list 'c2r$goto (or dflt Lb)))]))
+                         body (binding [*frames* (conj *frames* {:kind :switch :dbreak Lb})] (block-stmts (region-ops (first (regions op)))))]
+                     (vec (concat [m] body [[:label Lb]])))
+      (machine! :shape (str "a state's entry inside " n)))))
+
+(defn- d-resolve
+  "Forms with each jump made the state's: `st = N; continue 'd` (spliced into a statement list, else a block), a computed
+  goto's pointer its state number."
+  [x num]
+  (let [jump (fn [g] (if (= :indirect (second g))
+                       [(list '= 'st (list 'as (list 'as (d-resolve (nth g 2) num) 'usize) 'u32)) '(continue 'd)]
+                       [(list '= 'st (num (second g))) '(continue 'd)]))
+        goto? #(and (seq? %) (= 'c2r$goto (first %)))]
+    (cond
+      (goto? x) (apply list 'do (jump x))
+      (and (seq? x) (contains? '#{do if else loop while unsafe} (first x)))
+      (apply list (mapcat #(if (goto? %) (jump %) [(d-resolve % num)]) x))
+      (seq? x) (apply list (map #(d-resolve % num) x))
+      (vector? x) (mapv #(d-resolve % num) x)
+      :else x)))
+
+(defn- d-body
+  "A D function's statements from its body's stream: the hoisted declarations, the state, the dispatch loop."
+  [items rt]
+  (let [pre (java.util.ArrayList.) states (java.util.ArrayList.)
+        cur (atom [:entry []]) live (atom true)
+        add! (fn [s] (swap! cur update 1 conj s))]
+    (doseq [s items]
+      (cond
+        (and (vector? s) (= :label (first s)) (d-label? (second s)))
+        (do (when @live (add! (list 'c2r$goto (second s))))
+            (.add states @cur) (reset! cur [(second s) []]) (reset! live true))
+        (let-marker? s) (let [d (second s)]
+                          (.add pre [:let (assoc d :init (zero-form (:type d)) :noinit true)])
+                          (when-not (:noinit d)
+                            (swap! *f* update :mut conj (:pv d))
+                            (when @live (add! (list '= (:sym d) (:init d))))))
+        (gone? s) nil
+        ;; a statement after a jump or a return and before the next state's label is never reached
+        @live (do (add! s) (when (or (terminates? s) (noreturn-form? s)) (reset! live false)))
+        :else nil))
+    (when @live (add! (if rt (list 'return (zero-form rt)) (list 'return))))
+    (.add states @cur)
+    (let [states (vec states)
+          k (count (:dlabels @*f*))
+          snum (into {:entry 0} (loop [ss states n (inc k) acc {}]
+                                 (if-let [[l] (first ss)]
+                                   (cond (= :entry l) (recur (rest ss) n acc)
+                                         (contains? (:dlabels @*f*) l) (recur (rest ss) n (assoc acc l (get (:dlabels @*f*) l)))
+                                         :else (recur (rest ss) (inc n) (assoc acc l n)))
+                                   acc)))
+          _ (doseq [l (keys (:dlabels @*f*))] (when-not (contains? snum l) (machine! :shape (str "the label " l " in no state"))))
+          ;; C2R_FAULT: a goto to a C label lands at the state after the label's (a wrong state target)
+          order (mapv first states)
+          num (fn [l] (or (if (and (fault? "dispatch-state") (contains? (:dlabels @*f*) l))
+                            (snum (get order (inc (.indexOf ^java.util.List order l)) l))
+                            (snum l))
+                          (machine! :shape (str "a goto to the label " l " of no state"))))
+          arms (map-indexed (fn [i [l ss]]
+                              (list '=> (if (= i (dec (count states))) '_ (snum l)) (d-resolve (apply list 'do ss) num)))
+                            states)]
+      (vec (concat pre [(list 'let (list :has (list 'mut 'st) 'u32) 0)
+                        (list 'loop ''d (apply list 'match 'st arms))])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; functions
@@ -2393,19 +2668,19 @@
            (if (:cgo/machine (ex-data e)) (machine! :bit-field (.getMessage e)) (throw e))))))
 
 (defn translate-fn
-  "A function's Rust item forms, or {:machine CAUSE :why TEXT}."
-  [{:keys [name t op]}]
+  "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
+  [{:keys [name t op]} & [dispatch]]
   (try
     (let [main? (= name "main")
           ret (:ret t)
           void? (= :void (:k (ct ret)))
-          _ (when (:variadic t) (machine! :variadic-definition))
           _ (nbit-check! op)
           ;; C's main returns int to musl's crt, a void main's status 0 (§15.1)
           rt (if void? (when main? 'i32) (scalar-t ret))]
-      (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{}
-                           :fname (str (get (:rname *p*) name))
-                           :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))})
+      (binding [*f* (atom (cond-> {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{}
+                                   :fname (str (get (:rname *p*) name))
+                                   :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))}
+                            dispatch (merge {:dispatch true :dcases {} :dnames #{'st}} (d-plan op))))
                 *uses* (function-uses op)
                 *cons* (consumers op)
                 *env* (atom {})
@@ -2413,16 +2688,21 @@
         (let [ops (body-ops op)
               params (filterv #(= "place.param" (oname %)) ops)
               _ (run! declare! params)
+              ;; §15.3's variadics: a variadic definition's `...` (c2r_va), its va_list parameters VaLists
+              _ (swap! *f* assoc :variadic (boolean (:variadic t)))
+              _ (doseq [[i p] (map-indexed vector params) :when (va-tag? (get (va-proto t) i))]
+                  (swap! *f* update :va (fnil conj #{}) (first (results p))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
               stmts (if (and (= 1 (count stmts)) (seq? (first stmts)) (= 'do (ffirst stmts))
                              (not (and (seq? (second (first stmts))) (= 'quote (first (second (first stmts)))))))
                       (vec (rest (first stmts))) stmts)
+              stmts (if dispatch (d-body stmts rt) stmts)
               _ (when (some #(and (seq? %) (= 'c2r$goto (first %))) (tree-seq coll? seq stmts))
-                  (machine! :goto "a goto to a label no enclosing block holds (D)"))
+                  (machine! :dispatch "a goto to a label no enclosing block holds (D)"))
               stmts (finish-lets stmts)
               lastf (last stmts)
-              falls (not (or (terminates? lastf) (noreturn-form? lastf)))
+              falls (not (or dispatch (terminates? lastf) (noreturn-form? lastf)))
               ;; C: reaching main's end returns 0; another function's value there is undefined (0 here)
               stmts (if (and rt falls) (conj stmts (zero-form rt)) stmts)
               ;; a trailing return of a value: the tail
@@ -2434,10 +2714,11 @@
               fname (get (:rname *p*) name)
               ;; C's main as musl's crt starts it (§15.1): argc and argv, unnamed in C
               ps (if (and main? (empty? ps)) ['_argc 'i32 '_argv (list '*mut (list '*mut 'i8))] ps)
+              ps (if (:variadic t) (conj ps 'c2r_va '...) ps)
               ;; an empty body `{}` (no statement would print a declaration's `;`)
               stmts (if (empty? stmts) [(list :braces)] stmts)
               tail (concat (when rt ['-> (ty-form rt)]) stmts)]
-          {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*)})))
+          {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)})))
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:c2r/machine (ex-data e))] {:machine c :why (.getMessage e)} (throw e)))))
 
@@ -2448,7 +2729,9 @@
               (if static
                 ;; libc's data (stdout, stderr): an extern static mut, reached in unsafe blocks
                 (list 'static 'mut (symbol n) (ty-form static))
-                (let [ps (vec (concat (if rparams (mapcat (fn [r] ['_ (ty-form r)]) rparams) (mapcat (fn [p] ['_ (ext-type p)]) (:params t)))
+                (let [ps (vec (concat (if rparams (mapcat (fn [r] ['_ (ty-form r)]) rparams)
+                                          ;; a va_list parameter (vprintf's) a VaList (§15.3's variadics)
+                                          (apply concat (map-indexed (fn [i p] ['_ (if (va-tag? (get (va-proto t) i)) 'core.ffi/VaList (ext-type p))]) (:params t))))
                                       (when (:variadic t) ['...])))
                       r (:ret t)]
                   (apply list (concat ['fn (symbol n) ps]
@@ -2506,7 +2789,7 @@
   (count (filter unsafe-block? (tree-seq coll? seq forms))))
 
 (def ^:private d-causes #{:computed-goto :case-in-nested-block :goto-into-block :jump-out-of-stmt-expr})
-(def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla"})
+(def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va"})
 
 (defn- census-rung
   "§15.2's rung from census's facts (K2-Q11: census's public census until arbace.kernel.cfacts): {:rung :refused|:D|:U|:V
@@ -2516,7 +2799,6 @@
     (cond
       (some refusals m) {:rung :refused :class (refusals (first (filter refusals (sort m)))) :why (str "census M: " (causes m))}
       (some d-causes m) {:rung :D :why (str "census M: " (causes m))}
-      (:variadic-definition m) {:rung :V :why "a variadic definition (c_variadic, VaList: G6)"}
       (seq m) {:rung :D :why (str "census M: " (causes m))}
       ;; P1 (an escaping object) printed as U: the object a Rust local addressed by &raw mut (§15.2)
       :else nil)))
@@ -2636,18 +2918,28 @@
         rt (atom #{})]
     (binding [*p* {:recs recs :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
-                   :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})}]
+                   :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
+                   :va-names (va-names unit)}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
-                                 cr (when fc (census-rung fc))]
+                                 ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's
+                                 cr (when fc (census-rung (update fc :machine disj :variadic-definition)))]
                              [f (cond
                                   (nil? fc) {:rung :D :why "not in the census"}
-                                  cr cr
-                                  :else (let [r (translate-fn f)]
+                                  (and cr (not= :D (:rung cr))) cr
+                                  ;; §15.2's D: census's causes, or labels whose regions cross (the printer's :dispatch); a
+                                  ;; function D only by a jump out of a statement expression printed structured first (a
+                                  ;; return, break or continue in a Rust block expression is Rust's own), D when that fails
+                                  :else (let [sx? (= #{:jump-out-of-stmt-expr} (:machine fc))
+                                              r0 (translate-fn f (and (some? cr) (not sx?)))
+                                              retry? (and (:machine r0) (not (refusals (:machine r0))) (or sx? (= :dispatch (:machine r0))))
+                                              r1 (when retry? (translate-fn f true))
+                                              r (cond (not retry?) r0 (or (not (:machine r1)) (= :dispatch (:machine r0))) r1 :else r0)
+                                              d? (or (:dispatch r) (and (:machine r) (or (identical? r r1) (and cr (not sx?)))))]
                                           (if (:machine r)
                                             (if-let [cls (refusals (:machine r))]
                                               {:rung :refused :class cls :why (:why r)}
-                                              {:rung (if (= :P3 (:rung fc)) :S :V) :not-yet true :why (str (name (:machine r)) ": " (:why r))})
+                                              {:rung (cond d? :D (= :P3 (:rung fc)) :S :else :V) :not-yet true :why (str (name (:machine r)) ": " (:why r))})
                                             r)))])))
             printed (into {} (for [[f r] results :when (:fname r)] [(:name f) r]))
             ;; the statics the printed functions read, in the order of their first read, then those their initializers name (a
@@ -2661,6 +2953,9 @@
                           (if (:c2r/machine (ex-data e)) {:static-why (.getMessage e)} (throw e))))
             ;; V: an unsafe block of its own, or a callee of V (the fixpoint over the call graph, §15.2)
             own-v (set (for [[n r] printed :when (pos? (long (unsafe-blocks (:tail r))))] n))
+            ;; a variadic definition: `unsafe extern "C"` (Rust's rule for a C-variadic function), its calls unsafe
+            vdefs (set (for [[f r] results :when (and (:fname r) (:variadic (:t f)))] (:name f)))
+            own-v (into own-v vdefs)
             ;; a function whose address is taken: an unsafe extern "C" fn, the pointer's type (q11's shape)
             v-set (loop [v (into own-v (filter printed @(:taken *p*)))]
                     (let [v2 (into v (for [[n r] printed :when (some v (:callees r))] n))]
@@ -2671,6 +2966,7 @@
                                    head (cond
                                           (:main r) (if v? ['rs/pub 'unsafe 'extern "C" 'fn 'main] ['rs/pub 'extern "C" 'fn 'main])
                                           (contains? @(:taken *p*) n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
+                                          (contains? vdefs n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
                                           v? ['rs/unsafe 'fn (:fname r)]
                                           :else ['rs/fn (:fname r)])
                                    item (apply list (concat head [(:ps r)] tail))]
@@ -2678,7 +2974,7 @@
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
-                             [(:name f) (cond (not (:fname r)) (:rung r) (u? (:name f)) :U (contains? v-set (:name f)) :V :else :S)]))
+                             [(:name f) (cond (not (:fname r)) (:rung r) (:dispatch r) :D (u? (:name f)) :U (contains? v-set (:name f)) :V :else :S)]))
             ;; the structs used, their members' types registering more (a pointer to another struct), to a fixpoint
             tforms (try (loop [done #{}]
                           (let [ks (remove done (keys @(:snames *p*)))]
@@ -2735,7 +3031,7 @@
                           bforms
                           fn-forms)))]
         {:forms forms :ok (boolean ok)
-         :rungs rungs :why why
+         :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
          :reached (mapv :name fns)
          :unsafe (unsafe-blocks fn-forms)
@@ -2780,7 +3076,7 @@
   "rust-front's gaps (SPEC §15.5) a printed text still needs, by its text: none today. G1 to G5 are closed (core's vocabulary,
   rust-c2r-core, its atomics too; record-less statics; an array reference cast to a pointer; G4's saturating cast and
   transmute; constants at codegen), and G11 (a zero-length repeat) and G12 (`#[repr(C, packed(N))]`'s alignment); G6
-  (C-variadic definitions) is refused before printing (variadic-definition) and G7 is the judge's std-linked mode. A core
+  (C-variadic definitions, closed at aafd511b9) printed since round 10, and G7 is the judge's std-linked mode. A core
   method outside the vocabulary's keys is named by the judge from the front's own line."
   [^String text]
   [])
@@ -2821,7 +3117,8 @@
                                                  r (tr)
                                                  reached (:reached r)
                                                  ;; the functions printed: S or V, not among the others' causes
-                                                 sv (frequencies (for [x reached :when (not (contains? (:why r) x))] ({:U :V} ((:rungs r) x) ((:rungs r) x))))
+                                                 sv (frequencies (for [x reached :when (not (contains? (:why r) x)) :let [g ((:rungs r) x)]]
+                                                                   (if (= :D g) (if (contains? (:vset r) x) :V :S) ({:U :V} g g))))
                                                  census (rung-str reached (:census r))
                                                  rr (rust-rungs reached (:rungs r))
                                                  why (pr-str (into (sorted-map) (for [[k [c w]] (:why r)] [k (str c " (" w ")")])))
