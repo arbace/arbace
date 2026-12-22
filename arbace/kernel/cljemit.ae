@@ -10,8 +10,9 @@
   fn's cells, a protocol fn's call), the values' representation types inferred (box and unbox are explicit in the unit, so a
   constant's, a loop's and a branch's type is what its uses say).
 
-  (emit-unit UNIT) the forms' code and the classes; arbace.kernel.cljemit-check judges it against c2j's emitter. It shares c2j's
-  builders of leaf code (numbers-fast's fast paths, the constants' pools, type names), not its walk of the analysis."
+  (emit-region NAME SOURCE REGION): a form's code, its classes and their pools; arbace.kernel.cljemit-check judges them against c2j's
+  emitter's. (install! SRCS): a run of arbace.c2j.main compiles those sources through the core. It shares c2j's builders of leaf
+  code (numbers-fast's fast paths, the constants' pools, type names), not its walk of the analysis."
   (:require [arbace.kernel :as k]
             [arbace.kernel.clojure :as clj]
             [arbace.c2j.emit :as e]
@@ -244,7 +245,7 @@
 
 (defn- shape-op [infn o]
   (let [o (if (#{'dc.prompt 'dc.wind} (:op o)) (as-try o) o)
-        in? (or infn (= 'obj.closure (:op o)))]
+        in? (or infn (#{'obj.closure 'obj.object 'unit.class} (:op o)))]
     (cond-> (assoc o :rs (mapv #(shape-region in? %) (:rs o)))
       (:fns o) (as-> o (let [fns (mapv #(shape-op infn %) (:fns o))] (assoc o :fns fns :rs (vec (mapcat :rs fns))))))))
 
@@ -372,6 +373,12 @@
                                                 (doseq [x rs] (blk-ops x r loop)))
                                    clj.proto (do (all "L") (put r "L") (blk-ops (first rs) nil nil))
                                    obj.closure (do (put r "L") (doseq [x rs] (doseq [v (:args x)] (put v "L")) (blk-ops x nil nil)))
+                                   (obj.object unit.class)
+                                   (do (when r (put r "L"))
+                                       (doseq [[x [_ desc]] (map vector rs (:methods a)) :let [[ps ret] (desc-parts desc)]]
+                                         (doseq [[v p] (map vector (rest (:args x)) ps)] (put v (rep p)))
+                                         (put (first (:args x)) "L")
+                                         (blk-ops x nil nil)))
                                    clj.letfn (do (run! walk (:pre a)) (doseq [c (:cells a)] (.put home c blk)) (run! walk (:fns o)))
                                    (do (all "L") (put r "L") (doseq [x rs] (blk-ops x nil nil))))))]
                     (doseq [v (:args region)] (.put home v blk))
@@ -671,7 +678,7 @@
                                              (and d (probe d) (contains? long-valued (second (split-member (:member (:a d))))) (some idx (:in d))))))
                                (if (= 'clj.proto (:op o)) (:in o) (rest (:in o)))))
                 (reset! passes true))
-              (when-not (#{'obj.closure 'clj.letfn} (:op o)) (run! w (:rs o)))))]
+              (when-not (#{'obj.closure 'obj.object 'unit.class 'clj.letfn} (:op o)) (run! w (:rs o)))))]
     (when (and (not rest?) (<= 1 n 4))
       (w region)
       (when (and (seq @used) @passes) (mapv #(contains? @used %) (range n))))))
@@ -774,23 +781,30 @@
           n))))
 
 
+(defn- captures
+  "What closure or object o captures: [[VALUE ENTRY] ...] in the order used, and its fields' symbols by value (a constant, and a
+  var's own value, is the class's own constant: no field)."
+  [ctx o nil-of]
+  (let [caps (vec (for [v (free-values (:rs o))]
+                    [v (or (.get ^HashMap (:env ctx) v) (when (nil-of v) {:form nil}) (refuse :scope "a captured value outside its scope: " v))]))
+        fields (vec (remove (fn [[_ x]] (contains? x :const)) caps))]
+    [caps fields (into {} (map-indexed (fn [i [v]] [v (symbol (str "c" i "_" (subs (str v) 1)))]) fields))]))
+
+(defn- inner-entries [caps fsym]
+  (for [[v x] caps]
+    [v (if (contains? x :const) x (merge {:form (list (symbol (str ".-" (fsym v))) 'this)} (select-keys x [:cell :once-cell])))]))
+
 (defn- fn-body
   "Closure o's code object, (new CLASS captured...), its class emitted the first time; nil-of, the letfn cells not yet set."
   [ctx o nil-of]
   (let [known (.get ^HashMap (:named ctx) (:id o))
         cname (class-name-of ctx o)
-        vs (free-values (:rs o))
-        ;; a constant, and a var's own value, is the class's own constant; the rest its fields
-        entry (fn [v] (let [x (.get ^HashMap (:env ctx) v)] (or x (when (nil-of v) {:form nil}) (refuse :scope "a captured value outside its scope: " v))))
-        caps (vec (for [v vs] [v (entry v)]))
-        fields (vec (for [[v x] caps :when (not (contains? x :const))] [v x]))
-        fsym (into {} (map-indexed (fn [i [v]] [v (symbol (str "c" i "_" (subs (str v) 1)))]) fields))
+        [caps fields fsym] (captures ctx o nil-of)
         ty (fn [v x] (if (:cell x) "L" ((:types ctx) v)))]
     (when-not known
       (let [pool (@#'e/pool ctx (top-of cname))
             ctx' (assoc ctx :cls pool)
-            inner (for [[v x] caps]
-                    [v (if (contains? x :const) x (merge {:form (list (symbol (str ".-" (fsym v))) 'this)} (select-keys x [:cell :once-cell])))])
+            inner (inner-entries caps fsym)
             clauses (:clauses (:a o))
             ctor (list* 'constructor (with-meta (into ['this] (for [[v x] fields] (tag (symbol (str "c__" (fsym v))) (ty v x)))) {:public true})
                         '(super.)
@@ -809,6 +823,86 @@
                                            [ctor] (map line ms)
                                            [(list 'field (with-meta 'fn-class {:public true :static true :tag 'java.lang.Class}))]))})))
     {:name cname :form (list* 'new (symbol cname) (for [[_ x] fields] (entry-form ctx x))) :fields (into {} (for [[v] fields] [v (fsym v)]))}))
+
+(defn- obj-methods
+  "The methods of a reify or deftype o (its :methods [NAME DESCRIPTOR LINE] and regions), its receiver this, caps its captures'
+  entries, c2j's shape: (method NAME [this PARAM ...] BODY), typed as the descriptor says."
+  [ctx o this caps]
+  (vec (for [[[nm desc line] region] (map vector (:methods (:a o)) (:rs o))
+             :let [[ps ret] (desc-parts desc) [self & args] (:args region) syms (mapv #(nsym (:names region) %) args) env (HashMap.)
+                   ty (fn [t] (let [c (desc-class t)] (if (.isArray c) (e/destub (.getName c)) (e/type-sym c))))]]
+         (do (doseq [[v x] caps] (.put env v x))
+             (.put env self {:form this :cls (:class (:a o))})
+             (doseq [[v s] (map vector args syms)] (.put env v {:form s}))
+             (with-meta (list 'method (with-meta (symbol nm) {:public true})
+                              (with-meta (into [this] (map (fn [s t] (with-meta s {:tag (ty t)})) syms ps)) {:tag (ty ret)})
+                              (region-form (assoc ctx :env env) region))
+               {:c2j/line line})))))
+
+(defn- obj-instance
+  "A reify's new object, its class emitted the first time (c2j's emit-fn-class! of one): its metadata nil, its captures."
+  [ctx o]
+  (let [known (.get ^HashMap (:named ctx) (:id o)) cname (class-name-of ctx o) meta? (:meta (:a o))
+        [caps fields fsym] (captures ctx o #{}) ty (fn [v] ((:types ctx) v)) deep @#'e/deep
+        pm (with-meta 'meta__ {:tag 'arbace.lang.IPersistentMap}) c (fn [v] (symbol (str "c__" (fsym v))))]
+    (when-not known
+      (let [ctx' (assoc ctx :cls (@#'e/pool ctx (top-of cname)))
+            ms (obj-methods ctx' o 'this (inner-entries caps fsym))]
+        (swap! (:classes ctx) assoc cname
+               {:name cname :kind :reify :super 'java.lang.Object :source (:source ctx) :line (:line (:a o))
+                :interfaces (mapv #(symbol (e/destub %)) (:interfaces (:a o)))
+                :members (deep (concat (for [[v] fields] (list 'field (tag (fsym v) (ty v))))
+                                       [(list* 'constructor (with-meta (into (if meta? ['this pm] ['this]) (for [[v] fields] (tag (c v) (ty v)))) {:public true})
+                                               '(super.)
+                                               (concat (when meta? ['(set! (.-__meta this) meta__)])
+                                                       (for [[v] fields] (list 'set! (list (symbol (str ".-" (fsym v))) 'this) (c v)))))]
+                                       ms
+                                       (when meta?
+                                         [(list 'field (with-meta '__meta {:tag 'arbace.lang.IPersistentMap}))
+                                          (list 'method (with-meta 'meta {:public true}) (with-meta '[this] {:tag 'arbace.lang.IPersistentMap}) '(.-__meta this))
+                                          (list 'method (with-meta 'withMeta {:public true})
+                                                (with-meta ['this (with-meta 'm {:tag 'arbace.lang.IPersistentMap})] {:tag 'arbace.lang.IObj})
+                                                (list* 'new (symbol cname) 'm (for [[v] fields] (list (symbol (str ".-" (fsym v))) 'this))))])))})))
+    (list* 'new (symbol cname) (concat (when meta? [nil]) (for [[_ x] fields] (entry-form ctx x))))))
+
+(defn- emit-class
+  "A deftype's class (c2j's emit-deftype-class!): its fields, constructors, getBasis, a record's create, its methods, the namespace
+  it loads (:load-ns)."
+  [ctx {:keys [a] :as o}]
+  (let [cname (:class a) fields (:fields a) n (count fields) basis (read-string (:basis a)) nh (count basis) drops (:drops a 0)
+        this (if (some #(= "this" (first %)) fields) 'this__ 'this) cls (@#'e/pool ctx cname) ctx' (assoc ctx :cls cls)
+        ty (fn [d] (e/type-sym (desc-class d))) fs (mapv (fn [[f d]] (with-meta (symbol f) {:tag (ty d)})) fields)
+        mods {"volatile" {:volatile true} "mutable" {} "final" {:public true :final true}}
+        alt (fn [k & nils] (list 'constructor (with-meta (into [this] (take k fs)) {:public true}) (list* 'this. (concat (take k fs) nils))))
+        zero '(unchecked-int 0)]
+    (when (seq (free-values (:rs o))) (refuse :scope "a deftype's method uses a value from around it"))
+    (swap! (:classes ctx) assoc cname ::pending)
+    (let [members
+          (concat (for [[[f d m] s] (map vector fields fs)] (list 'field (vary-meta s merge (mods m))))
+                  [(list* 'constructor (with-meta (into [this] fs) {:public true}) '(super.)
+                          (for [s fs] (list 'set! (list (symbol (str ".-" s)) this) s)))]
+                  (when (pos? drops) [(alt (- n drops) nil nil zero zero) (alt (- n 2) zero zero)])
+                  [(list 'method (with-meta 'getBasis {:public true :static true}) (with-meta [] {:tag 'arbace.lang.IPersistentVector}) (e/emit-value ctx' basis))]
+                  (when (> n nh)
+                    (let [m 'm__
+                          steps (vec (for [i (range nh) :let [[f d] (fields i) c (desc-class d)]]
+                                       [(symbol (str "v__" i))
+                                        (let [v (list '.valAt m (list (with-meta 'arbace.lang.Keyword/intern (tagm '[java.lang.String])) (name (basis i))) nil)]
+                                          (if (.isPrimitive c) (list (symbol (str "." (.getName c) "Value")) (list 'cast (symbol (namespace (box-sym d))) v)) v))
+                                        (list (with-meta 'arbace.lang.Keyword/intern (tagm '[java.lang.String])) (name (basis i)))]))]
+                      [(list 'method (with-meta 'create {:public true :static true}) (with-meta [(with-meta m {:tag 'arbace.lang.IPersistentMap})] {:tag (symbol cname)})
+                             (list 'let [(with-meta m {:mutable true}) m]
+                                   (list* 'let (vec (mapcat (fn [[v x]] [v x]) steps))
+                                          (concat (for [[_ _ k] steps] (list 'set! m (list '.without m k)))
+                                                  [(list* 'new (symbol cname) (concat (map first steps) [nil (list 'arbace.lang.RT/seqOrElse m) zero zero]))]))))]))
+                  (obj-methods ctx' o this [])
+                  (when-let [nm (:load-ns a)]
+                    [(list 'static-initializer
+                           (list '.invoke (list 'cast 'arbace.lang.IFn (list '.getRawRoot '(arbace.lang.RT/var "arbace.core" "require")))
+                                 (list 'arbace.lang.Symbol/create nm)))]))]
+      (swap! (:classes ctx) assoc cname
+             {:name cname :kind :deftype :super 'java.lang.Object :source (:source ctx) :line (:line a)
+              :interfaces (mapv #(symbol (e/destub %)) (:interfaces a)) :members (@#'e/deep members)}))))
 
 (defn- fn-wrap
   "The fn of code object body, of class cname (c2j's fn-wrap: a Compiler$AOTFn or AOTRestFn, its class made on the first use)."
@@ -976,6 +1070,8 @@
                 (push ctx st o (concat (list 'try body) cs (when finally [(list 'finally (region-form ctx (peek rs)))])) (or t "L") true))
       clj.case (emit-case ctx st o)
       clj.letfn (emit-letfn ctx st o)
+      obj.object (push ctx st o (obj-instance ctx o) "L" true)
+      unit.class (emit-class ctx o)
       obj.closure (let [b (fn-body ctx o #{})] (push ctx st o (fn-wrap ctx (:name b) (variadic-of o) (:form b)) "L" true))
       ;; a ^:once fn's cell (CR9-74): the value itself where the fn is made, the fn's own field in it
       place.cell (if (:unassigned a)
@@ -1046,10 +1142,12 @@
   [orig srcs src-of tally]
   (fn [ctx k u]
     (let [src (src-of ctx) count! (fn [c] (swap! tally update-in [src c] (fnil inc 0)))]
-      (if-not (and (srcs src) (= 0 (first u)))
-        (do (when (srcs src) (count! "c2j: a fn's body unit")) (orig ctx k u))
-        (let [classes @(:classes ctx) proxies (atom #{})
-              code (try [(form-code (assoc ctx :unit-proxies proxies) src (nth u 5) (boolean (:unchecked-math ctx)))]
+      (if-not (srcs src)
+        (orig ctx k u)
+        (let [classes @(:classes ctx) proxies (atom #{}) x (nth u 5)
+              ;; a unit of kind 1 is (fn* [] FORM), any form but a def: its one method's body
+              x (if (= 1 (first u)) (:body (Compiler$AST/node (first (:methods (Compiler$AST/node x))))) x)
+              code (try [(form-code (assoc ctx :unit-proxies proxies) src x (boolean (:unchecked-math ctx)))]
                         (catch arbace.lang.ExceptionInfo x
                           (cond (:core/clojure (ex-data x)) (str "lower " (clj/refusal-class (.getMessage x)))
                                 (:core/cljemit (ex-data x)) (str "emit " (name (:core/cljemit (ex-data x))))
@@ -1057,7 +1155,17 @@
               code (if (and (vector? code) (seq @proxies)) "a proxy's class" code)]
           (if (string? code)
             (do (count! code) (reset! (:classes ctx) classes) (orig ctx k u))
-            (let [m (orig ctx k (assoc (vec u) 5 @nil-expr))]
+            (let [m (orig ctx k (assoc (vec u) 0 0 5 @nil-expr))]
               (count! :core)
               ;; (method unitK [] (do AT EVENT ... nil))
               (with-meta (apply list (concat (butlast m) [(concat (butlast (last m)) code)])) (meta m)))))))))
+
+(defn install!
+  "From here on arbace.c2j.main's runs in this process compile the sources srcs (their paths, as c2j names them) through the core;
+  the counts, an atom {SRC {CLASS N}}."
+  [srcs]
+  (let [tally (atom {}) cur (atom nil) orig @#'e/emit-source]
+    ;; the source of the unit being compiled: emit-source's argument, which its context does not keep
+    (alter-var-root #'e/emit-source (constantly (fn [c r f p src us] (reset! cur src) (orig c r f p src us))))
+    (alter-var-root #'e/unit-method through-core (set srcs) (fn [_] @cur) tally)
+    tally))

@@ -271,7 +271,7 @@
                 (refuse "lower: a fn adapted to a functional interface (FISupport) for " (.getName p)))
               (box l)))))
 
-(declare public?)
+(declare public? lower-object lower-class)
 
 (defn- cast-param?
   "Does compiled code cast an argument to parameter type p (c2j's unbox-arg: a public class but Object's)?"
@@ -649,6 +649,12 @@
   (let [tn (node (:target n)) val (:val n)
         final? (fn [^java.lang.reflect.Field f] (java.lang.reflect.Modifier/isFinal (.getModifiers f)))]
     (case (:op tn)
+      ;; a deftype's mutable field, in its methods
+      "local" (let [{:keys [v field desc prim]} (local-of env (:b tn))]
+                (when-not field (refuse "lower: set! of a local that is no field"))
+                (let [[vo vv vp] (if prim (typed-arg env val prim) (box (lower env val)))]
+                  (if (terminated? vv) [vo none nil]
+                    (tail (conj (vec vo) (mk-op [] 'obj.set [v vv] :attrs {:member field :desc desc})) (box [[] vv prim])))))
       "var" (let [[oc cv] (const (:var tn))]
               (then (box (lower env val))
                     (fn [v] (let [[o r] (op1 'obj.call [cv v] {:member "arbace.lang.Var/set" :desc "(Ljava/lang/Object;)Ljava/lang/Object;"
@@ -818,6 +824,8 @@
                         [(-> go (into no) (conj (mk-op [(fresh)] 'place.cell-set [(:v b) nv]))) gv nil])
                       ;; a letfn's local, a ^:once fn's closed-over value: its cell read (CR9-40)
                       (:cell b) (op1 'place.cell-get [(:v b)] {})
+                      ;; a deftype's field, read where it is used
+                      (:field b) (op1 'obj.get [(:v b)] {:member (:field b) :desc (:desc b)} (:prim b))
                       :else [[] (:v b) (:prim b)]))
       "do" (if (empty? (:exprs n)) (const nil) (seq-ops env (:exprs n)))
       "let" (lower-let env n)
@@ -845,11 +853,15 @@
                                  (fn [t] (op1 'obj.get [t] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))}
                                               (ret-prim (.getType f)))))))
       "new" (lower-new env n)
-      ;; locking's: the evaluator's own calls, as c2j makes them (CR9-77); its value nil
+      ;; locking's: the evaluator's own calls, as c2j makes them (CLJE-9, SPEC §33.7); its value nil
       ("monitor-enter" "monitor-exit")
       (then (box (lower env (:target n)))
             (fn [v] (static-call (str "arbace.lang.Compiler$Evaluator/" (if (= "monitor-enter" (:op n)) "monitorEnter" "monitorExit"))
                                  "(Ljava/lang/Object;)V" [v] Void/TYPE)))
+      ;; a reify, a deftype: under *facts* alone, until the evaluators make classes (CR9-49)
+      "new-instance" (cond (not *facts*) (refuse "lower: no lowering yet of new-instance")
+                           (:isDeftype n) (lower-class n)
+                           :else (lower-object env n))
       ;; the class imported into the namespace as it runs (ImportExpr)
       "import"
       (let [[o1 v] (op1 'obj.get [] {:member "arbace.lang.RT/CURRENT_NS" :desc "Larbace/lang/Var;" :static true})
@@ -1001,9 +1013,11 @@
   (let [id (Object.)]
     (reduce (fn [[ops e] lb]
               (let [b (get (:locals e) lb) bn (node lb)
-                    [ops b] (if (and b (:once-of b))
-                              (let [[o v] (op1 'place.cell-get [(:v b)] {})] [(into ops o) {:v v :prim nil}])
-                              [ops b])]
+                    [ops b] (cond
+                              (and b (:once-of b)) (let [[o v] (op1 'place.cell-get [(:v b)] {})] [(into ops o) {:v v :prim nil}])
+                              ;; a deftype's field, given as it is
+                              (:field b) (let [[o v] (op1 'obj.get [(:v b)] {:member (:field b) :desc (:desc b)})] [(into ops o) {:v v :prim (:prim b)}])
+                              :else [ops b])]
                 (cond
                   (nil? b) [ops e]
                   (and (:onceOnly n) (not (:cell b)) (not (:self b)) (nil? (:prim b)) (:canBeCleared bn) (not (:bindingPrim bn)))
@@ -1039,6 +1053,86 @@
                               self (assoc :self true)
                               (:onceOnly n) (assoc :once true)
                               (and *facts* (prim-sigs n)) (assoc :clojure.sigs (prim-sigs n)))))
+     r nil]))
+
+(defn- obj-ret
+  "Expression body as a reify's or a deftype's method returns it in class ret (c2j's ret-body): a primitive as it is or widened, a
+  box unboxed by its Number's value, a reference cast."
+  [env body ^Class ret]
+  (let [[ops v p :as l] (lower env body)
+        num (fn [l] (then l (fn [v] (let [[co cv] (op1 'obj.cast [v] {:class "java.lang.Number"})
+                                         [o r] (op1 'obj.call [cv] {:member (str "java.lang.Number/" (.getName ret) "Value") :desc (str "()" (desc-of ret))
+                                                                    :dispatch :virtual} ret)]
+                                     [(into co o) r ret]))))]
+    (cond
+      (terminated? v) l
+      (or (= ret Void/TYPE) (= ret Object)) (box l)
+      (and (.isPrimitive ret) p)
+      (cond (= p ret) l
+            (or (widened [p ret]) (and (= p Double/TYPE) (= ret Float/TYPE))) (conv l p ret)
+            (and (= p Long/TYPE) (= ret Integer/TYPE)) (then l (fn [v] (static-call "arbace.lang.RT/intCast" "(J)I" [v] ret)))
+            :else (refuse "lower: a return of " p " as " ret))
+      (#{Boolean/TYPE Character/TYPE} ret) (unbox-arg (box l) ret false)
+      (.isPrimitive ret) (num l)
+      (cast-param? ret) (then (box l) (fn [v] (op1 'obj.cast [v] {:class (.getName ret)})))
+      :else (box l))))
+
+(defn- obj-method
+  "A reify's or a deftype's method (its node) as [[NAME DESCRIPTOR LINE] REGION]: the region's arguments the receiver and the
+  parameters, of the descriptor's types; env-of, the environment of its body given the receiver's value."
+  [env-of mn]
+  (let [m (node mn) ps (vec (:argLocals m)) cs (mapv #(:c (node (:init (node %)))) ps) ^Class ret (:retClass m)
+        this-v (fresh) args (mapv #(named (fresh) %) ps)
+        self (first (for [lb (keys (:locals m)) :let [b (node lb)] :when (and (= 0 (:idx b)) (not (:isArg b)))] lb))
+        attempt (fn [looped]
+                  (let [rec (atom false) largs (when looped (mapv #(named (fresh) %) ps))
+                        env (cond-> (assoc (env-of this-v) :loop ps :method-recur rec) self (bind self {:v this-v :prim nil}))
+                        env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env (map vector ps (or largs args)))
+                        [bo bv] (obj-ret env (:body m) ret)]
+                    (cond
+                      (and @rec (not looped)) ::again
+                      looped (let [r (fresh)] [(mk-op [r] 'scf.loop args :regions [(region-of largs [bo bv] yield-op)]) (mk-op [] 'core.return [r])])
+                      :else (if (terminated? bv) bo (conj (vec bo) (mk-op [] 'core.return [bv]))))))
+        body (let [b (attempt false)] (if (= b ::again) (attempt true) b))]
+    [[(str (:name m)) (str "(" (apply str (map desc-of cs)) ")" (desc-of ret)) (or (:line m) 0)] (mk-region (into [this-v] args) body)]))
+
+(defn- interface-names [n] (mapv #(.getName ^Class %) (.getInterfaces ^Class (:compiledClass n))))
+
+(defn- lower-object
+  "A reify: obj.object, an object of a class made for it, a region a method; its captures what the regions use from around it, as a
+  closure's."
+  [env n]
+  (let [[co env] (once-cells env n) ms (mapv #(obj-method (constantly env) %) (:methods n)) r (fresh)]
+    [(conj (vec co) (mk-op [r] 'obj.object [] :regions (mapv second ms)
+                           :attrs (cond-> {:class (str (:name n)) :interfaces (interface-names n) :methods (mapv first ms) :line (or (:line n) 0)}
+                                    (:supportsMeta n) (assoc :meta true))))
+     r nil]))
+
+(defn- lower-class
+  "A deftype: unit.class, the class defined; its fields read by obj.get of the receiver where they are used; its value nil."
+  [n]
+  (let [cname (str (:name n)) fields (vec (keys (:closes n)))
+        ftype (fn [lb] (or (:bindingPrim (node lb)) Object))
+        env-of (fn [this-v]
+                 (reduce (fn [e lb] (let [^Class c (ftype lb)]
+                                      (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)})))
+                         {:locals {} :unchecked (boolean *unchecked-math*)} fields))
+        ms (mapv #(obj-method env-of %) (:methods n))
+        load-ns (when (get (:opts n) :load-ns)
+                  (let [tag (second (:src n))
+                        nm (if (and (symbol? tag) (namespace tag)) (namespace tag)
+                             (arbace.lang.Compiler/demunge (subs cname 0 (max 0 (.lastIndexOf ^String cname ".")))))]
+                    (when-not (#{"arbace.core" ""} nm) nm)))
+        [o r] (const nil)]
+    [(into [(mk-op [] 'unit.class [] :regions (mapv second ms)
+                   :attrs (cond-> {:class cname :interfaces (interface-names n) :methods (mapv first ms) :line (or (:line n) 0)
+                                   :fields (vec (for [lb fields :let [b (node lb) m (meta (:sym b))]]
+                                                  [(str (:name b)) (desc-of (ftype lb)) (cond (:volatile-mutable m) "volatile" (:unsynchronized-mutable m) "mutable" :else "final")]))
+                                   ;; the declared fields with their hints: getBasis's value
+                                   :basis (binding [*print-meta* true] (pr-str (:hintedFields n)))}
+                            (pos? (or (:altCtorDrops n) 0)) (assoc :drops (:altCtorDrops n))
+                            load-ns (assoc :load-ns load-ns)))]
+           o)
      r nil]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1206,27 +1300,36 @@
         ;; the load's binding of it does; the analysis's inline expansions and the lowering's casts take it
         um (volatile! false)]
     (binding [*n* (volatile! -1) *facts* (when *facts* (ns-file ns-sym))]
-      (let [lowered (binding [*ns* (the-ns ns-sym)]
-                      (keep-compiled-interfaces #(without-macro-specs (fn [] (with-arglists-as-loaded ns-sym fs (fn [] (vec (keep-indexed
-                             (fn [i f]
-                               (if (setup-form? f)
-                                 (do (when (and (= 'set! (first f)) (= '*unchecked-math* (second f)))
-                                       (vreset! um (eval (nth f 2 nil))))
-                                     nil)
-                                 (let [save @*n*]
-                                   (try (binding [*once* (and (seq? f) (= 'defonce (first f)))]
-                                        (when (and (seq? f) (class-defining-heads (first f)))
-                                          (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
-                                        [i (binding [*unchecked-math* @um]
-                                             (let [x (analyze ns-sym f) r (lower-form x (boolean @um))]
-                                               (when *on-form* (*on-form* i f x (boolean @um)))
-                                               r))])
-                                        (catch arbace.lang.ExceptionInfo e
-                                          (if (:core/clojure (ex-data e))
-                                            (do (vreset! *n* save)
-                                                [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
-                                            (throw e)))))))
-                             fs))))))))
+      (let [one (fn [i f um]
+                  (let [save @*n*]
+                    (try (binding [*once* (and (seq? f) (= 'defonce (first f)))]
+                         (when (and (not *facts*) (seq? f) (class-defining-heads (first f)))
+                           (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
+                         [i (binding [*unchecked-math* um]
+                              (let [x (analyze ns-sym f) r (lower-form x (boolean um))]
+                                (when *on-form* (*on-form* i f x (boolean um)))
+                                r))])
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:core/clojure (ex-data e))
+                             (do (vreset! *n* save)
+                                 [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
+                             (throw e))))))
+            ;; a form that defines a class (*facts*) after all the others: its analysis makes the class anew, and the others name
+            ;; the one the load made
+            all (fn []
+                  (mapv (fn [x] (if (fn? x) (x) x))
+                        (vec (keep-indexed
+                               (fn [i f]
+                                 (cond
+                                   ;; its code too for an emitter (*facts*): a build's
+                                   (setup-form? f) (let [r (when *facts* (one i f @um))]
+                                                     (when (and (= 'set! (first f)) (= '*unchecked-math* (second f))) (vreset! um (eval (nth f 2 nil))))
+                                                     r)
+                                   (and *facts* (seq? f) (class-defining-heads (first f))) (let [u @um] (fn [] (one i f u)))
+                                   :else (one i f @um)))
+                               fs))))
+            lowered (binding [*ns* (the-ns ns-sym)]
+                      (keep-compiled-interfaces #(without-macro-specs (fn [] (with-arglists-as-loaded ns-sym fs all)))))
             rs (vec (keep second lowered))
             refused (vec (keep #(nth % 2 nil) lowered))
             u (mk-op [] 'unit.clojure [] :regions rs
