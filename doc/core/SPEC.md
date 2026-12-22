@@ -14161,7 +14161,7 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
 | derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
-| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused; javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get` (untested: none of the 428) |
+| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | interp's FiAdapter: `obj.is`, the host's `adaptFn` for an IFn, else `obj.cast` (A10, CR9b-49, §24.21); javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get :dynamic`, then `core.call-indirect` for a call (A10's probe a10var, §24.21); a Clojure constant's `get-static` `core.const {:datum}` of its printed text (CR9b-50, §24.21) |
 
 The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
 the same control marks), `obj.monitor` (`#{:unwind}`, recursive), `unit.java`, and the attributes above in the docs of
@@ -14826,6 +14826,7 @@ namespaces):
   shape-dependent.
 - *Recommended: (b).* corejrt.ae is the reference evaluator on the tools' host, the twin the core's runtime; (a) costs a build
   and widens every evaluated program's limit for one test of the set.
+- *Ruled (b)* (the user, 2026-12-18 about 13:55 UTC, the queue's tasks/ANSWERS.md). Built in §24.20.
 
 ### 24.15 Review 776 of queue 738: the recursion cap, the read's key, the classes' evidence (branch cr9b-phase3-738-1218 from 97af08d26, this host: arm64, stage 0, light runs)
 
@@ -15745,6 +15746,148 @@ Not 823's (after the tag): a proxy of Object implementing an interface that decl
 - 801's `.tmp/801/probe0.ae` on it: M3's row equal on the runtime side;
 - `bin/core-kernel corejrt-build`, then `bin/core-kernel clojure-sample arbace.pprint arbace.core.server` with the twin;
 - §24.16's and §24.17's lists.
+
+### 24.20 The twin's Java-call counter (CR9b-44 (b), branch core-twin-depth-1222 from 685f11276; this host: arm64, no build)
+
+**The rule.** go/arbace/corejrt/java.ae's `jfn.invoke`, the one way into a Java region on the twin (a method's region through
+`jentry`, a closure's clause through `jlam`), is a Java call of its thread. The thread's state is a `jthread` (an `int32` depth)
+held in a jrt `ThreadLocal` of the twin's own (`javaThreads`: jrt's Thread keeps the value in its own map, read by the thread
+itself only). The seed's jrt, which the twin links (corejrt-build), has no field to spare on its Thread, so a field there would
+wait for a re-seed. A call at depth `d` (the calls running on the thread) with `d >= javaDepthCap` raises StackOverflowError
+before its frame is made; otherwise the depth goes up by one and a deferred `leave` gives it back on every exit: a return, a
+throw (a Java exception is a Go panic), a refusal. Interp throws when a frame's depth `d + 1 > Rt/MAX_DEPTH`
+(arbace/lang/Compiler.ae, `Thr.acquire` and Frame's constructor); `javaDepthCap` is `maxJavaDepth`, 10000, the same bound:
+the outermost call is 1, as interp's main frame is, so Deep2's `probe` stops at 9998 when this counter is what answers. A
+thread's depth starts at 0, as interp's `Thr` does. corejrt.ae is unchanged: its depth stays the evaluator's (CR9b-44 (b)).
+
+**What answers first on stage 0's twin (read, not run: the twin is the main host's to build).** Between two Java calls the twin
+still passes through two other counters, so today its own counter should not be the first to throw:
+- arbace.kernel.java's world call (`world-call`'s fn) calls interp's `Meth.invoke`, which makes the frame at `Thr.depth + 1`
+  and raises `Thr.depth` while the body runs (the seed's lang/Compiler.go: `Compiler_CF_Meth.Invoke_O_O1__O`, Frame's
+  constructor `if depth > 10000`). So interp's own counter counts each Java call of the core, on corejrt.ae and on the twin, at
+  the same depth as this one. Review 776's "`Meth.invoke` from outside does no depth check" does not hold at 685f11276 nor in
+  the seed;
+- that fn and load-entries!' `(fn [& xs] ...)` (the Meth's body, a `CF$VarInvoke`) are evaluated Clojure on stage 0, two
+  `EvalState.depth` steps a Java call (corejrt.ae's other five, the steps and regions, are Go on the twin). The evaluator's
+  `Evaluator/MAX_DEPTH` (10000) is then reached near Java depth (10000 − c) / 2, about 5000, before either 10000 counter.
+So the twin's deep recursion today is most likely an evaluator StackOverflowError near 5000 Java calls, not a fatal Go stack
+overflow. The twin's counter is its own bound for when those hops leave the path (CR9b-1 (b)'s classes made by the evaluator,
+arbace.kernel.java compiled into an executable), and the control below shows it answering.
+
+**DECISION CR9b-48: how the twin's counter is shown to answer, while two other counters answer first.**
+- (a) **A control, `ARBACE_CORE_CONTROL=java-depth`:** the twin's cap 100 instead of 10000, read once when the package starts
+  (`javaDepthCap`, set from `depthCap` at the package's initialization; no data race with threads that run Java). One twin build
+  serves the rule and its control.
+- (b) A source mutant (maxJavaDepth 100), a second corejrt-build each time it is checked.
+- (c) No control: the counter is checked when the hops leave the path.
+- *Recommended: (a)*, built.
+
+**The probe.** test/core/kernel/java_probes/p776/DeepAgain (its forms written by hand in the shape read gives Deep2's): `probe`
+recurses to its StackOverflowError three times on one thread, each caught in `depthOf`, one call below main, and main prints
+the three depths. Every call that threw must give its depth back, or the second `depthOf` starts deeper than the first. At
+interp on stage 0 (08:02:43–08:06:15 UTC, status 0): "first 9997 second 9997 third 9997", DeepAgain.out; at `core` on stage 0
+(corejrt.ae, 08:06:15–08:07:55 UTC, status 0): "first 1424 second 1424 third 1424", DeepAgain.core.out (Deep2's 1425 less the one
+call of `depthOf`: the evaluator's depth, given back each time).
+
+**Checked here:** the forms printed by `bin/repr-go print --layout lines --no-line-directives go/arbace/corejrt.ae` (the
+command corejrt-build runs), and the printed package parsed by the pinned toolchain's gofmt (`gofmt -e -l`: no syntax error).
+Not type-checked: the package's imports are the seed's jrt and lang, whose compile is the main host's (more than 8 GiB). The
+calls it makes were read in the seed's printed jrt instead: `ThreadLocal_New() *ThreadLocal`, `Get__O() any`,
+`Set_O__V(any)`, `StackOverflowError_New() *StackOverflowError`.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; the command of §24.12's probes, `p=$PWD/test/core/kernel/java_probes`,
+`ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae --core
+$PWD --load files $p p776.NAME`):
+1. DeepAgain, Deep2 and Deep3 under `ARBACE_CORE_CONTROL=java-depth` (the twin's counter at 100): "first 97 second 97 third
+   97"; "main max 98 null" and "thread max 98"; "expr max 98" and "locals max 98". Under the same control with
+   `ARBACE_CORE_TWIN=off` (corejrt.ae; the control is the twin's): the `.core.out` files.
+2. Deep2, Deep3, DeepShape and DeepAgain with no control: interp's `.out` (9998, 9998, "0 a Java call", 9997 three times)
+   is what the ruling aims at; by the reading above the twin gives an evaluator overflow near 5000 instead (DeepShape: "2 a
+   Java call" in both shapes), every line still a caught StackOverflowError and no fatal Go error. Each output recorded as
+   NAME.twin.out beside the others.
+3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
+   its frames (CR9b-47: the twin keeps the seed's frames) fail it.
+
+### 24.21 The lowering's last refusals (A10: `fi-adapter`, `var-deref`, `var-invoke`; branch core-lower-last-1222 from 7b02b0896; this host: arm64, stage 0, no build)
+
+No test of java-check's 3360 reaches these kinds (§24.13's census), so each was asked first whether any source reaches it.
+
+**Who makes them (arbace/classes/analyze.ae).** Java text never does: repr/java's read writes Java's operators, calls,
+lambdas and literals, never a Clojure function's call, a Clojure fn or a keyword. Arbace's own Java forms do, since a
+Java form's body is Clojure too (§5.13 of doc/classes/SPEC.md):
+- `:var-invoke`: a call whose head resolves to a Clojure var with no `:inline` for its arity (`clj-call-node`, `var-invoke-node`),
+  as `(str "a" x)` in a method's body; past 20 arguments the same call is a `:var-deref` called through IFn (`analyze-fn-call`);
+- `:var-deref`: a symbol resolving to a var used as a value (`analyze-symbol`), as `+` in `(reduce + xs)` or a dynamic var;
+- `:fi-adapter`: an argument converted as Clojure converts it (`clj-arg-convert`, a method chosen by `clj-select`: `:clojure`
+  bodies only, the methods of the class a Clojure `fn` inside a method's body becomes, `classes/lower.ae`'s `:clojure-fn`), a
+  reference not convertible to a `@FunctionalInterface` parameter other than Callable, Runnable and Comparator
+  (`clj-fi-method`): Clojure's `FISupport.maybeEmitFIAdapter`.
+- A fourth refusal of the same family met on the way: a Clojure constant (a keyword, a quoted datum, a regex: `clj-constant`,
+  a `get-static` of the class's `const__N` read at class initialization) was refused at `get-static` ("a Clojure constant").
+
+**What was built.**
+- `var-deref` and `var-invoke` were lowered already (`unit.global-get :dynamic`, then `core.call-indirect`), as interp's
+  CF$VarDeref and CF$VarInvoke run them (`Var.deref` at each run: a thread binding seen, a root changed later seen). Their
+  "no var for" refusal is unreachable: `clj-var-field` records every var constant as `{:kind :var}`, which `clj-const-value`
+  answers with `RT/var`, a Var always (interned). It stays as a guard; no test pins it (it would need a forged node).
+- `fi-adapter` (**CR9b-49 (a)**): interp's CF$FiAdapter in managed and control operations: `obj.is {:class C}` passes an
+  object of the interface as it is; else `obj.is {:class "arbace.lang.IFn"}` adapts an IFn by the host's adapter,
+  `obj.get` of `Compiler$CF$Rt/HOST` then `obj.call :virtual Compiler$CF$Host/adaptFn (Class, Object)` with `core.const
+  {:class C}` (on stage 0 GoHost's, `Reflector.boxArg`: the interface's FnInvokers adapter or jrt's `AdaptFn`); else
+  `obj.cast {:class C}` (nil passes, another object a ClassCastException through the host's `checkCast`). No new operation,
+  no dialect bump.
+- A Clojure constant (**CR9b-50 (a)**): `core.const {:datum TEXT}`, TEXT its printed text (`*print-meta*`), read once at load
+  as interp's `konst` holds the value it read; a value whose text does not read back to the same text (`*read-eval*` off)
+  is refused as before.
+- Controls (arbace/kernel/java.ae's list): `fi-adapter` (an IFn cast, never adapted), `var-deref-root` and `var-invoke-root`
+  (the root, not the thread binding), `clj-const-string` (the constant's text as a String).
+
+**The probes** (CR9b-34 (a): run by hand; forms written by hand, the package's comment giving what each line checks):
+test/core/kernel/java_probes/a10var (VarCall: calls, 21 arguments, `+` as a value, a dynamic var and a dynamic var's fn under
+`binding`, `alter-var-root` between two calls, a keyword, a quoted symbol and list, a regex) and a10fi (FiFn: in a Clojure
+fn's body, Function, Supplier, Predicate with a truthy result and BiFunction adapted; a Function, nil and a String passed,
+each the value of `identity`'s call so that the analyzer sees an Object). NAME.out is interp's output; the core's equals
+it. An object both an IFn and of the interface is not made: a Java form's class extending `arbace.lang.AFn` does not load
+on stage 0's interp ("duplicate class definition: arbace.lang.IFn"), so CF$FiAdapter's order (the interface first) is
+built as read, not checked.
+
+**The proof** (stage 0, `ulimit -v 8388608`, 2026-12-22; the command of §24.12 with this host's executable, `ROOT` the
+probes' directory, which loads every probe package):
+
+| run | UTC | status | result |
+|---|---|---|---|
+| interp VarCall, FiFn | 08:44:10–08:44:13 | 0, 0 | VarCall.out (10 lines), FiFn.out (7 lines) |
+| core VarCall, FiFn | 08:44:13–08:44:18 | 0, 0 | equal to interp's; census of the probes' packages: `:fi-adapter` 8, `:var-deref` 3, `:var-invoke` 34, nothing refused |
+| base (7b02b0896's java.ae), each package alone | 08:44:18–08:44:20 | 125, 125 | VarCall `core-refused: get-static (a Clojure constant const__11)`, FiFn `core-refused: fi-adapter` |
+| control `var-deref-root` | 08:44:20–08:44:22 | 0 | "hello thread" for "bound thread" |
+| control `var-invoke-root` | 08:44:22–08:44:25 | 0 | "root op 2" for "bound op 2" |
+| control `clj-const-string` | 08:44:25–08:44:27 | 1 | the "const" line lost: ClassCastException, a String for a Pattern |
+| control `fi-adapter` | 08:44:27–08:44:30 | 1 | no line: ClassCastException, the fn for a Function |
+| core p725's Dflt beside them | 08:44:30–08:44:32 | 0 | equal to Dflt.out |
+
+c2j's compile check over arbace.kernel.java (`bin/arbace-go --host-compile-check`, HEAVY_MEM_GIB=24, under heavy-lock,
+08:44:42–08:57:24 UTC with the lock's queue): "aot: 47 sources compiled, 6388 classes; 0 failed", status 0. No java-check
+row reaches the changed lowering (none of the 3360 has these kinds), so no row was run. The text forms are operations the
+dialects had (no core-read-test owed, test/core/dialects.edn unchanged).
+
+**DECISION CR9b-49: how the core adapts a Clojure fn to a functional interface.**
+- (a) **The host's adapter, interp's route** (built): `obj.is`, `adaptFn` of `Rt/HOST`, `obj.cast`, the same adapter object
+  interp makes.
+- (b) An `obj.closure {:iface}` whose clause calls FnInvokers' invoker on the captured fn (j2g's `fi-adapter-val`, the JVM's
+  LambdaMetafactory site), a lambda class made at lowering for each site.
+- (c) A new operation (`obj.adapt {:iface}`), a dialect bump.
+- *Recommended: (a)*: interp is the oracle and no operation is added; (b) when the core no longer leans on interp's host.
+
+**DECISION CR9b-50: a Clojure constant in a Java form's body.**
+- (a) **`core.const {:datum}` of its printed text** (built), refused when the text does not read back to itself.
+- (b) Kept refused (Java text never makes one).
+- *Recommended: (a)*: the constant is a value the core's `core.const` already reads, and the probe's Clojure needs it.
+
+**The main host's runs** (after `bin/core-kernel corejrt-build`; `p=$PWD/test/core/kernel/java_probes`): `for m in a10var.VarCall
+a10fi.FiFn; do ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true .tmp/core-corejrt/corejrtrun test/java/run.ae
+--core $PWD --load files $p $m; done`: each status 0, its output its `.out`; the twin's steps used are ones it had
+(`stGlobalGet`'s `dyn`, `stCall`, java.ae's `obj.is`, `obj.get`, `obj.call`, `obj.cast`, `core.const`). Every earlier probe's
+run now loads a10var and a10fi too (the probes' directory is one root).
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
