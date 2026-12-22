@@ -870,3 +870,11 @@ LOW, all fixed with mutants; the launcher now records each source's time and ino
 recommended, not ruled. The rest of the build-hash line (DH1, DH2, DH4) stays off main until the user rules on its proofs. Owed: the gate's j2g build twice
 with the store on, bin/j2g-edge verify (3 new class references), a --program run, arm64. With it, a cure of the gate's cache table: three of the core's directories had
 no row since today's landings, so caches-table would have failed.
+
+## 2026-12-22 14:13 UTC: py-own-f-1222 lands
+
+py-own-f-1222 (90246614a; doc/core/SPEC.md §31.9), written on the Mac: the fixes of the review of Python's own steps on the evaluator (the core's
+Python calls pyi's exported steps instead of spelling out copies of them). A module's lazy import read as a value; the value of a StopIteration raised by hand; a generator closed when a loop over it is left by break or return; an uncaught SystemExit's
+status read from its `code`, as CPython 3.14's _Py_HandleSystemExit does (0 and 7 on both probes at the pin). The non-author review found no wrong output and two observations, both
+cured. The merge keeps mc-python-1222's names for the exports both branches made. On the merged tree python-run-sample is ok, its control finding each of the 39 operations left to pyi when the own
+steps are off. Owed: `bin/pyi runtime vet`, the gate's python steps, python --run over the corpus, go-build at the final head.
