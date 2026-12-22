@@ -14,7 +14,7 @@
 
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--andor-hold] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy]
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
@@ -48,7 +48,9 @@
                           --bits-unsigned extracts every bit-field unsigned, a signed one too (a control: the judge must
                           reject); --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a
                           control: the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e
-                          to the function's first label (a control: the judge must reject); --x87-trunc rounds the long double
+                          to the function's first label (a control: the judge must reject); --andor-hold keeps an scf.and's or
+                          scf.or's left temporary held across its right side, the allocator off (mlir-native-1222, a control: a
+                          function whose right side is a call of a long double is refused on amd64); --x87-trunc rounds the long double
                           routines' results toward zero (queue 737: crt rounds to nearest even; a control: the judge must
                           reject); --wide-nocarry adds and subtracts the limbs of a value of more than 128 bits without their
                           carries (queue 737, a control: the judge must reject); --x87-any-mode leaves out the long double
@@ -256,6 +258,9 @@
 (def ^:dynamic *bits-sign* true) ; a signed bit-field's signed extraction (false: emit --bits-unsigned, a control: every field unsigned)
 (def ^:dynamic *vla-sp* true) ; a VLA's or alloca's new stack pointer stored (false: emit --no-vla-sp, a control)
 (def ^:dynamic *igoto-cmp* true) ; goto *e's comparisons (false: emit --igoto-first, a control: every goto *e to the first label)
+(def ^:dynamic *andor-free* true) ; scf.and's and scf.or's left temporary free in the right side's region, the allocator off, as an
+                                  ; executable's (false: emit --andor-hold, a control of mlir-native-1222: held across it, as before, a
+                                  ; deep right side refused; an executable's still free)
 (def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 (def ^:dynamic *slow* nil) ; the operation's slow exit's label (an atom, made on first use)
 (def ^:dynamic *ffree* nil)   ; the free float temporaries (an atom)
@@ -1198,19 +1203,23 @@
           (test! (value-region! opname (rs 0)))
           (if (= opname 'scf.and) (do (put! 1) (b! end) (deflabel! no) (put! 0)) (do (put! 0) (b! end) (deflabel! yes) (put! 1)))
           (deflabel! end))
-                       (let [yes (label!) no (label!) end (label!) r (alloc!)]
+                       (let [yes (label!) no (label!) end (label!) r (alloc!) free (or *exe* *andor-free*)]
                          (slot-ld! r (slot-of (first args)))
                          (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
                          ;; (an executable's region has every temporary: a call in it has no step to fall back on)
-                         (when *exe* (release! r))
+                         ;; (the allocator off, mlir-native-1222, SPEC §35.11: nor the loader's, where amd64's call of a long double
+                         ;; argument takes all six, musl's isnan of a float or a double, whose macro's long double arm is a call;
+                         ;; emit --andor-hold keeps r held across the region as before, an executable's aside: a control, such a
+                         ;; function refused.) r is dead in the region, whose value is its yield's slot (value-region! spills)
+                         (when free (release! r))
                          (let [y (value-region! opname (rs 0))]
-                           (when *exe* (swap! *free* (fn [l] (apply list (remove #{r} l))))) ; r itself again
+                           (when free (swap! *free* (fn [l] (apply list (remove #{r} l))))) ; r itself again
                            (slot-ld! r y)
-                           (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes)))
-                         (if (= opname 'scf.and) (b! yes) (b! no))
-                         (deflabel! yes) (mov-imm! r 1) (slot-st! r (slot-of res)) (b! end)
-                         (deflabel! no) (mov-imm! r 0) (slot-st! r (slot-of res))
-                         (deflabel! end) (release! r)))
+                           (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
+                           (if (= opname 'scf.and) (b! yes) (b! no))
+                           (deflabel! yes) (mov-imm! r 1) (slot-st! r (slot-of res)) (b! end)
+                           (deflabel! no) (mov-imm! r 0) (slot-st! r (slot-of res))
+                           (deflabel! end) (release! r))))
       scf.elvis (let [other (label!) end (label!) [r :as c] (val-reg! (cond-place (first args)))]
                   (cbz! r other) (slot-st! r (slot-of res)) (b! end)
                   (deflabel! other) (done-reg! c)
@@ -2013,7 +2022,7 @@
 ;; default's image in silence
 (def ^:private switch-flags
   #{"--cold-near" "--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
-    "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--x87-trunc"
+    "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--andor-hold" "--x87-trunc"
     "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact"})
 (def ^:private control-flags {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store})
 (def ^:private abi-flags
@@ -2082,6 +2091,7 @@
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
+                              *andor-free* (not (some #{"--andor-hold"} more))
                               *wcarry* (not (some #{"--wide-nocarry"} more)) *sj-entry* (not (some #{"--sj-after"} more))
                               *wdiv-sign* (not (some #{"--wdiv-nosign"} more))
                               *x87-mode* (not (some #{"--x87-any-mode"} more)) *x87-inexact* (not (some #{"--x87-no-inexact"} more))
