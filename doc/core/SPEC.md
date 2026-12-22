@@ -15940,9 +15940,9 @@ supertypes, layout, defaults, statics' first values, constructors, methods, the 
 and serialization see it. The first difference is named with both values; a class of interp's is printed by name. All classes
 are compared again at the end, after the later forms' publishing.
 
-On stage 0, over the probes' packages and the 8 jls programs, in 19 s: 158 classes, no difference (annotation 1, anonymous 7,
-Clojure fn 8, enum 5, enum constant's body 4, interface 18, lambda 37, serializable lambda 4, local 2, member 27, method
-reference 7, record 8, top-level 30), none interp's.
+On stage 0, over the probes' packages and the 8 jls programs, p748 with them: 163 classes, no difference (annotation 1, anonymous 7,
+Clojure fn 8, enum 5, enum constant's body 4, interface 19, lambda 37, serializable lambda 5, local 2, member 29, method
+reference 7, record 8, top-level 31), none interp's.
 
 **Its bounds.** It compares what interp gives, so a fault both share is not seen. An enum constructor's parameter types are
 not compared (interp sets them with the body, stubbed here); the lowering's check covers them. Nor are annotations' element
@@ -16008,7 +16008,7 @@ compilation name each other before any is defined, and a mixed set would need ea
 
 **The main host's runs:**
 1. `bin/core-kernel corejrt-build` (the twin's LoadJava gives `:classes` and `:lambdas`: go/arbace/corejrt/java.ae; read
-   only, not compiled here), then `ARBACE_HOST_EXE=$PWD/.tmp/core-corejrt/corejrtrun bin/core-kernel java-klass units`: two rows ok.
+   only, not compiled here), then `ARBACE_HOST_EXE=$PWD/.tmp/core-corejrt/corejrtrun bin/core-kernel java-klass units`: three rows ok.
 2. The 428 at `core` with the own classes: the verdicts of test/java/check-core.edn; a census with no `[:klass ...]` key.
 3. `bin/core-kernel java-klass judge` and `controls` on the gate's executable, whose host has `permits`: no difference (t03218's
    Shape is sealed), its last line without "permits not compared", and `ok klass:permits`.
