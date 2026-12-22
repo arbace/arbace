@@ -1,5 +1,6 @@
 // The pointer parameters of arbace.kernel.cfacts/pointer-params (doc/core/SPEC.md §15.7.1), read by test/core/cfacts.ae as a whole
 // program. After each function's mark the answer for each: FUNCTION.PARAMETER SHAPE [null] [len PARAMETER[=]] [borrow CAUSE], or - CAUSE [DETAIL].
+#include <stdarg.h>
 #include <stddef.h>
 struct pair { int a; int b; int row[4]; };
 struct node { struct node *next; int v; };
@@ -65,6 +66,25 @@ int abs(int *p) { return *p; }                                                //
 static int pointed(int *p) { return *p; }                                     //: pointed.p - address-taken
 static int many(int *p, ...) { return *p; }                                   //: many.p - variadic
 static void undo(int *p) { *p = 0; }                                          //: undo.p - call-unseen
+// the attribute or the symbol's name stands on another declaration than the definition: before it, after it, in a block, on a type's name
+int soft_before(int *p) __attribute__((weak));
+int soft_before(int *p) { return *p; }                                        //: soft_before.p - symbol-attribute
+int soft_after(int *p) { return *p; }                                         //: soft_after.p - symbol-attribute
+int soft_after(int *p) __attribute__((weak));
+int soft_block(int *p) { return *p; }                                         //: soft_block.p - symbol-attribute
+static int in_block(void) { extern int soft_block(int *p) __attribute__((weak)); int v = 1; return soft_block(&v); }
+typedef int taker(int *);
+extern taker soft_type __attribute__((weak));
+int soft_type(int *p) { return *p; }                                          //: soft_type.p - symbol-attribute
+int renamed(int *p) __asm__("another_name");
+int renamed(int *p) { return *p; }                                            //: renamed.p - symbol-attribute
+int by_symbol(int *p) { return *p; }                                          //: by_symbol.p - call-unseen
+int other_name(void *p) __asm__("by_symbol");
+int hard_before(int *p) __attribute__((noinline));
+int hard_before(int *p) { return *p; }                                        //: hard_before.p ref
+// a consumer the analysis does not follow
+static int next_int(va_list *l) { return va_arg(*l, int); }                    //: next_int.l - other
+static int first_int(int n, ...) { va_list l; va_start(l, n); int r = next_int(&l); va_end(l); return r; }
 static int in_asm(int *p) { return *p; }                                      //: in_asm.p - call-unseen
 __asm__(".globl in_asm_user\nin_asm_user: jmp in_asm\n");
 // a call in a sizeof's type stands where the unit shows no call operation: an unseen call site
@@ -108,7 +128,8 @@ int main(int argc, char **argv) {                                               
   x += bisect(a, q.row, 4, 2);
   fill(a, 3u); x += third(a) + nth(a, 1) + text("ab") + sum_of(a, 4) + grown(a, 4) + called(&x);
   u += *back(&u) + walk(&n) + cast(&u) + (int)number(&u) + local(&u) + less(b, b + 1) + (int)apart(b, b + 1) + own(&u) + pick(&u, 0);
-  u += out_of(&u) + tailed(&t) + alive(&u) + blind(&u) + down(&u) + abs(&u) + fp(&u) + many(&u, 1) + in_asm(&u) + asks(&u) + asks_cast(&u);
+  u += out_of(&u) + tailed(&t) + alive(&u) + blind(&u) + down(&u) + abs(&u) + fp(&u) + many(&u, 1) + first_int(1, 2) + in_asm(&u);
+  u += soft_before(&u) + soft_after(&u) + in_block() + soft_type(&u) + renamed(&u) + by_symbol(&u) + other_name(&u) + hard_before(&x) + asks(&u) + asks_cast(&u);
   u += from_heap(kept) + from_open(elsewhere, 1) + from_row(m[1], 1) + from_end(b + u, 0) + from_mid(a + 2) + behind(b + 2, -1) + ahead(a + 2, 1u);
   u += before(b + 1) + from_tight(&k.i); on_fixed((int *)&fixed);
   copy(&x, &x); swap(&q.a, &q.b);
