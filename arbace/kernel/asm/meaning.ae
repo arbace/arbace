@@ -351,7 +351,8 @@
        (sort-by key (:rows t)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the statements run on numbers: what §44.1 says of them, apart from any lowering. No atomic access, and memory a map of whole words
+;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (no reservation), and
+;; memory a map of whole words
 
 (def ^:private two128 (.shiftLeft BigInteger/ONE 128))
 (defn- unsigned "A 64-bit number's bits, not negative." ^BigInteger [v] (.mod (biginteger v) (.shiftLeft BigInteger/ONE 64)))
@@ -376,6 +377,9 @@
               st (range (quot (long (first (types t))) 8))))
     (assoc-in st [:mem p] (norm t v))))
 
+(defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
+  (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
+
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. A cell with no
   defined value is :undefined; a trap leaves :trap, a transfer :goes."
@@ -394,6 +398,7 @@
                        lo (.longValue (biginteger (ev st a)))
                        hi (.longValue (.shiftRight (biginteger (ev st a)) 64))
                        ld (fetch st a (ev st b))
+                       atomic-load (fetch st a (ev st c))
                        (if (= 128 (first (types a)))
                          (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
@@ -405,7 +410,7 @@
                        let (let [[w x t _ p n m] (when (seq? b) b)]
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
-                                     (assoc-in (store st t (ev st p) (if (= x 'xchg) (ev st n) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
+                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n)) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
                                cas (let [[_ t _ p e n] b old (fetch st t (ev st p))]
                                      (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (assoc-in st [:tmp (second a)] (ev st b))))
@@ -413,6 +418,7 @@
                                  v (.or (.andNot old m) (.and (.shiftLeft (unsigned (ev st d)) (int b)) m))]
                              (assoc st a (if (instance? Long (get st a)) (.longValue v) v)))
                        st (store st a (ev st b) (ev st c))
+                       atomic-store (store st a (ev st c) (ev st d))
                        undef (reduce #(assoc %1 %2 :undefined) st (rest s))
                        when (if (zero? (long (ev st a))) st (reduce step st (nnext s)))
                        while (loop [st st] (if (zero? (long (ev st a))) st (recur (reduce step st (nnext s)))))
