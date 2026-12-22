@@ -19816,8 +19816,7 @@ control.ae case fails (the key the hand list's).
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces and the review's fixture, 2000 top-level forms, 1999 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
-namespace through j2g and Go (§33.6).
+namespaces and the review's fixture, 2008 top-level forms, each equal (§33.5). In a build: §33.9 on.
 
 ### 33.1 What the core already decided, and what an emitter still decides
 
@@ -19856,7 +19855,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:loc`, a block argument's `name-loc` | the line; the local's name |
 | `:clojure.sigs` | a fn's primitive signatures, a descriptor a clause |
 | `:clojure.at` (the unit's) | each form's line and column |
-| `:clojure.case` | the conversion that begins a `case`'s test |
+| `:clojure.case` | the conversion that begins a `case`'s test, and each arm's own check of the key |
 | `:clojure.const` | a constant the lowering builds by operations: made once |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
@@ -19938,6 +19937,7 @@ About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a con
 | monitors, import, reflective members, reify, deftype | 1907 | 1906 | 1 | 0 |
 | setup forms | 1991 | 1990 | 1 | 0 |
 | the judge in a build's context, its holes closed (§33.4); the emitter fixed; cr9.protoarg's 9 forms | 2000 | 1999 | 1 | 0 |
+| with the calls linked and unboxed (§33.9), the judge told of levels and methods apart; eight forms more of cr9.sample | 2008 | 2008 | 0 | 0 |
 
 The controls make a unit wrong between the lowering and the emitter; each must be found, with the difference recorded for it:
 
@@ -19963,22 +19963,23 @@ And pairs of codes whose meaning differs, given to the judge alone:
 | `mutable-read` | a mutable local read before its `set!`, and after | `get \| set` |
 | `long-of-double` | `(long 1.5)`, and `1.5` | `static java.lang.Long/toString: conv \| lit` |
 | `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
+| `captured-or-own` | a fn's captured first parameter of the fn around it, and its own | `new: param \| param` |
+| `another-methods-cast` | a method's third value and its second, the method before it casting its second | `new: v \| v` |
 
 ### 33.6 Into a build
 
-`(arbace.kernel.cljemit/install! SRCS)` puts the emitter in c2j's own run: for the sources named, `unit-method`'s code comes from
-the core, one unit at a time; what c2j adds to a unit (its line, its namespace's events), its classes' printing, pools and link plan
-stay c2j's. A unit the core refuses is c2j's whole, and counted by its class: never silently. Calls of vars are link sites as c2j's
-are (F5), though not all: with arbace.walk, zip, string and set from the core, a run links 16502 calls where c2j's own links 16729.
-A primitive fn's direct call (F6) is not made. Neither changes what the code does, and the judge, run without links, sees neither.
+The emitter runs in c2j's own run: for the sources named, a unit's code comes from the core, one unit at a time; what c2j adds to a
+unit (its line, its namespace's events), its classes' printing, pools and link plan stay c2j's. A unit the core refuses is c2j's
+whole, and counted by its class: never silently. (As first built, by wrapping `unit-method`, without F6 and with fewer link sites
+than c2j's own; §33.9 replaces that.)
 
 - `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. The census's 33 namespaces of `arbace/`, arbace.core
   among them: 61 sources compiled, 4756 classes, 0 failed; of the 33 sources' 2162 units 2161 from the core, one c2j's, the `ns`
   form that opens arbace/core.ae (`lower constant`, as it is analyzed when arbace.core itself loads; in the census, analyzed after,
   it is equal). The files arbace.core loads (core_print.ae, ...) are sources of their own and stay c2j's there.
 - `clojure-emit --program DIR TEST NS`: a program for `bin/arbace-go --build-program DIR`: the namespace's source as
-  `core-emit.NAME`, compiled through the core, and its upstream test file run by `-main`. Its compiling step was run on stage 0
-  for arbace.walk (15 of 15 units from the core, 0 failed); j2g, Go and the tests' run were not (by day; owed).
+  `core-emit.NAME` and its upstream test file run by `-main`; it prints the command, with `ARBACE_C2J_CORE` naming that one source.
+  Built by night (owed).
 
 ### 33.7 Decisions the emitter adds (CLJE-1 to CLJE-9), not ruled: what is built carries the recommended option
 
@@ -20032,15 +20033,71 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
-With dh1-1220's and dh2-1222's c2j (units kept by their keys) the emitter needs one more step, not built: that c2j writes a unit's
-lines, and the `:line` of its constants, relative to the unit's first line, and adds it back when it assembles the source; this
-emitter writes them absolute. A trial merge with dh2-1222 (6d7a6e962), in scratch: with the judge's `:line` values and Integer
-constants masked, arbace.math, arbace.core.reducers and arbace.core all equal (47, 32, 997); unmasked, 45 of arbace.math's 47 differ.
-Whichever merges second: the emitted code and constants made relative (its `map-lines`, `entry-map-lines`) in `through-core`, and the
-judge comparing under the base.
-
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
-tests (§33.6); arbace.pprint's census after the next seed; F6's direct calls; the two operations in the evaluators (CLJE-2).
+tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
+
+### 33.9 A unit's code from the core in c2j's run (clj-links-1222)
+
+`arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
+the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
+
+- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
+  gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
+  (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
+- **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
+  is called as any value, as c2j calls it. A run with arbace.walk, zip, string and set from the core and c2j's own run link the
+  same (2026-12-22): 34 sources, 2773 units, none left to c2j, 18515 sites, each of the same caller, var, number of arguments,
+  primitive signature or worker's mask. Before, a core-made fn was in no table by its FnExpr, so no call of it from elsewhere was
+  linked (F3 of the review).
+- **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
+  every line the source's, and a unit is emitted at each run.
+- **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
+  print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
+  whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
+  leave; the `ns` form that opens arbace/core.ae.
+
+The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
+the conversion of each site. Three controls more here (`line-as-number`, a def's line kept relative, comes with the store):
+
+| control | the unit made wrong | found as |
+|---|---|---|
+| `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
+
+`operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
+
+### 33.10 The switch
+
+`ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
+their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+units are read, so none of its own is compiled in; not there, the run fails and says so.
+
+- The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
+  (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+  on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
+
+### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
+
+**DECISION CLJE-10: the seam.** (a) **A hook of c2j's own `unit-method`, asked a source at a time**: one place that writes a unit's line,
+base, events and temporaries. (b) c2j's vars wrapped from outside, as first built: c2j untouched, and every change of it to follow.
+*Recommended: (a).*
+
+**DECISION CLJE-11: how the emitter knows an object.** (a) **A table beside the unit, by the lowering's names, in a build only**;
+(b) identities written in the unit: they mean nothing to another reader; (c) by value: two equal constants become one, and a fn's
+class is found by no caller. *Recommended: (a).*
+
+**DECISION CLJE-12** is the units' store's (clj-build-1222).
+
+**DECISION CLJE-13: a unit left to c2j.** (a) **Fails the run unless listed by source, name and the refusal's class**; (b) a number that
+may not grow: one unit gained hides another lost. *Recommended: (a).*
+
+**DECISION CLJE-14: the switch.** (a) **An environment variable, off by default, by source**, as `ARBACE_C2J_UNITS`; (b) on once the
+census holds. *Recommended: (a)* until a whole tree built from the core has passed the suites by night.
+
+**DECISION CLJE-15: a primitive local a `case` gives.** (a) **The arms lowered as its class**, as `if` and `let` pass it; (b) boxed, then
+unboxed by the local: what was refused. *Recommended: (a).*
 
 ## 34. The passes over the flat dialect
 
