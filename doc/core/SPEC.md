@@ -26567,6 +26567,7 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 - `hand.ae`: the design's method; its unit is `hand.core`, byte for byte;
 - `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
   missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
+- `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason;
 - repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
 
 `bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes.
