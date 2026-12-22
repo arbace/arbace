@@ -824,3 +824,19 @@ macro's parenthesised value marked with a function, which the .ae text cannot ho
 the recorded lists, 0 regressions; on the merged tree pp-check --essential rc 0, target verify 37 files, the three fixtures 0 failing. Left open: `omp::` under
 -fopenmp, `__has_feature` at other standards. Owed: `bin/cppi lower-essential` at the final head. The three failures of the enum-header fixture on
 main are not this branch's (872 with 855); their cure is enum-header-1222.
+
+## 2026-12-22 13:46 UTC: wasm-flat2-1222 lands
+
+wasm-flat2-1222 (1af730cd9; doc/core/SPEC.md §22.13, §22.14): Wasm natively, the second step. A memory that grows stays native without a step an access;
+tail calls (return_call, return_call_indirect, return_call_ref) run natively in a bounded stack; memory64's addresses are checked in 64 bits. The non-author
+review found that memory safety holds (no access outside a memory in any probe) and six findings: three MEDIUM (a chain of tail calls whose frames grew; an
+imported function's type taken by its index in the wrong module; a module's own type against another's), three LOW, all fixed, with rows and mutants; fixing the
+second had first left the host's functions without a signature, seen by a row and cured. The whole controls run: 115 verdicts equal on the evaluator and on
+native amd64, every function native, 19 mutants found. CR11-W34 to CR11-W37 are built as recommended, not ruled. Owed: the 64-script corpus once at the final head, arm64
+on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm-flat3-1222).
+
+## 2026-12-22 13:55 UTC: bin/pyi run on main cured
+
+mc-python-1222 (5e6e15c54) added the variable AotNoSelf to go/arbace/py without its place in the package's :init-order, so goi's checker refused the package and
+every `bin/pyi run` over the checkout's forms failed on main from 12:57 UTC; the Go builds don't read that list. Found on cr8-py-1222 by its author's new fixture and on the
+Mac by reading. 256469098 of that branch taken onto main (cherry-pick); a program over the checkout's forms runs to its end again.
