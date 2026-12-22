@@ -5960,13 +5960,13 @@ validate-opts refuses), so nothing the probes start needs stopping.
 
 | namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests | loop probes | controls found |
 |---|---|---|---|---|---|---|---|---|
-| arbace.pprint (seven loaded files) | 283, 6 (import: definterface PrettyFlush; new-instance: 5 deftypes) | 235, 2 | 274 | 107,512 (75,821 + 31,691 of the extra ones and the test files' calls; 76 grid lists left out, CR9-51; 44,512 recorded calls left out, CR9-56) | 107,512 | 57 tests, 470 pass (record 58, 474 less ns-macro-test, left out: class rename-columns), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.pprint (seven loaded files) | 283, 6 (import: definterface PrettyFlush; new-instance: 5 deftypes) | 235, 2 | 274 | 107,512 (75,821 + 31,691 of the extra ones and the test files' calls; 76 grid lists left out, CR9-51; 44,512 recorded calls left out, CR9-56) | 107,512 | 57 tests, 470 pass (record 58, 474 less ns-macro-test, left out: class rename-columns), the same; since queue 823 58, 474, nothing left out (§24.18) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.java.shell | 12, 0 | 11, 0 | 11 | 2,025 (2,025 + 0 + 0) | 2,025 | upstream's java_shell.clj is not in the suite's record | 7 of 7, live-frame found | 3 of 3 |
 | arbace.java.process | 10, 3 (new-instance) | 9, 0 | 9 | 523 (520 + 3 + 0) | 523 | not run: upstream's java_process.clj starts processes | 7 of 7, live-frame found | 3 of 3 |
 | arbace.java.browse | 7, 0 | 7, 1 | 7 | 7 (7 + 0 + 0) | 7 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 | arbace.java.javadoc | 10, 0 | 10, 3 | 10 | 797 (790 + 7 + 0) | 797 | upstream's java_javadoc.clj is not in the suite's record | 7 of 7, live-frame found | 3 of 3 |
 | arbace.main | 36, 2 (reflective-field) | 35, 0 | 35 | 3,912 (3,886 + 26 + test files' calls) | 3,912 | 4 tests, 13 pass (record 4, 13, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
-| arbace.core.server | 20, 1 (monitor-enter) | 20, 0 | 20 | 2,732 (2,700 + 32 + test files' calls; 1,090 grid lists left out, CR9-51) | 2,732 | 1 test, 12 pass (record 2, 13 less test-parse-props, left out: class process-state), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.core.server | 20, 1 (monitor-enter) | 20, 0 | 20 | 2,732 (2,700 + 32 + test files' calls; 1,090 grid lists left out, CR9-51) | 2,732 | 1 test, 12 pass (record 2, 13 less test-parse-props, left out: class process-state), the same; since queue 823 2, 13, nothing left out (§24.18) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.spec.alpha | 129, 12 (new-instance: its reifies) | 122, 8 | 133 | 46,403 (45,964 + 439 + 0) | 46,403 | no test file in clojure/clojure (spec's are spec.alpha's own repository's) | 7 of 7, live-frame found (5 of 7 differ) | 3 of 3 |
 | arbace.core.specs.alpha | 83, 0 | 2, 0 | 2 | 62 (62 + 0 + 0) | 62 | no test file | 7 of 7, live-frame found | 3 of 3 |
 | arbace.spec.test.alpha | 47, 2 (monitor-enter) | 45, 0 | 45 | 10,316 (10,316 + 0 + 0) | 10,316 | no test file | 7 of 7, live-frame found | 3 of 3 |
@@ -8414,6 +8414,163 @@ speed only (L1's note).
 - the java-speed records' typed calls (the cost above, on the real jrt);
 - `(.count ^Counted x)` on a REPL deftype, a reify and a record, 765's tip against 801c (CR9-81);
 - 801's `cr801.probe` on the built executable.
+
+### 24.18 The proxy's slot in addInterfaceMethod, and the two tests left out by class (queue 823; branch cr9-gaps-823-1219 from e85d50955; this host: arm64, light runs)
+
+Three gaps left after 801 and 739, each with a control that fails before its fix and passes after, and a mutant of the fix
+caught (UTC, 2026-12-19; stage 0 of the pinned seed, pinned go1.27.1, GOMAXPROCS=4, GOMEMLIMIT=6GiB, ulimit -v 8 GiB, 4 GiB
+for test-parse-props; scratch `.tmp/823`).
+
+**1. addInterfaceMethod's invoker and a proxy's slot (801's "known and left"; arbace/j2g dyn.ae, lang).** A proxy's method
+whose key is a slot of lang's (`count()I`, Counted's) has its fn in the slot alone: `setMethod` returns before `ByKey` and
+`Methods` for a proxy. 801 found no caller reaching the interface's invoker on such a proxy; there is one:
+`(definterface Cn (^int count []))` and `(proxy [Object Cn] [] (count [] 3))`. No class declares count, so the route
+(`dynReceiver`, the twins' `dynMethod`, corejrt.ae's `dyn-method`) keeps Cn's own member, and every caller (the
+interpreter's hinted call, Method.invoke, the Reflector) reaches `addInterfaceMethod`'s invoker, which missed `ByKey` and threw
+AbstractMethodError. Java calls the proxy's count: 3.
+- The fix: on a proxy whose `ByKey` lacks the key, the invoker calls the slot's fn, as the slot's Go method does; when the
+  slot is unset or its fn answers `dynSuper` (the proxy's map has no fn for a superclass's method), the superclass's member
+  of the name and parameters (`dynReceiverMethod` up the superclasses), as Java's proxy runs super's; else
+  AbstractMethodError as before. It is lang's code, not jrt's: no jrt change.
+- The case on stage 0 (`.tmp/823/probe.ae`, its source `.tmp/823/src/cr823/probe.ae`, 801's probe0 made for it): the
+  hinted and the unhinted calls throw AbstractMethodError "... the resolved method 'abstract int count()' of interface
+  cr823.probe.Cn" on the runtime, Method.invoke an InvocationTargetException; the core (corejrt.ae, through Method.invoke)
+  the same for the hinted call and Method.invoke; the unhinted call is refused by the lowering (reflective-field). A reify of Cn (the
+  control) gives 4 on both. Stage 0's lang is the seed's, so these rows stay unequal on this host until a re-seed: the
+  fix's proof here is the mini module.
+- The mini module (`.tmp/823/mini`): the tree's `arbace.j2g.dyn` forms printed by repr/go (`native-forms` and
+  `core-forms`: setMethod, addInterfaceMethod, defineClass, dynCall, dynReceiverMethod, ...) over a small stand-in jrt,
+  with TamaGo's go. `TestAddInterfaceMethodProxySlot` (the proxy of Object, a slot; a reify the control) and
+  `TestAddInterfaceMethodProxySuper` (a slot fn answering `dynSuper` reaches the superclass's count, 9; no fn and no
+  superclass member: AbstractMethodError) fail on e85d50955's dyn.ae (AbstractMethodError, both) and pass on the fix. Two
+  mutants: the `dynSuper` test removed fails the super test (the marker converted as a result); the proxy branch off fails
+  both.
+
+**After the review (823-review: ready with fixes; M1, L1, L4 here, L2 and L3 under 3).** The fix above (CR9-84 (a)) is
+replaced by CR9-84 (b), main's word, which also covers dyncf.ae's invoker:
+- **M1, dyncf.ae's interface invoker on a proxy** (an interface of Java forms, defclass at the REPL; it predates 823). On
+  `(proxy [Object JD] [] (count [] 3))`, JD's count a default method of body 42, the invoker answered **42**, silently: the
+  proxy's fn was in the slot alone, `ByKey` missed, and the invoker fell back to the interface's default. Java and Clojure
+  give 3 (a proxy overrides every interface method, defaults included); an abstract count threw AbstractMethodError.
+  Stage 0 shows it on the runtime (the seed's lang, `.tmp/823/probe.ae`'s M1 rows): JD's count by the hinted call,
+  Method.invoke and the Reflector all 42; JA's (abstract) AbstractMethodError, an InvocationTargetException by
+  Method.invoke. (The core's side of those rows fails a cast to JD: the unit refuses the defclass (import), and the core
+  meets another JD; not followed here, the runtime's side is the case.)
+- **The fix (CR9-84 (b))**, in lang only (arbace/j2g dyn.ae and dyncf.ae; no jrt change):
+  - `setMethod` puts a proxy's method fn in `ByKey` before the slot's early return (the slot and the member table as
+    before), so every interface invoker made at run time finds it under one rule;
+  - addInterfaceMethod's invoker calls the fn by key; dyncf's calls it before the interface's default;
+  - the proxy's fn reads the proxy's map at the call (`proxy-method-fn`): a mapped fn's result; an interface's method with
+    no mapping throws UnsupportedOperationException from the fn itself, as in Clojure, before any AbstractMethodError (the
+    base threw AbstractMethodError there; the review's L4); a superclass's method with no mapping answers `dynSuper`, and
+    then the superclass's member runs (`dynSuperMember`: the nearest superclass's instance member of the name and
+    parameters, **public or protected**, the review's L1: Clojure's generated method calls super's, a protected one too),
+    else (dyncf) the interface's default, else AbstractMethodError.
+- **ByKey's other readers**, each checked: Dyn's `Clone__O` now answers a proxy's mapped clone (Java's proxy overrides it;
+  before, CloneNotSupportedException), and an unmapped one (its fn answers `dynSuper`) CloneNotSupportedException as before;
+  `methodImpl` (both variants) answers nil for a proxy, unchanged; `dynDefaultMethod` reads the default method's declaring
+  interface's table, never a proxy class's; dyncf's `setMethod` writes `ByKey` for interpreted classes only.
+- **The mini module** (`.tmp/823/mini`, `print2.sh` and `gotest2.sh`: dyn's forms and dyncf's interface `setMethod` printed
+  from the tree, or from another dyn.ae and dyncf.ae loaded over it): 15 tests, the author's 2, the review's 8 (its
+  protected case made a check), the review's 2 Cf tests, `TestCfProxySuper` (a proxy of SJ, count 9, implementing JS whose
+  default is 42, no mapping: 9) and the two `Clone__O` tests. The fix: all 15 pass. e85d50955: 12 fail. cedb4d0f1: 5 fail
+  (the 2 Cf, CfProxySuper, CloneProxyMapped, SuperProtected). Mutants: `setMethod`'s by-key store back after the early
+  return, 12 fail; `dynSuperMember` public only, SuperProtected fails; dyncf's `dynSuper` case off, CfProxySuper fails.
+
+**DECISION CR9-84: where a proxy's slot fn is found for an interface's member.** Pending the user's word (decision 53).
+- (a) In each interface invoker, on a proxy whose `ByKey` lacks the key: the slot's fn, then the superclass's member (823's
+  first commit). It needs the same branch in dyncf.ae's invoker, a second copy of the rule.
+- (b) **`setMethod` keeps a proxy's slot fn in `ByKey` too** (built): one rule for both invokers, and any later reader of
+  `ByKey`; its other readers checked above; the `dynSuper` case is still each invoker's.
+- (c) Nothing in lang: corejrt.ae carries the rule in Clojure (the proxy's fn map by name, as CR9-80 carries jrt's), so the
+  core equals Java on stage 0; the interpreter and the twin still fail until lang changes.
+- *Recommended: (b).*
+
+**2. ns-macro-test (class rename-columns, 739): the cause is the harness's.** clojure.pprint is a character longer than
+arbace.pprint, and test_pretty.clj's expected layouts align continuation lines under `[clojure.pprint :only [`. Renamed,
+blocks 3 and 4 of ns-macro-test expect `pprint pprint-logical-block` at column 31 (and `pprint-logical-block
+set-pprint-dispatch` likewise), where pprint, on c2j's vars, the core's and the runtime's alike, prints them at column 30:
+2 of the 4 assertions fail. The suite fixes this renaming artifact in bin/clojure-tests (its sed `/\[arbace\.pprint
+:only/,/]/ s/^ \(  *[a-z]\)/\1/` on test_pretty.clj), which is why the record (test/arbace-go-results.edn, 58 tests, 474
+pass) holds; clojure-check's `renamed` applied the rename alone.
+- The fix: `renamed` applies `suite-fixups` by the pin's `:path` (`*upstream*`): `pprint-columns`, the sed line for line
+  (sed's range included: the end's regex tried from the line after the start's). pprint-test.pin leaves nothing out.
+- Controls: the check's text of test_pretty.clj equals the suite's (repr/clojure's rename, then the sed) byte for byte,
+  15,981 characters, and the rename alone does not (`.tmp/823/fixcheck.ae`); ns-macro-test's blocks on the runtime's pprint
+  pass 2 of 4 on the rename alone and 4 of 4 on the check's text (`.tmp/823/nsm2.ae`). The mutant, the range never ending,
+  differs from the suite's text (15,977 characters) and passes 3 of 4.
+- What moved: `clojure-sample --no-twin arbace.pprint` (14:05:37-14:10:32): 274 targets, 110,004 probes equal (107,512 at
+  739; ns-macro-test's calls added, 49,573 writer calls left out by CR9-56); the test files on the core's vars 58 tests, 474
+  pass, on c2j's the same, each verdict the same; the record {:test 58 :pass 474} matched in full, nothing left out. The
+  control pprint-map's prefix moves 4 tests (ns-macro-test among them).
+
+**DECISION CR9-82: the suite's renaming artifacts in the check.**
+- (a) **The check applies bin/clojure-tests' fixes after the rename, by the upstream path** (built): the check's text is
+  the suite's, so each test is judged by the verdict its record has.
+- (b) The fix moved into arbace.repr.clojure.rename as a rule, shared by both: one place, but the suite's renamer changes,
+  and the suite's records are the main host's to rerun.
+- (c) Keep ns-macro-test classed :rename-columns.
+- *Recommended: (a), and (b) when the suite's renamer is next changed.*
+
+**3. test-parse-props (class process-state, 739): bounded as the test intends.** Its thread (`create-random-thread`) sets
+system properties under random int keys until interrupted, and the test reads them with parse-props while it runs: the
+test's point is parse-props on properties another thread changes. On stage 0 the thread adds 138,631 properties in 100 ms
+and 475,661 in 250 ms (`.tmp/823/rate.ae`), and parse-props reads them all (System/getProperties' copy, then
+stringPropertyNames' set): upstream's test alone ran out of memory at the 4 GiB cap in 5.3 s, 2.27 GB resident, in
+`Properties.Impl_EnumerateStringProperties_Map__V` (`.tmp/823/runs/props-upstream.log`). The properties it leaves are the
+process's own, so each side and each control would have seen the others'.
+- The fix: clojure-check's `test-bounds` redefines `create-random-thread` while the test runs to the same thread over 1024
+  keys (`(.nextInt random 1024)`); `with-bounds` then interrupts and joins it and restores the process's properties through
+  System's setters (on this runtime System/getProperties is a copy, Java's is the table). server-test.pin leaves nothing out.
+- Controls: alone (`.tmp/823/pp-props.ae`, ulimit -v 4 GiB): passes, 1 of 1, in 1.7 s, 855 MB resident, 38 properties
+  before and after. The mutant without the restore leaves 1,062 (exit 1); upstream's thread (the bound's mutant) runs out of
+  memory, as above.
+- What moved: `clojure-sample --no-twin arbace.core.server` under ulimit -v 4 GiB and ARBACE_MEM_GIB=4 (14:11:41-14:11:54,
+  1.04 GB resident): 20 targets, 2,733 probes equal; 2 tests, 13 pass on both sides, each verdict the same; the record {:test
+  2 :pass 13} matched in full, nothing left out.
+
+The whole check at the tip (`clojure-sample --no-twin`, the 34 namespaces but arbace.core.server, run alone above under
+the 4 GiB cap; 14:12:33-14:22:22): 34 judges, 0 failed; 140 controls found, none missed.
+
+**After the review, L2 and L3.**
+- L2: `with-bounds` refuses the test by name when a bounded thread is alive after its interrupt and a 10 s join, and does
+  not go on to the restore. The control: a mutant thread deaf to interrupts (it runs 15 s) is refused, "with-bounds:
+  clojure.test-clojure.server/test-parse-props: 1 bounded thread(s) alive 10 s after the interrupt and join" (12.0 s, exit
+  1); the bound itself passes, 38 properties before and after (2.0 s, 903 MB resident).
+- L3: `renamed` is memoized on the path and its upstream path (`renamed*`). The control (`.tmp/823/memo.ae`): renamed
+  outside `check`'s binding, then inside, gives the fixup's text inside (15,986 then 15,981 characters); on cedb4d0f1's
+  harness the first call's text stays (15,986 both).
+- `clojure-sample --no-twin arbace.core.server` again under the 4 GiB cap (14:44:47-14:44:59, 1.05 GB resident): 2 tests,
+  13 pass on both sides, the record matched, 0 failed.
+- The whole check again at the fixes' tip (the 34 namespaces but arbace.core.server, 14:45:03-14:56:57): 34 judges, 0
+  failed; 140 controls found; arbace.pprint 58 tests, 474 pass on both sides.
+
+**DECISION CR9-83: test-parse-props.**
+- (a) **Bound the thread's keys** (1024) and restore the process's properties after the test (built): the writer still
+  changes the table the whole time parse-props reads it.
+- (b) Bound the thread's writes by count (it stops after N): the table changes only at first.
+- (c) Keep the class :process-state, with the measurement above.
+- *Recommended: (a).*
+
+Not 823's (after the tag): a proxy of Object implementing an interface that declares `clone()` (823-review, "Not 823's").
+
+**Owed by 801, done here.**
+- A reflective `Counted.count` (hinted, and by Method.invoke) on a deftype (5), a reify (6) and a proxy (7), on the runtime
+  and on the core: equal, all six rows (`.tmp/823/probe.ae`). On stage 0 these are the seed's jrt: the route's cost
+  (CR9-81) is the built executable's.
+- pprint on a real proxy: the whole of arbace.pprint's check above runs pprint's pretty writer, a proxy of Writer made at
+  run time, on corejrt.ae with 801's `dyn-method` (its PrettyFlush casts): equal. On the twin it is the main host's.
+
+**The main host's runs** (lang changes; no jrt change):
+- the build and its checks: `bin/arbace-go --gate-build`, `bin/arbace-go --gate`, `bin/generated-check`, the suite on the
+  build (suite-go), `bin/java-check` and `bin/java-check --judge`;
+- `.tmp/823/probe.ae` (k2-r9; the queue's data/823 with its run.sh) on the built executable (`ARBACE_HOST_EXE` the build):
+  item 1's hinted and Method.invoke rows equal. Its unhinted row stays NOT EQUAL on any executable: the lowering refuses
+  `call-unhinted` (reflective-field), so the core never runs it. The M1 rows' runtime side gives 3 by the hinted call,
+  Method.invoke and the Reflector, for JD (a default) and JA (abstract);
+- 801's `.tmp/801/probe0.ae` on it: M3's row equal on the runtime side;
+- `bin/core-kernel corejrt-build`, then `bin/core-kernel clojure-sample arbace.pprint arbace.core.server` with the twin;
+- §24.16's and §24.17's lists.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 

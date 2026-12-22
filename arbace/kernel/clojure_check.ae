@@ -233,11 +233,47 @@
   [^String s]
   (or (some-> (re-find #"\(ns\s+([^\s()\^{}]+)" s) second symbol) (refuse "a test file with no ns form")))
 
-(def ^:private renamed
+(defn- pprint-columns
+  "bin/clojure-tests' fix of a renaming artifact in test_pretty.clj, its sed
+  '/\\[arbace\\.pprint :only/,/]/ s/^ \\(  *[a-z]\\)/\\1/' line for line: clojure.pprint is one character longer than
+  arbace.pprint, and the expected layouts align continuation lines under \"[clojure.pprint :only (\", so from a line naming
+  [arbace.pprint :only to the next line after it holding a ], a line of two or more spaces then a lowercase letter loses
+  one space (queue 823, CR9-82)."
+  [^String s]
+  (let [start (re-pattern "\\[arbace\\.pprint :only")
+        sub (re-pattern "^ (  *[a-z])")]
+    (loop [ls (seq (.split s "\n" -1)) in? false acc []]
+      (if-let [^String l (first ls)]
+        (let [opens (and (not in?) (some? (re-find start l)))
+              l2 (if (or in? opens) (.replaceFirst (.matcher ^java.util.regex.Pattern sub l) "$1") l)
+              ;; sed's range: the end's regex tried from the line after the start's on
+              in2 (cond opens true (and in? (.contains l "]")) false :else in?)]
+          (recur (next ls) in2 (conj acc l2)))
+        (str/join "\n" acc)))))
+
+(def suite-fixups
+  "bin/clojure-tests' fixes of renaming artifacts in the renamed suite, by the upstream path a pin's :path names; applied after
+  the rename, so a test file's text is the suite's, byte for byte (queue 823, CR9-82)."
+  {"test/clojure/test_clojure/pprint/test_pretty.clj" pprint-columns})
+
+(def ^:dynamic *upstream*
+  "A test file's upstream path, its pin's :path, by the test file's path (check binds it): the key of suite-fixups."
+  {})
+
+(def ^:private renamed*
+  "renamed's text of test file test, its upstream path up: memoized by both (queue 823's review, L3)."
+  (memoize (fn [^String test up]
+             (let [s (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8"))
+                   fix (get suite-fixups up)]
+               (if fix (fix s) s)))))
+
+(defn- renamed
   "A test file's text renamed as bin/clojure-tests renames the suite (arbace.repr.clojure.rename: the vendored Clojure's names,
-  its resource paths, not the suite's own clojure.test-clojure.*) (CR9-34); read once, before any control, through no var of
-  the namespace checked (a control's reader made a writer would truncate the file)."
-  (memoize (fn [^String test] (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8")))))
+  its resource paths, not the suite's own clojure.test-clojure.*) (CR9-34), then its renaming artifacts fixed as the suite fixes
+  them (suite-fixups, by *upstream*'s path, CR9-82); read once (for the path and its upstream path), before any control, through
+  no var of the namespace checked (a control's reader made a writer would truncate the file)."
+  [^String test]
+  (renamed* test (get *upstream* test)))
 
 (def test-resources
   "The test files loaded as a source on the path (bin/lib/core/clojure-sample's NS/path, ARBACE_PATH), not by load-string: a
@@ -264,6 +300,58 @@
     (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
     tns))
 
+;; CR9-83 (queue 823): a test whose upstream form grows without a bound on this runtime, run as the test intends with its
+;; growth bounded, its verdict its own
+(def ^:private bound-threads
+  "The threads bounded-random-thread made, joined before the process's properties are restored (with-bounds)."
+  (atom []))
+
+(defn- bounded-random-thread
+  "server.clj's create-random-thread with its keys bounded: a thread setting random system properties until interrupted, as
+  upstream's, its keys of 1024 (Integer/toString of (.nextInt random 1024)), not of every int. test-parse-props asks
+  parse-props to read the properties while they change; upstream's
+  thread adds a new key at nearly every call, about 1.4 to 1.9 million a second on stage 0 (138,631 in 100 ms, 475,661 in
+  250 ms), and parse-props reads them all, System/getProperties' copy and stringPropertyNames' set (stage 0: out of memory at
+  the 4 GiB cap in 5 s, 2.2 GB resident, in Properties.stringPropertyNames). Bounded, the table changes the whole time and
+  holds at most 1024 of them."
+  []
+  (let [t (Thread.
+            (fn []
+              (let [random (java.util.Random.)]
+                (while (not (.isInterrupted (Thread/currentThread)))
+                  (System/setProperty (Integer/toString (.nextInt random 1024)) (Integer/toString (.nextInt random)))))))]
+    (swap! bound-threads conj t)
+    t))
+
+(def test-bounds
+  "By test (NS/NAME): the test file's vars redefined while it runs (with-bounds), each a bounded form of upstream's (CR9-83)."
+  {"clojure.test-clojure.server/test-parse-props" {"clojure.test-clojure.server/create-random-thread" bounded-random-thread}})
+
+(defn with-bounds
+  "f run as test tn runs: with test-bounds' vars of tn redefined, and the process's system properties as they were before
+  restored after it (the threads it made joined first), the test's changes the process's own state (class :process-state
+  before CR9-83); f alone for any other test."
+  [tn f]
+  (if-let [b (get test-bounds tn)]
+    (let [props (fn [] (let [p (System/getProperties)] (into {} (for [k (.stringPropertyNames p)] [k (.getProperty p k)]))))
+          saved (props)]
+      (try
+        (with-redefs-fn (into {} (for [[vn g] b] [(or (find-var (symbol vn)) (refuse (str "no var " vn " to bound"))) g])) f)
+        (finally
+          (doseq [^Thread t @bound-threads] (.interrupt t) (.join t 10000))
+          ;; a thread alive after its join would write after the restore: the test refused by name, the properties
+          ;; left as they are (queue 823's review, L2)
+          (let [alive (filter #(.isAlive ^Thread %) @bound-threads)]
+            (reset! bound-threads [])
+            (when (seq alive)
+              (refuse "with-bounds: " tn ": " (count alive) " bounded thread(s) alive 10 s after the interrupt and join; "
+                      "the process's properties not restored")))
+          ;; by System's setters: getProperties is a copy on this runtime (jrt's), Java's the table itself
+          (let [now (props)]
+            (doseq [k (keys now) :when (not (contains? saved k))] (System/clearProperty k))
+            (doseq [[k v] saved :when (not= v (get now k))] (System/setProperty k v))))))
+    (f)))
+
 (def ^:dynamic *left-out*
   "The tests a pin leaves out by name ({NS/NAME {:class :record}}, the pin's :left-out, CR9-44): neither side runs them."
   {})
@@ -289,7 +377,7 @@
                     (try (doseq [o others] (alter-meta! o dissoc :test))
                          (hook)
                          (finally (doseq [[o m] (map vector others saved)] (reset-meta! o m)))))
-                  (t-vars [v])))
+                  (with-bounds (str tns "/" s) #(t-vars [v]))))
               [(str tns "/" s) (select-keys @c [:test :pass :fail :error])])))))
 
 (defn- clear-cwd!
@@ -1463,12 +1551,13 @@
         placed (into {} (for [[t p] (map vector tests pins) :let [rel (:placed (read-string (slurp p)))] :when rel] [t rel]))
         kept (vec (remove (comp placed first) (map vector tests pins)))
         joined (fn [xs] (if (seq xs) (str/join "," xs) "-"))]
+    (binding [*upstream* (into {} (for [[t p] (map vector tests pins)] [t (:path (read-string (slurp p)))]))]
     (doseq [[t rel] placed]
       (let [f (java.io.File. (str out "/path/" rel))] (.mkdirs (.getParentFile f)) (spit f (renamed t))))
     (binding [*left-out* (apply merge {} (for [p pins] (:left-out (read-string (slurp p)))))
               *resource-dir* (str out "/path")
               *probe-bindings* (get probe-bindings-of (str ns-sym) {})]
-      (apply check* root ns-sym (joined (map first kept)) out (joined (map second kept)) flags))))
+      (apply check* root ns-sym (joined (map first kept)) out (joined (map second kept)) flags)))))
 
 (defn -main [& args]
   (let [[cmd root ns test out pin & flags] args
