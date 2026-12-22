@@ -26557,3 +26557,51 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 `bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
 operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
 judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
+
+## 41. amd64 in the machine dialect (CRS23 A2)
+
+§40's dialect with x86-64's table (asm/amd64/table.edn), decoder and encoder: `arbace/kernel/asm/amd64.ae`, 64-bit mode alone, no `:arch`.
+The dialect is as A1 fixed it; the operations' names and keys are its own, and what follows is `:enc`'s value and the readings of amd64's
+operands.
+
+### 41.1 The operands, as the table lists them
+
+- **A memory operand is five**: base, scale, index, displacement, segment, `[RDI 1 nil 0 nil]`; a displacement relative to the next
+  instruction has the base `RIP` and stays the plain number (§40.2). An index `RIZ` is a SIB byte with no index.
+- **A tied operand stands twice**: `ADD64ri8 [RDI RDI 8]`, the result and the source. Two that differ are refused (`encode`).
+- **A condition is a number**, x86's own (`JCC_1 [:target 4]` is `je`); the target is always operand 0.
+- **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
+  their own, so a size never moves.
+
+### 41.2 `:enc`: what the record and its operands leave open
+
+A map, left out when the encoder's own answer is the bytes; the least that gives them otherwise.
+
+| key | is |
+|---|---|
+| `:flags` | the decoder's, a sorted vector: `:lock`, `:rep`, `:repne`, `:addr32`. Prefixes of the instruction that no operand shows |
+| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`, `3e ff e0`) |
+| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others (a REX that says nothing, a 3-byte VEX) |
+| `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+
+- **`:flags` has a meaning, the other three have none.** A lowering must read `:flags` or refuse the instruction. `:addr32` changes
+  a meaning only where the address has neither base nor index (the 32-bit displacement is then not sign-extended); on a call it says nothing.
+- **`lock` is two things**: written first, it is an instruction of its own (`LOCK_PREFIX`, as LLVM's decoder reads it, and a branch may go
+  past it); after another prefix it is the next instruction's `:lock`.
+- Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext`
+  that says another register is refused too.
+
+### 41.3 The judge
+
+`bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
+...]`, CHANGE a replacement in the unit's text or a byte of the section); `asm-amd64-sum128` is the function A7 begins with,
+`asm-amd64-enc` holds every kind of `:enc`.
+
+### 41.4 Decisions (built as recommended, not ruled)
+
+| | decision | instead of |
+|---|---|---|
+| CRS23-A2-B1 | `:enc` is a map of the parts that differ | the whole instruction's bytes: simpler, but it would say everything twice |
+| CRS23-A2-B2 | The decoder's flags stand in `:enc` | a key of `mach.insn` for prefixes with a meaning: cleaner for level 2, a change of A1's dialect. To be weighed by A7 |
+| CRS23-A2-B3 | A leading `lock` stays an instruction of its own | joined to the next: one operation an atomic, but a branch past the prefix would go into an instruction |
+| CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |

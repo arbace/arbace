@@ -30,7 +30,8 @@
 
 (def isas
   "The instruction sets by their crop's name, each loaded when first asked for."
-  {:asm-riscv64 (delay @(requiring-resolve 'arbace.kernel.asm.riscv64/isa))})
+  {:asm-riscv64 (delay @(requiring-resolve 'arbace.kernel.asm.riscv64/isa))
+   :asm-amd64 (delay @(requiring-resolve 'arbace.kernel.asm.amd64/isa))})
 
 (defn refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
 
@@ -281,7 +282,7 @@
                          d (decode arch b 0)]
                      (when-not (and (= insn (:insn d)) (= ops (:ops d)) (= enc (:enc d)) (= (count b) size (:size d)))
                        (refuse :encode insn " " (k/pr-data ops) " at " off " encodes to " (hex b) ", which is "
-                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d))) "no instruction")))
+                               (if (:insn d) (str (:insn d) " " (k/pr-data (:ops d)) (when-not (= enc (:enc d)) (str " with :enc " (k/pr-data (:enc d))))) "no instruction")))
                      b))]
     {:name (:section attrs) :index (:index attrs) :addr addr :align (:align attrs) :flags (:flags attrs)
      :bytes (into [] (mapcat (fn [e] (case (:e e) :insn (bytes-of e) :data (:bytes e) nil))) es)
@@ -391,6 +392,19 @@
 (defn fixture "A fixture's crop and sections." [f]
   (let [{:keys [crop sections]} (first (k/read-forms (slurp f)))] [crop (mapv #(update % :bytes unhex) sections)]))
 
+(defn- own-controls
+  "The controls a fixture F carries itself, :controls [[NAME WHAT CHANGE PART-OF-THE-REASON] ...]: CHANGE [FROM TO] of the unit's text, or
+  {:byte [PLACE BYTE]} of the first section's."
+  [ds f]
+  (when-let [cs (seq (:controls (first (k/read-forms (slurp f)))))]
+    (let [[crop ss] (fixture f) t (k/print-unit (lower crop ss)) base (str/replace (.getName (java.io.File. ^String f)) #"^asm-|\.edn$" "")]
+      (for [[nm what change want] cs]
+        [(str base " " nm) what
+         (if (map? change)
+           (nth (judge ds crop (update-in ss [0 :bytes] assoc (first (:byte change)) (second (:byte change))) nil) 2)
+           (judge-text ds (swap1 t (first change) (second change)) ss false))
+         want]))))
+
 (defn check-sample
   "[[KIND NAME OK DETAIL] ...]: each fixture lowered to the unit beside it and judged; the controls."
   [root]
@@ -405,7 +419,8 @@
                                          :else (judge-text ds t ss true))]]
              [:sample f (nil? why) (or why (str (count (re-seq #" mach\.insn " t)) " instructions, " (reduce + (map (comp count :bytes) ss)) " bytes back"))])
            (let [on (fn [f g] (let [[crop ss] (fixture (str dir f))] (g ds crop ss)))]
-             (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-relax.edn" relocated-controls))]
+             (for [[n what got want] (concat (on "asm-riscv64-sum128.edn" controls) (on "asm-riscv64-relax.edn" relocated-controls)
+                                              (mapcat #(own-controls ds (str dir %)) names))]
                [:control n (boolean (and got (str/includes? got want))) (str what ": " (or got "not refused") (when-not (and got (str/includes? got want)) (str " (expected " want ")")))]))))))
 
 (defn -main [& args]
