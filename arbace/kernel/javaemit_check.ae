@@ -397,18 +397,20 @@
         (or @again {:steps steps :types (mapv @vtypes (filter symbol? order))})))))
 
 (defn- line-counts
-  "The calls and panics of equal steps a (j2g's) and b by their Java lines: {:same N :none N :other N :first [STEP LINE-A LINE-B]}, none the
-  unit's without a line where j2g's has one."
-  [a b]
+  "The calls and panics of equal steps a (j2g's) and b by their Java lines: {:same N :folded N :none N :other N :bad [[STEP LINE-A
+  LINE-B]...]}, none the unit's without a line where j2g's has one. folded: the same as in a' (a delay), j2g's with each
+  temporary's line on its value: j2g folds a temporary into the let before it, whose line it then has. The Catch a try's
+  literal defers and what a serializable lambda's factory notes its site by are the runtime's own, of no Java line: neither throws."
+  [a a' b]
   (let [acc (volatile! {})]
-    ((fn w [a b]
+    ((fn w [a a' b]
        (when (and (vector? a) (vector? b))
-         (when (and (#{:call :panic} (first a)) (:line (meta a)))
-           (let [x (:line (meta a)) y (:line (meta b)) k (cond (= x y) :same (nil? y) :none :else :other)]
+         (when (and (#{:call :panic} (first a)) (:line (meta a)) (not (#{"Catch" "SerialLambdas_Instance_SerialLambdas_Site_O1__O"} (second a))))
+           (let [x (:line (meta a)) y (:line (meta b)) k (cond (= x y) :same (nil? y) :none (= y (:line (meta (a')))) :folded :else :other)]
              (vswap! acc update k (fnil inc 0))
-             (when (= :other k) (vswap! acc update :first #(or % [(subvec a 0 (min 2 (count a))) x y])))))
-         (dorun (map w a b))))
-     a b)
+             (when (#{:none :other} k) (vswap! acc update :bad (fnil conj []) [(subvec a 0 (min 2 (count a))) x y]))))
+         (dorun (map (fn [i x y] (w x #(get (a') i) y)) (range) a b))))
+     a (fn [] @a') b)
     @acc))
 
 (defn- show [x] (let [s (pr-str x)] (if (> (count s) 230) (str (subs s 0 230) "...") s)))
@@ -562,7 +564,7 @@
               (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
               ;; equal; equal but for the named orders (the fewest); else the first difference beside them
               ;; the orders that change either form, all of them for the difference shown beside them
-              (let [ours* ours theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
+              (let [ours* ours theirs* theirs theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
                     all (if (or (eq? #{}) (:derived mm)) #{}
                             (set (filter #(or (not= (:steps x) (:steps (theirs #{%}))) (not= (:steps y) (:steps (ours #{%})))) orders)))
                     as? (first (filter eq? (subsets all)))]
@@ -576,9 +578,15 @@
                   :else
                   (do (swap! verdicts assoc (str n "." key) :equal)
                       (when *mutants* (mutants! (str n "." key) x ours*))
-                      (let [l (line-counts (:steps x) (:steps y))]
-                        (swap! census update :lines #(merge-with + % (dissoc l :first)))
-                        (when (:first l) (swap! lines conj (str "line " n "." key ": " (pr-str (:first l))))))
+                      (let [l (line-counts (:steps x)
+                                           (delay (let [fold @#'c/fold-items
+                                                        own (fn [it] (let [l (:j2g/line (meta it)) i (when (vector? it) (nth it 2 nil))]
+                                                                       (if (and l (seq? i)) (with-meta (assoc it 2 (binding [c/*line* l] (c/with-line i))) (meta it)) it)))]
+                                                    (with-redefs [c/fold-items (fn [items used] (fold (mapv own items) used))]
+                                                      (:steps (theirs* #{})))))
+                                           (:steps y))]
+                        (swap! census update :lines #(merge-with + % (dissoc l :bad)))
+                        (doseq [b (:bad l)] (swap! lines conj (str "line " n "." key ": " (pr-str b)))))
                       (when (not= (:types x) (:types y))
                         (swap! census update-in [:why [:local-type (pr-str (first (filter (fn [[a b]] (not= a b)) (map vector (:types x) (:types y)))))]] (fnil inc 0)))
                       (when (some #(and (vector? %) (= "J2g_Missing" (second %))) (tree-seq coll? seq (:steps x))) (swap! census update-in [:why [:missing "equal, with a part j2g's world lacks"]] (fnil inc 0)))
@@ -617,6 +625,8 @@
   (alter-var-root #'j/judged (fn [f] (fn [& xs] (let [t (apply f xs)] (swap! texts conj t) t))))
   (reset! j/judge {:oracle (fn [_] nil) :lambda (fn [_ _] nil) :classes (fn [cs _ _] (classes! cs))})
   (j/install! root)
+  ;; the lines arbace.j2g writes, on every operation
+  (alter-var-root #'j/*place* (constantly [true nil]))
   (doseq [p pkgs]
     (try (require (symbol p))
          (catch Throwable e
@@ -627,7 +637,7 @@
   (println (str "javaemit-check: classes " (pr-str (:class @census)) ", bodies " (pr-str (:body @census))
                 (when *mutants* (str ", mutants " (pr-str (:mutants @census))))
                 ", lines of the equal bodies' calls " (pr-str (:lines @census))))
-  (and (known! root) (seq @lines) (not-any? :missed (vals (:mutants @census))) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
+  (and (known! root) (seq @lines) (not-any? :missed (vals (:mutants @census))) (not-any? (:lines @census) [:none :other]) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
 
 (defn -main [& [cmd root & args]]
   (case cmd
