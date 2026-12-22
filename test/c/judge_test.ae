@@ -3439,33 +3439,39 @@
 
 ;; item 406 (c282's finding, main 2026-12-22): the checker names the presumed line, gcc's: the line a `#line N`, `#line N "FILE"` or
 ;; GNU's linemarker `# N "FILE"` the preprocessor executed gives it (arbace.repr.c/line-map, the read's :line-map), not the raw
-;; line (4 before); the forms' :line stay raw (SPEC §10.3). line-directive-error.c is data/c282's chk/ file, byte for byte (gcc
-;; 15.2 and clang 23: "1000: error: static assertion failed"); the other lines are the VM's reading of libcpp's do_line and
-;; do_linemarker and of 6.10.1's skipped groups, their programs owed to main (.tmp/for-main/c406/)
+;; line (4 before); the forms' :line stay raw (SPEC §10.3). The rows test/c/judge/line-directive/answers.tsv: gcc 15.2's and clang
+;; 23's lines (data/c282, data/c406), ci's column checked against ci and against gcc's, the presumed files left out (README.md)
 (deftest line-directive-presumed
   (let [h (host/load-host "test/c/host")
         dir (str judge-dir "/line-directive")
-        errors (fn [f] (:errors (run/read-unit h ["-std=gnu23" "-w"] dir f)))
-        sa (fn [& ls] (mapv #(str % ": static assertion failed") ls))]
-    (is (= (sa 1000) (errors "line-directive-error.c")))
-    (is (= (sa 1000) (errors "linemarker.c")))
-    (is (= (sa 500) (errors "body.c")))
-    ;; an inactive group's #line is none; one between an initializer's elements (no form in ci's read) is
-    (is (= (sa 6 801 901) (errors "inactive.c")))
-    ;; the directive ends after the block comment that spans its new-line
-    (is (= (sa 200 300) (errors "line-file.c")))
-    ;; a #line whose number is a macro's is not read (the raw line, 5; gcc's answer owed); `#line __LINE__`
-    (is (= (sa 5 6) (errors "line-macro.c")))
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        lines (fn [errs] (str/join "," (map #(second (re-find #"^(\d+): " %)) errs)))
+        ;; ci's read and checker at the row's options; under -pedantic-errors the checker's pedantic mode with the lexical notes,
+        ;; as the dg judge reads (ci's run path reads no -pedantic-errors, SPEC §11.2)
+        errors (fn [f ^String opts]
+                 (let [os (str/split opts #" ")]
+                   (if (some #{"-pedantic-errors"} os)
+                     (let [fc (host/file-config os "gnu23")
+                           rd (rc/read-c (host/config h fc dir) fc f false)]
+                       (:errors (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :pedantic :errors :notes (:notes rd)
+                                                :ext-lines (:ext-lines rd))))
+                     (:errors (run/read-unit h (conj os "-w") dir f)))))]
+    (is (= 7 (count rows)))
+    (doseq [[f opts gcc clang ci] rows]
+      (is (= ci (str/replace gcc #"[^,]*:" "")) (str f ": ci's column is gcc's"))
+      (is (= ci (lines (errors f opts))) (str f " " opts)))
+    ;; the oracles split on line-file.c (clang counts the new-line of the directive's block comment); ci follows gcc
+    (is (= [["line-file.c" "other.c:200,other.c:300" "other.c:201,other.c:300"]] (for [[f _ g c] rows :when (not= g c)] [f g c])))
+    ;; the messages: static assertions, and the lexical pedwarn
+    (is (= ["1000: static assertion failed"] (errors "line-directive-error.c" "-std=gnu23")))
+    (is (= ["50: '0o' prefixed constants are a C2Y feature"] (errors "pedantic-note.c" "-std=c23 -pedantic-errors")))
     ;; the forms keep the raw lines; the read's map is [[RAW N]]
     (let [fc (host/file-config ["-std=gnu23"] "gnu23")
-          rd (rc/read-c (host/config h fc dir) fc "line-directive-error.c" false)]
-      (is (= [['c/directive 3] ['c/static-assert 4] ['c/defn 5]] (mapv #(vector (first %) (:line (meta %))) (:forms rd))))
-      (is (= [[4 1000]] (:line-map rd))))
-    ;; the checker's lexical pedwarns (arbace.repr.c.pedantic's notes) too, under -pedantic-errors
-    (let [fc (host/file-config ["-std=c23" "-pedantic-errors"] "gnu23")
-          rd (rc/read-c (host/config h fc dir) fc "pedantic-note.c" false)]
-      (is (= ["50: '0o' prefixed constants are a C2Y feature"]
-             (:errors (chk/check-unit rd :c23 (annot/builtin-forms h fc) :pedantic :errors :notes (:notes rd) :ext-lines (:ext-lines rd))))))))
+          rd (fn [f] (rc/read-c (host/config h fc dir) fc f false))]
+      (is (= [['c/directive 3] ['c/static-assert 4] ['c/defn 5]] (mapv #(vector (first %) (:line (meta %))) (:forms (rd "line-directive-error.c")))))
+      (is (= [[4 1000]] (:line-map (rd "line-directive-error.c"))))
+      ;; a macro's #line (6.10.4p5) and `#line __LINE__` (the presumed 901)
+      (is (= [[5 900] [7 901]] (:line-map (rd "line-macro.c")))))))
 
 ;; item 405 (c282's finding, main 2026-12-22): a `const char *` passed to a `char *` parameter. gcc 15.2 and clang 23 (data/c282's
 ;; chk/, discarded-const.c byte for byte) warn at line 5 and refuse it under -pedantic-errors. ci's checker has that mode (its

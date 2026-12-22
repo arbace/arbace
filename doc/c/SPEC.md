@@ -1984,14 +1984,17 @@ the bytes before the first; the printer writes them in order (a form without `:c
 The checker's diagnostics name the presumed line, gcc's (item 406, 2026-12-22): the read carries `:line-map`
 (`arbace.repr.c/line-map`, `[[RAW N] ...]`: from the main file's raw line RAW on, its lines are N, N+1, ...), made from the
 directives the preprocessor executed (its layer): `#line N`, `#line N "FILE"` (N a digit sequence, C23's digit separators
-dropped, or `__LINE__`) and GNU's linemarkers `# N "FILE" FLAGS...`, a directive ending past a block comment or a splice that
-spans its new-line. A directive of an inactive group numbers nothing, and one ci's read places no form for (between an
-initializer's elements, inside an expression) numbers the lines all the same. `arbace.c.check`'s errors of the main file and its
-lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the read's errors too) apply it; the forms' `:line`, the `__extension__`
-lines, the annotations' lines and `__builtin_LINE` (§7.9) stay raw. Not read: a `#line` whose number a macro gives (6.10.4p5;
-ci keeps the raw lines, gcc's answer owed), and a header's own `#line` (a unit's errors are `FILE:LINE`, raw). **Recommendation,
-not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes `FILE:LINE:`), the
-form every judge of ci's reads as the main file's.
+dropped; an object-like macro the main file defined before it, chained (6.10.4p5); or `__LINE__`, the directive's own presumed
+line: `#line L` with L 900, then `#line __LINE__`, number the lines 900 and 901, gcc's and clang's answers, data/c406) and GNU's
+linemarkers `# N "FILE" FLAGS...`, a directive ending past a block comment or a splice that spans its new-line (gcc's count;
+clang numbers from the `#line`'s first line, one more after such a comment). A directive of an inactive group numbers nothing,
+and one ci's read places no form for (between an initializer's elements, inside an expression) numbers the lines all the same.
+`arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the read's errors
+too) apply it; the forms' `:line`, the `__extension__` lines, the annotations' lines and `__builtin_LINE` (§7.9) stay raw. Not
+read (the numbering before it goes on): a number a header's macro, a function-like macro or a `-D` gives; and a header's own
+`#line` (a unit's errors are `FILE:LINE`, raw). c.judge-test `line-directive-presumed` (test/c/judge/line-directive/'s rows).
+**Recommendation, not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
+`FILE:LINE:`), the form every judge of ci's reads as the main file's.
 
 A raw string literal (gnu99's and later GNU modes') is read as the file's characters, but a CRLF line end in it is one new-line,
 as libcpp and clang read the file (after-tag 267; arbace.repr.c.lex's `raw-string`, C++'s too): its value, its length and the

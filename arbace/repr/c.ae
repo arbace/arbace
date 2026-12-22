@@ -136,35 +136,49 @@
 (defn line-map
   "Item 406: the main file's presumed lines, from the directives the preprocessor executed (its `layer`; a directive of an
   inactive group is none): `#line N` and `#line N \"FILE\"` (libcpp's do_line; N a digit sequence, C23's digit separators
-  dropped, or `__LINE__`, the directive's own presumed line) and GNU's linemarkers `# N \"FILE\" FLAGS...` (do_linemarker).
-  [[RAW N] ...] in the file's order: from the raw line RAW of the main file `bs` on, its lines are N, N+1, ... (`presumed`);
-  nil when the main file executes none. A `#line` whose number is a macro's is left out (the raw lines go on)."
+  dropped) and GNU's linemarkers `# N \"FILE\" FLAGS...` (do_linemarker). A `#line`'s number may be a macro's (6.10.4p5): an
+  object-like macro the main file defined before it (the layer's #define and #undef, chained), or `__LINE__`, the directive's
+  own presumed line (main's data/c406: `#line L` then `#line __LINE__` give 900 and 901). [[RAW N] ...] in the file's order:
+  from the raw line RAW of the main file `bs` on, its lines are N, N+1, ... (`presumed`); nil when the main file executes none.
+  Not read (the numbering before it goes on): a number a header's macro, a function-like macro or a -D gives."
   [layer ^bytes bs]
-  (let [ds (sort-by :off (filter (fn [e] (let [d (str (:directive e))]
-                                           (and (some? (:off e)) (or (= d "line") (re-matches #"[0-9]+" d)))))
-                                 layer))]
-    (when (seq ds)
-      (let [starts (let [a (java.util.ArrayList.)]
+  (let [numbers? (fn [e] (let [d (str (:directive e))] (and (some? (:off e)) (or (= d "line") (re-matches #"[0-9]+" d)))))]
+    (when (some numbers? layer)
+      (let [es (sort-by :off (filter #(or (numbers? %) (and (some? (:off %)) (#{"define" "undef"} (:directive %)))) layer))
+            starts (let [a (java.util.ArrayList.)]
                      (.add a (long 0))
                      (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
                      (long-array a))
             raw (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))
-            out (reduce (fn [m e]
+            ;; an object-like macro's name replaced by its replacement's first token while it names one (a bound for `#define L L`)
+            expand (fn [macros ^String a]
+                     (loop [a a k 0]
+                       (let [r (get macros a)]
+                         (if (and (string? r) (< k 32)) (recur (or (re-find #"^[^\s\"]+" r) "") (inc k)) a))))
+            out (reduce (fn [[m macros] e]
                           (let [d (str (:directive e))
-                                off (long (:off e))
-                                arg (if (= d "line") (second (re-find #"^\S*?\s*line\s+([^\s\"]+)" (str (:text e)))) d)
-                                n (cond
-                                    (nil? arg) nil
-                                    (= arg "__LINE__") (let [r (raw off)
-                                                             [b p] (last (take-while #(<= (long (first %)) r) m))]
-                                                         (if b (+ (long p) (- r (long b))) r))
-                                    :else (let [s (.replace ^String arg "'" "")]
-                                            (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
-                                              (let [v (Long/parseLong s)] (when (< v 2147483648) v)))))
-                                end (directive-end bs off)]
-                            (if (and n end (< (long end) (alength bs))) (conj m [(raw end) n]) m)))
-                        [] ds)]
-        (when (seq out) out)))))
+                                t (str (:text e))
+                                off (long (:off e))]
+                            (case d
+                              "define" (if-let [[_ nm paren rep] (re-find #"^\S*?\s*define\s+([A-Za-z_$][A-Za-z_0-9$]*)(\(?)\s*(.*)$" t)]
+                                         [m (assoc macros nm (if (= paren "(") ::function-like (str/trim rep)))]
+                                         [m macros])
+                              "undef" (if-let [[_ nm] (re-find #"^\S*?\s*undef\s+([A-Za-z_$][A-Za-z_0-9$]*)" t)]
+                                        [m (dissoc macros nm)]
+                                        [m macros])
+                              (let [arg (if (= d "line") (some->> (re-find #"^\S*?\s*line\s+([^\s\"]+)" t) second (expand macros)) d)
+                                    n (cond
+                                        (nil? arg) nil
+                                        (= arg "__LINE__") (let [r (raw off)
+                                                                 [b p] (last (take-while #(<= (long (first %)) r) m))]
+                                                             (if b (+ (long p) (- r (long b))) r))
+                                        :else (let [s (.replace ^String arg "'" "")]
+                                                (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
+                                                  (let [v (Long/parseLong s)] (when (< v 2147483648) v)))))
+                                    end (directive-end bs off)]
+                                [(if (and n end (< (long end) (alength bs))) (conj m [(raw end) n]) m) macros]))))
+                        [[] {}] es)]
+        (when (seq (first out)) (first out))))))
 
 (defn presumed
   "Item 406: the presumed line of the main file's raw line `ln` under a `line-map` (nil: `ln` itself)."
