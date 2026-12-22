@@ -94,6 +94,14 @@ const took = () => log.splice(0).join(",");
   function* early() { for (const x of [1, 2, 3]) { try { yield x; } finally { note("e" + x); } } } for (const x of early()) if (x === 2) break; say("gen break", took());
   function* many(a, b, c1, d) { let e = a + b; e += yield [a, b, c1, d, e]; [a, b] = [b, a]; e = `${yield e}${a}${b}${c1}${d}`; return e; } i = many(1, 2, 3, 4); say("many", i.next().value, i.next(10).value, i.next("q").value);
 }
+// using: disposed in reverse on the end, a break, a return and a throw, over a generator's yield; errors chained
+{
+  const d = (n, bad) => ({ [Symbol.dispose]() { note("d" + n); if (bad) throw new Error("D" + n); } });
+  { using a = d(1), b = d(2); note("body"); } for (using x of [d(3), d(4)]) { if (log.length > 4) break; } say("using", took());
+  say("using return", (() => { using a = d(5); return note("r"); })(), took());
+  try { using a = d(6, true), b = d(7, true); throw new Error("T"); } catch (e) { say("using throw", e.name, e.error.message, e.suppressed.error.message, e.suppressed.suppressed.message, took()); }
+  const g = (function* () { using a = d(8); yield 1; yield 2; })(); g.next(); g.return(); say("using gen", took());
+}
 // scopes the program reads by name: direct eval, with, a sloppy function in a block
 {
   function e(x) { let y = 2; const r = eval("var z = x + y; y = 5; z"); return [r, y, z]; } say("eval", e(1));
@@ -112,6 +120,10 @@ async function all() {
   const fs = []; for (let i = 0; i < 3; i++) { await null; fs.push(() => i); } say("async cells", fs.map((f) => f()));
   try { for await (const x of (async function* () { yield 1; throw new Error("in"); })()) r.push(x); } catch (e) { say("async throw", e.message, r); }
   const arrow = async (a, b = await0()) => { const c = await a; return c + b; }; function await0() { return 4; } say("arrow", await arrow(tick(3)));
+  const ad = (n) => ({ async [Symbol.asyncDispose]() { note("a" + n); await null; note("b" + n); } });
+  { await using a = ad(1), b = ad(2); note("body"); } say("await using", took());
+  try { await using a = ad(3); throw new Error("T"); } catch (e) { say("await using throw", e.message, took()); }
+  for await (const x of { [Symbol.asyncIterator]() { let i = 0; return { async next() { return { value: i, done: i++ > 3 }; }, async return() { note("R"); return {}; } }; } }) { try { if (x === 1) break; } finally { await tick(note("f" + x)); } } say("for await close", took());
   say("jobs", order);
 }
 order.push("start"); all().then(() => say("done"), (e) => say("FAILED", e, e.stack)); order.push("sync"); Promise.resolve().then(() => order.push("job"));
