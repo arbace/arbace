@@ -6,6 +6,7 @@
   - the unit's accessors: an operation's results, operands, attributes and regions, the walk over them, uses and producers;
   - the types of the checker's maps: the wide ones, records, unions, volatile parts; sizes, alignments and members' layout, a
     bit-field's unit, gcc's N-bit bit-fields (over the program's records, *ctx*);
+  - constants wrapped and folded, a literal's value; an initializer list as a tree over its type;
   - the ladder (§14.4): an object's fate (the escape rule), a pointer parameter's shape, the gotos and cases no structured
     target takes, each function's facts and causes, the statics' classes, the rungs' fixpoint over the calls (`census`).
 
@@ -15,14 +16,15 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
+            [arbace.repr.c.print :as cprint]
             [arbace.string :as str])
   (:import (java.util HashMap ArrayList)))
 
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *ctx*
-  "The program's facts a type is read by: :recs {N RECORD} (recs-of), :unsigned-char whether plain char is; a raiser's own keys
-  beside them (arbace.kernel.cgo's)."
+  "The program's facts a type is read by: :recs {N RECORD} (recs-of), :unsigned-char whether plain char is, :init the raiser's of an
+  initializer's values (below); a raiser's own keys beside them (arbace.kernel.cgo's)."
   nil)
 
 (defn machine!
@@ -671,3 +673,201 @@
             scf.yield (bad! "a branch's value")
             (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
               (bad! "an operand at its own width"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; constants: values folded and wrapped as C's types hold them
+
+(defn wrap-bits
+  "v (an integer) wrapped to an integer of bits bits, signed? two's complement."
+  [v bits signed?]
+  (let [w (long bits)
+        b (biginteger v)
+        m (.shiftLeft BigInteger/ONE w)
+        r (.mod b m)
+        r (if (and signed? (>= (.compareTo r (.shiftLeft BigInteger/ONE (dec w))) 0)) (.subtract r m) r)]
+    (if (< (.bitLength r) 64) (.longValue r) (bigint r))))
+
+(defn f32 "A double rounded to float, as a double (an infinity kept, a finite value past float's range made one: C's conversion;
+  Arbace's own float refuses both, queue 863)." [d]
+  (double (.floatValue (Double/valueOf (double d)))))
+
+(defn fold-int
+  "The exact value of integers a h b, h one of ring-heads (wrap-bits wraps it to its type)."
+  [h a b]
+  (let [a (biginteger a) b (biginteger b)]
+    (case h + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b))))
+
+(defn fold-float
+  "The double a h b (+ - * /), rounded to float when single?."
+  [h a b single?]
+  (let [a (double a) b (double b)
+        r (case h + (+ a b) - (- a b) * (* a b) / (/ a b) (machine! "no float operator " h))]
+    (if single? (f32 r) r)))
+
+(defn imaginary-value
+  "An imaginary constant's value as the builder reads it, a double: 2.0i's (imaginary 2.0), 2.0fi's (imaginary (lit float 2.0));
+  nil for another form."
+  [f]
+  (when (seq? f)
+    (case (first f)
+      lit (imaginary-value (nth f 2 nil))
+      imaginary (let [v (second f) v (if (and (seq? v) (= 'lit (first v))) (nth v 2) v)] (when (number? v) (double v)))
+      nil)))
+
+(defn lit-value
+  "A core.lit's value, from its attributes a: the checker's, else its form's; a character or a truth value as its integer (an
+  imaginary constant's form as it is: imaginary-value)."
+  [a]
+  (let [f (cs/undatum (:c.form a))
+        v (if (contains? a :value) (cs/undatum (:value a)) f)]
+    (cond (instance? Character v) (long (int (.charValue ^Character v)))
+          (number? v) v
+          (boolean? v) (if v 1 0)
+          (imaginary-value f) v
+          :else (machine! "a literal " (pr-str (:c.form a))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; initializers (CR4b-Q24): a list's elements filled into its type as the builder fills them (build.ae's fill-list: designators,
+;; braces elided, a string literal for a character array, an anonymous member's members), as a tree {:tree {KEY NODE}} (an
+;; array's elements by index, a struct's or union's members by position) of leaves {:v VALUE :ord N} and {:str [UNITS ESIZE]
+;; :ord N}, :ord the list's order (the builder's of evaluation). An element is a list {:init-list true :els [ELEMENT ...]}, a
+;; string literal {:str [UNITS ESIZE]}, a designator {:desig PATH}, or a value of the raiser's, asked through *ctx*'s :init:
+;; (:whole? T X) whether value X is a whole aggregate of type T, (:effects? X), (:lanes T) a vector type's lanes, (:order!) the
+;; next :ord. Fault (CGO_FAULT, test/core/kernel/cgo-inits.c): init-designator, a designator's element is put one place on
+
+(def ^:private fault (System/getenv "CGO_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
+(defn init-els
+  "An initializer list operation's elements from position `from` (a compound literal's 2: its type stands at 1): its values vs
+  in order, each designator {:desig PATH} before the one it designates, PATH member names (strings), indices and ranges [LO HI]."
+  [a vs from]
+  (let [d (:c.data a) n (long (or (:c.n a) (+ from (count vs))))
+        idx (fn [x] (cond (integer? x) (long x) (instance? Character x) (long (int (.charValue ^Character x))) :else (machine! "a designator of no literal")))
+        path (fn [x] (cond (keyword? x) [(name x)]
+                           (and (seq? x) (= 'at (first x))) (mapv #(cond (keyword? %) (name %) (vector? %) (mapv idx %) :else (idx %)) (rest x))
+                           :else (machine! "a form in an initializer list")))]
+    (loop [i (long from) xs (seq vs) out []]
+      (cond
+        (>= i n) (if xs (machine! "an initializer list's values and data apart") out)
+        (contains? d i) (let [x (cs/undatum (get d i))]
+                          (recur (inc i) xs (if (cprint/directive? x) out (conj out {:desig (path x)}))))
+        (nil? xs) (machine! "an initializer list's values and data apart")
+        :else (recur (inc i) (next xs) (conj out (first xs)))))))
+
+(defn node-effects? "Whether a node of a tree holds a value with effects." [x]
+  (cond (nil? x) false (:tree x) (boolean (some node-effects? (vals (:tree x)))) (:v x) (boolean ((:effects? (:init *ctx*)) (:v x))) :else false))
+
+(defn put-sub "Subobject k of tree parts ps set whole: an earlier initializer of it dropped (the builder's and gcc's rule)." [ps k x]
+  (when (node-effects? (get ps k)) (machine! "an initializer with effects overwritten"))
+  (assoc ps k x))
+
+(defn vec-arr "Type t, a vector as the array of its lanes (the builder's vec-as-array)." [t]
+  (let [u (chk/unq t)] (if (= :vector (:k u)) {:k :array :of (chk/unq (:of u)) :n ((:lanes (:init *ctx*)) u) :vector true} u)))
+
+(declare fill-list fill-into)
+
+(defn fill-one
+  "The first of elements els as type t's node (for an aggregate with its braces elided as many as it takes): [NODE REST]."
+  [t els]
+  (let [x (first els) u (vec-arr t) agg? (#{:array :struct :union} (:k u))
+        {ord :order! whole? :whole?} (:init *ctx*)]
+    (cond
+      (:desig x) (machine! "a designator out of place")
+      (and (:init-list x) (char-array? u) (= 1 (count (:els x))) (:str (first (:els x)))) [{:str (:str (first (:els x))) :ord (ord)} (rest els)]
+      (:init-list x) (cond agg? [(first (fill-list u (:els x) true)) (rest els)]
+                           (seq (:els x)) [(first (fill-one u (:els x))) (rest els)]
+                           :else [nil (rest els)])
+      (and (char-array? u) (:str x)) [{:str (:str x) :ord (ord)} (rest els)]
+      (and agg? (not (whole? t x))) (fill-list u els false)
+      :else [{:v x :ord (ord)} (rest els)])))
+
+(defn fill-sub "Parts ps with subobject k, of type t, given value x at designator path more (empty: the whole of it)." [ps k t more x]
+  (if (seq more) (assoc ps k (fill-into t (get ps k) more x)) (put-sub ps k (first (fill-one t [x])))))
+
+(defn fill-into
+  "Node cur of type t with the subobject at path given value x."
+  [t cur path x]
+  (let [u (vec-arr t) d (first path)
+        ps (cond (nil? cur) {} (:tree cur) (:tree cur) :else (machine! "a designator into a value"))]
+    (case (:k u)
+      (:struct :union)
+      (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
+            j (sub-index u d) m (nth (subs-of u) j)
+            ps (if (= :union (:k u)) (do (when (some node-effects? (vals (dissoc ps j))) (machine! "an initializer with effects overwritten")) (select-keys ps [j])) ps)]
+        {:tree (fill-sub ps j (:t m) (if (nil? (:name m)) path (rest path)) x)})
+      :array
+      (let [[lo hi] (if (vector? d) d [d d])]
+        (when (string? d) (machine! "a member designator of an array"))
+        (when (and (< (long lo) (long hi)) (or ((:effects? (:init *ctx*)) x) (:init-list x))) (machine! "a range designator of a list or of effects"))
+        {:tree (reduce (fn [ps j] (fill-sub ps j (:of u) (rest path) x)) ps (range lo (inc (long hi))))})
+      (machine! "a designator into a scalar"))))
+
+(defn fill-list
+  "Elements els into aggregate type u: [NODE REST]. braced: the list is u's own braces (a designator applies; :anon, an
+  anonymous member's, only to its own members); else its braces are elided, and a designator ends it."
+  [u els braced]
+  (case (:k u)
+    :array
+    (let [n (:n u)]
+      (loop [els (seq els) i 0 ps {}]
+        (let [e (first els)]
+          (cond
+            (nil? els) [{:tree ps} nil]
+            (and (:desig e) (= true braced))
+            (let [d (first (:desig e)) hi (if (vector? d) (second d) d) hi (if (and (fault? "init-designator") (integer? hi)) (inc (long hi)) hi)
+                  path (if (and (fault? "init-designator") (integer? d)) (cons hi (rest (:desig e))) (:desig e))]
+              (recur (next (next els)) (if (integer? hi) (inc (long hi)) i) (:tree (fill-into u {:tree ps} path (second els)))))
+            (or (:desig e) (and n (>= i (long n)))) [{:tree ps} els]
+            :else (let [[x rst] (fill-one (:of u) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
+    (:struct :union)
+    (let [ms (subs-of u) union? (= :union (:k u))]
+      (loop [els (seq els) i 0 ps {}]
+        (let [e (first els)]
+          (cond
+            (nil? els) [{:tree ps} nil]
+            (:desig e)
+            (let [d (first (:desig e))]
+              (if (or (not braced) (and (= :anon braced) (not (some #(sub-named? % d) ms))))
+                [{:tree ps} els]
+                (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
+                      j (long (sub-index u d)) m (nth ms j)]
+                  (if (nil? (:name m))
+                    ;; the elements after it go on in the anonymous member
+                    (let [[x rst] (fill-list (chk/unq (:t m)) els :anon)]
+                      (when (get ps j) (machine! "an anonymous member initialized in parts"))
+                      (recur (seq rst) (if union? (count ms) (inc j)) (put-sub (if union? {} ps) j x)))
+                    (recur (next (next els)) (inc j) (:tree (fill-into u {:tree ps} (:desig e) (second els))))))))
+            (or (>= i (count ms)) (and union? (pos? i))) [{:tree ps} els]
+            :else (let [[x rst] (fill-one (:t (nth ms i)) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
+    (machine! "an initializer list for no aggregate")))
+
+(defn init-node
+  "Initializer value v (a list, a string literal, a value) of type t as its node."
+  [v t]
+  (first (fill-one t [v])))
+
+(defn str-units
+  "String leaf [UNITS ESIZE]'s elements for array type u: as many as it holds, its NUL when there is room."
+  [u [units esize]]
+  (when-not (= (long esize) (csize (:of u))) (machine! "a string literal of another width than its array"))
+  (if (:n u) (vec (take (long (:n u)) (concat units [0]))) (conj (vec units) 0)))
+
+(defn node-leaves
+  "Node x of type t's leaves: [{:ord :t :m MEMBER :off OFFSET :v | :str} ...] in the list's order; MEMBER a bit-field's."
+  [x t]
+  (let [walk (fn walk [x t m off]
+               (cond (nil? x) []
+                     (:tree x) (let [u (vec-arr t)]
+                                 (if (= :array (:k u))
+                                   (let [es (csize (:of u))]
+                                     (mapcat (fn [[i y]] (when (and (:n u) (>= (long i) (long (:n u)))) (machine! "an initializer past its array"))
+                                               (walk y (:of u) nil (+ off (* (long i) es)))) (:tree x)))
+                                   (let [ms (subs-of u)]
+                                     (mapcat (fn [[j y]] (let [m (nth ms j)]
+                                                           (when-not (integer? (:off m)) (machine! "a member after one of variable size"))
+                                                           (walk y (:t m) (when (:bits m) m) (+ off (long (:off m)))))) (:tree x)))))
+                     :else [(assoc x :t t :m m :off off)]))]
+    (vec (sort-by :ord (walk x t nil 0)))))
+
+(defn init-leaves "Initializer value v's leaves for type t." [v t] (node-leaves (init-node v t) t))
