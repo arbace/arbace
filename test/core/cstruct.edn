@@ -24,6 +24,12 @@
 ;;   :result      :value (the form's value at :c.type), :place (an lvalue, !flat.place), :none, or :value-or-none (void gives none)
 ;;   :regions     the regions, in order: a vector of roles, [:rest ROLE] for any number
 ;;   :rule        the typing rule the judge checks (SPEC.md §11.5, judge 5): a keyword the namespace implements
+;;   :sequenced   C's sequence points (6.5p3, Annex C; SPEC.md §11.2, Q2 (a)): :regions, its operands evaluated, a sequence
+;;                point, then its regions one at a time in order, each only as the form says (&&, ||, ?:, GNU's ?:, the comma);
+;;                :call, the callee and the arguments evaluated, unsequenced among themselves (the lowering takes ci's order,
+;;                the arguments right to left: CS31 (a)), a sequence point, then the call. Absent: the operands unsequenced
+;;                (6.5p3), the form's order recorded only. Read by arbace.kernel.cstruct's sequenced-problems and
+;;                sequence-problems
 ;;   :doc         one line
 {:types {(i8 i16 i32 i64 i128) "C's integer types by size: _Bool (i8), char, short, int, long, long long, __int128, an enumeration's compatible type"
          iN "_BitInt(N) and unsigned _BitInt(N): N bits"
@@ -178,13 +184,13 @@
    :doc "the next variadic argument's place at :c.type, the va_list advanced; its value is flat.load's"}
   ;; unknown
   {:name core.call :candidates [core/call] :forms ["a call of a function by its name"] :family :place :control #{:capture :suspend :unwind} :effects :unknown
-   :operands [[:rest :value]] :result :value-or-none :regions [] :rule :call
+   :operands [[:rest :value]] :result :value-or-none :regions [] :sequenced :call :rule :call
    :doc "f(args): :sym the callee, its identifier's form the call's data; the arguments converted to the parameters' types or promoted"}
   {:name core.call-indirect :candidates [core/call-indirect] :forms ["a call through a pointer" c/call] :family :place :control #{:capture :suspend :unwind} :effects :unknown
-   :operands [:value [:rest :value]] :result :value-or-none :regions [] :rule :call
+   :operands [:value [:rest :value]] :result :value-or-none :regions [] :sequenced :call :rule :call
    :doc "a call whose callee is an expression: a pointer to a function, the first operand"}
   {:name core.builtin :candidates [core/call core/hint core/varargs] :forms ["a call of a builtin (__builtin_*, gcc's)"] :family :place :control #{:capture :suspend :unwind}
-   :effects :unknown :operands [[:rest :any]] :result :value-or-none :regions [] :rule :builtin
+   :effects :unknown :operands [[:rest :any]] :result :value-or-none :regions [] :sequenced :call :rule :builtin
    :doc "a builtin called: :name, the checker's result (:builtin-call); its arguments as C writes them"}
   {:name mach.asm :candidates [mach/inline-asm] :forms [c/asm] :family :place :control #{:capture :suspend :unwind} :effects :unknown :operands [] :result :none
    :regions [[:optional :lowered]] :rule :none
@@ -198,7 +204,7 @@
   {:name scf.scope :candidates [scf/scope] :forms [let do] :family :value :control #{} :recursive true :operands [] :result :none :regions [:block]
    :rule :none :doc "a block: its declarations (place.local) and statements in order"}
   {:name scf.if :candidates [scf/if core/select] :forms [if when cond "? with three operands"] :family :value :control #{} :recursive true
-   :operands [:value] :result :value-or-none :regions [:then [:optional :else]] :rule :if
+   :operands [:value] :result :value-or-none :regions [:then [:optional :else]] :sequenced :regions :rule :if
    :doc "a branch on its operand: statements (when; if; cond, its later clauses an scf.if in the else region), or two value regions (?)"}
   {:name scf.for :candidates [scf/loop] :forms [for while do-while] :family :value :control #{} :recursive true :operands [] :result :none
    :regions [:init :condition :step :body] :rule :for
@@ -206,13 +212,13 @@
   {:name scf.switch :candidates [scf/switch] :forms [switch] :family :value :control #{} :recursive true :operands [:value] :result :none
    :regions [:body] :rule :switch :doc "a multiway jump on the promoted operand to the body's scf.case and scf.default"}
   {:name scf.and :candidates [scf/if] :forms [and] :family :value :control #{} :recursive true :operands [:value] :result :value
-   :regions [[:rest :operand]] :rule :logic :doc "a && b ...: each region evaluated while the values so far are nonzero; an int"}
+   :regions [[:rest :operand]] :sequenced :regions :rule :logic :doc "a && b ...: each region evaluated while the values so far are nonzero; an int"}
   {:name scf.or :candidates [scf/if] :forms [or] :family :value :control #{} :recursive true :operands [:value] :result :value
-   :regions [[:rest :operand]] :rule :logic :doc "a || b ..."}
+   :regions [[:rest :operand]] :sequenced :regions :rule :logic :doc "a || b ..."}
   {:name scf.elvis :candidates [scf/if core/select] :forms ["? with two operands"] :family :value :control #{} :recursive true :operands [:value]
-   :result :value :regions [:else] :rule :elvis :doc "GNU's a ?: b, a evaluated once"}
+   :result :value :regions [:else] :sequenced :regions :rule :elvis :doc "GNU's a ?: b, a evaluated once"}
   {:name scf.comma :candidates [scf/seq] :forms [comma] :family :value :control #{} :recursive true :operands [] :result :value-or-none
-   :regions [[:rest :operand]] :rule :comma :doc "a, b, ...: each region in order, the last one's value the result"}
+   :regions [[:rest :operand]] :sequenced :regions :rule :comma :doc "a, b, ...: each region in order, the last one's value the result"}
   {:name scf.stmt-expr :candidates [scf/seq scf/scope] :forms [stmt-expr] :family :value :control #{} :recursive true :operands []
    :result :value-or-none :regions [:block] :rule :stmt-expr :doc "GNU's ({ ... }): a block whose last expression statement's value is its value"}
   {:name scf.cleanup :candidates [] :forms [] :family :value :control #{} :recursive true :operands [] :result :none :regions [:handler]
