@@ -11935,7 +11935,8 @@ model has one atomic order, and what C asks (`relaxed`) is its access's, not the
 
 **The check** (`arbace.kernel.shared`, static, over the raised flat unit and the lowered Go unit) finds every access to a place in
 both worlds and refuses by name: a kind the declaration does not give that world; a width or a type that is not the declared
-one (also the C static's size, and the Go pointer's type); a plain access to a place not declared `:race`; an atomic access to one
+one (also the C static's size, and the Go pointer's type; a C access of the other signedness is of the same memory and taken, since
+ci's builder makes `x *= 3` of an `_Atomic int` a compare and swap of a `u32`); a name declared twice; a plain access to a place not declared `:race`; an atomic access to one
 that is; and any address of a place that leaves the accesses it can follow. In C that is an address through one slot, one
 sequence or one conditional; an address in memory, in arithmetic, in another function's argument or in a static's initial value is
 refused, so arrays and members of structures are not built. In Go a place's pointer is a package variable, read only as the
@@ -11946,13 +11947,18 @@ pointer of a `sync/atomic` function, of `Wait32` and `Wake32`, or dereferenced.
 are unchanged. This is needed, not only convenient: ci's own atomic accesses are plain ones, correct while the baton lets one C
 thread run, and an update by a goroutine would be lost. A wait reads the value under the lock its wake takes.
 
+A C fence passes unchecked and unclassed: between accesses that are sequentially consistent it adds nothing, and the evaluator runs
+it as nothing.
+
 **At the same time.** The baton orders C's threads among themselves; a goroutine never takes it, and no access to a place takes a
 lock. So one C thread and the Go world's goroutines run in parallel. The proof is a counter: a round overlaps when a side enters
 while the other is inside. With one processor (`GOMAXPROCS=1`) the count is 0 and the test fails. Two C threads at once are not
 built (crt's memory caches its last lookup without a lock): `World.Call` holds the C world for one caller.
 
-**The differences** are `test/core/bound/shared/classes.edn`, each with C17's clause, Go's text (`doc/go_mem.html` of the pinned
-go1.27.1) and the count of the program's accesses; an access of no recorded class, or another count, fails the check.
+**The differences** are `test/core/bound/shared/classes.edn`, each with C17's rule, Go's text (`doc/go_mem.html` of the pinned
+go1.27.1) and the count of the program's accesses. **The clauses of C17 and of the JLS are UNVERIFIED**, there and in this table:
+they are cited from memory, no copy of either being on this host. Go's text was read. An
+access of no recorded class, or another count, fails the check.
 
 | access | in its language | under Go's model | difference |
 |---|---|---|---|
@@ -11960,7 +11966,7 @@ go1.27.1) and the count of the program's accesses; an access of no recorded clas
 | C `acquire`, `release` | orders a pair, no order of all (7.17.3, 5.1.2.4) | sequentially consistent | stronger |
 | C `seq_cst` | one total order (7.17.3) | the same | none |
 | C `volatile` | made, once; no order between threads (5.1.2.3, 6.7.3) | a race's meaning; orders nothing | defined |
-| C plain, raced | undefined (5.1.2.4) | a word some write wrote; two words may be of two writes | defined |
+| C plain, raced | undefined (5.1.2.4) | a word some write wrote; two words may be of two writes; an implementation may also report the race and halt | defined |
 | Java `volatile` (by reading) | sequentially consistent | the same (J2G-SPEC §8.2) | none |
 | Java plain, raced (by reading) | a value some write wrote; a `long` may tear (JLS 17.7) | a 64-bit word does not tear; an interface may (V7) | defined |
 
@@ -11968,20 +11974,33 @@ The flat unit does not tell a `volatile` access from a plain one yet, so the che
 nothing holds against the source.
 
 **The litmus programs** (`test/core/bound/shared`): store buffering, message passing (each side the writer), load buffering,
-coherence of reads, an atomic add from both sides, a wait on a value from both sides, and two races, each for every order C asks.
-Go's side follows the delay at which the two bodies meet, so that both orders occur. `bin/core-kernel shared run` runs them as core
-programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs the same `shared.go` compiled. On amd64:
+coherence of reads, an atomic add from both sides, a wait on a value from both sides, and two races, each for every order C asks. A
+test names its allowed outcomes and every other value fails it. It also names those that only bodies running at the same time can
+give, and fails when it saw too few of them: an overlap proved elsewhere proves nothing here. Go follows the delay at which the two
+bodies meet. The adds begin together, and Go goes on until C is done, at a pace that puts C's add between two of its own about every
+second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs.
 
-| run | rounds a test | rounds with both sides inside | torn pairs | forbidden outcomes |
-|---|---|---|---|---|
-| the two evaluators | 5,000 | 2,424 | 52 | 0 |
-| Go compiled | 200,000 | 107,949 | 271 | 0 |
+`bin/core-kernel shared run` runs them as core programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs
+the same `shared.go` compiled. On amd64, no other outcome seen in either:
 
-**The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, eleven C functions that each let an address
-out and are each refused. An order lowered to plain on **C's** side is refused by the
-check and not shown by a run: the evaluator's steps between two accesses outlast the store buffer. On **Go's** side it is refused
-too, and, let through in the compiled run, shows store buffering's forbidden outcome on amd64 (19 times in 2,000,000 rounds). A
-wait that reads its value before its lock stops both sides for ever.
+| rounds of each test in which the sides met | the two evaluators, 5,000 rounds | Go compiled, 200,000 rounds |
+|---|---|---|
+| both inside at once (`together`) | 2,428 | 110,848 |
+| store buffering, by order (relaxed, acquire/release, seq_cst) | 3,581, 2,712, 3,931 | 153,389, 151,400, 150,559 |
+| message passing, C writes (relaxed, release) | 2,301, 2,103 | 91,329, 93,166 |
+| message passing, C reads (relaxed, acquire) | 2,015, 2,060 | 91,987, 94,963 |
+| load buffering (relaxed, acquire/release) | 4,172, 3,978 | 175,209, 168,940 |
+| coherence, C writes, C reads | 2,493, 2,243 | 86,396, 84,160 |
+| C's add between two of Go's (relaxed, seq_cst, compare and swap) | 4,967, 4,860, 4,980 | 193,160, 168,304, 196,473 |
+| a value changed between the waiter's read and the lock | 1,013 | 14,337 |
+| a race's read between C's two writes: a word, two words (torn) | 2,469, 2,464 (43) | 99,224, 99,485 (483) |
+
+**The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, whose functions each let an address out and
+are each refused. The runs' weaken one thing and must fail: C's read-modify-write a load and a store (updates lost in all three
+adds, in `run` and in `ref`), C's store of `x` one of 8, a wait's value read before its lock (both sides wait for ever), one
+processor (each test fails by its name). An order lowered to plain is refused by the check on either side. Let through on **Go's**
+side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On **C's** side a run does not show it (3,000,000
+rounds): the evaluator's steps between two accesses outlast the store buffer, so there the check alone holds it.
 
 **The native back end** is not run: a lowered access is a call out of the image to the runtime, so a native image would test the
 same `sync/atomic` operations and not its own atomic instructions. An access in the image's own code needs templates for a place
