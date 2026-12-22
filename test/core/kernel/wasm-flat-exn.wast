@@ -94,3 +94,60 @@
 (assert_unlinkable (module (import "W" "m" (memory 0))) "memory types incompatible")
 (module $P (import "W" "m" (memory 0 (pagesize 1))) (func (export "size") (result i32) (memory.size)))
 (assert_return (invoke $P "size") (i32.const 5))
+
+;; the borrow; both signs of a wide product
+(module $N
+  (func (export "sub") (param i64 i64 i64 i64) (result i64 i64) (i64.sub128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+  (func (export "muls") (param i64 i64) (result i64 i64) (i64.mul_wide_s (local.get 0) (local.get 1)))
+  (func (export "mulu") (param i64 i64) (result i64 i64) (i64.mul_wide_u (local.get 0) (local.get 1))))
+(assert_return (invoke $N "sub" (i64.const 0) (i64.const 5) (i64.const 1) (i64.const 2)) (i64.const -1) (i64.const 2))
+(assert_return (invoke $N "sub" (i64.const 7) (i64.const 5) (i64.const 7) (i64.const 2)) (i64.const 0) (i64.const 3))
+(assert_return (invoke $N "muls" (i64.const 3) (i64.const -2)) (i64.const -6) (i64.const -1))
+(assert_return (invoke $N "muls" (i64.const -3) (i64.const -2)) (i64.const 6) (i64.const 0))
+(assert_return (invoke $N "mulu" (i64.const -1) (i64.const -1)) (i64.const 1) (i64.const -2))
+
+;; the legacy form: a delegate to a try of the function, one past it and one out of the function; rethrow by its depth
+(module $L
+  (import "T" "throwe" (func $throwe (param i32)))
+  (tag $a (param i32)) (tag $b)
+  (func $ta (param i32) (throw $a (local.get 0)))
+  (func (export "delegate") (result i32)
+    (try (result i32)
+      (do (try (result i32) (do (call $ta (i32.const 4)) (i32.const 0)) (delegate 0)))
+      (catch $a (i32.add (i32.const 10)))
+      (catch_all (i32.const 1))))
+  (func (export "past") (result i32)
+    (try $far (result i32)
+      (do (try (result i32)
+            (do (try (result i32) (do (call $ta (i32.const 5)) (i32.const 0)) (delegate $far)))
+            (catch $a (drop) (i32.const 1))))
+      (catch $a (i32.add (i32.const 20)))))
+  (func $out (result i32)
+    (try (result i32) (do (try (result i32) (do (call $ta (i32.const 6)) (i32.const 0)) (delegate 1))) (catch $a (drop) (i32.const 1))))
+  (func (export "out") (result i32) (try (result i32) (do (call $out)) (catch $a (i32.add (i32.const 30)))))
+  ;; the outer exception thrown again from inside the inner one's handler, then the inner one
+  (func $re (param i32)
+    (try (do (call $ta (i32.const 7)))
+      (catch $a (drop)
+        (try (do (throw $b))
+          (catch $b (if (local.get 0) (then (rethrow 2)) (else (rethrow 1))))))))
+  (func (export "rethrow") (param i32) (result i32)
+    (try (result i32) (do (call $re (local.get 0)) (i32.const 0)) (catch $a (i32.add (i32.const 40))) (catch $b (i32.const 2))))
+  ;; another module's exception through a function of this one that throws nothing itself
+  (func $via (call $throwe (i32.const 1)))
+  (func (export "via") (result i32) (try (result i32) (do (call $via) (i32.const 0)) (catch_all (i32.const 8)))))
+(assert_return (invoke $L "delegate") (i32.const 14))
+(assert_return (invoke $L "past") (i32.const 25))
+(assert_return (invoke $L "out") (i32.const 36))
+(assert_return (invoke $L "rethrow" (i32.const 1)) (i32.const 47))
+(assert_return (invoke $L "rethrow" (i32.const 0)) (i32.const 2))
+(assert_return (invoke $L "via") (i32.const 8))
+
+;; an exception that leaves the start function: no instance; one it catches itself: an instance
+(assert_uninstantiable (module (tag $e) (func $s (throw $e)) (start $s)) "uncaught exception")
+(module $S
+  (tag $e) (global $g (mut i32) (i32.const 0))
+  (func $s (block $h (try_table (catch $e $h) (throw $e))) (global.set $g (i32.const 9)))
+  (start $s)
+  (func (export "g") (result i32) (global.get $g)))
+(assert_return (invoke $S "g") (i32.const 9))

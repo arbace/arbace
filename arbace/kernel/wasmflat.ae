@@ -36,6 +36,11 @@
   not compared), :lane-order (a v128's lane counted from the top), :no-sat (saturation left out), :swizzle-wrap (an index past the
   lanes taken modulo 16), :unfused (relaxed_madd rounded twice), :no-unwind (a call's exception not tested), :any-tag (a clause
   taking every exception), :stale-handler (the window not read again before a handler), :no-carry (add128 without its carry),
+  :no-borrow (sub128 without its), :half-signed (a signed high half not corrected for a negative second factor), :wide-signed (the
+  unsigned high half made as the signed), :shift-63 (a lane's shift count taken modulo 64), :no-half and :no-round (q15mulr and avgr
+  not rounded), :trunc-signed (trunc_sat's lanes all signed), :load-signed (load8x8 and its like all signed), :delegate-out (a
+  delegate leaving the function), :rethrow-inner (rethrow of the innermost exception), :throws-inside (a function that calls another
+  module's taken not to throw), :start-lost (an exception of the start function not tested),
   :any-page (an imported memory's page's size not compared), :no-super (a type's supertypes not looked at), :no-place (the types
   of one recursion group alike), :cast-any (a cast that never fails), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
   64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call)."
@@ -59,7 +64,7 @@
 (def traps
   "The traps by code, the layer's wf$messages' order."
   {:unreachable 1 :div-zero 2 :overflow 3 :conversion 4 :memory 5 :table 6 :undefined 7 :uninitialized 8 :signature 9 :exhausted 10
-   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15})
+   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16})
 
 (def max-pages 16384)     ; of 64 KiB, 1 GiB whatever a page is: wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
@@ -362,8 +367,12 @@
         half (fn [n & es] (settle! (apply pure :i64 n es)))
         [l h] (case (:op at)
                 :add128 [(u "add" (:n a) (:n c)) (u "add" (u "add" (:n b) (:n d)) (if (= *mutant* :no-carry) '(i 0) (lt (slot-node lo) (:n a))))]
-                :sub128 [(u "sub" (:n a) (:n c)) (u "sub" (u "sub" (:n b) (:n d)) (lt (:n a) (:n c)))]
-                :mul-wide [(u "mul" (:n a) (:n b)) (call (if (:signed at) "wf$mulhi_s" "wf$mulhi_u") (:n a) (:n b))])]
+                :sub128 [(u "sub" (:n a) (:n c)) (u "sub" (u "sub" (:n b) (:n d)) (if (= *mutant* :no-borrow) '(i 0) (lt (:n a) (:n c))))]
+                :mul-wide [(u "mul" (:n a) (:n b))
+                           (cond (and (:signed at) (= *mutant* :half-signed)) ; the correction for a negative b left out
+                                 (u "sub" (call "wf$mulhi_u" (:n a) (:n b)) (list 'if (list 'cmp "lt" "i64" (:n a) '(i 0)) (:n b) '(i 0)))
+                                 (or (:signed at) (= *mutant* :wide-signed)) (call "wf$mulhi_s" (:n a) (:n b))
+                                 :else (call "wf$mulhi_u" (:n a) (:n b)))])]
     (stmt! (set-stmt lo l))
     (let [h (apply half h es)] (give! (first outs) (slot-entry :i64 lo)) (give! (second outs) h))))
 
@@ -550,11 +559,11 @@
       (lane-cmps o) (let [t (if (and (= w 8) (= s "u")) "u64" "i64")] (r2 (fn [x y] (mask-of (list 'cmp o t x y)))))
       (#{"min" "max"} o) (r2 (fn [x y] (list 'if (icmp (if (= o "min") "lt" "gt") x y) x y)))
       (#{"add_sat" "sub_sat"} o) (r2 (fn [x y] (clamp w signed (ibin (subs o 0 3) x y))))
-      (= op "avgr_u") (u2 (fn [x y] (ibin "shr" (ibin "add" (ibin "add" x y) '(i 1)) '(i 1))))
+      (= op "avgr_u") (u2 (fn [x y] (ibin "shr" (ibin "add" (ibin "add" x y) (if (= *mutant* :no-round) '(i 0) '(i 1))) '(i 1))))
       (#{"q15mulr_sat_s" "relaxed_q15mulr_s"} op)
-      (by-lanes es 2 8 (fn [i] (clamp 2 true (ibin "shr" (ibin "add" (ibin "mul" (ls 0 2 i) (ls 1 2 i)) '(i 16384)) '(i 15)))))
+      (by-lanes es 2 8 (fn [i] (clamp 2 true (ibin "shr" (ibin "add" (ibin "mul" (ls 0 2 i) (ls 1 2 i)) (if (= *mutant* :no-half) '(i 0) '(i 16384))) '(i 15)))))
       (#{"shl" "shr"} o)
-      (let [[a k] es k (settle! k) c (list 'bin "and" "u64" (:n k) (list 'i (dec (* 8 w)))) k2 (settle! (pure :i64 c k))]
+      (let [[a k] es k (settle! k) c (list 'bin "and" "u64" (:n k) (list 'i (if (= *mutant* :shift-63) 63 (dec (* 8 w))))) k2 (settle! (pure :i64 c k))]
         (by-lanes [a k2] w n (fn [i] (if (= o "shl") (list 'bin "shl" "u64" (lu 0 w i) (:n k2)) (list 'bin "shr" (if signed "i64" "u64") (if signed (ls 0 w i) (lu 0 w i)) (:n k2))))))
       (re-matches #"extend_(low|high)_.*" op) (by-lanes es w n (fn [i] (hrd 0 half (hi i))))
       (str/starts-with? op "extmul_") (by-lanes es w n (fn [i] (ibin "mul" (hrd 0 half (hi i)) (hrd 1 half (hi i)))))
@@ -565,7 +574,7 @@
       (= op "relaxed_dot_i8x16_i7x16_s") (by-lanes es 2 8 (fn [i] (dot 1 2 i)))
       (= op "relaxed_dot_i8x16_i7x16_add_s") (by-lanes es 4 4 (fn [i] (ibin "add" (dot 1 4 i) (ls 2 4 i))))
       (re-matches #"(relaxed_trunc|trunc_sat)_f(32x4|64x2)_[su](_zero)?" op)
-      (let [f64 (str/includes? op "f64x2") signed (boolean (re-find #"x[24]_s" op))]
+      (let [f64 (str/includes? op "f64x2") signed (or (= *mutant* :trunc-signed) (boolean (re-find #"x[24]_s" op)))]
         (vin! es) (run! free! es)
         (when f64 (half-st! 3 1 '(i 0)))
         (dotimes [i (if f64 2 4)] (lane-e! 4 i (convert-op {:op :trunc-sat :ty 'i32 :signed signed} (lane-f 0 (if f64 8 4) i))))
@@ -638,7 +647,7 @@
         [_ m s] (re-matches #"x\d_(([su]))" rest*) [p a] (place! at a (if m 8 w)) ld (fn [w n] (list 'ld (str "u" (* 8 (long w))) (off p n)))]
     (cond
       (= op "load") (assoc (vec-of (ld 8 0) (ld 8 8) a) :mem true)
-      m (do (dotimes [i (quot 8 w)] (lane-st! (* 2 w) i (list 'ld (str (if (= s "s") "i" "u") (* 8 w)) (off p (* w i))))) (free! a) (vout))
+      m (do (dotimes [i (quot 8 w)] (lane-st! (* 2 w) i (list 'ld (str (if (or (= s "s") (= *mutant* :load-signed)) "i" "u") (* 8 w)) (off p (* w i))))) (free! a) (vout))
       (= rest* "_splat") (splat w (assoc (pure :i64 (ld w 0) a) :mem true))
       (= rest* "_zero") (assoc (vec-of (ld w 0) '(i 0) a) :mem true)
       (= rest* "_lane") (with-lane v w (:lane at) (assoc (pure :i64 (ld w 0) a) :mem true))
@@ -880,7 +889,7 @@
   [at rs end ps done]
   (if (:delegate at)
     ;; an inner delegate to this block goes where this one does
-    (let [h (:handler (nth *labels* (:delegate at)))]
+    (let [h (when-not (= *mutant* :delegate-out) (:handler (nth *labels* (:delegate at))))]
       (binding [*handler* h *labels* (cons (assoc end :handler h) *labels*)] (region! (rs 0) ps done)))
     (let [h (new-label! nil nil) out (:code end) skip (fn [] (vreset! (:used end) true) (stmt! (list 'jmp out)))]
       (binding [*handler* h *labels* (cons (assoc end :handler h) *labels*)] (region! (rs 0) ps done))
@@ -987,7 +996,7 @@
         seg (fn [kind i] (obj (str (:prefix *m*) kind i)))]
     (case nm
       (scf.block scf.loop scf.if dc.prompt) (structured! o)
-      dc.abort (cond (:rethrow at) (raise! (slot-node (or (:exn (nth *labels* (:depth at))) (no :lower "a rethrow outside a handler"))))
+      dc.abort (cond (:rethrow at) (raise! (slot-node (or (:exn (if (= *mutant* :rethrow-inner) (first (filter :exn *labels*)) (nth *labels* (:depth at)))) (no :lower "a rethrow outside a handler"))))
                      (:exnref at) (let [[a] (args) a (settle! a)] (trap-when! (list 'lnot (:n a)) :null-exception) (raise! (:n a)) (free! a))
                      :else (throw! (:exn at) (args)))
       (scf.break scf.continue) (break! o)
@@ -1236,7 +1245,10 @@
         (let [e (const-value (first (:regions (k/op-opts o))))]
           (eff! (ecall "wf$mem_init" (obj (nth (:mems *m*) (or (:memory a) 0))) seg (:n e) '(i 0) (list 'i (quot (count bytes) 2))) e)
           (stmt! (list 'x (list 'ei (list 'st "i64" (off seg 8) '(i 0))))))))
-    (doseq [o (by "unit.init")] (stmt! (list 'x (list 'ecall (fref (:sym (nth (:funcs *m*) (:func (:attrs (k/op-opts o)))))) []))))))
+    ;; an exception that leaves the start function: the instantiation fails, a trap of its own message
+    (doseq [o (by "unit.init") :let [f (:func (:attrs (k/op-opts o)))]]
+      (stmt! (ecall (:sym (nth (:funcs *m*) f))))
+      (when (and (contains? (:throwers *m*) f) (not= *mutant* :start-lost)) (trap-when! (word "wf$exn" 0) :uncaught)))))
 
 (def spectest
   "The layer's spectest (rt.c.ae), as a module's exports."
@@ -1358,7 +1370,7 @@
         may-grow (or (some #(contains? % :grow) (vals graph)) (and shared (some #(or (contains? % :table) (contains? % :import)) (vals graph))))
         growers (when may-grow (let [g (reach graph (if (and (= *mutant* :own-growth) (not shared)) #{:grow :table} #{:grow :table :import}))]
                                  (into g (when (contains? g :import) (filter outside? (range (count fimps)))))))
-        throwers (let [g (reach graph (if *throws* #{:throw :table :import} #{:throw}))] (if *throws* (into g (filter outside? (range (count fimps)))) g))
+        throwers (let [g (reach graph (if *throws* (if (= *mutant* :throws-inside) #{:throw :table} #{:throw :table :import}) #{:throw}))] (if *throws* (into g (filter outside? (range (count fimps)))) g))
         tags (into (imp 'tag) (for [it items :when (and (seq? it) (= 'wasm/tag (first it)))] {:sym (str prefix "tag" (nth it 1)) :type (ftype (:type (nth it 2))) :sig (sig-of (:type (nth it 2))) :own true}))
         page (fn [xs] (mapv (fn [x] (long (or (if (:o x) (:page (:decl (ats (:o x)))) (:page x)) 16))) xs))
         wide (fn [xs] (mapv (fn [x] (boolean (if (:o x) (:i64 (:decl (ats (:o x)))) (:i64 x)))) xs))

@@ -14173,11 +14173,19 @@ wide arithmetic, instances and imports. Natively, amd64: 16 scripts, one or more
 verdicts equal, 0 different; the type scripts (type-rec, -subtyping, -equivalence, -canon, tag) 145 equal on each side, 0 different,
 1 refused. At the end (6806ce7ff) 114 scripts on both sides, those named here and wasm-flat-sample.txt's: 34,587 verdicts equal,
 0 different, 194 refused, every function native, 0 refused by the loader.
-Against wai, the three fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: all agree but three rows,
-simd#15 and 18, whose NaN is W19's here and the operand's there, and exn#24, a message's words.
+Against wai, the three fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: all agree but four rows,
+simd#15 and 18, whose NaN is W19's here and the operand's there; exn#24, a message's words; and exn#40, a start function that
+throws, which wai reports as an exception and no trap.
 
-**Controls**: wasm-flat-simd.wast's 20 verdicts, wasm-flat-exn.wast's 26 and wasm-flat-types.wast's 31, on both sides, every
-function native, and twelve mutants more (nan-raw fails simd#15 and 18 besides its own):
+**After the review** (its F1 to F3): rows for eleven faults the two fixtures let pass, each now a mutant; five scripts more in
+wasm-flat-sample.txt (simd_bit_shift, simd_load_extend, wide-arithmetic, legacy/try_delegate and rethrow), 446 verdicts equal on
+both sides. An exception that leaves the start function makes the instantiation fail, a trap whose message is "uncaught exception"
+(before, the module's line said it threw, and no row could expect that). Where a script allows a class of NaNs, the judge takes
+either sign and any payload of the class from an exported function whose last instruction is a sign's (neg, abs, copysign), read
+from the module; before, it knew one row of simd_f64x2_arith.wast by its number.
+
+**Controls**: wasm-flat-simd.wast's 35 verdicts, wasm-flat-exn.wast's 43 and wasm-flat-types.wast's 31, on both sides, every
+function native, and twenty-four mutants more (nan-raw fails simd#15 and 18 besides its own):
 
 | Mutant | Rule | Fails |
 |---|---|---|
@@ -14185,11 +14193,23 @@ function native, and twelve mutants more (nan-raw fails simd#15 and 18 besides i
 | no-sat | saturation left out | simd#12, 13 |
 | swizzle-wrap | an index past the lanes taken modulo 16 | simd#14 |
 | unfused | relaxed_madd rounded twice | simd#18, 19 |
-| no-unwind | a call's exception not tested | exn#3 to 6, 8, 10, 12 to 14 |
-| any-tag | a clause taking every exception | exn#4, 13 |
+| no-unwind | a call's exception not tested | exn#3 to 6, 8, 10, 12 to 14, 34 to 39 |
+| any-tag | a clause taking every exception | exn#4, 13, 38 |
 | stale-handler | the window not read again before a handler | exn#3 |
 | no-carry | add128 without its carry | exn#16 |
 | any-page | an imported memory's page not compared | exn#24 |
+| no-borrow | sub128 without its borrow | exn#28 |
+| half-signed | a signed high half not corrected for a negative second factor | exn#30, 31 |
+| wide-signed | mul_wide_u's high half made as the signed | exn#32 |
+| delegate-out | a delegate always leaving the function | exn#34, 35 |
+| rethrow-inner | rethrow taking the innermost handler's exception | exn#37 |
+| throws-inside | a function that calls another module's taken not to throw | exn#39 |
+| start-lost | an exception of the start function not tested | exn#40 |
+| shift-63 | a lane's shift count taken modulo 64 | simd#21 to 23 |
+| no-half | q15mulr without its rounding | simd#24 |
+| no-round | avgr without its rounding | simd#25 |
+| trunc-signed | trunc_sat's lanes all signed | simd#26, 27 |
+| load-signed | the extending loads all signed | simd#29, 31, 32 |
 | no-super | a type's supertypes not looked at | types#4, 5, 7, 13, 20, 22 to 24 |
 | no-place | the types of one recursion group alike | types#11, 27 |
 | cast-any | a cast that never fails | types#17, 18 |
