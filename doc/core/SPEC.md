@@ -15939,6 +15939,29 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
   mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
 
+- **The review's F1: a type parameter's spelling shared** (the follow-up, 2026-12-22). `ty` named the declaration's own
+  type parameter first, with no look at the body's other types: a local type `T` in a nested block of `Shadow[T any]`
+  (goi `int64 main.T[int64] 6`, the evaluator `int64 int64 6`) and a type parameter named `int` beside len's int
+  (`Count[int any]`: goi `int 2`, the evaluator `int8 2`). The own type parameter is now taken only when the function's
+  table holds no other type of its spelling (`::ambiguous` there: add-type! puts the type parameter in it too, and
+  foreign-tparam? keeps another declaration's out); else the function is refused, class `type`, as CR11-G19 (a) refuses a
+  spelling two types share. A generic method's `:targs` resolve through the same `ty`. The 100 generic rows of §28.3 lose
+  none (the probe: all on the evaluator but genmeth2 and index2, as before). A type parameter named `any`, `string` or
+  `error` that a body uses beside the predeclared type is the same case; one the package's other functions name (main
+  converting to `any`) makes the package's spelling ambiguous, and that function is refused (CR11-G19 (a)). Fixture: the
+  refusals' sample test/core/kernel/go_refuse_sample (Shadow, Count, and `Fails[error any]` beside fmt.Errorf's error),
+  whose refused.txt names the functions the evaluator must refuse and their class: go-run-sample checks exactly those are
+  goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
+  and Count on the evaluator.
+
+- **The review's F2: two blank variables of one line** (the follow-up, 2026-12-22). `var _, _ = note("a"), note("b")`
+  (and a group's two `_` specs written on one line) gave both of goi's trees the first entry of name `_` at that line:
+  goi `[a b c d] 3 4`, the evaluator `[a a c d] 3 4`. goi's tree of a package variable carries no column (pkg-obj's `:pos`
+  is the resolve mode's only), and the order of goi's trees is the initialization order, not the declaration's, so
+  neither tells two entries of one name and line apart: such a variable is now `ambiguous`, its initializer goi's, logged.
+  Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
+  ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
+  first entry taken) fails it.
 ### 28.12 As built: Go's remaining refused rows (2026-12-22, branch go-refused-1222)
 
 From 682e39015, the rows §28.11's run left refused (11) and the initializers it left to goi; one commit a class.
