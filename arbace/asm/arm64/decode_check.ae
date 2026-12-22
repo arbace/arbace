@@ -1,0 +1,125 @@
+(ns arbace.asm.arm64.decode-check
+  "arm64's decoder judged on its own table (CRS23 A3; doc/core/SPEC.md §42; bin/repr-asm --arch arm64 decode-check): a word of each
+  encoding class of asm/arm64/table.edn (arbace.asm.arm64.decode/encoding-class), held in test/asm/decode-classes-arm64.edn with
+  the record and operands it decodes to, decoded again to them and encoded again to the same word; a class with no word, a word
+  with no class, and the negative controls (a register changed, a wrong width, an immediate cut, a fixed bit flipped, a tie
+  broken, a class left out) each fail by name."
+  (:require [arbace.asm.arm64.decode :as d]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- hex8 ^String [^long w] (format "%08x" w))
+
+(defn- classes
+  "The table's encoding classes, {CLASS [RECORD-NAME ...]} each sorted."
+  []
+  (reduce (fn [m [n r]] (update m (d/encoding-class r) (fnil conj []) n)) (sorted-map-by #(compare (pr-str %1) (pr-str %2)))
+          (sort-by key (:insns (d/table)))))
+
+(defn- mix
+  "A deterministic 64-bit mix of I and K (splitmix64's finalizer)."
+  ^long [^long i ^long k]
+  (let [z (unchecked-add (unchecked-multiply i (unchecked-long 0x9E3779B97F4A7C15)) (unchecked-multiply k 0x632BE59BD9B4E019))
+        z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 30)) (unchecked-long 0xBF58476D1CE4E5B9))
+        z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) (unchecked-long 0x94D049BB133111EB))]
+    (bit-xor z (unsigned-bit-shift-right z 31))))
+
+(defn- sample
+  "A word of class CLASS (its records RS, the class's I): the first of 256 tries, each a record's fixed bits with every other bit
+  from mix, that decodes to a record of the class; or nil."
+  [cls rs ^long i]
+  (let [ins (:insns (d/table))]
+    (first (for [k (range 256)
+                 :let [r (ins (nth rs (mod k (count rs))))
+                       [mask value] (:enc r)
+                       w (bit-or (long value) (bit-and (mix i k) (bit-not (long mask)) 0xffffffff))
+                       x (d/decode-word w)]
+                 :when (and x (= cls (d/encoding-class (ins (:insn x)))))]
+             [(hex8 w) (:insn x) (:ops x) (:enc x)]))))
+
+(defn record
+  "The fixture written again: a row [WORD RECORD OPS ENC] a class, by the classes' order; a class no try reaches under :none."
+  [out]
+  (let [cs (classes)
+        rows (map-indexed (fn [i [c rs]] [c rs (sample c rs i)]) cs)
+        sb (StringBuilder.)]
+    (.append sb (str ";; arm64's decoder, a word of each encoding class of asm/arm64/table.edn (CRS23 A3; doc/core/SPEC.md §42):\n"
+                     ";; [WORD RECORD OPERANDS ENC], WORD the 32-bit word in hexadecimal, ENC the bits neither fixed nor in a field (nil when\n"
+                     ";; none); written by bin/repr-asm --arch arm64 decode-check --record, judged by decode-check.\n"
+                     "{:classes " (count cs) "\n :rows\n ["))
+    (doseq [[_ _ s] rows :when s] (.append sb (str (pr-str s) "\n  ")))
+    (.append sb "]\n :none\n [")
+    (doseq [[_ rs s] rows :when (nil? s)] (.append sb (str (pr-str (first rs)) " ")))
+    (.append sb "]}\n")
+    (spit out (str/replace (str sb) "\n  ]" "]"))
+    (println (str "decode-check: " (count cs) " classes, " (count (filter #(nth % 2) rows)) " words written to " out))))
+
+(defn judge-row
+  "A row against the decoder and the encoder: nil, or the first reason it fails."
+  [[wh insn ops enc]]
+  (let [w (Long/parseLong wh 16) x (d/decode-word w)]
+    (cond
+      (nil? x) (str "decode: " wh " is no instruction (" (name (d/reason w)) "), not " insn)
+      (not= [insn ops enc] [(:insn x) (:ops x) (:enc x)])
+      (str "decode: " wh " is " (:insn x) " " (pr-str (:ops x)) (when (:enc x) (str " :enc " (:enc x))) ", not " insn " " (pr-str ops)
+           (when enc (str " :enc " enc)))
+      :else
+      (let [w2 (try (d/encode-word insn ops enc) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
+        (cond (string? w2) (str "encode: " w2)
+              (not= w2 w) (str "encode: " insn " " (pr-str ops) " gives " (hex8 w2) ", not " wh))))))
+
+(defn judge
+  "A fixture's rows: [[NAME OK DETAIL] ...], the rows' then the classes'."
+  [{:keys [rows none] n :classes}]
+  (let [cs (classes) ins (:insns (d/table))
+        seen (frequencies (keep (fn [[_ i]] (some-> (ins i) d/encoding-class)) rows))
+        nones (set none)]
+    (concat
+      (for [r rows :let [why (judge-row r)]] [(first r) (nil? why) (or why (str (second r) " back"))])
+      [["classes" (= n (count cs)) (str (count cs) " classes in the table, " n " in the fixture")]]
+      (for [[c rs] cs :let [k (seen c 0)] :when (not (and (= 1 k) (not (nones (first rs)))))
+            :when (not (and (zero? k) (nones (first rs))))]
+        [(str "class " (first rs)) false (str "class of " (first rs) " (" (count rs) " records) has " k " words")]))))
+
+(def ^:private control-rows
+  "The negative controls: [NAME REASON-OR-NIL PART-OF-THE-REASON], a row judged (judge-row) or an encoding refused, each must fail
+  with it."
+  (let [enc (fn [insn ops] (try (str "encode: " (hex8 (d/encode-word insn ops nil)))
+                                (catch arbace.lang.ExceptionInfo e (.getMessage e))))]
+    (delay
+      [["register" (judge-row ["91001420" "ADDXri" '[X0 X2 5] nil]) "decode: 91001420 is ADDXri [X0 X1 5], not ADDXri [X0 X2 5]"]
+       ["width" (judge-row ["11001420" "ADDXri" '[X0 X1 5] nil]) "decode: 11001420 is ADDWri [W0 W1 5]"]
+       ["immediate" (judge-row ["b2401c20" "ORRXri" '[X0 X1 7] nil]) "decode: b2401c20 is ORRXri [X0 X1 4103], not ORRXri [X0 X1 7]"]
+       ["fixed-bit" (judge-row ["90001420" "ADDXri" '[X0 X1 5] nil]) "decode: 90001420 is ADRP"]
+       ["unallocated" (judge-row ["02000000" "UDF" '[0] nil]) "is no instruction (unallocated)"]
+       ["tie" (enc "STPXpre" '[X1 FP LR SP 126]) "STPXpre's wback X1 is tied to Rn, SP"]
+       ["beyond" (enc "LDRXui" '[X0 X1 4096]) "LDRXui's offset 4096 is beyond its field of 12 bits"]
+       ["width-register" (enc "ADDXri" '[W0 X1 5]) "ADDXri's W0 is no register of GPR64sp"]])))
+
+(defn controls
+  "[[NAME OK DETAIL] ...]: each control fails by its reason; the fixture with its first row left out loses that class."
+  [fx]
+  (let [one (fn [n why want] [n (boolean (and why (str/includes? why want)))
+                              (str (or why "not refused") (when-not (and why (str/includes? why want)) (str " (expected " want ")")))])]
+    (concat
+      (for [[n why want] @control-rows] (one n why want))
+      [(one "left-out" (first (keep (fn [[_ ok d]] (when-not ok d)) (judge (update fx :rows #(vec (rest %)))))) "has 0 words")])))
+
+(defn check [f]
+  (let [fx (read-string (slurp f))
+        rs (judge fx) cs (controls fx)
+        bad (remove second rs) badc (remove second cs)]
+    (doseq [[n _ d] (take 20 bad)] (println (str "   FAIL " n ": " d)))
+    (doseq [[n ok d] cs] (println (str "   " (if ok "ok  " "FAIL") " control " n ": " d)))
+    (println (str "decode-check: " (count (:rows fx)) " words of " (:classes fx) " classes (" (count (:none fx)) " with none), "
+                  (count bad) " failed; " (count cs) " controls, " (count badc) " not refused"))
+    (when (or (seq bad) (seq badc)) (System/exit 1))))
+
+(defn -main [verb & args]
+  (case verb
+    "check" (check (first args))
+    "record" (record (first args))
+    "decode" (doseq [h args :let [w (Long/parseLong h 16) x (d/decode-word w)]]
+               (println h (if x (pr-str x) (str "no instruction (" (name (d/reason w)) ")"))))
+    (do (println "usage: arbace.asm.arm64.decode-check check FIXTURE | record FIXTURE | decode HEX...") (System/exit 2))))

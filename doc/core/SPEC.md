@@ -26557,3 +26557,40 @@ relocation past the section's end (`reloc`); a crop with no instruction set here
 `bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
 operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
 judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
+
+## 42. arm64 on the machine level (CRS23 A3)
+
+### 42.1 The decoder (part 1)
+
+`arbace.asm.arm64.decode` inverts asm/arm64/table.edn's encodings (LLVM 23.1.5's AArch64 records, `[MASK VALUE RUNS]` each, the
+runs arbace.repr.asm.arm64.lenc's `assemble` fills): a 32-bit word goes to the record whose fixed bits it holds and that record's
+operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its fixed
+bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, or a
+decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of each encoding class
+(test/asm/decode-classes-arm64.edn, 278 classes, 278 words) decoded to its record and operands and encoded back to the same
+word; every class with a word; the negative controls, each failing by name: a register changed, a wrong width (sf flipped:
+ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word claimed, a tie broken, an
+immediate beyond its field, a W register in an X record, a class left out.
+
+Decisions beyond the design (each built as recommended, not ruled):
+
+- **CRS23-A3-B1, the operands.** In the record's order (its outs, then its ins), as LLVM's MCInst holds them: a register the
+  register record of its class at the field's number (a symbol: X0, SP, XZR, FP, LR, W3, Q1, Z2, P0, ...), or the number where
+  the table lists no registers for the class (the tuples: D0_D1, Q0_Q1_Q2_Q3, the SVE multi-vector classes, the sequential pairs);
+  an immediate the field's bits as the encoder's method leaves them (an add's 12 bits and shift as one field, a logical
+  immediate's N:immr:imms, a signed offset's two's complement in its width), signed only where the operand is relative to the
+  instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp; in the field's own unit: words, bytes or pages); a
+  tied operand its tie's value again; an operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two,
+  the register first (a shifted one of Rn's class, an extended one GPR32).
+- **CRS23-A3-B2, no features.** Every record is a candidate whatever its predicates; the unit's `:arch` asks nothing yet.
+- **CRS23-A3-B3, an encoding class** is a record's fixed bits' mask with the word's bit runs its fields fill: the records of a
+  class differ in their fixed bits' values alone. The fixture's word of a class is the first of 256 deterministic tries (the
+  class's records' fixed bits, every other bit mixed) that decodes to a record of the class.
+- **CRS23-A3-B4, which record.** The main decoder namespace before LLVM's Fallback one; in each the most specific first (the
+  most fixed bits), then the names' order; a candidate is passed over when a register operand has no register at its number,
+  and where LLVM's decoder method can fail (hasCompleteDecoder = 0): PRFMroX and PRFMroW with Rt 11xxx (RPRFM's),
+  MSRpstateImm4 and MSRpstateImm1 with a PSTATE field the table's :sysops does not list (PAN, UAO and SSBS with an immediate of
+  0 or 1). LLVM's other operand decoders that refuse (an odd register of a pair, ...) are not rebuilt: such words decode here.
+- **CRS23-A3-B5, `:enc`.** The bits of a word neither fixed nor in a field (16 records: the Arm ARM's should-be and ignored
+  bits, FCMP's Rm, DUP's imm5 above its lowest set bit) are the instruction's `:enc`, the integer they make, only when not zero:
+  they change nothing the instruction does, so they are the encoder's choice and never `:mods`. arm64 has no `:mods` of its own.
