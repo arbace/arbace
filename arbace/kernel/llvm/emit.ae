@@ -12,7 +12,10 @@
   The semantics are the lowering's (arbace.cpp.lower, llvmi's *ci*): an iN value is held zero-extended to its width, every
   operation wraps, the signed ones on the sign-extended value; undef and poison are zero; the licences are dropped. `main` is
   cx$main under a main that calls it and asks cx$pending, as the lowering writes it; llvm.global_ctors and _dtors as its
-  cx$ctor$N and cx$dtor$N. The layer (arbace/llvm/rt/none.c.ae) and musl are C's fragments, linked unchanged (Q5).
+  cx$ctor$N and cx$dtor$N. The layer (arbace/llvm/rt/none.c.ae) and musl are C's fragments, linked unchanged (Q5). A module
+  that unwinds (C++'s personality) is emitted with CR5-Q4 (a)'s protocol, the pending flag as the lowering writes it (queue 820,
+  SPEC.md §13.10: a call that may unwind tested after it, invoke, landingpad, resume), and links the protocol's layer
+  (arbace/cpp/rt/eh.c.ae, C's fragment) or C++'s lowered runtime.
   A construct not taken refuses the module: (ex-info ... {:direct/class CLASS}); the module stays on the composed path."
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
@@ -70,24 +73,68 @@
 (defn- named-t? [t] (or (and (symbol? t) (str/starts-with? (name t) "%")) (and (seq? t) (= (first t) '%))))
 (defn- resolve-t [t] (if (named-t? t) (let [d (get *types* t)] (if (or (nil? d) (= d 'opaque)) (no :type "an opaque type " (pr-str t)) d)) t))
 (defn- ptr-t? [t] (or (= t 'ptr) (and (seq? t) (= (first t) 'ptr))))
-(defn- size-align [t] (binding [lower/*types* *types*] (lower/size-align t)))
+(defn- size-align [t]
+  (binding [lower/*types* *types*]
+    (try (lower/size-align t)
+         (catch arbace.lang.ExceptionInfo e
+           (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))))
+
+;; crt's Wide (queue 800, CR5-Q9): an iN past 64 bits at its container's unsigned type, as the lowering's C holds it (unsigned
+;; __int128 to 128 bits, unsigned _BitInt(N) past them), its value zero-extended to N bits; x86_fp80 as C's long double, x87's
+;; extended in software (q80, 16 bytes as the psABI lays it out). A wide value is held in frame memory (its place [:w OFFSET TY])
+(defn- wint ^String [^long w] (str "u" (if (<= w 128) 128 w)))
+(defn- wty
+  "The wide node type of t, or nil."
+  [t]
+  (let [w (int-bits t)]
+    (cond w (when (> (long w) 64) (wint w))
+          (= t 'x86_fp80) "q80")))
+(defn- swty ^String [^String u] (str "s" (subs u 1)))
+(defn- wsize "crt's WType.Size: the bytes a wide value takes in memory." ^long [^String ty]
+  (let [n (Long/parseLong (subs ty 1))] (if (<= n 128) 16 (* 8 (quot (+ n 63) 64)))))
 
 (defn- cls
-  "The node class of an LLVM value type: :i (an integer of at most 64 bits, a pointer), :f (float, double); else refused."
+  "The node class of an LLVM value type: :i (an integer of at most 64 bits, a pointer), :f (float, double), :w (a wider
+  integer, x86_fp80: crt's Wide); else refused."
   [t]
   (let [w (int-bits t)]
     (cond
-      w (if (<= w 64) :i (no :wide "an integer of " w " bits"))
+      w (if (<= w 64) :i :w)
       (ptr-t? t) :i
       (#{'float 'double} t) :f
-      (#{'x86_fp80 'fp128 'half 'bfloat} t) (no :wide "the type " t)
+      (= 'x86_fp80 t) :w
+      (#{'fp128 'half 'bfloat} t) (no :wide "the type " t)
       :else (let [r (resolve-t t)]
               (cond (and (seq? r) (= 'vector (first r))) (no :vector "a vector value " (pr-str t))
                     (and (seq? r) ('#{struct packed array} (first r))) (no :aggregate "an aggregate value " (pr-str t))
                     :else (no :type "a value of type " (pr-str t)))))))
 
 (defn- agg? [t] (let [r (resolve-t t)] (and (seq? r) (contains? '#{struct packed array} (first r)))))
-(defn- kind "A value's class: :m (an aggregate, held in frame memory), else cls's." [t] (if (agg? t) :m (cls t)))
+
+;; vectors (queue 800, CR5-Q10): a vector value is held in frame memory as the array of its lanes (a lane the bytes of its
+;; element's value: an i1 a byte, an iN past 64 bits its Wide's size), and every vector instruction is scalarized, one scalar
+;; operation a lane, as the lowering's LL5 does it
+(defn- vec-t? [t] (let [r (resolve-t t)] (and (seq? r) (= 'vector (first r)))))
+(defn- vec-n ^long [t] (let [n (nth (resolve-t t) 1)] (if (integer? n) (long n) (no :vector "a scalable vector " (pr-str t)))))
+(defn- vec-et [t] (nth (resolve-t t) 2))
+(defn- lane-size
+  "The bytes of a lane of element type et in a vector's value."
+  ^long [et]
+  (if-let [ty (wty et)]
+    (if (= ty "q80") (no :vector "a vector of x86_fp80") (wsize ty))
+    (let [w (int-bits et)]
+      (cond w (cond (<= w 8) 1 (<= w 16) 2 (<= w 32) 4 :else 8)
+            (ptr-t? et) 8 (= et 'float) 4 (= et 'double) 8
+            :else (no :vector "a vector of " (pr-str et))))))
+(defn- vsize ^long [t] (* (vec-n t) (lane-size (vec-et t))))
+(defn- vec-mem-same?
+  "Whether a vector's value has its memory's layout (LLVM's: the lanes bit-packed): its elements of 8, 16, 32, 64 or 128 bits,
+  pointers or floats."
+  [t]
+  (let [et (vec-et t) w (int-bits et)]
+    (or (ptr-t? et) (#{'float 'double} et) (and w (contains? #{8 16 32 64 128} w)))))
+
+(defn- kind "A value's class: :m (an aggregate or a vector, held in frame memory), else cls's." [t] (if (or (agg? t) (vec-t? t)) :m (cls t)))
 
 (defn- struct-offs
   "The offsets of a struct's fields (the lowering's struct-layout)."
@@ -131,6 +178,23 @@
         :else (list 'bin "shr" "i64" (list 'bin "shl" "u64" e (list 'i (- 64 w))) (list 'i (- 64 w)))))
 
 (defn- sty "The signed type a w-bit operation computes in: its own, or i64 for an odd width." [^long w] (or (st w) "i64"))
+
+(defn- wmask
+  "e (a W node of an iN's Wide, w past 64) wrapped to w bits: the container's (u128) bits above w cleared (a _BitInt(N) past
+  128 bits wraps at exactly N)."
+  [^long w e]
+  (if (>= w 128) e
+      (list 'wbin "and" "u128" e (list 'w "u128" (str (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE))))))
+
+(defn- wsx
+  "The w-bit value e (held zero-extended in its Wide) at its container's signed type, sign-extended from bit w-1."
+  [^long w e]
+  (let [u (wint w) s (swty u) c (Long/parseLong (subs u 1))]
+    (if (= w c)
+      (list 'w2w s u e)
+      (list 'wsh "shr" s (list 'w2w s u (list 'wsh "shl" u e (list 'i (- c w)))) (list 'i (- c w))))))
+
+(defn- wconst [^String ty n] (list 'w ty (str n)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; names (the lowering's: c-global-name, runtime-renames)
@@ -181,6 +245,40 @@
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
     :else (no :float "the constant " text)))
 
+(defn- f80-hex
+  "An x86_fp80 constant's bits as q80's hex text (the C builder's: the sign and the 15-bit exponent above the 64-bit significand,
+  its integer bit explicit): from LLVM's 0xK spelling (20 hex digits), or a decimal rounded once to nearest even."
+  ^String [^String text]
+  (let [hex20 (fn [^String h] (str "0x" (.toString (BigInteger. h 16) 16)))]
+    (cond
+      (re-matches #"(0xK|f0x)[0-9A-Fa-f]{20}" text) (hex20 (subs text 3))
+      ;; an infinity (the integer bit set, the significand's fraction zero) and the quiet NaN (its fraction's top bit)
+      (re-matches #"[-+]?(inf|qnan|nan)" text)
+      (hex20 (str (if (str/starts-with? text "-") "f" "7") "fff" (if (str/ends-with? text "inf") "8" "c") "000000000000000"))
+      (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text)
+      (let [bd (java.math.BigDecimal. text)
+            sign (if (str/starts-with? text "-") (.shiftLeft BigInteger/ONE 79) BigInteger/ZERO)
+            a (.abs bd)]
+        (if (zero? (.signum a))
+          (str "0x" (.toString sign 16))
+          (let [u (.unscaledValue a) sc (.scale a)
+                [^BigInteger p ^BigInteger q] (if (<= sc 0) [(.multiply u (.pow BigInteger/TEN (int (- sc)))) BigInteger/ONE]
+                                                  [u (.pow BigInteger/TEN (int sc))])
+                ;; e: floor(log2(p/q))
+                e0 (- (.bitLength p) (.bitLength q))
+                below? (fn [^long e] (if (>= e 0) (neg? (.compareTo p (.shiftLeft q (int e)))) (neg? (.compareTo (.shiftLeft p (int (- e))) q))))
+                e (if (below? e0) (dec e0) e0)
+                sh (- 63 e)
+                [^BigInteger num ^BigInteger den] (if (>= sh 0) [(.shiftLeft p (int sh)) q] [p (.shiftLeft q (int (- sh)))])
+                [^BigInteger m ^BigInteger r] (vec (.divideAndRemainder num den))
+                c (.compareTo (.shiftLeft r 1) den)
+                m (if (or (pos? c) (and (zero? c) (.testBit m 0))) (.add m BigInteger/ONE) m)
+                [m e] (if (= (.bitLength m) 65) [(.shiftRight m 1) (inc e)] [m e])
+                be (+ e 16383)]
+            (when-not (< 0 be 0x7fff) (no :wide "an x86_fp80 constant out of the normal range: " text))
+            (str "0x" (.toString (.or sign (.or (.shiftLeft (biginteger be) 64) m)) 16)))))
+      :else (no :float "the x86_fp80 constant " text))))
+
 (defn- zero-sym? [v] (and (symbol? v) (nil? (namespace v)) (#{"null" "undef" "poison" "zeroinitializer" "none"} (name v))))
 
 (declare gep-parts cl-replace fill! byte-stores)
@@ -192,7 +290,7 @@
   (cond
     (zero-sym? v) (if (#{'float 'double} t) [:float 0] [:int BigInteger/ZERO])
     (or (integer? v) (true? v) (false? v)) [:int (biginteger (cond (true? v) 1 (false? v) 0 :else v))]
-    (and (seq? v) (= 'fp (first v))) [:float (fp-bits (second v) t)]
+    (and (seq? v) (= 'fp (first v))) (if (= t 'x86_fp80) [:f80 (f80-hex (second v))] [:float (fp-bits (second v) t)])
     (global-ref? v) (let [s (gname v) info (get *globals* s)]
                       (cond (nil? info) (no :name "an unknown global " s)
                             (= :fn (:kind info)) [:fn s]
@@ -261,14 +359,18 @@
 (declare frame-alloc!)
 
 (defn- new-place!
-  "A new place of a value of type t: [:i K], [:f K] or [:m OFFSET SIZE] (an aggregate's bytes in the frame)."
+  "A new place of a value of type t: [:i K], [:f K], [:w OFFSET TY] (a wide value in the frame) or [:m OFFSET SIZE] (an
+  aggregate's or a vector's bytes in the frame)."
   [t]
   (let [c (kind t)]
-    (if (= c :m)
-      (let [[n a] (size-align t)] [:m (frame-alloc! n (min 16 (long a))) n])
+    (case c
+      :m (if (vec-t? t)
+           (let [n (vsize t)] [:m (frame-alloc! n 16) n])
+           (let [[n a] (size-align t)] [:m (frame-alloc! n (min 16 (long a))) n]))
+      :w (let [ty (wty t)] [:w (frame-alloc! (wsize ty) 16) ty])
       [c (new-slot! c)])))
 
-(defn- read-place [[c kk]] (case c :f (list 'fl kk) :i (list 'il kk) :m (list 'fp kk)))
+(defn- read-place [[c kk n]] (case c :f (list 'fl kk) :i (list 'il kk) :m (list 'fp kk) :w (list 'wld n (list 'fp kk))))
 
 (defn- set-place
   "The statement giving the place sl the value e (an aggregate's: e its source's address)."
@@ -276,7 +378,10 @@
   (case c
     :f (list 'x (list 'ef (list 'fs kk e)))
     :i (list 'x (list 'ei (list 'is kk e)))
+    :w (list 'x (list 'ew (list 'wst n (list 'fp kk) e)))
     :m (list 'x (list 'ei (list 'copy (list 'fp kk) e n)))))
+
+(defn- enode "An effect node of the class c's value e (a sequence's member)." [c e] (list (case c :f 'ef :w 'ew 'ei) e))
 
 (defn- frame-alloc! [^long size ^long align]
   (when (> align 4096) (no :align "a frame object aligned at " align))
@@ -286,11 +391,20 @@
 
 (defn- scratch! [] (or (:scratch @*fn*) (let [o (frame-alloc! 8 8)] (swap! *fn* assoc :scratch o) o)))
 
+(declare vconst!)
+
 (defn- opnd
   "The node of an operand v of type t: a slot's read, a constant, an address."
   [v t]
   (cond
     (local? v) (read-place (slot v))
+    (vec-t? t) (let [[stmts off] (vconst! v t)] (list 'seq (mapv second stmts) (list 'fp off)))
+    (wty t)
+    (let [ty (wty t) r (fold v t)]
+      (case (first r)
+        :int (wconst ty (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int (if (= ty "q80") 80 (int-bits t))))))
+        :f80 (list 'w ty (second r))
+        (no :const "a wide constant " (pr-str v))))
     (agg? t)
     ;; an aggregate constant: its bytes stored in a frame place of its own, whose address is the operand
     (let [[n] (size-align t) off (frame-alloc! n 16) b (byte-array n) relocs (HashMap.)]
@@ -356,13 +470,40 @@
       (= t 'double) ["f64" nil]
       :else (do (cls t) (no :type "a load or store of " (pr-str t))))))
 
-(defn- load-node [t a]
-  (let [[mt w] (mem-type t)]
-    (if (#{"f32" "f64"} mt) (list 'fld mt a) (cond->> (list 'ld mt a) w (norm w)))))
+(defn- wstore-size
+  "LLVM's store size of a wide type: an iN's ceil(N/8) bytes, an x86_fp80's 10."
+  ^long [t]
+  (if (= t 'x86_fp80) 10 (quot (+ (long (int-bits t)) 7) 8)))
 
-(defn- store-stmt [t a v]
-  (let [[mt] (mem-type t)]
-    (if (#{"f32" "f64"} mt) (list 'x (list 'ef (list 'fst mt a v))) (list 'x (list 'ei (list 'st mt a v))))))
+(defn- load-node [t a]
+  (if-let [ty (wty t)]
+    ;; a wide load reads LLVM's store size: Wide's own size when it is that (i128, i256, i576), else those bytes into a zeroed
+    ;; frame temporary (i65: 9 bytes, i129: 17), as the lowering's store-bytes; an x86_fp80's long double read whole (the
+    ;; lowering's), crt's load taking its 80 bits
+    (let [ss (wstore-size t) n (wsize ty)]
+      (if (or (= ty "q80") (= ss n))
+        (list 'wld ty a)
+        (let [tmp (frame-alloc! n 16)]
+          (wmask (int-bits t) (list 'wld ty (list 'seq [(list 'ei (list 'zero (list 'fp tmp) n)) (list 'ei (list 'copy (list 'fp tmp) a ss))]
+                                                  (list 'fp tmp)))))))
+    (let [[mt w] (mem-type t)]
+      (if (#{"f32" "f64"} mt) (list 'fld mt a) (cond->> (list 'ld mt a) w (norm w))))))
+
+(defn- store-enode
+  "The effect node of a store of v of type t at a (a wide value's: a sequence)."
+  [t a v]
+  (if-let [ty (wty t)]
+    ;; a wide store writes LLVM's store size: through a frame temporary when it is less than Wide's (an x86_fp80's 10 bytes of
+    ;; long double's 16, so the 6 bytes after it are left as they were)
+    (let [ss (wstore-size t) n (wsize ty)]
+      (if (= ss n)
+        (list 'ew (list 'wst ty a v))
+        (let [tmp (frame-alloc! n 16)]
+          (list 'ei (list 'seq [(list 'ew (list 'wst ty (list 'fp tmp) v))] (list 'copy a (list 'fp tmp) ss))))))
+    (let [[mt] (mem-type t)]
+      (if (#{"f32" "f64"} mt) (list 'ef (list 'fst mt a v)) (list 'ei (list 'st mt a v))))))
+
+(defn- store-stmt [t a v] (list 'x (store-enode t a v)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; instructions
@@ -380,12 +521,37 @@
       ashr (if (= w 64) (list 'bin "shr" "i64" a b) (norm w (list 'bin "shr" (sty w) (sx w a) b)))
       (no :op "the integer operator " op))))
 
+(defn- wide-binop
+  "An integer operator on w-bit values past 64 bits (Wide, held zero-extended): the unsigned ones in the container's unsigned
+  type, wrapped to w; the signed ones on the values sign-extended into its signed type."
+  [op ^long w a b]
+  (let [u (wint w) s (swty u)
+        cnt (list 'w2i "u64" u b)
+        sdo (fn [o] (wmask w (list 'w2w u s (list 'wbin o s (wsx w a) (wsx w b)))))]
+    (case op
+      add (wmask w (list 'wbin "add" u a b)) sub (wmask w (list 'wbin "sub" u a b)) mul (wmask w (list 'wbin "mul" u a b))
+      and (list 'wbin "and" u a b) or (list 'wbin "or" u a b) xor (list 'wbin "xor" u a b)
+      shl (wmask w (list 'wsh "shl" u a cnt))
+      lshr (list 'wsh "shr" u a cnt)
+      ashr (wmask w (list 'w2w u s (list 'wsh "shr" s (wsx w a) cnt)))
+      udiv (list 'wbin "div" u a b) urem (list 'wbin "rem" u a b)
+      sdiv (sdo "div") srem (sdo "rem")
+      (no :op "the integer operator " op))))
+
+(defn- any-int-binop [op ^long w a b] (if (> w 64) (wide-binop op w a b) (int-binop op w a b)))
+
 (defn- float-binop [op t a b]
+  (if (= t 'x86_fp80)
+    (case op
+      fadd (list 'wbin "add" "q80" a b) fsub (list 'wbin "sub" "q80" a b) fmul (list 'wbin "mul" "q80" a b)
+      fdiv (list 'wbin "div" "q80" a b)
+      frem (list 'wcall (list 'fnref (lib-ref "fmodl")) [(list 'aw a) (list 'aw b)])
+      (no :op "the floating operator " op))
   (let [f32 (if (= t 'float) 1 0)]
     (case op
       fadd (list 'fbin "add" f32 a b) fsub (list 'fbin "sub" f32 a b) fmul (list 'fbin "mul" f32 a b) fdiv (list 'fbin "div" f32 a b)
       frem (list 'fcall (list 'fnref (lib-ref (if (= t 'float) "fmodf" "fmod"))) [(list 'af a) (list 'af b)])
-      (no :op "the floating operator " op))))
+      (no :op "the floating operator " op)))))
 
 (defn- icmp-node [pr t a b]
   (let [w (int-bits t)
@@ -393,35 +559,72 @@
     (when-not op (no :op "the predicate " pr))
     (cond
       (ptr-t? t) (list 'cmp op "p" a b)
+      (and w (> (long w) 64)) (if (#{:sgt :sge :slt :sle} pr)
+                                (list 'wcmp op (swty (wint w)) (wsx w a) (wsx w b))
+                                (list 'wcmp op (wint w) a b))
       (#{:sgt :sge :slt :sle} pr) (list 'cmp op (sty w) (sx w a) (sx w b))
       :else (list 'cmp op (ct w) a b))))
 
-(defn- fcmp-node [pr a b]
-  (let [c (fn [op] (list 'fcmp op a b))]
+(defn- fcmp-node
+  "A floating comparison of a and b of type t (x86_fp80's by wcmp, crt's ordered comparisons: a NaN unordered)."
+  [pr t a b]
+  (let [cmp (if (= t 'x86_fp80) (fn [op x y] (list 'wcmp op "q80" x y)) (fn [op x y] (list 'fcmp op x y)))
+        c (fn [op] (cmp op a b))]
     (case pr
       :false '(i 0) :true '(i 1)
       :oeq (c "eq") :ogt (c "gt") :oge (c "ge") :olt (c "lt") :ole (c "le") :une (c "ne")
       :one (list 'or (c "lt") (c "gt"))
-      :ord (list 'and (list 'fcmp "eq" a a) (list 'fcmp "eq" b b))
-      :uno (list 'or (list 'fcmp "ne" a a) (list 'fcmp "ne" b b))
+      :ord (list 'and (cmp "eq" a a) (cmp "eq" b b))
+      :uno (list 'or (cmp "ne" a a) (cmp "ne" b b))
       :ueq (list 'lnot (list 'or (c "lt") (c "gt")))
       :ugt (list 'lnot (c "le")) :uge (list 'lnot (c "lt")) :ult (list 'lnot (c "ge")) :ule (list 'lnot (c "gt"))
       (no :op "the predicate " pr))))
 
+(defn- via-memory
+  "The value e of type t1 as type t2 by its bytes: stored into a frame temporary as t1 and loaded as t2 (a bitcast)."
+  [t1 e t2]
+  (let [n (max 8 (long (first (size-align t1))) (long (first (size-align t2))) (if (wty t1) (wsize (wty t1)) 0) (if (wty t2) (wsize (wty t2)) 0))
+        tmp (frame-alloc! n 16)
+        st (if-let [ty (wty t1)] (list 'ew (list 'wst ty (list 'fp tmp) e)) (store-enode t1 (list 'fp tmp) e))
+        a (list 'seq [(list 'ei (list 'zero (list 'fp tmp) n)) st] (list 'fp tmp))]
+    (if-let [ty (wty t2)]
+      (cond->> (list 'wld ty a) (and (int-bits t2) (< (long (int-bits t2)) 128)) (wmask (int-bits t2)))
+      (load-node t2 a))))
+
 (defn- cast-node [op t1 e t2]
-  (let [w1 (int-bits t1) w2 (int-bits t2)]
+  (let [w1 (int-bits t1) w2 (int-bits t2)
+        wide1 (and w1 (> (long w1) 64)) wide2 (and w2 (> (long w2) 64))
+        fmode (fn [t] (if (= t 'float) 1 0))]
     (case op
-      trunc (norm w2 e)
-      zext e
-      sext (norm w2 (sx w1 e))
-      fptrunc (if (and (= t1 'double) (= t2 'float)) (list 'r32 e) (no :wide "fptrunc " t1 " to " t2))
-      fpext (if (and (= t1 'float) (= t2 'double)) e (no :wide "fpext " t1 " to " t2))
-      fptoui (do (cls t1) (norm w2 (list 'f2i (ct w2) e)))
-      fptosi (do (cls t1) (norm w2 (list 'f2i (if (<= w2 32) "i32" "i64") e)))
-      uitofp (do (cls t2) (list 'i2f "u64" (if (= t2 'float) 1 0) e))
-      sitofp (do (cls t2) (list 'i2f "i64" (if (= t2 'float) 1 0) (sx w1 e)))
-      ptrtoint (norm w2 e)
-      inttoptr e
+      trunc (cond wide2 (wmask w2 (list 'w2w (wint w2) (wint w1) e))
+                  wide1 (norm w2 (list 'w2i "u64" (wint w1) e))
+                  :else (norm w2 e))
+      zext (cond wide1 (list 'w2w (wint w2) (wint w1) e)
+                 wide2 (list 'i2w (wint w2) "u64" e)
+                 :else e)
+      sext (cond wide1 (wmask w2 (list 'w2w (wint w2) (swty (wint w1)) (wsx w1 e)))
+                 wide2 (wmask w2 (list 'i2w (wint w2) "i64" (sx w1 e)))
+                 :else (norm w2 (sx w1 e)))
+      fptrunc (cond (and (= t1 'double) (= t2 'float)) (list 'r32 e)
+                    (and (= t1 'x86_fp80) (#{'float 'double} t2)) (list 'w2f "q80" (fmode t2) e)
+                    :else (no :wide "fptrunc " t1 " to " t2))
+      fpext (cond (and (= t1 'float) (= t2 'double)) e
+                  (and (#{'float 'double} t1) (= t2 'x86_fp80)) (list 'f2w "q80" e)
+                  :else (no :wide "fpext " t1 " to " t2))
+      fptoui (cond (= t1 'x86_fp80) (if wide2 (no :wide "fptoui x86_fp80 to i" w2) (norm w2 (list 'w2i (ct w2) "q80" e)))
+                   wide2 (do (cls t1) (wmask w2 (list 'f2w (wint w2) e)))
+                   :else (do (cls t1) (norm w2 (list 'f2i (ct w2) e))))
+      fptosi (cond (= t1 'x86_fp80) (if wide2 (no :wide "fptosi x86_fp80 to i" w2) (norm w2 (list 'w2i (if (<= w2 32) "i32" "i64") "q80" e)))
+                   wide2 (do (cls t1) (wmask w2 (list 'w2w (wint w2) (swty (wint w2)) (list 'f2w (swty (wint w2)) e))))
+                   :else (do (cls t1) (norm w2 (list 'f2i (if (<= w2 32) "i32" "i64") e))))
+      uitofp (cond (= t2 'x86_fp80) (if wide1 (list 'w2w "q80" (wint w1) e) (list 'i2w "q80" "u64" e))
+                   wide1 (do (cls t2) (list 'w2f (wint w1) (fmode t2) e))
+                   :else (do (cls t2) (list 'i2f "u64" (fmode t2) e)))
+      sitofp (cond (= t2 'x86_fp80) (if wide1 (list 'w2w "q80" (swty (wint w1)) (wsx w1 e)) (list 'i2w "q80" "i64" (sx w1 e)))
+                   wide1 (do (cls t2) (list 'w2f (swty (wint w1)) (fmode t2) (wsx w1 e)))
+                   :else (do (cls t2) (list 'i2f "i64" (fmode t2) (sx w1 e))))
+      ptrtoint (if wide2 (list 'i2w (wint w2) "u64" e) (norm w2 e))
+      inttoptr (if wide1 (list 'w2i "u64" (wint w1) e) e)
       addrspacecast e
       bitcast (cond
                 (and (ptr-t? t1) (ptr-t? t2)) e
@@ -430,6 +633,8 @@
                 (and (= w1 64) (= t2 'double)) (list 'fld "f64" (list 'seq [(list 'ei (list 'st "u64" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
                 (and (= t1 'float) (= w2 32)) (list 'ld "u32" (list 'seq [(list 'ef (list 'fst "f32" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
                 (and (= t1 'double) (= w2 64)) (list 'ld "u64" (list 'seq [(list 'ef (list 'fst "f64" (list 'fp (scratch!)) e))] (list 'fp (scratch!))))
+                ;; a wide value's bits (x86_fp80 and i80: x87's encoding as crt's long double holds it in memory)
+                (or (wty t1) (wty t2)) (do (cls t1) (cls t2) (via-memory t1 e t2))
                 :else (do (cls t1) (cls t2) (no :type "a bitcast of " (pr-str t1) " to " (pr-str t2))))
       (no :op "the cast " op))))
 
@@ -438,20 +643,103 @@
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
    "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
 
+(defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
+
 (defn- arg-node [[t & more]]
   (let [v (last more)]
-    (when (some #(and (seq? %) (= :byval (first %))) more) (no :byval "a byval argument"))
-    (case (kind t)
-      :f (list 'af (opnd v t))
-      :m (list 'am (opnd v t) (first (size-align t)))
-      (list 'ai (opnd v t)))))
+    (if-let [bt (byval-type more)]
+      ;; byval (queue 800): the pointee's bytes passed as an aggregate is, the callee's copy (the lowering's: a C struct by
+      ;; value)
+      (list 'am (opnd v t) (first (size-align bt)))
+      (do (when (vec-t? t) (no :vector "a vector argument"))
+          (case (kind t)
+            :f (list 'af (opnd v t))
+            :w (list 'aw (opnd v t))
+            :m (list 'am (opnd v t) (first (size-align t)))
+            (list 'ai (opnd v t)))))))
 
 (defn- call-of
-  "A call node of the result type rt: call (I), fcall (F), ecall (void)."
+  "A call node of the result type rt: call (I), fcall (F), wcall (W), ecall (void)."
   [rt callee args]
   (cond (= rt 'void) (list 'ecall callee args)
         (= :f (cls rt)) (list 'fcall callee args)
+        (= :w (cls rt)) (let [c (list 'wcall callee args) w (int-bits rt)] (if w (wmask w c) c))
         :else (let [w (int-bits rt) c (list 'call callee args)] (if w (norm w c) c))))
+
+(declare lane-read vec-src)
+
+(defn- vector-intrinsic
+  "An intrinsic on vectors (LL5's): llvm.vector.reduce.OP folded over the lanes in order, llvm.experimental.cttz.elts the
+  first lane that is not zero; else refused."
+  [^String nm args rt]
+  (cond
+    (re-matches #"llvm\.vector\.reduce\.(add|mul|and|or|xor|smax|smin|umax|umin)\.v.*" nm)
+    (let [op (nth (str/split nm #"\.") 3) [t v] (nth args 0) et (vec-et t) w (int-bits et)
+          [pre a] (vec-src v t)
+          ls (lane-size et)
+          lane (fn [i] (lane-read et (if (zero? (long i)) a (list 'adds a (list 'i (* (long i) ls)) 1))))
+          f (fn [acc x]
+              (case op
+                ("add" "mul" "and" "or" "xor") (any-int-binop (symbol op) w acc x)
+                ("smax" "smin" "umax" "umin")
+                (let [sg (= \s (first op)) gt (if (str/ends-with? op "max") "gt" "lt")]
+                  (if (> (long w) 64)
+                    (list 'wif (if sg (list 'wcmp gt (swty (wint w)) (wsx w acc) (wsx w x)) (list 'wcmp gt (wint w) acc x)) acc x)
+                    (list 'if (if sg (list 'cmp gt (sty w) (sx w acc) (sx w x)) (list 'cmp gt (ct w) acc x)) acc x)))))]
+      (when-not w (no :vector nm))
+      [:pre-value pre (reduce f (lane 0) (map lane (range 1 (vec-n t))))])
+    (re-matches #"llvm\.experimental\.cttz\.elts\.i[0-9]+\.v.*" nm)
+    (let [[t v] (nth args 0) et (vec-et t) [pre a] (vec-src v t) ls (lane-size et) n (vec-n t)
+          lane (fn [i] (lane-read et (if (zero? (long i)) a (list 'adds a (list 'i (* (long i) ls)) 1))))
+          nz (fn [x] (if (> (long (int-bits et)) 64) (list 'wtest (wint (int-bits et)) x) x))]
+      (when (> (long (int-bits rt)) 64) (no :vector nm))
+      [:pre-value pre (reduce (fn [acc i] (list 'if (nz (lane i)) (list 'i i) acc)) (list 'i n) (reverse (range n)))])
+    :else (no :vector nm)))
+
+(defn- wide-intrinsic
+  "An intrinsic on integers past 64 bits (the lowering's LL5: the counts by 64-bit limbs); else refused."
+  [^String nm args rt]
+  (let [a (fn [i] (tval (nth args i)))
+        wd (long (int-bits (first (nth args 0)))) u (wint wd) s (swty u)
+        parts (str/split nm #"\.")
+        rw (int-bits rt)
+        ;; a count (an I value) as the result's type
+        as-rt (fn [e] (if (> (long rw) 64) (list 'i2w (wint rw) "u64" e) (norm rw e)))]
+    (cond
+      (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
+      (let [op (subs (nth parts 1) 1) sg (str/starts-with? (nth parts 1) "s") gt (if (= op "max") "gt" "lt")]
+        [:value (list 'wif (if sg (list 'wcmp gt s (wsx wd (a 0)) (wsx wd (a 1))) (list 'wcmp gt u (a 0) (a 1))) (a 0) (a 1))])
+      (re-matches #"llvm\.abs\..*" nm)
+      [:value (wmask wd (list 'wif (list 'wcmp "lt" s (wsx wd (a 0)) (wconst s 0)) (list 'wneg u (a 0)) (a 0)))]
+      (re-matches #"llvm\.(ctpop|ctlz|cttz)\.i[0-9]+" nm)
+      (let [x (a 0) nl (quot (+ wd 63) 64) cb (* 64 nl)
+            limb (fn [^long k] (list 'w2i "u64" u (if (zero? k) x (list 'wsh "shr" u x (list 'i (* 64 k))))))
+            b (fn [f k] (list 'call (list 'fnref (lib-ref f)) [(list 'ai (limb k))]))
+            nz (fn [k] (list 'cmp "ne" "u64" (limb k) '(i 0)))
+            e (case (nth parts 1)
+                "ctpop" (reduce (fn [acc k] (list 'bin "add" "u64" acc (b "__builtin_popcountll" k))) (b "__builtin_popcountll" 0) (range 1 nl))
+                "ctlz" (reduce (fn [acc k] (list 'if (nz k) (list 'bin "sub" "u64" (list 'bin "add" "u64" (list 'i (* 64 (- nl 1 k))) (b "__builtin_clzll" k))
+                                                                 (list 'i (- cb wd)))
+                                                 acc))
+                               (list 'i wd) (range nl))
+                "cttz" (reduce (fn [acc k] (list 'if (nz k) (list 'bin "add" "u64" (list 'i (* 64 k)) (b "__builtin_ctzll" k)) acc))
+                               (list 'i wd) (reverse (range nl))))]
+        [:value (as-rt e)])
+      (re-matches #"llvm\.fsh[lr]\.i[0-9]+" nm)
+      (let [l (= "fshl" (nth parts 1)) x (a 0) y (a 1)
+            c (list 'w2i "u64" u (list 'wbin "rem" u (a 2) (wconst u wd)))
+            wc (list 'bin "sub" "u64" (list 'i wd) c)]
+        [:value (list 'wif (list 'cmp "eq" "u64" c '(i 0)) (if l x y)
+                      (wmask wd (if l
+                                  (list 'wbin "or" u (list 'wsh "shl" u x c) (list 'wsh "shr" u y wc))
+                                  (list 'wbin "or" u (list 'wsh "shl" u x wc) (list 'wsh "shr" u y c)))))])
+      (re-matches #"llvm\.([su])cmp\..*" nm)
+      (let [sg (= "s" (subs nm 5 6))
+            c (fn [op] (if sg (list 'wcmp op s (wsx wd (a 0)) (wsx wd (a 1))) (list 'wcmp op u (a 0) (a 1))))]
+        [:value (norm rw (list 'bin "sub" "u64" (c "gt") (c "lt")))])
+      :else (no :wide nm " on " wd " bits"))))
+
+(declare typeid)
 
 (defn- intrinsic
   "An intrinsic call: [:value NODE] (its result), [:stmts [STMT ...]] or refused."
@@ -461,6 +749,9 @@
         parts (str/split nm #"\.")
         lib (fn [n rt as] (call-of rt (list 'fnref (lib-ref n)) as))]
     (cond
+      (or (vec-t? rt) (some #(and (vector? %) (vec-t? (first %))) args)) (vector-intrinsic nm args rt)
+      ;; the lowering's: a type's number, its landing pads' selector (queue 820)
+      (re-matches #"llvm\.eh\.typeid\.for.*" nm) [:value (list 'i (typeid (peek (nth args 0))))]
       (re-matches #"llvm\.memcpy(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memcpy" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
       (re-matches #"llvm\.memmove\..*" nm) [:stmts [(list 'x (list 'ei (lib "memmove" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
       (re-matches #"llvm\.memset(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memset" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
@@ -470,6 +761,7 @@
       (re-matches #"llvm\.is\.constant\..*" nm) [:value '(i 0)]
       (re-matches #"llvm\.objectsize\..*" nm) [:value (list 'i (if (true? (peek (nth args 1))) 0 (wrap-int -1 (int-bits rt))))]
       (#{"llvm.trap" "llvm.ubsantrap" "llvm.debugtrap"} nm) [:stmts [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]]
+      (and (seq args) (some-> (w 0) (> 64))) (wide-intrinsic nm args rt)
       (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
       (let [op (subs (nth parts 1) 1) sg (str/starts-with? (nth parts 1) "s") wd (w 0) t (first (nth args 0))]
         (when (= :f (cls t)) (no :intrinsic nm))
@@ -500,13 +792,15 @@
       (let [wd (w 0) sg (= "s" (subs nm 5 6))
             c (fn [op] (if sg (list 'cmp op (sty wd) (sx wd (a 0)) (sx wd (a 1))) (list 'cmp op (ct wd) (a 0) (a 1))))]
         [:value (norm (int-bits rt) (list 'bin "sub" "u64" (c "gt") (c "lt")))])
+      (= nm "llvm.fmuladd.f80") [:value (list 'wbin "add" "q80" (list 'wbin "mul" "q80" (a 0) (a 1)) (a 2))]
       (re-matches #"llvm\.fmuladd\.(f32|f64)" nm)
       (let [f32 (if (= "f32" (nth parts 2)) 1 0)] [:value (list 'fbin "add" f32 (list 'fbin "mul" f32 (a 0) (a 1)) (a 2))])
-      (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64)" nm)
-      (let [[_ l op _ ft] (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64)" nm)]
-        [:value (lib (str l op (if (= ft "f32") "f" "")) rt [(list 'af (a 0))])])
-      (and (re-matches #"llvm\.([a-z0-9]+)\.(f32|f64)" nm) (math-fns (nth parts 1)))
-      [:value (lib (str (math-fns (nth parts 1)) (if (= "f32" (nth parts 2)) "f" "")) rt (mapv arg-node args))]
+      (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64|f80)" nm)
+      (let [[_ l op _ ft] (re-matches #"llvm\.(l|ll)(round|rint)\.i(32|64)\.(f32|f64|f80)" nm)]
+        [:value (lib (str l op ({"f32" "f" "f64" "" "f80" "l"} ft)) rt [(arg-node (nth args 0))])])
+      ;; the math functions of an x86_fp80 are long double's (the lowering's __builtin_...l: musl's)
+      (and (re-matches #"llvm\.([a-z0-9]+)\.(f32|f64|f80)" nm) (math-fns (nth parts 1)))
+      [:value (lib (str (math-fns (nth parts 1)) ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2))) rt (mapv arg-node args))]
       ;; the lowering's for ci: in a function that restores, the save the chain's head (cx$dyn, a frame place), the restore
       ;; cx$dyn_restore's (the layer's) back to it; elsewhere nothing
       (re-matches #"llvm\.stacksave.*" nm)
@@ -518,6 +812,7 @@
       (re-matches #"llvm\.va_.*" nm) (no :va nm)
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
       (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
+            _ (when (> wd 64) (no :wide nm))
             r (int-binop (symbol op) wd x y)
             neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
             ovf (case (str sg op)
@@ -539,10 +834,249 @@
 
 (defn- set-stmt [res e] (set-place (slot res) e))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the exception protocol (CR5-Q4 (a), queue 820; doc/core/SPEC.md §13.10): the pending flag as the lowering writes it
+;; (arbace.cpp.lower's call-stmts, landingpad-stmts and resume): a call that may unwind is followed by a test of cx$pending that
+;; returns at once (a dummy value, the lowering's cx$z: zero); an invoke takes its unwind edge while the flag is set; a landing
+;; pad asks the runtime (cx$exception, cx$catches, cx$spec_catches: arbace/cpp/rt/eh.c.ae, C's fragments, linked) and lowers
+;; the flag, or returns with it set when no clause matches and it has no cleanup; resume is cx$resume. Emitted only in a module
+;; that unwinds (`unwinds?`): every other module emits as before (668-direct-2's rule kept for them).
+
+(def ^:dynamic *eh* nil)        ; the module unwinds: the protocol emitted
+(def ^:dynamic *typeids* nil)   ; atom {TYPEINFO-NAME-or-:all ID}: the lowering's numbering, a clause's or typeid.for's on first use
+(def ^:dynamic *groups* nil)    ; attribute group number -> its attributes
+;; the controls' mutants (llvm-direct's eh fixtures; never bound by a check that records): :no-flag-test (no test of the flag
+;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped); after 820's review
+;; (M1): :filter-admits (a filter never rejects), :reverse-clauses (a landing pad's clauses asked last first),
+;; :externals-nounwind (a call of a declared function taken as nounwind)
+(def ^:dynamic *eh-mutant* nil)
+
+(def ^:private nomatch -2147483647)
+
+(defn- typeid [cv]
+  (let [k (cond (zero-sym? cv) :all
+                (global-ref? cv) (gname cv)
+                :else (no :unwind "a type in a catch clause " (pr-str cv)))]
+    (or (get @*typeids* k) (let [n (inc (count @*typeids*))] (swap! *typeids* assoc k n) n))))
+
+(defn- may-unwind?
+  "Whether a call may unwind (the lowering's may-unwind?): not when the call or its callee says nounwind, nor an intrinsic."
+  [callee call-attrs]
+  (let [s (when (global-ref? callee) (gname callee))
+        info (when s (get *globals* s))
+        attrs (fn [as] (set (mapcat #(if (integer? %) (get *groups* %) [%]) as)))]
+    (not (or (contains? (attrs call-attrs) :nounwind)
+             (and (= :fn (:kind info)) (:form info) (contains? (attrs (:attrs (opts-of (drop 4 (:form info))))) :nounwind))
+             (and s (str/starts-with? s "llvm."))
+             (and (= *eh-mutant* :externals-nounwind) (= :fn (:kind info)) (= 'llvm/declare (first (:form info))))
+             (and (seq? callee) (= 'asm (first callee)))))))
+
+(defn- pending [] (list 'ld "i32" (obj-node "cx$pending" 0)))
+
+(defn- dummy-ret
+  "The statements of the lowering's dummy return (cx$z, a zero of the result's type) while the flag is set."
+  []
+  (let [rt (:rt @*fn*)]
+    (if (= rt 'void)
+      ['(ret)]
+      (case (kind rt)
+        :m (let [n (first (size-align rt))
+                 off (or (:zret @*fn*) (let [o (frame-alloc! n 16)] (swap! *fn* assoc :zret o) o))]
+             [(list 'x (list 'ei (list 'zero (list 'fp off) n))) (list 'ret (list 'retm (list 'fp off) 0 n))])
+        :f [(list 'ret (list 'retf '(f 0)))]
+        :w [(list 'ret (list 'retw (wconst (wty rt) 0)))]
+        [(list 'ret (list 'reti '(i 0)))]))))
+
+(defn- pending-test [] (list 'when (pending) (list 'do (dummy-ret))))
+
+(defn- rt-call [^String nm cn args] (list cn (list 'fnref (fn-ref nm)) args))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; vectors (CR5-Q10): a vector value in frame memory, the array of its lanes; its instructions scalarized
+
+(defn- lane-at [base ^long i ^long ls] (if (zero? (* i ls)) base (list 'adds base (list 'i (* i ls)) 1)))
+
+(defn- lane-index
+  "The address of lane idx (a constant or a local of type it) of the n-lane vector at base, lanes ls bytes: an index past the
+  vector (LLVM's poison: an extract any value, an insert a poison vector) clamped into it, so that no byte outside the vector's
+  place is read or written (as LLVM's own backend clamps, clampDynamicVectorIndex): a constant to lane n-1, a variable by
+  `and n-1` when n is a power of two, else to n-1 when not below n (the index unsigned, held zero-extended; queue 800's M1)."
+  [base idx it ^long n ^long ls]
+  (if (integer? idx)
+    (lane-at base (if (and (<= 0 (long idx)) (< (long idx) n)) (long idx) (dec n)) ls)
+    (let [w (int-bits it) x (ival idx it)]
+      (when-not (and w (<= (long w) 64)) (no :vector "a vector index of type " (pr-str it)))
+      (list 'adds base (if (zero? (bit-and n (dec n)))
+                         (list 'bin "and" "u64" x (list 'i (dec n)))
+                         (list 'if (list 'cmp "lt" "u64" x (list 'i n)) x (list 'i (dec n))))
+            ls))))
+
+(defn- lane-read
+  "The node of the lane at a of element type et."
+  [et a]
+  (if-let [ty (wty et)]
+    (list 'wld ty a)
+    (cond (ptr-t? et) (list 'ld "p" a)
+          (= et 'float) (list 'fld "f32" a)
+          (= et 'double) (list 'fld "f64" a)
+          :else (list 'ld (ct (int-bits et)) a))))
+
+(defn- lane-enode
+  "The effect node writing v to the lane at a of element type et."
+  [et a v]
+  (if-let [ty (wty et)]
+    (list 'ew (list 'wst ty a v))
+    (cond (ptr-t? et) (list 'ei (list 'st "p" a v))
+          (= et 'float) (list 'ef (list 'fst "f32" a v))
+          (= et 'double) (list 'ef (list 'fst "f64" a v))
+          :else (list 'ei (list 'st (ct (int-bits et)) a v)))))
+
+(defn- vconst!
+  "A vector constant v of type t in a frame place of its own: [STATEMENTS OFFSET], the place zeroed and its lanes written
+  (zeroinitializer, poison and undef zero, as the lowering's; splat each lane its value)."
+  [v t]
+  (let [n (vsize t) et (vec-et t) ls (lane-size et) off (frame-alloc! n 16)
+        lanes (cond (zero-sym? v) []
+                    (and (seq? v) (= 'vector (first v))) (map-indexed (fn [i [_ v1]] [i v1]) (rest v))
+                    (and (seq? v) (= 'splat (first v))) (let [v1 (peek (second v))] (map (fn [i] [i v1]) (range (vec-n t))))
+                    :else (no :const "a vector constant " (pr-str v)))]
+    [(vec (cons (list 'x (list 'ei (list 'zero (list 'fp off) n)))
+                (for [[i v1] lanes :when (not (zero-sym? v1))]
+                  (list 'x (lane-enode et (lane-at (list 'fp off) i ls) (opnd v1 et))))))
+     off]))
+
+(defn- vec-src
+  "A vector operand v of type t: [STATEMENTS ADDRESS] (a constant's place filled once by the statements)."
+  [v t]
+  (if (local? v) [[] (read-place (slot v))] (let [[stmts off] (vconst! v t)] [stmts (list 'fp off)])))
+
+(defn- packed-ints?
+  "A vector of integers bit-packed in memory whose N*k bits fit in 64 (<N x i1>, <4 x i4>)."
+  [t]
+  (and (vec-t? t) (not (vec-mem-same? t)) (int-bits (vec-et t)) (<= (* (vec-n t) (long (int-bits (vec-et t)))) 64)))
+
+(defn- packed-bits
+  "The u64 of the lanes of the vector at a (element i at bits i*k), its integers' memory image."
+  [t a]
+  (let [et (vec-et t) k (long (int-bits et)) ls (lane-size et)]
+    (reduce (fn [acc i] (list 'bin "or" "u64" acc (list 'bin "shl" "u64" (lane-read et (lane-at a i ls)) (list 'i (* (long i) k)))))
+            (lane-read et a) (range 1 (vec-n t)))))
+
+(defn- unpack-stmts
+  "The statements writing the lanes of the vector at dst (type t) from the bits node x (element i at bits i*k)."
+  [t dst x]
+  (let [et (vec-et t) k (long (int-bits et)) ls (lane-size et) m (dec (bit-shift-left 1 k))]
+    (vec (for [i (range (vec-n t))]
+           (list 'x (lane-enode et (lane-at dst i ls) (list 'bin "and" "u64" (list 'bin "shr" "u64" x (list 'i (* (long i) k))) (list 'i m))))))))
+
+(declare result-type)
+
+(defn- vector-stmts
+  "An instruction with a vector operand or result, scalarized (one scalar operation a lane, LL5's), or nil when it has none."
+  [res x]
+  (let [h (first x) [fl args] (split-flags (rest x))
+        rt (when res (result-type x))
+        vt? (fn [t] (and t (not= t 'void) (vec-t? t)))
+        dst (when (vt? rt) (list 'fp (second (slot res))))
+        put (fn [et i e] (list 'x (lane-enode et (lane-at dst i (lane-size et)) e)))
+        get (fn [t a i] (lane-read (vec-et t) (lane-at a i (lane-size (vec-et t)))))
+        lanes (fn [t] (range (vec-n t)))]
+    (case h
+      (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem)
+      (let [[t a b] args]
+        (when (vt? t)
+          (let [et (vec-et t) w (int-bits et) [pa an] (vec-src a t) [pb bn] (vec-src b t)]
+            (when-not (or w (#{'float 'double} et)) (no :vector h " on " (pr-str t)))
+            (vec (concat pa pb (for [i (lanes t)]
+                                 (put et i (if w (any-int-binop h w (get t an i) (get t bn i)) (float-binop h et (get t an i) (get t bn i))))))))))
+      fneg (let [[t a] args]
+             (when (vt? t)
+               (let [et (vec-et t) [pa an] (vec-src a t)]
+                 (when-not (#{'float 'double} et) (no :vector h " on " (pr-str t)))
+                 (vec (concat pa (for [i (lanes t)] (put et i (list 'fneg (get t an i)))))))))
+      (icmp fcmp) (let [[t a b] args]
+                    (when (vt? t)
+                      (let [et (vec-et t) [pa an] (vec-src a t) [pb bn] (vec-src b t)]
+                        (vec (concat pa pb (for [i (lanes t)]
+                                             (put 'i1 i (if (= h 'icmp) (icmp-node (last fl) et (get t an i) (get t bn i))
+                                                            (fcmp-node (last fl) et (get t an i) (get t bn i))))))))))
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr addrspacecast)
+      (let [[t1 v t2] args]
+        (when (vt? t1)
+          (let [[pa an] (vec-src v t1) e1 (vec-et t1) e2 (vec-et t2)]
+            (cls e1) (cls e2)
+            (vec (concat pa (for [i (lanes t1)] (put e2 i (cast-node h e1 (get t1 an i) e2))))))))
+      bitcast
+      (let [[t1 v t2] args]
+        (when (or (vt? t1) (vt? t2))
+          (cond
+            ;; the same bytes: a vector's value is its memory's image
+            (and (vt? t1) (vt? t2) (vec-mem-same? t1) (vec-mem-same? t2) (= (vsize t1) (vsize t2)))
+            (let [[pa an] (vec-src v t1)] (conj pa (set-stmt res an)))
+            (and (vt? t1) (vec-mem-same? t1) (not (vt? t2)) (not= t2 'x86_fp80))
+            (let [[pa an] (vec-src v t1)] (conj pa (set-stmt res (load-node t2 an))))
+            (and (vt? t2) (vec-mem-same? t2) (not (vt? t1)) (not= t1 'x86_fp80))
+            [(list 'x (store-enode t1 dst (opnd v t1)))]
+            ;; bit-packed lanes (<N x i1>): through the bits, element i at bit i*k
+            (and (packed-ints? t1) (int-bits t2) (<= (long (int-bits t2)) 64))
+            (let [[pa an] (vec-src v t1)] (conj pa (set-stmt res (norm (int-bits t2) (packed-bits t1 an)))))
+            (and (packed-ints? t2) (int-bits t1) (<= (long (int-bits t1)) 64))
+            (unpack-stmts t2 dst (opnd v t1))
+            :else (no :vector "a bitcast of " (pr-str t1) " to " (pr-str t2)))))
+      select (let [[c a b] args t (first a)]
+               (when (or (vt? (first c)) (vt? t))
+                 (when-not (vt? t) (no :vector "a select of scalars by a vector"))
+                 (let [et (vec-et t) [pa an] (vec-src (peek a) t) [pb bn] (vec-src (peek b) t)
+                       [pc cn] (if (vt? (first c)) (vec-src (peek c) (first c)) [[] (tval c)])]
+                   (vec (concat pc pa pb
+                                (for [i (lanes t)]
+                                  (let [ci (if (vt? (first c)) (get (first c) cn i) cn)]
+                                    (put et i (list (case (cls et) :f 'fif :w 'wif 'if) ci (get t an i) (get t bn i))))))))))
+      freeze (let [t (second x)]
+               (when (vt? t) (let [[pa an] (vec-src (nth x 2) t)] (conj pa (set-stmt res an)))))
+      insertelement (let [[[t v] [et e] [it idx]] args]
+                      (let [[pa an] (if (zero-sym? v) [[] nil] (vec-src v t))
+                            ls (lane-size et)
+                            at (lane-index dst idx it (vec-n t) ls)]
+                        (vec (concat pa [(if an (set-stmt res an) (list 'x (list 'ei (list 'zero dst (vsize t)))))
+                                         (list 'x (lane-enode et at (opnd e et)))]))))
+      extractelement (let [[[t v] [it idx]] args et (vec-et t) ls (lane-size et) [pa an] (vec-src v t)
+                           at (lane-index an idx it (vec-n t) ls)]
+                       (conj pa (set-stmt res (lane-read et at))))
+      shufflevector (let [[[t a] [_ b] [mt m]] args n (vec-n t) k (vec-n mt) et (vec-et t)
+                          [pa an] (vec-src a t) [pb bn] (vec-src b t)
+                          ;; an undefined lane (poison, undef) taken as lane 0, as the lowering's shuffle-indices
+                          ix (cond (zero-sym? m) (repeat k 0)
+                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (if (integer? i) (long i) 0)) (rest m))
+                                   (and (seq? m) (= 'splat (first m))) (repeat k (let [i (peek (second m))] (if (integer? i) (long i) 0)))
+                                   :else (no :vector "a shuffle mask " (pr-str m)))]
+                      (vec (concat pa pb (for [[j i] (map-indexed vector ix)]
+                                           (put et j (if (< (long i) n) (get t an i) (get t bn (- (long i) n))))))))
+      load (let [t (second x)]
+             (when (vt? t)
+               (let [p (tval (nth x 2))]
+                 (cond (vec-mem-same? t) [(set-stmt res p)]
+                       (packed-ints? t)
+                       (let [nb (quot (+ (* (vec-n t) (long (int-bits (vec-et t)))) 7) 8) tmp (frame-alloc! 8 8)]
+                         (vec (concat [(list 'x (list 'ei (list 'zero (list 'fp tmp) 8))) (list 'x (list 'ei (list 'copy (list 'fp tmp) p nb)))]
+                                      (unpack-stmts t dst (list 'ld "u64" (list 'fp tmp))))))
+                       :else (no :vector "a load of " (pr-str t))))))
+      store (let [[t & more] (second x)]
+              (when (vt? t)
+                (let [p (tval (nth x 2)) [pa an] (vec-src (last more) t)]
+                  (cond (vec-mem-same? t) (conj pa (list 'x (list 'ei (list 'copy p an (vsize t)))))
+                        (packed-ints? t)
+                        (let [nb (quot (+ (* (vec-n t) (long (int-bits (vec-et t)))) 7) 8) tmp (frame-alloc! 8 8)]
+                          (conj pa (list 'x (list 'ei (list 'st "u64" (list 'fp tmp) (packed-bits t an))))
+                                (list 'x (list 'ei (list 'copy p (list 'fp tmp) nb)))))
+                        :else (no :vector "a store of " (pr-str t))))))
+      nil)))
+
+
 (defn- value-stmt
-  "An instruction's value node e: set in its result's slot, or as an effect when it has none."
-  [res e f?]
-  (if res (set-stmt res e) (list 'x (list (if f? 'ef 'ei) e))))
+  "An instruction's value node e (of the class c): set in its result's slot, or as an effect when it has none."
+  [res e c]
+  (if res (set-stmt res e) (list 'x (enode c e))))
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
@@ -553,12 +1087,13 @@
     (cond
       (and (seq? callee) (= 'asm (first callee))) []
       (and gn (str/starts-with? gn "llvm."))
-      (let [[kind r] (intrinsic gn args rt)]
+      (let [[kind r pv] (intrinsic gn args rt)]
         (case kind
           :fields (let [[_ off] (if res (slot res) (new-place! rt)) [ft] (rest (resolve-t rt)) [_ o1] (struct-offs (rest (resolve-t rt)) false)]
                     [(store-stmt ft (list 'fp off) (first r)) (list 'x (list 'ei (list 'st "u8" (list 'fp (+ (long off) (long o1))) (second r))))])
           :stmts r
-          :value [(value-stmt res r (and (not= rt 'void) (= :f (cls rt))))]))
+          :pre-value (conj (vec r) (value-stmt res pv (cls rt)))
+          :value [(value-stmt res r (if (= rt 'void) :i (cls rt)))]))
       :else
       (let [cn (cond gn (let [info (get *globals* gn)]
                           (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
@@ -573,7 +1108,7 @@
           (let [[_ off] (if res (slot res) (new-place! rt))] [(list 'x (list 'ei (list 'call cn as 1 off)))])
           :else
           (let [node (call-of rt cn as)]
-            (if (= rt 'void) [(list 'x node)] [(value-stmt res node (= :f (cls rt)))])))))))
+            (if (= rt 'void) [(list 'x node)] [(value-stmt res node (cls rt))])))))))
 
 
 (defn- field-at
@@ -588,25 +1123,74 @@
           array (recur (nth rt 2) (next is) (+ off (* i (long (first (size-align (nth rt 2)))))))
           (no :vector "a member of " (pr-str rt)))))))
 
+(defn- inst-opts
+  "An instruction's options after its operands."
+  [x]
+  (apply hash-map (drop-while #(not (and (keyword? %) (#{:count :align :addrspace :atomic :syncscope :volatile :md :to :unwind
+                                                          :fmf :cconv :ret-attrs :attrs :bundles :tail :weak} %)))
+                              (rest x))))
+
+(defn- landingpad-stmts
+  "A landing pad (the lowering's landingpad-stmts): its value's field 0 the in-flight exception (cx$exception), field 1 the
+  selector, its clauses asked in order (a catch: cx$catches, the type's number when it takes the exception; a filter: -1 unless
+  cx$spec_catches takes it for one of its types; else 0 with a cleanup, else no match: a return with the flag still set);
+  then the flag lowered."
+  [res x]
+  (let [[_ t & cls] x
+        cleanup (and (some #{:cleanup} cls) (not= *eh-mutant* :drop-cleanup))
+        clauses (remove #{:cleanup} cls)
+        rt (resolve-t t)
+        _ (when-not (and (seq? rt) (= 'struct (first rt)) (= 3 (count rt)) (ptr-t? (nth rt 1)) (= 'i32 (nth rt 2)))
+            (no :unwind "a landingpad of type " (pr-str t)))
+        [_ off] (if res (slot res) (new-place! t))
+        [o0 o1] (struct-offs (rest rt) false)
+        at (fn [o] (list 'fp (+ (long off) (long o))))
+        asked (fn [nm ti] (rt-call nm 'call [(list 'ai ti)]))
+        sel (reduce (fn [acc c]
+                      (case (first c)
+                        catch (let [[_ ct cv] c]
+                                (list 'if (asked "cx$catches" (if (= cv 'null) '(i 0) (opnd cv ct))) (list 'i (typeid cv)) acc))
+                        ;; a filter (a dynamic exception specification): -1 (the IR's ehspec.unexpected path) unless one of
+                        ;; the listed types takes the exception, each asked by cx$spec_catches in order until one does
+                        filter (let [[_ ft fv] c
+                                     tis (when (and (seq? fv) (= 'array (first fv))) (map (fn [[et ev]] (opnd ev et)) (rest fv)))]
+                                 (cond
+                                   (= *eh-mutant* :filter-admits) acc
+                                   (empty? tis) (list 'i (wrap-int -1 32))
+                                   :else (list 'if (reduce (fn [a ti] (list 'if (asked "cx$spec_catches" ti) '(i 1) a)) '(i 0) (reverse tis))
+                                               acc (list 'i (wrap-int -1 32)))))
+                        (no :unwind "a landingpad clause " (pr-str c))))
+                    (list 'i (wrap-int (if cleanup 0 nomatch) 32))
+                    (if (= *eh-mutant* :reverse-clauses) clauses (reverse clauses)))]
+    [(list 'x (list 'ei (list 'st "p" (at o0) (rt-call "cx$exception" 'call []))))
+     (list 'x (list 'ei (list 'st "u32" (at o1) sel)))
+     (list 'when (list 'cmp "eq" "u32" (list 'ld "u32" (at o1)) (list 'i (wrap-int nomatch 32))) (list 'do (dummy-ret)))
+     (list 'x (list 'ei (list 'st "i32" (obj-node "cx$pending" 0) '(i 0))))]))
+
 (defn- inst-stmts
   "An instruction's statements (not a terminator, not a phi)."
   [x]
   (let [[res x] (if (= (first x) '=) [(nth x 1) (nth x 2)] [nil x])
         h (first x)
         [fl args] (split-flags (rest x))
-        o (apply hash-map (drop-while #(not (and (keyword? %) (#{:count :align :addrspace :atomic :syncscope :volatile :md :to :unwind
-                                                                        :fmf :cconv :ret-attrs :attrs :bundles :tail :weak} %)))
-                                      (rest x)))
+        o (inst-opts x)
         setv (fn [e] [(set-stmt res e)])]
-    (case h
+    (or
+     (vector-stmts res x)
+     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor)
       (let [[t a b] args w (int-bits t)]
-        (when-not (and w (<= w 64)) (do (cls t) (no :type "an operator on " (pr-str t))))
-        (setv (int-binop h w (ival a t) (ival b t))))
-      (fadd fsub fmul fdiv frem) (let [[t a b] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (float-binop h t (opnd a t) (opnd b t))))
-      fneg (let [[t a] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (list 'fneg (opnd a t))))
+        (cond
+          (and w (<= w 64)) (setv (int-binop h w (ival a t) (ival b t)))
+          w (setv (wide-binop h w (opnd a t) (opnd b t)))
+          :else (do (cls t) (no :type "an operator on " (pr-str t)))))
+      (fadd fsub fmul fdiv frem) (let [[t a b] args] (when-not (or (= t 'x86_fp80) (= :f (cls t))) (no :type h " on " t)) (setv (float-binop h t (opnd a t) (opnd b t))))
+      fneg (let [[t a] args]
+             (cond (= t 'x86_fp80) (setv (list 'wneg "q80" (opnd a t)))
+                   (= :f (cls t)) (setv (list 'fneg (opnd a t)))
+                   :else (no :type h " on " t)))
       icmp (let [[t a b] args] (cls t) (setv (icmp-node (last fl) t (opnd a t) (opnd b t))))
-      fcmp (let [[t a b] args] (when-not (= :f (cls t)) (no :type h " on " t)) (setv (fcmp-node (last fl) (opnd a t) (opnd b t))))
+      fcmp (let [[t a b] args] (when-not (or (= t 'x86_fp80) (= :f (cls t))) (no :type h " on " t)) (setv (fcmp-node (last fl) t (opnd a t) (opnd b t))))
       (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args] (cls t1) (cls t2) (setv (cast-node h t1 (opnd v t1) t2)))
       alloca (let [[t] args [s a] (size-align t) cnt (:count o) al (max (long a) (long (or (:align o) 1)))]
@@ -637,11 +1221,14 @@
                       (setv (gep-node (tval base) c terms)))
       select (let [[c a b] args]
                (cls (first c))
-               (if (= :f (kind (first a)))
-                 (setv (list 'fif (tval c) (tval a) (tval b)))
+               (case (kind (first a))
+                 :f (setv (list 'fif (tval c) (tval a) (tval b)))
+                 :w (setv (list 'wif (tval c) (tval a) (tval b)))
                  (setv (list 'if (tval c) (tval a) (tval b)))))
       freeze (setv (opnd (nth x 2) (second x)))
-      call (call-stmts x res)
+      ;; in a module that unwinds, a call that may unwind is followed by the flag's test (queue 820)
+      call (let [ss (call-stmts x res)]
+             (if (and *eh* (not= *eh-mutant* :no-flag-test) (may-unwind? (nth x 2) (:attrs o))) (conj (vec ss) (pending-test)) ss))
       atomicrmw (let [[op pv [vt v]] (rest x) w (int-bits vt) p (tval pv)]
                   (when-not (and w (<= w 64)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
                   (let [[mt] (mem-type vt) old (list 'ld mt p) nv (opnd v vt)
@@ -678,11 +1265,10 @@
                                             (list 'cmp "eq" (if (ptr-t? vt) "p" (ct w)) old (opnd c vt)))))
                    (list 'when (list 'ld "u8" (list 'fp (+ (long roff) (long o1))))
                          (list 'do [(list 'x (list 'ei (list 'st mt p (opnd nv vt))))]))]))
-      landingpad (no :unwind "landingpad")
+      landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
       va_arg (no :va "va_arg")
-      (invoke resume) (no :unwind (str h))
-      (no :instruction "the instruction " h))))
+      (no :instruction "the instruction " h)))))
 
 (defn- cl-replace
   "x with each occurrence of the form a replaced by b."
@@ -716,22 +1302,27 @@
                   [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))]
                   [])
                 (if (= (second x) 'void) ['(ret)]
-                    (let [t (second x) v (opnd (nth x 2) t)]
+                    (let [t (second x) _ (when (vec-t? t) (no :vector "a vector result")) v (opnd (nth x 2) t)]
                       (case (kind t)
                         :m [(list 'ret (list 'retm v 0 (first (size-align t))))]
                         :f [(list 'ret (list 'retf v))]
+                        :w [(list 'ret (list 'retw v))]
                         [(list 'ret (list 'reti v))]))))
       br (if (= 2 (count x))
            (edge (second x))
            (let [[_ _ c a b] x] [(list 'when (ival c 'i1) (list 'do (edge a)) (list 'do (edge b)))]))
       switch (let [[_ t v d cs] x w (int-bits t)]
+               ;; a switch on an integer past 64 bits is refused, as the lowering refuses it (no composed path to set it beside)
                (when-not (and w (<= w 64)) (no :wide "a switch on " (pr-str t)))
                (let [e (ival v t)]
                  (conj (vec (for [[_ cv b] cs] (list 'when (list 'cmp "eq" (ct w) e (list 'i (wrap-int cv w))) (list 'do (edge b)))))
                        (list 'do (edge d)))))
       unreachable [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]
       indirectbr (no :indirectbr "indirectbr")
-      (invoke resume) (no :unwind (str h))
+      ;; resume (queue 820): the exception raised again (cx$resume of its field 0), then the dummy return
+      resume (let [[_ t v] x a (opnd v t) [o0] (struct-offs (rest (resolve-t t)) false)]
+               (into [(list 'x (rt-call "cx$resume" 'ecall [(list 'ai (list 'ld "p" (if (zero? (long o0)) a (list 'adds a (list 'i o0) 1))))]))]
+                     (dummy-ret)))
       callbr (no :asm "callbr")
       nil)))
 
@@ -739,7 +1330,7 @@
   (let [h (first x) [_ args] (split-flags (rest x))]
     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
-      (icmp fcmp) (if (and (seq? (first args)) (= 'vector (first (resolve-t (first args))))) (no :vector "a vector compare") 'i1)
+      (icmp fcmp) (if (vec-t? (first args)) (list 'vector (vec-n (first args)) 'i1) 'i1)
       (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
       (alloca getelementptr) 'ptr
       load (second x)
@@ -751,11 +1342,24 @@
       extractvalue (let [[[t] & is] (rest x)] (second (field-at t is)))
       insertvalue (first (second x))
       cmpxchg (list 'struct (first (nth x 2)) 'i1)
-      landingpad (no :unwind "landingpad")
-      (extractelement insertelement shufflevector) (no :vector (str h))
+      landingpad (second x)
+      extractelement (vec-et (first (first args)))
+      insertelement (first (first args))
+      shufflevector (list 'vector (vec-n (first (nth args 2))) (vec-et (first (first args))))
       va_arg (no :va "va_arg")
-      invoke (no :unwind "invoke")
+      invoke (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
       (no :instruction "the result of " h))))
+
+(defn- invoke-stmts
+  "An invoke (queue 820): its call, then the unwind edge while the flag is set, else the normal edge (an invoke of a callee
+  that cannot unwind its normal edge alone, as the lowering's)."
+  [x]
+  (let [[res inst] (if (= (first x) '=) [(nth x 1) (nth x 2)] [nil x])
+        o (inst-opts inst)
+        ss (vec (call-stmts inst res))]
+    (if (and (not= *eh-mutant* :no-flag-test) (may-unwind? (nth inst 2) (:attrs o)))
+      (conj ss (list 'when (pending) (list 'do (edge (:unwind o))) (list 'do (edge (:to o)))))
+      (into ss (edge (:to o))))))
 
 (defn- dbg-free
   "A block without its debug records and its instructions without their metadata attachments (the lowering's)."
@@ -776,21 +1380,44 @@
                                  (map dbg-free (:body o))))
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
-    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true})]
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt})]
       ;; a function that restores the stack: its chain's head, a frame place set to none at entry (the lowering's cx$dyn)
       (when (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (nnext b))) blocks)
+        ;; (the chain's cx$dyn_alloc and cx$dyn_restore are the personality-free layer's, none.c.ae's: neither eh.c.ae nor C++'s
+        ;; runtime defines them, so a module that unwinds refuses it; queue 820)
+        (when *eh* (no :unwind "a stack restored (llvm.stackrestore) in a module that unwinds"))
         (swap! *fn* assoc :dyn (frame-alloc! 8 8)))
       ;; an aggregate result: the caller's place's address, the first parameter (I slot 0, the builder's convention)
       (let [sret (when (and (not= rt 'void) (= :m (kind rt))) (list 'pi (new-slot! :i)))
+            byvals (atom [])
             pnodes (vec (for [[i p] (map-indexed vector params)]
                           (let [t (first p) nm (peek p)
-                                _ (when (some #(and (seq? %) (= :byval (first %))) p) (no :byval "a byval parameter"))
-                                [c kk n :as pl] (new-place! t)]
-                            (when (local? nm) (swap! *fn* assoc-in [:slots nm] pl))
-                            (case c :f (list 'pf kk (if (= t 'float) 1 0)) :m (list 'pm kk "" n) (list 'pi kk)))))
-            pinit (vec (for [[p pn] (map vector params pnodes)
-                             :let [w (int-bits (first p))] :when (and w (< (long w) 64))]
-                         (list 'x (list 'ei (list 'is (second pn) (norm w (list 'il (second pn))))))))
+                                bt (byval-type p)]
+                            (if bt
+                              ;; byval (queue 800): the caller's copy as an aggregate parameter in the frame, the
+                              ;; parameter's value its address, aligned at the type's alignment or the attribute's
+                              ;; `align N`, the larger (queue 800's review, L1); past the frame base's 16 (an alloca's
+                              ;; rule) the copy copied again to an address rounded up within al more bytes
+                              (let [[n a] (size-align bt)
+                                    pa (some #(when (and (seq? %) (= :align (first %))) (second %)) p)
+                                    al (max 8 (long a) (long (or pa 1)))
+                                    off (frame-alloc! n (min 16 al)) k (new-slot! :i)]
+                                (when (> al 4096) (no :align "a byval parameter aligned at " al))
+                                (when (local? nm) (swap! *fn* assoc-in [:slots nm] [:i k]))
+                                (if (<= al 16)
+                                  (swap! byvals conj (list 'x (list 'ei (list 'is k (list 'fp off)))))
+                                  (let [o2 (frame-alloc! (+ n al) 16)]
+                                    (swap! byvals conj
+                                           (list 'x (list 'ei (list 'is k (list 'bin "and" "u64" (list 'bin "add" "u64" (list 'fp o2) (list 'i (dec al))) (list 'i (- al))))))
+                                           (list 'x (list 'ei (list 'copy (list 'il k) (list 'fp off) n))))))
+                                (list 'pm off "" n))
+                              (let [[c kk n :as pl] (new-place! t)]
+                                (when (local? nm) (swap! *fn* assoc-in [:slots nm] pl))
+                                (case c :f (list 'pf kk (if (= t 'float) 1 0)) :m (list 'pm kk "" n) :w (list 'pw kk n) (list 'pi kk)))))))
+            pinit (into @byvals
+                        (for [[p pn] (map vector params pnodes)
+                              :let [w (int-bits (first p))] :when (and w (< (long w) 64) (= 'pi (first pn)))]
+                          (list 'x (list 'ei (list 'is (second pn) (norm w (list 'il (second pn))))))))
             pnodes (if sret (vec (cons sret pnodes)) pnodes)]
         ;; labels, phis, slots
         (doseq [[i b] (map-indexed vector blocks)]
@@ -815,7 +1442,9 @@
                                             (set-stmt r (read-place (get-in @*fn* [:tmps r]))))
                                           (mapcat (fn [x]
                                                     (let [inst (if (= (first x) '=) (nth x 2) x)]
-                                                      (if (= 'phi (first inst)) [] (or (term-stmts inst) (inst-stmts x)))))
+                                                      (cond (= 'phi (first inst)) []
+                                                            (= 'invoke (first inst)) (invoke-stmts x)
+                                                            :else (or (term-stmts inst) (inst-stmts x)))))
                                                   is))))))))
               st @*fn*
               frame (* 8 (quot (+ (long (:frame st)) 7) 8))]
@@ -850,8 +1479,10 @@
           :int (if w (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ w 7) 8))
                    (put-le! b off (.mod ^BigInteger (second r) two64) 8))
           :float (if (= t 'float)
-                   (put-le! b off (biginteger (Float/floatToRawIntBits (float (Double/longBitsToDouble (second r))))) 4)
+                   (put-le! b off (biginteger (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second r)))))) 4)
                    (put-le! b off (.mod (biginteger (second r)) two64) 8))
+          ;; an x86_fp80's 10 bytes (x87's encoding, the significand first)
+          :f80 (put-le! b off (BigInteger. ^String (subs (second r) 2) 16) 10)
           :obj (do (when-not (or (ptr-t? t) (= 64 w)) (no :const "an address in an i" w)) (.put relocs off [:obj (second r) (nth r 2)]))
           :fn (do (when-not (or (ptr-t? t) (= 64 w)) (no :const "an address in an i" w)) (.put relocs off [:fn (second r)])))))))
 
@@ -888,6 +1519,8 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
+
+(declare unwinds?)
 
 (def expected-layout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
 
@@ -932,8 +1565,13 @@
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
             pending {:kind :var :key "cx$pending" :size 4 :align 4}
             uncaught {:kind :fn :key "cx$uncaught" :name "cx$uncaught"}
-            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})]
-        (binding [*globals* globals]
+            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})
+            ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
+            globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
+        (binding [*globals* globals
+                  *eh* (boolean (unwinds? forms))
+                  *typeids* (atom {})
+                  *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
           (let [objs (vec (for [f forms
                                 :when (= (first f) 'llvm/global)
                                 :let [s (gname (second f)) [t init o] (global-parts f)]
@@ -946,7 +1584,11 @@
                                 :let [o (opts-of (drop 4 f))]
                                 :when (not= :available_externally (:linkage o))]
                             (let [s (gname (second f)) {:keys [key weak]} (get globals s)]
-                              (when (:personality o) (no :unwind "a personality"))
+                              ;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities)
+                              (when-let [p (:personality o)]
+                                (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
+                                  (when-not (#{"__gxx_personality_v0" "__gcc_personality_v0"} pn)
+                                    (no :personality "the personality " (pr-str p)))))
                               {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
@@ -980,8 +1622,15 @@
                                                                           [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                                            (pend-check)
                                                                            '(ret (reti (il 3)))]))))))}))]
-            {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-             :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}))))))
+            ;; the metadata's :c-keys: each external name the fragment keys by its asm name, to the builder's C name the
+            ;; lowering gives it (`c-name`: g$ and its escape, the asm label kept) for the bar, which keys both sides by the
+            ;; builder's (after-tag 44, queue 833)
+            (with-meta
+              {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+               :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}
+              {:c-keys (into {} (for [[s {:keys [key form]}] globals
+                                      :when (and form (= key s) (second (c-name s)))]
+                                  [key (first (c-name s))]))})))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -995,14 +1644,16 @@
 
 (defn- image
   "An object's initializer as data: {OFFSET BYTE-or-[:reloc TARGET ADDEND]} from its init command's stores, or {:unknown NODE}.
-  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder."
-  [cmd sts fns]
+  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder; kf (default identity)
+  each target's key as the bar keys it."
+  [cmd sts fns & [kf]]
   (let [m (java.util.TreeMap.) bad (atom nil)
+        kf (or kf identity)
         target (fn [x]
                  (let [x (str x)]
                    (if (str/starts-with? x "?s")
-                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (second sp)] sp))
-                     [:fn (first (nth fns (Long/parseLong (subs x 2))))])))
+                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (kf (second sp))] sp))
+                     [:fn (kf (first (nth fns (Long/parseLong (subs x 2)))))])))
         addr (fn addr [a]
                (cond (and (seq? a) (= 'g (first a))) [(target (second a)) 0]
                      (and (seq? a) (= 'adds (first a)) (seq? (nth a 2)) (= 'i (first (nth a 2))))
@@ -1013,6 +1664,16 @@
                                 (and (seq? v) (= 'neg (first v)) (cval (nth v 2))) (- (long (cval (nth v 2))))
                                 :else nil))
         put! (fn [^long off ^long n ^long v] (dotimes [i n] (.put m (+ off i) (bit-and 255 (bit-shift-right v (* 8 i))))))
+        ;; a Wide constant's store (crt's StoreWide): its value wrapped to N bits, over WType.Size bytes, the bytes above its
+        ;; limbs its sign's (queue 800)
+        wput! (fn [^long off ^String ty ^String text]
+                (let [n (Long/parseLong (subs ty 1)) sz (wsize ty)
+                      neg (str/starts-with? text "-") t (str/replace text #"^[-+]" "")
+                      v (if (str/starts-with? t "0x") (BigInteger. (subs t 2) 16) (BigInteger. t))
+                      v (.mod (if neg (.negate v) v) (.shiftLeft BigInteger/ONE (int n)))
+                      v (if (and (= \s (first ty)) (.testBit v (int (dec n)))) (.subtract v (.shiftLeft BigInteger/ONE (int n))) v)
+                      v (.mod v (.shiftLeft BigInteger/ONE (int (* 8 sz))))]
+                  (dotimes [i sz] (.put m (+ off i) (.longValue (.and (.shiftRight v (int (* 8 i))) (biginteger 255)))))))
         walk (fn walk [x]
                (when (seq? x)
                  (case (first x)
@@ -1020,7 +1681,7 @@
                               (cond
                                 (nil? off) (reset! bad x)
                                 (= h 'fst) (if (and (seq? v) (= 'f (first v)))
-                                             (if (= ty "f32") (put! off 4 (Float/floatToRawIntBits (float (Double/longBitsToDouble (second v)))))
+                                             (if (= ty "f32") (put! off 4 (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second v))))))
                                                  (put! off 8 (second v)))
                                              (reset! bad x))
                                 (cval v) (put! off ({"u8" 1 "i8" 1 "b" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4} ty 8) (cval v))
@@ -1028,7 +1689,11 @@
                                 (and (= ty "p") (seq? v) (= 'fa (first v))) (.put m off [:reloc (target (second v)) 0])
                                 :else (reset! bad x)))
                    (zero) (let [[_ a n] x [_ off] (addr a)] (if off (put! off (long n) 0) (reset! bad x)))
-                   (copy wst wld bst wbst) (reset! bad x)
+                   (wst) (let [[_ ty a v] x [_ off] (addr a)]
+                           (if (and off (re-matches #"[usq][0-9]+" ty) (seq? v) (= 'w (first v)) (= ty (second v)))
+                             (wput! off ty (nth v 2))
+                             (reset! bad x)))
+                   (copy wld bst wbst) (reset! bad x)
                    (doseq [y (rest x)] (cond (seq? y) (walk y) (vector? y) (run! walk y))))))]
     (walk cmd)
     (if @bad {:unknown @bad} (into {} (for [[o v] m :when (not= v 0)] [o v])))))
@@ -1038,23 +1703,32 @@
   [text]
   (let [c (read1 text)] (when (and (seq? c) (= 'code (first c))) {:arity (count (nth c 7)) :variadic (nth c 5)})))
 
+(defn- first-diff
+  "The first offset at which two images (offset to byte, a zero byte possibly absent) differ: [OFFSET A B], else nil."
+  [a b]
+  (first (for [o (sort (filter number? (distinct (concat (keys a) (keys b))))) :when (not= (get a o 0) (get b o 0))] [o (get a o) (get b o)])))
+
 (defn bar
   "The bar's comparison of the direct fragment `df` with the composed path's `cf`, the layer's keys (`layer-keys`, the composed
-  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]."
+  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides keyed by the builder's C name: a key of df its
+  metadata's :c-keys names (an external name the emitter keys by its asm name, `emit-module`) is taken as its C name, in the
+  candidates' keys and in the images' relocations (after-tag 44, queue 833)."
   [df cf layer-keys]
-  (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
-                                 [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
-                                                :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr))))])))
-        fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
-                                [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
-        od (objs df) oc (objs cf) fd (fns df) fc (fns cf)
+  (let [ck (or (:c-keys (meta df)) {})
+        dk (fn [k] (if (string? k) (get ck k k) k))
+        objs (fn [fr kf] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
+                                    [(kf (:k o)) (assoc (select-keys o [:size :align :ro :init :def])
+                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr) kf)))])))
+        fns (fn [fr kf] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
+                                   [(kf (:k c)) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
+        od (objs df dk) oc (objs cf identity) fd (fns df dk) fc (fns cf identity)
         probs (concat
                (for [kk (sort-by pr-str (distinct (concat (keys od) (keys oc))))
                      :let [a (get od kk) b (get oc kk)] :when (not= a b)]
                  (str "object " (pr-str kk) ": "
                       (cond (nil? a) "only the composed path's" (nil? b) "only the direct emission's"
                             :else (str/join ", " (for [f [:size :align :ro :init :def :bytes] :when (not= (get a f) (get b f))]
-                                                   (if (= f :bytes) (str "bytes " (if (:unknown (:bytes b)) (str "unread " (pr-str (:unknown (:bytes b)))) (pr-str (first (remove (fn [[o v]] (= v (get (:bytes b) o))) (sort (:bytes a)))))))
+                                                   (if (= f :bytes) (str "bytes " (if (:unknown (:bytes b)) (str "unread " (pr-str (:unknown (:bytes b)))) (pr-str (first-diff (:bytes a) (:bytes b)))))
                                                        (str (name f) " " (pr-str (get a f)) " / " (pr-str (get b f)))))))))
                (for [kk (sort-by pr-str (distinct (concat (keys fd) (keys fc))))
                      :let [a (get fd kk) b (get fc kk)] :when (not= a b)]
@@ -1078,41 +1752,128 @@
 
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 
+(defn- cxx-runtime-name?
+  "A name C++'s lowered runtime defines (Itanium's mangling, the ABI's __cxa_ and __gxx_ and its __dynamic_cast, the
+  unwinder's _Unwind_, C's personality): the only names a module's `unit` status may leave unresolved (820's review, L1)."
+  [^String r]
+  (or (str/starts-with? r "_Z") (str/starts-with? r "__cxa_") (str/starts-with? r "__gxx_") (str/starts-with? r "_Unwind_")
+      (contains? #{"__dynamic_cast" "__gcc_personality_v0"} r)))
+
+(defn- unresolved
+  "The names a module's fragment references that neither it, the layer (its definitions layer-defs), musl nor ci's natives
+  define (a builtin aside; of ci's natives the lowering's builtin-externals, the libatomic entry points it calls as ci's
+  builtins): a module that unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820);
+  any other module's function so named is refused by the link (after-tag 47, queue 833)."
+  [ctx [pd pr] layer-defs]
+  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib) natives @(requiring-resolve 'arbace.cpp.lower/builtin-externals)]
+    (sort (for [r pr :when (not (or (contains? pd r) (contains? layer-defs r) (.containsKey by-name r) (contains? natives r)
+                                    (str/starts-with? r "__builtin_") (contains? pr (str "__builtin_" r))))]
+            r))))
+
+(defn- runtime-link
+  "UNTESTED on the VM (no lowered runtime there; queue 820): the direct fragment `back` of a module that unwinds linked with
+  C++'s lowered runtime and musl as arbace.cpp.run's build-linked-prebuilt links a program's units (the libraries' closure of
+  its names, the runtime's constructors called by an _init unit, the C++ libraries' candidates pruned to what the program
+  reaches); the libraries arbace.kernel.llvm.cpp's link-libs (ctx's :rt-libs, a delay shared by the run). The node text."
+  ^String [ctx back]
+  (let [{:keys [rt-libs rt-host]} ctx
+        [pd pr] (frag-names back)
+        linked ((requiring-resolve 'arbace.cpp.run/closure) @rt-libs pd pr)
+        lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+        lfs (mapv (fn [[lib s]] (lib-fragment lib s)) linked)
+        cs (mapcat :ctors lfs)
+        init (when (seq cs) ((requiring-resolve 'arbace.cpp.run/init-unit) rt-host (map second (sort-by first cs))))
+        pre (cond-> [back] init (conj ((requiring-resolve 'arbace.c.build/unit-fragment) init)))
+        n (count pre)
+        prune (set (keep-indexed (fn [i [lib]] (when-not (:root lib) (+ n i))) linked))]
+    ((requiring-resolve 'arbace.c.build/link-text) (into pre lfs) :libc-start true :prune prune
+     :roots (concat (map second cs) ["main" "_init"]))))
+
 (defn- direct-side
   "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
-  read back, for the bar)."
-  [ctx ^String id fr]
-  (let [{:keys [work lib layer-frag layer-defs layer-refs]} ctx
+  read back, for the bar). A module that unwinds links the protocol's layer (arbace/cpp/rt/eh.c.ae's fragment) in place of the
+  personality-free one; when it names what only C++'s lowered runtime defines (`unresolved`, every name C++'s runtime's:
+  `cxx-runtime-name?`; any other name a :fail naming it, 820's review L1), it is :unit: its unit judged and
+  its bar checked, its link and runs the linked mode's (ctx's :rt-libs, C++'s lowered runtime: bin/core-kernel llvm --linked,
+  the main host's), where a program past DIRECT_MAX_NODES passes with its node program for ci's run, CR2's judge and the
+  evaluator's run not taken."
+  [ctx ^String id fr eh]
+  (let [{:keys [work lib]} ctx
+        {:keys [layer-frag layer-defs layer-refs]} (if eh {:layer-frag (:eh-layer-frag ctx) :layer-defs (:eh-layer-defs ctx)
+                                                           :layer-refs (:eh-layer-refs ctx)}
+                                                       ctx)
         [v why text] (kl/fragment-judge fr id)]
     (spit (str work "/units/" id ".frag.core") text)
     (if (not= v :pass)
       [:fail (str "unit: " why) 0 nil]
-      (let [back (kl/fragment-lower (k/read-unit text))
+      (let [back (with-meta (kl/fragment-lower (k/read-unit text)) (meta fr))
             n (count (re-seq #"\(op " text))
-            [pd pr] (frag-names back)
-            srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
-            lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
-            nodes (try (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
-                                   (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))
-                       (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))]
+            [pd pr :as names] (frag-names back)
+            unres (unresolved ctx names layer-defs)
+            ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
+            ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
+            ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
+            ;; test/core/kernel/llvm-direct-unresolved.edn's rows for the module (`unresolved-table`): a name of class :refused
+            ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
+            ;; stale (ctx's :stale, the verb names it as the row to remove)
+            fns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back)))] (filter fks unres))
+            rec (into {} (for [[[mid nm] cls] (:unresolved ctx) :when (= mid id)] [nm cls]))
+            _ (doseq [[nm] rec :when (not (some #{nm} fns))] (swap! (:stale ctx) conj [id nm]))
+            ufns (remove #(let [c (rec %)] (and c (not= c :refused))) fns)
+            expected (set (for [[nm c] rec :when (= c :refused)] nm))
+            names-of (fn [xs] (str (str/join " " (take 4 xs)) (when (> (count xs) 4) " ...")))]
         (cond
-          (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
-          ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
-          ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
-          (> (count nodes) (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000)))
-          [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+          ;; a module that does not unwind: the link refuses a function nothing defines, by name (833-2: a refusal, the module's
+          ;; class direct/unresolved; lli's "Symbols not found"), and only as recorded: a refusal the table does not expect is
+          ;; a :fail of the step (833's review, M1: a rule that over-refuses, a native or a musl name lost, is caught)
+          (and (not eh) (seq ufns) (= (set ufns) expected))
+          [:refused (str "direct/unresolved: the link: " (count ufns) " function" (when (> (count ufns) 1) "s")
+                         " that neither the module, the layer, musl nor ci's natives define (" (names-of ufns) ")") 0 back]
+          (and (not eh) (seq ufns))
+          [:fail (str "direct/unresolved, not as test/core/kernel/llvm-direct-unresolved.edn records: the link: " (count ufns)
+                      " function" (when (> (count ufns) 1) "s") " that neither the module, the layer, musl nor ci's natives define ("
+                      (names-of ufns) "); recorded as refused: " (if (seq expected) (names-of (sort expected)) "none")) 0 back]
+          ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
+          (and eh (seq unres) (not (:rt-libs ctx)) (seq (remove cxx-runtime-name? unres)))
+          (let [other (remove cxx-runtime-name? unres)]
+            [:fail (str "the module unwinds and names what neither it, the layer, musl nor C++'s runtime defines (" (count other) ": "
+                        (str/join " " (take 4 other)) (when (> (count other) 4) " ...") ")") n back])
+          (and eh (seq unres) (not (:rt-libs ctx)))
+          [:unit (str "the module unwinds and names C++'s runtime (" (count unres) ": " (str/join " " (take 4 unres))
+                      (when (> (count unres) 4) " ...") "): its unit judged, its link and runs bin/core-kernel llvm --linked's") n back]
           :else
-          (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
-            (spit (str work "/nodes/" id ".nodes") nodes)
-            (if (not= cv :pass)
-              [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
-              (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
-                  [:pass "" n back]))))))))
+          (let [rt (and eh (:rt-libs ctx))
+                nodes (try (norm-objs
+                            (if rt
+                              (runtime-link ctx back)
+                              (let [srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
+                                    lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)]
+                                ((requiring-resolve 'arbace.c.build/link-text)
+                                 (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))))
+                           (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))
+                cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000))]
+          (cond
+            (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
+            (and rt (> (count nodes) cap))
+            (do (spit (str work "/nodes/" id ".nodes") nodes)
+                [:pass (str "linked with C++'s lowered runtime, " (count nodes) " bytes, past DIRECT_MAX_NODES: ci's run only") n back])
+            ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
+            ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
+            (> (count nodes) cap)
+            [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+            :else
+            (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
+              (spit (str work "/nodes/" id ".nodes") nodes)
+              (if (not= cv :pass)
+                [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
+                (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
+                    [:pass "" n back]))))))))))
 
 (defn- composed-side
   "The composed path (llvmi's lowering, its C read and checked, its fragment and its linked program, WORK/composed/ID.nodes):
-  the bar's problems against the direct fragment back."
-  [ctx ^String id ^String path back]
+  the bar's problems against the direct fragment back. A module that unwinds is C++'s check route's C (arbace.llvm.run's
+  lower-one), linked with the protocol's layer as a unit of its own when the direct side linked (`linked`)."
+  [ctx ^String id ^String path back eh linked]
   (let [{:keys [work lib layer layer-keys h]} ctx
         lc ((requiring-resolve 'arbace.llvm.run/lower-one) path (str id ".c") layer)
         cdir (str work "/c")
@@ -1122,54 +1883,89 @@
         [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
                    back (bar back cf layer-keys)
                    :else [nil])
-        cn (when cf ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib [(:unit tu)]))]
+        cn (when (and cf (or (not eh) linked))
+             ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx)))))]
     (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
     bp))
 
 (defn run-module
-  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :eh (it unwinds: not taken), :refused (REASON its class and
-  message), :fail (the unit's judge, the link, CR2's judge), :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core
-  written; the composed path's node program WORK/composed/ID.nodes). The direct side runs first and its program is let go
-  before the composed side's is linked."
+  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :refused (REASON its class and message: the emitter's, or the
+  link's direct/unresolved, a function nothing defines), :fail (the unit's
+  judge, the link, CR2's judge), :unit (it unwinds and names C++'s runtime: its unit judged and its bar, not linked here),
+  :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core written; the composed path's node program
+  WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
+  :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [fr (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))]
-             (if (unwinds? forms)
-               {:eh true}
-               (try (emit-module forms)
-                    (catch arbace.lang.ExceptionInfo e
-                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))))]
-    (cond
-      (:eh fr) [:eh "the module unwinds (C++'s runtime: bin/llvmi)" nil 0]
-      (:refused fr) [:refused (:refused fr) nil 0]
-      :else (let [[v why n back] (direct-side ctx id fr)]
-              [v why (composed-side ctx id path back) n]))))
+  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
+        eh (boolean (unwinds? forms))
+        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                (catch arbace.lang.ExceptionInfo e
+                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+    (if (:refused fr)
+      [:refused (:refused fr) nil 0]
+      (let [[v why n back] (direct-side ctx id fr eh)]
+        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
+
+(defn- unresolved-table
+  "test/core/kernel/llvm-direct-unresolved.edn read strictly (833's review, L1): {[ID NAME] CLASS}, each row [ID NAME CLASS
+  EVIDENCE] of three strings and a keyword, its evidence not blank, no two rows of one ID and NAME; any other row throws."
+  [^String path]
+  (let [rows (read-string (slurp path))]
+    (when-not (vector? rows) (throw (ex-info (str path ": not a vector of rows") {})))
+    (reduce (fn [m r]
+              (when-not (and (vector? r) (= 4 (count r)) (string? (r 0)) (string? (r 1)) (keyword? (r 2)) (string? (r 3))
+                             (not (str/blank? (r 3))))
+                (throw (ex-info (str path ": a row not [ID NAME CLASS EVIDENCE]: " (pr-str r)) {})))
+              (when (contains? m [(r 0) (r 1)]) (throw (ex-info (str path ": two rows of " (pr-str [(r 0) (r 1)])) {})))
+              (assoc m [(r 0) (r 1)] (r 2)))
+            {} rows)))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
-  definitions and references for musl's closure; WORK's directories made (units, nodes, composed, c)."
-  [^String root ^String work]
+  definitions and references for musl's closure; the protocol's layer's (eh.c.ae); with RTLIB (C++'s lowered runtime, bin/cppi
+  runtime-ci's library) its libraries, a delay loaded once (:rt-libs); WORK's directories made (units, nodes, composed, c)."
+  [^String root ^String work & [rtlib]]
   (doseq [d ["units" "nodes" "composed" "c"]] (.mkdirs (java.io.File. (str work "/" d))))
   (let [h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
         lib ((requiring-resolve 'arbace.c.runtime/library) h root)
         layer ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/llvm/rt/none.c.ae")
         _ (spit (str work "/c/layer.c") layer)
-        lt ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") "layer.c")
+        read-tu (requiring-resolve 'arbace.kernel.cstruct/read-tu)
+        lt (read-tu h ["-std=gnu23"] (str work "/c") "layer.c")
         _ (when-not (= :ok (:status lt)) (throw (ex-info (str "the layer: " (:message lt)) {})))
         lf ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit lt))
         unit-defs (requiring-resolve 'arbace.c.musl/unit-defs)
         mrefs (requiring-resolve 'arbace.c.musl/refs)
         lforms (:forms (:rd (:unit lt)))
-        lrefs (set (mrefs (concat lforms (mapcat :forms (vals (:units (:rd (:unit lt))))))))]
+        lrefs (set (mrefs (concat lforms (mapcat :forms (vals (:units (:rd (:unit lt))))))))
+        ;; the protocol's layer (queue 820): arbace/cpp/rt/eh.c.ae, C's fragment, for a module that unwinds
+        _ (spit (str work "/c/eh-layer.c") ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/cpp/rt/eh.c.ae"))
+        et (read-tu h ["-std=gnu23"] (str work "/c") "eh-layer.c")
+        _ (when-not (= :ok (:status et)) (throw (ex-info (str "the eh layer: " (:message et)) {})))
+        ef ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit et))
+        eforms (:forms (:rd (:unit et)))
+        erefs (set (mrefs (concat eforms (mapcat :forms (vals (:units (:rd (:unit et))))))))]
     {:work work :lib lib :layer layer :layer-frag lf :h h
+     :mutant (some-> (System/getenv "DIRECT_EH_MUTANT") not-empty keyword)
+     :rt-host (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root))
+     :rt-libs (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/link-libs) ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root) root rtlib))
+     :eh-layer-frag ef :eh-layer-unit (:unit et)
+     :eh-layer-defs (set (keys (unit-defs eforms)))
+     :eh-layer-refs (into erefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) erefs))
      :layer-defs (set (keys (unit-defs lforms)))
      :layer-refs (into lrefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) lrefs))
-     :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))}))
+     :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))
+     ;; the functions a module leaves unresolved, by its record (after-tag 47, queue 833): {[ID NAME] CLASS}; the stale rows
+     ;; found by the run
+     :unresolved (unresolved-table (str root "/test/core/kernel/llvm-direct-unresolved.edn"))
+     :stale (atom [])}))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
-  (BAR: ok, or the first of the bar's problems and their count)."
-  [^String root ^String work lines threads]
-  (let [ctx (context root work)
+  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, llvm-direct-unresolved.edn's stale
+  rows [ID NAME]."
+  [^String root ^String work lines threads & [rtlib]]
+  (let [ctx (context root work rtlib)
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
         out (java.util.concurrent.ConcurrentHashMap.)
         ws (doall (for [_ (range threads)]
@@ -1185,27 +1981,31 @@
                               (binding [*out* *err*] (println (str "direct: " id " " (name v) " " (- (System/currentTimeMillis) t0) " ms")) (flush))))
                           (recur))))))]
     (doseq [w ws] @w)
-    (mapv #(.get out %) (range (count lines)))))
+    (with-meta (mapv #(.get out %) (range (count lines))) {:stale @(:stale ctx)})))
 
 (defn -main [& args]
   (case (first args)
-    ;; direct ROOT WORK LIST THREADS: WORK/direct.tsv, a line a module
-    "direct" (let [[_ root work list threads] args
+    ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
+    ;; lowered runtime)
+    "direct" (let [[_ root work list threads rtlib] args
                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
                    t0 (System/currentTimeMillis)
-                   rows (direct root work lines (Long/parseLong threads))]
+                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))]
                (spit (str work "/direct.tsv")
                      (apply str (for [[id v why bp n ms] rows]
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
                                        (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
                                        "\t" n "\t" ms "\n"))))
-               (doseq [[id v why] rows :when (#{:fail :throw :heavy} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
+               (doseq [[id v why] rows :when (#{:fail :throw :heavy :unit} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
                (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                              "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+               ;; llvm-direct-unresolved.edn's stale rows (833's review, L1): named, as llvm-direct-differs.edn's are, not failing
+               (doseq [[id nm] (sort (:stale (meta rows)))]
+                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: llvm-direct-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))
-    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS") (System/exit 2))))
+    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))

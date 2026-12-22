@@ -220,7 +220,7 @@
         dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
         direct-side (em 'direct-side)
         bar (em 'bar)
-        [dv dwhy dn back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx id dfr))
+        [dv dwhy dn back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx id dfr false))
         _ (row! (str id " direct") (= dv :pass)
                 (if (= dv :pass) (str "emitted with no C, its unit of " dn " operations judged byte for byte, linked with the layer's and musl's fragments, CR2's judge on the linked program") (str (name dv) ": " dwhy)))
         [bp bn] (if (and back mfr) (bar back mfr (:layer-keys ctx)) [["no fragment to compare"] {}])
@@ -251,13 +251,72 @@
         ;; its refusals
         (let [sid (str id ".add-as-sub")
               fr2 (edit-item dfr "cx$main" (fn [s] (edit1 s "(bin \"add\" \"u32\"" "(bin \"sub\" \"u32\"")))
-              [v why _ b2] (try (direct-side ctx sid fr2) (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e) 0 nil]))
+              [v why _ b2] (try (direct-side ctx sid fr2 false) (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e) 0 nil]))
               [ps] (when b2 (bar b2 mfr (:layer-keys ctx)))]
           (row! "runs-only add-as-sub" (and (= v :pass) (empty? ps))
                 (str "cx$main's first add emitted as sub: "
                      (if (and (= v :pass) (empty? ps))
                        "held by the unit's judge, the bar and CR2's judge (a program of other code: only a run refuses it, llvm-direct's)"
                        (str "refused statically: " (name v) " " (cut why) " " (cut (first ps)))))))))
+    ;; (d) the fixture test/core/kernel/llvm-wide.ll (queue 800, SPEC.md §13.9): x86_fp80, integers past 64 bits, vectors and
+    ;; byval, which the base's emitter refused (direct/wide); its composed fragment through the fragment unit, the module emitted
+    ;; with no C, judged, linked and judged by CR2, and the bar; its run is llvm-direct's (the module's own lines, its header)
+    (let [fid "llvm-wide" fll (str root "/test/core/kernel/llvm-wide.ll")
+          lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+          _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+          tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))
+          wfr (when (= :ok (:status tu)) (unit-fragment (:unit tu)))
+          [wv wwhy wtext] (if wfr (fragment-judge wfr fid) [:fail (str "the composed path: " (or (:message lc) (:message tu))) ""])
+          _ (row! "llvm-wide.ll composed" (= wv :pass)
+                  (if (= wv :pass) (str "llvmi's lowering's fragment raised into a unit of " (count (re-seq #"\(op " wtext)) " operations, lowered byte for byte") wwhy))
+          forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll))
+          dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy dn back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx fid dfr false))
+          _ (row! "llvm-wide.ll direct" (= dv :pass)
+                  (if (= dv :pass) (str "x86_fp80, i128 to i256, vectors and byval emitted with no C, its unit of " dn " operations judged byte for byte, linked, CR2's judge on the linked program") (str (name dv) ": " dwhy)))
+          [bp bn] (if (and back wfr) (bar back wfr (:layer-keys ctx)) [["no fragment to compare"] {}])
+          _ (row! "llvm-wide.ll the bar" (empty? bp)
+                  (if (empty? bp) (str (:objects bn) " objects (an x86_fp80's and an i128's among them) and " (:functions bn) " functions byte for byte with the composed path's")
+                      (str/join "; " (take 3 bp))))]
+      (when (and back wfr)
+        (let [bar-of (fn [d c] (let [[ps] (bar d c (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""])))]
+          ;; the x86_fp80 static's sign and exponent (its bytes 8 and 9, 0x4000) in the emitted fragment
+          (control! "wide-static-byte" "the x86_fp80 static ld's exponent 0x4000 made 0x4001 in the emitted fragment"
+                    #(bar-of (edit-item back "ld" (fn [s] (edit1 s "(i 16384)" "(i 16385)"))) wfr) "object \"ld\": bytes")
+          ;; the bar's reading of a Wide constant's store (the C builder's wst of the static's initializer)
+          (control! "wide-image" "the composed fragment's long double initializer 0x4000e000000000000000 made 0x4000e000000000000001"
+                    #(bar-of back (edit-item wfr "ld" (fn [s] (edit1 s "\"0x4000e000000000000000\"" "\"0x4000e000000000000001\"")))) "object \"ld\": bytes"))))
+    ;; (e) queue 833 (SPEC.md §13.11): test/core/kernel/llvm-dotted.ll (after-tag 44), external names C does not take, its bar
+    ;; byte for byte with the composed fragment (both sides keyed by the builder's C name), and its control: the emitted
+    ;; fragment's map from asm names to C names dropped, the bar refuses; test/core/kernel/llvm-undef.ll (after-tag 47), a
+    ;; function nothing defines, refused by the direct emission's link by name, and no more: its calls of a native and of musl
+    ;; resolved (833's review, M1). Their runs are llvm-direct's (llvm-dotted.ll's)
+    (let [fid "llvm-dotted" fll (str root "/test/core/kernel/llvm-dotted.ll")
+          lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+          _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+          tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))
+          cfr2 (when (= :ok (:status tu)) (unit-fragment (:unit tu)))
+          forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll))
+          dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy _ back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx fid dfr false))
+          [bp bn] (if (and back cfr2) (bar back cfr2 (:layer-keys ctx)) [[(str "no fragment to compare: " (name dv) " " (cut dwhy) " " (cut (:message lc)) (cut (:message tu)))] {}])
+          _ (row! "llvm-dotted.ll the bar" (and (= dv :pass) (empty? bp))
+                  (if (and (= dv :pass) (empty? bp))
+                    (str (:objects bn) " objects and " (:functions bn) " functions, ti.A, ext.B and f.dot among them, byte for byte with the composed path's, each keyed by its C name")
+                    (str (name dv) " " (cut dwhy) " " (str/join "; " (take 3 bp)))))]
+      (when (and back cfr2)
+        (control! "dotted-c-keys" "the emitted fragment's map from asm names to the builder's C names dropped"
+                  #(let [[ps] (bar (vary-meta back dissoc :c-keys) cfr2 (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""]))
+                  "object \"ti.A\": only the direct emission's")))
+    (let [uid "llvm-undef" ull (str root "/test/core/kernel/llvm-undef.ll")
+          forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) ull))
+          dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy] (if (:refused dfr) [:emit (:refused dfr)] (direct-side ctx uid dfr false))
+          want "direct/unresolved: the link: 2 functions that neither the module, the layer, musl nor ci's natives define (not_defined_anywhere weak_absent)"]
+      (row! "llvm-undef.ll the link" (and (= dv :refused) (= dwhy want))
+            (if (and (= dv :refused) (= dwhy want))
+              (str "refused by name as recorded, its calls of __atomic_is_lock_free (ci's native) and puts (musl's) resolved: " dwhy)
+              (str (name dv) ", not refused by exactly its two names: " (cut dwhy)))))
     (vec rows)))
 
 (defn -main [& args]
