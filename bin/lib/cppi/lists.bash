@@ -125,3 +125,15 @@ cppi_native_libs() { # CORPUS DIR
     *) echo "-lstdc++ -lm -latomic" ;;
   esac
 }
+
+# cppi_only_whole WORK ONLY CORPUS... (fail-open-1222): every id the --only list ONLY names (# comments dropped) is a program of
+# WORK/CORPUS/list.tsv, the run's plan; one the plan lacks (a corpus not run, g++'s :no-build, a program --sample skips, an id
+# the corpus no longer holds) fails by name, 1. bin/lib/cppi/check and check-aot's plan took the listed ids it found and dropped
+# the rest unsaid.
+cppi_only_whole() {
+  local work=$1 only=$2 c miss; shift 2
+  [ -n "$only" ] || return 0
+  miss=$(for c; do [ -f "$work/$c/list.tsv" ] && cut -f1 "$work/$c/list.tsv"; done \
+    | awk 'FNR == NR { have[$0] = 1; next } { sub(/[ \t]*#.*/, "") } $0 != "" && !($0 in have)' - "$only" | tr '\n' ' ')
+  [ -z "$miss" ] || { echo "cppi check: --only lists programs no corpus of the run plans: ${miss% }" >&2; return 1; }
+}
