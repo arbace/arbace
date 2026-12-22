@@ -12292,7 +12292,98 @@ boundary's own, and every adapter has them.
 - **The runtime** performs the events (a lock a `sync.Mutex`) and checks `:held` at each call (`bound.import F: called without
   lock L held`; an acquire out of order `OP: acquires lock L (order N) while holding M (order K)`), so a program that breaks the declaration traps where it breaks it.
 - A place shared by two worlds runs under Go's memory model, whatever each world declares (the ruling); the bzip2 boundary
-  shares none (its resources are reached through handles, its calls serialised by `c/thread`), so no difference is recorded yet.
+  shares none (its resources are reached through handles, its calls serialised by `c/thread`). A place C and Go share, and the
+  recorded differences: §20.7.1.
+
+#### 20.7.1 A shared place (C and Go; 2026-12-22)
+
+**The declaration.** `bound.shared` in the boundary unit names a place: `:sym_name`, `:world` (the flat world whose static it is),
+`:type` (`i32`, `u32`, `i64`, `u64`, what Go's `sync/atomic` has; `u128` for plain accesses alone), `:c.type`, and `:access`, for
+each world the accesses it may make (`:load`, `:store`, `:rmw`, `:wait`, `:wake`) with the order each is given: `:seq-cst`, or
+`:race` for a plain load or store the program means to race. A weaker order (`:relaxed`, `:acquire`, `:release`) is refused: Go's
+model has one atomic order, and what C asks (`relaxed`) is its access's, not the declaration's.
+
+**The check** (`arbace.kernel.shared`, static, over the raised flat unit and the lowered Go unit) finds every access to a place in
+both worlds and refuses by name: a kind the declaration does not give that world; a width or a type that is not the declared
+one (also the C static's size, and the Go pointer's type; a C access of the other signedness is of the same memory and taken, since
+ci's builder makes `x *= 3` of an `_Atomic int` a compare and swap of a `u32`); a name declared twice; a plain access to a place not declared `:race`; an atomic access to one
+that is; and any address of a place that leaves the accesses it can follow. In C that is an address through one slot, one
+sequence or one conditional; an address in memory, in arithmetic, in another function's argument or in a static's initial value is
+refused, so arrays and members of structures are not built. In Go a place's pointer is a package variable, read only as the
+pointer of a `sync/atomic` function, of `Wait32` and `Wake32`, or dereferenced.
+
+**The lowering.** Each checked C access becomes a `core.call` of a function named `bound.shared PLACE KIND TYPE GIVEN [OP]`, which
+`go/arbace/coreshared` answers with `sync/atomic`'s operation (or, `:race`, one plain access a machine word); the evaluator and ci
+are unchanged. This is needed, not only convenient: ci's own atomic accesses are plain ones, correct while the baton lets one C
+thread run, and an update by a goroutine would be lost. A wait reads the value under the lock its wake takes.
+
+A C fence passes unchecked and unclassed: between accesses that are sequentially consistent it adds nothing, and the evaluator runs
+it as nothing.
+
+**At the same time.** The baton orders C's threads among themselves; a goroutine never takes it, and no access to a place takes a
+lock. So one C thread and the Go world's goroutines run in parallel. The proof is a counter: a round overlaps when a side enters
+while the other is inside. With one processor (`GOMAXPROCS=1`) the count is 0 and the test fails. Two C threads at once are not
+built (crt's memory caches its last lookup without a lock): `World.Call` holds the C world for one caller.
+
+**The differences** are `test/core/bound/shared/classes.edn`, each with C17's rule, Go's text (`doc/go_mem.html` of the pinned
+go1.27.1) and the count of the program's accesses. **The clauses of C17 and of the JLS are UNVERIFIED**, there and in this table:
+they are cited from memory, no copy of either being on this host. Go's text was read. An
+access of no recorded class, or another count, fails the check.
+
+| access | in its language | under Go's model | difference |
+|---|---|---|---|
+| C `relaxed` | orders no memory (7.17.3) | sequentially consistent | stronger |
+| C `acquire`, `release` | orders a pair, no order of all (7.17.3, 5.1.2.4) | sequentially consistent | stronger |
+| C `seq_cst` | one total order (7.17.3) | the same | none |
+| C `volatile` | made, once; no order between threads (5.1.2.3, 6.7.3) | a race's meaning; orders nothing | defined |
+| C plain, raced | undefined (5.1.2.4) | a word some write wrote; two words may be of two writes; an implementation may also report the race and halt | defined |
+| Java `volatile` (by reading) | sequentially consistent | the same (J2G-SPEC §8.2) | none |
+| Java plain, raced (by reading) | a value some write wrote; a `long` may tear (JLS 17.7) | a 64-bit word does not tear; an interface may (V7) | defined |
+
+The flat unit does not tell a `volatile` access from a plain one yet, so the check takes C's `volatile` from `:c.type`, which
+nothing holds against the source.
+
+**The litmus programs** (`test/core/bound/shared`): store buffering, message passing (each side the writer), load buffering,
+coherence of reads, an atomic add from both sides, a wait on a value from both sides, and two races, each for every order C asks. A
+test names its allowed outcomes and every other value fails it. It also names those that only bodies running at the same time can
+give, and fails when it saw too few of them: an overlap proved elsewhere proves nothing here. Go follows the delay at which the two
+bodies meet. The adds begin together, and Go goes on until C is done, at a pace that puts C's add between two of its own about every
+second time. The wait counts the times its value changed between the waiter's read and the lock, the moment a lost wake needs.
+
+`bin/core-kernel shared run` runs them as core programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs
+the same `shared.go` compiled. On amd64, no other outcome seen in either:
+
+| rounds of each test in which the sides met | the two evaluators, 5,000 rounds | Go compiled, 200,000 rounds |
+|---|---|---|
+| both inside at once (`together`) | 2,428 | 110,848 |
+| store buffering, by order (relaxed, acquire/release, seq_cst) | 3,581, 2,712, 3,931 | 153,389, 151,400, 150,559 |
+| message passing, C writes (relaxed, release) | 2,301, 2,103 | 91,329, 93,166 |
+| message passing, C reads (relaxed, acquire) | 2,015, 2,060 | 91,987, 94,963 |
+| load buffering (relaxed, acquire/release) | 4,172, 3,978 | 175,209, 168,940 |
+| coherence, C writes, C reads | 2,493, 2,243 | 86,396, 84,160 |
+| C's add between two of Go's (relaxed, seq_cst, compare and swap) | 4,967, 4,860, 4,980 | 193,160, 168,304, 196,473 |
+| a value changed between the waiter's read and the lock | 1,013 | 14,337 |
+| a race's read between C's two writes: a word, two words (torn) | 2,469, 2,464 (43) | 99,224, 99,485 (483) |
+
+**The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, whose functions each let an address out and
+are each refused. The runs' weaken one thing and must fail: C's read-modify-write a load and a store (updates lost in all three
+adds, in `run` and in `ref`), C's store of `x` one of 8, a wait's value read before its lock (both sides wait for ever), one
+processor (each test fails by its name). An order lowered to plain is refused by the check on either side. Let through on **Go's**
+side in the compiled run, it shows store buffering's forbidden 0 0 on amd64. On **C's** side a run does not show it (3,000,000
+rounds): the evaluator's steps between two accesses outlast the store buffer, so there the check alone holds it.
+
+**The native back end** is not run: a lowered access is a call out of the image to the runtime, so a native image would test the
+same `sync/atomic` operations and not its own atomic instructions. An access in the image's own code needs templates for a place
+(on amd64 `xchg` for a store), a later slice.
+
+- **DECISION CRS11-S1: how a C access reaches the place.** (a) rewritten by the check into the runtime's call; (b) ci's and the
+  evaluator's atomic operations made real ones for every program. (b) costs every C program for places few share, and still
+  leaves plain accesses unchecked. Recommended and built: (a); not ruled.
+- **DECISION CRS11-S2: a weaker order in the declaration.** (a) refused; (b) taken and run sequentially consistent. (b) would let
+  a declaration say what the run does not do. Recommended and built: (a); C's own access may still ask it, a recorded class. Not
+  ruled.
+- **DECISION CRS11-S3: an address the check cannot follow.** (a) refused; (b) checked at run time by address. Recommended and
+  built: (a); (b) is what arrays and structure members would need. Not ruled.
 
 ### 20.8 The bridge: pyi's bzip2 through `clib`, on the boundary (CR8-B1 (a))
 
@@ -13698,6 +13789,11 @@ refusals as `bin/core-kernel`'s lowering reports them):
   protocol dispatch misses c2j's implementations (arbace.reflect's 107 probes).
 - (c) Each check in a fresh process, the lowering in another: the classes are still the runtime's anew in the check.
 - *Recommended: (a)*, until deftype and reify lower (CR9-9), when the unit defines its classes itself.
+- *Amended (clj-class-1222, 2026-12-22; main's word, built as recommended, not a user ruling):* CR9-49 was a recommendation,
+  not a ruling, and its (a) was set only until deftype and reify lower. They do now (§24.28): the refusal before analysis is
+  gone and a class-defining form is analysed after the others in both modes; `gen-interface`'s compiled interface stays. The
+  fault CR9-49 was written for, a protocol dispatch through c2j's code missing c2j's implementation (arbace.reflect's 107
+  probes), is §24.28's control on arbace.core.reducers' CollFold.
 
 **DECISION CR9-50: a namespace whose fns act outside the process.**
 - (a) **Not on the grid:** brought on with probes of their own only (no grid for those targets): commands of the check's own
@@ -17977,6 +18073,202 @@ parameter, not of an expression.
    own, each test's verdict as j2g's.
 4. The same with `J2G_CORE=arbace.lang.`, then `all`; then `suite-aot-essential` and `bin/arbace-go --fixpoint` with it.
 5. `bin/core-kernel java-emit judge` over all 428 converted tests in one run.
+
+### 24.28 Clojure's deftype, reify and defrecord as classes on the evaluator (CR9-9 (a), ruled; branch clj-class-1222 from 1fc8e8001; this host: arm64, stage 0, no build)
+
+CR9-9 (a) is the user's ruling; D1 to D10 below were recommended here and built as recommended on main's word (2026-12-22),
+not ruled by the user: they go on the user's list as built. D11 and D12 were decided while building (the as-built part).
+
+CR9-9 (a), ruled 2026-12-17, asks deftype and reify as classes. Until this slice the lowering made them only behind the facts
+(§33.2, CLJE-2 (a)): `obj.object` for a reify and `unit.class` for a deftype, outside the core's tables, read by the emitter
+alone. Without the facts a reify was refused as `new-instance` and a top-level `deftype` or `defrecord` was refused before its
+analysis (CR9-49 (a)), its vars left the runtime's.
+
+**The census before** (2026-12-22 15:41 UTC, the lowering without the facts over test/core/cljemit.edn's 36 namespaces; stage 0
+cannot load arbace.pprint, which §21.16 counts with five deftypes): 32 forms refused, every one `new-instance`, no other class.
+
+| namespace | forms lowered | refused `new-instance` |
+|---|---|---|
+| arbace.core.reducers | 27 | 3: `reducer`, `folder` (reify), `deftype Cat` |
+| arbace.reflect | 24 | 5: `defrecord` Constructor, Method, Field; `deftype` JavaReflector, AsmReflector |
+| arbace.java.process | 10 | 3: `exit-ref`, `io-thread-factory`, `io-task` (reify) |
+| arbace.spec.alpha | 129 | 12: its `*-impl` fns and `nonconforming`, `nilable-impl` (reify) |
+| arbace.core | 959 | 9: `deftype` VecNode, ArrayChunk, VecSeq, Vec, Eduction; `ams`, `future-call`, `promise`, `iteration` (reify) |
+
+(The audit's 13 is of an older count; the census is the record.)
+
+**The design.** Nothing changes in the shape the emitter reads: the lowering gives the evaluator the very `unit.class` and
+`obj.object` the facts give (`arbace.kernel.cljemit` and its judge untouched), and the evaluator (corejrt.ae) makes the classes.
+
+- **The tables** (CR9-9-D1): `obj.object` in the obj dialect, `unit.class` in the unit dialect, defined in
+  test/core/managed.edn; their versions raised (CLJE-2 (b), "with the evaluators' slice").
+- **The lowering** (CR9-9-D2): a reify is `obj.object` and a deftype `unit.class` with or without the facts; a form that defines a
+  class is analysed after the namespace's other forms in both modes (the facts' order), its region kept in load order. The
+  refusal before analysis (CR9-49 (a)) goes; `gen-interface` still gives the compiled interface (CR9-49 (a)'s first half).
+- **When a class is made** (CR9-9-D3): when the unit loads, as an AOT namespace's classes are there when it loads: corejrt.ae
+  finds every `unit.class` and `obj.object` of the unit, defines their classes first, then compiles the forms, so that a name the
+  unit defines (an `obj.new`, `obj.get`, `obj.set`, `obj.call`, `obj.cast`, `obj.is`, a class constant, a descriptor) resolves
+  to the unit's own class, before the runtime's registry. The `unit.class` step does nothing at run time; its value is nil.
+- **What the class is** (CR9-9-D4): a class of the runtime's `Compiler$Dyn` (defineClass, setMethod, defineCtor,
+  setStaticMethod, newInstance, getField, setField, hideField), as the closure compiler makes a deftype (`Evaluator/defineType`):
+  RT, the protocols, printing and compiled code's interface calls treat it as any class made at run time. It has the source's
+  name, so it replaces the registry's class of that name, as a namespace loaded again does at the REPL; c2j's compiled code
+  keeps its own class (it names its Go type, not the registry).
+- **A method** (CR9-9-D5): its region run as a closure's clause, its block's arguments the receiver and the parameters; the
+  method set by `setMethod` with an IFn of the receiver and the arguments (Dyn's calling convention, the result converted to the
+  method's return by Dyn as for the closure compiler's).
+- **Covariant returns** (CR9-9-D6): the evaluator sets each method also under every interface method of its name and parameter
+  types whose return its own stands for, found by reflection over the class's interfaces (the closure compiler's covariants),
+  so that a record's `assoc` answers Associative's and IPersistentMap's alike. No attribute is added.
+- **A deftype's fields** (CR9-9-D7): the class's fields in `:fields`' order, read and written by index (Dyn's getField,
+  setField); a mutable or volatile field hidden from reflection, as the closure compiler's. The constructor takes them all;
+  `:drops` N adds the record's two shorter constructors (its hidden fields `__meta __extmap __hash __hasheq` then `__hash
+  __hasheq` filled with nil, nil, 0, 0); `getBasis` gives `:basis` read back; a record (more fields than its basis) gets
+  `create(IPersistentMap)` as the closure compiler's `Evaluator/create`.
+- **defrecord's map behaviour** (CR9-9-D8): from the methods the `defrecord` macro writes (valAt, assoc, without, equiv,
+  hasheq, hashCode, equals, seq, count, iterator, the keyword lookup), lowered as any method; nothing record-specific in the core
+  beyond the constructors and `create` above.
+- **A reify's object** (CR9-9-D9): an object of its class holding the frame it was made in (a copy inside a loop, CR9-39 (b),
+  as `obj.closure`) and, with `:meta`, its metadata; `meta` and `withMeta` set on the class as the closure compiler's (a new
+  object of the same frame). Its methods' regions read what they capture through that frame.
+- **The twin** (CR9-9-D10): go/arbace/corejrt is Go forms, outside this slice; it refuses a unit holding `unit.class` or
+  `obj.object` by name at load ("no step for"). The check (`--twin`) then says so for the twin, classed `classes`, and goes on
+  with corejrt.ae; it is no failure for these two operations alone. The twin's steps are owed.
+- **What stays refused by name:** a `deftype`'s or reify's method of a primitive signature the closure compiler's `Dyn` cannot
+  set (none in `arbace/`), `definterface` (`import`'s class, already lowered as the import), and `proxy`, `gen-class`
+  (macros of their own, unchanged).
+
+**DECISION CR9-9-D1: where the two operations are defined.**
+- (a) **In the core's tables** (managed.edn), the obj and unit dialects' versions raised: an evaluator meets them, so the
+  control checker must know them.
+- (b) Outside the tables, the evaluator taking them by name: the checker would refuse every unit with a class.
+- *Recommended: (a)* (CLJE-2 (b)).
+
+**DECISION CR9-9-D2: the evaluator's unit and the emitter's.**
+- (a) **One shape**, the facts' `unit.class` and `obj.object`, with or without the facts; class-defining forms analysed last in
+  both modes.
+- (b) An evaluator's shape of its own (fields, methods by index): a second spelling to keep in step with the emitter's.
+- *Recommended: (a).*
+
+**DECISION CR9-9-D3: when the unit's classes are made.**
+- (a) **At the unit's load**, every name the unit defines resolved to its class at load, as corejrt.ae resolves every member.
+- (b) When the form runs (eval's order), the steps that name a class resolved at their first run.
+- (c) The analysis's class (the lowering's `defineType`) reused, its methods replaced.
+- *Recommended: (a).* (b) differs only for code that names a class before its form runs, which no source analyses; (c) ties the
+  evaluator to the lowering's process.
+
+**DECISION CR9-9-D4: the class's name.**
+- (a) **The source's, in the runtime's registry**, replacing the class of that name, as a namespace loaded again replaces its
+  classes; a value's class and printed text then equal c2j's (the diffcheck compares them).
+- (b) A private name (a suffix): the registry's class stays c2j's, but every record's printed text and `(class x)` differ.
+- *Recommended: (a).*
+
+**DECISION CR9-9-D5: a method's convention.** (a) **Dyn's: an IFn of the receiver and the arguments, boxed, its value converted
+by Dyn to the return**; (b) a typed entry per descriptor. *Recommended: (a)*, the closure compiler's.
+
+**DECISION CR9-9-D6: covariant returns.** (a) **Found by the evaluator by reflection over the interfaces**; (b) an attribute
+`:covariants` the lowering writes: the emitter's shape would change. *Recommended: (a).*
+
+**DECISION CR9-9-D7: fields.** (a) **By index, through Dyn**, mutable ones hidden; (b) by reflection by name: a hidden field is
+not found. *Recommended: (a).*
+
+**DECISION CR9-9-D8: defrecord.** (a) **Its macro's methods, lowered as any, and the constructors and `create`**; (b) record
+operations in the core. *Recommended: (a).*
+
+**DECISION CR9-9-D9: a reify's state.**
+- (a) **The frame it was made in, and its metadata**, two fields (`__frame`, `__meta`): its regions capture as a closure's do.
+- (b) One field a captured value, c2j's layout: corejrt.ae would compute the captures a region uses.
+- *Recommended: (a).* A reify's fields are seen by reflection alone, which no probe does.
+
+**DECISION CR9-9-D10: the twin.**
+- (a) **Its refusal of the two operations classed `classes` in the check, corejrt.ae checked alone for that namespace**; the
+  twin's steps owed to the Go forms' slice.
+- (b) The twin given a second unit lowered without classes (CR9-49's shape): two lowerings a check, and controls whose texts
+  the second unit lacks.
+- *Recommended: (a).*
+
+**As built (clj-class-1222, 2026-12-22; stage 0, no build).**
+- The lowering (arbace/kernel/clojure.ae): `new-instance` is `unit.class` or `obj.object` in both modes; the refusal before
+  analysis is gone; a deftype's or defrecord's form is analysed after the others in both modes (its region in load order).
+  The emitter's units are unchanged (the same function makes them).
+- The tables: `obj.object` (obj 12 → 13) and `unit.class` (unit 17 → 18) in test/core/managed.edn, raised with no flag (D1,
+  main's word: every key over them is owed at the final head anyway).
+- corejrt.ae: `define-classes!` at the unit's load (the shells, then the statics: `hideField`, `defineCtor` with the drops'
+  tails, `getBasis`, `create`; a reify's `__frame` and `__meta`, its `meta` and `withMeta`), every method set to a forwarding fn
+  whose body is filled once the methods are compiled; `unit.class` a step of nothing; `obj.object` the object over its frame (a
+  copy in a loop, CR9-39 (b)). A field of the unit's class is read and set by index (Dyn's getField and setField). The class a
+  deftype's methods name while they are analysed, `compile__stub.NAME` (the compiler's stub), is the unit's class NAME.
+- Two controls of the evaluator by environment, `ARBACE_CORE_CONTROL=no-covariants` (D6's covariants not set) and
+  `fields-public` (D7's mutable fields not hidden), each found by cr9.classes (pt-methods, counter-fields); one of the
+  lowering, `new-interfaces` (gen-interface's class made anew at analysis, CR9-49's fault), found by arbace.core.reducers'
+  probes over each side's own Cat (fold and foldcat through c2j's coll-fold: 3 probes differ).
+- The fixture cr9.classes (test/core/clojure/cr9/classes.ae): a deftype (a primitive field, a mutable one, a protocol and
+  IDeref inline), a defrecord (its map behaviour, equality and hash, factories, basis, `create`, its methods by reflection), a
+  protocol extended to the record, reifies (Counted's int, Object's toString, metadata, in a loop, a protocol inline); the
+  check requires every form of it lowered (`must-lower`), so the base fails it (its 5 class forms refused as `new-instance`);
+  four unit-text controls (Pt's fields swapped, Counter's mutable field made final, the reify's count named size, Pt's basis
+  swapped), each found by its own target alone.
+
+**The census after** (2026-12-22 16:45 UTC, the same lowering over the same 36 namespaces plus cr9.classes): no form refused,
+of any class. The 32 forms are lowered: arbace.core.reducers 30 forms, arbace.reflect 29, arbace.java.process 13,
+arbace.spec.alpha 141, arbace.core 968; cr9.classes 15 (the base's lowering, loaded over the branch's: 10, 5 refused as
+`new-instance`: deftype Counter, defrecord Pt, counted-of, reifies-in-loop, reify-area). The checks of the namespaces the
+census moved, corejrt.ae alone (`--no-twin`, D10): arbace.core.reducers 19415 probes equal and its test file's 18 passes,
+arbace.reflect 5954 (CR9-49's 107 among them), arbace.java.process 586, arbace.spec.alpha 53693, cr9.classes 1879, each 0
+different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is in no check's list (stage 0's own namespace).
+
+**DECISION CR9-9-D11: the reference of a sample whose unit defines classes** (decided while building).
+- (a) **Loaded again after the core's load, its interfaces kept** (gen-interface given the class of the name, as the
+  lowering's), a protocol's implementation of a class made again then dropped: the closure compiler's code names its own
+  class when it runs (a record's `equals` casts to it by its stub's name), and the lowering's analysis and the core's load each
+  made a class of that name, so without it the reference's `=` of two records failed (ClassCastException, 31 probes).
+- (b) The core's classes under private names: their printed text and `(class x)` differ (D4 (b)).
+- *Built: (a).* A namespace c2j compiled names its classes as Go types, not by name: nothing is loaded again for it.
+
+**DECISION CR9-9-D12: a protocol fn the core's code calls on the core's class** (decided while building).
+- (a) **The runtime's protocol fns built again over the implementations the side's run added for the classes it made** (its
+  var's root, the reference's value, kept): a protocol's method var is the runtime's (a declared name, CR9-60), and the check
+  puts the run's changes to the runtime back after it, so the core's `extend` of its own record was lost to the core's code.
+- (b) The side's effects set while its probes run: every namespace's probes would then run on other roots than today's.
+- *Built: (a)*, for the core's run and each control's. Round 2 (below): the multimethods too, the core's and the twin's runs
+  in one call.
+
+**Round 2: main's review (reports/review-clj-class-1222.md; 2026-12-22, stage 0, no build).**
+- **F1, a regression: a reify in a case's default.** lower-case reaches the default from two places, so the unit holds the
+  same `obj.object` (one class name) more than once, and the evaluator refused the second as a class defined twice: the whole
+  namespace refused. corejrt.ae keys a reify's class by its operation (`*unit-objects*`, an identity map: each copy its own Dyn
+  class, the first kept by name); two `unit.class` of one name are still refused. Row: cr9.classes' `case-reify` (three copies
+  of `case_reify$reify` in the unit).
+- **F2: a record's `create` (and `map->R`) given a primitive field's value of another class.** The JVM's compiler casts it to
+  its box and unboxes it (NewInstanceExpr's statics; c2j's emit the same): ClassCastException, NullPointerException for nil.
+  `record-create` now throws as they do and stores the value as it is. The closure compiler, the samples' reference,
+  converts it (its fault, not cured here), so the check holds the JVM's answers as data,
+  test/core/clojure/cr9/jvm-answers.edn: by target, its probes and their values (`pf-create-d`, `pf-create-l`: 15 each), or
+  the constructor's primitive parameters (`->Pf`, `->M`: a Character for a double or a boolean, ClassCastException on the
+  JVM). The check judges those probes by the file and prints how many the closure compiler's own answer misses (36 of 52). A
+  Character for a long is left out (`:left-out`): RT's `longCast` takes it on the core, c2j and the closure compiler alike,
+  where the JVM's cast to Number throws (a fault of c2j's `unbox-arg`, which the core follows, out of scope).
+- **F3: the judge missed four mutants** (arity, shadow, metakeeps, volatilepublic). The reviewer's fixtures are rows of
+  cr9.classes (Pq and M: two arities, mutable, volatile and primitive fields, `m-fields` by reflection; Rc: a method's recur;
+  `re-meta`; Turn and Cap: closures over a method's loop and fields), and the four are controls of the code, bound while the
+  check runs (`code-controls`): `arbace.kernel.corejrt/*control*` while the unit loads (no-covariants, fields-public,
+  volatile-public, arity, metakeeps) and `arbace.kernel.clojure/*control*` while the namespace is lowered again (shadow; and
+  new-interfaces, arbace.core.reducers'). Each is found by the probes (the test files' verdicts reported, not required:
+  reducers' tests miss new-interfaces). `ARBACE_CORE_CONTROL` still sets either by hand.
+- **F4: a `set!` of a field not mutable** is refused by name, `set!-of-a-field-not-mutable`, as the JVM's compiler refuses it
+  ("Cannot assign to non-mutable"). The sample cr9.final holds it (deftype Fin) beside a mutable one; the check requires that
+  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). The census over the 36
+  namespaces after the change: no form refused, so no namespace of Arbace relies on such a `set!`.
+- **F5: D12 extended to multimethods.** `capture!` keeps each multimethod effect's multimethod and dispatch value; the
+  check adds to the runtime's multimethod the methods a run made for its classes (a namespace's own `print-method` of its
+  record: cr9.classes' `Sh`, `sh-print`), and after D11's second load drops the methods of a class made again (`latest-methods!`).
+  The core's and the twin's runs are given in one call. **:impls' order:** after D11's second load, a protocol's `:impls` hold
+  the sample's classes in another order than one load gives (the stale ones dropped, the new ones last), so a protocol
+  extended to the sample's record and to other types differs from the core's as a value by that order alone; no sample has
+  one, and a protocol's value is not compared beyond its fns' outcomes today.
+- **F7: the gate step.** `core-clojure-classes` (:full, test/gate/steps.edn): `bin/core-kernel clojure-sample --no-twin
+  cr9.classes cr9.final`, its inputs directories (`test/core/clojure/`, the tools, c2j's runtime, the driver). MEASURED: 16 and
+  22 s, 1.10-1.11 GB peak RSS (:mem-gib 1.5).
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
@@ -23174,7 +23466,8 @@ With the facts two operations also exist, a region a method:
 
 Neither is in the core's tables (`test/core/managed.edn`): `arbace.kernel.control` refuses a unit holding one by name, "no operation
 of the core's tables". Without the facts the lowering refuses `new-instance` as before, so no evaluator meets them (CLJE-2). A
-form that defines a class is analyzed after all the others, since its analysis makes the class anew.
+form that defines a class is analyzed after all the others, since its analysis makes the class anew. (Since clj-class-1222, §24.28: both are in the core's tables, the obj and unit dialects raised, CLJE-2 (b); the lowering
+gives them without the facts too, and corejrt.ae makes the classes.)
 
 ### 33.3 The judge (`arbace.kernel.cljemit-check`)
 
@@ -25246,6 +25539,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-kernel-cgo-census | `cgo-census --jobs 3` | :full | MEASURED: 155-171 s (822-cr4b-census-rungs), 161 s (822-review) | ESTIMATED 4 GiB (822) | 4 |
 | core-java-klass | `java-klass judge`, `controls`, `units` | :full | MEASURED: judge 19 s, controls 2 min, judge and units 45 s together (cr9b-klass-1222) | not measured | 2 |
 | core-clojure-emit | `clojure-emit` | :full | MEASURED: about 100 s (clj-emit-1222) | 6 GiB (clj-emit-1222's row) | 6 |
+| core-clojure-classes | `clojure-sample --no-twin cr9.classes cr9.final` | :full | MEASURED: 16 and 22 s (clj-class-1222, round 2) | 1.10-1.11 GB peak RSS (the same runs) | 1.5 |
 | core-managed-compile-sample | `si light`, `managed-compile sample` | :full | MEASURED: 1.5-2 min (mc-scheme-1222); over 5 min on the loaded host (mc-python-1222) | under GOMEMLIMIT 6 GiB, peak not measured | 3 |
 | core-managed-compile-ocaml | `oi stdlib`, `managed-compile ocaml sample` | :full | MEASURED: over 5 min on the loaded host (mc-python-1222) | not measured | 3 |
 | core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |

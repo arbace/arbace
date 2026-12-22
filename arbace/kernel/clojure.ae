@@ -90,6 +90,12 @@
   name-loc), a fn's primitive signatures (:clojure.sigs, §5's source type), a form's place (unit.clojure's :clojure.at)."
   false)
 
+(def ^:dynamic *control*
+  "A control of the lowering (CR9-9, SPEC §24.28), nil or: new-interfaces, gen-interface's class made anew at analysis (CR9-49's
+  fault); shadow, a deftype's or reify's method's recur reading the entry arguments, not the turn's. The check binds it for its controls
+  (arbace.kernel.clojure-check), else ARBACE_CORE_CONTROL."
+  (System/getenv "ARBACE_CORE_CONTROL"))
+
 (def ^:private ^:dynamic *loc* nil)
 
 (def ^:private ^:dynamic *line-node* "The node of a def's :line where code makes its metadata (*facts*: c2j's meta-line)." nil)
@@ -710,8 +716,10 @@
         final? (fn [^java.lang.reflect.Field f] (java.lang.reflect.Modifier/isFinal (.getModifiers f)))]
     (case (:op tn)
       ;; a deftype's mutable field, in its methods
-      "local" (let [{:keys [v field desc prim]} (local-of env (:b tn))]
+      "local" (let [{:keys [v field desc prim mutable]} (local-of env (:b tn))]
                 (when-not field (refuse "lower: set! of a local that is no field"))
+                ;; the JVM's compiler refuses it ("Cannot assign to non-mutable"); the closure compiler takes it (the review's F4)
+                (when-not mutable (refuse "lower: set! of a field not mutable: " (:name (node (:b tn)))))
                 (let [[vo vv vp] (if prim (typed-arg env val prim) (box (lower env val)))]
                   (if (terminated? vv) [vo none nil]
                     (tail (conj (vec vo) (mk-op [] 'obj.set [v vv] :attrs {:member field :desc desc})) (box [[] vv prim])))))
@@ -926,10 +934,8 @@
       (then (box (lower env (:target n)))
             (fn [v] (static-call (str "arbace.lang.Compiler$Evaluator/" (if (= "monitor-enter" (:op n)) "monitorEnter" "monitorExit"))
                                  "(Ljava/lang/Object;)V" [v] Void/TYPE)))
-      ;; a reify, a deftype: under *facts* alone, until the evaluators make classes (CR9-49)
-      "new-instance" (cond (not *facts*) (refuse "lower: no lowering yet of new-instance")
-                           (:isDeftype n) (lower-class n)
-                           :else (lower-object env n))
+      ;; a deftype, a reify: classes, for the emitter and the evaluator alike (CR9-9 (a), CR9-9-D2 (a), SPEC §24.28)
+      "new-instance" (if (:isDeftype n) (lower-class n) (lower-object env n))
       ;; the class imported into the namespace as it runs (ImportExpr)
       "import"
       (let [[o1 v] (op1 'obj.get [] {:member "arbace.lang.RT/CURRENT_NS" :desc "Larbace/lang/Var;" :static true})
@@ -1156,7 +1162,9 @@
         attempt (fn [looped]
                   (let [rec (atom false) largs (when looped (mapv #(named (fresh) %) ps))
                         env (cond-> (assoc (env-of this-v) :loop ps :method-recur rec) self (bind self {:v this-v :prim nil}))
-                        env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env (map vector ps (or largs args)))
+                        ;; the control shadow (*control*): a recur's turn reads the entry arguments, not the turn's
+                        env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env
+                                    (map vector ps (if (= "shadow" *control*) args (or largs args))))
                         [bo bv] (obj-ret env (:body m) ret)]
                     (cond
                       (and @rec (not looped)) ::again
@@ -1185,7 +1193,8 @@
         ftype (fn [lb] (or (:bindingPrim (node lb)) Object))
         env-of (fn [this-v]
                  (reduce (fn [e lb] (let [^Class c (ftype lb)]
-                                      (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)})))
+                                      (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)
+                                                  :mutable (let [m (meta (:sym (node lb)))] (boolean (or (:volatile-mutable m) (:unsynchronized-mutable m))))})))
                          {:locals {} :unchecked (boolean *unchecked-math*)} fields))
         ms (mapv #(obj-method env-of %) (:methods n))
         load-ns (when (get (:opts n) :load-ns)
@@ -1310,8 +1319,9 @@
 (defn- form-head [f] (if (seq? f) (str (first f) (when (symbol? (second f)) (str " " (second f)))) (pr-str f)))
 
 (def ^:private class-defining-heads
-  "The top-level forms whose analysis defines a named class (deftype*'s), refused before it (CR9-49): the class stays c2j's,
-  as the namespace's load left it, for the unit's other forms (their obj.new of it) and for c2j's own code that names it."
+  "The top-level forms whose analysis defines a named class (deftype*'s), analysed after the namespace's other forms (CR9-49,
+  CR9-9-D2 (a)): the others are analysed against the class the namespace's load made; the unit's own class is the evaluator's
+  (CR9-9-D3 (a)) or the emitter's."
   '#{deftype defrecord})
 
 (defn- keep-compiled-interfaces
@@ -1323,7 +1333,8 @@
         orig (.getRawRoot ^arbace.lang.Var v)
         keep (fn [&form &env & options]
                (let [{:keys [name]} (apply hash-map options)
-                     c (try (Class/forName (str name)) (catch Throwable _ nil))]
+                     ;; the control new-interfaces (*control*, SPEC §24.28): the interface made anew, CR9-49's fault
+                     c (when-not (= "new-interfaces" *control*) (try (Class/forName (str name)) (catch Throwable _ nil)))]
                  (if c (list 'java.lang.Class/forName (str name)) (apply orig &form &env options))))]
     ;; Var.bindRoot drops :macro: set again each time
     (try (.bindRoot ^arbace.lang.Var v keep) (.setMacro ^arbace.lang.Var v)
@@ -1374,8 +1385,6 @@
       (let [one (fn [i f um]
                   (let [save @*n*]
                     (try (binding [*once* (and (seq? f) (= 'defonce (first f)))]
-                         (when (and (not *facts*) (seq? f) (class-defining-heads (first f)))
-                           (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
                          [i (binding [*unchecked-math* um]
                               (let [x (analyze ns-sym f) r (lower-form x (boolean um))]
                                 (when *on-form* (*on-form* i f x (boolean um)))
@@ -1385,8 +1394,8 @@
                              (do (vreset! *n* save)
                                  [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
                              (throw e))))))
-            ;; a form that defines a class (*facts*) after all the others: its analysis makes the class anew, and the others name
-            ;; the one the load made
+            ;; a form that defines a class after all the others (with or without the facts, CR9-9-D2 (a)): its analysis makes
+            ;; the class anew, and the others name the one the load made
             all (fn []
                   (mapv (fn [x] (if (fn? x) (x) x))
                         (vec (keep-indexed
@@ -1396,7 +1405,7 @@
                                    (setup-form? f) (let [r (when *facts* (one i f @um))]
                                                      (when (and (= 'set! (first f)) (= '*unchecked-math* (second f))) (vreset! um (eval (nth f 2 nil))))
                                                      r)
-                                   (and *facts* (seq? f) (class-defining-heads (first f))) (let [u @um] (fn [] (one i f u)))
+                                   (and (seq? f) (class-defining-heads (first f))) (let [u @um] (fn [] (one i f u)))
                                    :else (one i f @um)))
                                fs))))
             lowered (binding [*ns* (the-ns ns-sym)]
