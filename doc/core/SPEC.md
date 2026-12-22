@@ -4808,7 +4808,8 @@ test/core/c2r-divergences.edn).
    16 bytes aligned 16 as the psABI lays it out. (a) A `u128` holding its bits (the 64-bit significand with its integer bit in
    bits 0-63, the sign and exponent in 64-79, the rest 0: x87's bytes in memory), its arithmetic `c2r_rt`'s `f80_*`, a port of
    crt's exact paths (fpack, qun, qAddSub, qMul, qDiv, qCmp, qtrunc, fbits, WFromFloat64): each result the exact one rounded
-   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet), the integers' conversions exact up to 64 bits
+   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet; *retired by item 481's fix round, §15.23
+   (7): a NaN operand is kept as x87 keeps it, crt's qprop*), the integers' conversions exact up to 64 bits
    and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
    integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
    constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
@@ -4826,7 +4827,7 @@ test/core/c2r-divergences.edn).
    of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with x's bits
    copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
    test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
-   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below; back since item 481's fix round, §15.23 (7)).
 2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
    `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
@@ -5262,7 +5263,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
    range. *Recommended and taken: (a).* C leaves an out-of-range conversion undefined; gcc (libgcc's __fixxfti) agrees with
    both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
    value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
-   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated). *Amended by
+   item 481 (§15.23, 3): libgcc's __fixxfti, as ci's since CR12-P72; control `f80-i128-sat`.*
    *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
    in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
    and the unsigned conversion giving the same 128 bits:
@@ -6089,6 +6091,138 @@ functions with the same inputs.
   mounts a root, and types on the serial line (the VMM raises the UART's interrupt for it, only when asked), with a reference of its own;
   (b) that line as K3's only one, which would lose the short transcript's comparison with K0's; (c) a configuration with a process, another
   kernel than the user's. *Recommended and taken: (a).*
+
+### 15.23 Item 481: long double and `_Complex` as ci's again (c2r-481-1222)
+
+c2r-ldouble.c and c2r-complex.c differed from ci's run since ci followed gcc 15.2 (doc/c/SPEC.md: queue 814's conversions,
+queue 836's folds, queue 840's sign builtins, c-complex-1222's complex arithmetic, CR12-P72's `__fixxfti`), and
+c2r-ldouble-int128.c since CR12-P72 too. gcc 15.2 on x86-64 decided each line for ci's side, at -O0 and -O2 (main,
+2026-12-22, the queue's data/c481: seven programs, every prediction but the `class` line's -O0 signbit, below). c2r moves
+with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
+
+1. **The constant fold** (818-D3's (c), now ci's): a long double constant expression the checker folds keeps its exact value
+   (`:ld` in `:c.res`, folded in x87's format and rounded once), which c2r takes as ci's builder does (`res-ld`: num.arith's
+   fold and `f80-folded`; cgo's `wide-folded` the same). `static long double third = 1.0L / 3;` is aaaaaaaaaaaaaaab. Control
+   `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` and `f80-fold-cmp` (818-D3's, the run time's)
+   were retired: with the exact fold, the fold and one rounding at run time agree on every line of c2r-ldouble.c (both
+   passed every judge at the item's proof, 2026-12-22), so neither mutant can be seen there. They are back since the fix
+   round (7), on fixtures that see them.
+2. **Long double to an integer of 64 bits or less**: doc/c/SPEC.md's table (fixWidth's x87 column, ci's `X87Fix` over crt's
+   `Fist` and `FistU64`): `c2r_rt::f80_fist(x, w)`, x87's fistp to 16, 32 or 64 bits under truncation (a NaN, an infinity, an
+   unsupported encoding or a value past the width's range the integer indefinite -2^(w-1)), the type's value its low bits,
+   and `f80_fistu64`, gcc's unsigned 64-bit sequence. Out-of-range values are undefined in C; gcc gives the hardware's
+   answer at both levels, and the fixture pins it with that reason beside it (main's default, built, not ruled by the user).
+   Controls `f80-fist-width` (every width fistp 64's low bits) and `f80-fistu64` (no two-step sequence).
+3. **Long double to `__int128`** (864-D3 amended): libgcc's `__fixxfti` and `__fixunsxfti` in x87's arithmetic, crt's
+   `fixxfti` and `fixunsxfti` (CR12-P72): `f80_fixti`, `f80_fixunsti`. Control `f80-i128-sat` (864's saturation, still
+   `f80_to_u128`); 864's `f80-i128-wrap` is retired with the saturation it mutated.
+4. **fabs and signbit of a long double** are bit operations on the sign (queue 840 in ci: IEEE 754's abs), `-0`'s and a
+   NaN's too. Control `f80-fabs-cmp` (818-D1's comparisons: `fabs nz` keeps its sign).
+5. **`_Complex` of floating parts** (818-D2 amended, doc/c/SPEC.md §11.2's rule for another back end, ci's `carith`, `cx-mul`,
+   `cx-div`): a real operand stays real (converted to the part type: + and - its real part alone, r - z's imaginary part
+   negated, * and z / r each part, r / z the quotient of r + 0i); ++ and -- a real delta; a product and a quotient of two
+   complex operands Annex G's (`cx-annexg`, an inline block of mutable copies): the product's recovery (G.5.2.1), a float's
+   quotient in double rounded once, a double's and a long double's by Smith's method with Baudin and Smith's scaling
+   (thresholds max / 2, the least normal, epsilon, max / 2 * epsilon: f64's and x87's bits), the quotient's recovery
+   (G.5.2.2); a product or a quotient of constants the checker's MPC-rounded parts (`:cv`, `cplx-folded`) where it has both
+   and no operand has an effect. Integer parts keep icarith's formulas and `cplx-idiv`. Fixtures: c2r-complex.c (its `1/0`
+   now `inf nan`, a double's NaN printed without its sign since (8); new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
+   c2r-sample's list (52 rows of gcc's bits, status 0 when all hold). Controls `cx-real-complex` (a real operand complex with
+   0i), `cx-recover` (no recovery), `cx-div-textbook` (no Smith, no scaling: complex-bits-run.c) and `cx-fold-run` (constants
+   at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r):
+   `_Complex _Float16` (refused `c2r-wide` as before), and `__builtin_complex` (complex-mixed-run.c: not yet, `builtin:
+   __builtin_complex`). The operands' order exception (gcc's `tree_swap_operands_p`), not ported at the item, is since its
+   fix round (7).
+6. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
+   run), -O2's and ci's 1; C asks only for a nonzero value.
+7. **The fix round** (the non-author review of c2r-481-1222, 2026-12-22, its findings F1-F4 and Q3; gcc 15.2 on main at -O0
+   and -O2, the queue's data/rv481-order, confirms F1, F2 and F3: 5 lines of rv481-ldconv.c, 13 of rv481-ldnan.c, 4 of
+   rv481-cxorder.c, 1 of rv481-cx.c):
+   (a) *A NaN operand at run time* (F1; 818-D1's default NaN retired): f80_addsub, f80_mul and f80_div give `f80_prop`'s
+   result, crt's qprop (wide.ae, queue 854; Intel SDM vol. 1, Table 4-7): an operand whose integer bit is clear (a
+   pseudo-NaN, an unsupported encoding) the default NaN, else the NaN quieted with its sign and payload, of two the larger
+   significand (the whole 64-bit significand compared, so a quiet one beats a signaling one), equal ones the positive. An
+   invalid operation of numbers (inf - inf, 0 * inf, 0 / 0, inf / inf) stays the default NaN. ci's own line, kept: `-(0/0)+1`
+   is 7fff nan in ci and c2r, ffff -nan on gcc -O0 (ci's choice beside doc/c/SPEC.md §11.2's; not this item's). Fixture
+   c2r-ldouble-nan.c; control `f80-nan-default` (818-D1's rule).
+   (b) *An unsupported encoding is a NaN to the arithmetic and the comparisons* (F3; crt's qun, item 454): `f80_cl`, the
+   class of f80_addsub, f80_mul, f80_div and f80_cmp, calls an unnormal, a pseudo-zero, a pseudo-infinity and a pseudo-NaN
+   (`f80_unsup`) a NaN, so their `__int128` (f80_fixti, f80_fixunsti, through f80_rel, f80_div and f80_addsub as libgcc's)
+   is 8000... in both words, ci's. Fixture c2r-ldouble-conv.c (every boundary of x86-64's table, the specials and the
+   unsupported encodings to every integer type); controls `f80-unsup-num` (f80_cl as f80_cls), `f80-unsup-off` (no
+   encoding unsupported), `f80-fist-hi` and `f80-fist-lo` (fistp's bound doubled), `f80-width-u16` and `f80-width-u32`
+   (unsigned short fistp'd to 16 bits, unsigned to 32).
+   (c) *The operands' order exception, ported* (F2; the brief's preferred option, built as a decision, not ruled): ci's
+   builder's reads-late? (build.ae, c-complex-1222) as c2r's `reads-late?`: the left operand, a variable's own read
+   (place.ref's place: `:decl`, its read `:decl-e`) of the operation's own type under +, *, == or != of two complex operands
+   whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
+   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
+   (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
+   beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part below the
+   least normal beside a divisor not below 2^-63 (`small-0`, `small-ab`, `small-ba`: the second scaling); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
+   The review's eps80 and bigeps80 mutants (x87's epsilon and max / 2 * epsilon) are not controls: no row is known that
+   tells them apart (not shown equivalent either).
+   (e) *f80-fold and f80-fold-cmp are controls again* (Q3): c2r-ldouble-fold.c, statics whose initializers only the fold
+   gives (an invalid operation's NaN, saturating conversions); either mutant leaves them not constant, so the raiser does
+   not translate the file and its pins (`c2r-run: equal`) refuse the row. The controls harness's `pin` kind takes a
+   `not-yet` row as it takes a refused one (a decision of the round, not ruled: a fault that stops a fixture at a rung is
+   seen as a refusal is). c2r-ldouble-fold-local.c's `-nan + nan` lines see f80-fold at run time (the fold's ra-first
+   NaN against x87's positive of equal ones).
+8. **The second fix round** (the non-author re-check of e2361a239, 2026-12-22, its findings 2-4 and its mutants; gcc 15.2
+   at -O0, the re-check's programs r1-r7):
+   (a) *An unsupported encoding to double or float* (finding 2): f80_narrow gives the default NaN's narrowing for an
+   `f80_unsup` operand (crt's qun), no longer a number, an infinity or a payload. c2r-ldouble-conv.c gains a double and a
+   float column (`d`, `f`) and a pseudo-NaN with a payload; control `f80-narrow-num`.
+   (b) *A pseudo-denormal* (finding 3): f80_cmp reads a biased exponent 0 with the integer bit set as 1, so it equals the
+   least normal of its value, as x87 compares them. Fixture c2r-ldouble-nanmat.c (the re-check's r1-nanmat.c on 13 of its
+   25 encodings: 169 lines, each line gcc's); controls `f80-cmp-pden`, and the re-check's f80_prop mutants
+   `f80-prop-small`, `f80-prop-quiet`, `f80-prop-pseudo`.
+   (c) *A double's or a float's NaN at rustc -O* (finding 4; a decision of the round, not ruled): Rust promises no sign
+   for a NaN that f64 or f32 arithmetic makes, and LLVM folds `inf * 0` to a positive NaN where x86 makes a negative one,
+   so the oracle step's -O build printed another sign on c2r-complex-annexg.c's `z*(cx)2` and c2r-complex.c's `1/0`. The
+   fixtures print such a NaN without its sign (c2r-complex-annexg.c's show and showf, c2r-complex.c's nosign); a long
+   double's NaN, c2r_rt's software, keeps its sign. The alternative, an explicit sign in the printed Rust (each f64 and
+   f32 operation that may make a NaN through a c2r_rt function giving x86's default NaN), was not taken: every program's
+   floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN. Likewise a
+   zero's sign in a complex division by an infinite divisor (main's re-check, R2, LOW): Annex G's scaling makes a NaN
+   on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
+   zero, not its sign there), so no cure, and no fixture prints it.
+   (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
+   the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
+   `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
+   operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
+   rule's integer test never decides.
+9. **The last commit** (main's re-check of 4b3b59094, its finding 1, HIGH, and main's own faults beside it; gcc 15.2 at -O0
+   and -O2, the re-check's r7-compound.c):
+   (a) *An update's value first*: a compound assignment's value with effects is bound before its place and the place's
+   read (`let vN = VALUE;`, update-place's bind-value), as gcc and ci evaluate it: `g += f()` where f sets g is f's g plus
+   the value, `a[ix()] += f()` calls f, then ix. A real operand made complex keeps its real value, bound. A store (`=`)
+   whose value has effects binds a place that is not fixed (fixed-place-form?: a variable, a static, their members, a
+   constant index of them; `*&raw mut x`) before the value, as gcc takes `a[n] = f()`'s n before f, and a bit-field's value
+   before its unit is read, so `bf.a = f()` keeps f's write to `bf.b`. A place with no such form and a value with no
+   effects print as before. Fixture c2r-compound-order.c (r7-compound.c's 25 lines, gcc's, and `bf=fb`, `bf+=fb`);
+   controls `update-late`, `store-late`. `g += g + f()` stays at ci's 110 (gcc 203): ci reads a scalar operand left to
+   right (doc/c/SPEC.md §11.2), which c2r follows. A local whose address no call can reach is bound too: c2r keeps no set
+   of the address-taken locals, so the kernel objects' texts move by a block (`{ let c2r_vN = ...; n = n.wrapping_add(c2r_vN) }`:
+   object-data2, object-decls, object-path), their values the same.
+   (b) *A value's member's member* (`return mk(a).p.x;`): a member of a call's struct value no place operation consumes is
+   read (place.member's `:rvalue`), as the first member is; before, the place was handed to the printer as a value, which
+   refused it ("an expression form: nil") and lost the program. An element of a value's array member (`mk(a).q[1].y`) is
+   indexed as a decayed array's, no longer "an index of no array or pointer". Fixture c2r-member-call.c (main's program as
+   nest, mknest, usemk and usein); controls `rvalue-member`, `rvalue-index`.
+   (c) *A nil form refused by name*: translate-fn checks each function's item before it goes to the printer; a form holding
+   nil (a value c2r gave no form) refuses the function by name, c2r-shape, "a form holding nil the printer refuses",
+   with the innermost form holding it, not a thrown program. Control `nil-form` (a nil planted in every body).
+   (d) *A float's sign* (main's re-check, R1, MEDIUM, older): `__builtin_signbit` and `__builtin_signbitf` of a float read
+   the float's own bits, not the double it widens to (a negative NaN constant widened at rustc -O came out positive).
+   c2r-builtins.c's `sgnf` line; control `signbitf-wide`, seen by c2r-rustc at -O alone.
+   (e) *The accessors' names* (finding 5, LOW, older): a bit-field's accessors bind c2r_b, c2r_v, c2r_c and c2r_w, names no
+   C program's can be (rust-name gives a C name starting `c2r_` the prefix `c2r_c_`), so a file-scope `b` beside a
+   bit-field no longer prints rustc's E0530; and a program whose accessor binds a static's name is refused by name
+   (static-shadow, "(accessors)"), since rust-front runs what rustc refuses. Fixture c2r-accessor-names.c; control
+   `acc-names`.
+   (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
+   reads-late? asks the right operand's part type too, which c2r ports.
 
 ## 16. CR6: the binary encoding and keys per unit
 

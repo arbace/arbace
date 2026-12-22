@@ -670,10 +670,35 @@
 (defn- acc-name "A bit-field accessor's name: S_get_f, S_set_f (a raw identifier's r# dropped)." [sname f w]
   (symbol (str (str/replace (str sname) "r#" "") "_" w "_" f)))
 
+(defn- static-shadow
+  "Item 481's last commit (main's re-check, finding 5): the first binding of a function among fn-forms (a parameter, a `let`'s
+  name) that names a static of static-forms, as a sentence (rustc's E0530: let bindings and parameters cannot shadow statics), or
+  nil."
+  [static-forms fn-forms]
+  (let [statics (set (for [f static-forms :when (and (seq? f) (= 'rs/static (first f)))] (if (= 'mut (second f)) (nth f 2) (second f))))
+        bound (fn [f] (concat (when (vector? (nth f 2 nil)) (take-nth 2 (nth f 2)))
+                              (for [x (tree-seq coll? seq f) :when (and (seq? x) (= 'let (first x)))
+                                    :let [p (second x) p (if (and (seq? p) (= :has (first p))) (second p) p)
+                                          p (if (and (seq? p) (= 'mut (first p))) (second p) p)]
+                                    :when (symbol? p)]
+                                p)))]
+    (first (for [f fn-forms :when (and (seq? f) (= 'rs/fn (first f))) b (bound f) :when (contains? statics b)]
+             (str "the function " (second f) "'s binding " b " names the static " b " (rustc's E0530: a binding cannot shadow a static)")))))
+
+(declare bit-accessors*)
 (defn- bit-accessors
+  "bit-accessors*'s forms; C2R_FAULT acc-names their old names (below)."
+  [sname f bit]
+  (cond->> (bit-accessors* sname f bit)
+    (fault? "acc-names") (walk/postwalk-replace {'c2r_b 'b 'c2r_v 'v 'c2r_c 'c 'c2r_w 'w})))
+
+(defn- bit-accessors*
   "A bit-field's pure accessors (§15.3, KDS §4.1): `S_get_f(b: [u8; N]) -> T`, its bits gathered from the run's bytes
   (little-endian), shifted, masked and, signed, sign-extended; `S_set_f(b: [u8; N], v: T) -> [u8; N]`, the run with the low
-  bits of v put in place and every other bit kept. No reference: the run is passed and returned by value."
+  bits of v put in place and every other bit kept. No reference: the run is passed and returned by value. The parameters and
+  locals named c2r_b, c2r_v, c2r_c and c2r_w, names no C program's can be (rust-name's c2r_c_): item 481's last commit (main's
+  re-check, finding 5: `static _Bool b;` beside a bit-field, rustc's E0530 on b, v, c and w). C2R_FAULT acc-names: b, v, c
+  and w again (before)."
   [sname f {:keys [n pos bits r signed]}]
   (let [k0 (quot (long pos) 8) k1 (quot (+ (long pos) (long bits) -1) 8) sh (mod (long pos) 8)
         wide (> (+ sh (long bits)) 64)
@@ -686,22 +711,22 @@
                                                  x (if (= j k0) x (list '<< x (* 8 (- j k0))))]
                                              (if acc (list bor acc x) x)))
                                nil (range k0 (inc k1))))
-        v (list '& (if (zero? sh) 'w (list '>> 'w sh)) (lit* mask))
+        v (list '& (if (zero? sh) 'c2r_w (list '>> 'c2r_w sh)) (lit* mask))
         get-e (if signed
                 (list 'as (list '>> (list 'as (list '<< v (- wb (long bits))) IW) (- wb (long bits))) r)
                 (list 'as v r))
         nm (fn [w] (acc-name sname f w))]
-    [(list 'rs/fn (nm "get") ['b [(symbol "u8") n]] '-> r
-           (list 'let (list :has 'w W) (gather 'b))
+    [(list 'rs/fn (nm "get") ['c2r_b [(symbol "u8") n]] '-> r
+           (list 'let (list :has 'c2r_w W) (gather 'c2r_b))
            get-e)
-     (apply list 'rs/fn (nm "set") ['b [(symbol "u8") n] 'v r] '-> [(symbol "u8") n]
+     (apply list 'rs/fn (nm "set") ['c2r_b [(symbol "u8") n] 'c2r_v r] '-> [(symbol "u8") n]
             (concat
-             [(list 'let (list :has (list 'mut 'c) [(symbol "u8") n]) 'b)
-              (list 'let (list :has 'w W) (list bor (list '& (gather 'c) (lit* keep))
-                                                (let [x (list '& (list 'as 'v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
+             [(list 'let (list :has (list 'mut 'c2r_c) [(symbol "u8") n]) 'c2r_b)
+              (list 'let (list :has 'c2r_w W) (list bor (list '& (gather 'c2r_c) (lit* keep))
+                                                (let [x (list '& (list 'as 'c2r_v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
              (for [j (range k0 (inc k1))]
-               (list '= (list :index 'c j) (list 'as (if (= j k0) 'w (list '>> 'w (* 8 (- j k0)))) (symbol "u8"))))
-             ['c]))]))
+               (list '= (list :index 'c2r_c j) (list 'as (if (= j k0) 'c2r_w (list '>> 'c2r_w (* 8 (- j k0)))) (symbol "u8"))))
+             ['c2r_c]))]))
 
 (defn- unit-accessors
   "A bit-field's accessors a volatile access uses (SPEC §12.11), pure too: `S_vget_f(w: U) -> T` of the unit read once, and
@@ -713,12 +738,12 @@
         keep (.andNot (.subtract (.shiftLeft BigInteger/ONE (int wb)) BigInteger/ONE) (.shiftLeft mask (int pos)))
         lit* (fn [^BigInteger v] (list :lit (if (< (.bitLength v) 64) (.longValue v) (bigint v)) u))
         sl (fn [x n] (if (zero? (long n)) x (list '<< x n))) sr (fn [x n] (if (zero? (long n)) x (list '>> x n)))]
-    [(list 'rs/fn (acc-name sname f "vget") ['w u] '-> r
+    [(list 'rs/fn (acc-name sname f "vget") ['c2r_w u] '-> r
            (if signed
-             (list 'as (sr (list 'as (sl 'w (- wb bits pos)) iu) (- wb bits)) r)
-             (list 'as (list '& (sr 'w pos) (lit* mask)) r)))
-     (list 'rs/fn (acc-name sname f "vset") ['v r 'w u] '-> u
-           (list (symbol "|") (list '& 'w (lit* keep)) (sl (list '& (list 'as 'v u) (lit* mask)) pos)))]))
+             (list 'as (sr (list 'as (sl 'c2r_w (- wb bits pos)) iu) (- wb bits)) r)
+             (list 'as (list '& (sr 'c2r_w pos) (lit* mask)) r)))
+     (list 'rs/fn (acc-name sname f "vset") ['c2r_v r 'c2r_w u] '-> u
+           (list (symbol "|") (list '& 'c2r_w (lit* keep)) (sl (list '& (list 'as 'c2r_v u) (lit* mask)) pos)))]))
 
 (defn- layout-assert
   "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
@@ -816,6 +841,14 @@
     (f80-lit (BigInteger. (subs h 2) 16))))
 
 (def ^:private f80-zero (f80-lit BigInteger/ZERO))
+
+(defn- res-ld
+  "The checker's exact value of an operation's result (its :ld in :c.res: a wide constant expression folded in its own format,
+  doc/c/SPEC.md's queue 814 and 836, as ci's builder emits it and cgo's wide-folded takes it; item 481), nil when it has none.
+  C2R_FAULT f80-fold-double: none, the double's value rounded to x87's (818-D3's rule before item 481)."
+  [a]
+  (when-not (fault? "f80-fold-double")
+    (let [ld (cs/undatum (:ld (cs/undatum (:c.res a))))] (when (instance? java.math.BigDecimal ld) ld))))
 
 (defn- f80-ratio
   "An f80 constant's exact value (a rational: a zero 0, its sign dropped), nil for an infinity or a NaN."
@@ -920,25 +953,223 @@
               (list (:name r) (list :braces :re (:e (conv (v re) P)) :im (:e (conv (v im) P)))))
      :t r :fx false}))
 
+(defn- cx-ops
+  "The part arithmetic of Annex G's products and quotients at the floating part type P (f32, f64, f80), over values: c2r's own
+  operators (binary, negate, f80-rel), each step rounded to P; constants; the tests nan?, inf?, fin?, box (an infinity's sign
+  as 1 or -1, else 0) and neg? (the sign bit, of a zero too), as ci's builder's part-ops and cx-logic (c-complex-1222).
+  C2R_FAULT cx-neg (item 481's fix round, F4): neg? always false (G.5.2.2's boxed zero positive)."
+  [P]
+  (let [k (fn [d] (if (f80-t? P) (f80-of d nil) (lit d P)))
+        rel (fn [h x y] (if (f80-t? P) (f80-rel h x y) {:e (list h (:e x) (:e y)) :t 'bool}))
+        inf (k Double/POSITIVE_INFINITY) -inf (k Double/NEGATIVE_INFINITY) zero (k 0.0)
+        pick (fn [c x y] {:e (list 'if (:e c) (:e x) (list 'else (:e y))) :t P})
+        inf? (fn [x] {:e (list '|| (:e (rel '== x inf)) (:e (rel '== x -inf))) :t 'bool})]
+    {:k k :rel rel :inf inf :zero zero :pick pick
+     :bin (fn [o x y] (binary o x y P))
+     :neg (fn [x] (negate x P))
+     :abs (fn [x] (pick (rel '< x zero) (negate x P) x))
+     ;; |x| against a constant m, as two comparisons (no if-expression an operand; a NaN false as |NaN|'s)
+     :abs< (fn [x m] {:e (list '&& (:e (rel '< x m)) (:e (rel '> x (negate m P)))) :t 'bool})
+     :abs>= (fn [x m] {:e (list '|| (:e (rel '>= x m)) (:e (rel '<= x (negate m P)))) :t 'bool})
+     :abs> (fn [x m] {:e (list '|| (:e (rel '> x m)) (:e (rel '< x (negate m P)))) :t 'bool})
+     :nan? (fn [x] (rel '!= x x)) :inf? inf?
+     :fin? (fn [x] {:e (list '&& (:e (rel '> x -inf)) (:e (rel '< x inf))) :t 'bool})
+     :box (fn [x] (pick (rel '== x inf) (k 1.0) (pick (rel '== x -inf) (k -1.0) zero)))
+     :neg? (fn [x] {:e (if (fault? "cx-neg") 'false
+                        (case P
+                         f80 (list (rt! "f80_sgn") (:e x))
+                         f64 (list '< (list 'as (list '.to_bits (:e x)) 'i64) 0)
+                         f32 (list '< (list 'as (list '.to_bits (:e x)) 'i32) 0)))
+                    :t 'bool})}))
+
+(defn- cx-annexg
+  "The product or the quotient (h * or /) of a + bi and c + di (values of the part type P, bound) at the complex Rust type r as
+  gcc 15.2 computes them (doc/c/SPEC.md §11.2's rule, written out for cgo and c2r; ci's cx-mul and cx-div; item 481), a block
+  of its own mutable copies of the parts: a product's four products and two sums in P, then C23 G.5.2.1's recovery where both
+  parts are NaN (an operand with an infinite part boxed, every NaN left 0, the sums again times infinity, where an operand or a
+  product is infinite); a float's quotient in double by the textbook formula, rounded once; a double's and a long double's by
+  R. L. Smith's method with M. Baudin and R. L. Smith's scaling (the larger divisor part h past max / 2: every part halved;
+  below epsilon, or a dividend part below the least normal with the other and h below max / 2 * epsilon: every part times 1 /
+  epsilon; the ratio below the least normal: the products reordered); then G.5.2.2's recovery (a divisor 0, an infinite
+  dividend, an infinite divisor). C2R_FAULT cplx-mul: a product's real part ac + bd; cx-recover: no recovery; cx-div-textbook:
+  every quotient by the textbook formula in P, no scaling."
+  [h A B C D r]
+  (let [P (:cplx r)
+        {:keys [k rel inf zero pick bin abs abs< abs>= abs> nan? inf? fin? box neg?]} (cx-ops P)
+        [a b c d x y] (mapv fresh! ["ca" "cb" "cc" "cd" "cx" "cy"])
+        v (fn [sym] {:e sym :t P})
+        [Av Bv Cv Dv X Y] (map v [a b c d x y])
+        m* (fn [p q] (bin '* p q)) p* (fn [p q] (bin '+ p q)) s* (fn [p q] (bin '- p q)) d* (fn [p q] (bin '/ p q))
+        tf (fn [& cs] (reduce (fn [p q] {:e (list '|| (:e p) (:e q)) :t 'bool}) cs))
+        ta (fn [& cs] (reduce (fn [p q] {:e (list '&& (:e p) (:e q)) :t 'bool}) cs))
+        nt (fn [p] {:e (list '! (:e p)) :t 'bool})
+        mut (fn [sym val] (list 'let (list :has (list 'mut sym) (ty-form P)) (:e val)))
+        set (fn [sym val] (list '= sym (:e val)))
+        when* (fn [cnd then & [els]] (apply list (concat (list 'if (:e cnd)) then (when (seq els) [(apply list 'else els)]))))
+        recover? (not (fault? "cx-recover"))
+        body
+        (if (= h '*)
+          (let [[ac bd ad bc] (mapv fresh! ["ac" "bd" "ad" "bc"])
+                [ACv BDv ADv BCv] (map v [ac bd ad bc])
+                rc (fresh! "re")
+                again [(set x (m* inf (s* (m* Av Cv) (m* Bv Dv)))) (set y (m* inf (p* (m* Av Dv) (m* Bv Cv))))]
+                zero-nan (fn [s] (set s (pick (nan? (v s)) zero (v s))))]
+            (concat
+             [(list 'let ac (:e (m* Av Cv))) (list 'let bd (:e (m* Bv Dv))) (list 'let ad (:e (m* Av Dv))) (list 'let bc (:e (m* Bv Cv)))
+              (mut x (if (fault? "cplx-mul") (p* ACv BDv) (s* ACv BDv))) (mut y (p* ADv BCv))]
+             (when recover?
+               [(when* (ta (nan? X) (nan? Y))
+                       [(list 'let rc (:e (tf (inf? Av) (inf? Bv) (inf? Cv) (inf? Dv) (inf? ACv) (inf? BDv) (inf? ADv) (inf? BCv))))
+                        (when* (tf (inf? Av) (inf? Bv)) [(set a (box Av)) (set b (box Bv))])
+                        (when* (tf (inf? Cv) (inf? Dv)) [(set c (box Cv)) (set d (box Dv))])
+                        (when* {:e rc :t 'bool} (concat (map zero-nan [a b c d]) again))])])))
+          (let [quot
+                (cond
+                  (= 'f32 P)
+                  (let [w (fn [p] (conv p 'f64))
+                        db (fn [o p q] (binary o p q 'f64))
+                        den (fresh! "den") DEN {:e den :t 'f64}]
+                    [(list 'let den (:e (db '+ (db '* (w Cv) (w Cv)) (db '* (w Dv) (w Dv)))))
+                     (set x (conv (db '/ (db '+ (db '* (w Av) (w Cv)) (db '* (w Bv) (w Dv))) DEN) 'f32))
+                     (set y (conv (db '/ (db '- (db '* (w Bv) (w Cv)) (db '* (w Av) (w Dv))) DEN) 'f32))])
+                  (fault? "cx-div-textbook")
+                  (let [den (fresh! "den") DEN (v den)]
+                    [(list 'let den (:e (p* (m* Cv Cv) (m* Dv Dv))))
+                     (set x (d* (p* (m* Av Cv) (m* Bv Dv)) DEN))
+                     (set y (d* (s* (m* Bv Cv) (m* Av Dv)) DEN))])
+                  :else
+                  (let [[ma mb] (mapv fresh! ["ma" "mb"])
+                        [rmin eps big inveps big-eps]
+                        (if (f80-t? P)
+                          (map #(f80-lit (BigInteger. ^String % 16))
+                               ;; C2R_FAULT cx-rmin80 (item 481's fix round, F4): the least normal 2^-63, not 2^-16382
+                               [(if (fault? "cx-rmin80") "3fc08000000000000000" "18000000000000000")
+                                "3fc08000000000000000" "7ffdffffffffffffffff" "403e8000000000000000" "7fbeffffffffffffffff"])
+                          ;; the least normal, 2^-52, max / 2 (7fdfffffffffffff), 2^52, max / 2 * 2^-52 (7c9fffffffffffff)
+                          (map k [2.2250738585072014E-308 2.220446049250313E-16 8.988465674311579E307 4.503599627370496E15
+                                  1.9958403095347196E292]))
+                        scale (fn [f] (map #(set % (m* (v %) f)) [a b c d]))
+                        half (fn [lo hi num-x num-y alt-x alt-y]
+                               (let [q (fresh! "q") t (fresh! "t") R (v q) T (v t) H (v hi) L (v lo)
+                                     small? (fn [p o] (ta (abs< p rmin) (abs< o big-eps) (abs< H big-eps)))]
+                                 [(when* (abs>= H big) (scale (k 0.5)))
+                                  ;; C2R_FAULT cx-small (item 481's fix round, F4): no second scaling of a small dividend part
+                                  (if (fault? "cx-small")
+                                    (when* (abs< H eps) (scale inveps))
+                                    (when* (abs< H eps) (scale inveps)
+                                           [(when* (tf (small? Av Bv) (small? Bv Av)) (scale inveps))]))
+                                  (list 'let q (:e (d* L H)))
+                                  (list 'let t (:e (p* (m* L R) H)))
+                                  (when* (abs> R rmin)
+                                         [(set x (d* (num-x R) T)) (set y (d* (num-y R) T))]
+                                         [(set x (d* (alt-x L H) T)) (set y (d* (alt-y L H) T))])]))]
+                    [(list 'let ma (:e (abs Cv))) (list 'let mb (:e (abs Dv)))
+                     (when* (rel '< (v ma) (v mb))
+                            (half c d
+                                  (fn [R] (p* (m* Av R) Bv)) (fn [R] (s* (m* Bv R) Av))
+                                  (fn [L H] (p* (m* L (d* Av H)) Bv)) (fn [L H] (s* (m* L (d* Bv H)) Av)))
+                            (half d c
+                                  (fn [R] (p* (m* Bv R) Av)) (fn [R] (s* Bv (m* Av R)))
+                                  (fn [L H] (p* (m* L (d* Bv H)) Av)) (fn [L H] (s* Bv (m* L (d* Av H))))))]))
+                nx (fn [] (p* (m* Av Cv) (m* Bv Dv))) ny (fn [] (s* (m* Bv Cv) (m* Av Dv)))
+                signed-box (fn [s] (set s (pick (inf? (v s)) (box (v s)) (pick (neg? (v s)) (k -0.0) zero))))]
+            (concat
+             [(mut x zero) (mut y zero)]
+             quot
+             (when recover?
+               [(when* (ta (nan? X) (nan? Y))
+                       [(when* (ta (rel '== Cv zero) (rel '== Dv zero) (tf (nt (nan? Av)) (nt (nan? Bv))))
+                               ;; a divisor 0: the infinity of its real part's sign (1 / c)
+                               [(set x (m* (d* (k 1.0) Cv) Av)) (set y (m* (d* (k 1.0) Cv) Bv))]
+                               [(when* (ta (tf (inf? Av) (inf? Bv)) (fin? Cv) (fin? Dv))
+                                       [(set a (box Av)) (set b (box Bv)) (set x (m* inf (nx))) (set y (m* inf (ny)))]
+                                       [(when* (ta (tf (inf? Cv) (inf? Dv)) (fin? Av) (fin? Bv))
+                                               [(signed-box c) (signed-box d) (set x (m* zero (nx))) (set y (m* zero (ny)))])])])])]))))]
+    {:e (apply list 'do (concat [(mut a A) (mut b B) (mut c C) (mut d D)] body [(list (:name r) (list :braces :re x :im y))]))
+     :t r :fx false}))
+
+(defn- reads-late?
+  "Item 481's fix round (F2): whether the left operand x of the complex operator h is read after the right one y is evaluated,
+  as ci's builder's reads-late? (build.ae, c-complex-1222) and gcc 15.2 at -O0 (fold-const.cc's tree_swap_operands_p: a variable
+  last): x a variable's own read (flat.load of a place.ref, unchanged since: :decl-e) of the operation's own type under +, *,
+  == or != of two complex operands whose parts are the operation's part type (each operand's type before the usual
+  conversions: :real-op, :src-t), or a floating one of the part type added to a complex. C2R_FAULT cx-late: never (left to
+  right, as before the fix round); the second fix round's (the re-check's mutants): cx-late-ne, without !=; cx-late-subdiv,
+  with - and / too; cx-late-any, any left operand, a variable's read or not; cx-late-parts, no part-type test of two complex
+  operands; cx-late-int, the real operand's rule for integer parts too; cx-late-real, for a real of any floating type."
+  [h x y r]
+  (let [P (:cplx r)
+        decl? (fn [v] (or (fault? "cx-late-any") (and (some? (:decl-e v)) (= (:e v) (:decl-e v)))))
+        real (fn [v] (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v)))
+        src (fn [v] (cond (real v) (:t (real v))
+                          (and (:src-t v) (= (:e v) (:src-e v))) (:src-t v)
+                          :else (:t v)))
+        x0 (or (real x) x)]
+    (boolean (and (not (fault? "cx-late"))
+                  (cond (fault? "cx-late-ne") ('#{+ * ==} h)
+                        (fault? "cx-late-subdiv") ('#{+ * == != - /} h)
+                        :else ('#{+ * == !=} h))
+                  (cplx-t? (src y)) (decl? x0)
+                  (if (cplx-t? (:t x0))
+                    (or (fault? "cx-late-parts") (and (= (:cplx (:t x0)) P) (= (:cplx (src y)) P)))
+                    (and (= h '+) (or (fault? "cx-late-int") (not (int-t? P))) (or (fault? "cx-late-real") (= (:t x0) P))))))))
+
 (defn- cplx-bin
-  "A complex operator h over x and y at the complex Rust type r (ci's carith): + and - by parts; * as (ac - bd) + (ad + bc)i;
-  / of floating parts as ((ac + bd) + (bc - ad)i) / (cc + dd), of integer parts gcc's wide method (cplx-idiv)."
+  "A complex operator h over x and y at the complex Rust type r, as ci's carith (c-complex-1222; item 481). Integer parts: +
+  and - by parts, * as (ac - bd) + (ad + bc)i, / gcc's wide method (cplx-idiv), a real operand converted to r (its 0 changes
+  nothing there). Floating parts: a real operand stays real (c-typeck.cc's build_binary_op), converted to the part type: + and
+  - its real part alone (r - z's imaginary part negated), * each part, z / r each part, r / z the quotient of r + 0i; two
+  complex operands + and - by parts, * and / Annex G's (cx-annexg). C2R_FAULT cx-real-complex: a real operand converted to r,
+  its imaginary part 0 (818-D2's rule before item 481)."
   [h x y r]
   (let [P (:cplx r)
         bn (fn [o p q] (binary o p q P))]
-    (cplx-bound [(conv x r) (conv y r)]
-      (fn [A B C D]
-        (if (and (= h '/) (int-t? P))
-          (cplx-idiv A B C D r)
-        (let [[re im] (case h
-                        + [(bn '+ A C) (bn '+ B D)]
-                        - [(bn '- A C) (bn '- B D)]
-                        ;; C2R_FAULT cplx-mul: the real part ac + bd
-                        * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
-                        / (let [den (bn '+ (bn '* C C) (bn '* D D))]
-                            [(bn '/ (bn '+ (bn '* A C) (bn '* B D)) den) (bn '/ (bn '- (bn '* B C) (bn '* A D)) den)])
-                        (machine! :wide (str "the operator " h " on complex operands")))]
-          (cplx-lit r re im)))))))
+    (if (or (int-t? P) (fault? "cx-real-complex"))
+      ((fn [body] (if (reads-late? h x y r)
+                    (cplx-bound [(conv y r) (conv x r)] (fn [C D A B] (body A B C D)))
+                    (cplx-bound [(conv x r) (conv y r)] body)))
+        (fn [A B C D]
+          (cond
+            (and (= h '/) (int-t? P)) (cplx-idiv A B C D r)
+            (and (#{'* '/} h) (not (int-t? P))) (cx-annexg h A B C D r)
+            :else
+            (let [[re im] (case h
+                            + [(bn '+ A C) (bn '+ B D)]
+                            - [(bn '- A C) (bn '- B D)]
+                            ;; C2R_FAULT cplx-mul: the real part ac + bd
+                            * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
+                            (machine! :wide (str "the operator " h " on complex operands")))]
+              (cplx-lit r re im)))))
+      (let [late (reads-late? h x y r)
+            real (fn [v] (if (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v) v))
+            x (real x) y (real y)
+            ca (cplx-t? (:t x)) cb (cplx-t? (:t y))
+            ;; each operand bound once, in order (a constant's parts as they are), a real one converted to the part type
+            bind (fn [v c?]
+                   (let [v (if c? (conv v r) (conv v P))]
+                     (cond (and c? (:cconst v)) [nil (:parts v)]
+                           c? (let [z (fresh! "z")] [(list 'let z (:e v)) (cplx-parts z r) (:fx v)])
+                           (or (some? (:c v)) (:c80 v)) [nil [v nil]]
+                           :else (let [z (fresh! "r")] [(list 'let z (:e v)) [{:e z :t P} nil] (:fx v)]))))
+            [la [A B] fa] (bind x ca)
+            [lb [C D] fb] (bind y cb)
+            res (case h
+                  (+ -) (cplx-lit r (bn h A C) (cond (nil? D) B
+                                                     (nil? B) (if (= h '+) D (negate D P))
+                                                     :else (bn h B D)))
+                  * (cond (nil? D) (cplx-lit r (bn '* A C) (bn '* B C))
+                          (nil? B) (cplx-lit r (bn '* A C) (bn '* A D))
+                          :else (cx-annexg '* A B C D r))
+                  / (cond (nil? D) (cplx-lit r (bn '/ A C) (bn '/ B C))
+                          (nil? B) (cx-annexg '/ A (if (f80-t? P) f80-zero (lit 0.0 P)) C D r)
+                          :else (cx-annexg '/ A B C D r))
+                  (machine! :wide (str "the operator " h " on complex operands")))
+            ;; item 481's fix round (F2): the left operand bound after the right one where gcc reads it so (reads-late?)
+            lets (remove nil? (if late [lb la] [la lb]))]
+        (if (empty? lets)
+          res
+          (-> (assoc res :e (apply list 'do (concat lets [(:e res)])) :fx (boolean (or (:fx res) fa fb)))
+              (dissoc :cconst :parts)))))))
 
 (defn- cplx-unary
   "- (both parts negated), ~ (GNU's conjugate: the imaginary part negated) or + of the complex x of Rust type r."
@@ -950,7 +1181,9 @@
 (defn- cplx-cmp
   "== or != of two complex values at Rust type r: both parts equal (ci's part-eq: a NaN part unequal)."
   [h x y r]
-  (cplx-bound [(conv x r) (conv y r)]
+  ((fn [body] (if (reads-late? h x y r)
+                (cplx-bound [(conv y r) (conv x r)] (fn [C D A B] (body A B C D)))
+                (cplx-bound [(conv x r) (conv y r)] body)))
     (fn [A B C D]
       (let [eq (list '&& (part-eq A C) (part-eq B D))]
         (case h
@@ -976,8 +1209,12 @@
 (defn- conv-f80
   "A conversion where long double takes part (818-D1, ci's builder's conv and crt's): an integer or a float to it exact (a
   constant at compile time), rounded once from a 128-bit integer; to double or float rounded once (f80_narrow), to an integer
-  of 64 bits or less the low bits of its value truncated toward zero (W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0),
-  to _Bool its comparison with zero (a NaN true), to a 128-bit integer truncated and saturated (queue 864: crt's Conv)."
+  of 64 bits or less by x86-64's table as gcc 15.2's -O0 code makes it (item 481: doc/c/SPEC.md's \"Floating to integer
+  conversions\", queue 814; ci's X87Fix over crt's Fist and FistU64): x87's fistp to 16, 32 or 64 bits under truncation, the
+  type's value its low bits, a NaN, an infinity or a value past the width's range the integer indefinite -2^(w-1) (f80_fist),
+  an unsigned 64-bit type by gcc's two-step sequence (f80_fistu64); to _Bool its comparison with zero (a NaN true); to a
+  128-bit integer libgcc's __fixxfti and __fixunsxfti in x87's arithmetic (item 481: crt's fixxfti and fixunsxfti, CR12-P72;
+  f80_fixti and f80_fixunsti)."
   [v s t bool-target]
   (cond
     (= s t) v
@@ -992,11 +1229,26 @@
           :else (machine! :wide (str "a conversion from " (pr-str (ty-form s)) " to long double")))
     (= 'f64 t) {:e (list (rt! "f80_to_f64") (:e v)) :t t :fx (:fx v)}
     (= 'f32 t) {:e (list (rt! "f80_to_f32") (:e v)) :t t :fx (:fx v)}
-    ;; queue 864 (round 15): to a 128-bit integer as crt's Conv to s128 or u128, truncated toward zero and saturated to the
-    ;; type's range, an infinity or a NaN its sign's end (f80_to_u128)
+    ;; item 481: to a 128-bit integer libgcc's __fixxfti (a < 0 ? -__fixunsxfti (-a) : __fixunsxfti (a)) and __fixunsxfti (a < 0
+    ;; ? 0 : the high word fistu64 (a / 2^64), the rest a - it fistu64's, added, or its negation's subtracted), as crt's
+    ;; fixxfti and fixunsxfti (CR12-P72); C2R_FAULT f80-i128-sat: queue 864's rule, truncated and saturated (f80_to_u128)
     (contains? '#{i128 u128} t)
-    (let [e (list (rt! "f80_to_u128") (:e v) (= 'i128 t))] {:e (if (= 'u128 t) e (list 'as e 'i128)) :t t :fx (:fx v)})
-    (int-t? t) (let [e (list (rt! "f80_to_u64") (:e v))] {:e (if (= 'u64 t) e (list 'as e t)) :t t :fx (:fx v)})
+    (let [e (if (fault? "f80-i128-sat")
+              (list (rt! "f80_to_u128") (:e v) (= 'i128 t))
+              (list (rt! (if (= 'i128 t) "f80_fixti" "f80_fixunsti")) (:e v)))]
+      {:e (if (= 'u128 t) e (list 'as e 'i128)) :t t :fx (:fx v)})
+    ;; item 481: fixWidth's x87 column (i64 64; u64 the two-step sequence; i32 32; u32 64; i16 16; u16 32; i8 and u8 16),
+    ;; the type's value the conversion's low bits; C2R_FAULT f80-fist-width: every type fistp 64's low bits; f80-fistu64: an
+    ;; unsigned 64-bit type fistp 64's alone
+    ;; C2R_FAULT f80-width-u16, f80-width-u32 (item 481's fix round, F4): unsigned short fistp'd to 16 bits, unsigned to 32
+    (int-t? t) (let [w (cond (fault? "f80-fist-width") 64
+                             (fault? "f80-width-u16") (case t (i8 u8 i16 u16) 16 i32 32 64)
+                             (fault? "f80-width-u32") (case t (i8 u8 i16) 16 (i32 u16 u32) 32 64)
+                             :else (case t (i8 u8 i16) 16 (i32 u16) 32 64))
+                     e (if (and (contains? '#{u64 usize} t) (not (fault? "f80-fistu64")))
+                         (list (rt! "f80_fistu64") (:e v))
+                         (list (rt! "f80_fist") (:e v) (list :lit w 'u32)))]
+                 {:e (list 'as e t) :t t :fx (:fx v)})
     :else (machine! :wide (str "a conversion from long double to " (pr-str (ty-form t))))))
 
 (defn- conv
@@ -1720,6 +1972,9 @@
                       (machine! :shape (str "a reference to " (:name e))))))
     "place.index" (let [;; a string literal indexed ("foobar"[i]: pr90025, L"ab"[1]): its static's pointer
                         [arr i] (mapv #(if (:str %) (str-ptr % (str-type %)) %) args)
+                        ;; item 481's last commit: a value's array member indexed (`mk(a).q[1]`: cstruct's place.index of the
+                        ;; member's place, no decay) as a decayed array's; C2R_FAULT rvalue-index: not (the pointer refusal)
+                        arr (if (and (:rvalue arr) (:p arr) (not (:arr arr)) (vector? (place-r arr)) (not (fault? "rvalue-index"))) {:arr arr} arr)
                         vix (fn [] (if (some? (:c i))
                                      (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                      (list 'as (:e (to-int i 'i64)) 'usize)))]
@@ -1743,10 +1998,15 @@
                       (let [ix (if (some? (:c i))
                                  (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
-                        {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
-                         :fx (fx arr i)
-                         :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
-                         :vix (or (nil? (:c i)) (:vix (:arr arr)))})
+                        (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
+                                 :fx (fx arr i)
+                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
+                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
+                          ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
+                          ;; consuming it, read
+                          (if (:rvalue (:arr arr))
+                            (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
+                            e)))
                       (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
                       (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
                       :else (machine! :pointer "an index of no array or pointer")))
@@ -1763,7 +2023,13 @@
                              (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))]
+                         ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
+                         ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
+                         ;; rvalue-member: the place as the value
+                         (if (and (:rvalue v) (not (fault? "rvalue-member")) (not (some place-cons (get *cons* (first (results op))))))
+                           (read-place m)
+                           m))
                        (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
@@ -1927,6 +2193,7 @@
     (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
     (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
 
+(declare bind-place bind-value fixed-place-form?)
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
@@ -1941,8 +2208,18 @@
             (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
-        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
-    (cond
+        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))
+        ;; item 481's last commit (the re-check's finding 1): beside a value with effects, a place whose form reads what the
+        ;; value's call could change bound first (gcc's `a[n] = f()`: n before f), and a bit-field's value bound before its
+        ;; unit is read (`bf.a = f()`: f's write to bf.b kept). C2R_FAULT store-late: neither (before the commit)
+        late? (fault? "store-late")
+        [ppre p] (if (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p)))) (bind-place p true) [nil p])
+        [vpre v] (if (and (:fx v) (not vptr) (not late?) (:bit p) (not used)) (bind-value v) [nil v])
+        pres (remove nil? [ppre vpre])
+        wrap (fn [r] (cond (empty? pres) r
+                           (:stmt r) {:stmt (apply list 'do (concat pres [(:stmt r)]))}
+                           :else (assoc r :e (apply list 'do (concat pres [(:e r)])))))]
+    (wrap (cond
       vptr {:stmt (vptr (:e v))}
       used
       (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)))
@@ -1950,30 +2227,63 @@
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
           {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true}))
-      :else {:stmt (set-form p (:e v))})))
+      :else {:stmt (set-form p (:e v))}))))
 
 (defn- bind-place
   "A place with effects (`*--p`, `a[i++]`) evaluated once, as ci evaluates an update's place: [binding place], its address
   bound first (`let q = &raw mut PLACE;`, in an unsafe block when the place is reached through one) and the place `*q` after,
-  read and written through the pointer; a place with no effects as it is ([nil p])."
-  [p]
-  (if-not (:fx p)
+  read and written through the pointer; a place with no effects as it is ([nil p]). force: bound whatever its effects (a
+  store's place before a value with effects, item 481's last commit)."
+  [p & [force]]
+  (if-not (or (:fx p) force)
     [nil p]
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
        (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
 
+(defn- bind-value
+  "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
+  evaluate an assignment's value before its place is read (`g += f()` where f sets g: f's g plus 3): [binding value]; a value
+  with none as it is ([nil v]). A real operand made complex keeps its real value (:real-op), bound, for cplx-bin."
+  [v]
+  (if-not (and v (:fx v))
+    [nil v]
+    (let [t (fresh! "v")
+          ro (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v))]
+      (if ro
+        (let [ro2 (-> ro (dissoc :decl-e) (assoc :e t :fx false))
+              cv (conv ro2 (:t v))]
+          [(list 'let t (:e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
+        [(list 'let t (:e v)) (-> v (dissoc :decl-e :real-op :real-e :src-t :src-e) (assoc :e t :fx false))]))))
+
+(defn- fixed-place-form?
+  "Item 481's last commit: whether a place's form reads nothing a call could change on the way to it (a variable, a static,
+  their members, a constant index of them): a store's place that is not is evaluated before a value with effects, as gcc's
+  `a[n] = f()` takes n before the call."
+  [f]
+  (cond (symbol? f) true
+        (not (seq? f)) false
+        (= '. (first f)) (fixed-place-form? (second f))
+        (= :index (first f)) (and (number? (nth f 2 nil)) (fixed-place-form? (second f)))
+        (= '* (first f)) (let [x (second f)] (and (seq? x) (= '&raw (first x)) (symbol? (last x))))
+        :else false))
+
 (declare update-place*)
 (defn- update-place
-  "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place)."
+  "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place).
+  Item 481's last commit (the re-check's finding 1): a value with effects first (bind-value), then the place, then its read,
+  as gcc 15.2 and ci (`a[ix()] += f()`: f, then ix). C2R_FAULT update-late: the value where the update reads it, after
+  the place and its read (before the commit)."
   [op p v used]
   (mark-mut! p)
-  (let [[pre p] (bind-place p)
-        r (update-place* op p v used)]
-    (cond (nil? pre) r
-          (:stmt r) {:stmt (list 'do pre (:stmt r))}
-          :else (assoc r :e (list 'do pre (:e r))))))
+  (let [[vpre v] (if (fault? "update-late") [nil v] (bind-value v))
+        [pre p] (bind-place p)
+        r (update-place* op p v used)
+        pres (remove nil? [vpre pre])]
+    (cond (empty? pres) r
+          (:stmt r) {:stmt (apply list 'do (concat pres [(:stmt r)]))}
+          :else (assoc r :e (apply list 'do (concat pres [(:e r)])) :fx true))))
 
 (defn- update-place* [op p v used]
   (let [a (attrs op) h (:c.head a)
@@ -1994,12 +2304,14 @@
               ;; a vector's compound assignment (v op= x): lane by lane, a scalar broadcast (vec-binary)
               (vec-t? rt) (vec-binary oh cur (or v (lit 1 'i32)) rt)
               ;; ++ and -- of a complex value (queue 887's fix round, the review's finding 4: no :c.op-type there): ci's
-              ;; builder's incdec, the value plus a complex delta (1 or -1, 0i) at its own type, each part wrapping (cplx-bin);
-              ;; gcc's build_unary_op steps the real part alone, the same but for an imaginary -0.0 (+0.0 in ci's sum).
+              ;; builder's incdec, the value plus a delta (1 or -1) at its own type, each part wrapping (cplx-bin); gcc's
+              ;; build_unary_op steps the real part alone (an imaginary -0.0 kept, as ci's since c-complex-1222).
               ;; C2R_FAULT cplx-incdec: the delta on the imaginary part
               (and (cplx-t? rt) (nil? v) (#{'inc! 'dec! 'pre-inc! 'pre-dec!} h))
               (let [P (:cplx rt) d (conv (lit (if (#{'inc! 'pre-inc!} h) 1 -1) 'i32) P) z (conv (lit 0 'i32) P)]
-                (binary '+ (conv cur rt) (if (fault? "cplx-incdec") (cplx-lit rt z d) (cplx-lit rt d z)) rt))
+                ;; item 481: the delta real (ci's carith since c-complex-1222: an imaginary -0 kept), complex where the parts are
+                ;; integers (icarith's, the 0 changing nothing)
+                (binary '+ (conv cur rt) (cond (fault? "cplx-incdec") (cplx-lit rt z d) (int-t? P) (cplx-lit rt d z) :else d) rt))
               :else
               (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (or (float-t? rt) (f80-t? rt)) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
                     one (if (f80-t? ot) (f80-of 1 nil) (lit (if (float-t? ot) 1.0 1) ot))
@@ -2634,8 +2946,9 @@
 
 (defn- f80-class
   "fabs or a classification of a long double x as ci's builder's builtin-call inlines a wide operand's: NaN x != x, infinite
-  equal to either infinity, finite neither, the sign x < 0 or x == 0 and 1/x < 0, fabs x < 0's negation (a NaN and -0 kept);
-  x bound once."
+  equal to either infinity, finite neither; the sign and fabs bit operations on x87's sign, bit 79 read and cleared (queue
+  840, IEEE 754's abs: -0 and a negative NaN too; item 481). C2R_FAULT f80-fabs-cmp: 818-D1's comparisons, the sign x < 0
+  or x == 0 and 1/x < 0, fabs x < 0's negation (-0 and a NaN kept); x bound once."
   [b x]
   (let [_ (when-not (f80-t? (:t x)) (machine! :builtin (str b " of no long double operand")))
         s (fresh! "x")
@@ -2645,15 +2958,21 @@
         inf (list '|| (rel '== (f80-of Double/POSITIVE_INFINITY nil)) (rel '== (f80-of Double/NEGATIVE_INFINITY nil)))
         k (str/replace b #"(l|f64x)$" "")]
     (if (= k "__builtin_fabs")
-      {:e (list 'do (list 'let s (:e x)) (list 'if (rel '< f80-zero) (list (rt! "f80_neg") s) (list 'else s))) :t 'f80 :fx (:fx x)}
+      {:e (list 'do (list 'let s (:e x))
+                (if (fault? "f80-fabs-cmp")
+                  (list 'if (rel '< f80-zero) (list (rt! "f80_neg") s) (list 'else s))
+                  (list '& s (list '! (list '<< (list :lit 1 'u128) 79)))))
+       :t 'f80 :fx (:fx x)}
       {:e (list 'do (list 'let s (:e x))
                 (case k
                   "__builtin_isnan" nan
                   "__builtin_isinf" inf
                   ("__builtin_isfinite" "__builtin_finite") (list '&& (list '! nan) (list '! inf))
-                  "__builtin_signbit" (list '|| (rel '< f80-zero)
-                                            (list '&& (rel '== f80-zero)
-                                                  (:e (f80-rel '< {:e (list (rt! "f80_div") (:e (f80-of 1 nil)) s) :t 'f80} f80-zero))))))
+                  "__builtin_signbit" (if (fault? "f80-fabs-cmp")
+                                        (list '|| (rel '< f80-zero)
+                                              (list '&& (rel '== f80-zero)
+                                                    (:e (f80-rel '< {:e (list (rt! "f80_div") (:e (f80-of 1 nil)) s) :t 'f80} f80-zero))))
+                                        (list (rt! "f80_sgn") s))))
        :t 'bool :fx (:fx x)})))
 
 (defn- float-class
@@ -2668,6 +2987,10 @@
             (machine! :builtin (str b " of no float operand")))
         _ (when-not (every? #(or (float-t? (:t %)) (int-t? (:t %))) (if two? [x y] [x])) (machine! :builtin (str b " of a non-arithmetic operand")))
         a (fresh! "x") c (when two? (fresh! "y"))
+        ;; item 481's last commit (main's re-check, R1): a float's sign read from the float's own bits, not widened first (an
+        ;; f32 NaN constant widened at -O comes out positive: `__builtin_signbitf(-__builtin_nanf(""))` 0 where gcc gives 1).
+        ;; C2R_FAULT signbitf-wide: widened (before)
+        own32? (and (#{"__builtin_signbit" "__builtin_signbitf"} b) (= 'f32 (:t x)) (not (fault? "signbitf-wide")))
         inf (list (symbol "f64" "from_bits") (list :lit 0x7ff0000000000000 'u64))
         ninf (list (symbol "f64" "from_bits") (list :lit 0xfff0000000000000 'u64))
         r (case b
@@ -2676,14 +2999,16 @@
             ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef") (list '&& (list '&& (list '== a a) (list '!= a inf)) (list '!= a ninf))
             "__builtin_isnormal" (list '&& (list '>= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) 2.2250738585072014E-308)
                                        (list '!= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) inf))
-            ("__builtin_signbit" "__builtin_signbitf") (list '!= (list '>> (list '.to_bits a) (list :lit 63 'u32)) (list :lit 0 'u64))
+            ("__builtin_signbit" "__builtin_signbitf") (if own32?
+                                                          (list '!= (list '>> (list '.to_bits a) (list :lit 31 'u32)) (list :lit 0 'u32))
+                                                          (list '!= (list '>> (list '.to_bits a) (list :lit 63 'u32)) (list :lit 0 'u64)))
             "__builtin_isunordered" (list '|| (list '!= a a) (list '!= c c))
             "__builtin_isgreater" (list '> a c)
             "__builtin_isgreaterequal" (list '>= a c)
             "__builtin_isless" (list '< a c)
             "__builtin_islessequal" (list '<= a c)
             "__builtin_islessgreater" (list '|| (list '< a c) (list '> a c)))]
-    {:e (apply list 'do (concat [(list 'let a (:e (conv x 'f64)))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
+    {:e (apply list 'do (concat [(list 'let a (:e (if own32? x (conv x 'f64))))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
      :t 'bool :fx (fx x y)}))
 
 (defn- overflow-value
@@ -2757,16 +3082,33 @@
 
 (defn- f80-folded
   "818-D3 (the review's H1): an operation of a long double operand the checker folded (a comparison, a conversion, `!`: its
-  :value, computed through double), the checker's value as a constant of the operation's type, as ci's builder's const-node
-  takes it; nil where it holds none or a long double takes no part. C2R_FAULT f80-fold-cmp: the exact value at run time."
+  :value, a long double result's exact :ld where it has one, res-ld), the checker's value as a constant of the operation's
+  type, as ci's builder's const-node takes it; nil where it holds none or a long double takes no part. C2R_FAULT f80-fold-cmp: the exact value at run time (no
+  control since item 481: the exact fold and the run time agree)."
   [a args]
   (let [v (cs/undatum (:value a))]
     (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp")))
       (let [t (scalar-t (:c.type a))]
-        (cond (f80-t? t) (f80-of v nil)
+        (cond (f80-t? t) (f80-of v (res-ld a))
               (float-t? t) (lit (double v) t)
               (and (int-t? t) (integer? v)) (lit (wrap-n v t) t)
               :else nil)))))
+
+(defn- cplx-folded
+  "c-complex-1222 (item 481): a product or a quotient of complex constants with floating parts as the checker folds it (:cv,
+  complex-arith-cv: each part correctly rounded, MPC's; a long double part's exact :ld), as ci's builder takes it: both parts,
+  no effect; nil else (one that overflows or divides by 0 has none: computed at run time). C2R_FAULT cx-fold-run: computed
+  at run time; cx-fold-ld: a long double part from its double's value (:v), not its exact :ld."
+  [a r fx]
+  (let [cv (cs/undatum (:cv (cs/undatum (:c.res a)))) P (:cplx r)
+        num (fn [p] (cs/undatum (:v (cs/undatum p))))]
+    (when (and (not fx) (not (fault? "cx-fold-run")) (not (int-t? P)) (sequential? cv) (= 2 (count cv)) (every? #(number? (num %)) cv))
+      (let [part (fn [p] (let [v (num p) ld (cs/undatum (:ld (cs/undatum p)))]
+                           (if (f80-t? P)
+                             ;; C2R_FAULT cx-fold-ld (item 481's fix round, F4): a long double part's exact :ld dropped
+                             (f80-of v (when (and (instance? java.math.BigDecimal ld) (not (fault? "cx-fold-ld"))) ld))
+                             (lit (if (= 'f32 P) (double (unchecked-float (double v))) (double v)) P))))]
+        (cplx-lit r (part (first cv)) (part (second cv)))))))
 
 (defn- cmp-value [h x y a]
   (let [ot (scalar-t (or (:c.op-type a) (:c.type a)))
@@ -2817,7 +3159,9 @@
                                          (conv vs (scalar-t (:c.type a)))
                                          (do (when-not (number? v) (machine! :query (str n " of no constant")))
                                              (conv (lit v 'i64) (scalar-t (:c.type a))))))
-      ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow" "num.part") (place-of op args)
+      ;; item 481's fix round (F2): a variable's own place (place.ref's, none within it) marked :decl, for reads-late?
+      ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow" "num.part")
+      (let [p (place-of op args)] (if (and (= n "place.ref") (map? p) (:p p)) (assoc p :decl (:p p)) p))
       "flat.decay" (let [p (first args)]
                      (cond (:str p) p
                            (:fnval p) p
@@ -2878,7 +3222,9 @@
                           (and (:p p) (vec-t? (place-r p)) (not (:bit p))
                                (let [cs (get *cons* (first (results op)))] (and (seq cs) (every? #(= ["place.index" 0] %) cs))))
                           {:vplace p}
-                          (:p p) (read-place p)
+                          ;; item 481's fix round (F2): a variable's own read (its place.ref's place: :decl) marked :decl-e, its
+                          ;; form, for reads-late?
+                          (:p p) (let [v (read-place p)] (if (and (:decl p) (= (:decl p) (:p p))) (assoc v :decl-e (:e v)) v))
                           :else (machine! :pointer "a load of no place")))
       "num.conv" (let [v (first args)]
                    (cond
@@ -2894,15 +3240,27 @@
                      ;; item 423: a cast to `va_list *` as written (pr64979's `(va_list *) (void *) &ap`) a *mut VaList (818-D5),
                      ;; not a pointer to `struct __va_list_tag[1]` (after-tag 276's type)
                      (va-ptr-tag? (get (:c.data a) 1)) (conv v va-ptr-t)
+                     ;; item 481: a real operand made complex by the usual conversions keeps its real value beside (:real-op,
+                     ;; valid while the form is this one's: :real-e), which a complex operator of floating parts takes instead
+                     ;; (cplx-bin: a real operand stays real, ci's carith)
+                     (and (:implicit a) (cplx-t? (scalar-t (:c.type a))) (not (cplx-t? (:t v))) (not (int-t? (:cplx (scalar-t (:c.type a))))))
+                     (let [r (conv v (scalar-t (:c.type a)))] (assoc r :real-op v :real-e (:e r)))
+                     ;; item 481's fix round (F2): a complex operand converted to another complex type keeps its type before
+                     ;; (:src-t, valid while the form is this one's: :src-e), reads-late?'s own-type test
+                     (and (:implicit a) (cplx-t? (scalar-t (:c.type a))) (cplx-t? (:t v)))
+                     (let [r (conv v (scalar-t (:c.type a)))] (cond-> r (not= (:t v) (:t r)) (assoc :src-t (:t v) :src-e (:e r))))
                      :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
       "num.arith" (let [[x y] args
                         h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
                         t (scalar-t (:c.type a))]
                     (cond (vec-t? t) (vec-binary h x y t)
-                          ;; 818-D1: a long double constant expression the checker's value (a double: its arithmetic keeps no
-                          ;; exact value), as ci's builder's const-node takes it
-                          ;; C2R_FAULT f80-fold: computed at run time, exact to 64 bits (gcc's fold, not ci's)
-                          (and (f80-t? t) (number? (cs/undatum (:value a))) (not (fault? "f80-fold"))) (f80-of (cs/undatum (:value a)) nil)
+                          ;; 818-D1: a long double constant expression the checker's value, as ci's builder's const-node takes
+                          ;; it: its exact value (:ld, folded in x87's format as gcc folds it: doc/c/SPEC.md, queue 814 and
+                          ;; 836; item 481), else its double (res-ld)
+                          ;; C2R_FAULT f80-fold: computed at run time (each step rounded once to 64 bits; no control since
+                          ;; item 481: the exact fold and the run time agree)
+                          (and (f80-t? t) (number? (cs/undatum (:value a))) (not (fault? "f80-fold"))) (f80-of (cs/undatum (:value a)) (res-ld a))
+                          (and (cplx-t? t) (#{'* '/} h) (cplx-folded a t (fx x y))) (cplx-folded a t (fx x y))
                           :else (binary h x y t)))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)
@@ -4514,6 +4872,19 @@
                        (for [v vlas] (list 'let (list :has (list 'mut v) '(*mut u8)) (null-form {:ptr 'u8})))))
           body)))
 
+(declare rust-text)
+(defn- nil-form-check!
+  "Item 481's last commit: an item form the printer refuses for a nil it holds (repr-rust print's \"an expression form: nil\")
+  refused by name, c2r-shape, with the innermost form holding the nil; printed only where a nil is in the form at all."
+  [item]
+  (when (some nil? (tree-seq coll? seq item))
+    (try (rust-text [(apply list item)])
+         (catch Throwable e
+           (when-not (str/includes? (str (.getMessage e)) "nil") (throw e))
+           (let [holder (first (filter #(and (sequential? %) (some nil? %)) (tree-seq coll? seq item)))]
+             (machine! :shape "a form holding nil the printer refuses (" (.getMessage e) "): "
+                       (let [t (pr-str holder)] (subs t 0 (min 200 (count t))))))))))
+
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
   [{:keys [name t op]} & [dispatch]]
@@ -4615,7 +4986,12 @@
               ps (if (:variadic t) (conj ps 'c2r_va '...) ps)
               ;; an empty body `{}` (no statement would print a declaration's `;`)
               stmts (if (empty? stmts) [(list :braces)] stmts)
-              tail (concat (cond rt ['-> (ty-form rt)] noret ['-> '!]) stmts)]
+              tail (concat (cond rt ['-> (ty-form rt)] noret ['-> '!]) stmts)
+              ;; item 481's last commit: a form holding nil where the printer wants an expression (a value c2r gave no
+              ;; form: repr-rust's "an expression form: nil", the program lost) refused by name, the form named.
+              ;; C2R_FAULT nil-form: a nil planted in every function's body
+              tail (if (fault? "nil-form") (concat tail [(list 'let '_ nil)]) tail)
+              _ (nil-form-check! (concat ['rs/fn (if main? 'main fname) ps] tail))]
           {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)
            :union-member (:union-member @*f*) :noreturn noret-c})))
     (catch arbace.lang.ExceptionInfo e
@@ -5098,6 +5474,9 @@
 ;; queue 818 (818-D1): long double as x87's 80-bit extended in software, ci's q80 (crt's wide.ae: fpack, qun, qAddSub, qMul,
 ;; qDiv, qCmp, qtrunc, fbits, WFromFloat64), its bits a u128 (the significand with its integer bit in bits 0-63, the sign and
 ;; exponent in bits 64-79, the rest 0: x87's memory layout, 16 bytes aligned 16 as the psABI's); to nearest even
+(defn- bor-form "A form of f80-items' with BOR as it is there, `|` (a C2R_FAULT's pattern)." [f]
+  (walk/postwalk #(if (= 'BOR %) (symbol "|") %) f))
+
 (def ^:private f80-items
   (walk/postwalk
    #(if (= 'BOR %) (symbol "|") %)
@@ -5136,6 +5515,18 @@
        (let ex (& (as (>> x 64) u32) 0x7fff))
        (if (== ex 0x7fff) (if (== (<< (as x u64) 1) 0) 1 (else 2)) (else 0)))
      (pub fn f80_sgn [x u128] -> bool (== (& (>> x 79) 1) 1))
+     ;; item 481's fix round (F1, F3): an operand's class as crt's qun gives it to the arithmetic and the comparisons, x87's
+     ;; unsupported encodings (f80_unsup: an unnormal, a pseudo-zero, a pseudo-infinity, a pseudo-NaN) a NaN (item 454)
+     (pub fn f80_cl [x u128] -> u32 (if (f80_unsup x) 2 (else (f80_cls x))))
+     ;; item 481's fix round (F1): an operation's result with a NaN operand (a when an, b when bn) by x87's rule, crt's qprop
+     ;; (queue 854; Intel SDM vol. 1, Table 4-7): an operand whose integer bit is clear (a pseudo-NaN, an unsupported encoding)
+     ;; the default NaN; else the NaN quieted, its sign and payload kept, of two the larger significand, equal ones the positive
+     (pub fn f80_prop [a u128 b u128 an bool bn bool] -> u128
+       (if (BOR (&& an (== (>> (as a u64) 63) 0)) (&& bn (== (>> (as b u64) 63) 0))) (return (f80_nan)))
+       (let am (as a u64))
+       (let bm (as b u64))
+       (let w (if (BOR (! an) (&& bn (BOR (> bm am) (&& (== bm am) (! (f80_sgn b)))))) b (else a)))
+       (BOR w (:lit 4611686018427387904 u128)))
      (pub fn f80_ex [x u128] -> i32
        (let ex (as (& (as (>> x 64) u32) 0x7fff) i32))
        (if (== ex 0) -16445 (else (- ex 16446))))
@@ -5144,12 +5535,12 @@
        (let r (BOR (<< (:lit 32767 u128) 64) (:lit 9223372036854775808 u128)))
        (if neg (BOR r (<< (:lit 1 u128) 79)) (else r)))
      (pub fn f80_addsub [a u128 b u128 sub bool] -> u128
-       (let ac (f80_cls a))
-       (let bc (f80_cls b))
+       (let ac (f80_cl a))
+       (let bc (f80_cl b))
        (let (:has (mut an) bool) (f80_sgn a))
        (let (:has (mut bn) bool) (f80_sgn b))
        (if sub (= bn (! bn)))
-       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_prop a b (== ac 2) (== bc 2))))
        (if (== ac 1) (if (&& (== bc 1) (!= an bn)) (return (f80_nan))) (return (f80_inf an)))
        (if (== bc 1) (return (f80_inf bn)))
        (let (:has (mut am) u64) (as a u64))
@@ -5180,23 +5571,23 @@
        (if (== r 0) (return (f80_pk false 0 0)))
        (f80_pk an r (- ae 62)))
      (pub fn f80_mul [a u128 b u128] -> u128
-       (let ac (f80_cls a))
-       (let bc (f80_cls b))
+       (let ac (f80_cl a))
+       (let bc (f80_cl b))
        (let neg (!= (f80_sgn a) (f80_sgn b)))
        (let am (as a u64))
        (let bm (as b u64))
-       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_prop a b (== ac 2) (== bc 2))))
        (if (BOR (== ac 1) (== bc 1))
          (if (BOR (&& (== ac 0) (== am 0)) (&& (== bc 0) (== bm 0))) (return (f80_nan)))
          (return (f80_inf neg)))
        (f80_pk neg (* (as am u128) (as bm u128)) (+ (f80_ex a) (f80_ex b))))
      (pub fn f80_div [a u128 b u128] -> u128
-       (let ac (f80_cls a))
-       (let bc (f80_cls b))
+       (let ac (f80_cl a))
+       (let bc (f80_cl b))
        (let neg (!= (f80_sgn a) (f80_sgn b)))
        (let (:has (mut am) u64) (as a u64))
        (let (:has (mut bm) u64) (as b u64))
-       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_prop a b (== ac 2) (== bc 2))))
        (if (== ac 1) (if (== bc 1) (return (f80_nan))) (return (f80_inf neg)))
        (if (== bc 1) (return (f80_pk neg 0 0)))
        (if (== bm 0) (if (== am 0) (return (f80_nan))) (return (f80_inf neg)))
@@ -5217,10 +5608,14 @@
        (if (!= r 0) (= q (BOR q 1)))
        (f80_pk neg q (- (- (- (- (f80_ex a) (as la i32)) (- (f80_ex b) (as lb i32))) 64) 3)))
      (pub fn f80_cmp [a u128 b u128] -> i32
-       (if (BOR (== (f80_cls a) 2) (== (f80_cls b) 2)) (return 2))
+       (if (BOR (== (f80_cl a) 2) (== (f80_cl b) 2)) (return 2))
        (let mask (- (<< (:lit 1 u128) 79) 1))
-       (let xm (& a mask))
-       (let ym (& b mask))
+       ;; item 481's second fix round (finding 3): a pseudo-denormal (a biased exponent 0, the integer bit set) read with
+       ;; the exponent 1 it means, so it equals the least normal of its value
+       (let (:has (mut xm) u128) (& a mask))
+       (let (:has (mut ym) u128) (& b mask))
+       (if (&& (== (>> xm 64) 0) (== (>> (as xm u64) 63) 1)) (= xm (BOR xm (<< (:lit 1 u128) 64))))
+       (if (&& (== (>> ym 64) 0) (== (>> (as ym u64) 63) 1)) (= ym (BOR ym (<< (:lit 1 u128) 64))))
        (if (&& (== xm 0) (== ym 0)) (return 0))
        (let an (f80_sgn a))
        (if (!= an (f80_sgn b)) (return (if an -1 (else 1))))
@@ -5250,6 +5645,8 @@
        (if (< v 0) (f80_pk true (.wrapping_sub (:lit 0 u128) (as v u128)) 0) (else (f80_pk false (as v u128) 0))))
      (pub fn f80_from_u128 [v u128] -> u128 (f80_pk false v 0))
      (pub fn f80_narrow [x u128 p i32 emax i32 ebits i32] -> u64
+       ;; item 481's second fix round (finding 2): an unsupported encoding a NaN, the default one's (crt's qun)
+       (if (f80_unsup x) (return (f80_narrow (f80_nan) p emax ebits)))
        (let c (f80_cls x))
        (let m (as x u64))
        (let sb (if (f80_sgn x) (<< (:lit 1 u64) (as (- (+ ebits p) 1) u32)) (else (:lit 0 u64))))
@@ -5259,13 +5656,45 @@
        (as (f80_fpack (f80_sgn x) (as m u128) (f80_ex x) p emax ebits) u64))
      (pub fn f80_to_f64 [x u128] -> f64 (f64/from_bits (f80_narrow x 53 1023 11)))
      (pub fn f80_to_f32 [x u128] -> f32 (f32/from_bits (as (f80_narrow x 24 127 8) u32)))
-     (pub fn f80_to_u64 [x u128] -> u64
-       (if (!= (f80_cls x) 0) (return 0))
+     ;; item 481: an encoding the 387 does not support (crt's xunsup: an exponent not 0, the integer bit clear) converts as a NaN
+     (pub fn f80_unsup [x u128] -> bool (&& (!= (& (>> x 64) 0x7fff) 0) (== (>> (as x u64) 63) 0)))
+     ;; item 481: x87's fistp to bits (16, 32 or 64) under truncation, crt's Fist: the value truncated toward zero, a NaN, an
+     ;; infinity, an unsupported encoding or a value past the width's range the integer indefinite -2^(bits-1)
+     (pub fn f80_fist [x u128 bits u32] -> i64
+       (let ind (.wrapping_neg (as (<< (:lit 1 u64) (- bits 1)) i64)))
+       (if (BOR (!= (f80_cls x) 0) (f80_unsup x)) (return ind))
        (let m (as x u64))
        (let e (f80_ex x))
-       (let (:has (mut v) u64) 0)
-       (if (>= e 0) (if (< e 64) (= v (<< m (as e u32)))) (else (if (> e -64) (= v (>> m (as (- 0 e) u32))))))
-       (if (f80_sgn x) (.wrapping_neg v) (else v)))
+       (let lim (<< (:lit 1 u128) (- bits 1)))
+       (let (:has (mut v) u128) 0)
+       (if (>= e 0)
+         (if (!= m 0) (if (>= e 64) (return ind)) (= v (<< (as m u128) (as e u32))))
+         (else (if (> e -64) (= v (as (>> m (as (- 0 e) u32)) u128)))))
+       (if (f80_sgn x)
+         (if (> v lim) ind (else (.wrapping_neg (as v i64))))
+         (else (if (>= v lim) ind (else (as v i64))))))
+     ;; item 481: gcc's x86-64 sequence to an unsigned 64-bit integer, crt's FistU64: x >= 2^63 ? fistp (x - 2^63) xor 2^63 :
+     ;; fistp (x), an unordered compare (a NaN) taking the second; a normal x >= 2^63 is one of exponent 0 or more (its value
+     ;; below 2^64 its significand, else past the range: the indefinite xor 2^63, 0)
+     (pub fn f80_fistu64 [x u128] -> u64
+       (let c (f80_cls x))
+       (if (BOR (f80_unsup x) (BOR (== c 2) (&& (== c 1) (f80_sgn x)))) (return (:lit 9223372036854775808 u64)))
+       (if (== c 1) (return 0))
+       (if (&& (! (f80_sgn x)) (>= (f80_ex x) 0)) (return (if (== (f80_ex x) 0) (as x u64) (else 0))))
+       (as (f80_fist x 64) u64))
+     ;; item 481: libgcc2.c's __fixunsxfti on x86-64, crt's fixunsxfti (CR12-P72): a < 0 ? 0 : the high word fistu64 (a / 2^64),
+     ;; the rest a less it, the low word fistu64 of the rest added (the rest negative: of its negation, subtracted), modulo 2^128
+     (pub fn f80_fixunsti [a u128] -> u128
+       (if (f80_rel a 0 2) (return 0))
+       (let h (f80_fistu64 (f80_div a (BOR (<< (:lit 16447 u128) 64) (:lit 9223372036854775808 u128)))))
+       (let v (<< (as h u128) 64))
+       (let r (f80_addsub a (f80_from_u128 v) true))
+       (if (f80_rel r 0 2)
+         (.wrapping_sub v (as (f80_fistu64 (f80_neg r)) u128))
+         (else (.wrapping_add v (as (f80_fistu64 r) u128)))))
+     ;; item 481: libgcc2.c's __fixxfti, crt's fixxfti: a < 0 ? -__fixunsxfti (-a) : __fixunsxfti (a), modulo 2^128
+     (pub fn f80_fixti [a u128] -> u128
+       (if (f80_rel a 0 2) (.wrapping_neg (f80_fixunsti (f80_neg a))) (else (f80_fixunsti a))))
      (pub fn f80_to_u128 [x u128 signed bool] -> u128
        (let neg (f80_sgn x))
        (let hi (if signed (:lit 170141183460469231731687303715884105727 u128) (else (! (:lit 0 u128)))))
@@ -5334,17 +5763,33 @@
                ;; alloca's blocks (queue 767): a list through each block's first word, newest first, its head a static
                (when (some #{"alloca"} hs) [(list 'static 'mut 'ALLOCA '(*mut u8) (null-form {:ptr 'u8}))])
                ;; 818-D1: long double's x87 arithmetic, one block (its functions call one another)
-               ;; C2R_FAULT f80-round: a tie rounded up, not to even
+               ;; C2R_FAULT f80-round: a tie rounded up, not to even; f80-nan-default (item 481's fix round, F1): a NaN operand
+               ;; gives x87's default NaN (818-D1's rule), not itself (f80_prop's); f80-unsup-num (F3): an unsupported encoding
+               ;; an ordinary number in the arithmetic and the comparisons (f80_cl as f80_cls)
                (when (some #(str/starts-with? % "f80_") hs)
                  (cond (fault? "f80-round")
                        (walk/postwalk #(if (= % '(&& (== rem half) (== (& mm 1) 1))) '(== rem half) %) f80-items)
-                       ;; C2R_FAULT f80-i128-wrap (queue 864): a conversion to a 128-bit integer its low bits, not saturated
-                       (fault? "f80-i128-wrap")
-                       (walk/postwalk #(cond (= % '(= over true)) '(if (< e 128) (= v (<< m (as e u32))))
-                                             (= % (list (symbol "|") 'over '(> v lo))) false
-                                             (= % (list (symbol "|") 'over '(> v hi))) false
-                                             :else %)
-                                      f80-items)
+                       (fault? "f80-nan-default")
+                       (walk/postwalk #(if (and (seq? %) (= 'f80_prop (first %))) '(f80_nan) %) f80-items)
+                       (fault? "f80-unsup-num")
+                       (walk/postwalk #(if (= % '(if (f80_unsup x) 2 (else (f80_cls x)))) '(f80_cls x) %) f80-items)
+                       ;; item 481's fix round (F4): f80-fist-hi, f80-fist-lo, fistp's bound doubled (a positive, a negative
+                       ;; value past it no longer the indefinite); f80-unsup-off: no encoding unsupported (f80_unsup false)
+                       (fault? "f80-fist-hi") (walk/postwalk #(if (= % '(>= v lim)) '(>= v (<< lim 1)) %) f80-items)
+                       (fault? "f80-fist-lo") (walk/postwalk #(if (= % '(> v lim)) '(> v (<< lim 1)) %) f80-items)
+                       (fault? "f80-unsup-off") (walk/postwalk #(if (= % '(f80_unsup x)) 'false %) f80-items)
+                       ;; the second fix round: f80-narrow-num, an unsupported encoding narrowed as a number (finding 2);
+                       ;; f80-cmp-pden, a pseudo-denormal compared by its bits (finding 3); f80-prop-small, of two NaNs the
+                       ;; smaller significand; f80-prop-quiet, a signaling NaN not quieted; f80-prop-pseudo, no pseudo-NaN test
+                       (fault? "f80-narrow-num")
+                       (walk/postwalk #(if (= % '(if (f80_unsup x) (return (f80_narrow (f80_nan) p emax ebits)))) '(if false (return 0)) %) f80-items)
+                       (fault? "f80-cmp-pden")
+                       (walk/postwalk #(if (and (seq? %) (= 'if (first %)) (seq? (second %)) (= '&& (first (second %)))
+                                                (= '(== (>> xm 64) 0) (second (second %)))) '(if false (= xm xm)) %) f80-items)
+                       (fault? "f80-prop-small") (walk/postwalk #(if (= % (bor-form '(BOR (> bm am) (&& (== bm am) (! (f80_sgn b)))))) (bor-form '(BOR (< bm am) (&& (== bm am) (! (f80_sgn b))))) %) f80-items)
+                       (fault? "f80-prop-quiet") (walk/postwalk #(if (= % (bor-form '(BOR w (:lit 4611686018427387904 u128)))) 'w %) f80-items)
+                       (fault? "f80-prop-pseudo")
+                       (walk/postwalk #(if (= % (bor-form '(BOR (&& an (== (>> (as a u64) 63) 0)) (&& bn (== (>> (as b u64) 63) 0))))) 'false %) f80-items)
                        :else f80-items))
                ;; an object aligned over its type (over-align): AlignN
                (mapcat (fn [h] (when-let [[_ n] (re-matches #"Align(\d+)" h)]
@@ -6180,6 +6625,9 @@
             ;; queue 887: raise, malloc and free likewise (reserved-lib), in the TU shape alone (its fix round, the review's
             ;; finding 1): a whole program's definitions are private Rust items, which c2r_rt's calls by symbol never reach
             why (into why (for [[nm w] (when shape (reserved-lib all-fns vars))] [(str "(" nm ")") ["c2r-reserved" w]]))
+            ;; item 481's last commit (main's re-check, finding 5): a binding of an accessor's that names a static (`let` or a
+            ;; parameter: rustc's E0530, which rust-front does not refuse) refused by name, not printed for rustc to refuse
+            why (if-let [w (static-shadow (concat (when (vector? sforms) sforms) strforms bforms) aforms)] (assoc why "(accessors)" ["S, not yet" w]) why)
             ;; (K3-S7: a unit of data alone, a table's, in the TU shape has its objects)
             ok (and (or (seq fns) (and shape (seq ext-vars) (not (fault? "data-unit")))) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
