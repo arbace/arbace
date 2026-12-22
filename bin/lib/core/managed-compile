@@ -8,7 +8,9 @@
 #   managed-compile sample                    the table's check, the fixtures compiled and run against their recorded outputs, the
 #                                             mutants of §32.9 each found in managed-compile.sps's
 #   managed-compile ocaml ...                 OCaml's programs: bin/lib/core/managed-ocaml
+#   managed-compile haskell ...               Haskell's programs: bin/lib/core/managed-haskell
 #   managed-compile python ...                Python's: bin/lib/core/managed-python
+#   managed-compile js ...                    JavaScript's: bin/lib/core/managed-js
 #   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -18,10 +20,18 @@ mcw=$root/.tmp/core-managedc light_dir=$root/.tmp/si aot_mod=$root/.tmp/si/aot/m
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 mc_tool() { arbace_tool -m arbace.kernel.managedc.scheme "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
 
-# mc_module: arbace/coremanaged's Go in the module, by the digest of its forms; the module itself is bin/si aot's
+# mc_aot_module: the module si's AOT builds in (.tmp/si/aot/mod), made by bin/si aot-module (core-steps-1222's F5: the step
+# needed no other step to have run bin/si aot first); then the light driver's lock taken for the rest of this build, as
+# aot_module takes it to rewrite the module, so no si run rewrites arbace/scm while this program builds in it
+mc_aot_module() {
+  [ -f "$aot_mod/go.mod" ] && [ -d "$aot_mod/scmaot/psyntax" ] || "$root/bin/si" aot-module >&2 || exit 1
+  mkdir -p "$light_dir"; exec 8> "$light_dir/si.lock"; flock 8
+}
+
+# mc_module: arbace/coremanaged's Go in the module, by the digest of its forms; the module itself is bin/si aot-module's
 mc_module() {
   [ -f "$aot_mod/go.mod" ] && [ -d "$aot_mod/scmaot/psyntax" ] \
-    || { echo "managed-compile: no module $aot_mod: run bin/si aot on a program first" >&2; exit 2; }
+    || { echo "managed-compile: no module $aot_mod: bin/si aot-module made none" >&2; exit 2; }
   local k; k=$(cd "$root" && find go/arbace/coremanaged.ae go/arbace/coremanaged -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)
   [ "$(cat "$aot_mod/coremanaged/key" 2>&1)" = "$k" ] && return 0
   rm -rf "$aot_mod/coremanaged"; mkdir -p "$aot_mod/coremanaged" "$mcw/log"
@@ -109,8 +119,9 @@ mc_sample() {
 
 case ${1:-} in
   gen|check) mc_tool "$1" "$root"; exit ;;
-  sample) shift; mc_sample; exit ;;
-  ocaml|python) x=$1; shift; exec "$root/bin/lib/core/managed-$x" "$@" ;;
+  # (F5) the module made fresh for the sample's builds, whatever ran before
+  sample) shift; "$root/bin/si" aot-module >&2 || exit 1; mc_sample; exit ;;
+  ocaml|python|haskell|js) x=$1; shift; exec "$root/bin/lib/core/managed-$x" "$@" ;;
   census) shift; mc_tool census "$root" "$@"; exit ;;
 esac
 keep="" out="" name="" libs=()
@@ -128,6 +139,7 @@ f=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 pkg=m_$(basename "${out:-${f%.*}}" | tr -c 'A-Za-z0-9\n' '_')
 out=${out:-$mcw/bin/$pkg}
 w=$mcw/work/$pkg log=$mcw/log/$pkg
+mc_aot_module
 mkdir -p "$mcw/bin" "$mcw/log"; rm -rf "$w" "$out" "${aot_mod:?}/scmaot/$pkg"; mkdir -p "$w"
 mc_module
 core=$f

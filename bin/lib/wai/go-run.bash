@@ -467,8 +467,9 @@ gorun_check() {
     # level equal to eval's verdicts program for program
     local src=$res
     [ -z "${gorun_vs_eval:-}" ] || src=$gorun_results
-    arbace_tool -e "(let [run (set (map first (read-string (str \"[\" (slurp \"$gorun_work/rows.edn\") \"]\")))) old (read-string (slurp \"$src\"))] (spit \"$gorun_work/old.edn\" (pr-str (vec (filter #(run (first %)) old)))))"
-    judge "$gorun_work/old.edn" "$gorun_work/rows.edn" "$gorun_classes" "" "" "$kind" || fails=$((fails + 1))
+    # (fail-open-1222) the list's ids are the plan (REPR_WASM_ONLY_IDS, queue 871's): a listed program with no row is "no line" or
+    # "recorded, not run"; until then the record was cut to the ids of the run's own rows, and 0 rows passed
+    REPR_WASM_ONLY_IDS=$gorun_work/ids judge "$src" "$gorun_work/rows.edn" "$gorun_classes" "" "" "$kind" || fails=$((fails + 1))
   else
     judge "$res" "$gorun_work/rows.edn" "$gorun_classes" "$record" "go" "$kind" || fails=$((fails + 1))
   fi
@@ -482,7 +483,12 @@ gorun_controls_run() {
   while read -r cid subj mode other; do
     case $cid in ''|'#'*) continue ;; esac
     o=$gorun_work/run/${subj//\//__}
-    [ -f "$o.exit" ] || { echo "control $cid: left (its subject was not run)"; continue; }
+    if [ ! -f "$o.exit" ]; then
+      # (fail-open-1222) left only when the run's plan does not hold the subject; planned and not run, the control fails
+      if grep -qxF "go/$subj" "$gorun_work/ids"; then echo "FAIL: control $cid: its subject go/$subj was planned and not run"; fails=$((fails + 1))
+      else echo "control $cid: left (its subject was not in this run)"; fi
+      continue
+    fi
     local target=${other:-$subj}
     if [ "$mode" = golden ]; then
       # WA5b: a directory test's run judged against another directory test's golden output (or its own, a _check/ line)

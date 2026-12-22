@@ -1,10 +1,13 @@
 #!/bin/bash
 # The static linux/amd64 executable Arbace compiles alone (cr12-exe-1222, doc/core/BACKEND-PILOT.md §27; arbace.kernel.native.exe):
 # the flat dialect through Arbace's own templates, encoder and linker, with no Go runtime, no cgo and no host toolchain.
-# Usage: bin/core-kernel native-exe build UNIT.core OUT [--without NATIVE,...] [--mutant NAME]
-#        bin/core-kernel native-exe census UNIT.core ID       what the program reaches that has no template, a row an operation
-#        bin/core-kernel native-exe-sample                    test/core/exe/ops.core built and run against ops.out, its faults,
-#                                                             two of the pilot's fixtures; the refusal; the controls and mutants
+# Usage: bin/core-kernel native-exe build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME]
+#                                                             UNIT a unit's text (.core) or a node program (.nodes)
+#        bin/core-kernel native-exe census UNIT ID            what the program reaches that has no template, a row an operation
+#        bin/core-kernel native-exe census-list FILE          the same for FILE's rows ID UNIT
+#        bin/core-kernel native-exe-sample                    test/core/exe's programs and three of the pilot's fixtures built and run
+#                                                             against their outputs, the faults, the limits, the refusals, the
+#                                                             controls and mutants
 # The sample writes .tmp/core-kernel/native-exe/. Environment: GOMEMLIMIT (default 3GiB).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -14,23 +17,36 @@ cd "$root" || exit 1
 export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 exe_tool() { arbace_tool -m arbace.kernel.native.exe "$@" 2>&1 | { grep -v '^recur arg\|^Reflection warning\|Auto-boxing' || true; }; }
 if [ "${1:-}" != --sample ]; then
-  case ${1:-} in build|census) ;; *) echo "core-kernel native-exe: build UNIT OUT [--without NATIVE,...] [--mutant NAME] | census UNIT ID" >&2; exit 2 ;; esac
+  case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--regs MODE] [--without NATIVE,...] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
   exe_tool "$@"; exit
 fi
-if [ "$(uname -s)/$(uname -m)" != Linux/x86_64 ]; then echo "core-kernel native-exe-sample: the executables are linux/amd64's; this host is not" >&2; exit 2; fi
+# an arm64 host runs arm64's programs alone, itself; x86-64's runs all, arm64's under a64i
+host=$(uname -s)/$(uname -m)
+case $host in
+  Linux/x86_64) ;;
+  Linux/aarch64) ARBACE_EXE_ARM64=${ARBACE_EXE_ARM64:-env} ;;
+  *) echo "core-kernel native-exe-sample: the executables are linux/amd64's and linux/arm64's; this host is $host" >&2; exit 2 ;;
+esac
 
 w=$root/.tmp/core-kernel/native-exe d=$root/test/core n=0 bad=0
 rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
 exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o" 2> /dev/null < /dev/null ) 2> /dev/null; }
+# exe_end CMD...: how CMD ended within 60 s: its status, or "timeout" by timeout's own line, not by 124, which a program may end with
+exe_end() {
+  local st; ( ulimit -c 0; timeout -v 60 "$@" < /dev/null > /dev/null 2> "$w/end.err" ) 2> /dev/null; st=$?
+  if [ $st = 124 ] && grep -q '^timeout: sending signal' "$w/end.err"; then echo timeout; else echo $st; fi
+}
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
 
-# the programs: UNIT OUTPUT-FILE STATUS
-while read -r u o want; do
-  b=$w/$(basename "$u")
-  if ! exe_tool build "$d/$u.core" "$b" > "$b.log"; then row bad "$u: no executable: $(tail -1 "$b.log")"; continue; fi
+if [ "$host" = Linux/x86_64 ]; then
+# the programs: UNIT OUTPUT-FILE STATUS FLAG...
+while read -r u o want fl; do
+  b=$w/$(basename "${u%.nodes}"); case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  # shellcheck disable=SC2086
+  if ! exe_tool build "$f" "$b" $fl > "$b.log"; then row bad "$u: no executable: $(tail -1 "$b.log")"; continue; fi
   exe_run "$b" "$b.out"; st=$?
   if [ "$st" = "$want" ] && cmp -s "$b.out" "$d/$o"; then row ok "$u: status $st, output as recorded; $(sed -n 's/^core.kernel exe: \(.*\);.*/\1/p' "$b.log" | tail -1)"
   else row bad "$u: status $st (want $want), the first part that differs: $(part "$b.out" "$d/$o")"; fi
@@ -38,7 +54,39 @@ done << 'ROWS'
 exe/ops exe/ops.out 41
 kernel/native-wret kernel/native-wret.out 19
 kernel/native-agg kernel/native-agg.out 45
+kernel/native-wlimbs kernel/native-wlimbs.out 52
+exe/start.nodes exe/start.out 9
+exe/calls.nodes exe/calls.out 21
+exe/qf.nodes exe/qf.out 17
+exe/sig.nodes exe/sig.out 143
+exe/thr.nodes exe/thr.out 30
+exe/atomops.nodes exe/atomops.out 0
+exe/atom.nodes exe/atom.out 0
+exe/stacks.nodes exe/stacks.out 0
+exe/atomlv.nodes exe/atomlv.out 0
+exe/atomloop.nodes exe/atomloop.out 42 --regs loop
 ROWS
+# atomlv.c built again: each way C writes and reads an _Atomic object is an atomic node (atomlv.ops, counted by hand from the source)
+atom_ops() {
+  awk '/^\(fn / { n = $3; gsub(/[")]/, "", n); name[$2] = n }
+       /^\(code / { s = name[$2]; if (s !~ /^(at|plain)_/) next
+         split("acas ald armw ast", k, " ")
+         for (i = 1; i <= 4; i++) { t = $0; c = gsub("\\(" k[i] " ", "", t); if (c) s = s " " k[i] " " c } print s }' "$1" | LC_ALL=C sort
+}
+if CI_NO_MUSL=1 "$root/bin/ci" nodes -o "$w/atomlv.nodes" "$d/exe/atomlv.c" > "$w/atomlv.log" 2>&1 && atom_ops "$w/atomlv.nodes" > "$w/atomlv.ops" && cmp -s "$w/atomlv.ops" "$d/exe/atomlv.ops" && cmp -s "$w/atomlv.nodes" "$d/exe/atomlv.nodes"
+then row ok "atomlv.c: each access of an _Atomic object an atomic node, the nodes as recorded"
+else row bad "atomlv.c: its atomic nodes are not atomlv.ops's, or its nodes not the recorded ones: $(diff "$w/atomlv.ops" "$d/exe/atomlv.ops" | head -2 | tr '\n' ' ')"; fi
+# a limit on the address space under the arena's first size: a smaller one; under every size, and a call through an address of
+# no function (p) or of one of another type (t): a line on standard error, status 127
+lim() { ( ulimit -c 0; ulimit -v "$1"; "$2" > "$w/lim.out" 2> "$w/lim.err" ) 2> /dev/null; }
+lim 1048576 "$w/ops"; st=$?
+if [ "$st" = 41 ] && cmp -s "$w/lim.out" "$d/exe/ops.out"; then row ok "ops in 1 GiB of address space: as recorded"; else row bad "ops in 1 GiB of address space: status $st"; fi
+lim 3000 "$w/ops"; st=$?
+if [ "$st" = 127 ] && grep -q "^arbace: no memory for this executable's arena" "$w/lim.err"; then row ok "ops in 3 MB: $(cat "$w/lim.err")"; else row bad "ops in 3 MB: status $st"; fi
+for a in p t; do
+  ( ulimit -c 0; "$w/start" $a > "$w/ptr.out" 2> "$w/ptr.err" ) 2> /dev/null; st=$?
+  if [ "$st" = 127 ] && [ "$(cat "$w/ptr.out")" = before ] && grep -q '^arbace: a call through a pointer' "$w/ptr.err"; then row ok "start $a: $(cat "$w/ptr.err")"; else row bad "start $a: status $st"; fi
+done
 # the faults, the machine's own: ARG STATUS WHAT
 while read -r a want what; do
   exe_run "$w/ops" "$w/fault.out" "$a"; st=$?
@@ -54,29 +102,104 @@ ROWS
 
 # refused LABEL TEXT UNIT FLAG...: no executable, and TEXT in the reason
 refused() {
-  local l=$1 t=$2 u=$3; shift 3
-  rm -f "$w/no"; exe_tool build "$d/$u.core" "$w/no" "$@" > "$w/no.log"
+  local l=$1 t=$2 u=$3 f; shift 3; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  rm -f "$w/no"; exe_tool build "$f" "$w/no" "$@" > "$w/no.log"
   if [ -e "$w/no" ]; then row bad "$l: an executable was written"
   elif grep -qF "$t" "$w/no.log"; then row ok "$l: $(grep -F -m1 "$t" "$w/no.log" | cut -c1-160)"
   else row bad "$l: the reason does not say \"$t\": $(tail -1 "$w/no.log")"; fi
 }
-refused "an operation without a template" "refused main: num.int (wbin): a division ci/WDiv of q128" kernel/native-wlimbs
+refused "a call without a prototype, its argument of another type" "refused main: core.call: a call of kr" kernel/native-wframes
+refused "a thread's cancellation" "refused pthread_cancel: a thread's cancellation" exe/cancel.nodes
+refused "an atomic object of 16 bytes" "refused main: flat.fence: an access to an atomic object the machine reads or writes by no one instruction" exe/atomwide.nodes
+refused "control: a handler's jump off by one" "the jump at its function's address lands at 1 bytes past its entry" exe/sig.nodes --mutant stub-skew
 refused "control: a native out of the table" "refused __syscall3: the native __syscall3 has no template" exe/ops --without __syscall3
 refused "control: a relocation off by one" "lands at 1 bytes past the entry of init.0" exe/ops --mutant rel-skew
-refused "control: refused operations left in the file" "main: 3 refused operations left in its code" kernel/native-wlimbs --mutant leave-refused
-# the mutants the run's judge rejects: NAME ARG (- none) WHAT, the first part that must differ (a status for a fault)
-while read -r m a what; do
-  if ! exe_tool build "$d/exe/ops.core" "$w/$m" --mutant "$m" > "$w/$m.log"; then row bad "mutant $m: not built: $(tail -1 "$w/$m.log")"; continue; fi
-  if [ "$a" = - ]; then exe_run "$w/$m" "$w/$m.out"; got=$(part "$w/$m.out" "$d/exe/ops.out"); else exe_run "$w/$m" "$w/$m.out" "$a"; got=$?; fi
+refused "control: a refused operation's bytes in the file alone" "main: 1 refused operations left in its code" exe/ops --mutant file-refused
+refused "control: the data's memory short" "the data's segment ends 8 bytes before the context's end" exe/ops --mutant short-bss
+refused "control: another entry" ", not _start's" exe/ops --mutant entry-skew
+refused "control: refused operations left in the file" "main: 2 refused operations left in its code" kernel/native-wframes --mutant leave-refused
+# the mutants the run's judge rejects: FIXTURE NAME ARG (- none) WHAT, the first part that must differ, or a number, the status
+while read -r u m a what; do
+  case $u in ops) f=$d/exe/ops.core ;; *) f=$d/exe/$u.nodes ;; esac
+  if ! exe_tool build "$f" "$w/$m" --mutant "$m" > "$w/$m.log"; then row bad "mutant $m: not built: $(tail -1 "$w/$m.log")"; continue; fi
+  if [ "$a" = - ]; then exe_run "$w/$m" "$w/$m.out"; got=$?; else exe_run "$w/$m" "$w/$m.out" "$a"; got=$?; fi
+  case $what in *[!0-9]*) got=$(part "$w/$m.out" "$d/exe/$u.out") ;; esac
   if [ "$got" = "$what" ]; then row ok "mutant $m: caught at $what"; else row bad "mutant $m: caught at ${got:-nothing}, not $what"; fi
 done << 'ROWS'
-sys-skew - divu200
-copy-forward - overlap
-wdiv-abs - divs200
-sj-floats - jumps
-flags-crt - floats
-round-crt - floats
-de-segv d 139
+ops sys-skew - divu200
+ops copy-forward - overlap
+ops wdiv-abs - divs200
+ops sj-floats - jumps
+ops flags-crt - floats
+ops round-crt - floats
+ops de-segv d 139
+ops no-sse3 - 127
+start vdso - 127
+start jump-any p 139
+calls pack-skew - 139
+qf soft-env - arith0
+sig no-red-zone - busy
+sig sig-keep - busy
+sig sj-mask - 139
+thr tls-shared - threads
+atom atom-nolock - threads:
+atom atom-store - stores:
+atom atom-nofence - fences:
+stacks tls-64 - aligned:
+stacks arena-fixed - deep:
+stacks stack-any - small:
+stacks no-reserve - wide:
+stacks map-keep - mapped:
 ROWS
+exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
+if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
+st=$(exe_end bash -c 'exit 124'); if [ "$st" = 124 ]; then row ok "a program's own status 124 is no timeout"; else row bad "a program's own status 124 taken for $st"; fi
+exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; st=$(exe_end "$w/atom-clobber")
+# its end reached with a wrong sum: 0 to 41, the parts of 42 that are right; a signal, a refusal or a timeout is another fault
+if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
+fi
+
+# arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
+# one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
+# which runs sig, thr, atom and stacks too: under a64i no timer interrupts a read, it has no fork with a memory of its own, and atom's
+# millions of turns take it minutes
+a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
+while read -r u o want arg fl; do
+  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  # shellcheck disable=SC2086
+  if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
+  [ "$arg" = - ] && arg=
+  # shellcheck disable=SC2086
+  ( ulimit -c 0; timeout 300 $a64 "$b" $arg < /dev/null > "$b.out" 2> "$b.err" ) 2> /dev/null; st=$?
+  sed 's/^floats 7dcb254b963ad198$/floats a32a386a23edc2e8/' "$d/$o" > "$b.want"
+  [ -n "${ARBACE_EXE_ARM64:-}" ] || sed -i 's/^cpu 1 clock/cpu 0 clock/' "$b.want" # a64i has no getcpu
+  if [ "$st" = "$want" ] && cmp -s "$b.out" "$b.want"; then row ok "arm64 $u: status $st, output as recorded"
+  else row bad "arm64 $u: status $st (want $want), the first part that differs: $(part "$b.out" "$b.want")"; fi
+  [ "$u" = exe/ops ] || continue
+  for f in d:136 w:136 n:139 r:139 s:139 t:132; do
+    # shellcheck disable=SC2086
+    ( ulimit -c 0; timeout 60 $a64 "$b" "${f%:*}" < /dev/null > /dev/null 2>&1 ) 2> /dev/null; st=$?
+    if [ "$st" = "${f#*:}" ]; then row ok "arm64 ops ${f%:*}: $st"; else row bad "arm64 ops ${f%:*}: $st, not ${f#*:}"; fi
+  done
+done << 'ROWS'
+exe/ops exe/ops.out 41 -
+exe/calls.nodes exe/calls.out 21 -
+exe/qf.nodes exe/qf.out 17 -
+kernel/native-wlimbs kernel/native-wlimbs.out 52 -
+kernel/native-wret kernel/native-wret.out 19 -
+exe/start.nodes exe/start.out 9 -
+exe/sig.nodes exe/sig.out 143 10000
+exe/thr.nodes exe/thr.out 30 -
+exe/atomops.nodes exe/atomops.out 0 -
+exe/atom.nodes exe/atom.out 0 -
+exe/stacks.nodes exe/stacks.out 0 -
+exe/atomlv.nodes exe/atomlv.out 0 -
+exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
+ROWS
+b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
+# shellcheck disable=SC2086
+st=$(exe_end $a64 "$b")
+if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
 echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

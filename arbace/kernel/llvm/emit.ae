@@ -292,7 +292,7 @@
 
 (defn- zero-sym? [v] (and (symbol? v) (nil? (namespace v)) (#{"null" "undef" "poison" "zeroinitializer" "none"} (name v))))
 
-(declare gep-parts cl-replace fill! byte-stores)
+(declare gep-parts fill! byte-stores set-stmt)
 
 (defn- fold
   "A scalar constant folded: [:int BigInteger], [:float bits], [:obj NAME OFF] (a global's address plus OFF), [:fn NAME]; or
@@ -541,6 +541,37 @@
       (if (#{"f32" "f64"} mt) (list 'ef (list 'fst mt a v)) (list 'ei (list 'st mt a v)))))))
 
 (defn- store-stmt [t a v] (list 'x (store-enode t a v)))
+
+;; the atomic instructions (c-atomics-1222, doc/core/BACKEND-PILOT.md §31): the flat dialect's atomic operations by the C crop's
+;; nodes, each with its ordering (unordered and monotonic C's relaxed)
+
+(defn- atomic-order [o] (let [o (name o)] (if (#{"unordered" "monotonic"} o) "relaxed" o)))
+
+(defn- atomic-mt
+  "The machine type of an atomic access of t, [TYPE WIDTH-TO-MASK FLOAT-TYPE], nil for one no one instruction makes (libatomic's:
+  another size, or less than its natural alignment)."
+  [t align]
+  (when-not (or (wty t) (odd-store-size t))
+    (let [[mt w] (mem-type t) u (case mt "f32" "u32" "f64" "u64" mt)]
+      (when (>= (long (or align 8)) (case u "u8" 1 "u16" 2 "u32" 4 8)) [u w (when (not= u mt) mt)]))))
+
+(def ^:private atomic-wide '(x (fence "libatomic")))
+
+(defn- atomic-load-stmts [res t a o]
+  (if-let [[u w f] (atomic-mt t (:align o))]
+    (let [x (list 'ald u a (atomic-order (:atomic o)))]
+      [(set-stmt res (if f
+                       (let [tmp (list 'fp (frame-alloc! 8 8))] (list 'fseq [(list 'ei (list 'st u tmp x))] (list 'fld f tmp)))
+                       (cond->> x w (norm w))))])
+    [atomic-wide (set-stmt res (load-node t a))]))
+
+(defn- atomic-store-stmts [t a v o]
+  (if-let [[u _ f] (atomic-mt t (:align o))]
+    (let [st (fn [x] (list 'ei (list 'ast u a x (atomic-order (:atomic o)))))]
+      (if f
+        (let [tmp (list 'fp (frame-alloc! 8 8))] [(list 'x (list 'ef (list 'fst f tmp v))) (list 'x (st (list 'ld u tmp)))])
+        [(list 'x (st v))]))
+    [atomic-wide (store-stmt t a v)]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; instructions
@@ -1431,11 +1462,13 @@
                    (setv (list 'fp (frame-alloc! n al)))
                    ;; the frame's base is aligned at 16: a wider alignment by the address rounded up within al more bytes
                    (setv (list 'bin "and" "u64" (list 'bin "add" "u64" (list 'fp (frame-alloc! (+ n al) 16)) (list 'i (dec al))) (list 'i (- al))))))))
-      load (let [t (second x) pv (nth x 2)] (setv (if (agg? t) (tval pv) (load-node t (tval pv)))))
+      load (let [t (second x) pv (nth x 2)]
+             (if (and (:atomic o) (not (agg? t))) (atomic-load-stmts res t (tval pv) o) (setv (if (agg? t) (tval pv) (load-node t (tval pv))))))
       store (let [[t & more] (second x) pv (nth x 2)]
-              (if (agg? t)
-                [(list 'x (list 'ei (list 'copy (tval pv) (opnd (last more) t) (first (size-align t)))))]
-                [(store-stmt t (tval pv) (opnd (last more) t))]))
+              (cond
+                (agg? t) [(list 'x (list 'ei (list 'copy (tval pv) (opnd (last more) t) (first (size-align t)))))]
+                (:atomic o) (atomic-store-stmts t (tval pv) (opnd (last more) t) o)
+                :else [(store-stmt t (tval pv) (opnd (last more) t))]))
       getelementptr (let [[sty base & idxs] args
                           is (take-while vector? idxs)
                           [c terms] (gep-parts sty is false)]
@@ -1451,23 +1484,14 @@
       ;; in a module that unwinds, a call that may unwind is followed by the flag's test (queue 820)
       call (let [ss (call-stmts x res)]
              (if (and *eh* (not= *eh-mutant* :no-flag-test) (may-unwind? (nth x 2) (:attrs o))) (conj (vec ss) (pending-test)) ss))
-      atomicrmw (let [[op pv [vt v]] (rest x) w (int-bits vt) p (tval pv)]
-                  (when-not (and w (<= w 64)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
-                  (let [[mt] (mem-type vt) old (list 'ld mt p) nv (opnd v vt)
-                        new (case op
-                              :xchg nv :add (int-binop 'add w old nv) :sub (int-binop 'sub w old nv) :and (int-binop 'and w old nv)
-                              :or (int-binop 'or w old nv) :xor (int-binop 'xor w old nv)
-                              :nand (norm w (list 'bnot "u64" (int-binop 'and w old nv)))
-                              :max (list 'if (list 'cmp "gt" (sty w) (sx w old) (sx w nv)) old nv)
-                              :min (list 'if (list 'cmp "lt" (sty w) (sx w old) (sx w nv)) old nv)
-                              :umax (list 'if (list 'cmp "gt" (ct w) old nv) old nv)
-                              :umin (list 'if (list 'cmp "lt" (ct w) old nv) old nv)
-                              (no :atomic "atomicrmw " op))]
-                    ;; ci's threads switch at calls only: the read, the operation and the write are one step
-                    (if res
-                      [(set-stmt res old) (list 'x (list 'ei (list 'st mt p (cl-replace new old (list 'il (second (slot res)))))))]
-                      [(list 'x (list 'ei (list 'st mt p new)))])))
-      fence []
+      atomicrmw (let [[op pv [vt v] ord] (rest x) w (int-bits vt) ptr? (and (ptr-t? vt) (= op :xchg))]
+                  (when-not (or ptr? (contains? #{8 16 32 64} w)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
+                  (let [aop (or (get {:xchg "xchg" :add "add" :sub "sub" :and "and" :or "or" :xor "xor" :nand "nand" :max "max" :min "min" :umax "max" :umin "min"} op)
+                                (no :atomic "atomicrmw " op))
+                        old (list 'armw aop (cond ptr? "p" (#{:max :min} op) (sty w) :else (ct w)) (tval pv) (opnd v vt) (atomic-order ord))
+                        old (if (#{:max :min} op) (norm w old) old)]
+                    [(if res (set-stmt res old) (list 'x (list 'ei old)))]))
+      fence [(list 'x (list 'fence (if (= "singlethread" (:syncscope o)) "signal" (atomic-order (second x)))))]
       extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
                          addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
                      (setv (if (agg? ft) addr (load-node ft addr))))
@@ -1477,16 +1501,13 @@
                      (if (agg? vt)
                        (list 'x (list 'ei (list 'copy dst (opnd v vt) (first (size-align vt)))))
                        (store-stmt vt dst (opnd v vt)))])
-      ;; ci's threads switch at calls only: the compare and the exchange are one step
-      cmpxchg (let [[pv [vt c] [_ nv]] (rest x) w (int-bits vt) p (tval pv) [_ roff] (slot res)]
-                (when-not (or (ptr-t? vt) (and w (<= w 64))) (no :atomic "cmpxchg of " (pr-str vt)))
-                (let [[mt] (mem-type vt) [_ o1] (struct-offs [vt 'i1] false)
-                      old (list 'ld mt (list 'fp roff))]
-                  [(list 'x (list 'ei (list 'st mt (list 'fp roff) (load-node vt p))))
+      cmpxchg (let [[pv [vt c] [_ nv] so fo] (rest x) w (int-bits vt) [_ roff] (if res (slot res) (new-place! (list 'struct vt 'i1)))]
+                (when-not (or (ptr-t? vt) (contains? #{8 16 32 64} w)) (no :atomic "cmpxchg of " (pr-str vt)))
+                (let [[mt] (mem-type vt) [_ o1] (struct-offs [vt 'i1] false) old (list 'ld mt (list 'fp roff))]
+                  [(list 'x (list 'ei (list 'st mt (list 'fp roff)
+                                            (list 'acas mt (tval pv) (opnd c vt) (opnd nv vt) (if (:weak o) 1 0) (atomic-order so) (atomic-order fo)))))
                    (list 'x (list 'ei (list 'st "u8" (list 'fp (+ (long roff) (long o1)))
-                                            (list 'cmp "eq" (if (ptr-t? vt) "p" (ct w)) old (opnd c vt)))))
-                   (list 'when (list 'ld "u8" (list 'fp (+ (long roff) (long o1))))
-                         (list 'do [(list 'x (list 'ei (list 'st mt p (opnd nv vt))))]))]))
+                                            (list 'cmp "eq" (if (ptr-t? vt) "p" (ct w)) old (opnd c vt)))))]))
       landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
       ;; va_arg (queue 867, the lowering's LL6 for ci): from the IR's SysV va_list's overflow_arg_area (ci's va_list, at 8), the
@@ -1494,14 +1515,6 @@
       va_arg (let [[_ [pt p] t] x a (list 'vaarg (list 'adds (opnd p pt) '(i 8) 1) (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))]
                (setv (if (agg? t) a (load-node t a))))
       (no :instruction "the instruction " h)))))
-
-(defn- cl-replace
-  "x with each occurrence of the form a replaced by b."
-  [x a b]
-  (cond (= x a) b
-        (seq? x) (apply list (map #(cl-replace % a b) x))
-        (vector? x) (mapv #(cl-replace % a b) x)
-        :else x))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; blocks and terminators

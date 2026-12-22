@@ -25,11 +25,16 @@ if [ "$st" != 0 ] && grep -q 'image: not prepared: prepfix.bad' "$W/p-bad.log"; 
 else bad "prepare: prepfix.bad's forward reference did not fail it (status $st)"; tail -5 "$W/p-bad.log"; fi
 
 # the host's compile (host_compile: the namespaces required, then compiled by c2j)
-HOST_COMPILE_PATH=$fx "$root/bin/arbace-go" --host-compile-check "$exe" "$W/h-ok" prepfix.ok > "$W/h-ok.log" 2>&1; st=$?
+ARBACE_LOADED_LOG=$W/h-ok.loaded HOST_COMPILE_PATH=$fx "$root/bin/arbace-go" --host-compile-check "$exe" "$W/h-ok" prepfix.ok > "$W/h-ok.log" 2>&1; st=$?
 [ "$st" = 0 ] && ok "host compile: prepfix.ok alone passes" || { bad "host compile: the control failed (status $st)"; tail -5 "$W/h-ok.log"; tail -5 "$W/h-ok/host-compile.log" 2>&1; }
-HOST_COMPILE_PATH=$fx "$root/bin/arbace-go" --host-compile-check "$exe" "$W/h-bad" prepfix.ok prepfix.bad > "$W/h-bad.log" 2>&1; st=$?
+# the compile keeps a loads log of its own; the caller's (the gate's audit: :never-loads, loads.edn) has every load of it too
+if grep -qx 'prepfix/ok' "$W/h-ok.loaded" && grep -qx 'arbace/c2j/emit' "$W/h-ok.loaded"; then ok "host compile: its loads are in the caller's ARBACE_LOADED_LOG"
+else bad "host compile: the caller's ARBACE_LOADED_LOG lacks its loads ($(wc -l < "$W/h-ok.loaded") lines)"; fi
+ARBACE_LOADED_LOG=$W/h-bad.loaded HOST_COMPILE_PATH=$fx "$root/bin/arbace-go" --host-compile-check "$exe" "$W/h-bad" prepfix.ok prepfix.bad > "$W/h-bad.log" 2>&1; st=$?
 if [ "$st" != 0 ] && grep -q 'image: not prepared: prepfix.bad' "$W/h-bad/host-compile.log"; then ok "host compile: a forward reference fails it, named"
 else bad "host compile: prepfix.bad's forward reference did not fail it (status $st)"; tail -5 "$W/h-bad.log"; fi
+
+grep -qx 'prepfix/ok' "$W/h-bad.loaded" && ok "host compile: a failed one's loads too" || bad "host compile: a failed one's loads are lost to the caller"
 
 [ "$fail" = 0 ] && rm -rf "$W"
 exit $fail

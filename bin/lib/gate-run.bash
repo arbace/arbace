@@ -846,8 +846,9 @@ gate_prune_store() {  # gate_prune_store [--dry-run]: GTS27 (a)'s store and exec
   rotation_prune "$now" "$days" "$dry"
   echo "gate --prune: $npass passes, $nkeep kept, $((npass - nkeep)) ${dry:+would be }removed ($freed bytes), $norphan left without a record ${dry:+would be }removed in $store"
   # platform: the own platform by its pin, ARBACE_GATE_EXES/platform-PIN20 (doc/classes/JAVA-FRONTEND-SURVEY.md, "Own
-  # platform", JOP3 (a)), its own kind: the newest 3 kept, as javac's tools
-  for pat in gate javac cover platform; do
+  # platform", JOP3 (a)), its own kind: the newest 3 kept, as javac's tools; first: the first builds by their key,
+  # ARBACE_GATE_EXES/first-KEY20 (bin/arbace-go's first_host, DH4), likewise
+  for pat in gate javac cover platform first; do
     i=0
     while IFS= read -r f; do
       [ -n "$f" ] || continue
@@ -860,7 +861,7 @@ gate_prune_store() {  # gate_prune_store [--dry-run]: GTS27 (a)'s store and exec
         [ $(( now - $(stat -c %Y "$f") )) -ge 3600 ] || continue
         echo "gate --prune: ${dry:+would remove }executables $f (a miss's leftover)"
         [ -n "$dry" ] || rm -rf "${f:?}"; continue ;; esac
-      case $pat in javac|cover|platform) case $b in "$pat"-*) ;; *) continue ;; esac ;; gate) case $b in javac-*|cover-*|platform-*) continue ;; esac ;; esac
+      case $pat in javac|cover|platform|first) case $b in "$pat"-*) ;; *) continue ;; esac ;; gate) case $b in javac-*|cover-*|platform-*|first-*) continue ;; esac ;; esac
       i=$((i + 1)); [ $i -gt 3 ] || continue
       [ $(( now - $(stat -c %Y "$f") )) -ge 86400 ] || continue
       echo "gate --prune: ${dry:+would remove }executables $f"
