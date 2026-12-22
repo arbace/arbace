@@ -1032,20 +1032,25 @@
   last): x a variable's own read (flat.load of a place.ref, unchanged since: :decl-e) of the operation's own type under +, *,
   == or != of two complex operands whose parts are the operation's part type (each operand's type before the usual
   conversions: :real-op, :src-t), or a floating one of the part type added to a complex. C2R_FAULT cx-late: never (left to
-  right, as before the fix round)."
+  right, as before the fix round); the second fix round's (the re-check's mutants): cx-late-ne, without !=; cx-late-subdiv,
+  with - and / too; cx-late-any, any left operand, a variable's read or not; cx-late-parts, no part-type test of two complex
+  operands; cx-late-int, the real operand's rule for integer parts too; cx-late-real, for a real of any floating type."
   [h x y r]
   (let [P (:cplx r)
-        decl? (fn [v] (and (some? (:decl-e v)) (= (:e v) (:decl-e v))))
+        decl? (fn [v] (or (fault? "cx-late-any") (and (some? (:decl-e v)) (= (:e v) (:decl-e v)))))
         real (fn [v] (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v)))
         src (fn [v] (cond (real v) (:t (real v))
                           (and (:src-t v) (= (:e v) (:src-e v))) (:src-t v)
                           :else (:t v)))
         x0 (or (real x) x)]
-    (boolean (and (not (fault? "cx-late")) ('#{+ * == !=} h)
+    (boolean (and (not (fault? "cx-late"))
+                  (cond (fault? "cx-late-ne") ('#{+ * ==} h)
+                        (fault? "cx-late-subdiv") ('#{+ * == != - /} h)
+                        :else ('#{+ * == !=} h))
                   (cplx-t? (src y)) (decl? x0)
                   (if (cplx-t? (:t x0))
-                    (and (= (:cplx (:t x0)) P) (= (:cplx (src y)) P))
-                    (and (= h '+) (not (int-t? P)) (= (:t x0) P)))))))
+                    (or (fault? "cx-late-parts") (and (= (:cplx (:t x0)) P) (= (:cplx (src y)) P)))
+                    (and (= h '+) (or (fault? "cx-late-int") (not (int-t? P))) (or (fault? "cx-late-real") (= (:t x0) P))))))))
 
 (defn- cplx-bin
   "A complex operator h over x and y at the complex Rust type r, as ci's carith (c-complex-1222; item 481). Integer parts: +
@@ -5224,6 +5229,9 @@
 ;; queue 818 (818-D1): long double as x87's 80-bit extended in software, ci's q80 (crt's wide.ae: fpack, qun, qAddSub, qMul,
 ;; qDiv, qCmp, qtrunc, fbits, WFromFloat64), its bits a u128 (the significand with its integer bit in bits 0-63, the sign and
 ;; exponent in bits 64-79, the rest 0: x87's memory layout, 16 bytes aligned 16 as the psABI's); to nearest even
+(defn- bor-form "A form of f80-items' with BOR as it is there, `|` (a C2R_FAULT's pattern)." [f]
+  (walk/postwalk #(if (= 'BOR %) (symbol "|") %) f))
+
 (def ^:private f80-items
   (walk/postwalk
    #(if (= 'BOR %) (symbol "|") %)
@@ -5357,8 +5365,12 @@
      (pub fn f80_cmp [a u128 b u128] -> i32
        (if (BOR (== (f80_cl a) 2) (== (f80_cl b) 2)) (return 2))
        (let mask (- (<< (:lit 1 u128) 79) 1))
-       (let xm (& a mask))
-       (let ym (& b mask))
+       ;; item 481's second fix round (finding 3): a pseudo-denormal (a biased exponent 0, the integer bit set) read with
+       ;; the exponent 1 it means, so it equals the least normal of its value
+       (let (:has (mut xm) u128) (& a mask))
+       (let (:has (mut ym) u128) (& b mask))
+       (if (&& (== (>> xm 64) 0) (== (>> (as xm u64) 63) 1)) (= xm (BOR xm (<< (:lit 1 u128) 64))))
+       (if (&& (== (>> ym 64) 0) (== (>> (as ym u64) 63) 1)) (= ym (BOR ym (<< (:lit 1 u128) 64))))
        (if (&& (== xm 0) (== ym 0)) (return 0))
        (let an (f80_sgn a))
        (if (!= an (f80_sgn b)) (return (if an -1 (else 1))))
@@ -5388,6 +5400,8 @@
        (if (< v 0) (f80_pk true (.wrapping_sub (:lit 0 u128) (as v u128)) 0) (else (f80_pk false (as v u128) 0))))
      (pub fn f80_from_u128 [v u128] -> u128 (f80_pk false v 0))
      (pub fn f80_narrow [x u128 p i32 emax i32 ebits i32] -> u64
+       ;; item 481's second fix round (finding 2): an unsupported encoding a NaN, the default one's (crt's qun)
+       (if (f80_unsup x) (return (f80_narrow (f80_nan) p emax ebits)))
        (let c (f80_cls x))
        (let m (as x u64))
        (let sb (if (f80_sgn x) (<< (:lit 1 u64) (as (- (+ ebits p) 1) u32)) (else (:lit 0 u64))))
@@ -5519,6 +5533,18 @@
                        (fault? "f80-fist-hi") (walk/postwalk #(if (= % '(>= v lim)) '(>= v (<< lim 1)) %) f80-items)
                        (fault? "f80-fist-lo") (walk/postwalk #(if (= % '(> v lim)) '(> v (<< lim 1)) %) f80-items)
                        (fault? "f80-unsup-off") (walk/postwalk #(if (= % '(f80_unsup x)) 'false %) f80-items)
+                       ;; the second fix round: f80-narrow-num, an unsupported encoding narrowed as a number (finding 2);
+                       ;; f80-cmp-pden, a pseudo-denormal compared by its bits (finding 3); f80-prop-small, of two NaNs the
+                       ;; smaller significand; f80-prop-quiet, a signaling NaN not quieted; f80-prop-pseudo, no pseudo-NaN test
+                       (fault? "f80-narrow-num")
+                       (walk/postwalk #(if (= % '(if (f80_unsup x) (return (f80_narrow (f80_nan) p emax ebits)))) '(if false (return 0)) %) f80-items)
+                       (fault? "f80-cmp-pden")
+                       (walk/postwalk #(if (and (seq? %) (= 'if (first %)) (seq? (second %)) (= '&& (first (second %)))
+                                                (= '(== (>> xm 64) 0) (second (second %)))) '(if false (= xm xm)) %) f80-items)
+                       (fault? "f80-prop-small") (walk/postwalk #(if (= % (bor-form '(BOR (> bm am) (&& (== bm am) (! (f80_sgn b)))))) (bor-form '(BOR (< bm am) (&& (== bm am) (! (f80_sgn b))))) %) f80-items)
+                       (fault? "f80-prop-quiet") (walk/postwalk #(if (= % (bor-form '(BOR w (:lit 4611686018427387904 u128)))) 'w %) f80-items)
+                       (fault? "f80-prop-pseudo")
+                       (walk/postwalk #(if (= % (bor-form '(BOR (&& an (== (>> (as a u64) 63) 0)) (&& bn (== (>> (as b u64) 63) 0))))) 'false %) f80-items)
                        :else f80-items))
                ;; an object aligned over its type (over-align): AlignN
                (mapcat (fn [h] (when-let [[_ n] (re-matches #"Align(\d+)" h)]
