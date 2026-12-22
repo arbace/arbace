@@ -1019,3 +1019,14 @@ non-author review found no right run that would now fail, and four more holes of
 
 mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
 program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.
+
+## 2026-12-22 17:09 UTC: dh-line-1222 lands: the definition hashes DH1 to DH4, all reuse off
+
+By the user's ruling of 16:01 UTC (the line merges now with every reuse off, its proofs right after the core plan's engineering). dh-line-1222 (2c673eab2; doc/DEFINITION-HASH-SURVEY.md, doc/go/BUILD.md) holds four slices: DH1, c2j's lines relative to each unit, so that an edit above a definition does not change its text; DH2, c2j's store of
+translated units (arbace/c2j/units.ae); DH3's joints with j2g's store, which is on main since this afternoon; DH4, a first build that may take both from the last one. Reviewed by non-authors: DH1 and DH4 on 12-20, DH2 and DH3 today, each with its fix round.
+
+What is off: ARBACE_FIRST_BUILD is `off` by default and neither store gets a directory, so none is opened; no script, step or Makefile sets them. What is on from now, and unproven as compiled Go: the relative lines, and temporaries numbered per unit instead of per namespace. In a sample of 7 namespaces with their closures 22 of 88 sources have the same bytes as
+before and 66 differ in those numbers alone; the Go program and its executable change with them. Emission takes 9 to 10% longer. gate_key and every step that reads c2j move.
+
+Alternatives: to wait for the proofs (the ruling of 12-20, replaced today), which would hold clj-build-1222 and the builds from the core behind about ten hours of builds. Checks here: the author's (units-test, line-shift-test, first-build-test, the host compile check over the five namespaces, the core's judge of Clojure's namespaces in 269 s) and
+on the merged tree the three small gate tests. Owed, in this order: the gate's build with everything off, the fixpoint, the essential gate, line-shift-test on the new executable, the whole tree before and after; then the stores cold and warm. The exact list is in the author's report (the queue, dh-line-1222.md).
