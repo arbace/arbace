@@ -744,3 +744,14 @@ With it, a fault on main cured: fae897110 had moved x87-nan-tie.c into test/c/ru
 The count is 70, the case is in both records and in REAP's list; it and twelve neighbours pass, five of them compiled too. C's cells: one pass more
 each. Owed: judge-test, check and check --aot whole; native-sample; codegen-gen; lower-corpus samples. Left: call results' temporaries and
 va_arg's storage aligned at 16 at most (values right).
+
+## 2026-12-22 12:53 UTC: mc-python-1222 lands
+
+mc-python-1222 (4fe13414e; doc/core/SPEC.md §32.20 to §32.23): Python as the managed dialect's third compiled crop, after Scheme and OCaml. A
+program's own module becomes a Go package of pyi's native functions, run by pyi's machine (`bin/core-kernel managed-compile python`): an error is
+a jump, a tried handler a block, a yield a split over pyi's own frame. 21 of 21 essential programs with CPython's recorded output, 277 of 278
+code objects counted at their first run, 0 fallbacks; 429 ms against 427 for pyi's own AOT and 697 for the evaluator (least of five, a loaded
+host). The non-author review found no wrong value and two MEDIUM (two instructions that left the frame's line stale, in pyi's own AOT too;
+fallbacks not counted), fixed with a mutant each; ten mutants in all, all found. Known and stated: a line event lost when a trace starts inside
+an operator (§32.20). MC-15 to MC-18 are built as recommended, not ruled. Owed: pyi's AOT's records (arbace/python/aot.ae changed); the sample and
+the essential list once at the final head. Haskell follows on mc-haskell-1222.
