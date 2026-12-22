@@ -4668,7 +4668,8 @@ parameter without a shape, or a caller's. The borrow is a second run over the fi
 among them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function
 and a handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code
 between the uses in the function. Two threads on two parts of one object are no race, and no `:borrow` tells of them (above,
-PP5). A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose libc calls
+PP5); c2r takes a function that starts a thread, named in the unit, as the sign and prints no reference there (§15.7.2, with what
+that sign misses). A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose libc calls
 it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
 bit-field's structure or a wide type is the raiser's tier to refuse.
 
@@ -4789,9 +4790,11 @@ which the facts called a member of `*s` until 2b9d52da5), through a union's memb
 **What the printer declines by itself.** An object that is or holds a volatile or `_Atomic` one: a reference lets the compiler read it
 whole when it likes, and a Cell's `get` does. A function under a name the linked libc defines (`:reserved?`, musl's names from its
 index; a unit asked as the whole program without them has no reference). A C shim's function, a `va_list`.
-Every parameter of a program that names `pthread_create`, `thrd_create` or `clone`: two threads may each use its own member of one
-structure through a reference to the whole, which C allows and Rust's rule for `&mut` does not, though no value changes. A unit that is
-not the whole program may be run by threads it does not show: that is not seen.
+Every parameter, whatever its shape, of a unit that names a function which starts a thread (PP5, §15.7.1): `pthread_create`,
+`thrd_create`, `clone`, `syscall`, and `timer_create`, `mq_notify`, `aio_read`, `aio_write`, `aio_fsync` and `lio_listio`, whose
+notice may come in a thread. Two threads may each use its own member of one structure through a reference to the whole, which C allows
+and Rust's rule for `&mut` does not, though no value changes. *Limits*: a unit that is not the whole program may be run by threads it
+does not show, and a thread started in assembler or by a library other than musl has no sign here. Neither is seen.
 
 **Where C has no answer.** An index past the object, or below it, stops the program (Rust's panic, here SIGABRT) where the raw
 pointer read or wrote a neighbour; a null read through stops at `unwrap`. A program whose C is defined must not stop: that rests on
