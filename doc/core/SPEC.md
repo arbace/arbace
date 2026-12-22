@@ -20383,6 +20383,11 @@ main host.
 - Left as they are, both sides equal: the review's p4 (a generator held by a local closed when its frame ends) and p7 (one
   made by another function's frame closed at the break), which reference counting closes and pyi's loop-held rule does not
   see.
+- Two found on the way (both before this branch): py.ae's `:init-order` lacked main's `AotNoSelf`, which reading the package
+  back puts after `AotStackCall` (put there); and an uncaught SystemExit's status came from its arguments where CPython's
+  `_Py_HandleSystemExit` (Python/pythonrun.c) reads its `code` attribute: `systemExitStatus` reads it, so a code set after
+  construction is the status (7) and a subclass whose `__init__` skips the base's exits 0 (`TestSystemExitCode`, failing
+  first at 1 and 3; its mutant, the arguments read for a code not an int, failing it again).
 - Results (this host, light runs): python-sample 29 judged, 0 failed (13:12); the own program, the sample, the review's two
   programs and its five earlier ones all equal at status 0 (13:12-13:14; the review's drop program still differs from
   CPython at p4 and p7 alone, its match program is CPython's); the Go tests and `go vet ./py` ok (13:15); python-run-sample
