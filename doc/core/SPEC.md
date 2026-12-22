@@ -15787,7 +15787,8 @@ generic method's own instantiation as a value (`x.m[int]`, go1.27's generic meth
 type inside a generic body (issue72063, its spelling unresolved: `build`), an index into a type parameter of no core type
 (`[]int | [5]int`: `type`), a method expression (`fn-ref`, A4's class), unsafe's Sizeof and Offsetof of a type parameter's
 value (`prim`, A4's class), and the three programs the lowering refuses (`make` or a composite literal of a type parameter's
-type).
+type). §28.11 takes the method expressions, unsafe's builtins, the core types (`make`, literals, ranges, indexes) and
+issue49659b's index; what is left after its run is listed there.
 
 ### 28.10 As built: CR11-G25 (b), the conversions written by the lowering (2026-12-22, branch core-go-generics-1222)
 
@@ -15885,6 +15886,35 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   and line, and one goi built none of has its body compiled by the evaluator at RunProgram, `core NAME LINE unbuilt` (a
   generic one's `uninstantiated`), or the class. Fixture: go_more_sample's `func (p pt) _()`; the mutant (generic
   declarations' trees only) logs it `generic` and fails the sample.
+
+**The run at 14d1994b6** (2026-12-22, this host, under one take of the big-job lock, `ulimit -v` 8 GiB, GOMAXPROCS 4; the
+other slot busy, so both sides' times about twice §28.3's): `bin/core-kernel go-run-sample` 5 programs, 28 controls, 0
+failed, speed ratio 1.32 (175 s); the round trip `bin/core-kernel go --step 5 --from K`, 1,029 programs, 1,021 equal, 0
+failed, 8 refused (not-checked 7, shape 1: gcc61253's select assignment), against the record; the run `bin/core-kernel go
+--run --step 5 --from K`:
+
+| slice | programs | equal | different | timeout | refused | skipped (action, go-command) | wall | peak RSS | speed (sum) |
+|---|---|---|---|---|---|---|---|---|---|
+| `--from 0` | 343 | 212 | 0 | 0 | 2 | 129 (126, 3) | 1,605 s | 1.46 GB | 1.37 |
+| `--from 1` | 343 | 199 | 1 | 0 | 2 | 141 (136, 5) | 1,820 s | 2.31 GB | 1.31 |
+| `--from 2` | 343 | 205 | 0 | 0 | 7 | 131 (127, 4) | 1,665 s | 1.72 GB | 1.35 |
+| all three | 1029 | 616 | 1 | 0 | 11 | 401 (389, 12) | | | |
+
+Against §28.3's rows, program by program: every equal row stays equal (500); 97 generic, 7 fn-ref, 5 prim, 3 type, 2
+shape and 1 range rows are now equal, and finprofiled (§28.3's speed row) equal. Refused, 11: not-checked 6 (goi's checker),
+type 1 (bigmap, a spelling two types share), prim 1 (typeparam/index2, an index of a type parameter of no core type, goi's
+runtime `index`), generic 1 (genmeth2, a generic method's instance as a value), no-log 1 (noinit), absent 1 (issue29504's
+line 20001). **Different, 1: typeparam/nested** (§28.3: refused generic): local types declared in a generic body (F's `type
+Int int`, its `type T[B intish] struct{}`) and type arguments that are main's local types (`F[Int]`, `F[U[int]]`): the
+evaluator's instances give `T[Int]` the identity of `T[int]` (`[int int] != [main.Int int], but main.T[int] ...`) where
+goi's are distinct. A spelling the body's local types and the package's share is not refused there as CR11-G19 (a) refuses
+it elsewhere: the next fix is to refuse (class `type`) a generic body that declares a local type whose spelling another type
+of the program shares, until a spelling carries the declaration's identity. The package variables' initializers: 96 on the
+evaluator in slice 2 (`core var`), and left to goi, logged, 21 in 5 programs, 48 in 9 and 24 in 9 by slice, nearly all
+`absent`: a `var ( ... )` group's operation is at the group's line and goi's trees at each spec's (const4, convert4,
+zerodivide), which the line match misses; a few `shape` (a call of two values in a group's spec), `type`, `lit-key`. The
+match is by line alone: a program of two files whose variables share a line in both is matched by the first's line (no
+row so far differs); matching by file, line and name, and a group's specs by name, is the next step.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
