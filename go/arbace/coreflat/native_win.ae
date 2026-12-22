@@ -1,0 +1,69 @@
+;; coreflat: the native code's windows on mapped memory (doc/core/BACKEND-PILOT.md §26, CR12-P56). The templates test an address
+;; against four windows of the context; they read them from it at every access, so Go chooses what a window shows whenever it
+;; has control. The first is the running thread's stack (a new thread's is a mapping); the third is the break's heap until a
+;; step's access falls in another writable slab, then that slab: musl's malloc gives a program's data from mappings, and only
+;; its own tables from the break. Two slabs used in turn (a copy) would lose the window to each other at every access: the
+;; second one is lent the static data's window, given back at the first step on static data and then not lent again for a
+;; number of misses that doubles each time, so a loop that uses the statics too keeps their window. A slab is found again by
+;; its address after every call's step, the only steps that map, unmap or move memory.
+(in-ns 'go.arbace.coreflat) (go/file "native_win.go" :doc "coreflat: the native code's windows on mapped memory (doc/core/BACKEND-PILOT.md §26).\n" :imports [
+    [ci "arbace/ci"]
+    [crt "arbace/crt"]])
+
+(go/const ^{:tag int :val 0 :doc "MapsOn: the windows follow the running thread's stack and the slab the last stepped access was in.\n"} MapsOn 0)
+(go/const ^{:tag int :val 1 :doc "MapsOff: the main thread's stack and the break's heap alone, as before.\n"} MapsOff 1)
+(go/const ^{:tag int :val 2 :doc "MapsStale: a mutant, the slab kept after a call unmapped it.\n"} MapsStale 2)
+
+(go/var ^{:tag int :doc "NativeMaps is the mode; tools/flatrun --native-maps on|off|stale sets it (stale: llvm-maps's control, its run must be\nrejected; off: a path's control, the run the same with more steps).\n"} NativeMaps)
+
+(go/var ^{:tag (* crt/Slab) :doc "hotSlab is the slab the third window shows, nil for the break's heap; lentSlab the slab the second window is lent to, nil\nfor the static data; lostSlab the slab the third window showed before. One of ci's threads runs at a time.\n"} hotSlab)
+(go/var ^{:tag (* crt/Slab)} lentSlab)
+(go/var ^{:tag (* crt/Slab)} lostSlab)
+(go/var ^{:tag int :doc "lendPin is the misses the static data keeps its window for, lendBack what it is set to at the next return of the window.\n"} lendPin)
+(go/var ^{:tag int} lendBack 64)
+
+(go/func stillThere "stillThere is the slab s when the memory still holds it at its address, else nil (MapsStale: s).\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* crt/Slab)} s]
+  (when (or (== s nil) (== NativeMaps MapsStale) (== (.Slab m (.-Base s)) s))
+    (return s))
+  (return nil))
+
+(go/func mapWindows "mapWindows sets the three windows on writable memory: the stack of the thread t, the static data or the slab its window\nis lent to, the break's heap or the slab last stepped on, each slab found again.\n" [^{:tag (slice uint64)} env ^{:tag (* ci/Thread)} t]
+  (let [m (.-M (.-P t))
+        stack (.-Stack m)
+        data (.Slab m crt/Data)
+        heap (.Slab m crt/Heap)]
+    (when (!= NativeMaps MapsOff)
+      (when [s (.Slab m (.-SP t))] (!= s nil)
+        (set! stack s))
+      (set! hotSlab (stillThere m hotSlab))
+      (set! lentSlab (stillThere m lentSlab))
+      (when (!= hotSlab nil)
+        (set! heap hotSlab))
+      (when (!= lentSlab nil)
+        (set! data lentSlab)))
+    (window env 0 stack true)
+    (window env 1 data true)
+    (window env 2 heap true)))
+
+(go/func follow "follow points a window at the slab s of a step's access, when no window shows it and it can be written.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* crt/Slab)} s]
+  (when (or (== NativeMaps MapsOff) (== s nil) (.-RO s) (< (len (.-B s)) 8)
+            (== (.-Base s) (aget env 3)) (== (.-Base s) (aget env 6)) (== (.-Base s) (aget env 9)))
+    (return))
+  (when (and (!= lentSlab nil) (== s (.Slab m crt/Data)))
+    (set! lentSlab nil)
+    (when (< lendBack (<< 1 20))
+      (set! lendBack * 2))
+    (set! lendPin lendBack)
+    (window env 1 s true)
+    (return))
+  (when (and (== s lostSlab) (== lendPin 0))
+    (set! lentSlab s)
+    (window env 1 s true)
+    (return))
+  (when (> lendPin 0)
+    (dec! lendPin))
+  (set! lostSlab hotSlab)
+  (when (== lostSlab nil)
+    (set! lostSlab (.Slab m crt/Heap)))
+  (set! hotSlab s)
+  (window env 2 s true))
