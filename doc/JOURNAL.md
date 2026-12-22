@@ -671,3 +671,17 @@ c23-constants read the host's headers and failed; run again with bin/ci's own se
 anon-statics-reproducible, whose list this landing updates (the folded product has one temporary, not seven): 124 assertions, 0 failed.
 The other tests passed under the host's headers, which is weaker; the whole judge-test runs once more in the gate after the core plan.
 Owed: `bin/cppi check --corpus samples`, then `--judge --record` (the record unchanged), and C's records at the final head.
+
+## 2026-12-22 11:53 UTC: cr12-merge-1222 lands, CR12's native path as one line
+
+cr12-merge-1222 (e64eb4a51; doc/core/BACKEND-PILOT.md §15 to §28): the flat core emitted as the host's own code. In one line now: the
+entry from compiled code and the store of emitted functions, static linux/amd64 executables Arbace makes alone (`native-exe`), x87 and long
+double by gcc 15.2's bytes with their flags, the units of LLVM IR, C++ and Rust run natively, and the emission made fast (P75, P76).
+Off by default: nothing emits native code unless asked. The non-author review (reports/review-cr12-merge-1222.md): ready; nothing
+memory-unsafe found, no native result different from the evaluator's over 25,600 lines of long double conversions and 1,500 rounds of
+mapping, unmapping and calls. It found three faults for a slice of their own (c-byval-1222): FE_INEXACT missing for a long double of 2^128
+or more to __int128 (low); on main before this, a struct aligned above 16 and passed by value read from the wrong place (medium);
+`__builtin_isunordered` on long doubles raising flags (low). cr12-exe-1222's own review findings (the vDSO, the arena) are being fixed on
+cr12-exe2-1222. The merge with main: bin/core-kernel's verbs; core-kernel-help-test ok; passes-sample's first 39 rows ok, then my
+time limit. CR12-P55, P57 to P73, P75 and P76 are built as recommended, not ruled. Owed: the list in reports/cr12-merge-1222.md (native-sample
+whole on both hosts, llvm-native, the corpora, go-build with c2j and j2g's run, ci-run's records).
