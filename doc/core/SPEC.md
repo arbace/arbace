@@ -3265,11 +3265,11 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
   (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
   answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
-  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions for the user (built on the recommendation, not ruled):** (a) the check is THIR-level, beside the
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
   unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
   (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
   mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
-  E0617's); one like `unsafety` and `types` when c2r first prints such a program.
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
 - **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
   (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
   queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
