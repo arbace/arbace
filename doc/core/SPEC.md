@@ -24289,3 +24289,165 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+## 39. A store of units for the backends (unit-stores-1222)
+
+CR2b and §16.8 keep a unit's flat form; until now a change of one C function lowered one unit again and then compiled, printed and
+emitted the whole program. This section gives the stages after the lowering one store: a unit's result by a key of everything the
+stage read for it. A stale answer is the worst fault it can have, so a stage whose reads are not all named in its key has none.
+
+It is off unless ARBACE_UNIT_STORE names a directory (0 is off too); without it every stage runs as before.
+
+### 39.1 The interface (arbace.kernel.store)
+
+`(through ST NAME PARTS EMIT)` gives the unit's value: the store's when it has an entry by the key, else EMIT's, then kept. The key is
+the SHA-256 of the stage's name, of the code and the switches (§39.2) and of each part, a label and the digest of its text. The text
+(`text`) is injective: every string by its length, every number by its type, metadata with it; a unit's (`unit-text`) leaves out
+operations' :loc, :id and :from for a stage that reads none.
+
+- **An entry** (DIR/STAGE/KK/KEY) is a line with the SHA-256 of the rest, a line for each part (its label and digest), and the value
+  as the reader gives it back. It is written beside its place and moved there in one step. A file that is not that is counted as
+  broken, made again and written again.
+- **One value, made or kept.** A value just made is given as the reader would give it back (`bare`: a reader's places left out, an
+  Integer or a BigInteger the number the reader gives). A value the reader does not give back is never kept, and counted.
+- **Why.** ARBACE_UNIT_STORE_WHY=1 names, for each unit made, the parts that moved since its last entry; for the code and the switches,
+  which source or which variable; for a stage that asks (§39.3), which question's answer.
+- **The proof of a key.** ARBACE_UNIT_STORE_CHECK=1 makes every kept unit again, and stops the run at the first that differs, its entry
+  removed.
+
+### 39.2 The code and the switches
+
+The key holds every namespace loaded (not a list of the stage's: a list is what goes stale), the executable, the data files, every
+dynamic var of the stage's namespaces but those its parts hold, and every variable of the environment with one of the tools'
+prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`).
+
+A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
+`bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no
+store, and it is said. When a source moves, or a namespace is loaded after the store was opened, nothing more is written.
+
+### 39.3 A stage that reads facts of other units (arbace.kernel.asked)
+
+cgo and c2r read a map of the program's facts as they go: callees' types, records' layouts, names taken, statics' indices. What a
+function reads depends on what it holds, so it is not listed but asked: the stage gets the map behind one that writes down each
+question ([KEY :get X], [KEY :has X], or [KEY :all] for a whole reading) and the digest of its answer. The entry holds them, and is
+taken only when the present program answers every one the same. One key may have four entries (`max-answers`), so that going back and
+forth between two states keeps both. A question the recorder does not know is asked whole; it is never missed.
+
+A table that the functions fill in turn (c2r's struct names, strings, statics by first read) is given as a copy. What the function read of
+it is asked as it stood before; what it wrote is kept and made again on the program's table, for a kept function and a made one alike.
+
+### 39.4 flatc, and a declaration's text (arbace.kernel.flatstore, arbace.kernel.goprint)
+
+Of other units flatc reads two facts, whether a static is thread-local and whether a function has code; they are in the key. It also
+writes the functions', the statics' and the wide constants' indices without looking into them. So a command is compiled with a mark for each
+index and its Go text kept with the marks, filled in at the link: a string more in one function moves no other's entry.
+
+"Without looking into them" is not trusted. A command made is compiled by its real indices too, and that text is what the cold run gives;
+the marked one is kept only when, filled in, it is the same. The first form of this rule asked that every mark be found in the text, and
+gave a wrong program: frame-sample.core's function pointer is computed from the function's index ((0x40000 + n) * 16), and the
+same command calls the function, so the mark was found and the computed number passed. Such a command, one whose text gofmt pads (as
+wide as what stands beside it) and one holding the marks' digits are kept by their exact indices.
+`goprint` keeps the Go text of a declaration whose text is its own whatever stands beside it.
+
+### 39.5 native.ae
+
+It had a store already (CR12-P76, BACKEND-PILOT.md §28.4), so the stage is that store over this interface: the same key, variable
+(ARBACE_NATIVE_STORE, or ARBACE_UNIT_STORE), messages and rows. It gains the stamp, which it lacked (its key read the sources after they were loaded:
+H1's fault), and the reasons. The allocator's mode is in the key as a dynamic var, the ISA as the stage's name.
+
+### 39.6 cgo (arbace.kernel.cgostore)
+
+The unit is a function's raising (raise-fn), which translate-program runs several times to its fixpoint. Its values, operations, objects and lines are
+numbered through the program, so a local more in the first function moves all the later ones; the function is therefore raised in
+numbers of its own, from a base above any program's. As in §39.4 a function made is raised by the program's numbers too, which is what the
+cold run gives; the other is kept only when it is the same and names no number, else the function is kept as it stands. plain-fn read every static's declaration for
+its name alone; it reads the names now (:gvar-names), so a static's type is asked only by the functions that use it.
+
+### 39.7 c2r
+
+As cgo's, at translate-fn. A function is translated as it stands, by the program's numbers, when a fact names one of its numbers: a block-scope static,
+an outlined asm statement, an asm immediate, a nested function; and when the two translations differ (a refusal's text names an operation).
+A record's change makes every function again, since nbit-check! reads every record: a list of the records with a wide bit-field would do. The driver's second run, which judges that c2r is
+deterministic (DET), never takes the store: with one, that row compares the store with a translation.
+
+### 39.8 The judge (`bin/core-kernel unit-stores [STAGE ...]`)
+
+test/core/unit_stores.ae and bin/lib/core/unit-stores: each stage over three programs, cold = warm = the store off byte for byte; one
+function edited, a callee's type, a record's member and a static's type changed, each with the units made again named and the text the storeless
+one. The controls: a part of the key left out (stale, and refused by the check), entries torn three ways, a namespace written
+otherwise, a variable of the environment, c2r's *wrap*, a source written after the stamp, no stamp. The mutants: marks and own numbers
+kept without the comparison (frame-sample.core and cgo-inits.c, each then another text). No program at hand makes cgo's own numbers
+differ, so cgo's comparison, the same code as c2r's, has no mutant of its own.
+
+### 39.9 Measured
+
+`bin/core-kernel unit-stores`, amd64, the stage alone in one warm process, the host at a load of about 30, so the times are of one run each and
+rough. "Edit" is one function's body changed: the storeless time, then the store's. Every text was the storeless one.
+
+| stage, program | units | storeless ms | cold ms | warm ms | edit ms | made again |
+|---|---|---|---|---|---|---|
+| flatc c-sample | 8 | 158 | 349 | 178 | 160, 222 | 1 |
+| flatc native-entry (a frame) | 25 | 404 | 368 | 151 | 439, 201 | 1 |
+| flatc native-sample | 59 | 2105 | 1411 | 360 | | |
+| flatc frame-sample | 25 | 571 | 524 | 152 | | |
+| native c-sample | 4 | 110 | 332 | 128 | 110, 156 | 1 |
+| native native-entry (a callee's frame) | 23 | 262 | 336 | 152 | 150, 295 | 2, the function and its caller |
+| native native-sample | 56 | 1542 | 1397 | 312 | | |
+| cgo unit-stores.c | 12 | 6622 | 6542 | 3814 | 4424, 3822 | 1 |
+| cgo c-sample | 4 | 5278 | 5730 | 3196 | 5352, 4032 | 1 |
+| cgo pass-sample | 15 | 7895 | 10741 | 5622 | 10538, 6013 | 1 |
+| c2r unit-stores.c | 12 | 578 | 1027 | 912 | 465, 600 | 2, one of them for its numbers |
+| c2r c-sample | 4 | 537 | 929 | 724 | 897, 814 | 1 |
+| c2r pass-sample | 16 | 2583 | 4295 | 2669 | 3902, 2806 | 2, one of them for its numbers |
+
+(native c-sample's storeless is the edited program's: the first run of the process, 6.2 s, loads the ISA's tables.)
+
+- **flatc and native gain with the program's size**: over 23 to 59 units a warm run is 1.7 to 6 times faster. At 4 to 8 units reading
+  the entries costs what the stage does. An edit of flatc's 25 took half the storeless time, one of native's 23 twice it.
+- **cgo gains 29 to 42% warm, 14 to 43% at an edit**: what is kept, the raising and the printing, is that much of it. The rest is §39.10's.
+- **c2r gains nothing at these sizes**: its functions are a sixth of its time, and asking costs what translating them does.
+- A callee's type makes again the callee and its callers; a record's member, in cgo the one function that reads its layout, in c2r
+  every function; a static's type, the functions that use it (in c2r also the first translated, which reads every object).
+
+### 39.10 What is still made for the whole program: the next slice's plan
+
+Measured in one process with every function that translate-program calls timed once (nested calls in their caller's time), the store
+off, at a loaded host; cgo-ops-arith.c (31 functions) and pass-sample.c (16). CR6's ruling asks a summary a unit for these.
+
+| analysis | cgo-ops-arith | pass-sample | a unit's summary would hold |
+|---|---|---|---|
+| cgo, all | 20.7 s | 8.2 s | |
+| raise-fn (kept by this store) | 6.3 s | 4.1 s | |
+| uses-sym? (which helpers and struct functions the Go names) | 5.8 s | 1.8 s | the set of symbols its declarations name; nine walks of the package become unions |
+| cf2g/translate (the machine functions, all of them, the plain ones' then dropped) | 2.0 s | 0.35 s | its flat unit's text: §39.4's entry, only for the functions left to the machine |
+| census | 1.5 s | 0.6 s | its rung, causes and local facts; callees' by name |
+| wide-decls | 1.4 s | 0.3 s | its wide constants, which the entry already has |
+| raise (cstruct) | 0.6 s | 0.2 s | §11.13's structured unit by name |
+| link-traced, read-program (musl) | 0.9 s | 0.2 s | what it needs of the library, and the library's own closure by function |
+| fn-frames, gvar-candidates, static-refs, asm-volatile-ops | 1.0 s | 0.5 s | its frame; the statics it names, and how (address taken, read, written) |
+| c2r, all | 5.2 s | 2.8 s | |
+| translate-fn (kept by this store) | 0.8 s | 0.4 s | |
+| census | 1.1 s | 0.5 s | as cgo's, one entry for both |
+| all-ops, units-of, walk | 1.3 s | 0.7 s | nothing: walks repeated by several analyses, one walk's index |
+| nested-frames, escapes, alloca-only?, barrier-asms? | 0.6 s | 0.3 s | its nested functions' captures; whether a local's address leaves |
+| reachable, fn-refs, own-abort? | 0.5 s | 0.3 s | the functions and objects it names |
+| static-muts, va-names | 0.2 s | 0.05 s | the statics it writes; its va_lists |
+
+A program that calls printf has more of musl to link and print: this section's own fixture took 28.7 s with one printf and 6.0 s
+without (two runs, the host loaded). The parts of that were not timed. The largest above is no analysis but a repeated walk (uses-sym?), which one set of names would end without any store.
+
+### 39.11 Decisions (none ruled by the user)
+
+- **CR6-S1, facts by asking.** (a) a list of what a stage reads; (b) the whole program's facts in the key; (c) questions recorded and asked
+  again. Built (c): (a) goes stale at the next change of the stage, (b) makes everything again at any change.
+- **CR6-S2, a program's numbers.** (a) exact numbers in the key; (b) marks or own numbers, trusted by a rule on the text; (c) the same, kept only
+  when equal to the real result. Built (c): (b) gave a wrong program (§39.4), and (a) makes every later function again at a new local. Its
+  price is a second making, only of the units made.
+- **CR6-S3, the code in the key.** (a) the stage's namespaces; (b) every namespace loaded. Built (b), with the start's stamp: a change
+  anywhere in the tools empties the store, never the other way round.
+- **CR6-S4, where it lives and how large.** Off by default, a directory named by the caller, no bound. Recommended when a default is ruled:
+  `.tmp/core-kernel/unit-store`, trimmed as c2j's units are (the layout, two levels, fits that trim; not run on it here).
+- **CR6-S5, the environment.** The tools' prefixes but a named few, against a list of the variables a stage reads. Built the first; a variable of
+  another prefix that a stage came to read would not be seen.
+- **CR6-S6, c2r's store.** It is right, and at these sizes it saves nothing (§39.9). Recommended: keep it for the kernel's translation units,
+  where it is not measured, and leave it out of any default until §39.10's analyses have theirs.
