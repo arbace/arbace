@@ -157,6 +157,15 @@
 #   bin/pyi aot FILE.py [ARGS...]  PY8: FILE compiled by pyi's AOT (arbace.python.aot: the IR to Go forms over go/arbace/py, its
 #                                  module-level imports compiled ahead; printed by repr/go, built by TamaGo's go in
 #                                  .tmp/repr-python/pyi/aot/mod) and run; source compiled at run time by the host's compiler
+#   bin/pyi fma-check              queue 675 (674-Q2 (a)): no floating-point multiply and add of pyi's runtime fused, so that its
+#                                  floats are CPython's (x86_64 gcc, -std=c11: never contracted) on every host, as bin/si fma-check
+#                                  and hsi's libm-check: tools/fmacheck over go/arbace/py and go/arbace/pyctypes as printed (every
+#                                  product a conversion of itself), its negative control (_Py_c_prod's a*c unconverted must be
+#                                  found), test/python/fma/fma-bits.py compiled by the AOT with the FMA instructions of its py,
+#                                  pyctypes and libm functions listed (none but an explicit math.FMA: math.fma, dl_mul), and its
+#                                  output (full precision) equal to its record, test/python/records/outcomes/fma/fma-bits.py.out
+#                                  (REPR_PYTHON_ORACLE=record: CPython's run recorded), as is the output derived without CPython
+#                                  by test/python/fma/fma-bits-derive.go.txt
 #   bin/pyi check --aot [--record] [--no-pyi] [--only ID]... [--only-list FILE]
 #                                  PY8: the synthetic corpus and the samples compiled and run, judged against CPython's
 #                                  references (ref-cpython314.edn), the same executable on the loop (PYI_AOT_LOOP) and pyi's run
@@ -1642,6 +1651,68 @@ cmd_aot() {
   [ -f "$AOT/bin/$pkg.refused" ] && die "aot: refused: $(cat "$AOT/bin/$pkg.refused")"
   aot_run "$AOT/bin/$pkg" "$argv0" "$@"
 }
+
+# fma_check: bin/pyi fma-check (queue 675, 674-Q2 (a); bin/si fma-check's and hsi's libm_fma_check's way): the AOT module (the
+# runtime printed from the tree), tools/fmacheck over its py and pyctypes (the files go list takes for linux: builtins_os_other.go
+# is !linux), a control, then the fixture compiled: its FMA instructions in py, pyctypes and libm (on arm64 gc fuses an unconverted
+# product; on amd64 at GOAMD64=v1 it never does, so there the count holds trivially) and its output against its record
+fma_check() {
+  local go=${ARBACE_GOROOT:-/root/tamago-go} d=$WORK/fma m=$AOT/mod p f e n
+  local fx=$root/test/python/fma/fma-bits.py
+  aot_module >&2
+  rm -rf "$d"; mkdir -p "$d/mod" "$d/control" "$d/derive" "$d/run"
+  (cd "$root/tools/fmacheck" && GOROOT=$go GOCACHE="$(aot_shared)/gocache" CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off \
+     "$go/bin/go" build -o "$d/fmacheck" .) || die "fma-check: building tools/fmacheck"
+  # the module's other packages linked (fmacheck's importer reads them from source), py's and pyctypes's linux files copied
+  for e in "$m"/*; do case ${e##*/} in py|pyctypes) ;; *) ln -s "$e" "$d/mod/"; ln -s "$e" "$d/control/" ;; esac; done
+  for p in py pyctypes; do
+    mkdir -p "$d/mod/$p"
+    for f in $(cd "$m" && GOROOT=$go GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off "$go/bin/go" list -f '{{join .GoFiles " "}}' "./$p/"); do
+      cp "$m/$p/$f" "$d/mod/$p/"
+    done
+  done
+  (cd "$d/mod" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./py && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./pyctypes) \
+    || die "fma-check: a product of pyi's runtime may fuse (tools/fmacheck -w)"
+  # the control: _Py_c_prod's float64(a*c) as a*c (674: (A+Aj)*(A+Aj)'s real part -5.551115123125783e-17 on arm64) must be found
+  cp -r "$d/mod/py" "$d/mod/pyctypes" "$d/control/"
+  sed -i 's/ac, bd, ad, bc := float64(a\*c), /ac, bd, ad, bc := a*c, /' "$d/control/pyctypes/capi_tail.go"
+  cmp -s "$d/control/pyctypes/capi_tail.go" "$d/mod/pyctypes/capi_tail.go" && die "fma-check: the control's change was not made (capi_tail.go)"
+  if (cd "$d/control" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./pyctypes > "$d/control.log" 2>&1); then
+    die "fma-check: the control passed: fmacheck did not find _Py_c_prod's unconverted product"; fi
+  grep -q 'capi_tail.go:.*a\*c$' "$d/control.log" || die "fma-check: the control failed otherwise ($d/control.log)"
+  echo "fma-check: the control (_Py_c_prod's product unconverted) found by fmacheck, as it must"
+  # the fixture compiled by the AOT, its FMA instructions (objdump's FILE:LINE) allowed only where the line calls math.FMA
+  local exe=$AOT/bin/p_fma_bits
+  aot_compile p_fma_bits "$fx" "$exe"
+  [ ! -f "$exe.refused" ] || die "fma-check: the fixture's AOT refused: $(cat "$exe.refused")"
+  "$go/bin/go" tool objdump -s '^arbace/(py|pyctypes|libm)\.' "$exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' | sort | uniq -c > "$d/fma.txt" || true
+  local bad=0 allowed="" file line src
+  while read -r n e; do
+    file=${e%:*}; line=${e##*:}
+    src=""; for p in py pyctypes libm; do if [ -z "$src" ] && [ -f "$m/$p/$file" ]; then src=$(sed -n "${line}p" "$m/$p/$file"); fi; done
+    if [[ $src == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
+  done < "$d/fma.txt"
+  [ $bad = 0 ] || die "fma-check: fused multiply-adds in $exe's py, pyctypes and libm functions ($d/fma.txt)"
+  echo "fma-check: tools/fmacheck finds every product of go/arbace/py and go/arbace/pyctypes converted; the fixture's executable has no FMA instruction in their functions but math.FMA's:${allowed:- none}"
+  # its output: the record's (CPython's on x86_64, or derived until the oracle tier records it), and the derivation's
+  local want got rc=0
+  want=$(pyrec_outcome fma/fma-bits.py "$(pyrec_key "$fx")" fma_cpython "$fx") || die "fma-check: no record of the fixture's output"
+  printf 'module arbace\n\ngo 1.27\n' > "$d/derive/go.mod"; ln -s "$m/libm" "$d/derive/libm"
+  cp "$root/test/python/fma/fma-bits-derive.go.txt" "$d/derive/main.go"
+  (cd "$d/derive" && GOROOT=$go GOCACHE="$(aot_shared)/gocache" CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off GOPROXY=off \
+     "$go/bin/go" run .) > "$d/derived.out" || die "fma-check: the derivation did not run"
+  printf '%s\n' "$want" | cmp -s - "$d/derived.out" || { diff <(printf '%s\n' "$want") "$d/derived.out" | head -10 >&2
+    die "fma-check: test/python/fma/fma-bits-derive.go.txt's output differs from the record"; }
+  got=$(cd "$d/run" && HOME="$d/run" TMPDIR="$d/run" aot_run "$exe" "$fx") || rc=$?
+  [ $rc = 0 ] || die "fma-check: the fixture compiled exited $rc"
+  if [ "$got" != "$want" ]; then
+    diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -20 >&2
+    die "fma-check: the fixture compiled differs from its record in $(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | grep -c '^>') lines"
+  fi
+  echo "fma-check: test/python/fma/fma-bits.py compiled prints its record, $(printf '%s\n' "$want" | wc -l) lines, as the derivation does"
+}
+# fma_cpython FILE: the oracle's run of the fixture (pyrec_outcome's live and record modes)
+fma_cpython() { local t; t=$(mktemp -d "$WORK/fma-cpython.XXXXXX"); (cd "$t" && HOME="$t" TMPDIR="$t" python3 -I "$1"); local rc=$?; rm -rf "$t"; return $rc; }
 
 # lib-test-all [--oracle] [--record] [--judge DIR] [--fresh] [--all] [MODULE...] (PY6i): see the header
 cmd_lib_test_all() {
@@ -3191,6 +3262,7 @@ case "${1:-}" in
   lib-test-all) shift; mkdir -p "$WORK"; cmd_lib_test_all "$@" ;;
   runtime) shift; mkdir -p "$WORK"; cmd_runtime "$@" ;;
   aot) shift; mkdir -p "$WORK"; cmd_aot "$@" ;;
+  fma-check) shift; mkdir -p "$WORK"; [ $# = 0 ] || die "usage: bin/pyi fma-check"; fma_check ;;
   aot-compile) shift; mkdir -p "$WORK"; aot_module >&2; aot_compile "$@" ;;
   launcher) shift; mkdir -p "$WORK"; [ $# = 0 ] || die "usage: bin/pyi launcher"; launcher_py ;;
   bench) shift; mkdir -p "$WORK"; cmd_bench "$@" ;;
