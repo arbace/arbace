@@ -280,9 +280,9 @@
                       (swap! *st* assoc-in [v :m] true)))))))
 
 (defn- init!
-  "An assignment X of the whole binding V"
-  [v x]
-  (let [sp (at-span x)]
+  "An assignment X of the whole binding V: its span X's, or (SP) the one given"
+  [v x & [sp]]
+  (let [sp (or sp (at-span x))]
     (swap! *inits* update v (fnil conj []) {:span sp :bb @*bb* :ord (ord!)})
     (when (and @*st* (contains? @*st* v))
       (swap! *st* update v (fn [s] {:u false :m false :i (conj (:i s) sp)})))))
@@ -309,11 +309,12 @@
     (ev s)))
 
 (defn- ev-assign-lhs
-  "An assignment's left side, after its right: the whole binding initialized; a projection's or a deref's of a binding that
+  "An assignment's left side, after its right: the whole binding initialized (a type that needs drop: build_drop_and_replace's
+  Drop ends the block first, the init's span the left side's); a projection's or a deref's of a binding that
   may be uninitialized (E0381's partial assignment, or a use of the pointer) left"
   [lhs x]
   (let [p (peel lhs) v (place-root lhs)]
-    (cond (and (= :var-ref (:k p)) (judged? v)) (init! v x)
+    (cond (and (= :var-ref (:k p)) (judged? v)) (if (drops? (:ty p)) (do (bump!) (init! v x (at-span lhs))) (init! v x))
           (judged? v) (do (ev-place-operands lhs) (when (some-> @*st* (get v) :u) (off! v)))
           (place-kind? lhs) (ev-place-operands lhs)
           :else (ev lhs))))
@@ -371,7 +372,8 @@
         :return (do (ev (:value x)) (reset! *st* nil))
         :block (let [b (:block x)]
                  (ev-block b)
-                 (when (:targeted-by-break b)
+                 ;; (a labeled block no break targets ends no block: in_breakable_scope's exit tree none)
+                 (when (and (:targeted-by-break b) (contains? @*breaks* (:region b)))
                    (reset! *st* (join @*st* (get @*breaks* (:region b))))
                    (bump!)))
         :adt (do (doseq [[_ f] (:fields x)] (ev f))
@@ -428,7 +430,13 @@
                      (let [s0 @*st*] (ev-block (:else s)) (reset! *st* s0))))
                  (declare! (:pattern s)))
           nil)))
-    (ev (:expr b))))
+    (ev (:expr b))
+    ;; (the block's end drops its bindings that need drop: a Drop terminator ends the block)
+    (when (some (fn [s] (and (= :let (:k s))
+                             (some #(and (map? %) (= :binding (:k %)) (= :no (:by-ref %)) (drops? (:ty %)))
+                                   (tree-seq coll? seq (:pattern s)))))
+                (:stmts b))
+      (bump!))))
 
 (defn- left-bindings
   "The bindings the check leaves from the start (SPEC §15.5, decisions): assigned inside a loop (the loop's back edge),
@@ -451,11 +459,26 @@
   (let [[fa [al1 ac1 al2 ac2]] (span4 a) [fb [bl1 bc1 bl2 bc2]] (span4 b)]
     (and al1 bl1 (= fa fb) (<= (compare [al1 ac1] [bl1 bc1]) 0) (<= (compare [bl2 bc2] [al2 ac2]) 0))))
 
+(defn- refs-init?
+  "ReferencedStatementsVisitor over X: a block's statement `E;` (StmtKind::Semi) whose expression's span is one of SPANS,
+  found through expressions, arms and blocks' tails, never inside a statement"
+  [x spans]
+  (letfn [(w [x] (cond (map? x) (if (and (= :block (:k x)) (map? (:block x)))
+                                  (let [b (:block x)]
+                                    (or (some (fn [st] (and (= :expr (:k st)) (not (:unit st)) (contains? spans (:span (:expr st)))))
+                                              (:stmts b))
+                                        (w (:expr b))))
+                                  (some w (vals (dissoc x :ty :span :info :upvars :fake-reads))))
+                       (sequential? x) (some w x)
+                       :else false))]
+    (boolean (w x))))
+
 (defn- condition-errors
-  "ConditionVisitor's spans for binding V over THIR: the `if`s and `match`es with an arm assigning V and another not"
+  "ConditionVisitor's spans for binding V over THIR: the `if`s and `match`es with an arm assigning V (refs-init?: an `x = ..;`
+  statement whose span is an init's) and another not"
   [thir v]
-  (let [inits? (fn [x] (boolean (some #(and (map? %) (= :assign (:k %)) (= :var-ref (:k (peel (:lhs %)))) (= v (:id (peel (:lhs %)))))
-                                      (tree-seq coll? seq x))))
+  (let [spans (set (filter placed? (map :span (get @*inits* v))))
+        inits? (fn [x] (refs-init? x spans))
         lo-hi (fn [sp] (second (span4 sp)))]
     (vec (for [y (tree-seq coll? seq thir) :when (map? y)
                sp (case (:k y)
