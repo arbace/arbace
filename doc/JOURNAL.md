@@ -706,3 +706,16 @@ pyi's runtime spelled Go's octal literals 0777 where repr/go now reads 8r777; re
 compared: 42 lines changed, only in that spelling. `bin/pyi runtime print` of the merged tree passed; `bin/pyi runtime read`, the way back,
 did not finish in 40 minutes on stage 0 (pyi's changed runtime is interpreted there) and is owed at the gate's build, with the records of
 §31.8's last paragraph.
+
+## 2026-12-22 12:00 UTC: mc-ocaml-1222 lands: Scheme and OCaml compiled through the core
+
+mc-ocaml-1222 (04fbae573, with mc-scheme-1222; doc/core/SPEC.md §32): the core's managed and control dialects compiled ahead of time to Go
+(arbace.kernel.managedc, its targets managedc.scheme and managedc.ocaml; `bin/core-kernel managed-compile`), where only the evaluator ran
+them. Off by default: a program is compiled when asked. Two non-author reviews: the first's F1 to F5 and the second's (item 485: a slot
+entered before the first of its operands and left by a break, a key that did not cover what the lowering loads, attributes the
+evaluator let pass) are fixed. At the branch: Scheme's 5 fixtures and 13 mutants, OCaml's 4 programs and 8 mutants, ocaml-run-sample's 3
+programs and 14 controls. At the merge: `bound-sample duo` (the program of Scheme and OCaml together), every case held and every control
+refused; the compile check of 45 sources, 0 failed; run-judging-test ok. The key of ocaml's library, written twice on two branches, is one now,
+with this branch's check that a lowering loaded nothing outside it (CR11-O-D-key). MC-10 to MC-14 are built as recommended, not ruled.
+Owed: `scheme --corpus check --run` and `--compiled`, `ocaml --run` (the evaluator now refuses attributes it has no rule for), the gate's
+build. mc-python-1222 and mc-haskell-1222 build on it.
