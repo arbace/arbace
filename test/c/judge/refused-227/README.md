@@ -12,3 +12,14 @@ each by name instead (read, checked, then the builder's refusal of the unit, `ar
 - u227-rsp.c: `register void *sp __asm__ ("rsp");` in a block, "a register variable bound to the stack pointer (rsp)" (gcc reads
   rsp there; ci read an unset local, null). Also `esp`, `sp` and a leading `%`, gcc's names of the same register. The control
   register-rbx.c, a block's register variable bound to rbx, written before it is read, is built (not refused).
+
+After-tag 419 (the user's ruling of 2026-12-22 05:27 UTC: refuse `scalar_storage_order` by name; building it after the tag), the
+same test:
+
+- s227-sso.c: c-items-276-1222's probe (the VM's cr2-review .tmp/c276/p/s227-sso.c, byte for byte), its struct line
+  data/870/silent1.c's line 5 byte for byte: `struct __attribute__ ((scalar_storage_order ("big-endian"))) BE { int i; };` and a
+  read of its first byte. gcc 15.2 returns 0 (silent1.c's answer, main 2026-12-20, the queue's data/main-1220/870/README.md: the
+  int stored big-endian); ci returned 8 without a word. Now "the attribute scalar_storage_order".
+- sso-typedef.c: the attribute after a typedef's declarator, `typedef struct S T __attribute__ ((scalar_storage_order
+  ("big-endian")));` (gcc's handler gives the TYPE_DECL's structure type the order; gcc's answer owed, 0 expected), the same
+  refusal.

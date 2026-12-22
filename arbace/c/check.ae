@@ -695,6 +695,14 @@
   (when-let [^IdentityHashMap rs (cx :results)]
     (when-not (.containsKey rs unsupported-key) (.put rs unsupported-key what))))
 
+(defn- sso-attr!
+  "After-tag 419 (the user's ruling of 2026-12-22): GNU's scalar_storage_order among the attributes `as` (attr-items'), spelled
+  plain, with underscores or as gnu::, refused by name (queue 870's rule): ci lays the structure's scalars out in the target's
+  order, where gcc stores them in the order named (s227-sso.c: ci 8 without a word, gcc 0). Building the order is after the tag."
+  [as]
+  (when (some (fn [[n _ _ ns]] (and (= "scalar_storage_order" n) (contains? #{nil "gnu"} ns))) as)
+    (unsupported! "the attribute scalar_storage_order")))
+
 (def ^:private std-no-arg-attrs #{"maybe_unused" "noreturn" "_Noreturn" "reproducible" "unsequenced" "fallthrough"})
 (def ^:private std-string-attrs #{"deprecated" "nodiscard"})
 
@@ -1584,6 +1592,8 @@
             _ (attr-args! fm)
             _ (when (contains? fm :c/alignas) (exi (:c/alignas fm)))
             as (apply attrs-of fm all-attr-keys)
+            ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
+            _ (sso-attr! as)
             packed (some #(= "packed" (first %)) as)
             ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
             al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
@@ -5074,6 +5084,9 @@
         t (if (= :union (:k t)) (assoc t :typedef-name n) t)]
     (attr-args! m)
     (decl-position-attrs! (assoc m :tag tf) :typedef t)
+    ;; after-tag 419: scalar_storage_order on a typedef of a structure or union gives the typedef's type the order (gcc's
+    ;; handler takes a TYPE_DECL's type); on any other type gcc ignores it with a warning, and so does ci
+    (when (#{:struct :union} (:k (unq t))) (sso-attr! (decl-attr-items m)))
     (when (:c/bad-specs m) (err! (bad-specs-msg (assoc m :c/typedef true))))
     (when (or (= n "_Bool") (and (= n "bool") (c23?))) (err! (str "'" n "' cannot be defined via 'typedef'")))
     (let [prev (.get ^HashMap (:ord (top-scope)) n)]
