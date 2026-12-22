@@ -19,7 +19,10 @@ bin/crops-score --tsv                 one line a crop: the three scores, each ce
 bin/crops-score --input FILE          REAP cell records over the tree's (test/reap/matrix.edn's format, a vector or
                                       {:cells [...]}): the numbers of a crop reported apart, Python's from the Mac VM
 bin/crops-score --judge               the checkout's matrix judged afresh by reap.main's own readers and judging; a
-                                      difference from test/reap/matrix.edn is a problem (exit 1)
+                                      difference from test/reap/matrix.edn is a problem (exit 1); without it, a crop of
+                                      test/crops/crops.edn with :judge-row (C's, after-tag 156, queue 852) still has its
+                                      four cells judged so on every run of the checkout, so that a matrix and score cell a
+                                      merge took once of two identical edits fails here as in bin/reap (840's review, M2)
 bin/crops-score --strict              a fact of independence.edn the tree's gate steps refute is a problem (exit 1)
 bin/crops-score --self-test           the rulings' own tests (fabricated cases, a negative control each; also run by --judge)
 bin/crops-score --self-test-ref       queue 507: on a clean tree --ref HEAD equals the checkout's scores row by row; its

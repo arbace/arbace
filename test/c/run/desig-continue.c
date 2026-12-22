@@ -54,6 +54,7 @@ struct UW { union U u; int z, z2; };
 struct Q2 { int x, y; };
 struct P2 { int a; struct Q2 p; };
 struct K2 { int z; wchar_t L[4]; };
+struct AI2 { int a; struct Q2 in; };
 static struct Q2 mk(void) { struct Q2 q = { 3, 4 }; return q; }
 enum { member_one, member_two };
 
@@ -99,6 +100,10 @@ int main(void) {
   CASE(rw7, union U, [1], L([0].c = 5, [0].s.b = 7), L({ .s = { 0, 7 } }));
   CASE(rw8, struct UW, [1], L([0].u.c = 5, [0].u.s.b = 7), L({ { .s = { 0, 7 } }, 0, 0 }));
   CASE(rw9, union U, [1], L([0].s.a = 1, [0].s.b = 7), L({ .s = { 1, 7 } }));
+  /* returning by position to a subobject written by brace elision writes a part: the implicit level keeps the earlier values
+     (push_init_level's find_init_member; 6.7.9p19): queue 830's review, M2 */
+  CASE(re1, struct AI2, [1], L({ .a = 1, 7, 8, .a = 2, 9 }), L({ 2, { 9, 8 } }));
+  CASE(re2, int, [2][2], L(1, 2, 7, 8, [0] = 0, 9, 5), L({ 0, 9 }, { 5, 8 }));
   /* incomplete arrays: their size from where the elements end */
   { static struct Q t1[] = { [0].x = 1, 5 }; EQ(sizeof t1 / sizeof *t1, 1); EQ(t1[0].y, 5);
     static struct Q t2[] = { [1].y = 1, 2, 3 }; EQ(sizeof t2 / sizeof *t2, 3); EQ(t2[1].z, 2); EQ(t2[2].x, 3);
@@ -171,6 +176,11 @@ int main(void) {
     EQ(memcmp(n[0].I, "a\0\0\0\0", 6), 0); EQ(n[0].J, 2);
     EQ(memcmp(na[0].I, "a\0\0\0\0", 6), 0); EQ(na[0].J, 2); }
 
+  /* an overwritten element is dropped with its side effects (gcc's output_init_element, -Woverride-init-side-effects; C23
+     6.7.11p20 leaves it unspecified): queue 830's review, L2 */
+  { int k = 0, m = 0;
+    int a[] = { [0] = k++, [0] = 5 }; EQ(k, 0); EQ(a[0], 5); EQ(sizeof a / sizeof *a, 1);
+    struct Q2 s[] = { [0] = { m++, 1 }, [0] = { 2 } }; EQ(m, 0); EQ(s[0].x, 2); EQ(s[0].y, 0); }
   printf("desig-continue: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();
