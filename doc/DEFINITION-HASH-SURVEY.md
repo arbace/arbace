@@ -628,3 +628,127 @@ encoder covers c2j's units; DH1 after the tag.
   `.md`); the text of "Build systems à la carte" (the PDF at microsoft.com/en-us/research/uploads/prod/2018/03/build-systems.pdf
   came as an unreadable stream, dl.acm.org/doi/10.1145/3236774 answered 403, the journal pages do not carry the terms): still
   **to verify**, with Bazel's turbine, content-digest keys and early cutoff.
+
+## 13. DH2 as built, and what it teaches (2026-12-22, branch `dh2-1222`)
+
+c2j's units are kept by their keys (arbace.c2j.units; doc/go/BUILD.md, "c2j's units kept by their keys", with its numbers, limits
+and the decisions DH2-D1 to D4, not ruled). Off by default until the whole tree's proof. For the next stage:
+
+- **Holes instead of quieter names.** An entry leaves out what does not matter (ids, constants' numbers, base lines) and is
+  filled from the live unit, so the tree is today's byte for byte and no numbering had to change first (DHS6 (a) wanted an epoch).
+- **The key costs what it asks.** The first version cost three times the emission: it read each class, member and jrt's files
+  anew. Asked once a run, and the texts made in parallel before the emission, it is a small part of it.
+- **An edge is lost silently.** The keys, moved out of the emission, were read where `*link*` was not bound, and every call's
+  interface left them; the cold and warm trees stayed equal, and only the interface edit of the fixture showed it. c2j has one kind of
+  outside fact; j2g calls 58 functions of its model alone. DH3 cannot rest on a list kept by hand.
+
+## 14. DH3's design: j2g per class (2026-12-22; a design, no code)
+
+It starts from doc/go/J2G-CACHE-SURVEY.md, whose J2C4 to J2C10 the user decided on 2026-12-10 (every (a), in that order): the unit is a
+class's `apart` result (J2C5), the key holds the facts its translation read, recorded per class (J2C6), a rotating sixteenth
+of the hits is translated afresh (J2C7), the store is the main checkout's (J2C8). This section says how the facts become data, what
+DH2 changes in that plan, and in what steps to build it. Read at `1f0d9db09`.
+
+### 14.1 What a translation reads
+
+`translate-classes` runs each class alone already: `apart` records its literals, conversions, adapters, cuts and races, and
+`merge-apart!` replays them in class order. A translation (`d/class-forms`, `d/reflected-forms`) reads:
+
+1. **its class**: its declaration, its analysed bodies and state (`a/decl` of itself, 40 places with the next);
+2. **other classes, always by one field**: `:outer`, `:super`, `:members`, whether its analysis failed; never another's bodies but
+   through `m/trivial-init?` and `m/benign-init?`;
+3. **the model**: 58 functions of arbace.j2g.model in 396 places (`code`, `decls`, `vh`, `access`), of three sorts: pure on
+   their arguments (`iface-desc?`, `prim-go`, `static?`: no fact); a fact of a class or a member (`leaf?`, `translated?`, `interface?`,
+   `go-name`, `impl-of`, `vmethods`, `find-method`, `trivial-init?`); a fact of the run (`*w*` read directly in 18 places: jrt's
+   scan, `:vh`, `:alloc?`);
+4. **the environment**: 9 functions of arbace.classes.env (`info`, `assignable?`, `superclass-chain`), `find-sam`, `ctor-real-desc`;
+5. **the reached set** (`*reached*`), of its own members in the code read; **names** (17 functions, pure but for the split's packages);
+   **the edge**, whose questions are recorded today (`edge-asked.edn`).
+
+### 14.2 The facts as data: questions and answers
+
+- **One door.** `(ask KIND ARGS)` answers from the world, and during a class's translation appends `[KIND ARGS DIGEST-OF-ANSWER]`
+  to the class's list, each question once. The kinds are a table, `{kind fn}`: the functions of 2 to 5 that are facts. The
+  accessors keep their names and signatures and go through it; the pure ones do not.
+- **No window beside it.** While a class is translated, `m/*w*`, `env/*compile-set*` and `d/*reached*` are bound to a value that
+  answers nothing: a read of the world that does not go through `ask` fails by name, at once, in every run, hit or not. This is what
+  DH2 lacked. The accessors' own caches (`vmethods-cache`, `trivial-cache`, the subclass index) stay behind the door.
+- **As fine as the code asks.** The answer recorded is `leaf?`'s boolean, not the subclass index; `:super` of a class, not its
+  declaration. A class added elsewhere then moves only those whose answer it changes. A question of a class that is gone answers
+  "none"; it does not throw.
+- **The lookup** is a verifying trace (Shake's; ccache's manifest): under the class's local key, the entries' lists; each question is
+  asked in the new world and its digest compared; the first difference is a miss. The questions' order does not matter: if all
+  answers are equal, the translation would have asked the same ones.
+
+### 14.3 The local key, and what is left out of it
+
+The SHA-256 of the code key (the sources of j2g's closure with arbace.classes and arbace.core, the runtime, the flags `--program`, `--split`)
+and the class's text: its declaration and analysed bodies in one walk, by a `keyed-fields` of the analyser's node kinds, controlled as
+c2j's is (the translation given no other field). Left out as holes, filled from the live class:
+
+| hole | today | why |
+|---|---|---|
+| I | the analysis' temporaries (`arr_100417`), numbered after every earlier class's in the first round; c2j's ids in class names (`fn__1869000009`) | 1,901 of the 2,084 files that differed between two windows differed by such numbers alone |
+| L | the class's literals, `Lit?i_k` | the merge names them |
+| C | a namespace's constants, `const-21` of its holder | numbered by first use over the namespace: a constant added above renames every later one; its type is a question |
+| B | the base line: the class's first line | c2j's tree is assembled on absolute lines (DHS5) |
+
+The class's own name holds an id, so the name is in the text with its hole, not beside it. With the holes the cache needs neither
+J2C4's quieter names nor an epoch of c2j's (DHS6 (a)). J2C4 stays worth its day for what follows j2g: the printer and gc see
+the numbers, and a package whose bytes move is printed and compiled again.
+
+### 14.4 The entry, the store, the merge
+
+- The entry: the questions with their answers' digests, then `apart`'s result as text (forms with their metadata, literals in
+  their order, `ups`, `lambdas`, `cuts`, `races`, `frames`, what it printed). A class whose translation failed is never kept, by name.
+- The store is DH2's: the file layout, the digest, the rename, the bound. What arbace.c2j.units holds of it (`with-holes`, `fill`,
+  `read-entry`, `write-entry`, `parallel`) moves to a namespace both use; the directory is `.tmp/j2g-classes/` (DHS10), with a row of its own.
+- Under one local key a few lists (the shipped and the test world may answer differently): at most four, the last used kept.
+- The merge, the generated files (`j2g_classes.go`, `j2g_dyn.go`, the adapters, the pools) and the checks run whole on kept and new
+  results alike, so what the cache can get wrong is one class's result. The registrations (`out/class-registration`, run by `apart`
+  too) are a second kind of entry of the same class, after the first is proved.
+- Streaming (`J2G_WINDOW`) stays: a window's hits are read as its misses are translated.
+
+### 14.5 What it saves
+
+The load, the analysis and the reach stay whole: 127 s and 41 s of the fourth run's 570 s; the classes' translation, 329 s, is what
+a hit skips, less the entry's reading. **Expected**, not measured: the test build's run hits on nearly every class (7,787 of
+7,794 files equal), the shipped run after a one-namespace edit on all but that edit's classes. The most two runs can save is then twice 329 s, less the
+reading; a commit that changes j2g saves only the second run's, since the code key moved for both alike (38 of 50 sampled
+commits: DH5). Unknown, to be measured before the store is built:
+
+- the questions a class asks and what asking them again costs (48,177 classes; an order of magnitude decides: at 200 questions a
+  class, ten million a run);
+- the entries' size and the cost of reading the forms back (733 MB of printed forms on the host's 16 jobs): if reading is not well under
+  translating, the entry should hold the file's text for the writer (J2C5 (b)) and the forms only for the checks that read them.
+
+### 14.6 The steps, each with its proof
+
+| step | what | proof | size |
+|---|---|---|---|
+| DH3a | the door: `ask`, its table, the world closed during a translation; `J2G_ASKED=FILE` counts the questions a class | the program tree byte for byte; a mutant that reads the world beside the door fails by name; the counts of 14.5 | S |
+| DH3b | the local key and the holes, the entry, the store, for the classes | a slice (`--slice`): cold and warm trees equal; the oracle and the mutants below | M |
+| DH3c | the whole program, by night: cold, warm, the test build's run after the shipped one; then the default on | the trees byte for byte; the times against 14.5 | S |
+| DH3d | the registrations; the files' texts | as DH3b | S |
+
+**The oracle** (DH3b): a fixture of a dozen small classes, and one edit for each kind of the table, that changes that kind's answer
+for a known class and nothing else: a subclass added (`leaf?`), a method overridden below (`vmethods`, `impl-of`), a static initializer made
+non-trivial, a member's descriptor, an outer class, a root added (`reached`), a class turned hand-written. The classes translated again
+are those a reading of the fixture names. **The mutants** come from the table: for each kind, a run whose lookup skips that kind's answers must leave a
+stale class in the fixture. A kind no edit reaches is reported, so the table cannot grow past its proof. Beside them the
+controls of J2C7 (the class's own forms, j2g's sources, a byte of an entry), and its rotating sixteenth in each build.
+
+### 14.7 Decisions (not ruled)
+
+- **DH3-D1 How the facts are known.** (a) Recorded at one door, the world closed beside it; (b) recorded at the accessors (J2C6 (a) as
+  written), a missed one found by the sampled comparison; (c) computed ahead from the class's text, as c2j's link interfaces are.
+  *Recommended: (a)*: it is J2C6 (a) with the missed accessor made an error; (c) would repeat the model's rules in a second place.
+- **DH3-D2 Holes or quiet names first.** (a) Holes now, J2C4 on its own schedule; (b) J2C4 first, as its survey orders. *Recommended:
+  (a)*: no epoch before the cache is proved, and a hole costs nothing when the name is quiet. It departs from the decided order
+  (J2C4, then the cache), so it is the user's to rule.
+- **DH3-D3 The entry holds** (a) the forms; (b) the file's text; (c) both. *Recommended: (a)*, unless DH3a's and DH3b's measurements say
+  reading them costs near what translating does.
+- **DH3-D4 j2g's code in the key.** (a) The whole closure, as DHS9 (a) rules for DH2 and DH3; (b) with DH5's traces: the door of 14.2 can record the
+  translator's definitions as it records the world's facts. *Recommended: (a)*, (b) as DH5.
+- **DH3-D5 When.** (a) DH3a first and alone, for its counts; the store only if they show a run saved of a minute or more;
+  (b) all of it as one slice. *Recommended: (a).*

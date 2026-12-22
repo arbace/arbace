@@ -271,7 +271,7 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   would not cover them. Until DH2's key covers them, the positioned text of a unit's namespace's closure in the key covers (a),
   (b), (d) and (e), and not (c): a link id counts the sites of every source compiled before, in the closure or not, so the key
   needs the run's sources in their order too, or the ids numbered per unit first. DH2's oracle test must include these shapes.
-  This section builds nothing of DH2.
+  This section builds nothing of DH2; the next one's key covers the five.
 - Known limits (listed, not fixed): a top-level quoted, deref, fn-literal or syntax-quoted form (`'(a b)`, `@(...)`, `#(...)`,
   `` `(...) ``) has no reader line of its own and keeps another form's as its base, as a vector, map or set did before L3
   (`coll-unit?` excludes sequences: it changes as stored under a shift; none found at column 1 in `arbace/`); a line added inside
@@ -295,8 +295,72 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   round (a constant that cannot hold metadata skipped at once, elements compared without allocating), two pairs side by side
   on arbace.walk's closure and the fixture: 50.9 s vs 46.7 s and 49.1 s vs 44.6 s, +9% and +10%: the method's walk dominates.
   The build's share is owed.
-- Not yet: constants numbered per pool and ids per source (DHS6): an edit that adds a constant or a fn still moves the later units
-  of its source; j2g's output stays per package, laid out on absolute lines (DH3).
+- Constants numbered per pool and ids per source stay (DHS6): the assembled tree still moves in the later units of a source whose
+  edit adds a constant or a fn; what DH2 stores does not (the next section). j2g's output stays per package, laid out on absolute
+  lines (DH3).
+
+## c2j's units kept by their keys (DH2, 2026-12-22, write-ahead: branch `dh2-1222`, off by default)
+
+What c2j emits for a unit is kept in a store by a key, and a unit whose key did not move is not emitted again: the tree of kept
+and new units is a cold run's, byte for byte (doc/DEFINITION-HASH-SURVEY.md §4 to §6.1, §8; DHS3, DHS4, DHS5, DHS9, DHS10 (a),
+DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; `bin/lib/c2j-units.bash` for the builds.
+
+- **Use.** `ARBACE_C2J_UNITS` unset, empty or 0: no store (the default until the whole tree's proof). 1: the main checkout's
+  `.tmp/c2j-units`, shared by its worktrees (a clean run's clone is a checkout of its own: cold). A path: that directory.
+  `ARBACE_C2J_UNITS_CHECK` emits every kept unit again and fails on a difference; `ARBACE_C2J_UNITS_REPORT=FILE` says of each unit
+  (source, index, name) kept, emitted or never and why, and its key. The run's log says the counts and the times (`aot: units:`).
+- **The key** is the SHA-256 of
+  - the code key: the format, the host's runtime (`:runtime`), the architecture, the sources of the back end's closure
+    (arbace.c2j.main's and arbace.core's, as `compiled-back-end` finds them) and jrt's files (what `jrt-lacks?` reads);
+  - the unit's text (`unit-text`): the analysed tree in one walk of the fields the emission reads, which `keyed-fields` lists by
+    node kind (`ARBACE_C2J_KEYED_FIELDS` leaves the emission no other field: the same tree, or the list lacks one); lines less the
+    unit's base; each constant by its value without its positions and by its identity (an object met before is its number); each
+    class and member with what the emission asks of it (whether the classes being compiled hold it, its access, a run-time class's
+    supertypes); a def's metadata that code makes (it holds a fn) with its positions in full;
+  - each call that may be linked: whether it may, and its link interface, the callee's primitive signature or its worker's mask;
+  - what the units before left it: the names its classes find taken, the fns of its tree whose classes are made. Nothing for nearly
+    every unit, so the keys are made and their entries read in parallel before the emission starts.
+- **Macros** are in the key by their expansion, which the analysed tree is (DHS3 (a)): the users of a macro whose edit leaves their
+  expansion alone are kept, and no model of the expansion's environment is needed. The five inputs the review of DH1 found: (a) and
+  (b), a callee's `defn` line and a line that is data, are lines and numbers of the tree; (c) the link sites' ids are not kept;
+  (d) and (e) are the last two rules of the text.
+- **What the key leaves out is a hole of the entry**, filled from the unit as it is now: a constant's field (the constants are
+  the live tree's objects, pooled again in the order the emission asked for them, so a pool is numbered as a full run numbers it),
+  an id of the runtime's in a name (`fn__1869000009`, by its order of appearance), the base lines, the unit's index, the link
+  sites' ids. So a definition inserted above others, with constants and fns of its own, is the one unit emitted.
+- **Never kept**, each counted by its reason in the log: a method as a value (its thunk is analysed at its emission and draws ids
+  there), a deftype of a name defined before, a unit whose output holds a constant, a class, an id or a line its text does not name.
+- **The store**: a file an entry, `KK/KEY`, its first two lines the format with the key and the payload's SHA-256; written beside
+  and renamed into place, read whole, so two builds at once need no lock; an entry that does not match its digest is said, and its
+  unit emitted and written again. At most 2 GiB by last use (an entry's time, refreshed by a use to the hour): `c2j_units_trim`
+  after each build that uses it, and the row of test/gate/caches.edn.
+- **An epoch, once**: the emission's temporaries (`root-3`, `fncls__7`) are numbered per unit, no longer across a holder class, so
+  that a unit's text does not depend on those before it; c2j's tree changes in those numbers alone, with the store or without.
+- **Proof**: `test/c2j/units-test.bash` (by hand, about two and a half minutes on stage 0; not a gate step): small namespaces and the fixtures
+  `test/c2j/units/`, 281 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
+  used through another, an inserted definition and shifted lines edited together, exactly the 15 units test/c2j/units/oracle.ae
+  reads from the text are emitted, the tree a storeless run's; both edges cut from the key (a mutant), the users stay stale and the tree
+  differs in those two namespaces alone, and the check refuses it; a changed byte refused by the digest.
+  It found one real loss while this was built: the keys, moved before the emission, were read outside the binding `site-key`
+  asks, so no call's mask was in them (`calls-speculated` stale); prepare now refuses to run there.
+- **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
+  top-level vector, map or set, whose own line is another form's) is emitted again when the two move apart.
+- **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
+  34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
+  the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
+  and 29.2 s. What stays whole, now the most of a warm run: the classes and the links 6 s, the files' text 15 to 17 s. The store: 14 MB on disk.
+- Not yet: the whole tree's cold and warm runs and the build's share saved (owed, by night), after which the default may turn on.
+- **Decisions (not ruled)**, each built as recommended:
+  - **DH2-D1 Ids and constants' numbers.** (a) holes, renamed at the assembly: no change of the runtime's id allocation or of the
+    pools, the tree stays a full run's; (b) DHS6 (a) as written, ids and pools per unit in the output too: an epoch, which j2g's
+    per-class keys (DH3) want in some form. *Built and recommended: (a)* now; DH3's design says what remains of (b).
+  - **DH2-D2 The macros' edge.** (a) the expansion alone; (b) the content closures of the macros beside it, as the plan's row says:
+    re-emits every user of an edited macro, whose output is the tree's function either way. *Built and recommended: (a).*
+  - **DH2-D3 The code key.** (a) the back end's whole closure, arbace.core included (evaluated or compiled, it runs in every
+    emission); an edit of arbace.core, arbace.string, arbace.set or c2j misses everything; (b) arbace.core by the definitions c2j reaches (DH5's
+    traces). *Built and recommended: (a).*
+  - **DH2-D4 The bound.** (a) 2 GiB by last use, trimmed by the builds that use it and by the gate's prune; (b) an age.
+    *Built and recommended: (a)*: an unused week costs nothing while the disk holds it.
 
 ## The build in bounded steps (2026-11-20, write-ahead)
 
