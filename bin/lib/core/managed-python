@@ -7,7 +7,8 @@
 #   managed-python run FILE.py [ARGS...]    built, then run
 #   managed-python essential [--reps R]     the essential list (test/python/essential-aot.txt), compiled, judged by CPython's records
 #   managed-python sample                   the fixtures against pyi's loop, the refusals, the mutants of §32.22 each found
-#   managed-python speed [R]                python_run_speed.py: compiled, on the evaluator, on pyi's loop, by pyi's AOT
+#   managed-python speed [R]                python_run_speed.py: compiled, on the evaluator, on pyi's loop, by pyi's AOT when it was built
+#                                           (bin/pyi aot test/core/kernel/python_run_speed.py, bin/pyi aot .tmp/core-python/mc/speed.d/empty.py)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd); main=$root; work=$root/.tmp/core-python/mc
 case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
@@ -108,21 +109,18 @@ case $verb in
     printf 'speed\t%s\nempty\t%s\n' "$d/python_run_speed.py" "$w/empty.py" > "$work/speed.list"
     mp_units "$w" < "$work/speed.list"; mp_link "$w" speed
     py_units "$py_store/units" "$w/idx" < "$w/ir.tsv"
-    for n in speed empty; do
-      f=$d/python_run_speed.py; [ $n = speed ] || f=$w/empty.py
-      (cd "$root" && "$root/bin/pyi" aot "$f") > "$w/aot.$n.log" 2>&1 || mp_die "pyi's AOT" "$w/aot.$n.log"
-    done
     aot=$root/.tmp/repr-python/pyi/aot/bin
     for n in speed empty; do
       f=$d/python_run_speed.py x=$aot/p_python_run_speed; [ $n = speed ] || f=$w/empty.py x=$aot/p_empty
       ir=$(awk -F'\t' -v n=$n '$1 == n { print $2 }' "$w/ir.tsv"); : > "$w/$n.times"
       for _ in $(seq "$r"); do for s in compiled evaluator loop aot; do
+        [ $s != aot ] || [ -x $x ] || continue
         case $s in compiled) PY_DRIVER=$work/speed py_side "$w/runs" $n.$s "" "$ir" "$f" ;; evaluator) py_side "$w/runs" $n.$s "$(py_store_index $n "$w/idx")" "$ir" "$f" ;;
           loop) py_side "$w/runs" $n.$s "" "$ir" "$f" ;; aot) PY_DRIVER=$x py_side "$w/runs" $n.$s "" "$f" ;; esac
         cmp -s "$w/runs/$n.$s.out" "$w/runs/$n.compiled.out" || echo "   FAIL $n on the $s: another output"
         printf '%s\t%s\n' $s "$(cat "$w/runs/$n.$s.time")" >> "$w/$n.times"
       done; done
-      awk -F'\t' -v n=$n '!($1 in m) || $2 < m[$1] { m[$1] = $2 } END { printf "   %s: compiled %d ms, the evaluator %d, pyi'"'"'s loop %d, pyi'"'"'s AOT %d\n", n, m["compiled"], m["evaluator"], m["loop"], m["aot"] }' "$w/$n.times"
+      awk -F'\t' -v n=$n '!($1 in m) || $2 < m[$1] { m[$1] = $2 } END { printf "   %s: compiled %d ms, the evaluator %d, pyi'"'"'s loop %d, pyi'"'"'s AOT %s\n", n, m["compiled"], m["evaluator"], m["loop"], ("aot" in m) ? m["aot"] : "not built" }' "$w/$n.times"
     done
     echo "managed-python speed: the least of $r, load $(cut -d' ' -f1-3 /proc/loadavg)" ;;
 esac

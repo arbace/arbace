@@ -19907,6 +19907,31 @@ compiled and no frame entered with another number of values than it has; then `m
 
 `bin/lib/core/managed-python essential` judges the essential list by CPython's records.
 
+### 32.23 As built (Python)
+
+amd64; the host shared with other agents' runs (load about 28 to 45).
+
+- **Whole**: the walk of blocks (`managedc.graph`, 298 lines), the target (335), ten lines of the machine's steps beside pyi's (`py/aot_unit.go`), §31.8's 32 instructions
+  called where they are. `bin/core-kernel managed-compile python [run|essential|sample|speed]`.
+- **Compiled, nothing run**: of the 29 units py-own-1222 left in its store, 28; the other is §26's probe of a stack changed below its
+  prompt's depth, refused by name as it must be.
+- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status, 278 code objects of their own compiled, no fallback to pyi. The four
+  fixtures as pyi's loop; in `managed_python` nine frames go to the loop, counted: the ones a tool set by `sys.settrace` watches. The five mutants are found.
+- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds:
+
+| | compiled | the evaluator | pyi's loop |
+|---|---:|---:|---:|
+| the program | 486 | 706 | 607 |
+| an empty program (the start) | 124 | 142 | 127 |
+
+  Without the start: 0.64 of the evaluator's time, 0.75 of the loop's. **Not measured against pyi's own AOT**: this branch changes pyi's runtime, so its AOT module, C
+  libraries included, has to be built again first. The essential list's programs are nearly all start and measure nothing.
+- **No specialisation** (int, float, a list's index): the essential list asks for none. Every operation is pyi's generic function, so
+  that is where a next step for speed would look; no profile was taken.
+- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with one code object
+  the walk refuses is not compiled at all.
+- **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
