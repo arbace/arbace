@@ -19,7 +19,8 @@
 #   (javac and java 26, bin/lib/java26.bash) into NAME.out beside it, and its forms, as repr/java reads it without
 #   javac, into test/j2g/fixtures/NAME.ae
 #   order: those fixtures alone (Java's order of evaluation, J2G-SPEC §7.2) in one small program without the JDK's forms,
-#   for amd64: about a minute and a half with the controls; the steps test/j2g/order-known.edn names must fail as it says;
+#   for amd64: about two minutes with the controls; first their Java read again, which must give the committed forms (repr/java's
+#   own rules of the order); the steps test/j2g/order-known.edn names must fail as it says;
 #   --controls: with them copies of the fixtures, each translated with one rule of the order planted back to what it
 #   was (test/j2g/order.ae), which must fail the steps that rule cures
 #   J2G-OPTIONS: bin/j2g's (--slice REGEX ..., --lang, --jdk DIR)
@@ -40,13 +41,18 @@ if [ "${1:-}" = --record-fixtures ]; then
   frozen_java jar -- test/j2g/record_fixtures.ae test/j2g/fixtures.edn
   exit
 fi
+# java_forms OUT: the forms of test/j2g/fixtures/java/*.java as repr/java reads them without javac, OUT/j2g/fixtures/NAME.ae
+java_forms() {
+  local f
+  (cd "$root/test/j2g/fixtures/java" && REPR_JAVA_PACK=1 arbace_tool -m arbace.repr.java read --no-javac "$1" .) || return 1
+  for f in "$1"/j2g/fixtures/*.ae; do sed -i "1s|$root/||" "$f"; done
+}
 if [ "${1:-}" = --record-java ]; then
   . "$root/bin/lib/java26.bash"
   j=$(arbace_java_home); d=$root/test/j2g/fixtures/java; w=$(mktemp -d "$TMPDIR/j2g-java.XXXXXX")
   "$j/bin/javac" -nowarn -d "$w/classes" "$d"/*.java "$root/test/j2g/RecordFixtures.java"
   (cd "$d" && "$j/bin/java" -cp "$w/classes" RecordFixtures $(ls *.java | sed 's/\.java$//'))
-  (cd "$d" && REPR_JAVA_PACK=1 arbace_tool -m arbace.repr.java read --no-javac "$w/forms" .)
-  for f in "$w"/forms/j2g/fixtures/*.ae; do sed "1s|$root/||" "$f" > "$root/test/j2g/fixtures/${f##*/}"; done
+  java_forms "$w/forms"; cp "$w"/forms/j2g/fixtures/*.ae "$root/test/j2g/fixtures/"
   rm -rf "$w"
   exit
 fi
@@ -54,6 +60,16 @@ if [ "${1:-}" = order ]; then
   shift
   export ARBACE_HOST_EXE=${J2G_GO_EXE:-${ARBACE_HOST_EXE:-}}
   d=${J2G_OUT:-$root/.tmp/j2g/order}; rm -rf "$d"; mkdir -p "$d"
+  # the reader first: the committed forms are what it reads from the Java now, or a rule of its order of evaluation could go unseen
+  java_forms "$d/forms" > "$d/read.log" 2>&1 || { tail -20 "$d/read.log"; echo "j2g-check order: repr/java failed ($d/read.log)"; exit 1; }
+  n=0
+  for f in test/j2g/fixtures/java/*.java; do
+    f=${f##*/}; f=${f%.java}.ae; n=$((n + 1))
+    cmp -s "test/j2g/fixtures/$f" "$d/forms/j2g/fixtures/$f" || {
+      diff "test/j2g/fixtures/$f" "$d/forms/j2g/fixtures/$f" | head -20 || true
+      echo "FAIL: j2g-check order: test/j2g/fixtures/$f is not what repr/java reads from its Java (bin/j2g-check --record-java)"; exit 1; }
+  done
+  echo "j2g-check order: the forms of $n Java fixtures read again, the committed ones"
   GOGC=${GOGC:-400} GOMEMLIMIT=${J2G_GOMEMLIMIT:-7GiB} arbace_tool -p "$root/test" -m j2g.order translate "$d" "$@" > "$d/j2g.log" 2>&1 \
     || { tail -20 "$d/j2g.log"; echo "j2g-check order: j2g failed ($d/j2g.log)"; exit 1; }
   overlay=$(bin/jrt overlay | tail -1)
