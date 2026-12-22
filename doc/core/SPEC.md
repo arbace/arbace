@@ -15839,6 +15839,16 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
   the evaluator's (probe). Controls: unsafe.String's length 4 made 2 (`he`), unsafe.Add's offset 1 made 3 (`l`), a runtime
   name goi has not (`unsafe/SliceDatum`: main refused by name, `prim`). The mutant (the names not mapped) fails the sample.
 
+- **type: a composite literal's type, a promoted field's key, a type parameter's element.** An elided pointer literal
+  (`[]*pt{{1, 2}}`, `[10]*T{{x}}`) now has its literal's `:type` written by the lowering (its pointer's element type; the
+  `place.cell {:addr :elided}` keeps the pointer's), as every other literal (complit, issue46725). A struct literal's key
+  naming a promoted field (go1.27: `A{a: 1, b: "foo"}`, b of an embedded B) is the checker's field of the checker's path
+  (`t/lookup`, complit2). The element of a type parameter of no core type (`[]int64 | [3]int64`) is the one every type of
+  its type set shares (issue49659b). Left: bigmap (`map[T]V` spelling local types of two blocks of one function: CR11-G19
+  (a)'s rule, a spelling two types share is refused) and typeparam/index2 (an index read of such a type parameter, which the
+  lowering makes a call of goi's runtime `index`). Controls: the promoted key `:b` made `:c` (o.b empty). The mutants (the
+  elided literal's `:type` not written, the promoted key not looked up, the shared element not taken) each fail the sample.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

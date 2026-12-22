@@ -237,12 +237,29 @@
 
 (defn- under [T] (t/under T))
 (defn- ukind [T] (let [u (under T)] (if (keyword? u) u (nth u 0))))
+(defn- tparam-elem
+  "The element type every type of type parameter T's type set shares (an index of []int64 | [5]int64: int64; a string's
+  byte), or nil."
+  [T]
+  (when (t/tparam? T)
+    (let [es (map (fn [[_ u]] (cond (t/string-type? u) :uint8
+                                    (not (vector? u)) nil
+                                    :else (case (nth u 0)
+                                            :slice (nth u 1)
+                                            (:array :map) (nth u 2)
+                                            :pointer (let [a (t/under (nth u 1))] (when (and (vector? a) (= :array (nth a 0))) (nth a 2)))
+                                            nil)))
+                  (t/typeset-pairs T))]
+      (when (and (seq es) (every? some? es) (every? #(t/same? (first es) %) es)) (first es)))))
+
 (defn- elem-of [T]
   (let [u (when T (under T))]
+    (if-let [e (tparam-elem T)]
+      e
     (case (when (vector? u) (nth u 0))
       (:slice :pointer) (nth u 1)
       (:array :chan :map) (nth u 2)
-      (refuse :type "no element type of " (if T (tstr T) "a value of no type")))))
+      (refuse :type "no element type of " (if T (tstr T) "a value of no type"))))))
 (defn- sig-of [T] (let [u (under T)] (when (and (vector? u) (= :func (nth u 0))) u)))
 
 ;;; ---------------------------------------------------------------------------------------------------------------
@@ -404,10 +421,14 @@
                     (fn [i v]
                       (let [kf (nth ks i nil)
                             j (if (keyword? kf)
-                                (or (first (keep-indexed (fn [j f] (when (= (name kf) (:name f)) j)) fields))
-                                    (refuse :type "no field " (name kf) " in " (tstr T)))
+                                (first (keep-indexed (fn [j f] (when (= (name kf) (:name f)) j)) fields))
                                 i)]
-                        {:field (nth fields j) :path [j] :value v}))
+                        (if (some? j)
+                          {:field (nth fields j) :path [j] :value v}
+                          ;; a promoted field's key (go1.27; A4, SPEC §28.11): its path through the embedded fields, the checker's
+                          (let [r (t/lookup T false (name kf) (:path b/*ctx*))]
+                            (when-not (= :field (:kind r)) (refuse :type "no field " (name kf) " in " (tstr T)))
+                            {:field (:obj r) :path (vec (:index r)) :value v}))))
                     vs))}))
 
 (defn- sel-of
