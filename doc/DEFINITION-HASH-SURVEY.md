@@ -1,0 +1,630 @@
+# Definition hashes as build keys — survey
+
+Status: survey, 2026-12-18 (06:02-06:23 UTC by `date -u`), at the user's request of 2026-12-13, started before the
+reaps-18 tag by the user's ruling of 2026-12-18 ("start now": a reading and writing task on the host's idle capacity). Design
+work with measurements, not an implementation: no file under `arbace/`, `go/`, `bin/` or `test/` changed; this file and the two
+measurement scripts (`tools/defhash/`) are the branch's. Nothing here is adopted. The decisions are the user's, as proposals DHS1-DHS14 (§10); the stages are DH0-DH6
+(§8).
+
+Base: branch `definition-hash-survey-1218` from `main` `039f5cc05`. The work was reading, light counting and three small
+measurement scripts on stage 0 (`target/seed/amd64/arbace`, linked from the worktree `gg5-fix-1216` by `bin/seed --link`, its pins
+main's), each run under `GOMAXPROCS=4 GOMEMLIMIT=2GiB`, at most 1.2 GiB resident and 46 s; no build, no gate, no lock, while GG5's
+fourth clean run held the host. The scripts are `tools/defhash/census.ae` and `tools/defhash/analyze.ae`; their outputs (and the shell's) are kept outside git in
+the main checkout's `.tmp/keep/dhs-1218/` (the history's trees in its `hist/`):
+
+- `census.ae`: every top-level form of the files named, read by Arbace's reader in its own namespace (aliases from its `ns` form),
+  one line each: file, namespace, ordinal, head, name, first and last line, a SHA-256 of the form printed with its metadata but
+  without positions and with auto-gensyms renamed by order, the link interface (the name's metadata and the parameter vectors),
+  and the symbols it names, resolved syntactically. Outputs `census-base.tsv` (the base) and `hist/census.tsv` (the history).
+- `analyze.ae`: the graph (definitions as nodes, resolved symbols as edges), Tarjan's SCCs, the cascades as bitsets, and the
+  history's table. Output `analysis.txt`.
+- shell over the fourth clean run's build tree (`.tmp/gate-clean/039f5cc05…/target/arbace-go/`, read only): the Go packages'
+  sizes and imports (`gosizes.txt`, `goimports.txt`, `gocommits.txt`), and the shipped and test builds' j2g trees compared file by
+  file (`prog-ship.sha`, `prog-tests.sha`).
+
+Other sources, read only: the build logs of GG5's third and fourth clean runs (`.tmp/gate-clean/240e8b5ee….logs/gate/go-build.log`,
+`.tmp/gate-clean/039f5cc05…/.tmp/gate/go-build.log`), the fourth run's `target/arbace-go/aot/` (c2j's output) and `j2g/`;
+go-whim's `doc/GRAPH.md` and `doc/LISP-SANDBOX.md` at `80c49bf53cd6` (the copy `bin/go-whim fetch` pins); the Mac's report
+`queue:reports/679-cr6-encoding-unit-keys.md` (CR6); arbace-2026's history in the Mac's bare repository (`/root/arbace-mac.git`,
+tag `arbace-2026-final`) for the sampled commits; the pinned Go toolchain's `src/cmd/go/internal/work/buildid.go` and `exec.go`
+(`/root/tamago-go`). A fact about prior art read from memory and not confirmed from a fetched page is marked **to verify**; a figure
+of ours that is not measured is marked **expected**.
+
+Words used: **a unit** is a top-level form of a namespace's source, the unit c2j already receives (each recorded by the prepare
+run as `[kind line column lb cb expr events]`, `arbace.c2j.main/units`); **a definition** is a unit that binds a name (`def`,
+`defn`, `defmacro`, `deftype`, ...); **an identity** (a stable id) names a unit across edits; **a key** is a hash of everything a
+stage's output for the unit depends on, used only to find a cached output.
+
+## Summary
+
+- **Recommended:** stable ids for identity and content hashes as keys only, go-whim's measured answer (DHS1 (a)); the unit a
+  top-level form (DHS2 (a)); c2j's key over the *analyzed* unit, after macroexpansion and resolution, as the prepare run already
+  records it (DHS3 (a)); dependencies **late-bound**: macros by the content of their closure, linked callees by their link
+  interface, not by their bodies (DHS4 (a)); positions out of the key, applied when a namespace's file is assembled (DHS5 (a)).
+- **The measurements say where it pays.** Over 50 commits that touched Arbace's compiled namespaces (2026-12-06 to 12-16), a
+  commit changed a median of **2.5** top-level forms (mean 3.9, max 21) of **15,899** units. Under late-bound keys a commit re-keys a
+  median of **4** units (mean 6.7, max 47); by namespace, 132 (mean 272); by Unison's content cascade, 118 (mean 127, but up to
+  14,257 for one form of `arbace.core`); with absolute lines in the key, 71 (mean 144), because **6,899 forms moved without
+  changing, 35 times the 195 that changed**. Today every one of the 50 rebuilds the gate executable whole: 85 min in the fourth
+  clean run, 104 min in the third, 3 h 44 min on 2026-12-08.
+- **c2j's output is not per-definition today**, by design choices that a per-unit key must undo: one constant pool per namespace
+  (SA145: a unit's constants are numbered `const-N` in the order of first use across the namespace), one id space per source
+  (`fn__1869000009`, `eval…`: a new inner fn renumbers every later one), absolute `:line` metadata everywhere (which j2g carries
+  into Go's layout), and guarded direct linking (F5/F6: 267,627 linked call sites name their callee's code class, arity, variadic
+  form, primitive signature and speculation mask). Each has a fix in §4; the first three change the output once (an epoch).
+- **The gate build's time is mostly not c2j's.** Fourth clean run, 5,125 s: j2g 44% (three whole-program runs), the print and
+  `go build` 37%, c2j 15% (the prepare's load of 246 namespaces and the emission, not split in the logs), the links 3%. Two cheaper
+  levers sit beside definition hashes: the **first build** (a program of the checkout's runtime, without compiled namespaces, made
+  only to host c2j: 2,018 s of 5,125) depends on the runtime, not on the namespaces, and could be keyed so (DHS11); and the **test
+  build's j2g run** re-translates to the same output: 7,787 of the shipped build's 7,794 files identical (DH3).
+- **38 of the 50 commits changed j2g's own code.** A per-class cache keyed by j2g's whole code would miss every class on those
+  commits; keys of the translator's *definitions*, recorded per translated unit (Shake's verifying traces), are what would make
+  them incremental (DHS9). That is where Arbace's self-hosting makes definition hashes pay twice.
+- **First scope, as the user set it:** c2j's units for Arbace's namespaces (DH1, DH2), with the proof: a one-definition edit
+  re-emits that unit alone (and only the units its key graph names: a macro's users, an interface's callers), the namespace's
+  files byte for byte a cold full run's, negative controls for each dependency kind, and the fixpoint after the epoch.
+
+## 1. The question
+
+The user, 2026-12-13: each definition identified by a hash of its macroexpanded, name-resolved, position- and metadata-free form,
+mutually recursive groups hashed together as one strongly connected component, Java and Go forms with their class or package
+environment in the hash; used as an internal identity of compiled units and as build keys, **not** as the language's naming
+model: Clojure's vars stay late-bound and rebindable at the REPL.
+
+Why: the gate's keys hash whole directories (`gate_key`, `bin/arbace-go`: every embedded source, `go/`, `overlay/`, `jdk/`, ...),
+so one change to an embedded namespace rebuilds the gate executable whole; per-definition keys would let c2j, j2g and the Go build
+redo only what changed and its dependents. Also: the fixpoint's G2/G3 differences localised per definition; equal forms
+recognised across crops; fetch by hash in a future sandbox REPL (go-whim's `LISP-SANDBOX.md`). First scope: c2j's output for
+Arbace's own namespaces, keyed per definition.
+
+doc/CORE-SURVEY.md's last section ("The program as a graph: what go-whim measured", 2026-12-14) set the starting point: measure
+first, on Arbace's own namespaces; judge by the two bounds of the post-milestone challenge (every crop expressible, time and space
+bounded). CRS21 (keys per unit at every stage) and CR6 (the binary encoding and keys per unit on the flat path, built on the Mac
+2026-12-17) are the core plan's side of the same idea.
+
+## 2. Where things stand (measured)
+
+### 2.1 The gate build and its keys
+
+`bin/arbace-go --gate` builds the shipped executable and the test build from stage 0 and caches them under `gate_key`, a SHA-256
+over every embedded source and resource, `go/`, `overlay/`, `jdk/` (less javac's), `x509roots/`, `bin/lib/` (less the crops'),
+`tamago/goroot/`, the pins and the build's scripts. Inside, the stages have keys of their own, coarser or finer:
+
+| stage | what it is keyed by today | grain |
+|---|---|---|
+| the first build (runtime only: a host for c2j) | nothing of its own: part of the gate build | the whole program |
+| c2j (prepare and emit, `arbace.c2j.main`) | `aot_key`: the runtime key and every embedded source (`arbace_aot_key`) | all 246 sources |
+| j2g (three runs: first, shipped, tests) | nothing: always run | the closed world (48,177 classes) |
+| the print (`bin/build-go --print-cache`) | per Go package: the host's identity and the package's forms files | a Go package |
+| `go build` | gc's action IDs: per package, its files and each dependency's content ID | a Go package |
+| the gate's checks hosted on `:gate` | `gate_key` (`:prog` steps: `units.tsv`, per namespace, GT5) | the executable |
+
+The pinned toolchain's `cmd/go` hashes into a compile's action ID each dependency's **content ID**, the hash of the dependency's
+compiled archive (`exec.go` line 434, `fmt.Fprintf(h, "import %s %s\n", p1.ImportPath, contentID(a1.buildID))`;
+`buildid.go`'s header): a changed package recompiles itself and its direct importers; an importer whose archive comes out
+the same stops the cascade there. That is an early cutoff one level deep, keyed by content.
+
+The two clean runs' build logs (`go-build.log`, the seconds each stage printed):
+
+| stage | GG5's third run (`240e8b5ee`) | GG5's fourth run (`039f5cc05`) |
+|---|---:|---:|
+| first build: j2g (no compiled namespaces) | 1,603 | 1,134 |
+| first build: print and `go build` | 1,158 | 884 |
+| c2j: prepare (246 namespaces loaded, units recorded) and emission | 927 | 756 |
+| shipped: j2g (with c2j's tree) | 673 | 570 |
+| shipped: print and `go build` | 447 | 377 |
+| shipped: link of the image | 77 | 79 |
+| tests: j2g | 607 | 565 |
+| tests: print and `go build` | 646 | 642 |
+| tests: link | 94 | 85 |
+| **built in** | **6,260** | **5,125** |
+
+By tool (the fourth run): **j2g 2,269 s (44%)**, the print and `go build` 1,903 s (37%), **c2j 756 s (15%)**, the links 164 s
+(3%), the rest (goi's table, the images) 33 s. The third run gives 46%, 36%, 15% and 3%. On 2026-12-08 (doc/CORE-SURVEY.md §1.6,
+13,434 s, before the bounded build's later tuning) j2g was 63%. The fourth run's j2g log splits a whole-program run: the world
+read and analysed 127 s (48,177 classes), reachability 41 s (212,272 methods), the classes translated 329 s on 16 jobs, written
+21 s.
+
+c2j's 756 s are the prepare run (every embedded namespace required with `ARBACE_COMPILE=1`, each top-level form recorded) and the
+emission; the logs do not split them (the files were written in the last 90 s, 15:20:28-15:21:58 UTC). The split is the first
+thing DH1 measures.
+
+### 2.2 c2j's unit and its output
+
+**Input.** c2j compiles the units the prepare run recorded (`Compiler$AST/units`): one per top-level form evaluated, with the
+analysed expression tree (`expr`, after macroexpansion and resolution: vars as `Var` objects, locals as bindings) and the events
+the evaluation caused (deftypes, interfaces, proxies). So c2j's natural grain already is the top-level form, and its input is the
+macroexpanded, name-resolved form the user describes.
+
+**Output.** Per source: a loader class (`aot_arbace_walk__init.ae`, its `load` calling each unit in order) and a holder class
+(`aot_arbace_walk.ae`), one `defclass` of the namespace holding every fn's code class as a member (37,538 classes in 246 sources;
+2.4 a unit), continued in more files when a form is large (`aot_HOLDER.1.ae ...`, SA220). In the fourth run: 1,331 files, 289 MB.
+Read in `aot_arbace_walk.ae`, what makes a unit's output depend on more than the unit:
+
+- **One constant pool per namespace** (SA145, doc/STANDALONE-NOTES.md): `postwalk`'s code reads `const-21`, `const-22`,
+  `const-23`, fields of the holder numbered by first use across the namespace (`arbace.c2j.emit/const-field`); the pool's string
+  encodes every constant of the namespace. A constant added to an early definition renumbers every later one.
+- **One id space per source** (`Compiler/sourceIdBase`: a slot of 1,000,000 ids chosen by the path's hash, collisions probed in
+  load order): the code classes of inner fns and evals are `fn__1869000009`, `eval1869000004`, `entry_f__1869000024`; a unit that
+  makes one more fn, or whose macroexpansion takes one more gensym, renumbers every later class of its source. The names reach Go
+  (`A_arbace_walk_eval1869000004_loading__1927001464__auto____1869000005_A_New` in j2g's output).
+- **Absolute lines**: every emitted form carries `^{:line N}` of the source, and j2g lays the Go text out on those lines (J2G-SPEC
+  §4.3: the Go files open with blank lines up to the first form's line). An edit that adds a line moves every later unit's output,
+  in Java forms and in Go.
+- **Temporaries are per class** (`gsym`: `root-91`, `linked-92`, numbered per class being emitted): already local.
+- **Guarded direct linking** (F5, F6; doc/FUTAMURA-SURVEY.md): a call of a var whose root is a compiled fn is emitted as a guarded
+  direct call naming the callee's code class (`arbace.walk$walk/fn-class`, `(cast arbace.core$partial linked-98)`), its arity's
+  shape (fixed or `AOTRestFn`), its primitive signature (`invokePrim`) and its speculation mask (`invokeSpec`, F6 step 2, derived
+  from the callee's *body*: which parameters meet long-valued operations). The fourth run's `aot.edn`: **267,627 linked sites**,
+  16,942 generic, 12,928 primitive. A caller's output therefore depends on each linked callee's **link interface**, not on its
+  body: the late binding stays (the guard falls back to the var's root), but the emitted bytes name the callee.
+
+### 2.3 j2g's and Go's grain
+
+- j2g's output is one Go package per source (`arbace/aot_arbace_walk`, 246 packages, **470 MB of the program's 773 MB of Go
+  forms**), beside the runtime's packages (`arbace/jrt`, `arbace/lang`, ...). The packages import each other along the namespaces'
+  requires: 885 import edges among them; `aot_arbace_core` is imported by 235, `aot_arbace_string` by 159, the next by 21.
+  Package sizes: median 0.56 MB, largest `aot_arbace_cpp_sema` 48 MB, `aot_arbace_repr_cpp_diag` 31 MB.
+- Go's unit is the package, so per-definition keys reach `go build` only through j2g's output being byte-identical for the
+  packages they spare; below the package, gc gives nothing (§3.8).
+- **The shipped and test builds' j2g trees are 7,787 of 7,794 files identical** (the test tree has 13 more, the test fixtures'
+  classes, which j2g puts in package `arbace/lang`). The test build's j2g run (565 s) recomputes what the shipped run made, and
+  its print and `go build` (642 s against the shipped build's 377 s) recompile `arbace/lang` (67 MB of Go, 24 GiB and about 6 min
+  alone, doc/go/BUILD.md) because seven of its files changed. A finding outside the question (DHS14).
+
+### 2.4 The census
+
+The 246 sources c2j compiles (`aot.edn`'s `:compiled` at `039f5cc05`): 15.8 MB, 271,840 lines, 227 namespaces (`arbace.core`
+spans `core.ae`, `core_print.ae` and nine more files). Read in 25 s, 0.87 GB resident.
+
+| top-level forms | count |
+|---|---:|
+| all | **15,899** |
+| definitions (a `def…` head binding a name) | **14,373**: `defn-` 6,742, `defn` 5,184, `def` 1,956, `defmacro` 266, `deftype` 56, `defonce` 33, `defl` 32, `defmulti` 19, `defprotocol` 16, `defop` 15, `definline` 14, `definterface` 7, `defnode` 6, `defrecord` 5, `defstruct` 5, others 17 |
+| effects (a form that changes another definition or a registry) | **626**: `defmethod` 196, `swap!` 107, `set!` 87, `s/def` 72, `alter-var-root` 26, `extend` 19, `add-doc-and-meta` 19, `use-method` 18, `prefer-method` 18, `extend-protocol` 15, `s/fdef` 9, others |
+| the namespace's environment | **900**: `declare` 602, `ns` 226, `load` 23, `in-ns` 22, `import` 11, `alias` 5, `require` 3, `comment` 8 |
+| forms per namespace | median 29, mean 70, p90 168, max 991 (`arbace.core`; `arbace.cpp.sema` 970) |
+
+Two figures frame the rest: the unit is small (c2j's output averages 18 KB of Java forms a unit, 2.4 classes), and the effects are
+few (626, 3.9%) but real: a `defmethod`, an `extend-protocol` or an `alter-var-root` changes what another definition does at run
+time without changing that definition's form.
+
+### 2.5 Dependencies and SCCs
+
+Edges: each symbol a form names, resolved syntactically (its namespace's aliases and referrals, the host's `arbace.core`, else
+the form's own namespace), kept when it names a definition of the 246. An **estimate**: locals are not tracked, so a local
+called `name` counts as a use of `arbace.core/name`; the macroexpansions are not seen (their references are, through the
+macros' syntax-quote).
+
+| | |
+|---|---:|
+| edges | 201,289 (12.7 a form) |
+| SCCs | 13,262; **156 of more than one form, holding 2,793 forms** |
+| the largest | 367 (`arbace.cpp.sema`'s constant evaluator, two namespaces), **351 (`arbace.core`: `pr-str`, `assert`, `+`, `reduce-kv`, ..., three namespaces)**, 239 and 228 (the two Python PEG parsers' rules), 102 (`arbace.classes.analyze`), 96 (`arbace.go.build`), 90 (`arbace.repr.cpp.parse`), 87 (`arbace.go.check.code`) |
+| sizes of the others | 63 pairs, 28 of three, 11 of four, then single components of 5 to 49 |
+
+The cascades, per form (what a change of that form re-keys):
+
+| cascade | median | mean | p90 | p99 | max | forms over 1,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| **content** (Unison: the form and every form that reaches it) | 48 | 469.5 | 622 | 14,254 | 14,257 | 597 |
+| **late-bound** (the form, and the users of every macro whose closure holds it) | **1** | 288.6 | 11 | 12,738 | 12,739 | 357 |
+
+The macros' direct users: median 3, p90 92, max 7,433 (`let`; then `defn-` 6,747, `and` 4,429, `when` 3,609, `cond` 3,472, `or`
+3,389, `fn` 2,688). The tail of both cascades is `arbace.core`: a change to the core's 351-form component, or to a helper any core
+macro calls at expansion time, re-keys most of the program under either scheme, as it should (the expansions change).
+
+### 2.6 The history: 50 commits
+
+The sample: every non-merge commit after the cut that changed one of the 246 sources (5: `fe3ceb8ab`, `f6a3d21d3`, `23a2e5f32`,
+`471358935`, `056b623e4`; the trim `e45db5107` left out), and the 45 newest such commits of arbace-2026 before it (`675ccd435`,
+2026-12-06, to `ed9f51f55`, 2026-12-12). Each changed file read before and after (180 files, 46 s), units paired by identity
+(namespace, head, name; an unnamed form by its content) and compared by the census's hash. The cascades use the base's graph (an
+approximation for the older commits).
+
+| per commit | median | mean | max | sum over 50 |
+|---|---:|---:|---:|---:|
+| sources changed | 1 | 1.8 | 7 | 90 |
+| forms changed | **2.5** | 3.9 | 21 | 195 |
+| forms added / removed | 0 / 0 | 1.2 / 0.1 | 11 / 3 | 62 / 5 |
+| forms moved only (same content, another line) | 67 | 138 | 910 | **6,899** |
+| link interfaces changed (a changed definition whose parameters or name metadata changed) | 0 | 0.5 | 2 | 25 |
+| `ns` forms changed | | | | 1 commit |
+
+Units re-keyed (of 15,899) under each grain:
+
+| key | median | mean | max | share of 50 whole rebuilds |
+|---|---:|---:|---:|---:|
+| today: the gate key (every unit, and every later stage whole) | 15,899 | 15,899 | 15,899 | 100% |
+| per namespace (GDS26's grain) | 132 | 272 | 1,636 | 1.7% |
+| per definition, content cascade | 118 | 127 | 781 | 0.8% |
+| per definition, late-bound, absolute lines in the key | 71 | 144 | 931 | 0.9% |
+| **per definition, late-bound, lines out of the key** | **4** | **6.7** | **47** | **0.04%** |
+
+What the sample is: **38 of the 50 commits changed j2g's own namespaces** (`arbace/j2g/`), 12 the Java front end
+(`arbace/classes/`), 5 a bridge, 3 C++'s, 1 C's; none changed `arbace.core`, c2j, the build or the runtime. Ten days of the reaps-18
+milestone's closing work, so j2g-heavy; ten days of crop work would weigh otherwise.
+
+In Go (j2g's packages, the fourth run's sizes): a commit touched a median of 1 package (max 7) and, with the direct importers
+gc recompiles, 13 (max 23): a median of 33.5 MB of the 470 MB of compiled namespaces' Go, 6.1% over the 50, against 100% if j2g's
+output moved everywhere. That holds only if j2g's output for the other packages is byte-identical, which today needs the
+namespace's lines and numbering not to leak (§2.2) and j2g's own code not to change (38 of 50 did).
+
+### 2.7 One namespace edit: today and per definition
+
+| stage | today (fourth run, s) | per-definition keys | what it needs |
+|---|---:|---|---|
+| first build | 2,018 | 0 on a hit (**expected**) | a key by the runtime, not the namespaces (DHS11); no definition hash |
+| c2j prepare | part of 756 | unchanged: the load is the namespaces' semantics (DHS13) | |
+| c2j emission | part of 756 | about 4-7 units of 15,899 (**expected** from §2.6) | DH1, DH2 |
+| j2g, shipped | 570 | the analysis (127 s) and reachability (41 s) whole; translation of the classes whose key moved | DH3; j2g's code unchanged, else traces (DHS9) |
+| j2g, tests | 565 | as the shipped run, nearly all hits (7,787 of 7,794 files equal) | DH3 |
+| print, `go build` | 377 + 642 | per package already; the changed package and its direct importers | output byte-identical elsewhere |
+| links | 164 | unchanged: a link is whole | |
+
+## 3. Prior art
+
+### 3.1 go-whim (measured; github.com/arbace/go-whim at `80c49bf53cd6`, `doc/GRAPH.md`, "Content hashes, measured" and "The snapshots as a store")
+
+One C program (vim's, 2.1-4.8 MB, 239,000-545,000 nodes) through 104 phases as one graph of nodes with sequential, stable ids.
+Content hashes were built beside the ids, Unison's way: SHA-256 of a node's form with every reference by its target's hash; cycles
+as Tarjan SCCs hashed as one unit, ordered by Weisfeiler-Lehman colour refinement so that nothing depends on file order (a first
+version broke ties by containment order, and two mutually pointing structs hashed differently in the two orders); equal nodes one
+hash. Measured over the 104 boundaries (the 103 snapshots for the store): 3.5% of 26.1 M nodes distinct; a struct member's change moves **1,149 forms by content, 72 by
+name** (the type cascade: struct, typedef, every user); hashing a version 85-210 ms. The store that won was **each top-level
+unit's own bytes with the stable ids, 10.3%** of the snapshots, against 21.9% for nodes by content hash: a form naming `buf_T` by
+id keeps its bytes when `buf_T` changes. Its recommendation, built: *keep the sequential ids; hash at a phase's end, as a key*,
+with two keys (by content; types by name) and each analysis saying which it may use. What it teaches here: identity by stable id;
+keys computed after the stage, never maintained edit by edit (its incremental hashing from the editor's log was declined as not
+exact); a key that is too fine (content) re-keys a fifth of the program, so the key must follow what the stage really reads.
+
+### 3.2 Unison
+
+Every definition identified by a hash of its syntax tree, names replaced by their referents' hashes; a mutually recursive cycle
+hashed as one unit, its members `#h.0`, `#h.1`; names are metadata of the codebase, so renaming is free, nothing is recompiled, and
+a dependency update is a refactoring the tool walks through with a todo list of the dependents, the codebase never broken midway (unison-lang.org/docs/the-big-idea/: "Each Unison definition is identified by a hash of its syntax tree", "names are just separately stored metadata that don't affect the function's hash", "512-bit SHA3 hashes", "a tidy todo list"; the page does not describe an update procedure beyond that, and the cycle form `#h.0` is not on it).
+Unison has no late binding to keep: an update makes new hashes for every dependent, which is exactly the content cascade of §2.5
+(p99 14,254 forms here). It shows identity by hash is coherent when the language is designed for it; Arbace's REPL, with vars
+rebound in place, is not.
+
+### 3.3 GHC's recompilation avoidance
+
+A module's interface file records a fingerprint (MD5) per exported declaration, and the module's usages: which names of which
+modules it used, at which fingerprints. A module recompiles only when something it used changed its fingerprint, not when its
+imports' bodies changed (GHC User's Guide, "Separate compilation", recompilation checking, downloads.haskell.org/ghc/latest/docs/users_guide/separate_compilation.html: "a fingerprint (in fact an MD5 hash) of each interface file" and of each declaration, and the fingerprints of everything used at the last compile; GHC's commentary page, gitlab.haskell.org/ghc/ghc/-/wikis/commentary/compiler/recompilation-avoidance, was unreachable, Anubis "Access Denied"). The closest prior art to DHS4 (a): keys per
+definition over the *interface* a user reads, with the usage recorded per user. Unfoldings (inlinable bodies) are part of the
+interface, as Arbace's macros and speculation masks are.
+
+### 3.4 rustc's incremental compilation
+
+Definitions named by a `DefPathHash`, a hash of their path (crate, module, name, disambiguator), stable across edits and sessions;
+queries' results fingerprinted, a red/green marking over the dependency graph re-runs a query only when an input fingerprint moved,
+and a re-run whose result has the old fingerprint stops the propagation (rustc-dev-guide, "Incremental compilation in detail", rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html:
+a 128-bit fingerprint of each query result, hashed by stable equivalents such as `DefPath`s; the red-green marking `try_mark_green`; a re-evaluated node whose result is
+unchanged is green and its dependents are not recomputed; the page does not use the words "early cutoff"). The page says the keys of nodes are fingerprints of their query keys; the `DefPathHash` name is not on it. Both halves of go-whim's answer at industrial scale: stable ids for identity, fingerprints for keys, early cutoff.
+
+### 3.5 Bazel and Nix
+
+- Bazel: an action's key is its command line, environment and its inputs' content digests; outputs go to a content-addressed
+  store, so an action whose output did not change leaves its dependents' keys unchanged (early cutoff). For Java, dependents compile
+  against header jars (ijar, turbine), so a body change does not recompile them (bazel.build/remote/caching: an action has "inputs, output names, a command line, and environment variables", results in an action cache (`/ac/`) and a content-addressable store (`/cas/`); the page states neither content digests as the key nor early cutoff. bazel.build/docs/bazel-and-java: `ijar` "remove[s] everything except call signatures", the resulting jars are "header jars", "used to improve the compilation incrementality"; the page's sentence on when dependents recompile was read only through a summary, and turbine is not described on it (only a toolchain option and "header compilation" in a feature list). **To verify**: the content-digest key, early cutoff and turbine.) That is the interface key of §2.2's linking, at the class's grain.
+- Nix: an input-addressed derivation is keyed by its inputs, transitively, so any change rebuilds every dependent; content-addressed
+  derivations (RFC 62, experimental) key a dependent by its inputs' outputs, which gives early cutoff (NixOS RFC 62, github.com/NixOS/rfcs/blob/master/rfcs/0062-content-addressed-paths.md: an output id is `(hashModulo(drv), output)`; a dependent's input derivations are resolved to `Realisation(inDrv).path`, a mapping "intentionally not injective"; the RFC speaks of "substantial build cutoffs", not "early cutoff", and of "experimental support" behind the `ca-derivation` flag).
+  The two are Arbace's `gate_key` (input-addressed, whole) and the per-unit store this survey proposes.
+- "Build systems à la carte" (Mokhov, Mitchell, Peyton Jones, ICFP 2018) names the parts: early cutoff, verifying traces (a task's
+  recorded inputs with their hashes, rerun only when one moved) and constructive traces (outputs fetched by key) (**to verify**: the paper's text was not reachable; only that it appeared at ICFP 2018, as *Proc. ACM Program. Lang.* 2(ICFP), and that the journal version is JFP 30, e11, 2020, DOI 10.1017/S0956796820000088, cambridge.org and microsoft.com/en-us/research/publication/build-systems-a-la-carte/).
+  DHS9's traces of the translator's definitions are verifying traces.
+
+### 3.6 Clojure's AOT
+
+`compile` writes a class per fn (`ns$name`, inner fns `ns$name$fn__1234`) and a loader `ns__init` with the namespace's constants
+as `const__N` fields; the counter behind `fn__1234` is global to the process, so class names depend on load order; there is no
+incremental compile below the namespace. Direct linking (Clojure 1.8, `:direct-linking`) makes callers invoke the callee's class
+statically, so a callee redefined alone is not seen by callers compiled with it until they are recompiled; `^:redef` and `^:dynamic` vars are never direct linked (clojure.org/reference/compilation, "Direct Linking": "var redefinitions will not be seen by code that has been compiled with direct linking"; "As of Clojure 1.8, the Clojure core library itself is compiled with direct linking"; flag `-Dclojure.compiler.direct-linking=true`). Arbace's F5 linking is guarded (the var's root is checked), so it stays correct at the REPL; but the
+emitted bytes depend on the callee all the same.
+
+### 3.7 Arbace's own
+
+- **CR6** (the Mac, 2026-12-17, branch `cr6-p2-1217`, SPEC §16): units on the flat path keyed two ways, SHA-256 of the unit's
+  encoded section (by name) and over the reference graph's SCCs (by content); each unit with its own string table and positions
+  (relative to a base line, delta-coded); names resolved to link indices only at the link. Measured: the flat units as they stood
+  were all distinct because of program-wide ids, absolute lines and link indices; normalised (ids per unit, `:loc` out, references
+  by name) **1,567 distinct of 51,464**, and one edit moves one unit; a one-constant edit re-lowers 1 unit of 1,612, the node text
+  byte for byte. The same three normalisations c2j needs (§4.3-4.4), already ruled for CR6 (CR6-D4 (b), D7 (a), D8 (a), D9 (a),
+  D10 (a)).
+- **GDS26/GDS27** (doc/GATE-DIET-SURVEY.md): the planner keyed by the units a check loads (`units.tsv` per namespace,
+  `bin/gate-unit-keys`); GDS27 (a) was provisional and waits for its measurement; CR6-D11 deferred the planner to this survey.
+- **SA143** (doc/STANDALONE-NOTES.md): j2g already gives each class's analysis an id space of its own (`RT.ID_SPACE`), so that
+  gensyms depend on the class alone. DHS6 (a) is the same move for c2j's units.
+- The print cache (SA146) and gc's cache are per-package keys that already work; the per-unit store is their finer sibling.
+
+### 3.8 What the prior art says, together
+
+Every system that is both incremental and fast separates the two notions: a stable name for identity (rustc's DefPathHash,
+go-whim's ids, GHC's qualified names, Bazel's labels) and content fingerprints for keys, with early cutoff, and dependents keyed
+by the *interface* they read (GHC's fingerprints, Bazel's header jars, Go's content IDs one level deep). Only Unison makes the hash
+the identity, and only because its language has no mutable names.
+
+## 4. The normalisation: what is hashed
+
+### 4.1 The unit and its stable id
+
+The unit is the top-level form (c2j's recorded unit). Its stable id: for a definition, `(ns, kind, name)` (`kind` the head's
+family: `defn` and `defn-` one family, so that a definition made private keeps its id); for a `defmethod`, `(ns, multimethod,
+dispatch value)`; for `extend-type`/`extend-protocol`/`extend`, `(ns, head, protocol or type)`; for any other effect, `(ns,
+head, ordinal among the namespace's unnamed forms of that head)`. Redefinitions of one name in a namespace (the core defines some
+twice, a bootstrap version then the real one) are `(ns, kind, name, k)`, the k-th. The id is what the store is indexed by and
+what a report names ("`arbace.walk/postwalk` re-emitted").
+
+### 4.2 After the analysis, not before
+
+A macro's expansion depends on its environment: the macro's definition and everything it calls at expansion time, `*ns*` and its
+aliases, dynamic vars (`*compile-files*`, `*assert*`, `*warn-on-reflection*`), the reader's features, and any state the expansion
+reads (an atom a `defnode` table fills, a resource it slurps, the protocols registered so far). Hashing the read form would need all
+of that in the key, exactly; hashing the **analysed** unit does not, because the prepare run has already expanded it in the real
+environment. The analysed tree (`arbace.c2j.node`'s maps) holds vars by `ns/name`, locals by binding index, constants by value,
+classes by name, and the macroexpanded body: the user's "macroexpanded, name-resolved form". Its price: the prepare run still loads
+every namespace (DHS13). The other way (key the read form and the closures of the macros it calls, skip the expansion on a hit) is
+go-whim's and Unison's world of a closed program; with expansion-time state it is unsound without a trace of what the expansion
+read (DHS3 (b)).
+
+### 4.3 Gensyms and ids
+
+Three sources of numbers enter a unit's output: the reader's auto-gensyms (`x__1234__auto__`, made when the macro's *definition*
+was read: stable while the macro's source is), the gensyms an expansion makes (`gensym`, `p__N#` of destructuring: `RT/nextID` in
+the source's id space at the unit's evaluation), and the classes the compiler names (`fn__N`, `evalN`, `reify__N`, the same
+counter). All three must come from an **id space per unit**, seeded by the unit's stable id (SA143's mechanism, `RT.ID_SPACE`),
+not per source: then a unit's numbers depend on the unit alone. The key then hashes them as they are (they are deterministic); the
+census's renaming by order (§2.6) is a measurement device only. Collisions between seeded spaces (today's 2,000 slots of 1,000,000)
+need a larger space or names that are not numbers: an inner fn named by its enclosing definition and a counter local to it
+(`walk$postwalk$fn__2`, Clojure's own shape) needs no space at all (DHS6).
+
+### 4.4 Metadata and positions
+
+- **Out of the key, kept in the output:** `:line`, `:column`, `:file` of every form. The output stores lines relative to the
+  unit's first line, and the namespace's file is assembled with each unit's base line added back (CR6-D4 (b)'s positions section,
+  CR6-P7's base line). Measured cost of keeping absolute lines in the key: 144 units re-keyed per commit instead of 6.7 (§2.6).
+- **In the key:** every other metadata the compiler reads: `:tag`, `:arglists`, `:inline`, `:const`, `:dynamic`, `:redef`,
+  `:private`, `:macro`, `:once`, type hints on locals and parameters, `:c2j/…`. A docstring is in the key while it is emitted (it
+  is a constant of the var's metadata: `walk`'s pool holds the namespace's docstring).
+- The analysed tree has no comments or layout, so neither enters.
+
+### 4.5 Reader conditionals
+
+Arbace's reader resolves `#?(...)` and `#?@` at read time for its features (`#{:clj}`, repr/clojure's rules, CDR13): the analysed
+unit holds only the chosen branch, so the key needs the feature set only through the code key (the reader is the runtime's). A
+`.cljc` read with other features would be another build, keyed apart.
+
+### 4.6 Java forms and Go forms
+
+For j2g the unit is a class (its Java forms) and the environment is the class's: its superclasses and interfaces, the fields and
+method signatures it resolves against, the overlays (`overlay/jdk`), the `jdk/edge.edn` answers it asked, and the whole-program
+facts the analysis hands it (reached methods, devirtualised sites, which classes exist: §6.2). For Go forms (goi, repr/go) the unit
+is a package, environment the imported packages' export data, as gc's. The user's "class/package environment in the hash" is exactly
+this: the environment enters as the hashes of what the unit reads from it, not as the environment's whole identity.
+
+## 5. Dependencies: what late binding, macros and the rest do
+
+| kind of reference | does the user's c2j output depend on it? | in the key as |
+|---|---|---|
+| a call of a var (late-bound) | only through the link (F5/F6) | the callee's **link interface**: code class name, arities and variadic shape, primitive signatures, speculation masks |
+| a var read as a value, `#'v` | no: the var object by name | the name (the stable id) |
+| a macro used | yes: the expansion | the macro's **content closure**: its key and the keys of everything it reaches (expansion-time code) |
+| `definline`, `:inline` metadata | yes: inlined | as a macro |
+| `^:const` def | yes: the value is emitted | the value |
+| a var's `:tag`, `:arglists` | yes: type inference, reflection | in the link interface |
+| a `deftype`/`defrecord`/`definterface` class, a protocol's interface | yes: fields, methods, `instance?`, protocol call sites (`:isProtocol`) | the class's interface: fields, method signatures, interfaces |
+| a multimethod's methods (`defmethod`) | no: dispatch at run time | nothing; each `defmethod` is its own unit |
+| `extend-protocol`, `extend` | no: registration at run time | nothing; their own units |
+| `alter-var-root`, `set!`, `swap!` at top level | no for the users' code; yes for what the prepare run evaluates later (a macro reading the atom) | nothing for c2j (the analysed units already saw it); DHS13 for the load |
+| the runtime's classes (reflection, `.method` resolution) | yes | the runtime key, in the code key |
+| c2j itself | yes | its code key (DHS9) |
+
+Two properties follow. **Interfaces break cycles**: a caller's key holds its callee's interface, and an interface is computed from
+the callee's own form, so a recursive group's keys do not depend on each other; Tarjan's components are needed only inside the
+macros' content closures (expansion-time code), where the core's 351-form component sits. And **late binding is what makes the
+cascade small**: a typical commit changes 2.5 forms (median); the late-bound cascade re-keys 4 units, the content cascade 118
+(§2.6). The semantics is unchanged: a var stays rebindable at the REPL, the guard of F5 falls back to the root, and the key never stands for a
+var's value, only for a unit's compiled code.
+
+## 6. The key's uses
+
+### 6.1 c2j
+
+A store `(c2j code key, unit key) → the unit's emitted forms` (its member classes, its constants as values, its relative lines).
+The namespace's files are assembled from the units in order: the holder, its pool (per unit, DHS6 (a)), the loader calling each
+unit, the parts of SA220 cut after assembly. A miss re-emits the unit from its analysed tree; the prepare run is unchanged.
+
+### 6.2 j2g
+
+Per class: `(j2g code key, the class's Java forms' key, its facts' key) → its Go forms`. The facts are what the whole-program steps
+hand one class: its reached methods, its devirtualised sites, its edge answers, the stand-ins (CORE-SURVEY's "per-unit summary").
+The analysis (127 s) and reachability (41 s) stay whole; the translation (329 s) and the writing become per class. The test build's
+run then hits on 7,787 of 7,794 files (expected), and the first build's run on every class of the runtime it shares with the shipped
+build (not measured: the first build's tree is overwritten). With j2g's own code changing in 38 of 50 commits, the code key must be
+finer than j2g's whole source, or the cache misses on most days (DHS9).
+
+### 6.3 Go's build
+
+Nothing to add: gc keys packages by content. What per-definition keys give it is quieter input: a package whose units did not move
+prints the same bytes (lines relative, ids per unit) and gc skips it. Below the package (jrt and lang at 24 GiB each) only a split
+of the packages helps (BC1 (c)).
+
+### 6.4 The fixpoint
+
+`bin/arbace-go --fixpoint` requires G2 = G3. With per-unit keys of c2j's output, a G2/G3 difference is reported as the units whose
+emitted forms differ (a gensym that differs, as in the fixpoint difference `056b623e4` fixed, would name its unit), not as a
+namespace file; the per-unit store makes G3's c2j run a run of hits when G2 = G3 already holds, which is the claim itself, checked.
+
+### 6.5 The gate's planner
+
+GDS27's `:gate` host keyed by the units a step loads: with unit keys inside the build, the host's identity could be the units of
+the namespaces the step loaded (`NAME.loaded`) plus `-core`. CR6-D11 (a) kept the planner out of the first stage; so does this
+survey (DHS12).
+
+### 6.6 CR6, cross-crop identity and the sandbox
+
+- CR6's `.aeb` sections are self-contained per unit with their own string tables and keys; a c2j unit's store entry can be one
+  (DHS7).
+- **Cross-crop identity of equal forms**: two crops' readers that produce the same core forms for a definition (a C function read
+  directly and through LLVM IR, a Java class from source and from its `.class`) would give the same content key: a way to *find*
+  equal definitions, never a reason to merge their ids (go-whim: equal nodes share a hash, keep their ids).
+- **Fetch by hash in the sandbox REPL** (LISP-SANDBOX.md: the graph in a content-addressed store, synced by exchanging the hashes
+  the other side lacks): the store of units by key is that store's first content. A sandbox REPL that fetches a compiled unit by
+  its key needs the key to cover everything the unit's code depends on, which is what §5 lists.
+
+## 7. Identity and keys
+
+Following go-whim's measured answer (§3.1) and the prior art (§3.8):
+
+- **Identity is the stable id** (§4.1). It survives edits of the definition's body and of every other definition; it is what
+  the REPL's var already is (`ns/name`), what a report names, what the store indexes, what provenance (CRS13) points back to.
+- **Keys are hashes**, computed at a stage's end over exactly what the stage read, two kinds as go-whim found: a **content key**
+  (the unit's analysed form with the content closures of its macros) and an **interface key** (what a user of the unit reads: its
+  link interface, its class's shape). Each stage declares which key of each dependency it reads (§5's table for c2j).
+- A hash is never the identity: a body change does not re-identify the definition, a rename does (a new var, as at the REPL), and
+  equal definitions in two namespaces are two units with one key, stored once.
+
+## 8. A staged plan
+
+Each stage small, each with its proof in the project's style. Sizes **estimates** (S: days, M: one to two weeks).
+
+| stage | what | proof | size |
+|---|---|---|---|
+| **DH0** | This survey's measurements | done: §2 | — |
+| **DH1** | c2j's output per unit: an id space per unit (SA143's `RT.ID_SPACE`, seeded by the stable id) or names per definition (DHS6); constants per unit (DHS6); lines relative with a base line applied at assembly (DHS5); the prepare/emission split logged | the fixpoint G2 = G3 after the epoch; the essential gate's c2j consumers (diffcheck, suite-aot-essential, java-compiled, programs) per test unchanged; **one definition edited (body only; with a line added above; with an inner fn added), c2j's output differs in that unit's part alone** | M |
+| **DH2** | The unit store and keys for c2j: key = SHA-256 of (c2j code key, the analysed unit, the link interfaces it links to, the content closures of its macros, its constants' values); store in the main checkout's `.tmp/c2j-units/`; assembly of the namespace's files | (1) cold and warm runs, the tree byte for byte; (2) **a one-definition edit re-emits exactly the units an oracle computes from the key graph** (the edited unit; for an interface change its linked callers; for a macro change its users), the tree byte for byte a cold full run's at the edited commit; (3) negative controls, each failing with its own message: a macro edge left out of the key (its users stale: the output differs from the cold run), an interface edge left out, a corrupted store entry (refused by its digest), a line shift (the output's lines right, no unit re-emitted); (4) the time: emission's share of 756 s, hits and misses | M |
+| **DH3** | j2g per class: the per-class facts as data, the translation keyed by (code, class, facts); the three runs of one build and javac's tool build share the store | the program tree byte for byte the whole run's (the contract of doc/go/BUILD.md); the test build's run measured; a one-class edit re-translates the classes an oracle names | M |
+| **DH4** | The build's stage keys: the first build (c2j's host) keyed by the runtime and the build's scripts, not the namespaces; reused across namespace-only changes | the gate executable byte for byte a cold build's (it is G1); a namespace-only commit skips the first build (2,018 s in the fourth run) | S |
+| **DH5** | Traces of the translators' definitions (DHS9 (b)): per unit, the keys of the c2j/j2g definitions its translation ran | a j2g commit of one function re-translates the classes whose trace names it, the tree byte for byte; tracing's cost measured | M |
+| **DH6** | The planner: `:gate` keyed by the loaded units (GDS27 (a)/(c)) | `bin/gate-unit-keys measure` on a night; the skipped checks' passes valid by the audit | S |
+
+DH1 changes c2j's output once (every unit's key and the executable move: an epoch, as GD3's was); the order DH1 → DH2 is forced.
+DH4 is independent and the cheapest (DHS11).
+
+## 9. Risks
+
+- **Hidden dependencies of the emission.** A part of c2j that reads more than the unit: the namespace's other units (the holder's
+  pool, `*var-fns*`: "the fn each var's last def defines", read for F6's linked calls), the whole recording (`events`), the
+  runtime's classes by reflection, IdentityHashMap orders. Each must become an explicit input of the key or be shown not to change
+  the output; DH2's oracle test catches the misses it exercises, not all. Mitigation: the cold-run comparison in every DH2 proof,
+  and a periodic cold run (the clean run is one).
+- **Expansion-time state.** A macro that reads an atom, a dynamic var or a file gives an expansion the content closure does not
+  predict. Keying the *analysed* unit (DHS3 (a)) removes the risk for c2j; it remains for any later attempt to skip the prepare
+  (DHS13 (b), (c)).
+- **The speculation mask is the body's.** F6's mask is derived from the callee's body; it belongs in the interface, so an edit
+  that changes it re-keys the callers. Computed from the analysis, it is exact; computed from the text (as this survey's census
+  did) it is not.
+- **Id collisions** between per-unit spaces seeded by hashes (DHS6 (a)); names per definition avoid them.
+- **The epoch.** DH1 moves every key and the executable; it must land before a milestone's clean run, not during one, and the
+  fixpoint and the records of every compiled level must hold again.
+- **Store growth and pruning.** 289 MB of c2j output today; a store of units across commits grows by what changes (a few units a
+  commit, expected), pruned by age as the print cache is (six hours unused, `bin/lib/gocache.bash`). A pruned entry is a miss,
+  never an error.
+- **Approximations in this survey.** The edges are syntactic (locals not tracked: an over-estimate of the content cascade), the
+  history's cascades use the base's graph, the interface is read from the text (parameters and name metadata, not the masks), and
+  the sample is j2g-heavy (§2.6). None of the conclusions rests on a figure within a factor of two.
+
+## 10. Decisions for the user (DHS1-DHS14), ruled as recommended (the user, 2026-12-18)
+
+**Ruled (the user, 2026-12-18, about 13:55 UTC):** DHS1 to DHS14 all as recommended below: every (a); DHS7 (b) until CR6's
+encoder covers c2j's units; DH1 after the tag.
+
+- **DHS1 Identity and keys.** (a) **Stable ids for identity** (`ns/name` and §4.1), **content and interface hashes as keys only**,
+  computed at a stage's end; (b) Unison's identity by hash, SCCs ordered by Weisfeiler-Lehman (go-whim built it and kept it as a
+  measurement); (c) keys only, no ids (the store by hash alone: reports and provenance cannot name a unit across edits).
+  *Recommended: (a).* go-whim measured (b) moving 1,149 forms for one struct member and kept the ids; the late-bound cascade here is
+  4 units a commit against the content cascade's 118 (medians); the REPL's vars are named, not hashed.
+- **DHS2 The unit.** (a) **The top-level form**, c2j's recorded unit (15,899), ids as §4.1; (b) the var (a `defmethod`, an
+  `extend` and the other effects have none); (c) the namespace (today's per-namespace grain, GDS26): 132 units a commit.
+  *Recommended: (a).*
+- **DHS3 What c2j's key hashes.** (a) **The analysed unit** (macroexpanded and resolved by the prepare run, as c2j reads it), plus
+  the keys of §5's table; (b) the read form plus the content closures of the macros it reaches, so that a hit skips the expansion
+  too: unsound without a trace of the expansion's reads; (c) the source text. *Recommended: (a).* It is exact by construction and
+  needs no model of macroexpansion's environment.
+- **DHS4 Dependencies.** (a) **Late-bound**: macros and inlines by content closure, linked callees by link interface, `^:const`
+  values, classes and protocols by interface, nothing for multimethods' methods and extensions; (b) Unison's content cascade (every
+  dependency by content): 127 units a commit on average, up to 14,257 for one form; (c) names only (unsound: a macro's change would
+  leave its users' output stale). *Recommended: (a).*
+- **DHS5 Positions.** (a) **Out of the key**: the output keeps lines relative to the unit's base line, and the assembly adds the
+  base line back (CR6-D4 (b), CR6-P7); (b) absolute lines in the key: 144 units re-keyed a commit instead of 6.7 (6,899 forms moved
+  only); (c) no lines in c2j's output: Go's `//line`, the stack traces and J2G-SPEC §4.3's layout lose them. *Recommended: (a).*
+- **DHS6 c2j's namespace-wide numbering.** (a) **Per unit**: constants pooled per unit (SA145's sharing kept within a unit; the
+  holder's pool the concatenation), inner classes named per definition (`walk$postwalk$fn__2`) or ids from a space per unit seeded
+  by its stable id (SA143's mechanism); an epoch; (b) renumbered at assembly from symbolic references in the stored unit, the output
+  bytes as today's: the ids are already fixed in the analysed tree by the prepare run, so (b) would need the compiler's id
+  allocation changed anyway; (c) unchanged: per-definition keys give nothing below the namespace. *Recommended: (a)*, names per
+  definition where the compiler allows, seeded spaces elsewhere.
+- **DHS7 The hash and the encoding hashed.** (a) **SHA-256 over CR6's canonical unit encoding** (`.aeb`'s unit section: one
+  string table per unit, maps and sets in the printer's order; CR6-D2 (b), D5, D9 (a)): one canonical form for every stage's keys;
+  (b) SHA-256 over the unit's printed text with metadata (this survey's census): simple, but a second canonical form; (c) another
+  hash (BLAKE3: a vendored dependency). *Recommended: (a)*, (b) until CR6's encoder covers c2j's analysed trees.
+- **DHS8 Cycles.** (a) **Tarjan's components only where content closures need them** (macros' expansion-time code), members keyed
+  together, ordered by stable id (no colour refinement: the identity is the id, not the hash); (b) go-whim's Weisfeiler-Lehman
+  ordering, needed only if keys must not depend on names; (c) none (a macro calling a function of a recursive group would have no
+  well-founded key). *Recommended: (a).* Interfaces break the call graph's cycles (§5).
+- **DHS9 The translators' own code in the key.** (a) **The whole code key now** (c2j's sources and the runtime key for c2j; j2g's
+  sources for j2g): every change to the translator misses everything; (b) **later, traces**: each unit's translation records the
+  keys of the translator's definitions it ran, and a unit re-runs when one of those moved (Shake's verifying traces; DH5): 38 of
+  50 sampled commits changed j2g's code; (c) a hand-kept version per translator, raised on a change that matters (unsafe).
+  *Recommended: (a) for DH2 and DH3, (b) measured as DH5.* This is where per-definition hashes pay a self-hosted toolchain twice.
+- **DHS10 The store.** (a) **The main checkout's `.tmp/c2j-units/`** (and `.tmp/j2g-classes/`), shared by worktrees and the clean
+  run's clones as the print cache is, entries keyed `(stage, code key, unit key)` and verified by their digest on read, pruned by
+  age; (b) per worktree: no sharing across the trains; (c) in the gate's store of passes: mixes outputs with verdicts.
+  *Recommended: (a)*, CR6-P8 (b)'s rule.
+- **DHS11 The order.** (a) **c2j per unit first, the user's scope (DH1, DH2), with DH4 (the first build keyed by the runtime)
+  beside it as a small change of its own**, then j2g per class (DH3), then traces (DH5) and the planner (DH6); (b) DH4 alone now,
+  definition hashes later: the largest single saving (2,018 of 5,125 s on a namespace-only change), none of the survey's machinery;
+  (c) j2g per class first: the largest tool share (44%), but most sampled commits changed j2g itself (DHS9). *Recommended: (a).*
+  c2j's proof is the smallest that exercises every part (ids, positions, interfaces, macros, the store), and DH4 is independent.
+- **DHS12 The gate's planner.** (a) **Not in these stages**: keys live in the tools, the planner keys steps by declared inputs as
+  now (CR6-D11 (a)); (b) the `:gate` host by the loaded units (GDS27 (a)/(c)) once DH2 makes the units' keys exist; (c) per-step
+  traces of the units a check ran. *Recommended: (a) now, (b) as DH6.*
+- **DHS13 The prepare run (the load).** (a) **Whole, as now**: loading the namespaces is their semantics (effects, registrations,
+  macros' state), and it produces the analysed units the keys hash; (b) cached per namespace as an image (the build already writes
+  one, `Compiler$Image`), keyed by the namespace's source and its requires' keys: skips the load of unchanged namespaces when no
+  effect crosses them (to measure); (c) skipped per definition by pre-expansion keys (DHS3 (b)): unsound as §4.2 says.
+  *Recommended: (a)*; measure the prepare's share in DH1 before considering (b).
+- **DHS14 The test fixtures in package `arbace/lang`** (outside the question, §2.3). (a) **A queue task**: the fixtures' classes in
+  a package of their own, so that the test build does not recompile `arbace/lang` (67 MB, 24 GiB alone); its effect measured on the
+  test build's 642 s; (b) leave it. *Recommended: (a)*, after the tag.
+
+## 11. Not measured
+
+- The prepare run's share of c2j's 756 s (no log line splits it): DH1's first measurement.
+- Whether c2j's emission of one unit reads other units beyond the pool and `*var-fns*` (DH2's oracle and cold comparison).
+- j2g's per-class facts: how many classes' facts move when one namespace changes (reached methods are global).
+- The first build's j2g tree against the shipped one (overwritten in the build directory) and javac's tool build's overlap.
+- Exact edges after macroexpansion (this survey's are syntactic), and exact link interfaces (the masks come from the analysis).
+- A crop-work month's history (the sample is the milestone's j2g-heavy ten days).
+- The cost of computing keys: CR6 measured 120.7 s for 51,464 flat units evaluated (the canonical print), 0.19 s from the
+  `.aeb` index; c2j's units are fewer (15,899) but larger.
+
+## 12. Sources
+
+- go-whim, github.com/arbace/go-whim at `80c49bf53cd6340487ac623f3d6d135b77ac1db6`: `doc/GRAPH.md` ("Content hashes, measured",
+  "Recommendation: keep the sequential ids; hash at a phase's end, as a key", "The snapshots as a store; what a phase changed"),
+  `doc/LISP-SANDBOX.md` (the store), read in the main checkout's `.tmp/go-whim/80c49bf5…/`.
+- doc/CORE-SURVEY.md (§1.6, CRS20, CRS21, CR6, "Values immutable, places explicit", "The program as a graph: what go-whim
+  measured"); doc/GATE-DIET-SURVEY.md ("The cover and unit keys", GDS26, GDS27); doc/GATE-SURVEY.md (GT5, GTS4); doc/go/BUILD.md
+  ("The print cache", "The build in bounded steps", BC1); doc/STANDALONE-NOTES.md (SA143, SA145, SA146, SA220);
+  doc/FUTAMURA-SURVEY.md (F5, F6).
+- The Mac's queue, `queue:reports/679-cr6-encoding-unit-keys.md` (CR6 phases 1 and 2, CR6-D1 to D13, P1 to P12).
+- Code at `039f5cc05`: `bin/arbace-go` (`build`, `prepare`, `gate_key`, `gate_rest_key`, `aot_reusable`), `bin/lib/program.bash`
+  (`host_compile`), `bin/lib/version.bash` (`arbace_aot_key`, `arbace_runtime_key`), `bin/lib/prog-units.bash`,
+  `arbace/c2j/main.ae` (`units`, `run`), `arbace/c2j/emit.ae` (`const-field`, `gsym`, `link-key`, `link-form`, `psig`,
+  `spec-mask`, `var-fns`), `arbace/lang/Compiler.ae` (`sourceIdBase`), `arbace/lang/RT.ae` (`nextID`).
+- The pinned Go toolchain, `/root/tamago-go/src/cmd/go/internal/work/buildid.go` (the build ID's header) and `exec.go` (line 434).
+- GG5's clean runs: `.tmp/gate-clean/240e8b5ee8607c327638e4eeb049e73d1b2013f4.logs/gate/go-build.log`;
+  `.tmp/gate-clean/039f5cc0565889c9b26362fb02d9bd095f507684/.tmp/gate/go-build.log` and its `target/arbace-go/` (`aot/`,
+  `aot/aot.edn`, `aot/packages.edn`, `j2g.log`, `j2g/prog/`, `j2g-tests/prog/`).
+- arbace-2026's history, tag `arbace-2026-final`, read in `/root/arbace-mac.git`: the 45 sampled commits from `675ccd435` to
+  `ed9f51f55` (the list in `.tmp/keep/dhs-1218/hist/commits.txt`), and this repository's `fe3ceb8ab`, `f6a3d21d3`,
+  `23a2e5f32`, `471358935`, `056b623e4`.
+- Prior art, fetched 2026-12-18 (§3 cites each): unison-lang.org/docs/the-big-idea/; GHC User's Guide, separate_compilation.html;
+  rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html; bazel.build/remote/caching and
+  bazel.build/docs/bazel-and-java; github.com/NixOS/rfcs, rfcs/0062-content-addressed-paths.md; clojure.org/reference/compilation.
+  Unreachable: gitlab.haskell.org/ghc/ghc/-/wikis/commentary/compiler/recompilation-avoidance (Anubis "Access Denied", also with
+  `.md`); the text of "Build systems à la carte" (the PDF at microsoft.com/en-us/research/uploads/prod/2018/03/build-systems.pdf
+  came as an unreadable stream, dl.acm.org/doi/10.1145/3236774 answered 403, the journal pages do not carry the terms): still
+  **to verify**, with Bazel's turbine, content-digest keys and early cutoff.
