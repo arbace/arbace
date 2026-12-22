@@ -614,3 +614,12 @@ was repaired first (the build's classes and events; five pairs of different mean
 emitter: 1,999 of 2,000 forms equal, one refused by name (cr9.sample's sorted set), none different (1,990 of 1,991 by the old judge). Link
 sites of functions deeper than a definition's root (F3) follow on clj-build-1222. CLJE-1 to 9 are built as recommended, not ruled. Nothing
 calls the emitter by default.
+
+## 2026-12-22 11:20 UTC: cr9b-klass-1222 lands
+
+cr9b-klass-1222 (2666b9011, doc/core/SPEC.md §24.22 to §24.25; the program unit's version 17): the classes of Java forms run by the core are
+made by its own unit (arbace.kernel.javaklass: members, enums, records, lambdas, serialization) and no longer by interp. Judged against
+interp's: 163 classes, 0 different. The non-author review (item 490) had four findings, fixed: a serializable lambda registered only when its
+site had run (its class is still made late), the judge blind to sealed lists, enum constants and that registration, a frame of the
+unit's own on a deserialization's stack, and a merge conflict. Owed: the control klass:permits and run 3 on the gate's executable (stage 0
+has no `permits`).
