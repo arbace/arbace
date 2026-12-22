@@ -19702,6 +19702,22 @@ return and an entry each time. *Recommended: (a).*
 **DECISION MC-18: locals.** (a) **In the frame, always**; (b) in Go variables, written back at calls: any call may reach `sys._getframe`,
 `locals()` or a debugger, so nearly every instruction would write them back. *Recommended: (a)*, (b) for a local a proof shows no call can see.
 
+### 32.22 The controls (Python)
+
+`bin/lib/core/managed-python sample`: the refusals (`managed-refused.edn`'s `:python` units, eight); `python_run_sample`, `python_run_own`,
+`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs run
+compiled and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `drop-edge` | an error inside a `try` is not looked at | an `except` that is not entered |
+| `skip-handler` | an exception leaves the frame past its handlers | a `finally` that does not run |
+| `lose-value` | a yield writes None for the lowest waiting value | a generator's list whose parts waited over a yield |
+| `swap-args` | a call's first two arguments in the wrong order | the first call of two |
+| `swap-keywords` | a call's keywords' names in the wrong order | `f(1, c=3, b=4)` |
+
+`bin/lib/core/managed-python essential` judges the essential list by CPython's records.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
