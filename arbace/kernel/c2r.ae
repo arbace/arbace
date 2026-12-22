@@ -82,8 +82,9 @@
       declared type's name: va_list and the typedefs of __builtin_va_list) a core::ffi::VaList, declared with no value; va_start
       `ap = c2r_va.clone()`, va_copy `aq = ap.clone()`, va_end nothing (the drop), va_arg `ap.next_arg::<T>()` of a type
       VaList reads (i32, u32, i64, u64, f64, a raw pointer; a type the promotions make undefined read as ci reads it, the
-      promoted slot narrowed: `as i8`, a float f32::from_bits of the double's low half, queue 864), a va_list read as a value its clone (ci's va_list is one pointer,
-      copied); a va_list parameter (own or libc's: vprintf) a VaList; a `va_list *` parameter or local a *mut VaList (818-D5:
+      promoted slot narrowed: `as i8`, a float f32::from_bits of the double's low half, queue 864), a va_list read as a value its clone (since after-tag 276 C's va_list
+      is x86-64's array, passed as the tag's address: the caller's list indeterminate after the call, C17 7.16p3, so a clone
+      serves every defined program; item 423); a va_list parameter (own or libc's: vprintf) a VaList; a `va_list *` parameter or local a *mut VaList (818-D5:
       va_arg and a read through it, a va_list's address or another pointer converted to it; in a variadic definition va_start
       and va_copy through it `p.write(v)`, every va_list local whose address is taken declared `= c2r_va.clone()`: queue
       864); any other use refused, classed c2r-va;
@@ -217,7 +218,7 @@
 (defn- va-t? [t] (and (map? t) (contains? t :valist)))
 (defn- va-tag?
   "Whether a declaration's type as written (a :tag, a prototype's parameter) names a va_list: __builtin_va_list or a typedef
-  of it (va-names: va_list, __gnuc_va_list, __isoc_va_list, the program's own). ci's va_list is `void *`: only its name tells."
+  of it (va-names: va_list, __gnuc_va_list, __isoc_va_list, the program's own). Item 423: a parameter is told by its adjusted type (va-proto)."
   [x]
   (cond (and (seq? x) (= 'd/meta (first x))) (if-let [tg (:tag (nth x 2 nil))] (recur tg) (recur (second x)))
         (symbol? x) (contains? (:va-names *p*) x)
@@ -230,9 +231,18 @@
         :else false))
 (def ^:private va-ptr-t "A pointer to a va_list's Rust type, *mut core::ffi::VaList (818-D5)." {:ptr va-t})
 (defn- va-proto
-  "A function type's parameters as written (its :proto; none for a function of no prototype, whose :proto is false)."
+  "A function type's parameters as va-tag? and va-ptr-tag? read them (item 423). The checker's :proto is a flag now (no
+  parameter forms) and C's va_list x86-64's `struct __va_list_tag[1]` (after-tag 276, doc/c/SPEC.md §7.9), so a parameter is
+  told by its adjusted type: `struct __va_list_tag *` a va_list (`__builtin_va_list`), a pointer to `struct __va_list_tag[1]` a
+  `va_list *` (`(* __builtin_va_list)`), any other nil; a function of no prototype has none."
   [ft]
-  (let [pr (:proto ft)] (if (sequential? pr) (vec pr) [])))
+  (let [tag? (fn [t] (let [t (ct t) r (:rec t)]
+                       (and (map? t) (= :struct (:k t)) (seq? r) (= "__va_list_tag" (str (:tag (get (:recs *p*) (second r))))))))]
+    (mapv (fn [p] (let [p (ct p) q (when (map? p) (ct (:to p)))]
+                    (cond (not= :ptr (:k p)) nil
+                          (tag? q) '__builtin_va_list
+                          (and (map? q) (= :array (:k q)) (= 1 (:n q)) (tag? (:of q))) '(* __builtin_va_list))))
+          (:params ft))))
 (defn- va-names
   "The unit's names of va_list: __builtin_va_list and the typedefs of it, to a fixpoint (stdarg's va_list and __gnuc_va_list,
   stdio's __isoc_va_list, the program's own)."
@@ -1572,7 +1582,7 @@
   (when (:fnval p) (machine! :shape "a function read"))
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
-    (cond-> {:e (cond ;; a va_list read as a value: its clone, as ci copies its pointer (§15.3's variadics)
+    (cond-> {:e (cond ;; a va_list read as a value: its clone (§15.3's variadics; a decayed one too, item 423)
                       (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
@@ -1766,7 +1776,7 @@
     ;; a constant with its type's suffix (typed-lit): bound as it stands, a literal of no suffix were Rust's i32 (799's
     ;; review, H3: `(__int128) 7 << 64`)
     (and (nil? pt) own (va-words? (:t v))) (typed-lit v)
-    ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone, as ci passes its pointer
+    ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone (read-place, item 423)
     (= :valist pt) (if (va-t? (:t v)) (:e v) (machine! :va "a va_list parameter given no va_list"))
     ;; a `va_list *` parameter (818-D5): a va_list's address as it stands, another pointer (C's `va_list *` is ci's `void **`)
     ;; cast to *mut VaList, as C converts it
@@ -2491,6 +2501,10 @@
                            ;; a variable length array (vla-decl): its pointer
                            (:vla p) {:e (:p p) :t {:ptr (:er (:vla p))}}
                            (and (:p p) (vector? (place-r p)))
+                           ;; item 423: a va_list object decayed (C's va_list x86-64's `struct __va_list_tag[1]`, after-tag 276:
+                           ;; the builtins, va_arg and a call take the tag's address) is the va_list read as a value, its place
+                           ;; kept for va_start, va_copy, va_arg and va_end (read-place)
+                           (and (:p p) (va-t? (place-r p))) (read-place p)
                            (if (every? #(= ["place.index" 0] %) (get *cons* (first (results op))))
                              {:arr p}
                              ;; an array decayed to a pointer: its first element's address, &raw mut (U: the object escapes)
@@ -2552,6 +2566,9 @@
                      :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
       "num.arith" (let [[x y] args
                         h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
+                     ;; item 423: a cast to `va_list *` as written (pr64979's `(va_list *) (void *) &ap`) a *mut VaList (818-D5),
+                     ;; not a pointer to `struct __va_list_tag[1]` (after-tag 276's type)
+                     (va-ptr-tag? (get (:c.data a) 1)) (conv v va-ptr-t)
                         t (scalar-t (:c.type a))]
                     (cond (vec-t? t) (vec-binary h x y t)
                           ;; 818-D1: a long double constant expression the checker's value (a double: its arithmetic keeps no
