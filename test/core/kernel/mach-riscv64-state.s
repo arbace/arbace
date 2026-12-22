@@ -192,7 +192,20 @@ link:	jal	t3, 1f
 	li	t0, 40
 	li	s4, 50
 	call	midway
-	mv	ra, s2
+	# a call through ra itself, to a place only the memory says: it leaves s2 alone, and others that it might be do not
+	la	s3, later
+	ld	ra, 8(s3)
+	jalr	ra, 0(ra)
+	# a jump back into a block, to a place no name says
+	sltu	s6, a0, zero
+	li	s5, 3
+5:	add	a7, a7, s5
+	bnez	s6, 6f
+	li	s6, 1
+	li	s5, 10
+	la	t2, 5b
+	jr	t2
+6:	mv	ra, s2
 	# a jump to a place only the memory says
 	la	s3, later
 	ld	s3, 0(s3)
@@ -208,7 +221,7 @@ midway:	add	a1, a1, t0
 	.p2align 3
 functions:
 	.quad	sum128, fib, parts, words, muldiv, atoms, twice, link, 0
-later:	.quad	away
+later:	.quad	away, helper
 	.bss
 	.p2align 4
 next:	.zero	8

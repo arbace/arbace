@@ -8,6 +8,7 @@
             [arbace.kernel.asm.meaning :as m]
             [arbace.kernel.c :as c]
             [arbace.asm.elf :as elf]
+            [arbace.asm.link :as link]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -28,19 +29,26 @@
 (defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
 
 (defn commands
-  "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's)."
-  [crop o table]
+  "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
+  meaning table's form; EDIT a change of the machine unit."
+  [crop o table & [edit]]
   (let [isa (asm/isa-of crop) {:keys [record number args result stack calls]} (machines crop)
         t (m/table table)
-        u (asm/lower crop (asm/sections o))
+        u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result]}})
+        ;; every word of 64 bits in the file that would be an address of the code: a table's or a relocation's place that no symbol names
+        said (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+                   :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
+                   i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
+               (.getLong b (int i)))
+        p (flat/program isa t u [entry] :places said :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result]}})
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         loaded (filter #(and (pos? (bit-and 2 (long (:flags %)))) (pos? (long (:size %)))) (:sections o))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(pos? (count (:data %))) loaded))
         ;; the pages the sections stand on, in runs
-        pages (sort (distinct (mapcat (fn [s] (range (quot (long (:addr s)) page) (inc (quot (+ (long (:addr s)) (long (:size s)) -1) page)))) loaded)))
+        pages-of (fn [ss] (sort (distinct (mapcat (fn [s] (range (quot (long (:addr s)) page) (inc (quot (+ (long (:addr s)) (long (:size s)) -1) page)))) ss))))
+        pages (pages-of loaded)
         runs (reduce (fn [rs q] (if (= q (some-> (peek rs) second inc)) (conj (pop rs) [(first (peek rs)) q]) (conj rs [q q]))) [] pages)
         stack-size 1048576]
     (assoc p :commands
@@ -71,25 +79,117 @@
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 
-(defn- lowered "FILE's unit's text, or {:refused CLASS :why MESSAGE}; the records it met added to the atom SEEN." [crop table ^String file seen]
+(defn- lowered
+  "FILE's unit's text and the table's records in it, [TEXT RECORDS], or {:refused CLASS :why MESSAGE}."
+  [crop table ^String file & [edit]]
   (try
-    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (elf/read-file file) table)]
-      (swap! seen into records)
-      (k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})))
-    (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused c :why (.getMessage e)} (throw e)))))
+    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (elf/read-file file) table edit)]
+      [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
+    (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- text ^String [f] (slurp (str f)))
+(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
+(defn- words "A file's bytes as numbers of 64 bits, the lowest byte first." [f]
+  (let [l (.asLongBuffer (.order (java.nio.ByteBuffer/wrap (bytes-of f)) java.nio.ByteOrder/LITTLE_ENDIAN))]
+    (vec (repeatedly (.remaining l) #(.get l)))))
+(defn- lines "Words as a record's lines, eight each." [ws] (map #(str/join " " (map (fn [w] (format "%x" w)) %)) (partition-all 8 ws)))
+(defn- read-words "A record's words by its headings, NAME: (nil before the first)." [f]
+  (first (reduce (fn [[m h] l] (if (str/ends-with? l ":")
+                                 (let [h (subs l 0 (dec (count l)))] [(assoc m h []) h])
+                                 [(update m h (fnil into []) (map #(Long/parseUnsignedLong % 16) (str/split l #" "))) h]))
+                 [{} nil] (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (text f))))))
+
+(def ^:private state-words "What a function leaves: x1 to x31, then 32 words of memory." 63)
+(defn- compare-state "The first word that is not the record's, \"FUNCTION REGISTER: GOT, not WANT\", or nil." [functions want got]
+  (or (first (for [[n f] (map-indexed vector functions) i (range state-words)
+                   :let [w (get-in want [(str f) i]) g (get got (+ (* (long n) (long state-words)) (long i)))] :when (or (nil? g) (not= w g))]
+               (str f " " (if (< (long i) 31) (str "x" (inc (long i))) (str "memory " (- (long i) 31))) ": "
+                    (if g (format "%x" g) "nothing") ", not " (if w (format "%x" w) "in the record"))))
+      (when-not (= (count got) (* (count functions) (long state-words))) (str (count got) " words"))))
+(defn- compare-values [want got]
+  (or (first (for [[i w] (map-indexed vector want) :let [g (get got i)] :when (not= w g)]
+               (str "word " i ": " (if g (format "%x" g) "nothing") ", not " (format "%x" w))))
+      (when-not (= (count got) (count want)) (str (count got) " words, not " (count want)))))
+
+(defn- run-unit "The unit TEXT run by the evaluator EXE: {:status :fault}, its output in OUT.out." [exe ^String unit ^String out]
+  (spit (str out ".core") unit)
+  (let [file (fn [x] (java.io.File. (str out x)))
+        p (.start (doto (ProcessBuilder. ^java.util.List ["timeout" "60" exe (str out ".core")])
+                    (.redirectInput (java.io.File. "/dev/null")) (.redirectOutput ^java.io.File (file ".out")) (.redirectError ^java.io.File (file ".err"))))]
+    {:status (.waitFor p) :fault (first (filter #(str/starts-with? % "flatrun:") (str/split-lines (text (str out ".err")))))}))
+
+(defn- held "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}." [want header r out]
+  (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)]
+    (cond
+      (= kind :refused) (cond (vector? r) "not refused"
+                              (not (and (= a (:refused r)) (str/includes? (:why r) b))) (str "refused otherwise: " (:why r)))
+      (map? r) (:why r)
+      (= kind :ends) (when-not (= a status) ended)
+      (= kind :traps) (when-not (and (= 132 status) (str/includes? (str fault) a)) ended)
+      (not= status (:exit header)) (str ended "; not " (:exit header))
+      (not= (String. (bytes-of (str out ".out")) "ISO-8859-1") (:stdout header)) "another output")))
+
+(defn check
+  "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
+  recorded."
+  [root work exe data sample?]
+  (let [{:keys [crop state values sample programs controls]} (read-string (text data)) isa (asm/isa-of crop)
+        table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
+        base (fn [p] (last (str/split p #"/")))
+        [state-file functions] state
+        picked (for [[dir ps] programs [n want] (sort-by key ps) :when (or (not sample?) (some #{n} sample))] [(str n) (str dir n) want])
+        lst (str work "/programs.list")
+        _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file] [(base values) values]] picked)] (str n "\t" root "/" p ".s\n"))))
+        _ (with-out-str (binding [link/*arch* @(ns-resolve 'arbace.asm.link (symbol (:arch-dir isa)))] (link/build-tests lst work nil (:arch-dir isa))))
+        headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
+                           [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
+        judged (fn [n table edit judge]
+                 (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
+                   [(judge r out) (when (vector? r) (second r))]))
+        written (fn [r out f] (cond (map? r) (:why r)
+                                    (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
+                                    :else (f (words (str out ".out")))))
+        states (read-words (str root "/" state-file ".txt")) numbers (get (read-words (str root "/" values ".txt")) nil)
+        of {:state [(base state-file) (fn [r out] (written r out #(compare-state functions states %)))]
+            :values [(base values) (fn [r out] (written r out #(compare-values numbers %)))]}]
+    (concat
+     (for [k [:state :values] :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
+     (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
+     (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
+           :let [[n judge] (or (of k) [(str k) #(held :pass (headers (str k)) %1 %2)])
+                 swap (fn [s a b]
+                        (when-not (= 2 (count (.split (str s) (java.util.regex.Pattern/quote a) -1))) (throw (ex-info (str "control " nm ": not once in the text: " a) {})))
+                        (str/replace s a b))
+                 [p] (binding [flat/*mutant* mutant]
+                       (judged n (if a (read-string (swap table-text a b)) table) (when c #(k/read-unit (swap (k/print-unit %) c d))) judge))]]
+       [(str "control: " nm) (cond (nil? p) "nothing differs" (not (str/includes? p words)) (str "for another reason: " p)) nil]))))
 
 (defn -main
-  "units ROOT CROP LIST OUT [MUTANT]: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
-  lowered or refused, the class, why; OUT/records.txt, the table's records with whether a lowered program has them."
-  [& [verb root crop lst out mutant]]
-  (when-not (= verb "units") (println "usage: arbace.kernel.asm.run units ROOT CROP LIST OUT [MUTANT]") (System/exit 2))
-  (let [isa (asm/isa-of (keyword crop)) form (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn"))) seen (atom #{})
-        rows (vec (for [l (str/split-lines (slurp lst)) :when (seq l) :let [[n f] (str/split l #"\t")]]
-                    (let [r (binding [flat/*mutant* (when (and mutant (not (str/starts-with? mutant "row:"))) (keyword mutant))]
-                              (lowered (keyword crop) form f seen))]
-                      (if (map? r)
-                        (str/join "\t" [n "refused" (name (:refused r)) (:why r)])
-                        (do (spit (str out "/" n ".core") r) (str/join "\t" [n "lowered" "-" "-"]))))))]
-    (spit (str out "/units.tsv") (str (str/join "\n" rows) "\n"))
-    (spit (str out "/records.txt") (str (str/join "\n" (for [r (sort (keys (:rows (m/table form))))] (str r "\t" (if (@seen r) "met" "not met")))) "\n"))
-    (shutdown-agents)))
+  "check ROOT WORK EVALUATOR DATA [all]: DATA's programs judged, a line for each that is wrong; without all its :sample
+  record state FILE FUNCTION ... | record values FILE: a machine's output as a record's text
+  units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
+  lowered or refused, the class, why."
+  [& [verb a b c d e :as args]]
+  (case verb
+    "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
+                  rows (:rows (m/read-table (str a "/test/core/mach/" (:arch-dir (asm/isa-of (:crop (read-string (text d))))) ".edn")))]
+              (doseq [[n p] bad] (println (str "   FAIL " n ": " p)))
+              (println (str "core.asm flat: " (count rs) " judged, " (count bad) " failed; " (count recs) " of the table's " (count rows) " records met"))
+              (when (= e "all") (println (str "   not met: " (str/join " " (sort (remove recs (keys rows)))))))
+              (shutdown-agents)
+              (when (seq bad) (System/exit 1)))
+    "record" (let [ws (words b)]
+               (if (= a "state")
+                 (doseq [[f p] (map vector (drop 3 args) (partition state-words ws))] (println (str f ":")) (run! println (lines p)))
+                 (run! println (lines ws))))
+    "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
+              (spit (str d "/units.tsv")
+                    (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
+                                (if (map? r)
+                                  (str n "\trefused\t" (:refused r) "\t" (:why r) "\n")
+                                  (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-\n"))))))
+              (shutdown-agents))
+    (do (println "usage: arbace.kernel.asm.run check | record | units") (System/exit 2))))

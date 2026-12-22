@@ -145,7 +145,7 @@
                      ss))
         after (fn [known a]
                 (let [ss (when-not (get hooks (:insn (get insns a))) (instance a known))]
-                  (if (or (nil? ss) (some #(= 'call (first %)) ss))
+                  (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
                     (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if (and (= 'set (first s)) (integer? (nth s 2))) (assoc m (second s) (nth s 2)) m))) known ss))))
         cache (atom {})
@@ -193,8 +193,8 @@
 
 (defn- functions
   "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN}: from the roots, every function called; when a call or a jump goes through a
-  register, one from every symbol of the code besides. ENTRIES: where a jump is a call that does not come back."
-  [insn {:keys [insns names] :as code} roots]
+  register, one from every symbol of the code and each of its :places besides, but for the assembler's own (.L...): a jump to a place that is none traps. ENTRIES: where a jump is a call that does not come back."
+  [insn {:keys [insns names places] :as code} roots]
   (let [step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
                  (if-let [e (peek todo)]
@@ -210,7 +210,7 @@
         [es bs] (settle roots)
         through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
     (if (some through? (mapcat val bs))
-      (let [[es bs] (settle (into (set roots) (filter insns (keys names))))] {:entries es :bodies bs :indirect true})
+      (let [[es bs] (settle (into (into (set roots) (filter insns) places) (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a)))] {:entries es :bodies bs :indirect true})
       {:entries es :bodies bs :indirect false})))
 
 (defn- callee
@@ -382,6 +382,8 @@
         (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
           ;; ci's atomic operations are of 8 bytes at most
           (when (wide-type? ty) (refuse :wide-atomic (k/pr-data e) ": no atomic operation of 128 bits below this"))
+          (when (contains? ('{atomic-load #{release acq_rel} reserve-load #{release acq_rel} reserve-store #{acquire acq_rel}} w #{}) b)
+            (refuse :order (k/pr-data e) ": no such order of a " (if (= w 'reserve-store) "store" "load")))
           (case w
             atomic-load [(list 'ald t (raw c) (name b)) a]
             rmw [(list 'armw (name a) t (raw d) (as b x) (name c)) b]
@@ -495,14 +497,14 @@
 
 (defn program
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
-  BYTES} :next-fn N ...}. T the meaning table; HOOKS, `decoded`'s; FIRST-FN and STATE, the first number of its functions and its state's
+  BYTES} :next-fn N ...}. T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
-  [isa t u roots & {:keys [hooks first-fn state] :or {first-fn 1 state 0}}]
+  [isa t u roots & {:keys [hooks first-fn state places] :or {first-fn 1 state 0}}]
   (binding [*cells* (:cells t)]
-    (let [{:keys [names] :as code} (code-of isa u)
+    (let [{:keys [names] :as code} (assoc (code-of isa u) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
-          [insn fs] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) (:entered code))))]
+          [insn fs] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) places (:entered code))))]
                       (let [insn (decoded t hooks (:insns code) entered) fs (functions insn code roots)
                             es (into (set (keys (:bodies fs)))
                                      (for [[_ b] (:bodies fs) a b :let [x (insn a)] g (goes-to x) :when (and (not= g (:next x)) (:prev (get (:insns code) g)))] g))]
