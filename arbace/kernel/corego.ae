@@ -372,11 +372,16 @@
   [line] (let [l (long line)] (if (>= l 1000) (quot l 1000) l)))
 
 (defn- decl-types
-  "The types of the variables checked tree's body declares, by [NAME LINE]."
+  "The types of the variables checked tree's body declares, by [NAME LINE]: ::ambiguous where two of one name and line
+  differ in type (two function literals of one line: rfh's var a [9]int and var a [2]int; CR11-G19 (a))."
   [tree]
   (let [m (HashMap.)]
     (letfn [(w [x] (cond (map? x) (do (doseq [o (concat (:objs x) (when (e/obj? (:var x)) [(:var x)]))]
-                                        (when (e/obj? o) (.put m [(e/o o :name) (e/o o :line)] (e/o o :type))))
+                                        (when (e/obj? o)
+                                          (let [k [(e/o o :name) (e/o o :line)] T (e/o o :type) old (.get m k)]
+                                            (cond (nil? old) (.put m k T)
+                                                  (or (identical? old T) (= old T) (= old ::ambiguous)) nil
+                                                  :else (.put m k ::ambiguous)))))
                                       (doseq [[kk v] x :when (not (#{:form :obj :type :refs :scope} kk))] (w v)))
                          (sequential? x) (run! w x)
                          :else nil))]
@@ -398,7 +403,11 @@
   (or (when-let [s (get (:types *f*) c)] (ty s))
       (when v (let [T (:type v)] (when (and T (not (t/untyped? T))) T)))
       (when v (when-let [T (:type v)] (t/default-type T)))
-      (when (and at *decl-types*) (.get ^HashMap *decl-types* [(:name at) (bind-line at)]))
+      (when (and at *decl-types*)
+        (let [T (.get ^HashMap *decl-types* [(:name at) (bind-line at)])]
+          (if (= ::ambiguous T)
+            (refuse :type "two variables " (:name at) " of line " (bind-line at) " of different types, the evaluator's by name and line")
+            T)))
       (refuse :type "a variable of no type the evaluator can tell")))
 
 (defn- zero-tree
@@ -1002,7 +1011,11 @@
     (case nm
       "core.return" (let [xs (spread-tuples (mapv node-of vs))
                           xs (if (= (count xs) (count *rtypes*)) (mapv boxed xs *rtypes*) xs)]
-                      (one {:op :return :values xs :implicit (boolean (:implicit at))}))
+                      ;; an implicit final return (return f() at a body's end): no line of its own, its value's (rfe's
+                      ;; runtime.Caller in where(), else the frame's line a stale one)
+                      [(cond-> {:op :return :values xs :implicit (boolean (:implicit at))}
+                         line (assoc :line line)
+                         (and (nil? line) (:implicit at)) (assoc :line (some-> (first xs) ((fn [x] (or (:line x) (:line (:x x))))))))])
       "place.cell-set"
       (cond
         (:n at) (let [n (:n at) bl (set (:blanks at)) nps (- n (count bl))

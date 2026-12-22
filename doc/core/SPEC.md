@@ -18683,6 +18683,24 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   refuses its `go:linkname` (status 125, both sides out of scope). type (bigmap): stays refused by name, CR11-G19 (a)
   (two types of the package spelled `map[T]V`).
 
+- **The review's F1: two variables of one name and line, of different types** (the follow-up, 2026-12-22). decl-types
+  keyed each declared variable by [NAME LINE] with a plain put, the last of a line winning: two function literals of one
+  line each declaring `var a` of no read (`[9]int`, `[2]int`) gave the first the second's type, goi `8 1`, the evaluator
+  "index out of range [8] with length 2". Reachable in functions since 1ddef63e7, in initializers since gcgort's cure.
+  Two of one key and different types are now `::ambiguous`, var-type refusing them, class `type` (CR11-G19 (a)'s rule;
+  keying by column would need goi's locals to record one). Fixture: go_refuse_sample's `inits` and `inFunc`
+  (refused.txt: `var 59 type`, `inFunc type`); the mutant (the plain put) fails it.
+- **The review's O1: an implicit final return's line** (predates the branch). `return f()` at a body's end, lowered
+  :implicit, had no :line, so runtime.Caller inside f reported a stale line of the frame (goi `slash.go:40 slash.go:90`,
+  the evaluator `slash.go:40 slash.go:40`). The return now takes its value's line when it has none of its own. Fixture:
+  go_more_sample's third file go_more_where.go (`T.Where`, `chain`, `slashLine` under //line directives); the mutant
+  (no fallback) fails it. The file's operations renumber nine controls' ids of go-more-controls.txt (their text
+  unchanged).
+- **The review's note: a local constant of a package constant's name.** const-key refuses a key whose name the function
+  declares anywhere (`*local-names*`), even where Go's scope still means the package's constant (a key before the local
+  `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
+  and position, left for now.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
