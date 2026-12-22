@@ -703,7 +703,7 @@ Direction:
   every key with the planner and `bin/gate`'s header and summary not; the essential step `provenance`
   (`bin/provenance-check`) compares the provenance files' reader hash with repr/java's; each step's wall and CPU seconds and peak RSS
   (busybox `time -v`) in `.tmp/gate/NAME.mem`, a 5 s memory sampler's `.tmp/gate/mem.tsv`. The
-  steps: the Makefile's scripts (`make check-makefile`), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
+  steps: the Makefile's scripts (`make check-makefile`) and `bin/`'s help against its header (`test/bin/help-header-test.bash`, queue 729), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
   it (`bin/seed --build --no-aot`, kept by the seed's and Go's pins and its scripts' digest, GTS53 (a); under the heavy lock
   at its `:mem-gib` only when it builds, `bin/seed --kept` deciding, queue 655; in a linked worktree
   without a current one of its own the main checkout's when its pins are the worktree's, `bin/seed --kept`, hard-linked into
