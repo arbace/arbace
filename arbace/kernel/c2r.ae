@@ -548,7 +548,9 @@
   "A struct's fields when it holds bit-fields (§15.3's bit-fields, KDS §4.1): each run of bit-fields (their bytes, merged where
   they overlap or touch, no ordinary member between) one `_bfN: [u8; N]` at the checker's byte offset, an ordinary member at its
   offset, the gaps `_padN: [u8; N]`, a trailing pad to the checker's size; each named bit-field's run, bit position in it (the
-  little-endian order of x86-64 and ci), width, Rust type and signedness, for its accessors. A union's bit-field, a width
+  little-endian order of x86-64 and ci), width, Rust type and signedness, for its accessors; the integer a volatile access of it
+  reads and writes (:unit, SPEC §12.10): its declared type's, or the widest under it that is aligned and in the field's memory
+  location, {:off BYTES-FROM-THE-RUN :w BYTES :pos BIT :u TYPE}; nil when none is (a field across such integers). A union's bit-field, a width
   over its type's or a 128-bit one is not yet."
   [rec]
   (when (= :union (:kind rec)) (machine! :bit-field "a union's bit-field"))
@@ -570,6 +572,24 @@
                              (conj (pop gs) (conj g it))
                              (conj gs [it]))))
                        [] items)
+        ;; the bytes of a field's memory location (C23 3.17: the bit-fields between two other members, a zero-width one a member
+        ;; here) with the padding around them, and in it a volatile access's unit (vol-unit)
+        locs (loop [ms (:members rec) from 0 cur [] acc {}]
+               (let [m (first ms)
+                     done (fn [to] (into acc (for [x cur] [x [from to]])))]
+                 (cond (nil? m) (done (long (:size rec)))
+                       (and (:bits m) (pos? (long (:bits m)))) (recur (next ms) from (conj cur m) acc)
+                       (:bits m) (let [nx (first (filter #(or (not (:bits %)) (pos? (long (:bits %)))) (next ms)))
+                                       to (if nx (+ (long (or (:off nx) 0)) (quot (long (or (:bitoff nx) 0)) 8)) (long (:size rec)))]
+                                   (recur (next ms) to [] (done to)))
+                       :else (recur (next ms) (+ (long (or (:off m) 0)) (long (rsize (member-r (:t m))))) [] (done (long (or (:off m) 0)))))))
+        vol-unit (fn [m lo r]
+                   (let [[from to] (get locs m)
+                         b (+ (* 8 (long (or (:off m) 0))) (long (or (:bitoff m) 0))) e (+ b (long (:bits m)))]
+                     (first (for [w (take-while pos? (iterate #(quot (long %) 2) (min 8 (long (rsize r)) (long (or (:align rec) 1)))))
+                                  :let [w (long w) o (* w (quot (quot b 8) w))]
+                                  :when (and (>= o (max (long from) (long lo))) (<= (+ o w) (long to)) (<= e (* 8 (+ o w))))]
+                              {:off (- o (long lo)) :w w :pos (- b (* 8 o)) :u (get {1 'u8 2 'u16 4 'u32 8 'u64} w)}))))
         pads (atom 0) runs (atom 0)
         pad! (fn [n] (let [i @pads] (swap! pads inc) {:f (symbol (str "_pad" i)) :r [:array 'u8 n] :pad true}))
         [fields cur bits]
@@ -587,7 +607,7 @@
                                                 pos (+ (* 8 (- (long (or (:off m) 0)) lo)) (long (or (:bitoff m) 0)))]]
                                       (do (when-not (int-t? r) (machine! :bit-field "a bit-field of no integer type"))
                                           (when (or (> (long (:bits m)) w) (> w 64)) (machine! :bit-field (str "a bit-field of " (:bits m) " bits in " r)))
-                                          [(:name m) {:run f :n n :pos pos :bits (long (:bits m)) :r r :signed (signed? r)}])))])
+                                          [(:name m) {:run f :n n :pos pos :bits (long (:bits m)) :r r :signed (signed? r) :unit (vol-unit m lo r)}])))])
                       (let [{:keys [m r]} (first g)] [(conj fs {:f (rust-name (:name m)) :r r :m m}) hi bits]))))
                 [[] 0 {}] groups)
         fields (if (< (long cur) (long (:size rec))) (conj fields (pad! (- (long (:size rec)) (long cur)))) fields)]
@@ -682,6 +702,23 @@
              (for [j (range k0 (inc k1))]
                (list '= (list :index 'c j) (list 'as (if (= j k0) 'w (list '>> 'w (* 8 (- j k0)))) (symbol "u8"))))
              ['c]))]))
+
+(defn- unit-accessors
+  "A bit-field's accessors a volatile access uses (SPEC §12.10), pure too: `S_vget_f(w: U) -> T` of the unit read once, and
+  `S_vset_f(v: T, w: U) -> U` the unit with v's low bits in place, v first: C reads the unit after the value (6.5.17.2p3)."
+  [sname f {:keys [bits r signed unit]}]
+  (let [{:keys [w pos u]} unit wb (* 8 (long w)) bits (long bits) pos (long pos)
+        iu (get '{u8 i8 u16 i16 u32 i32 u64 i64} u)
+        mask (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE)
+        keep (.andNot (.subtract (.shiftLeft BigInteger/ONE (int wb)) BigInteger/ONE) (.shiftLeft mask (int pos)))
+        lit* (fn [^BigInteger v] (list :lit (if (< (.bitLength v) 64) (.longValue v) (bigint v)) u))
+        sl (fn [x n] (if (zero? (long n)) x (list '<< x n))) sr (fn [x n] (if (zero? (long n)) x (list '>> x n)))]
+    [(list 'rs/fn (acc-name sname f "vget") ['w u] '-> r
+           (if signed
+             (list 'as (sr (list 'as (sl 'w (- wb bits pos)) iu) (- wb bits)) r)
+             (list 'as (list '& (sr 'w pos) (lit* mask)) r)))
+     (list 'rs/fn (acc-name sname f "vset") ['v r 'w u] '-> u
+           (list (symbol "|") (list '& 'w (lit* keep)) (sl (list '& (list 'as 'v u) (lit* mask)) pos)))]))
 
 (defn- layout-assert
   "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
@@ -1555,7 +1592,8 @@
     (if b
       ;; a bit-field: its run's field, read and written through the accessors
       {:f (path (:run b)) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
-       :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set"))}
+       :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set") :key [(:struct r) nm]
+                   :vget (acc-name (:name r) nm "vget") :vset (acc-name (:name r) nm "vset"))}
       (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
         ;; an array member its field's type (a flexible one's [T; 0], member-r)
         (cond-> {:f (path (:f m)) :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
@@ -1578,6 +1616,37 @@
       (first os)))
 
 (defn- def-type "The C type of a file-scope object's definition (def-op's)." [os] (ct (get-in (attrs (def-op os)) [:c.sub [1] :t])))
+
+(def ^:private volatile-programs?
+  "C2R_VOLATILE=1: a program's volatile accesses printed read_volatile and write_volatile as a module's always are. Not a program's
+  default until rust-front's pack of core (rust-c2r-core) has `num-{impl#11}-is_power_of_two`, which their precondition checks
+  call: without it the front refuses the program (\"a local instance not collected\"), and it runs one thread (SPEC §12.10, CS-volatile-6)."
+  (= "1" (System/getenv "C2R_VOLATILE")))
+
+(defn- qualified? "Whether the C type t, or the element type of an array type, has the qualifier q." [t q]
+  (let [t (un t)] (and (map? t) (or (contains? (:q t) q) (and (= :array (:k t)) (qualified? (:of t) q))))))
+
+(defn- volatile-if
+  "The place p marked :vol when v and this unit's volatile accesses are printed as such (SPEC §12.10). C2R_FAULT volatile-plain
+  (object-volatile.c): every access plain."
+  [v p]
+  (if (and v (or volatile-programs? (= :module (:shape *p*))) (not (fault? "volatile-plain"))) (assoc p :vol true) p))
+
+(defn- points-to "The C type a pointer or array type t leads to, its qualifiers kept, or nil." [t]
+  (let [t (ct t)] (case (:k t) :ptr (:to t) :array (:of t) nil)))
+
+(defn- operand-to "The C type operand i of op points to, its qualifiers kept, or nil." [op i]
+  (when-let [o (get *prod* (nth (operands op) i nil))]
+    (un (points-to (:c.type (attrs o))))))
+
+(defn- c-member
+  "Member nm of the C record type t as an lvalue's type: its own with the qualifiers of t and of the anonymous members on the way
+  (C23 6.5.3.4), or nil."
+  [t nm]
+  (let [[_ rec] (when t (rec-of (ct t)))
+        in (fn [x] (update (un x) :q #(into (or % #{}) (:q (un t)))))]
+    (or (some (fn [m] (when (and (= nm (:name m)) (not (:anon m))) (in (:t m)))) (:members rec))
+        (some (fn [m] (when (and (or (nil? (:name m)) (:anon m)) (not (:bits m))) (some-> (c-member (:t m) nm) in))) (:members rec)))))
 
 (defn- place-of*
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
@@ -1711,9 +1780,13 @@
                                           _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
                                           ;; K3-S3: a member of an anonymous member through its path (anon-path)
                                           [via r] (or (anon-path r nm) [[] r])
-                                          m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
-                                      {:e (in-unsafe (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))) :t (:r m) :fx (:fx v)}))
-                                  v (butlast names))]
+                                          m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))
+                                          mt (c-member (:of v) nm)]
+                                      (assoc (read-place (volatile-if (qualified? mt :volatile)
+                                                                      {:p (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))
+                                                                       :r (:r m) :fx (:fx v) :unsafe true :atomic (qualified? mt :atomic)}))
+                                             :of (points-to mt))))
+                                  (assoc v :of (operand-to op 0)) (butlast names))]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
                     (let [{:keys [f t bit] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
                       (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
@@ -1728,22 +1801,22 @@
                      (if (some place-cons (get *cons* (first (results op)))) m (read-place m)))))
     (machine! :shape (str "no place " (oname op)))))
 
-(def ^:private volatile-programs?
-  "C2R_VOLATILE=1: a program's volatile accesses printed read_volatile and write_volatile as a module's always are. Not a program's
-  default until rust-front's pack of core (rust-c2r-core) has `num-{impl#11}-is_power_of_two`, which their precondition checks
-  call: without it the front refuses the program (\"a local instance not collected\"), and it runs one thread (SPEC §12.10, CS-volatile-6)."
-  (= "1" (System/getenv "C2R_VOLATILE")))
-
 (defn- place-of
   "place-of*'s place, :vol when the lvalue is volatile (SPEC §12.10): its C type says so, or the place it is a part of (a
   member, an element, a lane, a part of a complex object). A value's part is no access; a va_list's is a VaList's own."
   [op args]
-  (let [r (place-of* op args)
-        q? (fn q? [t] (let [t (un t)] (and (map? t) (or (contains? (:q t) :volatile) (and (= :array (:k t)) (q? (:of t)))))))]
-    ;; C2R_FAULT volatile-plain (object-volatile.c): every access plain
-    (if (and (or volatile-programs? (= :module (:shape *p*))) (not (fault? "volatile-plain")) (:p r) (not (:rvalue r)) (not (va-t? (:r r))) (or (:vol r) (:vol (:arr (first args))) (:vol (:vplace (first args))) (q? (:c.type (attrs op)))))
-      (assoc r :vol true)
-      r)))
+  (let [r (place-of* op args) x (first args)]
+    (if (or (nil? (:p r)) (:rvalue r) (va-t? (:r r)))
+      r
+      (cond-> (volatile-if (or (:vol r) (:vol (:arr x)) (:vol (:vplace x)) (qualified? (:c.type (attrs op)) :volatile)) r)
+        (or (:atomic r) (:atomic (:arr x)) (qualified? (:c.type (attrs op)) :atomic)) (assoc :atomic true)))))
+
+(defn- no-atomic
+  "An _Atomic object's access is one sequentially consistent operation (C23 6.2.6.1, 6.5.17.3), which c2r does not print yet:
+  refused, for a plain access is another program (SPEC §12.10). Its address and the atomic builtins on it are no such access.
+  C2R_FAULT atomic-plain (c2r-atomic-object.c): printed as a plain one."
+  [p]
+  (when (and (:atomic p) (not (fault? "atomic-plain"))) (machine! :atomic "an access of an _Atomic object")))
 
 (defn- volatile-of
   "Place p's address as a volatile access takes it: the pointer it goes through, or `&raw const` or `&raw mut` (MUT) of it."
@@ -1753,13 +1826,25 @@
           (and (seq? x) (= '* (first x)) (= 2 (count x))) (second x)
           :else (list '&raw mut x))))
 
+(defn- unit-ptr
+  "The address of a volatile bit-field's unit (bit-runs' :unit), from its run's."
+  [p mut]
+  (let [{:keys [off u]} (:unit (:bit p)) q (volatile-of p mut)]
+    (swap! (:vbits *p*) conj (:key (:bit p)))
+    (list 'as (if (zero? (long off)) q (list '.wrapping_add (list 'as q (ty-form {:ptr 'u8})) (list :lit off 'usize))) (ty-form {:ptr u}))))
+
+(defn- unit? "Whether p is a volatile bit-field read and written by its unit. C2R_FAULT volatile-bytes: by its run's bytes." [p]
+  (and (:vol p) (:unit (:bit p)) (not (fault? "volatile-bytes"))))
+
 (defn- read-place [p]
   (when (:fnval p) (machine! :shape "a function read"))
+  (no-atomic p)
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
     (cond-> {:e (cond ;; a va_list read as a value: its clone (§15.3's variadics; a decayed one too, item 423)
                       (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
-                      ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its run)
+                      ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its unit, or of its run when it has none)
+                      (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
                       (in-unsafe (let [r (list 'core.ptr/read_volatile (volatile-of p 'const))] (if (:bit p) (list (:get (:bit p)) r) r)))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
@@ -1804,7 +1889,13 @@
   setter's bytes (the place twice: one with effects is not yet)."
   [p e]
   (when (and (:bit p) (:fx p)) (machine! :bit-field "a bit-field's place with effects"))
-  (let [f (cond (:vol p)
+  (no-atomic p)
+  (let [f (cond (unit? p)
+                ;; one store of the unit, read before it unless the field is all of it
+                (let [{:keys [w u]} (:unit (:bit p)) q (unit-ptr p 'mut)]
+                  (list 'core.ptr/write_volatile q
+                        (list (:vset (:bit p)) e (if (= (* 8 (long w)) (:bits (:bit p))) (list :lit 0 u) (list 'core.ptr/read_volatile q)))))
+                (:vol p)
                 (list 'core.ptr/write_volatile (volatile-of p 'mut)
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
                 (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
@@ -1871,7 +1962,7 @@
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true))])))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
 
 (declare update-place*)
 (defn- update-place
@@ -2483,7 +2574,7 @@
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))
-      ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
+      ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b op args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
       ("__builtin_va_start" "__builtin_c23_va_start")
@@ -2604,9 +2695,11 @@
   `r as i128 != e`; two unsigned 64-bit operands of a mul in u128, where their exact product fits. A 128-bit *res (queue
   799, pr84169) of operands of 64 bits or less: the exact result in i128 or u128 as above (the operands' bits alone), its
   overflow none in the same type, a negative i128's into u128, a u128's above i128's maximum into i128; a 128-bit operand is
-  not yet. a, b and res evaluated left to right, as ci's builder."
-  [b [x y p]]
-  (let [op (cond (str/includes? b "add") 'wrapping_add (str/includes? b "sub") 'wrapping_sub :else 'wrapping_mul)
+  not yet. a, b and res evaluated left to right, as ci's builder. A volatile *res: its one store write_volatile."
+  [b op [x y p]]
+  (let [to (operand-to op 2) vol (:vol (volatile-if (qualified? to :volatile) {}))
+        _ (no-atomic {:atomic (qualified? to :atomic)})
+        op (cond (str/includes? b "add") 'wrapping_add (str/includes? b "sub") 'wrapping_sub :else 'wrapping_mul)
         x (to-int x 'i32) y (to-int y 'i32)
         rt (:ptr (:t p))
         _ (when-not (and (int-t? (:t x)) (int-t? (:t y)) (ptr-t? (:t p)) (int-t? rt)
@@ -2629,7 +2722,7 @@
               (list 'let e (list (symbol (str "." op)) (typed-lit cx) (:e cy)))
               (list 'let q (:e p))
               (list 'let r (list 'as e rt))
-              (in-unsafe (list '= (list '* q) r))
+              (in-unsafe (if vol (list 'core.ptr/write_volatile q r) (list '= (list '* q) r)))
               (cond (not rt128) (list '!= (list 'as r w) e)
                     (= rt w) 'false
                     (= w 'i128) (list '< e 0)
@@ -5891,7 +5984,7 @@
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (:object link) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
-                   :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
+                   :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
                    :own-abort own-abort}]
@@ -6002,6 +6095,8 @@
                                 form (bit-accessors (get @(:snames *p*) k) (:name m) b)]
                             form))
                      [])
+            ;; the volatile bit-fields' accessors by unit, those used alone (a crate's shared struct's here too)
+            aforms (into aforms (mapcat (fn [[k nm]] (unit-accessors (get @(:snames *p*) k) nm (get-in @(:sbits *p*) [k nm])))) (if (vector? tforms) (sort @(:vbits *p*)) []))
             bforms (vec (mapcat (fn [{:keys [sym r init ga al]}]
                                   (concat (attr-forms (if (fault? "attr-section-bs") (dissoc ga "section") ga) :obj)
                                           [(if al (list 'rs/static 'mut sym (align-type al r) (align-init al (or init (zero-form r))))
