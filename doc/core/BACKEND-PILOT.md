@@ -4479,4 +4479,59 @@ is keyed by every function whose address the program takes. The raising to the f
 
 A name the *program* leaves undefined refuses it, as before; one only the runtime names (`dl_iterate_phdr`, reached from std's backtraces) is told,
 and a call of it faults by its name, as in C's link.
-@RUNS@
+
+### 34.4 The runs
+
+`bin/core-kernel llvm-native --runtime`, its default list test/core/kernel/llvm-native-runtime.txt: each program on CR3's evaluator and as
+native code; status, output and error output the same on both and the crop's record's (cppi's golden files, g++'s status, rustc's status and
+output). An uncaught exception's or panic's way out is held by its error output and its status, a caught one's by the destructors' lines.
+
+| program | what it has | status | steps left to the evaluator |
+|---|---|---|---|
+@TABLE@
+
+A small program's load costs the native side about 1 s more than the evaluator's (45 MB of image checked and mapped); atomics and threads
+take 0.6 and 0.8 of the evaluator's time, most of theirs being atomic operations, steps still (12.9 million in threads; §31's templates,
+landed since this branch's base, are for them).
+
+**arm64**: six programs (llvm-rt-eh, llvm-rt-dyn, coroutine, atomics, threads, thread-throw) emitted for it and read by the loader's check on
+this host (`flatrun --native-check`): 525 to 806 functions each, every one passed. Not run on arm64.
+
+### 34.5 Refused by the function's name
+
+A program that reaches a function the emission did not take runs up to its call; the function's body writes its name and aborts, status 134:
+`rsi: not lowered: NAME (CLASS)` from the pre-pass's stub, `arbace: NAME was not emitted (CLASS: WHY)` from the emission's own. The driver
+gives such a run as `refused by the function: ...`, never as passed. Fixture llvm-rt-absent calls one (compiler_builtins' own strlen).
+
+### 34.6 The controls
+
+`bin/lib/core/llvm-native-runtime-controls`, each held to the difference that is its own:
+
+| control | how | caught by |
+|---|---|---|
+| a landing pad's cleanup skipped | the module's emission with `drop-cleanup` | llvm-rt-eh: "destructor 5" missing, status 0 |
+| a runtime function swapped for another of its type | the link: runtime_error's constructor from a char pointer, by the one from a string | llvm-rt-eh: another exception caught, one line for another |
+| the runtime's constructors left out | the link without its `:cdtors` | samples/io @CTORS@ |
+
+`vlist-area` (llvm-direct's, on llvm-va) gives the v* functions the overflow area again: a segmentation fault in vprintf.
+
+### 34.7 Decisions (CR12-P111 to CR12-P116; none ruled)
+
+> **CR12-P111. What a runtime is made of.** (a) The C it is lowered to, as the evaluator's own way (§26's table counted that). (b) Its IR, emitted directly. Built: (b): no C
+> between, and the units of a program and of its runtime are of one emission.
+>
+> **CR12-P112. Whole or reached.** (a) An image of the whole runtime, mapped beside the program's. (b) The reached part in the program's image, its functions kept by key. Built: (b),
+> by the sizes above. (a) needs an image linked to another, which the loader has not, and gives a load that does not grow with the program: the next step if loads matter.
+>
+> **CR12-P113. Fixed numbers.** (a) Relocations in the kept code. (b) One number a function and a static, a key. Built: (b); a program's tables have holes, which cost nothing seen.
+>
+> **CR12-P114. A function the emission refuses.** (a) The unit refused. (b) A body that names it. Built: (b), as the brief asks and as rsi's pre-pass does.
+>
+> **CR12-P115. Names nothing defines.** Weak: null. The runtime's own strong ones: told at the link, a call faults by name. The program's own: refused.
+>
+> **CR12-P116. Rust's backtraces.** (a) Kept, though more than half of what a Rust program reaches is the symbolizer (gimli, addr2line, object, miniz_oxide). (b) std's
+> symbolizer cut, its output no more std's. Built: (a).
+
+### 34.8 Left
+
+@LEFT@
