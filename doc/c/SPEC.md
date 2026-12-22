@@ -1726,11 +1726,14 @@ the keyword, after the `}`, `[[gnu::scalar_storage_order (...)]]`) and after a t
 structure or union (gcc's handler gives a TYPE_DECL's type the order). Not refused where gcc ignores it with a warning, as read
 from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; confirmed by
 the oracle tier: gcc 15.2 on data/c419's nine programs, 2026-12-22, each 0, the ignored ones with "'scalar_storage_order' attribute
-ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Either order
-is refused, `"little-endian"` too, though on x86-64 it is the target's own (gcc's `reverse` false, no effect): the ruling names
-the attribute and pr86659-2.c, which writes it. The three torture tests that use it (pr86659-1.c, pr86659-2.c, pr87623.c)
-passed only because their checks don't observe the byte order; their six rows (eval and AOT) are the class
-`scalar-storage-order` (test/c/divergences.edn, deferred). Building the order is after the tag. `_Pragma` was another
+ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Only
+`"big-endian"` is refused since the user's ruling of 2026-12-22 07:26 UTC (after-tag 429, narrowing 419's, which refused both
+orders): `"little-endian"` is x86-64's own order (gcc's `reverse` false, no effect), built as before, and ci's result equals
+gcc's (test/c/judge/refused-227/sso-little.c and sso-little-typedef.c, the controls). An argument that is neither order, gcc's
+error, stays refused (not ruled: the recommendation of after-tag 429's author, since the ruling names only the two orders). The
+torture tests that write the big-endian order (pr86659-1.c, pr87623.c) passed only because their checks don't observe the byte
+order; their four rows (eval and AOT) are the class `scalar-storage-order` (test/c/divergences.edn, deferred). pr86659-2.c,
+which writes `"little-endian"`, is `:pass` at eval and AOT again. Building the order is after the tag. `_Pragma` was another
 (`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
 by name.
 
@@ -2507,7 +2510,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
 | `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
-| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag) |
+| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag); `"little-endian"`, x86-64's own order, built since after-tag 429 (the user, 2026-12-22 07:26 UTC) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
