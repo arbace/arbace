@@ -12741,8 +12741,8 @@ them after they returned).**
 - (c) **For the user (798c): an independent reference in the oracle tier** (gcc and Chez at their pins, by hand, never at check
   time): the C side compiled by gcc, the Scheme side on Chez, joined by Chez's `foreign-procedure` and `foreign-callable`, the
   program's lines that do not depend on a refusal recorded against `cross.expect`'s; the refusals have no counterpart there
-  (Chez crosses C's frames unchecked), so they stay the expectation's. Designed, not built.
-- *Recommended: (a) with `cross.expect`, (c) as the user decides.* Built: (a) and the expectation.
+  (Chez crosses C's frames unchecked), so they stay the expectation's.
+- *Recommended: (a) with `cross.expect`, (c) as the user decides.* Built: (a) with the expectation, and (c) (below).
 
 **As built: (c)** (mixed-ref-1222, 2026-12-22, amd64; the oracle tier's, by hand, no gate step): `tools/boundref/run`. The pinned
 gcc compiles `cross.c` and `cross-glue.c` (the two exports, each a call through a pointer) into a shared object (`-fno-builtin
@@ -12760,6 +12760,25 @@ C reads the freed struct (`-7` where the boundary gives 1122): no fault of the e
 exists to refuse (in C it stays defined, `free` being the world's no-op). `duo` and `trio` have no crossing between C and
 Scheme (their C sides call OCaml's `ml_apply1` and JavaScript's `js_inc`), so this glue carries nothing to them: a reference
 for them needs OCaml and a JavaScript engine joined to Chez and gcc, not built.
+
+*The review's cures* (mixed-ref-cure-1222, 2026-12-22, after a non-author review of a1adce143):
+- *Its pins held at check time.* `bin/core-kernel bound` (core-bound's check, which reads `test/core/bound/`) has a row
+  `test/core/bound/cross.ref.pins`: the seven digests of the files the record was made from (`cross.c`, `cross.scm`,
+  `cross.expect`, `tools/boundref`'s four) the tree's, by SHA-256 alone, no toolchain; a change to any of them fails it until
+  `tools/boundref/run record` is run again on the oracle tier's host. Its control `ref-pins-byte`: one byte of `cross.scm`
+  changed in the bytes read, found by name. core-bound's inputs hold `tools/boundref/`.
+- *The judge accounts for the whole run.* Given Chez's standard error (`run` passes it in every mode, `record` included),
+  `cross-judge.ss` holds every line of Chez's standard output, in every form, to exactly one table entry, a `compared` one or a
+  `printed` one (`(printed FORM K "TEXT" "why")`, the line's text equal: the lines Chez prints that no line of the expectation is
+  compared with, eleven), refuses a line before the first form, and holds the standard error to the table's `(stderr ...)` lines
+  exactly. So a glue's own error, which ends Chez's `--script` with the same status 255, refuses the record by its message, and a
+  line more in any form refuses it. The program ends by Chez's own refusal of the last form's re-entry, so no line printed at
+  its end can mark it; the error's text is that mark (decision of the cure, not ruled). Still not checked: the causes, the
+  second text of each `(out ...)` line: two lines of the expectation with equal values exchanged (lines 2 and 4, `112`) pass,
+  as the table names lines by number and the judge compares values.
+- *The glue's marker.* The judge starts a form's lines at `@skip N` as at `@form N` (the glue's marker before a form it does not
+  evaluate), so the skipped form's lines are its own, not the form before's.
+- *Its scratch* `.tmp/boundref` has its row in `test/gate/caches.edn`.
 
 **DECISION CR8-M8: the run in the gate.**
 - (a) **Its own step, `core-bound-cross` (`:full`)**, designed above, not added.
