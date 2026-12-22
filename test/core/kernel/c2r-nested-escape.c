@@ -1,6 +1,8 @@
 /* K2's c2r, GNU's nested functions (doc/core/SPEC.md §15.3; 768b's review of queue 753, its probe n04): a capturing nested function's
    address returned by its owner and called after it returned (M1; undefined in GNU C, the trampoline on a dead stack: ci
-   prints a stale frame's values): refused c2r-nested, a frame outliving its activation.
+   prints a stale frame's values): refused c2r-nested, a frame outliving its activation; since 777's M5 (§15.3) its class
+   c2r-escape (item 482's pin, the class c2r gives).
+   c2r-refused: c2r-escape
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
 typedef int (*fn_t)(void);
