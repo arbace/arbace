@@ -129,7 +129,7 @@
    "dialect types" (str "\"a.b\"() : () -> tuple<" (str/join ", " (repeat 600 "!emitc.ptr<!emitc.ptr<i32>>")) ">")})
 
 (def ^:private alias-paths
-  "PATH -> [SIGIL VALUE (fn [alias] text) WANT]: after-tag 193's paths, each a text that uses an alias of VALUE where that
+  "PATH -> [SIGIL VALUE (fn [alias] text) WANT TOOL?]: after-tag 193's paths, each a text that uses an alias of VALUE where that
   path looks through it, WANT :read, [:prints TEXT] (read, its print holding TEXT: a printer's path) or MLIR's error. Each path had its own loop: format's, infer's, builtin_checked's,
   build's and common's stopped silently after 16, 16, 32, 64 and 64 links, and where the note is (1) the path saw one link
   alone, so that `#a1 = #a0` was enough for a wrong error or a missed one."
@@ -374,6 +374,22 @@
                       pp (prt rp)]
                   (cond (not= fa fp) [:forms fa fp] (not= pa pp) [:print pa pp] :else [:same])))))
 
+(defn- round-trip-verdict
+  "The round trip's judge (arbace.repr.mlir/check-section, bin/repr-mlir roundtrip's) on the text of an alias-paths row
+  through a chain of n links: [:pass] when it prints back byte for byte and its generic and canonical prints read again to
+  its forms, else its verdict [RESULT REASON] or [:throw MSG] (after-tag 218)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))]
+    (try (let [r (under 1000 #(m/check-section s))] (if (= :pass (first r)) [:pass] (vec (take 2 r))))
+         (catch Throwable e [:throw (str (class e) " " (.getMessage e))]))))
+
+(defn- with-tool
+  "(f) under the registry of the tool `nm` (arbace.repr.mlir.tools/call-with-tool), as a section whose RUN line runs it is
+  read; mlir-opt's when nil."
+  [nm f]
+  (if nm ((requiring-resolve 'arbace.repr.mlir.tools/call-with-tool) nm f) (f)))
+
 (defn- verdict
   "[:read forms] or [:refused data message] or [:other result] or [:throw message]: the text read under bound."
   [bound ^String s]
@@ -385,6 +401,33 @@
        (str/includes? (str msg) (str ": the parse nests " depth " deep, past MAX-NEST (" bound ")"))))
 
 (defn- show [v] (let [s (pr-str (if (= :read (first v)) [:read] v))] (subs s 0 (min 300 (count s)))))
+
+(def ^:private round-trip-pending
+  "The rows whose round trip after-tag 218's next commits make pass."
+  #{"876 P: quant storage" "876 P: spirv.GlobalVariable built_in"})
+
+(defn- check-alias-row
+  "An alias-paths row's cases, each given to (check ok what detail), under the row's tool's registry when it names one
+  (after-tag 218: toy's dialect is toyc-chN's alone): a :plain row as its plain text at 1, 2 and 1,000 links and its round
+  trip passing at 1 and 1,000 (after-tag 218), another as one alias at 2 and 1,000 links; every row refused by name at 1,001."
+  [check k row]
+  (with-tool (nth row 4 nil)
+    (fn []
+      (let [want (nth row 3) plain? (= :plain want)
+            one (when-not plain? (alias-verdict row 1)) two (when-not plain? (alias-verdict row 2)) bound (when-not plain? (alias-verdict row 1000))
+            [v d msg] (let [r (alias-verdict row 1001)] (if (and plain? (= :read (first r))) (walk-verdict row 1001) r))
+            links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
+        (if plain?
+          (do (doseq [i [1 2 1000]] (let [v (plain-verdict row i)] (check (= [:same] v) (str k ": " i " link" (when (> i 1) "s") " as the plain text") (show v))))
+              (when-not (round-trip-pending k)
+                (doseq [i [1 1000]] (let [v (round-trip-verdict row i)] (check (= [:pass] v) (str k ": " i " link" (when (> i 1) "s") ", the round trip passes") (show v))))))
+          (do (check (cond (= :read want) (= :read (first one))
+                           (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
+                           :else (= [:error want] one)) (str k ": one alias") (show one))
+              (check (= one two) (str k ": 2 links as one") (show two))
+              (check (= one bound) (str k ": 1,000 links as one") (show bound))))
+        (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
+               (str k ": 1,001 links refused by name") (show [v d msg]))))))
 
 (defn -main [& args]
   (when (= ["bound"] args)
@@ -530,19 +573,7 @@
       (check (= {:what :nest :depth 1002 :max-nest 1000} (:refuse past)) "bytecode: 501 nested regions refused by name" (pr-str past)))
     ;; after-tag 193: one resolver on every path (lex/alias-end), the walks of a section's forms with it
     (register-tail!)
-    (doseq [[k row] (sort-by key alias-paths)]
-      (let [want (nth row 3) plain? (= :plain want)
-            one (when-not plain? (alias-verdict row 1)) two (when-not plain? (alias-verdict row 2)) bound (when-not plain? (alias-verdict row 1000))
-            [v d msg] (let [r (alias-verdict row 1001)] (if (and plain? (= :read (first r))) (walk-verdict row 1001) r)) links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
-        (if plain?
-          (doseq [i [1 2 1000]] (let [v (plain-verdict row i)] (check (= [:same] v) (str k ": " i " link" (when (> i 1) "s") " as the plain text") (show v))))
-          (do (check (cond (= :read want) (= :read (first one))
-                           (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
-                           :else (= [:error want] one)) (str k ": one alias") (show one))
-              (check (= one two) (str k ": 2 links as one") (show two))
-              (check (= one bound) (str k ": 1,000 links as one") (show bound))))
-        (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
-               (str k ": 1,001 links refused by name") (show [v d msg]))))
+    (doseq [[k row] (sort-by key alias-paths)] (check-alias-row check k row))
     (let [links (fn [n] (concat ['(type-alias-def "q0" i32)] (for [i (range 1 n)] (list 'type-alias-def (str "q" i) (list 'type-alias (str "q" (dec i)))))))
           op (fn [t] (list 'op [] 'a.b [] :type (list 'fn [] [t])))
           forms (fn [n] (vec (concat (links n) [(op (list 'type-alias (str "q" (dec n))))])))
