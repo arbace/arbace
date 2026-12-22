@@ -78,7 +78,7 @@
   [l steps]
   (let [x (peek steps)]
     (cond (nil? x) steps
-          (and (= :continue (first x)) (contains? #{l nil} (second x))) (recur l (pop steps))
+          (and (= :continue (first x)) (or (nil? (second x)) (= l (second x)))) (recur l (pop steps))
           (= :if (first x)) (conj (pop steps) (with-meta [:if (x 1) (without-tail l (x 2)) (without-tail l (x 3))] (meta x)))
           :else steps)))
 
@@ -110,6 +110,18 @@
     (if (some gone? (tree-seq coll? seq steps))
       (recur (live-steps ((fn w [y] (if (vector? y) (with-meta (into [] (comp (remove gone?) (map w)) y) (meta y)) y)) steps)))
       steps)))
+
+(defn- sunk
+  "Steps with a variable's declaration (its first value, a value already there) where the variable is first named: no step between
+  can see it."
+  [steps]
+  (let [steps (mapv (fn w [y] (cond (not (vector? y)) y (and (vector? (first y)) (:id (meta (first y)))) (sunk y) :else (with-meta (mapv w y) (meta y)))) steps)
+        names? (fn [x v] (some #(= v %) (tree-seq coll? seq x)))]
+    (loop [i (- (count steps) 2) steps steps]
+      (if (neg? i)
+        steps
+        (let [x (steps i) n (when (:decl (meta x)) (count (take-while #(not (names? % (second x))) (subvec steps (inc i)))))]
+          (recur (dec i) (if (and n (pos? n)) (into (into (into (subvec steps 0 i) (subvec steps (inc i) (+ i 1 n))) [x]) (subvec steps (+ i 1 n))) steps)))))))
 
 (defn- numbered
   "Steps with their results, variables and labels numbered in the order they appear, a read of a variable by the assignment that
@@ -292,7 +304,7 @@
                   (expr (second (first body)))
                   (let [ss (stmts body)] (step! [:literal (count results) ss] {:after (meet! body)})))))
             ;; a declaration without a value is no step
-            (var! [s init] (swap! vars assoc s s) (swap! vtypes assoc s (pr-str (:tag (meta s)))) (when-not (= init ::zero) (step! [:set s init])))
+            (var! [s init] (swap! vars assoc s s) (swap! vtypes assoc s (pr-str (:tag (meta s)))) (when-not (= init ::zero) (step! [:set s init] {:decl true})))
             (bind [s init]
               (cond (and (seq? s) (= 'values (first s)))
                     (let [v (expr init)] (doseq [[i x] (map-indexed vector (rest s))] (swap! env assoc x [:r v i])))
@@ -374,12 +386,12 @@
                     panic (when-not (= "j2g: unreachable" (first as)) (step! [:panic (expr (first as))]))
                     defer (step! [:defer (sub #(expr (first as)))])
                     (expr x)))))]
-      (let [b (read-steps (live-steps (sub (fn []
+      (let [b (sunk (read-steps (live-steps (sub (fn []
                                              ;; a parameter that is assigned is a variable, set to it where the body starts, past the class's guard
                                              (let [f1 (first forms) guard? (and (seq? f1) (nil? (next f1)) (str/ends-with? (nm (first f1)) "_Init"))]
                                                (when guard? (stmt f1))
                                                (doseq [[i p] (map-indexed vector params) :when (counts p)] (swap! env dissoc p) (var! p [:p i]))
-                                               (block (if guard? (rest forms) forms)))))))
+                                               (block (if guard? (rest forms) forms))))))))
             b (if (= [:return] (peek b)) (pop b) b)
             [steps order] (numbered b)]
         (or @again {:steps steps :types (mapv @vtypes (filter symbol? order))})))))
@@ -458,11 +470,41 @@
 
 (def ^:private ^:dynamic *dump* "Write the Go forms compared beside their verdict (JAVAEMIT_DUMP, a part of CLASS.METHOD)?" false)
 
+(def ^:private ^:dynamic *mutants* "Judge the mutants of each equal body too?" false)
+(def ^:private ^:dynamic *mutate* "A change of a body's forms, (fn [BODY] BODY), or nil (the mutants')." nil)
+
+(def ^:private mutations
+  "The mutants' kinds: a change of one Go form, or nil where it does not apply: a statement's call lost, an integer constant one more,
+  a call's two last arguments exchanged, a comparison made its neighbour, a branch taken the other way."
+  (let [call? (fn [x] (and (seq? x) (symbol? (first x)) (or (str/starts-with? (str (first x)) ".") (str/includes? (str (first x)) "_"))
+                           (not (re-find #"^\.-|_InstanceOf$|_Cast$|^Up_|^\.Ref$|^\.Self_|_Init$" (str (first x))))))]
+    {:lost-call (fn [x] (when (and (seq? x) (#{'do 'when 'let} (first x)) (some call? (drop 2 x)))
+                          (let [c (last (filter call? (drop 2 x)))] (with-meta (apply list (remove #(identical? c %) x)) (meta x)))))
+     :constant (fn [x] (when (and (seq? x) (symbol? (first x)) (not= 'conv (first x)) (integer? (last x)) (next x)) (with-meta (apply list (concat (butlast x) [(inc (last x))])) (meta x))))
+     :exchange (fn [x] (when (and (call? x) (> (count x) 3) (not= (last x) (last (butlast x))))
+                         (with-meta (apply list (concat (drop-last 2 x) [(last x) (last (butlast x))])) (meta x))))
+     :compare (fn [x] (when (and (seq? x) ('#{< <= > >=} (first x))) (with-meta (apply list ('{< <= <= < > >= >= >} (first x)) (rest x)) (meta x))))
+     :branch (fn [x] (when (and (seq? x) (= 'if (first x)) (= 4 (count x))) (let [[_ c a b] x] (with-meta (list 'if c b a) (meta x)))))}))
+
+(defn- mutant
+  "Body with change f made at the middle one of the forms it applies to; nil when there is none."
+  [f body]
+  (let [n (volatile! 0) at (volatile! -1)
+        w (fn w [x] (let [y (when (seq? x) (f x)) i (when y (vswap! n inc))]
+                      (cond (and y (= i @at)) y
+                            (seq? x) (with-meta (apply list (map w x)) (meta x))
+                            (vector? x) (with-meta (mapv w x) (meta x))
+                            :else x)))]
+    (dorun (map w body))
+    (when (pos? @n)
+      (vreset! at (inc (quot @n 2))) (vreset! n 0)
+      (vec (doall (map w body))))))
+
 (defn- emitted [f & [as?]]
   (let [ps {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
     (binding [c/*pkgstate* ps
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
-      (let [[params body] (f) body (vec body)]
+      (let [[params body] (f) body (vec body) body (if *mutate* (*mutate* body) body)]
         (when *dump* (doseq [x body] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
         (normal params body (into (constants) (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
 
@@ -492,6 +534,18 @@
   [fs]
   (sort-by count (reduce (fn [acc x] (into acc (map #(conj % x) acc))) [#{}] fs)))
 
+(defn- mutants!
+  "The mutants of an equal body, whose steps are x and whose forms ours gives: each kind counted found, or named when it is missed."
+  [name x ours]
+  (doseq [[kind f] mutations
+          :let [made? (volatile! false)
+                y (binding [*mutate* (fn [b] (if-let [m (mutant f b)] (do (vreset! made? true) m) b))]
+                    (try (ours #{}) (catch Throwable _ {:steps ::broken})))]
+          :when @made?]
+    (if (= (:steps x) (:steps y))
+      (do (swap! census update-in [:mutants kind :missed] (fnil inc 0)) (swap! lines conj (str "missed " (subs (str kind) 1) " " name)))
+      (swap! census update-in [:mutants kind :found] (fnil inc 0)))))
+
 (defn- body! [unit n mm]
   (let [key (str (:name mm) (:desc mm)) r (get-in unit [:methods [n key]]) pkg (m/pkg n)]
     (when r
@@ -508,7 +562,7 @@
               (say :j2g (str "j2g: " (.getMessage ^Throwable e)))
               ;; equal; equal but for the named orders (the fewest); else the first difference beside them
               ;; the orders that change either form, all of them for the difference shown beside them
-              (let [theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
+              (let [ours* ours theirs (memoize theirs) ours (memoize ours) eq? #(= (:steps (theirs %)) (:steps (ours %)))
                     all (if (or (eq? #{}) (:derived mm)) #{}
                             (set (filter #(or (not= (:steps x) (:steps (theirs #{%}))) (not= (:steps y) (:steps (ours #{%})))) orders)))
                     as? (first (filter eq? (subsets all)))]
@@ -521,6 +575,7 @@
                   (seq as?) (say :ordered (str/join " " (sort (map name as?))))
                   :else
                   (do (swap! verdicts assoc (str n "." key) :equal)
+                      (when *mutants* (mutants! (str n "." key) x ours*))
                       (let [l (line-counts (:steps x) (:steps y))]
                         (swap! census update :lines #(merge-with + % (dissoc l :first)))
                         (when (:first l) (swap! lines conj (str "line " n "." key ": " (pr-str (:first l))))))
@@ -570,12 +625,13 @@
   (spit out (str/join "\n" (conj @lines "")))
   (doseq [[k n] (sort-by (comp - val) (:why @census))] (println (str "  " n "  " (name (first k)) ": " (second k))))
   (println (str "javaemit-check: classes " (pr-str (:class @census)) ", bodies " (pr-str (:body @census))
+                (when *mutants* (str ", mutants " (pr-str (:mutants @census))))
                 ", lines of the equal bodies' calls " (pr-str (:lines @census))))
   (and (known! root) (seq @lines) (not (get-in @census [:class :failed])) (not (get-in @census [:body :failed]))))
 
 (defn -main [& [cmd root & args]]
   (case cmd
-    "judge" (let [ok (binding [je/*control* (when-let [x (System/getenv "ARBACE_CORE_CONTROL")] (when (str/starts-with? x "emit:") (subs x 5)))]
-                       (judge root (first args) (rest args)))]
+    ("judge" "mutants") (let [ok (binding [je/*control* (when-let [x (System/getenv "ARBACE_CORE_CONTROL")] (when (str/starts-with? x "emit:") (subs x 5)))]
+                       (binding [*mutants* (= "mutants" cmd)] (judge root (first args) (rest args))))]
               (flush) (System/exit (if ok 0 1)))
     (do (println "usage: arbace.kernel.javaemit-check judge ROOT OUT PACKAGE...") (System/exit 2))))
