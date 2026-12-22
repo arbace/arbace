@@ -5579,8 +5579,8 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
     K3-D11 (`asm-typeof`, `asm-scope`). A function calling one declared with attribute `error` (the kernel's compile-time
     assertions) is not held whole by the shim, whose wrapper folds no argument: its statement is outlined
     (`shim-error-callee`). A switch on a constant (`switch (sizeof(*(p)))`, xchg's and cmpxchg's by size) is, in an object
-    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: gas
-    refuses the shim). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
+    alone, its one live case, as gcc drops the others, whose statements hold operands of another size (`switch-dead`: the
+    text holds them; gas refused the shim until §15.20's cut of the entries rustc proves dead). A file-scope assertion is the unit's, already checked, and keeps no function from the shim
     (`assert-fn`). The shim is printed in the unit's C standard (`shim-std`).
 
 **The counts** (the ten, 413 functions reached; the units' types, macros and inline functions included):
@@ -5658,9 +5658,9 @@ was red on 29 fixtures; each cured by intent:
    `c2r-nested-var-name.c` is c2r's not-yet again, as pinned. gcc's own answer: owed to the main host.
 3. *A fixture wrong for gcc too.* `c2r-vla-refusals.c`'s `static int a[n]` is gcc's "storage size of 'a' isn't constant"
    (c-decl.cc, finish_decl; C17 6.7.6.2p2), now the checker's too: the function and its pin removed.
-4. *K3-S7's aligned-bar.* A static `aligned` over its type is not yet (item 5 above): `c2r-hosted-malloc.c`'s pool is an
-   array of `unsigned long long` (8 is all its bump allocator needs); `c2r-tu-shim-aligned.c` (tu_al `aligned(64)`) pins
-   its not-yet.
+4. *K3-S7's aligned-bar.* A static `aligned` over its type was not yet (item 5 above; §15.20's K3-D21 prints it since, and
+   `c2r-tu-shim-aligned.c`, tu_al `aligned(64)`, runs equal): `c2r-hosted-malloc.c`'s pool is an array of `unsigned long long`
+   (8 is all its bump allocator needs).
 
 *Item 482, a refusal recorded.* c2r-sample's `c2r_refusal_pin`: a fixture (a checkout path) that does not translate fails
 unless its refusal is recorded, by its functions' `c2r-expect:` reasons, a `c2r-refused: CLASS` line (the refused class, or
@@ -5683,6 +5683,146 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
   - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
     user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
     statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+
+### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
+
+Thirteen units stand between the kernel's entry and its first line on the console: arch/x86/boot/startup/{gdt_idt,map_kernel}.c
+(the `.pi` objects, K3-Q11), arch/x86/kernel/{head64,setup,e820}.c, init/main.c, kernel/params.c, kernel/printk/{printk,nbcon}.c,
+lib/vsprintf.c and drivers/tty/serial/{serial_core.c,8250/8250_core.c,8250/8250_port.c}. This slice printed them as §15.19 prints a
+unit and compiled each whole one with the pinned rustc; it linked no kernel and booted none (k3-boot-1222 does).
+
+**A fault found, not a refusal: GNU's `cleanup` was dropped.** cstruct raised a declaration with `__cleanup__(F)` without it and
+said nothing, so c2r printed the kernel's `guard()`, `scoped_guard` and `__free` with no unlock and no free: a program that compiles
+and never releases. cstruct now holds it, `scf.cleanup` after the declaration's initializer, its region the handler's call, lowered
+back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operation and refuses it by name (read, not run).
+
+**The rules.** Each has a shape in `test/core/kernel/object-{path,pic,data2,macros}.c` (Arbace's own) and planted faults
+(`C2R_FAULT`) the judge refuses. Those marked (o) hold in an object alone; a hosted program's rows are not moved by them.
+
+1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
+2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
+   word) (`over-align`): K3-D21.
+3. *A designated initializer whose values have effects* (o) (`desig-order`): K3-D22.
+4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
+   type (`asm-const`).
+5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
+6. *A unit compiled `-fPIC`* (o) (`pic-panic`): K3-D24. *A shim function only dead code calls* (`shim-entries`): K3-D25.
+7. *An alias of an external object* (o) (`alias-object`): `.globl` and `.set` in `global_asm!`, as an alias of a function.
+8. *A constant address of a part of a static* (`&dev.attr`, `&list.head[1]`, a list head's own) in a static's initializer
+   (`static-part`); *a compound literal of constants in a block-scope static* (a rate limit's lock) (`static-literal`); *an
+   integer whose initializer is an address* (`_brk_end`) (o) (`static-word`): Rust's constants hold no pointer as an integer, so the
+   object is `c2r_rt::AddrWord`, a union initialized by its pointer and read and written by its integer.
+9. *A constant expression the checker folds and c2r does not*: a case label (`_IOC`'s conditional on sizeof) (`case-value`), a
+   designator's index (`[0 ... (1UL << 12) - 1]`, an enumerator) (`desig-fold`); *_Generic*, the association the checker chose
+   (`generic-choice`).
+10. *An outlined asm statement's operand that is a register variable* (`put_user`'s `%rax`) (`asm-register`): its value by address, a
+    register variable of the shim's own set before the statement and stored back after it; an asm goto's still refused by name.
+11. *The kernel's macros made plain* (o), before any fact of a function is read (`loosen`; `step-break`, `local-labels`,
+    `frame-dead`): K3-D26.
+12. *A `_Bool`'s compound assignment* (`bool-update`); *a local or a parameter named as an object another unit defines* (o), renamed as
+    one of the unit's own already was (`shadow-extern`: rustc's E0530); *a conditional of bare constants under an operator*, each
+    constant given its type (`cond-lit`: rustc's E0689).
+13. *The internal functions nothing names left out before the passes* (o) (`own-part`): a kernel unit holds some thousands of inline
+    functions, of which c2r reached a hundred after reading them all.
+14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
+    linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
+    `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
+    k3-boot-1222's boot, by no check of this slice.
+15. *A compile-time assertion on a local's constant* (o): K3-D27, off unless the environment's `C2R_ASSERT_FOLD` is 1.
+
+The census's `volatile-in?` walked every path through a unit's records, exponential over the kernel's: each record is read once now,
+with the same answers (compared on the 5,664 member types of gdt_idt.c).
+
+A pair of units in one crate (K3-S1) holds no two definitions of a symbol, one of them module asm's, so there a unit whose weak
+function the other defines strong is refused by name, c2r-symbol (c2r-tu-weak.c; `weak-pair`: without the rule rust-front's lowering
+refuses the pair, its `.set` naming a symbol the module defines, so the shape was never wrong silently).
+
+**The review's four** (reports/review-k3-1222.md: M3, L2 to L4), none a shape of the 23 files but the first, whose order moves in some
+of them (`.export_symbol`, harmless):
+
+- *The order of file-scope asm statements* (`fasm-order`, object-order.c). rustc keeps none between two `global_asm!` items, and two
+  initcalls of one level in one file run in their section's. They are one item now, their texts in the unit's order, as gcc writes
+  them. Three units of this image have two such initcalls: arch/x86/kernel/cpu/amd.c, kernel/sched/build_utility.c, mm/mmap.c.
+- *A constructor or a destructor* (`constructor`, object-ctor.c) was dropped without a word; now not yet, by name, in every shape,
+  whether anything reaches it or not.
+- *A weak reference to a name the unit does not define* (o) (`weak-ref`, object-weakref.c), a `weakref` too: refused, c2r-symbol, with the
+  function that uses it. C's address is 0 where no unit defines it; rustc takes an extern's for never null, so `.weak` in module asm
+  would link and still call it. A name another unit does define is refused as well: the unit alone cannot tell.
+- *An over-aligned object in a section that may be walked* (`over-length`, object-length.c): K3-D21.
+
+What each file gives, before and after, and what the boot runs of it: K3-BRIEF §9.
+
+**Decisions** (each built on its recommended option; not ruled):
+
+- **K3-D20, a cleanup's scope.** (a) A Rust value whose drop calls the handler (`c2r_rt::Cleanup`), declared after the object, so
+  that Rust's own scope rule runs it on every way out and in C's order; in the dispatch tier, whose states cut scopes, each guard is
+  hoisted as an `Option` and set to `None` where its scope is left, the innermost first; (b) the handler's call written at every way
+  out, as gcc's lowering does: each `return`'s value then needs a temporary, and a jump missed is a lock kept; (c) refused by name.
+  *Recommended and taken: (a).* Still refused by name: a goto's region that cuts such a scope outside the dispatch tier, a computed
+  goto in one, a jump into one, and a jump out of two when the inner is no state's.
+- **K3-D21, an object aligned over its type.** (a) Its type a wrapper, `c2r_rt::AlignN<T>` (`#[repr(C, align(N))]`), the object its one
+  field; Rust's size is then a multiple of N where C's may be shorter; (b) the shim defines it; (c) refused. *Recommended and taken:
+  (a).* The larger size matters to an array the linker script makes of a section's objects (three of 24 bytes aligned to 32 span 88
+  bytes in C, 96 in Rust), so where Rust's object is longer and its section is named and none of `.data`, `.bss`, `.rodata`,
+  `.ref.data`, `.init.data`, `.init.rodata` or their `..` kin, the unit is refused by name.
+- **K3-D22, a designated initializer with effects.** C17 6.7.9 p23 leaves the values' order open. (a) In an object alone the members'
+  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program only where the list's order is the
+  members', since ci takes the list's; (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
+- **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
+  of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
+  address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
+  *Recommended and taken: (a)*: (b) gives C the callers of `static_cpu_has`.
+- **K3-D24, a trap in a unit compiled `-fPIC`.** Its code runs before the kernel's own mapping, where a panic's location is an absolute
+  address not yet mapped, and Kbuild prefixes every name of the object, core's too. (a) `ud2`, gcc's own trap; (b) a panic, with core's
+  objects given the prefix. *Recommended and taken: (a)*, for such units alone.
+- **K3-D25, a shim function the Rust object does not name.** rustc drops a call it proves dead, but the shim's function stays, and its
+  operand may be a symbol no object defines. (a) The shim marks each entry (`/* c2r-entry NAME */`) and the build leaves out those
+  not named; (b) sections and the linker's `--gc-sections`, which the kernel's tables of code addresses defeat. *Recommended and
+  taken: (a).*
+- **K3-D26, macros made plain.** In an object alone, before the facts are read: `scoped_guard`'s
+  `for (..; ..; ({ goto L; })) if (0) { L: break; } else S` is a loop whose body is S and then a break; a `__label__` declaration goes, its label staying (the checker takes
+  one label of a name a function); `__builtin_return_address(0)` given only to a parameter its function never reads is 0. (a) As said;
+  (b) the general rules alone: every `scoped_guard` in the dispatch tier, the others refused. *Recommended and taken: (a).* Any other
+  use of a frame's address stays refused (`c2r-frame`).
+- **K3-D27, `__builtin_constant_p` in a compile-time assertion** (for the user: it departs from K3-D4 (a) and decision 51). They
+  answer 0 for what only gcc's optimizer folds, since the kernel's two arms agree. In `min(x, 9600)`'s check of its operands' signs
+  they do not: with 0 the assertion is false, and the object calls `__compiletime_assert_N`, which nothing defines.
+  *What gcc answers:* 1 at `-O1`, `-O2` and `-Os`, 0 at `-O0` (run at the pin, 15.2.0, on a local `y = 9600`); at `-O0` it then
+  refuses the assertion ("call to .. declared with attribute error"). When it optimizes, gcc leaves a builtin whose operand is no
+  constant yet for after its constant propagation, which finds 9600 in a local nothing writes; at `-O0` there is no such pass.
+  *Who needs it:* of the boot path's units serial_core.c alone, for `uart_get_baud_rate` (it prints two more of that unit's functions
+  otherwise, `uart_fifo_timeout` and `uart_wait_until_sent`, which do not need it); the first ten need it nowhere.
+  (a) 1 in the condition of such an assertion alone (an `if` whose one statement calls a function of GNU's `error` attribute), where
+  the operand is of constants and of locals initialized by one, never written nor addressed; every other answer as ruled; (b) the
+  same everywhere; (c) the call of an `error` function left out, which would hide a layout c2r got wrong; (d) as ruled: such a unit
+  prints and does not link. *Recommended: (a). Built: (d) by default, (a) by the switch `C2R_ASSERT_FOLD=1`*, in one commit that can
+  be left out; a function printed otherwise by it holds `C2R_ASSERT_FOLD` in its row of ID.fns.tsv, and a result made with it says
+  so. Fixture object-assert.c, refused without the switch.
+
+### 15.21 K3's boot and harness: how a unit's Rust is held (k3-boot-1222)
+
+Nothing of c2r changes here. The demo's judges of a unit are now three, each with its reach (numbers: K3-BRIEF §10): the boot's transcript;
+the executed set, which says what the transcript can speak for; and a hosted harness that calls the C and the Rust object's
+functions with the same inputs.
+
+- **K3-D30, the transcript's race** (not ruled). The 8250's console thread drops debug records when a tick lets it run before `panic()`
+  raises the loglevel, so K0's reference holds lines a correct kernel may not print. (a) K3 boots with `ignore_loglevel` against its
+  own reference; (b) a judge's class for those lines when absent, which would hide wrong ones; (c) no tick given there, a machine
+  made for the kernel. *Recommended and taken: (a).*
+- **K3-D31, a unit all of `__init`** (not ruled). c2r's shim functions stand in `.text`; in a unit whose C object has no `.text`,
+  modpost refuses their references to init data. (a) The driver renames the shim's `.text` to `.init.text` there; (b) c2r's shim gives
+  each helper its caller's section. *Recommended: (b)*, c2r's authors' (a mixed unit needs it); *taken: (a)*, the demo's alone.
+- **K3-D32, undefined C as the harness meets it** (not ruled). An input outside a function's contract, where the C text itself has no
+  defined result, can end differently in the two objects. (a) Such an input is not drawn, and is named in the harness's own record;
+  (b) c2r keeps what gcc's object does. *Recommended and taken: (a).*
+- **K3-D33, whose code a function is** (not ruled). A unit's object holds rustc's code and gcc's (the shim: what holds inline assembly). (a) Each
+  build matches every function of both parts in vmlinux, by name and bytes with the relocated fields apart, and writes the count, c2r's
+  commit and its switches as the build's own record beside the image; the boot reads that alone, and refuses a build without it; (b) counts
+  from c2r's own table of rungs, which says what was printed, not what was linked. *Recommended and taken: (a).*
+- **K3-D34, a second boot for what the first cannot reach** (not ruled). (a) The same image at a command line that sets the units' own parameters,
+  mounts a root, and types on the serial line (the VMM raises the UART's interrupt for it, only when asked), with a reference of its own;
+  (b) that line as K3's only one, which would lose the short transcript's comparison with K0's; (c) a configuration with a process, another
+  kernel than the user's. *Recommended and taken: (a).*
 
 ## 16. CR6: the binary encoding and keys per unit
 

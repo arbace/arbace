@@ -8,6 +8,7 @@
    Arbace's own, EPL-1.0. */
 /* c2r-text: c2r_stmt_ */
 /* c2r-text: _bits(v) */
+/* c2r-no-text: _swap_in_0( */
 /* c2r-mutant: shim-no-regvar */
 /* c2r-mutant: asm-expr-names */
 /* c2r-mutant: asm-expr-args */
@@ -57,6 +58,8 @@ int size_class(int n) {
   if (__builtin_constant_p(n)) return size_index(n, 1);
   return n / 8;
 }
+/* and called where it runs: a wrapper of it, whose `known` is no constant, would keep the assertion */
+int size_small(int n) { return size_index(n, 0); }
 
 /* an exchange as the kernel writes it: the old value declared by typeof */
 int take(struct cell *c, int v) {

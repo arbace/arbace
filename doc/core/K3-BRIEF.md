@@ -450,3 +450,122 @@ is still not measured); below it stand gcc's and rustc's types, objtool, and the
 
 What S7 leaves: the judge's rule for that race; the executed set; the `.pi` objects (K3-Q11); a const object in .rodata (K3-D12); the objtool warning of
 `__kmalloc_index`'s outlined statement (an unreachable instruction after its trap, in do_mounts and panic).
+
+## 9. K3-S7: the files the boot runs through, measured (k3-path-1222, 2026-12-22)
+
+The thirteen units print whole, 1,664 functions, and each builds with the pinned rustc into an object that defines every global name
+gcc's defines. This slice linked no kernel and booted none: k3-boot-1222 does. The rules, their fixtures and the decisions K3-D20 to
+K3-D27: SPEC §15.20. "Refused" is a file's first print here (two of gdt_idt.c's functions at the branch's start; the other files
+first printed after the slice's first rules), with the file's list of statics as one more where it was refused; "run" is the
+executed set (K3-Q5): of the reference object's functions, those the boot runs.
+
+| unit | functions | S | V | U | D | C (the shim's) | refused | run | names | code, Rust's / gcc's |
+|---|---|---|---|---|---|---|---|---|---|---|
+| arch/x86/boot/startup/gdt_idt.c (.pi) | 9 | | 2 | 2 | | 5 | 2, statics | 2 of 2 | 2 | 361 / 248 |
+| arch/x86/boot/startup/map_kernel.c (.pi) | 14 | 4 | 5 | | | 5 | 0 | 1 of 1 | 1 | 892 / 615 |
+| arch/x86/kernel/head64.c | 38 | 11 | 21 | 1 | | 5 | 0 | 9 of 9 | 18 | 1793 / 1193 |
+| arch/x86/kernel/setup.c | 77 | 42 | 29 | 1 | | 5 | statics | 7 of 7 | 16 | 2213 / 1782 |
+| arch/x86/kernel/e820.c | 53 | 5 | 42 | 3 | | 3 | 0 | 24 of 33 | 27 | 5828 / 4492 |
+| init/main.c | 155 | 78 | 63 | 5 | | 9 | statics | 18 of 29 | 26 | 4853 / 4114 |
+| kernel/params.c | 70 | 13 | 44 | 9 | | 4 | 0 | 3 of 37 | 49 | 2568 / 2585 |
+| kernel/printk/printk.c | 278 | 52 | 163 | 51 | | 12 | 7, statics | 40 of 99 | 78 | 17948 / 15816 |
+| kernel/printk/nbcon.c | 139 | 21 | 86 | 23 | | 9 | 1 | 25 of 40 | 26 | 5499 / 4447 |
+| lib/vsprintf.c | 140 | 25 | 67 | 39 | | 9 | 2 | 25 of 76 | 17 | 16210 / 13231 |
+| drivers/tty/serial/serial_core.c | 280 | 45 | 152 | 71 | 1 | 11 | 19, statics | 35 of 102 | 24 | 19964 / 16220 |
+| drivers/tty/serial/8250/8250_core.c | 125 | 23 | 73 | 20 | | 9 | 0 | 14 of 35 | 11 | 6022 / 4999 |
+| drivers/tty/serial/8250/8250_port.c | 286 | 50 | 185 | 35 | | 16 | 8, statics | 48 of 115 | 32 | 17775 / 14479 |
+
+"Code" is .text, .init.text, .ref.text and .text.unlikely together. serial_core.c links only when printed with K3-D27's switch
+(`C2R_ASSERT_FOLD=1`, off by default, not ruled); the other twelve need no switch.
+
+The refusals by class, at those first prints, without gdt_idt.c's (39 functions and 6 lists of statics in all). "Run" counts a
+class's functions the boot runs; a function gcc inlined everywhere has no row in the executed set and is not counted.
+
+| class | functions | files | run |
+|---|---|---|---|
+| a cleanup's scope cut by the dispatch tier's states | 20 | nbcon, 8250_port, serial_core | 2 |
+| a jump out of a statement expression, or a local label | 4 | printk, serial_core | 0 |
+| a block-scope static's initializer not constant | 4 | 8250_port, serial_core | 1 |
+| a frame builtin (`_RET_IP_`) | 3 | printk | 1 |
+| a `_Bool` updated | 1 | printk | 1 |
+| `va_copy` through a structure's pointer | 1 | vsprintf | 1 |
+| an asm operand in a register variable | 1 | serial_core | 0 |
+| a case label only the checker folds | 1 | serial_core | 0 |
+| `_Generic` | 1 | serial_core | 0 |
+| `__builtin_extract_return_addr` | 1 | vsprintf | 0 |
+| a static's initializer naming a part of a static, or an address as an integer | 5 lists | printk, main, setup, 8250_port, serial_core | |
+
+Three faults no refusal showed, each a program that compiles: GNU's `cleanup` dropped, so that no guard unlocked (found by this slice);
+a weak function's use bound to its own unit's body (found by k3-boot-1222's boot); a compile-time assertion that c2r's
+`__builtin_constant_p` makes false (found by the comparison of undefined names). rustc's own refusals were three: a name shadowing an
+extern static, a method on, and a conversion of, a conditional of bare constants.
+
+## 10. The boot's side: what the boot runs, and what it cannot show (k3-boot-1222, 2026-12-22)
+
+**K3-Q5, the executed set, measured** (the demo's `bin/run-k3 exec`): of the C reference's 12238 functions one boot to its panic runs
+2671, of its 96459 basic blocks 13491 (195 not watched); with the second boot, `options` (K3-D34, SPEC §15.21), 2997 and 15412. So a rung
+holds about a sixth of the blocks of the whole image; a unit's own share is below.
+
+**The race of §8 is named** (K3-D30, SPEC §15.21): the reference could itself drop debug lines. K3 has its own reference at
+`ignore_loglevel`, 134 lines, stable in 200 boots of the C and 200 of r04.
+
+**The rungs** (the demo's `results/k3/rNN.{txt,edn}`, `build-rNN.edn`). Each that passes has 127 of the reference's 134 lines byte for
+byte, 7 classed, 0 problems.
+
+| rung | units | the judge |
+|---|---|---|
+| r05 to r07 | the ten, gdt_idt.c, map_kernel.c (`.pi`), e820.c; kernel/params.c; head64.c, nbcon.c: 16 | pass, each |
+| r08 | and printk.c, init/main.c: 18 | **refused**: a call to a weak function went to the unit's own empty body, not through the symbol, so the arch's `trap_init` and three more never ran; cured in c2r at 081d2478a |
+| r09, r10 | r07's, printk.c; 8250_port.c, 8250_core.c: 19 | pass, each |
+| r11, r12 | serial_core.c; init/main.c by the cured c2r: 21 | pass, each; serial_core.c by `C2R_ASSERT_FOLD=1` |
+| r13 | r10's and init/main.c: 20 | pass |
+| **r14** | and setup.c, vsprintf.c, kernel/panic.c by the cured c2r: **22** | pass; needs no rule that is not c2r's default |
+| **r15** | and serial_core.c: **23, the ten and all of §2.2** | pass; serial_core.c by `C2R_ASSERT_FOLD=1` (K3-D27: not ruled, it departs from K3-D4 (a), off by default) |
+
+**Whose code it is, counted from the image** (K3-D33). A unit's functions that hold inline assembly may stay gcc's, whole, in the shim: in
+r15's image four of the C objects' functions are: `extend_brk`, `repair_env_string`, `console_lock_spinning_enable` and `__access_ok`. Of the objects' 1,069 functions 1,065 stand in
+vmlinux with the object's bytes, 905 of rustc's (121,355 bytes) and 160 of gcc's (1,485); the other four are init/main.c's weak ones, which the
+arch's strong ones replace.
+
+**What that holds** (functions and blocks of gcc's objects; the demo's `results/k3/held.tsv`). Of the 23 units' 759 functions in Rust the
+two boots run 379, of their 6039 blocks 2336; with the harness 549 and 3857. The other 210 functions and 2182 blocks are held by the
+types, objtool and the symbols alone; the demo's `plan/K3.md` says for each class what would run it. With the first command line alone
+it was 302 and 487: the demo's first count, 304 and 489 of 763, had the four as Rust.
+
+**The harness**: C's object against Rust's, function by function, with drawn inputs (the demo's `plan/K3.md`). No function differs.
+
+| unit | functions | the boots run | harness or boot | blocks | the boots run | harness or boot |
+|---|---|---|---|---|---|---|
+| lib/string.c | 29 | 14 | 29 | 189 | 89 | 188 |
+| lib/hexdump.c | 5 | 0 | 5 | 66 | 0 | 66 |
+| lib/kstrtox.c | 28 | 7 | 28 | 165 | 43 | 165 |
+| lib/cmdline.c | 5 | 4 | 5 | 91 | 43 | 91 |
+| lib/sort.c | 7 | 4 | 7 | 46 | 31 | 46 |
+| lib/bitmap.c | 34 | 3 | 34 | 188 | 18 | 188 |
+| printk_ringbuffer.c | 24 | 23 | 24 | 221 | 135 | 207 |
+| kernel/params.c | 37 | 4 | 37 | 143 | 30 | 139 |
+| e820.c | 33 | 24 | 33 | 300 | 166 | 299 |
+| lib/vsprintf.c | 76 | 25 | 76 | 904 | 197 | 883 |
+| gdt_idt.c (`.pi`) | 2 | 2 | 2 | 4 | 3 | 4 |
+
+The boot alone holds the rest:
+
+| unit | functions | the boots run | blocks | the boots run |
+|---|---|---|---|---|
+| map_kernel.c (`.pi`) | 1 | 1 | 29 | 22 |
+| head64.c | 9 | 9 | 49 | 34 |
+| setup.c | 6 | 6 | 50 | 24 |
+| init/main.c | 28 | 27 | 195 | 141 |
+| init/do_mounts.c | 16 | 14 | 105 | 63 |
+| kernel/panic.c | 30 | 11 | 155 | 43 |
+| printk.c | 97 | 51 | 1004 | 459 |
+| nbcon.c | 40 | 27 | 301 | 174 |
+| serial_core.c | 102 | 48 | 837 | 250 |
+| 8250_port.c | 115 | 60 | 721 | 308 |
+| 8250_core.c | 35 | 15 | 276 | 63 |
+
+ctype.c is a table, compared whole. The functions are the C object's, after gcc's inlining (§8's count is the source's). Of printk_ringbuffer's 14 blocks left,
+6 are its warnings of a length the writer broke; the other 8 are not classed one by one. gdt_idt's Rust calls `memcpy` where gcc's does not, in the one block of its
+four the boot does not run: the harness calls it, and the table is C's.
+
+What stays open for c2r: K3-D12 (a const external object in .rodata).
