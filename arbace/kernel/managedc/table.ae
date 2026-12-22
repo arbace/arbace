@@ -1,0 +1,196 @@
+(ns arbace.kernel.managedc.table
+  "The managed dialect's table (doc/core/SPEC.md §32.2, MC-1): one body an operation that neither transfers control nor holds
+  regions, a Go form over holes, read by the compiler (arbace.kernel.managedc) and by the evaluator, whose functions
+  (go/arbace/coremanaged/table.ae) are generated from it. The holes:
+
+    ($ N) ($ ...)  operand N's value; every operand as a slice of values
+    ($place N)     the storage of the cell that is operand N (assignable)
+    ($a K)         attribute K, a Go constant (:class a string, :field an integer, :mutable a slice of booleans)
+    ($k K)         the unit's constant numbered by attribute K
+    ($loc)         the operation's global's location
+    ($rt NAME)     a name of the crop's runtime (the target's :rt)
+    ($t NAME)      a type of coremanaged
+
+  A row: :op, :when (an attribute whose presence chooses the row; the row without it comes after), :fn the generated function's
+  name, :body an expression, or :do, statements ending in a return: the compiler writes an expression's body in place and calls the
+  function of statements. :go :read marks an expression that only reads what may change, without a Go call (§32.4, 3).
+
+  -main gen ROOT     go/arbace/coremanaged/table.ae written
+  -main check ROOT   the table whole and the file the generator's text; exit 1 on a failure"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def rows
+  '[{:op core.undef :fn OpUndef :body ($rt undef)}
+    {:op unit.global-get :fn OpGlobalGet :body (($rt global) ($loc))}
+    {:op unit.global-set :fn OpGlobalSet :set [(.-V ($loc)) ($ 0)] :body ($rt undef)}
+    {:op place.cell :when :unassigned :fn OpCellUnassigned :type cell :body (addr (lit ($t Cell) :V ($rt unassigned)))}
+    {:op place.cell :fn OpCell :type cell :body (addr (lit ($t Cell) :V ($ 0)))}
+    {:op place.cell-get :when :checked :fn OpCellGetChecked :body (($rt checked) ($place 0) ($k :checked))}
+    {:op place.cell-get :fn OpCellGet :go :read :body ($place 0)}
+    {:op place.cell-set :fn OpCellSet :set [($place 0) ($ 1)] :body ($rt undef)}
+    {:op lazy.value :fn OpLazyValue :body (addr (lit ($rt promise) :Done true :V ($ 0)))}
+    {:op obj.eq :fn OpEq :body (($rt eq) ($ 0) ($ 1))}
+    {:op obj.new :fn OpNew :do [(return (addr (lit Object :Class ($a :class) :F ($ ...) :mut ($a :mutable))))]}
+    {:op obj.get :fn OpGet
+     :do [(let [o (objOf ($ 0) "obj.get")] (return (aget (.-F o) (index (conv int64 ($a :field)) (len (.-F o)) "obj.get"))))]}
+    {:op obj.field :fn OpField
+     :do [(let [o (objOf ($ 0) "obj.field")] (return (aget (.-F o) (index (conv int64 ($a :field)) (len (.-F o)) "obj.field"))))]}
+    {:op obj.set :fn OpSet
+     :do [(let [o (objOf ($ 0) "obj.set")
+                j (index (conv int64 ($a :field)) (len (.-F o)) "obj.set")]
+            (when (not (aget (.-mut o) j))
+              (trap "obj.set of field %d of %s, which is not mutable" j (.-Class o)))
+            (aset (.-F o) j ($ 1))
+            (return ($rt undef)))]}
+    {:op obj.array-new :when :fill :fn OpArrayFill
+     :do [(let [(values n ok) (assert int64 ($ 0))]
+            (when (or (not ok) (< n 0))
+              (trap "obj.array-new: a length %v" ($ 0)))
+            (let [v (make (slice any) n)]
+              (range [j _ v]
+                (aset v j ($ 1)))
+              (return (addr (lit Array :V v)))))]}
+    {:op obj.array-new :fn OpArrayNew :body (addr (lit ($t Array) :V ($ ...)))}
+    {:op obj.array-get :fn OpArrayGet
+     :do [(let [a (arrOf ($ 0) "obj.array-get")] (return (aget (.-V a) (index ($ 1) (len (.-V a)) "obj.array-get"))))]}
+    {:op obj.array-set :fn OpArraySet
+     :do [(let [a (arrOf ($ 0) "obj.array-set")]
+            (aset (.-V a) (index ($ 1) (len (.-V a)) "obj.array-set") ($ 2))
+            (return ($rt undef)))]}
+    {:op obj.array-len :fn OpArrayLen :do [(return (conv int64 (len (.-V (arrOf ($ 0) "obj.array-len")))))]}
+    {:op obj.is :fn OpIs
+     :do [(type-switch [x ($ 0)]
+            (case [(* Object)] (return (== (.-Class x) ($a :class))))
+            (case [(* Array)] (return (== ($a :class) "array"))))
+          (return false)]}])
+
+(def ^:dynamic *rows* "The rows both halves read (a control's change rebinds it)." rows)
+
+(def by-hand
+  "The operations each half has by hand: the constants (a constant pool's), control, regions, what is run later."
+  '#{core.const core.fn-ref core.return core.call-indirect obj.closure scf.if scf.elvis scf.seq scf.scope scf.yield
+     dc.prompt dc.capture dc.abort dc.resume dc.wind lazy.thunk lazy.force unit.scheme unit.scheme-dump})
+
+(defn row-of "The row of operation NM with attributes AT, or nil." [nm at]
+  (first (filter (fn [r] (and (= nm (:op r)) (or (nil? (:when r)) (get at (:when r))))) *rows*)))
+
+(def hand-attrs
+  "The attributes each operation by hand takes, and those that say only what the source called a value or where it stood (a cell's
+  :param and :init, a capture's :prim, a promise's :idempotent): the evaluator's, and a target's that has no list of its own (:attrs)."
+  '{core.const #{:k :datum} core.fn-ref #{:prim} core.call-indirect #{:tail} obj.closure #{:clauses :continuation}
+    scf.if #{:truth} scf.elvis #{:truth} scf.scope #{:letrec}
+    dc.prompt #{:tag} dc.capture #{:tag :shots :prim} dc.abort #{:tag} dc.resume #{:spread :tail} dc.wind #{:prim}
+    lazy.thunk #{:prim :inline} lazy.force #{:non-thunk :idempotent} place.cell #{:param} place.cell-set #{:init}
+    unit.scheme #{:kind :name :info :late :refused :consts :forms :visit} unit.scheme-dump #{:r7rs :exp-sign}})
+
+(defn hole? [x] (and (seq? x) (contains? '#{$ $place $a $k $loc $rt $t} (first x))))
+
+(defn fill "Body X with each hole H made (F H)." [f x]
+  (cond (hole? x) (f x)
+        (seq? x) (with-meta (apply list (map #(fill f %) x)) (meta x))
+        (vector? x) (with-meta (mapv #(fill f %) x) (meta x))
+        :else x))
+
+(defn holes "Row R's holes in order of their first place." [r]
+  (let [out (atom [])]
+    (fill (fn [h] (when-not (some #{h} @out) (swap! out conj h)) h) (list (:set r) (:body r) (:do r)))
+    @out))
+
+(def attrs
+  "OP -> the attributes its rows read (their holes', their :when) and hand-attrs'."
+  (memoize (fn [rows]
+             (reduce (fn [m r] (update m (:op r) (fnil into #{})
+                                       (concat (when (:when r) [(:when r)])
+                                               (mapcat (fn [[h x]] (case h ($a $k) [x] $loc [:name :uid] nil)) (holes r)))))
+                     hand-attrs rows))))
+
+(defn untaken
+  "The first attribute of AT that no rule of operation NM takes, by the target's own lists OWN (OP -> attributes, a set, or a map
+  whose values are what the attribute may be, :any all), else the table's, or nil."
+  [own nm at]
+  (let [t (or (get own nm) (get (attrs *rows*) nm) #{})]
+    (first (sort (remove (fn [k] (and (contains? t k) (or (set? t) (= :any (t k)) (contains? (t k) (at k))))) (keys at))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the evaluator's half: a Go function a row, its parameters the row's holes: the operands, then the rest
+
+(def ^:private attr-types '{:class string :field int :mutable (slice bool)})
+
+(defn params
+  "Row R's function's parameters: [[HOLE NAME TYPE] ...], the operands (a cell's storage by its cell) by number, then the others."
+  [r]
+  (let [hs (remove #(contains? '#{$rt $t} (first %)) (holes r))
+        operand? #(contains? '#{$ $place} (first %))]
+    (vec (for [[h x :as hole] (concat (sort-by (fn [[_ n]] (if (= n '...) 0 n)) (filter operand? hs)) (remove operand? hs))]
+           (case h
+             $ (if (= x '...) [hole 'as '(slice any)] [hole (symbol (str "a" x)) 'any])
+             $place [hole (symbol (str "c" x)) '(* Cell)]
+             $a [hole (symbol (name x)) (or (attr-types x) (throw (ex-info (str "table: no type for attribute " x) {})))]
+             $k [hole 'k 'any]
+             $loc [hole 'loc '(* scm/Loc)])))))
+
+(defn- go-fn [rt r]
+  (let [ps (params r)
+        nm (into {} (map (fn [[h n _]] [h n]) ps))
+        f (fn [[h x :as hole]]
+            (case h
+              $rt (or (get rt x) (throw (ex-info (str "table: the runtime has no " x) {})))
+              $t x
+              $place (list '.-V (nm hole))
+              (nm hole)))
+        res (if (= 'cell (:type r)) '(* Cell) 'any)
+        body (concat (when-let [[p v] (:set r)] [(list 'set! (fill f p) (fill f v))])
+                     (map #(fill f %) (:do r))
+                     (when-let [b (:body r)] [(list 'return (fill f b))]))]
+    (list* 'go/func (:fn r)
+           (str (:fn r) " is " (:op r) "'s body" (when-let [w (:when r)] (str " with " w)) ".\n")
+           (with-meta (mapv (fn [[_ n t]] (with-meta n {:tag t})) ps) {:tag res})
+           body)))
+
+(defn- pf ^String [x]
+  (let [md (when (instance? arbace.lang.IObj x) (:tag (meta x)))
+        s (cond (seq? x) (str "(" (str/join " " (map pf x)) ")")
+                (vector? x) (str "[" (str/join " " (map pf x)) "]")
+                :else (pr-str x))]
+    (if md (str "^{:tag " (pr-str md) "} " s) s)))
+
+(def table-file "go/arbace/coremanaged/table.ae")
+
+(defn table-text "The evaluator's half (go/arbace/coremanaged/table.ae), RT the runtime's names (the Scheme target's :rt)." ^String [rt]
+  (str ";; coremanaged: the table's bodies (doc/core/SPEC.md §32.2), a function a row, generated from arbace/kernel/managedc/table.ae by\n"
+       ";; `bin/core-kernel managed-compile gen`; do not edit.\n"
+       "(in-ns 'go.arbace.coremanaged)\n\n(go/file \"table.go\"\n  :imports [[scm \"arbace/scm\"]])\n"
+       "\n(go/var \"opAttrs is the attributes each operation takes; the loader refuses another.\\n\" [opAttrs (lit (map string (slice string))"
+       (apply str (for [[op as] (sort-by (comp str key) (attrs *rows*))]
+                    (str "\n  [" (pr-str (str op)) " (lit (slice string)" (apply str (map #(str " " (pr-str (name %))) (sort as))) ")]")))
+       ")])\n"
+       (apply str (map #(str "\n" (pf (go-fn rt %)) "\n") *rows*))))
+
+(defn problems
+  "What is wrong with the table against the dialects' definitions (DEFS, arbace.kernel.control/defs): a row of no operation, a row
+  that could transfer control, a :go :read that does more than read, an operation both a row and by hand."
+  [defs]
+  (vec (for [r *rows*
+             :let [d (defs (str (:op r))) kinds (when (coll? (:effects d)) (set (map first (:effects d))))]
+             p [(when (nil? d) "is no operation of the core's tables")
+                (when (some #{:suspend :capture :terminator} (:control d)) "transfers control: by hand")
+                (when (and (= :read (:go r)) (not= #{:read} kinds)) "is marked :go :read and does more than read")
+                (when (by-hand (:op r)) "is by hand too")]
+             :when p]
+         (str (:op r) " " p))))
+
+(defn check
+  "[[NAME OK DETAIL] ...]: the table whole, the generated file the generator's text."
+  [root rt]
+  (let [ps (problems (ctl/defs root))
+        t (table-text rt)
+        f (java.io.File. (str root "/" table-file))]
+    [["table" (empty? ps) (or (first ps) (str (count *rows*) " rows, each an operation without control effects"))]
+     ["control: a row of an operation that captures" (= 1 (count (binding [*rows* '[{:op dc.capture :fn OpCapture :body ($ 0)}]]
+                                                                    (filter #(str/includes? % "transfers control") (problems (ctl/defs root))))))
+      "found"]
+     ["table.ae" (and (.exists f) (= t (slurp f))) (str table-file " the generator's text byte for byte")]]))

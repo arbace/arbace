@@ -15,6 +15,7 @@
             [arbace.repr.c.convert :as convert]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
+            [arbace.c.check :as chk]
             [arbace.string :as str])
   (:import (java.io File)
            (java.util ArrayDeque HashMap HashSet)))
@@ -80,18 +81,8 @@
 (defn- attr-names
   "The attribute names and alias targets in a declaration's metadata: [#{names} alias-target]."
   [m]
-  (let [names (HashSet.) alias (atom nil)]
-    (letfn [(walk [x]
-              (cond
-                (symbol? x) (.add names (str/replace (name x) #"^__|__$" ""))
-                (vector? x) (let [[n a] x]
-                              (when (and (symbol? n) (#{"alias" "__alias__"} (name n)) (string? a)) (reset! alias a))
-                              (doseq [y x] (walk y)))
-                (seq? x) (doseq [y x] (walk y))
-                :else nil))]
-      (doseq [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]]
-        (walk (get m k))))
-    [(set names) @alias]))
+  (let [as (chk/decl-attr-items m)]
+    [(set (map first as)) (last (keep (fn [[n [a]]] (when (and (= "alias" n) (string? a)) a)) as))]))
 
 (defn- sym-name [x] (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x)))
 
@@ -104,7 +95,7 @@
                 (case (first f)
                   c/group (doseq [d (drop 2 f)] (decl d))
                   (c/defn c/var c/declare)
-                  (let [nm (second f) m (meta nm) n (sym-name nm)
+                  (let [nm (second f) m (chk/decl-meta f) n (sym-name nm)
                         [as alias] (attr-names m)
                         weak (contains? as "weak")]
                     (when (and n (not (:static m)))
@@ -118,20 +109,34 @@
 
 (defn refs
   "The names the code of forms may reference: every symbol in function bodies, initializers, array sizes
-  and attributes' arguments (a superset of the external names it references), not the declared names."
+  and attributes' arguments (a superset of the external names it references), not the declared names. An array size stands
+  in a declared name's type, its metadata (a local's, a parameter's: `char text[strlen (s) + 1]`, evaluated when the
+  declaration is reached; c-complex-1222: read nowhere before, a function named there alone was not linked)."
   [forms]
   (let [acc (HashSet.)]
     (letfn [(walk [x]
+              ;; a local variable's cleanup handler (queue 870)
+              (when (or (symbol? x) (seq? x))
+                (doseq [h (chk/cleanup-handlers (meta x))] (.add acc h))
+                (walk-type (:tag (meta x))))
               (cond
                 (symbol? x) (when-not (namespace x) (.add acc (name x)))
                 (or (seq? x) (vector? x)) (doseq [y x] (walk y))
                 :else nil))
+            ;; the array sizes in a declared name's type, and in its parameters' types; no other name of a type is an object's
+            (walk-type [t]
+              (cond
+                (seq? t) (if (and (= 'array (first t)) (= 3 (count t)))
+                           (do (walk (second t)) (walk-type (nth t 2)))
+                           (doseq [y (rest t)] (walk-type y)))
+                (vector? t) (doseq [y t] (walk-type y) (walk-type (:tag (meta y))))
+                :else nil))
             (decl [f]
               (when (seq? f)
                 (case (first f)
-                  c/defn (let [[_ nm _ & body] f] (walk body) (walk-meta (meta nm)))
-                  c/var (let [[_ nm & init] f] (walk init) (walk-meta (meta nm)))
-                  (c/declare c/typedef) (walk-meta (meta (second f)))
+                  c/defn (let [[_ nm ps & body] f] (walk-type ps) (walk body) (walk-meta (chk/decl-meta f)))
+                  c/var (let [[_ nm & init] f] (walk init) (walk-meta (chk/decl-meta f)))
+                  (c/declare c/typedef) (walk-meta (chk/decl-meta f))
                   c/group (doseq [d (drop 2 f)] (decl d))
                   nil)))
             (walk-meta [m]

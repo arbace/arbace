@@ -1108,8 +1108,9 @@
 
 (defn- judge-check
   "--judge: the checkout's matrix judged afresh by reap.main (its readers and judging), against
-  test/reap/matrix.edn; the differences."
-  []
+  test/reap/matrix.edn; the differences. With `keep?`, only the cells [LANG LEVEL] it keeps."
+  ([] (judge-check (constantly true)))
+  ([keep?]
   (require 'reap.main)
   (let [spec (read-file "test/reap/cells.edn")
         judge @(ns-resolve 'reap.main 'judge-cell)
@@ -1118,11 +1119,26 @@
     (with-bindings {(ns-resolve (quote reap.main) (quote *root*)) *root*}
       (doall
        (for [[k c] (:cells spec)
+             :when (keep? k)
              :let [r (record k (judge c)) o (old k)]
              :when (not= (select-keys r [:checked :pass :design :deferred :pending])
                          (select-keys o [:checked :pass :design :deferred :pending]))]
          (str (pr-str k) ": judged " (pr-str (select-keys r [:pass :design :deferred :pending]))
-              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending]))))))))
+              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending])))))))))
+
+(defn row-judge-problems
+  "after-tag 156 (queue 852, 840's review M2): the cells of each crop of CFGS with :judge-row (test/crops/crops.edn) judged
+  afresh by reap.main from the checks' records on every run of the checkout, as bin/reap judges them, not only under --judge:
+  a cell of test/reap/matrix.edn (and so the score cell test/crops/scores.edn takes from it) that is not its records' fails by
+  name. Three branches each made the same edit of C's matrix and score cells (2358 to 2359), which git merged once: matrix and
+  scores agreed with each other, wrong, and only bin/reap saw the records differ."
+  ([cfgs] (row-judge-problems cfgs judge-check))
+  ([cfgs judge]
+   ;; (judge: judge-check, or the self-test's stand-in, 852's review F2: a cell for each it keeps)
+   (let [rows (set (map :id (filter :judge-row cfgs)))]
+    (when (seq rows)
+      (map #(str "test/reap/matrix.edn: " % " (the crop's :judge-row: its cells judged from the records, as bin/reap does)")
+           (judge (fn [[lang _]] (contains? rows lang))))))))
 
 ;; ---- the record (CSP1 (b)): test/crops/scores.edn, the checkout's scores; any difference fails until --record writes it
 
@@ -1661,6 +1677,14 @@
      (counting-1122c-tests)
      (other-level-1123-tests)
      (elsewhere-1207-tests)
+     ;; after-tag 156 (852's review F2): a :judge-row crop's cells judged on a plain run, the other crops' not; a judge standing
+     ;; in for judge-check names each cell it keeps as differing
+     (let [cells [[:c :eval] [:c :aot] [:go :eval]]
+           judge (fn [keep?] (for [k cells :when (keep? k)] (str (pr-str k) ": judged differs")))
+           got (vec (row-judge-problems [{:id :c :judge-row true} {:id :go}] judge))]
+       (concat (when-not (= 2 (count got)) [(str "after-tag 156: a :judge-row crop's two cells not judged on a plain run: " (pr-str got))])
+               (when (some #(str/includes? % "[:go ") got) ["after-tag 156 control (a crop without :judge-row) judged"])
+               (when (seq (row-judge-problems [{:id :c} {:id :go}] judge)) ["after-tag 156 control (no :judge-row crop) judged"])))
      (when-let [p (out-of-cases-problem oc-f oc-m)] [(str "c-cpp-golden: a list with its reasons refused: " p)])
      (when (out-of-cases-problem {:score 1} nil) ["c-cpp-golden: a fact without :out-of-cases refuted"])
      (when-not (out-of-cases-problem oc-f (assoc-in oc-m ["c/bf.c" :why] " ")) ["c-cpp-golden control (an entry with no written reason) passed"])
@@ -1823,7 +1847,7 @@
     (when (some #{"--self-test"} args)
       (let [fails (self-test)]
         (doseq [x fails] (println (str "   FAIL " x)))
-        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
+        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22, after-tag 156's :judge-row): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
         (shutdown-agents)
         (System/exit (if (empty? fails) 0 1))))
     (let [o (parse-args args)
@@ -1843,12 +1867,15 @@
           own? (and (nil? (:ref o)) (not (:newest o)) (empty? (:inputs o)))
           _ (when (and (:record o) (not (and own? (nil? (:crop o)))))
               (throw (ex-info "crops-score: --record records the checkout's scores of every crop (no --ref, --newest, --input, --crop)" {})))
-          judged (when (:judge o) (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
-                                          (map #(str "self-test: " %) (self-test))
-                                          ;; P9: the census's data held to its table (the checkout's)
-                                          (when (nil? (:ref o))
-                                            (let [f (File. ^String (str *root* "/" census-doc))]
-                                              (census-drift (census-rows {:ref nil}) (census-table (when (.isFile f) (slurp f))))))))
+          judged (if (:judge o)
+                   (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
+                           (map #(str "self-test: " %) (self-test))
+                           ;; P9: the census's data held to its table (the checkout's)
+                           (when (nil? (:ref o))
+                             (let [f (File. ^String (str *root* "/" census-doc))]
+                               (census-drift (census-rows {:ref nil}) (census-table (when (.isFile f) (slurp f)))))))
+                   ;; after-tag 156: a :judge-row crop's cells judged on every run of the checkout (--judge judges them all)
+                   (when own? (row-judge-problems cfgs)))
           na (for [s scores p (:na-problems s)] (str "n/a rules (OC222 (a), D625-2 (a)): " p))
           diffs (when (and own? (not (:record o))) (record-diffs scores))
           problems (concat judged na (when (:strict o) refuted) diffs)]

@@ -138,7 +138,8 @@ py_units() {
 # py_store_index NAME INDEX: a copy of INDEX beside its store's files (corepy reads the files beside the index), its path
 py_store_index() { cp "$2" "$py_store/units/index-$$-$1.tsv" && echo "$py_store/units/index-$$-$1.tsv"; }
 
-# py_side D NAME UNITS IR FILE [ARGS...]: one run (UNITS an index, or "" for pyi's loop): D/NAME.out .err .rc .time .log
+# py_side D NAME UNITS IR FILE [ARGS...]: one run (UNITS an index, or "" for pyi's loop; PY_DRIVER another driver than pycore, the
+# compiled programs' of bin/lib/core/managed-python, logged too): D/NAME.out .err .rc .time .log
 py_side() {
   local d=$1 nm=$2 units=$3 ir=$4; shift 4
   local cwd=$d/$nm.cwd t0 t1 rc=0
@@ -148,8 +149,9 @@ py_side() {
      LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 ARBACE_HOST_EXE="$PY_EXE" \
      PYI_AOT_COMPILER="$py_store/compiler.sh" CORE_PYTHON_PATH="$PY_LIB" GOMAXPROCS="${CORE_PYTHON_THREADS:-2}" \
      GOMEMLIMIT="${CORE_PYTHON_GOMEMLIMIT:-2GiB}" ${units:+CORE_PYTHON_UNITS="$units" CORE_PYTHON_LOG="$d/$nm.log"} \
+     ${PY_DRIVER:+CORE_PYTHON_LOG="$d/$nm.log"} \
      ${CORE_PYTHON_P4:+CORE_PYTHON_P4="$CORE_PYTHON_P4"} ${CORE_PYTHON_OWN:+CORE_PYTHON_OWN="$CORE_PYTHON_OWN"} \
-     taskset -c "${CORE_PYTHON_CPUS:-0-3}" "$py_store/pycore" "$ir" "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
+     taskset -c "${CORE_PYTHON_CPUS:-0-3}" "${PY_DRIVER:-$py_store/pycore}" "$ir" "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
   t1=$(date +%s%N)
   [ $rc = 124 ] && rc=timeout
   printf '%s\n' "$rc" > "$d/$nm.rc"; printf '%s\n' $(( (t1 - t0) / 1000000 )) > "$d/$nm.time"
@@ -382,8 +384,8 @@ py_report() {
 # py_fallbacks D NAME...: the runs' fallbacks to pyi (queue 795; doc/core/SPEC.md §31), from each D/NAME.log (CORE_PYTHON_LOG):
 # TOTAL TAB BY-OPERATION, TOTAL the instructions run by pyi's loop's own code (AotExec) and the frames handed to it while a
 # tracing tool was set (AotToLoop), BY-OPERATION NAME*N comma separated, the most first (then by name), "trace" the hand-overs,
-# present (trace*0 too) when a process saw a tracing tool set (queue 795c, H2: the frames started under it never reach the
-# evaluator and are not in N); "-" when no process of the runs logged a start (no log). Queue 795c (M2): every process's
+# and pyi's loop's entries into frames it kept while one was set (tframes, py.AotTracedFrames: CR11-P-D7 (a)), present (trace*0
+# too) when a process saw a tracing tool set; "-" when no process of the runs logged a start (no log). Queue 795c (M2): every process's
 # "start PID" must have its "end PID" and each "execs TOTAL PARTS" its parts summing to TOTAL, else TOTAL is "uncounted" (a
 # count lost: killed, a fatal exit, a garbled line), never an undercount
 py_fallbacks() {
@@ -396,6 +398,7 @@ py_fallbacks() {
                     for (i = 1; i <= m; i++) { if (split(a[i], kv, "*") != 2 || kv[2] !~ /^[0-9]+$/) { bad = 1; continue }; c[kv[1]] += kv[2]; s += kv[2] }
                     if (s != $2 + 0) bad = 1 }
     $1 == "toloop" { if ($2 !~ /^[0-9]+$/) bad = 1; else { t += $2; tl += $2 } }
+    $1 == "tframes" { if ($2 !~ /^[0-9]+$/) bad = 1; else { t += $2; tl += $2 } }
     $1 == "traced" && $2 == 1 { tr = 1 }
     END { if (!ns) { printf "-\t"; exit }
           for (p in st) if (!(p in en)) bad = 1
@@ -429,16 +432,20 @@ py_own_probe() {
   return $e
 }
 
-# py_own_off D (queue 795c, L2): control own-off's judgement of D/ownoff.core against D/own.loop: the outcomes, stdout and the
-# whole stderr equal, and the probe finding each operation of python-run-own.txt left to pyi; prints "ok DETAIL" or "FAIL WHY"
+# py_own_off D (queue 795c, L2): control own-off's judgement of D/ownoff.core against D/own.loop, and of D/iroff.core against
+# D/ir.loop when it was run (py-own-1222: python_run_ir.ir): the outcomes, stdout and the whole stderr equal, and the probe finding
+# each operation of python-run-own.txt left to pyi in one of them; prints "ok DETAIL" or "FAIL WHY"
 py_own_off() {
-  local d=$1 found miss
-  if [ "$(py_outcome "$d" ownoff.core)" != "$(py_outcome "$d" own.loop)" ] || ! cmp -s "$d/ownoff.core.out" "$d/own.loop.out" ||
-     ! cmp -s "$d/ownoff.core.err" "$d/own.loop.err"; then echo "FAIL the run differs from pyi's loop's"; return 1; fi
-  found=$(py_own_probe "$d" ownoff.core | awk '$2 == "in" { print $1 }' | LC_ALL=C sort -u)
+  local d=$1 found miss p off=(ownoff.core)
+  [ ! -f "$d/iroff.core.log" ] || off+=(iroff.core)
+  for p in "${off[@]}"; do
+    if [ "$(py_outcome "$d" "$p")" != "$(py_outcome "$d" "${p%off.core}.loop")" ] || ! cmp -s "$d/$p.out" "$d/${p%off.core}.loop.out" ||
+       ! cmp -s "$d/$p.err" "$d/${p%off.core}.loop.err"; then echo "FAIL the run ${p%.core} differs from pyi's loop's"; return 1; fi
+  done
+  found=$(py_own_probe "$d" "${off[@]}" | awk '$2 == "in" { print $1 }' | LC_ALL=C sort -u)
   miss=$(grep -v '^;;' "$root/test/core/kernel/python-run-own.txt" | awk 'NF { print $1 }' | LC_ALL=C sort -u | comm -23 - <(printf '%s\n' "$found") | tr '\n' ' ')
   if [ -n "$miss" ]; then echo "FAIL the probe does not find ${miss% } left to pyi"; return 1; fi
-  echo "ok the run equal (its stderr whole), the probe finding each of $(printf '%s\n' "$found" | wc -l) operations left to pyi in $(py_own_probe "$d" ownoff.core | grep -c ' in ') code objects; fallbacks to pyi $(py_fallbacks "$d" ownoff.core | cut -f1)"
+  echo "ok the run equal (its stderr whole), the probe finding each of $(printf '%s\n' "$found" | wc -l) operations left to pyi in $(py_own_probe "$d" "${off[@]}" | grep -c ' in ') code objects; fallbacks to pyi $(py_fallbacks "$d" "${off[@]}" | cut -f1)"
 }
 
 # python-run-sample: slice 2's light proof. test/core/kernel/python_run_sample.py on the evaluator and on pyi's loop (outputs,
@@ -468,18 +475,26 @@ run_python_run_sample() {
   else
     echo "   FAIL the sample: the evaluator's run is not pyi's loop's, or a code object was not on the evaluator"; rc=1
   fi
-  # the evaluator's own operations (queue 795): test/core/kernel/python_run_own.py on both sides, equal, every code object on the
-  # evaluator; then no code object of it, the sample or the speed program (below) leaving one of them to pyi
+  # the evaluator's own operations (queue 795): test/core/kernel/python_run_own.py on both sides, equal, every code object it calls
+  # on the evaluator; then no code object of it, the sample or the speed program (below) leaving one of them to pyi
   local oi; oi=$(awk -F'\t' '$1 == "own" { print $2 }' "$w/ir.tsv")
   [ -s "$oi" ] || { echo "   FAIL the own operations' program: no IR text (${oi:-none}): $(grep '^own' "$w/noir.tsv" | cut -f2- | head -1)"; return 1; }
   printf 'own\t%s\n' "$oi" | py_units "$py_store/units" "$w/own.idx" || return 1
   py_pair "$w/runs" own "$(py_store_index own "$w/own.idx")" 1 "$oi" "$root/test/core/kernel/python_run_own.py"
   if [ "$(py_outcome "$w/runs" own.core)" = "$(py_outcome "$w/runs" own.loop)" ] && cmp -s "$w/runs/own.core.out" "$w/runs/own.loop.out" &&
-     cmp -s "$w/runs/own.core.err" "$w/runs/own.loop.err" && [ "$(grep -c '^core ' "$w/runs/own.core.log")" = "$(cut -f2 "$w/own.idx")" ]; then
-    echo "   ok   the own operations' program: the evaluator's run is pyi's loop's (status $(cat "$w/runs/own.core.rc"), $(wc -l < "$w/runs/own.core.out") lines), its $(cut -f2 "$w/own.idx") code objects all on the evaluator; fallbacks to pyi $(py_fallbacks "$w/runs" own.core | tr '\t' ' ')"
+     cmp -s "$w/runs/own.core.err" "$w/runs/own.loop.err" && grep -q '^core <module> ' "$w/runs/own.core.log" && ! grep '^pyi ' "$w/runs/own.core.log"; then
+    echo "   ok   the own operations' program: the evaluator's run is pyi's loop's (status $(cat "$w/runs/own.core.rc"), $(wc -l < "$w/runs/own.core.out") lines), each code object it called on the evaluator ($(grep -c '^core ' "$w/runs/own.core.log") of $(cut -f2 "$w/own.idx"), the others never called), none refused; fallbacks to pyi $(py_fallbacks "$w/runs" own.core | tr '\t' ' ')"
   else
     echo "   FAIL the own operations' program: the evaluator's run is not pyi's loop's, or a code object was not on the evaluator"; rc=1
   fi
+  # the two instructions no module compiled whole holds (py-own-1222: print-expr, exit-init-check): a module's IR written by hand
+  local ri=$root/test/core/kernel/python_run_ir.ir
+  printf 'ir\t%s\n' "$ri" | py_units "$py_store/units" "$w/ir.idx" || return 1
+  py_pair "$w/runs" ir "$(py_store_index ir "$w/ir.idx")" 1 "$ri" "$root/test/core/kernel/python_run_ir.py"
+  if [ "$(py_outcome "$w/runs" ir.core)" = "$(py_outcome "$w/runs" ir.loop)" ] && cmp -s "$w/runs/ir.core.out" "$w/runs/ir.loop.out" &&
+     cmp -s "$w/runs/ir.core.err" "$w/runs/ir.loop.err" && grep -q '^core ' "$w/runs/ir.core.log" && [ -s "$w/runs/ir.core.out" ]; then
+    echo "   ok   python_run_ir: the evaluator's run is pyi's loop's (status $(cat "$w/runs/ir.core.rc"), $(tail -1 "$w/runs/ir.core.err"))"
+  else echo "   FAIL python_run_ir: the evaluator's run is not pyi's loop's: $(tail -1 "$w/runs/ir.core.err")"; rc=1; fi
   # the controls
   local cs=$w/controls ex; mkdir -p "$cs"; : > "$cs/runs.tsv"; : > "$cs/cover.txt"
   while IFS=$'\t' read -r name find repl what ex; do
@@ -549,12 +564,16 @@ run_python_run_sample() {
     echo "   FAIL speed: the outputs differ"; rc=1
   fi
   echo "   ..   speed: fallbacks to pyi $(py_fallbacks "$w/runs" speed.core | tr '\t' ' ') (the core's last run)"
-  local bad; bad=$(py_own_probe "$w/runs" sample.core speed.core own.core | tr '\n' ';')
+  local bad; bad=$(py_own_probe "$w/runs" sample.core speed.core own.core ir.core | tr '\n' ';')
   if [ -z "$bad" ]; then echo "   ok   the evaluator's own operations ($(grep -v '^;;' "$root/test/core/kernel/python-run-own.txt" | tr '\n' ' ' | sed 's/ $//')): none left to pyi"
   else echo "   FAIL the evaluator's own operations: left to pyi: $bad"; rc=1; fi
-  # queue 795c: the fallbacks' controls (CR11-P-D6, H2, M1, L1), each program on both sides and judged as python --run judges a
-  # row: the sample and the own operations' program refused fallback:NAME (H1: equal before), the tracing program refused
-  # fallback:trace (H2), the program ending by os._exit counted (M1: "-" before), dbl's plain yields no yield-value:throw (L1)
+  # the probe's control, own-off: the own steps left out (CORE_PYTHON_OWN=off), the two programs equal and the probe failing on them
+  CORE_PYTHON_OWN=off py_side "$w/runs" ownoff.core "$(py_store_index own "$w/own.idx")" "$oi" "$root/test/core/kernel/python_run_own.py"
+  CORE_PYTHON_OWN=off py_side "$w/runs" iroff.core "$(py_store_index ir "$w/ir.idx")" "$ri" "$root/test/core/kernel/python_run_ir.py"
+  # queue 795c: the fallbacks' controls (CR11-P-D6, H2, M1, L1), each program judged as python --run judges a row: the sample, the
+  # own operations' program and dbl equal with no fallback (py-own-1222: refused before), the own-off run refused fallback:NAME
+  # (H1), the tracing program refused fallback:trace, the frames the tracer kept from the evaluator in its count (H2, CR11-P-D7
+  # (a)), the program ending by os._exit counted (M1: "-" before)
   local jw=$w/judged nm; mkdir -p "$jw"; : > "$jw/runs.tsv"
   for nm in trace osexit dbl; do
     local pir; pir=$(awk -F'\t' -v n="$nm" '$1 == n { print $2 }' "$w/ir.tsv")
@@ -562,7 +581,9 @@ run_python_run_sample() {
     printf '%s\t%s\n' "$nm" "$pir" | py_units "$py_store/units" "$w/$nm.idx" || return 1
     py_pair "$w/runs" "$nm" "$(py_store_index "$nm" "$w/$nm.idx")" 1 "$pir" "$root/test/core/kernel/python_run_$nm.py"
   done
-  for nm in sample own trace osexit dbl; do
+  cp "$w/own.idx" "$w/ownoff.idx"; for nm in rc out err time best; do cp "$w/runs/own.loop.$nm" "$w/runs/ownoff.loop.$nm"; done
+  cp "$w/runs/ownoff.core.time" "$w/runs/ownoff.core.best"
+  for nm in sample own ownoff trace osexit dbl; do
     [ -f "$w/$nm.idx" ] || continue
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$nm" "$(py_outcome "$w/runs" "$nm.core")" "$(py_outcome "$w/runs" "$nm.loop")" \
       "$(cat "$w/runs/$nm.core.best")" "$(cat "$w/runs/$nm.loop.best")" "$(py_logs "$w/runs" "$nm.core" "$(cut -f1 "$w/$nm.idx")")" \
@@ -571,23 +592,26 @@ run_python_run_sample() {
   (cd "$root" && arbace_tool -m arbace.kernel.python run-judge "$jw/runs.tsv" "$root/test/python/ref-cpython314.edn" "$root/test/python/golden" \
      "$root/test/python/check-aot-linux-amd64.edn" "$jw/rows.tsv") > "$jw/judge.out" 2> "$jw/judge.err" || true
   local row cls fb fbo
-  for nm in sample own trace osexit dbl; do
+  for nm in sample own ownoff trace osexit dbl; do
     IFS=$'\t' read -r row cls fb fbo < <(awk -F'\t' -v i="$nm" '$1 == i { print $2 "\t" $13 "\t" $14 "\t" $15 }' "$jw/rows.tsv")
     case $nm in
-      sample|own) case $row/$cls in refused/fallback:?*) echo "   ok   control $nm-fallbacks: judged refused $cls (CR11-P-D6): fallbacks to pyi $fb ($fbo)" ;;
-                    *) echo "   FAIL control $nm-fallbacks: judged ${row:-no row} ${cls:-} with fallbacks $fb ($fbo), not refused fallback:NAME"; rc=1 ;; esac ;;
-      trace) case $row/$cls/$fbo in refused/fallback:trace/*trace\**) echo "   ok   control trace: judged refused fallback:trace (H2): fallbacks to pyi $fb ($fbo); the frames started under the tracer not counted" ;;
-               *) echo "   FAIL control trace: judged ${row:-no row} ${cls:-} ($fb $fbo), not refused fallback:trace"; rc=1 ;; esac ;;
+      sample|own|dbl) if [ "$row/$cls/$fb" = equal/ok/0 ]; then echo "   ok   $nm: judged equal, no fallback to pyi"
+                      else echo "   FAIL $nm: judged ${row:-no row} ${cls:-} with fallbacks $fb ($fbo), not equal with none"; rc=1; fi ;;
+      ownoff) case $row/$cls in refused/fallback:?*) echo "   ok   control own-off-fallbacks: judged refused $cls (CR11-P-D6): fallbacks to pyi $fb" ;;
+                *) echo "   FAIL control own-off-fallbacks: judged ${row:-no row} ${cls:-} with fallbacks $fb ($fbo), not refused fallback:NAME"; rc=1 ;; esac ;;
+      # (the module's frame handed over, f twice, g's start and two resumptions: 6 at the least)
+      trace) if [[ $row/$cls/$fbo =~ ^refused/fallback:trace/trace\*([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -ge 6 ]; then
+               echo "   ok   control trace: judged refused fallback:trace (H2), the frames the tracer kept on pyi's loop counted: $fbo"
+             else echo "   FAIL control trace: judged ${row:-no row} ${cls:-} ($fb $fbo), not refused fallback:trace with 6 or more"; rc=1; fi ;;
       osexit) case $fb in [0-9]*) echo "   ok   control osexit: the run ended by os._exit counted (M1): fallbacks to pyi $fb ($fbo), judged $row $cls" ;;
                 *) echo "   FAIL control osexit: the run ended by os._exit not counted (${fb:-no row})"; rc=1 ;; esac ;;
-      dbl) if [[ $fbo == *yield-value:throw* ]]; then echo "   FAIL control dbl: plain yields counted as thrown into ($fbo)"; rc=1
-           elif [ "$row" = equal ]; then echo "   ok   control dbl: a generator resumed onto a second yield, no yield-value:throw (L1): judged equal"
-           else echo "   FAIL control dbl: judged ${row:-no row} ${cls:-} ($fb $fbo)"; rc=1; fi ;;
     esac
   done
-  py_fallback_check "$jw/runs.tsv" 16 17 || rc=1
-  # its control: the own steps left out (CORE_PYTHON_OWN=off), the own operations' program equal and the probe failing on it
-  CORE_PYTHON_OWN=off py_side "$w/runs" ownoff.core "$(py_store_index own "$w/own.idx")" "$oi" "$root/test/core/kernel/python_run_own.py"
+  # the class check passes on every run but own-off's, whose instructions left to pyi it must name
+  grep -v '^ownoff	' "$jw/runs.tsv" > "$jw/runs-own.tsv"; py_fallback_check "$jw/runs-own.tsv" 16 17 || rc=1
+  grep '^ownoff	' "$jw/runs.tsv" > "$jw/runs-off.tsv"
+  if bad=$(py_fallback_check "$jw/runs-off.tsv" 16 17); then echo "   FAIL control class-check: own-off's run passed the class list"; rc=1
+  else echo "   ok   control class-check: own-off's $(grep -c 'is in no class' <<< "$bad") instructions left to pyi fail the class list"; fi
   if bad=$(py_own_off "$w/runs"); then echo "   ok   control own-off: the own steps left out (CORE_PYTHON_OWN=off): ${bad#ok }"
   else echo "   FAIL control own-off: ${bad#FAIL }"; rc=1; fi
   rm -f "$py_store/units/index-$$-"* "$py_store/closure-$$.txt"; PY_UNITS_KEY=

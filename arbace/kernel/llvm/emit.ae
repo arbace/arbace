@@ -678,7 +678,7 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
 
 (defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
 
@@ -746,6 +746,61 @@
       [:pre-value pre (reduce (fn [acc i] (list 'if (nz (lane i)) (list 'i i) acc)) (list 'i n) (reverse (range n)))])
     :else (no :vector nm)))
 
+(def ^:dynamic *rust-mutants* #{}) ; §26's controls of the intrinsics below (arbace.kernel.llvm.native's emit: mutants)
+
+(defn- bits64
+  "The 64-bit value x with its bits (rev) or its bytes in the other order: the bytes by __builtin_bswap64, the bits within a
+  byte by three exchanges first."
+  [x rev]
+  (let [b (fn [op a c] (list 'bin op "u64" a c))
+        ex (fn [x ^long k ^long m] (b "or" (b "and" (b "shr" x (list 'i k)) (list 'i m)) (b "shl" (b "and" x (list 'i m)) (list 'i k))))
+        steps (if (*rust-mutants* :bitrev-pairs) [[4 0x0f0f0f0f0f0f0f0f] [1 0x5555555555555555]]
+                  [[4 0x0f0f0f0f0f0f0f0f] [2 0x3333333333333333] [1 0x5555555555555555]])]
+    (list 'call (list 'fnref (lib-ref "__builtin_bswap64"))
+          [(list 'ai (if rev (reduce (fn [x [k m]] (ex x k m)) x steps) x))])))
+
+(defn- fpto-sat
+  "llvm.fpto[su]i.sat (the lowering's: LangRef's, Rust's `as`): x of type t converted to an iN of w bits, a NaN 0, a value past
+  the type's range its bound. The bounds are powers of two, exact in a double, which holds every float and double."
+  [sgn t x rt]
+  (let [w (long (int-bits rt)) wide (> w 64) u (when wide (wint w))
+        ;; a constant is its bits
+        f64 (fn [^double d] (list 'f (Double/doubleToRawLongBits d)))
+        p2 (fn [^long k] (.doubleValue (.shiftLeft BigInteger/ONE (int k))))
+        one BigInteger/ONE
+        k (fn [n] (if wide (wconst u (.mod (biginteger n) (.shiftLeft one (int w)))) (list 'i (wrap-int n w))))
+        pick (fn [c a b] (list (if wide 'wif 'if) c a b))
+        half (.shiftLeft one (int (dec w)))
+        cmp (fn [op a b] (list 'fcmp op a b))]
+    (when-not (#{'float 'double} t) (no :intrinsic "a saturating conversion of " (pr-str t)))
+    (if sgn
+      (pick (cmp "ne" x x) (k 0)
+            (pick (cmp "le" x (f64 (- (double (p2 (dec w)))))) (k half)
+                  (pick (cmp "ge" x (f64 (p2 (dec w)))) (k (if (*rust-mutants* :fpsat-max) half (.subtract half one)))
+                        (cast-node 'fptosi t x rt))))
+      ;; below 0 and a NaN both fail x > 0; (0, 1) converts to 0
+      (pick (cmp "gt" x '(f 0)) (pick (cmp "ge" x (f64 (p2 w))) (k -1) (cast-node 'fptoui t x rt)) (k 0)))))
+
+(defn- wide-overflow
+  "[R OVF] of llvm.[su](add|sub|mul).with.overflow of x and y, of wd bits past 64: the wrapped result (a W value) and whether
+  the exact one is another (I): an unsigned add's is below an operand, a signed one's sign is neither operand's, a product
+  divided by an operand not 0 is not the other (and the least value by -1)."
+  [sg op ^long wd x y]
+  (let [u (wint wd) s (swty u) r (wide-binop (symbol op) wd x y) z (wconst u 0)
+        xor (fn [a b] (list 'wbin "xor" u a b))
+        neg? (fn [e] (list 'wcmp "lt" s (wsx wd e) (wconst s 0)))
+        least (wconst u (.shiftLeft BigInteger/ONE (int (dec wd))))
+        ones (wconst u (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE))]
+    [r (case (str sg op)
+         "uadd" (list 'wcmp "lt" u r x)
+         "usub" (list 'wcmp "lt" u x y)
+         "umul" (list 'and (list 'wcmp "ne" u x z) (list 'wcmp "ne" u (list 'wbin "div" u r x) y))
+         "sadd" (neg? (list 'wbin "and" u (xor x r) (xor y r)))
+         "ssub" (neg? (list 'wbin "and" u (xor x y) (if (*rust-mutants* :wide-ssub) (xor y r) (xor x r))))
+         "smul" (list 'and (list 'wcmp "ne" u x z)
+                      (list 'or (list 'and (list 'wcmp "eq" u x ones) (list 'wcmp "eq" u y least))
+                            (list 'and (list 'wcmp "ne" u x ones) (list 'wcmp "ne" u (wide-binop 'sdiv wd r x) y)))))]))
+
 (defn- wide-intrinsic
   "An intrinsic on integers past 64 bits (the lowering's LL5: the counts by 64-bit limbs); else refused."
   [^String nm args rt]
@@ -787,12 +842,27 @@
       (let [sg (= "s" (subs nm 5 6))
             c (fn [op] (if sg (list 'wcmp op s (wsx wd (a 0)) (wsx wd (a 1))) (list 'wcmp op u (a 0) (a 1))))]
         [:value (norm rw (list 'bin "sub" "u64" (c "gt") (c "lt")))])
+      (re-matches #"llvm\.[su](add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
+      [:fields (wide-overflow (subs (nth parts 1) 0 1) (subs (nth parts 1) 1) wd (a 0) (a 1))]
+      (re-matches #"llvm\.[su](add|sub)\.sat\.i[0-9]+" nm)
+      (let [sg (subs (nth parts 1) 0 1) op (subs (nth parts 1) 1) [r ovf] (wide-overflow sg op wd (a 0) (a 1))
+            half (.shiftLeft BigInteger/ONE (int (dec wd)))]
+        [:value (list 'wif ovf
+                      (case (str sg op)
+                        "uadd" (wconst u (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE))
+                        "usub" (wconst u 0)
+                        (list 'wif (list 'wcmp "lt" s (wsx wd (a 0)) (wconst s 0)) (wconst u half) (wconst u (.subtract half BigInteger/ONE))))
+                      r)])
+      ;; the two limbs exchanged, each one's bits or bytes
+      (re-matches #"llvm\.(bitreverse|bswap)\.i128" nm)
+      (let [x (a 0) rev (= "bitreverse" (nth parts 1)) limb (fn [e] (list 'i2w u "u64" (bits64 (list 'w2i "u64" u e) rev)))]
+        [:value (list 'wbin "or" u (list 'wsh "shl" u (limb x) '(i 64)) (limb (list 'wsh "shr" u x '(i 64))))])
       :else (no :wide nm " on " wd " bits"))))
 
 (declare typeid)
 
 (defn- fpclass
-  "llvm.is.fpclass (queue 867, SPEC.md §13.12) of the value e of type t: [:pre-value [STMT] NODE], the value's bits stored in
+  "llvm.is.fpclass (queue 867, SPEC.md §13.13) of the value e of type t: [:pre-value [STMT] NODE], the value's bits stored in
   a frame temporary (a float's as a float, x86_fp80's as x87's 10 bytes) and its class read from them as LangRef's test mask m
   asks (bit 0 signaling NaN, 1 quiet NaN, 2 to 5 negative infinity, normal, subnormal, zero, 6 to 9 the positive ones in the
   reverse order). x86_fp80's as LLVM's APFloat reads x87's encoding: a NaN also an unnormal (an exponent neither 0 nor the
@@ -872,6 +942,15 @@
                                           (list 'call (list 'fnref (lib-ref "__builtin_ctzll")) [(list 'ai (a 0))])))])
       (re-matches #"llvm\.bswap\.i(16|32|64)" nm)
       [:value (norm (w 0) (list 'call (list 'fnref (lib-ref (str "__builtin_bswap" (w 0)))) [(list 'ai (a 0))]))]
+      ;; rustc's (§26; the lowering's RE2): the bits reversed (of a narrower type, in the 64 bits' high end), the saturating
+      ;; conversions, powi by its runtime name (no body of ci's or musl's: test/rust/runtime/ci/builtins.c's)
+      (re-matches #"llvm\.bitreverse\.i[0-9]+" nm)
+      [:value (list 'bin "shr" "u64" (bits64 (a 0) true) (list 'i (- 64 (long (w 0)))))]
+      (re-matches #"llvm\.fpto[su]i\.sat\.i[0-9]+\.(f32|f64)" nm)
+      [:value (fpto-sat (= \s (nth nm 9)) (first (nth args 0)) (a 0) rt)]
+      (re-matches #"llvm\.powi\.(f32|f64)\.i32" nm)
+      [:value (lib (if (= "f32" (nth parts 2)) "__builtin_powif" "__builtin_powi") rt
+                   [(arg-node (nth args 0)) (list 'ai (sx 32 (a 1)))])]
       (re-matches #"llvm\.fsh[lr]\.i[0-9]+" nm)
       (let [wd (w 0) l (= "fshl" (nth parts 1)) x (a 0) y (a 1) c (list 'bin "rem" "u64" (a 2) (list 'i wd))]
         [:value (list 'if (list 'cmp "eq" "u64" c '(i 0)) (if l x y)
@@ -899,7 +978,7 @@
       [:stmts (if-let [d (:dyn @*fn*)]
                 [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) (list 'ai (a 0))]))]
                 [])]
-      ;; queue 867 (SPEC.md §13.12): the IR's SysV va_list as the lowering keeps it for ci (arbace.cpp.lower's LL6): va_start
+      ;; queue 867 (SPEC.md §13.13): the IR's SysV va_list as the lowering keeps it for ci (arbace.cpp.lower's LL6): va_start
       ;; writes gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg takes the overflow path),
       ;; overflow_arg_area ci's own va_list (the frame's first variadic slot: vastart) and reg_save_area none; va_copy its 24
       ;; bytes; va_end nothing
@@ -971,7 +1050,7 @@
 ;; the controls' mutants (llvm-direct's eh fixtures; never bound by a check that records): :no-flag-test (no test of the flag
 ;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped); after 820's review
 ;; (M1): :filter-admits (a filter never rejects), :reverse-clauses (a landing pad's clauses asked last first),
-;; :externals-nounwind (a call of a declared function taken as nounwind); queue 867's (SPEC.md §13.12), on its fixtures:
+;; :externals-nounwind (a call of a declared function taken as nounwind); queue 867's (SPEC.md §13.13), on its fixtures:
 ;; :fpclass-quiet (a NaN's quiet bit read inverted), :frexp-no-exp (the exponent written over the fraction's field),
 ;; :sat-wraps (uadd.sat not saturated), :va-overflow-at-0 (ci's va_list written at the va_list's start), :vlist-struct (a v*
 ;; function given the va_list's address), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
@@ -1698,6 +1777,10 @@
   (when-let [f (some #(when (and (= (first %) 'llvm/global) (= (gname (second %)) nm)) %) forms)]
     (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth f 3))] [(gname fv) prio]))))
 
+;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities); arbace.kernel.llvm.native adds
+;; Rust's (its landing pads' matching, cleanup and catch-all, is the same protocol's: rsi's lowering)
+(def ^:dynamic *personalities* #{"__gxx_personality_v0" "__gcc_personality_v0"})
+
 (defn emit-module
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands}, the builder's shape. Refuses with
   {:direct/class CLASS}."
@@ -1765,10 +1848,10 @@
                                 :let [o (opts-of (drop 4 f))]
                                 :when (not= :available_externally (:linkage o))]
                             (let [s (gname (second f)) {:keys [key weak]} (get globals s)]
-                              ;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities)
+                              ;; the personality: emits no code (the matching is the runtime's)
                               (when-let [p (:personality o)]
                                 (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
-                                  (when-not (#{"__gxx_personality_v0" "__gcc_personality_v0"} pn)
+                                  (when-not (*personalities* pn)
                                     (no :personality "the personality " (pr-str p)))))
                               {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
@@ -1946,14 +2029,14 @@
 
 (defn- unresolved
   "The names a module's fragment references that neither it, the layer (its definitions layer-defs), musl nor ci's natives
-  define (a builtin aside; of ci's natives the lowering's builtin-externals, the libatomic entry points it calls as ci's
-  builtins): a module that unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820);
-  any other module's function so named is refused by the link (after-tag 47, queue 833)."
+  define: C's link's rule (arbace.c.build/unresolved-fns, ci's natives its ci-natives; queue 837), here with no exception
+  (direct-side reads the module's rows itself). A module that unwinds and names C++'s runtime (__cxa_throw, a type_info)
+  links C++'s lowered runtime (queue 820); any other module's function so named is refused by the link (after-tag 47, queue
+  833), as C's link refuses it on the composed path (after-tag 82)."
   [ctx [pd pr] layer-defs]
-  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib) natives @(requiring-resolve 'arbace.cpp.lower/builtin-externals)]
-    (sort (for [r pr :when (not (or (contains? pd r) (contains? layer-defs r) (.containsKey by-name r) (contains? natives r)
-                                    (str/starts-with? r "__builtin_") (contains? pr (str "__builtin_" r))))]
-            r))))
+  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib)]
+    ((requiring-resolve 'arbace.c.build/unresolved-fns)
+     pr #(or (contains? pd %) (contains? layer-defs %) (.containsKey by-name %)) #{})))
 
 (defn- runtime-link
   "UNTESTED on the VM (no lowered runtime there; queue 820): the direct fragment `back` of a module that unwinds linked with
@@ -1998,9 +2081,9 @@
             ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
             ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
             ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
-            ;; test/core/kernel/llvm-direct-unresolved.edn's rows for the module (`unresolved-table`): a name of class :refused
+            ;; test/c/link-unresolved.edn's rows for the module (arbace.c.runtime/unresolved-table, C's link's table too): a name of class :refused
             ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
-            ;; stale (ctx's :stale, the verb names it as the row to remove)
+            ;; stale (ctx's :stale, the verb names it as the row to remove and fails)
             fns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back)))] (filter fks unres))
             rec (into {} (for [[[mid nm] cls] (:unresolved ctx) :when (= mid id)] [nm cls]))
             _ (doseq [[nm] rec :when (not (some #{nm} fns))] (swap! (:stale ctx) conj [id nm]))
@@ -2015,7 +2098,7 @@
           [:refused (str "direct/unresolved: the link: " (count ufns) " function" (when (> (count ufns) 1) "s")
                          " that neither the module, the layer, musl nor ci's natives define (" (names-of ufns) ")") 0 back]
           (and (not eh) (seq ufns))
-          [:fail (str "direct/unresolved, not as test/core/kernel/llvm-direct-unresolved.edn records: the link: " (count ufns)
+          [:fail (str "direct/unresolved, not as test/c/link-unresolved.edn records: the link: " (count ufns)
                       " function" (when (> (count ufns) 1) "s") " that neither the module, the layer, musl nor ci's natives define ("
                       (names-of ufns) "); recorded as refused: " (if (seq expected) (names-of (sort expected)) "none")) 0 back]
           ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
@@ -2069,7 +2152,9 @@
                    back (bar back cf layer-keys)
                    :else [nil])
         cn (when (and cf (or (not eh) linked))
-             ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx)))))]
+             ;; C's link under the module's id: its exceptions test/c/link-unresolved.edn's (queue 837)
+             (with-bindings {(requiring-resolve 'arbace.c.runtime/*link-id*) id}
+               ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx))))))]
     (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
     bp))
 
@@ -2090,20 +2175,6 @@
       [:refused (:refused fr) nil 0]
       (let [[v why n back] (direct-side ctx id fr eh)]
         [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
-
-(defn- unresolved-table
-  "test/core/kernel/llvm-direct-unresolved.edn read strictly (833's review, L1): {[ID NAME] CLASS}, each row [ID NAME CLASS
-  EVIDENCE] of three strings and a keyword, its evidence not blank, no two rows of one ID and NAME; any other row throws."
-  [^String path]
-  (let [rows (read-string (slurp path))]
-    (when-not (vector? rows) (throw (ex-info (str path ": not a vector of rows") {})))
-    (reduce (fn [m r]
-              (when-not (and (vector? r) (= 4 (count r)) (string? (r 0)) (string? (r 1)) (keyword? (r 2)) (string? (r 3))
-                             (not (str/blank? (r 3))))
-                (throw (ex-info (str path ": a row not [ID NAME CLASS EVIDENCE]: " (pr-str r)) {})))
-              (when (contains? m [(r 0) (r 1)]) (throw (ex-info (str path ": two rows of " (pr-str [(r 0) (r 1)])) {})))
-              (assoc m [(r 0) (r 1)] (r 2)))
-            {} rows)))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
@@ -2134,7 +2205,9 @@
      :mutant (some-> (System/getenv "DIRECT_EH_MUTANT") not-empty keyword)
      :rt-host (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root))
      :rt-libs (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/link-libs) ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root) root rtlib))
-     :eh-layer-frag ef :eh-layer-unit (:unit et)
+     ;; the layer's unit is a library's to C's link: its references (C++'s runtime, which the fixtures' runs never reach) are
+     ;; not the program's (arbace.c.runtime's check-unresolved, queue 837), as the direct path asks only the module's
+     :eh-layer-frag ef :eh-layer-unit (assoc (:unit et) :link-layer true)
      :eh-layer-defs (set (keys (unit-defs eforms)))
      :eh-layer-refs (into erefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) erefs))
      :layer-defs (set (keys (unit-defs lforms)))
@@ -2142,12 +2215,12 @@
      :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))
      ;; the functions a module leaves unresolved, by its record (after-tag 47, queue 833): {[ID NAME] CLASS}; the stale rows
      ;; found by the run
-     :unresolved (unresolved-table (str root "/test/core/kernel/llvm-direct-unresolved.edn"))
+     :unresolved ((requiring-resolve 'arbace.c.runtime/unresolved-table) (str root "/test/c/link-unresolved.edn"))
      :stale (atom [])}))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
-  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, llvm-direct-unresolved.edn's stale
+  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, link-unresolved.edn's stale
   rows [ID NAME]."
   [^String root ^String work lines threads & [rtlib]]
   (let [ctx (context root work rtlib)
@@ -2187,10 +2260,10 @@
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                              "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
-               ;; llvm-direct-unresolved.edn's stale rows (833's review, L1): named, as llvm-direct-differs.edn's are, not failing
+               ;; link-unresolved.edn's stale rows (833's review, L1): named, and failing the verb (837's review, L2)
                (doseq [[id nm] (sort (:stale (meta rows)))]
-                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: llvm-direct-unresolved.edn's row to remove")))
+                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: link-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
-               (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))
+               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows)))) 1 0)))
     (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))

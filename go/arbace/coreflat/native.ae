@@ -30,7 +30,8 @@
     ^{:tag bool :doc "Sj: setjmp's capture entry (queue 805, CR12-P32): never an exit the code takes; Resume is where Go enters the code\nagain when a longjmp returns to the capture (its operation Op, a dc.capture).\n"} Sj
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
     ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut
-    ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut))
+    ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut
+    ^{:tag (slice int) :doc "Addrs are, for a step that reads or writes memory by addresses in the frame's integer slots, those slots (attach; the\nwindows' choice, CR12-P53).\n"} Addrs))
 
 (go/method StepName "StepName is the exit's name in the report and the census: its operation's, a cut call's with what it leaves out.\n" ^string [^{:tag (* nativeExit)} x]
   (when (!= (.-Cut x) "")
@@ -61,13 +62,21 @@
     ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested
     ^{:tag int64 :doc "SjEntries counts the longjmps that entered the code again at a capture's entry (queue 805, CR12-P32).\n"} SjEntries
     ^{:tag (slice byte) :doc "Code is an amd64 function's bytes (CR12-A11 (a): its instructions' lines in order).\n"} Code
-    ^{:tag (slice x86Ins) :doc "Insts are an amd64 function's instructions: offset, length, form, the matcher's MCInst text (CR12-A8 (a)).\n"} Insts))
+    ^{:tag (slice x86Ins) :doc "Insts are an amd64 function's instructions: offset, length, form, the matcher's MCInst text (CR12-A8 (a)).\n"} Insts
+    ^{:tag (slice int) :doc "callees are the functions its direct calls name, in order, each once (attach; CR12-P44 (c)).\n"} callees
+    ^{:tag bool :doc "ahead: its direct callees checked and their entries filled, or none left to check (CR12-P44 (c)).\n"} ahead
+    ^{:tag int :doc "by is the caller at whose first entry the function was checked, -1 when at its own from Go.\n"} by
+    ^{:tag string :doc "why is its check's refusal, \"\" when it passed.\n"} why
+    ^{:tag int64 :doc "Firsts counts its armed native entries (0 or 1): a first entry by a native call that came to Go for its callees.\n"} Firsts))
 
 (go/type NativeImage "NativeImage is a native image: its functions by index, and the report's lines (a function's verdict a line).\n" (struct
     ^{:tag (map int (* nativeFn))} Fns
     ^{:tag (slice string)} Report
     ^{:tag (slice (* nativeFn))} used
-    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab
+    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15), 0 for none (a native call to it is then its evaluator step). Only\nfill writes it, and only for a function that passed its check: at its first entry from Go, or at its first caller's own\n(CR12-P44 (c), §25).\n"} fntab
+    ^{:tag (map int int) :doc "aliasOf is the function each alias names (unit.fn-alias; CR12-P52): a native call by the alias carries the alias's index\nin its frame, as ci's Call by it does, and finds the function's entry in the alias's own place of fntab.\n"} aliasOf
+    ^{:tag (map int (slice int)) :doc "aliases are each function's aliases.\n"} aliases
+    ^{:tag (slice (* nativeFn)) :doc "checks are the functions checked, in order (ChecksText).\n"} checks
     ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 3; 1 before queue 819) or amd64 (arbace-native 4; 2 before queue 819, CR12-A11 (a)).\n"} ISA
     ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
 
@@ -85,7 +94,17 @@
 
 (go/var ^{:tag bool :doc "NativeWlHeap: a frame's wide area made on the heap by heapWords (item 390); tools/flatrun --native-wlheap off clears\nit: the area made in Run as before, on Go's stack when small, the fixture native-wlstack's control.\n"} NativeWlHeap true)
 
-(go/var ^{:tag bool :doc "NativeStackMove: after each step, the goroutine's stack grown and then shrunk by a collection, so that it moves at every\nexit (item 390's stress: an address of Go's stack the native code holds as an integer is then stale at once); tools/flatrun\n--native-stack-move on sets it, native-wlstack's row and control.\n"} NativeStackMove false)
+(go/var ^{:tag bool :doc "NativeStackMove: after each step, each yield (after its Gosched) and each wide copy (before its copy back), the\ngoroutine's stack grown and then shrunk by a collection, so that it moves at every exit that returns to the code (item 390's\nstress: an address of Go's stack the native code holds as an integer is then stale at once; the yields and wide copies since\nitem 453); tools/flatrun --native-stack-move on sets it, native-wlstack's row and control.\n"} NativeStackMove false)
+
+(go/var ^{:tag bool :doc "NativeAhead: a function's direct callees checked and their native entries filled at its own first entry (CR12-P44 (c),\nBACKEND-PILOT.md §25); tools/flatrun --native-ahead off clears it: a function checked at its first entry from Go alone, every\nfirst call of it a step (CR12-P44 (a), the comparison).\n"} NativeAhead true)
+
+(go/var ^{:tag bool :doc "NativeAheadCheck: the callees' checks themselves; tools/flatrun --native-ahead unchecked clears it (a control): their\nentries asked for with no check made, which fill refuses by name.\n"} NativeAheadCheck true)
+
+(go/var ^{:tag bool :doc "NativeWindows: a window for a slab no window covers, once a step has read or written it, and a second thread's stack its\nfirst window's (CR12-P53, cover); tools/flatrun --native-windows off clears it: the four fixed windows of §4, every access to\na mapping a step (the comparison).\n"} NativeWindows true)
+
+(go/var ^{:tag bool :doc "NativeSSE3: tools/flatrun --native-sse3 off clears it (a control, CR12-P48): CPUID's SSE3 bit taken as 0.\n"} NativeSSE3 true)
+
+(go/var ^{:tag bool :doc "NativeWindowsStale: tools/flatrun --native-windows stale sets it (a control): a window kept when its slab was unmapped.\n"} NativeWindowsStale false)
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
@@ -246,7 +265,93 @@
   (delete (.-Fns im) (.-Fn f))
   (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-load\t%s" (.-Fn f) (.-Name f) why))))
 
-(go/method Prepare "Prepare maps every function's words in one region and checks the convention by a self-test (a function that fails\nis refused, the report says why); each function's words are checked by the decoder when it is first entered (nativeBody.Run).\n" [^{:tag (* NativeImage)} im]
+(go/method verify "verify checks the function's words once, before any of them runs: at its first entry from Go (by -1), or at the first entry\nof the caller by (CR12-P44 (c)). One that fails is refused, the evaluator runs it: its table entry stays 0. No thread can enter\nit meanwhile: one runs at a time, and none is switched here (crt's Sched).\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f ^int by]
+  (when (.-checked f)
+    (return))
+  (set! (.-checked f) true)
+  (set! (.-by f) by)
+  (set! (.-checks im) (append (.-checks im) f))
+  (when [why (.check im f)] (!= why "")
+    (set! (.-bad f) true)
+    (set! (.-why f) why)
+    (.refuse im f why)))
+
+(go/method alias "alias records the unit's alias a of the function to (an alias of an alias's its own).\n" [^{:tag (* NativeImage)} im ^int a ^int to]
+  (when [(values t ok) (aget (.-aliasOf im) to)] ok
+    (set! to t))
+  (when (== (.-aliasOf im) nil)
+    (set! (.-aliasOf im) (make (map int int)))
+    (set! (.-aliases im) (make (map int (slice int)))))
+  (aset (.-aliasOf im) a to)
+  (aset (.-aliases im) to (append (aget (.-aliases im) to) a)))
+
+(go/method fnAt "fnAt is the image's function of the index id, an alias's its function; nil for none.\n" ^{:tag (* nativeFn)} [^{:tag (* NativeImage)} im ^int id]
+  (when [(values t ok) (aget (.-aliasOf im) id)] ok
+    (set! id t))
+  (return (aget (.-Fns im) id)))
+
+(go/method pending "pending is the function id when a caller's first entry has still to check it (CR12-P44 (c)): one of the image, attached,\nwith a native entry and not yet checked; nil for any other (a native of ci, a function refused, checked before, or entered from\nGo alone).\n" ^{:tag (* nativeFn)} [^{:tag (* NativeImage)} im ^int id]
+  (let [g (.fnAt im id)]
+    (when (or (== g nil) (.-checked g) (< (.-NEntry g) 0) (== (.-body g) nil))
+      (return nil))
+    (return g)))
+
+(go/method armedAt "armedAt is the offset of a native entry's yield, mov x0, #YIELD; ret, past the poll's countdown (§15.2; the poll's shape is\ncheckPolls' and checkX86's), -1 when it is not there.\n" ^int [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+  (let [ne (.-NEntry f)]
+    (when (!= (.-ISA im) "amd64")
+      ;; subs, b.ne (each 4 bytes), then the yield
+      (return (+ ne 8)))
+    ;; dec r13 (3 bytes), jne rel32 (6), then b8 imm32, c3
+    (when (or (> (+ ne 15) (len (.-Code f))) (!= (aget (.-Code f) (+ ne 9)) 0xb8) (!= (aget (.-Code f) (+ ne 14)) 0xc3))
+      (return -1))
+    (return (+ ne 9))))
+
+(go/method fill "fill is the one writer of the native entries' table: the function's entry, for a function that passed its check and no\nother (refused by name: no word runs unchecked). A function whose direct callees are still to be checked is armed: its entry is\nits native entry's yield, so its first native call, its frame made, comes to Go (run), which checks them (lookAhead), makes\nthe entry the plain one and resumes after the poll. Neither an instruction nor an exit is added to the image.\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+  (when (or (< (.-NEntry f) 0) (>= (.-Fn f) (len (.-fntab im))) (.-bad f))
+    (return))
+  (when (not (.-checked f))
+    (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-entry\tits words not checked" (.-Fn f) (.-Name f))))
+    (return))
+  (when (and NativeAhead (not (.-ahead f)))
+    (let [n 0]
+      (range [_ id (.-callees f)]
+        (when (!= (.pending im id) nil)
+          (inc! n)))
+      (when (== n 0)
+        (set! (.-ahead f) true))))
+  (let [at (.-NEntry f)]
+    (when (and NativeAhead (not (.-ahead f)))
+      (set! at (.armedAt im f))
+      (when (< at 0)
+        (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "%d\t%s\trefused-entry\tits native entry's yield not where the poll has it" (.-Fn f) (.-Name f))))
+        (return)))
+    (let [e (+ (conv uint64 (.-addr f)) (conv uint64 at))]
+      (aset (.-fntab im) (.-Fn f) e)
+      (range [_ a (aget (.-aliases im) (.-Fn f))]
+        (when (< a (len (.-fntab im)))
+          (aset (.-fntab im) a e))))))
+
+(go/method lookAhead "lookAhead is the function's first entry's work (CR12-P44 (c)), its own check passed: its direct callees checked and their\nentries filled, then its own. One level: a callee's callees follow at its own first entry, from Go or armed.\n" [^{:tag (* NativeImage)} im ^{:tag (* nativeFn)} f]
+  (when (not (.-ahead f))
+    (set! (.-ahead f) true)
+    (range [_ id (.-callees f)]
+      (when [g (.pending im id)] (!= g nil)
+        (when NativeAheadCheck
+          (.verify im g (.-Fn f)))
+        (.fill im g))))
+  (.fill im f))
+
+(go/method ChecksText "ChecksText is the checks made, in order (tools/flatrun --native-checks): a line a function: its index, name, instructions, the\ncaller at whose first entry it was checked (-1 its own, from Go), how it was first entered as Go sees it (go, armed, or - for a\nplain native call or none) and the check's refusal.\n" ^string [^{:tag (* NativeImage)} im]
+  (let [b (addr (lit strings/Builder))]
+    (range [_ f (.-checks im)]
+      (let [first "-"]
+        (cond
+          (> (.-Firsts f) 0) (set! first "armed")
+          (and (> (.-Entries f) 0) (< (.-by f) 0)) (set! first "go"))
+        (.WriteString b (fmt/Sprintf "%d\t%s\t%d\t%d\t%s\t%s\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (.-by f) first (.-why f)))))
+    (return (.String b))))
+
+(go/method Prepare "Prepare maps every function's words in one region and checks the convention by a self-test (a function that fails\nis refused, the report says why); each function's words are checked by the decoder before it is first entered (verify).\n" [^{:tag (* NativeImage)} im]
   (let [ids (make (slice int) 0 (len (.-Fns im)))]
     (range [id _ (.-Fns im)]
       (set! ids (append ids id)))
@@ -267,7 +372,9 @@
           fill (conv byte 0)
           offs (make (map int int))]
       (when (== (.-ISA im) "amd64")
-        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3))
+        ;; at 16, mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; ret (CR12-P48)
+        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc
+                        0xb8 0x01 0x00 0x00 0x00 0x31 0xc9 0x0f 0xa2 0x89 0xc8 0xc3))
         (set! fill 0xcc))
       (range [_ id ids]
         (let [f (aget (.-Fns im) id)]
@@ -289,6 +396,12 @@
           (range [_ id ids]
             (when [f (aget (.-Fns im) id)] (!= f nil)
               (.refuse im f (fmt/Sprintf "the convention's self-test returned %d, not 42" r))))
+          (return))
+        ;; the templates' fisttp is SSE3's, which Go's GOAMD64=v1 does not promise: CPUID's leaf 1, ECX's bit 0, asked once here
+        (when (and (== (.-ISA im) "amd64") (or (not NativeSSE3) (== (bit-and ((entryAt (+ base 16)) 0) 1) 0)))
+          (range [_ id ids]
+            (when [f (aget (.-Fns im) id)] (!= f nil)
+              (.refuse im f "the processor has no SSE3 (CPUID leaf 1, ECX bit 0), which fisttp needs")))
           (return))
         (range [_ id ids]
           (when [f (aget (.-Fns im) id)] (!= f nil)
@@ -391,7 +504,7 @@
             (return s)))
         (set! (.-sjAt b0) sjAt)
         (set! (.-sjOf b0) (sjLabels (.-Regions o) 0 nil))))
-    (range [_ x (.-Exits f)]
+    (range [xi x (.-Exits f)]
       (when (or (.-Yield x) (.-Sj x))
         (continue))
       ;; a wide yield's copy (queue 737): its two registers the frame's
@@ -410,7 +523,24 @@
                   (and (not (.-Ret x)) (== (.-E st) nil) (or (== (.-S st) nil) (!= (.-Name x) "core.return"))))
           (.refuse im f (fmt/Sprintf "exit %d: operation %d (%s) has no evaluator step of its kind" (.-Code x) (.-Op x) (.-Name x)))
           (return s))
-        (aset steps (.-Op x) st)))
+        (aset steps (.-Op x) st)
+        ;; the slots of its addresses (CR12-P53): a load's, a store's and a fill's first operand, both of a copy's
+        (let [mo (aget pre (.-Op x))
+              na 0]
+          (switch (.-Name mo)
+            (case ["flat.load" "flat.store" "flat.load-bits" "flat.store-bits" "flat.zero"] (set! na 1))
+            (case ["flat.copy"] (set! na 2)))
+          (range [i a (.-Args mo)]
+            (when (< i na)
+              (when [(values r ok) (aget (.-regs c) a)] (and ok (== (.-cls r) "i"))
+                (set! (.-Addrs (aget (.-Exits f) xi)) (append (.-Addrs (aget (.-Exits f) xi)) (+ (.-ni c) (.-k r))))))))))
+    ;; the functions its direct calls name (CR12-P44 (c)): those of the image are checked at its first entry
+    (let [seen (make (map int bool))]
+      (range [_ o pre]
+        (when (and (== (.-Name o) "core.call") (has o "fn"))
+          (when [(values v ok) (assert int64 (aget (.-Attrs o) "fn"))] (and ok (not (aget seen (conv int v))))
+            (aset seen (conv int v) true)
+            (set! (.-callees f) (append (.-callees f) (conv int v)))))))
     (set! (.-used im) (append (.-used im) f))
     (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
     (set! (.-f b0) f)
@@ -516,17 +646,15 @@
         ;; (queue 805: a longjmp's entry again keeps the frame's wide registers, as the evaluator's frame keeps them). Always the
         ;; heap's (item 390, heapWords): the native code holds its address as an integer, the context's word 26
         ^{:tag (slice uint64)} wl nil]
-    (when (not (.-checked f))
-      (set! (.-checked f) true)
-      (let [why (.check im f)]
-        (when (!= why "")
-          (set! (.-bad f) true)
-          (.refuse im f why))
-        ;; checked: native calls may enter it (§15)
-        (when (and (== why "") (>= (.-NEntry f) 0) (< (.-Fn f) (len (.-fntab im))))
-          (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 (.-NEntry f)))))))
+    (.verify im f -1)
     (when (.-bad f)
       (return (.Run (.-eval b) fr)))
+    ;; checked: native calls may enter it (§15); its first entry checks its direct callees (CR12-P44 (c)), unless no native call
+    ;; is made from now on (a second thread)
+    (if (and NativeAhead NativeCalls (not (.-ahead f)) (== (.-Sched (.-Sys (.-P (.-T fr)))) nil))
+      (.lookAhead im f)
+      (when (and (< (.-Fn f) (len (.-fntab im))) (== (aget (.-fntab im) (.-Fn f)) 0))
+        (.fill im f)))
     ;; an activation entered from Go (a longjmp's entry again is not another: SjEntries counts those)
     (inc! (.-Entries f))
     (when (!= (.-wb b) nil)
@@ -559,6 +687,8 @@
         p (.-P t)
         m (.-M p)
         im Native
+        ;; the slabs its windows cover (CR12-P53)
+        ^{:tag memWindows} win (zero memWindows)
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
         ^{:tag (array 29 uint64)} env (zero (array 29 uint64))]
     (when (> (len wl) 0)
@@ -569,10 +699,9 @@
     ;; the float slots (queue 686, step 4: the float templates read and write the frame Go entered's)
     (when (> (len (.-F fr)) 0)
       (aset env 25 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-F fr) 0)))))))
-    (when (> (len (.-Statics p)) 0)
-      (aset env 2 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-Statics p) 0)))))))
+    (aset env 2 (nativeStatics t))
     (aset env 15 off)
-    (windows (subslice env 0) m)
+    (.set win (subslice env 0) m t (.-Base fr))
     ;; the innermost frame, the activation's to begin with; the native calls' arena from its top at Go's level (§15)
     (aset env 17 (aget env 0))
     (aset env 18 (.-Base fr))
@@ -613,7 +742,7 @@
             (runtime/KeepAlive wl)
             (set! cur f)
             (when (or nested (!= (aget env 19) (conv uint64 (.-Fn f))))
-              (set! cur (aget (.-Fns im) (conv int (aget env 19))))
+              (set! cur (.fnAt im (conv int (aget env 19))))
               (when (or (== cur nil) (== (.-body cur) nil))
                 (panic (fmt/Sprintf "coreflat: native: an exit of function %d, not in the image" (aget env 19)))))
             (when (or (== code 0) (== code 1))
@@ -628,9 +757,19 @@
               ;; a yield (CR12-P9): back in Go, a safe point; Gosched lets a stop-the-world or another goroutine in (§14: returning
               ;; alone leaves too short a window in Go for the preemption signal to find)
               (when (.-Yield x)
-                (inc! (.-Yields cur))
-                (when YieldGosched
-                  (runtime/Gosched))
+                (if (and nested NativeAhead (not (.-ahead cur)))
+                  ;; its armed entry (CR12-P44 (c), fill): the first native call of cur, its direct callees checked now
+                  (do
+                    (inc! (.-Firsts cur))
+                    (.lookAhead im cur)
+                    (when NativeStackMove
+                      (moveStack)))
+                  (do
+                    (inc! (.-Yields cur))
+                    (when YieldGosched
+                      (runtime/Gosched))
+                    (when NativeStackMove
+                      (moveStack))))
                 (aset env 15 (.-Resume x))
                 (continue))
               ;; a wide yield's copy (queue 737, CR12-P23 (b)): Go's value of the yield's register (made from the area when it
@@ -645,6 +784,8 @@
                     (set! (values wa ws) (nestedWide (subslice env 0) cur)))
                   (wsyncIn wa ws (.-WIn x) (.-WStride cur))
                   (aset ws (.-WOut x) (append (lit crt/Wide) (spread (aget ws (aget (.-WIn x) 0)))))
+                  (when NativeStackMove
+                    (moveStack))
                   (wsyncOut wa ws (.-WOut x) (.-WStride cur)))
                 (aset env 15 (.-Resume x))
                 (continue))
@@ -701,10 +842,14 @@
                   (set! wpend nil))
                 (aset env 22 (.-SP t))
                 (set! (.-Top t) fr)
+                ;; the slabs a step's addresses lie in: a window each, when none covers them
+                (when (and NativeWindows (> (len (.-Addrs x)) 0))
+                  (range [_ k (.-Addrs x)]
+                    (.cover win (subslice env 0) m (conv uint64 (aget (.-I sfr) k)))))
                 ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
                 ;; second thread ends native calls (the arena is the main thread's)
                 (when (.-Call x)
-                  (windows (subslice env 0) m)
+                  (.set win (subslice env 0) m t (.-Base fr))
                   (when (!= (.-Sched (.-Sys p)) nil)
                     (aset env 21 0)))
                 (aset env 15 (.-Resume x))))))))
@@ -729,11 +874,42 @@
           (aset wl (+ i (len w) j) 0))
         (aset wl (+ i (- s 1)) (conv uint64 (len w)))))))
 
-(go/func windows "windows sets the context's four windows from the memory m: the stack's, the data's, the heap's, the read-only data's.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m]
-  (window env 0 (.-Stack m) true)
-  (window env 1 (.Slab m crt/Data) true)
-  (window env 2 (.Slab m crt/Heap) true)
-  (window env 3 (.-RO m) false))
+(go/type memWindows "memWindows are the slabs the context's four windows cover (CR12-P53): the first the stack's, the second and third any\nwritable slab's (the data's and the heap's to begin with), the fourth a read-only one's, for loads; turn counts the slabs\ncover put in the second and third.\n" (struct
+    ^{:tag (array 4 (* crt/Slab))} s
+    ^{:tag int} turn))
+
+(go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
+  (switch i
+    (case [0]
+      (when (and NativeWindows (!= t (.-Main (.-P t))))
+        (when [s (.Slab m base)] (!= s nil)
+          (return s)))
+      (return (.-Stack m)))
+    (case [1] (return (.Slab m crt/Data)))
+    (case [2] (return (.Slab m crt/Heap))))
+  (return (.-RO m)))
+
+(go/method set "set writes the context's windows, at an entry from Go (each its first slab) and after a call's step, which may have unmapped,\nremapped or grown any slab: one that the memory no longer has (its window would reach bytes the program gave back) gives its\nwindow to the first slab again.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base]
+  (range [i s (.-s w)]
+    (when (or (== s nil) (and (!= s (.Slab m (.-Base s))) (not NativeWindowsStale)))
+      (set! s (firstSlab m t base i))
+      (aset (.-s w) i s))
+    (window env i s (< i 3))))
+
+(go/method cover "cover gives a window to the slab that holds a, an address a load's, a store's, a copy's or a fill's step was given because no\nwindow held it (CR12-P53): a mapping of the program's (musl's malloc maps its groups), which every later access would step for.\nA writable slab takes the second and the third window in turn, a read-only one the fourth. Which slabs the windows cover\nchanges only which accesses step, never what one gives.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^uint64 a]
+  (let [s (.Slab m a)]
+    (when (or (== s nil) (< (len (.-B s)) 8))
+      (return))
+    (range [_ o (.-s w)]
+      ;; held: the step had another reason (the slab's last bytes, a NaN)
+      (when (== o s)
+        (return)))
+    (let [i 3]
+      (when (not (.-RO s))
+        (set! i (+ 1 (% (.-turn w) 2)))
+        (inc! (.-turn w)))
+      (aset (.-s w) i s)
+      (window env i s (< i 3)))))
 
 (go/method Enter ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr ^ci/Ctl l] (return (.Enter (.-eval b) fr l)))
 (go/method Has ^bool [^{:tag (* nativeBody)} b ^ci/Ctl l] (return (.Has (.-eval b) l)))

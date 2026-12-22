@@ -212,13 +212,14 @@ lowering alone (`bin/cppi lower-check`, §9). `arbace.cpp.run` (`arbace/cpp/run.
 - **va_arg.** A va_list passed on (to `vsnprintf`, `va_copy`, a lowered forwarder) works: the lowering passes the va_list itself
   (§7). A lowered function that reads its va_list does it as clang writes va_arg for x86-64 at `-O0`, inline, by the
   `__va_list_tag`'s fields: `gp_offset` and `fp_offset` say whether the next argument is in the register save area, else it is
-  read at `overflow_arg_area`, which is advanced by its size rounded to 8. ci's own va_list is one pointer to the next 8-byte slot
-  of the variadic arguments (`go/arbace/ci/call.ae`'s VaArg), what `overflow_arg_area` is. Since cppi-deferred the lowering writes
-  the address of each field (a GEP into `%struct.__va_list_tag` by indices 0, K) as the macro `cx$va_fK(ap)`: the lowered C defines
-  them as the fields' addresses when they are not defined (gcc), and ci's read defines them (`arbace.cpp.lower/va-field-macros`) as
-  `gp_offset` 48 and `fp_offset` 176 (the registers used up: the runtime layer's `cx$va_full`), `overflow_arg_area` the va_list's
-  pointer itself and `reg_save_area` a pointer no path reads (`cx$va_rs`): clang's code takes the overflow path, which is ci's
-  va_arg. One va_list serves both readers, so a va_list read inline and passed on, a `va_list` parameter and `va_copy` all work.
+  read at `overflow_arg_area`, which is advanced by its size rounded to 8. Since cppi-deferred the lowering writes the address of
+  each field (a GEP into `%struct.__va_list_tag` by indices 0, K) as the macro `cx$va_fK(ap)`, which the lowered C defines as the
+  field's address. ci's va_list is x86-64's `struct __va_list_tag[1]` since after-tag 276 (doc/c/SPEC.md §7.9): its `va_start`
+  writes `gp_offset` 48 and `fp_offset` 176 (the registers used up) and the next 8-byte slot of the variadic arguments at
+  `overflow_arg_area`, so clang's code takes the overflow path, which is ci's va_arg, and the fields' addresses serve ci as gcc.
+  (Until then ci's va_list was one pointer to that slot, and ci's read defined the macros onto it: `gp_offset` and `fp_offset` the
+  runtime layer's `cx$va_full`, `overflow_arg_area` the pointer's place, `reg_save_area` `cx$va_rs`.) One va_list serves both
+  readers, so a va_list read inline and passed on, a `va_list` parameter and `va_copy` all work.
   Not covered: an argument of alignment 16 (`long double`, `__int128`), which clang aligns in the overflow area and ci does not
   slot so. The build's flags still name such functions and the judge classes a fault in one (`va-arg`); queue 191's DECISION (a)
   put ci's x86-64 va_list in C++'s next round: this is it, without a change to ci. libstdc++'s `__snprintf_lite` keeps its C

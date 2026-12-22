@@ -2337,7 +2337,7 @@ again), and so does 1023 (kilo's 1024-byte callees then without a native entry).
 
 | fixture | its steps at the base | at the tip | controls |
 |---|---|---|---|
-| native-ro (a) | flat.load 60, core.call 11 | flat.load 3 (a float's NaN), core.call 9 | ro-any (argument 13): the last seven bytes for any width |
+| native-ro (a) | flat.load 60, core.call 11 | flat.load 3 (a float's NaN), core.call 9 | ro-any (argument 13; 4093 since item 475, the slab ending on a page): the last seven bytes for any width |
 | native-wret (b) | core.call 1680, wcopy 180, flat.load 17 | core.call 17, wcopy 0, flat.load 0 | wret-short, vwide-short: a result's, a variadic argument's last limb left out |
 | native-big (d) | flat.copy 294, flat.zero 252, core.call 250 (its sizes when the limit was 4096) | flat.copy 63, flat.zero 55 (1031 and 4104 bytes), core.call 101 (first entries, and the calls of those sizes) | range-first (argument 1): a range's last bytes not tested; agg-short |
 | native-many (e) | core.call-indirect 314 | core.call-indirect 114: 102 of two functions with no native entry (goto \*e), 12 first entries | icall-near: the leaf's equality test left out |
@@ -2457,11 +2457,12 @@ and num.cmp 154 in the corpora, nearly all in ci-run's ftoi-x86.c, and more in t
 - **First entries need a ruling.** A first entry is a step because Go checks a function's words (`checkWords`, then
   `checkPolls`) when Go first enters it, and fills its `fntab` entry only then (§15.2: "no word runs unchecked"). That is
   CR12-P4 as amended in §9, the decoder's check at first entry, carried with P1 to P8. Taking these steps away moves where the
-  check runs, which is a new decision: CR12-P44 below, with its options. It is not built.
+  check runs, which is a new decision: CR12-P44 below, with its options. It is not built here (ruled (c) by the user,
+  2026-12-22 05:28 UTC; cr12-entry-1222 builds it: §23.5).
 - **The long double operations need none.** They are crt's own code written as templates, which is what P25 and P26 (crt's
   fast paths in A64, `FFlags` and `RoundMode` reached through the context's words 27 and 28) and P35 (x86's out-of-range
   values inline) already did, with the slow paths left as the operation's step (P6 (b)). So this slice takes them. Its small
-  choices are CR12-P43, built on the recommendation and not ruled.
+  choices are CR12-P43, built on the recommendation and confirmed by the user, 2026-12-22 05:28 UTC (§23.5).
 
 ### 23.2 What was built (arbace/kernel/native/arm64.ae; amd64 unchanged, CR12-A13)
 
@@ -2616,9 +2617,15 @@ all eleven were caught:
 native-sample runs them on arm64 (EOF8, after the table of cuts) and checks each line against the evaluator's. native-ldconv
 is in `--decode-only`'s list on both ISAs.
 
-### 23.5 Decisions (CR12-P43, CR12-P44; neither ruled)
+### 23.5 Decisions (CR12-P43, CR12-P44; both ruled 2026-12-22)
 
-> **CR12-P43. Long double's compares and conversions, natively** (arm64). Built on the recommendation; **not ruled**.
+Both were written here as built on the recommendation and not ruled (cr12-next-1221). **The user ruled them on 2026-12-22 at
+05:28 UTC** (item 452): CR12-P43 confirmed as built, (a) to (d); CR12-P44 (c), a caller's direct callees checked at the
+caller's own first entry, which main's cr12-entry-1222 builds. The texts below are the ones the user ruled on. Item 454
+(§23.9) since changed what (a) and (b) do with x87's unsupported encodings, by gcc 15.2's measured bytes, not by a new choice.
+
+> **CR12-P43. Long double's compares and conversions, natively** (arm64). Built on the recommendation; **confirmed by the
+> user as built, (a) to (d), 2026-12-22 05:28 UTC.**
 > (a) *Compares*: an infinity compared by its key and a NaN unordered, FE_INVALID raised as crt's CmpOp raises it, in the
 > template (as built); or an exponent of all ones the step, as before. Recommended: as built. These are crt's own branches,
 > and native-ldconv's two compare lines hold each of them.
@@ -2633,7 +2640,8 @@ is in `--decode-only`'s list on both ISAs.
 > NaN left signaling changes the narrow line.
 
 > **CR12-P44. First entries** (§15.2; CR12-P4 as amended in §9). This is now the largest kind left after ci's natives: 1427
-> steps in 98 programs, 7 a program in the median. **Not built; for the user.**
+> steps in 98 programs, 7 a program in the median. Not built here. **Ruled (c) by the user, 2026-12-22 05:28 UTC; main's
+> cr12-entry-1222 builds it.**
 > (a) *As now*: Go checks a function at its first entry from Go, and a native call to a function not yet checked is the
 > evaluator's call step.
 > (b) *Every function checked at load* (`Prepare`), as P4 first said: no first-entry step. The cost is the whole image's
@@ -2779,4 +2787,856 @@ No namespace under arbace/ changed, so c2j's check had nothing to compile. The c
 tools/flatrun) is built by bin/lib/core/flat-build, with the pinned toolchain, for every flatrun check above. It is not part of
 Arbace's executable.
 
-The other kinds left after §23 are in §23.3; the first entries are CR12-P44.
+### 23.9 Items 452-454 (cr12-x87u-1222, from 685f11276): x87's unsupported encodings; the stress at yields
+
+Review rv12 of cr12-next-1221 and cr12-wl-1221 (2026-12-22) found both ready, with one Low finding and one out of scope; main
+made them items 453 and 454, and 452 the rulings of §23.5.
+
+**Item 454: x87's unsupported encodings are invalid operands.** The 387 and later do not support an x87 value whose exponent
+is not 0 and whose integer bit is clear: a pseudo-infinity, a pseudo-NaN, an unnormal, a pseudo-zero (Intel's SDM vol. 1,
+§8.2.2; a pseudo-denormal, the exponent 0 with the integer bit set, stays supported). crt took them as values: a
+pseudo-infinity an infinity below the true one, a pseudo-NaN a NaN of its payload, an unnormal or a pseudo-zero its value; the
+templates of §23.2 copied that. gcc 15.2's -O0 code on x86-64 (the queue's data/rv12, answers-amd64.txt, review rv12's
+x87u.c) takes each as an invalid operand: every compare unordered with FE_INVALID on ==, !=, < and >; every conversion to a
+double or a float the indefinite (fff8000000000000, ffc00000) with FE_INVALID. 70 of x87u.c's 130 lines differed from crt.
+- crt (go/arbace/crt/wide.ae): `xunsup` names the encodings. `qun` reads one as the indefinite (a negative quiet NaN), so
+  `qCmp` answers unordered and `fbits` the format's indefinite; `qsnan` reports one as raising FE_INVALID wherever a
+  signaling NaN does (CmpOp's == and !=, fbits, Conv, qnanop); `qnanop` gives the indefinite for one. `qmag` is unchanged
+  (its callers never key an unsupported encoding now; its doc says so).
+- The arithmetic: review 780's L1 (a pseudo-NaN operand the indefinite with FE_INVALID; test/c/run/x87-nan.c's 12 pseudo-NaN
+  rows, in ci-run's records as passing) was lost in the after-tag merge: at 685f11276 `bin/ci run test/c/run/x87-nan.c` printed
+  12 rows differing (07:56 to 08:03 UTC, rc 12); with the rule, 0 (08:10:53 to 08:11:06, rc 0).
+- arm64's templates (arbace/kernel/native/arm64.ae): `gen-qcmp` sends an unsupported x87 operand to FE_INVALID and unordered
+  for every op (eq and ne too); the x87 conversion to a double or a float gives the indefinite with FE_INVALID inline (a
+  pseudo-zero was a zero inline, an unnormal its step). amd64's file is untouched: its wide class is its steps (CR12-A13),
+  so it followed crt at this base; merged with cr12-x87-1222, the x87 itself gives these answers (§24.2) and native-x87u,
+  native-x87fix and native-x87a run on it with bounds of 0.
+- The fixture test/core/kernel/native-x87u.{c,nodes,core,out}: x87u.c, its .out gcc 15.2's bytes. Its probe row: status 0,
+  the evaluator's output its .out, native as the evaluator, arm64's bounds num.cmp 0 and num.conv 2 (the pseudo-denormal's
+  two conversions, its step). Failing first: at 685f11276 the evaluator and the native code (both the base's) printed
+  data/rv12's answers-crt.txt, 70 lines from the .out; the base's image on the new crt, 67.
+- Controls (emit; native-sample, arm64): `--ldcmp-unsup-ordered` (an unsupported operand keyed as before: 56 cmp lines
+  differ) and `--ldcvt-unsup-value` (converted as before: 4 dbl, 4 flt and 3 flags lines differ).
+- native-ldconv.out moves: its pseudo-infinity, pseudo-NaNs, unnormal and pseudo-zero; its four hashes are chained, so all
+  four lines, and the status, 50 to 22. Its num.conv steps 114 to 106 (the unnormal's 8, inline now); its eleven controls
+  still differ from it.
+- **CR12-P72 (was x87u-1; main's ruling, 2026-12-22: follow gcc's bytes).** Built first as crt's one rule (the indefinite
+  for every conversion); gcc 15.2's run of x87u2.c (the queue's data/x87u, answers-amd64.txt: 49 of its 176 lines differed)
+  shows libgcc's conversions do not follow it, so crt follows gcc:
+  - `(__int128)x`, `(unsigned __int128)x`: libgcc2.c's __fixxfti and __fixunsxfti, x87 arithmetic of their own
+    (crt's fixxfti, fixunsxfti, fistu64f): a < 0 ? -fixuns(-a) : fixuns(a); fixuns: the high word (UDItype)(a / 2^64), the
+    rest's low word added. An unsupported encoding (an unordered compare) gives 8000000000000000 in both words, +infinity 0,
+    0, each with FE_INVALID; 1.0 raises FE_INEXACT (its high word's conversion of 2^-64).
+    From 2^128 on (c-byval-1222, its merge's review), the low word's x - 2^63 is rounded by the x87: FE_INEXACT beside
+    FE_INVALID (`fistu64f` subtracts by qAddSub for its flag); 2^128 and -LDBL_MAX are the fixture's values 8 and 9.
+  - `(_Float128)x` and `(_Float16)x`: __extendxftf2 and __truncxfhf2 read x87's bits as they stand, the integer bit unread
+    (crt's qunraw): a pseudo-infinity an infinity, a pseudo-NaN a NaN of its fraction (FE_INVALID when its quiet bit is
+    clear), an unnormal or a pseudo-zero the normal value of its exponent, a pseudo-denormal zero. x87 to double and float
+    stays the hardware's (fstp: the indefinite, item 454).
+  - `!x` and `(_Bool)x`: an unsupported encoding is not zero, with FE_INVALID (crt's IsZero; arm64's gen-wtest and, since
+    cr12-merge-1222, amd64's wtest!, whose run lacked it on native-x87u2's 5 nflag lines; control `--ldtest-unsup-quiet`). A signaling NaN's truth test (fucomi raises FE_INVALID for one too) is left as it was: gcc's
+    bytes do not cover it.
+  - The fixture test/core/kernel/native-x87u2.{c,nodes,core,out}: x87u2.c, its .out gcc's lines less lflag and ulflag (the
+    flags of the conversions to long and unsigned long, item 476's, printed for gcc alone). At 32b898e53 crt differed on 35
+    of its 160 lines (200 since c-byval-1222).
+
+**Item 453: the stress at yields and wide copies.** `--native-stack-move` (§23.8) moved Go's stack after each step only. A
+yield returned to the code after its Gosched, and a wide copy after its copy back, with no move, so an area on the stack
+written after yields alone escaped the stress: native-wlstack's new case e (fe: a loop of yields, then its one wide register
+loaded and returned) with `--native-wlheap off` was caught 0 of 4 by 685f11276's flatrun with the stress, 4 of 4 now.
+moveStack now runs after a yield's Gosched and in a wide copy before its copy back (go/arbace/coreflat/native.ae, its call
+sites only). native-sample: a probe row for e, `wlstack-moved` over five cases, `control wlheap-off` over cases a and e.
+
+**Item 454 widened (main, after cr12-x87-1222's amd64 slice; gcc 15.2's answers in the queue's data/x87a): three more cases,
+x87's 80-bit format alone** (binary128 stays libgcc soft-fp's). The branch merged 892's line 9 (c-reconcile-1222, c687c5a8e)
+first, so these sit on the reconciled NaN model (qprop, qnanconv).
+- *An unsupported operand in + - * /*: the indefinite with FE_INVALID, whatever the other operand (a NaN too). qprop's x87
+  rule (an operand with its integer bit clear, the default NaN) covers every unsupported encoding once qun calls each a NaN.
+- *Two NaNs of equal significands and opposite signs*: the positive one, every operation, both orders. qprop takes it
+  (the reconcile's x87 tie); 685f11276's qnanop took soft-fp's operand rule (ffff in four rows). test/c/run/pending/x87-nan-tie.c,
+  answered (data/x87a's tie-answers-amd64.txt, 7fff in all eight rows), moved into ci-run's corpus as a self-checking program
+  (`ci-run verdict: exit 0`, its expected bits gcc's), with its control in test/c/selfcheck-mutants.tsv (soft-fp's sign
+  expected: it must fail).
+- *Tininess after rounding*: `fpackt` detects it after rounding for x87's results (qpk) and x87's narrowings (fbits: double,
+  float, _Float16): a result below the smallest normal that rounds, with the exponent unbounded, to the smallest normal is not
+  tiny, FE_INEXACT alone (Intel's SDM vol. 1, §4.9.1.5's x87 behaviour, gcc's bytes). crt's x87 fast path (xround) already did
+  this at nearest; the slow path (directed modes, denormal operands) and the narrowings raised FE_UNDERFLOW too. binary128's
+  `fpack` is unchanged (soft-fp's tininess as before).
+- **CR12-P73 (was x87u-2; main: stays as built)**: x87's narrowing to _Float16 takes the same tininess after rounding (fbits serves the
+  three formats; gcc's bytes answer double and float only). Recommended: as built, the x87 source's rule; the alternative,
+  _Float16 before rounding, would need fbits told the target apart.
+- The native code takes these cases as crt's steps (the arithmetic off its fast paths, a narrowing to a subnormal-range value),
+  so no template changed; arm64's native run of the probe equals the evaluator's.
+- The fixture test/core/kernel/native-x87a.{c,nodes,core,out}: data/x87a's x87a.c (16 x 16 operands through + - * /, eight
+  narrowings), its .out gcc's 2072 lines. The evaluator and arm64's native code give them; 685f11276's flatrun differs on 842.
+  Probe row status 0, arm64's bound num.conv 12 (the narrowings' steps). Each case's control is a mutated crt (scratch
+  flatruns, .tmp/x87u/mutants.sh in the branch's worktree): the tie as soft-fp's, the unsupported operand as its NaN, and
+  tininess before rounding, each must move native-x87a's lines (§23.9's run, below); the tie's also
+  test/c/selfcheck-mutants.tsv's line for x87-nan-tie.c.
+
+**Item 465 (review of cr12-entry-1222 and cr12-x87-1222, M1): the conversions to integers.** gcc 15.2's -O0 code on x86-64
+(the queue's data/rv-cr12e, x87fix.c and answers-amd64.txt) converts every unsupported encoding to the integer indefinite at
+every width: (unsigned long) and (long) 8000000000000000, (int) 80000000, (short) 8000, (unsigned int) and (unsigned char)
+their 64- and 16-bit fistp's low bits, 0; a pseudo-denormal 0. crt's Fist and FistU64 give it since item 454 (qun's
+indefinite NaN); before it a positive pseudo-infinity's (unsigned long) was 0 (the +infinity's path) and an unnormal or a
+pseudo-zero its value (685f11276: 11 of the fixture's 84 lines). arm64's template (gen-x87-fix) took an unnormal and a
+pseudo-zero as values; it sends them to the indefinite now (the exponent not 0 nor all ones and the integer bit clear),
+control `--ldfix-unsup-value` (10 lines differ). gen-x87-int (crt's Uint64) gives such an encoding 0, as qtrunc of a NaN;
+no fixture reaches it. The fixture test/core/kernel/native-x87fix.{c,nodes,core,out}: x87fix.c, its .out gcc's cvt lines;
+its inv lines (FE_INVALID after each conversion) are printed for gcc alone. amd64's template is main's (cr12-x87-1222).
+- *Not built, for main*: gcc raises FE_INVALID on every conversion to an integer that is out of range, a NaN or unsupported;
+  ci raises none for any of the three types (float and double: ci's cvtt64 and cvtt32 in go/arbace/ci/expr.ae, f2i; long
+  double: crt's Fist and FistU64), so long double follows the others here, and the flag is one item for all three.
+
+**Item 475 (main's ruling: a15ff8646 is right, a machine maps its read-only segment in pages).** Queue 781's slab ends on a
+page, so native-ro's argument 13 and native-big's 1 read the page's zeros instead of faulting: the rows `native-ro 139` and
+`native-big 139` and the controls ro-any and range-first failed at 685f11276. The fixtures move, not crt: native-ro's
+argument is 4093 (its 4 bytes cross the page's end; 4092 still reads zeros) and native-big's 3797 (300 bytes; 3796 still
+fits), each the first that faults, in the rows and both controls; the two .c files' comments say so (comments only, their
+.nodes and .core unchanged).
+
+**Item 452**: §23.5, the rulings of 2026-12-22 05:28 UTC.
+
+The other kinds left after §23 are in §23.3; the first entries are CR12-P44, ruled (c) and built by cr12-entry-1222.
+
+## 24. CR12's wide class on amd64 (cr12-x87-1222): integers past 64 bits, long double by the x87, as built
+
+The base is 685f11276. This is CR12-A13's (b) and (c), "next, on the main host". The image format, the shared half's rules and
+arm64's images are unchanged; only emit's list of controls grew.
+
+### 24.1 What was built (arbace/kernel/native/amd64.ae)
+
+A wide register lives in its frame's native area (§16.1, §18.2, §20.1). x86 takes the area's limbs as memory operands, so every
+template is memory to memory, for any number of limbs the area holds. None keeps a limb in a register between operations.
+
+- **Integers**: constants, loads and stores (crt's LoadWide, StoreWide and Norm), `+ -` with their carries in the flags, `*` by
+  columns with a three-limb accumulator, `& | ^ ~` and negation, shifts by any count (`shld`, `shrd`), compares by a subtraction
+  over all the limbs, truth, and conversions between integer types.
+- **Division** to 128 bits in full: two `divq` for a divisor below 2^64, else one `divq` by the divisor's top 64 bits and one
+  correction. A divisor of 0 is the step, which raises crt's SIGFPE. A division over 128 bits is the step.
+- **Long double** by the x87's own instructions: `fldt`/`fstpt`, `faddp`, `fsubrp`, `fmulp`, `fdivrp` (AT&T's names for
+  st(1) - st and st(1) / st), `fcomip` for the ordered compares and `fucomip` for `==` and `!=`, `fstpl`/`fstps` to double and
+  float, `fldl` and `fildq` from them and from integers, `fisttp` to integers.
+- **_Float128**: compares, truth, negation, loads and stores. Its arithmetic and conversions stay the step, as do the decimal
+  types' operations and the wide bit-fields.
+
+The rounding: x87's RC field and crt's `RoundMode` have the same numbering. The control word wanted is 0x37f with `RoundMode` at
+bits 10 and 11. When the word in force is that one, the operation runs as it is; else it is set for the one operation and the
+former put back. The flags come from the status word: x87's exception bits are crt's `FFlags` bits, less the denormal operand's.
+
+### 24.2 Where the x87 and crt agree, and where not
+
+They agree, value and flags, in the four modes, on normals, zeros, denormals, pseudo-denormals, infinities, invalid operations,
+division by zero, overflow and one NaN or two of different significands. Go leaves the precision control at 64 bits; the
+template sets it anyway when it is not. In arithmetic they differed in three places when this slice was written, and there the
+operation was its step:
+
+| the case | the x87 | crt, before cr12-x87u-1222 |
+|---|---|---|
+| an unsupported operand (exponent not 0, integer bit 0) | FE_INVALID, the indefinite NaN | the value its bits spell |
+| two NaNs of one significand and opposite signs | the positive one | the first for `+` and `*`, the second for `-` and `/` |
+| a result rounded up to the smallest normal number | tiny after rounding: no FE_UNDERFLOW | tiny before it: FE_UNDERFLOW |
+
+The third also holds for a conversion to a double or a float. gcc 15.2.0's program on this host gives the x87's answers in all
+three (`native-ldrand`'s lines `tiny`, `unsupported` and `nans`; every other line of it is equal in gcc, crt and the native run,
+the denormal operand's flag masked).
+
+**Since cr12-merge-1222 none of the three steps** (CR12-P47 (b)): cr12-x87u-1222 (§23.9) made crt answer as the x87 does, and the
+templates' tests for these cases are gone. native-ldrand.out's three lines moved to `tiny 578d0f0270c6afcf`,
+`unsupported 612e9c2839748077`, `nans 9ec0d27c6e8feff0`; all 14 lines are now those of gcc 15.2.0's program at -O0 (cr12-exe-1222's
+run of it). An executable and the loader's image have the same x87 code (§27's P65 is then only the SSE unit's part).
+
+**Unsupported operands in compares and in conversions to double and float** were the x87's from the start, by the
+coordinator's correction of 2026-12-22 on the evidence of the queue's `data/rv12`. **In conversions to integers** they give the
+integer indefinite at every width (the queue's `data/rv-cr12e`, gcc 15.2.0; the review's M1): `fisttp` answers so, and the second
+look u64 and p take now leaves its answer for an operand whose integer bit is 0. Before, a positive pseudo-infinity gave 0 there and
+an unnormal was the step.
+
+### 24.3 The loader's check (go/arbace/coreflat/check_x86.ae)
+
+- The integer forms are 28 more names of the whitelist, each one the templates' enumeration emits.
+- The x87's instructions are a table of their own, `x86X87`: what each needs on the stack and leaves on it, and its register
+  operand where it has one. No other x87 instruction is taken.
+- `x87Check` follows each function: the stack's depth and whether the control word is Go's, the same on every way into an
+  instruction. Both must be as Go left them at each return, indirect jump, entry and back edge. `fnstcw` and `fldcw` are taken
+  only at their two places in the context, and only in turn.
+- **What that proves of the control word** (the review's L1): the word put back is the one `fnstcw` stored, as no other instruction
+  whose address is by the context's register may reach its four bytes, but the template's own store of the operation's word. A
+  store through another register is not seen, here or in any other check of the image. Which word the operation's is is not proved.
+- **SSE3** (CR12-P48): `fisttp` needs it and Go's GOAMD64=v1 does not promise it. `Prepare` asks CPUID (leaf 1, ECX's bit 0) once, by
+  a few bytes beside the convention's self-test, and refuses every function of an amd64 image without it, by that name.
+- The enumeration (`templates`) gives a lone x87 form the instructions that balance it, so the check judges it as code.
+
+### 24.4 What it gives (amd64, `flatrun --native-report`; core.return's returns to Go left out)
+
+| run | steps at the base, calls left out | here |
+|---|---|---|
+| native-ldconv | 11556 (flat.load 7194, num.cmp 2892, flat.store 1194, num.conv 276) | 0 |
+| native-fenv | 2264 (flat.load 1048, flat.store 571, num.int 401, core.const 163, num.conv 81) | 0 |
+| native-sample | 23549 (flat.load 9486, num.int 6393, flat.store 3050, num.conv 2833, num.cmp 1169, others 618) | 5 (num.float 3, flat.copy 1, num.int 1); the num.int none since cr12-merge-1222 |
+| native-sample V (dvs) | 4131 | 0 |
+
+By function, from native-sample's report: `ldops` 1428 steps to 0, `bigs` 455 to 0, `wides` 375 to 2 (a double's 0 / 0,
+and the sum of two NaNs that differ in their signs alone, §24.2), `fctl` 318 to 0, `lddiv` 144 to 0; `dvs` 3731 to 0 (V).
+
+### 24.5 The fixtures and the controls (native-sample, amd64)
+
+- **native-ldrand** (new): random operands, half of them drawn near the edges, a hash line a kind: the four operations, `tiny`,
+  `unsupported`, `nans`, `compare`, `narrow`, `widen`, `fix`, `int128`, `div128`, `int200`. The four rounding modes for
+  arithmetic and narrowing, the flags in every floating line but `fix`. Its row allows no step of long double's on amd64.
+- **native-x87u** (new): the queue's `data/rv12/x87u.c`, judged by gcc's bytes; **native-x87fix** and **native-x87a** are
+  cr12-x87u-1222's (§23.9). On amd64 all three run with no step but the calls of ci's natives.
+- The rows `edges`, `wides`, `ldops`, `bigs`, `dvs`, `fctl`, `wide calls` and `native-ldconv` now bound amd64's steps as they
+  do arm64's; the control `wlheap-off` runs on amd64 too.
+
+Each control breaks a rule at emission and must change its own line of native-ldrand:
+
+| controls | the line |
+|---|---|
+| `--x87-no-inexact`, `--x87-any-mode`, `--x87-trunc` | add, mul, div |
+| `--x87-tiny-before`, `--x87-nan-first` (cr12-merge-1222: crt's former rules of §24.2 put back) | tiny, nans |
+| `--ldcmp-nan-key`, `--ldcmp-quiet`, `--ldcmp-eq-invalid` | compare |
+| `--ldcvt-trunc`, `--ldcvt-no-inexact` | narrow |
+| `--ldext-nan-quiet`, `--f32-fcvt` | widen |
+| `--wide-nocarry` | int200 |
+| `--wdiv-nosign`, `--wdiv-nofix` (new: the quotient's correction left out) | div128 |
+| `--ldtest-unsup-quiet` (CR12-P72's, shared with arm64) | native-x87u2's nflag lines |
+| `--x87-cw-left`, `--x87-cw-store`, `--x87-stack-left` | none: refused by the loader's check |
+
+Two more: `--ldfix-unsup-value` (the second look without its test) must move native-x87fix's lines, and `flatrun --native-sse3 off`
+(CPUID's bit taken as 0) must have every function of an image refused by that name.
+
+arm64's `--ldcmp-inf-nan`, `--ldcvt-nan-raw`, `--ldcvt-special-sign`, `--ldext-sub-skew` and `--ldext-special-sign` break rules
+of arm64's code that the x87 keeps by itself here.
+
+### 24.6 What still steps on amd64
+
+§23.3's census of the corpora (arm64's) leaves, after the natives of ci, each callee's first entry. That is the call path,
+another slice's (cr12-entry-1222). The next kind in reach was a float NaN's load and store: crt's `F32ToF64` and `F64ToF32` of a
+NaN keep it signaling, which `cvtss2sd` and `cvtsd2ss` would not, so it was the step. Its bits are now made inline
+(`f32-conv!`); `--f32-fcvt` is its control. The corpora were not run for this section: amd64's own census is not established.
+
+### 24.7 Decisions (CR12-P45 to CR12-P49)
+
+Ruled 2026-12-22, as cr12-merge-1222's brief records it: P45, P46, P47 and P49 confirmed as built; P47's (b) built since crt was changed;
+P48 with one check at load. The texts below are the ones ruled on.
+
+> **CR12-P45. Long double by the x87, inline at each site.** (a) The x87's instructions in each operation's template, the
+> loader proving the stack and the control word (as built); (b) one routine an image an operation, called as arm64's are (P25);
+> (c) crt's integer algorithms as templates, as arm64's. Recommended: (a). The hardware is the reference crt copies, an
+> operation is a few dozen instructions, and (b)'s calls would save code size alone (native-sample grew from 29931 to
+> 55067 instructions, the integers' templates included).
+>
+> **CR12-P46. The control word, and memory for it.** (a) The word in force compared with the one wanted, set only when they
+> differ, both kept in the context's words 15 and 16 (as built): Go writes them before each entry and the prologue reads them
+> once, so between they are free; (b) two new words in the context, a new image format; (c) the word set and put back at every
+> operation. Recommended: (a). `fldcw` is slow, and rounding to nearest needs none.
+>
+> **CR12-P47. Where the x87 and crt differ in arithmetic** (§24.2's table). (a) The step, crt's answer (as built); (b) the
+> x87's answer, crt then changed to it. Recommended: (a) now, and (b) as a question for crt: gcc's programs on x86-64 give the
+> x87's answers in all three cases, as they did for the compares and conversions the correction names.
+>
+> **CR12-P48. Truncation by `fisttp`** (SSE3). (a) As built: one instruction, whatever the rounding mode; (b) `fistp` with the
+> control word set toward zero. Recommended: (a). Every amd64 processor since 2005 has it, but Go's GOAMD64=v1 does not
+> promise it, and nothing checked for it at load. **Ruled: checked once at load** (§24.3).
+>
+> **CR12-P49. 128-bit division and products of any width natively.** (a) As built: only a divisor of 0, and a division over 128
+> bits, step; (b) arm64's limits (P29, P35: a large divisor and a product over 128 bits step). Recommended: (a). `divq` gives
+> the 128 by 64 bit division arm64 has no instruction for.
+
+## 25. First entries, aliases and the memory windows (cr12-entry-1222), as built
+
+The user ruled CR12-P44 (c) (2026-12-22): a caller's direct callees are checked, and their `fntab` entries filled, at the
+caller's own first entry; calls through pointers keep the step. The invariant stays: no word runs unchecked. Built from
+685f11276 on both ISAs' shared code (go/arbace/coreflat/native.ae). amd64 was run; arm64 was checked by decode alone (§25.8).
+
+### 25.1 The design question: a first entry that is itself native
+
+A caller's first entry may be a native call, and then no Go code runs that could check its callees. The answer uses what
+the image already has: **an armed entry**.
+
+- Every native entry starts with a poll: a countdown, a branch over the yield, the yield (an exit to Go), then the body.
+- When Go checks a function that has direct callees not yet checked, it fills its `fntab` entry with the address of the
+  entry's *yield*, past the countdown. A plain entry is the address of the countdown.
+- The first native call of an armed function therefore makes the frame, runs nothing of the body and exits to Go as a yield.
+  Go (`run`) sees a function whose callees are still to be looked at: `lookAhead` checks them and fills their entries, armed or
+  plain, makes the function's own entry plain, and resumes after the poll.
+- A function with nothing left to check gets a plain entry at once.
+
+No instruction, exit kind or image format changed, and the poll's shape was already part of the load check (`checkPolls`,
+`checkX86`). Checking stays lazy, one level ahead. `fill` is the one writer of `fntab`, and it refuses by name
+(`refused-entry`, "its words not checked") a function whose check has not passed.
+
+| case | what happens |
+|---|---|
+| a callee the emitter refused | it has no code: its entry stays 0 and each call is the evaluator's step |
+| a callee whose check fails | `refused-load` in the report, its entry stays 0, the evaluator runs it |
+| recursion, direct or mutual | the function is already checked when its callees are looked at, so its entry is filled plain |
+| a setjmp prompt; a function reached through a pointer alone | entered from Go, as before; its callees are looked at then |
+| two threads entering at once | not possible: crt's scheduler runs one goroutine at a time, and a check has no switch point. Once a second thread exists, native calls are off (context word 21), as before |
+
+**The cost.** More functions are checked than run, by one level: 20 for 11 (binary-trees), 43 for 28 (85_asm), 69 for 51 (fft).
+The largest single look-ahead seen is printf_core's: 13 callees, 12972 instructions. `flatrun --native-check` decodes a whole
+image of 124677 instructions in 0.41 s, process start and load included, so that look-ahead is at most about 45 ms on this
+host under load. The run times with and without it are within the noise of a loaded host (85_asm: 371, 358, 371 ms without;
+460, 258, 290 ms with).
+
+### 25.2 Aliases (CR12-P52)
+
+musl names functions of the unit by weak and strong aliases (`__init_tls`, `__libc_start_init`, `dummy`). The emitter knew no
+native entry under an alias's index, so each call by one stepped, and the census read it as "a native of ci". **§22.1's row
+"a native of ci (a system call), 2737" is therefore too high**: 4 to 13 of a program's steps in the five of §25.4 were calls by an
+alias. How many of the 2737 were is not established.
+
+An alias of a natively callable function is now callable under its own index: the loader fills its entry with its
+function's. The frame carries the alias's index, as the evaluator's does (a fault's trace names the alias), so a function that has an
+alias saves the context's index in a call's record, not its own as an immediate. The code of every other function is unchanged.
+A chain of aliases resolves in the loader in the order of the forms alone: an alias recorded before the one it names keeps
+entry 0, and its calls step.
+
+### 25.3 The memory windows (CR12-P53)
+
+The four windows (§4, §5) were fixed: the main stack, the data, brk's heap, the read-only data. Any access to an mmap'd slab
+stepped, and musl's malloc takes its groups from mmap. The 118 loads and stores of §23.3 are mostly a second thread's stack,
+which is such a mapping; but the census's programs hide the larger case, since they allocate little. binary-trees at depth
+12 ran natively in 42 and 61 s (two runs, the host's load different), against 20.5 s on the evaluator.
+
+- A load's, store's, copy's or fill's step gives a window to the slab its address lies in, when none covers it (`cover`): a writable slab the
+  second or the third window in turn, a read-only one the fourth. `window` leaves a writable window empty for a read-only slab.
+- A second thread's stack is its first window from the start.
+- After every call's step, the only one that can unmap, each window's slab is looked up again; one that was unmapped, split or
+  replaced gives its window back to its first slab (`set`).
+
+Which slabs the windows cover changes only which accesses step, never what one gives. No instruction changed.
+
+### 25.4 What it gives (amd64)
+
+Steps, each run with the evaluator's status and output. "Before" is this tree with `--native-ahead off` over the image emitted without aliases;
+§22.1 and §23.3 give the corpora's (arm64).
+
+| program | before | look-ahead | and aliases | entered from Go, before and after |
+|---|---|---|---|---|
+| tcc-tests2/85_asm-outside-function | 36 | 18 | 11 | 28, 4 |
+| torture-execute/20000112-1 | 23 | 15 | 7 | 17, 3 |
+| compcert/fft | 64 | 26 | 13 | 51, 4 |
+| gcc.dg/c23-float-7a | 26 | 21 | 13 | 14, 3 |
+| benchmarksgame/binary-trees (default) | 13 | 9 | 5 | 11, 3 |
+| ci-run/atomic-gcc | not measured | not measured | 21 | not measured, 4 |
+
+The census of these six after (`arbace.kernel.native.census --isa amd64`), 70 steps: ci's natives 42, calls through pointers
+15, long double loads, stores and conversions 8, a NaN's loads, store and add 4, a byte load 1 (atol's; its cause not
+established). **No direct call with a native path steps any more.**
+
+The windows, `--native-windows off` against on:
+
+| program | off | on |
+|---|---|---|
+| ci-run/thread-abort, steps | 167 (flat.load 69, flat.store 44, flat.zero 4) | 51 (1, 1, 0) |
+| native-map, loads and stores that step | 23040 | 4 |
+| binary-trees 8, steps | 1424382 | 296965 |
+| binary-trees 12, time (one run each, a loaded host) | 61.4 s | 13.5 s (the evaluator 20.5 s, measured earlier) |
+
+binary-trees still steps where one operation alternates between more mappings than there are windows, and at 29250 calls.
+
+### 25.5 Calls through pointers: not built (CR12-P51)
+
+All 15 of the six programs' are the first entry of a function reached only through a pointer: `libc_start_main_stage2`, `main`
+and stdout's write, 2 or 3 a program, native afterwards. The ruling keeps their step.
+
+### 25.6 The fixtures and controls (`native-sample --only entry`, 14 rows, inside native-sample)
+
+| row | what it holds |
+|---|---|
+| first entries; the same with Go's stack moved | native-entry as the evaluator, the exact list of who was checked at whose entry, 13 and 1 call steps, no yield |
+| path ahead-off | the check at each function's own entry from Go: 32 and 1 |
+| control entry-unchecked | entries asked for without a check: 20 refused by name |
+| control entry-word | a word of a callee changed: refused at its caller's first entry, before it runs |
+| control entry-refused | a callee the emitter refused: its 2 calls step |
+| alias trap; control alias-name | a fault under an alias has the evaluator's trace; with the index an immediate it names the wrong function |
+| windows native-map (none, u, s) | mappings, one unmapped and mapped again, a thread's stack; a load and a store after munmap fault as the evaluator |
+| control windows-stale (none, u, s) | a window kept past its munmap: rejected in all three |
+
+**Mutants** of the loader (by hand, once): `fill` without its guard, a failed callee's check ignored, no armed entry, an armed
+entry not made plain, an alias's entry not filled, no `cover`, a thread's stack not its first window: seven, each caught by a
+row above. An eighth, marking a function as looked at after its callees and not before, is equivalent and not caught.
+
+Older rows whose patterns counted first entries were loosened to take 0 or 1. `wlstack-moved` and `control wlheap-off` now run
+with `--native-ahead off`, since they need the step that look-ahead removes.
+
+### 25.7 Decisions (CR12-P50 to CR12-P53; confirmed as built 2026-12-22, as cr12-merge-1222's brief records it)
+
+> **CR12-P50. How a native first entry reaches Go.** (a) the armed entry of §25.1; (b) a new exit kind in the call's sequence
+> (P44 (d)), which changes both ISAs' images and checks; (c) the callees of callees checked at once, to the closure, which
+> comes near to checking everything at load. Built and recommended: (a).
+
+> **CR12-P51. Pointers' candidates.** (a) the step kept, as ruled; (b) the candidates of a site with at most 8 checked at the
+> caller's first entry too, which would save 2 or 3 steps a program. Built and recommended: (a).
+
+> **CR12-P52. Calls by an alias.** (a) native under the alias's own index, its trace the evaluator's; (b) resolved to the
+> function at emission, simpler, but a fault's trace would name the function and not the alias; (c) the step kept.
+> Built and recommended: (a).
+
+> **CR12-P53. Windows for mappings.** (a) four windows, reassigned at a step, the writable ones in turn; (b) more windows, which
+> lengthens every access's test; (c) fixed, as before. Four other ways of choosing the window (all three in turn; loads and
+> stores apart) gave 238887 to 372108 steps at binary-trees 8 against (a)'s 296965, and no better time: not taken. Built and
+> recommended: (a).
+
+### 25.8 The proofs, and what is owed
+
+On amd64, 2026-12-22, at f01376b99: `native-sample --only entry`, 14 judged, 0 failed. `flatrun --native-check`: native-entry 23 functions and native-map 6, on both ISAs, all passed.
+Of the older rows, those that read a report of native-sample, -agg, -fptr, -va, -shape, -wcalls or -cut were run by hand and
+held. c2j's check of the four changed namespaces: 0 failed. No new reference to an outside Java class.
+
+Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
+
+## 26. LLVM IR's, C++'s and Rust's units on the native path (cr12-llvm-1222), as built
+
+2026-12-22, branch cr12-llvm-1222 from 685f11276. CR5's direct emission (SPEC.md §13) gives flat units; until here only C's went
+through this back end. Four commits: the road and the thread-local objects (4af5039b8), the windows on mapped memory
+(85db9b2de), the bit natives (914b54f87), rustc's intrinsics in the direct emission (5703e788f). The wide class on amd64 is
+§24's and the call path §25's: neither is touched here.
+
+### 26.1 The road: `bin/core-kernel llvm-native`
+
+`arbace.kernel.llvm.native` emits a module directly, links it with the layer and musl as `llvm-direct` does, raises the linked
+program into its flat unit and emits that unit's machine code. `bin/lib/core/llvm-native` runs each unit twice, on CR3's
+evaluator and by `flatrun --native`, and asks that status, output and error output are the same; then each side is judged:
+llvmi's modules by llvmi's own judge against its recorded verdicts, a fixture by its header's lines, a Rust program by rustc's
+recorded status and output. The direct emission's own judges (the round trips, the bar) stay `llvm-direct`'s and are not run
+again. `--corpus` takes whole corpora, `--only` a list; the default is a list of 30 (test/core/kernel/llvm-native-sample.txt).
+
+What the native path does with the languages' runtimes:
+
+- **§13.10's exceptions** need nothing of their own: the pending flag is a thread-local word tested after a call, so with
+  CR12-P55 a call that may unwind costs a native load and a branch. The fixtures `llvm-eh-*` run natively, throws included.
+- **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
+  module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
+  counted by the census all the same. Not established: any run linked with them.
+- **Rust's small programs** (the pack test/rust/ir/synthetic.tar.xz) run with test/core/kernel/llvm-rust-std.ll, a std of about
+  the dozen functions they name, in IR: the entry, printing, the panics (raised as Rust's exception class and caught by the
+  entry, status 101). It is a fixture, not a runtime: what it lacks exits 99.
+
+### 26.2 The static census
+
+`llvm-native --census` emits and runs nothing: each module's own functions, then each of musl's sources once, for both ISAs.
+
+| | modules | not emitted | own functions | refused | own operations | amd64: always steps | arm64: always steps |
+|---|---|---|---|---|---|---|---|
+| LLVM IR and C++ (ee, c-O0, c-O2, cpp, tx-O0, tx-O2), before | 562 | 0 | 3518 | 0 | 394,626 | 26,581 | not taken |
+| the same, with CR12-P55 | 562 | 0 | 3518 | 0 | 394,626 | 24,575 | 148 |
+| Rust (the packs' modules under 1.2 MB), before | 64 | 19 | 5648 | 0 | 292,649 | 75 | 0 |
+| the 19, with CR12-P58 | 19 | 0 | 4711 | 0 | 328,823 | 5512 | 43 |
+
+No function is refused whole, on either ISA. What is left, by class:
+
+- **amd64's wide class**: all 24,575 (20,122 of them in one module, c-O0.run.builtin-stdc) and all but 14 of Rust's 5512: §24's.
+- **arm64**: 148 divisions, remainders and products of more than 128 bits; in Rust 28 conversions between a float and 128 bits
+  (crt's rounding) and 15 expressions too deep for the temporaries.
+- **Calls with no native path**: `__builtin_trap` (1001 in LLVM's and C++'s, 4513 in Rust's: rustc's `unreachable`), and one
+  `exit` a module at main's end (133, no plan): each runs at most once a program, so a step is right. The bit natives (1228) are
+  CR12-P57's. musl's `a_cas`, `a_or` and their kin and the system calls are ci's, as in §23.3.
+
+The first form of the census put all of musl in one unit and did not end in its 25 minutes: the cost is not linear in a unit's
+functions. It now takes a source at a time. The Rust packs' nine largest modules (1.7 to 7.1 MB of IR) are not counted.
+
+### 26.3 The refused classes closed
+
+1. **Thread-local objects** (CR12-P55): 2006 steps. A template reads a static's address from the table the context's word 2
+   names; for a thread's native code that is now a table of the thread's own, its thread-local entries its block's.
+2. **Mapped memory** (CR12-P56, withdrawn at the merge: §25's CR12-P53 serves it). No static census shows it: a load is native, and steps when its address is in no window. Only
+   the stack, one slab of static data, the break and the read-only data had one, so what musl's malloc maps, large static
+   objects and a thread's stack always stepped. The windows are read at every access, so Go repoints them when a step
+   shows where the program is; no template changes, and both ISAs gain.
+3. **ci's bit natives** (CR12-P57): `clz`, `ctz`, `popcount`, `parity`, `bswap` and musl's `a_ctz_64` and `a_clz_64` in place, as
+   expressions of the table's body language in the shared half.
+4. **rustc's intrinsics** (CR12-P58), in the direct emission: `bitreverse`, `bswap.i128`, `fpto[su]i.sat`, overflow and
+   saturation past 64 bits, `minimumnum`, `maximumnum`; `powi` by its runtime's name. Each had refused its module whole.
+
+| run | steps before | after |
+|---|---|---|
+| tx-O0.vla-dealloc-1 (P56) | 8,031,171 | 3981 |
+| llvm-time-matmul (P56) | 24,704,154 | 230,600 |
+| llvm-time-sieve (P56) | 12,893,077 | 55 |
+| fixture llvm-tls (P56, after P55) | 3828 | 827 |
+| fixture llvm-bits (P57) | 30,031 | 60 |
+
+The table is cr12-llvm-1222's, with P56's code; §26.5 has P53's steps for the same images. Before is the same image and binary
+with the rule off (`--native-maps off`, now `--native-windows off`; `--bits-step`). matmul's rest is its third matrix:
+two windows follow memory, and three mappings are in use.
+
+### 26.4 The controls
+
+| rule | control | caught |
+|---|---|---|
+| the judge | a register add made a sub in a function the run enters (`mutate semantic@add`) | llvm-tls's output |
+| P55 | `flatrun --native-tls off`: every thread the main thread's table | llvm-tls's output |
+| P53 | `flatrun --native-windows stale`: a window kept on a slab a call unmapped | llvm-maps reads the old mapping's bytes |
+| P57 | emit `--bits-smear`: a leading-zero count without its last step | llvm-bits's clzl and clzll lines |
+| P58 | three rules broken in one emission | llvm-rust-intrin: bitreverse 5 lines, fptosi 10, ssub 2, no other |
+
+Two of them were not caught at first. The mutant that takes the image's first register add changed a function no run
+enters and passed, hence `mutate HOW@FUNCTION`. And `--bits-smear` passed over dense random values, whose low half hides the
+missing step; half of the fixture's values are now single bits. The fixtures' expected lines are computed apart, over
+Python's integers. The arm64 images of llvm-bits, llvm-rust-intrin and llvm-tls pass `flatrun --native-check` (the decoder, the
+whitelist); their runs are owed to an arm64 host.
+
+### 26.5 Decisions (CR12-P55, CR12-P57 to CR12-P59, none ruled, each built as recommended; CR12-P56 withdrawn, P53 serves)
+
+> **CR12-P55. A thread's thread-local objects.** (a) A table of statics a thread, the context's word 2 naming it, as built;
+> (b) a second table and a template of its own for a thread-local's address; (c) the step, as before. **Recommendation: (a)**:
+> no template changes and the main thread pays nothing; the cost is one table of 8 bytes a static for each thread.
+
+> **CR12-P56. Memory outside the windows. Withdrawn at the merge (cr12-merge-1222): CR12-P53 serves.** As it was: (a) The windows repointed after a step: the stack's at the running thread's, the
+> heap's at the slab last stepped on, the static data's lent to a second slab used in turn with it and given back on the
+> first step on static data (then not lent again for a number of misses that doubles), as built; (b) a fifth and sixth
+> window in both ISAs' templates; (c) as before. **Recommendation: (a)**, and (b) if programs with three or more live
+> mappings matter: it costs a compare and a branch at every access that misses the others. A window is looked up again
+> after every call's step, the only steps that unmap; a load's or a store's step that returned has unmapped nothing.
+
+CR12-P56 and §25's CR12-P53 are the same idea built twice on the same day, on two branches that did not see each other. Both
+executables ran the same six images, once each:
+
+| image | steps, P56 | steps, P53 (at ae98b476d) | output, P53 |
+|---|---|---|---|
+| llvm-time-matmul | 230,600 | 230,448 | the evaluator's |
+| llvm-time-sieve | 55 | 33 | the evaluator's |
+| llvm-bits at 200,000 values | 60 | 17 | the evaluator's |
+| tx-O0.vla-dealloc-1 | 3981 | 3561 | the evaluator's |
+| llvm-maps | 285 | 255 | the evaluator's |
+| llvm-tls | 827 | 803 | differs: that branch has no CR12-P55 |
+
+The step counts of P53's side hold §25's other changes too. **The merge kept P53 and dropped P56's code** (native_win.ae,
+`--native-maps`, `crt.LastSlab`): one mechanism is enough, and P53's is the smaller. CR12-P55 stays, with native_tls.ae. The fixture llvm-maps stays as well: P53 passes it, and `--native-windows stale` is caught on it.
+
+> **CR12-P57. ci's bit natives.** (a) Their bodies in the shared half, about 20 plain instructions, as built; (b) each ISA's own
+> instructions (BSF, BSR, POPCNT; CLZ, RBIT, CNT); (c) the call, as before. **Recommendation: (a)** now, (b) later as a template
+> of the ISA's file: (b) is faster but adds forms to each whitelist, and POPCNT is not in amd64's baseline v1.
+
+> **CR12-P58. rustc's intrinsics.** (a) In the direct emission by the C++ lowering's definitions, `powi` left to the runtime that
+> has its body, as built; (b) refused by name, as before, the modules left to the composed path. **Recommendation: (a)**.
+
+> **CR12-P59. Programs that need a lowered runtime.** (a) Refused by the runtime's name where it is not built, Rust's small
+> programs on a small std in IR, as built; (b) the lowered runtimes linked in, on a host that has them, by the same verb;
+> (c) the runtimes emitted natively once as a library image of their own. **Recommendation: (a)** by day and (b) next, owed
+> below; (c) only when a unit's emission time asks for it.
+
+### 26.6 The proofs and the times
+
+On amd64, 2026-12-22, at 317001f2d: `bin/core-kernel llvm-native` over its 30, status 0 in 565 s under 12 GiB. 29 modules ran
+natively, each equal to the evaluator: llvmi's 15 pass by llvmi's judge on both sides, 9 fixtures print their header's lines, 5
+Rust programs end with rustc's recorded status (37, 134 and three 101). The thirtieth, cpp.samples.classes, is refused by the
+name of C++'s lowered runtime, as expected. Every control of §26.4 was caught. The runs' seconds, all 29 together: the
+evaluator 14.1, native 15.0. c2j's check of the four changed namespaces: 0 failed.
+
+Three programs that compute, run once each on this host (amd64, other jobs beside), wall seconds with start-up:
+
+| program | ci | the evaluator | native, P56 off | native |
+|---|---|---|---|---|
+| llvm-time-matmul: a product of 160 x 160 doubles on malloc's memory, 3 times | 4.19 | 5.31 | 5.08 | 1.18 |
+| llvm-time-sieve: the primes below 4,000,000, static memory | 2.83 | 3.65 | 1.07 | 0.73 |
+| llvm-bits, 200,000 values in place of 2000 | 1.38 | 2.13 | 0.57 | 0.63 |
+
+llvmi's corpora have no program that computes for long: their runs are start-up, where the native path loses (about 0.2 s more
+to load the image of a program linked with musl). The first two programs are files of test/core/kernel in no sample.
+
+Owed: the whole corpora natively (`bin/core-kernel llvm-native --corpus ee,c-O0,c-O2,cpp,tx-O0,tx-O2`), `llvm-direct`'s sample
+over the changed emission, the arm64 host's runs, and C++'s and Rust's programs linked with their lowered runtimes.
+
+## 27. The first executable Arbace compiles alone (cr12-exe-1222): the design
+
+Until here a unit's native code runs inside a Go process (`flatrun --native`): Go maps it, holds C's memory behind windows,
+enters each activation, and runs every operation the templates refuse as the evaluator's own step. This section is the other
+way to use the same templates: a **static ELF executable for linux/amd64 with no Go runtime in it**, made by Arbace alone.
+
+    C forms -> the core's flat dialect -> arbace.kernel.native's templates -> arbace.asm.amd64's encoder
+            -> one ELF object (arbace.asm.elf) -> arbace.asm.link -> the executable
+
+No cgo, no host toolchain, no libc but musl's own C, compiled the same way from the unit. There is no step: **an operation that
+has no template is refused when the executable is built**, by the function's and the operation's names.
+
+### 27.1 What is shared with the pilot, and what differs
+
+The emitter stays one. `*exe*` (nil: the loader's image) is a flag of `arbace.kernel.native` and of `arbace.kernel.native.amd64`;
+`arbace.kernel.native.exe` holds what only an executable has: the layout, the start, ci's natives, the closure of what the
+program reaches, the object and its checks. Shared as they are: the reading of CR3's bodies, the integer, float, wide and x87
+templates, control, the held values, the call's plan (ci's convention: slots, C frames, aggregates, variadic areas). Different:
+
+| the site | the image under Go | the executable |
+|---|---|---|
+| an address in memory | a guest address: a window's test, its delta | the machine's address, used as it is |
+| a static's address | a load from Go's table (context word 2) | a constant, known when the executable is laid out |
+| a call | the callee's entry read from a table; 0 the step | `jmp` to the callee, a relocation the linker resolves |
+| a return | to Go when Go entered the frame | always through the call's record |
+| a loop's back edge, an entry | a countdown, then a yield to Go | nothing (the kernel preempts) |
+| a trap (a division by 0, `__builtin_trap`) | the step, which raises crt's fault | the machine's own: `#DE`, `ud2`, a load from address 0 |
+| a large or overlapping copy, a large fill | the step | the runtime's `memmove` and `memset` (`rep movsb`, `rep stosb`) |
+| a NaN's or x87's corner where crt and the hardware differ | the step (crt's answer) | the hardware's answer, which is gcc's (P65) |
+| setjmp | the evaluator's, a Go panic for longjmp | two natives over the frame's state (P66) |
+| an operation without a template | the step | the build is refused |
+
+### 27.2 The address space
+
+ci fixes C's addresses (go/arbace/crt/mem.ae), and the bodies hold some of them as constants. The executable keeps ci's:
+
+| from | what | how |
+|---|---|---|
+| 0x200000 | the ELF header and program headers | a load segment (musl reads them through `AT_PHDR`) |
+| 0x400000 + 16 f | the address of the function f | constants alone, compared by a call through a pointer; not mapped (P62) |
+| 0x600000 + c | the address of the label c (`&&l`) | constants alone, compared by `goto *e` |
+| 0x1000000 | read-only data (`:ro 1`) | `.rodata`, writable while the initializers run, then `mprotect` |
+| 0x5000000 | the code | `.text`, at most 48 MiB |
+| 0x8000000 | data (`:ro 0`, and the main thread's thread-locals) | `.data`, then `.bss`; the context and the runtime's words at its end |
+| after it | the heap | the kernel's `brk` |
+| the kernel's | `mmap`, the stack | the kernel's |
+
+The statics get their addresses by ci's own allocation (`Static`, `Rodata`: slabs of at least 1 MiB), run at build time by
+`arbace.kernel.native.exe`. A program that prints an address prints ci's.
+
+### 27.3 The start
+
+`_start` is ours: it clears X15 (the templates' zero), sets RBX to the context (a static), maps the frames' arena (1 GiB,
+`MAP_NORESERVE`), and splits the kernel's stack: RSP stays where the kernel left it, for the runtime's own calls and a signal's
+frame, and the C stack begins 64 KiB lower, 8 MiB long as ci's. Then the unit's initializers run (`unit.init`, native
+functions as any other), `.rodata` is sealed, and the unit's entry is called as ci calls it:
+`__libc_start_main(main, argc, argv, 0, 0, 0)` with the kernel's own argv, environment and auxiliary vector, or `main` and
+then `exit_group` when the unit has no start. musl's own C does the rest: its TLS setup, its `exit`, its stdio.
+
+### 27.4 ci's natives
+
+ci replaces the functions of musl whose bodies are assembly. Each becomes a template of the same name, a native function with
+the callee's frame of §15, so a call of one is a call like any other: `__syscall0` to `__syscall6` and the cancellation
+point's (`syscall`), musl's atomics (`lock`ed operations, `xchg`), `__get_tp` (`%fs:0`, musl's own reading) and
+`__set_thread_area` (`arch_prctl`), the setjmp family, `sqrt`, `fabs`, the fenv natives over crt's two words (`FFlags`,
+`RoundMode`: two words of `.bss`, the x87 templates') and the SSE unit's own control word (P65), `__ci_fmt_fp` (answers -1: musl's own `fmt_fp` runs, by x87), the traps, `_init` and `_fini`.
+A native without a template is refused by name.
+
+### 27.5 What is refused, and by what rule
+
+The build walks what the program reaches: the start, `main`, the initializers, and from each function its calls and the
+functions whose address it takes. Every reached function is emitted; every reason why one cannot be is collected (the census,
+§27.8), and one reason is enough to write no executable. What nothing reaches is left out.
+
+Three checks stand behind the refusal, each on the finished file and not on the emitter's word:
+
+- every `ud2` of the code is a trap the emitter declared (an operation it refused leaves one it did not);
+- each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
+- the load segments the kernel will map are at the addresses the code holds as constants.
+
+### 27.6 Decisions (CR12-P60 to CR12-P71; none ruled)
+
+> **CR12-P60. The addresses.** (a) ci's own, kept in the ELF (as built); (b) the linker's, every address a relocation.
+> Recommended: (a). The bodies hold function and label addresses as constants, a program's output that prints an address stays
+> ci's, and the judge needs no exception. The price is a fixed layout: no static PIE.
+>
+> **CR12-P61. The frames.** (a) The emitter's convention: the context in RBX, integer slots at RSI, an arena of frames at R12,
+> C's memory on a second stack (as built); (b) System V's frames and registers. Recommended: (a) now, since every template
+> depends on it and it is proven; (b) belongs to a register allocator, a slice of its own.
+>
+> **CR12-P62. A function's address.** (a) ci's constant, with nothing there; a call through a pointer compares it with the
+> functions the program takes the address of and jumps to the match (as built); (b) a jump to the address itself, every
+> function with one convention for its arguments. Recommended: (a) for the pilot, as P39 and P42 (e) already do it. In (a) a
+> pointer that matches nothing is jumped to, so NULL faults as it does in gcc's code. (b) is needed for code that is not ours
+> to call a function: a signal handler.
+>
+> **CR12-P63. The natives.** (a) ci's names, each a template (as built); (b) musl's own x86-64 assembly through repr/asm.
+> Recommended: (a). musl's assembly expects System V's registers (P61); (b) follows P61 (b).
+>
+> **CR12-P64. No template.** (a) Refused at build by function and operation, for all that is reachable (as built); (b) a trap
+> at run time that names itself. Recommended: (a), the brief's.
+>
+> **CR12-P65. Where crt and the hardware differ** (§24.2: a result tiny before its rounding, two NaNs of one payload, an
+> operand the x87 does not support; an SSE operation's NaN). (a) The hardware's answer (as built); (b) crt's, written as
+> templates. Recommended: (a): it is what gcc's program gives, and P47 asks the same of crt. It follows that `<fenv.h>` reads
+> and sets both places: a flag is raised when crt's word or MXCSR has it, and `fesetround` turns both units, where ci's SSE
+> operations always round to nearest and raise nothing. The denormal operand's flag, which crt does not keep, is left out.
+>
+> **CR12-P66. setjmp.** (a) The frame's state in the jmp_buf: return address, slots, base, C stack pointer, and the three
+> areas' offsets packed in one word, five words in all, so `__builtin_setjmp`'s buffer holds it too (as built); (b) as ci, through an
+> unwinding. Recommended: (a). Every value is in memory at a call, so nothing else is live. `sigsetjmp` does not save the
+> signal mask, as ci's does not.
+>
+> **CR12-P67. Threads, processes and signal handlers.** (a) Refused by name for now: `__clone`, `fork`'s, and
+> `__restore_rt` (the address `sigaction` gives the kernel) have no template (as built); (b) built at once. Recommended: (a). A
+> thread needs its own context, arena and thread-locals; a handler needs P62 (b)'s entry.
+>
+> **CR12-P68. What is compiled.** (a) What the program reaches (as built); (b) every function of the unit. Recommended: (a):
+> smaller, and a refusal in code nothing calls does not matter. A static's initializer that takes a function's address
+> reaches it, whether or not the static is used.
+>
+> **CR12-P69. The arena.** (a) 1 GiB reserved, not committed; past it, or past the C stack's 8 MiB, the call's own test
+> faults (SIGSEGV), as ci's stack overflow does (as built); (b) grown on a fault. Recommended: (a).
+>
+> **CR12-P70. A wide result whose type the call does not name** (a call through a pointer, returns of several types). (a) Room
+> for the widest type among the functions the program takes the address of, each candidate copying by its own (as built); (b)
+> refused, as the image under Go steps. Recommended: (a).
+>
+> **CR12-P71. A division of more than 128 bits.** (a) The runtime's `rt.wdiv`, a bit at a time (as built); (b) Knuth's
+> algorithm D by `divq`. Recommended: (a) until a program's time asks for (b): its cost is the width squared.
+
+### 27.7 As built, and what ran
+
+`bin/core-kernel native-exe build UNIT OUT` writes the executable; `native-exe-sample` is its check
+(`bin/lib/core/native-exe`). All numbers are of 2026-12-22 on the loaded amd64 host (load average 24 to 30), so a time is a
+size of effect and not a benchmark.
+
+**Programs.** Status and output are ci's for a program that only writes, `puts`, `printf("hello...")` through musl, and seven of
+LIST8's eight: `20000112-1.c`, `fft.c`, `long-double-load.c`, `binary-trees.c` (with 14; with no argument both end by SIGSEGV),
+`c23-float-7a.c`, `bitint-122.c`, `atomic-gcc.c`. The eighth, `85_asm-outside-function.c`, is refused by name.
+
+**Against cf2g's executable** (the same node program through `bin/ci aot` and TamaGo's Go):
+
+| | Arbace's | cf2g's |
+|---|---|---|
+| hello, the file | 205488 bytes | 5594322 bytes |
+| hello, a run from the shell (200 runs, three times) | 0.9 to 1.5 ms | 10.6 to 11.1 ms |
+| hello, resident memory | 2060 KB | 16080 KB |
+| `fft.c`, three runs | 0.70 to 0.77 s | 0.55 to 0.66 s |
+| `binary-trees.c` 14, three runs | 1.3 to 1.6 s | 4.8 to 5.3 s |
+
+The program that only writes is 55640 bytes with musl's start. On `fft.c`'s float loops Go's compiler is the faster;
+why was not measured (P61's missing register allocator is the guess).
+
+**The fixture** `test/core/exe/ops.c` holds what an executable runs by the machine or its runtime where the image under Go
+steps: divisions of 200, 256 and 700 bits, copies past the inline size and overlapping, setjmp across frames, `goto *e`, a
+call with too many arguments, the bit builtins, the SSE flags and rounding directions. `ops.out` is gcc 15.2.0's output but for
+the line `overlap` (undefined in C, the evaluator's); the evaluator gives the same but for the line `floats` (P65). Six
+arguments pick a fault, each ending by the signal gcc's program ends by.
+
+**Existing fixtures** agree with the evaluator (`c-sample`, `native-sample` with ten arguments, `-agg`, `-big`, `-fenv`,
+`-fptr`, `-many`, `-null`, `-oob`, `-ro`, `-smem`, `-wcalls`, `-wheld`, `-wlstack`, `-wret`). Three differ from it as P65 says:
+`-x87u`, `-ldconv`, and `-ldrand` in its lines `tiny`, `unsupported` and `nans`. All three print what gcc 15.2.0's program
+prints at -O0 (the denormal operand's flag masked there; at -O2 gcc's own `compare` and `narrow` lines of `-ldrand` change).
+`-va`, `-shape`, `-wframes` and `-wlimbs` are refused (§27.8).
+
+**Controls**, each caught by name: a relocation off by one ("_start: the jump at 350 lands at 1 bytes past the entry of
+init.0") and refused operations left in the image ("main: 3 refused operations left in its code"), both by the finished
+file's check; a native taken out of the table, by the refusal; a wrong system call number, by the run (its first part,
+`divu200`, is missing: no static check knows the number a program passes). Six mutants of the runtime's rules are caught at
+the part that uses the rule: the direction of an overlapping copy, a long division's signs, longjmp's float slots, the flags
+and the rounding of the SSE unit, a division's fault.
+
+### 27.8 The census: what a whole program needs that no template has
+
+Static, over what each program reaches: the eight programs, the three above and the pilot's fixtures. No corpus was counted, so
+how often each class occurs is not established.
+
+| the class | where | what it takes |
+|---|---|---|
+| `_Float128`'s arithmetic and conversions | `native-wlimbs`, `native-wframes` | crt's software format as runtime routines, or compiled from C |
+| `__builtin_va_arg_pack` | `native-va`, `native-shape` | the caller's variadic area passed on |
+| machine code in the source (`mach.fetch`) | `85_asm-outside-function.c` | repr/asm's bytes placed as a function with System V's frame (P61 (b)) |
+| an unprototyped call whose argument is of another class | `native-wframes` (`kr`) | a trap at the call, since C leaves it undefined |
+| `__clone`, `fork`, `__restore_rt` | no program here | P67 |
+
+### 27.9 What is next
+
+A register allocator over the same templates (P61 (b)); an entry for a function's address the
+kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
+and the natives; then a static corpus census to order them.
+
+## 28. The emission made fast (cr12-emit-1222), as built
+
+Built from ae98b476d. No template and no word changed: every image compared is the same bytes (§28.5). Times are of a shared
+host (64 processors, load 25 to 55), so they are good for proportions, not for a second's difference.
+
+### 28.1 Where the time went
+
+One small program of LIST8 (torture-execute/20000112-1, 145 functions, 29693 instructions, amd64), by timers around the phases and by
+every function of the emitter wrapped in a clock; the emitter runs evaluated in stage 0, not compiled:
+
+| phase, before | time |
+|---|---|
+| the ISA's namespaces loaded | 4.9 s |
+| the unit read and checked | 1.8 s |
+| the passes that decide callees and wide returns | 1.1 s |
+| the emission | 17.5 s |
+
+Of the emission with the clocks on, which slow it (31.7 s): the macros of a kind's body expanded again for each operation, 11.1 s for
+4021 operations; amd64's table, 16 MB of text read by one thread, 5.2 s; the bytes printed by `format`, 2.7 s; an operation's keys made
+into a map, 2.8 s, asked 115819 times.
+
+### 28.2 What was built (CR12-P75)
+
+- **Once, not each time.** A body is expanded once a body and macro table. In a pass an operation's options and classes are kept by
+  the operation's identity (`k/*op-opts*`, one map a function, one thread at a time). An instruction's line is made once a form.
+- **The table and the unit read in pieces.** amd64's table is laid out a row a line by its generator, so its sections' lines are read by
+  several threads (5.4 s to 0.6 s; the map equal, its order too); one laid out otherwise is read whole. A unit's text is cut at
+  lines that begin with `(`. A piece read to its end without an error ended between two forms, since a cut in a string or a
+  list leaves it open; if any piece fails, the text is read whole, so the forms and the errors are the reader's.
+- **Side by side** (`k/side-by-side`). The unit's checks, the passes over its functions and the functions' emission each run on up to
+  8 threads (`ARBACE_KERNEL_JOBS`), the largest function first; the results are put together in the unit's order. A function's emission reads
+  the unit and what the passes decided and writes nothing shared but caches of pure values.
+- **Overlaps.** The unit is read while the ISA's namespaces load, amd64's table while the unit is read, and `emit-list` reads the next
+  program while it emits one.
+
+These changes are in the driver (native.ae), and four outside it: `arbace/kernel.ae` (the reader and the checks of every unit, the
+threads), `arbace/asm/amd64/asm.ae` (the table's reading), and one line's making in each ISA's file.
+
+### 28.3 What it gives
+
+| | before | after |
+|---|---|---|
+| 85_asm (341 functions), arm64, emission | 38.9 s | 2.5 s |
+| 20000112-1, arm64 | 9.2 s | 1.4 s |
+| c23-float-7a, arm64 | 9.4 s | 0.7 s |
+| 85_asm, reading and checking the unit | 7.1 s | 1.6 s |
+| 85_asm, one process from start to end | not measured | 10.6 s amd64, 8.6 s arm64; with one thread 21.0 s and 19.8 s |
+| LIST8's eight units, amd64, one `emit-list` | five of them: 4 min 19 s | all eight: 38.0 s, peak 2.7 GiB |
+| `native --only LIST8` natively: units built and raised, emitted, run | stopped at 1200 s | 118 s, 8 as the evaluator, 0 differ |
+
+LIST8's run that stopped at 1200 s included building the units and may have waited for a lock; how much of it was emission is not
+established, so 1200 s against 118 s is not the emission's gain alone.
+
+**LIST8's census** (amd64, `arbace.kernel.native.census`), the one §25 owed: 1051 steps in the eight. 967 are mir/lacc/long-double-load's,
+nearly all on `q80`; the other seven step 84 times: 7, 11, 13, 5, 13, 14 and 21. By construct: `q80` operations 964, ci's natives 55,
+calls through a pointer 20, the rest 12. binary-trees says little here: the list gives it no argument, so `atol(NULL)` faults at once,
+with status 139 in the evaluator, natively and in gcc's record alike. That fault is the `flat.load i8` step whose cause §25 left open.
+With the argument 8 the evaluator and the native run print the same.
+
+What is left of a single program's 9 to 11 s is mostly loading: about 3 s for stage 0 and the driver, 3 to 5 s for amd64's namespaces, of
+which 2.4 s is `arbace.asm.amd64.obj`, needed for one function. An emitter compiled ahead of time would take most of it away; not built.
+
+### 28.4 The store of functions (CR12-P76)
+
+`ARBACE_NATIVE_STORE=DIR` keeps what the emitter gave for each function (arbace/kernel/native/store.ae); unset, nothing changes. The key is
+the SHA-256 of all the emission reads:
+
+- the function's form, without its operations' and blocks' `:loc`, `:id` and `:from`;
+- what the unit decides for it and for each function it calls: the frame, the wide return, whether it has an alias; with a call through
+  a pointer, every function whose address the unit takes;
+- the emitter: every loaded namespace's source, the host executable's size and time, the ISA's table;
+- the flags: every dynamic var of the emitter's namespaces except the few the context holds, so a var added later is in the key
+  without anyone naming it.
+
+`ARBACE_NATIVE_STORE_CHECK=1` emits each kept function again and refuses a difference by name.
+
+**It gives little.** 85_asm with one constant changed keeps 340 of 341 functions and takes 7.2 s where the cold run took 8.1 s, since
+loading and reading stay. And musl's functions are *not* the same from one program to the next: their code holds their own, their
+callees' and their statics' indices, which move with the program's own functions. A second program kept 1 of 145.
+
+### 28.5 The fixtures, the controls and the proofs
+
+`bin/core-kernel native-sample --only store`, 6 rows, inside native-sample too (1 min 42 s alone on the loaded host):
+
+| row | what it holds |
+|---|---|
+| store | native-entry cold, then warm: the storeless image, 23 functions kept the second time |
+| store edited | a callee's frame grown: the storeless image of the edited unit; 21 kept, each emitted again and the same; 2 emitted |
+| store broken | a file cut short: counted, emitted again |
+| control store-cut context, flags, emitter | that part left out of the key (`--store-cut`): the stale function refused by the check |
+
+**The bytes**, compared with images emitted by ae98b476d: 85_asm, 20000112-1, c23-float-7a, native-entry and native-sample, image and table,
+on both ISAs; and of LIST8 on amd64 also binary-trees, atomic-gcc and fft. All the same. The unit's reader and checks, old and new,
+gave the same forms and problems for eight texts, seven of them broken on purpose (a string holding a line that begins with `(`, an open string, an
+extra `)`, a text cut short, an id twice, an id too high or absent, wrong shapes).
+
+### 28.6 Decisions (CR12-P75, CR12-P76; neither ruled)
+
+> **CR12-P75. Threads in the kernel's reading and checks.** (a) up to 8, `ARBACE_KERNEL_JOBS` to change it, for every reader of a long unit; (b) in
+> the native emission alone. Built and recommended: (a); the results do not depend on the number. A corpus run that already has a
+> process a program may set it to 1.
+
+> **CR12-P76. The store's functions.** (a) by their exact indices, as built; (b) with the indices as relocations, so that musl's
+> functions are shared by every program: it needs the templates to say which numbers are indices, since a displacement's
+> or an immediate's size depends on them; (c) no store. Built: (a), off by default. Recommended: leave it off, and (b) only if the
+> templates get relocations for another reason, as the executable's target does (§27).
