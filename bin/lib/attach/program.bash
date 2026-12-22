@@ -25,7 +25,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir) return 0 ;; *) echo "attach: no crop $1 (c, mlir)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -46,7 +46,7 @@ attach_prog() {
   local crop=$1 d=$2 key=$3 ns
   attach_crop_ok "$crop" || return 2
   [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo "attach: attach_prog needs the crop's key (not '$key')" >&2; return 2; }
-  case $crop in c) ns=arbace.attach.c ;; mlir) ns=arbace.attach.mlir ;; esac
+  ns=arbace.attach.$crop
   rm -rf "$d"; mkdir -p "$d/src/attachexe" || return 1
   printf '{:main attachexe.main :name "attach-%s"}\n' "$crop" > "$d/program.edn"
   cat > "$d/src/attachexe/main.ae" <<EOS

@@ -1,20 +1,39 @@
 (ns arbace.attach.server
   "CR10's server (doc/core/SPEC.md §17): `-m arbace.attach.server CROP` writes its hello on the standard output, then answers
   each request frame of its standard input with one reply frame, until the input ends. The crop's verbs are its namespace's
-  (arbace.attach.c, arbace.attach.mlir: `verbs`, a map from verb to function of the request's map); :ping is every crop's;
-  the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7). Nothing but frames is
+  (arbace.attach.c, arbace.attach.mlir, arbace.attach.scheme, arbace.attach.asm, arbace.attach.wasm, arbace.attach.llvm, arbace.attach.jvm: `verbs`, a map from verb to function of the request's map);
+  :ping is every crop's; the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7); :garble
+  with :of REQUEST garbles the reply to a request of the crop's own (a corrupted frame of its forms, queue 740). Nothing but frames is
   written to the standard output: the crop's own printing goes to the standard error."
   (:require [arbace.attach :as at]
             [arbace.kernel.enc :as enc]))
 
 (set! *warn-on-reflection* true)
 
-(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs})
+(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs :asm 'arbace.attach.asm/verbs :wasm 'arbace.attach.wasm/verbs :llvm 'arbace.attach.llvm/verbs :jvm 'arbace.attach.jvm/verbs})
 
 (defn- controls? [] (= "1" (System/getenv "ARBACE_ATTACH_CONTROLS")))
 
 (defn- thrown-head [^Throwable e]
   {:status :thrown :message (or (.getMessage e) (str e)) :class (.getName (class e)) :data (ex-data e)})
+
+(defn- depth
+  "How deep a value nests (its collections, a map's keys and values), counted without recursion."
+  ^long [v]
+  (loop [stack (list [v 1]) deepest 0]
+    (if-let [[x d] (first stack)]
+      (let [d (long d)
+            kids (cond (map? x) (mapcat identity x) (coll? x) (seq x))]
+        (recur (into (rest stack) (map (fn [k] [k (inc d)]) kids)) (max deepest (if (coll? x) d 0))))
+      deepest)))
+
+(defn- unencodable
+  "Why a reply does not encode: a value nested past what CR6's encoder reaches (it recurses a level a frame; the stack overflowed,
+  review 769b's M5) named by its depth, else the exception's message."
+  ^String [^Throwable e v]
+  (if (instance? StackOverflowError e)
+    (str "its value nests " (depth v) " deep, past what CR6's recursive encoder reaches here (" (.getName (class e)) ")")
+    (or (.getMessage e) (str e))))
 
 (defn serve
   "The loop: the hello, then a reply to each request; returns when the input ends."
@@ -50,7 +69,7 @@
                         (let [b (try (msg :reply (assoc h :id id) v)
                                      (catch Throwable e
                                        (msg :reply {:id id :status :thrown :class (.getName (class e))
-                                                    :message (str "the reply does not encode: " (.getMessage e)
+                                                    :message (str "the reply does not encode: " (unencodable e v)
                                                                   (when (= :thrown (:status h)) (str "; the verb threw: " (:message h))))} nil)))]
                           (at/write-frame! out b)))]
             (cond
@@ -66,7 +85,15 @@
                               (.write out (byte-array (map unchecked-byte [(bit-and n 0xff) (bit-and (bit-shift-right n 8) 0xff) 0 0])))
                               (.write out b 0 (quot n 2)) (.flush out)
                               (System/exit 4))
-                  :garble (let [^bytes b (msg :reply {:status :ok :id id} :pong)
+                  ;; with :of, a request of the crop's own (queue 740): its verb run and its reply garbled, so that the
+                  ;; corrupted frame carries the crop's forms
+                  :garble (let [of (:of args)
+                                ;; the request's verb run as any verb is, a throw its reply (review 769b's L5: it killed the server)
+                                [h v] (if of
+                                        (try [{:status :ok} ((or (verbs (:verb of)) (throw (ex-info (str "the server has no verb " (:verb of)) {}))) (dissoc of :verb))]
+                                             (catch Throwable e [(thrown-head e) nil]))
+                                        [{:status :ok} :pong])
+                                ^bytes b (msg :reply (assoc h :id id) v)
                                 i (- (alength b) 3)]
                             (aset-byte b i (unchecked-byte (bit-xor 0x01 (long (aget b i)))))
                             (at/write-frame! out b))

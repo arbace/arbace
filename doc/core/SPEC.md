@@ -3984,6 +3984,331 @@ at the checkout's key itself: it computes that key for the hello already, and th
   changes path").
 - *Recommended: (a)*, then (b) if the REPL is to attach compiled programs routinely. Carried: (a).
 
+### 17.11 The next readers (queue 740)
+
+Queue 740 attaches the readers after C's and MLIR's that the design of §17.1-§17.6 allows as it stands: a reader written in
+Arbace, evaluated (or embedded) on the tools' host, from a text or a file to forms that CR6 encodes (§16.5's values), with no
+helper's dump and no build. **The order** is by the size of the crop's read corpora on the VM where it was done, smallest first,
+the size counted in reads (a file, a script's command; each read is one request and one reply, so the reads set a run's time on
+the pipe more than the bytes do) (CR10-A14): a small corpus is read whole within the VM's limits, so each crop's proof is as
+complete as the host allows before a larger one is sliced. The JVM's corpora (44264 class files) and LLVM's (44893 files) are of
+one size; LLVM went first, its corpus whole on the VM, seven eighths of the JVM's being javac's builds.
+
+| crop | read corpora on the VM (2026-12-18) | reads | bytes | here |
+|---|---|---:|---:|---|
+| Scheme | test/scheme/corpora.edn's 17 corpora (the SRFI and Chez's mats fetched by their pins), and the probes | 334 files, 1249 probes | 15.7 MB | whole |
+| assembly | test/asm/corpora.edn's read corpora, the three architectures' (bin/repr-asm --arch A corpus lists); a64-libgcc's 7 files absent (gcc 15.2.0's tarball is not on the VM) | 2054 of 2061 files | 23.4 MB | whole but 7 |
+| Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
+| JVM | test/jvm/corpora.edn's: the frozen jar's 5781 class files and the essential pack's 321 (bytecode-check, java-jls, javac's samples) here; the platform (27598) and javac's classes (10564) are builds (bin/javac-vendor) | 6102 of 44264 class files | 15.9 MB (the jar) | all here |
+| LLVM | llvm-project 23.1.5's llvm/test, 44893 .ll files (bin/llvm-corpus extract), repr/llvm's lists of them, its probes and hand-written modules, and the pinned pack rt (test/llvm/ir/rt.tar.xz); the split-file sections not made here | 44893 files | 732 MB | the lists whole (2211 modules), llvm/test every 10th (4490) |
+
+**What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
+run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
+(`crop-verbs`), its forms dialect in `test/core/dialects.edn` (version 1, no table: raised by hand, CR10-A17), its crop in
+`bin/lib/attach/program.bash`, its samples in `arbace.attach.check/crop-samples`, and its corpus to `bin/core-kernel attach
+corpus CROP SPEC MODE`.
+
+**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): CR6's
+`enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
+apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
+`.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
+JVM's layouts); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's binary encoder with
+the layer (a script's commands each), the JVM's class file, as hex, and the text crops' `:print` with the layer. The values and
+texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
+not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
+its printer there.
+
+**The controls, each crop** (`attach check`):
+- `CROP garbled-forms`: the server's `:garble` with `:of`, a request of the crop's own: the server runs its first sample's read
+  and flips one byte near the end of the reply's frame, which lies in the forms' unit; the client refuses it as `:malformed` with
+  CR6's message (the unit's bytes do not hash to its by-name key), within 60 s. It proves the transport, not the judge: CR6's
+  digest refuses the frame before any value exists (review 769b's M2).
+- `CROP judge controls` (review 769b's M2): the first sample's real value changed in one place, each way that applies of six (a
+  list made a vector; a form's metadata dropped, or added where it has none; a double's sign flipped; a long made one more; a
+  string made longer; a keyword renamed), each fed to `same` against the value and each refused; at least three must apply.
+- `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
+  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM): some sample's attached value
+  must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
+- `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
+  (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
+  judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
+  (11:15:40) all three the same, each attached value encoded back to its file.
+- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
+- `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
+
+**Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
+writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
+`pr-str` as Wasm's does (CR6 keeps `k/pr-data`: the writers' order is their own text's, and `pr-str` tells apart the keys `str`
+confused); L5, `:garble :of` runs its verb as any verb runs, so a throwing read's reply is garbled, not the server killed
+(control `garbled-thrown`: `:malformed` where it was `:died`); L6, the stale texts (this section's judge, check.ae's doc,
+core-attach's measure); L7, an unknown verb refused in process with the server's message and class (`:unknown-verb`), and a
+corpus counting it as the read's refusal, not the attachment's failure (Wasm's sample 13). Left: L4, Scheme's layer printed in
+its fixed order only when its keys are `:nodes` and `:end`: read-full builds no other layer, a nested map has none, and any
+order difference a later layer brings shows as a judged difference (the `.ae` texts, the printed outputs), a false fail, never a
+pass.
+
+**A read's bounds (review 769b's M5, M6).** CR6's encoder recurses a level a frame, so a value nested deeper than the server's stack
+allows does not encode (Scheme's lists between 1000 and 3000 deep with `:full`, between 3000 and 5000 without, on stage 0): the
+reply then says `the reply does not encode: its value nests N deep, past what CR6's recursive encoder reaches here
+(java.lang.StackOverflowError)`, N counted without recursion, where it said nothing after the colon; the in-process read gives the
+value, so such an input is a recorded fail of the attachment, never a pass. An iterative encoder is CR6's to take, not CR10's. A
+read's deadline (`arbace.attach/read-deadline`) is `ARBACE_ATTACH_DEADLINE_MS` (120 s) plus `ARBACE_ATTACH_DEADLINE_MS_PER_MIB`
+(10 s) for each MiB of its input (the `:text`'s characters, the `:path`'s or `:jar`'s file), unless the request names
+`:deadline-ms`: a 34.4 MB Scheme text, read attached in 186 s (review 769b), now has 448 s; both variables reach `bin/core-kernel
+attach corpus`, whose reads go through `read`.
+
+#### Scheme (repr/scheme)
+
+- **The verbs:** `:read` `{:path P}` or `{:text T}`, with `:full`: `arbace.repr.scheme.read/read-all` in R6RS mode (with `:full`,
+  `arbace.repr.scheme.full/read-full`), the file's text as `bin/repr-scheme read` takes it (`slurp`, UTF-8); its value
+  `{:forms [FORM ...] :offsets [[START END] ...] :error E}`, and `:layer` with `:full` (read-all's `:data` split so that the forms
+  are a unit of their own, CR10-A16). `:print` `{:forms}`: Chez's `write`, a datum a line; with `:layer`, the original text.
+- **The finding, and its fix (CR10-A15):** the first sample's read was `=`, the same to CR6's judge and the same encoded, but its
+  `.ae` text differed: CR6 writes a map's entries in the kernel printer's order (§16.5), so the layer `{:nodes ... :end ...}` came
+  back `{:end ... :nodes ...}`, and `arbace.repr.scheme.full/ae-text` printed it with `pr-str`, in the map's own order. `ae-text`
+  now prints the layer's two keys in a fixed order, `:nodes` then `:end`, the order read-all builds it in: every `.ae` text
+  bin/repr-scheme writes is what it was, and one written from a value that crossed the pipe is the same.
+- **The samples** (`attach check`, 2026-12-18 07:46-07:51 UTC): `scheme/vendor/chibi/chibi/test.scm` with `:full` and without (74
+  forms), a vector, character, string and dotted tail (1 form), an unclosed list (an error both ways); the three reads with forms
+  printed both ways the same, and with the layer the original text byte for byte (37910, 22840 and 37 characters); the control
+  refused, `:malformed`, at byte 25985 of a 26 KB frame, in 259 ms.
+- **The corpus** (`bin/core-kernel attach corpus scheme scheme both 1`, 07:50:21-07:52:47 UTC, stage 0, GOMAXPROCS=4): 1583
+  items, every file of the 17 corpora (334) and every probe (1249), each read with `:full`: **1583 the same both ways**, 788 forms
+  and 795 errors (the probes' token batteries mostly). In process 6.5 s (242 items a second); attached 54.5 s (29 a second; the
+  server's reader 7.0 s of it, the rest the messages: a layer is the largest value of a Scheme read, and it travels in the head);
+  the server's start-up 461 ms; the server's peak 1808 MiB, the client's 2345 MiB (it reads in process too, and judges).
+
+#### Assembly (repr/asm)
+
+- **The verbs:** `:read` `{:path P}` or `{:text T}`, with `:arch` (amd64, arm64, riscv64), `:syntax` (att, intel, gnu, apple,
+  plan9, dis; absent, the architecture's GNU spelling), llvm-mc's lexer options `:masm-integers` and `:motorola-integers`,
+  `:recover` (repr/asm's `gnu/*recover*`: an error test's statements refused one at a time; absent, false, CR10-A12) and `:full`:
+  `arbace.repr.asm/read-text`, or `read-full` with `:full`, in the dialect `arbace.repr.asm/dialect` makes of them and the path (a
+  `.S` the C preprocessor's), the file read as Latin-1 as bin/repr-asm reads it. Its value `{:forms :dialect}`, and `:layer` with
+  `:full`. A statement the reader refuses throws `ex-info` (`{:at N :asm/refused CLASS}`), both ways. `:print` `{:forms :dialect}`:
+  the canonical text, or with `:layer` the original.
+- **A refusal judged with its data (every crop, since 740):** a read that throws is judged by its message and its `ex-data`, the
+  keys the attachment adds (`:attach/...`) left out: `[:thrown M D]`.
+- **No order to fix:** assembly's `.ae` writer is C's layout (`arbace.repr.c.layout/form-str`), which prints a map's entries sorted
+  (CR10-A15 holds already).
+- **The samples** (`attach check`, 07:59:22-08:00:03 UTC): riscv64's `test/asm/rv64i/misc.s` (:full, 22 forms) and
+  `test/asm/obj-613/cfa1.s` (14), arm64's `test/asm/obj-arm64/relocs.s` (:full, 46), amd64's AT&T and Intel text, a memory operand
+  left open (refused both ways, `expected , or ) in a memory operand (line 2)` with `{:at 7 :asm/refused :syntax}`) and the same
+  text with `:recover` (3 forms); seven printed both ways the same, the original text byte for byte; the control refused,
+  `:malformed`, in 22 ms.
+- **The corpora** (`bin/core-kernel attach corpus asm asm:ARCH:LIST both 1`, each arch's lists concatenated, mode `:full`, as the
+  round trip's check reads them; stage 0, GOMAXPROCS=4):
+
+| arch (corpora) | when (UTC) | files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| amd64 (musl, mc-asmparser, mc-x86) | 08:00:32-08:02:49 | 810 | 810 | 17.4 s, 47 a second | 50.9 s, 16 a second (17.6 s) | 949 ms | 1062, 1344 MiB |
+| arm64 (a64-musl, mc-aarch64, mc-asmparser-aarch64, a64-box, a64-go-testdata) | 08:03:01-08:03:30 | 437 | 437 | 3.1 s, 141 a second | 10.4 s, 42 a second (3.4 s) | 725 ms | 872, 910 MiB |
+| riscv64 (rv-musl, mc-riscv, mc-riscv-dis, lld-riscv, rv-go, rv-go-testdata) | 08:03:30-08:03:57 | 807 | 807 | 2.8 s, 289 a second | 10.0 s, 81 a second (3.1 s) | 776 ms | 833, 852 MiB |
+
+  2054 files, 23.4 MB, every one the same both ways (=, CR6's difference, the encodings and the `.ae` texts byte for byte).
+  Owed: a64-libgcc's 7 files (gcc 15.2.0's libgcc/config/aarch64/*.S), on a host with its tarball.
+
+#### WebAssembly (repr/wasm)
+
+- **The verbs:** `:read` `{:path :full}`, a binary module's file (CR6 carries no bytes, so the server reads the file, CR10-A22):
+  `arbace.repr.wasm.binary/decode`, `{:forms ITEMS}`, and `:layer` with `:full`; `:read-text` `{:text}` or `{:path}`, a module in
+  the text format (`arbace.repr.wasm.text/read-module`), `{:forms ITEMS}`; `:read-wast` `{:path}` or `{:text :name}`, a testsuite
+  script: every command that holds a module read as bin/repr-wasm wast reads it (`arbace.repr.wasm.wast`'s `module-of` and
+  `read-items`, under the script's profile), `{:forms [COMMAND ...]}`, a command `{:k :head}` with `:kind` and `:items` (a binary
+  module's `:layer` beside) or `:malformed M` or `:crash M`, and an `assert_invalid_custom`'s `:custom-invalid`; `:print`
+  `{:forms}`, the canonical text (`arbace.repr.wasm.print/module-text`). `:read` and `:read-text` take `:profile`, a testsuite
+  script's path or id (`arbace.wasm.valid/profile-of`), the rules they read under, the default rules when absent: the reader's
+  bindings (`valid/*profile*`, `text/*limits32*`) come from the request on both sides, never from the caller's (review 769b's
+  M4, CR10-A20's rule; before, a caller's binding changed the in-process read and not the attached one). A malformed module given to `:read` or `:read-text` throws
+  (`{:wasm/malformed M :at N}`), both ways. A crop of several readers: the request names its verb, `arbace.attach/read` takes
+  `:verb` (CR10-A21).
+- **CR10-A15 again, and its fix:** the first two samples were `=`, the same to CR6's judge and the same encoded, but their `.ae`
+  texts differed: `arbace.repr.wasm/ae-text` printed items and layer with `pr-str`, and a module's small maps (`{:type f64 :mut
+  false}`, a memory's limits) came back in CR6's order. `ae-text` now prints every map's entries sorted by key (`canon`, as C's
+  layout prints them); its text reads back to the same items and layer and encodes to the same bytes (checked on the sample
+  module). **Unlike Scheme's fix this changes the text bin/repr-wasm read writes** (the key order of a map whose keys were not
+  sorted: `{:mut false, :type f64}` where it was `{:type f64, :mut false}`); no `.ae` of Wasm's is recorded in the tree, and the
+  round trip compares forms read back, not texts, so no record moves. For the user's ruling with CR10-A15.
+- **The samples** (`attach check`, 08:09:45-08:10:24 UTC): CR11's `test/core/kernel/wasm-sample.wast` (`:read-wast`, 5 module
+  commands), its first module encoded into `.tmp/attach-check/wasm-sample.wasm` (`:read`, `:full`, 31 items: no `.wasm` module is
+  in the tree), a 17-byte file that is not a module (refused both ways, `magic header not detected` with `{:wasm/malformed ... :at
+  0}`), the text format (6 items) and a malformed one (refused both ways), a script with a binary module, an `assert_malformed` and
+  an `assert_invalid` (3 commands); the two modules' canonical texts printed both ways the same; the control refused, `:malformed`,
+  in 36 ms.
+- **The corpus** (`bin/core-kernel attach corpus wasm wast:TESTSUITE both 1`, 08:10:44-08:11:43 UTC): the testsuite's 293 scripts,
+  their 8274 module commands (the read level's rows, all of them): **293 the same both ways**. In process 17.0 s (17 scripts a
+  second); attached 24.5 s (12 a second; the server's reader 16.4 s of it); the server's start-up 1252 ms; the server's peak 977
+  MiB, the client's 993 MiB.
+- **A wrong pass, found by review 769b (H1), and its fix:** the reader holds a function's local names in a sorted map
+  (`binary.ae`'s `apply-names`); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
+  and 10 as `(10 2)`) or, past eight, a hash map. The value is `=` and judged the same, but `names-of` wrote the name section in
+  the map's order, so the attached value encoded back to other bytes than the file's; nothing compared an attached value's print
+  with the input. `names-of` now writes each function's local names in index order (`index-order`), whatever the map's kind.
+  The fixtures, `test/core/kernel/wasm-names.wast`'s three binary modules (local names 0-3, 2 and 10, 0-11) written into
+  `.tmp/attach-check/names-K.wasm`, are samples 7-10, and the row `wasm printed back` encodes each `.wasm` sample's attached value
+  and in-process value and compares them with the file: with e899e08f5's `names-of` it fails (2026-12-18 11:11:57-11:12:57 UTC:
+  samples 8 and 9 attached), with the fix it passes (11:10:36-11:11:54 UTC). The other crops have the same row: the JVM's class
+  files printed back (the bare forms' aside), and the text crops' forms printed with their layer back to the text.
+- **Owed:** the Go-built corpus (go-wasip1, go-js, 10 programs each; `bin/repr-wasm corpus build` runs TamaGo's go), read with
+  `:read` both ways, on a host that builds it.
+
+#### LLVM IR (repr/llvm)
+
+- **The verbs:** `:read` `{:path}` or `{:text}`, with `:full`: `arbace.repr.llvm.read/read-module` over the file's text (Latin-1,
+  as bin/repr-llvm reads it), `{:forms}`; with `:full` `arbace.repr.llvm.full/read-full`, `{:forms :layer}` (the text family's
+  mode; its forms the plain mode's). A module the reader refuses throws (`{:llvm/refused CLASS :llvm/offset N}`), both ways.
+  `:print` `{:forms}`: the IR text (`arbace.repr.llvm/print-ll`); with `:layer`, the original text (`print-full`).
+- **No order to fix:** LLVM's `.ae` writer is C's layout, maps sorted (CR10-A15 holds); the judge's `.ae` text is
+  `arbace.repr.llvm/module-text` under one namespace (`llvm.attached`) with the layer's line.
+- **The samples** (`attach check`, 08:17:34-08:18:27 UTC): `test/llvm/hw/dbg.ll` (`:full`, 16 forms) and `hw/implicit.ll` (4),
+  the probe `test/llvm/probes/verify/addf.ll` (`:full`), a module's text with a comment (2 forms), a definition left open (refused
+  both ways, `llvm: line 2: expected a type` with `{:llvm/refused :parse :llvm/offset 17}`); four printed both ways the same, with
+  the layer the original text byte for byte; the control refused, `:malformed`, in 39 ms.
+- **The corpora** (`bin/core-kernel attach corpus llvm llvm:SRC:LIST,... both 1`, mode `:full`; stage 0, GOMAXPROCS=4):
+
+| slice | when (UTC) | modules | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| repr/llvm's lists (valid, valid-wide, reject, reject-opt, reject-other, reject-av, probes, essential, hw) and the pack rt's 252 modules, a module in two lists once; 263 split-file sections left out | 08:18:59-08:20:28 | 2211 (2045 forms, 166 refused), 12.3 MB | 2211 | 6.9 s, 319 a second | 33.8 s, 65 a second (7.2 s) | 471 ms | 1293, 1405 MiB |
+| llvm/test's .ll files, every 10th by sorted path | 08:20:41-08:24:26 | 4490 (4411 forms, 79 refused), 68 MB | 4490 | 17.6 s, 255 a second | 75.8 s, 59 a second (17.3 s) | 508 ms | 914, 999 MiB |
+
+- **Owed:** the split-file sections (263 in the lists: the pin's split-file, an LLVM tool, makes them, `bin/llvm-corpus scan`);
+  llvm/test whole (44893 files, about 40 min both ways at these rates on one thread: not light).
+
+#### The JVM's class files (repr/jvm)
+
+- **The verbs:** `:read` `{:path}` or `{:jar :entry}` (the server reads the bytes, CR10-A22), with `:mode`: `:full` (the default,
+  `arbace.repr.jvm.full/decode`, the round trip's), `:symbolic` (`arbace.repr.jvm/symbolic`) or `:bare` (the symbolic forms without
+  the producer's choices); its value `{:forms [FORM]}`. A file repr/jvm does not decode throws, both ways. `:print` `{:forms
+  [FORM]}`: the class file's bytes, as hex (CR10-A23), a symbolic form assembled, a `:full` one encoded.
+- **CR10-A15 a third time:** repr/jvm's `.ae` writer (`arbace.repr.jvm/layout`) printed a map's entries in their order;
+  `emit-flat` now prints them sorted by key (`{:access 0x0021 :interfaces [] :super 4 :this 2}` where it was `{:access 0x0021
+  :this 2 :super 4 :interfaces []}`). The text reads back to the same forms (repr/jvm's round trip and its unit tests compare forms
+  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). For the user's ruling with CR10-A15.
+- **The samples** (`attach check`, 08:32:28-08:33:33 UTC): test/jvm/fixtures/J.ae printed into `.tmp/attach-check/J.class`, read
+  in each mode, and from a jar (`J.jar!J.class`, `:symbolic`); a file that is no class file (refused both ways, `repr/jvm: constant
+  pool tag 32 at entry 1` with `{:tag 32}`); four printed both ways the same, the `:full` and symbolic ones the original bytes; the
+  control refused, `:malformed`, in 51 ms.
+- **The corpora** (`bin/core-kernel attach corpus jvm classes:DIR,JAR,... both 1`, mode `:full`; stage 0, GOMAXPROCS=4):
+
+| corpus | when (UTC) | class files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| the essential pack (test/jvm/packs/essential.tar.xz, by `bin/repr-jvm corpus list`): bytecode-check 24, java-jls 230, javac-samples-java 63, -module 4 | 08:33:46-08:34:25 | 321 | 321 | 0.8 s, 405 a second | 13.3 s, 24 a second (0.9 s) | 1763 ms | 1012, 1085 MiB |
+| the frozen jar arbace-for-java-26-v4 (test/oracle/frozen-jar.sha256's; its entries read from the jar) | 08:34:40-08:43:16 | 5781 | 5781 | 22.6 s, 256 a second | 198.6 s, 29 a second (25.9 s) | 1262 ms | 1224, 1411 MiB |
+
+- **Owed:** the platform's 27598 class files and javac's 10564 (javac-baseline, javac-jdk, javac-java.base: `bin/javac-vendor`
+  builds them; javac's tool executable is a build); and the symbolic mode over the corpora (here on the samples only).
+
+#### Where 740 stops, and the readers after it
+
+Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The others, by what each needs:
+- **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
+  on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted), Rust's (arbace.repr.rust.native;
+  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
+  (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
+  CRS19), so its slices are the next task's, each with its corpus extracted first.
+- **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
+  15.2.0's tarball (bin/lib/repr-cpp/sysroot.bash), which is not here (nor are assembly's a64-libgcc files, the same tarball).
+- **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
+  (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
+  Java checks' tests) are here, and its reads are evaluated too.
+- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
+  JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
+- **Not by this design:** Go's native reader (entangled, CR10-A8 (b)); the helper-dump readers' oracle routes (CR10-A14 (c));
+  Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
+
+The main host's runs, beside §17.9's (each crop's program built and `attach check` against it):
+
+```
+bin/core-kernel attach corpus scheme scheme both 1
+for a in amd64 arm64 riscv64; do bin/repr-asm --arch $a corpus lists; done     # a64-libgcc with gcc 15.2.0's tarball
+bin/core-kernel attach corpus asm asm:arm64:.tmp/repr-asm/lists/a64-libgcc.list both 1
+bin/core-kernel attach corpus wasm wast:$MAIN/.tmp/wasm/tree/testsuite-92a3d806c7d70f5b63f125e6155b8d76304509f1 both 1
+bin/repr-wasm corpus build                                                      # then :read over .tmp/wasm/go/GOOS/*.wasm
+bin/llvm-corpus scan                                                            # the split-file sections, then llvm/test whole
+bin/core-kernel attach corpus llvm llvm:SRC:LISTS both 1
+bin/core-kernel attach corpus jvm classes:PLATFORM,JAVAC-CLASSES,... both 1     # after bin/javac-vendor
+for c in scheme asm wasm llvm jvm; do bin/heavy-lock bin/core-kernel attach build $c; done
+```
+
+#### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
+
+**DECISION CR10-A14: which readers next, and in which order.**
+- (a) **The readers the design allows as it stands (Arbace's own, text or bytes in, CR6's values out, no helper and no build),
+  by the size of their read corpora on the host doing the work, smallest first**: each proof as whole as the host allows.
+- (b) By the crop's use at the REPL (the readers people attach first).
+- (c) The helper-dump readers too (Rust's, Haskell's, OCaml's, Python's, C++'s oracle route): their input is a host toolchain's
+  dump, so the server would be a converter of the oracle tier's output, not a reader of the language.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A15: a map's entry order across the pipe.** CR6 writes a map's entries in the kernel printer's order, so a decoded
+value is `=`, has the same encoding and the same metadata, but a small (array) map holds its entries in that order, not the
+reader's; a printer that prints a map in its own order prints the two differently.
+- (a) **The crop's `.ae` writer prints such a map in a fixed order** (Scheme's layer: `:nodes` then `:end`, today's output
+  unchanged): the text depends on the value, not on how its map was built.
+- (b) The judge prints both values with the kernel printer (maps in its order) in place of the crop's writer: the crop's own `.ae`
+  text left unproved.
+- (c) CR6 keeps an array map's order (a container change, every encoded file's bytes).
+- *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
+  Assembly's (C's layout) sorts already; Wasm's did not and now does (a change of the text bin/repr-wasm read writes, §17.11's
+  Wasm), so (a) asks the user's ruling for Wasm's writer as well as Scheme's.
+- **Open, for the user (review 769b's H1):** (a) holds for printers, not for a value's consumers: where a reader builds a sorted
+  map, its order is information CR6 does not keep (Wasm's `:local-names`). Wasm's encoder now sorts what it writes (§17.11's
+  Wasm), so no record depends on the ruling; the clause to add is the user's: (d) readers give no sorted maps, or their consumers
+  sort; or (c) above, CR6 keeps an array map's or a sorted map's order.
+
+**DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
+`:forms` a unit of its own and keeps every other key in the head.
+- (a) **The crop's verb gives `{:forms :offsets ...}`** (the same information, the forms a unit): the protocol unchanged.
+- (b) The reader's map as it is: the forms in the head, one large unit.
+- (c) §17.4 extended to name other keys as units (`:layer`, `:data`): every crop's messages change.
+- *Recommended: (a)*; (c) if a layer's size makes the head the attachment's cost (Scheme's: §17.11's corpus numbers).
+
+**DECISION CR10-A17: a crop's forms dialect.**
+- (a) **One dialect a crop** (`scheme-forms` 1, ...), in `test/core/dialects.edn` with no table, raised by hand as `c-forms` is.
+- (b) One `crop-forms` dialect for every crop's forms: one version for unrelated vocabularies.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A18: the encodings in the judge.**
+- (a) **Both values encoded as one CR6 unit of the crop's dialect, the bytes equal**, beside `=`, CR6's difference and the
+  `.ae` texts: the claim "byte for byte" stated in CR6's own terms, for every crop, also one with no `.ae` writer.
+- (b) As 681 judged (`=`, the difference, C's texts).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A19: a file or its text.**
+- (a) **Both**: `:path` (the server reads the file, as the crop's tools do: no text on the pipe) or `:text` (the REPL's text, a
+  probe).
+- (b) Text only, as MLIR's sections.
+- *Recommended: (a).* Carried for Scheme, assembly and LLVM.
+
+**DECISION CR10-A20: a reader's settings beyond the file (assembly's dialect).** A file's dialect (its syntax, llvm-mc's lexer
+options) and the reader's recovery come from the corpus's list (a test's RUN lines), not from the file.
+- (a) **The request names them** (`:arch :syntax :masm-integers :motorola-integers :recover`), each absent one the default, as
+  CR10-A12 for C: the server's value never depends on a binding of the client's.
+- (b) The request carries the dialect's map itself (`{:arch :syntax :cpp ...}`, the `.ae` header's): one argument, but the
+  client then computes what `arbace.repr.asm/dialect` computes.
+- *Recommended: (a).* Carried; and for Wasm's rules (review 769b's M4): `:read` and `:read-text` take `:profile`, as `:read-wast`
+  takes its script's name, rather than a refusal of the caller's bindings (a request that cannot carry its reader's settings
+  would leave the REPL's read different in process and attached).
+
+**DECISION CR10-A21: a crop of several readers.** Wasm reads a binary module, a module's text and a testsuite script.
+- (a) **One verb a reader** (`:read`, `:read-text`, `:read-wast`), the request naming it; `arbace.attach/read` takes `:verb`, the
+  crop's first reader when absent (`read-verbs`), in process the crop's `verbs` map (`read-local`).
+- (b) One `:read` dispatching on the argument's kind (a path's extension, a text's head).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A22: bytes in.** CR6's values have no bytes (§16.5), so a binary module cannot travel in a request.
+- (a) **The server reads the file** (`:path`), as C's and assembly's do; bytes the REPL holds are written to a file first.
+- (b) The bytes as a string (Latin-1, one character a byte) or as hex, decoded by the verb.
+- (c) A bytes tag in CR6 (a container change).
+- *Recommended: (a)*; (b) if the REPL reads modules it holds in memory. Carried: (a).
+
+**DECISION CR10-A23: bytes out.** The JVM's printer gives a class file's bytes, which a reply cannot carry either (CR10-A22).
+- (a) **As hex** (lower case, two characters a byte): the reply a string, the client decodes it when it needs the bytes.
+- (b) The server writes a file the request names (`:out`), the reply its path and length.
+- (c) A bytes tag in CR6.
+- *Recommended: (a)* (a class file is kilobytes); (b) if a printer's output is large. Carried: (a). (Wasm's printer here is the
+  canonical text; its binary encoder, when attached, the same rule.)
+
 ## 18. The managed dialect (CR7)
 
 CR7 of doc/core/PLAN.md §5, after D4 (the user, 2026-12-17: CRS7 (b), CRS12 (a) split; ANSWERS "The core's D4"). The managed
