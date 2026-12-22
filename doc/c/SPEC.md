@@ -1423,7 +1423,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
     a probe (no answer), the second reaches every such label (`link-134`'s control).
   `c.judge-test/dead-code-link` holds the fourteen with gcc's and clang's answers (clang 23 keeps eight of them at -O0, nine
   differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
-  fold where it decides.
+  fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
+  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's table has no such row, and the VM's
+  .tmp/for-main/c433/ asks gcc (q15, q16, with q17 to q19 beside them).
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
