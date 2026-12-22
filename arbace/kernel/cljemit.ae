@@ -306,6 +306,9 @@
 
 (def ^:private num-rep {"i64" "J" "i32" "I" "f64" "D" "i1" "Z" "f32" "F" "u16" "C" "i16" "S" "i8" "B"})
 
+(defn- case-key-op? "Is d the operation making a case's key of its value: its hash, its int?" [d]
+  (or (:clojure.case (:a d)) (= "arbace.lang.Util/hash" (:member (:a d)))))
+
 (defn- facts
   "What a region's values are: {:types a fn of a value (its representation, L when nothing says) :uses, the number of its uses,
   :outer?, is it used in a region its own block is not, :def its operation}."
@@ -353,6 +356,8 @@
                                                   (run! walk (:ops c))
                                                   (doseq [v (:in c)] (use blk v) (put v (if (= :num (:kind c)) "J" "L"))))
                                                 (when (:number a) (all "L"))
+                                                ;; the key its hash (its int) is made of: by its name (emit-case)
+                                                (let [d (.get defs (first in))] (when (case-key-op? d) (use blk (first (:in d)))))
                                                 (doseq [x rs] (blk-ops x r loop)))
                                    obj.closure (do (put r "L") (doseq [x rs] (doseq [v (:args x)] (put v "L")) (blk-ops x nil nil)))
                                    clj.letfn (do (run! walk (:pre a)) (doseq [c (:cells a)] (.put home c blk)) (run! walk (:fns o)))
@@ -377,6 +382,30 @@
                         "S" 'java.lang.Short/valueOf "B" 'java.lang.Byte/valueOf})
 
 (defn- box [f t] (if (= t "L") f (list (with-meta (box-sym t) (tagm [(tag-of t)])) f)))
+
+(defn- box-leaves
+  "Form f of representation t boxed where its value is made: a branch's, a block's, a loop's, a case's (Expr.emit of each boxes at
+  its leaves)."
+  [ctx f t]
+  (let [go (fn go [f]
+             (let [h (when (seq? f) (first f)) keep (fn [x] (with-meta x (meta f))) lst (fn [x] (concat (butlast x) [(go (last x))]))]
+               (cond
+                 (= h 'if) (let [[_ c a b] f] (keep (list 'if c (go a) (go b))))
+                 (and (= h 'let) (::let (meta f))) (keep (lst f))
+                 (= h 'loop) (keep (lst f))
+                 (= h 'do) (keep (lst f))
+                 (= h 'try) (let [cl? #(and (seq? %) (#{'catch 'finally} (first %)))]
+                              (keep (concat ['try] (lst (remove cl? (rest f))) (map #(if (= 'catch (first %)) (lst %) %) (filter cl? f)))))
+                 (= h 'label) (let [[_ l sw d] f
+                                    br (fn br [x] (cond (and (seq? x) (= 'break (first x)) (= l (second x))) (with-meta (list 'break l (go (nth x 2))) (meta x))
+                                                        (and (seq? x) (#{'switch 'when} (first x))) (with-meta (apply list (first x) (second x) (map br (drop 2 x))) (meta x))
+                                                        :else x))]
+                                (keep (list 'label l (br sw) (go d))))
+                 (#{'recur 'throw} h) f
+                 (integer? f) (@#'e/const-field ctx (long f) 'java.lang.Object)
+                 (float? f) (@#'e/const-field ctx f 'java.lang.Object)
+                 :else (box f t))))]
+    (go f)))
 
 (defn- vsym [v] (symbol (str "v" (subs (str v) 1))))
 
@@ -530,7 +559,7 @@
       (env-put ctx (:r o) {:const (:const (xs 0))})
 
       (contains? box-members [member desc])
-      (push ctx st o (box (:form (xs 0)) (first ps)) "L" eff)
+      (push ctx st o (if (:clojure.leaves a) (box-leaves ctx (:form (xs 0)) (first ps)) (box (:form (xs 0)) (first ps))) "L" eff)
 
       (= dispatch :static)
       (let [m (find-method member desc)
@@ -814,16 +843,21 @@
         mta (cond two (xs 1) (:meta-only a) (xs 0))
         stmt (fn [f] (vswap! st conj {:form (cond-> f (:line o) (vary-meta assoc :c2j/line (:line o))) :eff true}))
         ;; a def in a fn or in a form's body: its flag first; at the top of a form last, its value the form's
-        dyn (and (:dynamic a) (not (.contains ^HashSet (:flagged ctx) nm)))]
+        dyn (and (:dynamic a) (not (.contains ^HashSet (:flagged ctx) nm)))
+        whole (or (:declare a) (not (:meta-only a)))]
     (when (and dyn (not top)) (.add ^HashSet (:flagged ctx) nm) (stmt (list '.setDynamic s true)))
     (when root (stmt (list '.bindRoot s (:form root))))
     (when mta (stmt (list '.setMeta s (cast-to ctx mta arbace.lang.IPersistentMap))))
+    ;; the def's two sets one flag, another def its own
+    (when (and whole (not top)) (.remove ^HashSet (:flagged ctx) nm))
     (if (and dyn top (= r (:yields ctx)))
       (vswap! st conj {:v r :form (list '.setDynamic s true) :ty "L" :eff true})
       (when r (env-put ctx r {:const v})))))
 
 (defn- emit-case [ctx st {:keys [r in a rs] :as o}]
-  (let [x (bind-now ctx st (first in))
+  (let [d ((:def ctx) (first in))
+        ;; the key's value by its name; its hash, its int made of it where it is switched on
+        x (if (case-key-op? d) (first (:xs (take-ops ctx st in))) (bind-now ctx st (first in)))
         {:keys [shift mask tests number]} a
         lbl (keyword (str (gs ctx "case-")))
         k32 (if number (list '.intValue (list 'cast 'java.lang.Number (:form x))) (:form x))

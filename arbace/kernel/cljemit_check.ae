@@ -18,7 +18,7 @@
 
   -main census ROOT OUT NS ...   each namespace's forms judged; OUT/census.edn, a line a namespace; exit 1 when a form that is not in
                                  test/core/cljemit.edn differs, or one that is there does not
-  -main show ROOT NS NAME        c2j's code and the emitter's of the forms defining NAME, and where their normal forms part"
+  -main show ROOT NS NAME ...      c2j's code and the emitter's of the forms defining NAME, and where their normal forms part"
   (:require [arbace.kernel :as k]
             [arbace.kernel.clojure :as clj]
             [arbace.kernel.cljemit :as em]
@@ -208,13 +208,15 @@
       (let [[ss t] (block S #(seq-nf % (rest fin)))] (step S f :finally (block S inner) [ss (if (= t none) none [:lit nil])]))
       (inner S))))
 
+(defn- uncast "A cast's object." [S t] (get @(:under S) t t))
+
 (defn- set-nf [S f [_ place x]]
   (cond
     (and (symbol? place) (nil? (namespace place)))
     (let [t (nf S x)] (step S f :set (get (:env S) place) t) t)
-    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) t)))
+    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (uncast S t))))
     (= 'this (second place)) (let [t (nf S x)] (step S f :set-captured (get (:caps S) (first place)) t) t)
-    :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t) t)))))
+    :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t) (uncast S t))))))
 
 (defn- sym-nf [S s]
   (cond
@@ -259,7 +261,7 @@
                     (let [t (nf S x)]
                       (cond (= t none) none
                             (:mutable (meta s)) (recur more (bind S s [:mut (step S f :mut t)]))
-                            :else (recur more (bind S s t))))
+                            :else (recur more (cond-> (bind S s t) (= 'int (:tag (meta s))) (update :ints (fnil conj #{}) t)))))
                     (seq-nf S body))))
           if (let [[c a b] as] (branch S f c #(nf % a) #(nf % b)))
           when (branch S f (first as) #(seq-nf % (rest as)) (fn [_] [:lit nil]))
@@ -278,10 +280,10 @@
           cast (let [[c x] as t (nf S x)]
                  (cond (= t none) none
                        (cannot-fail? t c) t
-                       :else (let [v (step S f :cast (str c) t)] (vswap! (:cast S) assoc v (str c)) v)))
+                       :else (let [v (step S f :cast (str c) t)] (vswap! (:cast S) assoc v (str c)) (vswap! (:under S) assoc v t) v)))
           instance? (let [t (nf S (second as))] (if (= t none) none [:is (str (first as)) t]))
           (long double) (nf S (first as))
-          unchecked-int (let [t (nf S (first as))] (if (= :lit (first t)) [:int (second t)] [:conv "i32" "i64" t]))
+          unchecked-int (let [t (nf S (first as))] (cond (contains? (:ints S) t) t (= :lit (first t)) [:int (second t)] :else [:conv "i32" "i64" t]))
           unchecked-float [:conv "f32" "f64" (nf S (first as))]
           unchecked-char [:lit (char (first as))]
           label (let [[l sw d] as] (step S f :label (blk (assoc S :lbl l) sw) (blk S d)))
@@ -299,7 +301,7 @@
 (defn normal
   "The normal form of code made in loader class lname with its classes and pools: {:nf [STEPS TERM] :lines {PLACE LINE}}."
   [lname {:keys [code classes pools]}]
-  (let [ps (pools-of pools) S {:n (volatile! -1) :steps (volatile! []) :lines (volatile! {}) :cast (volatile! {}) :lvl 0 :env {} :classes classes :pools ps :consts (get ps lname)}]
+  (let [ps (pools-of pools) S {:n (volatile! -1) :steps (volatile! []) :lines (volatile! {}) :cast (volatile! {}) :under (volatile! {}) :lvl 0 :env {} :classes classes :pools ps :consts (get ps lname)}]
     {:nf (block S #(nf % code)) :lines @(:lines S)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -342,7 +344,8 @@
         r (e/emit-source classes (atom #{}) (java.util.IdentityHashMap.) pools src [[[0 1 1 nil nil x []] unchecked]])
         m (first (filter #(and (seq? %) (= 'method (first %)) (= 'unit0 (second %))) (:form r)))
         ;; (method unit0 [] (do (Compiler$AOT/at L C) CODE))
-        code (nth (nth m 3) 2)]
+        ;; an interface made at run time (gen-interface's) c2j's loader makes again before it: the program's, not the form's
+        code (last (nth m 3))]
     {:code code :classes @classes :pools @pools}))
 
 (defn judge-ns
@@ -364,7 +367,7 @@
         idx (sort (keys by-i))]
     (vec (concat
            (binding [*ns* (the-ns ns-sym)]
-             (doall (for [[i r] (map vector idx rs) :let [{:keys [head ref]} (by-i i)] :when (or (nil? only) (= only head))]
+             (doall (for [[i r] (map vector idx rs) :let [{:keys [head ref]} (by-i i)] :when (or (nil? only) (only head))]
                (let [out (try (em/emit-region lname (subs src (inc (.lastIndexOf ^String src "/"))) r)
                               (catch arbace.lang.ExceptionInfo x (if-let [c (:core/cljemit (ex-data x))] {:refused c :msg (.getMessage x)} (throw x))))]
                  (merge {:i i :head head}
@@ -392,8 +395,9 @@
              (flush)
              s))))
 
-(defn show [root ns-sym nm]
-  (doseq [r (judge-ns root ns-sym {:keep true}) :when (str/ends-with? (:head r) (str " " nm))]
+(defn show [root ns-sym nms]
+  (doseq [r (judge-ns root ns-sym {:keep true :only (fn [h] (some #(str/ends-with? (str h) (str " " %)) nms))})]
+    (println "=====" (:head r))
     (binding [*print-meta* false]
       (doseq [[k x] [["c2j" (:ref r)] ["core" (:out r)]]]
         (println "==" k) (prn (:code x)) (doseq [[_ c] (:classes x)] (println "  class" (:name c) (:interfaces c)) (doseq [m (:members c)] (print "    ") (prn m))))
@@ -403,8 +407,8 @@
   (let [[cmd root & more] args
         ok (case cmd
              "census" (let [[out & nss] more] (census root out (map symbol nss)) true)
-             "show" (do (show root (symbol (first more)) (second more)) true)
-             (do (println "usage: arbace.kernel.cljemit-check census ROOT OUT NS ... | show ROOT NS NAME") false))]
+             "show" (do (show root (symbol (first more)) (rest more)) true)
+             (do (println "usage: arbace.kernel.cljemit-check census ROOT OUT NS ... | show ROOT NS NAME ...") false))]
     (flush)
     (shutdown-agents)
     (System/exit (if ok 0 1))))
