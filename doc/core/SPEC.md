@@ -6286,6 +6286,10 @@ Faults found beside other slices; each printed right or refused by name:
 - **A weak function printed with its unit alone** (rk): a call goes to the unit's own body, not through the symbol. Control `weak-own`.
 - **A store to a union's member** through members alone, its value reading none, needs no `unsafe` (the Reference, "Unions"), nor does its address, and a
   function that only writes one is safe. Fixture c2r-union-store.c (its words pinned, `c2r-text:`); control `union-block`.
+- **An effect in an outer index.** `m[i++][0]--` stepped i twice in silence, and an unused `m[nx()][1];` dropped its call: a decayed
+  array consumed by an index alone did not carry the place's effect (`:fx`), on which an update's one evaluation (bind-place) rests.
+  Every place c2r builds from another now does (an index, a lane, a member, a part, an arrow, a dereference, a returned value's
+  array). Fixture c2r-place-fx.c; control `place-fx`.
 - **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
   (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
