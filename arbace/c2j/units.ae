@@ -22,8 +22,8 @@
   unit as it is now: C a constant's field (the constants, objects of the tree by their numbers, are
   pooled again in the order the emission asked for them, so the pools are numbered as a full run
   numbers them), I an id, B and M the base lines, K the unit's index, S a link site's id. So nothing
-  in a hole needs to be in the key, and nothing else may differ (check: a kept unit emitted again and
-  compared)."
+  in a hole needs to be in the key, and nothing else may differ (check: what a kept unit restores
+  compared with its emission)."
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [arbace.c2j.emit :as e])
@@ -205,13 +205,14 @@
                   (do (out "=") (out i))
                   (do (.put obj-index v (.size objs)) (.add objs v)
                       (out "%")
-                      (let [at (.length sb) before @held-fn]
+                      (let [before @held-fn]
                         (vreset! held-fn false)
                         (if (and def? (pos-map? v)) (do (out "def") (value! (dissoc v :line :column) false)) (value! v false))
                         ;; a constant holding a fn is made by code, its positions numbers there
-                        ;; (emit-value: not the pool's): in the key as they are
+                        ;; (emit-value: not the pool's): in the key as they are, a second text after the
+                        ;; first, which alone holds the fn's tree (its nodes are numbers from then on)
                         (when @held-fn (value! (if (instance? IObj v) (meta v) nil) true)
-                          (when (coll? v) (.setLength sb at) (value! v true)))
+                          (when (coll? v) (value! v true)))
                         (vreset! held-fn before))))))
             (nodes! [xs]
               (.append sb "[")
@@ -500,7 +501,11 @@
                         (.get objs (int d))
                         (let [[kind n] d]
                           (if (= kind :class) (.get ^ConcurrentHashMap (:classes st) n) (ns-resolve 'arbace.core (symbol n))))))
-        syms (mapv (fn [[p ctype kind d]] (e/pool-const! (pools p) (const d) ctype base kind)) (:consts h))
+        syms (mapv (fn [[p ctype kind d]]
+                     (let [cls (pools p) v (const d) s (e/pool-const! cls v ctype base kind)]
+                       (when-let [^ArrayList l (:const-log ctx)] (.add l [cls s v ctype kind]))
+                       s))
+                   (:consts h))
         site0 (count @e/*link*)
         forms (later! st #(arbace.lang.RT/readString
                             (fill body (fn [c i]
@@ -527,6 +532,69 @@
     (delay
       (let [[hd nm & more :as m] (first @forms)]
         (with-meta (list* hd (with-meta (symbol (str "unit" k)) (meta nm)) more) (meta m))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the check: a kept unit restored in a copy of the run's state, and compared with its emission
+
+(defn- trial
+  "ctx for a restore of an entry of header h that leaves ctx's own state as it is: its classes and the
+  pools h names copies, the fns' names a map of their own (restore only adds to it), its constants logged."
+  [ctx h]
+  (let [copy (fn [p] (atom (cond-> (update @p :const-map (fn [^IdentityHashMap m] (IdentityHashMap. m)))
+                             (:prev @p) (update :prev (fn [^IdentityHashMap m] (IdentityHashMap. m))))))
+        pools (reduce (fn [m n] (if-let [p (get m n)] (assoc m n (copy p)) m)) @(:pools ctx) (remove nil? (:pools h)))]
+    (assoc ctx :cls (copy (:cls ctx)) :classes (atom @(:classes ctx)) :pools (atom pools) :fn-names (IdentityHashMap.)
+           :const-log (ArrayList.))))
+
+(defn- made
+  "What a unit of text t made, restored or emitted: its method, the constants it asked for (consts: [pool
+  sym value type kind] ..., each once), its classes' records, the names of its tree's fns (names: a fn
+  of a node), its link sites."
+  [t method consts recs names sites]
+  {:method method :recs (vec recs) :names (mapv names (:nodes t))
+   :consts (vals (reduce (fn [m [cls s v ctype kind]]
+                           (let [k [(:name @cls) s]] (if (contains? m k) m (assoc m k [k ctype kind v]))))
+                         (array-map) consts))
+   :sites (mapv (fn [s] [(:id s) (:key s) (:caller s) (count (:args s))]) sites)})
+
+(def ^:private link-keys [:id :root :args :syms :binds :pri :smask :spass :guard :out :conv])
+
+(defn- same-forms?
+  "Are the made forms a (restored) and b (emitted) one text to the assembly, their metadata, but the
+  reader's own positions, included (an int is read again as a long: a leaf is its text)?"
+  [a b]
+  (let [pos? #{:line :column}
+        metas (fn [x] (vec (remove #(pos? (key %)) (meta x))))
+        all? (fn [xs ys] (loop [xs (seq xs) ys (seq ys)]
+                           (cond (nil? xs) (nil? ys)
+                                 (nil? ys) false
+                                 (same-forms? (first xs) (first ys)) (recur (next xs) (next ys))
+                                 :else false)))
+        link? #(and (seq? %) (= 'c2j/link (first %)))
+        psig (fn [s] (when-let [g (:psig s)] [(mapv #(if (class? %) (.getName ^Class %) %) (:params g))
+                                              (let [c (:ret g)] (if (class? c) (.getName ^Class c) c))]))]
+    (and (or (not (instance? IObj b)) (let [m (metas a) n (metas b)] (and (= (count m) (count n)) (all? m n))))
+         (cond
+           (link? b) (and (link? a)
+                          (let [s (second a) z (second b)]
+                            (and (= (psig s) (psig z)) (all? (map s link-keys) (map z link-keys)))))
+           (seq? b) (and (seq? a) (all? a b))
+           (vector? b) (and (vector? a) (all? a b))
+           (map? b) (and (map? a) (= (count a) (count b)) (all? a b))
+           :else (= (pr-str a) (pr-str b))))))
+
+(defn- difference
+  "What of a unit's restored output (made's: a) is not its emission's (b), nil when nothing."
+  [a b]
+  (let [fields (fn [r] (when (map? r) (into {} (filter (fn [[k v]] (and (some? v) (not= k :members))) r))))
+        const? (fn [x y] (and (= (pop x) (pop y)) (identical? (peek x) (peek y))))]
+    (cond
+      (not (and (= (count (:consts a)) (count (:consts b))) (every? true? (map const? (:consts a) (:consts b))))) "a constant"
+      (not= (map fields (:recs a)) (map fields (:recs b))) "a class"
+      (not= (:names a) (:names b)) "a fn's name"
+      (not= (:sites a) (:sites b)) "a link site"
+      (not (same-forms? (force (:method a)) (:method b))) "its method"
+      (not (every? true? (map #(same-forms? (vec (force (:members %1))) (vec (:members %2))) (:recs a) (:recs b)))) "a class's members")))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the store: a file an entry, DIR/KK/KEY (KK its first two digits): the format and the key, the
@@ -587,9 +655,10 @@
 (defn open
   "A store in directory dir for one run of the back end, or a string: why it can not be used.
   sources: the back end's own ([path bytes] ...: the namespaces it runs, arbace.core among them), nil
-  when not known. With check, a unit kept is emitted again and its output compared, a difference an
-  error (a key that does not cover what the emission reads). core: the sources of the core's emitter ([path bytes] ...), when
-  units come from it."
+  when not known. With check, a unit kept is emitted too, and what its entry restores compared with
+  that, a difference an error (finish's: a key that does not cover what the emission reads, an entry
+  restored as something else). core: the sources of the core's emitter ([path bytes] ...), when units
+  come from it."
   [dir sources {:keys [check report core]}]
   (let [runtime (:runtime *arbace-version*)]
     (cond
@@ -605,7 +674,7 @@
        :class-texts (ConcurrentHashMap.) :member-texts (ConcurrentHashMap.) :classes (ConcurrentHashMap.) :site-texts (HashMap.)
        :units (IdentityHashMap.) :later (ArrayList.)
        :rows (when report (ArrayList.)) :report report
-       :counts (atom {:kept 0 :emitted 0}) :never (atom {})
+       :counts (atom {:kept 0 :emitted 0}) :never (atom {}) :refused (atom [])
        :ns (long-array 4)})))
 
 (defn- lap!
@@ -615,15 +684,18 @@
 
 (defn- keyed
   "Unit text t with its key, given the units before (state, unit-state's), and its entry, the header
-  read: [header body], nil or ::damaged."
+  read: [header body], nil or ::damaged. An entry naming a class that is not one of this run's (none, or
+  two of the name: class-text) is none: what it stands for is not to be told."
   [st t ^String state]
   (let [key (e/sha256-hex (str (:code-key st) "\n" (:text t) "\nlinks" (:links t)
                                (with-holes state (:ids t) (:id-index t) true)))
         entry (read-entry st key)
-        ^ArrayList ids (:ids t)]
+        ^ArrayList ids (:ids t)
+        one-class? (fn [[_ _ _ d]] (or (number? d) (not= :class (first d)) (class? (.get ^ConcurrentHashMap (:classes st) (second d)))))]
     (assoc t :key key
            :entry (if (vector? entry)
-                    [(arbace.lang.RT/readString (fill (first entry) (fn [_ i] (.get ids (int i))))) (second entry) entry]
+                    (let [h (arbace.lang.RT/readString (fill (first entry) (fn [_ i] (.get ids (int i)))))]
+                      (when (every? one-class? (:consts h)) [h (second entry)]))
                     entry))))
 
 (defn prepare
@@ -643,7 +715,9 @@
                     (binding [*ns* (or (e/unit-ns u) *ns*) e/*nodes* (IdentityHashMap.)]
                       ;; (a tree the walk refuses is the emission's to judge)
                       (aset ts i (assoc (try (unit-text st ctx u)
-                                             (catch arbace.lang.ExceptionInfo x {:never (str "its tree is not read: " (.getMessage x))}))
+                                             (catch Throwable x
+                                               {:never (str "its tree is not read: " (when-not (instance? arbace.lang.ExceptionInfo x) (str (.getName (class x)) ": "))
+                                                            (.getMessage x))}))
                                         :read e/*nodes*))))))
     (dotimes [i n]
       (let [t (aget ts i)]
@@ -684,31 +758,45 @@
           m)
         (let [consts (ArrayList.) classes (ArrayList.)
               site0 (count @e/*link*)
+              names (fn [ctx] (fn [n] (.get ^IdentityHashMap (:fn-names ctx) (:self n))))
+              ;; (the check: the entry restored first, from the state the emission starts from)
+              kept (when (and (vector? entry) (not never))
+                     (let [c (trial ctx (first entry)) had (mapv (names ctx) (:nodes t))]
+                       (binding [e/*link* (atom @e/*link*)]
+                         (let [m (restore st c k t entry)]
+                           (-> (made t m (:const-log c) (map #(get @(:classes c) (first %)) (:classes (first entry))) (names c)
+                                     (subvec @e/*link* site0))
+                               (update :names #(mapv (fn [n h] (or n h)) % had)))))))
               note (atom nil)
               m (e/deep (e/unit-method (assoc ctx :const-log consts :class-log classes :unit-note note) k u))
               never (or never @note)
               sites (subvec @e/*link* site0)
               recs (mapv #(get @(:classes ctx) %) classes)]
           (lap! st 2 t0)
-          (if never
-            (never! never)
+          (cond
+            never (never! never)
+            kept (let [new (made t m consts recs (names ctx) sites)]
+                   (later! st (fn []
+                                (if-let [what (difference kept new)]
+                                  (do (row! (str "refused: " what))
+                                      (swap! (:refused st) conj (str "the kept output of unit " k " of " src " (" (unit-name u)
+                                                                     ") is not its emission's (" what "): " (entry-file st key))))
+                                  (do (count! :kept) (row! "kept"))))))
+            :else
             (later! st (fn []
                          (let [new (try (unit-entry st ctx t m consts recs sites site0)
                                         (catch arbace.lang.ExceptionInfo x
                                           (or (::never (ex-data x)) (throw x))))]
-                           (cond
-                             (string? new) (never! new)
-                             (vector? entry) (if (= new (nth entry 2))
-                                               (do (count! :kept) (row! "kept"))
-                                               (throw (ex-info (str "units: the kept output of unit " k " of " src " (" (unit-name u)
-                                                                    ") is not its emission's: " (entry-file st key)) {})))
-                             :else (do (write-entry st key new) (count! :emitted) (row! "emitted")))))))
+                           (if (string? new)
+                             (never! new)
+                             (do (write-entry st key new) (count! :emitted) (row! "emitted")))))))
           m)))))
 
 (defn finish
   "Runs what was put off (the kept units' bodies read, the new entries written), before the forms are
   read; writes store st's report (open's :report: a line a unit, tab-separated: source, index, name, kept,
-  emitted or never: why, key) and says the run's counts and times."
+  emitted, never: why or refused: what, key) and says the run's counts and times. The kept units the check refused are
+  each named, and end the run."
   [st]
   (let [t0 (System/nanoTime)
         ^ArrayList later (:later st)
@@ -719,4 +807,7 @@
     (when-let [r (:report st)] (spit r (str (str/join "\n" (sort (:rows st))) "\n")))
     (println "aot: units:" kept "kept," emitted "emitted" (str "(" (reduce + (vals @(:never st))) " never kept),") (or damaged 0) "damaged; the keys"
              (ms 0) "ms, the kept restored" (ms 1) "ms, the emission" (ms 2) "ms, the bodies read or written" (ms 3) "ms;" (:dir st))
-    (doseq [[why n] (sort-by key @(:never st))] (println "aot: units: never kept:" n why))))
+    (doseq [[why n] (sort-by key @(:never st))] (println "aot: units: never kept:" n why))
+    (when-let [r (seq (sort @(:refused st)))]
+      (doseq [x r] (println "aot: units:" x))
+      (throw (ex-info (str "units: " (count r) " kept units are not their emission's") {})))))
