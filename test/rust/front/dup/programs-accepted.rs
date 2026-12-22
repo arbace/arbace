@@ -279,3 +279,8 @@ mod t { #[test] fn a() {} #[test] fn b() {} pub fn a() {} pub static b: u8 = 1; 
 const k: u8 = 1; mod m { pub fn f(x: u8) -> u8 { let k = x; match x { k => k } } } fn main() { m::f(k); }
 //# x_e20_vec_names
 static mut_: u8 = 1; static iter: u8 = 2; static res: u8 = 3; static args: u8 = 4; fn main() { for _ in vec![1, 2] { println!("{}", mut_); } let _ = (iter, res, args); assert!(true, "x {}", 1); }
+//# x_g01_glob_reexport_narrow
+mod a { mod p { pub(super) static s: u8 = 1; } pub use p::*; pub fn f() { let _ = s; } } use a::*; fn main() { let s = 1; f(); let _ = s; }
+//# x_g02_in_path_2015
+// rf: edition 2015
+mod a { pub mod b { pub struct T(pub(in a) u8); } } use a::b::T; fn T() {} fn main() {}
