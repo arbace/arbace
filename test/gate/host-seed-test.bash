@@ -109,4 +109,23 @@ for t in "bin/clojure-tests test/java-fixtures/provenance.edn --java-fixtures up
   refused "$cmd update, a stale javac tool" "$w/stale-javac" "not built from the checkout" "$prov" "$cmd" "$@"
 done
 
+# 14. (small-cures-1222) a linked worktree with no stage 0 and no ARBACE_HOST_EXE: host.bash says what to export before
+# anything runs (bin/jrt overlay goes through it), and the two helpers that name a stage 0 of their own say it too
+m=$TMPDIR/host-seed-test-wt
+rm -rf "$m"; mkdir -p "$m/main/bin/lib/oi" "$m/main/seed" && git init -q "$m/main" || { echo "FAIL git init $m/main"; exit 1; }
+cp "$here"/bin/lib/*.bash "$m/main/bin/lib/"; cp "$here/bin/jrt" "$m/main/bin/"; cp "$here/bin/lib/oi/phrase-native" "$here/bin/lib/oi/ocamlrun" "$m/main/bin/lib/oi/"
+printf '#!/bin/sh\necho "bin/seed: fake: not this seed" >&2\nexit 1\n' > "$m/main/bin/seed"; chmod +x "$m/main/bin/seed"
+git -C "$m/main" add -A && git -C "$m/main" -c user.name=t -c user.email=t@t.invalid commit -qm t && git -C "$m/main" worktree add -q "$m/wt" 2> "$m/wt.err" \
+  || { echo "FAIL the fabricated worktree: $(cat "$m/wt.err")"; exit 1; }
+nohost() { (cd "$m/wt" && env -u ARBACE_HOST_EXE -u REPR_GO_EXE -u ARBACE_SEED_BUILD -u ARBACE_SEED_GO -u ARBACE_SEED_PIN -u JRT_WORK "$@") > "$m/o" 2>&1; echo $?; }
+st=$(nohost bin/jrt overlay)
+[ "$st" != 0 ] && grep -q 'linked worktree with no stage 0' "$m/o" && grep -q 'set ARBACE_HOST_EXE=/path/to/arbace' "$m/o" && [ ! -e "$m/wt/.tmp/jrt/overlay/overlay.json" ] \
+  && ok "bin/jrt overlay in a worktree with no stage 0: what to set, before anything is printed" || bad "jrt overlay: status $st, $(tail -4 "$m/o" | tr '\n' ' ')"
+for h in "phrase-native $m 1" "ocamlrun ocamlc -warn-help"; do
+  set -- $h; n=$1; shift
+  st=$(echo | nohost "bin/lib/oi/$n" "$@")
+  [ "$st" = 2 ] && grep -q "^$n: no executable .*export ARBACE_HOST_EXE=/path/to/arbace" "$m/o" \
+    && ok "$n with no stage 0: what to export" || bad "$n: status $st, $(head -c 300 "$m/o")"
+done
+
 exit $fail
