@@ -1133,7 +1133,7 @@ programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's 
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
 
-### 12.8 Questions (FL1-FL11 ruled as recommended, the user, 2026-12-16)
+### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16; FL7-FL11 confirmed as built, the user, 2026-12-22)
 
 - **FL1. Where the bodies live.** (a) the evaluation column calls ci's constructors (built: equal to ci per kind by
   construction; the table holds the binding of operands and attributes, not the semantics); (b) the table holds each kind's
@@ -1153,7 +1153,7 @@ evaluator times out where ci did not (4 times the budget, the evaluator 2.3 time
   (b) the sample only in the gate, the corpus by hand. Recommended and taken: (a) for the sample at once, the corpus step
   after its first record.
 
-Slice 3's questions (FL7-FL11; each recommendation taken in the build and marked, the user's ruling open):
+Slice 3's questions (FL7-FL11; each recommendation taken in the build and marked, confirmed as built by the user, 2026-12-22):
 
 - **FL7. The statics' two readings.** The static functions (`sWidth` ...) are written twice, Clojure for the compiler
   (`static-fns`) and Go for the evaluator (`load.ae`), checked only by the runs. (a) Keep the two, as F7's `static` forms were
@@ -1279,7 +1279,7 @@ The files differ by the names of the libraries' packages (`flat_musl_KEY`), the 
 **The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
 cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
 
-Decisions, not ruled:
+Decisions (each recommendation taken in the build, confirmed as built by the user, 2026-12-22):
 
 - **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no product's key moves while cf2g is the
   default); (b) a switch inside cf2g and check-aot (plainer, and every fragment, library, javac tool and gate key moves for a route nobody
@@ -1355,7 +1355,8 @@ sync/atomic here.
 **Committed node programs** built before the mark (the clib libraries' nodes.ae, the kernel fixtures' .nodes) stay valid input: their
 volatile accesses are plain in them until each is built again.
 
-**Decisions** (none ruled by the user):
+**Decisions** (CS-volatile-1 to 8 confirmed as built by the user, 2026-12-22; CS-volatile-6 ruled (b) the same day: the key added to
+rust-c2r-core, the pack exported again, then c2r's programs print volatile accesses by default, not built yet):
 
 - **CS-volatile-1** (doc/c/SPEC.md): which whole aggregates an expression statement reads. As built, gcc's rule by mode.
 - **CS-volatile-2, the mark's form.** (a) `(vol NODE)` and an attribute, as built: 6 operations keep their templates, and a reader that
@@ -2977,7 +2978,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
-  core-k2-1216).
+  core-k2-1216; steps 1 and 2 built since, 6f2d96c79 on, cfacts-1222, §15.7; step 3, c2r's, remains).
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -4466,7 +4467,7 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
 3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (today it also calls cgo's `nbit-uses!` and `machine`; cfacts is not built).
+   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (until step 3 it also calls cgo's `nbit-uses!` and reads cgo's `:cgo/machine` refusals (steps 1 and 2 built, below)).
 
 **Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
 Rust; what it holds, by its sections:
@@ -12275,12 +12276,12 @@ same `sync/atomic` operations and not its own atomic instructions. An access in 
 
 - **DECISION CRS11-S1: how a C access reaches the place.** (a) rewritten by the check into the runtime's call; (b) ci's and the
   evaluator's atomic operations made real ones for every program. (b) costs every C program for places few share, and still
-  leaves plain accesses unchecked. Recommended and built: (a); not ruled.
+  leaves plain accesses unchecked. Recommended and built: (a); confirmed as built, the user, 2026-12-22.
 - **DECISION CRS11-S2: a weaker order in the declaration.** (a) refused; (b) taken and run sequentially consistent. (b) would let
-  a declaration say what the run does not do. Recommended and built: (a); C's own access may still ask it, a recorded class. Not
-  ruled.
+  a declaration say what the run does not do. Recommended and built: (a); C's own access may still ask it, a recorded class. Confirmed
+  as built, the user, 2026-12-22.
 - **DECISION CRS11-S3: an address the check cannot follow.** (a) refused; (b) checked at run time by address. Recommended and
-  built: (a); (b) is what arrays and structure members would need. Not ruled.
+  built: (a); (b) is what arrays and structure members would need. Confirmed as built, the user, 2026-12-22.
 
 ### 20.8 The bridge: pyi's bzip2 through `clib`, on the boundary (CR8-B1 (a))
 
@@ -13050,7 +13051,7 @@ invoked fn before its arguments (46 of arbace.walk/walk).
   finally a `dc.wind`. One prompt a try, the handler run at the prompt after the frames are gone.
 - (b) D4's letter: the abort's region is the handler's match. A throw does not know its handler (it may be in a caller), so
   the region would call a handler the prompt registered: a handler stack beside the prompts.
-- (c) `dc.try`, `dc.throw` (CR9-7 (b), not ruled).
+- (c) `dc.try`, `dc.throw` (CR9-7 (b), not taken: CR9-7 was ruled (a), the user, 2026-12-17).
 - *Recommended: (a).* It is CR9-7 (a) with the carried value explicit; dc's definitions changed (version 3).
 
 **DECISION CR9-16: the setup forms.**
@@ -16457,7 +16458,7 @@ namespaces):
    (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 (ruled (b) since, §24.20); test/java/core-read-test.bash and
    test/core/java-whole/classes-test.bash, neither a gate step yet (bin/gate-tests' list and steps.edn are the main host's).
 
-### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
+### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44): CR9b-36 to CR9b-43 confirmed as built (CR9b-36 for exploration only, never recorded), CR9b-44 ruled (b), the user, 2026-12-18
 
 **DECISION CR9b-36: how the whole set is read on a host with no javac tool.**
 - (a) **The native read on stage 0** (`JAVA_CHECK_CORE_READ=native`), java.base from the pack and the other modules from a
@@ -16518,7 +16519,7 @@ namespaces):
   platform).
 - *Recommended: (a).*
 
-**DECISION CR9b-44: the core's recursion depth (review 776's H1, §24.15), the user's to rule.**
+**DECISION CR9b-44: the core's recursion depth (review 776's H1, §24.15), ruled (b) by the user, 2026-12-18.**
 - (a) **Interp's depth on corejrt.ae:** a Java-call counter in corejrt.ae's call path that throws StackOverflowError at interp's
   `Rt/MAX_DEPTH` (10000), and the Clojure evaluator's `Evaluator/MAX_DEPTH` raised above what those calls take (7 to 10
   evaluated calls a Java call in the shapes measured, 3 more for each region a call sits in: 150,000 or more), so the Java
@@ -17993,7 +17994,7 @@ parameter, not of an expression.
 ### 24.28 Clojure's deftype, reify and defrecord as classes on the evaluator (CR9-9 (a), ruled; branch clj-class-1222 from 1fc8e8001; this host: arm64, stage 0, no build)
 
 CR9-9 (a) is the user's ruling; D1 to D10 below were recommended here and built as recommended on main's word (2026-12-22),
-not ruled by the user: they go on the user's list as built. D11 and D12 were decided while building (the as-built part).
+and D11 and D12 were decided while building (the as-built part); all twelve confirmed as built by the user, 2026-12-22 (CR9-9-D*).
 
 CR9-9 (a), ruled 2026-12-17, asks deftype and reify as classes. Until this slice the lowering made them only behind the facts
 (§33.2, CLJE-2 (a)): `obj.object` for a reify and `unit.class` for a deftype, outside the core's tables, read by the emitter
@@ -22473,7 +22474,7 @@ built; the others' columns name what the crops' machines export today, read at t
 | `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
 
 The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
-that is a control point are Python's and **not built**: a target that needs them has no walk for them yet (since: §32.20 gives Python `:unwind :result` in its own walk, and no test there is a control point).
+that is a control point were Python's needs and are **not built in this walk**, so a structured target that needs them has none; Python's unit, a graph, takes a second walk instead (§32.20, `arbace.kernel.managedc.graph`), which builds `:unwind :result` and where no test is a control point.
 
 **The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
 fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
@@ -22858,7 +22859,7 @@ Go alone: `iter.Pull` 87, oi's hand-off (two channels and its lock) 834. Two Sch
 - **OCaml is where one-shot switches cost most**, and there the route of 32.5 is not in the way of anything: its lowering has no `dc.capture`. About 750 of its 2200 ns are the hand-off by channels, which oi's `Fiber` could make on
   `iter.Pull`, for its interpreter, its AOT and the compiled programs at once. That is a change of `go/arbace/oi/thread.ae`, not of the walk. What it would save is an estimate from Go's two figures, **not measured in oi**.
 
-**DECISION MC-50: the one-shot route of 32.5** (a proposal, **not ruled**; MC-4 (a) and D4's CRS7 (b) stand as ruled until it is).
+**DECISION MC-50: the one-shot route of 32.5** (a proposal, **ruled (a)** by the user, 2026-12-22: the one-shot capture route is not built now, the design kept, which changes MC-4 (a) and D4's CRS7 (b) to that extent).
 - (a) **Not built: `:frames` alone for `dc.*` captures, a capture under `:direct` refused by name as today; the design kept for the first crop whose units have `:one` captures under `:direct`.**
 - (b) Built now, as MC-4 (a) says: the walk, the pool and the proof at run time, tested by units written by hand, used by no program.
 - (c) OCaml's effects lowered to `dc.*` so that the route has a user: MC-10 (b), the lowering of §23.9 redone, and no handler shared with code oi interprets.
@@ -23235,7 +23236,7 @@ refusal's name, runs on jsi's machine, and is counted there (`interp-static`); a
 
 **Numbers and properties**: jsi's cases, without a specialised path, until a measurement asks for one (MC-47, MC-48).
 
-### 32.41 Decisions (JavaScript; not ruled, what is built carries the recommendation)
+### 32.41 Decisions (JavaScript; not ruled but MC-51, confirmed as built by the user, 2026-12-22: what is built carries the recommendation)
 
 **DECISION MC-40: the walk.** (a) **The regions flattened by the target, then the graph walk**; (b) the structured walk of 32.4 under `:direct`: `if` and `for` in Go, but a suspension inside a region then needs a goroutine, or a
 second form of every construct; (c) regions as function literals given to jsi's cases (js2g's): no control of its own, a closure call a region. *Recommended: (a).*
@@ -23540,7 +23541,7 @@ than c2j's own; §33.9 replaces that.)
   `core-emit.NAME` and its upstream test file run by `-main`; it prints the command, with `ARBACE_C2J_CORE` naming that one source.
   Built by night (owed).
 
-### 33.7 Decisions the emitter adds (CLJE-1 to CLJE-9), not ruled: what is built carries the recommended option
+### 33.7 Decisions the emitter adds (CLJE-1 to CLJE-9), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CLJE-1: how an emitter learns what no operation needs.**
 - (a) **Locations and `:clojure.*` attributes, under a flag**: §5 allows both, no table or dialect version moves, and without the
@@ -23668,7 +23669,7 @@ units are read, so none of its own is compiled in; not there, the run fails and 
   the kernel's sources and the list of known units when it is on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core
   is never taken for the default one. Off, no key moves.
 
-### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
+### 33.11 Decisions of the build (CLJE-10 to CLJE-15), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CLJE-10: the seam.** (a) **A hook of c2j's own `unit-method`, asked a source at a time**: one place that writes a unit's line,
 base, events and temporaries. (b) c2j's vars wrapped from outside, as first built: c2j untouched, and every change of it to follow.
@@ -23751,7 +23752,7 @@ attributes, which text reads back as a long, was the one difference).
 What is left is the lowering and the emitter in about equal parts, evaluated and not compiled here; 1.5 to 1.8 times c2j's is what this
 design can give, since c2j writes from its analysis in one step and the core in two.
 
-### 33.13 Decisions of the run (CLJE-16 to CLJE-18), not ruled: what is built carries the recommended option
+### 33.13 Decisions of the run (CLJE-16 to CLJE-18), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CLJE-16: what a build compiles.** (a) **The operations; that their text reads back as the same is the judge's**, for each unit
 it judges, and `ARBACE_C2J_CORE_TEXT` puts a build through the text; (b) always the text: the build then proves it, at 2 times the
@@ -24614,7 +24615,7 @@ not the signature's, a stale lowering).
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
-`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13 to §36.15).
+`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13-§36.15; Python's, §36.16-§36.18).
 
 | | JavaScript (`go/arbace/js/rt`) | Python (`go/arbace/py`) |
 |---|---|---|
@@ -24632,7 +24633,7 @@ job queue) are small. Python has the one thing neither pilot world had, threads 
 §36.8 more; that is the reason to take it second and not to skip it. For both, the refusals `escape` and `reentry` have nothing
 to refuse on their side and stay for a Scheme peer.
 
-### 36.11 Decisions (CR8-M12 to CR8-M21), not ruled: what is built carries the recommended option
+### 36.11 Decisions (CR8-M12 to CR8-M21), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CR8-M12: the shape of the boundary between managed worlds.**
 - (a) One interface a world implements over interface values, adapters generated a signature: N implementations. (b) Adapters a
@@ -24801,7 +24802,7 @@ when an error passes, the handle dead after; a continuation of Scheme's escaping
 re-entering them after they returned, each refused by name; a cyclic array at the lift (the trap, not a crash); the depth
 limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes, `this`, async results settled and pending.
 
-### 36.14 Decisions (CR8-J1 to CR8-J15), not ruled: what is built carries the recommended option
+### 36.14 Decisions (CR8-J1 to CR8-J15), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CR8-J1: `s64` and a Number.**
 - (a) Lift: a safe integer Number or a BigInt in range, 2^53 and past as a Number the trap; lower: a Number up to 2^53 − 1, the
@@ -24834,7 +24835,8 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
 **DECISION CR8-J5: `undefined` and `null`.**
 - (a) No value of any built type: the trap at a lift; `undefined` is what an import or a proxy of no result returns in
   JavaScript, and a JS function's value is ignored at a no-result signature. (b) `undefined` and `null` as `option`'s none:
-  `option` is not built (§36.2).
+  `option` is not built (§36.2). [Built since, §36.19 (`corebound.Option`): an option's none at a JavaScript side is `undefined`,
+  `null` too at the lift, CR8-T4 (a).]
 - *Recommended: (a).*
 
 **DECISION CR8-J6: BigInt.**
@@ -25137,7 +25139,7 @@ a call out of another Python thread refused (from a thread started inside a call
 a handle dropped by a `__del__` at `gc.collect()`; and, last, `sys.exit(3)` raised in a Python callback under OCaml's and
 Scheme's frames, which their catch-alls do not stop: Python's `finally` row, then status 3.
 
-### 36.17 Decisions (CR8-P1 to CR8-P21), not ruled: what is built carries the recommended option
+### 36.17 Decisions (CR8-P1 to CR8-P21), built as recommended, confirmed as built by the user, 2026-12-22
 
 Each names the decision of JavaScript's (§36.14) that asks the same question, and says where Python's answer differs.
 
@@ -25185,7 +25187,8 @@ Each names the decision of JavaScript's (§36.14) that asks the same question, a
 
 **DECISION CR8-P6: `None`** (CR8-J5).
 - (a) No value of any built type: the trap at a lift; `None` is what an import or a proxy of no result returns in Python, and a
-  Python function's value is ignored at a no-result signature. (b) `None` as `option`'s none: `option` is not built (§36.2).
+  Python function's value is ignored at a no-result signature. (b) `None` as `option`'s none: `option` is not built (§36.2). [Built since,
+  §36.19 (`corebound.Option`): an option's none at a Python side is `None`, CR8-T13 (a).]
 - *Recommended: (a).* Python has one such value where JavaScript has two.
 
 **DECISION CR8-P7: functions, `self` and arity** (CR8-J7).
@@ -25544,7 +25547,7 @@ type, and each other world calls Python's (`ml_rows_py`, `scm_rows_py`, `js_rows
   `bound.handle :each`): `quartet`'s resource `cup` is Python's. The names a Python side may import from `bound` include the drop
   of a resource held inside an import's result (`drop_R`, as the generator gives).
 
-### 36.20 Decisions (CR8-T1 to CR8-T20), not ruled: what is built carries the recommended option
+### 36.20 Decisions (CR8-T1 to CR8-T20), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -25853,7 +25856,7 @@ old number cannot hide.
 call a crossing) and Python to C, the program's functions called from the driver after the program ran, each side on the evaluator
 (the core run's executable) and compiled; the host's load said beside the times.
 
-### 36.23 Decisions (CR8-C1 to CR8-C8), not ruled: what is built carries the recommended option
+### 36.23 Decisions (CR8-C1 to CR8-C8), built as recommended, confirmed as built by the user, 2026-12-22
 
 Main's review of the design (2026-12-22): build each as recommended; they stand on the user's list as open decisions.
 
@@ -26096,7 +26099,7 @@ the program's own it names, each one of the world's `:modules`; and its sources'
 **The program**: `quintet`, a new file set beside `quartet`: Haskell calls and is called by each of C, Scheme, OCaml, JavaScript
 and Python, at each class of type, then the hard cases above, each a row.
 
-### 36.26 Decisions (CR8-H1 to CR8-H12), not ruled: what is built carries the recommended option
+### 36.26 Decisions (CR8-H1 to CR8-H12), built as recommended, confirmed as built by the user, 2026-12-22
 
 **DECISION CR8-H1: who knows a Haskell value's type.**
 - (a) Haskell: a class `Edge a` in a module the side imports, the type's text compared with the signature's at each crossing. (b)
@@ -26495,7 +26498,7 @@ it, which is why a fault asks for its operation); a log beside another unit; an 
 
 Not judged: arm64 executables' faults, and images' tables beyond their bytes.
 
-### 38.6 Decisions (built as recommended, not ruled)
+### 38.6 Decisions (built as recommended, confirmed as built by the user, 2026-12-22)
 
 - **CRS13-P1: where the provenance is kept.** (a) Side tables beside each file, off by default (**built**); (b) keys in the operations
   (`:from` over all versions, an `:origin`). (b) changes every unit's text and key and grows the text: ops's table is 36 KB and its log 8 KB,
