@@ -1,10 +1,12 @@
 #!/bin/bash
 # MLIR's standard dialects on the core (doc/core/SPEC.md §35): arbace.kernel.mlirflat's lowering, run by tools/flatrun, judged as
 # mliri's runs are and held to its recorded verdicts.
-#   mlir-flat census [OUT.tsv]   every run of the three corpora (test/mlir/mliri-files.txt, runner-files.txt, synth/files.txt)
+#   mlir-flat census [OUT.tsv [--record]] every run of the three corpora (test/mlir/mliri-files.txt, runner-files.txt, synth/files.txt)
 #                                lowered, not run: counted by class; held to test/core/kernel/mlir-flat-census.edn (--record writes it)
-#   mlir-flat run LIST [ci]      the runs of LIST (lines CORPUS<tab>FILE) lowered, linked, judged by CR2 and run on the core's
-#                                evaluator (ci: the node program on ci alone, without CR2's judge of the program), then judged
+#   mlir-flat run LIST [ci|native]      the runs of LIST (lines CORPUS<tab>FILE) lowered, linked, judged by CR2 and run on the core's
+#                                evaluator, then judged. ci: the node program on ci alone, without the unit; native: after the
+#                                evaluator, each program's functions as machine code of the host's ISA (arbace.kernel.native),
+#                                its verdict, output and status those of the evaluator
 #   mlir-flat sample             the fixture and the controls: test/core/kernel/mlir-flat-sample.list on the evaluator, its
 #                                controls' mutants (each must be rejected)
 # Environment: REPR_MLIR_SRC mlir/test at the pin (default: the main checkout's), MLIR_FLAT_WORK (default .tmp/core-mlirflat),
@@ -30,7 +32,9 @@ run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or c
   for f in "$d"/runs/*.nodes; do
     [ -f "$f" ] || continue
     b=${f%.nodes}
-    if [ "$mode" = ci ]; then (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --nodes "$f" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
+    if [ "$mode" = native ]; then
+      (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$b.img" --native-report "$b.report" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
+    elif [ "$mode" = ci ]; then (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --nodes "$f" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
     else (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?; fi
     echo "$st" > "$b$sfx.code"
   done
@@ -38,14 +42,24 @@ run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or c
 case ${1:-} in
   census)
     corpora | paths > "$work/all.list"
-    flat census "$root" "${2:-$work/census.tsv}" "$work/all.list" ;;
+    flat census "$root" "${2:-$work/census.tsv}" "$work/all.list" ${3:+"$3"} ;;
   run)
     "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
     d=$work/run; rm -rf "$d"; mkdir -p "$d"; paths < "$2" > "$d/list"
     if [ "${3:-}" = ci ]; then export MLIRFLAT_NODES_ONLY=1; fi
     flat build "$root" "$d" "$d/list"; st=$?
-    run_all "$d" "" "${3:-}"
+    run_all "$d" "" "$([ "${3:-}" = ci ] && echo ci)"
     flat judge "$root" "$d" "$d/list" || st=1
+    if [ "${3:-}" = native ]; then
+      isa=amd64; [ "$(uname -m)" = aarch64 ] && isa=arm64
+      (cd "$d/runs" && ls | sed -n 's/\.nodes$//p') > "$d/ids"
+      (cd "$root" && arbace_tool -m arbace.kernel.native emit-list "$d/runs" "$d/ids" --isa $isa) || st=1
+      run_all "$d" .native native
+      while read -r b; do
+        cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && cmp -s "$d/runs/$b.code" "$d/runs/$b.native.code" || { echo "   BAD native $b: not the evaluator's output and status"; st=1; }
+        echo "   native $b: $(awk -F'\t' '{n[$3]++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", NR, m}' "$d/runs/$b.report")"
+      done < "$d/ids"
+    fi
     exit $st ;;
   sample)
     "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
