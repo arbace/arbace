@@ -293,7 +293,8 @@
 
 (defn- managed-import-problems
   "The problems of the import im of a managed world: its worlds, its signature, its adapter, the function it names against what its
-  world's side defines (defs: {WORLD {NAME ARITY}}, an arity nil when the side does not say; nil: not read), its locks."
+  world's side defines (defs: {WORLD {NAME ARITY}}, an arity nil when the side does not say, {:min :max :required} when it is a range
+  of counts and the keywords a call must give; nil: not read), its locks."
   [worlds res orders defs im]
   (let [{:keys [world from sig sym_name adapter locks]} im
         sp (managed-sig-problems sig from world #(:world (get res %)))
@@ -307,6 +308,11 @@
       (when ds
         (let [n (count (second sig)) a (get ds sym_name)]
           (cond (not (contains? ds sym_name)) [(str "the world " world " defines no " sym_name)]
+                (map? a)
+                (concat (when-not (<= (:min a) n (:max a))
+                          [(str "its signature has " n " parameters, " world "'s " sym_name " takes "
+                                (cond (= (:min a) (:max a)) (:max a) (= Long/MAX_VALUE (:max a)) (str (:min a) " or more") :else (str (:min a) " to " (:max a))))])
+                        (for [k (:required a)] (str world "'s " sym_name " requires the keyword " k ", and a call passes its arguments by position")))
                 (and a (if (= :ocaml (:crop (get worlds world))) (not (contains? (curried-counts sig) a)) (not= a n)))
                 [(str "its signature has " n " parameters, " world "'s " sym_name " takes " a)])))
       (lock-problems orders locks))))
@@ -932,7 +938,8 @@
 (defn side-defs
   "What managed world w's side defines for the boundary to find by name (§36.5): {NAME ARITY}, an arity nil when the definition is
   no literal function: a Scheme program's globals (its dump's setg), the names an OCaml unit registers (caml_register_named_value
-  of a constant), a JavaScript script's function declarations (its top level's js.global-declare, each with its js.func's :length);
+  of a constant), a JavaScript script's function declarations (its top level's js.global-declare, each from its js.func's
+  :length, which stops at the first default or rest parameter, to its :params; no bound with a rest parameter or a use of arguments);
   nil for a world without :dump."
   [root w]
   (when-let [text (side-dump root w)]
@@ -948,11 +955,13 @@
         ;; the script's function f0: its closures by result, its declaration's functions in its operands' order
         :js (let [forms (js-forms text)
                   attrs-of (fn [x] (second (drop-while #(not= :attrs %) x)))
-                  fns (into {} (for [x (rest forms) :let [a (attrs-of x)]] [(:sym a) a]))
+                  counts (fn [x] (let [{:keys [length params arguments]} (attrs-of x)]
+                                   {:min (or length 0) :max (if (or arguments (some #(is? % 'js.rest) (tree-seq coll? seq x))) Long/MAX_VALUE (or params 0))}))
+                  fns (into {} (for [x (rest forms)] [(:sym (attrs-of x)) (counts x)]))
                   top (tree-seq coll? seq (second forms))
                   clos (into {} (for [x top :when (is? x 'js.closure)] [(first (second x)) (:func (attrs-of x))]))
                   gd (first (filter #(is? % 'js.global-declare) top))]
-              (into {} (map (fn [nm v] [nm (:length (get fns (get clos v)))]) (:functions (attrs-of gd)) (nth gd 2))))
+              (into {} (map (fn [nm v] [nm (get fns (get clos v))]) (:functions (attrs-of gd)) (nth gd 2))))
         nil))))
 
 (defn load-program
@@ -1152,6 +1161,14 @@
                ["trio-arity" "js_apply" #(assoc % :sig '(fn [(fn [s64] [s64])] [s64]) :adapter "man_F1_s64_s64__s64")
                 "its signature has 1 parameters, js's js_apply takes 2"]]]
         (control nm (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im f))) tr-wus tr-defs) expect))
+      ;; the counts a function takes that is no program's (arity.js): a default parameter given and left, a rest parameter; too many, too few
+      (let [defs (update tr-defs "js" merge (side-defs root {:crop :js :dump "test/core/bound/arity.jsir"}))
+            probs (fn [im nm] (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im #(assoc % :sym_name nm)))) tr-wus defs))]
+        (doseq [[im nm] [["js_rethrow" "js_default"] ["js_apply" "js_default"] ["js_rethrow" "js_rest"] ["js_apply" "js_rest"]]]
+          (let [ps (probs im nm)] (row (str "trio " nm " at " im "'s signature") (empty? ps) (or (first ps) "taken"))))
+        (control "trio-too-many" (probs "js_apply" "js_optional") "its signature has 2 parameters, js's js_optional takes 0 to 1")
+        (control "trio-default-few" (probs "js_main" "js_default") "its signature has 0 parameters, js's js_default takes 1 to 2")
+        (control "trio-rest-few" (probs "js_main" "js_rest") "its signature has 0 parameters, js's js_rest takes 1 or more"))
       (let [sw (first (filter #(= :scheme (:crop %)) (:worlds (parse (boundary-unit cx-us)))))
             dump (slurp (str root "/" (:dump sw)))
             dump' (str/replace dump "\"41\"" "\"40\"")
