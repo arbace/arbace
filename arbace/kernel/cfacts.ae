@@ -7,6 +7,7 @@
   - the types of the checker's maps: the wide ones, records, unions, volatile parts; sizes, alignments and members' layout, a
     bit-field's unit, gcc's N-bit bit-fields (over the program's records, *ctx*);
   - constants wrapped and folded, a literal's value; an initializer list as a tree over its type;
+  - ci's order of evaluation: the values to bind before a later one's statements, or before a call;
   - the ladder (§14.4): an object's fate (the escape rule), a pointer parameter's shape, the gotos and cases no structured
     target takes, each function's facts and causes, the statics' classes, the rungs' fixpoint over the calls (`census`).
 
@@ -871,3 +872,62 @@
     (vec (sort-by :ord (walk x t nil 0)))))
 
 (defn init-leaves "Initializer value v's leaves for type t." [v t] (node-leaves (init-node v t) t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; order of evaluation, ci's kept in a target that orders its expressions otherwise. A value is a map of the raiser's: :e its
+;; expression, :s the statements before it, :c its constant; and what the order needs: :call? it calls, :mem? it reads memory,
+;; :memw? it writes it, :gread? it reads a variable a call may change, :reads and :writes the variables it reads and writes
+
+(defn effects? "Whether value v has statements or a call." [v] (or (seq (:s v)) (:call? v)))
+
+(defn merge-flags "The flags of a value made of values vs." [vs]
+  {:call? (boolean (some :call? vs)) :mem? (boolean (some :mem? vs)) :gread? (boolean (some :gread? vs))
+   :reads (into #{} (mapcat :reads vs)) :writes (into #{} (mapcat :writes vs))
+   :memw? (boolean (some :memw? vs))})
+
+(defn ordered
+  "Values in evaluation order: [stmts [expr ...]], an earlier value bound to a temporary when a later one has statements and
+  could change it (or is a call: Go orders calls lexically, but a later value's statements run first); bind binds one."
+  [bind vs]
+  (let [vs (vec vs) n (count vs)]
+    (loop [i 0 s [] es []]
+      (if (= i n)
+        [s es]
+        (let [v (nth vs i)
+              later (subvec vs (inc i))
+              v (if (and (not (contains? v :c))
+                         (or (and (some #(seq (:s %)) later) (or (:call? v) (:mem? v) (seq (:reads v))))
+                             (and (:gread? v) (some :call? later))))
+                  (bind v) v)]
+          (recur (inc i) (into s (:s v)) (conj es (:e v))))))))
+
+(defn all-ordered
+  "Values evaluated in order, each into a temporary (a constant kept): [stmts values], the values' statements emptied (the
+  builder's slots, one an argument); bind binds one, const? tells a constant."
+  [bind const? vs]
+  (let [vs (vec vs)]
+    (reduce (fn [[s out] i]
+              (let [v (nth vs i)
+                    ;; a Go variable read is kept when nothing after it could write it
+                    keep? (or (const? v)
+                              (and (symbol? (:e v)) (empty? (:s v)) (not (:mem? v))
+                                   (not-any? #(or (seq (:s %)) (:call? %)) (subvec vs (inc i)))))
+                    b (if keep? v (bind v))]
+                [(into s (:s b)) (conj out (assoc b :s []))]))
+            [[] []] (range (count vs)))))
+
+(defn bound-args
+  "The positions of the arguments vs of a call that a target evaluating them left to right must bind before the call, right to
+  left, to evaluate them as ci does: each with an order-sensitive one to its left (a call and a call or a memory read)."
+  [vs]
+  (let [vs (vec vs)
+        sens? (fn [x] (or (:call? x) (:mem? x)))]
+    (set (for [j (range (count vs)) :let [r (nth vs j)] :when (sens? r)
+               :when (some (fn [l] (and (sens? l) (or (:call? l) (:call? r)))) (subvec vs 0 j))]
+           j))))
+
+(defn evaluated-walk
+  "walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
+  _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
+  [op]
+  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (walk op)))

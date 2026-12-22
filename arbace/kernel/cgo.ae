@@ -50,7 +50,8 @@
                                                     sub-named? sub-index char-array? nbit-field? wide-nbit-field? bit-unit
                                                     wrap-bits f32 fold-int fold-float imaginary-value lit-value init-els
                                                     node-effects? put-sub vec-arr fill-one fill-sub fill-into fill-list
-                                                    init-node str-units node-leaves init-leaves]]
+                                                    init-node str-units node-leaves init-leaves effects? merge-flags ordered
+                                                    all-ordered bound-args evaluated-walk]]
             [arbace.repr.go.convert :as gconvert]
             [arbace.go.check :as gck]
             [arbace.go.check.env]
@@ -242,7 +243,7 @@
             :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
 
-(declare seqv merge-flags conv label-of zero-return)
+(declare seqv conv label-of zero-return)
 
 (def ^:private label-base 6291456) ; ci's labelBase, crt.LabelBase (labels as values, CR4b-Q22)
 
@@ -354,38 +355,7 @@
     (assoc (bind (dissoc v :c :cc :wc :native-cc ::place ::real)) :ct (:ct v))
     v))
 
-(defn- effects? [v] (or (seq (:s v)) (:call? v)))
-
-(defn- stable-past?
-  "Whether v's value cannot change by the statements of later values ls."
-  [v ls]
-  (or (contains? v :c)
-      (and (not (:call? v))
-           (not (and (:mem? v) (some #(or (:memw? %) (:call? %)) ls)))
-           (empty? (filter (fn [l] (some (set (:writes l)) (:reads v))) ls))
-           (not (some #(seq (:s %)) (filter #(seq (:s %)) ls)))
-           true)))
-
-(defn- seqv
-  "Values in evaluation order: [stmts [expr ...]], an earlier value bound to a temporary when a later one has statements and
-  could change it (or is a call: Go orders calls lexically, but a later value's statements run first)."
-  [vs]
-  (let [vs (vec vs) n (count vs)]
-    (loop [i 0 s [] es []]
-      (if (= i n)
-        [s es]
-        (let [v (nth vs i)
-              later (subvec vs (inc i))
-              v (if (and (not (contains? v :c))
-                         (or (and (some #(seq (:s %)) later) (or (:call? v) (:mem? v) (seq (:reads v))))
-                             (and (:gread? v) (some :call? later))))
-                  (bind v) v)]
-          (recur (inc i) (into s (:s v)) (conj es (:e v))))))))
-
-(defn- merge-flags [vs]
-  {:call? (boolean (some :call? vs)) :mem? (boolean (some :mem? vs)) :gread? (boolean (some :gread? vs))
-   :reads (into #{} (mapcat :reads vs)) :writes (into #{} (mapcat :writes vs))
-   :memw? (boolean (some :memw? vs))})
+(defn- seqv "Values in evaluation order, [stmts [expr ...]]: cfacts' ordered, a value bound to a temporary (bind)." [vs] (ordered bind vs))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; places
@@ -1378,13 +1348,9 @@
         args (if callee (conj (vec args) callee) args)
         ;; right to left: the last argument evaluated first
         order (vec (rseq (vec args)))
-        ;; Go evaluates the unbound arguments left to right: an argument with an order-sensitive one to its left (a call and a
-        ;; call or a memory read) is bound first, right to left, as ci evaluates it
-        sens? (fn [x] (or (:call? x) (:mem? x)))
         args-v (vec args)
-        must (set (for [j (range (count args-v)) :let [r (nth args-v j)] :when (sens? r)
-                        :when (some (fn [l] (and (sens? l) (or (:call? l) (:call? r)))) (subvec args-v 0 j))]
-                    j))
+        ;; Go evaluates the unbound arguments left to right
+        must (bound-args args-v)
         order (vec (for [j (reverse (range (count args-v)))] (if (must j) (bind (nth args-v j)) (nth args-v j))))
         [s es] (if (fault? "call-args") (seqv (mapv bind args-v)) (seqv order))
         es (if (fault? "call-args") (vec es) (vec (rseq es)))
@@ -1531,20 +1497,7 @@
       (get-in a [:c.sub [0] :entry :name])
       (let [h (un (cs/undatum (:c.head a)))] (when (symbol? h) (name h)))))
 
-(defn- bound-in-order
-  "Values evaluated in order, each into a temporary (a constant kept): [stmts values], the values' statements emptied (the
-  builder's slots, one an argument)."
-  [vs]
-  (let [vs (vec vs)]
-    (reduce (fn [[s out] i]
-              (let [v (nth vs i)
-                    ;; a Go variable read is kept when nothing after it could write it
-                    keep? (or (go-const? v)
-                              (and (symbol? (:e v)) (empty? (:s v)) (not (:mem? v))
-                                   (not-any? #(or (seq (:s %)) (:call? %)) (subvec vs (inc i)))))
-                    b (if keep? v (bind v))]
-                [(into s (:s b)) (conj out (assoc b :s []))]))
-            [[] []] (range (count vs)))))
+(defn- bound-in-order "Values evaluated in order, each into a temporary (a constant kept): cfacts' all-ordered." [vs] (all-ordered bind go-const? vs))
 
 (defn- atomic-value
   "An __atomic_* or __sync_* builtin (build.ae's atomic-call: ci runs one thread, so every memory order is sequential
@@ -3674,12 +3627,6 @@
         (let [p (.get parents l)]
           (when-not (and p (some #(identical? p %) anc)) (machine! "a goto into a block"))))
       (into decls (merge-labels body)))))
-
-(defn- evaluated-walk
-  "census's walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
-  _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
-  [op]
-  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (facts/walk op)))
 
 (defn- vla-downs
   "Statements with each (::vla-down BYTES) made vlaDown's call when the function takes t (a VLA of its outermost block lowers
