@@ -208,6 +208,52 @@ static int pointers(int n) {
   return (fold(a) + fold(b) + fold(c) + fold((int)(q ^ q >> 32)) + fold((int)(u ^ u >> 32))) % 250;
 }
 
+/* f: a compare tested by the next operation: an if's, both sides of && and ||, a loop's; signed, unsigned, 32 and 64 bits, floats
+   with a NaN on either side (each of < <= > >= false, != true), a truth of a number, a negation; one kept for later is not joined */
+static int joined(int n) {
+  static volatile double fs[5] = { 1.5, -2.25, 0.0, 1.5, 9.0 };
+  static volatile float gs[4] = { 0.5f, -0.5f, 3.0f, 0.5f };
+  int i, s = 0; double z = fs[2], nan = z / z;
+  for (i = 0; i < n; i++) {
+    double x = i % 7 == 3 ? nan : fs[i % 5], y = i % 11 == 5 ? nan : fs[(i + 3) % 5];
+    float g = gs[i & 3], h = i % 13 == 4 ? (float)nan : gs[(i + 1) & 3];
+    long a = (long)(i - n / 2) << 33, b = (long)(i % 9 - 4) << 34; int c = i - 50, d = (i * 7) % 101 - 50, kept;
+    if (x < y) s += 1; if (x <= y) s += 2; if (x > y) s += 4; if (x >= y) s += 8; if (x == y) s += 16; if (x != y) s += 32;
+    if (!(x < y)) s += 3; if (!(x >= y)) s += 5; if (g < h) s += 7; if (g >= h) s += 9; if (!(g <= h)) s += 11;
+    if (a < b) s ^= 1; if (a >= b) s += 13; if ((unsigned long)a < (unsigned long)b) s += 17; if ((unsigned long)a > (unsigned long)b) s += 19;
+    if (c < d) s += 23; if (c <= d) s ^= 2; if ((unsigned)c >= (unsigned)d) s += 29; if ((unsigned)c <= (unsigned)d) s += 31;
+    if (c) s += 1; if (!d) s += 37; if (x) s += 41; if (!z) s += 43;
+    if (c < d && x < y) s += 47; if (a > b || g > h) s += 53; if (!(c < d) && (a == b || x != x)) s += 59;
+    kept = c < d; s += c > 3 ? kept : -kept; if (kept) s ^= 4;
+    while (c < d && s & 3) { c += 5; s++; }
+    do d -= 3; while ((unsigned)d < 40u);
+    s += c ^ d;
+    s %= 1000003;
+  }
+  return fold(s);
+}
+
+/* m: three mappings and the data read and written in turn, two slabs more than the windows that take them in turn (binary-trees
+   has three: the data and two of malloc's groups); u: a load from one after its munmap, when its window was a spare one: the evaluator's fault */
+long __syscall3(long, long, long, long);
+long __syscall6(long, long, long, long, long, long, long);
+static int counts[8];
+static int maps(int n, int gone) {
+  int *m[3], i, s = 0;
+  for (i = 0; i < 3; i++) m[i] = (int *)__syscall6(9, 0, 4096, 3, 0x22, -1, 0);
+  for (i = 0; i < n; i++) {
+    int j = i * 5 % 3;
+    m[j][i & 1023] += i; s ^= m[(j + 1) % 3][i * 3 & 1023] + (counts[i & 7] += j);
+    if (i % 100 == 99) s += m[2][i & 1023] = s & 255;
+  }
+  for (i = 0; i < 3; i++) {
+    if (gone) s += m[i][5];
+    __syscall3(11, (long)m[i], 4096, 0);
+  }
+  if (gone) { for (i = 0; i < 3; i++) s += m[i][7]; }
+  return fold(s);
+}
+
 /* w: wide values in a loop beside narrow ones */
 static int wide(int n) {
   int i, a = 1; unsigned __int128 s = 1; long double l = 1; D x = 1;
@@ -229,6 +275,8 @@ int main(int argc, char **argv) {
   if (!c || c == 'i') s += computed(80);
   if (!c || c == 'b') s += blocks(3) + blocks(c ? 9000 : 300);
   if (!c || c == 'h') s += pointers(c ? 3000 : 60);
+  if (!c || c == 'f') s += joined(c ? 4000 : 80);
+  if (!c || c == 'm' || c == 'u') s += maps(c ? 6000 : 200, c == 'u');
   if (!c || c == 'w') s += wide(50);
   return s % 251;
 }

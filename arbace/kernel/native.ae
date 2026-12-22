@@ -369,17 +369,22 @@
   []
   (let [items (:items @*cold*)] (swap! *items* into items) (reset! *cold* {:items [] :from (count @*items*)})))
 
+(defn- drop-falls!
+  "The jumps to what follows them (only labels between) left out of the function's items: an if with nothing after its first region
+  ends in one, and a call whose slow path moved to the cold code."
+  []
+  (let [items @*items* n (count items)]
+    (reset! *items* (vec (keep-indexed (fn [i [kd l f :as it]]
+                                         (when-not (and (= :br kd) ('#{jmp b} (first (f 'T)))
+                                                        (loop [j (inc (long i))]
+                                                          (let [[k m] (when (< j n) (nth items j))]
+                                                            (and (= :label k) (or (= m l) (recur (inc j)))))))
+                                           it))
+                                       items)))))
+
 (defn- cold-near!
-  "Before the label end, where the code goes on: a jump to it just before it left out, and the cold code laid out here, jumped over,
-  once it is too far from its first branch."
+  "Before the label end, where the code goes on: the cold code laid out here, jumped over, once it is too far from its first branch."
   [end]
-  (when *cold*
-    ;; (labels between them are of no matter: what jumps there goes on to end as well)
-    (let [items @*items*
-          n (loop [n (count items)] (if (and (pos? n) (= :label (first (nth items (dec n))))) (recur (dec n)) n))
-          [kd l f] (when (pos? n) (nth items (dec n)))]
-      (when (and (= :br kd) (= l end) ('#{jmp b} (first (f 'T))))
-        (reset! *items* (into (subvec items 0 (dec n)) (subvec items n))))))
   (when (and *cold* (seq (:items @*cold*)) (> (+ (count (:items @*cold*)) (- (count @*items*) (long (:from @*cold*)))) (long *cold-span*)))
     (b! end)
     (cold-flush!)))
@@ -410,6 +415,11 @@
                                      (swap! *origins* assoc [:slot (get as (flat/hole-key (second x)))] (address-origin (nth x 2) args as))
                                      (doseq [y (rest x)] (set-in y)))))
      body)))
+
+(def spare-windows
+  "The context's words [BASE LIMIT DELTA] of the two spare windows (BACKEND-PILOT.md §32): the writable slabs that lost the data's or
+  the heap's window last, asked by the allocator's cold code alone."
+  [[29 30 31] [32 33 34]])
 
 (defn windows-first
   "The ISA's windows ([the stack's, the data's, the heap's]) in the order an access tries them: the address's own when this function
@@ -1822,7 +1832,7 @@
           (region! (:body rplan) #(stmts! (rs 0)))
           (return! :next nil))
         ;; the ISA's code after the body: arm64's runtime routines its sites call (queue 737)
-        (when *cold* (cold-flush!))
+        (when *cold* (cold-flush!) (drop-falls!))
         (when-let [ep (get *isa* :epilogue!)] (ep))
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))

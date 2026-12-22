@@ -82,7 +82,19 @@
         (return false)))
     (return true)))
 
-(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): no loop without a poll, subs x26, x26, #1, then b.ne to its target, then\nmovz x0, #CODE and ret, CODE a yield exit resuming at the target, or an exit to Go; any other backward branch only where no way\nthrough the code comes round again (unpolled: a cold path laid out after the code it goes back to, §31). Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
+(go/func ctxInA64 "ctxInA64 is whether a form that reads or writes memory at the context (x19) stays inside its words (§32).\n" ^bool [^string t]
+  (let [k (strings/Index t "(mem (reg x19)")]
+    (when (< k 0)
+      (return true))
+    (let [^int64 at 0
+          size (conv int64 8)]
+      (when (or (strings/HasPrefix t "(ldp") (strings/HasPrefix t "(stp"))
+        (set! size 16))
+      (when [(values n err) (fmt/Sscanf (subslice t k) "(mem (reg x19) (imm %d))" (addr at))] (or (!= err nil) (!= n 1))
+        (return (== (subslice t k) "(mem (reg x19)))")))
+      (return (and (>= at 0) (<= (+ at size) (* 8 ctxWords)))))))
+
+(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): no loop without a poll, subs x26, x26, #1, then b.ne to its target, then\nmovz x0, #CODE and ret, CODE a yield exit resuming at the target, or an exit to Go; any other backward branch only where no way\nthrough the code comes round again (unpolled: a cold path laid out after the code it goes back to, §32). Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
   (let [fs (.-Forms f)]
     (when (>= (.-NEntry f) 0)
       (let [i (/ (.-NEntry f) 4)
@@ -99,6 +111,8 @@
           other (make (slice int) (len fs))
           loose false]
     (range [i form fs]
+      (when (not (ctxInA64 form))
+        (return (fmt/Sprintf "context: word %d (%s) reaches past the context's %d words" i form ctxWords)))
       (aset next i (+ i 1))
       (aset other i -1)
       (when (or (== form "(ret)") (strings/HasPrefix form "(br ") (strings/HasPrefix form "(b ") (== i (- (len fs) 1)))

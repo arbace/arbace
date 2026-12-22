@@ -3831,7 +3831,7 @@ region was added.
 - **Still 1.5 to 2.5 times gcc -O0 and 4.5 to 10 times -O1**, the better of the two modes, loading (82) left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
   and its vector's address. What is: a window's test and a taken jump over each slow path, a compare made 0 or 1 and tested again, a move
   before most operations.
-- binary-trees gains nothing: where its time goes was not established.
+- binary-trees gains nothing: its accesses stepped, for want of a window (§32.4).
 - Code, on LIST8 and the three LLVM programs: 5 to 8% fewer instructions with `block`, 4 to 5% with `loop`.
 
 ### 30.8 Decisions, after the proof (none ruled)
@@ -3848,3 +3848,104 @@ region was added.
 
 **Owed, after the goal**, with `CORE_KERNEL_REGS=loop`: `bin/core-kernel native-sample` whole on both ISAs, `bin/core-kernel native --only` LIST8 and TORTURE62, ci-run natively. An executable
 (§27) with the switch on was not built; there it leaves out R12, and a trap needs no store.
+
+## 32. The allocator's code made shorter, and two spare windows (cr12-regs2-1222), as built
+
+§30's code took 1.5 to 2.5 times gcc -O0's time on the bench, and gained nothing on binary-trees. This section is P106 (a), then the
+two largest causes the profile showed, then binary-trees' cause and its cure. All of it is under `--regs block` and `loop`: `off` is the base's
+image (e64eb4a51) byte for byte. An executable (§27) takes none of the cold code.
+
+### 32.1 Slow paths out of line
+
+`cold!` collects code that is laid out after the function's body: an access's other windows and its step, an operation's step, a call's slow path,
+a return's rare ends. The way through the code then falls through its tests. `cold-near!` lays it out in place, jumped over, when more than 100,000
+items would lie between (arm64's conditional branches reach 1 MiB). `drop-falls!` leaves out a jump to what follows it.
+
+**The check.** A cold path goes back into the body by a backward jump, which both checks refused as a loop without its poll. They now take
+a backward branch that is not a poll's only when no cycle of the code is left without a poll or an exit to Go (`unpolled`, a walk over each
+instruction's two ways on; a native call's return address is one). A loop emitted without its poll (`--no-poll`) is refused by that rule
+on both ISAs.
+
+### 32.2 A compare joined to its branch
+
+A compare whose very next operation tests it (an if, `&&`, `||`, a loop's condition) leaves its condition in the flags (`fuse!`, `flags!`) instead of
+making 0 or 1 and testing that. On amd64 a float's `==` and `!=` are not joined: they read the parity too.
+
+### 32.3 The two largest causes after that
+
+Samples of ten times longer runs, by the instruction's kind: n-body spent 35% in integer arithmetic (addresses, for the most part), 27% in float
+arithmetic with its NaN tests, 13% in branches and 9% in window tests; matmul 53, 16, 10 and 15. Taken, both without a new analysis:
+
+- **Address arithmetic.** An address that is only read is not copied first; x + 0 is x; a value whose one use is a variable is computed in the
+  variable's register; a constant divisor neither 0 nor -1 has no trap to test for. On amd64 alone, a sum or a product by a constant is one `lea` or
+  one three-operand `imul`, and 2^K multiplies and divides by shifts.
+- **The window tried first.** An address the function made itself from its frame or a static tries that window first, any other the heap's. It is only an
+  order: a wrong guess costs time, never a result.
+
+### 32.4 binary-trees: the windows, not the calls
+
+At depth 10 it ran **1,282,464 steps**, 1,264,491 of them loads in musl's malloc and free. The program keeps three writable slabs in use all the
+time (the data, and two mappings of malloc's), and §25's CR12-P53 has two windows for them: each load took a window from the slab the next load needed.
+A replay of depth 8's 241,032 reassignments gave 3,785 with three windows in turn, 740 with four, 470 with five.
+
+**The cure.** A slab that loses its window gets one of two **spare windows** (the context's words 29 to 34, `cover`). Only the allocator's cold code tests them, so
+an access in line is no longer and `off` behaves as before. The steps at depth 10: **14,365**, 13,383 of them calls of ci's natives. Both checks
+now refuse an access past the context's 35 words, which nothing checked before.
+
+Copies and fills (`host-range!`) do not test the spare windows: they step, and the step gives the slab a window in turn.
+
+### 32.5 A fault found on the way
+
+With the slow path moved, an indirect call whose last candidate did not match fell into whatever came next instead of its step. Every program linked
+with musl then ended at once with status 0 (musl calls `main` with three arguments, whatever its prototype), while the fixture of §30
+passed. The call now branches to its slow path; regs-sample's letter `h` calls so, and failed before the change.
+
+### 32.6 The judge
+
+`native-sample --only regs`: **37 judged, 0 failed**. New letters: `h` (calls through pointers, constant quotients and remainders, every window), `f` (joined
+compares, NaNs on either side), `m` and `u` (mappings; a load after munmap). New rows:
+
+- the mutant `cc`, a joined branch on the wrong condition;
+- `--cold-near` and `--regs-no-fuse`: another image, the same results;
+- `m`'s loads step 15 times, `off`'s 17,960;
+- a spare window kept past its mapping's munmap: caught;
+- on both ISAs, a loop without its poll and an access past the context: refused.
+
+Beyond the fixture, on amd64 with `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J, V), c-sample,
+pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, rv-memparam, native-map (-, u, s), native-entry (-, d), LIST8, llvm-time-matmul,
+llvm-time-sieve, llvm-bits. All their arm64 images pass the check. `off`'s images of regs-sample and native-sample are the base's byte for byte on both ISAs.
+The templates' enumeration (§9, §17.3) refuses its own controls alone (amd64 4, arm64 5) and leaves no site unresolved.
+
+### 32.7 Measured (2026-12-22, amd64, a shared host)
+
+User ms, the best of 7 interleaved runs on the least used pair of cores, load 42 to 46, loading included (about 90). The first four columns are one emitter's
+modes or stages:
+
+| | `off` | `loop`, §30 | and §32.1, §32.2 | and §32.3, §32.4 | gcc -O0 | gcc -O1 |
+|---|---|---|---|---|---|---|
+| n-body | 1,050 | 339 | 297 | 317 | 146 | 48 |
+| fft | 626 | 205 | 171 | 183 (its own series) | 67 | 18 |
+| matmul | 793 | 400 | 325 | 255 | 212 | 43 |
+| sieve | 297 | 182 | 156 | 142 | 67 | 22 |
+| spectral | 334 | 331 | 291 | 200 | 99 | 45 |
+
+- **binary-trees 12**, best of 5, load 25: evaluator 21,561, `off` 15,664, `loop` before the spare windows 15,744, with them **1,114**.
+- §32.3 gives matmul and spectral a fifth to a third; n-body and fft nothing beyond the noise (10 to 20%).
+- **What is left**, loading out: matmul is 0.8 times gcc -O0's time, spectral 1.1, fft 1.4, n-body 1.6, the sieve 0.8. All are 2 to 6 times -O1's.
+- **Code**: with the spare windows' tests an image is about as long as `off`'s (binary-trees 287,151 instructions against 288,045); §30's 4 to 5% fewer
+  are gone, into code that rarely runs.
+- **n-body's rest**: a call of `root` in the inner loop (about 45 instructions, and every held value stored before it and loaded after: P103), and a NaN
+  test after each float operation, which the evaluator's results need. Neither is small.
+
+### 32.8 Decisions (CR12-P107 to CR12-P109; none ruled)
+
+> **CR12-P107. The loops' check.** (a) A backward branch without a poll taken when no cycle is left without one. (b) Cold paths ending in a poll each. (c) Slow
+> paths in line, as before. Recommended and built: (a). It asks what the poll is for, and refuses everything the old rule refused that loops.
+
+> **CR12-P108. Slabs beyond the windows in turn.** (a) Two spare windows, in the cold code. (b) More windows in every access, which P53 (b) turned down for its cost in line. (c) A
+> slab chosen by use. Recommended and built: (a), since cold code has no cost in line. `off` keeps two windows, and with it binary-trees' 15 s.
+
+> **CR12-P109. What next.** (a) Registers across calls (P103 (b) or (c)): n-body's and binary-trees' rest. (b) A window's test once a loop (P106 (b)). Recommended:
+> (a).
+
+**Owed, after the goal**: §30's list, unchanged (`CORE_KERNEL_REGS=loop`), and arm64's runs, which are its host's: here its images are decoded only.

@@ -373,11 +373,14 @@
   [h a b z]
   (let [signed (#{'ci/SDiv 'ci/SRem} h)
         rem? (#{'ci/SRem 'ci/URem} h)
+        ;; a constant divisor neither 0 nor -1, with the allocator: no trap to test for (§32)
+        safe (and (regs?) (:c b) (not (#{0 -1} (:c b))) (or signed (not (zero? (bit-and (long (:c b)) (long (:c z)))))))
         ra (reg! a) rb (reg! b)
         own (fn [[r o]] (if o r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n)))
         x (own ra) y (own rb)
-        slow (slow-label!)]
+        slow (when-not safe (slow-label!))]
     (if signed
+      (when-not safe
       (let [ok (label!) m (alloc!)]
         (cbz! y slow)
         (mov-imm! m (:c z))
@@ -386,7 +389,7 @@
         (ins! (list 'cmn (X y) (imm 1)))
         (bcond! "eq" slow)
         (deflabel! ok)
-        (release! m))
+        (release! m)))
       (let [mask (:c z)]
         (when-not (= -1 mask)
           (let [m (alloc!)]
@@ -394,7 +397,7 @@
             (ins! (list 'and (X x) (X x) (X m)))
             (ins! (list 'and (X y) (X y) (X m)))
             (release! m)))
-        (cbz! y slow)))
+        (when-not safe (cbz! y slow))))
     (let [q (alloc!)]
       (ins! (list (if signed 'sdiv 'udiv) (X q) (X x) (X y)))
       (when rem? (ins! (list 'msub (X q) (X q) (X y) (X x))))
@@ -433,14 +436,12 @@
       (bcond! "hs" slow)
       (deflabel! ok))))
 
-(defn- mem-access!
+(defn- access-window!
   "A load (v nil) or store of width bytes at the address register a: each window's test, the access with the window's delta,
   the read-only window for a load, else the slow exit. A load's result in a; with fr (a float register's form, step 4 of
   queue 686) the load's result, or the stored value, is that register's; else a load's may be in d. With the allocator the
   likeliest window's test alone is in line (windows-first), the others in the cold code."
-  ([width a v] (mem-access! width a v nil a))
-  ([width a v fr] (mem-access! width a v fr a))
-  ([width a v fr d]
+  [width a v fr d]
   (let [done (label!)
         [ld st] (case (long width) 1 ['ldrb 'strb] 2 ['ldrh 'strh] 4 ['ldr 'str] 8 ['ldr 'str])
         vr (fn [r] (or fr (if (= 8 width) (X r) (Wr r))))
@@ -454,6 +455,20 @@
                  (ins! (list ld (vr d) (mem (X a) (X delta))))))
         others! (fn [ws]
                   (doseq [w ws] (let [nxt (label!)] (win! w nxt) (b! done) (deflabel! nxt)))
+                  (when n/*cold*
+                    (doseq [[g lim delta] n/spare-windows]
+                      (let [nxt (label!)]
+                        (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 g)))))
+                        (ins! (list 'sub (X 16) (X a) (X 17)))
+                        (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 lim)))))
+                        (ins! (list 'cmp (X 16) (X 17)))
+                        (bcond! "hs" nxt)
+                        (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 delta)))))
+                        (if v
+                          (ins! (list st (vr v) (mem (X a) (X 17))))
+                          (ins! (list ld (vr d) (mem (X a) (X 17)))))
+                        (b! done)
+                        (deflabel! nxt))))
                   (if v
                     (b! slow)
                     (do (ro-test! a width slow)
@@ -464,7 +479,13 @@
         (win! w other)
         (n/cold! #(do (deflabel! other) (others! ws) (when-not v (b! done)))))
       (others! windows))
-    (deflabel! done))))
+    (deflabel! done)))
+
+(defn- mem-access!
+  "access-window!, a load's result in a when no d is given. (Apart, so that the templates' enumeration follows fr to its callers.)"
+  ([width a v] (access-window! width a v nil a))
+  ([width a v fr] (access-window! width a v fr a))
+  ([width a v fr d] (access-window! width a v fr d)))
 
 (defn- far-chunks!
   "(f OFFSET WIDTH) for each of the n bytes' chunks, the base registers rs (owned) moved every 512 bytes: a pair's offset

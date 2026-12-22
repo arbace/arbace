@@ -5,7 +5,7 @@
 ;; set: every direct branch's target, every RIP-relative lea's, the body's offset, the native entry and every exit's resume an
 ;; instruction start of the sweep; no loop without a poll's jne (dec r13 before it, mov eax, YIELD and ret after it, the
 ;; yield resuming at its target) or an exit to Go: any other backward branch only where no way through the code comes round again
-;; (unpolled: a cold path laid out after the code it goes back to, §31); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
+;; (unpolled: a cold path laid out after the code it goes back to, §32); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
 ;; templates. Pure Go, built on every host (the file's name names no GOARCH): the VM (arm64) checks amd64's images statically
 ;; (tools/flatrun --native-check).
 (in-ns 'go.arbace.coreflat) (go/file "check_x86.go" :imports [
@@ -182,6 +182,14 @@
       (set! from 111))
     (return (or (!= err nil) (!= (aget (.-MI d) 2) "") (and (>= at from) (< at 124))))))
 
+(go/func ctxInX86 "ctxInX86 is whether an instruction's memory at the context (RBX) stays inside its words (§32): the operand is its base, a\nscale, an index (none) and an offset.\n" ^bool [^{:tag (* x86i/Inst)} d]
+  (range [j o (.-MI d)]
+    (when (and (== o "RBX") (< (+ j 4) (len (.-MI d))) (== (aget (.-MI d) (+ j 1)) "1"))
+      (let [(values at err) (strconv/Atoi (aget (.-MI d) (+ j 3)))]
+        (when (or (!= err nil) (!= (aget (.-MI d) (+ j 2)) "") (< at 0) (> (+ at 8) (* 8 ctxWords)))
+          (return false)))))
+  (return true))
+
 (go/func x87Check "x87Check is the x87's discipline (cr12-x87-1222, CR12-P45): the x87 stack is empty and the control word Go's wherever the\ncode leaves (a return, an indirect jump), is entered or goes back (a back edge), so that no path of a template leaves\neither changed. Go's control word is the one fnstcw stored: no other instruction may write its place or the operation's by
 the context's register (a store through another register is not seen here, as no store is). The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* nativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
   (let [ins (.-Insts f)
@@ -307,6 +315,8 @@ the context's register (a store through another register is not seen here, as no
                       (when (not (slotMove (textAt k) false))
                         (return (fmt/Sprintf "poll: instruction %d at %d (%s), between a yield's resume at %d and its back edge's target %d, is no load of a slot" k (.-Off (aget ins k)) (textAt k) to target) st)))))
                 (inc! (.-Polls st)))))
+          (when (not (ctxInX86 d))
+            (return (fmt/Sprintf "context: instruction %d at %d (%s) reaches past the context's %d words" i off (.-Text (aget ins i)) ctxWords) st))
           ;; a RIP-relative lea: the prologue's start, a native call's return address
           (when (and (== (.-Name d) "LEA64r") (>= (len (.-MI d)) 5) (== (aget (.-MI d) 1) "RIP"))
             (let [(values disp err) (strconv/Atoi (aget (.-MI d) 4))]
