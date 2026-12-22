@@ -230,8 +230,9 @@ depends on the runtime and not on the namespaces.
   `ARBACE_PATH_FIRST`).
 
 Owed before the default is `cache` (a build each; not while a clean run holds the host), each in fresh `ARBACE_GATE_EXES` directories: `off`
-against `fresh` at the tip (SA144 for this way); `off` at the tip against the base `a1877324e` (aot/ and j2g/ equal); a
-namespace-only commit (a namespace outside the closure, e.g. `arbace/zip.ae`) reuses the first build and its executable equals
+against `fresh` at the tip (SA144 for this way); `off` at the tip against main before
+the hash line, `852c55ea39` (aot/ equal but for the numbers of temporaries and where a source is cut into parts, DH2's epoch below; no longer
+byte for byte, as it was before DH2); a namespace-only commit (a namespace outside the closure, e.g. `arbace/zip.ae`) reuses the first build and its executable equals
 a cold build's (`cmp`, aot/ and j2g/ `diff -r`); warm against cold after an edit of `jdk/edge.edn`, of a j2g namespace and of a
 Java forms namespace (`arbace/gvec.ae`): the first two must miss, the third reuse and equal the cold build; a damaged entry
 built again; the fixpoint; the audit of the new path's reads (`test/gate/gate-reads-test.bash`).
