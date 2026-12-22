@@ -884,3 +884,12 @@ steps are off. Owed: `bin/pyi runtime vet`, the gate's python steps, python --ru
 c1a2b9182 of clj-run-1222 taken onto main (cherry-pick): in the lines and gofmt layouts the printer refused a (byte-string ...) with a recorded spelling
 (119a2d7ee's rule, WF-6-H1 (c); go/arbace/py/builtins_fcntl.ae's ioctlGuard), which stopped `bin/build-go --line-file` over any program that prints go/arbace/py. It is kept as its value now, as
 queue 881 (618ecb402) did for a plain string; its fixture in print_test's string-spelling threw before. Found by the first build of Clojure from the core.
+
+## 2026-12-22 14:20 UTC: mlir-core2-1222 lands
+
+mlir-core2-1222 (5854e1d38; doc/core/SPEC.md §35.8 to §35.10): MLIR's sparse tensors (twelve storage formats, conversions, the kernels of linalg.generic over them, the semiring operations) and
+scalable vectors on the flat dialect: 1,203 of the corpus's 1,240 runs lower, 37 are refused by name. The non-author review ran 60 of them and its own programs and found two HIGH: a kernel into a dense
+output kept the output's old values where nothing is stored (MLIR fills it with zero unless the payload reads it), and a masked outer product without an accumulator ignored its mask under ArmSME;
+three smaller. All fixed with mutants. Five of the faults were mliri's too, the MLIR crop's own interpreter, shown by its old driver and cured apart (7f6a5a99c): the 118 runs of the corpus those rules reach print the
+same before and after, so no record is expected to move. 1,203 counts programs lowered, not passed: 242 have been run and match their records, 961 nobody has run. The slice's decisions are built as
+recommended, not ruled. Owed at the final head: every lowered run (about 2 to 2.5 hours), the sample whole (57 lines, 20 controls), mliri's eval and AOT checks. Next: the lowered programs as native code (mlir-native-1222).
