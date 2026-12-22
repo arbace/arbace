@@ -4581,7 +4581,11 @@ returned, handed out, named by an asm text; or the object is of a named section,
 not defined in the unit, libc's `environ`, or external in a part of a program), `:named-by-callee` (the function or one it may reach
 names the static object itself: any use against a `&mut`, a write against a `&`; a call of code the unit does not show, a builtin
 not known to be quiet among it, reaches every function whose address is taken, whose attributes let others call it, a destructor's,
-or that holds nested ones).
+or that holds nested ones). **Its absence says nothing of two threads that use two parts of one object**: C defines that with no
+shared access between them, and it breaks Rust's rule for a `&mut T` or a `&mut [T]` of the whole in one thread while the other uses
+another member or element, and for a `&T` or a `&[T]` while the other writes one; what such a Rust program does is not defined. A
+printer to Rust declines (`:decline`) the parameters of a unit whose functions may run in two threads, and a unit that is a part of a
+program may have its threads started elsewhere. Go's shapes ask nothing of it.
 
 **The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; `:analysis-failed` with
 the message, a fault of the analysis inside this function, the others answered all the same (the check requires none); the target's
@@ -4621,7 +4625,8 @@ shared object among them unknown code. An operation not in the table is unknown 
 | `place.arrow` | **every member of the chain**, in the data from 2 on (`p->a->b` is one operation): an array member is gone through inside the structure, a pointer member is a read of the structure there and all after it stands in an unknown object; one that is shared, unknown code |
 | `place.index`, `flat.offset` | both operands, the index by its closed set of forms; the operator's sign |
 | `flat.addr`, `flat.decay`, `flat.deref` | the same place; an array's length from its type |
-| `flat.string`, `place.compound-lit` | an object of its own; each operand `:stored` |
+| `flat.string` | an object of its own, not to be written |
+| `place.compound-lit` | an object of its own at each evaluation, `constexpr` or not; C23's `(static T){..}`, `thread_local` too, is one object at every evaluation, which a recursion gives twice: `:source :static-literal`. `register` gives no address; a literal at file scope is static without the word, and a call meets it only through a pointer read from memory (`:loaded`). Each operand `:stored` |
 | `core.init-list` | each operand `:stored`; its designators are constants |
 | `flat.ptr-diff`, `num.cmp`, `num.not` | `:difference`, `:compared`; against null, a null test |
 | `num.conv`, `num.bit-cast` | followed when the target's type stays, else `:retyped`, `:to-integer`; the type's own expressions are data |
@@ -4630,7 +4635,7 @@ shared object among them unknown code. An operation not in the table is unknown 
 | `core.call` | the callee by the checker's entry; each argument a pass; what the callee may reach |
 | `core.builtin` | by its name: a closed list is quiet, every other unknown code; an argument is `:pass-builtin`; under some no read is certain |
 | `core.call-indirect`, `mach.asm`, `core.form` | unknown code; asm's operands and text, and a form kept as C's, by every name in them: a use of each |
-| `core.va-arg`, `core.hint` | an unknown source; an attribute's or an assumption's names are uses |
+| `core.va-arg`, `core.hint` | an unknown source; va-arg's operand is a use (`:other`), as an attribute's or an assumption's names are |
 | `core.query`, `core.generic` | an operand of constant value is not evaluated; every branch of a generic is taken as evaluated, though C takes one |
 | `core.return` | `:returned`; a void expression returned stands before it as operations |
 | `scf.if`, `scf.elvis`, `scf.comma`, `scf.stmt-expr`, `scf.and`, `scf.or`, `scf.yield` | a pointer yielded is `:joined`, a condition's a null test; nothing in a region is certain to run |
@@ -4657,14 +4662,13 @@ array descend from the calls, another; the causes are the greatest fixpoint, eve
 parameter without a shape, or a caller's. The borrow is a second run over the first's answer. A consumer the flow does not know is
 `:other`, never dropped.
 
-*Limits.* Undefined behaviour is not guarded: an index past an array (an unsigned one past every object's size, `(size_t) -1`, among
-them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function and a
-handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code between the uses
-in the function. Two threads may use two members of one structure with none of these, and C defines it: a `&mut` of the whole
-structure in one of them then breaks Rust's rule for references, though no value changes; `:borrow` does not say so, and a printer
-of threaded programs must not take it to. A program that defines a library function whose name is not in the builder's list (its own
-`qsort`) and whose libc calls it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is
-not judged: a union, a bit-field's structure or a wide type is the raiser's tier to refuse.
+*Limits.* Undefined behaviour is not guarded: an index past an array (an unsigned one past every object's size, `(size_t) -1`,
+among them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function
+and a handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code
+between the uses in the function. Two threads on two parts of one object are no race, and no `:borrow` tells of them (above,
+PP5). A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose libc calls
+it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
+bit-field's structure or a wide type is the raiser's tier to refuse.
 
 *Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
 with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
@@ -4673,7 +4677,9 @@ length parameter; (b) the object the call gives. *Recommended and built: (b)*, a
 call when the function reads through it on entry. *Recommended and built: (a)*, (b) being the slice after the next: it needs the
 heap's exclusivity, which nothing here proves. **PP4, a reference to an element that may be one past the end** (`f(a + n)`): (a)
 forbidden unless the function reads or writes it on entry; (b) allowed, the target's own bounds check stopping where C passes.
-*Recommended and built: (a).*
+*Recommended and built: (a).* **PP5, two threads on two parts of one object.** (a) `:borrow` does not tell, this section says so and
+a printer to Rust declines units that may run in two threads; (b) a `:borrow` for every object that a function of taken address may
+reach, which programs without threads would pay for. *Recommended and built: (a).*
 
 **The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts). cfacts-ptr-params.c, each parameter
 with its answer beside it; cfacts-ptr-rungs.c, the shapes of rungs-by-hand-1222 (eight C programs whose Rust and Go were written by
@@ -4712,7 +4718,9 @@ leaves the result in x, so it is `(o, r) = f(); x = o; x = r`. `:unused`: the ar
 temporary first (`f(&mut x, x + 1)` is E0503; C leaves the order open, c2r's is ci's). Two members of one structure are two borrows
 of two places. The caller's own `&mut` is passed on as a reborrow, so that it lives after the call. An object of static storage is
 `unsafe { &mut *addr_of_mut!(X) }` or `&*addr_of!(X)`, the absence of `:named-by-callee`, `:address-kept` and `:two-names` together
-being the promise that the callee reaches it by no other way while it runs. An object C declares without a value is given a zero
+being the promise that the callee reaches it by no other way while it runs. They promise nothing of another thread that uses another
+part of the object meanwhile (`:borrow`, above): no reference of any shape, `&T` and the slices too, is printed in a unit whose
+functions may run in two threads. An object C declares without a value is given a zero
 first (E0381), or is `:out`'s result. A parameter whose `:borrow` is `:two-names` alone may be `&Cell<T>`, as the hand-written swap
 is: a rung of its own, not of this slice.
 
