@@ -465,7 +465,7 @@ Rejected, with the reasons:
 
 ### 10.3 The operations (test/core/flat.edn)
 
-60 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+65 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
 `:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
 level, test/core/inventory/c.edn) exactly:
 
@@ -476,6 +476,7 @@ level, test/core/inventory/c.edn) exactly:
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
 | place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
+| place, unknown: C's atomic accesses (BACKEND-PILOT.md §31) | `flat.atomic-load` (ald), `flat.atomic-store` (ast), `flat.atomic-rmw` (armw), `flat.atomic-cas` (acas), `flat.fence` (fence), each with its `:order`; nothing moves across one, whatever its order |
 | place, unknown | `core.call` and `core.call-indirect` (call fcall wcall ecall, the arguments ai af aw am apack), `dc.capture` (sj: setjmp's capture) and `dc.prompt` (sjbody) |
 
 **The control operations are places with unknown effects** (the review of 2026-12-15): a label, a jump, a return and a trap stand
@@ -1381,7 +1382,8 @@ rsi's `--front own`); cstruct's peak on units of megabytes.
   second raise by hand).
 - **668-direct-2:** no pending check after calls (no unwinding in its scope); the main wrapper's and the constructors'
   wrappers' kept.
-- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls).
+- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls); since
+  c-atomics-1222 the flat dialect's atomic operations, with `fence` and the atomic loads and stores (BACKEND-PILOT.md §31).
 - **668-direct-4:** a linked program past `DIRECT_MAX_NODES` is `:heavy`, counted with its bar checked, not judged.
 - **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice (taken by queue 800: §13.9).
 - **668-ctl-1:** an add emitted as sub is a sample row proved held by every static judge, not a refused control.
@@ -21881,7 +21883,7 @@ entry or its frame (`MCEntry`, `MCCont`), so one missing is a wrong answer and n
 (`definitions`), joined to a fixpoint (`all-refs`), a top-level function counted by its own global. The first rule followed the
 functions' names only: a closure without free values is a variable `F<n>` made once, its code named by that variable's definition and by
 no function's, and the review of 2026-12-22 found its globals missing in both cases. `check-refs` then reads the finished
-declarations, without `all-refs`' sets: from each entry's code through whatever is named, as far as the next function that has an entry,
+declarations, without `all-refs`' sets nor the globals it was given (they are the `.Global` definitions of the text): from each entry's code through whatever is named, as far as the next function that has an entry,
 whose references must be among this one's. A global not given is refused with its name and the way to it, and so is a package variable of
 no known definition, so another kind of variable cannot be missed in silence.
 
@@ -21906,14 +21908,18 @@ bound by a case was refused, "no value for", until the review found it).
 **Registration.** Each compiled closure is registered with hsi's AOT registry (MC-31) at the shape hsi's generator prints for it. A
 module's package sets its variables up (globals, constructors, literals, primops' nodes) when the first of its closures is entered.
 
-**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half a line for each compiled one
-installed (`MC_INSTALLED`). A run whose counts differ is judged `refused fallback`, whatever it printed.
+**No silent fallback.** hsi writes the closures a run enters (`HSI_AOT_MODULES`), the runtime half the name of each compiled one
+installed (`MC_INSTALLED`). A run whose two lists differ is judged `refused fallback` with their number and the first name, whatever it
+printed. Two of a program's modules whose names differ in a sign only (`A.B`, `A_B`) are refused before the build (`haskell_names`): hsi's
+generator, which gives the closures' shapes, writes both to one package (`aotIdent`), and the first one's closures ran on the interpreter.
+Counted as compiled and yet run by neither: the few `BigNat` functions, over which hsi puts its Go natives after any compiled code
+(`bigNatInstall`), as it does over its own AOT's.
 
 **The refusals** (`test/core/kernel/managed-refused.edn`, `:haskell`): six units, one a message. An operation that names its
 primop must be the operation `arbace.kernel.haskell` makes of that name, attribute for attribute (`takes`).
 
 **The controls**: `bin/core-kernel managed-compile haskell sample`: the refusals; three programs of the corpora against their records, and
-`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed` and `haskell_globals` against hsi's interpreter; then a fault in the
+`haskell_run_joins` (groups of two and three recursive join points), `haskell_managed`, `haskell_globals` and `haskell_steps` against hsi's interpreter; then a fault in the
 compiler, in the program's own modules, each to be found:
 
 | mutant | the fault | found by |
@@ -21926,6 +21932,13 @@ compiler, in the program's own modules, each to be found:
 | `name-refs` | the collector's references by the functions' names alone | `haskell_globals`: refused by `check-refs`, at the build |
 | `lose-refs` | the same, unchecked | `haskell_globals`: the thread "blocked indefinitely", the `IORef` 0 |
 | `lose-const` | a case's constant scrutinee no longer one | `haskell_managed`: refused, "no value for" |
+| `lose-global` | one global unknown to the fixpoint | `haskell_globals`: refused by `check-refs` |
+| `no-turn` | a loop never gives its turn back | `haskell_steps`: a thread in a loop is never killed (the time limit) |
+| `no-depth` | no test before a direct call | `haskell_steps`: two functions that call each other end Go's stack |
+| `update-few` | no update of a thunk of two or more free variables | `haskell_steps`: `trace` three times |
+
+`haskell_steps` came of the review, whose last three faults no control had seen: a thunk of two free variables used three times, and two
+threads killed by `killThread`, one in a function that calls itself and one in a pair, neither of which allocates or leaves the module.
 
 `haskell_globals` is the review's two programs: a global `MVar` that only a closed closure puts, across a `performGC`, and a global `IORef`
 that only a closed closure reads, across enough yields for a collection of the constant applicative forms. The fixtures run with that
@@ -22356,7 +22369,7 @@ refused.
   interpreter folds), evaluated, with the value it gives; an operation it leaves is not in the count.
 - **Twelve rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
   `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `direct-only`, `closed-region`, `shared-slots`,
-  `param-order`.
+  `param-order`. `atomic-weak` (c-atomics-1222), an atomic access taken for a load and a fence for nothing, by atomic-sample.c.
 
 - **Three programs with their library** (musl), `flat --passes all --corpus compcert --only` fannkuch, lists and nbody: each equal
   to ci's run of the program as raised and to gcc's record, their 26,327, 26,087 and 31,092 operations 18,958, 18,749 and 21,406.
