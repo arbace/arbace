@@ -26751,8 +26751,9 @@ code. The edits: a nop before the first instruction of each section came back as
 bit 15 fixed in the W records) was refused; it is two of the pinned words now. A grep of LLVM 23.1.5's AArch64 .td files for the
 bits a record fixes in an operand (`let OPERAND{BITS} = ...`) finds four: `scale{5} = 1` (the 12 W fixed point records, that cure),
 `CRm{1-0} = 0b11` (DSBnXS: its operand is the barrier's encoding, 3, 7, 11 or 15, and was 0, 4, 8, 12; cured the same way, a pinned
-word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. The classes' word of the W fixed
-point records was an LDAXPW one while they decoded to nothing; it is FCVTZSSWDri's now.
+word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. **The W fixed point records were
+never judged before 72c72d9206**: their class's word was an LDAXPW one while they decoded to nothing, so the classes' check passed without
+them; it is FCVTZSSWDri's now.
 
 ### 42.3 Decisions, built as recommended, not ruled
 
