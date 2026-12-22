@@ -572,7 +572,7 @@
               :else
               (or
                 ;; a call of a primitive fn returning p: its unboxed value (F6)
-                (prim-call ctx e p #(unbox-arg ctx % p))
+                (prim-call ctx e p (if (:unchecked-math ctx) :unbox-unchecked :unbox))
                 (let [f (emit ctx e)
                     jc (:class n)]
                 ;; (a qualified method tagged with the interface is a fn too, its thunk: REAP3)
@@ -774,6 +774,12 @@
   (binding [*ns* (.-ns v)]
     (some-> (site-fn-methods v nargs) psig)))
 
+(defn site-facts
+  "What a linked call of var v with nargs arguments reads of the fn v's last def defines: [psig mask], its primitive signature
+  (site-psig) and, without one, its worker's mask (site-spec), each or nil."
+  [v nargs]
+  (let [sig (site-psig v nargs)] [sig (when-not sig (site-spec v nargs))]))
+
 (defn- prim-arg
   "Argument e of a call of an unboxed entry, for its parameter of class p: {:binds (the
   temporary of its value, evaluated once, in order), :gen (its boxed value, as the generic call
@@ -838,8 +844,8 @@
   "A call of var fexpr (its node fnode) with args (at most 20), linked when its root's code is
   known (link-key): a marker (c2j/link {...}) holding the emitted root, arguments and
   temporaries, which link-form resolves into the guarded direct call or the generic one. With
-  out, the class a consumer converts the call's value to (long, double: the code's primitive
-  return), and conv, the consumer's conversion of the generic call's value."
+  out, whether a consumer converts the call's value to the code's primitive return, and conv, that
+  conversion of the generic call's value, as data (consumer-conv)."
   ([ctx fnode args key] (emit-link-site ctx fnode args key nil nil))
   ([ctx fnode args key out conv]
    (let [root (deep (var-value ctx (:var fnode)))
@@ -853,23 +859,34 @@
          as (if pargs (mapv :gen pargs) (mapv #(deep (emit ctx %)) args))
          site {:id (count @*link*)
                :key key
+               :var (:var fnode)
                :caller (top-name (:name @(:cls ctx)))
                :root root
                :args as
                :syms syms}
          site (cond
                 sig (assoc site :psig sig :out out :conv conv
-                           :binds (vec (mapcat :binds pargs)) :pri (mapv :pri pargs)
-                           :parts [(vec (mapcat :binds pargs)) (mapv :pri pargs)])
-                mask (let [guards (keep :guard pargs)
-                           spass (vec (mapcat :pass pargs))]
+                           :binds (vec (mapcat :binds pargs)) :pri (mapv :pri pargs))
+                mask (let [guards (keep :guard pargs)]
                        (assoc site :smask mask
-                              :binds (vec (mapcat :binds pargs)) :spass spass
-                              :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))
-                              :parts [(vec (mapcat :binds pargs)) spass (vec guards)]))
+                              :binds (vec (mapcat :binds pargs)) :spass (vec (mapcat :pass pargs))
+                              :guard (when (seq guards) (if (next guards) (cons 'and guards) (first guards)))))
                 :else site)]
      (swap! *link* conj site)
      (list 'c2j/link site))))
+
+(declare number-value)
+
+(defn- consumer-conv
+  "The conversion conv (emit-link-site) of a consumer's class c, a fn of the boxed value's form:
+  :number, a method's return (number-value); :unbox and :unbox-unchecked, an argument's (unbox-arg,
+  as *unchecked-math* was); nil, none. Data, as a site of the core's emitter gives it."
+  [conv c]
+  (case conv
+    :number #(number-value % c)
+    :unbox #(unbox-arg nil % c)
+    :unbox-unchecked #(unbox-arg {:unchecked-math true} % c)
+    identity))
 
 (defn link-form
   "The code of link marker m (emit-link-site): with cname, the code class of the fn the site
@@ -893,7 +910,7 @@
   ([m cname variadic prims specs]
    (let [{:keys [root args syms psig smask out conv binds pri spass guard]} (second m)
          {:keys [r w f as]} syms
-         conv (or conv identity)]
+         conv (consumer-conv conv (:ret psig))]
      (cond
        (and (or psig smask) (nil? cname))
        (list 'let (vec (concat [(tagged f 'arbace.lang.IFn) (list 'cast 'arbace.lang.IFn root)] binds))
@@ -947,15 +964,15 @@
       (link-key (:var fnode)))))
 
 (defn- prim-call
-  "The code of e, an invoke whose value a consumer converts to primitive class p by conv (a fn
-  of the boxed value's form), when it is a call of a primitive fn's arity returning p (F6):
+  "The code of e, an invoke whose value a consumer converts to primitive class p by conv
+  (consumer-conv), when it is a call of a primitive fn's arity returning p (F6):
   its direct call's value left unboxed; else nil."
   [ctx e ^Class p conv]
   (let [n (node e)]
     (when (and (= "invoke" (:op n)) (#{Long/TYPE Double/TYPE} p))
       (when-let [key (site-key n)]
         (when (= p (:ret (site-psig (:var (node (:fexpr n))) (count (:args n)))))
-          (line-meta (emit-link-site ctx (node (:fexpr n)) (:args n) key p conv) n))))))
+          (line-meta (emit-link-site ctx (node (:fexpr n)) (:args n) key true conv) n))))))
 
 (defn- invoke-linked
   "The invoke node kind's refinements of the emitted code (its emit-first): a protocol fn's
@@ -1257,6 +1274,28 @@
     "unchecked_multiply" "inc" "incP" "dec" "decP" "unchecked_inc" "unchecked_dec" "quotient"
     "remainder"})
 
+(defn- spec-op
+  "The call of Numbers' operation m, its operands' kinds sig, as an argument of a worker's call (spec-intrinsic): specs, the
+  calling worker's longs its Object operands are ({:l :b}, else nil), longs a delay of its other operands' forms as longs, by
+  place. nil when an Object operand is no such long."
+  [ctx ^java.lang.reflect.Method m sig specs longs t]
+  (when (and (contains? long-valued-ops (.getName m)) (not (.isPrimitive (.getReturnType m)))
+             (every? identity (map (fn [s sp] (or (= s :j) sp)) sig specs)))
+    (let [ps (vec (.getParameterTypes m))
+          op (.getName m)
+          tl (symbol (str t "_l"))
+          xs (mapv (fn [k] (gsym ctx (str "n" k "-"))) (range (count ps)))
+          xbinds (vec (mapcat (fn [x sp a] [(tagged x Long/TYPE) (if sp (:l sp) a)]) xs specs @longs))
+          boxes (mapv (fn [x sp] (if sp (list 'if (list 'nil? (:b sp)) (list 'set! (:b sp) (long-box* (:l sp))) (:b sp)) x)) xs specs)
+          slow (list 'do (list 'set! t (list* (with-meta (symbol "arbace.lang.Numbers" op) (param-tags ps)) boxes)) 0)
+          fast (binding [*lbox* identity]
+                 (if (= 1 (count ps)) (long-op1 op (xs 0) slow) (long-op2 op (xs 0) (xs 1) slow (gsym ctx "nr-"))))]
+      {:binds [(vary-meta (tagged t Object) assoc :mutable true) nil
+               (tagged tl Long/TYPE) (list 'let xbinds fast)]
+       :gen (list 'if (list 'nil? t) (long-box* tl) t)
+       :guard (list 'or (list 'nil? t) (list 'instance? 'java.lang.Long t))
+       :pass [(list 'if (list 'nil? t) tl (list '.longValue (list 'cast 'java.lang.Long t))) t]})))
+
 (defn- spec-intrinsic
   "Argument e of a worker's call for a parameter it takes as a long (F6, spec-arg), when e is an
   operation of Numbers with fast paths whose Object operands are all the calling worker's long
@@ -1266,29 +1305,14 @@
   result, or nil."
   [ctx e t]
   (let [n (node e)
-        ^java.lang.reflect.Method m (:method n)
+        m (:method n)
         sig (when (and (= "static-method" (:op n)) m) (intrinsic-probe m))]
-    (when (and sig (contains? long-valued-ops (.getName m)) (not (.isPrimitive (.getReturnType m))))
-      (let [args (:args n)
-            specs (mapv (fn [s a] (when (= s :o) (let [an (node a)] (when (= "local" (:op an)) (spec-local ctx (:b an))))))
-                        sig args)]
-        (when (every? identity (map (fn [s sp] (or (= s :j) sp)) sig specs))
-          (let [ps (vec (.getParameterTypes m))
-                op (.getName m)
-                tl (symbol (str t "_l"))
-                xs (mapv (fn [k] (gsym ctx (str "n" k "-"))) (range (count ps)))
-                xbinds (vec (mapcat (fn [x s sp a] [(tagged x Long/TYPE) (if sp (:l sp) (first (typed-args ctx [Long/TYPE] [a])))])
-                                    xs sig specs args))
-                boxes (mapv (fn [x s sp] (if sp (list 'if (list 'nil? (:b sp)) (list 'set! (:b sp) (long-box* (:l sp))) (:b sp)) x))
-                            xs sig specs)
-                slow (list 'do (list 'set! t (list* (with-meta (symbol "arbace.lang.Numbers" op) (param-tags ps)) boxes)) 0)
-                fast (binding [*lbox* identity]
-                       (if (= 1 (count ps)) (long-op1 op (xs 0) slow) (long-op2 op (xs 0) (xs 1) slow (gsym ctx "nr-"))))]
-            {:binds [(vary-meta (tagged t Object) assoc :mutable true) nil
-                     (tagged tl Long/TYPE) (list 'let xbinds fast)]
-             :gen (list 'if (list 'nil? t) (long-box* tl) t)
-             :guard (list 'or (list 'nil? t) (list 'instance? 'java.lang.Long t))
-             :pass [(list 'if (list 'nil? t) tl (list '.longValue (list 'cast 'java.lang.Long t))) t]}))))))
+    (when sig
+      (spec-op ctx m sig
+               (mapv (fn [s a] (when (= s :o) (let [an (node a)] (when (= "local" (:op an)) (spec-local ctx (:b an))))))
+                     sig (:args n))
+               (delay (mapv (fn [s a] (when (= s :j) (first (typed-args ctx [Long/TYPE] [a])))) sig (:args n)))
+               t))))
 
 (defn- direct-static?
   "Does the emitted code call the method of static-method node n directly (the static-call
@@ -1886,7 +1910,7 @@
       (let [num (fn [f] (with-line-of (list (symbol (str "." (.getName ret) "Value")) (list 'cast 'java.lang.Number f)) f))]
        (or
         ;; a call of a primitive fn returning ret: its unboxed value (F6)
-        (and (#{Long/TYPE Double/TYPE} ret) (prim-call ctx body ret num))
+        (and (#{Long/TYPE Double/TYPE} ret) (prim-call ctx body ret :number))
         (let [f (emit ctx body)
               ;; nil as an Object: unboxed, a nil literal cast to Number would lose its type
               ;; in Go (nil.LongValue__J); the JVM's unboxing of nil throws, as this does
@@ -2232,11 +2256,29 @@
 ;; ---------------------------------------------------------------------------------------
 ;; a source's units
 
+(def ^:dynamic *unit-code*
+  "nil, or where the code of some sources' units comes from (the core's: arbace.kernel.cljemit/unit-code, which
+  arbace.c2j.main's compile-all binds by its switch; doc/core/SPEC.md §33.9):
+  {:takes? (a fn of a source's path) :code (a fn of [ctx x k line], x the analyzed form unit k is, its fn's body when of
+  kind 1)}, its answer [CODE], the classes, constants and sites put in ctx's as emit puts them, or nil: c2j's own."
+  nil)
+
+(defn core-source?
+  "Does the code of source src's units come from *unit-code*?"
+  [src]
+  (boolean (when *unit-code* ((:takes? *unit-code*) src))))
+
+(defn- unit-record "A unit's class record as its source keeps it: its lines are the source's." [_ rec] rec)
+
+(defn meta-line "The node of def node n's :line whose constant is kept relative to the unit: none, lines are the source's." [_n] nil)
+
+(defn shift-lines "Emitted form f in the lines a unit's method keeps: the source's, d not used." [f _d] f)
+
 (defn- unit-method
   "The static method unitK of a source's loader class: unit u's events made again, then its
-  code."
+  code (c2j's, or *unit-code*'s)."
   [ctx k [kind line column _ _ expr events]]
-  (let [ctx (assoc ctx :unit-proxies (atom #{}))
+  (let [ctx (assoc ctx :unit-proxies (atom #{}) :temps (atom 0))
         ns-events (keep identity (for [ev events
                         :let [ev (vec ev)]]
                     (case (first ev)
@@ -2262,12 +2304,16 @@
                                                 (list 'new 'java.lang.Object/1 (mapv #(constant ctx %) (seq (nth ev 3)))))))
                       (fail (str "an event of kind " (first ev))))))
         n (node expr)
-        code (if (= kind 1)
+        m (when (= kind 1) (node (first (:methods n))))
+        _ (when (and m (seq (:closes n))) (fail "a top-level fn closing over locals"))
+        other (when (core-source? (:src ctx))
+                (dorun ns-events)
+                ((:code *unit-code*) (assoc ctx :in-fn (some? m)) (if m (:body m) expr) k line))
+        code (cond
+               other (first other)
                ;; (fn* [] form): its one method's body, inline
-               (let [m (node (first (:methods n)))
-                     ctx' (assoc ctx :objx n :once false :closed nil)]
-                 (when (seq (:closes n)) (fail "a top-level fn closing over locals"))
-                 (emit ctx' (:body m)))
+               m (emit (assoc ctx :objx n :once false :closed nil) (:body m))
+               :else
                (if (= "def" (:op n))
                  (emit-def ctx n true)
                  (emit ctx expr)))
@@ -2344,7 +2390,7 @@
         ;; the source's file name, its classes' source file in stack traces (:c2j/source)
         file (subs src (inc (.lastIndexOf ^String src "/")))
         ctx {:classes classes :runtime-classes runtime-classes :fn-names fn-names :pools pools
-             :source file}
+             :source file :src src}
         ;; the methods of the units ks, their constants in pool cls, in order
         unit-methods (fn [cls ks]
                        (mapv (fn [k]
