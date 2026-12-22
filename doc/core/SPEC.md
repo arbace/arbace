@@ -22775,6 +22775,9 @@ tests (§33.6); arbace.pprint's census after the next seed; the two operations i
 `arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
 the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
 
+- **Lines** are relative as c2j's: the emitter's class records go through `unit-record`, its code is shifted with the method, a
+  constant's entry by its kind. Two constants of a def keep a kind of their own: its metadata map (`:def`: the metadata operand of a
+  `unit.global-set`) and the line of one made by code (`:line`: marked `:clojure.line`, a fact).
 - **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
   gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
   (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
@@ -22797,21 +22800,22 @@ the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where
 - **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
   which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
   no edge of the graph, and two packages could import each other (the review's F1).
-- **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
-  every line the source's, and a unit is emitted at each run.
+- **The units' store** (DH2) is not used while the switch is on, and says so: its key does not name the emitter yet (clj-build-1222
+  adds it). A unit from the core is emitted at each run.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
   print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
   whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
   leave; the `ns` form that opens arbace/core.ae.
 
 The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
-the conversion of each site. Three controls more here (`line-as-number`, a def's line kept relative, comes with the store):
+the conversion of each site, the kinds of a def's constants and the base of every constant and class. Four controls more:
 
 | control | the unit made wrong | found as |
 |---|---|---|
 | `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
 | `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
 | `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
+| `line-as-number` | the line of metadata made by code a plain number | `static ...RT/map: const \| const` |
 
 `operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
 
