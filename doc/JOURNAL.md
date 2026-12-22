@@ -903,3 +903,12 @@ a global IORef silently back at its first value) and one MEDIUM (a literal share
 fixpoint over every definition, and a separate check refuses the build when an entry's code reaches a global it does not list. MC-30 to MC-35 are built as recommended, not ruled. Three
 mutants of the reviewer's that the author's rows miss get their fixtures in a follow-up (mc-haskell-c-1222). Owed at the final head: the 50-program judge (the emitted text changed with the fixes), the testsuite and the
 corpora, go-build, j2g-edge, arm64. The shared walk changed: three Scheme units' and OCaml's emitted text is byte for byte as before; Python's was not compared (owed: `managed-compile python sample`).
+
+## 2026-12-22 14:37 UTC: cr4b-complex-1222 and cr4b-last-1222 land
+
+cr4b-last-1222 (4eff99649, with cr4b-complex-1222; doc/core/SPEC.md §14.14 and after): C to Go printed from the core (CR4b) refuses almost nothing more. Complex arithmetic as gcc's; GNU nested functions, their
+addresses, a goto out of one, variadic ones; structures of a variable size; variable-length arrays in statement expressions; labels in blocks. Of the nine fixtures' 159 functions 157 are plain Go, 2 left to the
+machine by name. The non-author review found one HIGH, on main too: a value that is a constant but carries statements (`(f(), 1)`) lost them; cured once, at the single exit of every operation; c2r had the same for long double,
+complex and string constants, cured too. In 2,586 corpus files the shape stands in 7 programs and was wrong in one (string-opt-5). Three MEDIUM and the LOW ones fixed, but for three forms ci refuses. The runs equal ci's, and gcc
+15.2.0's where recorded; three older fixtures were run again at the tip, rc 0. The C reader takes `__imag__ (C)(e)` now, so musl's forms are read and published again. The slices' decisions (CR4b-Q30 to Q38) are built as
+recommended, not ruled. Owed at the final head: cgo-sample and c2r-sample whole with their controls, cgo over the corpora, bin/repr-c's parse, print and round trips.
