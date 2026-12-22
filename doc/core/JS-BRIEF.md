@@ -387,12 +387,12 @@ The costs are in working days, as PLAN.md's CR11 is "L each".
 | **J-S2**, the evaluator | the twin as `go/arbace/corejs` with `bin/core-kernel js-run`; the index made by the step; per-(source, goal, strictness) lowering of the essential runs and test262's harness in both modes; the controls as a gate fragment; module bodies and `import()` through jsi's cases (J11) | 3 | 1,027 verdicts equal, `interp-static 0` on the own cases, controls differ (done in the pilot but for modules) |
 | **J-S3**, test262 whole | the round trip and the run over test262's 57,601 files and the eval record's 92,614 rows, on the main host, nightly | 1 + machine time | every row equal to jsi's, each refused unit in a recorded class |
 | **J-S4**, page and Bun | the page's programs and Bun's tests on the twin: the host's APIs (WebIDL bindings, Bun's layer) as leaves, the event loop at the host (J7) | 3-5 | the essential page and Bun rows equal |
-| later (CR12) | the core's own evaluator taking families from jsi's leaves, `obj.send`'s property protocol first | XL | not costed here |
+| later (no row in PLAN §5) | the core's own evaluator taking families from jsi's leaves, `obj.send`'s property protocol first | XL | not costed here |
 
 ## 10. Risks
 
 - **The leaves are jsi's cases**, so what they compute is equal by construction. The evidence that the core decides is the
-  control and dataflow that the evaluator owns, plus the controls, as in CR11-P15 (a). A later evaluator of its own (CR12) is
+  control and dataflow that the evaluator owns, plus the controls, as in CR11-P15 (a). A later evaluator of its own (no row in PLAN §5) is
   where the object model's fit is truly tested.
 - **The census's new families** are 9.3 % of the operations. Most of them (`place.lookup`, 46 % of the new) live in sloppy and
   Annex B code. If `place/lookup` is not adopted, every sloppy test with `with` or a direct eval stays refused.
@@ -418,7 +418,7 @@ The user ruled every decision (a) on 2026-12-18; what was built already carried 
 
 **DECISION CR11-J1: JavaScript in CR11.**
 - (a) **The sixth crop of CR11, now: slices J-S1 and J-S2 as the five crops had, jsi its oracle.**
-- (b) After CR12's own evaluator, so that JS lands once on an evaluator of the core's own.
+- (b) After the core's own evaluator (no row in PLAN §5), so that JS lands once on an evaluator of the core's own.
 - (c) Not on the core: JS stays on jsi alone.
 - *Recommended: (a).* The pilot shows the fit costs little: 90.7 % of the operations are defined today, and slice 1's round
   trip is already whole on the essential corpus.
@@ -461,7 +461,7 @@ The user ruled every decision (a) on 2026-12-18; what was built already carried 
 
 **DECISION CR11-J6: generators and async.**
 - (a) **`dc.capture :shots :one` (tag `"js-gen"` or `"js-async"`), its suspension jsi's coroutine at slice 2 (a leaf), the
-  core evaluator's one-shot route (§19.8) only when CR12 replaces the leaves.**
+  core evaluator's one-shot route (§19.8) only when the core's own evaluator (no row in PLAN §5) replaces the leaves.**
 - (b) At slice 2, the core's own `dc.prompt`/`dc.capture`/`dc.resume` on iter.Pull, with jsi's generator objects driving
   them: two coroutine owners for one body.
 - (c) A state-machine lowering of generator bodies into `scf` (as regenerator does): no control dialect, a much larger
