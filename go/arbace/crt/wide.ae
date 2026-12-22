@@ -960,37 +960,59 @@
 ;; The hardware formats' signaling NaNs and invalid operations (queue 522): float and double arithmetic stays Go's; only a
 ;; NaN result is looked at (an invalid operation of non-NaN operands, or a signaling operand: FE_INVALID), and float's
 ;; conversions keep a signaling NaN signaling (Go's conversions quiet it), so that -fsignaling-nans' tests see FE_INVALID.
+;; A NaN result's bits are SSE's, whatever the host's (queue 672: arm64's default NaN is positive, and its FADD prefers a
+;; signaling operand), by Intel's SDM vol. 1, §4.8.3.5 and Table 4-7, the SSE/AVX column: one source a NaN, the result is
+;; that NaN, quieted (a signaling one's quiet bit set, its sign and payload kept); both NaNs (two QNaNs, two SNaNs, an SNaN
+;; and a QNaN in either order), the first source operand, quieted; neither a NaN (an invalid operation: 0/0, inf-inf,
+;; 0*inf, sqrt of a negative), the default QNaN, the "real indefinite": sign set, quiet, payload zero (fff8000000000000;
+;; float's ffc00000 when narrowed). The first source is x of x op y: gcc -O0 computes it as movsd x, %xmm0; OPsd y, %xmm0
+;; (the destination, x, is the first source), and ci's FBin evaluates a then b into x and y. Float arithmetic, done in
+;; double and narrowed (FRound32), gives ADDSS's bits: a float NaN widens with its payload at the top (F32ToF64) and
+;; narrows back with it (F64ToF32), the default NaN to ffc00000. On amd64 the same bits as before for every case the
+;; hardware decides alone (one NaN, or none: SSE's own rule), and SSE's first-operand rule for two NaNs, which Go's
+;; ADDSD/MULSD gave only when its register allocation kept x as the destination; nothing changes off the NaN branch.
 
 (go/func snan64 "snan64 reports whether x is a signaling NaN.\n" ^bool [^float64 x]
   (let [b (math/Float64bits x)]
     (and (== (bit-and b 0x7ff0000000000000) 0x7ff0000000000000) (== (bit-and b 0x0008000000000000) 0) (!= (bit-and b 0x000fffffffffffff) 0))))
 
-(go/func fnan "fnan raises FE_INVALID for the NaN result r of operands x and y when it is an invalid operation or an operand is\nsignaling.\n" [^float64 x ^float64 y]
+(go/func fnan "fnan is the NaN result of operands x and y as SSE makes it (Table 4-7: x's NaN quieted, else y's, else the\ndefault NaN), FE_INVALID raised when it is an invalid operation or an operand is signaling.\n" ^float64 [^float64 x ^float64 y]
   (when (or (and (== x x) (== y y)) (snan64 x) (snan64 y))
-    (set! FFlags bit-or 1)))
+    (set! FFlags bit-or 1))
+  (when (!= x x)
+    (return (math/Float64frombits (bit-or (math/Float64bits x) 0x0008000000000000))))
+  (when (!= y y)
+    (return (math/Float64frombits (bit-or (math/Float64bits y) 0x0008000000000000))))
+  (math/Float64frombits 0xfff8000000000000))
 
-(go/func FAdd "FAdd is x+y (a NaN result looked at).\n" ^float64 [^float64 x ^float64 y]
+(go/func FAdd "FAdd is x+y (a NaN result SSE's, fnan).\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (+ x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FSub "FSub is x-y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (- x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FMul "FMul is x*y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (* x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FDiv "FDiv is x/y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (/ x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
+    r))
+
+(go/func FSqrt "FSqrt is sqrt(x) as SSE2's sqrtsd (one source: Table 4-7's single-operand rows, fnan of x and x): a NaN x\nquieted, a negative x the default NaN with FE_INVALID.\n" ^float64 [^float64 x]
+  (let [r (math/Sqrt x)]
+    (when (!= r r)
+      (return (fnan x x)))
     r))
 
 (go/func F32ToF64 "F32ToF64 is f as a double, a signaling NaN kept signaling.\n" ^float64 [^float32 f]
