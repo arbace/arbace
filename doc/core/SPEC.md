@@ -11527,8 +11527,16 @@ Each module has owned operations in unreachable code. The controls gain four (f3
 memory.copy's operands swapped; table.copy's source changed) and a decoy (a memory.fill given two operands: the unit must
 be refused).
 
-**Measured (2026-12-22, this host):** `bin/core-kernel wasm-run-sample`: see the report of branch core-wasm-floats-1222 for
-the counts. The rows, controls and the speed script's float sum are recorded there; the whole testsuite is the main host's.
+**Measured (2026-12-22, this host, 08:10 UTC):** `bin/core-kernel wasm-run-sample`: the table's 568 rows; 6 modules lowered
+and loaded, their leaves only SIMD's, GC's, `throw`, `ref.is_null` and the two drops; 253 assertions (testsuite 227, msg
+26) equal to wai's run, 259 rows; 19 controls (the 14 before and the 5 above), 0 failed; the speed script 0.81 s against
+wai's 0.66 s (1.23x; slice 2's 1.20x). The base's evaluator over the same sample passes every row but has no census (6
+modules without it: the check fails first). Code mutants, each caught by the sample: the canonical NaN changed, an
+operand's NaN not quieted, min's -0 rule, nearest rounding away, the sticky bit dropped, demote's NaN, a saturating bound,
+memory.copy as a forward loop, an f32 comparison on bits; the floats routed to leaves (refused `own`, or with the refusal
+off, found by the census); the arity refusal off (the decoy's unit then crashes the driver). tools/fmacheck over the
+printed package: every product converted, its control (one unconverted) found; no fused instruction in arbace/corewasm.
+The whole testsuite is the main host's.
 
 **The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn:
 an `own` refusal there is a float, bulk-memory or table instruction the evaluator does not take, to be fixed, not recorded);
