@@ -94,6 +94,8 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **Undeclared reads are recorded findings** (the user, 2026-12-21; `GATE_AUDIT_FINDINGS=1`): reported and recorded, their passes
   kept out of the store, the declarations corrected after.
 - **Program changes are asked first** (decision 90); declaration-only corrections may be merged without asking, each reported.
+- **Pushing main** to GitHub's origin (a fast-forward of finished, checked work) needs no asking (the user, 2026-12-22); tags,
+  releases, deletions on GitHub and force pushes are still asked first.
 - **No redundant or unnecessary tests** (the user, many times): before a run, ask what it proves that a planned run does not;
   owed checks run once at the merged head.
 - **Runs by hand** go through a cgroup with a memory and a process limit (since 2026-12-14, after a sample started itself without end).

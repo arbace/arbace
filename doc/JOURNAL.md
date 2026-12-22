@@ -69,3 +69,9 @@ on the host Mac when they choose.
 - **82** (J-S4-D10, 866, doc/core/SPEC.md §29.17): the 42 test262 tests with no unit on the core accepted as "refused, no unit" only
   when the test expects that SyntaxError, as built (ff9ffc288); not (b), counting them equal, or (c), a cause row each.
 - **83** (J-S4-D11): the Wasm shim's js/hello on the core as built, and the shim's whole 45-row corpus on the core as the next step.
+
+## 2026-12-22 05:35 UTC: pushing main without asking each time
+
+e048f6fd7 pushed to GitHub's origin on the user's word, which added: "then you are allowed to push without asking each time". Since
+the milestone each push of main had been asked; from now on main's fast-forward pushes of finished, checked work go without asking
+(doc/AGENDA.md, "Standing rules"). Tags, releases (the seed's assets), deletions on GitHub and force pushes are still asked first.
