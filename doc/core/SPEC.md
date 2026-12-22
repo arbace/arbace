@@ -1057,13 +1057,10 @@ prebuilt library units (RES34's; FL9). Once the records hold, the bodies are fre
   the summary counts the classed and the unclassed, and only an unclassed difference fails. `--record` writes
   test/core/kernel/flat-results.edn, each differing program with its class (the corpus run of 2026-12-16: compcert/almabench.c,
   `:speed`).
-- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
-  against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
+- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core`, and
+  `c-sample.nodes` through the raising, compiled into the recorded `c-sample.prog.go` (§12.11), byte for byte; three controls, each must give another text:
   `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
   (the unit's text alone: `twice`'s constant 2 made 3).
-- **`bin/core-kernel flat-compile [--only LIST] [--corpus C,...]`**: C's run corpora's programs built and raised as `flat`'s
-  (`arbace.kernel.flat units`), each unit compiled against cf2g's forms of its node program
-  (`arbace.kernel.flatc compare`): `.tmp/core-kernel/flat-compile/compile.tsv`, a row a program; no program is built or run.
 
 ### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
 
@@ -1243,6 +1240,31 @@ land: exit 0, every program `the same forms by both routes`; `refused by both` o
 (test/c/check-aot-linux-amd64.edn) is a refusal today; `not built` only those whose row is one. A program that differs, or that one
 route alone refuses, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so
 `check --aot` is not run for it (FL8 (a)).
+
+### 12.11 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
+
+What §12.10 says of the route, its switch, its marks and its two comparing verbs is history from here: there is one way, cf2g's name on it.
+`arbace.c.cf2g` keeps what is about a package: the reader, `translate` (the data text, the loader's calls, `Main`, the libraries'
+`Bind`), `translate-unit`, `compile-list`, the judge. Its functions are `arbace.kernel.flatc/compile-functions`'. `flatc/compile-unit` gives
+its operations to the same `translate`, so the package around them is written once. Every caller of cf2g (`bin/ci`, `bin/cppi`, `bin/rsi`,
+`bin/llvmi`, `bin/pyi-clib`, `bin/jsi`, `arbace.kernel.cgo`) calls what it called.
+
+**The sample's oracle** is now a text, `test/core/kernel/c-sample.prog.go`: cf2g's own of `c-sample.nodes`, made at 4f094c5aa3 by
+`bin/ci aot`, where cf2g compiled C's expressions itself. The corpora's judge is `check --aot`'s: each program's run
+against gcc's.
+
+**Checked by hand on this branch**: `flat-compile-sample` 5 judged, 0 failed; the Go of `test/core/exe/sig.nodes`, of compcert's aes and
+fft (but for the library's directory name) and of the 54 musl units prebuilt for those two, against cf2g's before the retirement: each byte
+for byte.
+
+Decisions, not ruled:
+
+- **FL15. How an executable's cf2g finds the kernel.** cf2g is embedded, the kernel is not (CR1). (a) Resolved when first used, from
+  the checkout (built; `arbace.c.repl` does so for the attach layer): the kernel is evaluated, so the AOT's own translation takes about three
+  times cf2g's (§12.10); (b) embed the kernel's three namespaces: compiled, and in every executable's key; (c) leave cf2g out of the
+  executables too: one rule for both, cf2g then evaluated as well. Recommended: (a) to land, then (b) if the compiled tier's time shows it.
+- **FL16. The oracle after the retirement.** (a) The sample's recorded text and `check --aot`'s runs (built); (b) a digest of each corpus
+  program's Go recorded before the retirement (stronger, and moved by every intended change of a body). Recommended: (a).
 
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 

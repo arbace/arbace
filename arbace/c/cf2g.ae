@@ -1,26 +1,21 @@
 (ns arbace.c.cf2g
   "cf2g, C's AOT (doc/C23-SURVEY.md §7, CS13 (a), CS17 (a); \"As built: C6 (write-ahead)\"): a C program's
-  node program (arbace.c.build's output, the lowered C forms ci's back end runs, CS120) translated into Go
+  node program (arbace.c.build's output, the lowered C forms ci's back end runs, CS120) as a package of Go
   forms over go/arbace/ci and go/arbace/crt, printed by repr/go and built by Go's compiler. Each function
   of the program with code is a Go function of package-level name fID, the Native of its Func (ci.Enter's
-  frame in the C stack, its slots Go locals); its statements and expressions flattened into one block of
-  assignments, conditional gotos and labels, so that C's gotos into blocks, loops and switches (Duff's
-  device) and switch's cases are Go's gotos; expressions in temporaries wherever an operand's evaluation
-  has an effect, in ci's order (the builder's: gcc -O0's); setjmp's function body a closure under
-  ci.SjRun. The program's data (fn, native, static, data, at, alias, fnalias, start) stays node program
-  text, loaded by ci's Loader as on the interpreted path, so both lay out memory alike. A node or a jump
-  the translator cannot express is refused, with its reason (class aot-*).
+  frame in the C stack, its slots Go locals), raised into the core's flat dialect and compiled there
+  (arbace.kernel.flatc, doc/core/SPEC.md §12.5: its expressions from the dialect's bodies, its control, its
+  temporaries and its gotos the compiler's; FL11 (a), §12.11). What is here is the package around the
+  functions, a library unit's package, and the lists. The program's data (fn, native, static, data, at,
+  alias, fnalias, start) stays node program text, loaded by ci's Loader as on the interpreted path, so both
+  lay out memory alike. A node or a jump the compiler cannot express is refused, with its reason (class aot-*).
 
   translate gives the Go forms of one program's package; -main: `translate NODES OUTDIR [PKG]` and
   `translate-list LIST THREADS` (bin/ci check --aot's)."
   (:require [arbace.string :as str]
-            [arbace.walk :as walk]
             [arbace.repr.go.print :as gp]))
 
 (set! *warn-on-reflection* true)
-
-(defn- refuse [cls & msg]
-  (throw (ex-info (apply str msg) {:cf2g/refused cls})))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The node program
@@ -32,746 +27,32 @@
     (binding [*read-eval* false]
       (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x))))))))
 
-(defn- nm "A word of a node: a string or a bare word." ^String [x] (if (string? x) x (name x)))
 (defn- lng "An integer of a node: wrapped to 64 bits (the loader's ParseUint)." ^long [x]
   (cond (instance? Long x) x
         (string? x) (.longValue (biginteger x))
         :else (.longValue (biginteger x))))
-(defn- head [c] (nm (first c)))
-(defn- nil-node? [x] (or (nil? x) (and (symbol? x) (= 'nil x)) (= "nil" x)))
+(defn- head [c] (name (first c)))
 
 ;; ---------------------------------------------------------------------------------------------
-;; Types of ci's integer nodes (go/arbace/ci/expr.ae)
+;; The functions
 
-(defn- bit-width
-  "[n signed] of a _BitInt type sN/uN (and gcc's wide bit-field types), nil for the others."
-  [^String t]
-  (when (and (>= (count t) 2) (#{\s \u} (first t)) (not (#{"u8" "u16" "u32" "u64"} t))
-             (every? #(Character/isDigit (char %)) (subs t 1)))
-    [(Long/parseLong (subs t 1)) (= \s (first t))]))
+(def ^:private flatc-functions
+  "arbace.kernel.flatc/compile-functions, resolved when first used: no executable embeds the core's kernel (arbace.j2g.embed's
+  excluded, bin/lib/version.bash), so a compiled cf2g loads it from the checkout, as arbace.c.repl loads the attach layer."
+  (delay (requiring-resolve 'arbace.kernel.flatc/compile-functions)))
 
-(defn- unsigned? [t]
-  (if-let [[n s] (bit-width t)] (and (pos? n) (not s)) (contains? #{"u8" "u16" "u32" "u64" "b" "p"} t)))
+(defn- refusal
+  "[CLASS MESSAGE] of the compiler's refusal: its class aot-* (aot-raise: a node the raising into the flat dialect does not take)."
+  [^Throwable e]
+  (let [n (name (:flatc/refused (ex-data e)))]
+    [(keyword (if (str/starts-with? n "aot-") n (str "aot-" n))) (.getMessage e)]))
 
-(defn- width ^long [t]
-  (if-let [[n] (bit-width t)]
-    (if (pos? n) n 64)
-    (case t ("i8" "u8" "b") 8 ("i16" "u16") 16 ("i32" "u32") 32 64)))
-
-(defn- norm
-  "e (an int64 expression) normalized to t, as ci.Norm."
-  [t e]
-  (if-let [[n s] (bit-width t)]
-    (if (and (pos? n) (< n 64))
-      (let [sh (- 64 n)]
-        (if s (list '>> (list '<< e sh) sh)
-            (list 'conv 'int64 (list '>> (list '<< (list 'conv 'uint64 e) sh) sh))))
-      e)
-    (case t
-      "i8" (list 'conv 'int64 (list 'conv 'int8 e))
-      "u8" (list 'conv 'int64 (list 'conv 'uint8 e))
-      "i16" (list 'conv 'int64 (list 'conv 'int16 e))
-      "u16" (list 'conv 'int64 (list 'conv 'uint16 e))
-      "i32" (list 'conv 'int64 (list 'conv 'int32 e))
-      "u32" (list 'conv 'int64 (list 'conv 'uint32 e))
-      "b" (list 'ci/Bool e)
-      e)))
-
-(defn- needs-norm? [t]
-  (if-let [[n] (bit-width t)] (and (pos? n) (< n 64)) (contains? #{"i8" "u8" "i16" "u16" "i32" "u32" "b"} t)))
-
-(defn- ua [a] (list 'conv 'uint64 a))
-
-(defn- load-expr [t a]
-  (case t
-    "i8" (list 'conv 'int64 (list 'conv 'int8 (list '.Load8 'M (ua a))))
-    ("u8" "b") (list 'conv 'int64 (list '.Load8 'M (ua a)))
-    "i16" (list 'conv 'int64 (list 'conv 'int16 (list '.Load16 'M (ua a))))
-    "u16" (list 'conv 'int64 (list '.Load16 'M (ua a)))
-    "i32" (list 'conv 'int64 (list 'conv 'int32 (list '.Load32 'M (ua a))))
-    "u32" (list 'conv 'int64 (list '.Load32 'M (ua a)))
-    ("i64" "u64" "p") (list 'conv 'int64 (list '.Load64 'M (ua a)))
-    (list 'ci/Load 'M t (ua a))))
-
-(defn- store-stmt [t a x]
-  (let [t (if-let [[n] (bit-width t)]
-            (if (pos? n) (cond (<= n 8) "u8" (<= n 16) "u16" (<= n 32) "u32" :else "u64") t)
-            t)]
-    (case t
-      ("i8" "u8" "b") (list '.Store8 'M (ua a) (list 'conv 'uint8 x))
-      ("i16" "u16") (list '.Store16 'M (ua a) (list 'conv 'uint16 x))
-      ("i32" "u32") (list '.Store32 'M (ua a) (list 'conv 'uint32 x))
-      (list '.Store64 'M (ua a) (list 'conv 'uint64 x)))))
-
-;; ---------------------------------------------------------------------------------------------
-;; The translation state
-
-(def ^:dynamic *pkg* nil)   ; the program's state (an atom): :wtypes, :wconsts, :compiled
-(def ^:dynamic *fn* nil)    ; the function's (an atom): :vars [[sym type]], :n
-(def ^:dynamic *scope* nil) ; the label scope (an atom): :defs, :used, :codes, :dispatch
-(def ^:dynamic *jumps* nil) ; the innermost {:brk kw :cont kw}
-(def ^:dynamic *lret* :Lret)
-(def ^:dynamic *in-sj* false)
-;; A library unit's translation (translate-unit; doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): its items'
-;; functions and statics are the fragment's placeholders ?fL and ?sL, each resolved at run time through the unit package's
-;; relocation tables R and S (the program's link fills them, Bind); {:direct {L GO-NAME}}: the unit's own static functions
-;; (their key the unit's alone, so always this item), called directly.
-(def ^:dynamic *reloc* nil)
-
-(defn- placeholder
-  "[f L] or [s L] (the kind a char) of a fragment's placeholder symbol ?fL or ?sL, else nil."
-  [x]
-  (when (symbol? x)
-    (let [^String s (name x)]
-      (when (and (> (count s) 2) (= \? (.charAt s 0)) (#{\f \s} (.charAt s 1)))
-        [(.charAt s 1) (Long/parseLong (subs s 2))]))))
-
-(defn- ref-expr
-  "A function's id or a static's index of a node: its number, or in *reloc* the relocation table's entry."
-  [x]
-  (if-let [[k l] (placeholder x)]
-    (do (when-not *reloc* (refuse :aot-node "an unresolved placeholder " x))
-        (list 'aget (if (= k \f) 'R 'S) l))
-    (lng x)))
-
-(defn- fresh! [prefix type]
-  (let [n (:n (swap! *fn* update :n inc))
-        s (symbol (str prefix n))]
-    (swap! *fn* update :vars conj [s type])
-    s))
-
-(defn- tmp! [k] (case k :i (fresh! "t" 'int64) :f (fresh! "u" 'float64) :w (fresh! "w" 'crt/Wide)))
-(defn- label! [] (keyword (str "G" (:n (swap! *fn* update :n inc)))))
-(defn- goto! [kw] (swap! *scope* update :used conj kw) (list 'goto kw))
-(defn- deflabel! [kw] (swap! *scope* update :defs conj kw) (list 'label kw))
-(defn- code-label [c] (keyword (str "L" c)))
-
-(defn- wtype!
-  "The package variable holding the WType of a node's \"sN\"/\"uN\" word (\"q128\": _Float128, \"dN\": a decimal type; queue 522)."
-  [x]
-  (let [s (nm x) sym (symbol (str "WT" s))]
-    (swap! *pkg* update :wtypes assoc sym [(Long/parseLong (subs s 1)) (= \s (first s)) (case (first s) \q :Float \d :Dec nil)])
-    sym))
-
-(defn- slot? [e] (and (symbol? e) (re-matches #"[if][0-9]+" (name e))))
-
-(def ^:private pure-heads
-  '#{+ - * conv bit-and bit-or bit-xor bit-not << >> == != < <= > >= aget ci/B ci/Bool math/Float64frombits crt/F32ToF64 crt/F64ToF32})
-
-(defn- stable?
-  "Whether e's value cannot change before it is used (no slot, no load, no call)."
-  [e]
-  (cond (or (number? e) (string? e) (char? e) (keyword? e) (boolean? e)) true
-        (symbol? e) (not (slot? e))
-        (seq? e) (and (contains? pure-heads (first e)) (every? stable? (rest e)))
-        :else false))
-
-(defn- pure?
-  "Whether evaluating e has no effect but a load's possible fault (no call that writes)."
-  [e]
-  (cond (seq? e) (let [h (first e)]
-                   (and (or (contains? pure-heads h) (#{'.Load8 '.Load16 '.Load32 '.Load64 '.LoadF32 '.LoadF64 '.LoadWide 'ci/Load} h)
-                            (and (symbol? h) (str/starts-with? (name h) "WT")))
-                        (every? pure? (rest e))))
-        :else true))
-
-(defn- seqx
-  "Children compiled as [kind [stmts expr]] in evaluation order: [stmts exprs], an expression bound to a
-  temporary when a later child has statements and it is not stable."
-  [parts]
-  (let [v (vec parts) n (count v)
-        later (vec (for [i (range n)] (some (fn [[_ [s]]] (seq s)) (subvec v (inc i)))))]
-    (loop [i 0 stmts [] exprs []]
-      (if (= i n)
-        [stmts exprs]
-        (let [[k [s e]] (nth v i)]
-          (if (and (nth later i) (not (stable? e)))
-            (let [t (tmp! k)]
-              (recur (inc i) (-> stmts (into s) (conj (list 'set! t e))) (conj exprs t)))
-            (recur (inc i) (into stmts s) (conj exprs e))))))))
-
-(defn- bind
-  "[stmts temp] : e's value in a fresh temporary of kind k."
-  [k [s e]]
-  (let [t (tmp! k)] [(conj (vec s) (list 'set! t e)) t]))
-
-(defn- cnd "An int64 condition as a Go bool." [e]
-  (if (and (seq? e) (= 'ci/B (first e))) (second e) (list '!= e 0)))
-
-(defn- has-label? [stmts] (some #(and (seq? %) (= 'label (first %))) stmts))
-
-(defn- branch
-  "if (c) then else, c a Go bool: a Go if when neither branch holds a label, else gotos."
-  [c then else]
-  (cond
-    (and (not (has-label? then)) (not (has-label? else)))
-    (cond (and (empty? then) (empty? else)) []
-          (empty? else) [(apply list 'when c then)]
-          (empty? then) [(apply list 'when (list 'not c) else)]
-          :else [(list 'if c (apply list 'do then) (apply list 'do else))])
-    :else
-    (let [le (label!) lend (label!)]
-      (-> [(list 'when (list 'not c) (goto! le))]
-          (into then) (conj (goto! lend) (deflabel! le))
-          (into else) (conj (deflabel! lend))))))
-
-;; ---------------------------------------------------------------------------------------------
-;; Expressions: each gives [stmts expr]
-
-(declare ix fx wx stmt effect call-expr)
-
-(defn- bin-int [op t a b]
-  (let [n? (needs-norm? t) w (width t) u (unsigned? t)
-        nr (fn [e] (if n? (norm t e) e))
-        mask (if (< w 64) (unchecked-dec (bit-shift-left 1 w)) -1) ; (queue 756: unchecked, _BitInt(63)'s 1 << 63 less one overflowed)
-        umask (if (< w 64) mask 18446744073709551615N)
-        smask (if (<= w 32) 31 63)]
-    (case op
-      "add" (nr (list '+ a b))
-      "sub" (nr (list '- a b))
-      "mul" (nr (list '* a b))
-      "and" (nr (list 'bit-and a b))
-      "or" (nr (list 'bit-or a b))
-      "xor" (nr (list 'bit-xor a b))
-      ("div" "rem") (if u
-                      (nr (list (if (= op "div") 'ci/UDiv 'ci/URem) a b umask))
-                      (nr (list (if (= op "div") 'ci/SDiv 'ci/SRem) a b
-                                (if (< w 64) (- (bit-shift-left 1 (dec w))) Long/MIN_VALUE))))
-      "shl" (nr (list '<< a (list 'conv 'uint (list 'bit-and b smask))))
-      "shr" (if u
-              (nr (list 'conv 'int64 (list '>> (if (< w 64) (list 'bit-and (list 'conv 'uint64 a) umask) (list 'conv 'uint64 a))
-                                           (list 'conv 'uint (list 'bit-and b smask)))))
-              (nr (list '>> a (list 'conv 'uint (list 'bit-and b smask)))))
-      (refuse :aot-node "no integer operator " op))))
-
-(defn- cmp-op [op]
-  (case op "eq" '== "ne" '!= "lt" '< "le" '<= "gt" '> "ge" '>= (refuse :aot-node "no comparison " op)))
-
-(defn- fround "float64 e, explicitly converted (no fusion, Go's spec), rounded to float when f32 (a signaling NaN kept, queue 522)." [f32 e]
-  (if f32 (list 'crt/F32ToF64 (list 'crt/F64ToF32 e)) (list 'conv 'float64 e)))
-
-(defn- fconst [bits]
-  (list 'math/Float64frombits (let [b (long bits)] (if (neg? b) (+ (bigint b) 18446744073709551616N) b))))
-
-(defn- ix
-  "An integer node: [stmts int64-expr]."
+(defn- item
+  "[:code ID] of a code command, [:init] of an init, nil of the others; each also as the unit's operation (flatc/compile-unit)."
   [c]
-  (let [k (head c) a (vec (rest c))]
-    (case k
-      "i" [[] (lng (a 0))]
-      "il" [[] (symbol (str "i" (lng (a 0))))]
-      "is" (let [[s e] (ix (a 1)) sl (symbol (str "i" (lng (a 0))))]
-             (if (stable? e) [(conj (vec s) (list 'set! sl e)) e]
-                 (let [[s t] (bind :i [s e])] [(conj s (list 'set! sl t)) t])))
-      "fp" [[] (list '+ 'base (lng (a 0)))]
-      "va" [[] 'vaa]
-      "vplen" [[] '(conv int64 (len (.-VArgs fr)))]
-      ;; a thread-local static (the node program's (static I SIZE ALIGN 2 NAME): thread.go's block): the running thread's own
-      ;; object, as the interpreter's IStatic gives it; every other static its address in G (c23-complit-4's
-      ;; `static thread_local` compound literal, the own target's triage); in a library unit (*reloc*) a static's entry of S
-      ;; through the unit's gs, which knows the thread-local ones only once Bind ran (std's thread CURRENT: a spawned thread
-      ;; saw its spawner's handle, round 54)
-      "g" [[] (let [r (ref-expr (a 0)) pl (placeholder (a 0))]
-                (cond (and (number? r) (contains? (:tls @*pkg*) r)) (list (list 'ci/IStatic 'P r) 'fr)
-                      (and pl *reloc* (= \s (first pl))) (list 'gs 't (second pl))
-                      :else (list 'aget 'G r)))]
-      "fa" [[] (let [r (ref-expr (a 0))] (if (number? r) (+ 4194304 (* 16 r)) (list '+ 4194304 (list '* 16 r))))]
-      "labaddr" (do (swap! *scope* update :addr-taken conj (lng (a 0))) [[] (+ 6291456 (lng (a 0)))])
-      "ld" (let [[s e] (ix (a 1))] [s (load-expr (nm (a 0)) e)])
-      "st" (let [t (nm (a 0))
-                 [s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])
-                 [s x] (bind :i [s (if (needs-norm? t) (norm t v) v)])]
-             [(conj s (store-stmt t ad x)) x])
-      "ald" (let [[s e] (ix (a 1))] (bind :i [s (list 'ci/AtomicLoad 'M (nm (a 0)) (ua e))]))
-      "ast" (let [[s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])] (bind :i [s (list 'ci/AtomicStore 'M (nm (a 0)) (ua ad) v)]))
-      "armw" (let [[s [ad v]] (seqx [[:i (ix (a 2))] [:i (ix (a 3))]])] (bind :i [s (list 'ci/AtomicRMW 'M (nm (a 0)) (nm (a 1)) (ua ad) v)]))
-      "acas" (let [[s [ad e v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))] [:i (ix (a 3))]])] (bind :i [s (list 'ci/AtomicCAS 'M (nm (a 0)) (ua ad) e v)]))
-      "cv" (let [[s e] (ix (a 1))] [s (norm (nm (a 0)) e)])
-      "bin" (let [[s [x y]] (seqx [[:i (ix (a 2))] [:i (ix (a 3))]])]
-              [s (bin-int (nm (a 0)) (nm (a 1)) x y)])
-      "cmp" (let [[s [x y]] (seqx [[:i (ix (a 2))] [:i (ix (a 3))]])
-                  u (unsigned? (nm (a 1)))
-                  w (fn [e] (if u (list 'conv 'uint64 e) e))]
-              [s (list 'ci/B (list (cmp-op (nm (a 0))) (w x) (w y)))])
-      "neg" (let [[s e] (ix (a 1))] [s (norm (nm (a 0)) (list '- e))])
-      "bnot" (let [[s e] (ix (a 1))] [s (norm (nm (a 0)) (list 'bit-not e))])
-      "lnot" (let [[s e] (ix (a 0))] [s (list 'ci/B (list '== e 0))])
-      ("and" "or")
-      (let [[sa ea] (ix (a 0)) [sb eb] (ix (a 1)) andp (= k "and")]
-        (if (empty? sb)
-          [sa (list 'ci/B (list (if andp 'and 'or) (cnd ea) (cnd eb)))]
-          (let [t (tmp! :i)
-                [s2 eb2] [sb eb]]
-            [(-> (vec sa)
-                 (conj (list 'set! t (if andp 0 1)))
-                 (into (branch (if andp (cnd ea) (list 'not (cnd ea)))
-                               (into (vec s2) [(list 'set! t (list 'ci/B (cnd eb2)))])
-                               [])))
-             t])))
-      "if" (let [[sc ec] (ix (a 0)) [sa ea] (ix (a 1)) [sb eb] (ix (a 2)) t (tmp! :i)]
-             [(into (vec sc) (branch (cnd ec) (conj (vec sa) (list 'set! t ea)) (conj (vec sb) (list 'set! t eb)))) t])
-      "elvis" (let [[s t] (bind :i (ix (a 0))) [sb eb] (ix (a 1))]
-                [(into s (branch (list '== t 0) (conj (vec sb) (list 'set! t eb)) [])) t])
-      "seq" (let [es (mapcat effect (a 0)) [s e] (ix (a 1))] [(into (vec es) s) e])
-      "sx" (let [ss (stmt (a 0)) [s e] (ix (a 1))] [(into (vec ss) s) e])
-      "copy" (let [[s [d sr]] (seqx [[:i (ix (a 0))] [:i (ix (a 1))]])
-                   [s d] (if (stable? d) [s d] (bind :i [s d]))]
-               [(conj s (list '.Move 'M (ua d) (ua sr) (lng (a 2)))) d])
-      "zero" (let [[s d] (bind :i (ix (a 0)))]
-               [(conj s (list '.Fill 'M (ua d) 0 (lng (a 1)))) d])
-      "adds" (let [[s [x y]] (seqx [[:i (ix (a 0))] [:i (ix (a 1))]])]
-               [s (list '+ x (list '* y (lng (a 2))))])
-      "pdiff" (let [[s [x y]] (seqx [[:i (ix (a 0))] [:i (ix (a 1))]]) sz (lng (a 2))]
-                [s (if (zero? sz) (list '- x y) (list '/ (list '- x y) sz))])
-      "bld" (let [[s e] (ix (a 1))]
-              [s (list 'ci/BitLoad 'M (nm (a 0)) (ua e) (lng (a 2)) (lng (a 3)) (not= 0 (lng (a 4))))])
-      "bst" (let [[s [ad v]] (seqx [[:i (ix (a 1))] [:i (ix (a 2))]])]
-              (bind :i [s (list 'ci/BitStore 'M (nm (a 0)) (ua ad) v (lng (a 3)) (lng (a 4)) (not= 0 (lng (a 5))))]))
-      "f2i" (let [[s e] (fx (a 1))] [s (list 'ci/F2IConv (nm (a 0)) e)])
-      "fcmp" (let [[s [x y]] (seqx [[:f (fx (a 1))] [:f (fx (a 2))]])]
-               [s (list 'ci/B (list (cmp-op (nm (a 0))) x y))])
-      "ftest" (let [[s e] (fx (a 0))] [s (list 'ci/B (list '!= e 0))])
-      ;; a long double by x86-64's rule (ci's X87Fix, queue 814; the flat table's w2i, flatc's forms the same)
-      "w2i" (let [[s e] (wx (a 2))]
-              [s (if (= "q80" (nm (a 1)))
-                   (list 'ci/X87Fix (nm (a 0)) (wtype! (a 1)) e)
-                   (norm (nm (a 0)) (list 'conv 'int64 (list '.Uint64 (wtype! (a 1)) e))))])
-      "wcmp" (let [[s [x y]] (seqx [[:w (wx (a 2))] [:w (wx (a 3))]])]
-               ;; a _Float128 comparison by crt's CmpOp (a NaN unordered; queue 522)
-               [s (if (#{\q \d} (first (nm (a 1))))
-                    (list 'ci/B (list '.CmpOp (wtype! (a 1)) (nm (a 0)) x y))
-                    (list 'ci/B (list (cmp-op (nm (a 0))) (list '.Cmp (wtype! (a 1)) x y) 0)))])
-      "wtest" (let [[s e] (wx (a 1))] [s (list 'ci/B (list 'not (list '.IsZero (wtype! (a 0)) e)))])
-      "call" (let [[s e] (call-expr c)] (bind :i [s (list '.-I e)]))
-      "vaarg" (let [[s e] (ix (a 0))] (bind :i [s (list 'ci/VaArgAt 'M e (lng (a 1)))]))
-      "alloca" (let [[s e] (ix (a 0))] (bind :i [s (list 'ci/AllocaT 't e)]))
-      "vlamark" [[(list 'ci/VlaMarkAt 't (list 'addr (symbol (str "i" (lng (a 0))))) (symbol (str "i" (lng (a 1)))))] 0]
-      "vlarestore" (let [m (symbol (str "i" (lng (a 0))))]
-                     [[(list 'when (list '!= m 0) (list 'set! '(.-SP t) (list 'conv 'uint64 m)))] 0])
-      "vlalloc" (let [[s e] (ix (a 3)) sl #(list 'addr (symbol (str "i" (lng %))))]
-                  (bind :i [s (list 'ci/VlaAllocAt 't (sl (a 0)) (sl (a 1)) (sl (a 2)) e)]))
-      "trap" (bind :i [[] (list 'ci/Trap (nm (a 0)))])
-      (refuse :aot-node "no integer node " k))))
-
-(defn- fx
-  "A floating node: [stmts float64-expr]."
-  [c]
-  (let [k (head c) a (vec (rest c))]
-    (case k
-      "f" [[] (fconst (lng (a 0)))]
-      "fl" [[] (symbol (str "f" (lng (a 0))))]
-      "fs" (let [[s e] (fx (a 1)) sl (symbol (str "f" (lng (a 0))))]
-             (if (stable? e) [(conj (vec s) (list 'set! sl e)) e]
-                 (let [[s t] (bind :f [s e])] [(conj s (list 'set! sl t)) t])))
-      "fld" (let [[s e] (ix (a 1))]
-              [s (case (nm (a 0))
-                   ;; c-rows: _Float16, its binary16 bits as the float64 they are
-                   "f16" (list 'crt/F16ToF64 (list '.Load16 'M (ua e)))
-                   "f32" (list 'crt/F32ToF64 (list '.LoadF32 'M (ua e)))
-                   (list '.LoadF64 'M (ua e)))])
-      "fst" (let [k (nm (a 0)) f32 (= "f32" k) f16 (= "f16" k)
-                  [s [ad v]] (seqx [[:i (ix (a 1))] [:f (fx (a 2))]])
-                  [s x] (bind :f [s (cond f32 (fround true v) f16 (list 'crt/F16ToF64 (list 'crt/F64ToF16 v)) :else v)])]
-              [(conj s (cond f32 (list '.StoreF32 'M (ua ad) (list 'crt/F64ToF32 x))
-                             f16 (list '.Store16 'M (ua ad) (list 'crt/F64ToF16 x))
-                             :else (list '.StoreF64 'M (ua ad) x))) x])
-      "fbin" (let [[s [x y]] (seqx [[:f (fx (a 2))] [:f (fx (a 3))]])
-                   ;; crt's FAdd and the rest: a NaN result raises FE_INVALID when invalid or of a signaling operand (queue 522)
-                   op (case (nm (a 0)) "add" 'crt/FAdd "sub" 'crt/FSub "mul" 'crt/FMul "div" 'crt/FDiv (refuse :aot-node "no floating operator " (nm (a 0))))]
-               [s (fround (not= 0 (lng (a 1))) (list op x y))])
-      "fneg" (let [[s e] (fx (a 0))] [s (list '- e)])
-      "r32" (let [[s e] (fx (a 0))] [s (fround true e)])
-      "r16" (let [[s e] (fx (a 0))] [s (list 'crt/F16ToF64 (list 'crt/F64ToF16 e))])
-      "i2f" (let [t (nm (a 0)) f32 (not= 0 (lng (a 1))) [s e] (ix (a 2))
-                  e (if (#{"u64" "p"} t) (list 'conv 'uint64 e) e)]
-              [s (if f32 (list 'conv 'float64 (list 'conv 'float32 e)) (list 'conv 'float64 e))])
-      "fif" (let [[sc ec] (ix (a 0)) [sa ea] (fx (a 1)) [sb eb] (fx (a 2)) t (tmp! :f)]
-              [(into (vec sc) (branch (cnd ec) (conj (vec sa) (list 'set! t ea)) (conj (vec sb) (list 'set! t eb)))) t])
-      "fseq" (let [es (mapcat effect (a 0)) [s e] (fx (a 1))] [(into (vec es) s) e])
-      "fsx" (let [ss (stmt (a 0)) [s e] (fx (a 1))] [(into (vec ss) s) e])
-      "fcall" (let [[s e] (call-expr c)] (bind :f [s (list '.-F e)]))
-      ;; mode 0 double, 1 float, 2 _Float16, each rounded once (queue 522)
-      "w2f" (let [[s e] (wx (a 2)) wt (wtype! (a 0))]
-              [s (case (long (lng (a 1)))
-                   1 (list 'conv 'float64 (list '.Float32 wt e))
-                   2 (list 'crt/F16ToF64 (list '.Float16 wt e))
-                   (list '.Float64 wt e))])
-      (refuse :aot-node "no floating node " k))))
-
-(defn- wconst! [t text]
-  (let [sym (symbol (str "WC" (count (:wconsts @*pkg*))))]
-    (swap! *pkg* update :wconsts conj [sym t text])
-    sym))
-
-(defn- wx
-  "A wide node: [stmts crt.Wide-expr]."
-  [c]
-  (let [k (head c) a (vec (rest c))]
-    (case k
-      "w" [[] (wconst! (wtype! (a 0)) (nm (a 1)))]
-      "wld" (let [[s e] (ix (a 1))] [s (list '.LoadWide 'M (ua e) (wtype! (a 0)))])
-      "wst" (let [wt (wtype! (a 0))
-                  [s [ad v]] (seqx [[:i (ix (a 1))] [:w (wx (a 2))]])
-                  [s x] (bind :w [s (list '.Norm wt v)])]
-              [(conj s (list '.StoreWide 'M (ua ad) wt x)) x])
-      ;; a wide bit-field's load and store (queue 164)
-      "wbld" (let [[s e] (ix (a 1))] [s (list '.LoadWideBits 'M (ua e) (lng (a 2)) (lng (a 3)) (wtype! (a 0)))])
-      "wbst" (let [wt (wtype! (a 0))
-                   [s [ad v]] (seqx [[:i (ix (a 1))] [:w (wx (a 2))]])]
-               (bind :w [s (list '.StoreWideBits 'M (ua ad) (lng (a 3)) (lng (a 4)) wt v)]))
-      "wbin" (let [wt (wtype! (a 1)) [s [x y]] (seqx [[:w (wx (a 2))] [:w (wx (a 3))]])]
-               [s (case (nm (a 0))
-                    "add" (list '.Add wt x y) "sub" (list '.Sub wt x y) "mul" (list '.Mul wt x y)
-                    "and" (list '.And wt x y) "or" (list '.Or wt x y) "xor" (list '.Xor wt x y)
-                    "div" (list 'ci/WDiv wt x y) "rem" (list 'ci/WRem wt x y)
-                    (refuse :aot-node "no wide operator " (nm (a 0))))])
-      "wsh" (let [wt (wtype! (a 1)) [s [x n]] (seqx [[:w (wx (a 2))] [:i (ix (a 3))]])]
-              [s (list (if (= "shl" (nm (a 0))) '.Shl '.Shr) wt x (list 'conv 'uint64 n))])
-      "wneg" (let [[s e] (wx (a 1))] [s (list '.Neg (wtype! (a 0)) e)])
-      "wnot" (let [[s e] (wx (a 1))] [s (list '.Not (wtype! (a 0)) e)])
-      "i2w" (let [wt (wtype! (a 0)) [s e] (ix (a 2))]
-              [s (if (unsigned? (nm (a 1))) (list 'crt/WFromUint64 wt (list 'conv 'uint64 e)) (list 'crt/WFromInt64 wt e))])
-      "w2w" (let [[s e] (wx (a 2))] [s (list '.Conv (wtype! (a 0)) e (wtype! (a 1)))])
-      "f2w" (let [[s e] (fx (a 1))] [s (list 'crt/WFromFloat64 (wtype! (a 0)) e)])
-      "wif" (let [[sc ec] (ix (a 0)) [sa ea] (wx (a 1)) [sb eb] (wx (a 2)) t (tmp! :w)]
-              [(into (vec sc) (branch (cnd ec) (conj (vec sa) (list 'set! t ea)) (conj (vec sb) (list 'set! t eb)))) t])
-      "wseq" (let [es (mapcat effect (a 0)) [s e] (wx (a 1))] [(into (vec es) s) e])
-      "wcall" (let [[s e] (call-expr c)] (bind :w [s (list '.-W e)]))
-      (refuse :aot-node "no wide node " k))))
-
-(defn- call-expr
-  "(KIND CALLEE [args] SRET SOFF): [stmts call-expr], the callee first, then the arguments right to left."
-  [c]
-  (let [[_ callee args sret soff] c
-        static (when (= "fnref" (head callee)) (if (placeholder (second callee)) (second callee) (lng (second callee))))
-        [sc ce] (if static [[] nil] (bind :i (ix callee)))
-        args (vec args)
-        ;; __builtin_va_arg_pack (): the frame's variadic arguments after the others (CS277)
-        pack (and (seq args) (= "apack" (head (peek args))))
-        args (if pack (pop args) args)
-        ;; right to left
-        parts (vec (for [q (rseq args)]
-                     (case (head q)
-                       "ai" [:i (ix (second q))]
-                       "af" [:f (fx (second q))]
-                       "aw" [:w (wx (second q))]
-                       "am" [:i (ix (second q))]
-                       (refuse :aot-node "no argument " (head q)))))
-        [sa exprs] (seqx parts)
-        exprs (vec (rseq exprs))
-        lits (vec (for [[q e] (map vector args exprs)]
-                    (case (head q)
-                      "ai" (list 'lit '_ :K \i :I e)
-                      "af" (list 'lit '_ :K \f :F e)
-                      "aw" (list 'lit '_ :K \w :W e)
-                      "am" (list 'lit '_ :K \m :Addr (ua e) :Size (lng (nth q 2))))))
-        lits (if (and sret (not= 0 (lng sret)))
-               (into [(list 'lit '_ :K \i :I (list '+ 'base (lng soff)))] lits)
-               lits)
-        argv (apply list 'lit '(slice ci/Arg) lits)
-        argv (if pack (list 'ci/Pack 'fr argv) argv)
-        pl (when static (placeholder static))
-        call (cond
-               (and pl (get (:direct *reloc*) (second pl))) (list (get (:direct *reloc*) (second pl)) 't argv)
-               pl (list '.Call 'P 't (list 'aget 'F (ref-expr static)) argv)
-               (and static (get (:pre-fns @*pkg*) static)) (list (get (:pre-fns @*pkg*) static) 't argv)
-               (and static (contains? (:compiled @*pkg*) static)) (list (symbol (str "cf" static)) 't argv)
-               static (list '.Call 'P 't (list 'aget 'F static) argv)
-               :else (list '.CallAddr 'P 't (ua ce) argv))]
-    [(into (vec sc) sa) call]))
-
-(defn- effect
-  "An effect node: its statements."
-  [c]
-  (let [k (head c) a (vec (rest c))
-        drop-pure (fn [[s e]] (if (and (pure? e) (stable? e)) (vec s) (conj (vec s) (list 'set! '_ e))))]
-    (case k
-      "ei" (let [e (a 0) h (head e)]
-             (case h
-               "is" (let [[s v] (ix (second (rest e)))] (conj (vec s) (list 'set! (symbol (str "i" (lng (second e)))) v)))
-               "st" (first (ix e))
-               "copy" (first (ix e)) "zero" (first (ix e)) "bst" (first (ix e))
-               "call" (let [[s ce] (call-expr e)] (conj s ce))
-               "seq" (into (vec (mapcat effect (second e))) (effect (list 'ei (nth e 2))))
-               "sx" (into (vec (stmt (second e))) (effect (list 'ei (nth e 2))))
-               (drop-pure (ix e))))
-      "ef" (let [e (a 0)]
-             (case (head e)
-               "fs" (let [[s v] (fx (nth e 2))] (conj (vec s) (list 'set! (symbol (str "f" (lng (second e)))) v)))
-               "fcall" (let [[s ce] (call-expr e)] (conj s ce))
-               (drop-pure (fx e))))
-      "ew" (let [e (a 0)]
-             (if (= "wcall" (head e)) (let [[s ce] (call-expr e)] (conj s ce)) (drop-pure (wx e))))
-      "ecall" (let [[s ce] (call-expr c)] (conj s ce))
-      "vastart" (let [[s e] (ix (a 0))] (conj (vec s) (list '.Store64 'M (ua e) (list 'conv 'uint64 'vaa))))
-      "nop" []
-      "fence" ['(ci/AtomicFence)]
-      ;; an integer node as an effect
-      (effect (list 'ei c)))))
-
-;; ---------------------------------------------------------------------------------------------
-;; Statements: each gives its statements, flat
-
-(defn- ret-jump [] (if *in-sj* [(list 'set! 'retd true) (goto! *lret*)] [(goto! *lret*)]))
-
-(defn- jump [code]
-  (case (long code)
-    0 []
-    1 (ret-jump)
-    2 (if-let [b (:brk *jumps*)] [(goto! b)] (ret-jump))
-    3 (if-let [c (:cont *jumps*)] [(goto! c)] (ret-jump))
-    [(goto! (code-label code))]))
-
-(defn- ret-stmt [c]
-  (if (= 1 (count c))
-    (ret-jump)
-    (let [r (second c) k (head r) a (vec (rest r))]
-      (into
-       (case k
-         "reti" (let [[s e] (ix (a 0))] (conj (vec s) (list 'set! 'ret (list 'lit 'ci/Arg :K \i :I e))))
-         "retf" (let [[s e] (fx (a 0))] (conj (vec s) (list 'set! 'ret (list 'lit 'ci/Arg :K \f :F e))))
-         "retw" (let [[s e] (wx (a 0))] (conj (vec s) (list 'set! 'ret (list 'lit 'ci/Arg :K \w :W e))))
-         "retm" (let [[s e] (bind :i (ix (a 0))) dst (symbol (str "i" (lng (a 1))))]
-                  (conj s (list '.Move 'M (ua dst) (ua e) (lng (a 2)))
-                        (list 'set! 'ret (list 'lit 'ci/Arg :K \i :I dst))))
-         (refuse :aot-node "no return " k))
-       (ret-jump)))))
-
-(defn- switch-stmt [[_ e uns cases dflt body]]
-  (let [[s v] (bind :i (ix e))
-        unsigned (not= 0 (lng uns))
-        brk (label!)
-        cases (mapv (fn [q] (mapv lng q)) cases)
-        exact (reduce (fn [m [lo hi code]] (if (and (= lo hi) (not (contains? m lo))) (assoc m lo code) m))
-                      (array-map) cases)
-        ranges (sort-by first (filter (fn [[lo hi]] (not= lo hi)) cases))
-        dflt (lng dflt)
-        dispatch (concat
-                  (when (seq exact)
-                    [(apply list 'switch v
-                            (for [[val code] (sort-by first exact)] (list 'case [val] (goto! (code-label code)))))])
-                  (for [[lo hi code] ranges]
-                    (list 'when (if unsigned
-                                  (list 'and (list '>= (list 'conv 'uint64 v) (list 'conv 'uint64 lo)) (list '<= (list 'conv 'uint64 v) (list 'conv 'uint64 hi)))
-                                  (list 'and (list '>= v lo) (list '<= v hi)))
-                          (goto! (code-label code))))
-                  [(if (zero? dflt) (goto! brk) (goto! (code-label dflt)))])
-        inner (binding [*jumps* (assoc *jumps* :brk brk)] (stmt body))]
-    (-> s (into dispatch) (into inner) (conj (deflabel! brk)))))
-
-(defn- loop-stmt [[_ c step body do?]]
-  (let [top (label!) cont (label!) brk (label!)
-        cond-stmts (fn [] (if (nil-node? c) []
-                              (let [[s e] (ix c)] (conj (vec s) (list 'when (list 'not (cnd e)) (goto! brk))))))
-        first-check (if (or (not= 0 (lng do?)) (nil-node? c)) [] (cond-stmts))
-        inner (binding [*jumps* {:brk brk :cont cont}] (stmt body))
-        stepper (if (nil-node? step) [] (effect step))]
-    (-> (vec first-check)
-        (conj (deflabel! top))
-        (into inner)
-        (conj (deflabel! cont))
-        (into stepper)
-        (into (cond-stmts))
-        (conj (goto! top) (deflabel! brk)))))
-
-(declare sj-body)
-
-(defn- stmt
-  "A statement node: its statements."
-  [c]
-  (let [k (head c) a (vec (rest c))]
-    (case k
-      "x" (effect (a 0))
-      "do" (vec (mapcat stmt (a 0)))
-      "when" (let [[s e] (ix (a 0))
-                   then (stmt (a 1))
-                   else (if (and (> (count a) 2) (not (nil-node? (a 2)))) (stmt (a 2)) [])]
-               (into (vec s) (branch (cnd e) then else)))
-      "loop" (loop-stmt c)
-      "lab" (let [code (lng (a 0))] (swap! *scope* update :codes conj code) [(deflabel! (code-label code))])
-      "jmp" (jump (lng (a 0)))
-      "igoto" (let [[s e] (ix (a 0)) t (tmp! :i)]
-                (conj (vec s) (list 'set! t (list '- e 6291456)) (list 'igoto-dispatch t)))
-      "ret" (ret-stmt c)
-      "sw" (switch-stmt c)
-      "sj" (let [code (lng (a 0)) sv (tmp! :i)]
-             (swap! *scope* update :sj conj code)
-             (-> [(deflabel! (code-label code))
-                  (list 'set! sv (list 'conv 'int64 (list '.SjSet 'fr code)))]
-                 (into (stmt (a 1)))
-                 (conj (list '.SjSet 'fr (list 'conv 'ci/Ctl sv)))))
-      "sjbody" (sj-body (a 0))
-      (refuse :aot-node "no statement " k))))
-
-(defn- finish-scope
-  "The scope's statements with igoto's dispatches made, the labels no goto names dropped; a goto to a
-  label outside the scope refused."
-  [stmts]
-  (let [sc @*scope*
-        targets (fn [] (sort (into (set (:codes sc)) (:sj sc))))
-        dispatch (fn [t] (apply list 'switch t
-                                (concat (for [code (targets)] (list 'case [code] (goto! (code-label code))))
-                                        [(list 'default (goto! *lret*))])))
-        ;; a dispatch anywhere in the statements, a branch's too (h-c-run: comp-goto-2's `if (a == -1) goto *x;`)
-        walk (fn walk [s]
-               (cond
-                 (and (seq? s) (= 'igoto-dispatch (first s))) (dispatch (second s))
-                 (seq? s) (let [ys (map walk s)] (if (every? true? (map identical? s ys)) s (with-meta (apply list ys) (meta s))))
-                 (vector? s) (let [ys (mapv walk s)] (if (every? true? (map identical? s ys)) s (with-meta ys (meta s))))
-                 :else s))
-        stmts (mapv walk stmts)
-        sc @*scope*
-        undefined (remove (:defs sc) (:used sc))]
-    (when (seq undefined)
-      (refuse :aot-goto "a jump to a label outside its function's block: " (str/join " " (map name (sort undefined)))))
-    (vec (remove (fn [s] (and (seq? s) (= 'label (first s)) (not (contains? (:used sc) (second s))))) stmts))))
-
-(defn- new-scope [] (atom {:defs #{} :used #{} :codes #{} :sj #{} :addr-taken #{}}))
-
-(defn- sj-body
-  "A body that calls setjmp: a closure under ci.SjRun, entered again at a setjmp statement's code."
-  [body]
-  (when *in-sj* (refuse :aot-node "a setjmp body inside another"))
-  (let [inner (binding [*scope* (new-scope) *lret* :Sret *in-sj* true *jumps* nil]
-                (let [ss (stmt body)
-                      sjs (sort (:sj @*scope*))
-                      entry (when (seq sjs)
-                              [(apply list 'switch 'enter
-                                      (for [code sjs] (list 'case [code] (goto! (code-label code)))))])
-                      all (-> (vec entry) (into ss) (conj (deflabel! :Sret)))]
-                  (finish-scope all)))]
-    (swap! *fn* assoc :sj true)
-    [(list 'ci/SjRun 'fr (apply list 'fn [(with-meta 'enter {:tag 'ci/Ctl})] inner))
-     (list 'when 'retd (goto! *lret*))]))
-
-;; ---------------------------------------------------------------------------------------------
-;; Functions
-
-(def ^:private arith-heads '#{+ - * / % bit-and bit-or bit-xor bit-and-not bit-not << >> conv})
-
-(defn- unconst
-  "An operation of constants alone made one of values (its first int64 constant as ci.K's): Go's exact
-  constant arithmetic would refuse what overflows; the machine's wraps."
-  [x]
-  (cond
-    ;; a non-constant shift of an untyped constant takes the constant's type from the context (Go's spec),
-    ;; which may be narrower than int64: the constant made an int64 value
-    (and (seq? x) (#{'<< '>>} (first x)) (instance? Long (second x)) (not (every? number? (rest x))))
-    (apply list (first x) (list 'ci/K (second x)) (drop 2 x))
-    :else
-  (if (and (seq? x) (contains? arith-heads (first x)))
-    (let [args (if (= 'conv (first x)) (drop 2 x) (rest x))
-          pre (if (= 'conv (first x)) (take 2 x) (take 1 x))]
-      (if (and (seq args) (every? #(or (instance? Long %) (instance? arbace.lang.BigInt %) (instance? java.math.BigInteger %)) args))
-        (let [i (first (keep-indexed (fn [i a] (when (instance? Long a) i)) args))]
-          (if i
-            (apply list (concat pre (assoc (vec args) i (list 'ci/K (nth (vec args) i)))))
-            x))
-        x))
-    x)))
-
-(defn- unconst-all [forms] (walk/postwalk unconst forms))
-
-(defn- reads
-  "The symbols the forms read (a set!'s target is written, not read)."
-  [forms]
-  (let [acc (java.util.HashSet.)]
-    (letfn [(walk [x]
-              (cond (symbol? x) (.add acc x)
-                    (and (seq? x) (= 'set! (first x)) (symbol? (second x))) (doseq [y (drop 2 x)] (walk y))
-                    (or (seq? x) (vector? x)) (doseq [y x] (walk y))
-                    :else nil))]
-      (walk forms))
-    acc))
-
-(defn- decls-let
-  "The function's variables declared around the body: those it reads (Go refuses a variable declared and
-  not used), the assignments of the others made to _."
-  [vars body]
-  (let [^java.util.HashSet rd (reads body)
-        dead (set (remove #(.contains rd %) (map first vars)))
-        body (if (empty? dead)
-               body
-               (walk/postwalk (fn [x] (if (and (seq? x) (= 'set! (first x)) (contains? dead (second x)))
-                                        (apply list 'set! '_ (drop 2 x))
-                                        x))
-                              body))
-        live (remove (comp dead first) vars)
-        bs (vec (mapcat (fn [[s t]] [(with-meta s {:tag t}) (list 'zero t)]) live))]
-    (if (empty? bs)
-      body
-      [(apply list 'let bs body)])))
-
-(defn- slot-vars [ni nf]
-  (concat (for [i (range ni)] [(symbol (str "i" i)) 'int64])
-          (for [i (range nf)] [(symbol (str "f" i)) 'float64])))
-
-(defn- param-lit [q]
-  (case (head q)
-    "pi" (list 'lit 'ci/Param :K \i :Slot (lng (nth q 1)))
-    "pf" (list 'lit 'ci/Param :K \f :Slot (lng (nth q 1)) :F32 (not= 0 (lng (nth q 2))))
-    "pm" (list 'lit 'ci/Param :K \m :Off (lng (nth q 1)) :T (nm (nth q 2)) :Size (lng (nth q 3)))
-    "pw" (list 'lit 'ci/Param :K \m :Off (lng (nth q 1)) :Wide true :WT (wtype! (nth q 2)))
-    (refuse :aot-node "no parameter " (head q))))
-
-(defn- param-stmts [params]
-  (vec (keep-indexed
-        (fn [i q]
-          (case (head q)
-            "pi" (list 'when (list '> (list 'len 'args) i) (list 'set! (symbol (str "i" (lng (nth q 1)))) (list '.-I (list 'aget 'args i))))
-            "pf" (list 'when (list '> (list 'len 'args) i)
-                       (list 'set! (symbol (str "f" (lng (nth q 1))))
-                             (if (not= 0 (lng (nth q 2))) (fround true (list '.-F (list 'aget 'args i))) (list '.-F (list 'aget 'args i)))))
-            nil))
-        params)))
-
-(defn- code-fn
-  "(code ID NI NF FRAME VARIADIC RETF32 PARAMS BODY): the Go function cfID and its Code variable CCID (a library unit's
-  item: the names given, its id the relocation's)."
-  [[_ id ni nf frame variadic retf32 params body] & [gname]]
-  (let [id (ref-expr id)
-        fname (if gname (symbol gname) (symbol (str "cf" id)))
-        cname (if gname (symbol (str "CC" gname)) (symbol (str "CC" id)))]
-    (binding [*fn* (atom {:vars [] :n 0}) *scope* (new-scope) *lret* :Lret *in-sj* false *jumps* nil]
-      (let [plits (mapv param-lit params)
-            ss (stmt body)
-            ss (finish-scope (-> (param-stmts params) (into ss) (conj (deflabel! :Lret))))
-            vars (concat (slot-vars (lng ni) (lng nf)) (:vars @*fn*)
-                         (when (:sj @*fn*) [['retd 'bool]]))
-            tail [(list 'ci/Leave 't 'fr 'sp)
-                  (if (not= 0 (lng retf32))
-                    (list 'set! (list '.-F 'ret) (fround true (list '.-F 'ret)))
-                    nil)
-                  '(return ret)]
-            body (unconst-all (decls-let vars (concat ss (remove nil? tail))))]
-        [(list 'go/var cname (list 'addr (list 'lit 'ci/Code :FrameSize (lng frame) :Variadic (not= 0 (lng variadic))
-                                              :Params (apply list 'lit '(slice ci/Param) plits))))
-         (list 'go/func fname (with-meta [(with-meta 't {:tag '(* ci/Thread)}) (with-meta 'args {:tag '(slice ci/Arg)})] {})
-               :results ['ci/Arg]
-               (apply list 'let ['(values fr sp) (list 'ci/Enter 't (list 'aget 'F id) cname 'args)
-                           'base (list 'conv 'int64 (list '.-Base 'fr))
-                           'vaa (list 'conv 'int64 (list '.-VA 'fr))
-                           (with-meta 'ret {:tag 'ci/Arg}) '(zero ci/Arg)]
-                     '(set! _ base) '(set! _ vaa)
-                     body))]))))
-
-(defn- init-fn
-  "(init STMT) or (init NI NF STMT): the Go function inN (or the name given: a library unit's), a ci.GoStmt of the
-  program's Inits."
-  [n c & [gname]]
-  (let [[ni nf s] (if (= 2 (count c)) [0 0 (second c)] [(lng (nth c 1)) (lng (nth c 2)) (nth c 3)])
-        fname (if gname (symbol gname) (symbol (str "in" n)))]
-    (binding [*fn* (atom {:vars [] :n 0}) *scope* (new-scope) *lret* :Lret *in-sj* false *jumps* nil]
-      (let [ss (finish-scope (conj (vec (stmt s)) (deflabel! :Lret)))
-            vars (concat (slot-vars ni nf) (:vars @*fn*) (when (:sj @*fn*) [['retd 'bool]]))
-            body (unconst-all (decls-let vars (concat ss ['(return ci/CNext)])))]
-        (list 'go/func fname (with-meta [(with-meta 'fr {:tag '(* ci/Frame)})] {}) :results ['ci/Ctl]
-              (apply list 'let ['t '(.-T fr)
-                          'base '(conv int64 (.-Base fr))
-                          'vaa '(conv int64 (.-VA fr))
-                          (with-meta 'ret {:tag 'ci/Arg}) '(zero ci/Arg)]
-                    '(set! _ t) '(set! _ base) '(set! _ vaa) '(set! _ ret)
-                    body))))))
+  (if (= 'op (first c))
+    (case (nth c 2) core.code [:code (lng (:fn (:attrs (apply hash-map (drop 4 c)))))] unit.init [:init])
+    (case (head c) "code" [:code (second c)] "init" [:init] nil)))
 
 (defn- text-of [cmds]
   (binding [*print-length* nil *print-level* nil]
@@ -784,74 +65,67 @@
   :binds [[ALIAS R S] ...]}: such a code command's function is the unit package's (SetCompiled), such an init its GoStmt, and
   each unit's relocation tables are bound once the program is loaded."
   [cmds pkg path & [pre]]
-  (binding [*pkg* (atom {:wtypes (sorted-map) :wconsts []
-                         :tls (set (for [c cmds :when (and (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c))))
-                         :compiled (set (for [[i c] (map-indexed vector cmds)
-                                              :when (and (= "code" (head c)) (not (get (:items pre) i)))]
-                                          (lng (second c))))
-                         :pre-fns (into {} (for [[i sym] (:items pre) :let [c (nth cmds i)] :when (= "code" (head c))]
-                                             [(lng (second c)) sym]))})]
-    (let [;; the commands in order: runs of data as text, a code a compiled function, an init a GoStmt
-          steps (reduce (fn [acc [i c]]
-                          (case (head c)
-                            "code" (conj acc (if-let [sym (get (:items pre) i)] [:pre-code [(lng (second c)) sym]] [:code c]))
-                            "init" (conj acc (if-let [sym (get (:items pre) i)] [:pre-init sym] [:init c]))
-                            (if (= :data (first (peek acc)))
-                              (conj (pop acc) [:data (conj (second (peek acc)) c)])
-                              (conj acc [:data [c]]))))
-                        [] (map-indexed vector cmds))
-          ninit (volatile! -1)
-          decls (vec (mapcat (fn [[k x]]
-                               (case k
-                                 :code (code-fn x)
-                                 :init [(init-fn (vswap! ninit inc) x)]
-                                 (:data :pre-code :pre-init) []))
-                             steps))
-          ndata (volatile! -1) ninit2 (volatile! -1)
-          data-vars (vec (keep (fn [[k x]] (when (= k :data) (list 'go/var (symbol (str "D" (vswap! ndata inc))) (text-of x)))) steps))
-          _ (vreset! ndata -1)
-          setup (vec (mapcat (fn [[k x]]
-                               (case k
-                                 :data [(list '.TopText 'l (symbol (str "D" (vswap! ndata inc))))]
-                                 :code (let [id (lng (second x))] [(list '.SetCompiled 'l id (symbol (str "cf" id)))])
-                                 :pre-code (let [[id sym] x] [(list '.SetCompiled 'l id sym)])
-                                 :init [(list 'set! '(.-Inits p) (list 'append '(.-Inits p) (list 'lit 'ci/Init :S (list 'conv 'ci/GoStmt (symbol (str "in" (vswap! ninit2 inc)))))))]
-                                 :pre-init [(list 'set! '(.-Inits p) (list 'append '(.-Inits p) (list 'lit 'ci/Init :S (list 'conv 'ci/GoStmt x))))]))
-                             steps))
-          binds (for [[alias r sm] (:binds pre)]
-                  (list (symbol (str alias) "Bind") 'p (apply list 'lit '(slice int64) r) (apply list 'lit '(slice int64) sm)))
-          st @*pkg*
-          wvars (for [[sym [n s f]] (:wtypes st)] (list 'go/var sym (if f (list 'lit 'crt/WType :N n :Signed s f true) (list 'lit 'crt/WType :N n :Signed s))))
-          wcs (for [[sym t text] (:wconsts st)] (list 'go/var sym (list 'ci/MustWide t text)))
-          main? (= "main" (str pkg))
-          entry (if main?
-                  (list 'go/func 'main [] (list 'Main '(subslice os/Args 1)))
-                  nil)
-          run (list 'go/func 'Main [(with-meta 'args {:tag '(slice string)})]
-                    (list 'ci/AotMain 'args
-                          (apply list 'fn [(with-meta 'p {:tag '(* ci/Prog)}) (with-meta 'l {:tag '(* ci/Loader)})]
-                                 '(set! P p) '(set! M (.-M p))
-                                 (concat setup ['(set! F (.-Funcs p)) '(set! G (.StaticsI p))] binds))))
-          ns-sym (symbol (str "go." (str/replace (str path) "/" ".")))
-          forms (concat
-                 [(list 'ns ns-sym '(:require [arbace.go :as go]))
-                  (list 'go/package (symbol (str pkg)) :path (str path) :files ["prog.go"])
-                  (list 'in-ns (list 'quote ns-sym))
-                  (list 'go/file "prog.go"
-                        :doc "A C program compiled by cf2g (arbace.c.cf2g) from its node program.\n"
-                        :imports (vec (concat (when main? '[[os "os"]]) '[[math "math"] [ci "arbace/ci"] [crt "arbace/crt"]]
-                                              ;; queue 522c: a program with functions of machine code runs them on x86i (go/arbace/cix86)
-                                              (when (some #(= "mcode" (head %)) cmds) '[[_ "arbace/cix86"]])
-                                              (for [[alias p] (:imports pre)] [(symbol (str alias)) p]))))
-                  '(go/var _ math/Pi)
-                  '(go/var _ crt/Text)
-                  '(go/var ^{:tag (* ci/Prog)} P)
-                  '(go/var ^{:tag (* crt/Mem)} M)
-                  '(go/var ^{:tag (slice (* ci/Func))} F)
-                  '(go/var ^{:tag (slice int64)} G)]
-                 wvars wcs data-vars decls
-                 [run] (when entry [entry]))]
-      [(vec forms) {:functions (count (:compiled st))}])))
+  (let [cmds (vec cmds)
+        ;; each command: a prebuilt item [:pre KIND ID SYMBOL], the program's own function or init, or data
+        kinds (vec (map-indexed (fn [i c] (let [[k id] (item c) sym (get (:items pre) i)]
+                                            (cond (nil? k) [:data c] sym [:pre k (when id (lng id)) sym] :else [k (when id (lng id)) c])))
+                                cmds))
+        own (filterv #(#{:code :init} (first %)) kinds)
+        {:keys [decls vars]}
+        (@flatc-functions
+         (mapv (fn [[_ _ c]] [c nil]) own)
+         {:tls (for [[k c] kinds :when (and (= k :data) (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c)))
+          :compiled (for [[k id] own :when (= k :code)] id)
+          :pre-fns (into {} (for [[k pk id sym] kinds :when (and (= k :pre) (= pk :code))] [id sym]))
+          :refused (fn [_ e] (let [[cls m] (refusal e)] (throw (ex-info m {:cf2g/refused cls} e))))})
+        ;; the commands in order: runs of data as text, a code a compiled function, an init a GoStmt
+        steps (reduce (fn [acc [k x :as s]]
+                        (if (and (= k :data) (= :data (first (peek acc))))
+                          (conj (pop acc) [:data (conj (second (peek acc)) x)])
+                          (conj acc (if (= k :data) [:data [x]] s))))
+                      [] kinds)
+        ndata (volatile! -1) ninit (volatile! -1)
+        data-vars (vec (keep (fn [[k x]] (when (= k :data) (list 'go/var (symbol (str "D" (vswap! ndata inc))) (text-of x)))) steps))
+        _ (vreset! ndata -1)
+        code (fn [id sym] (list '.SetCompiled 'l id sym))
+        init (fn [sym] (list 'set! '(.-Inits p) (list 'append '(.-Inits p) (list 'lit 'ci/Init :S (list 'conv 'ci/GoStmt sym)))))
+        setup (vec (for [[k a b c] steps]
+                     (case k
+                       :data (list '.TopText 'l (symbol (str "D" (vswap! ndata inc))))
+                       :code (code a (symbol (str "cf" a)))
+                       :init (init (symbol (str "in" (vswap! ninit inc))))
+                       :pre (if (= a :code) (code b c) (init c)))))
+        binds (for [[alias r sm] (:binds pre)]
+                (list (symbol (str alias) "Bind") 'p (apply list 'lit '(slice int64) r) (apply list 'lit '(slice int64) sm)))
+        main? (= "main" (str pkg))
+        entry (if main?
+                (list 'go/func 'main [] (list 'Main '(subslice os/Args 1)))
+                nil)
+        run (list 'go/func 'Main [(with-meta 'args {:tag '(slice string)})]
+                  (list 'ci/AotMain 'args
+                        (apply list 'fn [(with-meta 'p {:tag '(* ci/Prog)}) (with-meta 'l {:tag '(* ci/Loader)})]
+                               '(set! P p) '(set! M (.-M p))
+                               (concat setup ['(set! F (.-Funcs p)) '(set! G (.StaticsI p))] binds))))
+        ns-sym (symbol (str "go." (str/replace (str path) "/" ".")))
+        forms (concat
+               [(list 'ns ns-sym '(:require [arbace.go :as go]))
+                (list 'go/package (symbol (str pkg)) :path (str path) :files ["prog.go"])
+                (list 'in-ns (list 'quote ns-sym))
+                (list 'go/file "prog.go"
+                      :doc "A C program compiled by cf2g (arbace.c.cf2g) from its node program.\n"
+                      :imports (vec (concat (when main? '[[os "os"]]) '[[math "math"] [ci "arbace/ci"] [crt "arbace/crt"]]
+                                            ;; queue 522c: a program with functions of machine code runs them on x86i (go/arbace/cix86)
+                                            (when (some #(= "mcode" (head %)) cmds) '[[_ "arbace/cix86"]])
+                                            (for [[alias p] (:imports pre)] [(symbol (str alias)) p]))))
+                '(go/var _ math/Pi)
+                '(go/var _ crt/Text)
+                '(go/var ^{:tag (* ci/Prog)} P)
+                '(go/var ^{:tag (* crt/Mem)} M)
+                '(go/var ^{:tag (slice (* ci/Func))} F)
+                '(go/var ^{:tag (slice int64)} G)]
+               vars data-vars (apply concat decls)
+               [run] (when entry [entry]))]
+    [(vec forms) {:functions (count (filter #(= :code (first %)) own))}]))
 
 (defn go-text
   "The Go text of translate's forms (repr/go's printer, its gofmt layout)."
@@ -869,73 +143,55 @@
   [frag pkg path]
   (let [fcs (vec (:fcands frag))
         objs (vec (:objs frag))
-        read1 (fn [^String text] (read-string text))
+        items (fn [kd pfx hd xs]
+                (for [[j x] (map-indexed vector xs)
+                      :let [text (:text (:item x))]
+                      :when (and text (not (:alias x)) (str/starts-with? text hd))]
+                  {:at [kd j] :k (:k x) :cmd (read-string text) :sym (symbol (str pfx j))}))
+        its (vec (concat (items :f "C" "(code " fcs) (items :o "I" "(init " objs)))
         self-l (into {} (keep-indexed (fn [l [k _]] (when (and (vector? k) (= :self (first k))) [k l])) (:fns frag)))
-        ;; the unit's own static functions with code: called directly when translated
-        cands (for [[j c] (map-indexed vector fcs)
-                    :when (and (:item c) (some-> ^String (:text (:item c)) (.startsWith "(code ")) (not (:alias c)))]
-                [j c])
-        direct0 (into {} (for [[j c] cands :let [l (get self-l (:k c))] :when l] [l j]))
-        ;; one pass: the items translated with the given static functions called directly, in a fresh package state
-        pass (fn [direct]
-               (binding [*pkg* (atom {:wtypes (sorted-map) :wconsts [] :compiled #{} :pre-fns {}})]
-                 (let [refused (volatile! {})
-                       try1 (fn [k f]
-                              (try (f)
-                                   (catch arbace.lang.ExceptionInfo e
-                                     (if-let [cls (:cf2g/refused (ex-data e))]
-                                       (do (vswap! refused assoc k [cls (.getMessage e)]) nil)
-                                       (throw e)))))
-                       fdecls (binding [*reloc* {:direct (into {} (for [[l j] direct] [l (symbol (str "C" j))]))}]
-                                (vec (for [[j c] cands
-                                           :let [d (try1 [:f j] #(code-fn (read1 (:text (:item c))) (str "C" j)))]
-                                           :when d]
-                                       [j d])))
-                       idecls (binding [*reloc* {:direct {}}]
-                                (vec (for [[j o] (map-indexed vector objs)
-                                           :when (and (:item o) (some-> ^String (:text (:item o)) (.startsWith "(init ")))
-                                           :let [d (try1 [:o j] #(init-fn 0 (read1 (:text (:item o))) (str "I" j)))]
-                                           :when d]
-                                       [j d])))]
-                   [fdecls idecls @*pkg* @refused])))
-        r1 (pass direct0)
-        ;; a refused static function is not called directly (its program translates it under its own id): again without it
-        [fdecls idecls st refused] (let [bad (set (for [[[k j]] (nth r1 3) :when (= k :f)] j))]
-                                     (if (empty? bad) r1 (pass (into {} (remove (fn [[_ j]] (bad j)) direct0)))))]
-    (let [wvars (for [[sym [n s f]] (:wtypes st)] (list 'go/var sym (if f (list 'lit 'crt/WType :N n :Signed s f true) (list 'lit 'crt/WType :N n :Signed s))))
-            wcs (for [[sym t text] (:wconsts st)] (list 'go/var sym (list 'ci/MustWide t text)))
-            ns-sym (symbol (str "go." (str/replace (str path) "/" ".")))
-            forms (concat
-                   [(list 'ns ns-sym '(:require [arbace.go :as go]))
-                    (list 'go/package (symbol (str pkg)) :path (str path) :files ["unit.go"])
-                    (list 'in-ns (list 'quote ns-sym))
-                    (list 'go/file "unit.go"
-                          :doc "A library unit's code compiled once by cf2g (arbace.c.cf2g/translate-unit) from its fragment.\n"
-                          :imports '[[math "math"] [ci "arbace/ci"] [crt "arbace/crt"]])
-                    '(go/var _ math/Pi)
-                    '(go/var _ crt/Text)
-                    '(go/var ^{:tag (* ci/Prog)} P)
-                    '(go/var ^{:tag (* crt/Mem)} M)
-                    '(go/var ^{:tag (slice (* ci/Func))} F)
-                    '(go/var ^{:tag (slice int64)} G)
-                    '(go/var ^{:tag (slice int64)} R)
-                    '(go/var ^{:tag (slice int64)} S)
-                    '(go/var ^{:tag (slice int64)} T)
-                    (list 'go/func 'Bind "Bind sets the unit's program and its relocation tables (the program's link), and T: each S entry's\noffset in a thread's block of thread-local objects, -1 for the others.\n"
-                          [(with-meta 'p {:tag '(* ci/Prog)}) (with-meta 'r {:tag '(slice int64)}) (with-meta 's {:tag '(slice int64)})]
-                          '(set! P p) '(set! M (.-M p)) '(set! F (.-Funcs p)) '(set! G (.StaticsI p)) '(set! R r) '(set! S s)
-                          '(set! T (.TLSOffsets p s)))
-                    (list 'go/func 'gs "gs is the address of S's entry l for the running thread t: a thread-local object's in t's own block\n(ci's thread.go; the main thread's at its static address), else the static's address.\n"
-                          (with-meta [(with-meta 't {:tag '(* ci/Thread)}) (with-meta 'l {:tag 'int})] {:tag 'int64})
-                          '(when [o (aget T l)] (>= o 0)
-                             (when [b (.-TLS t)] (!= b 0)
-                               (return (+ (conv int64 b) o))))
-                          '(return (aget G (aget S l))))]
-                   wvars wcs (mapcat second fdecls) (map second idecls))]
-        [(vec forms) {:fns (into (sorted-map) (for [[j] fdecls] [j (str "C" j)]))
-                      :inits (into (sorted-map) (for [[j] idecls] [j (str "I" j)]))
-                      :refused refused
-                      :functions (count fdecls)}])))
+        ;; one pass: the items compiled, the unit's own static functions called directly but for `bad`
+        pass (fn [bad]
+               (let [refused (volatile! {})
+                     direct (into {} (for [{:keys [at k sym]} its :let [l (get self-l k)] :when (and l (= :f (first at)) (not (bad at)))] [l sym]))]
+                 (assoc (@flatc-functions (mapv (juxt :cmd :sym) its)
+                                          {:reloc {:direct direct}
+                                           :refused (fn [i e] (vswap! refused assoc (:at (its i)) (refusal e)))})
+                        :refused @refused)))
+        r1 (pass #{})
+        ;; a refused static function is not called directly (its program compiles it under its own id): again without it
+        bad (set (filter #(= :f (first %)) (keys (:refused r1))))
+        {:keys [decls vars refused]} (if (empty? bad) r1 (pass bad))
+        done (fn [kd] (into (sorted-map) (for [[{:keys [at sym]} d] (map vector its decls) :when (and d (= kd (first at)))] [(second at) (str sym)])))
+        ns-sym (symbol (str "go." (str/replace (str path) "/" ".")))
+        forms (concat
+               [(list 'ns ns-sym '(:require [arbace.go :as go]))
+                (list 'go/package (symbol (str pkg)) :path (str path) :files ["unit.go"])
+                (list 'in-ns (list 'quote ns-sym))
+                (list 'go/file "unit.go"
+                      :doc "A library unit's code compiled once by cf2g (arbace.c.cf2g/translate-unit) from its fragment.\n"
+                      :imports '[[math "math"] [ci "arbace/ci"] [crt "arbace/crt"]])
+                '(go/var _ math/Pi)
+                '(go/var _ crt/Text)
+                '(go/var ^{:tag (* ci/Prog)} P)
+                '(go/var ^{:tag (* crt/Mem)} M)
+                '(go/var ^{:tag (slice (* ci/Func))} F)
+                '(go/var ^{:tag (slice int64)} G)
+                '(go/var ^{:tag (slice int64)} R)
+                '(go/var ^{:tag (slice int64)} S)
+                '(go/var ^{:tag (slice int64)} T)
+                (list 'go/func 'Bind "Bind sets the unit's program and its relocation tables (the program's link), and T: each S entry's\noffset in a thread's block of thread-local objects, -1 for the others.\n"
+                      [(with-meta 'p {:tag '(* ci/Prog)}) (with-meta 'r {:tag '(slice int64)}) (with-meta 's {:tag '(slice int64)})]
+                      '(set! P p) '(set! M (.-M p)) '(set! F (.-Funcs p)) '(set! G (.StaticsI p)) '(set! R r) '(set! S s)
+                      '(set! T (.TLSOffsets p s)))
+                (list 'go/func 'gs "gs is the address of S's entry l for the running thread t: a thread-local object's in t's own block\n(ci's thread.go; the main thread's at its static address), else the static's address.\n"
+                      (with-meta [(with-meta 't {:tag '(* ci/Thread)}) (with-meta 'l {:tag 'int})] {:tag 'int64})
+                      '(when [o (aget T l)] (>= o 0)
+                         (when [b (.-TLS t)] (!= b 0)
+                           (return (+ (conv int64 b) o))))
+                      '(return (aget G (aget S l))))]
+               vars (apply concat decls))]
+    [(vec forms) {:fns (done :f) :inits (done :o) :refused refused :functions (count (done :f))}]))
 
 (defn translate-file
   "The node program at nodes-path translated into out-dir/prog.go as package pkg (path path): {:status :ok
