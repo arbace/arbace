@@ -26,7 +26,8 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
-  :tensor-alias, :linalg-out, :switch, :attr." nil)
+  :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -65,26 +66,36 @@
   [t]
   (when (and (symbol? t) (not (#{'f32 'f64} t)))
     (when-let [s (ap/semantics (name t))]
-      (when (or (> (long (:bits s)) 19) (not (:signed s))) (no "float" "the float type " t))
+      (when (or (> (long (:bits s)) 19) (not (or (:signed s) (= t 'f8E8M0FNU)))) (no "float" "the float type " t))
       [(:prec s) (:min s) (:max s) (:bits s)
-       (case (:nonfinite s) :ieee 0 :finite-only 3 (case (:nan s) :all-ones 1 :negative-zero 2 (no "float" "the float type " t)))])))
+       (case (if (:signed s) (:nonfinite s) :powers) :powers 4 :ieee 0 :finite-only 3 (case (:nan s) :all-ones 1 :negative-zero 2 (no "float" "the float type " t)))])))
 (defn- float-t? [t] (or (= t 'f32) (= t 'f64) (boolean (narrow t))))
 (defn- ptr-t? [t] (and (head? 'dialect-type t) (= "llvm" (second t)) (= "ptr" (nth t 2 nil))))
 (defn- vec-t? [t] (or (head? 'vector t) (head? 'complex t)))
-(defn- tensor-t? "A tensor of a dense layout (an encoded one is sparse_tensor's)." [t]
-  (when (head? 'tensor t) (when (some? (nth t 3 nil)) (no "sparse_tensor" "a tensor with an encoding")) true))
+(defn- sparse-t? "A tensor of a #sparse_tensor.encoding (§35.8)." [t]
+  (and (head? 'tensor t) (let [e (nth t 3 nil)] (and (head? 'dialect-attr e) (= "sparse_tensor" (second e)) (= "encoding" (nth e 2 nil))))))
+(defn- tensor-t? "A tensor of a dense layout." [t]
+  (when (and (head? 'tensor t) (not (sparse-t? t))) (when (some? (nth t 3 nil)) (no "tensor.encoding" "a tensor of the encoding " (pr-str (nth t 3)))) true))
 (defn- memref-t? "A memref, or a tensor: its value an immutable buffer of the identity layout, each operation giving a new one." [t]
   (or (head? 'memref t) (tensor-t? t)))
 (defn- unranked? [t] (and (memref-t? t) (= '* (second t))))
 
+(def ^:dynamic *lengths*
+  "The vector lengths at the operation being lowered (§35.9), an atom: {:vl SVE's bits, :svl SME's streaming bits, :ss the function runs
+  in streaming mode, :entry the lengths on entry, :names {NAME NODE} the parameters known constant}."
+  nil)
+(def ^:private start-lengths "A run's vector lengths at its start, mliri's (MLIRI.md §15: 512 bits; §11: 256)." {:vl 512 :svl 256 :ss false})
+(defn- vscale ^long [] (let [{:keys [vl svl ss]} (if *lengths* @*lengths* start-lengths)] (if (= *mutant* :vscale) 1 (quot (long (if ss svl vl)) 128))))
+(defn- scalable? "Whether a type holds a scalable vector." [t]
+  (boolean (and (seq? t) (or (and (head? 'vector t) (some vector? (second t))) (some scalable? (rest t)) (and (head? 'fn t) (some scalable? (concat (nth t 1) (nth t 2))))))))
 (defn- vshape
-  "A vector's shape (a scalable dimension at vscale 1, the run's when its options set none); a complex's two lanes."
+  "A vector's shape, a scalable dimension [N] at N times the vscale here; a complex's two lanes."
   [t]
-  (if (head? 'complex t) [2] (mapv (fn [d] (if (vector? d) (first d) d)) (second t))))
+  (if (head? 'complex t) [2] (mapv (fn [d] (if (vector? d) (* (long (first d)) (vscale)) d)) (second t))))
 (defn- velem [t] (if (head? 'complex t) (second t) (nth t 2)))
 (defn- prod ^long [xs] (long (reduce * 1 xs)))
 (defn- elem "A type's element: a vector's, a memref's, else itself." [t]
-  (cond (vec-t? t) (velem t) (memref-t? t) (nth t 2) :else t))
+  (cond (vec-t? t) (velem t) (or (sparse-t? t) (memref-t? t)) (nth t 2) :else t))
 
 (defn- foreign
   "The class and message of a type the flat dialect does not take."
@@ -97,7 +108,7 @@
   "A value's kind: :i, :f, :v (lanes in memory), :m (a ranked memref), :u (an unranked one)."
   [t]
   (cond (int-w t) (if (> (long (int-w t)) 64) (no "wide" "an integer of type " t) :i)
-        (or (ptr-t? t) (head? 'fn t)) :i
+        (or (ptr-t? t) (head? 'fn t) (sparse-t? t)) :i
         (= t 'none) (foreign t)
         (float-t? t) :f
         (vec-t? t) (do (when (#{:v :m :u} (kind (velem t))) (no "vector.elem" "a vector of " (pr-str (velem t)))) :v)
@@ -133,6 +144,7 @@
 (def ^:dynamic *consts* nil)   ; atom {:objs [...] :by {[TYPE BYTES] KEY}}: constants in static memory
 (def ^:dynamic *blocks* nil)   ; {BLOCK {:code N :args [VALUE]}}
 (def ^:dynamic *depth* 0)      ; loops around the statement
+(def ^:dynamic *inner* false)  ; the statement is in a region of the function's body, or in one of its many blocks
 (def ^:dynamic *mask* nil)     ; vector.mask's: {:mask VALUE}
 (def ^:dynamic *yield* nil)    ; what a region's terminator does: (fn [op])
 (def ^:dynamic *point* nil)    ; linalg.generic's point
@@ -326,8 +338,11 @@
   (vec (mapcat (fn [r] (let [t (if (symbol? r) (name r) (pr-str r))]
                          (if-let [[_ b n] (re-matches #"(.*):([0-9]+)" t)] (map #(if (zero? (long %)) b (str b "#" %)) (range (Long/parseLong n))) [t])))
                rs)))
-(defn- val-of [s] (or (get @*env* (vname s)) (no "value" "a value not defined before its use: " (pr-str s))))
-(defn- def! [nm v] (swap! *env* assoc nm v) nil)
+(defn- val-of [s]
+  (let [v (or (get @*env* (vname s)) (no "value" "a value not defined before its use: " (pr-str s)))]
+    (when-let [n (:vscale v)] (when (and (not= n (vscale)) (scalable? (:t v))) (no "scalable" "a value of the type " (pr-str (:t v)) " made at vscale " n " and used at " (vscale))))
+    v))
+(defn- def! [nm v] (swap! *env* assoc nm (if (scalable? (:t v)) (assoc v :vscale (vscale)) v)) nil)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; constants
@@ -380,6 +395,10 @@
   (let [cx (head? 'complex t) et (if cx (velem t) t) sz (esize et) per (* sz (if cx 2 1)) b (byte-array (max 1 (* per (count lanes))))]
     (doseq [[k xs] (map-indexed vector lanes) [j x] (map-indexed vector xs)] (put-le! b (+ (* (long k) per) (* (long j) sz)) x sz))
     b))
+(defn- listed-coords "The coordinates a `sparse<...>` constant lists, zero or not, or nil." [a t]
+  (when (head? 'sparse a)
+    (let [[_ ix vs] a r (count (second t))]
+      (cond (not (vector? ix)) [(vec (repeat r ix))] (and (seq ix) (not (vector? (first ix)))) (if (= 1 r) (mapv vector ix) [ix]) :else ix))))
 (defn- static!
   "The address node of a read-only object of these bytes."
   [^bytes b]
@@ -478,7 +497,7 @@
 (def ^:private inf-node (list 'f (Double/doubleToRawLongBits Double/POSITIVE_INFINITY)))
 (defn- fabs-node [a] (rt-call 'fcall "fabs" [(af a)]))
 (defn- bitcast! "A scalar's bits as another type of its width." [t1 t2 a]
-  (if (= (kind t1) (kind t2)) (if (= t1 t2) a (if (= :i (kind t1)) a (no "arith.bitcast" "a bitcast of " t1 " to " t2)))
+  (if (= (kind t1) (kind t2)) (if (= t1 t2) a (if (= :i (kind t1)) a (let [o (list 'fp (frame-alloc! 8 8))] (wr-elem! t1 o a) (rd-elem t2 o))))
       (let [o (list 'fp (frame-alloc! 8 8))] (wr-elem! t1 o a) (rd-elem t2 o))))
 
 (defn- int->float [sg ti to a]
@@ -641,7 +660,7 @@
   [r argvals yield! ends?]
   (let [bs (blocks-of r) env @*env* bind (fn [b vs] (doseq [[[nm _] v] (map vector (nth b 2) vs)] (def! (vname nm) v)))]
     (when (empty? bs) (no "region" "an empty region"))
-    (binding [*yield* yield!]
+    (binding [*yield* yield! *inner* (or ends? *inner* (< 1 (count bs)))]
       (if (= 1 (count bs))
         (do (bind (bs 0) argvals) (doseq [x (block-ops (bs 0))] (op! (parse-op x))))
         (let [by (into {} (map (juxt #(str (second %)) identity) bs))
@@ -765,27 +784,87 @@
 
 (defn- sym-info [nm] (or (get *syms* nm) (no "symbol" "an unknown symbol @" nm)))
 (defn- self-ref [nm] (fn-ph [:self nm] nm))
-(defn- call-sym! [o nm args]
-  (let [info (sym-info nm)]
-    (when (#{"setArmVLBits" "setArmSVLBits"} (str nm)) (no "scalable" "the vector length changed by @" nm " (a scalable dimension's vscale is 1 here)"))
-    (when-not (= :fn (:kind info)) (no "symbol" "a call of @" nm ", not a function"))
-    (if (:body info) (call! o (list 'fnref (self-ref nm)) args (:ins o) (:outs o)) (external! o nm info args))))
-
-(defn- carries-memref? "Whether a loop or a block of the function carries a memref (a frame place cannot stand for a new alloca a turn)." [op]
-  (boolean (some (fn [x] (or (and (head? 'op x) (#{"scf.for" "scf.while" "affine.for"} (str (nth x 2))) (some memref-t? (last (:type (opts-of x)))))
-                             (and (head? 'region x) (some (fn [b] (some (fn [[_ t]] (memref-t? t)) (nth b 2))) (rest (blocks-of x))))))
-                 (tree-seq coll? seq op))))
-
+(defn- tensor-file!
+  "SparseTensorRuntime.cpp's getTensorFilename: the run's environment is its RUN line's, known here."
+  [o k]
+  (let [r (new-val (first (:outs o))) k (keep! (node k))]
+    (assign! r {:t (:t r) :p [:k '(i 0)]})
+    (doseq [[n p] (:env *opts*) :let [[_ d] (re-matches #"TENSOR([0-9]+)" (str n))] :when d]
+      (when! (list 'cmp "eq" "u64" k (i (Long/parseLong d))) #(assign! r {:t (:t r) :p [:k (static! (.getBytes (str (str/replace (str p) "%mlir_src_dir" (str (or (System/getenv "MLIRFLAT_MLIR_DIR") "%mlir_src_dir"))) "\u0000") "UTF-8"))]})))
+    ;; the runtime's: a message and exit(1)
+    (when! (list 'cmp "eq" "u64" (node r) '(i 0)) #(effect! (rt-call 'ecall "mlirflat_no_tensor" [(ai k)])))
+    (def-results! o [r])))
+;; the vector lengths (§35.9): setArmVLBits and setArmSVLBits change them for what runs after, a call into or out of streaming mode for
+;; the callee. A function that depends on them is lowered once for each state it is called in, so that every shape is known
+(def ^:dynamic *versions* "{:fns {NAME OP}, :dep the names of the functions that depend on the lengths, :set of those that change them, :done (atom {KEY {:item :exit}}), :lower (fn [OP NM ST])}." nil)
 (defn- func-type "A function's type as (fn INS OUTS), an llvm.func's too." [t]
   (if (and (head? 'dialect-type t) (= "llvm" (nth t 1)))
     (let [{:keys [returnType params varArg]} (nth t 3)]
       (when (true? varArg) (no "llvm.func" "a function of the llvm dialect with variable arguments"))
       (list 'fn (vec params) (if (and (head? 'dialect-type returnType) (= "void" (nth returnType 2))) [] [returnType])))
     t))
-(defn- lower-func "A function's code command." [op nm]
+(def ^:private length-setters {"setArmVLBits" :vl "setArmSVLBits" :svl})
+(defn- op-seq [x] (filter #(head? 'op %) (tree-seq coll? seq x)))
+(defn- callees [op] (into #{} (keep #(when-let [c (:callee (:props (opts-of %)))] (str (sym-of c))) (op-seq op))))
+(defn- length-dependent
+  "[DEPENDENT SETTING]: the functions of {NAME OP} whose lowering depends on the vector lengths, and those that change them."
+  [fns]
+  (let [calls (update-vals fns callees) close (fn [s] (loop [s s] (let [n (into s (for [[f cs] calls :when (some s cs)] f))] (if (= n s) s (recur n)))))
+        own? (fn [op] (or (some #(or (#{"vector.vscale" "llvm.intr.vscale"} (str (nth % 2))) (str/starts-with? (str (nth % 2)) "arm_sme.")) (op-seq op))
+                          (some #(and (head? 'vector %) (vector? (second %)) (some vector? (second %))) (tree-seq coll? seq op))))
+        sets (close (into #{} (for [[f cs] calls :when (some length-setters cs)] f)))]
+    [(into sets (close (into #{} (for [[f op] fns :when (own? op)] f)))) sets]))
+(defn- streaming "A function's mode when called in the mode ss: ArmSME's attributes, else, under --arm-sme, whether it holds an operation on a tile
+  (EnableArmStreaming's ifRequiredByOps; mliri's streamingFunc)." [op ss]
+  (let [o (opts-of op) has? (fn [n] (some #(contains? (get o %) (keyword n)) [:attrs :props]))
+        tile? (fn [t] (and (head? 'vector t) (= 2 (count (second t))) (every? vector? (second t))
+                           (when-let [w (or (int-w (nth t 2)) ({'f16 16 'bf16 16 'f32 32 'f64 64} (nth t 2)))] (let [n (quot 128 (long w))] (every? #(zero? (rem (long (first %)) n)) (second t))))))]
+    (cond (some has? ["arm_streaming" "arm_locally_streaming" "llvm.arm_streaming" "llvm.arm_locally_streaming"]) true
+          (some has? ["arm_streaming_compatible" "llvm.arm_streaming_compatible"]) ss
+          (:arm-sme *opts*) (boolean (some tile? (mapcat #(let [[_ is os] (:type (opts-of %))] (concat is os)) (rest (op-seq op))))) :else false)))
+(defn- version!
+  "The function NM at the lengths here, its arguments' constant nodes known: [ITS NAME, the lengths after it]."
+  [nm args]
+  (let [{:keys [fns dep set done lower]} *versions* nm (str nm)]
+    (if-not (contains? dep nm) [nm nil]
+      (let [op (fns nm) st (assoc (select-keys (if *lengths* @*lengths* start-lengths) [:vl :svl]) :ss (streaming op (:ss (if *lengths* @*lengths* start-lengths))))
+            ps (map (comp vname first) (nth (first (blocks-of (first (:regions (opts-of op))))) 2)) used (when (contains? set nm) (into #{} (mapcat #(map vname (nth % 3))) (filter #(:callee (:props (opts-of %))) (op-seq op))))
+            known (into {} (for [[p a] (map vector ps args) :when (and (contains? used p) (= :i (kind (:t a))) (const? (node a)))] [p (node a)]))
+            k [nm st known] vn (if (and (= st start-lengths) (empty? known)) nm (str nm "$vl" (:vl st) "$svl" (:svl st) (if (:ss st) "$streaming" "") (apply str (map #(str "$" (cval (val %))) (sort-by key known)))))]
+        (when (and (some scalable? (let [[_ is os] (func-type (:function_type (:props (opts-of op))))] (concat is os))) (not= (vscale) (binding [*lengths* (atom st)] (vscale)))) (no "scalable" "a scalable value passed to @" nm ", which runs at another vector length"))
+        (when-not (contains? @done k)
+          (swap! done assoc k {:open true :nm vn})
+          (let [r (lower op vn (assoc st :names known))] (swap! done assoc k (assoc r :nm vn))))
+        (let [r (get @done k)] (when (and (:open r) (contains? set nm)) (no "scalable" "the vector length changed in the recursion of @" nm))
+          [vn (:exit r)])))))
+(defn- set-length!
+  "setArmVLBits and setArmSVLBits: a constant argument, in the function's own body."
+  [o nm args]
+  (let [n (node (first args)) n (or (when (const? n) n) (get (:names @*lengths*) (vname (first (:args o))))) b (when n (cval n))]
+    (when-not b (no "scalable" "@" nm " of a length not known when the program is lowered"))
+    (when *inner* (no "scalable" "@" nm " under a condition or in a loop"))
+    (when-not (and (<= 128 (long b) 2048) (zero? (bit-and (long b) (dec (long b))))) (no "scalable" "@" nm " of " b " bits"))
+    (swap! *lengths* assoc (length-setters nm) b)))
+(defn- call-sym! [o nm args]
+  (let [info (sym-info nm) nm (str nm)]
+    (when-not (= :fn (:kind info)) (no "symbol" "a call of @" nm ", not a function"))
+    (cond (and (length-setters nm) (not (:body info))) (set-length! o nm args)
+          (and (= "getTensorFilename" nm) (not (:body info))) (tensor-file! o (first args))
+          (:body info) (let [[vn exit] (version! nm args) changed? (and exit (not= (select-keys exit [:vl :svl]) (select-keys @*lengths* [:vl :svl])))]
+                         (when (and changed? *inner*) (no "scalable" "a call of @" nm ", which changes the vector length, under a condition or in a loop"))
+                         (call! o (list 'fnref (self-ref vn)) args (:ins o) (:outs o))
+                         (when changed? (swap! *lengths* merge (select-keys exit [:vl :svl]))))
+          :else (external! o nm info args))))
+
+(defn- carries-memref? "Whether a loop or a block of the function carries a memref (a frame place cannot stand for a new alloca a turn)." [op]
+  (boolean (some (fn [x] (or (and (head? 'op x) (#{"scf.for" "scf.while" "affine.for"} (str (nth x 2))) (some memref-t? (last (:type (opts-of x)))))
+                             (and (head? 'region x) (some (fn [b] (some (fn [[_ t]] (memref-t? t)) (nth b 2))) (rest (blocks-of x))))))
+                 (tree-seq coll? seq op))))
+
+(defn- lower-func "A function's code command, its name NM, its body lowered at the vector lengths *lengths*." [op nm]
   (let [o (parse-op op) [_ ins outs] (func-type (:function_type (:props o))) ins (vec ins) outs (vec outs) mode (result-mode outs)
         entry (first (blocks-of (first (:regions o))))]
-    (binding [emit/*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :label 16 :carries (carries-memref? op)}) *env* (atom {}) *code* (ArrayList.) *depth* 0 *mask* nil]
+    (binding [emit/*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :label 16 :carries (carries-memref? op)}) *env* (atom {}) *code* (ArrayList.) *depth* 0 *mask* nil *inner* false *yield* nil *point* nil *blocks* nil]
       (let [ret (when (= mode :mem) (new-slot! :i)) pnodes (ArrayList.)
             pi! (fn [] (let [s (new-slot! :i)] (.add pnodes (list 'pi s)) s))
             _ (when ret (.add pnodes (list 'pi ret)))
@@ -833,8 +912,9 @@
 
 (defn- ew-type [o] (elem (first (:ins o))))
 (declare rv-check!)
+(declare sparse-op? sparse-op!)
 (defn- op1! [o]
-  (let [n (str (:name o)) f (get @ops n)]
+  (let [n (str (:name o)) f (if (sparse-op? o) sparse-op! (get @ops n))]
     (cond
       f (f o)
       (binops (:name o))
@@ -916,7 +996,7 @@
     (op1! o)))
 
 (defop [arith.constant index.constant index.bool.constant complex.constant llvm.mlir.constant] [o]
-  (def-results! o [(const-value (attr o :value) (first (:outs o)))]))
+  (def-results! o [(let [a (attr o :value) t (first (:outs o)) v (const-value a t)] (if (head? 'sparse a) (assoc v :listed (listed-coords a t)) v))])) 
 (defop [ub.poison llvm.mlir.undef llvm.mlir.poison llvm.mlir.zero] [o] (def-results! o [(zero-val (first (:outs o)))]))
 (defop arith.cmpi [o] (let [pr (cmpi-preds (int-attr (attr o :predicate))) t (ew-type o)] (elementwise! o true (fn [[a b]] (icmp pr t a b)))))
 (defop index.cmp [o] (let [pr (keyword (keyword-of (attr o :pred)))] (elementwise! o true (fn [[a b]] (icmp pr 'index a b)))))
@@ -956,14 +1036,15 @@
 
 ;; ---- func, cf
 (defop [func.return llvm.return scf.yield affine.yield linalg.yield vector.yield scf.condition scf.reduce.return memref.alloca_scope.return scf.reduce
-        tensor.yield] [o] (*yield* o))
+        tensor.yield sparse_tensor.yield] [o] (*yield* o))
 (defop func.call [o] (call-sym! o (sym-of (attr o :callee)) (vals-of (:args o))))
 (defop llvm.call [o]
   (when (seq (second (segs o))) (no "op:llvm.call" "an llvm.call with operand bundles"))
   (if-let [c (attr o :callee)] (call-sym! o (sym-of c) (vals-of (:args o))) (no "op:llvm.call" "an indirect llvm.call")))
 (defop func.constant [o]
   (let [nm (sym-of (attr o :value)) info (sym-info nm)] (when-not (:body info) (no "symbol" "the address of @" nm ", which has no body"))
-    (def-results! o [{:t (first (:outs o)) :p [:k (list 'fa (self-ref nm))]}])))
+    (when (and (contains? (:dep *versions*) (str nm)) (seq (:changes *versions*))) (no "scalable" "the address of @" nm ", whose vector length changes"))
+    (def-results! o [{:t (first (:outs o)) :p [:k (list 'fa (self-ref (first (version! nm []))))]}])))
 (defop func.call_indirect [o] (let [[f & args] (vals-of (:args o))] (call! o (node f) args (rest (:ins o)) (:outs o))))
 (defop [cf.br llvm.br] [o] (branch! (first (:succ o)) (vals-of (:args o))))
 (defop [cf.cond_br llvm.cond_br] [o]
@@ -1081,10 +1162,16 @@
         st (fn [g] (sts (or (last (remove #(= '(i 1) (szs %)) g)) (last g))))]
     (def-results! o [(memref-val (first (:outs o)) (rd (:al m)) (rd (:ap m)) (rd (:off m)) (map (fn [g] (reduce imul (map szs g))) gs) (map st gs))])))
 (defop [memref.reshape tensor.reshape] [o]
-  (let [[s sh] (vals-of (:args o)) t (first (:outs o)) m (if (= :u (kind (:t s))) (no "op:memref.reshape" "a reshape of an unranked memref") (mem-of s))]
-    (when (= :u (kind t)) (no "op:memref.reshape" "a reshape to an unranked memref"))
-    (let [et (elem (:t sh)) szs (vec (map-indexed (fn [j d] (if (= d '?) (keep! (rd-elem et (eaddr sh [(i j)]))) (i d))) (second t)))]
-      (def-results! o [(memref-val t (rd (:al m)) (rd (:ap m)) (rd (:off m)) szs (ident-strides szs))]))))
+  (let [[s sh] (vals-of (:args o)) t (first (:outs o)) et (elem (:t sh)) [ap al off] (if (= :u (kind (:t s))) (let [d (rd (nth (:p s) 2))] (mapv #(keep! (list 'ld "u64" (at d (i %) 8))) [1 0 2])) (let [m (mem-of s)] [(rd (:ap m)) (rd (:al m)) (rd (:off m))]))
+        dim (fn [j] (keep! (rd-elem et (eaddr sh [j]))))]
+    (if (= :u (kind t))
+      ;; the rank is the shape's length: the descriptor in memory, the strides the sizes' products from the last
+      (let [n (keep! (rd (first (:sz (mem-of sh))))) d (keep! (rt-call 'call "calloc" [(ai (iadd (imul n (i 2)) (i 3))) (ai '(i 8))])) st (new-val 'index) w! (fn [j x] (effect! (list 'ei (list 'st "u64" (at d j 8) x))))]
+        (w! (i 0) al) (w! (i 1) ap) (w! (i 2) off) (assign! st {:t 'index :p [:k '(i 1)]})
+        (loop! n (fn [k] (let [j (keep! (isub (isub n k) (i 1))) z (dim j)] (w! (iadd j (i 3)) z) (w! (iadd (iadd j n) (i 3)) (node st)) (assign! st {:t 'index :p [:k (imul (node st) z)]}))))
+        (def-results! o [{:t t :p [:u (slot! :i n) (slot! :i d)]}]))
+    (let [szs (vec (map-indexed (fn [j d] (if (= d '?) (dim (i j)) (i d))) (second t)))]
+      (def-results! o [(memref-val t al ap off szs (ident-strides szs))])))))
 (defop memref.view [o]
   (let [[s sh & ds] (:args o) m (mem-of (val-of s)) t (first (:outs o)) szs (sizes-nodes t (nodes-of ds))]
     (check-bits t)
@@ -1182,6 +1269,8 @@
                              (fn [y] (doseq [[v a x] (map vector (take-last no-out vs) (take-last no-out as) (vals-of (:args y)))] (store-val! (elem (:t v)) a x))) true)))))))
 (defn- dmap [n es] (list 'affine-map n 0 (vec es)))
 (defn- d-sym [j] (symbol (str "d" j)))
+;; its payload is the region's: the zero points subtracted, extended by sign
+(defop linalg.quantized_matmul [o] (let [vs (vals-of (:args o))] (generic! o (take 4 vs) (drop 4 vs) (op-maps o))))
 (defop linalg.generic [o] (let [[ins outs] (segs o)] (generic! o (vals-of ins) (vals-of outs) (attr o :indexing_maps))))
 (defop linalg.elementwise [o] (no "op:linalg.elementwise" "linalg.elementwise"))
 (defop [linalg.reduce linalg.map] [o]
@@ -1222,6 +1311,7 @@
    "linalg.vecmat" '[(affine-map 2 0 [d1]) (affine-map 2 0 [d1 d0]) (affine-map 2 0 [d0])]
    "linalg.dot" '[(affine-map 1 0 [d0]) (affine-map 1 0 [d0]) (affine-map 1 0 [])]
    "linalg.batch_matmul" '[(affine-map 4 0 [d0 d1 d3]) (affine-map 4 0 [d0 d3 d2]) (affine-map 4 0 [d0 d1 d2])]
+   "linalg.quantized_matmul" '[(affine-map 3 0 [d0 d2]) (affine-map 3 0 [d2 d1]) (affine-map 3 0 []) (affine-map 3 0 []) (affine-map 3 0 [d0 d1])]
    "linalg.mmt4d" '[(affine-map 6 0 [d0 d2 d3 d5]) (affine-map 6 0 [d1 d2 d4 d5]) (affine-map 6 0 [d0 d1 d3 d4])]
    "linalg.conv_1d" '[(affine-map 2 0 [(+ d0 d1)]) (affine-map 2 0 [d1]) (affine-map 2 0 [d0])]
    "linalg.conv_2d" '[(affine-map 4 0 [(+ d0 d2) (+ d1 d3)]) (affine-map 4 0 [d2 d3]) (affine-map 4 0 [d0 d1])]
@@ -1241,7 +1331,8 @@
    "linalg.conv_3d_ndhwc_dhwcf" ["n012c" "012cf" "n012f"] "linalg.depthwise_conv_1d_nwc_wc" ["n0c" "0c" "n0c"] "linalg.depthwise_conv_2d_nhwc_hwc" ["n01c" "01c" "n01c"]})
 (defn- op-maps "A structured operation's maps, its operands' in order." [o]
   (let [nm (str (:name o)) n (delay (count (second (last (:ins o)))))]
-    (cond (attr o :indexing_maps) (attr o :indexing_maps) (named-maps nm) (named-maps nm) (convs nm) (let [[x y z] (convs nm)] (conv-maps o (vec x) (vec y) (vec z)))
+    (cond (attr o :indexing_maps) (attr o :indexing_maps)
+          (str/starts-with? nm "linalg.pooling_n") (let [l (vec (if (str/includes? nm "nhwc") "n01c" "nc01"))] (conv-maps o l (vec "01") l)) (named-maps nm) (named-maps nm) (convs nm) (let [[x y z] (convs nm)] (conv-maps o (vec x) (vec y) (vec z)))
           (= nm "linalg.fill") [(dmap @n []) (dmap @n (map d-sym (range @n)))] :else (no "run" "the runtime verification of " nm))))
 (defop [linalg.matmul linalg.matvec linalg.vecmat linalg.dot linalg.batch_matmul linalg.mmt4d linalg.conv_1d linalg.conv_2d linalg.conv_3d linalg.conv_1d_nwc_wcf linalg.conv_1d_ncw_fcw
         linalg.conv_2d_nhwc_hwcf linalg.conv_2d_nchw_fchw linalg.conv_3d_ndhwc_dhwcf linalg.depthwise_conv_1d_nwc_wc linalg.depthwise_conv_2d_nhwc_hwc] [o]
@@ -1275,6 +1366,8 @@
         scalar (fn [t e]
                  (cond (= t 'f32) (call "printF32" (af e))
                        ;; a narrower float too: MLIR's APFloat runtime converts it to a double and prints that by %lg
+                       ;; f8E8M0FNU's NaN reads as an infinity there (APFloat::convertToDouble without trailing bits)
+                       (= t 'f8E8M0FNU) (let [x (keepf! e)] (call "printF64" (af (list 'fif (list 'fcmp "ne" x x) inf-node x))))
                        (= :f (kind t)) (call "printF64" (af e))
                        (or (= t 'index) (= 1 (int-w t)) (str/starts-with? (name t) "u")) (call "printU64" (ai e))
                        (int-w t) (call "printI64" (ai (sx (int-w t) e)))
@@ -1308,7 +1401,8 @@
 (defop vector.from_elements [o] (let [r (new-val (first (:outs o)))] (doseq [[j n] (map-indexed vector (nodes-of (:args o)))] (set-lane! r (i j) n)) (result1! o r)))
 (defop vector.to_elements [o] (let [v (val-of (first (:args o))) et (velem (:t v))] (def-results! o (mapv (fn [j] {:t et :p (slot! (kind et) (lane v (i j)))}) (range (lanes-of (:t v)))))))
 (defop [vector.step llvm.intr.stepvector] [o] (let [t (first (:outs o)) r (new-val t)] (loop! (i (lanes-of t)) (fn [ix] (set-lane! r ix ix))) (result1! o r)))
-(defop vector.vscale [o] (result1! o {:t 'index :p [:k '(i 1)]}))
+(defop [vector.vscale llvm.intr.vscale] [o] (result1! o {:t (first (:outs o)) :p [:k (i (vscale))]}))
+(defn- scaled-pos [o t] (* (long (int-attr (attr o :pos))) (if (scalable? t) (vscale) 1)))
 (defop vector.shape_cast [o] (result1! o (assoc (val-of (first (:args o))) :t (first (:outs o)))))
 (defop llvm.insertelement [o]
   (let [[v x ix] (vals-of (:args o)) r (copied v)] (set-lane! r (if ix (node ix) '(i 0)) (node x)) (result1! o r)))
@@ -1350,9 +1444,9 @@
                                 (no "vector.bitcast" "a bitcast of " (pr-str (:t v)) " to " (pr-str t))))
           :else (result1! o {:t t :p (slot! (kind t) (bitcast! (:t v) t (node v)))}))))
 (defop vector.scalable.insert [o]
-  (let [[x v] (vals-of (:args o)) p (long (int-attr (attr o :pos))) r (copied v)] (loop! (i (lanes-of (:t x))) (fn [ix] (set-lane! r (iadd ix (i p)) (lane x ix)))) (result1! o r)))
+  (let [[x v] (vals-of (:args o)) p (scaled-pos o (:t x)) r (copied v)] (loop! (i (lanes-of (:t x))) (fn [ix] (set-lane! r (iadd ix (i p)) (lane x ix)))) (result1! o r)))
 (defop vector.scalable.extract [o]
-  (let [v (val-of (first (:args o))) p (long (int-attr (attr o :pos))) r (new-val (first (:outs o)))] (loop! (i (lanes-of (:t r))) (fn [ix] (set-lane! r ix (lane v (iadd ix (i p)))))) (result1! o r)))
+  (let [v (val-of (first (:args o))) p (scaled-pos o (first (:outs o))) r (new-val (first (:outs o)))] (loop! (i (lanes-of (:t r))) (fn [ix] (set-lane! r ix (lane v (iadd ix (i p)))))) (result1! o r)))
 (defn- mat-at "Element (a, b) of an R by C matrix in lanes, by the run's -matrix-default-layout." [rows cols a b]
   (i (if (:matrix-row-major *opts*) (+ (* (long a) (long cols)) (long b)) (+ (* (long b) (long rows)) (long a)))))
 (defop llvm.intr.matrix.transpose [o]
@@ -1389,7 +1483,7 @@
         (nest-shape! shape (fn [ix] (set-lane! r (lin ix shape) (reduce (fn [a b] (list 'and a b)) (map (fn [x s] (lt? "i64" x s)) ix sizes))))))
     r))
 (defop vector.create_mask [o] (result1! o (mask-of! (first (:outs o)) (nodes-of (:args o)))))
-(defop vector.constant_mask [o] (result1! o (mask-of! (first (:outs o)) (map i (int-list (attr o :mask_dim_sizes))))))
+(defop vector.constant_mask [o] (result1! o (mask-of! (first (:outs o)) (map (fn [n d] (i (if (vector? d) (* (long n) (vscale)) n))) (int-list (attr o :mask_dim_sizes)) (second (first (:outs o)))))))
 
 (defn- take-mask! "vector.mask's mask for the operation it masks, or nil." [] (when *mask* (reset! (:used *mask*) true) (:mask *mask*)))
 (defn- masked! [mk ix f] (if mk (when! (mask-lane mk ix) f) (f)))
@@ -1400,12 +1494,20 @@
         kd (if ll (get {"smax" "maxsi" "smin" "minsi" "umax" "maxui" "umin" "minui" "fadd" "add" "fmul" "mul" "fmax" "maxnumf" "fmin" "minnumf" "fmaximum" "maximumf" "fminimum" "minimumf"} ll ll) (keyword-of (attr o :kind)))
         et (velem (:t v)) f (combine kd et) r (new-val et) mk (take-mask!) cl (kind et)
         neutral (let [w (long (or (int-w et) 0)) ones (if (= w 64) -1 (dec (bit-shift-left 1 w))) k (str kd)] ; a masked reduction's start (VectorToLLVM's getReductionNeutralConstant)
-                  (cond (= k "add") (rd (:p (zero-val et))) (= k "mul") (if (= :f cl) (list 'f (Double/doubleToRawLongBits 1.0)) '(i 1)) (not= :i cl) (some->> ({"maximumf" Double/NEGATIVE_INFINITY "minimumf" Double/POSITIVE_INFINITY "maxnumf" Double/NaN "minnumf" Double/NaN} k) double Double/doubleToRawLongBits (list 'f))
+                  (cond (= k "add") (rd (:p (zero-val et))) (= k "mul") (if (= :f cl) (list 'f (Double/doubleToRawLongBits 1.0)) '(i 1)) (not= :i cl) (some->> ({"maxnumf" Double/NaN "minnumf" Double/NaN} k) double Double/doubleToRawLongBits (list 'f))
                         (#{"or" "xor" "maxui"} k) '(i 0) (#{"and" "minui"} k) (i ones) (= k "maxsi") (i (bit-shift-left 1 (dec w))) (= k "minsi") (i (unsigned-bit-shift-right (long ones) 1))))]
+    (if-let [off (when mk (get {"maximumf" [-1.401298464324817E-45 -4.9E-324 -5.960464477539063E-8 -9.183549615799121E-41]
+                                "minimumf" [3.4028234663852886E38 Double/MAX_VALUE 65504.0 3.3895313892515355E38]} (str kd)))]
+      ;; lowerMaskedReductionWithRegular: a masked-off lane is the least negative number (or the largest), then the plain reduction
+      (let [n (list 'f (Double/doubleToRawLongBits (double (or (nth off ({'f32 0 'f64 1 'f16 2 'bf16 3} et 9) nil) (no "vector.mask" "a masked reduction " kd " of " et)))))
+            at (fn [ix] (let [x (new-val et)] (if! (mask-lane mk ix) #(put-place! (:p x) (lane v ix)) #(put-place! (:p x) n)) (node x)))]
+        (put-place! (:p r) (if acc (f (node acc) (at '(i 0))) (at '(i 0))))
+        (loop! (i (dec (lanes-of (:t v)))) (fn [ix] (put-place! (:p r) (f (node r) (at (iadd ix '(i 1))))))))
+      (do
     (when (and mk (nil? acc) (not neutral)) (no "vector.mask" "a masked reduction " kd " without a start"))
     (put-place! (:p r) (cond acc (node acc) mk neutral :else (lane v '(i 0))))
     (loop! (i (- (lanes-of (:t v)) (if (or acc mk) 0 1)))
-           (fn [ix] (let [ix (if (or acc mk) ix (iadd ix '(i 1)))] (masked! mk ix (fn [] (put-place! (:p r) (f (node r) (rd (slot! cl (lane v ix))))))))))
+           (fn [ix] (let [ix (if (or acc mk) ix (iadd ix '(i 1)))] (masked! mk ix (fn [] (put-place! (:p r) (f (node r) (rd (slot! cl (lane v ix))))))))))))
     (result1! o r)))
 (defn- accumulate! "acc's lane ix combined with e, into itself." [f acc ix e]
   (let [et (elem (:t acc)) cl (kind et)]
@@ -1426,9 +1528,12 @@
     (result1! o acc)))
 (defop vector.outerproduct [o]
   (let [[l r a] (vals-of (:args o)) t (first (:outs o)) et (velem t) f (combine (or (keyword-of (attr o :kind)) "add") et) mul (combine "mul" et) out (new-val t) mk (take-mask!) rs (vshape t) cl (kind et)]
+    ;; a masked-off lane is the accumulator's; without one the mask is not used (LowerVectorContract.cpp's createContractArithOp gives the
+    ;; bare product), but under -test-lower-to-arm-sme, where it is split over the operands and the tile starts zero (VectorToArmSME.cpp):
+    ;; mliri's `acc != nil || ArmSME` (go/arbace/mliri/ops_vector.ae)
     (when mk (assign! out (or a (zero-val t))))
     (nest-shape! rs (fn [ix] (let [k (lin ix rs)]
-                               (masked! mk k (fn [] (let [p (mul (rd (slot! cl (lane l (first ix)))) (rd (slot! cl (if (next rs) (lane r (second ix)) (node r)))))]
+                               (masked! (when (or a (and (:arm-sme *opts*) (not= *mutant* :sme-mask))) mk) k (fn [] (let [p (mul (rd (slot! cl (lane l (first ix)))) (rd (slot! cl (if (next rs) (lane r (second ix)) (node r)))))]
                                                       (set-lane! out k (if a (f (rd (slot! cl (lane a k))) (rd (slot! cl p))) p))))))))
     (result1! o out)))
 (defop vector.scan [o]
@@ -1459,13 +1564,36 @@
 (defop vector.maskedstore [o]
   (let [[m & more] (:args o) m (val-of m) base (held-elems (nodes-of (drop-last 2 more))) [mk x] (vals-of (take-last 2 more)) t (:t x)]
     (same-elem! m t) (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) #(wr-elem! (velem t) (vec-mem-addr m base [ix]) (lane x ix)))))))
+;; arm_sme's and arm_sve's operations the programs hold themselves (mliri's go/arbace/mliri/ops_sme.ae and ops_sve.ae)
+(defop arm_sme.streaming_vl [o]
+  (let [d (or ({"byte" 8 "half" 16 "word" 32 "double" 64} (str (keyword-of (attr o :type_size)))) (no "arm_sme" "the type size " (pr-str (attr o :type_size))))]
+    (result1! o {:t 'index :p [:k (i (quot (long (:svl @*lengths*)) (long d)))]})))
+(defop arm_sme.tile_load [o]
+  ;; a slice of the tile is a row of memory: horizontal, the tile's row, vertical its column
+  (let [[[m] ix pad mk] (segs o) m (val-of m) base (held-elems (nodes-of ix)) pad (when (seq pad) (val-of (first pad))) mk (when (seq mk) (val-of (first mk))) t (first (:outs o)) shape (vshape t) r (new-val t)
+        layout (str (or (keyword-of (attr o :layout)) "horizontal"))]
+    (when-not (#{"horizontal" "vertical"} layout) (no "arm_sme" "the layout " layout))
+    (nest-shape! shape (fn [[a b]] (let [at (if (= "vertical" layout) (lin [b a] shape) (lin [a b] shape)) go #(set-lane! r at (rd-elem (velem t) (eaddr m [(iadd (base 0) a) (iadd (base 1) b)])))]
+                                     (if mk (if! (lane mk (lin [a b] shape)) go #(set-lane! r at (node pad))) (go)))))
+    (result1! o r)))
+(defop [arm_sve.masked.addi arm_sve.masked.subi arm_sve.masked.muli arm_sve.masked.divi_signed arm_sve.masked.divi_unsigned
+        arm_sve.masked.addf arm_sve.masked.subf arm_sve.masked.mulf arm_sve.masked.divf] [o]
+  ;; an inactive lane is the first operand's; an integer divided by zero is zero, the least by -1 itself (SDIV and UDIV)
+  (let [[mk a b] (vals-of (:args o)) t (first (:outs o)) et (velem t) nm (subs (str (:name o)) 15) f (get binops (symbol (str "arith." ({"divi_signed" "divsi" "divi_unsigned" "divui"} nm nm)))) r (copied a)]
+    (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) (fn [] (let [x (hold-lane a ix) y (hold-lane b ix) w (int-w et)]
+                                                         (set-lane! r ix (cond (= nm "divi_signed") (list 'if (list 'cmp "eq" "u64" y '(i 0)) '(i 0) (list 'if (list 'cmp "eq" "i64" (sx w y) '(i -1)) (norm w (list 'neg "u64" x)) (f et x y)))
+                                                                               (= nm "divi_unsigned") (list 'if (list 'cmp "eq" "u64" y '(i 0)) '(i 0) (f et x y))
+                                                                               :else (f et x y))))))))
+    (result1! o r)))
 (defop [vector.expandload vector.compressstore] [o]
   (let [ld? (= 'vector.expandload (:name o)) [m & more] (:args o) m (val-of m) base (held-elems (nodes-of (drop-last 2 more))) [mk x] (vals-of (take-last 2 more)) t (:t x) r (when ld? (copied x)) c (new-slot! :i)]
     (same-elem! m t) (put-place! [:i c] '(i 0))
     (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) (fn [] (let [a (vec-mem-addr m base [(list 'il c)])] (if ld? (set-lane! r ix (rd-elem (velem t) a)) (wr-elem! (velem t) a (lane x ix)))) (put-place! [:i c] (iadd (list 'il c) '(i 1)))))))
     (when ld? (result1! o r))))
 (defop [vector.gather vector.scatter] [o]
-  (let [ga? (= 'vector.gather (:name o)) [m & more] (:args o) m (val-of m) base (held-elems (nodes-of (drop-last 3 more))) [iv mk x] (vals-of (take-last 3 more)) t (:t x) r (when ga? (copied x)) it (velem (:t iv))]
+  (let [ga? (= 'vector.gather (:name o)) [m & more] (:args o) m (val-of m) base (held-elems (nodes-of (drop-last 3 more))) [iv mk x] (vals-of (take-last 3 more)) t (:t x)
+        ;; under vector.mask its mask and pass-through are the gather's (MaskedGatherOpPattern): zero here, vector.mask's own given after
+        outer (when ga? (take-mask!)) mk (or outer mk) r (when ga? (if outer (copied (zero-val t)) (copied x))) it (velem (:t iv))]
     (when-not (= :m (kind (:t m))) (foreign (:t m))) (same-elem! m t)
     (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) (fn [] (let [a (vec-mem-addr m base [(sx (int-w it) (lane iv ix))])] (if ga? (set-lane! r ix (rd-elem (velem t) a)) (wr-elem! (velem t) a (lane x ix))))))))
     (when ga? (result1! o r))))
@@ -1510,14 +1638,23 @@
 (defop [complex.re complex.im] [o] (let [v (val-of (first (:args o))) t (first (:outs o))] (result1! o {:t t :p (slot! :f (lane v (i (if (= 'complex.re (:name o)) 0 1))))})))
 (defop [complex.add complex.sub] [o]
   (let [[a b] (map cparts (vals-of (:args o))) t (first (:outs o)) f (binops (if (= 'complex.add (:name o)) 'arith.addf 'arith.subf))] (complex! o t (f (velem t) (first a) (first b)) (f (velem t) (second a) (second b)))))
-(defop [complex.mul complex.div complex.abs] [o]
-  ;; as ComplexToStandard lowers them, Smith's range reduction for the quotient; the patterns are rt.c.ae's
-  (let [t (first (:ins o)) et (velem t) nm (subs (str (:name o)) 8) fm (attr o :fastmath)]
+(def ^:private complex-fns "mlirflat_cfn's numbers (rt.c.ae)."
+  {"exp" 0 "expm1" 1 "log" 2 "log1p" 3 "sqrt" 4 "rsqrt" 5 "sin" 6 "cos" 7 "tan" 8 "tanh" 9 "pow" 10 "powi" 10 "atan2" 11 "sign" 12 "angle" 13})
+(defn- fast-flags "A fastmath attribute's flags." [a]
+  (let [v (when (seq? a) (:value (nth a 3 nil))) fs (into #{} (mapcat #(str/split (str %) #"[,| ]+")) (cond (nil? a) [] (sequential? v) v (some? v) [v] :else (no "attr" "a fastmath of the form " (pr-str a))))]
+    (if (fs "fast") #{"reassoc" "nnan" "ninf" "nsz" "arcp" "contract" "afn"} (disj fs "none"))))
+(defop [complex.mul complex.div complex.abs complex.exp complex.expm1 complex.log complex.log1p complex.sqrt complex.rsqrt complex.sin complex.cos complex.tan complex.tanh complex.pow
+        complex.powi complex.atan2 complex.sign complex.angle] [o]
+  ;; as ComplexToStandard lowers them, Smith's range reduction for the quotient; the patterns are rt.c.ae's. The flags its patterns
+  ;; look at: contract (a product's parts as fmas), nnan with ninf (no special cases)
+  (let [t (first (:ins o)) et (velem t) nm (subs (str (:name o)) 8) fm (fast-flags (attr o :fastmath))]
     (when-not (#{'f32 'f64} et) (no "complex" "complex." nm " of " (str et)))
-    (when (and fm (not (re-find #"(?i)none" (pr-str fm)))) (no "complex" "complex." nm " under fastmath flags"))
-    (let [p (frame-alloc! 16 8) xs (mapcat cparts (vals-of (:args o)))]
-      (effect! (rt-call 'ecall (str "mlirflat_c" nm) (concat (map af xs) [(ai (i (if (= 'f32 et) 1 0))) (ai (list 'fp p))])))
-      (if (= "abs" nm)
+    (let [p (frame-alloc! 16 8) [a b] (vals-of (:args o)) s (ai (i (if (= 'f32 et) 1 0))) out (ai (list 'fp p))
+          xs (concat (cparts a) (cond (nil? b) nil (= "powi" nm) [(cast-to false (:t b) et (node b)) '(f 0)] :else (cparts b)))
+          f (if (and (= "mul" nm) (fm "contract")) 14 (complex-fns nm))]
+      (effect! (if f (rt-call 'ecall "mlirflat_cfn" (concat [(ai (i f))] (map af (take 4 (concat xs (repeat '(f 0))))) [s (ai (i (if (and (fm "nnan") (fm "ninf")) 1 0))) out]))
+                   (rt-call 'ecall (str "mlirflat_c" nm) (concat (map af xs) [s out]))))
+      (if (#{"abs" "angle"} nm)
         (result1! o {:t et :p (slot! :f (list 'fld "f64" (list 'fp p)))})
         (complex! o t (list 'fld "f64" (list 'fp p)) (list 'fld "f64" (list 'fp (+ (long p) 8))))))))
 (defop [complex.neg complex.conj] [o]
@@ -1549,6 +1686,326 @@
             (result1! o {:t (first (:outs o)) :p (slot! :i a)}))))))
 (defop llvm.load [o] (let [t (first (:outs o))] (result1! o (load-val! t (node (val-of (first (:args o))))))))
 (defop llvm.store [o] (let [[x p] (vals-of (:args o))] (store-val! (:t x) (node p) x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sparse tensors (doc/core/SPEC.md §35.8): a value of an encoded type is a pointer to its storage (arbace/kernel/mlirflat/sparse.c.ae)
+
+(defn- enc-of
+  "An encoded tensor type's encoding: {:dr :posw :crdw :lvls [{:f :unique :ordered :soa :n :m :d :op :k}]}."
+  [t]
+  (let [{:keys [lvlTypes dimToLvl posWidth crdWidth] :as m} (nth (nth t 3) 3)]
+    ;; a slice's offsets are the value's own (a slice is a tensor made); an explicit value is a promise about every stored one, an
+    ;; implicit one is zero (its verifier)
+    (doseq [k (keys (dissoc m :lvlTypes :dimToLvl :lvlToDim :posWidth :crdWidth :dimSlices :explicitVal :implicitVal))] (no "sparse_tensor" "an encoding's " (name k)))
+    {:dr (long (second dimToLvl)) :posw (or posWidth 0) :crdw (or crdWidth 0)
+     :lvls (mapv (fn [lt e]
+                   (let [[_ f nm ps] (or (re-matches #"([a-z_]+)(?:\[([0-9, ]+)\])?(?:\((.*)\))?" (str lt)) (no "sparse_tensor" "the level type " lt))
+                         ps (set (when ps (str/split ps #", *"))) [n m] (when nm (map #(Long/parseLong (str/trim %)) (str/split nm #",")))
+                         [op d k] (if (symbol? e) ['id e 1] e)]
+                     (when-not (and (#{'id 'floordiv 'mod} op) (symbol? d) (integer? k)) (no "sparse_tensor" "the level expression " (pr-str e)))
+                     (when-let [p (seq (remove #{"nonunique" "nonordered" "soa"} ps))] (no "sparse_tensor" "the level properties " (pr-str p)))
+                     {:f (or ({"dense" 0 "batch" 1 "compressed" 2 "loose_compressed" 3 "singleton" 4 "structured" 5} f) (no "sparse_tensor" "the level format " f))
+                      :unique (if (ps "nonunique") 0 1) :ordered (if (ps "nonordered") 0 1) :soa (if (ps "soa") 1 0) :n (or n 0) :m (or m 0)
+                      :d (dim-of d) :op ({'id 0 'floordiv 1 'mod 2} op) :k k}))
+                 lvlTypes (nth dimToLvl 3))}))
+(defn- all-dense? [t] (every? #(< (long (:f %)) 2) (:lvls (enc-of t))))
+(defn- longs! "The address of a static table of longs." [xs]
+  (let [b (byte-array (max 8 (* 8 (count xs))))] (doseq [[j x] (map-indexed vector xs)] (put-le! b (* 8 (long j)) (BigInteger/valueOf (long x)) 8)) (static! b)))
+(defn- enc-table!
+  "The encoding as sparse.c.ae reads it, with the element's kind."
+  [t]
+  (let [{:keys [dr posw crdw lvls]} (enc-of t) et (elem t) cx (head? 'complex et) e (if cx (velem et) et) fmt (when-not (#{'f32 'f64} e) (narrow e))]
+    (when (> (count lvls) 16) (no "sparse_tensor" "an encoding of more than 16 levels"))
+    (longs! (concat [dr (count lvls) (if (= *mutant* :width) 0 posw) (if (= *mutant* :width) 0 crdw)]
+                    [(cond (= e 'f32) 2 (= e 'f64) 3 fmt 4 (or (= e 'index) (= 1 (int-w e)) (str/starts-with? (name e) "u")) 1 :else 0) (or (int-w e) 64) (if cx 1 0)] (or fmt [0 0 0 0 0]) [0 0 0 0]
+                    (mapcat (fn [l] ((juxt :f :unique :ordered :soa :n :m :d :op :k) l)) lvls)))))
+(defn- sp-call [nm & as] (rt-call 'call (str "mlirflat_" nm) (map ai as)))
+(defn- sp-do! [nm & as] (effect! (rt-call 'ecall (str "mlirflat_" nm) (map ai as))))
+(defn- held "A node held in a slot unless constant." [e] (keep! e))
+(defn- coords! "The address of a frame array holding the coordinates." [cs]
+  (let [f (frame-alloc! (* 8 (max 1 (count cs))) 8)] (doseq [[j c] (map-indexed vector cs)] (effect! (list 'ei (list 'st "u64" (list 'fp (+ (long f) (* 8 (long j)))) c)))) (list 'fp f)))
+(defn- spill! "The address of a value in memory." [v]
+  (if (= :v (kind (:t v))) (adr v) (let [f (frame-alloc! 16 8)] (wr-elem! (:t v) (list 'fp f) (node v)) (list 'fp f))))
+(defn- dims-of "A tensor's dimension sizes." [v]
+  (if (sparse-t? (:t v)) (let [s (node v)] (mapv (fn [d] (held (sp-call "sp_dim" s (i d)))) (range (:dr (enc-of (:t v)))))) (mapv #(held (rd %)) (:sz (mem-of v)))))
+(defn- sp-new! "A new sparse tensor of type t to be filled and sealed: its node." [t szs fresh?]
+  (held (sp-call "sp_new" (enc-table! t) (i (esize (elem t))) (coords! szs) (i (if fresh? 1 0)))))
+(defn- sp-add! [s cs v] (sp-do! "sp_add" s (coords! cs) (spill! v)))
+(defn- sp-val! [t s] (sp-do! "sp_seal" s) {:t t :p (slot! :i s)})
+(defn- each-entry!
+  "(f COORDINATES ADDRESS) for each stored value of a sparse tensor in storage order, each listed entry of a `sparse<...>` constant,
+  or each element of a dense tensor. Of equal coordinates at a last level that is not unique the first alone, as MLIR's loops visit
+  them (mlirflat_sp_dup), unless WHOLE?."
+  [v f & [whole?]]
+  (cond (sparse-t? (:t v))
+        (let [s (node v) e (enc-of (:t v)) n (:dr e)
+              visit (if (or whole? (= 1 (:unique (last (:lvls e)))) (= *mutant* :segment)) (fn [_ c p] (f c p))
+                        (fn [k c p] (when! (list 'cmp "eq" "i64" (sp-call "sp_dup" s k) '(i 0)) (fn [] (f c p)))))
+              dc (frame-alloc! (* 8 (max 1 (long n))) 8)]
+          (loop! (held (sp-call "sp_count" s))
+                 (fn [k] (let [p (held (sp-call "sp_at" s k (list 'fp dc)))] (visit k (mapv (fn [d] (held (list 'ld "u64" (list 'fp (+ (long dc) (* 8 (long d))))))) (range n)) p)))))
+        (:listed v)
+        (let [cs (:listed v) r (count (second (:t v))) tb (longs! (apply concat cs))]
+          (loop! (i (count cs)) (fn [k] (let [c (mapv (fn [d] (held (list 'ld "u64" (at tb (iadd (imul k (i r)) (i d)) 8)))) (range r))] (f c (held (eaddr v c)))))))
+        :else (nest! (mapv rd (:sz (mem-of v))) (fn [ix] (f ix (held (eaddr v ix)))))))
+(defn- nonzero "Whether a value is not zero, as the sparsifier asks (genIsNonzero: a NaN is not zero, -0.0 is)." [v]
+  (let [t (:t v)]
+    (case (kind t) :f (list 'fcmp "ne" (node v) '(f 0)) :i (list 'cmp "ne" "u64" (node v) '(i 0))
+          :v (list 'or (list 'fcmp "ne" (lane v '(i 0)) '(f 0)) (list 'fcmp "ne" (lane v '(i 1)) '(f 0))))))
+(defn- sp-cast "A stored value as the element type to (genCast)." [v to]
+  (let [ti (:t v) one (fn [a b e] (cast-to (and (symbol? a) (str/starts-with? (name a) "u")) a b e))]
+    (cond (= ti to) v
+          (and (head? 'complex ti) (head? 'complex to)) (let [r (new-val to)] (doseq [j [0 1]] (set-lane! r (i j) (one (velem ti) (velem to) (lane v (i j))))) r)
+          (or (head? 'complex ti) (head? 'complex to)) (no "sparse_tensor" "a cast of " (pr-str ti) " to " (pr-str to))
+          :else {:t to :p (slot! (kind to) (one ti to (node v)))})))
+(defn- to-sparse! "A tensor as the sparse type t: a dense one's values that are not zero, another's or a constant's listed entries all." [v t]
+  (let [et (elem t) ti (elem (:t v)) all? (or (sparse-t? (:t v)) (and (:listed v) (not= *mutant* :listed))) s (sp-new! t (dims-of v) false)]
+    (each-entry! v (fn [c p] (let [x (load-val! ti p) go (fn [] (sp-add! s c (sp-cast x et)))] (if all? (go) (when! (nonzero x) go)))) (= t (:t v))) ; a conversion to its own type is folded
+    (sp-val! t s)))
+(defn- to-dense! [v t]
+  (let [r (heap! t (dims-of v) 0) et (elem t)] (each-entry! v (fn [c p] (store-val! et (eaddr r c) (sp-cast (load-val! (elem (:t v)) p) et)))) r))
+(defn- as-result! "A tensor as the type t, by sparse_tensor.convert's rules." [v t]
+  (cond (sparse-t? t) (to-sparse! v t) (sparse-t? (:t v)) (to-dense! v t) (= (elem t) (elem (:t v))) (assoc v :t t) :else (no "sparse_tensor" "a conversion of dense tensors")))
+(defn- built! "A tensor of type t and sizes szs of the entries (fill ADD) gives by (ADD COORDINATES VALUE)." [t szs fill]
+  (if (sparse-t? t)
+    (let [s (sp-new! t szs false)] (fill (fn [c v] (sp-add! s c v))) (sp-val! t s))
+    (let [r (heap! t szs 0)] (fill (fn [c v] (store-val! (elem t) (eaddr r c) v))) r)))
+(defn- dense-of "The dense type of an encoded one." [t] (list 'tensor (second t) (nth t 2)))
+
+(defop sparse_tensor.convert [o] (result1! o (as-result! (val-of (first (:args o))) (first (:outs o)))))
+(defop sparse_tensor.print [o]
+  (let [v (val-of (first (:args o)))] (when-not (sparse-t? (:t v)) (no "sparse_tensor" "the print of a dense tensor")) (sp-do! "sp_print" (node v))))
+(defop sparse_tensor.load [o] (attr o :hasInserts) (let [v (val-of (first (:args o)))] (sp-do! "sp_seal" (node v)) (result1! o v)))
+(defop sparse_tensor.number_of_entries [o] (result1! o {:t 'index :p (slot! :i (sp-call "sp_count" (node (val-of (first (:args o))))))}))
+(defop sparse_tensor.has_runtime_library [o] (result1! o {:t 'i1 :p [:k (i (if (:sparse-codegen *opts*) 0 1))]}))
+(defop [sparse_tensor.values sparse_tensor.positions sparse_tensor.coordinates] [o]
+  (let [s (node (val-of (first (:args o)))) what (i ({'sparse_tensor.positions 0 'sparse_tensor.coordinates 1 'sparse_tensor.values 2} (:name o))) l (i (if-let [a (attr o :level)] (int-attr a) 0))
+        t (first (:outs o)) r (heap! t [(held (sp-call "sp_len" s what l))] 0)]
+    (sp-do! "sp_copy" s what l (rd (:ap (mem-of r))) (i (esize (elem t)))) (result1! o r)))
+(defop sparse_tensor.lvl [o] (let [[s l] (nodes-of (:args o))] (result1! o {:t 'index :p (slot! :i (sp-call "sp_lvl" s l))})))
+(defop sparse_tensor.reinterpret_map [o] (let [t (first (:outs o))] (result1! o {:t t :p (slot! :i (sp-call "sp_remap" (node (val-of (first (:args o)))) (enc-table! t)))})))
+(defop sparse_tensor.foreach [o]
+  (let [[v & inits] (vals-of (:args o)) ds (carried! (drop 1 (:ins o)) inits) et (elem (:t v)) r (count (second (:t v)))
+        ;; ForeachRewriter: an order is taken on a sparse constant alone ("not yet implemented on non-constant input tensors", unreachable)
+        _ (when (and (attr o :order) (not (:listed v)) (not= *mutant* :attr)) (no "attr" "sparse_tensor.foreach's order on a tensor that is not a sparse constant"))
+        perm (if-let [m (attr o :order)] (mapv dim-of (nth (the-map m) 3)) (vec (range r)))
+        step (fn [c p] (region! (first (:regions o)) (concat (index-vals c) [(load-val! et p)] ds) (assign-yield ds) true))]
+    (cond (sparse-t? (:t v)) (each-entry! v step)
+          (:listed v) (each-entry! (update v :listed (fn [cs] (sort-by #(mapv % perm) (map vec cs)))) step)
+          :else (let [szs (mapv rd (:sz (mem-of v)))]
+                  (nest! (mapv szs perm) (fn [ix] (let [c (mapv second (sort-by first (map vector perm ix)))] (step c (held (eaddr v c))))))))
+    (def-results! o ds)))
+(defop sparse_tensor.concatenate [o]
+  (let [vs (vals-of (:args o)) t (first (:outs o)) d (long (int-attr (attr o :dimension))) szs (mapv dims-of vs) total (assoc (first szs) d (reduce iadd (map #(% d) szs)))
+        filter? (and (sparse-t? t) (not (all-dense? t)))]
+    (result1! o (built! t (mapv held total)
+                        (fn [add]
+                          (reduce (fn [off [v sz]]
+                                    (each-entry! v (fn [c p] (let [x (load-val! (elem (:t v)) p) go (fn [] (add (update (vec c) d #(iadd % off)) (sp-cast x (elem t))))] (if filter? (when! (nonzero x) go) (go)))))
+                                    (held (iadd off (sz d))))
+                                  '(i 0) (map vector vs szs)))))))
+
+(defn- table! "The address of a frame array of node words." [ws]
+  (let [f (frame-alloc! (* 8 (max 1 (count ws))) 8)] (doseq [[j w] (map-indexed vector ws)] (effect! (list 'ei (list 'st "u64" (list 'fp (+ (long f) (* 8 (long j)))) w)))) (list 'fp f)))
+(defn- flat-words "A dense tensor's address, number of elements and an element's bytes." [v]
+  (let [m (mem-of v)] [(rd (:ap m)) (reduce imul '(i 1) (map rd (:sz m))) (i (esize (elem (:t v))))]))
+(defop sparse_tensor.new [o]
+  (let [t (first (:outs o))]
+    (result1! o {:t t :p (slot! :i (sp-call "sp_read" (enc-table! t) (i (esize (elem t))) (longs! (map #(if (= '? %) -1 %) (second t))) (node (val-of (first (:args o))))))})))
+(defop sparse_tensor.assemble [o]
+  (let [vs (vals-of (:args o)) t (first (:outs o))] (when (some #{'?} (second t)) (no "sparse_tensor" "an assembled tensor of a dynamic size"))
+    (result1! o {:t t :p (slot! :i (sp-call "sp_assemble" (enc-table! t) (i (esize (elem t))) (longs! (second t)) (table! (mapcat flat-words vs)) (i (count vs))))})))
+(defop sparse_tensor.disassemble [o]
+  (let [[s & outs] (vals-of (:args o)) p (node s) nl (dec (count outs)) rs (mapv fresh! outs)
+        _ (when (some #(= 1 (:f %)) (:lvls (enc-of (:t s)))) (no "sparse_tensor" "the disassembly of a tensor with batch levels"))
+        _ (sp-do! "sp_seal" p)
+        lens (vec (map-indexed (fn [k r] (let [[a n w] (flat-words r)] (held (if (= k nl) (let [m (held (sp-call "sp_len" p '(i 2) '(i 0)))] (when! (lt? "u64" n m) #(effect! (rt-call 'ecall "abort" []))) (sp-do! "sp_copy" p '(i 2) '(i 0) a w) m)
+                                                                              (sp-call "sp_field" p (i k) a w n))))) rs))]
+    (def-results! o (into rs (map (fn [n t] (if (= 'index t) {:t t :p (slot! :i n)}
+                                                (if (tensor-t? t) (let [r (heap! t [] 0)] (wr-elem! (elem t) (eaddr r []) (norm (int-w (elem t)) n)) r) {:t t :p (slot! :i (norm (int-w t) n))}))) lens (drop (inc nl) (:outs o)))))))
+(defop sparse_tensor.sort [o]
+  (let [[n & bufs] (:args o) perm (mapv dim-of (nth (the-map (attr o :perm_map)) 3)) ny (if-let [a (attr o :ny)] (int-attr a) 0) alg (last (attr o :algorithm))
+        alg (or ({"hybrid_quick_sort" 0 "insertion_sort_stable" 1 "quick_sort" 2 "heap_sort" 3} (:value alg)) (no "sparse_tensor" "the sort algorithm " (pr-str alg)))
+        words (fn [v] (let [m (mem-of v) w (esize (elem (:t v)))] [(held (at (rd (:ap m)) (rd (:off m)) w)) (held (imul (rd (first (:st m))) (i w))) (i w)]))]
+    (sp-do! "sp_sort" (node (val-of n)) (i alg) (table! (mapcat words (vals-of bufs))) (i (count bufs)) (longs! perm) (i (count perm)) (i (+ (count perm) (long ny))))))
+(defop sparse_tensor.push_back [o]
+  (let [[n b v c] (:args o) n (held (node (val-of n))) b (val-of b) t (first (:outs o)) c (if c (held (node (val-of c))) '(i 1)) m (mem-of b) w (esize (elem t)) cap (table! [(rd (first (:sz m)))])
+        _ (when-not (= '(i 1) (rd (first (:st m)))) (no "sparse_tensor" "push_back into a strided buffer"))
+        a (held (sp-call "sp_push" n (held (at (rd (:ap m)) (rd (:off m)) w)) cap c (spill! (val-of v)) (i w) (i (if (attr o :inbounds) 1 0))))]
+    (def-results! o [(memref-val t a a '(i 0) [(held (list 'ld "u64" cap))] ['(i 1)]) {:t 'index :p (slot! :i (iadd n c))}])))
+
+;; ---- the tensor operations with a sparse tensor among their operands or results
+(def ^:private sp-ops (atom {}))
+(defmacro ^:private defsp [names [o] & body] `(let [f# (fn [~o] ~@body)] (doseq [n# ~(mapv str (if (vector? names) names [names]))] (swap! sp-ops assoc n# f#))))
+(defsp arith.constant [o]
+  (let [t (first (:outs o)) a (attr o :value) v (const-value a (dense-of t))] (result1! o (to-sparse! (assoc v :listed (listed-coords a (dense-of t))) t))))
+(defsp tensor.dim [o] (let [[s d] (nodes-of (:args o))] (result1! o {:t 'index :p (slot! :i (sp-call "sp_dim" s d))})))
+(defn- sp-empty! [t szs] (sp-val! t (sp-new! t szs true)))
+(defsp tensor.empty [o] (let [t (first (:outs o))] (result1! o (sp-empty! t (sizes-nodes t (nodes-of (:args o)))))))
+(defsp bufferization.alloc_tensor [o]
+  (let [[ds cp] (segs o) t (first (:outs o))] (result1! o (if (seq cp) (as-result! (val-of (first cp)) t) (sp-empty! t (sizes-nodes t (nodes-of ds)))))))
+(defsp bufferization.dealloc_tensor [o] nil)
+(defsp tensor.cast [o]
+  (let [v (val-of (first (:args o))) t (first (:outs o))] (result1! o (if (and (sparse-t? t) (sparse-t? (:t v)) (= (nth t 3) (nth (:t v) 3))) (assoc v :t t) (as-result! v t)))))
+(defsp tensor.extract [o]
+  (let [[s & ix] (:args o) s (val-of s) t (first (:outs o)) p (held (sp-call "sp_find" (node s) (coords! (nodes-of ix)))) r (new-val t)]
+    (if! (list 'cmp "ne" "u64" p '(i 0)) #(assign! r (load-val! t p)) #(assign! r (zero-val t))) (result1! o r)))
+(defsp tensor.insert [o]
+  ;; in place: the sparsifier's insertion chain consumes the tensor it inserts into
+  (let [[x s & ix] (:args o) s (val-of s)] (sp-do! "sp_insert" (node s) (coords! (nodes-of ix)) (spill! (val-of x))) (result1! o s)))
+(defn- sp-reshape! "A tensor's entries at their places in the row-major order of new sizes." [o szs]
+  (let [v (val-of (first (:args o))) t (first (:outs o)) old (dims-of v) szs (mapv held szs)]
+    (built! t szs (fn [add]
+                    (each-entry! v (fn [c p]
+                                     (let [x (load-val! (elem (:t v)) p) k (held (reduce (fn [acc [c n]] (iadd (imul acc n) c)) '(i 0) (map vector c old)))
+                                           nc (loop [ns (reverse szs) k k out ()] (if (empty? ns) (vec out) (recur (rest ns) (held (list 'bin "div" "u64" k (first ns))) (cons (held (list 'bin "rem" "u64" k (first ns))) out))))
+                                           go (fn [] (add nc x))]
+                                       (if (or (sparse-t? (:t v)) (not (sparse-t? t))) (go) (when! (nonzero x) go)))))))))
+(defsp tensor.collapse_shape [o] (let [old (dims-of (val-of (first (:args o))))] (result1! o (sp-reshape! o (mapv (fn [g] (reduce imul '(i 1) (map old g))) (groups o))))))
+(defsp tensor.expand_shape [o] (attr o :reassociation) (result1! o (sp-reshape! o (first (merge-static (int-list (attr o :static_output_shape)) (nodes-of (rest (:args o))))))))
+(defsp tensor.reshape [o]
+  (let [sh (val-of (second (:args o))) n (first (second (:t sh)))] (when-not (integer? n) (no "op:tensor.reshape" "a shape of unknown rank"))
+    (result1! o (sp-reshape! o (mapv (fn [j] (rd-elem (elem (:t sh)) (eaddr sh [(i j)]))) (range n))))))
+(defsp tensor.extract_slice [o]
+  (let [[[s] os zs ss] (segs o) v (val-of s) t (first (:outs o)) f (fn [k ns] (mapv held (first (merge-static (int-list (attr o k)) (nodes-of ns))))) offs (f :static_offsets os) szs (f :static_sizes zs) sts (f :static_strides ss)]
+    (when-not (= (count szs) (count (second t))) (no "sparse_tensor" "a rank-reducing slice of a sparse tensor"))
+    (result1! o (built! t szs
+                        (fn [add]
+                          (each-entry! v (fn [c p]
+                                           (let [d (mapv #(held (isub %1 %2)) c offs) q (mapv #(held (list 'bin "div" "u64" %1 %2)) d sts)
+                                                 in (reduce (fn [a b] (list 'and a b)) '(i 1) (mapcat (fn [d q st n] [(list 'cmp "eq" "u64" (imul q st) d) (lt? "u64" q n)]) d q sts szs))]
+                                             (when! in (fn [] (let [x (load-val! (elem (:t v)) p)] (if (or (sparse-t? (:t v)) (not (sparse-t? t))) (add q x) (when! (nonzero x) (fn [] (add q x)))))))))))))))
+(defsp tensor.pad [o]
+  (let [[[s] ls hs] (segs o) v (val-of s) t (first (:outs o)) f (fn [k ns] (mapv held (first (merge-static (int-list (attr o k)) (nodes-of ns))))) lo (f :static_low ls) hi (f :static_high hs) old (dims-of v)]
+    (when-not (sparse-t? (:t v)) (no "sparse_tensor" "tensor.pad of a dense tensor into a sparse one"))
+    ;; a padding value that is not zero would store the whole border
+    (region! (first (:regions o)) (index-vals (mapv (fn [_] '(i 0)) old)) (fn [y] (when! (nonzero (val-of (first (:args y)))) #(effect! (rt-call 'ecall "abort" [])))) true)
+    (result1! o (built! t (mapv #(iadd %1 (iadd %2 %3)) lo old hi) (fn [add] (each-entry! v (fn [c p] (add (mapv iadd c lo) (load-val! (elem t) p)))))))))
+
+;; ---- the kernels: a structured operation with a sparse operand or result, each point of its iteration space evaluated with the
+;; presence of its values, as Merger's lattices give it (mliri's go/arbace/mliri/sparse_kernel.ae, whose rules these are). A value's
+;; presence is a pair of nodes: whether it is present, and whether it is more than the output's own read
+(defn- and2 [a b] (cond (= '(i 1) a) b (= '(i 1) b) a (or (= '(i 0) a) (= '(i 0) b)) '(i 0) :else (list 'and a b)))
+(defn- or2 [a b] (cond (= '(i 0) a) b (= '(i 0) b) a (or (= '(i 1) a) (= '(i 1) b)) '(i 1) :else (list 'or a b)))
+(defn- not1 [a] (cond (= '(i 1) a) '(i 0) (= '(i 0) a) '(i 1) :else (list 'lnot a)))
+(def ^:private here ['(i 1) '(i 1)])
+(defn- sp-neg "A value negated (a subtraction's right side alone)." [v]
+  (let [t (:t v)]
+    (case (kind t) :f {:t t :p (slot! :f (list 'fneg (node v)))} :i {:t t :p (slot! :i (norm (int-w t) (list 'neg "u64" (node v))))}
+          :v (let [r (new-val t)] (doseq [j [0 1]] (set-lane! r (i j) (list 'fneg (lane v (i j))))) r))))
+(def ^:private sp-rules
+  {"arith.addf" :disj "arith.addi" :disj "complex.add" :disj "arith.ori" :disj "arith.xori" :disj "arith.subf" :sub "arith.subi" :sub "complex.sub" :sub "arith.cmpf" :cmp "arith.cmpi" :cmp
+   "sparse_tensor.unary" :unary "sparse_tensor.binary" :binary "sparse_tensor.reduce" :reduce "sparse_tensor.select" :select})
+(defn- when-present!
+  "The operation's results given by (f) where c, zeros elsewhere."
+  [o c f]
+  (if (= '(i 1) c) (f)
+      (let [ds (mapv new-val (:outs o))]
+        (if! c (fn [] (f) (assign-all! ds (mapv #(get @*env* %) (:res o)))) (fn [] (assign-all! ds (mapv #(zero-val (:t %)) ds)))) (def-results! o ds))))
+(defn- body-op!
+  "One operation of a kernel's body: pres an atom {NAME [PRESENT MORE]}, idr whether the output's read is not written yet."
+  [o rule pres idr]
+  (let [st (fn [n] (get @pres n here)) as (:names o) [pa wa] (st (first as)) [pb wb] (st (second as)) [r] (:res o) mark! (fn [p w] (doseq [r (:res o)] (swap! pres assoc r [(held p) (held w)])))
+        give (fn [v] (def-results! o [v])) v (fn [k] (or (get @*env* (nth as k)) (no "value" "a value not defined before its use: " (nth as k)))) t (first (:outs o)) lone (fn [n k] (nth (vec (:regions o)) k)) has? (fn [k] (boolean (seq (blocks-of (lone nil k)))))
+        run (fn [k xs ds] (region! (lone nil k) xs (assign-yield ds) true))]
+    (case rule
+      (:disj :sub)
+      (do (when-present! o (or2 pa pb)
+                         (fn [] (if (and (= '(i 1) pa) (= '(i 1) pb)) (op! o)
+                                    (let [d (new-val t)]
+                                      (if! pa (fn [] (if! pb (fn [] (op! o) (assign! d (get @*env* r))) (fn [] (assign! d (v 0))))) (fn [] (assign! d (if (= rule :sub) (sp-neg (v 1)) (v 1)))))
+                                      (give d)))))
+          (mark! (or2 pa pb) (or2 (and2 pa pb) (or2 (and2 (and2 pa (not1 pb)) wa) (and2 (and2 pb (not1 pa)) (if (= rule :sub) '(i 1) wb))))))
+      (:cmp :densify) (let [c (or2 pa pb)] (when-present! o c #(op! o)) (mark! c c))
+      :semi (let [c (or2 pb (first (st (nth as 2))))] (when-present! o c #(op! o)) (mark! c c))
+      :unary (let [c (or2 (and2 pa (if (has? 0) '(i 1) '(i 0))) (and2 (not1 pa) (if (has? 1) '(i 1) '(i 0)))) d (new-val t)]
+               (assign! d (zero-val t))
+               (if! pa (fn [] (when (has? 0) (run 0 [(v 0)] [d]))) (fn [] (when (has? 1) (run 1 [] [d])))) (give d) (mark! c c))
+      :binary (let [l? (some? (attr o :left_identity)) r? (some? (attr o :right_identity)) b (fn [x] (if x '(i 1) '(i 0))) d (new-val t)
+                    c (or2 (and2 (and2 pa pb) (b (has? 0))) (or2 (and2 (and2 pa (not1 pb)) (b (or l? (has? 1)))) (and2 (and2 pb (not1 pa)) (b (or r? (has? 2))))))]
+                (assign! d (zero-val t))
+                (if! pa (fn [] (if! pb (fn [] (when (has? 0) (run 0 [(v 0) (v 1)] [d]))) (fn [] (cond l? (assign! d (v 0)) (has? 1) (run 1 [(v 0)] [d])))))
+                     (fn [] (when! pb (fn [] (cond r? (assign! d (v 1)) (has? 2) (run 2 [(v 1)] [d]))))))
+                (give d) (mark! c c))
+      :reduce (let [c (and2 pa pb) in (fn [k p w] (if (or (= '(i 0) idr) (= w '(i 1))) (v k) (let [x (new-val (:t (v k)))] (if! (and2 idr (and2 p (not1 w))) #(assign! x (v 2)) #(assign! x (v k))) x)))]
+                (when-present! o c (fn [] (let [d (new-val t)] (run 0 [(in 0 pa wa) (in 1 pb wb)] [d]) (give d)))) (mark! c c))
+      :select (let [k (new-val 'i1) x (v 0)] (assign! k (zero-val 'i1)) (when! pa (fn [] (run 0 [x] [k]))) (give x) (mark! (and2 pa (node k)) (and2 pa (node k))))
+      (let [c (if (and (= *mutant* :lattice) (#{"arith.mulf" "arith.muli"} (str (:name o)))) (or2 pa pb) (reduce and2 '(i 1) (map (comp first st) as)))] (when-present! o c #(op! o)) (mark! c c)))))
+(defn- kernel-rules
+  "The rules of a kernel's body, by operation, with the pre-sparsification rewriting's (SparseTensorRewriting.cpp): GenSemiRingSelect,
+  GenSemiRingReduction; and the scalarized custom reduction's identity (:id, a value) and FoldInvariantYield's zero (:zero?)."
+  [ops bargs vs nin maps]
+  (let [arg-of (into {} (map-indexed (fn [k a] [a k]) bargs)) in-body (into {} (for [b ops r (:res b)] [r b])) sp? (fn [k] (let [t (:t (nth vs k))] (and (sparse-t? t) (not (all-dense? t)))))
+        yield (last ops) nout (- (count vs) (long nin)) used (set (for [m (drop nin maps) e (nth (the-map m) 3) :when (symbol? e)] (dim-of e))) red? (boolean (some #(not (used %)) (range (long (second (the-map (first maps)))))))
+        zero? (fn [v] (and v (= :k (first (:p v))) (contains? #{'(i 0) '(f 0) (list 'f Long/MIN_VALUE)} (second (:p v)))))
+        any (some sp? (range (count vs))) dense-inv? (fn [n] (if-let [k (arg-of n)] (and (< (long k) (long nin)) (not (sp? k))) (nil? (in-body n))))
+        red (when (and (= 1 nin) (= 1 nout) red? (sp? 0) (= 1 (count (:names yield)))) (in-body (first (:names yield))))
+        dens (when (and red (#{"arith.andi" "arith.muli" "arith.mulf" "arith.minimumf" "arith.minsi" "arith.minui" "arith.maximumf" "arith.maxsi" "arith.maxui"} (str (:name red))) (= (set (:names red)) (set (take 2 bargs)))) red)]
+    {:red? red?
+     :rules (mapv (fn [b]
+                    (let [n (str (:name b)) [c x y] (:names b)]
+                      (cond (identical? b dens) :densify
+                            (and any (= n "arith.select") (arg-of x) (arg-of y)
+                                 (or (dense-inv? c) (when-let [d (in-body c)] (and (#{"arith.cmpi" "arith.cmpf"} (str (:name d))) (some dense-inv? (:names d)))))) :semi
+                            :else (get sp-rules n))))
+                  ops)
+     :id (when red? (some (fn [b] (when (and (= 'sparse_tensor.reduce (:name b)) (some (fn [a] (when-let [k (arg-of a)] (>= (long k) (long nin)))) (take 2 (:names b))) (not (in-body (nth (:names b) 2))))
+                                    (get @*env* (nth (:names b) 2)))) ops))
+     :zero? (and (= 1 nout) (sparse-t? (:t (last vs))) (= 1 (count (:names yield)))
+                 (let [y (first (:names yield)) b (in-body y)]
+                   (cond (arg-of y) (and (< (long (arg-of y)) (long nin)) (zero? (nth vs (arg-of y))))
+                         b (and (= 'arith.constant (:name b)) (zero? (const-value (attr b :value) (first (:outs b)))))
+                         :else (zero? (get @*env* y)))))}))
+(defn- kernel! [o]
+  (let [[ins outs] (segs o) vs (vals-of (concat ins outs)) nin (count ins) maps (vec (op-maps o)) blk (first (blocks-of (first (:regions o)))) bargs (mapv (comp vname first) (nth blk 2)) ops (mapv #(let [o (parse-op %)] (assoc o :names (mapv vname (:args o)))) (block-ops blk))
+        ;; the payload is the region's: a named operation's cast is written out in it
+        _ (when-let [s (:seen o)] (swap! s conj :cast))
+        szs (mapv (fn [v] (cond (sparse-t? (:t v)) (dims-of v) (= :m (kind (:t v))) (mapv rd (:sz (mem-of v))))) vs)
+        dims (reduce (fn [ds [sz m]] (reduce (fn [ds [e s]] (if (and (symbol? e) (nil? (ds (dim-of e)))) (assoc ds (dim-of e) s) ds)) ds (map vector (nth (the-map m) 3) sz))) (vec (repeat (long (second (the-map (first maps)))) nil)) (map vector szs maps))
+        {:keys [rules id zero? red?]} (kernel-rules ops bargs vs nin maps)
+        ;; Sparsification.cpp's genBuffers: a dense output whose argument the payload uses (isInitTensor: any use) keeps its values where
+        ;; nothing is stored (an update), any other is filled with zero first; an encoded one, all-dense too, is never filled
+        body (set (filter symbol? (tree-seq coll? seq (block-ops blk)))) reads? (fn [k] (or (= *mutant* :kernel-fill) (contains? body (first (nth (nth blk 2) k)))))
+        ;; genInsertionStore: no encoded input and an insertion in order (no reduction loop: that one inserts from the expanded row, or once a
+        ;; reduction) stores what is not zero alone
+        nz? (and (not-any? #(sparse-t? (:t %)) (take nin vs)) (not red?) (not= *mutant* :kernel-zeros))
+        go (fn []
+             (let [ds (mapv (fn [v] (cond (sparse-t? (:t v)) (assoc v :ws (held (sp-call "ws_new" (node v))) :fresh (held (sp-call "sp_fresh" (node v)))) (head? 'tensor (:t v)) (fresh! v) :else v)) (drop nin vs)) env @*env*
+                   all (into (vec (take nin vs)) ds) out-p (frame-alloc! 8 8)]
+               (doseq [[k d] (map-indexed vector ds) :when (and (head? 'tensor (:t d)) (not (:ws d)) (not (reads? (+ (long nin) (long k)))))]
+                 (nest! (mapv rd (:sz (mem-of d))) (fn [ix] (store-val! (elem (:t d)) (eaddr d ix) (zero-val (elem (:t d)))))))
+               (when id (doseq [[d m] (map vector ds (drop nin maps)) :when (not (:ws d))]
+                          (when-not (= (count (nth (the-map m) 3)) (count (distinct (filter symbol? (nth (the-map m) 3))))) (no "sparse_tensor" "a custom reduction into a map that is not a permutation's"))
+                          (nest! (mapv rd (:sz (mem-of d))) (fn [ix] (store-val! (elem (:t d)) (eaddr d ix) id)))))
+               (nest! dims
+                      (fn [pt]
+                        (let [pres (atom {}) idr (atom '(i 0)) ixs (mapv (fn [v m] (when (or (sparse-t? (:t v)) (= :m (kind (:t v)))) (mapv held (eval-map m pt)))) all maps)]
+                          (doseq [[k v ix a] (map vector (range) all ixs bargs) :let [t (elem (:t v)) out? (>= (long k) nin)]]
+                            (cond (nil? ix) (def! a v)
+                                  (:ws v) (let [fl (held (sp-call "ws_find" (:ws v) (coords! ix) (list 'fp out-p))) p (held (or2 (:fresh v) (list 'bin "and" "u64" fl '(i 1)))) r (new-val t)]
+                                            (if! (and2 p (list 'cmp "ne" "u64" fl '(i 0))) #(assign! r (load-val! t (list 'ld "p" (list 'fp out-p)))) #(assign! r (zero-val t)))
+                                            (def! a r) (swap! pres assoc a [p '(i 0)])
+                                            (when (= (long k) nin) (reset! idr (held (and2 (:fresh v) (list 'cmp "eq" "u64" (list 'bin "and" "u64" fl '(i 2)) '(i 0)))))))
+                                  (sparse-t? (:t v)) (let [q (held (sp-call "sp_find" (node v) (coords! ix))) p (held (list 'cmp "ne" "u64" q '(i 0))) r (new-val t)]
+                                                       (if! p #(assign! r (load-val! t q)) #(assign! r (zero-val t))) (def! a r) (swap! pres assoc a [p p]))
+                                  :else (do (def! a (load-val! t (eaddr v ix))) (when out? (swap! pres assoc a ['(i 1) '(i 0)])))))
+                          (binding [*point* pt]
+                            (doseq [[b rule] (map vector (butlast ops) rules)] (body-op! b rule pres @idr))
+                            (doseq [[d ix y] (map vector ds (drop nin ixs) (:names (last ops)))]
+                              (let [[_ w] (get @pres y here) x (get @*env* y) w (if (and nz? (:ws d) (not (all-dense? (:t d)))) (held (and2 w (or2 (not1 (:fresh d)) (nonzero x)))) w)]
+                                (when! w (fn [] (store-val! (elem (:t d)) (if (:ws d) (held (sp-call "ws_put" (:ws d) (coords! ix))) (eaddr d ix)) x))))))
+                          (reset! *env* env))))
+               (mapv (fn [d t] (if (:ws d) {:t t :p (slot! :i (sp-call "ws_done" (:ws d) (enc-table! t)))} (assoc d :t t))) (filterv #(head? 'tensor (:t %)) ds) (:outs o))))]
+    (when-not (= 1 (count (blocks-of (first (:regions o))))) (no "sparse_tensor" "a kernel's region of many blocks"))
+    (when (some nil? dims) (no "linalg" "a loop dimension no operand's map gives"))
+    (if zero?
+      ;; a zero yielded into an output that is being made: nothing stored
+      (let [t (first (:outs o)) r (new-val t) d (last vs)]
+        (if! (held (sp-call "sp_fresh" (node d))) #(assign! r (sp-val! t (sp-new! t (dims-of d) false))) #(assign! r (first (go)))) (def-results! o [r]))
+      (def-results! o (go)))))
+(defn- sparse-op? [o] (and (some sparse-t? (concat (:ins o) (:outs o))) (re-find #"^(tensor|linalg|bufferization|arith\.constant)" (str (:name o)))))
+(defn- sparse-op! [o]
+  (let [n (str (:name o))] (cond (get @sp-ops n) ((get @sp-ops n) o) (str/starts-with? n "linalg.") (kernel! o) :else (no "sparse_tensor" n " of a sparse tensor"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
@@ -1588,10 +2045,16 @@
       (when-not (#{"func.func" "memref.global" "llvm.func"} n) (no (first (str/split n #"\.")) "the operation " n " at the module's level")))
     (when-not (:body (syms entry)) (no "entry" "no function @" entry))
     (binding [emit/*fr* (new-frag) *syms* syms *consts* (atom {:objs [] :by {}}) *opts* opts *rv* rv]
-      (let [fns (vec (for [op ops* :let [o (opts-of op) nm (str (:sym_name (:props o)))] :when (:body (syms nm))]
-                       (do (when (and (= nm entry) (seq (second (func-type (:function_type (:props o)))))) (no "entry" "an entry function with arguments"))
-                           (when (and (= nm entry) (not= (nth (func-type (:function_type (:props o))) 2) (if (= "void" (str result)) [] [(symbol (str result))]))) (no "entry" "an entry function whose result is not the run's " result))
-                           {:k [:self nm] :weak false :item (item #(lower-func op nm))})))
+     (let [bodies (into {} (for [op ops* :let [nm (str (:sym_name (:props (opts-of op))))] :when (:body (syms nm))] [nm op])) [dep sets] (length-dependent bodies)]
+     (binding [*versions* {:fns bodies :dep dep :set sets :done (atom {}) :changes (or (seq sets) (seq (filter #(not= (streaming (bodies %) false) (streaming (bodies %) true)) dep)) (seq (filter #(streaming (bodies %) false) dep)))
+                           :lower (fn [op nm st] (binding [*lengths* (atom st)] (let [it (item #(lower-func op nm))] {:item it :exit @*lengths*})))}]
+      (let [_ (let [[_ ins outs] (func-type (:function_type (:props (opts-of (bodies entry)))))]
+                (when (seq ins) (no "entry" "an entry function with arguments"))
+                (when (not= outs (if (= "void" (str result)) [] [(symbol (str result))])) (no "entry" "an entry function whose result is not the run's " result)))
+            fns (vec (for [op ops* :let [nm (str (:sym_name (:props (opts-of op))))] :when (and (:body (syms nm)) (not (contains? dep nm)))]
+                       {:k [:self nm] :weak false :item (item #(lower-func op nm))}))
+            entry (first (version! entry []))
+            fns (into fns (for [v (sort-by :nm (vals @(:done *versions*)))] {:k [:self (:nm v)] :weak false :item (:item v)}))
             main {:k "main" :weak false
                   :item (item #(let [callee (list 'fnref (self-ref entry)) pr (fn [nm a] (list 'x (list 'ecall (list 'fnref (lib-ref nm)) [a])))
                                      body (case (str result)
@@ -1606,7 +2069,7 @@
                              (when-not (or (nil? v) (= v 'unit)) (let [^bytes x (lanes-bytes (dense-lanes v n et (vec (second t))) et)] (System/arraycopy x 0 b 0 (min (alength x) (alength b)))))
                              (object! [:self nm] b (:align s)))))
             consts (vec (for [[nm b] (:objs @*consts*)] (object! [:self nm] b 16)))]
-        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj fns main)}))))
+        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj fns main)}))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a run: its module lowered, linked and judged by CR2; its output judged as mliri's
@@ -1624,7 +2087,7 @@
                         (let [t ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") f)]
                           (when-not (= :ok (:status t)) (throw (ex-info (str p ": " (:message t)) {})))
                           ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit t)))))
-                    ["arbace/kernel/mlirflat/rt.c.ae" "arbace/mlir/runner/utils.c.ae" "arbace/mlir/runner/jit.c.ae"])]
+                    ["arbace/kernel/mlirflat/rt.c.ae" "arbace/kernel/mlirflat/sparse.c.ae" "arbace/mlir/runner/utils.c.ae" "arbace/mlir/runner/jit.c.ae"])]
     {:lib lib :work work :units units}))
 
 (defn link
@@ -1680,13 +2143,12 @@
   "A run's module lowered: {:fragment FR} or {:refused WHY}."
   [{:keys [run forms rv]}]
   (try {:fragment (lower-module (forms) {:entry (str (or (:entry run) "main")) :result (str (or (:result run) "f32"))
-                                         :assert-no-abort (boolean (some #(= "--assert-no-abort" %) (:options run))) :arm-sme (boolean (some #(= "--arm-sme" %) (:options run))) :matrix-row-major (boolean (some #(= "--matrix-row-major" %) (:options run))) :rv (some-> rv deref)})}
+                                         :assert-no-abort (boolean (some #(= "--assert-no-abort" %) (:options run))) :arm-sme (boolean (some #(= "--arm-sme" %) (:options run))) :env (:env run) :sparse-codegen (boolean (some #(= "--sparse-codegen" %) (:options run))) :matrix-row-major (boolean (some #(= "--matrix-row-major" %) (:options run))) :rv (some-> rv deref)})}
        (catch arbace.lang.ExceptionInfo e (if-let [c (:mlirflat/class (ex-data e))] {:refused (str c ": " (.getMessage e))} (throw e)))))
 
 (defn- run-refusal "What a run asks of its driver that the lowering does not give, or nil." [run]
   (let [opts (set (:options run))]
     (cond (:asserts run) "run: a test of the JIT's debug output (REQUIRES: asserts)"
-          (opts "--sparse-codegen") "sparse_tensor: the sparsifier's codegen"
           (= "lli" (:result run)) "run: lli's module"
           (sequential? (:math run)) nil
           (:refused (:math run)) (str "run: " (:refused (:math run))))))
@@ -1775,7 +2237,7 @@
               (System/exit (if (or (seq off) (empty? rows)) 1 0)))
     ;; the attribute table held to the pinned .td files (mlir/ods.edn) and to the operations lowered; its controls
     "attrs" (let [[_ root] args ods (:ops (read-string (slurp (str root "/mlir/ods.edn")))) t attrs/table wo attrs/ops-without
-                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func"]))
+                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
                   fs (table-faults low ods t wo)
                   ctl {"an attribute left out" (table-faults low ods (update t 'arith.addf dissoc 'roundingmode) wo)
                        "an operation left out" (table-faults low ods (dissoc t 'linalg.matmul) wo)

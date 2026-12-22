@@ -1327,7 +1327,10 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   `test/mlir/math-passes/` are own.
 - MLIR on the core: `arbace/kernel/mlirflat/rt.c.ae` (`mlir/include/mlir/ExecutionEngine/RunnerUtils.h`,
   `mlir/lib/ExecutionEngine/RunnerUtils.cpp`, `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`,
-  `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`) and the runtime verification's checks in `arbace/kernel/mlirflat.ae`
+  `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`),
+  `arbace/kernel/mlirflat/sparse.c.ae` (`mlir/include/mlir/ExecutionEngine/SparseTensor/Storage.h` and `File.h`,
+  `mlir/lib/ExecutionEngine/SparseTensor/File.cpp`, `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`,
+  `mlir/lib/Dialect/SparseTensor/Transforms/SparseBufferRewriting.cpp` and `SparseTensorRewriting.cpp`) and the runtime verification's checks in `arbace/kernel/mlirflat.ae`
   (`mlir/lib/Transforms/GenerateRuntimeVerification.cpp` and the dialects' `RuntimeOpVerification.cpp`), whose lowering is Arbace's
   own.
 - m2g, mliri's AOT level: `go/arbace/mliri/m2g.ae`, `test/mlir/mliri-driver/go/arbace/mliridriver/m2gcases.ae`,

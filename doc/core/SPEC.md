@@ -22206,12 +22206,12 @@ the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit 
 | `vector` | a vector value as its lanes in row-major order in frame memory, each operation one scalar operation a lane |
 | `tensor`, `bufferization` | a tensor of a dense layout as an immutable buffer of the identity layout, each operation giving a new one (§35.4, MLF-4): `empty`, `extract`, `insert`, `from_elements`, `splat`, `generate`, the slices, the reshapes, `pad`, `concat`, `cast`, `dim`; `alloc_tensor`, `to_tensor`, `to_buffer`, `materialize_in_destination`, `clone` |
 | `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`: a nest of loops, the payload's region inline |
-| `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
+| `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` and the elementary functions as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
 | `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused): a function of LLVM's own features is LLVM IR, whose path is §13's |
-| `sparse_tensor` | refused: its storage, its inputs and the sparsifier's kernels are a runtime of their own (doc/mlir/MLIRI.md §4, SP1 to SP3) |
+| `sparse_tensor` | a tensor with an encoding as a pointer to its storage, the operations as loops over the stored entries, a structured operation on one as a kernel (§35.8); refused: `iterate`, `coiterate` and the sparsifier's own inner operations (`expand`, `compress`, ...) |
 | `async`, `gpu`, `tosa` | refused by the dialect's name |
 | `transform` | a schedule beside the payload is skipped (MLF-6) |
-| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by the dialect's name: an ISA's operations, not the flat dialect's |
+| `x86`, `arm_neon`, `arm_sve`, `arm_sme`, `amx`, `llvm.inline_asm` | refused by name: an ISA's operations, not the flat dialect's; but `arm_sve.masked.*`, `arm_sme.streaming_vl` and `arm_sme.tile_load`, which the programs hold beside scalable vectors, are lowered (§35.9) |
 
 A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a named construct; the module is not lowered in part.
 
@@ -22219,7 +22219,7 @@ A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a n
 
 - `index` is 64 bits (amd64 and arm64, and mliri's). An `iN` of at most 64 bits is an I value held zero-extended; a wider one is
   refused (`wide`: two runs). `f32` and `f64` are F values; a narrower float is an F value holding its double, rounded to
-  its format after each operation (mliri's computation), its bits in memory.
+  its format after each operation (mliri's computation), its bits in memory. `f8E8M0FNU` is a power of two alone: no zero, no sign, its NaN all ones.
 - A block argument, a loop's carried value and a structured operation's result are frame slots, assigned on the edge; a set of
   edge copies whose sources read a destination goes through temporaries.
 - Poison and overflow, under CRS9 (b): mliri's answer is the reference. `ub.poison` is zero; `nsw`, `nuw`, `exact`, `nneg` and
@@ -22267,8 +22267,10 @@ The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CH
 signed compare made unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`), a
 narrow float cut instead of rounded (`:float-round`), linalg's cast taken the other way (`:cast`), a vector's lane order lost
 (`:lane`), a tensor's insert into its operand (`:tensor-alias`), a contraction's accumulator forgotten (`:linalg-out`), a switch's
-case turned (`:switch`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
-program's own output before it accepted). `:attr` leaves the attribute table's hold out: the refused programs are lowered, and the
+case turned (`:switch`), a sparse product stored where either operand is (`:lattice`), a sparse constant's listed zero dropped
+(`:listed`), a scalable dimension left at its minimum (`:vscale`), a dense output not filled (`:kernel-fill`), a zero stored from dense operands
+(`:kernel-zeros`), ArmSME's masked-off lanes left in (`:sme-mask`), a coordinate stored twice visited twice (`:segment`), the widths not held (`:width`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
+program's own output before it accepted). `:attr` leaves the attribute table's hold, and `foreach`'s order's, out: the refused programs are lowered, and the
 judge must say so. The table's static check has four of its own.
 
 `-generate-runtime-verification` is lowered: the operations mliri's side table names (`arbace.mlir.mliri/rv-table`: each one's text
@@ -22279,18 +22281,28 @@ reads or writes memory after its failed check is left out and its results are ze
 
 `bin/core-kernel mlir-flat` (bin/lib/core/mlir-flat): `census`, the three corpora lowered, held to
 test/core/kernel/mlir-flat-census.edn; `attrs`, the attribute table's check; `run LIST`, the runs of a list on the evaluator (`ci`: its node program on ci; `native`: then
-as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (thirty of the corpora, eight of this section's own) and the
+as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (forty of the corpora, seventeen of this section's own) and the
 controls of mlir-flat-controls.list. The runtime the lowered code calls (`arbace/kernel/mlirflat/rt.c.ae`: the narrow floats, the
 saturating conversions, the memref printers and verifiers, the complex kernels) is C forms, compiled by the C crop and linked as
 musl is. CR2 judges the module's own unit; the linked program is judged only with `MLIRFLAT_JUDGE=1`, since the rest of it is C
 units whose own judges hold them.
 
-The census of 2026-12-22, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 782 lowered (203, 20, 559), 458
-refused: `sparse_tensor` 380; `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1);
-`scalable` 14; `arm_sme` 11; `entry` 9 (the runner's own checks of its entry); `float` 7 (f8E8M0FNU); `async` 5; `complex` 3; the
-other 13 one or two each. Lowered is not run: what has run is the sample and 28 runs beside it, each as
-mliri's record; the whole corpora on the evaluator are owed. As machine code (amd64, arbace.kernel.native as it stands): three runs
-of the sample, every function native, the output and the status the evaluator's.
+The census of 2026-12-22, after the second slice, by run (1,240 of the three corpora: 639 eval, 35 runner, 566 synth): 1,203 lowered
+(616, 21, 566), 37 refused: `run` 16 (lli's modules 13, tests of the JIT's own output 2, an approximation of the CPU's 1); `entry` 9
+(the runner's own checks of its entry); `async` 5; `op:llvm.inline_asm` 2; `wide` 2 (i128); one each of `tosa` (a dynamic
+`max_pool2d`), `llvm` (global constructors) and `attr` (a call with variable arguments). The first slice's was 782 and 458.
+Lowered is not run, and not passed: 1,203 counts the programs the lowering takes. Of them 242 have run on the evaluator and been
+judged by their own CHECK lines (200 eval, 7 runner, 35 synth; every one of the 104 sparse files at least once), and 242 end as mliri's
+record; two of these, ArmSME's outerproduct-f32.mlir#17 and outerproduct-f64.mlir#17, failed in the non-author review's sixty and were cured
+after it. Most ran before the last changes and were not run again; 35 were, one a file the changes can reach. The other 961 have been run by
+nobody: owed. As machine code (amd64, arbace.kernel.native as it stands): three
+runs of the first slice's sample, every function native, the output and the status the evaluator's.
+
+The first failures of the second slice's runs, by class, each cured: a sparse payload's argument found by the wrong key (its presence
+lost), a masked reduction (a lane that is off is the least or the largest finite number, not an infinity: `lowerMaskedReductionWithRegular`), a masked
+outer product without an accumulator (its mask is not used in the plain lowering; under `-test-lower-to-arm-sme` a masked-off lane is
+zero, §35.9), the runner's library's generator (`rtsrand` and its three), a complex
+function without its kernel.
 
 ### 35.7 Decisions, none ruled
 
@@ -22305,9 +22317,93 @@ Each is built as the first option, the recommendation.
   makes the recorded verdicts the reference, and they were taken with (a).
 - **MLF-4, tensors.** (a) An immutable buffer an operation, never freed, no copy avoided; (b) refused until one-shot bufferization
   exists as a pass; (c) that pass now. (a) is mliri's own semantics; its cost is memory, a fresh buffer an `insert`.
-- **MLF-5, scalable vectors.** (a) `vscale` is 1 for the whole run and a program that changes it (`setArmVLBits`,
+- **MLF-5, scalable vectors** (replaced by MLF-9, §35.10). (a) `vscale` is 1 for the whole run and a program that changes it (`setArmVLBits`,
   `setArmSVLBits`) is refused (`scalable`); (b) shapes that depend on a run-time `vscale`, every lane loop's bound read then.
 - **MLF-6, transform.** (a) A schedule beside the payload is skipped, the payload run as it stands, as mliri does; (b) refused.
+
+### 35.8 Sparse tensors
+
+**The design.** MLIR runs these programs by its sparsifier (`--sparsifier`, or the pipeline's passes by name): sparsification turns
+each `linalg.generic` on an encoded tensor into co-iterating loops over the levels, then the storage becomes either calls of
+SparseTensorRuntime (C++) or, under codegen, a tuple of memrefs with a storage specifier. Neither of the two forms is an input
+here: the corpora's files hold the source form alone (convert, print, new, foreach, assemble and structured operations on encoded
+types), so a lowering of the passes' outputs would need the passes first. The source form is what is lowered, and one storage
+serves both of MLIR's modes: the two print the same tensors, which is what the tests' runs with and without codegen assert.
+
+**The value.** An encoded tensor is a pointer to a `struct sp` (`arbace/kernel/mlirflat/sparse.c.ae`, C forms, linked as rt.c.ae
+is): its dimensions' and levels' sizes, a position and a coordinate array a level, the values, laid out as
+SparseTensorStorage lays them out (Storage.h's `fromCOO`, `appendCrd` and `finalizeSegment` are ports). It passes through slots,
+calls, loops and blocks as any pointer, is made whole by each operation and never freed (MLF-4). The encoding is a static table the
+lowering writes: every level format of 23.1.5 is taken (dense, batch, compressed, loose_compressed, singleton, structured[n, m]),
+with nonunique, nonordered and soa, the level maps of dimensions, `floordiv` and `mod` by a constant, any position and coordinate
+width. A position or a coordinate past its width stops the program by name, where Storage.h's `checkOverflowCast` asserts (a build
+without assertions cuts it, and the tensor is another). An `implicitVal` is zero by its verifier; an `explicitVal` is a promise about
+the stored values and says nothing more. A slice that drops a dimension is refused (`sparse_tensor`).
+
+Where a level is not unique a coordinate may be stored twice. The storage, `print` and `number_of_entries` hold both; a loop stands
+at the first of a segment of equal coordinates and steps over the others (SparseTensorIterator.cpp: `makeSimpleIterator` gives
+every level that is not unique a `DedupIterator`), and a kernel's, `foreach`'s and a conversion's loops are all LoopEmitter's. A
+kernel's output that stores one twice stops the program by name.
+
+**The entries.** `convert` stores of a dense tensor the values that are not zero as the sparsifier asks it (`une`: a NaN is stored,
+-0.0 is not), of another sparse tensor or of a `sparse<...>` constant every one it lists, zeros too; `concatenate` and the
+reshapes, slices and pads of encoded tensors follow the same rule. `foreach` visits the stored entries in storage order. `print`
+gives PrintRewriter's text (positions, coordinates with a COO segment's interleaved, the batches nested). `new` reads Matrix Market
+and extended FROSTT files as SparseTensorReader does; `getTensorFilename` answers from the RUN line's `TENSOR{i}`. `assemble`,
+`disassemble`, `push_back` and the four `sort` algorithms (SparseBufferRewriting.cpp's, whose order of equal keys shows) are the
+runtime's.
+
+**The kernels.** A structured operation with an encoded operand or result is one loop nest over its whole iteration space. At each
+point each value carries its presence, as Merger's lattices would give it: a stored operand is present where it has an entry, a
+dense one everywhere; a product is present where all its operands are; a sum, a difference, a disjunction where either is, the
+absent side not read (a difference's right side alone negated); a comparison takes an absent side as zero;
+`sparse_tensor.unary`, `binary`, `reduce` and `select` by the regions they have. A presence is a node, constant where the operands
+are dense, so a dense kernel costs no test. What is present is written to the output, for an encoded one into a table keyed by
+coordinates, stored in level order when the nest ends; an output only read (an accumulator no operand reached) is left as it was.
+What a point with nothing present leaves in a dense output is Sparsification.cpp's `genBuffers`: a payload that uses the output's
+argument is an update, and the value stays; any other output is filled with zero before the nest (`isInitTensor`); an encoded one, all-dense
+too, is never filled. And what an encoded output gets from operands of which none is encoded is `genInsertionStore`'s: inserted in order, only a
+value that is not zero is stored (`genIsNonzero`); with a reduction loop the value is stored whatever it is, from the expanded row or once a
+reduction. `foreach`'s `order` is `ForeachRewriter`'s: on a sparse constant alone; on any other tensor it is unreachable there and refused here
+(`attr`).
+The rewritings that run before sparsification and change what is stored are applied too (a select on a semi-ring, a reduction
+densified, a zero yielded into an empty output, a custom reduction's identity).
+
+The nest's cost is the dense iteration space's, not the entries': the tests' tensors are small, and a sparse program at scale waits
+for the co-iterating loops (MLF-7).
+
+### 35.9 The vector length
+
+A scalable dimension `[N]` holds N times vscale lanes, vscale the running function's vector length over 128: SVE's length, 512
+bits at the start of a run as the user settled it for mliri (doc/mlir/MLIRI.md §15), or in a streaming function SME's, 256 at the
+start (§11 there); `setArmVLBits` and `setArmSVLBits` change them. The program sees them while it runs, but the lowering knows them:
+it walks the program from its entry with the two lengths and the mode, and a function whose lowering depends on them is lowered once
+for each state it is called in (`version!`: a function that has a scalable type, `vector.vscale`, an `arm_sme` operation or a setter,
+or calls one that has), under a name that says the state. So every shape stays constant, every lane loop's bound too, and a program
+without scalable vectors is what it was. A length set through a function's argument is followed when the caller's is constant.
+
+Refused by name (`scalable`): a length not known when the program is lowered; one set under a condition, in a loop or in one of
+several blocks; one changed in a recursion; a scalable value used, or passed, at another length than the one it was made at (LLVM
+leaves it undefined); the address of a function that depends on a length that changes. `arm_sme.streaming_vl` and `tile_load`, and
+`arm_sve.masked.*` are lowered with it; the tiles are vectors of two scalable dimensions as elsewhere. A masked
+`vector.outerproduct` without an accumulator has two lowerings: the plain one gives the bare product, its mask not used
+(LowerVectorContract.cpp's `createContractArithOp`), ArmSME's splits the mask over the operands and the tile starts zero
+(VectorToArmSME.cpp), so a masked-off lane is zero there: mliri's `acc != nil || ArmSME`.
+
+### 35.10 Decisions of the second slice, none ruled
+
+- **MLF-7, a sparse kernel's loops.** (a) The dense nest with presences, mliri's (DECISION 633-N5 (a)); (b) the sparsifier's
+  co-iterating loops over the levels, from Merger's lattices; (c) MLIR's own sparsification as a pass, its scf and memref lowered.
+  What is stored is the same; the cost is not, and the order in which a reduction adds floats may not be ((a) adds in the order of
+  the iteration space, (b) in the levels'), which no recorded verdict tells apart. Built (a), the recommendation while the judge is
+  the corpus; (b) is the later work, held to (a). One difference shows in a value, by reading: at a
+  level that is neither unique nor ordered, equal coordinates that do not stand side by side are two entries to (b) and one to (a),
+  the first.
+- **MLF-8, the storage.** (a) One runtime of C forms for both of MLIR's modes; (b) the codegen's tuple of memrefs. (b) shows in no
+  output of the corpora, and a program that takes `positions` or `values` gets a copy under (a). Built (a).
+- **MLF-9, the vector length.** Replaces MLF-5 (a). (a) Known at each point while lowering, a function lowered once a state; (b) read
+  at run time, every lane loop's bound and every frame's size with it. (a) refuses what (b) would run (a length from an input); no
+  program of the corpora does that. Built (a), its start 512 bits, the record's.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
