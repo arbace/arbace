@@ -285,6 +285,24 @@ print(spread_first([]))
 expect("break out of a loop over gen(*args)", spread_first([]), [("q5", "finally"), "q5 after break"])
 
 
+class SkipsStop(StopIteration):
+    """__init__ not the base's: StopIteration_init never sets value (py-own-f-1222, the review's O2, its q6)"""
+
+    def __init__(self, *a):
+        pass
+
+
+class SkipsExit(SystemExit):
+    def __init__(self, *a):
+        pass
+
+
+# CPython 3.14.10 at its pin: None None (5,): BaseException_new leaves value and code NULL, read None
+print("q6", SkipsStop(5).value, SkipsExit(3).code, SkipsStop(5).args)
+expect("an exception's members its skipped __init__ sets", (SkipsStop(5).value, SkipsExit(3).code, SkipsStop(5).args),
+       (None, None, (5,)))
+
+
 def wrong():
     yield from twice()
 
