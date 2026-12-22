@@ -217,9 +217,10 @@ arbace_aot_key() {
 }
 
 # arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
-# keys above, which leave the kernel out: the switch, the kernel's sources. Nothing when it is off, so that no key moves
+# keys above, which leave the kernel out: the switch, whether the units go through their text (ARBACE_C2J_CORE_TEXT), the kernel's
+# sources. Nothing when it is off, so that no key moves
 arbace_core_key() {
-  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
+  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE${ARBACE_C2J_CORE_TEXT:+ text}"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
 }
 
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's
