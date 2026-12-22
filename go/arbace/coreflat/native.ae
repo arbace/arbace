@@ -102,6 +102,8 @@
 
 (go/var ^{:tag bool :doc "NativeWindows: a window for a slab no window covers, once a step has read or written it, and a second thread's stack its\nfirst window's (CR12-P53, cover); tools/flatrun --native-windows off clears it: the four fixed windows of §4, every access to\na mapping a step (the comparison).\n"} NativeWindows true)
 
+(go/var ^{:tag bool :doc "NativeSSE3: tools/flatrun --native-sse3 off clears it (a control, CR12-P48): CPUID's SSE3 bit taken as 0.\n"} NativeSSE3 true)
+
 (go/var ^{:tag bool :doc "NativeWindowsStale: tools/flatrun --native-windows stale sets it (a control): a window kept when its slab was unmapped.\n"} NativeWindowsStale false)
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
@@ -370,7 +372,9 @@
           fill (conv byte 0)
           offs (make (map int int))]
       (when (== (.-ISA im) "amd64")
-        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3))
+        ;; at 16, mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; ret (CR12-P48)
+        (set! code (lit (slice byte) 0x48 0xff 0xc0 0xc3 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc
+                        0xb8 0x01 0x00 0x00 0x00 0x31 0xc9 0x0f 0xa2 0x89 0xc8 0xc3))
         (set! fill 0xcc))
       (range [_ id ids]
         (let [f (aget (.-Fns im) id)]
@@ -392,6 +396,12 @@
           (range [_ id ids]
             (when [f (aget (.-Fns im) id)] (!= f nil)
               (.refuse im f (fmt/Sprintf "the convention's self-test returned %d, not 42" r))))
+          (return))
+        ;; the templates' fisttp is SSE3's, which Go's GOAMD64=v1 does not promise: CPUID's leaf 1, ECX's bit 0, asked once here
+        (when (and (== (.-ISA im) "amd64") (or (not NativeSSE3) (== (bit-and ((entryAt (+ base 16)) 0) 1) 0)))
+          (range [_ id ids]
+            (when [f (aget (.-Fns im) id)] (!= f nil)
+              (.refuse im f "the processor has no SSE3 (CPUID leaf 1, ECX bit 0), which fisttp needs")))
           (return))
         (range [_ id ids]
           (when [f (aget (.-Fns im) id)] (!= f nil)

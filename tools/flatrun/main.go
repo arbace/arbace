@@ -72,7 +72,7 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" ||
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move") {
 		switch args[0] {
 		case "--gc-probe":
@@ -129,6 +129,12 @@ func main() {
 			}
 			coreflat.NativeWindows, coreflat.NativeWindowsStale = args[1] != "off", args[1] == "stale"
 			args = args[1:]
+		case "--native-sse3":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
+				internal(nil, "--native-sse3: on or off")
+			}
+			coreflat.NativeSSE3 = args[1] == "on"
+			args = args[1:]
 		case "--native-stack-move":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
 				internal(nil, "--native-stack-move: on or off")
@@ -164,7 +170,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
