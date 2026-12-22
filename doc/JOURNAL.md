@@ -834,3 +834,9 @@ imported function's type taken by its index in the wrong module; a module's own 
 second had first left the host's functions without a signature, seen by a row and cured. The whole controls run: 115 verdicts equal on the evaluator and on
 native amd64, every function native, 19 mutants found. CR11-W34 to CR11-W37 are built as recommended, not ruled. Owed: the 64-script corpus once at the final head, arm64
 on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm-flat3-1222).
+
+## 2026-12-22 13:55 UTC: bin/pyi run on main cured
+
+mc-python-1222 (5e6e15c54) added the variable AotNoSelf to go/arbace/py without its place in the package's :init-order, so goi's checker refused the package and
+every `bin/pyi run` over the checkout's forms failed on main from 12:57 UTC; the Go builds don't read that list. Found on cr8-py-1222 by its author's new fixture and on the
+Mac by reading. 256469098 of that branch taken onto main (cherry-pick); a program over the checkout's forms runs to its end again.
