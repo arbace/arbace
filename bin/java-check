@@ -806,7 +806,7 @@ tool_test() {
   local k rel dst pre
   while IFS=$'\t' read -r k rel dst pre; do
     [ "$k" = file ] || continue
-    grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>/dev/null | grep -qE "$tool_re" && return 0
+    [ "$(grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>/dev/null | grep -cE "$tool_re")" != 0 ] && return 0
   done < "$p/plan.tsv"
   return 1
 }
@@ -825,7 +825,7 @@ classes_test() {
   local k rel dst pre
   while IFS=$'\t' read -r k rel dst pre; do
     [ "$k" = file ] || continue
-    grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>&1 | grep -qE "$cf_re" && return 0
+    [ "$(grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>&1 | grep -cE "$cf_re")" != 0 ] && return 0
   done < "$p/plan.tsv"
   return 1
 }
@@ -1507,7 +1507,7 @@ compiled_level() {
   while read -r id; do
     # queue 485: a test whose plan is missing or cut: an error, unless a shard's results hold its row (run_actions')
     if why=$(plan_bad "$work/run/$id"); then
-      cat "$work"/j2g/s*/results.tsv 2>/dev/null | grep -q "^$id	" || printf '%s\tcompiled\terror\t%s\n' "$id" "$why" | sed -e "s|$root|.|g"
+      grep -qs "^$id	" "$work"/j2g/s*/results.tsv || printf '%s\tcompiled\terror\t%s\n' "$id" "$why" | sed -e "s|$root|.|g"
       continue
     fi
     grep -q '^kind	diagnostics' "$work/run/$id/plan.tsv" && continue
@@ -1584,7 +1584,7 @@ check_one() {
           elif [ "$st" -gt 128 ]; then
             rm -rf "$forms.tmp"; printf 'fail\tthe read was killed (status %s), not cached\n' "$st" > "$p/read.result"
           else
-            reason=$( { grep -m1 '^FAILED ' "$forms.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$forms.log"; } | head -1 | tr '\t' ' ' | cut -c1-300)
+            reason=$( { grep -m1 '^FAILED ' "$forms.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$forms.log"; } | head -1 | tr '\t' ' ' | cut -c1-300) || :
             rm -rf "$forms.tmp"
             if read_finished "$forms.log"; then
               printf 'fail\t%s\n' "${reason:-status $st}" > "$forms.result.$$" && mv "$forms.result.$$" "$forms.result"
@@ -1677,7 +1677,7 @@ nread_one() {
       printf '%s\tnread\tfail\tthe read was killed (status %s), not cached\n' "$id" "$st"; return 0
     fi
     if [ "$st" != 0 ] || ! grep -q ' converted, 0 failed, 0 javac errors' "$nf.log"; then
-      reason=$( { grep -m1 '^FAILED ' "$nf.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$nf.log"; } | head -1 | tr '\t' ' ' | cut -c1-300)
+      reason=$( { grep -m1 '^FAILED ' "$nf.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$nf.log"; } | head -1 | tr '\t' ' ' | cut -c1-300) || :
       # a read that did not finish is not cached either (report 003's finding 6)
       if ! read_finished "$nf.log"; then
         rm -rf "$nf.tmp"; flock -u 6; exec 6>&-
@@ -1686,7 +1686,7 @@ nread_one() {
       printf 'fail\t%s\n' "${reason:-status $st}" > "$nf.result.new"
     # (each file's first line names the source it was read from: the test whose read filled the cache)
     elif ! diff -r -x 'repr-java-*.edn' -I '^;; Converted from ' "$forms" "$nf.tmp" > "$nf.diff" 2>&1; then
-      d=$( { grep -m1 '^diff ' "$nf.diff" | awk '{print $NF}'; grep -m1 '^Only in ' "$nf.diff"; } | head -1 | sed "s|$nf.tmp/||; s|$forms/||" | cut -c1-200)
+      d=$( { grep -m1 '^diff ' "$nf.diff" | awk '{print $NF}'; grep -m1 '^Only in ' "$nf.diff"; } | head -1 | sed "s|$nf.tmp/||; s|$forms/||" | cut -c1-200) || :
       printf 'differ\tthe forms differ from the read level'"'"'s: %s\n' "$d" > "$nf.result.new"
     elif grep -q '^no javac: .* [1-9][0-9]* fallbacks to javac' "$nf.log"; then
       # the reasons: the "no javac:" line's map, {"reason" n, ...}, as "reason n; reason n"
@@ -1929,7 +1929,7 @@ print_read() {
       rm -rf "$f.tmp"
       unfinished=$( { grep -m1 -E 'error|Exception|failed' "$f.log" || echo "status $st"; } | tr '\t' ' ' | cut -c1-300)
     else
-      reason=$( { grep -m1 '^FAILED ' "$f.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$f.log"; } | head -1 | tr '\t' ' ' | cut -c1-300)
+      reason=$( { grep -m1 '^FAILED ' "$f.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$f.log"; } | head -1 | tr '\t' ' ' | cut -c1-300) || :
       rm -rf "$f.tmp"; printf 'fail\t%s\n' "${reason:-status $st}" > "$f.result.$$" && mv "$f.result.$$" "$f.result"
     fi
   fi
@@ -2080,7 +2080,10 @@ forms_cmd() {
     origin=$(awk -F'\t' -v d="$dst" '$1=="root"{r=$2} $1=="dir"{dir=$2} $1=="file" && $3==d {f=$2} END{print (r=="checkout" ? "" : "jdk26u test/") dir "/" f}' "$work/run/$t/plan.tsv")
     sed -i "1s|^;; Converted from .* by arbace\.repr\.java\.|;; Converted from $origin (the test $t, renamed: $dst) by arbace.repr.java.|" "$f1"
   done < "$work/forms-new.list"
-  if grep -rlF "$root" "$work/forms-new" | head -3 | grep .; then echo "java-check --forms: the forms above name the checkout" >&2; return 1; fi
+  # the names captured first, then cut (734: grep -rl | head -3 | grep . under pipefail missed ~400 or more such files);
+  # judged by the names, not grep's status, which is 2 with names printed when a file could not be read (746)
+  local named
+  named=$(grep -rlF "$root" "$work/forms-new") || :; if [ -n "$named" ]; then head -3 <<< "$named"; echo "java-check --forms: the forms above name the checkout" >&2; return 1; fi
   {
     echo ";; The provenance of test/java/forms/ (bin/java-check --forms): the essential tests' forms"
     echo ";; (test/java/essential.txt), read by repr/java from jdk26u's tests renamed (JCS4 (a))."
