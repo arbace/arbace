@@ -524,6 +524,41 @@
     (ins! (list 'movq (XM x) (R 'rax)))
     (deflabel! done)))
 
+(defn- f32-conv!
+  "crt's F32ToF64 (widen) or F64ToF32 of x into d (x itself when own): cvtss2sd or cvtsd2ss, or for a NaN crt's bits, its sign,
+  the exponent's ones and its payload moved (narrowed: its top 23 bits, the quiet bit when they are 0), a signaling NaN kept
+  signaling, which the instruction would quiet (cr12-x87-1222, §24.6; before it a NaN was the step)."
+  [widen d x]
+  (let [nan (label!) done (label!)]
+    (ins! (list (if widen 'ucomiss 'ucomisd) (XM x) (XM x)))
+    (when *f32-nan* (jcc! "p" nan))
+    (ins! (list (if widen 'cvtss2sd 'cvtsd2ss) (XM d) (XM x)))
+    (b! done)
+    (deflabel! nan)
+    (ins! (list 'movq (R 'rax) (XM x)))
+    (if widen
+      (do (ins! (list 'movl (R32 'rcx) (R32 'rax)))
+          (ins! (list 'andl (R32 'rcx) (imm 0x7fffff)))
+          (ins! (list 'shlq (R 'rcx) (imm 29)))
+          (ins! (list 'andl (R32 'rax) (imm 0x80000000)))
+          (ins! (list 'shlq (R 'rax) (imm 32)))
+          (ins! (list 'orq (R 'rax) (R 'rcx)))
+          (mov-imm! 'rcx 0x7ff0000000000000)
+          (ins! (list 'orq (R 'rax) (R 'rcx))))
+      (let [keep (label!)]
+        (ins! (list 'movq (R 'rcx) (R 'rax)))
+        (ins! (list 'shrq (R 'rcx) (imm 29)))
+        (ins! (list 'andl (R32 'rcx) (imm 0x7fffff)))
+        (jcc! "ne" keep)
+        (ins! (list 'movl (R32 'rcx) (imm 0x400000)))
+        (deflabel! keep)
+        (ins! (list 'shrq (R 'rax) (imm 32)))
+        (ins! (list 'andl (R32 'rax) (imm 0x80000000)))
+        (ins! (list 'orl (R32 'rax) (imm 0x7f800000)))
+        (ins! (list 'orl (R32 'rax) (R32 'rcx)))))
+    (ins! (list 'movq (XM d) (R 'rax)))
+    (deflabel! done)))
+
 (defn- gen-f2i
   "ci's F2IConv (x86's cvttsd2si semantics, then Norm): the instruction itself, the integer indefinite value where ci's cvtt64
   and cvtt32 give MinInt64 and MinInt32 (a NaN, out of range); u64 and p gcc's two-step sequence (an unordered compare takes
@@ -1404,10 +1439,8 @@
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
-          (nan-check! r (:t v))
-          (if (= h 'crt/F32ToF64)
-            (do (ins! (list 'cvtss2sd (XM d) (XM r))) {:d d :t :f64 :own true})
-            (do (ins! (list 'cvtsd2ss (XM d) (XM r))) {:d d :t :f32 :own true})))
+          (f32-conv! (= h 'crt/F32ToF64) d r)
+          {:d d :t (if (= h 'crt/F32ToF64) :f64 :f32) :own true})
         (fbin-mn h)
         (let [ra (freg! (gen (first as) e env)) rb (freg! (gen (second as) e env))
               [ra rb] (if (and (#{'crt/FAdd 'crt/FMul} h) (second rb) (not (second ra))) [rb ra] [ra rb])

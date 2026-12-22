@@ -107,6 +107,18 @@ static void unsupported(int n) {
   }
   say("unsupported");
 }
+/* two NaNs, half of one significand (of either sign: crt takes the first for + and *, the second for - and /) */
+static void nans(int n) {
+  for (int i = 0; i < n; i++) {
+    union L a, b; u64 r = rnd();
+    a.m[0] = sig() | 1ul << 63 | 1; b.m[0] = r & 4 ? sig() | 1ul << 63 | 2 : a.m[0]; a.m[1] = 0x7fff | (r & 1) << 15; b.m[1] = 0x7fff | (r >> 1 & 1) << 15;
+    feclearexcept(63); mixl(a.l + b.l, fetestexcept(63));
+    feclearexcept(63); mixl(a.l - b.l, fetestexcept(63));
+    feclearexcept(63); mixl(a.l * b.l, fetestexcept(63));
+    feclearexcept(63); mixl(a.l / b.l, fetestexcept(63));
+  }
+  say("nans");
+}
 static void compare(int n) {
   for (int i = 0; i < n; i++) {
     long double a = ld(), b = i % 7 == 0 ? a : i % 7 == 1 ? -a : ld();
@@ -191,7 +203,7 @@ static void int200(int n) {
 }
 int main(void) {
   h = 1469598103934665603ul;
-  arith(400); tiny(100); unsupported(150);
+  arith(400); tiny(100); unsupported(150); nans(60);
   compare(700); narrow(300); widen(500); fix(700);
   int128(300); div128(500); int200(150);
   return 0;
