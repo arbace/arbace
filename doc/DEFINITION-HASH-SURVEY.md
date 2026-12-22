@@ -782,7 +782,8 @@ outermost alone. The gates are there in every run, not only when counting. The r
    fields (a captured local's field name avoids them, a nearer class's field hides one), the accessors javac would add, a record's derived accessors, an enum's constants,
    whether `finalize` has a body.
 2. **Some answers hold numbers of the run.** `captures` gives bindings with the analyzer's ids. The translation needs them to match its own nodes; an
-   entry must not hold them. They are left out of the recorded answer (D8), and 14.3's holes need the same ids in the class's own text.
+   entry must not hold them. The recorded answer says instead which binding each is (D8, corrected), and 14.3's holes need the same ids in the
+   class's own text.
 3. **Memos that outlive a class hide questions.** `names/go-class-name` and `method-base` are memoized for the run over five tables (compiled, program and
    qualified packages): the second class to ask would record nothing. The tables are therefore facts of the run (D6).
 4. **An argument that is a declaration is not a question.** `member-in-world?` and `hw-method-exists?` took a method's map; the questions now take
@@ -846,8 +847,65 @@ class's whole dispatch, its answer a digest, replaces 22,459 by about a thousand
   the run's memos or record through them. Its cost: a namespace added or removed misses every class.
 - **DH3-D7 What an answer shows of another class's member.** (a) Its name, descriptor, flags, owner and declarer, the rest absent to the translation too; (b) the whole
   map, its digest leaving the body out. *Built: (a)*: with (b) a translation could read what no digest covers. A field missing from (a)'s list reads as nil: the slice's bytes are the evidence that none is.
-- **DH3-D8 Captured locals' ids.** (a) Left out of the recorded answer, which keeps their order, names and types; (b) numbered per class by the analyzer. *Built: (a)*, as DH2-D1's holes.
+- **DH3-D8 Captured locals' ids.** (a) Left out of the recorded answer, which keeps their order, names and types; (b) numbered per class by the analyzer; (c) each
+  written as the binding it is: its place in the class's own text, else its order of first appearance over the entry's answers. DH3a built (a), **which was
+  wrong** (its review): two captured locals of one name and type, captured in the other order, leave the answers equal and the forms different. *Built since
+  DH3b: (c)*. One mark for every id the text does not hold is wrong too, for a class that names neither local and hands one on; both programs are in
+  test/j2g/unit/store (`Twice`, `Shadow`), each with its mutant.
 - **DH3-D9 Answers or digests in the entry.** 14.2 says digests. (a) A short answer as it is, a long one its digest; (b) digests alone. *Recommended: (a)*: most
   answers are a boolean, shorter than a digest; the count prints them whole. Not built.
 - **DH3-D10 When the world is closed.** (a) In every run; (b) only when counting or keeping. *Built: (a)*: a read beside the door then fails in the
   change that adds it. Its cost on compiled code is not measured.
+
+### 14.11 DH3b as built: the store of translated classes (2026-12-22, branch `dh3b-1222`, off by default)
+
+`arbace.j2g.store`; used by `translate-classes` when `ARBACE_J2G_CLASSES` names a place (its use, bounds and variables: doc/go/J2G-SPEC.md §4.1, "The classes kept").
+
+**The key** is a digest of the format, the host's runtime, the sources of `arbace.j2g.main`'s closure and arbace.core's files, the run's facts (D6: the five name
+tables; and `out/*absent-members*`, `J2G_DEFAULT_SUID`), and the class's own text: its declaration and analyzed code in one walk of every field but those
+of `left-out`. In the text:
+
+- an analyzer's id is its order of first appearance; so is a number in a name (`arr_100417`), and a string that is data keeps its digits beside it, so that a wrong guess costs a hit, not a wrong one;
+- a line is less the first one met, absolute in a class that holds Java lines, which the translation compares with them;
+- a member called is what a translation reads of it (D7), since its line and form are another class's text.
+
+**The entry** holds the questions with their answers (short ones whole, from 72 characters their digest: D9), and the result as atoms and tokens, read back without the reader. A hit asks
+the questions in their order and stops at the first that differs. The answers of the present world are kept for the run, one question being many classes'
+(159,618 a class at a time, 86,898 different ones in the slice). Asking them again also records the edge's questions, 14.8's item 7.
+
+**Two wrong hits the review of DH3a foresaw**, both now programs of the fixture, each stale under the old rule (its mutant): D8, corrected in 14.10.
+
+**The proof.** `test/j2g/store.ae` (in `bin/j2g-unit`), on thirteen small sources: after each of its edits the texts are those of a run without the store, and
+exactly the classes named are translated again. Mutants, each caught: with the answers that moved taken as right, every edit leaves a class stale (five kinds of question are caught each alone, five only
+with others that move in the same edit: `alone` and `moved-with-others` name them); a question not recorded; captured locals without their ids; one mark for every absent id. Controls: an entry of other sources or facts, cut, changed, empty; a whole entry that is wrong, which the check refuses; two writers at once; no translation reads
+what `left-out` leaves out (each class translated with those fields taken away), and with a field that is read (`:type`) taken away the texts differ.
+**Not covered by an edit of their own**: 26 kinds the fixture asks and no edit moves, listed there by name (`unmoved`), and the kinds it never asks. For them stands only the one rule all kinds share, and the sixteenth checked in every run.
+
+**The slice** (14.9's 1,388 classes, 4 jobs, the host shared, one run each; every tree byte for byte the one without the store, 2,824 files with edge-asked.edn, but for report.edn's times):
+
+| | kept | translated again | classes' phase, without and with the store |
+|---|---:|---:|---:|
+| cold | 0 | 1,386 | 20.9 s, 72.7 s |
+| warm | 1,386 (99.9%) | 0 | 20.9 s, 26.4 s |
+| a body changed, a line more (`ArrayList.indexOfRange`) | 1,385 (99.8%) | 1, itself | 14.3 s, 27.9 s |
+| a default method on `Collection` | 1,281 (92.3%) | 105: it and what implements it | 14.7 s, 30.0 s |
+| a class added, a root (`java/util/DayList`; 1,389 classes) | 1,385 (99.7%) | 2: it and `Objects`, of which it reaches another method | 19.1 s, 23.2 s |
+
+These trees are the restored ones: the check was off, since a checked class gives its new translation. A further warm run checked every kept class
+(`ARBACE_J2G_CLASSES_CHECK=16`): 1,386 of 1,386 restores equal to the new translation, value for value, and none refused wrongly.
+
+Two classes are never kept (`java/util/BitSet`, `java/util/RegularEnumSet`: a BigInt among their forms' atoms, a kind the store refuses by name). The 1,386 entries are 19 MB on disk.
+
+**D5's minute is not established.** These runs evaluate j2g and the store from source. Evaluated, a warm run spends 67.8 s of threads on keys and 35.2 s on lookups, more than the 75.0 s the translation takes, and a cold
+one 85.0 s on keys and 107.1 s on entries. Compiled, the same translation takes 43.1 s (14.9), so by D5's rule on the program's 329 s a hit may cost at most 82% of a translation, 35 s of the slice's: the store must run about
+2.9 times faster compiled than evaluated. One pure text loop timed both ways (`print-text/go-string` over 1.9 million characters) ran 4.7 times faster, with a control that moved by 0.6 on noise alone: an
+indication, not a measurement of the store. The gate's build with the store on decides it; until then the store stays off.
+
+### 14.12 Decisions of DH3b (not ruled; built as recommended)
+
+- **DH3-D11 The files' code.** (a) The store's own, beside arbace.c2j.units' of the same layout; (b) one namespace for both. *Built: (a)* while both move; the shell's bound is shared already (`c2j_units_trim`).
+- **DH3-D12 Entries a key.** (a) At most four, each with its own answers; (b) one, the last. *Built: (a)*: the shipped and the tests' world answer differently for one text, and with (b) each would push out the other's.
+- **DH3-D13 The check in ordinary runs.** (a) One kept class of sixteen translated again, another sixteenth each day; (b) none; (c) all, on demand alone. *Built: (a)*, with (b) and (c) by
+  `ARBACE_J2G_CLASSES_CHECK`. It compares what the restore makes, value for value with its metadata, and the entry. Its cost: a sixteenth of the translation.
+- **DH3-D14 The place and the bound.** (a) The main checkout's `.tmp/j2g-classes`, 3 GiB by last use; (b) one a worktree. *Built: (a)*, as c2j's units. The bound is a guess from the slice's 19 MB; the whole program's entries are not measured.
+- **DH3-D15 The run's facts.** (a) In the key; (b) each a question. *Built: (a)*, D6's price: a namespace added or removed misses every class.
