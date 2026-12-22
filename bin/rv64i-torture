@@ -53,6 +53,7 @@ case ${1:-} in make) torture_oracle=--oracle ;; *) torture_oracle= ;; esac
 . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path $torture_oracle # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
 . "$root/bin/lib/rv64i-torture/riscv-gcc-pin.bash"; riscv_pin_path $torture_oracle # the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 at its pin (the tree bin/rv64i-torture gcc take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
 . "$root/bin/lib/rv64i-torture/test-flags"
 packs=${RV64I_TORTURE_PACKS:-$root/test/asm/rv64i/packs}
 recdir=$root/test/asm/rv64i
@@ -520,11 +521,12 @@ cmd_run() {
   grep -v '^\[' "$rd/todo.tsv" > "$rd/jobs.tsv" || true
   # each program's /tmp a directory of the run's own (RV64I_TMPDIR, emu.MapTmp): tmpnam's and tmpfile's files never in the host's /tmp
   rm -rf "$rd/tmp"; mkdir -p "$rd/tmp"
-  export exe tmo rd
+  # budget_run (bin/lib/budget-run.bash): a timeout by timeout's own line, never a program's 124 (leftovers-1222 row 33)
+  export -f budget_run; export exe tmo rd
   xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; t="$rd/tmp/$id"; mkdir -p "$t"; \
-      out=$(RV64I_TMPDIR="$t" timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
+      budget_run rc "$tmo" - env RV64I_TMPDIR="$t" "$exe" run "$f" < /dev/null > "$t.out"; out=$(cat "$t.out"); rm -f "$t.out"; \
       if [ $rc = 0 ]; then printf "[\"%s\" :pass]\n" "$id"; else \
-        c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; 124) c=timeout ;; esac; \
+        c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; timeout) c=timeout; rc=124 ;; esac; \
         printf "%s" "$out" | grep -qiE "unimplemented|unsupported|illegal|not implemented" && c=emulator-refused; \
         m=$(printf "%s" "$out" | tail -1 | cut -c1-120 | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g"); \
         printf "[\"%s\" :fail :%s \"exit %s%s\"]\n" "$id" "$c" "$rc" "${m:+: $m}"; fi' < "$rd/jobs.tsv" >> "$rows"

@@ -144,6 +144,7 @@ run_cgo_census() {
 
 # the corpus driver's shards, rows, resume and crash isolation, shared with K2's c2r (bin/lib/core/corpus-driver, its header)
 . "$root/bin/lib/core/corpus-driver" || return 1
+. "$root/bin/lib/budget-run.bash" || return 1   # budget_run: cgo_run's timeout (leftovers-1222 row 33)
 
 cgo_all=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
 
@@ -214,9 +215,9 @@ cgo_run() {
   local id=$1 rd st; shift
   # no run directory, no verdict: killed, left for --resume (queue 730)
   rd=$(mktemp -d "$TMPDIR/cgo-run.XXXXXX") || { printf 'killed\t-\t0\tno run directory (mktemp)\n'; return 0; }
-  (cd "$rd" && /usr/bin/time -o "$rd/time" -f '%x' timeout -v "$(ci_budget "$id")" "$@" < /dev/null > out 2> err); st=$?
-  # a program may end with 124 itself: a timeout is timeout's own line (-v), dropped from err (leftovers row 33)
-  [ $st = 124 ] && grep -q '^timeout: sending signal ' "$rd/err" && { st=timeout; sed -i '/^timeout: sending signal /d' "$rd/err"; }
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run st --cd "$rd" --time '%x' "$rd/time" "$(ci_budget "$id")" "$rd/err" "$@" < /dev/null > "$rd/out"
   if grep -q '^Command terminated by signal' "$rd/time" 2>/dev/null || grep -q '^fatal error: runtime: out of memory\|cannot allocate memory' "$rd/err"; then st=killed; fi
   printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
@@ -478,7 +479,7 @@ run_cgo_faults() {
       echo "   ok   control fault-base ${id##*/}: unfaulted, every judge passes it (goi 0, gofmt 0, vet $vet/$base, no finding in a plain function, its run ci's: ${gr%% *})"
     else echo "   FAIL control fault-base ${id##*/}: unfaulted, not every judge passes it (goi $gerr, gofmt $gofmt, vet $vet/$base, plain findings $pf, build $build, same run $same: go $gr; ci $cr)"; bad=1; fi
   done < "$d/base/judged.tsv"
-  export -f cgo_fault_one cgo_fault_pkg cgo_measure cgo_run cgo_same cgo_gcc cd_outside cgo_findings_in cgo_machine_findings ci_budget arbace_tool
+  export -f budget_run cgo_fault_one cgo_fault_pkg cgo_measure cgo_run cgo_same cgo_gcc cd_outside cgo_findings_in cgo_machine_findings ci_budget arbace_tool
   export root cc TMPDIR
   printf '%s\n' "${cgo_faults[@]}" | xargs -P 2 -I{} bash -c 'cgo_fault_one "$1"' _ {} > "$d/rows.txt"
   # in the table's order
@@ -555,7 +556,7 @@ run_cgo() {
   cgo_env "$cw" || return 1
   . "$root/bin/lib/ci/selfref.bash"
   runref=$(c_run_ref) || return 1
-  export -f cgo_corpus_row cgo_measure cgo_run cd_outside cd_put cd_key cgo_findings_in cgo_machine_findings ci_budget; export root TMPDIR cw
+  export -f budget_run cgo_corpus_row cgo_measure cgo_run cd_outside cd_put cd_key cgo_findings_in cgo_machine_findings ci_budget; export root TMPDIR cw
   cd_shards cgo_raise cgo_error_row cgo_shard_rows "${CGO_SHARD:-20}" cgo.tsv
   cd_rows cgo || return 3
   IFS=, read -r -a ids <<< "$corpora"

@@ -14,10 +14,12 @@
 #  F5 the managed compilers: managed-compile makes si's module itself (bin/si aot-module) and builds under si's lock;
 #     managed-ocaml makes oi's library and driver itself and holds their locks shared; managed-python holds pycore's
 #     build lock shared; managed-haskell haskell-build's, its images the core's own; a failed make fails the build
-#  R33 (leftovers-1222 row 33) a program's own status 124 is its status, not a timeout: the core's runners (bin/core-kernel's
-#     flat_one and llvm_run1, llvm-direct's llvm_run1, llvm-native's run1, cgo_run, c2r_run_keep, python-run's py_side) on a
-#     stub that exits 124 report 124; on one that outlives its budget they report timeout, timeout's own line (-v) not left
-#     in the error output the verdict reads (run1's budget is its fixed 40 s: its 124 only)
+#  R33 (leftovers-1222 row 33 and its review) a timeout is timeout's own line in a file of its own (bin/lib/budget-run.bash):
+#     budget_run on a stub whose last error line has no newline, one that prints timeout's words and exits 124, one that
+#     exits 124, one whose grandchild holds the output; the core's runners (bin/core-kernel's flat_one, nat_one and llvm_run1,
+#     llvm-direct's llvm_run1, cgo_run, c2r_run_keep, python-run's py_side; llvm-native's run1 and native-exe's exe_end, whose
+#     budgets are fixed, on the 124s alone) on those stubs; the error output as the program wrote it; and every runner that
+#     read 124 for a timeout (the core's and llvmi, pyi, rsi, cppi --aot, ci's record-ref, rv64i-torture) through budget_run
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -167,44 +169,74 @@ sed -n '/^mh_runtime() {/,/^}/p' "$here/bin/lib/core/managed-haskell" | awk '/^ 
 grep -q '^  HS_IMAGE=${CORE_HASKELL_IMAGE:-$hs_store/image}$' "$here/bin/lib/core/haskell-run" \
   && ok "F5: the core's Haskell images its own (.tmp/core-haskell/image), not hsi's" || no "F5: the core's Haskell images are another crop's"
 
-# ---- R33: a program's own status 124 is no timeout (leftovers-1222 row 33)
-r33=$t/r33; mkdir -p "$r33/out" "$r33/py"
-printf '#!/bin/bash\necho own >&2\nexit 124\n' > "$r33/own"; printf '#!/bin/bash\nexec sleep 30\n' > "$r33/slow"; chmod +x "$r33/own" "$r33/slow"
+# ---- R33: a timeout by timeout's own line in its own file, never a program's 124 or text (leftovers-1222 row 33, its review)
+r33=$t/r33; mkdir -p "$r33/out" "$r33/py" "$r33/nat"
+stub() { printf '#!/bin/bash\n%s\n' "$2" > "$r33/$1"; chmod +x "$r33/$1"; }
+stub own 'echo own >&2; exit 124'                                      # a status 124 of the program's own
+stub slow 'exec sleep 30'                                              # past its budget
+stub partial 'printf partial >&2; exec sleep 30'                       # past its budget, its last line without a newline
+stub forge 'echo "timeout: sending signal TERM to command x" >&2; exit 124'   # timeout's words, then 124, its own
+stub grand '(sleep 30) & exec sleep 30'                                # past its budget, a grandchild holding the output
 : > "$r33/args.tsv"; : > "$r33/f"
-# r33_case WHAT STATUS-WANTED STATUS-GOT ERR-FILE: the status, and no timeout line left in the error output
-r33_case() {
-  if [ "$3" = "$2" ] && ! grep -q '^timeout: sending signal' "$4" 2>/dev/null; then ok "R33: $1: $2"
-  else no "R33: $1: status '$3', not $2$(grep -m1 '^timeout:' "$4" 2>/dev/null | sed 's/^/; err keeps: /')"; fi
+# budget_run itself (bin/lib/budget-run.bash): STUB WANT [ERR-WANT]
+. "$here/bin/lib/budget-run.bash"
+rb_case() {
+  local s0 got e; s0=$(date +%s)
+  got=$(budget_run st 1 "$r33/rb.err" "$r33/$1" < /dev/null; echo "$st"); e=$(cat "$r33/rb.err")
+  if [ "$got" = "$2" ] && [ "$e" = "${3-}" ] && [ $(( $(date +%s) - s0 )) -lt 10 ]; then ok "R33: budget_run, $1: $2${3:+, its error output whole}"
+  else no "R33: budget_run, $1: '$got' (want $2), error output '$e', $(( $(date +%s) - s0 )) s"; fi
 }
-# flat_one MODE... FILE BUDGET (bin/core-kernel)
-for p in own:124 slow:timeout; do
-  st=$( eval "$(fn flat_one "$here/bin/core-kernel")"; flat_exe=$r33/${p%%:*}; flat_one --run "$r33/f" 1 | cut -f1,4 )
-  r33_case "core-kernel's flat_one, ${p%%:*}" "${p#*:}" "${st%%$'\t'*}" /dev/null
-  [[ $st == *timeout:* ]] && no "R33: flat_one's fault column keeps timeout's line: $st"
-done
-# llvm_run1 ID BUDGET EXE MODE... (bin/core-kernel and bin/lib/core/llvm-direct): STATUS in column 2, the first error line in 7
-for src in "$here/bin/core-kernel" "$here/bin/lib/core/llvm-direct"; do
-  for p in own:124 slow:timeout; do
-    line=$( eval "$(fn llvm_run1 "$src")"; LLVM_ARGS=$r33/args.tsv LLVM_FILE=$r33/f LLVM_OUT=$r33/out; llvm_run1 x 1 "$r33/${p%%:*}" )
-    printf '%s\n' "$line" | cut -f7 > "$r33/err1"
-    r33_case "${src#$here/}'s llvm_run1, ${p%%:*}" "${p#*:}" "$(cut -f2 <<< "$line")" "$r33/err1"
+rb_case partial timeout partial
+rb_case forge 124 'timeout: sending signal TERM to command x'
+rb_case own 124 own
+rb_case grand timeout
+o=$(budget_run st 1 - "$r33/partial" < /dev/null; echo " $st")
+[ "$o" = "partial timeout" ] && ok "R33: budget_run, ERR -: the program's error output with its output, timeout's apart" || no "R33: budget_run, ERR -: '$o'"
+ls "$TMPDIR" | grep -q '^budget-run\.' && no "R33: budget_run left its file of timeout's words in TMPDIR" || ok "R33: budget_run leaves no file of its own"
+# r33_case WHAT STATUS-WANTED STATUS-GOT ERR-FILE ERR-WANT: the status, and the program's error output as it wrote it
+r33_case() {
+  if [ "$3" = "$2" ] && [ "$(cat "$4" 2>&1)" = "$5" ]; then ok "R33: $1: $2"
+  else no "R33: $1: status '$3', not $2; error output '$(cat "$4" 2>&1)', not '$5'"; fi
+}
+want() { case $1 in own) echo 124 ;; forge) echo 124 ;; *) echo timeout ;; esac; }
+werr() { case $1 in own) echo own ;; forge) echo 'timeout: sending signal TERM to command x' ;; partial) echo partial ;; esac; }
+for p in own slow partial forge; do
+  # flat_one MODE... FILE BUDGET and nat_one BUDGET ARG... (bin/core-kernel): STATUS first, the fault line fourth
+  st=$( eval "$(fn flat_one "$here/bin/core-kernel")"; flat_exe=$r33/$p; flat_one --run "$r33/f" 1 | cut -f1 )
+  r33_case "core-kernel's flat_one, $p" "$(want $p)" "$st" /dev/null ""
+  st=$( eval "$(fn nat_one "$here/bin/core-kernel")"; flat_exe=$r33/$p; nat_one 1 "$r33/f" | cut -f1 )
+  r33_case "core-kernel's nat_one, $p" "$(want $p)" "$st" /dev/null ""
+  # llvm_run1 ID BUDGET EXE MODE... (bin/core-kernel and bin/lib/core/llvm-direct): STATUS in column 2, the first error line in 7
+  for src in "$here/bin/core-kernel" "$here/bin/lib/core/llvm-direct"; do
+    line=$( eval "$(fn llvm_run1 "$src")"; LLVM_ARGS=$r33/args.tsv LLVM_FILE=$r33/f LLVM_OUT=$r33/out; llvm_run1 x 1 "$r33/$p" )
+    cut -f7 <<< "$line" > "$r33/err1"
+    r33_case "${src#$here/}'s llvm_run1, $p" "$(want $p)" "$(cut -f2 <<< "$line")" "$r33/err1" "$(werr $p)"
   done
-done
-# run1 SIDE ID OUT-DIR (bin/lib/core/llvm-native): its budget is 40 s, so its own 124 only
-line=$( eval "$(fn run1 "$here/bin/lib/core/llvm-native")"; lw=$r33; cp "$r33/args.tsv" "$lw/args.tsv"; flat_exe=$r33/own; run1 native x "$r33/nat" )
-r33_case "llvm-native's run1, own" 124 "$(cut -f2 <<< "$line")" "$r33/nat/out/x.err"
-# cgo_run ID EXE... (bin/lib/core/cgo) and c2r_run_keep ID OUT CMD... (bin/lib/core/c2r), the budget ci_budget's
-for p in own:124 slow:timeout; do
-  st=$( eval "$(fn cgo_run "$here/bin/lib/core/cgo")"; ci_budget() { echo 1; }; cgo_run x "$r33/${p%%:*}" | cut -f1 )
-  r33_case "cgo_run, ${p%%:*}" "${p#*:}" "$st" /dev/null
-  st=$( eval "$(fn c2r_run_keep "$here/bin/lib/core/c2r")"; ci_budget() { echo 1; }; c2r_run_keep x "$r33/keep" "$r33/${p%%:*}" | cut -f1 )
-  r33_case "c2r_run_keep, ${p%%:*}" "${p#*:}" "$st" "$r33/keep.err"
-done
-# py_side D NAME UNITS IR (bin/lib/core/python-run): D/NAME.rc, D/NAME.err
-for p in own:124 slow:timeout; do
+  # cgo_run ID EXE... (bin/lib/core/cgo) and c2r_run_keep ID OUT CMD... (bin/lib/core/c2r), the budget ci_budget's
+  st=$( eval "$(fn cgo_run "$here/bin/lib/core/cgo")"; ci_budget() { echo 1; }; cgo_run x "$r33/$p" | cut -f1 )
+  r33_case "cgo_run, $p" "$(want $p)" "$st" /dev/null ""
+  st=$( eval "$(fn c2r_run_keep "$here/bin/lib/core/c2r")"; eval "$(fn c2r_unaddr "$here/bin/lib/core/c2r")"; ci_budget() { echo 1; }
+        c2r_run_keep x "$r33/keep" "$r33/$p" | cut -f1 )
+  r33_case "c2r_run_keep, $p" "$(want $p)" "$st" "$r33/keep.err" "$(werr $p)"
+  # py_side D NAME UNITS IR (bin/lib/core/python-run): D/NAME.rc, D/NAME.err
   ( eval "$(fn py_side "$here/bin/lib/core/python-run")"; PYW=$r33/py py_store=$r33/py PY_LIB=$r33/py PY_EXE=$ARBACE_HOST_EXE \
-    PY_DRIVER=$r33/${p%%:*} CORE_PYTHON_TIMEOUT=1; py_side "$r33/py" "${p%%:*}" "" ir )
-  r33_case "python-run's py_side, ${p%%:*}" "${p#*:}" "$(cat "$r33/py/${p%%:*}.rc" 2>&1)" "$r33/py/${p%%:*}.err"
+    PY_DRIVER=$r33/$p CORE_PYTHON_TIMEOUT=1; py_side "$r33/py" "$p" "" ir )
+  r33_case "python-run's py_side, $p" "$(want $p)" "$(cat "$r33/py/$p.rc" 2>&1)" "$r33/py/$p.err" "$(werr $p)"
+done
+# run1 SIDE ID OUT-DIR (bin/lib/core/llvm-native, a fixed 40 s) and exe_end CMD... (bin/lib/core/native-exe, a fixed 60 s): 124s only
+for p in own forge; do
+  line=$( eval "$(fn run1 "$here/bin/lib/core/llvm-native")"; lw=$r33; flat_exe=$r33/$p; run1 native x "$r33/nat" )
+  r33_case "llvm-native's run1, $p" 124 "$(cut -f2 <<< "$line")" "$r33/nat/out/x.err" "$(werr $p)"
+  st=$( eval "$(fn exe_end "$here/bin/lib/core/native-exe")"; w=$r33; exe_end "$r33/$p" )
+  r33_case "native-exe's exe_end, $p" 124 "$st" "$r33/end.err" "$(werr $p)"
+done
+# every runner that took 124 for a timeout reads budget_run's answer (the eight beyond the core's: llvmi's run1 without a CPU budget,
+# pyi's run_one, rsi's and cppi --aot's run1, ci's record-ref, rv64i-torture's runs; java-check's and goi's run under limit.bash's
+# limited, cppi check's under cppi_run_prog, which answer 124, 137 and 152 together: left), and none maps 124 itself
+for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-direct bin/lib/core/llvm-native bin/lib/core/python-run \
+         bin/lib/core/native-exe bin/llvmi bin/pyi bin/lib/rsi/check bin/lib/cppi/check-aot bin/lib/ci/record-ref bin/rv64i-torture; do
+  if grep -q 'budget_run ' "$here/$f" && ! grep -Eq '\$(st|rc|rs) = 124 \] *&& *(st|rc|rs)=timeout|124\) c=timeout|grep -q .\^timeout: sending signal' "$here/$f"
+  then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"

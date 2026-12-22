@@ -186,9 +186,9 @@ c2r_lone() {
 c2r_run_keep() {
   local id=$1 keep=$2 rd st; shift 2
   rd=$(mktemp -d "$TMPDIR/c2r-run.XXXXXX")
-  (cd "$rd" && /usr/bin/time -o "$rd/time" -f '%x' timeout -v "$(ci_budget "$id")" "$@" < /dev/null > out 2> err); st=$?
-  # a program may end with 124 itself: a timeout is timeout's own line (-v), dropped from err (leftovers row 33)
-  [ $st = 124 ] && grep -q '^timeout: sending signal ' "$rd/err" && { st=timeout; sed -i '/^timeout: sending signal /d' "$rd/err"; }
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run st --cd "$rd" --time '%x' "$rd/time" "$(ci_budget "$id")" "$rd/err" "$@" < /dev/null > "$rd/out"
   if grep -q '^Command terminated by signal' "$rd/time" 2>/dev/null || grep -q '^fatal error: runtime: out of memory\|cannot allocate memory' "$rd/err"; then st=killed; fi
   printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
@@ -516,7 +516,7 @@ c2r_judge() {
     run+=("$n")
   done
   if [ ${#run[@]} -gt 0 ]; then
-    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps c2r_same cgo_run cgo_same ci_budget; export root TMPDIR
+    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps c2r_same cgo_run cgo_same ci_budget budget_run; export root TMPDIR
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
