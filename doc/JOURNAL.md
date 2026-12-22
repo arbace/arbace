@@ -1046,3 +1046,9 @@ With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture r
 
 fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
 status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
+
+## 2026-12-22 17:37 UTC: fail-open-3-1222 lands: the sweep is done
+
+fail-open-3-1222 (87e8342f3): the rest of the sweep for gate steps that can pass without judging. A control whose subject the run holds, but whose dump, row or reason is missing, is `:unjudged` now and fails (C's tokens, parse and round trip); a listed name that the corpus does not hold is refused (C++'s diagnostics, OCaml, Python, goi, repr/go);
+a part that judged no file fails; the assembler's controls fail when a file of a corpus that ran whole is gone. One was a real hole: goi's annotations took the parsed forms of Go's sources whenever their directory existed, also those of an older reader or of a read that failed; they are reused only under a key now (the corpus, Go's version, the reader), so the
+first run after this reads them again. Read by the main session, a non-author; its seven tests pass on the merged tree. No crop's step has run whole with it: at the final head a control may show as :unjudged that was silently left until now, and that would be a finding, not a fault of the step.
