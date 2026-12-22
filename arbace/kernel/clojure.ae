@@ -882,6 +882,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the namespace
 
+(def ^:dynamic *once*
+  "True while a top-level defonce is lowered: its defs' global-set ops carry :once (CR9-61)."
+  false)
+
 (defn- lower-def
   "A def (at the top, inside a top-level form or in a fn: CR9-29): its init, its metadata, the var's root set (the metadata the
   second operand, CR9-23); its value the var."
@@ -898,7 +902,8 @@
                              (pos? (or (:line n) 0)) (assoc :line (:line n))
                              (not (:initProvided n)) (assoc :declare true)
                              (and (nil? iv) mv) (assoc :meta-only true)
-                             (:isDynamic n) (assoc :dynamic true))))
+                             (:isDynamic n) (assoc :dynamic true)
+                             *once* (assoc :once true))))
        s nil])))
 
 (defn lower-form
@@ -979,6 +984,19 @@
          (body)
          (finally (.bindRoot ^arbace.lang.Var v orig) (.setMacro ^arbace.lang.Var v)))))
 
+(defn- without-macro-specs
+  "body run with the macros' specs unchecked (CR9-59): arbace.spec.alpha/macroexpand-check, the var the compiler's
+  macroexpansion calls, a no-op. The lowering's analysis reads code c2j's build compiled, its macros checked then, and
+  arbace.spec.alpha's own forms were compiled before arbace.core.specs.alpha registered the macros' specs: its if-lets with
+  the literal ::invalid conform to none (no value :arbace.spec.alpha/invalid conforms to any?)."
+  [body]
+  (if-let [v (find-var 'arbace.spec.alpha/macroexpand-check)]
+    (let [orig (.getRawRoot ^arbace.lang.Var v)]
+      (try (.bindRoot ^arbace.lang.Var v (fn [_ _] nil))
+           (body)
+           (finally (.bindRoot ^arbace.lang.Var v orig))))
+    (body)))
+
 (defn lower-ns
   "Namespace ns-sym (loaded: its vars and their classes are c2j's) as one unit (CR9-3 (a)). Its setup forms (ns, set!) are
   recorded in :setup, not lowered (CR9-16). A form the lowering refuses is left out of the unit (its var stays the
@@ -990,19 +1008,20 @@
         unchecked (boolean (some #(and (seq? %) (= 'set! (first %)) (= '*unchecked-math* (second %)) (nth % 2)) fs))]
     (binding [*n* (volatile! -1)]
       (let [lowered (binding [*ns* (the-ns ns-sym)]
-                      (keep-compiled-interfaces #(vec (keep-indexed
+                      (keep-compiled-interfaces #(without-macro-specs (fn [] (vec (keep-indexed
                              (fn [i f]
                                (when-not (setup-form? f)
                                  (let [save @*n*]
-                                   (try (when (and (seq? f) (class-defining-heads (first f)))
+                                   (try (binding [*once* (and (seq? f) (= 'defonce (first f)))]
+                                        (when (and (seq? f) (class-defining-heads (first f)))
                                           (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
-                                        [i (lower-form (analyze ns-sym f) unchecked)]
+                                        [i (lower-form (analyze ns-sym f) unchecked)])
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (:core/clojure (ex-data e))
                                             (do (vreset! *n* save)
                                                 [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
                                             (throw e)))))))
-                             fs))))
+                             fs))))))
             rs (vec (keep second lowered))
             refused (vec (keep #(nth % 2 nil) lowered))
             u (mk-op [] 'unit.clojure [] :regions rs

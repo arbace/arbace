@@ -5874,6 +5874,157 @@ refusals as `bin/core-kernel`'s lowering reports them):
 - *Recommended: (a).*
 
 
+
+**DECISION CR9-51: a grid argument list c2j's own code never ends on.**
+- (a) **Left out by a predicate of the target's argument list, with its why** (`diverging`), each found by running c2j's
+  grid under a time bound (a probe that does not end in 1.5 s); the count left out printed.
+- (b) Each probe under a time bound in the check: the host cannot stop a thread, which goes on allocating until the process
+  dies (pprint's parse-lb-options: 6 GiB in 14 s).
+- (c) The target's grid left out whole: base-str's other 3,000-odd argument lists judged no more.
+- *Recommended: (a).*
+
+**DECISION CR9-52: a test file another loads.**
+- (a) **A pin of its own, `:placed REL`**: the file fetched and checked by its sha256 as any pin's, written renamed at the
+  check's path (NS/path/REL), loaded by the test file's own `load`, not by the check, and no record of its own.
+- (b) The loading file's text with the loaded files' texts spliced in: the suite's file no longer the text its pin names.
+- *Recommended: (a).*
+
+**DECISION CR9-53: a probe that sets a root.**
+- (a) **Each side's probes put back the roots of the vars they name** after the side's run: a probe changes the state its own
+  side's later probes see, as both sides' runs do in the same order.
+- (b) Each probe's roots put back after it: the same outcomes for the targets judged, the cost a snapshot per probe.
+- *Recommended: (a).*
+
+**DECISION CR9-54: an interface's method on an object of a class made at run time.**
+- (a) **corejrt.ae invokes the method of the object's class** (the reflector's), when the method's class is an interface and
+  the object's class was made at run time (`Compiler$AOT/isDyn`): Java's dispatch, which the host's invoke of the interface's
+  method misses for such an object.
+- (b) jrt's Method.invoke dispatching for such objects: a stage-0 build, the main host's.
+- (c) pprint classed as the host's (the closure compiler's typed call fails alike).
+- *Recommended: (a)*, and (b) owed to the main host.
+
+**DECISION CR9-55: a symbol of `(gensym PREFIX)`.**
+- (a) **Its counter's digits (four or more ending a symbol's name) numbered** in the outcomes, as `__N`'s are (CR9-33).
+- (b) The macros that make such symbols left out of the probes.
+- *Recommended: (a).*
+
+**DECISION CR9-56: a recorded call whose argument is the test run's writer.**
+- (a) **Left out**, counted: the writer's state is what the calls before it made, and c2j's call changes it for the core's.
+- (b) The recorded calls replayed on each side's own test run: the recording made twice.
+- *Recommended: (a)*; the test files' verdicts judge those calls' code.
+
+**DECISION CR9-57: a dynamic var whose value is the namespace's own fn.**
+- (a) **Bound, in each side's probes, to the side's own value** (`*probe-bindings*`'s `[::side NAME]`): pprint's
+  *print-pprint-dispatch* each side's simple-dispatch.
+- (b) As CR9-37 leaves it, the runtime's: the core's dispatch methods judged only by the test files.
+- *Recommended: (a).*
+
+**DECISION CR9-58: a probe that alters a ref the runtime's dynamic var holds.**
+- (a) **The var bound to a ref of its own each probe** (a fresh value in `*probe-bindings*`): javadoc's refs.
+- (b) The refs' contents put back after each side: the probes of one side see each other's additions.
+- *Recommended: (a).*
+
+**DECISION CR9-59: the macros' specs during the lowering.**
+- (a) **Unchecked** (`arbace.spec.alpha/macroexpand-check` a no-op while the lowering analyses): the lowering reads code c2j's
+  build compiled and checked; spec.alpha's own code was compiled before the specs existed.
+- (b) Unchecked for arbace.spec.alpha only.
+- *Recommended: (a)*: a check the analysis repeats decides nothing about the lowering.
+
+**DECISION CR9-60: a name the unit only declares.**
+- (a) **The runtime's var**: its defining form refused and left out (CR9-32), the runtime's value is the one the unit's code
+  calls, as the refused form's var is.
+- (b) A private var of the unit's own, unbound: the unit's calls fail.
+- *Recommended: (a).*
+
+**DECISION CR9-61: a defonce's name.**
+- (a) **The runtime's var**: bound already, the defonce keeps its value, as a namespace loaded again does (spec.alpha's
+  registry, pprint's, process's and server's defonces).
+- (b) A private var of the unit's own: a new atom, without what other namespaces put in it.
+- *Recommended: (a).*
+
+**DECISION CR9-62: a random UUID in an outcome.**
+- (a) **An :id that is a version-4 UUID numbered** by its first appearance in the outcome.
+- (b) Every UUID numbered: arbace.uuid's parsed values would be judged no more.
+- *Recommended: (a).*
+
+### 21.16 Phase 4b: pprint, the namespaces acting outside the process, the spec namespaces (queue 739, branch cr9-phase4b-739-1218 from 90a938176, this host: arm64)
+
+Phase 4's classed namespaces (§21.14) brought on, each judged as phase 4 judges one (probes equal to c2j's, the upstream test
+files' verdicts the same, the seven loop probes and the control live-frame, three controls of its own found, each moving a
+test's verdict where there is a test file), `bin/core-kernel clojure-sample --no-twin NS`.
+
+§21.14's classing of these namespaces (pprint's probes, spec.alpha's analysis, core.specs.alpha and spec.test.alpha as
+`registry-state`, the six as `outside-effects`) is resolved here: each is brought on, none is left classed. CR9-50 is carried
+narrower than its (a) proposed: no probe starts a server, a process or a browser (start-server is probed only on options
+validate-opts refuses), so nothing the probes start needs stopping.
+
+| namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests | loop probes | controls found |
+|---|---|---|---|---|---|---|---|---|
+| arbace.pprint (seven loaded files) | 283, 6 (import: definterface PrettyFlush; new-instance: 5 deftypes) | 235, 2 | 274 | 107,512 (75,821 + 31,691 of the extra ones and the test files' calls; 76 grid lists left out, CR9-51; 44,512 recorded calls left out, CR9-56) | 107,512 | 57 tests, 470 pass (record 58, 474 less ns-macro-test, left out: class rename-columns), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.java.shell | 12, 0 | 11, 0 | 11 | 2,025 (2,025 + 0 + 0) | 2,025 | upstream's java_shell.clj is not in the suite's record | 7 of 7, live-frame found | 3 of 3 |
+| arbace.java.process | 10, 3 (new-instance) | 9, 0 | 9 | 523 (520 + 3 + 0) | 523 | not run: upstream's java_process.clj starts processes | 7 of 7, live-frame found | 3 of 3 |
+| arbace.java.browse | 7, 0 | 7, 1 | 7 | 7 (7 + 0 + 0) | 7 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.java.javadoc | 10, 0 | 10, 3 | 10 | 797 (790 + 7 + 0) | 797 | upstream's java_javadoc.clj is not in the suite's record | 7 of 7, live-frame found | 3 of 3 |
+| arbace.main | 36, 2 (reflective-field) | 35, 0 | 35 | 3,912 (3,886 + 26 + test files' calls) | 3,912 | 4 tests, 13 pass (record 4, 13, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.core.server | 20, 1 (monitor-enter) | 20, 0 | 20 | 2,732 (2,700 + 32 + test files' calls; 1,090 grid lists left out, CR9-51) | 2,732 | 1 test, 12 pass (record 2, 13 less test-parse-props, left out: class process-state), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.spec.alpha | 129, 12 (new-instance: its reifies) | 122, 8 | 133 | 46,403 (45,964 + 439 + 0) | 46,403 | no test file in clojure/clojure (spec's are spec.alpha's own repository's) | 7 of 7, live-frame found (5 of 7 differ) | 3 of 3 |
+| arbace.core.specs.alpha | 83, 0 | 2, 0 | 2 | 62 (62 + 0 + 0) | 62 | no test file | 7 of 7, live-frame found | 3 of 3 |
+| arbace.spec.test.alpha | 47, 2 (monitor-enter) | 45, 0 | 45 | 10,316 (10,316 + 0 + 0) | 10,316 | no test file | 7 of 7, live-frame found | 3 of 3 |
+
+- **arbace.pprint** (its target `cl-format`). Four findings, each in this phase's commits:
+  - *The core*: the core's call of an interface's method on an object of a class the runtime made (pprint's pretty-writer, a
+    proxy of Writer, IDeref and PrettyFlush) failed: the host's Method.invoke converts the object to the interface's Go type,
+    which a class made at run time has not (the closure compiler's typed call fails alike; c2j's build made the proxy class
+    ahead of time). corejrt.ae now invokes such a method as the object's class's own (CR9-54): 102 test errors before, 0 after.
+  - *The harness*: a probe that sets a var's root (set-pprint-dispatch of a grid value) changed it for the other side's probes
+    after it: each side's probes now put the named vars' roots back (CR9-53). A recorded call whose argument is the test run's
+    writer depends on the calls before it, so c2j's call changed the writer the core's then got: such calls are left out
+    (CR9-56, 44,512 of 125,087). `(gensym "length-count")`'s counter is numbered as gensyms are (CR9-55).
+  - *The grid*: four targets never end in c2j's own code on some argument lists, left out by a predicate each (CR9-51):
+    base-str, opt-base-str and remainders on base 1 (`(quot n 1)` never reaches 0), parse-lb-options on `str` as its options
+    (every value truthy), 76 lists in all; the rest of the grid, 75,821, runs.
+  - *The dispatch*: *print-pprint-dispatch* is a dynamic var, the runtime's (CR9-37), so the core's pprint printed through
+    c2j's simple-dispatch; each side's probes now bind it to the side's own simple-dispatch (CR9-57), and the core's methods
+    print the probes' data.
+  Its test files: pprint.clj, its helper, and the two files pprint.clj loads (test_cl_format.clj, test_pretty.clj), each by
+  pin; a loaded file has no ns form, so its pin is `:placed`, written renamed at the check's path where pprint.clj's `load`
+  finds it (CR9-52). ns-macro-test is left out on both sides: the rename (clojure.pprint to arbace.pprint, a letter shorter)
+  moves the expected text's continuation lines a column, so 2 of its 4 assertions fail on c2j's as on the core's. Its extra
+  probes (`pprint-probes`): cl-format over 60 directives' strings, compile-format on each, pprint and write of data and code
+  at three margins and with :length and :level, print-table, parse-lb-options on pprint-logical-block's options. Its
+  multimethods' methods are probed (`method-arglists`). Controls: english-cardinal-units' fifteen made fiften (7), pprint-set's
+  prefix `#{` made `#[` (14, 2 tests), pprint-map's prefix `{` made `(` (37, 3 tests).
+- **The namespaces acting outside the process** (CR9-50): their targets that would start a process, open a socket, a browser
+  or a window, write a file outside the check's directory or exit get no grid, their value probed and their own probes run
+  (`outside`, `outside-probes`); none of them runs its effect. arbace.main: main with -h, --help, -? and -e before -h (no
+  argument would start a repl, an error exits), report-error with :target "none" and "stderr"; arbace.core.server:
+  start-server on options validate-opts refuses, start-servers on no properties, prepl on readers of forms (its out-fn a
+  collector of what it is called with, :ms and an exception's :trace left out); arbace.java.process: stdin, stdout and stderr
+  on a Process of the check's own (a proxy, no process started); arbace.java.javadoc: javadoc-url on class names, each probe
+  with refs of its own for *local-javadocs* and *remote-javadocs* (add-local-javadoc and add-remote-javadoc alter them,
+  CR9-58). The grid left out of prepl: an in-reader that is no reader makes read+string throw, prepl's catch reports it and
+  reads again, without end (CR9-51). sh, start, exec, browse-url, javadoc, repl-opt, legacy-repl, remote-prepl and
+  accept-connection have only their value probed. server.clj's test-parse-props is left out: its thread sets random system
+  properties for a second, the process's own (out of memory at 6 GiB here, run once a side and a control); class
+  process-state. Controls: shell's :dir, split-with, hash-map; process's streams swapped, stdin's and stderr's methods; browse's
+  macosx? prefix and property; javadoc's url-path, .html, some; main's eval-opt's eval, java-loc->source's degen, ex-triage's
+  phase; server's two messages and its highest port.
+- **The spec namespaces**: spec.alpha's lowering stopped at its reify of line 968, `if-let`'s macroexpansion "did not conform
+  to spec": its else branch is the literal `::invalid`, and spec's conform returns `:arbace.spec.alpha/invalid` for a value
+  that fails, so no form with it conforms; upstream, spec.alpha is compiled before core.specs.alpha registers the macros'
+  specs. The lowering now analyses with the macros' specs unchecked (CR9-59). Its run then called spec-impl unbound: its
+  `(declare spec-impl)` made the core's own var, and the form defining it (a reify) is refused; a name the unit only declares
+  is now the runtime's var (CR9-60). Its registry is a defonce's atom: the core's run made one of its own, empty, without
+  core.specs.alpha's specs; a defonce's name is now the runtime's var, kept as a namespace loaded again keeps it (CR9-61).
+  Its regex ops and specs carry a random UUID (:id), numbered in the outcomes (CR9-62). Its extra probes (`spec-probes`):
+  valid?, conform, explain-data, explain-str and unform of six of core.specs.alpha's specs on twelve forms, form, describe and
+  get-spec, explain-printer on the explain-data c2j's makes. The loop forms now call `arbace.core/*` (spec.alpha excludes
+  core's `*`). Its controls: explain-printer's Success! (2), " - failed: " (61), " in: " (11). core.specs.alpha's specs are
+  registered in the registry both sides share: the core's run puts its own spec objects there, so probes of the registry
+  judge no difference between the sides (class registry-state); its two fns and the quotable macro are judged. spec.test.alpha:
+  instrument, check and the like run on both sides alike (test.check is not in the tools' host: check's probes raise the same
+  error).
+
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
 CR11 (doc/core/PLAN.md §5; the brief reports/698-cr11-brief.md; CR11-1..16 ruled (a), the user 2026-12-17) moves the other
