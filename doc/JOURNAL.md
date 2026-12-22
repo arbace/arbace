@@ -1041,3 +1041,8 @@ stays on jsi's machine, named and counted, the rest of its unit compiled (the la
 gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
 
 With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
+
+## 2026-12-22 17:19 UTC: fail-open-2-1222 lands
+
+fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
+status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
