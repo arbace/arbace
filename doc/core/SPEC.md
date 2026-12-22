@@ -17023,6 +17023,116 @@ compilation name each other before any is defined, and a mixed set would need ea
 3. `bin/core-kernel java-klass judge` and `controls` on the gate's executable, whose host has `permits`: no difference (t03218's
    Shape is sealed), its last line without "permits not compared", and `ok klass:permits`.
 
+### 24.26 Clojure's deftype, reify and defrecord as classes on the evaluator (CR9-9 (a), ruled; branch clj-class-1222 from 1fc8e8001; this host: arm64, stage 0, no build)
+
+CR9-9 (a), ruled 2026-12-17, asks deftype and reify as classes. Until this slice the lowering made them only behind the facts
+(§33.2, CLJE-2 (a)): `obj.object` for a reify and `unit.class` for a deftype, outside the core's tables, read by the emitter
+alone. Without the facts a reify was refused as `new-instance` and a top-level `deftype` or `defrecord` was refused before its
+analysis (CR9-49 (a)), its vars left the runtime's.
+
+**The census before** (2026-12-22 15:41 UTC, the lowering without the facts over test/core/cljemit.edn's 36 namespaces; stage 0
+cannot load arbace.pprint, which §21.16 counts with five deftypes): 32 forms refused, every one `new-instance`, no other class.
+
+| namespace | forms lowered | refused `new-instance` |
+|---|---|---|
+| arbace.core.reducers | 27 | 3: `reducer`, `folder` (reify), `deftype Cat` |
+| arbace.reflect | 24 | 5: `defrecord` Constructor, Method, Field; `deftype` JavaReflector, AsmReflector |
+| arbace.java.process | 10 | 3: `exit-ref`, `io-thread-factory`, `io-task` (reify) |
+| arbace.spec.alpha | 129 | 12: its `*-impl` fns and `nonconforming`, `nilable-impl` (reify) |
+| arbace.core | 959 | 9: `deftype` VecNode, ArrayChunk, VecSeq, Vec, Eduction; `ams`, `future-call`, `promise`, `iteration` (reify) |
+
+(The audit's 13 is of an older count; the census is the record.)
+
+**The design.** Nothing changes in the shape the emitter reads: the lowering gives the evaluator the very `unit.class` and
+`obj.object` the facts give (`arbace.kernel.cljemit` and its judge untouched), and the evaluator (corejrt.ae) makes the classes.
+
+- **The tables** (CR9-9-D1): `obj.object` in the obj dialect, `unit.class` in the unit dialect, defined in
+  test/core/managed.edn; their versions raised (CLJE-2 (b), "with the evaluators' slice").
+- **The lowering** (CR9-9-D2): a reify is `obj.object` and a deftype `unit.class` with or without the facts; a form that defines a
+  class is analysed after the namespace's other forms in both modes (the facts' order), its region kept in load order. The
+  refusal before analysis (CR9-49 (a)) goes; `gen-interface` still gives the compiled interface (CR9-49 (a)'s first half).
+- **When a class is made** (CR9-9-D3): when the unit loads, as an AOT namespace's classes are there when it loads: corejrt.ae
+  finds every `unit.class` and `obj.object` of the unit, defines their classes first, then compiles the forms, so that a name the
+  unit defines (an `obj.new`, `obj.get`, `obj.set`, `obj.call`, `obj.cast`, `obj.is`, a class constant, a descriptor) resolves
+  to the unit's own class, before the runtime's registry. The `unit.class` step does nothing at run time; its value is nil.
+- **What the class is** (CR9-9-D4): a class of the runtime's `Compiler$Dyn` (defineClass, setMethod, defineCtor,
+  setStaticMethod, newInstance, getField, setField, hideField), as the closure compiler makes a deftype (`Evaluator/defineType`):
+  RT, the protocols, printing and compiled code's interface calls treat it as any class made at run time. It has the source's
+  name, so it replaces the registry's class of that name, as a namespace loaded again does at the REPL; c2j's compiled code
+  keeps its own class (it names its Go type, not the registry).
+- **A method** (CR9-9-D5): its region run as a closure's clause, its block's arguments the receiver and the parameters; the
+  method set by `setMethod` with an IFn of the receiver and the arguments (Dyn's calling convention, the result converted to the
+  method's return by Dyn as for the closure compiler's).
+- **Covariant returns** (CR9-9-D6): the evaluator sets each method also under every interface method of its name and parameter
+  types whose return its own stands for, found by reflection over the class's interfaces (the closure compiler's covariants),
+  so that a record's `assoc` answers Associative's and IPersistentMap's alike. No attribute is added.
+- **A deftype's fields** (CR9-9-D7): the class's fields in `:fields`' order, read and written by index (Dyn's getField,
+  setField); a mutable or volatile field hidden from reflection, as the closure compiler's. The constructor takes them all;
+  `:drops` N adds the record's two shorter constructors (its hidden fields `__meta __extmap __hash __hasheq` then `__hash
+  __hasheq` filled with nil, nil, 0, 0); `getBasis` gives `:basis` read back; a record (more fields than its basis) gets
+  `create(IPersistentMap)` as the closure compiler's `Evaluator/create`.
+- **defrecord's map behaviour** (CR9-9-D8): from the methods the `defrecord` macro writes (valAt, assoc, without, equiv,
+  hasheq, hashCode, equals, seq, count, iterator, the keyword lookup), lowered as any method; nothing record-specific in the core
+  beyond the constructors and `create` above.
+- **A reify's object** (CR9-9-D9): an object of its class holding the frame it was made in (a copy inside a loop, CR9-39 (b),
+  as `obj.closure`) and, with `:meta`, its metadata; `meta` and `withMeta` set on the class as the closure compiler's (a new
+  object of the same frame). Its methods' regions read what they capture through that frame.
+- **The twin** (CR9-9-D10): go/arbace/corejrt is Go forms, outside this slice; it refuses a unit holding `unit.class` or
+  `obj.object` by name at load ("no step for"). The check (`--twin`) then says so for the twin, classed `classes`, and goes on
+  with corejrt.ae; it is no failure for these two operations alone. The twin's steps are owed.
+- **What stays refused by name:** a `deftype`'s or reify's method of a primitive signature the closure compiler's `Dyn` cannot
+  set (none in `arbace/`), `definterface` (`import`'s class, already lowered as the import), and `proxy`, `gen-class`
+  (macros of their own, unchanged).
+
+**DECISION CR9-9-D1: where the two operations are defined.**
+- (a) **In the core's tables** (managed.edn), the obj and unit dialects' versions raised: an evaluator meets them, so the
+  control checker must know them.
+- (b) Outside the tables, the evaluator taking them by name: the checker would refuse every unit with a class.
+- *Recommended: (a)* (CLJE-2 (b)).
+
+**DECISION CR9-9-D2: the evaluator's unit and the emitter's.**
+- (a) **One shape**, the facts' `unit.class` and `obj.object`, with or without the facts; class-defining forms analysed last in
+  both modes.
+- (b) An evaluator's shape of its own (fields, methods by index): a second spelling to keep in step with the emitter's.
+- *Recommended: (a).*
+
+**DECISION CR9-9-D3: when the unit's classes are made.**
+- (a) **At the unit's load**, every name the unit defines resolved to its class at load, as corejrt.ae resolves every member.
+- (b) When the form runs (eval's order), the steps that name a class resolved at their first run.
+- (c) The analysis's class (the lowering's `defineType`) reused, its methods replaced.
+- *Recommended: (a).* (b) differs only for code that names a class before its form runs, which no source analyses; (c) ties the
+  evaluator to the lowering's process.
+
+**DECISION CR9-9-D4: the class's name.**
+- (a) **The source's, in the runtime's registry**, replacing the class of that name, as a namespace loaded again replaces its
+  classes; a value's class and printed text then equal c2j's (the diffcheck compares them).
+- (b) A private name (a suffix): the registry's class stays c2j's, but every record's printed text and `(class x)` differ.
+- *Recommended: (a).*
+
+**DECISION CR9-9-D5: a method's convention.** (a) **Dyn's: an IFn of the receiver and the arguments, boxed, its value converted
+by Dyn to the return**; (b) a typed entry per descriptor. *Recommended: (a)*, the closure compiler's.
+
+**DECISION CR9-9-D6: covariant returns.** (a) **Found by the evaluator by reflection over the interfaces**; (b) an attribute
+`:covariants` the lowering writes: the emitter's shape would change. *Recommended: (a).*
+
+**DECISION CR9-9-D7: fields.** (a) **By index, through Dyn**, mutable ones hidden; (b) by reflection by name: a hidden field is
+not found. *Recommended: (a).*
+
+**DECISION CR9-9-D8: defrecord.** (a) **Its macro's methods, lowered as any, and the constructors and `create`**; (b) record
+operations in the core. *Recommended: (a).*
+
+**DECISION CR9-9-D9: a reify's state.**
+- (a) **The frame it was made in, and its metadata**, two fields (`__frame`, `__meta`): its regions capture as a closure's do.
+- (b) One field a captured value, c2j's layout: corejrt.ae would compute the captures a region uses.
+- *Recommended: (a).* A reify's fields are seen by reflection alone, which no probe does.
+
+**DECISION CR9-9-D10: the twin.**
+- (a) **Its refusal of the two operations classed `classes` in the check, corejrt.ae checked alone for that namespace**; the
+  twin's steps owed to the Go forms' slice.
+- (b) The twin given a second unit lowered without classes (CR9-49's shape): two lowerings a check, and controls whose texts
+  the second unit lacks.
+- *Recommended: (a).*
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
