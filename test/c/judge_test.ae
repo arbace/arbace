@@ -901,7 +901,9 @@
 ;; each records refused by the link (torture-execute/medce-1.c) that now passes is STALE and fails the check; 837's rule had
 ;; it a regression, every other refusal an improvement. 852's review F2: a read's refusal too (20000113-1.c, planted in both
 ;; records' scratch copies as :read-refused, CI_RECORD_DIR), which 837's link rule took as an improvement: at AOT
-;; (cf2g's judge) as at eval
+;; (cf2g's judge) as at eval. Queue 450 (task 892's merge): medce-1.c's link refusal is planted in the scratch copies as well,
+;; the row the records held before after-tag 134's dead-code drop made it pass (3e549f8f1): a fixture of the two records,
+;; never a live row, which goes stale whenever the program it names starts to pass (852's test failed so at the C line)
 
 (deftest stale-refusal-in-both-judges
   (let [root (System/getProperty "user.dir")
@@ -914,7 +916,11 @@
         rdir (scratch-records work)
         recs (mapv #(str rdir "/" (.getName (java.io.File. ^String %))) tracked-records)
         before (mapv slurp recs)
-        planted (mapv #(str/replace % (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")) before)
+        planted (mapv #(-> %
+                           (str/replace (str "[\"" id "\" :pass \"\"]")
+                                        (str "[\"" id "\" :refused \"link-unresolved: the link: 1 function that neither the program, musl nor ci's natives define (link_error)\"]"))
+                           (str/replace (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")))
+                      before)
         run (fn [env & cmd]
               (let [log (java.io.File/createTempFile "judge-stale" ".log" work)
                     pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
@@ -922,7 +928,10 @@
                 (doseq [[k v] env] (.put (.environment pb) k v))
                 (let [st (.waitFor (.start pb))] [st (slurp log)])))]
     (try
-      (doseq [recf recs] (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) (slurp recf))))
+      ;; both rows planted in both copies (each was :pass in the records at the merge)
+      (doseq [p planted]
+        (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) p))
+        (is (str/includes? p (str "[\"" id2 "\" :read-refused "))))
       (is (= [true true] (mapv not= before planted)))
       (doseq [[f t] (map vector recs planted)] (spit f t))
       (spit (java.io.File. d "list.tsv") (str id "\t.\tgnu23\t\tmedce-1.c\n" id2 "\t.\tgnu23\t\t20000113-1.c\n"))
