@@ -3039,7 +3039,15 @@
         dir "test/c/judge/884-run"
         w (str root "/.tmp/ci-judge-test-884-run")
         rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
-        answer (fn [p std]
+        ;; the VM's c282 (items 282, 281): a row whose answer begins with `"` holds the program's standard output too, as the
+        ;; main host's answers write it: `"OUT" status N`, OUT read as a string (its last newline dropped)
+        run-out (fn [^String nodes]
+                  (let [pb (ProcessBuilder. ^java.util.List [(or (System/getenv "CIRUN") ".tmp/ci/cirun") nodes])]
+                    (.directory pb (java.io.File. ^String root))
+                    (.redirectError pb (java.io.File. "/dev/null"))
+                    (let [pr (.start pb) out (slurp (.getInputStream pr)) st (.waitFor pr)]
+                      (str (pr-str (str/replace out #"\n$" "")) " status " st))))
+        answer (fn [p std out?]
                  (let [[sd & opts] (str/split std #" ")
                        k (str/join "" (str/split std #" "))
                        u (run/read-unit h (into [(str "-std=" sd) "-w"] opts) dir (str p ".c"))]
@@ -3051,20 +3059,23 @@
                        (cond
                          (= :ok (:status r))
                          (do (put-files w {(str p "." k ".nodes") (:text r)})
-                             (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." k ".nodes"))))
+                             (if out?
+                               (run-out (str w "/" p "." k ".nodes"))
+                               (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." k ".nodes")))))
                          (= :link-unresolved (:class r))
                          (str "link " (str/join "," (mapcat #(str/split (second %) #" ") (re-seq #"\(([^()]*)\)(?:;|$)" (str (:message r))))))
                          :else (str (name (:status r)) ": " (:message r)))))))]
-    (is (= 184 (count rows)))
+    (is (= 186 (count rows)))
     ;; gcc ran every program (884's r's, data/884; queue 885's, data/885; queue 891's, data/891a; item 318's, data/c-line-review
     ;; and data/885f2; item 327's, data/885f2; items 332's and 333's, data/885c; x2, item 353's c10 and c08 and item 351's f1,
     ;; data/885p; n22, n20 and v11, data/885q; v13 to v20 and n24 to n27, data/885r; n28 to n31 and v24 to v27, data/885s; n38,
     ;; n44, n47, n49, n50, v34 and v37, data/885t; n67, n69, n71, v43 to v45, v47 and v51, data/885u; n69b, v49b, v54, v56,
     ;; v58, v62 and v63, data/885v; v64 to v72, v82 and v85, data/885w; item 359's round A's, data/885q; its family 7's, data/885z;
-    ;; item 383's, data/885w and data/885b; v94, data/885w; items 386's and 385's probes, data/885b; b25 and b26, data/885b; but the VM's b29 to b31, owed), and clang's differs on
-    ;; eighty-seven. ci's column is gcc's on each. A link's NAMES in gcc's column are its first undefined reference (the command's
+    ;; item 383's, data/885w and data/885b; v94, data/885w; items 386's and 385's probes, data/885b; b25 and b26, data/885b; data/867's
+    ;; frexpf.c, data/885b; but the VM's b29 to b31 and c282's probes, owed), and clang's differs on eighty-seven. ci's column is
+    ;; gcc's on each. A link's NAMES in gcc's column are its first undefined reference (the command's
     ;; grep -m1), ci's first
-    (is (= 181 (count (remove #(= "-" (nth % 2)) rows))))
+    (is (= 182 (count (remove #(= "-" (nth % 2)) rows))))
     (is (= 87 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
     ;; item 318 (the review's F2): a folded condition naming an undefined object is its constant of any arithmetic type, a
     ;; floating, wide or _BitInt one too (ci read address 0, status 139, before), beside two int-like controls; and data/885f2's
@@ -3271,6 +3282,17 @@
     (is (= [["b18-isnanf-imag-sidef-cond" "link nowhere" "error" "link nowhere"]
             ["b19-isnan-imag-side-cond" "link nowhere" "link nowhere" "link nowhere"]]
            (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885b, item 385 ") rows))))
+    ;; item 282 (the VM's c282; gcc 15.2's and clang 23's answer data/885b, 867's frexpf.c, 2026-12-22 00:07 UTC): the float
+    ;; and long double frexp builtins are musl's frexpf and frexpl (arbace.c.build's builtin-aliases since 854's fix round,
+    ;; 5f132e4ca; 867's line, which lacks it, faulted "undefined function __builtin_frexpf"); frexp-family.c, the VM's probe
+    ;; (gcc's answer owed), the frexp, ldexp and modf builtins of the three types on constants and volatile operands
+    (is (= [["frexpf-867" "\"0.75 2 0.625 4\" status 0" "\"0.75 2 0.625 4\" status 0" "\"0.75 2 0.625 4\" status 0"]
+            ["frexp-family" "-" "-" (str (pr-str (str "frexp 0.5 4\nfrexp -0.75 2\nfrexp 0.5 -1073\nfrexpf 0.75 2\nfrexpf 0.5 -148\n"
+                                                      "frexpf -0 0\nfrexpl 0.625 4\nfrexpl -0.75 -1\nldexp 6 1 inf\nldexpf 512 1\n"
+                                                      "ldexpl 10 1.25\nmodf 0.75 3\nmodf -0.5 -8\nmodf 0 inf\nmodff 0.25 5\n"
+                                                      "modfl -0.125 -7\nmodfl 0.5 10"))
+                                         " status 0")]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "c282, item 282") rows))))
     ;; the two rows the user's decision 98 moved (2026-12-21, doc/c/SPEC.md §7.9: a unit that defines roundeven, a reserved
     ;; identifier, has its constant call folded, as gcc's; clang calls the definition): ci gave clang's 12 until queue 891
     (is (= [["roundeven-plain-defined" "status 2" "status 12" "status 2"] ["roundeven-plain-defined-after" "status 2" "status 12" "status 2"]]
@@ -3286,4 +3308,4 @@
       (when (not= "-" gcc)
         (is (or (= gcc ci) (and (str/starts-with? gcc "link ") (str/starts-with? ci (str gcc ","))))
             (str p " -std=" std ": ci's column is gcc's")))
-      (is (= ci (answer p std)) (str p " -std=" std)))))
+      (is (= ci (answer p std (str/starts-with? ci "\""))) (str p " -std=" std)))))

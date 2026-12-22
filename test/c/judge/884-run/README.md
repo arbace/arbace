@@ -276,9 +276,16 @@ command with each row's `-std`):
   (undefined_fn (), 0);` and a file-scope `int y = 0 && (undefined_fn (), 1);` fold and link (41, 25), where 2730d3eee refused
   the link (undefined_fn); gcc.dg-torture's stkalign.c's fragment is the base's again. b31, the VM's probe, item 382's fix-up:
   `case s.a:` and `case s.in.y:` of a C23 constexpr struct take the members' values (30; the builder threw at aeca3484d).
+- frexpf-867.c, data/867's frexpf.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
+  item 282: `__builtin_frexpf` and `__builtin_frexpl` are musl's frexpf and frexpl, "0.75 2 0.625 4"; ci's builder has them
+  since queue 854's fix round (5f132e4ca's builtin-aliases), which 867's line lacked ("undefined function __builtin_frexpf"),
+  so the row is a guard. frexp-family.c, the VM's probe (c282, gcc's answer owed): the frexp, ldexp and modf builtins of
+  double, float and long double, on constants (gcc folds them) and on volatile operands (the library's calls): a subnormal's
+  exponent, a signed zero, an overflow to infinity, modf of an infinity.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
-status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
+status), `"OUT" status N` (the standard output too, a string as the reader reads it, its last newline dropped: the main
+host's answers' form), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
